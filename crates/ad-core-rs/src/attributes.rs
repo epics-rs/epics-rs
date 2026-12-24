@@ -668,7 +668,12 @@ pub fn spawn_ca_monitor(
         // C prints through an asynUser on no port, which reads the global
         // trace mask (PVAttribute.cpp:23-27).
         let trace = asyn_rs::services::PortServices::global().trace().clone();
-        let Some(channel) = ctx.create_channel(&pv_name).await else {
+        let mut channel = ctx.create_channel(&pv_name).await;
+        if channel.is_none() {
+            ctx.client_installed().await;
+            channel = ctx.create_channel(&pv_name).await;
+        }
+        let Some(channel) = channel else {
             return;
         };
         // `%p` of the channel; an address, so the future stays `Send`.

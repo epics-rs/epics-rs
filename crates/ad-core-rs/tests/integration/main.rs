@@ -14,6 +14,7 @@ mod common_plugins_reads_only_c_macros;
 mod common_plugins_request_paths;
 mod epics_pv_attribute_disconnect;
 mod epics_pv_attribute_disconnect_order;
+mod epics_pv_attribute_late_client;
 mod epics_pv_attribute_monitor_mask;
 mod epics_pv_attribute_native_types;
 mod epics_pv_attribute_trace;

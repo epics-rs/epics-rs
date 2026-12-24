@@ -22,6 +22,7 @@ use crate::var::{ChanCell, SeqVar, Zeroed};
 
 mod circuit;
 mod failed_event;
+mod late_client;
 mod outcome;
 
 #[derive(Clone)]

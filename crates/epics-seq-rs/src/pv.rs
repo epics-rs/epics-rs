@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 
 use epics_base_rs::error::eca::{
@@ -51,6 +51,7 @@ use epics_base_rs::error::eca::{
 use epics_base_rs::error::{CaError, CaOp, CaResult};
 use epics_base_rs::runtime::general_time::{EPICS_EPOCH_UNIX_SECS, get_current};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
+use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::{
     CaClientContext, ClientChannel, Connection, InProcessChannel, InProcessEvents, PutCompletion,
     PvDatabase,
@@ -521,15 +522,16 @@ pub struct PvVar {
 /// caller's thread.
 enum Link {
     InProcess(InProcess),
-    Network(Network),
+    Network(Arc<Network>),
 }
 
 /// A network channel.
 struct Network {
     ctx: CaClientContext,
-    /// `None` for a name no client looks for, a search nobody answers: it
-    /// never connects.
-    chan: Option<Arc<dyn ClientChannel>>,
+    /// Unset until the program has a CA client to look for the name.
+    chan: OnceLock<Arc<dyn ClientChannel>>,
+    /// What brings the connections: the subscription to them or, before
+    /// `chan` is set, the task that waits for the client.
     connection: Mutex<Option<HeldSubscription>>,
     monitor: MonitorSlot,
 }
@@ -559,6 +561,39 @@ impl Refusal {
 }
 
 impl Network {
+    /// Make `chan` this channel and tell `conn` of its connections, unless a
+    /// destroy came first.
+    fn open(self: &Arc<Self>, shared: &Arc<Shared>, chan: Arc<dyn ClientChannel>, conn: ConnFn) {
+        let mut connection = self.connection.lock();
+        if shared.state.lock().closed {
+            return;
+        }
+        let chan = self.chan.get_or_init(|| chan);
+        let handler = connection_handler(Arc::downgrade(self), shared.clone(), conn);
+        match chan.subscribe_connection(Box::new(handler)) {
+            Ok(sub) => *connection = Some(Box::new(sub)),
+            Err(e) => create_refused(&e),
+        }
+    }
+
+    /// [`Self::open`] the channel `name` once the program has installed its
+    /// CA client.
+    fn open_with_client(self: &Arc<Self>, shared: &Arc<Shared>, name: Arc<str>, conn: ConnFn) {
+        let (net, shared) = (Arc::downgrade(self), shared.clone());
+        let ctx = self.ctx.clone();
+        // Held until the task is stored, which may already have its client.
+        let mut connection = self.connection.lock();
+        let task = self.ctx.spawn(async move {
+            ctx.client_installed().await;
+            if let Some(chan) = ctx.create_network(&name).await
+                && let Some(net) = net.upgrade()
+            {
+                net.open(&shared, chan, conn);
+            }
+        });
+        *connection = task.map(|task| Box::new(AbortOnDrop(task)) as HeldSubscription);
+    }
+
     /// Make `request`, one of the channel's, on the calling thread: until
     /// its circuit has taken it or is lost.
     fn request<T>(&self, request: impl Future<Output = Result<T, String>>) -> Result<T, Refusal> {
@@ -613,13 +648,13 @@ impl Network {
 
     /// The channel of a request [`PvVar::admit`] let through.
     fn admitted(&self) -> Result<&Arc<dyn ClientChannel>, Refusal> {
-        self.chan.as_ref().ok_or(Refusal::Named(Eca::DISCONN))
+        self.chan.get().ok_or(Refusal::Named(Eca::DISCONN))
     }
 
-    /// `ca_create_subscription` for monitor `m`; one of a channel that
-    /// never connects never has an event.
+    /// `ca_create_subscription` for monitor `m`: with the channel's connect
+    /// when no client has made the channel yet.
     fn monitor_on(&self, shared: &Arc<Shared>, m: Monitor) -> PvStat {
-        let Some(chan) = &self.chan else {
+        let Some((chan, m)) = self.monitor.channel_or_wait(shared, &self.chan, m) else {
             return PvStat::Ok;
         };
         let mask = (EventMask::VALUE | EventMask::ALARM).bits();
@@ -627,28 +662,83 @@ impl Network {
         let handler = shared.clone();
         let callback = Box::new(move |event| m.deliver(&handler, event));
         match self.request(chan.subscribe(type_to_ca(ty), count, mask, callback)) {
-            Ok(sub) => self.monitor.keep(shared, monid, Box::new(sub)),
+            Ok(sub) => self.monitor.keep(shared, monid, sub),
             Err(refusal) => return subscribe_refused(shared, monid, refusal.text()),
         }
         PvStat::Ok
     }
+
+    /// Subscribe the monitor turned on before the channel was made.
+    fn waited_monitor_on(&self, shared: &Arc<Shared>) {
+        if let Some(m) = self.monitor.take_waiting() {
+            self.monitor_on(shared, m);
+        }
+    }
 }
 
-/// The subscription of a channel's monitor, with its `monid`. No thread
-/// holds it while it subscribes or drops one.
+/// Ends its task when dropped.
+struct AbortOnDrop(TaskHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A channel's monitor that is on, with its `monid`. No thread holds it
+/// while it subscribes or drops a subscription.
 #[derive(Default)]
-struct MonitorSlot(Mutex<Option<(u64, HeldSubscription)>>);
+struct MonitorSlot(Mutex<Option<(u64, HeldMonitor)>>);
+
+enum HeldMonitor {
+    /// Until the channel is made and connects.
+    Waiting(Monitor),
+    /// Held only for its drop.
+    Subscribed { _sub: HeldSubscription },
+}
 
 impl MonitorSlot {
+    /// `chan` for `m` to subscribe to; none while it is not made, `m` then
+    /// kept for [`Self::take_waiting`] at its connect.
+    fn channel_or_wait<'c>(
+        &self,
+        shared: &Shared,
+        chan: &'c OnceLock<Arc<dyn ClientChannel>>,
+        m: Monitor,
+    ) -> Option<(&'c Arc<dyn ClientChannel>, Monitor)> {
+        // Locked before the look at `chan`: a connect that found nothing
+        // waiting here came after `chan` was set.
+        let mut slot = self.0.lock();
+        if let Some(chan) = chan.get() {
+            return Some((chan, m));
+        }
+        if shared.state.lock().monitor == m.monid {
+            *slot = Some((m.monid, HeldMonitor::Waiting(m)));
+        }
+        None
+    }
+
+    fn take_waiting(&self) -> Option<Monitor> {
+        let waiting =
+            (self.0.lock()).take_if(|(_, held)| matches!(held, HeldMonitor::Waiting(_)))?;
+        match waiting.1 {
+            HeldMonitor::Waiting(m) => Some(m),
+            HeldMonitor::Subscribed { .. } => None,
+        }
+    }
+
     /// Keep monitor `monid`'s subscription, unless a monitor-off or destroy
     /// came in while it was made.
-    fn keep(&self, shared: &Shared, monid: u64, sub: HeldSubscription) {
+    fn keep(&self, shared: &Shared, monid: u64, sub: impl Send + 'static) {
+        let held = HeldMonitor::Subscribed {
+            _sub: Box::new(sub),
+        };
         let unused = {
             let mut slot = self.0.lock();
             if shared.state.lock().monitor == monid {
-                slot.replace((monid, sub))
+                slot.replace((monid, held))
             } else {
-                Some((monid, sub))
+                Some((monid, held))
             }
         };
         // Its drop waits for its running callback, which may wait on a
@@ -656,12 +746,12 @@ impl MonitorSlot {
         drop(unused);
     }
 
-    /// Monitor `monid`'s subscription, not that of one turned on since.
-    fn take(&self, monid: u64) -> Option<HeldSubscription> {
+    /// Monitor `monid`, not one turned on since.
+    fn take(&self, monid: u64) -> Option<HeldMonitor> {
         self.0
             .lock()
             .take_if(|(kept, _)| *kept == monid)
-            .map(|(_, sub)| sub)
+            .map(|(_, held)| held)
     }
 }
 
@@ -690,7 +780,7 @@ impl InProcess {
                 m.deliver(&handler, event)
             });
         match sub {
-            Ok(sub) => self.monitor.keep(shared, monid, Box::new(sub)),
+            Ok(sub) => self.monitor.keep(shared, monid, sub),
             Err(e) => return subscribe_refused(shared, monid, &e),
         }
         PvStat::Ok
@@ -746,7 +836,8 @@ impl PvVar {
         Ok(PvVar::network(sys, name, shared, chan, Arc::new(conn)))
     }
 
-    /// The var of network channel `chan`.
+    /// The var of network channel `chan` or, without one, of the channel
+    /// the CA client the program installs later makes of `name`.
     fn network(
         sys: &PvSystem,
         name: Arc<str>,
@@ -754,23 +845,17 @@ impl PvVar {
         chan: Option<Arc<dyn ClientChannel>>,
         conn: ConnFn,
     ) -> PvVar {
-        let connected = chan.and_then(|chan| {
-            let handler = connection_handler(shared.clone(), conn);
-            match chan.subscribe_connection(Box::new(handler)) {
-                Ok(connection) => Some((chan, Box::new(connection) as HeldSubscription)),
-                Err(e) => {
-                    create_refused(&e);
-                    None
-                }
-            }
-        });
-        let (chan, connection) = connected.unzip();
-        let link = Link::Network(Network {
+        let net = Arc::new(Network {
             ctx: sys.ctx.clone(),
-            chan,
-            connection: Mutex::new(connection),
+            chan: OnceLock::new(),
+            connection: Mutex::new(None),
             monitor: MonitorSlot::default(),
         });
+        match chan {
+            Some(chan) => net.open(&shared, chan, conn),
+            None => net.open_with_client(&shared, name.clone(), conn),
+        }
+        let link = Link::Network(net);
         PvVar { name, shared, link }
     }
 
@@ -785,16 +870,20 @@ impl PvVar {
     /// holds no seq lock across it, as C unlocks `sp->lock` around it.
     pub fn destroy(&self) -> PvStat {
         let cb = self.shared.callback.lock();
-        self.shared.close();
-        // `ca_clear_channel`: the channel's monitor goes with it.
-        let (connection, monitor) = match &self.link {
-            Link::InProcess(l) => (None, l.monitor.0.lock().take()),
-            Link::Network(net) => (net.connection.lock().take(), net.monitor.0.lock().take()),
-        };
+        let held = self.close();
         // Their drops wait for their running callbacks, which take `cb`.
         drop(cb);
-        drop((connection, monitor));
+        drop(held);
         PvStat::Ok
+    }
+
+    /// `ca_clear_channel`: the channel's monitor goes with it.
+    fn close(&self) -> impl Sized + use<> {
+        self.shared.close();
+        match &self.link {
+            Link::InProcess(l) => (None, l.monitor.0.lock().take()),
+            Link::Network(net) => (net.connection.lock().take(), net.monitor.0.lock().take()),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -806,7 +895,7 @@ impl PvVar {
     pub fn count(&self) -> u32 {
         match &self.link {
             Link::InProcess(l) => l.chan.element_count(),
-            Link::Network(net) => (net.chan.as_ref())
+            Link::Network(net) => (net.chan.get())
                 .and_then(|chan| chan.element_count())
                 .unwrap_or(0),
         }
@@ -1042,10 +1131,10 @@ impl PvVar {
 }
 
 impl Drop for PvVar {
-    /// Closes the channel; what it still holds then waits for its running
-    /// callbacks as in [`PvVar::destroy`].
+    /// Waits for the running callbacks of its subscriptions as
+    /// [`PvVar::destroy`] does.
     fn drop(&mut self) {
-        self.shared.close();
+        drop(self.close());
     }
 }
 
@@ -1094,10 +1183,19 @@ pub(crate) fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsV
 /// place among them, with the element count of the connect it reports:
 /// C's handler reads `ca_element_count` inside libca's callback, for that
 /// connection, which a handler run after it ended can no longer read.
-fn connection_handler(shared: Arc<Shared>, conn: ConnFn) -> impl Fn(Connection) + Send + Sync {
+fn connection_handler(
+    net: Weak<Network>,
+    shared: Arc<Shared>,
+    conn: ConnFn,
+) -> impl Fn(Connection) + Send + Sync {
     move |state| {
         let connect = match state {
-            Connection::Connected(connect) => Some(connect.element_count),
+            Connection::Connected(connect) => {
+                if let Some(net) = net.upgrade() {
+                    net.waited_monitor_on(&shared);
+                }
+                Some(connect.element_count)
+            }
             Connection::Disconnected => None,
         };
         shared.connection_change(connect, &*conn)
@@ -1593,7 +1691,7 @@ mod tests {
     fn a_late_monitor_off_leaves_the_next_monitors_subscription() {
         let (var, slot) = (var(), MonitorSlot::default());
         var.shared.state.lock().monitor = 6;
-        slot.keep(&var.shared, 6, Box::new(()));
+        slot.keep(&var.shared, 6, ());
         assert!(slot.take(5).is_none());
         assert!(slot.take(6).is_some());
     }

@@ -700,19 +700,39 @@ fn escaped_fn_uses(ast: &Ast, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
     uses
 }
 
-/// Whether the program's escaped C has a `#define` or `#undef` of `name`.
-fn escaped_defines(ast: &Ast, name: &str) -> bool {
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut texts = ast.nodes.iter().filter(|n| n.tag == NodeTag::TText);
-    texts.any(|n| {
-        c_code(n.token.text()).split(|&b| b == b'\n').any(|line| {
-            let line = line.trim_ascii_start();
-            let mut words = line.split(|&b| !is_ident(b)).filter(|w| !w.is_empty());
-            line.starts_with(b"#")
-                && matches!(words.next(), Some(b"define" | b"undef"))
-                && words.next() == Some(name.as_bytes())
-        })
-    })
+/// What each `#define` of `name` in the program's escaped C makes it, without
+/// blanks and parentheses; `None` for an `#undef`.
+fn escaped_defines(ast: &Ast, name: &str) -> Vec<Option<Vec<u8>>> {
+    let word = |s: &[u8]| {
+        let s = s.trim_ascii_start();
+        let end = s
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        let (word, rest) = s.split_at(end.unwrap_or(s.len()));
+        (word.to_vec(), rest.to_vec())
+    };
+    let mut values = Vec::new();
+    for n in ast.nodes.iter().filter(|n| n.tag == NodeTag::TText) {
+        for line in c_code(n.token.text()).split(|&b| b == b'\n') {
+            let Some(line) = line.trim_ascii_start().strip_prefix(b"#") else {
+                continue;
+            };
+            let (directive, rest) = word(line);
+            let (defined, mut value) = word(&rest);
+            if defined != name.as_bytes() {
+                continue;
+            }
+            match &*directive {
+                b"define" => {
+                    value.retain(|b| !b.is_ascii_whitespace() && !matches!(b, b'(' | b')'));
+                    values.push(Some(value));
+                }
+                b"undef" => values.push(None),
+                _ => {}
+            }
+        }
+    }
+    values
 }
 
 /// A function's declaration in the program's escaped C, in the Rust types
@@ -2250,10 +2270,23 @@ impl<'a> Gen<'a> {
                     // seqCom.h:132-133 `#define ssId seqg_env`, `pVar seqg_var`
                     TypeKind::None if name == "ssId" => return self.implicit("seqg_env"),
                     TypeKind::None if name == "pVar" => return self.implicit("seqg_var"),
-                    TypeKind::None if name == "NULL" && !escaped_defines(ast, name) => {
+                    TypeKind::None if name == "NULL" && escaped_defines(ast, name).is_empty() => {
                         return Val {
                             e: Expr::Macro(SEQG_NULL.into(), Vec::new()),
                             ty: Ty::Foreign,
+                        };
+                    }
+                    // <stdbool.h>'s, or the program's own of the same value
+                    TypeKind::None
+                        if (matches!(name, "true" | "false")
+                            && escaped_defines(ast, name)
+                                .iter()
+                                .flatten()
+                                .all(|v| v == if name == "true" { b"1" } else { b"0" })) =>
+                    {
+                        return Val {
+                            e: Expr::atom(name),
+                            ty: Ty::Bool,
                         };
                     }
                     _ => escaped_value_ty(ast, ep, 0),
@@ -2601,6 +2634,8 @@ impl<'a> Gen<'a> {
     fn arg_value(&mut self, ap: NodeId) -> Expr {
         let v = self.expr(ap);
         match v.ty {
+            // the parameter may be a `bool`
+            Ty::Bool if matches!(&v.e, Expr::Atom(_)) => v.e,
             Ty::Bool => v.e.cast("i32"),
             Ty::Rt(r) => rt_int(v.e, r),
             _ => v.e,
@@ -3692,7 +3727,7 @@ fn conv(v: Val, target: &Ty) -> Expr {
         // number to it
         Ty::Foreign => match v.ty {
             Ty::Num(_) | Ty::Float => v.e.cast("_"),
-            Ty::Bool => v.e.cast("i32").cast("_"),
+            Ty::Bool => v.e.method("into", Vec::new()),
             _ if is_null_name(&v.e) => v.e.method("into", Vec::new()),
             _ => v.e,
         },
@@ -5369,6 +5404,46 @@ mod tests {
     }
 
     /// A foreign value's Rust type tells which pointer it is.
+    /// `<stdbool.h>`'s, or a program's own of the same values, also where C
+    /// reads an integer.
+    #[test]
+    fn true_and_false_are_rust_s() {
+        let (code, diag) = translate(
+            "program p\n%{\n#undef true\n#define true ( 1 ) /* C89 */\n}%\nint x = true;\nint y[2] = {true, false};\n\
+             ss a {\nstate s {\nwhen (true) {\n\
+             x = false;\nx = !true + x * true;\nx = true < x;\nif (x == true) f(true);\n\
+             g = true;\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_var.x.set(true as i32);",
+            "seqg_var.y.at(0).set(true as i32); seqg_var.y.at(1).set(false as i32);",
+            "if true { *seqg_pnst = 0;",
+            "seqg_var.x.set(false as i32);",
+            "seqg_var.x.set(!true as i32 + seqg_var.x.get() * true as i32);",
+            "seqg_var.x.set(((true as i32) < seqg_var.x.get()) as i32);",
+            "if seqg_var.x.get() == true as i32 { f(true); }",
+            "g.set(true.into());",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    /// Its own of another value is the companion's.
+    #[test]
+    fn a_program_s_own_true_is_not_rust_s() {
+        for own in ["%%#define true 2\n", "int true = 2;\n"] {
+            let (code, _) = translate(&format!(
+                "program p\n{own}int x;\nss a {{\nstate s {{\nwhen () {{\nx = true;\nx = false;\n\
+                 }} state s\n}}\n}}\n"
+            ));
+            let code = words(&code);
+            assert!(!code.contains("set(true"), "{code}");
+            assert!(code.contains("seqg_var.x.set(false as i32);"), "{code}");
+        }
+    }
+
     #[test]
     fn a_foreign_value_becomes_a_pointer_where_c_wants_one() {
         let (code, diag) = translate(

@@ -202,6 +202,14 @@ program!(rust_names, "rustNames",
     static LOOP: [i32; 2] = [5, 6];
 );
 program!(show_keeps, "showKeeps"; use crate::seq_snc::{epicsThreadGetIdSelf, seqShow};);
+program!(std_bool, "stdBool",
+    r#"#include <stdbool.h>"# => {},
+    r#"static int inverse(bool b) { return !b; }"# => {
+        fn inverse(b: bool) -> i32 {
+            !b as i32
+        }
+    }
+);
 program!(sync_wait, "syncWait"; use crate::seq_snc::{epicsThreadGetIdSelf, seqStop};);
 
 #[cfg(test)]

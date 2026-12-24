@@ -438,6 +438,7 @@ own!(
 );
 own!(own_rust_names, rust_names::r#fn, "rustNames", 30);
 own!(own_show_keeps, show_keeps::showKeepsTest, "showKeeps", 30);
+own!(own_std_bool, std_bool::stdBoolTest, "stdBool", 30);
 own!(own_sync_wait, sync_wait::syncWaitTest, "syncWait", 30);
 
 /// `<stem>Ioc.t`: `seqMain -S -d <stem>.db` serves the database over CA, and

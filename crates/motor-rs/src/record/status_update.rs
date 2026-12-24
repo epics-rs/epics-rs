@@ -71,8 +71,8 @@ impl MotorRecord {
 
         let commands = self.transaction(effects.commands.clone(), true);
         if commands == Err(BuildError::Queue) {
-            if self.end_refused(&effects.commands) {
-                self.give_up_waiting_target();
+            if self.end_refused(&effects.commands) && self.give_up_waiting_target() {
+                self.mark_missed_target();
             }
             self.internal.refused.extend_from_slice(&effects.commands);
         } else if commands.is_ok() && effects.commands.iter().any(MotorCommand::acts_on_axis) {
@@ -140,8 +140,9 @@ impl MotorRecord {
         self.finalize_motion();
     }
 
+    /// The last target: DVAL may hold one put behind it.
     pub(super) fn mark_missed_target(&mut self) {
-        if (self.pos.dval - self.pos.drbv).abs() >= self.retry.rdbd {
+        if (self.internal.ldvl - self.pos.drbv).abs() >= self.retry.rdbd {
             self.retry.miss = 1;
             self.mark(m::MISS);
         }

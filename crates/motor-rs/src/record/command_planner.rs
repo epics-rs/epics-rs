@@ -231,39 +231,13 @@ impl MotorRecord {
             }
         }
 
-        // C 2391-2395: preferred_dir, computed once for the LVIO check
-        // and the dispatch case selection.
+        // C 2391-2395.
         let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
-        let old_lvio = self.limits.lvio;
-
-        // C LVIO evaluation (2397-2416), AFTER the too_small suppression:
-        // a request whose error is already inside the deadband completes
-        // quietly even when the target sits past a limit. The
-        // moving-toward-valid exception (2403-2405) is its own arm,
-        // granted on DVAL whether or not the move is preferred — only the
-        // final else discriminates: preferred checks DVAL, non-preferred
-        // checks the backlash pretarget.
-        self.limits.lvio = i16::from(
-            if self.limits.dhlm == self.limits.dllm && self.limits.dllm == 0.0 {
-                false
-            } else if self.limits.dllm > self.limits.dhlm {
-                true
-            } else if (self.pos.dval > self.limits.dhlm && self.pos.dval < self.internal.ldvl)
-                || (self.pos.dval < self.limits.dllm && self.pos.dval > self.internal.ldvl)
-            {
-                false
-            } else if preferred {
-                self.pos.dval > self.limits.dhlm || self.pos.dval < self.limits.dllm
-            } else {
-                let bdstpos = Self::compute_backlash_pretarget(self.pos.dval, self.retry.bdst);
-                bdstpos > self.limits.dhlm || bdstpos < self.limits.dllm
-            },
-        );
-        if self.limits.lvio != old_lvio {
-            self.mark(m::LVIO);
-        }
-        // C 2418: nor does a move start on a readback link in error.
-        if self.limits.lvio != 0 || (self.conv.urip == 1 && self.conv.rdbl_error) {
+        // After the too_small suppression: a request whose error is already
+        // inside the deadband completes quietly even when the target sits
+        // past a limit. C 2418: nor does a move start on a readback link in
+        // error.
+        if !self.soft_limits_admit(preferred) || (self.conv.urip == 1 && self.conv.rdbl_error) {
             self.refuse_move_restore_lasts();
             return;
         }
@@ -1011,16 +985,71 @@ impl MotorRecord {
         }
     }
 
-    /// C refusal of a new motion (2434-2452, the `lvio || rtnstat == FALSE`
-    /// gate): the drive fields roll back to the last dispatched target
-    /// (VAL/DVAL/RVAL <- LVAL/LDVL/LRVL), an armed retry collapses to
-    /// DONE, and a pending completion (DMOV still low with nothing left
-    /// in flight) finishes with DMOV = TRUE.
-    pub(crate) fn refuse_move_restore_lasts(&mut self) {
-        self.pos.val = self.internal.lval;
-        self.pos.dval = self.internal.ldvl;
-        self.pos.rval = self.internal.lrvl;
+    /// C's LVIO evaluation of a move to DVAL (2397-2416). The
+    /// moving-toward-valid exception (2403-2405) is its own arm, granted on
+    /// DVAL whether or not the move is preferred — only the final else
+    /// discriminates: preferred checks DVAL, non-preferred checks the
+    /// backlash pretarget.
+    fn soft_limits_admit(&mut self, preferred: bool) -> bool {
+        let (dval, ldvl) = (self.pos.dval, self.internal.ldvl);
+        let (high, low) = (self.limits.dhlm, self.limits.dllm);
+        let violated = if high == low && low == 0.0 {
+            false
+        } else if low > high {
+            true
+        } else if (dval > high && dval < ldvl) || (dval < low && dval > ldvl) {
+            false
+        } else if preferred {
+            dval > high || dval < low
+        } else {
+            let bdstpos = Self::compute_backlash_pretarget(dval, self.retry.bdst);
+            bdstpos > high || bdstpos < low
+        };
+        let lvio = i16::from(violated);
+        if self.limits.lvio != lvio {
+            self.limits.lvio = lvio;
+            self.mark(m::LVIO);
+        }
+        !violated
+    }
+
+    /// The one way a DVAL no move was started for becomes the last target:
+    /// admitted as a move to it would be. A later target counts as moving
+    /// back toward the limits from LDVL, so C, which saves any (1030, 1067),
+    /// opens the soft limit up to it. Returns whether a target was adopted;
+    /// no drive field is new to do_work either way.
+    pub(super) fn settle_target(&mut self) -> bool {
+        let (pos, last) = (&self.pos, &self.internal);
+        if pos.dval == last.ldvl && pos.val == last.lval && pos.rval == last.lrvl {
+            return false;
+        }
+        let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
+        let adopted = self.pos.dval != self.internal.ldvl
+            && self.load_admissible(self.pos.dval)
+            && self.soft_limits_admit(preferred);
+        self.set_last_target(if adopted {
+            self.pos.dval
+        } else {
+            self.internal.ldvl
+        });
+        adopted
+    }
+
+    /// VAL and RVAL come from `dval`, not from LVAL and LRVL as in C (2434-
+    /// 2442): a DIR put leaves those in the frame before it.
+    fn set_last_target(&mut self, dval: f64) {
+        self.pos.dval = dval;
+        self.derive_from_dval();
+        self.save_lasts();
         self.mark(m::VAL | m::DVAL | m::RVAL);
+    }
+
+    /// C refusal of a new motion (2434-2452, the `lvio || rtnstat == FALSE`
+    /// gate): the drive fields roll back to the last target, an armed retry
+    /// collapses to DONE, and a pending completion (DMOV still low with
+    /// nothing left in flight) finishes with DMOV = TRUE.
+    pub(crate) fn refuse_move_restore_lasts(&mut self) {
+        self.set_last_target(self.internal.ldvl);
         if self.stat.mip.contains(MipFlags::RETRY) {
             self.stat.mip = MipFlags::empty();
             self.mark(m::MIP);
@@ -1318,21 +1347,15 @@ impl MotorRecord {
     }
 
     /// A target nothing was sent for, in whichever field, does not start by
-    /// itself once the port is enabled.
-    pub(super) fn give_up_waiting_target(&mut self) {
+    /// itself later. Returns whether it is the last target now.
+    pub(super) fn give_up_waiting_target(&mut self) -> bool {
         if !self.closed_loop_dol_collection() {
             self.collect_relative_and_raw();
         }
-        let given = self.pos.val != self.internal.lval;
-        if given && self.collect_val() {
-            return;
+        if self.pos.val != self.internal.lval && self.collect_val() {
+            return false;
         }
-        if given || self.pos.dval != self.internal.ldvl {
-            self.mark(m::DVAL);
-            self.derive_from_dval();
-            self.mark_missed_target();
-            self.save_lasts();
-        }
+        self.settle_target()
     }
 
     /// C SET + FOFF=Variable VAL collection (motorRecord.cc:2206-2227):

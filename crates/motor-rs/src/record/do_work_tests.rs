@@ -49,8 +49,6 @@ impl Axis {
             ("HVEL", 1.0),
             ("BVEL", 1.0),
             ("BACC", 0.5),
-            ("HLM", 100.0),
-            ("LLM", -100.0),
         ] {
             rec.put_field(field, EpicsValue::Double(value)).unwrap();
         }
@@ -66,6 +64,8 @@ impl Axis {
             dol_reads: 0,
             rdbl: None,
         };
+        axis.write("DHLM", 100.0);
+        axis.write("DLLM", -100.0);
         axis.stopped(0.0);
         axis.set("SPMG", GO);
         assert_eq!(axis.pass(), []);
@@ -1085,4 +1085,22 @@ fn a_refused_load_is_as_if_never_put() {
         }
     }
     assert!(judged > 500, "{judged}");
+}
+
+/// MISS is of the last target, not of one put behind it.
+#[test]
+fn a_target_put_behind_a_reached_one_is_not_missed() {
+    let mut axis = Axis::to_five();
+    axis.write("DLY", 1.0);
+    assert_eq!(axis.stopped(5.0), []);
+    axis.write("VAL", 50.0);
+    assert_eq!(axis.pass(), []);
+    axis.state.lock().unwrap().expired_delay_id = Some(axis.rec.next_delay_id - 1);
+    assert_eq!(axis.pass(), []);
+    assert!(axis.rec.stat.mip.contains(MipFlags::DELAY_ACK));
+    let mut state = axis.state.lock().unwrap();
+    state.commands_refused(vec![MotorCommand::Poll], 0);
+    drop(state);
+    assert_eq!(axis.stopped(5.0), [Move(50.0)]);
+    assert_eq!(axis.rec.retry.miss, 0);
 }

@@ -41,6 +41,10 @@ struct Stage {
     sent: Vec<String>,
     /// The next loop command waits in the driver until its sender is gone.
     held: Option<mpsc::Receiver<()>>,
+    /// A stop leaves the axis moving until the test lets it arrive.
+    coasts: bool,
+    /// Disabled by the first poll that finds the axis at rest.
+    off_at_rest: Option<PortHandle>,
 }
 
 #[derive(Clone, Default)]
@@ -83,7 +87,11 @@ impl AsynMotor for Axis {
         self.run(0.0, "home".into())
     }
     fn stop(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
-        self.0.lock().unwrap().target = None;
+        let mut stage = self.0.lock().unwrap();
+        if !stage.coasts {
+            stage.target = None;
+        }
+        drop(stage);
         self.log("stop".into())
     }
     fn set_position(&mut self, _: &AsynUser, to: f64) -> AsynResult<()> {
@@ -106,6 +114,11 @@ impl AsynMotor for Axis {
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
         let mut stage = self.0.lock().unwrap();
         stage.polls += 1;
+        if stage.target.is_none()
+            && let Some(port) = stage.off_at_rest.take()
+        {
+            port.set_enable(-1, false)?;
+        }
         *status = MotorStatus {
             done: stage.target.is_none(),
             moving: stage.target.is_some(),
@@ -987,4 +1000,43 @@ async fn a_position_refused_at_boot_is_not_the_records() {
     .await;
     assert_eq!(rig.get(0, "DVAL"), EpicsValue::Double(0.0));
     assert_eq!(rig.get(0, "RBV"), EpicsValue::Double(0.0));
+}
+
+/// A target given up behind a refused status request was admitted by nobody,
+/// so it is no last target a later one may stay inside of.
+#[epics_base_rs::epics_test]
+async fn a_target_given_up_does_not_open_the_soft_limit() {
+    let rig = Rig::new("DPGIVEN", r#"field(RDBD, "1") field(DLY, "0.05")"#).await;
+    let stage = || rig.axes[0].0.lock().unwrap();
+    stage().coasts = true;
+    for (disabled, target, last) in [
+        (false, 200.0, 50.0),
+        (true, 200.0, 50.0),
+        (true, f64::NAN, 50.0),
+        (true, 100.0, 100.0),
+    ] {
+        let put = rig.go(0, 50.0).await;
+        rig.sent(0, &["move 50"]).await;
+        rig.put_during(0, "SPMG", EpicsValue::Enum(1)).await;
+        rig.sent(0, &["move 50", "stop"]).await;
+        rig.put_during(0, "VAL", EpicsValue::Double(target)).await;
+        stage().off_at_rest = disabled.then(|| rig.port.clone());
+        rig.axes[0].arrive(10.0);
+        if disabled {
+            called_back(put).await;
+            rig.until(0, "SEVR", INVALID).await;
+            rig.port.set_enable(-1, true).unwrap();
+        } else {
+            // RETRY
+            rig.until(0, "MIP", 0x40).await;
+        }
+        rig.put_during(0, "SPMG", EpicsValue::Enum(3)).await;
+        rig.polled().await;
+        assert_eq!(rig.get(0, "VAL"), EpicsValue::Double(last), "{target}");
+        rig.put_during(0, "VAL", EpicsValue::Double(150.0)).await;
+        rig.polled().await;
+        assert_eq!(rig.short(0, "LVIO"), 1, "disabled {disabled}, {target}");
+        rig.sent(0, &["move 50", "stop"]).await;
+        rig.back_to_zero().await;
+    }
 }

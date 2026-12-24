@@ -25,8 +25,8 @@
 // suite.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -56,6 +56,7 @@ use super::decode::{
 };
 use super::login::{Account, Credential, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
+use super::ops_v2::CircuitFault;
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::CircuitWrite;
 
@@ -1482,6 +1483,7 @@ impl ServerConn {
             op_introspection,
             chan_stats,
             retired: Mutex::default(),
+            unreadable: OnceLock::new(),
             fence: DeliveryFence::new(),
         });
         let circuit = ReaderCircuit(Arc::clone(&shared));
@@ -1688,6 +1690,13 @@ impl ServerConn {
 
     /// What [`Self::is_alive`] reads, for a holder that must not keep the
     /// circuit open: the last owner's drop closes it.
+    /// Why the circuit's reader could not read the reply the op on `ioid`
+    /// waited for, if it ended the circuit over it.
+    pub(super) fn unreadable_reply(&self, ioid: u32) -> Option<CircuitFault> {
+        let (of, why) = self.circuit.unreadable.get()?;
+        (*of == ioid).then(|| CircuitFault(why.clone()))
+    }
+
     pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
         self.circuit.outbox.open.clone()
     }
@@ -2406,6 +2415,10 @@ struct Circuit {
     /// keeps both `Connection::statTx` and `Channel::statTx`.
     chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
     retired: Mutex<RetiredOps>,
+    /// The op whose reply ended the circuit unread, and why. That reply never
+    /// reaches the op, which sees the lost circuit; one that must not take it
+    /// for no answer asks [`ServerConn::unreadable_reply`].
+    unreadable: OnceLock<(u32, String)>,
     /// Hands the monitor updates the reader routes to their subscriptions,
     /// and holds each reply until the updates routed before it are handed on.
     fence: Arc<DeliveryFence>,
@@ -2491,6 +2504,18 @@ impl Circuit {
             self.op_introspection.remove(&ioid);
             op.remove()
         };
+    }
+
+    /// Records that the reply `fault` ends the circuit over was the one the
+    /// op on `ioid` waits for.
+    fn note_unreadable(&self, ioid: u32, fault: &FrameFault) {
+        if self
+            .by_ioid
+            .get(&ioid)
+            .is_some_and(|slot| slot.may_be_answered())
+        {
+            let _ = self.unreadable.set((ioid, fault.0.clone()));
+        }
     }
 
     fn release_retired(&self, ioid: u32) {
@@ -2593,13 +2618,9 @@ struct FrameFault(String);
 fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), FrameFault> {
     let Circuit {
         outbox,
-        by_ioid,
         by_cid,
         by_sid_close,
-        ioid_to_sid,
-        ioid_to_cmd,
         chan_stats,
-        fence,
         ..
     } = circuit;
     let cmd = frame.header.command;
@@ -2750,6 +2771,20 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
             "op reply payload too short for IOID (cmd {cmd})"
         )));
     };
+    route_op_reply(frame, ioid, circuit).inspect_err(|fault| circuit.note_unreadable(ioid, fault))
+}
+
+/// [`route_frame`] for the reply to the op on `ioid`.
+fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), FrameFault> {
+    let Circuit {
+        by_ioid,
+        ioid_to_sid,
+        ioid_to_cmd,
+        fence,
+        ..
+    } = circuit;
+    let cmd = frame.header.command;
+    let order = frame.order();
     // A GET/PUT/RPC reply's subcmd and status, which pvxs reads before it
     // looks for the op (`clientget.cpp:420-422`).
     let gpr = if is_gpr_reply(cmd) {
@@ -3796,6 +3831,7 @@ pub(crate) mod tests {
             op_introspection: Arc::default(),
             chan_stats: Arc::default(),
             retired: Mutex::default(),
+            unreadable: OnceLock::new(),
             fence: DeliveryFence::new(),
         };
         (circuit, wire)
@@ -4276,6 +4312,47 @@ pub(crate) mod tests {
             routed.is_ok(),
             "correct per-frame routing must not trip the command-mismatch close path"
         );
+    }
+
+    /// A reply that ends the circuit is noted for its op while the op waits
+    /// for one, and for no other.
+    #[test]
+    fn an_unreadable_reply_is_noted_for_the_op_that_waits_for_it() {
+        let order = ByteOrder::Little;
+        const PUT: u8 = Command::Put as u8;
+        const GET: u8 = Command::Get as u8;
+        for (state, cmd, tail, noted) in [
+            (GprState::Creating, PUT, &[][..], true),
+            (GprState::Creating, PUT, &[0x08, 0x01], true),
+            (GprState::GetOPut, PUT, &[0x40, 0x01], true),
+            (GprState::Exec, PUT, &[0x00, 0x01], true),
+            (GprState::Exec, PUT, &[0x08, 0xff], true),
+            (GprState::Exec, GET, &[0x00, 0xff], true),
+            (GprState::Idle, PUT, &[0x00, 0x01], false),
+            (GprState::Done, PUT, &[0x00, 0x01], false),
+        ] {
+            let (circuit, _) = fresh_router();
+            for (ioid, state) in [(7, state), (8, GprState::Exec)] {
+                let mut op = GprOp::new(false, ReplyTo::Each(VecDeque::new()));
+                op.state = state;
+                circuit.by_ioid.insert(ioid, IoidSlot::Gpr(op));
+                circuit.ioid_to_cmd.insert(ioid, PUT);
+            }
+            let mut payload = Vec::new();
+            payload.put_u32(7, order);
+            payload.extend_from_slice(tail);
+            let header = PvaHeader::application(true, order, cmd, payload.len() as u32);
+            let frame = Frame {
+                header,
+                payload: payload.into(),
+            };
+            let fault = route_frame(frame, ROUTER_PEER, &circuit).expect_err("the circuit ends");
+            assert_eq!(
+                circuit.unreadable.into_inner(),
+                noted.then_some((7, fault.0)),
+                "{state:?} cmd {cmd} {tail:02x?}"
+            );
+        }
     }
 
     /// pvxs's client handles nothing outside its dispatch list, whatever IOID

@@ -1703,7 +1703,7 @@ impl<'a> Gen<'a> {
     /// conversion on assignment.
     fn stored(&mut self, ep: NodeId, ty: &Ty) -> Expr {
         let v = match ty {
-            Ty::Ptr(_) => self.pointer_val(ep).or_else(|| self.member_ptr(ep, ty)),
+            Ty::Ptr(_) => self.pointer_val(ep),
             _ => None,
         };
         let v = match v {
@@ -1715,34 +1715,6 @@ impl<'a> Gen<'a> {
             self.refuse(ep, "a conversion to an enum");
         }
         conv(v, ty)
-    }
-
-    /// `&s.a` of a member snc-rs does not know the type of, as the pointer
-    /// `ty` its target is; `None` for anything else.
-    fn member_ptr(&mut self, mut ep: NodeId, ty: &Ty) -> Option<Val> {
-        let ast = self.ast;
-        while ast[ep].tag == NodeTag::EParen {
-            ep = ast[ep].child(child::PAREN_EXPR)?;
-        }
-        if ast[ep].tag != NodeTag::EPre || ast[ep].token.symbol != Tok::Ampersand {
-            return None;
-        }
-        let mut operand = ast[ep].child(child::PRE_OPERAND)?;
-        while ast[operand].tag == NodeTag::EParen {
-            operand = ast[operand].child(child::PAREN_EXPR)?;
-        }
-        let (PlaceTy::Member, _) = self.place_kind(operand)? else {
-            return None;
-        };
-        if self.holder(operand).and_then(|h| self.members(h)) == Some(Members::Union) {
-            // a union member is a copy with no address
-            self.refuse(ep, "a pointer to a union member");
-        }
-        let place = self.place(operand);
-        Some(Val {
-            e: place.expr.method("ptr", Vec::new()),
-            ty: ty.clone(),
-        })
     }
 
     /// What `ep` points to where C reads it as a pointer: a pointer, an
@@ -1852,13 +1824,31 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// [`Gen::pointer`] of `ep` and its type, if [`Gen::pointee`] reads it
-    /// as a pointer.
+    /// `ep` as a `seqg_rt::Ptr`, if [`Gen::pointee`] reads it as a pointer
+    /// or it is `&s.a` of a member whose type only rustc knows.
     fn pointer_val(&mut self, ep: NodeId) -> Option<Val> {
-        let ty = Ty::Ptr(self.pointee_type(self.pointee(ep)?));
+        if let Some(t) = self.pointee(ep) {
+            return Some(Val {
+                e: self.pointer(ep),
+                ty: Ty::Ptr(self.pointee_type(t)),
+            });
+        }
+        let ast = self.ast;
+        let addr = &ast[self.strip_parens(ep)];
+        if addr.tag != NodeTag::EPre || addr.token.symbol != Tok::Ampersand {
+            return None;
+        }
+        let operand = self.strip_parens(addr.child(child::PRE_OPERAND)?);
+        let (PlaceTy::Member, _) = self.place_kind(operand)? else {
+            return None;
+        };
+        if self.holder(operand).and_then(|h| self.members(h)) == Some(Members::Union) {
+            // a union member is a copy with no address
+            self.refuse(ep, "a pointer to a union member");
+        }
         Some(Val {
-            e: self.pointer(ep),
-            ty,
+            e: self.place(operand).expr.method("ptr", Vec::new()),
+            ty: Ty::Foreign,
         })
     }
 
@@ -1957,9 +1947,15 @@ impl<'a> Gen<'a> {
         let (then, els) = (c(child::TERNOP_THEN), c(child::TERNOP_ELSE));
         let cond = self.truth(c(child::TERNOP_COND));
         let alike = self.lasting(ep).is_some();
-        let mut arm = |ep| match self.pointee(ep) {
-            Some(_) if !alike && self.is_place_ref(ep) => self.pointer_val(ep).expect("a pointer"),
-            _ => self.expr(ep),
+        let mut arm = |ep| {
+            let ptr = match !alike && self.is_place_ref(ep) {
+                true => self.pointer_val(ep),
+                false => None,
+            };
+            match ptr {
+                Some(p) => p,
+                None => self.expr(ep),
+            }
         };
         let a = arm(then);
         let b = arm(els);
@@ -4591,7 +4587,7 @@ mod tests {
              .field(|seqg_v| &mut seqg_v.d).modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, 3) as _);",
             "seqg_var.u.view(|seqg_v| seqg_v.i(), |seqg_v, seqg_x| seqg_v.set_i(seqg_x)).set(seqg_var.seqg_vars_a.pu.get()\
              .view(|seqg_v| seqg_v.i(), |seqg_v, seqg_x| seqg_v.set_i(seqg_x)).get());",
-            "seqg_var.seqg_vars_a.q.set(seqg_var.s.field(|seqg_v| &mut seqg_v.i).ptr());",
+            "seqg_var.seqg_vars_a.q.set(seqg_rt::Ptr::<i32>::from(seqg_var.s.field(|seqg_v| &mut seqg_v.i).ptr()));",
         ] {
             assert!(code.contains(&words(e)), "{e}\n{code}");
         }
@@ -5441,6 +5437,40 @@ mod tests {
             let code = words(&code);
             assert!(!code.contains("set(true"), "{code}");
             assert!(code.contains("seqg_var.x.set(false as i32);"), "{code}");
+        }
+    }
+
+    /// `&s.i` beside another pointer in `?:` is one too, whatever the
+    /// member's type.
+    #[test]
+    fn a_foreign_member_s_address_is_a_pointer_in_a_condition() {
+        let (code, diag) = translate(
+            "program p\n%%struct foo { int i; int j; };\nstruct foo s;\nint x;\nint *q;\nint c;\n\
+             ss a {\nstate s {\nwhen (q == &s.i) {\nq = c ? &s.i : &x;\nq = c ? &x : (&(s.i));\n\
+             q = c ? &s.i : &s.j;\nf(c ? &s.i : &x);\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        let member = |m| format!("seqg_var.s.field(|seqg_v| &mut seqg_v.{m}).ptr()");
+        let (i, j) = (member("i"), member("j"));
+        let ptr = format!("seqg_rt::Ptr::<i32>::from({i})");
+        for e in [
+            format!("if seqg_var.q.get() == {ptr} {{"),
+            format!(
+                "seqg_var.q.set( if seqg_var.c.get() != 0 {{ {ptr} }} else {{ seqg_var.x.ptr() }}, );"
+            ),
+            format!(
+                "seqg_var.q.set( if seqg_var.c.get() != 0 {{ seqg_var.x.ptr() }} else {{ {ptr} }}, );"
+            ),
+            format!(
+                "seqg_var.q.set(seqg_rt::Ptr::<i32>::from(seqg_rt::arith::select(\
+                 seqg_var.c.get() != 0, || {i}, || {j})));"
+            ),
+            format!(
+                "f(seqg_rt::arith::select(seqg_var.c.get() != 0, || {i}, || seqg_var.x.ptr()));"
+            ),
+        ] {
+            assert!(code.contains(&e), "{e}\n{code}");
         }
     }
 

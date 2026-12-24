@@ -143,6 +143,26 @@ program!(init_foreign, "initForeign",
     }
 );
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
+program!(member_cond, "memberCond",
+    r#"struct foo { int i; int j; double d; };"# => {},
+    r#"static int first(int *p) { return *p; }"# => {};
+    use Foo as foo;
+    use epics_seq_rs::{Ptr, Zeroed};
+    #[derive(Clone)]
+    pub struct Foo {
+        pub i: i32,
+        pub j: i32,
+        pub d: f64,
+    }
+    impl Zeroed for Foo {
+        fn zeroed() -> Self {
+            Foo { i: 0, j: 0, d: 0.0 }
+        }
+    }
+    fn first(p: Ptr<i32>) -> i32 {
+        p.get()
+    }
+);
 program!(null_const, "nullConst",
     r#"#include <string.h>"# => {},
     r#"#include <epicsString.h>"# => {},

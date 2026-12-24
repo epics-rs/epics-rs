@@ -428,6 +428,12 @@ own!(
     30
 );
 own!(own_init_text, init_text::initTextTest, "initText", 30);
+own!(
+    own_member_cond,
+    member_cond::memberCondTest,
+    "memberCond",
+    30
+);
 own!(own_null_const, null_const::nullConstTest, "nullConst", 30);
 own!(own_null_name, null_name::nullNameTest, "nullName", 30);
 own!(

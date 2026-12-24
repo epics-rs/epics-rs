@@ -2538,7 +2538,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// No `in` gets what is in the input buffer.
     fn drop_input(&self) {
         self.losses.borrow_mut().clear();
-        self.swap_input(&mut KeptInput::default());
+        self.clear_input();
+    }
+
+    fn clear_input(&self) {
+        self.input_buffer.borrow_mut().clear();
+        self.unparsed_input.set(None);
+        self.ended_input.set(0);
     }
 
     /// `evalIn`
@@ -2801,7 +2807,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     "StreamCore::readCallback({}) async timeout: just restart\n",
                     self.name()
                 ));
-                self.swap_input(&mut KeptInput::default());
+                self.clear_input();
                 self.command_index.set(command_start);
                 return Taken::Restart;
             } else if self.check_should_print(ProtocolResult::ReadTimeout) {
@@ -2846,8 +2852,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             let mut buffer = self.input_buffer.borrow_mut();
             let len = buffer.length();
             if size > 0 {
-                let kept = len.saturating_sub(self.ended_input.take());
-                buffer.truncate(kept as isize);
+                let ended = self.ended_input.take();
+                if ended > 0 {
+                    buffer.truncate(len.saturating_sub(ended) as isize);
+                }
             }
             if size < 0 {
                 buffer.truncate((len - size.unsigned_abs().min(len)) as isize);

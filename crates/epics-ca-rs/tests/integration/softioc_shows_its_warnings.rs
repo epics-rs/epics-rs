@@ -136,7 +136,7 @@ fn a_warning_is_on_stderr_and_a_client_that_only_leaves_is_not() {
 
 /// A DNS server that hangs or is gone is told of once for each thing that
 /// failed, whichever way the process ends.
-#[cfg(all(unix, feature = "discovery-dns-update"))]
+#[cfg(all(target_os = "linux", feature = "discovery-dns-update"))]
 #[test]
 fn a_failed_dns_registration_and_withdrawal_are_each_said_once() {
     use crate::ca_signal_exit::registered_in_dns::{Answer, Dns, is_an_add};

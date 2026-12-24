@@ -28,7 +28,6 @@ use ad_plugins_rs::roi::{ROIConfig, ROIProcessor};
 use ad_plugins_rs::roi_stat::{ROIStatProcessor, ROIStatROI};
 use ad_plugins_rs::time_series_plugin::TimeSeriesProcessor;
 use asyn_rs::asyn_record::claim_port;
-use asyn_rs::interfaces::InterfaceType;
 use asyn_rs::interrupt::{InterruptFilter, SyncCallbackSubscription};
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::{DrvUserRequest, InterfaceMask, PortDriver, PortDriverBase, PortFlags};
@@ -277,18 +276,16 @@ impl Port {
             .publish(port.clone(), &InterruptGate::opened())
             .unwrap();
         let posted = Arc::new(Mutex::new(BTreeMap::new()));
-        let arrays = InterruptFilter {
-            iface: Some(InterfaceType::Float64Array),
-            ..Default::default()
-        };
         let last = posted.clone();
         let arrays = port
             .interrupts()
-            .register_sync_callback(arrays, move |post| {
-                if let ParamValue::Float64Array(array) = &post.value {
-                    let key = (post.reason, post.addr);
-                    last.lock().unwrap().insert(key, format!("{array:?}"));
-                }
+            .register_sync_callback(InterruptFilter::default(), move |post| {
+                let array = match &post.value {
+                    ParamValue::Float64Array(array) => format!("{array:?}"),
+                    ParamValue::Int32Array(array) => format!("{array:?}"),
+                    _ => return,
+                };
+                last.lock().unwrap().insert((post.reason, post.addr), array);
             })
             .ok();
         let down = Mutex::new((down, Vec::new()));
@@ -1055,6 +1052,18 @@ fn roi_stat_of_two_threads() {
             ],
         );
     }
+}
+
+/// C stores these as a frame begins.
+#[test]
+fn a_frames_own_params_of_two_threads() {
+    posted_out_of_order(
+        || ROIProcessor::new(ROIConfig::default()),
+        |_| (),
+        [&frame(1, &[8], 1.0), &frame(2, &[4, 4], 3.0)],
+        &[],
+        &["UNIQUE_ID", "ARRAY_NDIMENSIONS", "ARRAY_DIMENSIONS"],
+    );
 }
 
 /// With the port behind by three frames, each one's spectrum goes out.

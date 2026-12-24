@@ -2187,7 +2187,11 @@ impl SortBuffer {
 }
 
 /// C `beginProcessCallbacks`' sets (NDPluginDriver.cpp:216-235).
-type BeginSets = [PendingParam; 11];
+struct BeginSets {
+    sets: [PendingParam; 11],
+    /// Which begin of the port's it is.
+    nth: u64,
+}
 
 /// Shared processor state protected by a mutex, accessible from both
 /// the data thread (non-blocking mode) and the caller thread (blocking mode).
@@ -2236,6 +2240,9 @@ struct SharedProcessorInner {
     /// thread or the data loop can hold, handed to the next frames.
     spare_updates: Vec<Vec<ParamUpdate>>,
     posted: PostedAhead,
+    /// Frames begun, and the last of them whose [`BeginSets`] are posted.
+    begun: u64,
+    begun_posted: u64,
 }
 
 /// What the data loop posted while frames were out with callback threads.
@@ -2382,7 +2389,7 @@ impl SharedProcessorInner {
         let evaluated = callbacks
             && self
                 .attributes
-                .evaluate_after(&mut self.attribute_set, &begin, &[]);
+                .evaluate_after(&mut self.attribute_set, &begin.sets, &[]);
         (begin, evaluated)
     }
 
@@ -2407,9 +2414,7 @@ impl SharedProcessorInner {
         let mut output = self.build_publish_batch(
             batch,
             routed,
-            begin
-                .as_ref()
-                .map(|(array, sets)| (&**array, sets.as_slice())),
+            begin.as_ref().map(|(array, begin)| (&**array, begin)),
             None,
             deliver,
         );
@@ -2447,8 +2452,9 @@ impl SharedProcessorInner {
 
     /// C `beginProcessCallbacks`' sets from `array` (NDPluginDriver.cpp:
     /// 216-235), ArrayCounter already counted.
-    fn begin_sets(&self, array: &NDArray) -> BeginSets {
+    fn begin_sets(&mut self, array: &NDArray) -> BeginSets {
         use asyn_rs::param::ParamValue;
+        self.begun += 1;
         let p = &self.ndarray_params;
         let attr = |name: &str| {
             array
@@ -2463,7 +2469,7 @@ impl SharedProcessorInner {
             None => crate::codec::CodecName::None.octet(),
         };
         let compressed = array.compressed_size() as i32;
-        [
+        let sets = [
             (p.array_counter, 0, ParamValue::Int32(self.array_counter)),
             (
                 p.n_dimensions,
@@ -2497,7 +2503,11 @@ impl SharedProcessorInner {
                 0,
                 ParamValue::Int32(array.timestamp.nsec as i32),
             ),
-        ]
+        ];
+        BeginSets {
+            sets,
+            nth: self.begun,
+        }
     }
 
     /// For the write of `answer`, if any.
@@ -2530,7 +2540,7 @@ impl SharedProcessorInner {
             processor,
             array.array(),
             &pool,
-            &begin,
+            &begin.sets,
             Some(&hand_on),
             updates,
             &self.dropped_arrays,
@@ -2554,7 +2564,7 @@ impl SharedProcessorInner {
         batch: ParamBatch,
         array: &NDArray,
         result: ProcessResult,
-        begin: &[PendingParam],
+        begin: &BeginSets,
         started: std::time::Instant,
         out: bool,
     ) -> ProcessOutput {
@@ -2581,7 +2591,7 @@ impl SharedProcessorInner {
             && !result.output_arrays.is_empty()
             && self.attributes.evaluate_after(
                 &mut self.attribute_set,
-                begin,
+                &begin.sets,
                 &result.param_updates,
             );
         let attributes = evaluated.then_some(&self.attribute_set);
@@ -2751,7 +2761,7 @@ impl SharedProcessorInner {
         &mut self,
         mut batch: ParamBatch,
         mut routed: Routed,
-        begin: Option<(&NDArray, &[PendingParam])>,
+        begin: Option<(&NDArray, &BeginSets)>,
         started: Option<std::time::Instant>,
         deliver: bool,
     ) -> ProcessOutput {
@@ -2759,24 +2769,27 @@ impl SharedProcessorInner {
 
         let mut std_arrays = None;
         let sets = &mut batch.sets;
-        if let Some((input, begin_sets)) = begin {
+        if let Some((input, begin)) = begin {
             let counter = self.ndarray_params.array_counter;
-            sets.extend(
-                begin_sets
-                    .iter()
-                    .filter(|(reason, ..)| *reason != counter)
-                    .map(|(reason, addr, value)| ParamSetValue::new(*reason, *addr, value.clone())),
-            );
             sets.push(ParamSetValue::new(
                 counter,
                 0,
                 ParamValue::Int32(self.array_counter),
             ));
-            // `setTimeStamp(&pArray->epicsTS)` (:232), which the dimensions
-            // post and every callback until the next frame carry.
             let time_stamp = input.timestamp.to_system_time();
-            batch.time_stamp = Some(time_stamp);
-            sets.extend(self.dimensions(input));
+            // C stores these as a frame begins, so they stay those of the
+            // frame begun last, whichever ends last.
+            if begin.nth > self.begun_posted {
+                self.begun_posted = begin.nth;
+                let sets_begun = begin.sets.iter().filter(|(reason, ..)| *reason != counter);
+                sets.extend(sets_begun.map(|(reason, addr, value)| {
+                    ParamSetValue::new(*reason, *addr, value.clone())
+                }));
+                // `setTimeStamp(&pArray->epicsTS)` (:232), which the dimensions
+                // post and every callback until the next frame carry.
+                batch.time_stamp = Some(time_stamp);
+                sets.extend(self.dimensions(input));
+            }
             // Not gated by `deliver`: C posts at NDArrayCallbacks 0,
             // StdArrays' default.
             if !routed.waveforms.is_empty() {
@@ -4718,6 +4731,8 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         threads,
         spare_updates: Vec::new(),
         posted: PostedAhead::default(),
+        begun: 0,
+        begun_posted: 0,
     }));
     let _ = hand_on_cell.set(shared.lock().hand_on(None));
 
@@ -4996,7 +5011,7 @@ fn spawn_worker_pool<P: NDPluginProcess>(
                         &*processor,
                         item.msg.array.array(),
                         &array_pool,
-                        &begin,
+                        &begin.sets,
                         Some(&hand_on),
                         updates,
                         &dropped_arrays,

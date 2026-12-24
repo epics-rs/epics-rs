@@ -525,9 +525,9 @@ struct Shared {
     /// takes the run's place ([`Self::make_way`]). Held only while that run
     /// is live.
     init_done: Mutex<Option<mpsc::Sender<InitEnd>>>,
-    /// Taken for a whole `streamInitRecord`, outside its holds: the lock
-    /// partners [`Stream::install`] declares are those of the protocol it
-    /// replaces and the one it installs, which another init would change.
+    /// Taken for a `streamInitRecord`, outside its holds: the lock partners
+    /// [`Stream::install`] declares are those of the protocol it replaces and
+    /// the one it installs, which another init would change.
     init_pass: Mutex<()>,
     /// The process callbacks requested, and how many of those requests a
     /// run has started after: `streamReload` waits for the second.
@@ -2181,19 +2181,45 @@ fn init_hook(state: InitHookState) {
 /// `streamInit(after)`, the dset's `init`: errors are on while the
 /// protocol files are read.
 pub(crate) fn stream_init(after: bool) {
-    static OLD_STREAM_ERROR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static ERRORS: Mutex<Option<ErrorsOn>> = Mutex::new(None);
     static BEFORE: AtomicBool = AtomicBool::new(true);
     static AFTER: AtomicBool = AtomicBool::new(true);
     if after {
         if AFTER.swap(false, Ordering::AcqRel) {
-            // restore error filtering to previous setting
-            STREAM_ERROR.store(OLD_STREAM_ERROR.load(Ordering::Relaxed), Ordering::Relaxed);
+            *ERRORS.lock() = None;
             protocol::free();
         }
     } else if BEFORE.swap(false, Ordering::AcqRel) {
-        // enable errors while reading protocol files
-        OLD_STREAM_ERROR.store(STREAM_ERROR.load(Ordering::Relaxed), Ordering::Relaxed);
-        STREAM_ERROR.store(1, Ordering::Relaxed);
+        *ERRORS.lock() = Some(ErrorsOn::new());
+    }
+}
+
+/// `streamError` on while protocol files are read, and set back once the
+/// last of those that read at the same time has ended.
+struct ErrorsOn;
+
+/// How many [`ErrorsOn`] there are, and `streamError` before the first.
+static ERRORS_ON: Mutex<(usize, i32)> = Mutex::new((0, 0));
+
+impl ErrorsOn {
+    fn new() -> Self {
+        let mut on = ERRORS_ON.lock();
+        let old = STREAM_ERROR.swap(1, Ordering::Relaxed);
+        if on.0 == 0 {
+            on.1 = old;
+        }
+        on.0 += 1;
+        Self
+    }
+}
+
+impl Drop for ErrorsOn {
+    fn drop(&mut self) {
+        let mut on = ERRORS_ON.lock();
+        on.0 -= 1;
+        if on.0 == 0 {
+            STREAM_ERROR.store(on.1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2438,8 +2464,13 @@ impl Stream {
     /// record's lock set before it can run, beside those of the protocol it
     /// replaces; one hold stops a run of that one, installs `parsed` and
     /// starts it if it `compiled`; then the replaced protocol's records
-    /// leave the set, and its `@init` run is waited for.
-    fn install(&self, hold: &mut InitHold<'_>, parsed: Parsed<DbAddr>, compiled: bool) -> i64 {
+    /// leave the set. [`Self::init_end`] takes what comes back.
+    fn install(
+        &self,
+        hold: &mut InitHold<'_>,
+        parsed: Parsed<DbAddr>,
+        compiled: bool,
+    ) -> Result<mpsc::Receiver<InitEnd>, i64> {
         let own = self.name().as_bytes();
         let targets = |parsed: &Parsed<DbAddr>| -> Vec<RecordName> {
             parsed
@@ -2468,6 +2499,16 @@ impl Stream {
             })
         });
         hold.set_lock_partners(new);
+        started
+    }
+
+    /// The rest of `streamInitRecord`: the `@init` run [`Self::install`]
+    /// `started` waited for, or the status it gave in place of one.
+    fn init_end(
+        &self,
+        hold: &mut InitHold<'_>,
+        started: Result<mpsc::Receiver<InitEnd>, i64>,
+    ) -> i64 {
         self.init_done(started.map_or_else(|status| status, |wait| self.init_wait(hold, &wait)))
     }
 
@@ -2598,8 +2639,10 @@ impl Stream {
         };
         debug!(format!("Stream::initRecord {name}: initDone\n"));
         hold.held(|held| {
+            // not once a later run has set the stream's status
+            let last = self.lock.lock().hooks.status.get() == status;
             let scan = held.with(|_, common| {
-                if status != NO_ALARM as i64 {
+                if last && status != NO_ALARM as i64 {
                     common.stat = status as u16;
                 }
                 common.scan
@@ -2697,7 +2740,13 @@ impl Stream {
             self.shared.wait_process_callbacks();
             args.status(staged.map_or_else(
                 |status| status,
-                |(parsed, compiled)| self.install(hold, parsed, compiled),
+                |(parsed, compiled)| {
+                    let started = self.install(hold, parsed, compiled);
+                    // the next reload is to end an @init run that has no end
+                    // of its own
+                    drop(pass);
+                    self.init_end(hold, started)
+                },
             ))
         })?;
         db.post_events(name, std::mem::take(&mut *self.shared.posts.lock()));
@@ -2729,9 +2778,10 @@ fn glob(name: &str, pattern: &str) -> bool {
 
 /// The reloads that callback threads and sub records ask for. A reload waits
 /// for callbacks of its records and takes their locks, so neither may run
-/// it itself.
-static RELOADS: OffloadPool = OffloadPool::with_max_workers("streamReload", ThreadPriority::Low, 1)
-    .with_stack(StackSizeClass::Big);
+/// it itself. More than one at a time: one may wait for an `@init` run that
+/// only the next one ends.
+static RELOADS: OffloadPool =
+    OffloadPool::new("streamReload", ThreadPriority::Low).with_stack(StackSizeClass::Big);
 
 /// `streamReload(recordname)`: stop the protocol of each stream, all of them
 /// for no name or an empty one, and read its protocol file again; the record
@@ -2788,10 +2838,9 @@ pub(crate) fn subroutines() -> [(&'static str, ContextSubroutineFn); 2] {
 }
 
 fn reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
-    // two at once would restore each other's streamError
-    static RELOADING: Mutex<()> = Mutex::new(());
-    let _reloading = RELOADING.lock();
-    let old_stream_error = STREAM_ERROR.swap(1, Ordering::Relaxed);
+    let _errors = ErrorsOn::new();
+    // what another reload or iocInit has read may be old by now
+    protocol::free();
     // The shell that runs this has a database: C's "No database has been
     // loaded" (no pdbbase) cannot happen here.
     debug!(format!(
@@ -2820,7 +2869,6 @@ fn reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
         }
     }
     protocol::free();
-    STREAM_ERROR.store(old_stream_error, Ordering::Relaxed);
     OK
 }
 
@@ -3011,8 +3059,6 @@ impl DeviceSupport for StreamDevice {
 
     fn init_held(&mut self, hold: &mut InitHold<'_>) -> CaResult<DeviceInitOutcome> {
         let name = self.name.clone();
-        // made before the hold, so that a streamReload finding it waits for
-        // its init_pass
         let created = self.stream.is_none();
         let stream = self.stream.get_or_insert_with(|| {
             Stream::new(
@@ -3022,6 +3068,8 @@ impl DeviceSupport for StreamDevice {
                 self.record_type.clone(),
             )
         });
+        // kept past the wait for @init: a streamReload that ended this run
+        // would leave the record without its I/O Intr
         let mut pass = stream.init_pass();
         let record_type = &self.record_type;
         let (args, staged) = hold.held(|held| {
@@ -3049,7 +3097,10 @@ impl DeviceSupport for StreamDevice {
         });
         let status = staged.map_or_else(
             |status| status,
-            |(parsed, compiled)| stream.install(hold, parsed, compiled),
+            |(parsed, compiled)| {
+                let started = stream.install(hold, parsed, compiled);
+                stream.init_end(hold, started)
+            },
         );
         match args.status(status) {
             OK => Ok(DeviceInitOutcome::ok()),

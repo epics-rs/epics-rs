@@ -16,16 +16,16 @@ use fact_budget::FACT_BUDGET;
 use super::a_driver_callback_waits_for_no_record::{Ioc, PORT, ioc, wait_until};
 
 /// `REC` running protocol `p`, `N` counting its cycles, and `S` reloading.
-const RECORDS: &str = r#"
+pub(super) const RECORDS: &str = r#"
 record(stringin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "N") }
 record(calc, "N") { field(CALC, "VAL+1") }
 record(sub, "S") { field(SNAM, "streamReload") }
 "#;
-const PLAIN: &str = "p { in \"%5c\"; }";
-const INIT: &str = "p { @init { out \"I\"; } in \"%5c\"; }";
+pub(super) const PLAIN: &str = "p { in \"%5c\"; }";
+pub(super) const INIT: &str = "p { @init { out \"I\"; } in \"%5c\"; }";
 /// Its `@init` handler lasts until event 4.
-const LASTS: &str = "p { @init { out \"I\"; event(4); out \"J\"; } in \"%5c\"; }";
+pub(super) const LASTS: &str = "p { @init { out \"I\"; event(4); out \"J\"; } in \"%5c\"; }";
 /// A report's sign that `event(4)` waits. `AcceptEvent` alone shows during
 /// the output before it, which discards the events that came before.
 pub(super) const WAITS: &str = "active command=event ";
@@ -72,7 +72,7 @@ fn input_then_reconnect(ioc: &Ioc) {
 
 /// Whether the I/O Intr run goes on. The report's `AsyncMode` alone stays
 /// after its end.
-fn polls(ioc: &Ioc) -> bool {
+pub(super) fn polls(ioc: &Ioc) -> bool {
     ioc.report("REC", "active command=in ")
 }
 
@@ -82,7 +82,7 @@ fn cycles(ioc: &Ioc) -> u32 {
 
 /// Each input is one more cycle. A reload is one as well: the end of the run
 /// it aborts.
-async fn takes_input(ioc: &Ioc) {
+pub(super) async fn takes_input(ioc: &Ioc) {
     for text in ["ONE..", "TWO..", "THREE"] {
         wait_until("the I/O Intr run", || polls(ioc));
         let next = cycles(ioc) + 1;

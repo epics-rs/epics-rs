@@ -399,6 +399,7 @@ macro_rules! own {
     };
 }
 
+own!(own_answer_here, own_answer::ownAnswerTest, "ownAnswer", 60);
 own!(
     own_assign_monitor,
     assign_monitor::assignMonitorTest,
@@ -561,7 +562,7 @@ mod ioc {
             "own",
             "ownAnswer",
             include_str!("../../own/ownAnswer.tap"),
-            Duration::from_secs(30),
+            Duration::from_secs(60),
         )
         .await;
     }

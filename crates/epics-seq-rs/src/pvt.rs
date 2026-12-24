@@ -76,6 +76,10 @@ pub struct DbChan {
     /// set. They leave with the channel, so a pv assigned after it starts
     /// with none.
     requests: Vec<Arc<PvReq>>,
+    /// The state set of the last `SYNC` put, until the pv's next monitor
+    /// event, which is then taken as the put's own: from an in-process pv
+    /// it may come after the answer.
+    echo_to: Option<usize>,
 }
 
 impl DbChan {
@@ -121,8 +125,8 @@ pub struct PvReq {
     pub evt: PvEventType,
     /// Written under `dynamic`: its answer took it out.
     pub answered: AtomicBool,
-    /// Written under `dynamic`: a `SYNC` call waits on `ended`, which its
-    /// end signals then instead of the state set's `sync_sem`.
+    /// Written under `dynamic`: a `SYNC` call waits on `ended`, or is about
+    /// to, and its end signals that instead of the state set's `sync_sem`.
     pub awaited: AtomicBool,
     pub ended: SeqEvent,
 }
@@ -218,6 +222,7 @@ impl ProgDyn {
             turning: false,
             monitor_counted,
             requests: Vec::new(),
+            echo_to: None,
         });
         self.assign_count += 1;
         if monitor_counted {
@@ -290,6 +295,28 @@ impl ProgDyn {
             .requests
             .push(Arc::clone(&req));
         req
+    }
+
+    /// A `SYNC` call is about to start `req` and to wait for its end: from
+    /// before the start, as an in-process pv answers inside it.
+    pub fn await_req(&mut self, req: &PvReq) {
+        req.awaited.store(true, Ordering::Relaxed);
+        if req.evt == PvEventType::Put
+            && let Some(dbch) = self.dbch[req.ch.index()].as_mut()
+        {
+            dbch.echo_to = Some(req.ss);
+        }
+    }
+
+    /// The state set whose `SYNC` put a monitor event of channel `ch`, here
+    /// now, may bring back.
+    pub fn take_echo(&mut self, ch: ChId) -> Option<usize> {
+        let dbch = self.dbch[ch.index()].as_mut()?;
+        let echo = dbch.echo_to.take();
+        let mut puts = dbch.requests.iter().filter(|r| r.evt == PvEventType::Put);
+        puts.find(|r| r.awaited.load(Ordering::Relaxed))
+            .map(|r| r.ss)
+            .or(echo)
     }
 
     /// Take `req` out: false when it is no longer pending.

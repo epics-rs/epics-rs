@@ -91,11 +91,12 @@ impl<V: ProgramVars> Program<V> {
         self.ef_set_but(d, ef, None);
     }
 
-    /// [`Self::ef_set_locked`], waking all state sets but `but`.
+    /// [`Self::ef_set_locked`], waking `but` only when the flag was not set.
     pub(crate) fn ef_set_but(&self, d: &mut ProgDyn, ef: EfId, but: Option<usize>) {
         self.check_ef(ef);
+        let was_set = bit_test(&d.ev_flags, ef.0);
         bit_set(&mut d.ev_flags, ef.0);
-        self.wake_but(but, ef.0);
+        self.wake_but(but.filter(|_| was_set), ef.0);
     }
 
     /// `seq_exit`: set `die` and wake every state set.
@@ -250,10 +251,19 @@ impl<V: ProgramVars> StateSet<V> {
     }
 
     /// Make an `ev` pending on `ch`, with the pv it is pending on.
-    fn begin_req(&self, ev: PvEventType, ch: ChId) -> Option<(Arc<PvReq>, Arc<PvVar>)> {
+    fn begin_req(
+        &self,
+        ev: PvEventType,
+        ch: ChId,
+        comp: CompType,
+    ) -> Option<(Arc<PvReq>, Arc<PvVar>)> {
         let mut d = self.prog.dynamic.lock();
         let pvid = d.dbch(ch)?.pvid.clone()?;
-        Some((d.begin_req(ch, self.index, ev), pvid))
+        let req = d.begin_req(ch, self.index, ev);
+        if comp == CompType::Sync {
+            d.await_req(&req);
+        }
+        Some((req, pvid))
     }
 
     /// Wait up to `tmo` until `req` is pending no more; returns with the
@@ -350,7 +360,7 @@ impl<V: ProgramVars> StateSet<V> {
         tmo: f64,
         start: impl FnOnce(&PvVar, Arc<PvReq>) -> PvStat,
     ) -> PvStat {
-        let begun = self.begin_req(ev, ch);
+        let begun = self.begin_req(ev, ch, comp);
         let status = match &begun {
             Some((req, pvid)) => start(pvid, Arc::clone(req)),
             None => PvStat::Error,

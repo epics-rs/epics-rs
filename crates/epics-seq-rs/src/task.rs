@@ -33,7 +33,7 @@ pub enum BufSrc<'a> {
 
 impl<V> Sscb<V> {
     /// Signal `sync_sem` if the current mask has `event_num`, or it is 0.
-    fn wake(&self, event_num: u32) {
+    pub(crate) fn wake(&self, event_num: u32) {
         let mask = self.mask.lock();
         // An empty mask is C's NULL one, before the first state.
         if event_num == 0 || (!mask.is_empty() && bit_test(&mask, event_num)) {

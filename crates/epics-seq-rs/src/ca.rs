@@ -339,14 +339,16 @@ impl<V: ProgramVars> Program<V> {
         ev: &PvEvent<'_>,
     ) {
         let n = ch.index();
+        // A `SYNC` put's monitor event is as much its own as its answer.
+        let own = match req {
+            Some(req) => req.awaited.load(Ordering::Relaxed).then_some(req.ss),
+            None => d.take_echo(ch),
+        };
         let Some(dbch) = d.dbch(ch) else {
             return;
         };
         let def = self.chans[n].def;
-        let asked = match req {
-            Some(req) => Some(req.ss),
-            None => self.put_back(dbch, ch, ev),
-        };
+        let unchanged = own.filter(|&ss| self.leaves_as_read(ss, ch, ev));
         if def.queue_size > 0 && ev.evt == PvEventType::Monitor {
             if let Some(value) = ev.value {
                 let elem = QueueElem {
@@ -381,36 +383,47 @@ impl<V: ProgramVars> Program<V> {
         if let Some(req) = req {
             self.request_done(d, req, ev.status);
         }
-        let changed = match ev.evt {
-            PvEventType::Put => false,
+        match ev.evt {
+            PvEventType::Put => {}
             // Under `+s` a get's effect is local to its state set.
-            PvEventType::Get => !self.table.vars.safe(),
-            PvEventType::Monitor => true,
-        };
-        if changed {
-            self.wake_but(asked, def.event_num);
+            PvEventType::Get if self.table.vars.safe() => {
+                if let (Some(ss), None) = (own, unchanged) {
+                    self.ss[ss].wake(def.event_num);
+                }
+            }
+            _ => self.wake_but(unchanged, def.event_num),
         }
         let ef = d.synced_to[n];
         if ef != NOEVFLAG {
-            self.ef_set_but(d, ef, asked);
+            self.ef_set_but(d, ef, unchanged);
         }
     }
 
-    /// The state set in a `SYNC` put on `ch` whose value and alarm monitor
-    /// event `ev` brings back: like the put's answer, no change to the
-    /// conditions tested before it.
-    fn put_back(&self, dbch: &DbChan, ch: ChId, ev: &PvEvent<'_>) -> Option<usize> {
-        let mut puts = dbch.requests().iter().filter(|r| r.evt == PvEventType::Put);
-        let put = puts.find(|r| r.awaited.load(Ordering::Relaxed))?;
-        let value = ev.value?;
+    /// Whether `ev`, not stored yet, leaves what the conditions of state set
+    /// `ss` read of `ch` as it is: its value by the bits and its alarm, or
+    /// for a queue whether it has an element. The time stamp does not count:
+    /// each put brings a new one, and a condition that puts would put for
+    /// ever.
+    fn leaves_as_read(&self, ss: usize, ch: ChId, ev: &PvEvent<'_>) -> bool {
+        let Some(value) = ev.value else {
+            return true;
+        };
         let chan = &self.chans[ch.index()];
-        let meta = chan.var_lock.lock();
-        let var = self.ss[put.ss].var.as_ref().unwrap_or(self.var());
+        let def = chan.def;
+        if def.queue_size > 0 && ev.evt == PvEventType::Monitor {
+            return self.queues[def.queue_index as usize].used() > 0;
+        }
+        let same_alarm = |meta: &PvMeta| {
+            meta.status == alarm_status(value.alarm.status)
+                && meta.severity == alarm_severity(value.alarm.severity)
+        };
+        let sscb = &self.ss[ss];
+        let (var, same_alarm) = match &sscb.var {
+            Some(var) => (var, same_alarm(&sscb.meta[ch.index()].lock())),
+            None => (self.var(), same_alarm(&chan.var_lock.lock())),
+        };
         let count = chan.db_count.load(Ordering::Relaxed);
-        let same = alarm_status(value.alarm.status) == meta.status
-            && alarm_severity(value.alarm.severity) == meta.severity
-            && (chan.def.var)(var).holds(&value.value, count);
-        same.then_some(put.ss)
+        same_alarm && (def.var)(var).holds(&value.value, count)
     }
 
     /// The pending `req` completed with `status`: answered, unless its

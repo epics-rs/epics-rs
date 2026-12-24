@@ -321,6 +321,13 @@ in-process pv may answer inside the call. A monitor's first event never
 comes inside `pvVarMonitorOn`, so the connection handler holds
 `dynamic` across it, as C's holds `sp->lock`.
 
+The answer to a state set's own `SYNC` get or put, and the monitor event
+of its own put, wake that state set only when they change what its
+conditions read: a flag that was not set, a value with other bits, or
+another alarm; a new time stamp alone does not. Under `+s` this holds
+for a get as well. In C a get always wakes, so a get in a `when` asks
+without end, and under `+s` it wakes nobody.
+
 # Modules
 
 One module per C file: `seq.rs` `seq_main.c`, `task.rs` `seq_task.c`,

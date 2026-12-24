@@ -1,3 +1,10 @@
 record(longout,"ownAnswerGot") {}
 record(longout,"ownAnswerPut") {}
 record(longout,"ownAnswerSeen") { field(MDEL,"-1") }
+record(ao,"ownAnswerSame") {}
+record(ao,"ownAnswerLimited") { field(DRVH,"10") field(DRVL,"-10") }
+record(ao,"ownAnswerNan") { field(MDEL,"-1") }
+record(ao,"ownAnswerNews") { field(DOL,"3") field(PINI,"YES") }
+record(ao,"ownAnswerAlarmed") {
+    field(DOL,"3") field(PINI,"YES") field(HIHI,"2") field(HHSV,"MAJOR")
+}

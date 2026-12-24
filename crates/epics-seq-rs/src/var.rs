@@ -106,7 +106,7 @@ pub const C_CHAR_KIND: ElemKind = if (c_char::MIN as i32) < 0 {
 };
 
 /// A type a channel can transfer element by element.
-pub trait Prim: Copy + PartialEq + Zeroed + Send + Sync + 'static {
+pub trait Prim: Copy + Zeroed + Send + Sync + 'static {
     const KIND: ElemKind;
 
     /// Element `i` of `value` (a scalar has only element 0), converted as
@@ -120,6 +120,9 @@ pub trait Prim: Copy + PartialEq + Zeroed + Send + Sync + 'static {
     /// one element, an array otherwise. Narrowing to the request type is
     /// the pv layer's.
     fn to_value(elems: &[Self]) -> EpicsValue;
+
+    /// Equal by the bits: a NaN is itself, and 0 is not -0.
+    fn same(self, other: Self) -> bool;
 }
 
 /// A numeric element of an [`EpicsValue`], before the cast to the
@@ -178,6 +181,10 @@ macro_rules! prim_num {
                     _ => EpicsValue::$array(elems.iter().map(|&v| v as _).collect()),
                 }
             }
+
+            fn same(self, other: Self) -> bool {
+                self.to_ne_bytes() == other.to_ne_bytes()
+            }
         })*
     };
 }
@@ -215,6 +222,10 @@ impl Prim for SeqString {
             [s] => EpicsValue::String(pv(s)),
             _ => EpicsValue::StringArray(elems.iter().map(pv).collect()),
         }
+    }
+
+    fn same(self, other: Self) -> bool {
+        self == other
     }
 }
 
@@ -1141,7 +1152,7 @@ impl<T: Prim> ChanCell for SeqVar<T> {
 
     fn holds(&self, value: &EpicsValue, count: u32) -> bool {
         let new = T::from_value(value, 0).filter(|_| count > 0);
-        new.is_none_or(|new| new == self.get())
+        new.is_none_or(|new| new.same(self.get()))
     }
 
     fn copy_from(&self, src: &dyn ChanCell, count: u32) {
@@ -1183,7 +1194,7 @@ impl<T: Prim, const N: usize> ChanCell for SeqVar<[T; N]> {
     fn holds(&self, value: &EpicsValue, count: u32) -> bool {
         self.modify(|a| {
             let mut held = a.iter().take(count as usize).enumerate();
-            held.all(|(i, elem)| T::from_value(value, i).is_none_or(|new| new == *elem))
+            held.all(|(i, elem)| T::from_value(value, i).is_none_or(|new| new.same(*elem)))
         })
     }
 
@@ -1833,6 +1844,10 @@ mod tests {
         let c = SeqVar::new(0xffu8);
         assert!(c.holds(&EpicsValue::Char(0xff), 1) && !c.holds(&EpicsValue::Char(1), 1));
         assert!(c.holds(&EpicsValue::Char(1), 0));
+        let d = SeqVar::new([f64::NAN, 0.0]);
+        let doubles = |a: [f64; 2]| EpicsValue::DoubleArray(a.to_vec().into());
+        assert!(d.holds(&doubles([f64::NAN, 0.0]), 2));
+        assert!(!d.holds(&doubles([f64::NAN, -0.0]), 2) && !d.holds(&doubles([0.0, 0.0]), 2));
     }
 
     /// `pv_type_map` gets an unsigned variable as the signed type of its

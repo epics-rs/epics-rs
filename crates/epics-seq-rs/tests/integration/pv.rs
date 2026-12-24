@@ -6,11 +6,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::ioc_app::{IocApplication, IocInitDecision, RunOutcome};
+use epics_base_rs::server::ioc_app::{IocApplication, IocInitDecision, RunOutcome, ServerInitArgs};
+use epics_base_rs::server::iocsh::registry::{
+    ArgValue, CommandContext, CommandDef, CommandOutcome,
+};
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use epics_ca_rs::calink::{install_calink_resolver, register_calink_commands};
+use epics_ca_rs::server::{RsrvServing, rsrv_init};
 use epics_seq_rs::pv::{PvEvent, PvEventType, PvSystem, PvVar};
 use epics_seq_rs::{PvSevr, PvStat, PvType};
+use named_port::HeldPort;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,8 +31,13 @@ enum Ev {
 }
 
 fn event(pv: &'static str, ev: PvEvent<'_>) -> Ev {
-    assert_eq!(ev.status, PvStat::Ok, "statFromCA");
     let normal = ev.message == Some("Normal successful completion");
+    let status = match ev.message {
+        _ if normal => PvStat::Ok,
+        Some("Virtual circuit disconnect") => PvStat::Disconn,
+        _ => PvStat::Error,
+    };
+    assert_eq!(ev.status, status, "{:?}", ev.message);
     assert_eq!(ev.severity == PvSevr::None, normal, "{:?}", ev.message);
     Ev::Done {
         pv,
@@ -100,18 +110,39 @@ where
     F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    with_ioc_after(db_text, |_| {}, body).await;
+}
+
+/// [`with_ioc`], with `ahead` called by the startup script, ahead of iocInit.
+async fn with_ioc_after<F, Fut>(
+    db_text: &str,
+    ahead: impl Fn(&Arc<PvDatabase>) + Send + Sync + 'static,
+    body: F,
+) where
+    F: FnOnce(Arc<PvDatabase>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("seq.db");
     std::fs::write(&db_path, db_text).expect("write db");
     let stcmd_path = dir.path().join("st.cmd");
     std::fs::write(
         &stcmd_path,
-        format!("dbLoadRecords(\"{}\")\n", db_path.display()),
+        format!("dbLoadRecords(\"{}\")\nahead\n", db_path.display()),
     )
     .expect("write st.cmd");
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
     let outcome = IocApplication::new()
         .startup_script(stcmd_path.to_str().unwrap())
+        .register_startup_command(CommandDef::new(
+            "ahead",
+            vec![],
+            "",
+            move |_: &[ArgValue], ctx: &CommandContext| {
+                ahead(ctx.db());
+                Ok(CommandOutcome::Continue)
+            },
+        ))
         .register_link_type("ca", move |db| async move {
             register_calink_commands(install_calink_resolver(&db, reactor).await)
         })
@@ -125,6 +156,49 @@ where
         .await
         .expect("IOC run");
     assert_eq!(outcome, RunOutcome::Served);
+}
+
+/// A pv created ahead of iocInit, as by `seq` in the startup script, connects
+/// to another IOC's name.
+#[epics_macros_rs::epics_test]
+async fn a_pv_created_ahead_of_ioc_init_connects_to_another_ioc() {
+    let held = named_port::rerun_holding_ports([HeldPort::tcp_and_udp], own_process::ca_search);
+    let Some([port]) = held else {
+        return;
+    };
+    let other = Arc::new(PvDatabase::new());
+    let value = EpicsValue::Double(4.0);
+    other.add_pv("OTHER:X", value).await.unwrap();
+    let ports = ServerInitArgs {
+        port,
+        tcp_port: None,
+    };
+    let sockets = rsrv_init(ports).await.expect("the other IOC's ports");
+    let _serving = RsrvServing::start(other.clone(), sockets, None, None)
+        .await
+        .expect("the other IOC's CA server");
+
+    let mut events = Events::new();
+    let (conn, monitor) = (events.tx.clone(), events.tx.clone());
+    let made = Arc::new(std::sync::Mutex::new(None));
+    let keep = made.clone();
+    let ahead = move |db: &Arc<PvDatabase>| {
+        let sys = PvSystem::create(db);
+        let conn = conn.clone();
+        let connect = move |up: Option<u32>| conn.send(Ev::Conn("x", up.is_some())).unwrap();
+        let x = PvVar::create(&sys, "OTHER:X", connect).expect("pvVarCreate");
+        let monitor = monitor.clone();
+        let event = move |ev: PvEvent<'_>| monitor.send(event("x", ev)).unwrap();
+        assert_eq!(x.monitor_on(PvType::Double, 1, event), PvStat::Ok);
+        *keep.lock().unwrap() = Some((sys, x));
+    };
+    let body = move |_| async move {
+        assert_eq!(events.next("the connection").await, Ev::Conn("x", true));
+        let (value, _) = events.done_value("the monitor's first event").await;
+        assert_eq!(value, Some(vec![4.0]));
+        made.lock().unwrap().take();
+    };
+    with_ioc_after("", ahead, body).await;
 }
 
 /// Served names: connect, get, a put the next get sees, a put callback that
@@ -632,7 +706,7 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
             ai.get_callback(PvType::TimeDouble, 1, move |_| {
                 let _ = tx.send(());
             }),
-            PvStat::Error
+            PvStat::Disconn
         );
         assert_eq!(ai.message().as_deref(), Some(DISCONN));
         assert!(matches!(

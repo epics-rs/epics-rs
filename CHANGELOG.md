@@ -344,6 +344,7 @@ Command lines
 - procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
 - ad-plugins: SWMR frames go to the dataset their `destination` names.
 - areaDetector: as the IOC ends, the plugins write the frames still queued and the open files are closed; an HDF5 stream file could not be opened. The frames have up to 10 s and the files 20 s more; what is dropped then is printed with the plugin's name and the number of arrays.
+- areaDetector: the `EPICS_PV` attributes of a file read before `iocInit`, by `st.cmd` or autosave, get their values once the IOC runs; they stayed undefined until the file was read again. A line names them until then, and `NDAttributesStatus` is OK, as in C, where it told a syntax error.
 - areaDetector file plugins: a put of Capture, WriteFile, a file name or a count keeps its value when a frame is being written at that moment; the frame set the older value again, so Capture could read 1 with the capture ended. The same holds for SWMRActive and the chunk, layout and flush settings of the HDF5 plugin, and for the error of a WriteFile refused meanwhile. ArrayCounter and NumCaptured go on counting while a captured series is written.
 - areaDetector file plugins: Capture=1 during a Stream capture closes the running file first; the next frames went on into it. A WriteMode put whose close fails takes effect; it read back as Single and no frame was saved.
 - areaDetector file plugins: a put with callback to Capture or `FlushNow` that the plugin refuses ends, and the record shows the value that stands; it stayed at 1 and the client waited for ever.
@@ -377,6 +378,7 @@ Command lines
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
 - CA: `CaClientContext::client_installed`, which waits until the program's CA client is installed.
+- CA: `CaClientContext::on_default_service`, which starts work once the IOC's database is built, and ends it when the `DefaultServiceTask` it returns is dropped.
 - seq: `PvEvent::status` of a get or put says how it ended: `Ok`, `Disconn` or `Error`.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.

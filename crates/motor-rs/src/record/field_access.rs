@@ -903,7 +903,8 @@ pub(super) fn motor_load_field(
     value: EpicsValue,
 ) -> CaResult<()> {
     if rec.internal.init_invariants_synced {
-        if let Some(why) = no_loaded_setting(name, &value) {
+        let limit = matches!(name, "HLM" | "LLM" | "DHLM" | "DLLM");
+        if !limit && let Some(why) = no_loaded_setting(name, &value) {
             return Err(refused(name, why));
         }
         // Before init the sync judges a speed with the ceiling above it.
@@ -918,9 +919,11 @@ pub(super) fn motor_load_field(
         "RVAL" => rec.internal.asked = Some(Drive::Rval),
         _ => {}
     }
-    // was_position_restored reads the source, and the init readback drops it
-    // before any pass.
-    if !rec.internal.init_invariants_synced {
+    if rec.internal.init_invariants_synced {
+        open_nan_limits(rec);
+    } else {
+        // was_position_restored reads the source, and the init readback drops
+        // it before any pass.
         rec.last_write = match name {
             "VAL" => Some(CommandSource::Val),
             "DVAL" => Some(CommandSource::Dval),
@@ -1611,11 +1614,13 @@ fn no_loaded_setting(name: &str, value: &EpicsValue) -> Option<&'static str> {
 }
 
 /// Before init_record derives anything: a loaded value that is no setting
-/// takes the field's default.
+/// takes the field's default. A dial limit, and the raw one it may come from,
+/// is [`motor_sync_limits_at_init`]'s to judge.
 pub(super) fn motor_drop_loaded_non_settings(rec: &mut MotorRecord) {
     let dropped: Vec<_> = super::dbd_generated::MOTOR_FIELDS
         .iter()
         .map(|field| field.name)
+        .filter(|name| !matches!(*name, "DHLM" | "DLLM" | "RHLM" | "RLLM"))
         .filter(|name| {
             motor_get_field(rec, name).is_some_and(|v| no_loaded_setting(name, &v).is_some())
         })
@@ -1637,6 +1642,31 @@ fn report_defaults(rec: &MotorRecord, fields: &[&str], why: &str) {
         rec.trace().record(),
         fields.join(", "),
     ));
+}
+
+/// C keeps a loaded NaN limit, and no comparison finds a target past it: that
+/// side is open.
+fn open_nan_limits(rec: &mut MotorRecord) {
+    let l = &mut rec.limits;
+    let mut opened = Vec::new();
+    for (name, limit, open) in [
+        ("HLM", &mut l.hlm, f64::INFINITY),
+        ("LLM", &mut l.llm, f64::NEG_INFINITY),
+        ("DHLM", &mut l.dhlm, f64::INFINITY),
+        ("DLLM", &mut l.dllm, f64::NEG_INFINITY),
+    ] {
+        if limit.is_nan() {
+            *limit = open;
+            opened.push(name);
+        }
+    }
+    if !opened.is_empty() {
+        epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+            "{}: motor: {} NaN as loaded, taken as open\n",
+            rec.trace().record(),
+            opened.join(", "),
+        ));
+    }
 }
 
 const NO_STEP: &str = "leaves no motor step, or a speed or limit that is not finite";
@@ -1709,6 +1739,12 @@ fn rescale(rec: &MotorRecord, mres: f64, urev: f64) -> Option<Rescale> {
         (rec.limits.dhlm, rec.limits.dllm)
     };
     let limits = [(rec.limits.rllm, low), (rec.limits.rhlm, high)].map(|(raw, present)| {
+        // A dial limit restored over an open one left the raw limit open.
+        let raw = if raw.is_infinite() {
+            present / rec.conv.mres
+        } else {
+            raw
+        };
         let dial = raw * mres;
         let user = coordinate::dial_to_user(dial, rec.conv.dir, rec.pos.off);
         (user.is_finite() || present.is_infinite()).then_some(dial)
@@ -1932,45 +1968,34 @@ pub(crate) fn motor_failed_dset_init(rec: &mut MotorRecord, readback: bool) {
 /// leave the raw pair untouched until init).
 pub(crate) fn motor_sync_limits_at_init(rec: &mut MotorRecord) {
     let mres = rec.conv.mres;
-    if mres != 0.0 {
-        if mres > 0.0 {
-            // C 3968-3992.
-            if rec.limits.rllm != 0.0 {
-                rec.limits.dllm = rec.limits.rllm * mres;
-                rec.mark(m::DLLM);
-            }
-            if rec.limits.rllm != rec.limits.dllm / mres {
-                rec.limits.rllm = rec.limits.dllm / mres;
-                rec.mark(m::RLLM);
-            }
-            if rec.limits.rhlm != 0.0 {
-                rec.limits.dhlm = rec.limits.rhlm * mres;
-                rec.mark(m::DHLM);
-            }
-            if rec.limits.rhlm != rec.limits.dhlm / mres {
-                rec.limits.rhlm = rec.limits.dhlm / mres;
-                rec.mark(m::RHLM);
-            }
-        } else {
-            // C 3993-4017: MRES < 0 register convention.
-            let abs_mres = mres.abs();
-            if rec.limits.rllm != 0.0 {
-                rec.limits.dhlm = rec.limits.rllm * abs_mres;
-                rec.mark(m::DHLM);
-            }
-            if rec.limits.rllm != rec.limits.dhlm / abs_mres {
-                rec.limits.rllm = rec.limits.dhlm / abs_mres;
-                rec.mark(m::RLLM);
-            }
-            if rec.limits.rhlm != 0.0 {
-                rec.limits.dllm = rec.limits.rhlm * abs_mres;
-                rec.mark(m::DLLM);
-            }
-            if rec.limits.rhlm != rec.limits.dllm / abs_mres {
-                rec.limits.rhlm = rec.limits.dllm / abs_mres;
-                rec.mark(m::RHLM);
-            }
-        }
+    if mres == 0.0 {
+        return;
+    }
+    let crossed = mres < 0.0;
+    let mres = mres.abs();
+    let (raw_of_low, raw_of_high) = if crossed {
+        (rec.limits.rhlm, rec.limits.rllm)
+    } else {
+        (rec.limits.rllm, rec.limits.rhlm)
+    };
+    if raw_of_low != 0.0 {
+        rec.limits.dllm = raw_of_low * mres;
+        rec.mark(m::DLLM);
+    }
+    if raw_of_high != 0.0 {
+        rec.limits.dhlm = raw_of_high * mres;
+        rec.mark(m::DHLM);
+    }
+    open_nan_limits(rec);
+    let (low, high) = (rec.limits.dllm / mres, rec.limits.dhlm / mres);
+    let (rllm, rhlm) = if crossed { (high, low) } else { (low, high) };
+    if rec.limits.rllm != rllm {
+        rec.limits.rllm = rllm;
+        rec.mark(m::RLLM);
+    }
+    if rec.limits.rhlm != rhlm {
+        rec.limits.rhlm = rhlm;
+        rec.mark(m::RHLM);
     }
 }
 

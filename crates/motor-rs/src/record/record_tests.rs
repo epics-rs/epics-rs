@@ -8793,6 +8793,54 @@ fn a_resolution_put_keeps_an_open_limit_open() {
     }
 }
 
+/// autosave's pass 1 stores DHLM or DLLM alone, over a limit its .db left open.
+#[test]
+fn a_limit_restored_over_an_open_one_follows_a_resolution_put() {
+    const NAN: f64 = f64::NAN;
+    const INF: f64 = f64::INFINITY;
+    for mres in [0.01, -0.01] {
+        for (field, loaded, restored, other) in [
+            ("DHLM", NAN, 10.0, -50.0),
+            ("DHLM", INF, 10.0, -50.0),
+            ("DLLM", NAN, -10.0, 50.0),
+            ("DLLM", -INF, -10.0, 50.0),
+        ] {
+            for (put, v, scale) in [
+                ("MRES", 0.02, 2.0),
+                ("MRES", -0.02, 2.0),
+                ("UREV", 4.0, 2.0),
+            ] {
+                let high = field == "DHLM";
+                let beside = if high { "DLLM" } else { "DHLM" };
+                let mut rec = MotorRecord::new();
+                for (f, load) in [("MRES", mres), (field, loaded), (beside, other)] {
+                    rec.load_field(f, EpicsValue::Double(load)).unwrap();
+                }
+                rec.init_record(0).unwrap();
+                rec.init_record(1).unwrap();
+                rec.set_dial_limit(true);
+                rec.set_dial_limit(false);
+                rec.load_field(field, EpicsValue::Double(restored)).unwrap();
+                let case = format!("MRES {mres} {field} {loaded}: {put} {v}");
+                rec.put_field(put, EpicsValue::Double(v)).expect(&case);
+                let (dhlm, dllm) = if high {
+                    (restored, other)
+                } else {
+                    (other, restored)
+                };
+                let want = if (rec.conv.mres < 0.0) == (mres < 0.0) {
+                    (dhlm * scale, dllm * scale)
+                } else {
+                    (-dllm * scale, -dhlm * scale)
+                };
+                let l = &rec.limits;
+                assert!((l.dhlm - want.0).abs() < 1e-9, "{case}: {}", l.dhlm);
+                assert!((l.dllm - want.1).abs() < 1e-9, "{case}: {}", l.dllm);
+            }
+        }
+    }
+}
+
 /// An open limit does not excuse the other one: 50 at MRES 0.01 overflows at
 /// 1e306, as in `a_resolution_put_that_overflows_a_speed_or_limit_is_refused`.
 #[test]
@@ -8890,7 +8938,9 @@ fn a_nan_limit_deadband_or_gain_is_refused_from_a_put_and_a_restore() {
         let before = settings(&rec);
         let nan = EpicsValue::Double(f64::NAN);
         rec.put_field(field, nan.clone()).unwrap_err();
-        rec.load_field(field, nan).unwrap_err();
+        if !["HLM", "LLM", "DHLM", "DLLM"].contains(&field) {
+            rec.load_field(field, nan).unwrap_err();
+        }
         assert_eq!(settings(&rec), before, "{field}");
     }
 }
@@ -8933,6 +8983,9 @@ fn a_loaded_setting_that_is_not_a_number_takes_its_default() {
     };
     let unset = loaded(&[]);
     for field in SETTINGS {
+        if ["DHLM", "DLLM", "RHLM", "RLLM"].contains(&field) {
+            continue;
+        }
         assert_eq!(loaded(&[(field, f64::NAN)]), unset, "{field}");
     }
     assert_eq!(loaded(&[("BDST", f64::INFINITY)]), unset);
@@ -8943,6 +8996,145 @@ fn a_loaded_setting_that_is_not_a_number_takes_its_default() {
         ("RDBD", f64::NAN),
     ]);
     assert_eq!((open[dhlm], open[dllm]), (f64::INFINITY, f64::NEG_INFINITY));
+}
+
+/// The C oracle on motorSim: the limits it holds, its NaN read as open, and
+/// the LVIO of VAL 5, -5, 40 and -40.
+#[test]
+fn a_dial_limit_loaded_as_nan_is_open() {
+    const NAN: f64 = f64::NAN;
+    const INF: f64 = f64::INFINITY;
+    for (mres, loads, dhlm, dllm, lvio) in [
+        (
+            0.001,
+            &[("DHLM", NAN), ("DLLM", -10.0)][..],
+            INF,
+            -10.0,
+            [0, 0, 0, 1],
+        ),
+        (
+            0.001,
+            &[("DHLM", 10.0), ("DLLM", NAN)],
+            10.0,
+            -INF,
+            [0, 0, 1, 0],
+        ),
+        (
+            0.001,
+            &[("DHLM", NAN), ("DLLM", NAN)],
+            INF,
+            -INF,
+            [0, 0, 0, 0],
+        ),
+        (0.001, &[("DHLM", NAN)], INF, 0.0, [0, 1, 0, 1]),
+        (0.001, &[("DLLM", NAN)], 0.0, -INF, [1, 0, 1, 0]),
+        // A raw limit wins over the dial one, and crosses at MRES < 0.
+        (
+            0.001,
+            &[("RHLM", NAN), ("DHLM", 3.0), ("DLLM", -10.0)],
+            INF,
+            -10.0,
+            [0, 0, 0, 1],
+        ),
+        (
+            0.001,
+            &[("RLLM", NAN), ("DHLM", 10.0), ("DLLM", -3.0)],
+            10.0,
+            -INF,
+            [0, 0, 1, 0],
+        ),
+        (
+            -0.001,
+            &[("RHLM", NAN), ("DHLM", 10.0), ("DLLM", -3.0)],
+            10.0,
+            -INF,
+            [0, 0, 1, 0],
+        ),
+        (
+            -0.001,
+            &[("RLLM", NAN), ("DHLM", 3.0), ("DLLM", -10.0)],
+            INF,
+            -10.0,
+            [0, 0, 0, 1],
+        ),
+        (
+            0.001,
+            &[("DHLM", NAN), ("RHLM", 4000.0), ("DLLM", -10.0)],
+            4.0,
+            -10.0,
+            [1, 0, 1, 1],
+        ),
+    ] {
+        let loaded = || {
+            let mut rec = MotorRecord::new();
+            for &(f, v) in [("MRES", mres)].iter().chain(loads) {
+                rec.load_field(f, EpicsValue::Double(v)).unwrap();
+            }
+            rec.init_record(0).unwrap();
+            rec.init_record(1).unwrap();
+            rec.set_dial_limit(true);
+            rec.set_dial_limit(false);
+            rec
+        };
+        let l = loaded().limits;
+        let case = format!("MRES {mres} {loads:?}");
+        assert_eq!(
+            [l.dhlm, l.dllm, l.hlm, l.llm],
+            [dhlm, dllm, dhlm, dllm],
+            "{case}"
+        );
+        let raw = if mres > 0.0 {
+            (dhlm / mres, dllm / mres)
+        } else {
+            (dllm / mres, dhlm / mres)
+        };
+        assert_eq!((l.rhlm, l.rllm), raw, "{case}");
+        let moves = [5.0, -5.0, 40.0, -40.0].map(|v| {
+            let mut rec = loaded();
+            rec.put_field("VAL", EpicsValue::Double(v)).unwrap();
+            let sent = !rec.plan_motion(CommandSource::Val).commands.is_empty();
+            assert_eq!(sent, rec.limits.lvio == 0, "{case} VAL {v}");
+            rec.limits.lvio
+        });
+        assert_eq!(moves, lvio, "{case}");
+    }
+}
+
+/// autosave's pass 1 writes the field alone (dbrestore.c:222-268).
+#[test]
+fn a_limit_restored_as_nan_after_init_is_open() {
+    for (field, open, jog) in [
+        ("HLM", f64::INFINITY, Some(("JOGF", 9.9))),
+        ("LLM", f64::NEG_INFINITY, Some(("JOGR", -9.9))),
+        ("DHLM", f64::INFINITY, None),
+        ("DLLM", f64::NEG_INFINITY, None),
+    ] {
+        let restored = |v: f64| {
+            let mut rec = settled_record();
+            rec.put_field("JVEL", EpicsValue::Double(1.0)).unwrap();
+            rec.limits.lvio = 0;
+            rec.load_field(field, EpicsValue::Double(v)).unwrap();
+            rec
+        };
+        let mut want = settings(&restored(0.0));
+        want[SETTINGS.iter().position(|f| *f == field).unwrap()] = open;
+        assert_eq!(settings(&restored(f64::NAN)), want, "{field}");
+        let refused = |mut rec: MotorRecord| {
+            if let Some((button, val)) = jog {
+                (rec.pos.val, rec.pos.dval) = (val, val);
+                rec.put_field(button, EpicsValue::Short(1)).unwrap();
+                let source = [CommandSource::Jogf, CommandSource::Jogr];
+                rec.plan_motion(source[usize::from(button == "JOGR")]);
+            } else {
+                let v = if field == "DHLM" { 40.0 } else { -40.0 };
+                rec.put_field("VAL", EpicsValue::Double(v)).unwrap();
+                rec.plan_motion(CommandSource::Val);
+            }
+            rec.limits.lvio != 0
+        };
+        assert!(refused(restored(10.0 * open.signum())), "{field} 10");
+        assert!(!refused(restored(f64::NAN)), "{field} NaN");
+    }
 }
 
 #[test]

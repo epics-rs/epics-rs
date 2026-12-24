@@ -505,13 +505,16 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
                     b": Input lost, too much came while the record was locked\n"
                 ));
                 let core = me.lock();
+                // lost input changes nothing where it would be refused
+                let taken = core.flags.get() & (ACCEPT_INPUT | ABORTED) == ACCEPT_INPUT;
                 bus::Client::read_callback(
                     &*me,
                     StreamIoStatus::StreamIoFault,
                     ReadInput::Bytes(&[]),
                 );
-                // the end of an `@init` run or of a handler leaves it there
-                core.drop_input();
+                if taken {
+                    core.drop_cut_line();
+                }
             }
             false
         })
@@ -1996,6 +1999,25 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn drop_input(&self) {
         self.input_buffer.borrow_mut().clear();
         self.unparsed_input.set(None);
+    }
+
+    /// Drop the input after the last whole line, whose rest is lost: all of
+    /// it where no terminator tells the lines apart.
+    fn drop_cut_line(&self) {
+        let terminator = self.in_terminator.borrow().clone();
+        let mut buffer = self.input_buffer.borrow_mut();
+        let mut whole = 0;
+        while terminator.is_set() {
+            let end = buffer.find(terminator.bytes(), whole);
+            if end < 0 {
+                break;
+            }
+            whole = end + terminator.length() as isize;
+        }
+        buffer.truncate(whole);
+        if !buffer.is_set() {
+            self.unparsed_input.set(None);
+        }
     }
 
     /// `evalIn`

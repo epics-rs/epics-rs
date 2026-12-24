@@ -98,6 +98,20 @@ fn after_the_init_handler() {
     if crate::common::ran_in_own_process() {
         return;
     }
+    listens_on_after_init("", ("REC.SEVR", "3"));
+}
+
+/// A whole line before the loss is still read; the cut one is not joined with
+/// what comes after.
+#[test]
+fn a_line_kept_after_the_init_handler() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    listens_on_after_init("5\n", ("REC", "5"));
+}
+
+fn listens_on_after_init(kept: &'static str, (field, value): (&str, &str)) {
     test_block_on(async {
         let ioc = ioc(LINE, RECORDS, true, |_| {}).await;
         let init = "Terminator = LF; p { @init { out \"I\"; event(4); } in \"%d\"; }";
@@ -114,16 +128,74 @@ fn after_the_init_handler() {
         wait_until("@init", || ioc.report("REC", WAITS));
         ioc.until("REC", "7").await;
         ioc.while_held("REC", || {
-            driver(&ioc, |port| {
+            driver(&ioc, move |port| {
                 event(port);
+                input(port, kept);
                 for _ in 0..17 {
                     input(port, &"1".repeat(KEPT / 16));
                 }
                 input(port, "\n");
             });
         });
-        ioc.until("REC.SEVR", "3").await;
+        ioc.until(field, value).await;
         takes(&ioc, "8").await;
         takes(&ioc, "9").await;
     });
+}
+
+/// What an earlier run left is read after a loss that no `in` waits for: the
+/// lost input would have been refused.
+fn outlives_a_loss(protocol: &'static str, first: &'static str, last: &'static str) {
+    test_block_on(async {
+        let ioc = ioc(protocol, RECORDS, false, |_| {}).await;
+        let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
+        waits();
+        driver(&ioc, move |port| {
+            event(port);
+            input(port, first);
+        });
+        ioc.until("REC", "7").await;
+        waits();
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                for _ in 0..17 {
+                    input(port, &"1".repeat(KEPT / 16));
+                }
+            });
+        });
+        for value in ["8", "9"] {
+            driver(&ioc, event);
+            ioc.until("REC", value).await;
+            waits();
+        }
+        driver(&ioc, move |port| {
+            event(port);
+            input(port, last);
+        });
+        ioc.until("N", "4").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("6".into(), "0".into())
+        );
+    });
+}
+
+#[test]
+fn lines_outlive_a_loss_that_no_in_waits_for() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    outlives_a_loss(
+        "Terminator = LF; p { event(4); in \"%d\"; }",
+        "7\n8\n9\n",
+        "6\n",
+    );
+}
+
+#[test]
+fn messages_of_max_input_outlive_a_loss_that_no_in_waits_for() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    outlives_a_loss("MaxInput = 2; p { event(4); in \"%2d\"; }", "070809", "06");
 }

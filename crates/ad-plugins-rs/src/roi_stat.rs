@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use ad_core_rs::error::ADResult;
+use ad_core_rs::memory::{try_copy, try_zeroed};
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{
@@ -106,7 +108,8 @@ struct ROIStatState {
     ts_mode: TSMode,
     /// Time series buffers: `[roi_index][stat_index][time_point]`, each
     /// `ts_num_points` long as C's `timeSeries_`; `ts_current` are valid.
-    ts_buffers: Vec<Vec<Vec<f64>>>,
+    /// `None` after that memory was refused: a frame takes no point then.
+    ts_buffers: Option<Vec<Vec<Vec<f64>>>>,
     ts_num_points: usize,
     ts_current: usize,
 }
@@ -115,20 +118,42 @@ impl ROIStatState {
     /// NDPluginROIStat::clearTimeSeries, less the CurrentPoint post.
     fn clear_time_series(&mut self) {
         self.ts_current = 0;
-        self.size_time_series();
-    }
-
-    /// Every buffer zeroed at `ts_num_points`, as C's calloc.
-    fn size_time_series(&mut self) {
-        let n = self.ts_num_points;
-        for buf in self.ts_buffers.iter_mut().flatten() {
-            buf.clear();
-            buf.resize(n, 0.0);
+        for buf in self.ts_buffers.iter_mut().flatten().flatten() {
+            buf.fill(0.0);
         }
     }
 
+    /// Every buffer zeroed at `ts_num_points`, as C's free and calloc
+    /// (NDPluginROIStat.cpp:358-360).
+    fn size_time_series(&mut self) -> ADResult<()> {
+        self.ts_buffers = None;
+        let bufs = || (0..TS_TYPES).map(|_| try_zeroed(self.ts_num_points));
+        let rois = (0..self.rois.len()).map(|_| bufs().collect());
+        self.ts_buffers = Some(rois.collect::<ADResult<_>>()?);
+        Ok(())
+    }
+
+    /// Acquires from the next frame on, into buffers asked for again if their
+    /// memory was refused.
+    fn start_time_series(
+        &mut self,
+        p: &ROIStatParams,
+        updates: &mut Vec<ParamUpdate>,
+    ) -> ADResult<()> {
+        if self.ts_buffers.is_none() {
+            self.size_time_series()?;
+        }
+        self.ts_mode = TSMode::Acquiring;
+        updates.push(ParamUpdate::int32(p.ts_acquiring, 1));
+        Ok(())
+    }
+
     /// NDPluginROIStat::doTimeSeriesCallbacks: every ROI, used or not.
-    fn time_series_callbacks(&self, p: &ROIStatParams, updates: &mut Vec<ParamUpdate>) {
+    fn time_series_callbacks(
+        &self,
+        p: &ROIStatParams,
+        updates: &mut Vec<ParamUpdate>,
+    ) -> ADResult<()> {
         let reasons = [
             p.ts_min_value,
             p.ts_max_value,
@@ -137,13 +162,16 @@ impl ROIStatState {
             p.ts_net,
             p.ts_timestamp,
         ];
-        for (roi, bufs) in self.ts_buffers.iter().enumerate() {
+        let mut posts = Vec::new();
+        for (roi, bufs) in self.ts_buffers.iter().flatten().enumerate() {
             for (&reason, buf) in reasons.iter().zip(bufs) {
                 // C passes currentTSPoint_ even past a shrunk buffer.
-                let points = buf[..self.ts_current.min(buf.len())].to_vec();
-                updates.push(ParamUpdate::float64_array_addr(reason, roi as i32, points));
+                let points = try_copy(&buf[..self.ts_current.min(buf.len())])?;
+                posts.push(ParamUpdate::float64_array_addr(reason, roi as i32, points));
             }
         }
+        updates.extend(posts);
+        Ok(())
     }
 }
 
@@ -171,7 +199,7 @@ impl ROIStatProcessor {
                 rois,
                 results,
                 ts_mode: TSMode::Idle,
-                ts_buffers,
+                ts_buffers: Some(ts_buffers),
                 ts_num_points,
                 ts_current: 0,
             }),
@@ -213,12 +241,10 @@ impl ROIStatProcessor {
     /// stat_index: 0=min, 1=max, 2=mean, 3=total, 4=net, 5=timestamp
     pub fn ts_buffer(&self, roi_index: usize, stat_index: usize) -> Vec<f64> {
         let state = self.state.lock();
-        if roi_index < state.ts_buffers.len() && stat_index < TS_TYPES {
-            let buf = &state.ts_buffers[roi_index][stat_index];
-            buf[..state.ts_current.min(buf.len())].to_vec()
-        } else {
-            Vec::new()
-        }
+        let rois = state.ts_buffers.as_ref();
+        rois.and_then(|rois| rois.get(roi_index)?.get(stat_index))
+            .map(|buf| buf[..state.ts_current.min(buf.len())].to_vec())
+            .unwrap_or_default()
     }
 
     /// Clamp a ROI's geometry to the array dimensions, mirroring the C
@@ -414,6 +440,7 @@ impl NDPluginProcess for ROIStatProcessor {
         let value = verdict.kept();
         let mut state = self.state.lock();
         let mut updates = Vec::new();
+        let mut done = Ok(());
         if reason == p.reset || reason == p.reset_all {
             // NDPluginROIStat.cpp:351-356 calls clear (:420-426) per ROI,
             // inside the write.
@@ -435,7 +462,7 @@ impl NDPluginProcess for ROIStatProcessor {
         } else if reason == p.ts_num_points {
             // C reallocates the series zeroed and keeps currentTSPoint_.
             state.ts_num_points = value.max(0) as usize;
-            state.size_time_series();
+            done = state.size_time_series();
         } else {
             // NDPluginROIStat.cpp:361-382, inside the write.
             let callbacks = match value {
@@ -443,15 +470,13 @@ impl NDPluginProcess for ROIStatProcessor {
                 0 => {
                     state.clear_time_series();
                     updates.push(ParamUpdate::int32(p.ts_current_point, 0));
-                    state.ts_mode = TSMode::Acquiring;
-                    updates.push(ParamUpdate::int32(p.ts_acquiring, 1));
+                    done = state.start_time_series(p, &mut updates);
                     false
                 }
                 // Start
                 1 => {
                     if state.ts_current < state.ts_num_points {
-                        state.ts_mode = TSMode::Acquiring;
-                        updates.push(ParamUpdate::int32(p.ts_acquiring, 1));
+                        done = state.start_time_series(p, &mut updates);
                     }
                     false
                 }
@@ -472,9 +497,16 @@ impl NDPluginProcess for ROIStatProcessor {
                 _ => false,
             };
             if callbacks {
-                state.time_series_callbacks(p, &mut updates);
+                done = state.time_series_callbacks(p, &mut updates);
             }
         }
+        let verdict = match done {
+            Ok(()) => verdict,
+            Err(e) => ad_core_rs::plugin::runtime::WriteVerdict::Refuse {
+                keep: value,
+                message: format!("NDPluginROIStat::writeInt32: {e}"),
+            },
+        };
         ad_core_rs::plugin::runtime::WriteOutcome::from(verdict)
             .set_updates(updates)
             .settled()
@@ -634,7 +666,11 @@ impl NDPluginProcess for ROIStatProcessor {
         // NDPluginROIStat.cpp:290-321: each ROI used at the frame's start
         // (:230, the same copy the posts above read) stores this frame's
         // point; a full series stops and posts.
-        if state.ts_mode == TSMode::Acquiring {
+        let mut posted = Ok(());
+        let state = &mut *state;
+        if state.ts_mode == TSMode::Acquiring
+            && let Some(ts_buffers) = &mut state.ts_buffers
+        {
             let n = state.ts_num_points;
             let k = state.ts_current;
             for (i, roi) in rois.iter().enumerate() {
@@ -642,7 +678,7 @@ impl NDPluginProcess for ROIStatProcessor {
                     continue;
                 }
                 let r = &state.results[i];
-                for (buf, v) in state.ts_buffers[i].iter_mut().zip([
+                for (buf, v) in ts_buffers[i].iter_mut().zip([
                     r.min,
                     r.max,
                     r.mean,
@@ -664,7 +700,7 @@ impl NDPluginProcess for ROIStatProcessor {
             if state.ts_current >= n {
                 state.ts_mode = TSMode::Idle;
                 updates.push(ParamUpdate::int32(p.ts_acquiring, 0));
-                state.time_series_callbacks(p, &mut updates);
+                posted = state.time_series_callbacks(p, &mut updates);
             }
         }
 
@@ -676,6 +712,12 @@ impl NDPluginProcess for ROIStatProcessor {
                 asyn_rs::trace::TraceMask::ERROR,
                 "NDPluginROIStat::processCallbacks: error, number of array dimensions must be 1 or 2\n"
                     .into(),
+            ));
+        }
+        if let Err(e) = posted {
+            result.trace.push((
+                asyn_rs::trace::TraceMask::ERROR,
+                format!("NDPluginROIStat::processCallbacks: error, {e}\n"),
             ));
         }
         result

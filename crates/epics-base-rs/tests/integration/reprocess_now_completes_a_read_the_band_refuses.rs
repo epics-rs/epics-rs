@@ -14,7 +14,7 @@ use epics_base_rs::runtime::task::{
 };
 use epics_base_rs::server::database::{DeviceDone, DeviceDoneSource, PvDatabase};
 use epics_base_rs::server::device_support::{
-    DeviceReadOutcome, DeviceSupport, DeviceUdf, ReadStart,
+    DeviceReadOutcome, DeviceSlot, DeviceSupport, DeviceUdf, ReadStart,
 };
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::ai::AiRecord;
@@ -127,7 +127,7 @@ async fn queued_read() -> (PvDatabase, DeviceDone, Arc<Mutex<Vec<String>>>, Full
         let rec = db.get_record("AI").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "Queues".into();
-        inst.device = Some(Box::new(Queues {
+        inst.device = DeviceSlot::Here(Box::new(Queues {
             pending: Arc::clone(&pending),
             reads: Arc::clone(&reads),
         }));

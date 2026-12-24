@@ -5,6 +5,7 @@
 mod a_background_write_moves_nord;
 mod a_failed_siol_read_keeps_the_channels_before_it;
 mod a_json_siml_does_not_seed_simm;
+mod a_long_string_link_joins_by_the_loaded_ftvl;
 mod a_nomod_inp_put_detaches_the_dset;
 mod a_refused_device_link_put_leaves_io_intr;
 mod a_remote_siml_is_a_ca_link;

@@ -1933,10 +1933,11 @@ fn dbpr_choice_text(
 /// never mentioned has no text on either side of that line and prints its
 /// type — `CONSTANT` for every soft device support — with nothing after it.
 ///
-/// `ioc_is_running` is this port's twin of "the text has been consumed".
-/// `dbpr` is the only reader that can observe a link before that point:
-/// `dbgf` and its siblings refuse to run pre-`iocInit`, and no CA or PVA
-/// client can be connected yet — which is why [`crate::server::record::RecordInstance::resolve_field`]
+/// `lock_sets_built` is this port's twin of "the text has been consumed":
+/// `prepareLinks` runs directly before `dbLockInitRecords`
+/// (`iocInit.c:175-178`). `dbpr` is the only reader that can observe a link
+/// before that point: `dbgf` and its siblings refuse to run then, and no CA
+/// or PVA client can be connected yet — which is why [`crate::server::record::RecordInstance::resolve_field`]
 /// renders unconditionally and the raw text is re-read here instead.
 ///
 /// Measured on `bin/linux-x86_64/softIoc` (EPICS 7.0.10), `dbpr X 1`:
@@ -1974,9 +1975,9 @@ fn render_dbpr_link(
     link: Arc<crate::server::record::ParsedLink>,
     raw: &crate::types::PvString,
     rendered: &[u8],
-    running: bool,
+    prepared: bool,
 ) -> Vec<u8> {
-    if !running && !raw.is_empty() {
+    if !prepared && !raw.is_empty() {
         return [b"LINK ", raw.as_bytes()].concat();
     }
     let link = ctx.db().held_view(Arc::unwrap_or_clone(link));
@@ -2151,16 +2152,13 @@ fn dbpr_private_pointers(
         (_, "DSET") if inst.common.dtyp.is_detached() => None,
         (_, "DSET") => match crate::server::record::dev_sup_of(rtype, inst.common.dtyp.as_str()) {
             Some(row) => Some(std::ptr::from_ref(&row.dset) as usize),
-            None => inst.device.as_ref().map(|dev| {
-                std::ptr::from_ref::<dyn crate::server::device_support::DeviceSupport>(&**dev)
-                    .cast::<u8>() as usize
-            }),
+            None => inst.device_address(),
         },
         // `dpvt` of a soft dset, which this port runs in the record:
         // `devAiSoft` writes its own address (`devAiSoft.c:88`), so a set one
         // is the devSup row's dset, and a SoftCallback dset's devPvt prints
         // where it lives.
-        (_, "DPVT") if inst.device.is_none() && inst.common.dtyp.soft().is_some() => {
+        (_, "DPVT") if inst.device.is_empty() && inst.common.dtyp.soft().is_some() => {
             let row = crate::server::record::dev_sup_of(rtype, inst.common.dtyp.as_str())?;
             match &inst.dpvt {
                 // `devEpidSoftCallback` keeps its trigger in `pact`, not `dpvt`.
@@ -2174,11 +2172,8 @@ fn dbpr_private_pointers(
                 }
             }
         }
-        (_, "DPVT") if inst.device.as_ref().is_some_and(|dev| dev.holds_dpvt()) => {
-            inst.device.as_ref().map(|dev| {
-                std::ptr::from_ref::<dyn crate::server::device_support::DeviceSupport>(&**dev)
-                    .cast::<u8>() as usize
-            })
+        (_, "DPVT") if inst.device.here().is_some_and(|dev| dev.holds_dpvt()) => {
+            inst.device_address()
         }
         (_, "LSET") => held.lset,
         (_, "ASP") => held.asp,
@@ -2363,14 +2358,14 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
         }
         drop(inst);
 
-        let running = ctx.db().ioc_is_running();
+        let prepared = ctx.db().lock_sets_built();
         let fields = rows
             .into_iter()
             .map(|(name, text, link)| match link {
                 None => (name, text),
                 // C's `PN_LINK` is set by `add_record`, so it is never seen
                 // before `iocInit`.
-                Some((_, _, LinkShape::Pn)) if running => {
+                Some((_, _, LinkShape::Pn)) if prepared => {
                     (name, [&b"PN_LINK "[..], &text].concat())
                 }
                 Some((_, Some(link), LinkShape::Unadded)) => {
@@ -2378,7 +2373,7 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
                     (name, [link_type.as_bytes(), b" ", &text].concat())
                 }
                 Some((raw, Some(link), _)) => {
-                    let text = render_dbpr_link(ctx, link, &raw, &text, running);
+                    let text = render_dbpr_link(ctx, link, &raw, &text, prepared);
                     (name, text)
                 }
                 Some((_, None, _)) => (name, text),
@@ -2685,15 +2680,15 @@ fn dbtgf_option_lines(
 /// The `<cmd> only works after iocInit` gate five commands share —
 /// `dbgf` (`dbTest.c:366-368`), `dbpf` (`:408-410`), `dbtr` (`:476-478`),
 /// `dbtgf` (`:520-522`) and `dbtpf` (`:621-623`). C tests
-/// `addr.precord->lset == NULL`, the field `iocInit` fills; the port's
-/// twin is the database's own init phase.
+/// `addr.precord->lset == NULL`, which `iocInit` fills before the first
+/// `init_record`, so a device's init may run them.
 ///
 /// `dbpr` deliberately has NO such gate in C and must not gain one here:
 /// measured on `softIoc` R7.0.10-146, `dbpr "R:SRC"` before `iocInit`
 /// prints the record's fields, while `dbgf` and `dbpf` on the same name in
 /// the same session print the refusal.
 fn dbt_requires_ioc_init(ctx: &CommandContext, cmd: &str) -> bool {
-    if ctx.db().ioc_is_running() {
+    if ctx.db().lock_sets_built() {
         return true;
     }
     ctx.println(&format!("{cmd} only works after iocInit"));
@@ -12622,6 +12617,41 @@ record(ai, "ACB") { field(DTYP, "Async Soft Channel") field(INP, "SRC") }"#,
             "{put:?}"
         );
         assert_eq!(rec.read().common.text.inp(), "@st1");
+    }
+
+    /// A device out for its init when the new dset is prepared says nothing
+    /// about the DTYP it serves: once it is back the put prepares again.
+    #[test]
+    fn a_device_link_put_prepared_while_the_device_was_out_is_prepared_again() {
+        use crate::server::builtin_devices::DbStateDeviceSupport;
+        use crate::server::device_support::{DeviceSlot, LentTo};
+
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            r#"record(bi, "DS") { field(DTYP, "Db State") field(INP, "@st1") }"#,
+        )
+        .expect("db must load");
+        ctx.block_on(db.ioc_init());
+        let rec = db.get_record("DS").unwrap();
+        let text = crate::types::EpicsValue::String("@st2".into());
+        let mut link = crate::server::record::PreparedCommonLink::for_put("INP", &text).unwrap();
+
+        let here = Box::new(DbStateDeviceSupport::new("@st1", ""));
+        rec.write().device = DeviceSlot::Here(here);
+        let dev = rec.write().device.lend(LentTo::Init).unwrap();
+        link.ask_add_record(&db, &rec);
+        assert!(!link.device_moved(&rec.read()));
+        let put = rec.write().gate_device_link_put(&mut link);
+        assert!(
+            matches!(put, Err(crate::error::CaError::SpecialRefused { .. })),
+            "{put:?}"
+        );
+
+        rec.write().device.give_back(dev);
+        assert!(link.device_moved(&rec.read()));
+        link.ask_add_record(&db, &rec);
+        assert!(!link.device_moved(&rec.read()));
     }
 
     /// `dbpr <rec> 4`'s `DSET` row on one record of every `softIoc.dbd`

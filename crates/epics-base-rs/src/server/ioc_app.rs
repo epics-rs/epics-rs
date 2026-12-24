@@ -3857,6 +3857,7 @@ impl crate::runtime::background::CallbackBody for IoIntrPass {
 mod io_intr_scan_add_tests {
     use super::setup_io_intr;
     use crate::server::database::PvDatabase;
+    use crate::server::device_support::DeviceSlot;
     use crate::server::record::ScanType;
     use crate::server::records::ai::AiRecord;
     use std::sync::Arc;
@@ -3927,7 +3928,7 @@ mod io_intr_scan_add_tests {
             let rec = db.get_record("NOINTR").unwrap();
             let mut inst = rec.write();
             inst.common.scan = ScanType::IoIntr;
-            inst.device = Some(Box::new(NoIntrDevice));
+            inst.device = DeviceSlot::Here(Box::new(NoIntrDevice));
         }
         db.update_scan_index(b"NOINTR", ScanType::Passive, ScanType::IoIntr, 0, 0);
 
@@ -3943,7 +3944,7 @@ mod io_intr_scan_add_tests {
                 "device support with no interrupt source must demote SCAN to Passive"
             );
             assert!(
-                inst.device.is_some(),
+                inst.device.here().is_some(),
                 "the demotion must not drop the record's device support"
             );
         }
@@ -4007,7 +4008,7 @@ mod io_intr_scan_add_tests {
             let mut inst = rec.write();
             inst.common.dtyp = "Refusing".into();
             inst.common.scan = scan;
-            inst.device = Some(Box::new(Refusing {
+            inst.device = crate::server::device_support::DeviceSlot::Here(Box::new(Refusing {
                 independent,
                 pulses: Some(pulses),
                 reads: reads.clone(),
@@ -4123,7 +4124,7 @@ mod io_intr_scan_add_tests {
         let rec = db.get_record("CB").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "Callback".into();
-        inst.device = Some(Box::new(callback_dev::CallbackDev {
+        inst.device = DeviceSlot::Here(Box::new(callback_dev::CallbackDev {
             seen: seen.clone(),
             pulses,
             posts: Vec::new(),
@@ -4408,7 +4409,7 @@ mod io_intr_scan_add_tests {
             let rec = db.get_record("SP").unwrap();
             let mut inst = rec.write();
             inst.common.dtyp = "InlineStatus".into();
-            inst.device = Some(Box::new(inline_status_dev::InlineStatusDev {
+            inst.device = DeviceSlot::Here(Box::new(inline_status_dev::InlineStatusDev {
                 handle: db.async_handle(),
                 statuses: vec![7, 9],
                 lends,
@@ -4864,6 +4865,7 @@ mod io_intr_pump_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::device_support::DeviceSlot;
     use source_guard::{Comments, production};
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5387,7 +5389,7 @@ mod tests {
             let mut inst = rec.write();
             // Non-soft DTYP so the read stage is eligible to run.
             inst.common.dtyp = "TestReadback".into();
-            inst.device = Some(Box::new(ReadbackDev {
+            inst.device = DeviceSlot::Here(Box::new(ReadbackDev {
                 writes: writes.clone(),
                 readback_val: 0,
             }));

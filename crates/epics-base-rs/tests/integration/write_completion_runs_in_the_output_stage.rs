@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::{DeviceDone, DeviceDoneSource, PvDatabase};
-use epics_base_rs::server::device_support::{DeviceSupport, WriteStart};
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport, WriteStart};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::bo::BoRecord;
@@ -77,7 +77,7 @@ async fn trigger_bo(osv: i16, ivoa: i16) -> (PvDatabase, Trigger) {
             .unwrap();
         inst.common.udf = 0;
         inst.common.dtyp = "Trigger".into();
-        inst.device = Some(Box::new(dev.clone()));
+        inst.device = DeviceSlot::Here(Box::new(dev.clone()));
     }
     (db, dev)
 }

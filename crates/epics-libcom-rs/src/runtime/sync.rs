@@ -1542,7 +1542,14 @@ impl EventWaiter<'_> {
     ///
     /// The announcement is re-made before every poll, so a signaller that
     /// misses it is a signaller whose work the poll that follows sees.
-    pub fn wait_until(&self, mut ready: impl FnMut() -> bool) {
+    pub fn wait_until(&self, ready: impl FnMut() -> bool) {
+        self.wait_until_claimed(ready);
+    }
+
+    /// [`wait_until`](Self::wait_until), answering whether a signal claimed
+    /// this waiter after its last announcement. That claim woke nobody: the
+    /// poll was already letting the waiter go.
+    pub(crate) fn wait_until_claimed(&self, mut ready: impl FnMut() -> bool) -> bool {
         use std::sync::atomic::Ordering;
         loop {
             self.event.state.store(EVENT_SLEEPING, Ordering::SeqCst);
@@ -1551,7 +1558,7 @@ impl EventWaiter<'_> {
             }
             self.sleeper.sleep();
         }
-        self.event.state.store(EVENT_AWAKE, Ordering::SeqCst);
+        self.event.state.swap(EVENT_AWAKE, Ordering::SeqCst) == EVENT_CLAIMED
     }
 
     /// [`wait_until`](Self::wait_until) with a deadline. `true` when `ready`
@@ -2118,6 +2125,27 @@ mod tests {
             polls > 1
         });
         assert_eq!(polls, 2, "the forced wake did not release the park");
+    }
+
+    /// A claim made under the poll that ends the wait woke nobody; one that
+    /// ended a sleep did, and [`Event::wake`] claims nothing.
+    #[test]
+    fn a_wait_answers_for_a_claim_after_its_last_announcement_only() {
+        let event = Event::new();
+        let waiter = event.waiter();
+        assert!(!waiter.wait_until_claimed(|| true));
+        assert!(waiter.wait_until_claimed(|| event.signal() == Signalled::Claimed));
+        let mut polls = 0usize;
+        assert!(!waiter.wait_until_claimed(|| {
+            polls += 1;
+            polls > 1 || event.signal() != Signalled::Claimed
+        }));
+        assert!(!waiter.wait_until_claimed(|| {
+            event.wake();
+            true
+        }));
+        // Leave no token behind for whatever runs next on this thread.
+        std::thread::park_timeout(std::time::Duration::ZERO);
     }
 
     /// A starter that panics before its prologue ends drops the signal while

@@ -2296,6 +2296,43 @@ fn a_load_the_port_refused_is_no_last_target_behind_a_stop() {
     assert_eq!(axis.target(), [5.0; 4]);
 }
 
+/// Nobody stopped the axis: it goes back to DOL's value, as in C.
+#[test]
+fn a_dval_put_that_ends_on_a_limit_switch_gives_way_to_dol() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.put("DVAL", EpicsValue::Double(8.0));
+    assert_eq!(axis.pass(), [Move(8.0)]);
+    assert_eq!(axis.moving(6.0), []);
+    assert_eq!(axis.report(7.0, false, true), []);
+    assert_eq!(axis.report(7.0, false, true), [Move(5.0)]);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
+
+#[test]
+fn a_stop_that_ends_on_a_limit_switch_keeps_dols_value() {
+    for refused_put in [None, Some(false), Some(true)] {
+        let mut axis = Axis::led_to_five();
+        let put = |axis: &mut Axis, behind_limit| {
+            if refused_put == Some(behind_limit) {
+                axis.put("DVAL", EpicsValue::Double(200.0));
+                assert_eq!(axis.pass(), []);
+            }
+        };
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        put(&mut axis, false);
+        assert_eq!(axis.report(3.0, false, true), []);
+        put(&mut axis, true);
+        for _ in 0..3 {
+            assert_eq!(axis.report(3.0, false, true), [], "{refused_put:?}");
+            assert_eq!(axis.pass(), [], "{refused_put:?}");
+        }
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+    }
+}
+
 #[test]
 fn a_value_dol_gave_before_the_loop_was_opened_is_new_again() {
     for closed_before in [false, true] {

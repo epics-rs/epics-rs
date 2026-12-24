@@ -379,6 +379,8 @@ impl MotorRecord {
         self.stat.mip = MipFlags::empty();
         self.mark(m::MIP);
         self.end_short(End::LimitSwitch);
+        // From the limit switch the axis goes back to DOL's value, as in C.
+        self.internal.dol = None;
         self.internal.pp = 1;
         self.internal.backlash_pending = false;
         self.internal.queued_motion = None;

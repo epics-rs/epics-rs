@@ -128,6 +128,46 @@ fn back(p: CPtr<'_>, n: usize) -> CPtr<'_> {
     CPtr::at_offset(p.base(), p.offset() - n)
 }
 
+/// The name in the `$` token at `p`, after the mark of a quoted one.
+fn reference_name(p: CPtr<'_>) -> CPtr<'_> {
+    let name = p.plus(1);
+    if name.peek() == b'"' {
+        name.plus(1)
+    } else {
+        name
+    }
+}
+
+/// A `$` reference whose value is being compiled, and the one whose value
+/// it stands in.
+struct Reference<'a> {
+    name: &'a [u8],
+    within: Option<&'a Reference<'a>>,
+}
+
+impl<'a> Reference<'a> {
+    fn new(p: CPtr<'a>, within: Option<&'a Reference<'a>>) -> Self {
+        let name = reference_name(p).cstr();
+        // One digit is the whole name of a parameter.
+        let len = match name {
+            [b'0'..=b'9', ..] => 1,
+            _ => name.len(),
+        };
+        Self {
+            name: &name[..len],
+            within,
+        }
+    }
+
+    fn chain<'s>(first: Option<&'s Reference<'s>>) -> impl Iterator<Item = &'s Reference<'s>> {
+        std::iter::successors(first, |r| r.within)
+    }
+
+    fn refers_to_itself(&self) -> bool {
+        Self::chain(self.within).any(|r| r.name == self.name)
+    }
+}
+
 impl Protocol {
     /// `Protocol(const char* filename)`: the global settings.
     fn new_global(filename: &[u8]) -> Self {
@@ -427,12 +467,8 @@ impl Protocol {
             varname.cstr(),
             b"\n"
         );
-        let mut varname = varname.plus(1);
-        let mut quoted = false;
-        if varname.peek() == b'"' {
-            varname.advance(1);
-            quoted = true;
-        }
+        let quoted = varname.plus(1).peek() == b'"';
+        let varname = reference_name(varname);
         let linenr = varname.line_number();
         let d = varname.peek();
         if d.is_ascii_digit() {
@@ -600,7 +636,7 @@ impl Protocol {
         client: Option<&mut (dyn Client + 'c)>,
         quoted: u8,
     ) -> bool {
-        self.compile_string_at(buffer, source, format_type, client, quoted, 0)
+        self.compile_string_at(buffer, source, format_type, client, quoted, None)
     }
 
     fn compile_string_at<'c>(
@@ -610,7 +646,7 @@ impl Protocol {
         format_type: FormatType,
         mut client: Option<&mut (dyn Client + 'c)>,
         quoted: u8,
-        recursion_depth: i32,
+        within: Option<&Reference<'_>>,
     ) -> bool {
         let mut quoted = quoted;
         let mut escaped = false;
@@ -629,7 +665,7 @@ impl Protocol {
                 "\" formatType={} quoted={} recursionDepth={}\n",
                 format_type.to_str(),
                 quoted,
-                recursion_depth
+                Reference::chain(within).count()
             )
         );
 
@@ -657,7 +693,7 @@ impl Protocol {
                 // compile all formats in this line
                 // We do this here after all variables in this line
                 // have been replaced and after string has been coded.
-                if recursion_depth == 0 && format_type != FormatType::NoFormat {
+                if within.is_none() && format_type != FormatType::NoFormat {
                     let mut nformats = 0;
                     while formatpos < buffer.length() && buffer.get(formatpos as isize) != 0 {
                         let c = buffer.get(formatpos as isize);
@@ -840,6 +876,15 @@ impl Protocol {
             match c0 {
                 b'$' => {
                     // parameter or variable
+                    let reference = Reference::new(*source, within);
+                    if reference.refers_to_itself() {
+                        stream_error_at(
+                            reference_name(*source).line_number(),
+                            self.filename.bytes(),
+                            &cmsg!(b"The value of $", reference.name, b" refers to itself\n"),
+                        );
+                        return false;
+                    }
                     let mut value = StreamBuffer::new();
                     if !self.replace_variable(&mut value, *source) {
                         return false;
@@ -853,7 +898,7 @@ impl Protocol {
                         format_type,
                         client.as_deref_mut(),
                         0,
-                        recursion_depth + 1,
+                        Some(&reference),
                     ) {
                         return false;
                     }

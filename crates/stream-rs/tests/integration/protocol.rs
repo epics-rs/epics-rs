@@ -7,6 +7,7 @@ use std::io::Write;
 
 use stream_rs::converter::ESC;
 use stream_rs::core::{IGNORE_EXTRA_INPUT, commands};
+use stream_rs::error::{capture_stderr, take_captured};
 use stream_rs::protocol::{codes, print_string};
 
 fn proto_file(text: &str) -> (tempfile::TempDir, String) {
@@ -18,6 +19,22 @@ fn proto_file(text: &str) -> (tempfile::TempDir, String) {
         .unwrap();
     let path = path.to_str().unwrap().to_string();
     (dir, path)
+}
+
+/// The bytes of the protocol's one `out`, without their escapes.
+fn sent(core: &common::Core) -> String {
+    let code = core.lock().commands.borrow().clone();
+    let mut code = code.bytes().iter();
+    assert_eq!(code.next(), Some(&commands::OUT));
+    let mut sent = Vec::new();
+    while let Some(&c) = code.next() {
+        match c {
+            codes::EOS => break,
+            ESC => sent.push(*code.next().unwrap()),
+            c => sent.push(c),
+        }
+    }
+    String::from_utf8(sent).unwrap()
 }
 
 #[test]
@@ -89,4 +106,36 @@ fn a_record_reads_the_protocol_variables() {
     let c = core.lock();
     assert_eq!(c.in_terminator.borrow().bytes(), b"\r\n");
     assert_eq!(c.out_terminator.borrow().bytes(), b"\r\n");
+}
+
+#[test]
+fn a_reference_in_its_own_value_is_refused() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    common::setup();
+    let (_dir, path) = proto_file(
+        "y = $1;\n\
+         p { out $1; }\n\
+         twice { out $1 $1; }\n\
+         h { out $@init; @init { cr $@init; } }\n",
+    );
+    for (protocol, name) in [
+        ("p($1)", "1"),
+        ("p($2,$3,$1)", "1"),
+        ("p($y)", "1"),
+        ("h", "@init"),
+    ] {
+        capture_stderr();
+        let (_core, ok) = common::load(&path, protocol, "rec", &[]);
+        let said = String::from_utf8(take_captured()).unwrap();
+        assert!(!ok, "{protocol}");
+        let want = format!("The value of ${name} refers to itself\n");
+        assert!(said.contains(&want), "{protocol}: {said}");
+    }
+    for (protocol, bytes) in [("p($2,$3,65)", "A"), ("twice($2,65)", "AA")] {
+        let (core, ok) = common::load(&path, protocol, "rec", &[]);
+        assert!(ok, "{protocol}");
+        assert_eq!(sent(&core), bytes, "{protocol}");
+    }
 }

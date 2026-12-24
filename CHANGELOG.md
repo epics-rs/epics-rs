@@ -69,6 +69,7 @@ Puts
 - CA client programs: digits put as text, such as "5", to an ENUM PV without state strings (an mbbo with values alone, a waveform of ENUM) go out as text, which a C IOC refuses; 5 was stored. Put the number, as caput-rs does.
 - CA gateway: a plain put that the IOC refuses, such as a word to a numeric PV, is a line in the gateway's log and no error at the client, as with the C gateway. Use `caput -c` where the client has to know.
 - PVs a program serves without a record keep their type on every put, and refuse a value that does not convert. Programs that changed the type with a put call `PvDatabase::reopen_simple_pv`.
+- An array of CHAR that a local or CA link writes to a STRING field or channel stores one number per element, as in C: "AB" becomes "65" and "66", where the text was stored. To send text, name the target with `$`, as in `REMOTE.VAL$`.
 - asyn record, `asynOctetCmdResponse` and `asynOctetWriteRead`: in a text sent to the device or a terminator, an unknown escape such as `\q`, or a backslash at the end of the text, loses its backslash, as in C. Write `\\` for a backslash the device needs.
 
 QSRV groups
@@ -94,6 +95,8 @@ Command lines
 - Database: `CommonText`'s `flnk`, `inp`, `out`, `tsel` and `sdis` are methods and only read, and `RecordInstance::install_link_cache` is removed: change a link with a put to its field. `DbLink::new` takes the field's `LinkFieldType`.
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
 - Database: `ProcessCompletion::Async` holds a `PutCallback`, awaited as the receiver was; `DeferredNotify` and `DeferredNotifyPut` hold `notify` in place of `completion`. `PvDatabase::cancel_unanswerable_notify` is removed: dropping the `PutCallback` cancels the put, also one from `put_record_field_from_ca` that waits in a record's queue. A caller that does not wait uses `put_record_field_from_ca_no_notify`.
+- Database: `ProcessAction` gains `WriteDbLinkCallback`. `CaLinkGet::string` returns a `LinkString`, the text with the alarm and time of its update, and `LinkEventStore::note_string` takes one.
+- Records: the `calc` and `ocal` of `CalcRecord`, `CalcoutRecord`, `ScalcoutRecord` and `AcalcoutRecord`, `SwaitRecord::calc` and `TransformRecord::calcs` are a `PvString`, not a `String`.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
@@ -173,6 +176,7 @@ Command lines
 - PVA client with TLS required: pvxs servers are found by UDP search.
 - PVA TLS: a renewed certificate may follow the expired one in a PEM keychain. It takes the place of an expired one if it is valid now, is made for the same use, and comes from a root CA in the file or from the same issuer; the server fell back to plaintext.
 - QSRV: a put of an enum index above 65535 is refused, not cut to another state. A put of the alarm alone processes the record and leaves VAL as it is.
+- QSRV: of two clients that put to one record with `process=true`, each processes its own value; one could be processed twice and the other never.
 - QSRV: a get, monitor or put of a group whose members allow it is no longer refused because `DEFAULT` does not.
 - QSRV: a tag or a group file that adds only `+trigger` or `+putorder` to a member defined elsewhere takes effect; it was ignored, and puts to that member were refused. A group with a value of the wrong type is served without that value, which a message names; the whole group was missing.
 - QSRV: `*` in a `+trigger` list, as in `"*,b"`, stands for every field; it was looked up as a field's name.
@@ -190,6 +194,17 @@ Command lines
 - Database: a `CP` link whose source changes faster than its record, with the records behind it, can process is served, and does not hold up the IOC's other link puts; 0.38.2 hardly served it.
 - Database: a record that panics while a CA link processes it, in a user subroutine or its device support, no longer ends all CA links of the IOC.
 - Database: a CA link refuses a 64-bit or unsigned value that the target's CA type cannot hold; 2147483648 was stored as -2147483648 in a LONG.
+- Database: a record that reads a CA or PVA link takes value, alarm and time of one update; an update in between gave the old value the new alarm or time.
+- Database: a text of 40 characters or more goes through a CA link to a STRING field as its first 39, as in C; it was not sent, and no alarm said so.
+- Database: lso and printf put their text, not the code of its first character, to a state or calc link: "0" set a state to true.
+- Database: of two puts to one `CP` link field at the same time, the record follows the link that is stored; it could go on with the other one.
+- Database: a link to another IOC written with `.VAL` is searched with it, as in C, so a server or gateway that knows only `X.VAL` is found.
+- Database: two links that are changed at the same time to point at each other, written as an array of characters (`caput -S X.INP$`) or of one string, no longer stop both records for good.
+- Database: an array of texts written by a link or through QSRV to a menu or `DTYP` field selects the choice its first text names; it was refused, or taken for a state of the bo or mbbo. Texts beyond the end of an array field no longer refuse the put.
+- Database: an empty array put to a `$` name does what it does to the field: an aSub or waveform array of STRING becomes empty, and a plain string such as `DESC$` keeps its text and raises LINK/INVALID.
+- Database: a monitor with `{"sync":{"first":"red"}}` opened while the state is set gets its first update, as in C.
+- Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
+- Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
 - scalcout: `INAA`..`INLL` read a CHAR or UCHAR waveform of more than one element as text also when it holds one character: "h" over a CA link gave "104", and over a DB link a UCHAR gave nothing. One of NELM 1 still reads as its number, as in C.
@@ -245,6 +260,17 @@ Command lines
 - waveform, aai, aao and subArray of `FTVL` ENUM, and aSub's ENUM arrays, refuse every text, as C does: a word was stored as 0, and digits, which were taken, are refused too, so a stringout that writes "2" to one gets a LINK alarm. `caput` and `dbpf` send numbers and still work.
 - An array of texts with a NaN or infinity, put to a ULONG field, stores the others and leaves that element as it was (0 where a link sends the array to another IOC); it stored none and reported success.
 - mbboDirect sends VAL as an unsigned number, and busy sends `IVOV` under INVALID.
+- printf: a large width or precision in `FMT` no longer blocks the IOC, takes gigabytes or, as `%.70000f`, ends the record's processing; `%#08x` of 15 is `0x00000f`, not `000000xf`.
+- calc expressions: a large width or precision in `PRINTF` no longer hangs or ends the IOC. `NINT` and `INT` of a text such as `v=12.7` give 13, as in C. `READ` and `$R` take the bytes a text is short of as 0, so `05 00` from a device is 5; it gave INVALID.
+- `CALC`, `OCAL`, `CLCx` and `CMTx` keep bytes that are not UTF-8, such as a Latin-1 `°`.
+- scalcout, acalcout, transform, sseq and throttle show whether a PVA or calc link is connected; a PVA link showed `Ext PV NC` for good, so acalcout never read one in `INAA`..`INLL`, nor throttle one in `SINP`.
+- sseq: a step whose CA or JSON link was up and is lost is tried: under `Wait` it ends the sequence, else, as for a lost `DOL`, it raises LINK/INVALID and the sequence goes on. It was left out in silence. A link that never connected is still left out.
+- sseq: an ABORT also drops a processing that waits, so the sequence does not start again. The put of a `Wait` step can no longer be overtaken by a later step's with more than one callback thread.
+- acalcout: a PVA or calc array link that is down raises LINK/INVALID. A CA link to a PV whose name begins with `{` stays a CA link while it is down, so the calculation goes on with the array it had. `AA`..`LL` take an array of unsigned bytes from a program.
+- aSub: `A`..`U` and `VALA`..`VALU` give every reader (CA, PVA, links, the subroutine) their first `NEx` and `NEVx` elements: an emptied input reads as empty, and a `VALx` of one element stays an array. An empty array put to a channel of one element empties it; it kept the old value.
+- compress with N to 1 Median, and the median of the areaDetector bad pixel plugin, take NaN values; one stopped the record or the plugin.
+- waveform, aai and aao of `FTVL` UCHAR post under `MPST` and `APST` On Change and set `HASH`.
+- The timestamp record shows the time its cycle was stamped with, from an event, `TSEL` or the device, and Soft Timestamp, the time-of-day devices of std and a stream's own `%(TIME)` follow `TSEL`; they took the current time. A time after 2106 from another IOC no longer ends the record's processing.
 - table and motor post every field a put derives, the speeds included; table derives nothing while it is active.
 - Only the enum field of a record has state strings.
 - Record types of your own that name their `CycleHooks` and wait with `ReprocessAfter` read their inputs once, before the wait: add `CycleHooks::DEVICE_INPUTS` to read them again after it, as 0.38.2 did. A type without `cycle_hooks` reads them as before.

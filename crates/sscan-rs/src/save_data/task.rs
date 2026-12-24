@@ -1895,6 +1895,7 @@ impl Task {
                 self.ahead.push_back(msg);
             }
             match self.ahead[at] {
+                Msg::Data(d) | Msg::Steps(d, _) if self.is_old(&d) => _ = self.ahead.remove(at),
                 Msg::Data(d) if d.breaks > self.chans[d.scan].told => self.work_out(at, d),
                 _ => at += 1,
             }
@@ -1981,8 +1982,8 @@ impl Task {
     /// record is lost before it tells.
     fn in_this_run(&self, outer: usize, inner: usize) -> Option<bool> {
         let ends = self.ahead.iter().any(|msg| match msg {
-            Msg::Data(d) => d.scan == inner && d.val == 1 && !self.is_old(d),
-            Msg::Steps(d, steps) => d.scan == inner && steps.contains(&1) && !self.is_old(d),
+            Msg::Data(d) => d.scan == inner && d.val == 1,
+            Msg::Steps(d, steps) => d.scan == inner && steps.contains(&1),
             _ => false,
         });
         if !ends {
@@ -5021,6 +5022,33 @@ mod tests {
                 t.finish(1, 3.0);
                 t.finish(0, 4.0);
             }
+        })
+        .await;
+    }
+
+    /// A telling from before the last break is not asked about: `.DATA` may be
+    /// the one channel of its record that is not back yet.
+    #[epics_base_rs::epics_test]
+    async fn an_old_telling_is_not_asked_about() {
+        on_task_thread(|t| {
+            let [data, hand_shake] = ["D", "H0"].map(|name| {
+                let chan: Chan = Arc::new(Lined {
+                    chan: t.ca.search(name).expect("served here"),
+                    line: Arc::new(Mutex::new(Line::Down)),
+                    breaks: Default::default(),
+                    unsettled: Default::default(),
+                    puts: Default::default(),
+                });
+                Some(chan)
+            });
+            (t.chans[1].data, t.chans[1].hand_shake) = (data, hand_shake);
+            let stamp = t.chans[1].run + Duration::from_secs(1);
+            t.tells(1, stamp, 0, 1);
+            t.tells(0, stamp, 0, 1);
+            t.chans[1].breaks.fetch_add(1, Ordering::Relaxed);
+            t.ahead.extend(std::iter::from_fn(|| t.rx.try_recv().ok()));
+            t.hear_the_lost();
+            assert!(matches!(t.ahead.make_contiguous(), [Msg::Steps(d, [0])] if d.scan == 0));
         })
         .await;
     }

@@ -518,8 +518,11 @@ fn a_wait_ends_with_its_circuit_and_the_next_put_goes_to_the_new_one() {
         let before = puts.waiting();
         {
             let mut served = circuit.server.monitored("P").await;
-            let lost = puts.last(before, &done, || served.close());
-            assert_eq!(lost, PvStat::Disconn);
+            puts.still_waiting(before, &done);
+            // Puts may go on before the loss is told: Windows' `shutdown`
+            // empties the closing peer's buffer.
+            served.close();
+            assert_eq!(done.recv_timeout(FACT_BUDGET), Ok(PvStat::Disconn));
         }
         drop(stall);
         for connect in [false, true] {

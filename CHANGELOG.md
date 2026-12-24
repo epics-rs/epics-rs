@@ -81,6 +81,11 @@ QSRV groups
 - A group that several records or files define is put together key by key, and the last value of a key wins, files after records, as with pvxs; the first definition of a member won. Look for members defined twice.
 - An `any` member on `VAL` of an lsi, lso or printf is a string; it was an array of bytes. Change clients that decode the bytes.
 
+areaDetector
+
+- HDF5 plugin: `RunTime` is the time from a file's open to its close, and `IOSpeed` the Mbit/s over that time, set at the close of every file, as in C. They were the sum of the write times and MB/s, with `StorePerform` only. The speed columns of the file's `timestamp` table are Mbit/s as well, where they were bytes/s. Change scripts that read them.
+- A file that a PV names (HDF5 layout, NeXus template, positions, bad pixels, a TIFF to read) must be a regular file, of 1 GiB at most unless it is a TIFF. Where a named pipe delivered it, write it to a file first.
+
 Command lines
 
 - procserv-rs reads its options as C procServ does: they end at the first word that is none, or at `--`; an unknown one is refused, where it became the child's command; without `-P` or `--unixpath` the first word is the endpoint. Start each unit file's command line by hand once.
@@ -106,6 +111,7 @@ Command lines
 - Database: `connected` is a method of the trait `ClientChannel`, not of `dyn ClientChannel`: import the trait to call it.
 - Records: the `calc` and `ocal` of `CalcRecord`, `CalcoutRecord`, `ScalcoutRecord` and `AcalcoutRecord`, `SwaitRecord::calc` and `TransformRecord::calcs` are a `PvString`, not a `String`.
 - Database: `ProcessAction` also gains `DbPutFields`.
+- Database: `ProcessAction::WriteDbLinkOrReturn` has no `pact` and `ReturnPact` is gone: a refused write always ends the cycle.
 - Database: `ioc_app::take_group_load_requests` returns `GroupFile`s, each the request with its opened file; `GroupFile::read` gives the text.
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
@@ -136,6 +142,8 @@ Command lines
 - std: `EpidFastPvt` gains `held` and `held_for`.
 - scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
+- ad-core: `ADError` gains `OutOfMemory`.
+- ad-plugins: `Hdf5Writer::flush_swmr` returns an `ADResult`, and the fields `total_runtime` and `total_bytes` are removed.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
 - mqtt: `MqttConfig::parse_broker_url` returns a `MqttResult`, and `MqttError` gains `InvalidBrokerUrl`.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
@@ -229,6 +237,11 @@ Command lines
 - seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
+- optics: a table record whose motors are on another IOC checks their limits also at the first move after a start or an outage; it moved past them.
+- optics: a table takes commands again after a motor refused to take its own speed back; it ignored every one until a restart, and a put-callback never ended. The alarm stays, a message names the links, and the next move that can puts the speed back.
+- optics: a table moves a motor whose speed cannot be read at the speed the motor has, with a message that names the link; it wrote 0 into the speeds of that motor and of those after it and left it there.
+- optics: a table whose motors were moved by hand to `AY` = 90 reads back numbers; it read NaN for some of them.
+- sscan: a put-callback on a scanparm record ends also when the last of its links refuses the value; it waited for good.
 - CA gateway: puts accepted before a stop reach the upstream and the put log, and `--putlog-all` logs refused puts too, as DENIED. A slow name service or a reload no longer holds clients.
 - CA gateway: a flood of searches for unknown names no longer grows it without limit (18 GB in a minute); at most 32,768 lookups, 32,768 missed names and 100,000 names no client uses are kept, and a search past that is answered when it is asked again.
 - CA gateway: without the cache, changed units, limits and state strings upstream reach every client. A real of precision 0 and a number without a state name are shown as the IOC shows them.
@@ -293,6 +306,7 @@ Command lines
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
 - Database: `iocInit` no longer hangs for good when a driver or a callback processes a record with links while it runs.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
+- IOC with `callbackParallelThreads` of 3 or more, on RTEMS too: a record's processing, or another callback, requested as one thread of its priority woke for an earlier one, could wait without end beside an idle thread while the others were held up. With one thread per priority, the default, or with two it does not happen; 0.38.2 has the fault.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
@@ -306,12 +320,24 @@ Command lines
 - iocsh: `epicsEnvSet` with an empty name, or one with `=`, prints an error as in C and the script goes on; it ended the IOC. `iocshRun` uses its macros. ^C and ^\ while `system` runs a command end that command and not the IOC. On Windows, quotes in the line reach the command: `system 'dir "C:\Program Files"'`.
 - Sequencer programs and `DbChannel`: `get_i16` of a wider integer keeps its low 16 bits, as in C; 70000 and a USHORT of 0x8001 both gave 32767.
 - caputlog-rs and libcom: put log lines keep their order when the log is started anew, and a `scanOnce` request made while the worker stops is no longer lost.
+- libcom on Windows (MSVC), where a panic in a destructor during an unwind ends the process at once: the panic hook waits up to 5 s for errlog to write the lines of both panics; they could be lost. Two such panics on errlog's own thread, in a listener, still are.
 - Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C. `softioc-rs -d=x.db` means what it does in C.
 - procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
 - ad-plugins: SWMR frames go to the dataset their `destination` names.
 - areaDetector: as the IOC ends, the plugins write the frames still queued and the open files are closed; an HDF5 stream file could not be opened. The frames have up to 10 s and the files 20 s more; what is dropped then is printed with the plugin's name and the number of arrays.
 - areaDetector file plugins: a put of Capture, WriteFile, a file name or a count keeps its value when a frame is being written at that moment; the frame set the older value again, so Capture could read 1 with the capture ended. The same holds for SWMRActive and the chunk, layout and flush settings of the HDF5 plugin, and for the error of a WriteFile refused meanwhile. ArrayCounter and NumCaptured go on counting while a captured series is written.
 - areaDetector file plugins: Capture=1 during a Stream capture closes the running file first; the next frames went on into it. A WriteMode put whose close fails takes effect; it read back as Single and no frame was saved.
+- areaDetector file plugins: a put with callback to Capture or `FlushNow` that the plugin refuses ends, and the record shows the value that stands; it stayed at 1 and the client waited for ever.
+- areaDetector drivers: a start or stop that arrives as a run ends takes effect; it was lost, so Acquire stood at 0 with images still coming, or at 1 with the detector at rest.
+- areaDetector: the JPEG decompression of the Codec plugin and ColorConvert keep each dimension's offset, binning and reverse, as in C; BadPixel behind them corrected the wrong pixels of a cut or binned frame, and files and NTNDArray gave offset 0 and binning 1.
+- areaDetector: a size from a PV, a file or a frame that the system has no memory for is an error of that put or frame; it ended the IOC, or the plugin's thread for good.
+- areaDetector: an attribute of an EPICS PV that is disconnected as a file opens keeps its type; HDF5 stored all later values as 32-bit floats, and netCDF refused every frame whose value did not fit a byte.
+- areaDetector: a file name that leads to a device or a pipe is refused; `/dev/zero` filled the memory of the IOC, and a pipe without a writer stopped the port. A bad pixel file with a UTF-8 byte order mark is loaded, as in C.
+- NeXus plugin: a file that cannot be finished at its close, as on a full disk, shows in `WriteStatus` and `WriteMessage`; the status was 0 over a file nothing can open.
+- netCDF plugin: after a frame that could not be written, the image, the times and the attributes of every later frame stand at the same record; the times ran ahead of the images for the rest of the file.
+- HDF5 plugin: attribute values that a flush of a SWMR file could not write go out with the next flush or the close; they were lost.
+- HDF5 plugin: a long capture no longer grows by some 600 bytes a frame; attribute values and performance rows go to the file as they come. The performance rows of a SWMR file wait for its close, as in C.
+- HDF5 plugin: a SWMR capture that runs past the extra dimensions refuses the frame, as a standard file does; it went round and wrote over the first frames.
 - A width or precision above 65535 in `FileTemplate`, a stream protocol, a seq program's printf or the scaler's PV template no longer ends the IOC; one above 2147483647 is an error, as in C.
 
 ### New
@@ -330,6 +356,7 @@ Command lines
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
+- ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - iocsh: `pvxsi`.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.

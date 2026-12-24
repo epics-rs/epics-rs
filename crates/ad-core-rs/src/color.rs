@@ -132,12 +132,12 @@ pub fn mono_to_rgb(pool: &NDArrayPool, src: &NDArray, dst_mode: NDColorMode) -> 
     let x = src.dims[0].size;
     let y = src.dims[1].size;
     let n = x * y;
-    let (Some(dims), Some((_, sc, sy))) = (rgb_dims(dst_mode, x, y), rgb_strides(dst_mode, x, y))
-    else {
+    let Some((_, sc, sy)) = rgb_strides(dst_mode, x, y) else {
         return Err(ADError::UnsupportedConversion(format!(
             "mono_to_rgb: target mode {dst_mode:?} not RGB"
         )));
     };
+    let dims = moved_dims(&src.dims, NDColorMode::Mono, dst_mode);
     let mut arr = output(pool, src, dims, src.data().data_type())?;
     same_type!(src.data(), arr.data_mut(), |v, out| {
         if dst_mode == NDColorMode::RGB1 {
@@ -181,7 +181,7 @@ pub fn rgb_to_mono(pool: &NDArrayPool, src: &NDArray, src_mode: NDColorMode) -> 
     let n = x * y;
     let (_, sc, sy) = rgb_strides(src_mode, x, y).expect("rgb_xy checked the mode");
 
-    let dims = vec![NDDimension::new(x), NDDimension::new(y)];
+    let dims = moved_dims(&src.dims, src_mode, NDColorMode::Mono);
     let mut arr = output(pool, src, dims, src.data().data_type())?;
     same_type!(src.data(), arr.data_mut(), |v, out| {
         if src_mode == NDColorMode::RGB1 {
@@ -249,24 +249,15 @@ pub fn convert_rgb_layout(
     dst_mode: NDColorMode,
 ) -> ADResult<NDArray> {
     let (x, y) = rgb_xy(src, src_mode)?;
-    let (Some(dst_axes), Some(dst_strides)) = (rgb_axes(dst_mode), rgb_strides(dst_mode, x, y))
-    else {
+    let Some(dst_strides) = rgb_strides(dst_mode, x, y) else {
         return Err(ADError::UnsupportedConversion(format!(
             "convert_rgb_layout: target mode {:?} not RGB",
             dst_mode
         )));
     };
-    let src_axes = rgb_axes(src_mode).expect("rgb_xy checked the mode");
     let src_strides = rgb_strides(src_mode, x, y).expect("rgb_xy checked the mode");
-    // C copies the input's dimension records, offset, binning and reverse
-    // included, each axis to its place in the new layout
-    // (NDPluginColorConvert.cpp:372-374, 389-391, 439-441, 460-462, 506-508,
-    // 527-529).
-    let mut out_dims = src.dims.clone();
-    for (&to, &from) in dst_axes.iter().zip(&src_axes) {
-        out_dims[to] = src.dims[from].clone();
-    }
-    let mut arr = output(pool, src, out_dims, src.data().data_type())?;
+    let dims = moved_dims(&src.dims, src_mode, dst_mode);
+    let mut arr = output(pool, src, dims, src.data().data_type())?;
     same_type!(src.data(), arr.data_mut(), |v, out| {
         rgb_layout_rows(v, out, x, y, src_strides, dst_strides)
     });
@@ -329,6 +320,21 @@ pub fn rgb_dims(mode: NDColorMode, x: usize, y: usize) -> Option<Vec<NDDimension
         sizes[axis] = size;
     }
     Some(sizes.into_iter().map(NDDimension::new).collect())
+}
+
+/// The dimensions `src` of an image laid out as `from`, for its pixels laid
+/// out as `to`: x, y and colour take their offset, binning and reverse along;
+/// a colour axis `src` has none of is new. A mode that is not RGB is (x, y).
+pub fn moved_dims(src: &[NDDimension], from: NDColorMode, to: NDColorMode) -> Vec<NDDimension> {
+    let [x, y, colour] = rgb_axes(from)
+        .unwrap_or([0, 1, 2])
+        .map(|axis| src.get(axis).cloned().unwrap_or(NDDimension::new(3)));
+    match to {
+        NDColorMode::RGB1 => vec![colour, x, y],
+        NDColorMode::RGB2 => vec![x, colour, y],
+        NDColorMode::RGB3 => vec![x, y, colour],
+        _ => vec![x, y],
+    }
 }
 
 /// The element strides over (ix, c, iy) of an RGB layout of `x` by `y`

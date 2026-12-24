@@ -8465,7 +8465,7 @@ impl PvDatabase {
                     self.run_process_actions(name, rec, process_actions, visited, &mut Ok(()))
                 {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end);
+                    self.return_from_process(name, rec, cycle_end);
                     return cycle_status.frame_result(guard);
                 }
                 // A record left idle replays a queued notify straight away; one
@@ -8543,7 +8543,7 @@ impl PvDatabase {
                     ControlFlow::Continue(status) => cycle_status.record(status),
                     ControlFlow::Break(e) => {
                         cycle_status.record(Err(e.status));
-                        self.return_from_process(name, rec, e.pact, cycle_end);
+                        self.return_from_process(name, rec, cycle_end);
                         return cycle_status.frame_result(guard);
                     }
                 }
@@ -9448,7 +9448,7 @@ impl PvDatabase {
                 ControlFlow::Continue(status) => cycle_status.record(status),
                 ControlFlow::Break(e) => {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end);
+                    self.return_from_process(name, rec, cycle_end);
                     return ControlFlow::Break(cycle_status.frame_result(guard));
                 }
             }
@@ -10603,9 +10603,10 @@ impl PvDatabase {
         ControlFlow::Continue(status)
     }
 
-    /// A failed [`ProcessAction::WriteDbLinkOrReturn`]: C's `process()` has
-    /// returned, so the cycle ends here; a held PACT is left for nothing to
-    /// release.
+    /// The end of a cycle whose [`ProcessAction::WriteDbLinkOrReturn`] failed.
+    /// C's `process()` returned ahead of `recGblFwdLink`: no forward link runs.
+    /// Deliberate deviation: the put that drove the cycle is answered, where C
+    /// leaves its callback waiting for good.
     ///
     /// [`ProcessAction::WriteDbLinkOrReturn`]: crate::server::record::ProcessAction::WriteDbLinkOrReturn
     #[cold]
@@ -10613,13 +10614,15 @@ impl PvDatabase {
         &self,
         name: &[u8],
         rec: InFrame<'_>,
-        pact: crate::server::record::ReturnPact,
         cycle_end: &mut CycleEndGuard<'_>,
     ) {
-        if pact == crate::server::record::ReturnPact::Held {
-            cycle_end.hold_pact(&rec.read());
-        }
-        self.apply_pact_exit(name, cycle_end.take());
+        let exit = cycle_end.take();
+        let left = {
+            let mut inst = rec.write();
+            inst.common.putf = false;
+            inst.leave_pact().merge(inst.leave_notify())
+        };
+        self.apply_pact_exit(name, exit.merge(left));
     }
 
     #[cold]
@@ -10713,15 +10716,11 @@ impl PvDatabase {
                 ProcessAction::WriteDbLinkByTarget { link_field } => {
                     self.write_db_link_by_target(rec, link_field, visited);
                 }
-                ProcessAction::WriteDbLinkOrReturn {
-                    link_field,
-                    value,
-                    pact,
-                } => {
+                ProcessAction::WriteDbLinkOrReturn { link_field, value } => {
                     let (put, more) =
                         self.write_db_link_action(rec, link_field, value, None, visited, returned);
                     if let Err(status) = put {
-                        returned_from = Some(Returned { status, pact });
+                        returned_from = Some(Returned { status });
                         answers = Answers::default();
                     }
                     answers.push(more);
@@ -14527,13 +14526,12 @@ impl Answers {
 }
 
 /// A failed [`ProcessAction::WriteDbLinkOrReturn`]: the status C's
-/// `process()` returned, and PACT as it left it.
+/// `process()` returned.
 ///
 /// [`ProcessAction::WriteDbLinkOrReturn`]: crate::server::record::ProcessAction::WriteDbLinkOrReturn
 #[derive(Clone, Copy, Debug)]
 struct Returned {
     status: DbStatus,
-    pact: crate::server::record::ReturnPact,
 }
 
 /// [`PvDatabase::fetch_input_link`]'s answer: C `dbGetLink`'s status and what

@@ -226,33 +226,48 @@ fn takes_no_input_from_the_run_of_ioc_run() {
     }));
 }
 
+/// A put of `value` to `field` with the cycle of a failed I/O Intr run owed
+/// and SCAN Passive: the run it starts, written as `written`, ends the pass,
+/// which shows how that one ended.
+async fn begun_after_it(records: &str, field: &str, value: &str, written: &[u8]) {
+    let protocol = "p { event(4); out \"%d%(N.A){a|b}\"; }";
+    let ioc = ioc(protocol, records, true, |_| {}).await;
+    let waits = || ioc.report("REC", WAITS);
+    wait_until("the event's wait", waits);
+    ioc.db_put("N", "A", "9");
+    let band = LowBand::queue().wait();
+    driver(&ioc, event);
+    wait_until("the failed format", || !waits());
+    ioc.db_put("N", "A", "0");
+    ioc.db_put("REC", "SCAN", "Passive");
+    ioc.put("REC", field, value);
+    wait_until("the event's wait", waits);
+    let after = LowBand::queue();
+    drop(band);
+    drop(after.wait());
+    assert_eq!(
+        (ioc.get("REC.PACT"), ioc.get("N")),
+        ("1".into(), "0".into())
+    );
+    driver(&ioc, event);
+    ioc.until("REC.PACT", "0").await;
+    assert_eq!(ioc.get("REC.SEVR"), "0");
+    assert_eq!(counts(&ioc), ("1".into(), "0".into()));
+    assert_eq!(*ioc.writes.lock().unwrap(), [written]);
+}
+
+fn output() -> String {
+    RECORDS
+        .replace("longin, \"REC\"", "longout, \"REC\"")
+        .replace("INP, \"@p.proto", "OUT, \"@p.proto")
+}
+
 #[test]
 fn ends_no_run_started_after_it() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    test_block_on(async {
-        let ioc = ioc("p { event(4); }", RECORDS, false, |_| {}).await;
-        wait_until("the event's wait", || ioc.report("REC", WAITS));
-        let band = LowBand::queue().wait();
-        driver(&ioc, event);
-        wait_until("the end", || !ioc.report("REC", WAITS));
-        ioc.db_put("REC", "SCAN", "Passive");
-        ioc.put("REC", "PROC", "1");
-        let after = LowBand::queue();
-        drop(band);
-        drop(after.wait());
-        assert_eq!(
-            (ioc.get("REC.PACT"), ioc.get("N")),
-            ("1".into(), "1".into())
-        );
-        driver(&ioc, event);
-        ioc.until("REC.PACT", "0").await;
-        assert_eq!(
-            (ioc.get("REC.SEVR"), ioc.get("N")),
-            ("0".into(), "2".into())
-        );
-    });
+    test_block_on(begun_after_it(RECORDS, "PROC", "1", b"0a"));
 }
 
 #[test]
@@ -260,28 +275,26 @@ fn ends_no_output_begun_after_it() {
     if crate::common::ran_in_own_process() {
         return;
     }
+    test_block_on(begun_after_it(&output(), "VAL", "5", b"5a"));
+}
+
+#[test]
+fn starts_no_run_of_its_own() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
     test_block_on(async {
-        let records = RECORDS
-            .replace("longin, \"REC\"", "longout, \"REC\"")
-            .replace("INP, \"@p.proto", "OUT, \"@p.proto");
-        let ioc = ioc("p { out \"V%d\"; event(4); }", &records, true, |_| {}).await;
+        let ioc = ioc("p { event(4); out \"%d\"; }", &output(), true, |_| {}).await;
         wait_until("the event's wait", || ioc.report("REC", WAITS));
         let band = LowBand::queue().wait();
         driver(&ioc, event);
-        wait_until("the end", || !ioc.report("REC", WAITS));
+        wait_until("the end", || ioc.report("REC", "AcceptInput"));
         ioc.db_put("REC", "SCAN", "Passive");
-        ioc.put("REC", "VAL", "5");
-        wait_until("the event's wait", || ioc.report("REC", WAITS));
         let after = LowBand::queue();
         drop(band);
         drop(after.wait());
-        assert_eq!(
-            (ioc.get("REC.PACT"), ioc.get("N")),
-            ("1".into(), "0".into())
-        );
-        driver(&ioc, event);
-        ioc.until("REC.PACT", "0").await;
         ioc.until("N", "1").await;
-        assert_eq!(*ioc.writes.lock().unwrap(), [b"V0", b"V5"]);
+        assert_eq!(ioc.get("REC.PACT"), "0");
+        assert!(!ioc.report("REC", WAITS));
     });
 }

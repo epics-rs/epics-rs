@@ -1030,16 +1030,11 @@ impl Shared {
         };
         if let Run::Finished { pact, status } = run {
             hooks.run.set(Run::Idle);
-            if io_intr || pact {
-                // C's record clears PACT at the end of this pass.
+            // C's record clears PACT at the end of this pass. One no process
+            // callback made, with SCAN no longer "I/O Intr", takes the place
+            // of the owed cycle: its own run's end is what it shows.
+            if io_intr || pact || !self.process_due.swap(false, Ordering::AcqRel) {
                 return self.complete(hooks, status);
-            }
-            // SCAN is no longer "I/O Intr". An input shows what that run read,
-            // and the process callback starts the run of a pass that came
-            // before it; an output has this pass's value to write.
-            let shown = self.show_alarm(hooks, status);
-            if !self.record_type.get().is_some_and(|t| t.is_output()) {
-                return shown;
             }
         } else if io_intr {
             return self.complete(hooks, hooks.status.get());
@@ -1094,14 +1089,8 @@ impl Shared {
     /// `Stream::process()`'s completing pass after a run that ended with
     /// `status`, the record lent: whether the record goes on.
     fn complete(&self, hooks: &StreamHooks, status: i64) -> bool {
-        self.slot.with(|_, common| common.proc_field = 0);
-        self.show_alarm(hooks, status)
-    }
-
-    /// The alarm of a run that ended with `status`, given to the record, lent;
-    /// whether there is none.
-    fn show_alarm(&self, hooks: &StreamHooks, status: i64) -> bool {
         let name = self.name.as_str();
+        self.slot.with(|_, common| common.proc_field = 0);
         if status != NO_ALARM as i64 {
             self.slot.with(|_, common| {
                 rec_gbl_set_sevr(common, status as u16, AlarmSeverity::Invalid);

@@ -1180,3 +1180,65 @@ async fn standing_readbacks_convert_when_the_matrices_go_good() {
     wait_for_msg(&ioc, "Successful OMTX calc").await;
     wait_near(&ioc, &format!("{P}H_RBV"), 4.0).await;
 }
+
+/// `caput -c` of `{P}field`: has its completion come within `budget`?
+async fn put_completes(db: &PvDatabase, field: &str, v: f64, budget: Duration) -> bool {
+    use std::future::IntoFuture;
+    let done = db
+        .put_record_field_from_ca(format!("{P}{field}"), "VAL", EpicsValue::Double(v))
+        .await
+        .unwrap();
+    match done.into_handle() {
+        None => true,
+        Some(rx) => task::timeout(budget, rx.into_future()).await.is_ok(),
+    }
+}
+
+/// Live with a bad matrix, a put of an HKL, of a trial angle or of the cell
+/// moves nothing and completes.
+#[epics_base_rs::epics_test]
+async fn a_live_put_with_a_bad_matrix_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot().await;
+    let budget = Duration::from_secs(5);
+    post(&db, &[(format!("{P}K2"), EpicsValue::Double(0.0))]);
+    post(&db, &[(format!("{P}OMTX_Calc"), EpicsValue::Enum(1))]);
+    wait_for(&ioc, &format!("{P}OMTX_state"), 2.0).await;
+    for (field, v) in [("H", 4.0), ("TTH", 4.0), ("a", 0.0), ("L", 1.0)] {
+        assert!(put_completes(&db, field, v, budget).await, "{field}");
+        assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 0.0, "{field}");
+    }
+    assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 2.0);
+}
+
+/// In init's retry loop, the state orient.db's zero cell leaves it in, a put
+/// completes with the next retry; a "Move" stands until orient is live.
+#[epics_base_rs::epics_test]
+async fn a_put_before_the_matrices_are_good_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot_with(&[]).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    let budget = Duration::from_secs(5);
+    for (field, v) in [("H", 4.0), ("PHI", 4.0), ("a", 5.431)] {
+        assert!(put_completes(&db, field, v, budget).await, "{field}");
+    }
+    let two_retries = Duration::from_millis(2500);
+    assert!(!put_completes(&db, "motPut", 1.0, two_retries).await);
+}
+
+/// The puts enter_monitor_all drops at the end of its delay complete then:
+/// the motors' connect monitors take orient through newMotors to putAll.
+#[epics_base_rs::epics_test]
+async fn a_put_dropped_at_going_live_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot_with(&good_inputs()).await;
+    wait_for_msg(&ioc, "Successful OMTX calc").await;
+    assert!(put_completes(&db, "H", 4.0, Duration::from_secs(15)).await);
+    wait_live(&ioc).await;
+}

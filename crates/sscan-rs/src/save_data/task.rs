@@ -2027,12 +2027,30 @@ impl Task {
         let mut k = 0;
         while let Some(&s) = mda::chain(&self.scans, scan).get(k) {
             if self.settled(s) && std::mem::take(&mut self.chans[s].stale) {
+                self.take_settings_told_before(s);
                 self.read_settings(s);
             }
             k += 1;
         }
         let c = &self.chans[scan];
         !c.stale && !c.unsettled.load(Ordering::Relaxed)
+    }
+
+    /// Take the settings `scan`'s record told before the break ahead of the
+    /// messages between: taken in turn they would replace those read now.
+    fn take_settings_told_before(&mut self, scan: usize) {
+        let resumed = |msg: &Msg| matches!(msg, Msg::Steps(d, _) if d.scan == scan);
+        let end = self.ahead.iter().position(resumed).unwrap_or(0);
+        let (told, others): (Vec<_>, Vec<_>) = self.ahead.drain(..end).partition(|msg| {
+            let event = matches!(msg, Msg::Cpt { .. } | Msg::Data(_) | Msg::Steps(..));
+            msg.scan() == Some(scan) && !event
+        });
+        for msg in others.into_iter().rev() {
+            self.ahead.push_front(msg);
+        }
+        for msg in told {
+            self.dispatch(msg);
+        }
     }
 
     /// Take the settings `scan`'s record holds as its monitors would tell them.
@@ -4827,6 +4845,7 @@ mod tests {
                 ("one channel stays away", false),
                 ("told", true),
                 ("start missed", true),
+                ("other settings told before the break", true),
             ]
             .into_iter()
             .enumerate()
@@ -4868,6 +4887,17 @@ mod tests {
                 t.take_all();
                 if outer {
                     t.tells(0, t.chans[0].run, 0, 0);
+                }
+                if case.starts_with("other settings") {
+                    let (scan, i, val) = (1, 0, mda::XXNV_BADPV);
+                    for msg in [
+                        Msg::Npts { scan, val: 2 },
+                        Msg::Pxnv { scan, i, val },
+                        Msg::Rxnv { scan, i, val },
+                        Msg::Dxnv { scan, i, val },
+                    ] {
+                        assert!(t.ca.tx.try_send(msg).is_ok(), "the queue has room");
+                    }
                 }
                 let breaks = match case {
                     "end told first" => 0,
@@ -5049,6 +5079,41 @@ mod tests {
             t.ahead.extend(std::iter::from_fn(|| t.rx.try_recv().ok()));
             t.hear_the_lost();
             assert!(matches!(t.ahead.make_contiguous(), [Msg::Steps(d, [0])] if d.scan == 0));
+        })
+        .await;
+    }
+
+    /// Only what the record itself told of its settings before the break is
+    /// taken ahead of its turn.
+    #[epics_base_rs::epics_test]
+    async fn settings_told_before_a_break_are_taken_first() {
+        on_task_thread(|t| {
+            let (scan, val) = (1, 1);
+            let start = Data {
+                scan,
+                val: 0,
+                stamp: t.chans[1].run,
+                breaks: 0,
+            };
+            t.ahead.extend([
+                Msg::Npts { scan: 0, val: 7 },
+                Msg::Cpt { scan, val },
+                Msg::Npts { scan, val: 5 },
+                Msg::Npts { scan, val: 6 },
+                Msg::Steps(start, &[0]),
+                Msg::Npts { scan, val: 8 },
+            ]);
+            t.take_settings_told_before(1);
+            assert_eq!((t.scans[0].next_npts, t.scans[1].next_npts), (2, 6));
+            assert!(matches!(
+                t.ahead.make_contiguous(),
+                [
+                    Msg::Npts { scan: 0, val: 7 },
+                    Msg::Cpt { scan: 1, val: 1 },
+                    Msg::Steps(_, [0]),
+                    Msg::Npts { scan: 1, val: 8 }
+                ]
+            ));
         })
         .await;
     }

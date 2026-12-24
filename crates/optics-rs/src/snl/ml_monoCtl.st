@@ -311,18 +311,21 @@ assign  theta2MotCmd to "{P}{M_THETA2}";
 double  zMotCmd;
 assign  zMotCmd to "{P}{M_Z}";
 
+double  thetaMotWas;
 double  thetaMotCmdMon;
 assign  thetaMotCmdMon to "{P}{M_THETA}";
 monitor thetaMotCmdMon;
 evflag  thetaMotCmdMon_mon;
 sync    thetaMotCmdMon thetaMotCmdMon_mon;
 
+double  theta2MotWas;
 double  theta2MotCmdMon;
 assign  theta2MotCmdMon to "{P}{M_THETA2}";
 monitor theta2MotCmdMon;
 evflag  theta2MotCmdMon_mon;
 sync    theta2MotCmdMon theta2MotCmdMon_mon;
 
+double  zMotWas;
 double  zMotCmdMon;
 assign  zMotCmdMon to "{P}{M_Z}";
 monitor zMotCmdMon;
@@ -1061,10 +1064,17 @@ state move_ml_mono {
 			pvPut(zSpeedCmd);
 		}
 		sent = 0;
-		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired);
-		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired);
+		refused = 0;
+		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas);
+		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotCmdMon, theta2MotWas);
 		if (ccMode == MODE_NORMAL) {
-			DRIVE(LS_Z, zMotCmd, zMotDesired);
+			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas);
+		}
+		if (refused) {
+			RECALL(LS_THETA, thetaMotStop);
+			RECALL(LS_THETA2, theta2MotStop);
+			RECALL(LS_Z, zStop);
+			MOVE_REFUSED;
 		}
 		putVals = 0;
 		pvPut(putVals);
@@ -1185,6 +1195,12 @@ state thetaMotStopped {
 		pvPut(thSpeedCmd);
 		pvPut(th2SpeedCmd);
 		pvPut(zSpeedCmd);
+		if (!refused && limitStop == NO_LIMIT
+			&& (LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas)
+			|| LOST(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotWas)
+			|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))) {
+			MOVE_REFUSED;
+		}
 		causedMove = 0;
 		sent = 0;
 	} state waitForCmndEnter

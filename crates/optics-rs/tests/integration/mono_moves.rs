@@ -4,6 +4,8 @@
 #[cfg(tokio_backend)]
 use super::slow_line::SlowLine;
 use epics_base_rs::runtime::task;
+#[cfg(tokio_backend)]
+use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -20,6 +22,8 @@ use std::time::Duration;
 /// One of the programs, with the names its database gives the same PVs.
 struct Prog {
     db: &'static str,
+    #[cfg(tokio_backend)]
+    source: &'static str,
     start: fn(&PvDatabase) -> Option<SeqThreadId>,
     moving: &'static str,
     mode: &'static str,
@@ -36,6 +40,8 @@ struct Prog {
 
 static KOHZU: Prog = Prog {
     db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq.db"),
+    #[cfg(tokio_backend)]
+    source: include_str!("../../src/snl/kohzuCtl.st"),
     start: |db| {
         seq(
             &optics_rs::snl::kohzu_ctl::kohzuCtl,
@@ -59,6 +65,8 @@ static KOHZU: Prog = Prog {
 
 static SOFT: Prog = Prog {
     db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq_soft.db"),
+    #[cfg(tokio_backend)]
+    source: include_str!("../../src/snl/kohzuCtl_soft.st"),
     start: |db| {
         seq(
             &optics_rs::snl::kohzu_ctl_soft::kohzuCtl_soft,
@@ -82,6 +90,8 @@ static SOFT: Prog = Prog {
 
 static ML: Prog = Prog {
     db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/ml_monoSeq.db"),
+    #[cfg(tokio_backend)]
+    source: include_str!("../../src/snl/ml_monoCtl.st"),
     start: |db| {
         seq(
             &optics_rs::snl::ml_mono_ctl::ml_monoCtl,
@@ -105,6 +115,8 @@ static ML: Prog = Prog {
 
 static HR: Prog = Prog {
     db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/hrSeq.db"),
+    #[cfg(tokio_backend)]
+    source: include_str!("../../src/snl/hrCtl.st"),
     start: |db| {
         seq(
             &optics_rs::snl::hr_ctl::hrCtl,
@@ -137,6 +149,8 @@ struct Axis {
     accl: f64,
     /// Where the limit switches are.
     switches: (f64, f64),
+    /// Its access group on a server of its own.
+    asg: &'static str,
 }
 
 type Sims = HashMap<&'static str, (Arc<Mutex<SimMotor>>, f64)>;
@@ -156,6 +170,7 @@ fn axis(name: &'static str, pos: f64, velo: f64) -> Axis {
         mres: 1e-4,
         accl: 0.01,
         switches: (-1e5, 1e5),
+        asg: "",
     }
 }
 
@@ -218,8 +233,8 @@ fn with_motors(builder: IocBuilder, axes: &[Axis]) -> (IocBuilder, Sims) {
             "record(motor, \"M:{}\") {{ field(DTYP, \"asynMotor\") \
              field(OUT, \"@asyn({port},0)\") field(MRES, \"{}\") field(PREC, \"5\") \
              field(VELO, \"{}\") field(VBAS, \"0\") field(ACCL, \"{}\") \
-             field(DHLM, \"{}\") field(DLLM, \"{}\") }}\n",
-            a.name, a.mres, a.velo, a.accl, a.hi, a.lo
+             field(DHLM, \"{}\") field(DLLM, \"{}\") field(ASG, \"{}\") }}\n",
+            a.name, a.mres, a.velo, a.accl, a.hi, a.lo, a.asg
         );
     }
     let (name, factory) = motor_rs::motor_record_factory();
@@ -259,6 +274,10 @@ async fn local(prog: &'static Prog, axes: &[Axis], records: &str) -> Rig {
     }
 }
 
+/// The motors of group `SHUT` can be read and not moved.
+#[cfg(tokio_backend)]
+const ACF: &str = "ASG(DEFAULT) { RULE(1, WRITE) } ASG(SHUT) { RULE(1, READ) }";
+
 /// The CA server of the motors' IOC.
 #[cfg(tokio_backend)]
 struct Server(tokio::task::JoinHandle<()>);
@@ -276,6 +295,7 @@ impl Server {
         let server = epics_ca_rs::server::CaServerBuilder::serving(motors.clone(), None, None)
             .port(port)
             .tcp_port(port)
+            .acf(parse_acf(ACF).unwrap())
             .build()
             .await
             .unwrap();
@@ -453,6 +473,12 @@ struct Scene {
 }
 
 const SWITCH: f64 = 12.0;
+
+#[cfg(tokio_backend)]
+fn lost_channels() -> usize {
+    let now = epics_seq_rs::seq_gather_stats();
+    (now.n_chans - now.n_conn) as usize
+}
 
 fn scene(prog: &'static Prog, mut axes: Vec<Axis>) -> Scene {
     let hr = std::ptr::eq(prog, &HR);
@@ -822,6 +848,91 @@ impl Scene {
         assert_eq!(r.f("M:settled"), r.f("M:th.VAL"), "{}", r.shown());
     }
 
+    /// What a move that a motor did not take leaves for the operator.
+    async fn refused(&self, r: &Rig) {
+        r.until("the refusal shown", |r| {
+            r.s(r.prog.msg1) == "A motor refused the move"
+        })
+        .await;
+        r.rests().await;
+        let shown = r.shown();
+        assert_eq!(r.s(r.prog.msg1), "A motor refused the move", "{shown}");
+        assert_eq!(r.s(r.prog.msg2), "Set to Manual Mode", "{shown}");
+        assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
+        assert_eq!(r.f(r.prog.mode), 0.0, "{shown}");
+        assert_eq!(r.f(r.prog.moving), 0.0, "{shown}");
+    }
+
+    /// The energy still stands as requested, and Put moves there.
+    async fn put_again(&self, r: &Rig) {
+        let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
+            .await
+            .unwrap();
+        r.put(r.prog.put, 1.0).await;
+        while moving.recv_f64().await != Some(1.0) {}
+        self.there_when_done(r, moving).await;
+    }
+
+    /// `motor` takes no put, as a record an operator has disabled.
+    async fn a_disabled_motor(self, motor: &str) {
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        self.disabled(&r, motor).await;
+    }
+
+    async fn disabled(&self, r: &Rig, motor: &str) {
+        r.put(&format!("{motor}.DISP"), 1.0).await;
+        self.request(r, 14.0).await;
+        self.refused(r).await;
+        r.put(&format!("{motor}.DISP"), 0.0).await;
+        self.put_again(r).await;
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_motor_its_server_refuses(self, ports: [u16; 2]) {
+        let _line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        self.disabled(&r, self.prog.motors[0]).await;
+    }
+
+    /// The motor the program sends last can only be read. The first is stopped.
+    #[cfg(tokio_backend)]
+    async fn a_motor_to_read_only(mut self, ports: [u16; 2]) {
+        let hr = std::ptr::eq(self.prog, &HR);
+        let (first, last) = if hr { ("p2", "p1") } else { ("th", "z") };
+        for a in &mut self.axes {
+            if a.name == last {
+                a.asg = "SHUT";
+            }
+        }
+        let _line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let first = format!("M:{first}.RBV");
+        let from = r.f(&first);
+        self.request(&r, 14.0).await;
+        self.refused(&r).await;
+        let gone = (r.f(&first) - from) / self.degree;
+        assert!(gone.abs() < 2.0, "it went on alone; {}", r.shown());
+    }
+
+    #[cfg(tokio_backend)]
+    async fn motors_that_are_gone(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        line.cut().await;
+        let of_motors = self.prog.source.matches("\"{P}{M_").count();
+        r.until("the motors gone", |_| lost_channels() == of_motors)
+            .await;
+        self.request(&r, 14.0).await;
+        self.refused(&r).await;
+        let _line = SlowLine::lay(ports).await;
+        r.until("the motors back", |_| lost_channels() == 0).await;
+        self.put_again(&r).await;
+    }
+
     /// No switches, and the first motor is the last to arrive.
     fn free(mut self) -> Self {
         for a in &mut self.axes {
@@ -917,6 +1028,15 @@ cases! {
     kohzu_a_motor_that_settles: kohzu().free().a_motor_that_settles();
     kohzu_soft_a_motor_that_settles: kohzu_soft().free().a_motor_that_settles();
     ml_mono_a_motor_that_settles: ml_mono().free().a_motor_that_settles();
+
+    kohzu_the_first_motor_refuses: kohzu().free().a_disabled_motor("M:th");
+    kohzu_the_last_motor_refuses: kohzu().free().a_disabled_motor("M:z");
+    kohzu_soft_the_first_motor_refuses: kohzu_soft().free().a_disabled_motor("M:th");
+    kohzu_soft_the_last_motor_refuses: kohzu_soft().free().a_disabled_motor("M:z");
+    ml_mono_the_first_motor_refuses: ml_mono().free().a_disabled_motor("M:th");
+    ml_mono_the_last_motor_refuses: ml_mono().free().a_disabled_motor("M:z");
+    hr_the_first_motor_refuses: hr().free().a_disabled_motor("M:p2");
+    hr_the_last_motor_refuses: hr().free().a_disabled_motor("M:p1");
 }
 
 #[cfg(tokio_backend)]
@@ -929,4 +1049,17 @@ remote_cases! {
     kohzu_soft_a_line_lost_in_the_move: kohzu_soft().free(), a_line_lost_in_the_move;
     ml_mono_a_line_lost_in_the_move: ml_mono().free(), a_line_lost_in_the_move;
     hr_a_line_lost_in_the_move: hr().free(), a_line_lost_in_the_move;
+
+    kohzu_a_motor_its_server_refuses: kohzu().free(), a_motor_its_server_refuses;
+    kohzu_soft_a_motor_its_server_refuses: kohzu_soft().free(), a_motor_its_server_refuses;
+    ml_mono_a_motor_its_server_refuses: ml_mono().free(), a_motor_its_server_refuses;
+    hr_a_motor_its_server_refuses: hr().free(), a_motor_its_server_refuses;
+    kohzu_a_motor_to_read_only: kohzu().free(), a_motor_to_read_only;
+    kohzu_soft_a_motor_to_read_only: kohzu_soft().free(), a_motor_to_read_only;
+    ml_mono_a_motor_to_read_only: ml_mono().free(), a_motor_to_read_only;
+    hr_a_motor_to_read_only: hr().free(), a_motor_to_read_only;
+    kohzu_motors_that_are_gone: kohzu().free(), motors_that_are_gone;
+    kohzu_soft_motors_that_are_gone: kohzu_soft().free(), motors_that_are_gone;
+    ml_mono_motors_that_are_gone: ml_mono().free(), motors_that_are_gone;
+    hr_motors_that_are_gone: hr().free(), motors_that_are_gone;
 }

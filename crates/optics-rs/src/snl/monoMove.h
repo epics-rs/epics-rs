@@ -6,6 +6,10 @@
  * rests. C defect: kohzuCtl, kohzuCtl_soft and ml_monoCtl looked at *Dmov
  * alone, which still reads 1 until a motor in another IOC has answered.
  *
+ * A move that a motor refuses or never gets is reported so, and the others are
+ * stopped. C defect: the status of the puts went unread, and such a move was
+ * reported done like any other.
+ *
  * A limit switch met on the way stops all motors, once. C defect: a closed
  * switch did so whenever it was looked at, so that kohzuCtl, kohzuCtl_soft and
  * hrCtl stopped motors at rest once a second for good, and none of the four
@@ -21,11 +25,42 @@
 /* The motors a move was sent to, by their low bit of LS_BITS. */
 int	sent;
 
-/* A put of ours may still be under way, and a second one would be refused. */
-#define DRIVE(MOTOR, CMD, TARGET) \
-	CMD = TARGET; \
-	pvPutCancel(CMD); \
-	if (pvPut(CMD, ASYNC) == pvStatOK) sent = sent | (MOTOR)
+/* One of them did not take it; the ones after it are not sent. */
+int	refused;
+
+/* A put of ours may still be under way, and a second one would be refused.
+ * WAS is where the motor was sent before, by the monitor MON. */
+#define DRIVE(MOTOR, CMD, TARGET, MON, WAS) \
+	if (!refused) { \
+		WAS = MON; \
+		CMD = TARGET; \
+		pvPutCancel(CMD); \
+		if (pvPut(CMD, ASYNC) == pvStatOK) { \
+			sent = sent | (MOTOR); \
+		} else { \
+			refused = 1; \
+		} \
+	}
+#define RECALL(MOTOR, STOP) \
+	if (sent & (MOTOR)) { \
+		pvPut(STOP); \
+	}
+
+/* A server's refusal and a soft limit show only in the motor's own setpoint,
+ * which is back where it was. One that moved elsewhere was stopped or sent on
+ * by somebody. */
+#define LOST(MOTOR, CMD, TARGET, WAS) \
+	((sent & (MOTOR)) && pvGet(CMD) == pvStatOK && CMD == WAS && CMD != TARGET)
+
+#define MOVE_REFUSED \
+	sprintf(seqMsg1, "A motor refused the move"); \
+	pvPut(seqMsg1); \
+	opAlert = 1; \
+	pvPut(opAlert); \
+	autoMode = 0; \
+	pvPut(autoMode); \
+	sprintf(seqMsg2, "Set to Manual Mode"); \
+	pvPut(seqMsg2)
 
 /* A put lost with its circuit counts as complete, so that must be there. */
 #define AT_REST(MOTOR, CMD, DMOV) \

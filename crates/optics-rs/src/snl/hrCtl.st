@@ -374,12 +374,14 @@ assign  phi1MotCmd to "{P}{M_PHI1}";
 double  phi2MotCmd;
 assign  phi2MotCmd to "{P}{M_PHI2}";
 
+double  phi1MotWas;
 double  phi1MotCmdMon;
 assign  phi1MotCmdMon to "{P}{M_PHI1}";
 monitor phi1MotCmdMon;
 evflag  phi1MotCmdMon_mon;
 sync    phi1MotCmdMon phi1MotCmdMon_mon;
 
+double  phi2MotWas;
 double  phi2MotCmdMon;
 assign  phi2MotCmdMon to "{P}{M_PHI2}";
 monitor phi2MotCmdMon;
@@ -492,7 +494,6 @@ monitor thetaMax;
 
 short  toggle;
 short  causedMove;
-int    refused;
 short  initSeq;
 short  initSeqDone;
 double hc;
@@ -1325,27 +1326,15 @@ ss hr_Ctl
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			sent = 0;
-			if (opMode == 0) {
-				DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired);
-			} else if ((opMode == 1) || (opMode == 2)) {
-				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired);
-				if (sent) {
-					DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired);
-					if (!(sent & LS_PHI1)) pvPut(phi2MotStop);
-				}
+			refused = 0;
+			if ((opMode == 1) || (opMode == 2)) {
+				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotCmdMon, phi2MotWas);
 			}
-			refused = !(sent & LS_PHI1);
-			/* C defect: the status went unread, and a move no motor took
-			 * was reported Done like any other. */
+			DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotCmdMon, phi1MotWas);
 			if (refused) {
-				sprintf(seqMsg1, "A motor refused the move");
-				pvPut(seqMsg1);
-				opAlert = 1;
-				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
-				sprintf(seqMsg2, "Set to Manual Mode");
-				pvPut(seqMsg2);
+				RECALL(LS_PHI1, phi1MotStop);
+				RECALL(LS_PHI2, phi2MotStop);
+				MOVE_REFUSED;
 			}
 			putVals = 0;
 			pvPut(putVals);
@@ -1436,6 +1425,11 @@ ss hr_Ctl
 		}
 		when (causedMove) {
 			if (hrCtlDebug) %%printf("hrCtl:motorsStopped (we started them)\n");
+			if (!refused && limitStop == NO_LIMIT
+				&& (LOST(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotWas)
+				|| LOST(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotWas))) {
+				MOVE_REFUSED;
+			}
 			causedMove = 0;
 			sent = 0;
 		}  state waitForCmndEnter

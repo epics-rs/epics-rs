@@ -359,18 +359,21 @@ assign  yMotCmd to "{P}{M_Y}";
 double  zMotCmd;
 assign  zMotCmd to "{P}{M_Z}";
 
+double  thetaMotWas;
 double  thetaMotCmdMon;
 assign  thetaMotCmdMon to "{P}{M_THETA}";
 monitor thetaMotCmdMon;
 evflag  thetaMotCmdMon_mon;
 sync    thetaMotCmdMon thetaMotCmdMon_mon;
 
+double  yMotWas;
 double  yMotCmdMon;
 assign  yMotCmdMon to "{P}{M_Y}";
 monitor yMotCmdMon;
 evflag  yMotCmdMon_mon;
 sync    yMotCmdMon yMotCmdMon_mon;
 
+double  zMotWas;
 double  zMotCmdMon;
 assign  zMotCmdMon to "{P}{M_Z}";
 monitor zMotCmdMon;
@@ -1192,12 +1195,19 @@ state moveKohzu {
 			}
 		}
 		sent = 0;
-		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired);
+		refused = 0;
+		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas);
 		if (ccMode == 0 || ccMode == 2) {
-			DRIVE(LS_Y, yMotCmd, yMotDesired);
+			DRIVE(LS_Y, yMotCmd, yMotDesired, yMotCmdMon, yMotWas);
 		}
 		if (ccMode == 0 || ccMode == 3) {
-			DRIVE(LS_Z, zMotCmd, zMotDesired);
+			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas);
+		}
+		if (refused) {
+			RECALL(LS_THETA, thetaMotStop);
+			RECALL(LS_Y, yStop);
+			RECALL(LS_Z, zStop);
+			MOVE_REFUSED;
 		}
 		putVals = 0;
 		pvPut(putVals);
@@ -1323,6 +1333,12 @@ state thetaMotStopped {
 			pvPut(zSpeedCmd);
 		}
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped: ySpeed = %f\n", ySpeed);
+		if (!refused && limitStop == NO_LIMIT
+			&& (LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas)
+			|| LOST(LS_Y, yMotCmd, yMotDesired, yMotWas)
+			|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))) {
+			MOVE_REFUSED;
+		}
 		causedMove = 0;
 		sent = 0;
 	} state waitForCmndEnter

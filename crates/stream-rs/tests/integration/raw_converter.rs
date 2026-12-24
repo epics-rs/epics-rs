@@ -5,6 +5,9 @@
 
 use std::fmt::Write;
 
+use crate::redirect::{self, REPLIES, get, ioc, process};
+
+use epics_base_rs::types::EpicsValue;
 use stream_rs::StreamBuffer;
 use stream_rs::converter::{find, parse_format};
 use stream_rs::cstr::CPtr;
@@ -153,6 +156,47 @@ fn raw_scan() {
         let (head, tail) = c_line.split_once(" n=").unwrap();
         let err = tail.split_once(" err=").unwrap().1;
         format!("{head} n={width} val={val} err={err}")
+    });
+}
+
+/// The `?` flag gives 0 for what does not match, not for input that is not
+/// there: an array would go on to NELM with it.
+#[test]
+fn a_raw_array_with_the_default_flag_ends_with_the_input() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    let cases = [
+        ("default_raw", "R1", "\0\x01\0\x02", vec![1, 2], 0),
+        ("default_raw", "R1", "\0\x01\0", vec![1], 3),
+        ("default_raw", "R1", "\0", vec![7], 3),
+        ("default_float", "R2", "@\0\0\0@@\0\0", vec![2, 3], 0),
+        ("default_float", "R2", "@\0\0\0@@\0", vec![2], 3),
+        ("default_bcd", "R3", "\x12\x34\x56\x78", vec![1234, 5678], 0),
+        ("default_bcd", "R3", "\x12\x34\x56", vec![1234], 3),
+    ];
+    let mut db_text =
+        String::from("record(waveform, \"w\") { field(FTVL, \"LONG\") field(NELM, \"5\") }\n");
+    for protocol in ["default_raw", "default_float", "default_bcd"] {
+        db_text += &format!(
+            "record(ao, \"{protocol}\") {{ field(DTYP, \"stream\") \
+             field(OUT, \"@redirect.proto {protocol} R\") }}\n"
+        );
+    }
+    epics_base_rs::runtime::task::test_block_on(async {
+        let db = ioc(&db_text).await;
+        for (protocol, request, reply, read, sevr) in cases {
+            *REPLIES.lock() = vec![(request, reply)];
+            db.put_pv("w", EpicsValue::LongArray(vec![7].into()))
+                .await
+                .unwrap();
+            process(&db, protocol).await;
+            assert_eq!(
+                (get(&db, "w"), get(&db, &format!("{protocol}.SEVR"))),
+                (EpicsValue::LongArray(read.into()), EpicsValue::Short(sevr)),
+                "{protocol} on {reply:?}"
+            );
+        }
     });
 }
 

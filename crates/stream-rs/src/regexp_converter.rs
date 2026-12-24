@@ -6,8 +6,6 @@
 //! protocol. A maximum of 9 subexpressions is supported. Only one of them
 //! can be the result of the match.
 
-use std::borrow::Cow;
-
 use crate::buffer::StreamBuffer;
 use crate::cmsg;
 use crate::converter::{ESC, StreamFormatConverter};
@@ -67,17 +65,11 @@ fn code(info: &[u8]) -> pcre::Code {
     unsafe { &*(usize::from_ne_bytes(bytes) as *const _) }
 }
 
-/// The `length` bytes at `input`. C reads them in place, on into the input
-/// buffer's zero tail; past the data they read 0x00 here too.
-fn subject(input: CPtr<'_>, length: usize) -> Cow<'_, [u8]> {
-    let data = input.base().get(input.offset()..).unwrap_or(&[]);
-    if data.len() >= length {
-        Cow::Borrowed(&data[..length])
-    } else {
-        let mut padded = data.to_vec();
-        padded.resize(length, 0);
-        Cow::Owned(padded)
-    }
+/// The input to match, at most `length` bytes. C bug not copied: C matches a
+/// width longer than the input against the 0x00 bytes behind it.
+fn subject(input: CPtr<'_>, length: usize) -> &[u8] {
+    let data = input.rest();
+    &data[..length.min(data.len())]
 }
 
 struct RegexpConverter;
@@ -218,10 +210,10 @@ impl StreamFormatConverter for RegexpConverter {
         debug!(format!("length={length}\n"));
 
         let subject = subject(input, length);
-        let rc = pcre::exec(code, &subject, &mut ovector);
+        let rc = pcre::exec(code, subject, &mut ovector);
         debug!(
             b"pcre_exec match \"",
-            CPtr::new(&subject).cstr(),
+            CPtr::new(subject).cstr(),
             format!("\" result = {rc}\n")
         );
         if (subexpr != 0 && rc <= subexpr as i32) || rc < 0 {

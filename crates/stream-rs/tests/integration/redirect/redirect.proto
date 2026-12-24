@@ -72,6 +72,11 @@ intr_feed { in "%d %(it.VAL)d"; }
 # matchValue's debug line: the field buffer, expanded
 put_double { out "Q7"; in "%(t4.VAL)f"; }
 
+# a raw or BCD array with the default flag, which ends with the input
+default_raw { out "R1"; in "%(w.VAL)?2r"; }
+default_float { out "R2"; in "%(w.VAL)?R"; }
+default_bcd { out "R3"; in "%(w.VAL)?2D"; }
+
 # a `$` address: a string field read and written as its characters
 dollar_out { out "%(sd.DESC$)s"; }
 dollar_in { out "Q8"; in "%(sd2.DESC$)s"; }

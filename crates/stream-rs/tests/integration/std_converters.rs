@@ -14,8 +14,8 @@ use stream_rs::error::{
     set_stream_msg_time_stamped, take_captured,
 };
 use stream_rs::format::{
-    ALT_FLAG, LEFT_FLAG, SIGN_FLAG, SIGNED_FORMAT, STRING_FORMAT, StreamFormat, UNSIGNED_FORMAT,
-    ZERO_FLAG,
+    ALT_FLAG, LEFT_FLAG, SIGN_FLAG, SIGNED_FORMAT, STRING_FORMAT, StreamFormat,
+    UNSIGNED_FORMAT, ZERO_FLAG,
 };
 use stream_rs::protocol::FormatType;
 
@@ -326,6 +326,46 @@ fn binary_scan_long() {
         |_, c_line| c_line.to_string(),
         str::to_string,
     );
+}
+
+/// formats.html's `%B\x00\xff`, on an input as StreamCore hands it over:
+/// without the zero tail, in which C finds more digits.
+#[test]
+fn binary_scan_with_a_nul_digit_ends_with_the_input() {
+    let c = &find(b'B').unwrap().converter;
+    for (digits, flags, width, input, n, value) in [
+        (b"\x00\xff\0", 0, 0, &b"\xff\x00\xff"[..], 3, 5),
+        (b"\x00\xff\0", 0, 0, b"\xff\x00", 2, 2),
+        (b"\x00\xff\0", 0, 0, b"\x00\x00", 2, 0),
+        (b"\x00\xff\0", 0, 0, b"\xff\x00A", 2, 2),
+        (b"\x00\xff\0", 0, 0, b"\xff\x00\xffX", 3, 5),
+        (b"\x00\xff\0", 0, 0, b"\x00", 1, 0),
+        (b"\x00\xff\0", 0, 0, b"", -1, 0),
+        (b"\x00\xff\0", 0, 2, b"\xff\x00\xff", 2, 2),
+        (b"\x00\xff\0", 0, 3, b"\xff\x00\xff", 3, 5),
+        (b"\x00\xff\0", 0, 3, b"\xff\x00\xff\xff", 3, 5),
+        (b"\x00\xff\0", 0, 8, b"\xff\x00\xff", 3, 5),
+        (b"\x00\xff\0", ALT_FLAG, 0, b"\x00\xff", 2, 2),
+        (b"\x00\xff\0", ALT_FLAG, 0, b"\xff\xff\x00", 3, 3),
+        (b"\x00\xff\0", ALT_FLAG, 8, b"\xff\x00\x00", 3, 1),
+        (b"\xff\x00\0", 0, 0, b"\x00\xff\x00", 3, 5),
+        (b"\xff\x00\0", ALT_FLAG, 0, b"\xff\x00", 2, 2),
+        (b"\xff\x00\0", 0, 0, b"", -1, 0),
+    ] {
+        let fmt = StreamFormat {
+            conv: b'B',
+            type_: UNSIGNED_FORMAT,
+            flags,
+            prec: -1,
+            width,
+            infolen: 2,
+            info: digits,
+        };
+        let case = format!("{digits:02x?} {flags} {width} {input:02x?}");
+        let mut val = 0;
+        assert_eq!(c.scan_long(&fmt, CPtr::new(input), &mut val), n, "{case}");
+        assert_eq!(val, value, "{case}");
+    }
 }
 
 /// C's `memset(info(1), 255, 32)` leaves the map's first byte clear where

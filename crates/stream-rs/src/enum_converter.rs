@@ -164,6 +164,7 @@ impl StreamFormatConverter for EnumConverter {
         );
         let mut s = CPtr::new(fmt.info);
         let mut num_enums = extract_long(&mut s);
+        let data = input.rest();
 
         // Only an output format has a default (a negative count), so this
         // ends.
@@ -175,22 +176,17 @@ impl StreamFormatConverter for EnumConverter {
                 s.cstr(),
                 b"\"\n"
             );
-            // A skip past the end of the input counts; StreamCore refuses
-            // a count longer than the input.
+            // C bug not copied: a choice that goes on past the end of the
+            // input matches there, and the choices after it are not tried.
             let mut consumed = 0;
             let mut matched = true;
             while s.peek() != 0 {
-                if s.peek() == SKIP {
-                    s.advance(1);
-                    consumed += 1;
-                    continue;
-                }
+                let skip = s.peek() == SKIP;
                 if s.peek() == ESC {
                     s.advance(1);
                 }
-                if s.peek() != input.at(consumed) {
-                    matched = false;
-                }
+                let wanted = s.peek();
+                matched &= data.get(consumed).is_some_and(|&c| skip || c == wanted);
                 s.advance(1);
                 consumed += 1;
             }

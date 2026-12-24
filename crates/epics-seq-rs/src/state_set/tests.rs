@@ -1094,11 +1094,11 @@ fn an_event_wakes_the_conditions_that_have_not_read_its_value() {
             false,
         ),
         (
-            "the own put's after an outside put's",
+            "the own put's after an outside put's, which a pass may be reading",
             |p| monitor_event(p, W, &double(7.0, 0)),
             0.0,
             true,
-            false,
+            true,
         ),
         (
             "the own put's over a write that a condition may have read",
@@ -1153,6 +1153,123 @@ fn an_event_wakes_the_conditions_that_have_not_read_its_value() {
             assert_eq!((own, other), (want, true), "{what}, +s {safe}");
         }
     }
+}
+
+/// Generated orders of passes, writes, events and answers: an event that
+/// does not wake brings what the last pass read each time it looked, or, once
+/// woken, may have copied in.
+#[test]
+fn an_event_that_does_not_wake_has_been_read() {
+    const EF: EfId = EfId(2);
+    #[derive(PartialEq)]
+    enum At {
+        Wait,
+        Woken,
+        Pass,
+    }
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut one_of = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % n
+    };
+    let mut left_out = 0;
+    for run in 0..4000 {
+        let p = holding([safe, reentrant][run % 2], 0.0);
+        let safe = p.table.vars.safe();
+        let chan = &p.chans[W.index()];
+        p.dynamic.lock().synced_to[W.index()] = EF;
+        set_mask(&p, 0, &[chan.def.event_num, EF.0]);
+        let look = |own: bool| {
+            let (var, meta) = match &p.ss[0].var {
+                Some(var) if own => (var, p.ss[0].meta[W.index()].lock()),
+                _ => (p.var(), chan.var_lock.lock()),
+            };
+            let severity = meta.severity;
+            drop(meta);
+            let flag = bit_test(&p.dynamic.lock().ev_flags, EF.0);
+            (var.w.get()[0].to_bits(), severity, flag)
+        };
+        let (mut at, mut signalled) = (At::Wait, false);
+        let (mut read, mut writes, mut req) = (vec![], 0, None);
+        let mut done = vec![];
+        for _ in 0..60 {
+            let value = [0.0, 0.0, 0.0, 7.0, f64::NAN][one_of(5)];
+            let brought = double(value, [0, 0, 0, 0, 0, 0, 0, 2][one_of(8)]);
+            let mut came = false;
+            match one_of(7) {
+                0 => {
+                    done.push(format!("write {value}"));
+                    write(&p, 1, value);
+                    writes += 1;
+                }
+                1 | 2 => {
+                    done.push(format!("event {value} {}", brought.alarm.severity));
+                    monitor_event(&p, W, &brought);
+                    came = true;
+                }
+                3 => {
+                    done.push("clear".into());
+                    bit_clear(&mut p.dynamic.lock().ev_flags, EF.0);
+                }
+                4 if at == At::Pass && req.is_none() => {
+                    let ev = [PvEventType::Get, PvEventType::Put][one_of(2)];
+                    done.push(format!("ask {ev:?}"));
+                    let asked = pend(&p, ev, 0, W);
+                    conditions(&p).await_req(&mut p.dynamic.lock(), &asked);
+                    req = Some((ev, asked));
+                }
+                _ => match (&at, req.take()) {
+                    (_, Some((ev, asked))) => {
+                        done.push(format!("answer {value} {}", brought.alarm.severity));
+                        came = ev == PvEventType::Get;
+                        let answer = PvEvent {
+                            value: came.then_some(&brought),
+                            ..answer(ev)
+                        };
+                        p.seq_req_handler(&asked, answer);
+                    }
+                    (At::Wait, _) => {
+                        done.push("wake".into());
+                        (at, signalled) = (At::Woken, false);
+                        (read, writes) = (vec![], 0);
+                    }
+                    (At::Woken, _) => {
+                        done.push("begin".into());
+                        p.begin_pass(0);
+                        (at, writes) = (At::Pass, 0);
+                    }
+                    (At::Pass, _) => {
+                        done.push("end".into());
+                        p.end_pass(0);
+                        at = At::Wait;
+                    }
+                },
+            }
+            signalled |= woken(&p, 0);
+            if came && !signalled {
+                left_out += 1;
+                let now = look(false);
+                // Without `+s` a write and one back in a pass go unnoticed.
+                let unnoticed = !safe && writes >= 2;
+                assert!(
+                    unnoticed || read.iter().all(|read| *read == now),
+                    "+s {safe} {done:?}"
+                );
+            }
+            if safe && at == At::Pass && one_of(4) == 0 {
+                p.ss_read_buffer(0, W, false);
+            }
+            match at {
+                At::Wait => {}
+                At::Woken if !safe => {}
+                At::Woken => read.push(look(false)),
+                At::Pass => read.push(look(true)),
+            }
+        }
+    }
+    assert!(left_out > 500, "{left_out}");
 }
 
 /// The first event is news, as nobody noted what the conditions read

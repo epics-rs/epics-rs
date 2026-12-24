@@ -24,6 +24,10 @@ use crate::state_set::StateSet;
 use crate::types::{ChId, EfId, NOEVFLAG, PvSevr, PvStat, bit_test};
 use crate::var::ProgramVars;
 
+fn alarm(meta: &PvMeta) -> (PvStat, PvSevr) {
+    (meta.status, meta.severity)
+}
+
 /// What [`Program::ss_write_buffer`] copies into the shared buffer: C's
 /// `val`, which is a pv's value (`seq_ca.c`) or a state set's variable
 /// (`seq_pvPut`, `seq_if.c`).
@@ -319,16 +323,16 @@ impl<V: ProgramVars> Program<V> {
 
     fn alarm_of(&self, nss: usize, ch: ChId) -> (PvStat, PvSevr) {
         let sscb = &self.ss[nss];
-        let meta = match sscb.var {
-            Some(_) => sscb.meta[ch.index()].lock(),
-            None => self.chans[ch.index()].var_lock.lock(),
-        };
-        (meta.status, meta.severity)
+        match sscb.var {
+            Some(_) => alarm(&sscb.meta[ch.index()].lock()),
+            None => alarm(&self.chans[ch.index()].var_lock.lock()),
+        }
     }
 
     /// The state sets that `value`, come in on `ch` as `evt` and not stored
-    /// yet, need not wake: their last pass read of `ch` what it brings, by
-    /// the bits and the alarm, and `ch` still holds it. A new time stamp
+    /// yet, need not wake: by the bits and the alarm it is what their last
+    /// pass read of `ch`, what they hold, and what the shared buffer holds,
+    /// from which a pass of `+s` may copy in at any moment. A new time stamp
     /// does not count: each put brings one, and a condition that puts would
     /// put for ever. An element put in a queue is always news.
     pub(crate) fn have_read(
@@ -343,17 +347,21 @@ impl<V: ProgramVars> Program<V> {
         if d.asked.is_empty() || queued {
             return Vec::new();
         }
-        let same = |asked: &Asked| {
-            let var = (chan.def.var)(self.var_of(asked.ss));
-            let count = chan.db_count.load(Ordering::Relaxed);
+        let brought = value_alarm(value);
+        let count = chan.db_count.load(Ordering::Relaxed);
+        let holds = |var| (chan.def.var)(var).holds(&value.value, count);
+        if alarm(&chan.var_lock.lock()) != brought || !holds(self.var()) {
+            return Vec::new();
+        }
+        let same = |asked: &&Asked| {
             asked.read.as_ref().is_some_and(|read| {
-                read.alarm == value_alarm(value)
+                read.alarm == brought
                     && self.reads(asked.ss, ch, read)
-                    && var.holds(&value.value, count)
+                    && holds(self.var_of(asked.ss))
             })
         };
         let of_ch = d.asked.iter().filter(|asked| asked.ch == ch);
-        of_ch.filter(|a| same(a)).map(|asked| asked.ss).collect()
+        of_ch.filter(same).map(|asked| asked.ss).collect()
     }
 
     /// `ss_read_all_buffer`.

@@ -324,13 +324,13 @@ comes inside `pvVarMonitorOn`, so the connection handler holds
 An event wakes every state set that waits for it, as in C, but one: a
 state set whose conditions make a `SYNC` get or put on a channel is not
 woken by a value of it with the bits and the alarm that its last pass
-over them read, whoever put it and whatever its time stamp, nor by the
-channel's flag if that was set already. In C such a condition asks
-without end when each answer or put brings an event. What the pass read
-is noted as it starts and checked as it ends: without `+s`, a variable
-that another state set changes and changes back in between goes
-unnoticed. Under `+s` a get wakes its own state set by the same rule; in
-C it wakes nobody.
+over them read and the shared buffer still holds, whoever put it and
+whatever its time stamp, nor by the channel's flag if that was set
+already. In C such a condition asks without end when each answer or put
+brings an event. What the pass read is noted as it starts and checked as
+it ends: without `+s`, a variable that another state set changes and
+changes back in between goes unnoticed. Under `+s` a get wakes its own
+state set by the same rule; in C it wakes nobody.
 
 # Modules
 

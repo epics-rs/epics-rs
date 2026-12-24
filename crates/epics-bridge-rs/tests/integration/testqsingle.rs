@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::char_view::PvaDollar;
+use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::server::records::histogram::HistogramRecord;
 use epics_base_rs::server::records::longin::LonginRecord;
@@ -33,8 +34,9 @@ use epics_base_rs::server::records::waveform::WaveformRecord;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 use epics_bridge_rs::qsrv::channel::BridgeChannel;
-use epics_bridge_rs::qsrv::{Channel, NtType};
-use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue};
+use epics_bridge_rs::qsrv::group::GroupChannel;
+use epics_bridge_rs::qsrv::{BridgeProvider, Channel, NtType};
+use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue, TypedScalarArray};
 
 fn empty_request() -> PvStructure {
     PvStructure::new("epics:nt/NTRequest:1.0")
@@ -2319,5 +2321,69 @@ async fn a_long_string_get_reads_past_len_only_without_the_re_view() {
             .expect(name);
         let got = ch.get(&empty_request()).await.expect("get");
         assert_eq!(extract_value(&got), Some(&text(want)), "pvget {name}");
+    }
+}
+
+/// What `dbPut` stores of a `long[]`, which pvxs hands it as `DBR_INT64`
+/// (`iocsource.cpp:543-580`): every bit into 64, the low bits into fewer and
+/// the digits into a string. softIoc's values.
+fn long_array_targets() -> Vec<(DbFieldType, Vec<i64>, EpicsValue)> {
+    use DbFieldType as T;
+    let wide = vec![9_007_199_254_740_993, i64::MAX, i64::MIN, 4_294_967_297];
+    let stored = [
+        (T::Int64, EpicsValue::Int64Array(wide.clone().into())),
+        (
+            T::UInt64,
+            EpicsValue::UInt64Array(wide.iter().map(|&v| v as u64).collect()),
+        ),
+        (T::Long, EpicsValue::LongArray(vec![1, -1, 0, 1].into())),
+        (T::Short, EpicsValue::ShortArray(vec![1, -1, 0, 1].into())),
+        (T::Enum, EpicsValue::EnumArray(vec![1, 65535, 0, 1].into())),
+        (
+            T::Double,
+            EpicsValue::DoubleArray(wide.iter().map(|&v| v as f64).collect()),
+        ),
+        (
+            T::String,
+            EpicsValue::StringArray(wide.iter().map(|v| v.to_string().into()).collect()),
+        ),
+    ];
+    let empty = (T::Int64, vec![], EpicsValue::Int64Array(vec![].into()));
+    let full = stored.map(|(ftvl, stored)| (ftvl, wide.clone(), stored));
+    full.into_iter().chain([empty]).collect()
+}
+
+/// Through the record's own channel and through a group's member.
+#[epics_base_rs::epics_test]
+async fn a_long_array_put_keeps_every_bit() {
+    let group = r#"{"G":{"w":{"+channel":"W","+type":"plain","+putorder":0}}}"#;
+    for (ftvl, sent, stored) in long_array_targets() {
+        let forms = [
+            PvField::ScalarArrayTyped(TypedScalarArray::Long(sent.clone().into())),
+            PvField::ScalarArray(sent.iter().map(|&v| ScalarValue::Long(v)).collect()),
+        ];
+        for (member, form) in [false, true]
+            .into_iter()
+            .flat_map(|m| forms.clone().map(|f| (m, f)))
+        {
+            let db = Arc::new(PvDatabase::new());
+            let mut record = WaveformRecord::new(4, ftvl);
+            record
+                .put_field("VAL", EpicsValue::StringArray(vec!["1".into()].into()))
+                .unwrap();
+            db.add_record("W", Box::new(record)).await.unwrap();
+            if member {
+                let provider = Arc::new(BridgeProvider::new(db.clone()));
+                provider.load_group_config(group).unwrap();
+                let def = provider.groups().get("G").cloned().unwrap();
+                let mut put = PvStructure::new("structure");
+                put.fields.push(("w".into(), form.clone()));
+                GroupChannel::new(db.clone(), def).put(&put).await.unwrap();
+            } else {
+                dollar_put(&db, "W", form.clone()).await;
+            }
+            let got = db.get_pv("W").unwrap();
+            assert_eq!(got, stored, "{ftvl:?} from {form:?}, member {member}");
+        }
     }
 }

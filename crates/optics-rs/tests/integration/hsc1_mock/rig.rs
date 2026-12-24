@@ -242,6 +242,16 @@ pub async fn said(rig: &Rig, msg: &str) {
     );
 }
 
+/// Wait until `value` is among the posts, of a value the program may change
+/// again before a poll can see it.
+pub async fn posted(posts: &mut DbSubscription, value: f64) {
+    let mut seen = || {
+        std::iter::from_fn(|| posts.try_recv_event().ok())
+            .any(|post| post.value().as_value().and_then(|v| v.to_f64()) == Some(value))
+    };
+    assert!(eventually(&mut seen).await, "no post of {value}");
+}
+
 /// Give what must not follow the time to show. What must follow is waited for
 /// by [`eventually`], [`settled`] or [`said`]: a starved program can need
 /// longer than this.

@@ -25,7 +25,7 @@ use epics_base_rs::server::database::db_access::DbSubscription;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::Hsc1;
 use optics_rs::snl::xiahsc::xiahsc;
-use rig::{Rig, eventually, loaded, put, put_hsc, quiet, s, said, settled, v};
+use rig::{Rig, eventually, loaded, posted, put, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -550,14 +550,12 @@ async fn an_axis_without_its_origin_waits_for_it() {
     put_hsc(&rig, "l", "3").await;
     said(&rig, "H origin or limits not read").await;
     settled(&rig, &[("l", 0.0), ("hBusy", 0.0)]).await;
-    quiet().await;
     put_hsc(&rig, "t", "1").await;
     settled(&rig, &[("tRB", 1.0), ("t", 1.0), ("vBusy", 0.0)]).await;
     rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
     put_hsc(&rig, "locate", "1").await;
     h_axis(&rig, 1.0, 2.0).await;
     settled(&rig, &[("l.LOPR", -2.0)]).await;
-    quiet().await;
     put_hsc(&rig, "l", "3").await;
     h_axis(&rig, 3.0, 2.0).await;
     assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
@@ -779,14 +777,11 @@ async fn a_refused_center_leaves_both_blades() {
     put_hsc(&rig, "h0", "4").await;
     said(&rig, "H soft limits exceeded").await;
     settled(&rig, &[("l", 1.0), ("r", 2.0), ("h0", 0.5), ("width", 3.0)]).await;
-    quiet().await;
     put_hsc(&rig, "v0", "4").await;
     said(&rig, "V soft limits exceeded").await;
     v_axis(&rig, 0.0, 0.0).await;
-    quiet().await;
     put_hsc(&rig, "l", "1.5").await;
     h_axis(&rig, 1.5, 2.0).await;
-    quiet().await;
     put_hsc(&rig, "t", "1").await;
     v_axis(&rig, 0.0, 1.0).await;
     said(&rig, "no error").await;
@@ -814,10 +809,8 @@ async fn nothing_put_before_a_stop_is_sent_after_it() {
         let t = f64::from(rig.hsc.module("V-1").a - 400) / 400.0;
         h_axis(&rig, l, 2.0).await;
         v_axis(&rig, 0.0, t).await;
-        quiet().await;
         put_hsc(&rig, "l", "1").await;
         h_axis(&rig, 1.0, 2.0).await;
-        quiet().await;
         put_hsc(&rig, "t", "0").await;
         v_axis(&rig, 0.0, 0.0).await;
         let orders = orders(&rig, n);
@@ -843,6 +836,62 @@ async fn each_stop_is_taken() {
     }
 }
 
+/// Two targets of one axis, put any time apart, are both taken: by one pass
+/// or by the next.
+#[epics_base_rs::epics_test]
+async fn a_put_right_after_another_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let (l, r) = [(1.5, 2.5), (1.0, 2.0)][n % 2];
+        put_hsc(&rig, "l", &l.to_string()).await;
+        ms(gap).await;
+        put_hsc(&rig, "r", &r.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_axis(&rig, l, r).await;
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_right_after_a_refusal_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let mut errors = DbSubscription::subscribe(&rig.db, "T:hsc1:error")
+        .await
+        .unwrap();
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let l = [1.5, 1.0][n % 2];
+        put_hsc(&rig, "h0", "5").await;
+        posted(&mut errors, 15.0).await;
+        ms(gap).await;
+        put_hsc(&rig, "l", &l.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_axis(&rig, l, 2.0).await;
+    }
+}
+
+/// The axis is on its way when the second target comes.
+#[epics_base_rs::epics_test]
+async fn a_put_during_a_move_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1)).await;
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let (l, r) = [(1.5, 2.5), (1.0, 2.0)][n % 2];
+        put_hsc(&rig, "l", &l.to_string()).await;
+        settled(&rig, &[("hBusy", 1.0)]).await;
+        ms(gap).await;
+        put_hsc(&rig, "r", &r.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_axis(&rig, l, r).await;
+    }
+}
+
 #[epics_base_rs::epics_test]
 async fn a_put_during_a_locate_is_taken() {
     if rig::rerun() {
@@ -857,6 +906,28 @@ async fn a_put_during_a_locate_is_taken() {
         epics_base_rs::stderr_println!("{gap} ms");
         h_axis(&rig, l, 2.0).await;
     }
+}
+
+/// More puts than the program's queue holds. Those that come within a pass
+/// are one move, to the last of them.
+#[epics_base_rs::epics_test]
+async fn only_the_last_of_many_puts_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    let first = Instant::now();
+    put_hsc(&rig, "locate", "1").await;
+    for n in (0..=120).rev() {
+        put_hsc(&rig, "l", &(1.5 + f64::from(n) / 400.0).to_string()).await;
+    }
+    // A pass that sends a move takes 100 ms; one more follows the last put.
+    let passes = first.elapsed().as_millis() / 100 + 2;
+    h_axis(&rig, 1.5, 2.0).await;
+    let orders = orders(&rig, from);
+    assert_eq!(orders.last().unwrap(), "!H-1 M 1400 1600");
+    assert!(orders.len() as u128 <= passes, "{orders:?}");
 }
 
 /// The same at the moment the position read goes into the records.

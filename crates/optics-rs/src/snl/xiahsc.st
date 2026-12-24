@@ -466,7 +466,6 @@ int    v_valid;
     if (!refused) PVPUTSTR (errMsg, "no error");			\
   }									\
   SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
-  DROP_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */

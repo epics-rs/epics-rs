@@ -830,7 +830,6 @@ string  hsc_response;
         if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }      \
     }                                                                       \
     SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \
-    DROP_ALL(LOW,HIGH,CENTER,GAP);                                          \
     if (AXIS##_state != TARGET_ASKED && AXIS##_state != TARGET_SENT)        \
         BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
 }

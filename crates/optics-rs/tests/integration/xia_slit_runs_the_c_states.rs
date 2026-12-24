@@ -27,7 +27,7 @@ use epics_base_rs::server::database::db_access::DbSubscription;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Hsc1, Module};
 use optics_rs::snl::xia_slit::xia_slit;
-use rig::{Rig, eventually, loaded, put_hsc, quiet, s, said, settled, v};
+use rig::{Rig, eventually, loaded, posted, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -642,14 +642,12 @@ async fn an_axis_without_its_origin_waits_for_it() {
     put_hsc(&rig, "l", "3").await;
     said(&rig, "H origin or limits not read").await;
     settled(&rig, &[("l", 0.0), ("h_Busy", 0.0)]).await;
-    quiet().await;
     put_hsc(&rig, "t", "1").await;
     v_at(&rig, 0.0, 1.0).await;
     rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
     put_hsc(&rig, "locate", "1").await;
     h_at(&rig, 1.0, 2.0).await;
     settled(&rig, &[("error", 0.0), ("l.LOPR", -2.0), ("l.HOPR", 19.0)]).await;
-    quiet().await;
     put_hsc(&rig, "l", "3").await;
     h_at(&rig, 3.0, 2.0).await;
     let n = BOOT_SEEN.len();
@@ -1009,7 +1007,6 @@ async fn a_controller_off_at_boot_is_read_when_it_answers() {
     h_at(&rig, 1.0, 2.0).await;
     v_at(&rig, 0.0, 0.0).await;
     settled(&rig, &[("error", 0.0), ("l.LOPR", -2.0), ("l.HOPR", 10.0)]).await;
-    quiet().await;
     put_hsc(&rig, "l", "3").await;
     h_at(&rig, 3.0, 2.0).await;
     let n = BOOT_SEEN.len();
@@ -1029,7 +1026,6 @@ async fn a_new_id_is_read_before_it_moves() {
     rig.hsc.set("H-2", |m| (m.a, m.b) = (600, 800));
     put_hsc(&rig, "hID", "H-2").await;
     h_at(&rig, 0.5, 1.0).await;
-    quiet().await;
     put_hsc(&rig, "l", "1.5").await;
     h_at(&rig, 1.5, 1.0).await;
     assert_eq!(orders(&rig, n), ["!ALL K", "!H-2 M 1000 800"]);
@@ -1046,7 +1042,6 @@ async fn a_new_orientation_swaps_the_targets() {
     let n = rig.hsc.seen().len();
     put_hsc(&rig, "hOrient", "1").await;
     h_at(&rig, 2.0, 1.0).await;
-    quiet().await;
     put_hsc(&rig, "l", "2.5").await;
     h_at(&rig, 2.5, 1.0).await;
     assert_eq!(orders(&rig, n), ["!ALL K", "!H-1 M 1200 1800"]);
@@ -1061,11 +1056,9 @@ async fn a_missing_axis_leaves_the_other_its_moves() {
     let rig = rig::start(&xia_slit, "xia_slit.db", &["H-1"], h1, IDS).await;
     booted(&rig).await;
     h_at(&rig, 1.0, 2.0).await;
-    quiet().await;
     put_hsc(&rig, "t", "1").await;
     said(&rig, "V origin or limits not read").await;
     settled(&rig, &[("t", 0.0), ("v_Busy", 0.0), ("error", 18.0)]).await;
-    quiet().await;
     put_hsc(&rig, "l", "1.5").await;
     h_at(&rig, 1.5, 2.0).await;
     assert_eq!(orders(&rig, BOOT_SEEN.len()), ["!H-1 M 1400 1600"]);
@@ -1082,14 +1075,11 @@ async fn a_refused_center_leaves_both_blades() {
     put_hsc(&rig, "h0", "4").await;
     said(&rig, "H soft limits exceeded").await;
     h_at(&rig, 1.0, 2.0).await;
-    quiet().await;
     put_hsc(&rig, "v0", "4").await;
     said(&rig, "V soft limits exceeded").await;
     v_at(&rig, 0.0, 0.0).await;
-    quiet().await;
     put_hsc(&rig, "l", "1.5").await;
     h_at(&rig, 1.5, 2.0).await;
-    quiet().await;
     put_hsc(&rig, "t", "1").await;
     v_at(&rig, 0.0, 1.0).await;
     let n = BOOT_SEEN.len();
@@ -1116,10 +1106,8 @@ async fn nothing_put_before_a_stop_is_sent_after_it() {
         let t = f64::from(rig.hsc.module("V-1").a - 400) / 400.0;
         h_at(&rig, l, 2.0).await;
         v_at(&rig, 0.0, t).await;
-        quiet().await;
         put_hsc(&rig, "l", "1").await;
         h_at(&rig, 1.0, 2.0).await;
-        quiet().await;
         put_hsc(&rig, "t", "0").await;
         v_at(&rig, 0.0, 0.0).await;
         let orders = orders(&rig, n);
@@ -1141,6 +1129,63 @@ async fn each_stop_is_taken() {
         assert!(eventually(|| orders(&rig, n).len() >= stops).await);
         assert_eq!(orders(&rig, n), vec!["!ALL K"; stops]);
         settled(&rig, &[("stop", 0.0)]).await;
+    }
+}
+
+/// Two targets of one axis, put any time apart, are both taken: by one pass
+/// or by the next.
+#[epics_base_rs::epics_test]
+async fn a_put_right_after_another_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let (l, r) = [(1.5, 2.5), (1.0, 2.0)][n % 2];
+        put_hsc(&rig, "l", &l.to_string()).await;
+        ms(gap).await;
+        put_hsc(&rig, "r", &r.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_at(&rig, l, r).await;
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_put_right_after_a_refusal_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let mut errors = DbSubscription::subscribe(&rig.db, "T:hsc1:error")
+        .await
+        .unwrap();
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let l = [1.5, 1.0][n % 2];
+        put_hsc(&rig, "h0", "5").await;
+        posted(&mut errors, 15.0).await;
+        ms(gap).await;
+        put_hsc(&rig, "l", &l.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_at(&rig, l, 2.0).await;
+    }
+}
+
+/// The axis is on its way when the second target comes, and there when it is
+/// back at the first.
+#[epics_base_rs::epics_test]
+async fn a_put_during_a_move_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1)).await;
+    for (n, gap) in GAPS.into_iter().enumerate() {
+        let (l, r) = [(1.5, 2.5), (1.0, 2.0)][n % 2];
+        put_hsc(&rig, "l", &l.to_string()).await;
+        settled(&rig, &[("hBusy", 1.0)]).await;
+        ms(gap).await;
+        put_hsc(&rig, "r", &r.to_string()).await;
+        epics_base_rs::stderr_println!("{gap} ms");
+        h_at(&rig, l, r).await;
     }
 }
 
@@ -1257,7 +1302,6 @@ async fn a_move_the_controller_refuses_ends() {
     put_hsc(&rig, "l", "1.5").await;
     settled(&rig, &[("h_Busy", 1.0)]).await;
     h_at(&rig, 1.0, 2.0).await;
-    quiet().await;
     put_hsc(&rig, "t", "1").await;
     settled(&rig, &[("v_Busy", 1.0)]).await;
     v_at(&rig, 0.0, 0.0).await;

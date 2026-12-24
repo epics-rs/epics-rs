@@ -611,7 +611,7 @@ string  hsc_response;
  *   x_old    as read back
  */
 #define TARGET_LOST     (0)     /* origin or outer limit not read: no moves */
-#define TARGET_STALE    (1)     /* stopped or calibrated and not read since: puts wait */
+#define TARGET_STALE    (1)     /* stopped, refused or calibrated and not read since: puts wait */
 #define TARGET_READ     (2)     /* as read back */
 #define TARGET_ASKED    (3)     /* taken from a client, not sent */
 #define TARGET_SENT     (4)     /* sent, the end of the move not seen */
@@ -1239,13 +1239,11 @@ ss xiahsc {
           pvPut(errMsg);
         }
       }
-      if (!strcmp(word1, hID)) {
-        DEBUG_PRINT1(2, "'%s' reported an error: ->h_BusyOff", hID);
-        PVPUT(h_BusyOff, 0);
-      } else if (!strcmp(word1, vID)) {
-        DEBUG_PRINT1(2, "'%s' reported an error: ->v_BusyOff", vID);
-        PVPUT(v_BusyOff, 0);
-      }
+      /* the next position says where a refused move left the blades */
+      if (!strcmp(id, hID) && h_state == TARGET_SENT)
+        ENTER(h, TARGET_STALE, l, r, h0, width);
+      if (!strcmp(id, vID) && v_state == TARGET_SENT)
+        ENTER(v, TARGET_STALE, b, t, v0, height);
     } state idle
     /*
      * controller is busy

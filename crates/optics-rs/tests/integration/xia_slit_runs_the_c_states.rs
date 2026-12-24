@@ -23,7 +23,8 @@ use crate::hsc1_mock_rig as rig;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task;
-use hsc1_mock::Hsc1;
+use epics_base_rs::server::database::db_access::DbSubscription;
+use hsc1_mock::{Hsc1, Module};
 use optics_rs::snl::xia_slit::xia_slit;
 use rig::{Rig, eventually, loaded, put_hsc, quiet, s, said, settled, v};
 
@@ -1176,6 +1177,26 @@ async fn a_put_of_the_same_target_keeps_the_axis_busy() {
     settled(&rig, &[("hBusy", 1.0), ("h_Busy", 1.0)]).await;
 }
 
+/// The controller refuses a move: the axis is where it was, and says so.
+#[epics_base_rs::epics_test]
+async fn a_move_the_controller_refuses_ends() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| {
+        hsc.reply_to("!H-1 M 1400 1600", "%H-1 ERROR; 11");
+        hsc.reply_to("!V-1 M 800 400", "%V-1 ERROR; 11");
+    })
+    .await;
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("h_Busy", 1.0)]).await;
+    h_at(&rig, 1.0, 2.0).await;
+    quiet().await;
+    put_hsc(&rig, "t", "1").await;
+    settled(&rig, &[("v_Busy", 1.0)]).await;
+    v_at(&rig, 0.0, 0.0).await;
+}
+
 /// A stop leaves the axis short of its target, which then is where it is.
 #[epics_base_rs::epics_test]
 async fn a_stopped_move_ends_where_it_is() {
@@ -1197,4 +1218,72 @@ async fn a_stopped_move_ends_where_it_is() {
     put_hsc(&rig, "stop", "1").await;
     h_at(&rig, 1.25, 2.0).await;
     v_at(&rig, 0.0, 0.5).await;
+}
+
+/// The busy record goes on once and off once, whatever ends the move.
+#[epics_base_rs::epics_test]
+async fn each_move_is_busy_once() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    let mut posts = DbSubscription::subscribe(&rig.db, "T:hsc1:h_Busy")
+        .await
+        .unwrap();
+    let mut posted = || {
+        let mut seen: Vec<f64> = Vec::new();
+        while let Ok(post) = posts.try_recv_event() {
+            seen.extend(post.value().as_value().and_then(|v| v.to_f64()));
+        }
+        seen.dedup();
+        seen
+    };
+    put_hsc(&rig, "l", "1.5").await;
+    h_at(&rig, 1.5, 2.0).await;
+    quiet().await;
+    assert_eq!(posted(), [1.0, 0.0], "arrived");
+
+    put_hsc(&rig, "h0", "5").await;
+    said(&rig, "H soft limits exceeded").await;
+    h_at(&rig, 1.5, 2.0).await;
+    quiet().await;
+    assert_eq!(posted(), [1.0, 0.0], "refused here");
+
+    rig.hsc.reply_to("!H-1 M 1200 1600", "%H-1 ERROR; 11");
+    put_hsc(&rig, "l", "1").await;
+    settled(&rig, &[("h_Busy", 1.0)]).await;
+    h_at(&rig, 1.5, 2.0).await;
+    quiet().await;
+    assert_eq!(posted(), [1.0, 0.0], "refused by the controller");
+
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    put_hsc(&rig, "l", "2").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    quiet().await;
+    rig.hsc.set("H-1", |m| m.a = 1500);
+    put_hsc(&rig, "stop", "1").await;
+    h_at(&rig, 1.75, 2.0).await;
+    quiet().await;
+    assert_eq!(posted(), [1.0, 0.0], "stopped");
+
+    put_hsc(&rig, "l", "2.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    rig.silence();
+    said(&rig, "communications error").await;
+    settled(&rig, &[("hBusy", 0.0), ("h_Busy", 0.0)]).await;
+    quiet().await;
+    assert_eq!(posted(), [1.0, 0.0], "lost");
+
+    rig.hsc.set("H-1", |m| {
+        *m = Module::new();
+        (m.outer, m.origin, m.a, m.b) = (4800, 800, 1600, 1600);
+    });
+    rig.answer().await;
+    put_hsc(&rig, "locate", "1").await;
+    h_at(&rig, 2.0, 2.0).await;
+    quiet().await;
+    put_hsc(&rig, "l", "3").await;
+    h_at(&rig, 3.0, 2.0).await;
+    quiet().await;
+    assert_eq!(posted(), [1.0, 0.0], "back");
 }

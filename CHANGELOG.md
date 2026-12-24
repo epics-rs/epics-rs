@@ -77,7 +77,12 @@ Puts
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
 - stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
+
+Sequencer programs
+
 - seq: a `pvGet` or `pvPut` the server refused, or that was lost with its circuit, gives pvStatERROR or pvStatDISCONN at every complete call until the next request on the variable; it counted as done, as in C. A program that leaves a state only on `pvPutComplete(x) && pvStatus(x) == pvStatOK` waits there until a put succeeds: put again, also after a reconnect.
+- snc-rs: the names C's build defines for the target (`linux`, `UNIX`, `__x86_64__`, `__rtems__`, `_WIN32` and others) are defined in `compile_dir` and `compile`, so the part of a .st file behind `#ifdef UNIX` is compiled, where it was left out without a word. Read such parts once.
+- snc-rs: two initializers are refused: a text with nothing but a companion's `enum` constants in its braces, as in `char c[10] = {EN_A}`, and a list of a companion's arrays or texts with more values than the array holds. Write `(char)EN_A`, and take the surplus values out.
 
 QSRV groups
 
@@ -246,6 +251,19 @@ Command lines
 - seq: a program started before `iocInit`, or before the program around it installs its CA client, connects to other IOCs' PVs once the client is there; it never did.
 - seq: a slow or stuck CA server no longer holds up a program's requests to other servers, and what waits for it is bounded: `pvPut` waits, as in C, until the circuit drains or is given up.
 - seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
+- seq: a `pvGet` of a PV in the same IOC no longer puts a value back that a monitor event has already replaced; the older value stayed in the variable for good, as in C.
+- seq: a state set is woken by every event, also by the answer of a `SYNC` `pvGet` or `pvPut` in its own `when` conditions and by the monitor event such a put causes. In C a `SYNC` call over CA takes those wakes, and any other that comes while it waits, so a program can stand still with a condition true; against a record of the same IOC C tests the conditions without end and uses a whole core. Here no wake the conditions wait for is lost. After its own answer or echo a state set tests its conditions again after a pause of 1 ms that doubles up to 100 ms and starts anew at each state; every other event ends the pause at once.
+- seq: a condition that puts with `SYNC` to a record of the same IOC is tested again after its own put.
+- seq: a program stopped while a `SYNC` `pvGet` or `pvPut` waits ends after it; it went on for good, as in C.
+- seq: `pvAssign` ends the get or put still under way on the old PV, and a `SYNC` call that waits for it returns pvStatDISCONN. Until then every `ASYNC` request on the new PV was refused and every `SYNC` one ran into its timeout, as in C.
+- seq: `pvMonitor` or `pvStopMonitor` in one state set beside `pvAssign` of the same variable in another no longer ends the state set with a panic; the last call holds.
+- seq: a value that is queued while the program empties the queue with `pvFlushQ` or `pvGetQ` keeps its event flag; it was seen only with the next one, as in C.
+- seq: `pvAssignSubst(x, macValueGet("P"))` without `P` on the `seq` line unassigns `x`, as in C; the state set ended with a panic.
+- seq: a pointer in a union set to another member of the same struct (`n.u.p = &n.x`) no longer stops the state set for good.
+- seq: `seqShow` no longer overwrites the variables of a `+s` program; a value set and not yet put was lost, as in C.
+- snc-rs: a `for` whose body declares a variable named like the one its step changes, `for (i = 0; i < 3; i++) { int i = 10; }`, ends; it ran for ever.
+- snc-rs: `char s[4] = "abcd"` keeps its last character, `unsigned char` arrays take a text, and a flat brace list fills nested arrays as in C.
+- snc-rs: programs that C's snc takes and rustc refused build: names that are Rust keywords (`type`, `match`, `self`), a local or parameter named like an event flag or the program, a `?:` between two kinds of text or in front of a longer expression, `NULL` without a definition of its own, and a companion's text or pointer where C wants a pointer.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
 - optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
 - optics `filterDrive`: a `FilterMaskSetpoint` put while the program runs is carried out, also in its first seconds or while another PV was away; it was dropped.
@@ -380,6 +398,8 @@ Command lines
 - CA: `CaClientContext::client_installed`, which waits until the program's CA client is installed.
 - CA: `CaClientContext::on_default_service`, which starts work once the IOC's database is built, and ends it when the `DefaultServiceTask` it returns is dropped.
 - seq: `PvEvent::status` of a get or put says how it ended: `Ok`, `Disconn` or `Error`.
+- snc-rs: `snc::build::Build` gives a module's own macros and include directories (`USR_CPPFLAGS`, `USR_INCLUDES`) to `compile_dir` and `compile`.
+- seq: `Null`, C's `NULL`, which a companion's function can take; `c::InitList` and what belongs to it, for generated code.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
@@ -391,6 +411,7 @@ Command lines
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
 - iocsh: `pvxsi`.
 - Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
+- Database: `Snapshot::place`, which tells of two values of one record or PV the newer.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.

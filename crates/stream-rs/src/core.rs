@@ -2559,13 +2559,16 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                             NEEDS_ORIGINAL_FORMAT => usize::MAX,
                             _ => self.input_line.borrow().length().saturating_sub(from),
                         };
-                        if consumed < 0 || consumed as usize > rest {
+                        // under ExtraInput = Ignore the input may end in it
+                        if consumed < 0 || consumed as usize > rest && !self.has(IGNORE_EXTRA_INPUT)
+                        {
                             if self.report_mismatch() {
                                 self.input_mismatch(formatstring.bytes(), None);
                             }
                             return Matching::Done(false);
                         }
-                        self.consumed_input.set(from + consumed as usize);
+                        self.consumed_input
+                            .set(from + (consumed as usize).min(rest));
                         continue;
                     }
                     if fmt.flags & COMPARE_FLAG != 0 {

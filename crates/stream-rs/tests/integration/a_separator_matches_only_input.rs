@@ -22,6 +22,7 @@ fn an_array_ends_with_the_input() {
 }
 
 /// As a format that is stored: no value is read from behind the end either.
+/// Under `ExtraInput = Ignore` a skip takes what is there, as in C.
 #[test]
 fn a_skipped_format_ends_with_the_input() {
     if redirect::ran_in_own_process() {
@@ -30,8 +31,17 @@ fn a_skipped_format_ends_with_the_input() {
     run(&[
         ("end_skip", "E4", "4abcd", vec![4], 0),
         ("end_skip", "E4", "4abc", vec![4], 3),
+        ("end_skip", "E4", "4", vec![4], 3),
+        ("end_skip_last", "E8", "7abc", vec![7], 0),
+        ("end_skip_last", "E8", "8ab", vec![8], 0),
+        ("end_skip_last", "E8", "9a", vec![9], 0),
+        ("end_skip_last", "E8", "7", vec![7], 0),
         ("end_skip_ignore", "E5", "abcd\x00\x00\x00\x01", vec![1], 0),
-        ("end_skip_ignore", "E5", "ab", vec![1], 3),
+        ("end_skip_ignore", "E5", "abcd", vec![], 3),
+        ("end_skip_ignore", "E5", "abc", vec![], 3),
+        ("end_skip_literal", "E9", "4abX", vec![4], 0),
+        ("end_skip_literal", "E9", "5ab", vec![5], 3),
+        ("end_skip_literal", "E9", "6X", vec![6], 3),
         ("end_skip_default", "E6", "4", vec![4], 0),
     ]);
 }

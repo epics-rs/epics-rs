@@ -57,6 +57,8 @@ end_two { Separator = "," NUL; out "E3"; in "%d"; }
 # a skipped format longer than the input
 end_skip { out "E4"; in "%d%*4r"; }
 end_skip_ignore { ExtraInput = Ignore; out "E5"; in "%*4r%4r"; }
+end_skip_last { ExtraInput = Ignore; out "E8"; in "%d%*2r"; }
+end_skip_literal { ExtraInput = Ignore; out "E9"; in "%d%*2rX"; }
 end_skip_default { out "E6"; in "%d%*?d"; }
 end_checksum { InTerminator = LF; Separator = ","; ExtraInput = Ignore; out "E7"; in "%1d%+<sum>"; }
 

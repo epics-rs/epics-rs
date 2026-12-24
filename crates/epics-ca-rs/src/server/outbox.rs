@@ -249,6 +249,9 @@ struct Shared {
     /// Bytes of the [`QueuedAnswer`]s alive.
     queued: AtomicUsize,
     reader: parking_lot::Mutex<Reader>,
+    /// How often [`Outbox::with_send_lock`] asked for `staged`.
+    #[cfg(test)]
+    asked: std::sync::atomic::AtomicUsize,
     credit: Arc<Semaphore>,
     pool: Arc<FramePool>,
 }
@@ -453,6 +456,8 @@ pub(crate) fn channel() -> (Outbox, OutboxDrain) {
             waiting: None,
             closed: false,
         }),
+        #[cfg(test)]
+        asked: Default::default(),
         credit: Arc::new(Semaphore::new(MONITOR_CREDIT)),
         pool: Arc::new(FramePool::new()),
     });
@@ -483,6 +488,10 @@ impl Outbox {
     /// `SEND_LOCK` (`camessage.c:493-530`). `f` MUST NOT reach this outbox
     /// any other way.
     pub(crate) fn with_send_lock<R>(&self, f: impl FnOnce(&SendLocked<'_>) -> R) -> R {
+        #[cfg(test)]
+        self.shared
+            .asked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let locked = SendLocked {
             staged: std::cell::RefCell::new(self.shared.send_lock()),
             pool: &self.shared.pool,
@@ -502,6 +511,13 @@ impl Outbox {
     #[cfg(test)]
     pub(crate) fn hold_send_buffer(&self) -> impl Sized + '_ {
         self.shared.send_lock()
+    }
+
+    /// How often a producer has asked for the send buffer, counted before it
+    /// waits.
+    #[cfg(test)]
+    pub(crate) fn asked_for_send_buffer(&self) -> usize {
+        self.shared.asked.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Append one complete frame. Synchronous, so a producer aborted at an
@@ -776,6 +792,11 @@ pub(crate) struct SendLocked<'a> {
 }
 
 impl SendLocked<'_> {
+    /// [`Outbox::pool`], for a frame built while the buffer is held.
+    pub(crate) fn pool(&self) -> &Arc<FramePool> {
+        self.pool
+    }
+
     /// Append to the held buffer, spending `credit` if `append` added a
     /// frame. A frame for a circuit that is over is discarded.
     fn append(&self, credit: Credit, append: impl FnOnce(&mut Vec<u8>)) {

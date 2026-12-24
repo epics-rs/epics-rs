@@ -5142,6 +5142,78 @@ mod tests {
         }
     }
 
+    /// A GET answers with what the channel holds once it has the send buffer,
+    /// as C's `read_reply` reads under `SEND_LOCK`: a value that arrives while
+    /// it waits there is the one it carries. Read before that, it would leave
+    /// behind the update of the newer value.
+    #[test]
+    fn a_get_waiting_for_the_send_buffer_answers_with_the_value_that_arrived() {
+        use crate::protocol::CA_PROTO_READ;
+        const DBR_CTRL_DOUBLE: u16 = 34;
+        let record = || (seed_ao_db("RO"), "RO");
+        let simple = || (seed_db(&[("RO", EpicsValue::Double(0.0))]), "RO");
+        for (target, cmmd, data_type) in [
+            (
+                &record as &dyn Fn() -> _,
+                CA_PROTO_READ_NOTIFY,
+                DBR_DOUBLE_MON,
+            ),
+            (&record, CA_PROTO_READ_NOTIFY, DBR_CTRL_DOUBLE),
+            (&record, CA_PROTO_READ, DBR_DOUBLE_MON),
+            (&simple, CA_PROTO_READ_NOTIFY, DBR_DOUBLE_MON),
+        ] {
+            let (db, name) = target();
+            let (db, mut state, outbox, mut drain, sid) = write_test_session_on(db, name);
+            let frame = put_frame(cmmd, data_type, 1, sid, 0x61, &[]);
+
+            let held = outbox.hold_send_buffer();
+            let asked = outbox.asked_for_send_buffer();
+            let reader = {
+                let (db, outbox) = (db.clone(), outbox.clone());
+                std::thread::spawn(move || {
+                    let (hdr, _) =
+                        CaHeader::from_bytes_for_peer(&frame, state.client_minor_version())
+                            .unwrap();
+                    block_on_sync(dispatch_message(
+                        &hdr,
+                        &[],
+                        &mut state,
+                        &db,
+                        &outbox,
+                        "127.0.0.1:5064".parse().unwrap(),
+                        None,
+                        SubscriptionDelivery::HandOff,
+                    ))
+                    .unwrap()
+                    .unwrap();
+                })
+            };
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while outbox.asked_for_send_buffer() == asked {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the GET never asked for the send buffer"
+                );
+                std::thread::yield_now();
+            }
+            block_on_sync(db.put_pv(name, EpicsValue::Double(5.0)))
+                .expect("no runtime on test thread")
+                .expect("the newer value");
+            drop(held);
+            reader.join().expect("the GET");
+
+            let reply = drain.try_next().expect("a reply").to_vec();
+            assert_eq!(u16::from_be_bytes([reply[0], reply[1]]), cmmd);
+            let value = reply.last_chunk::<8>().expect("a double");
+            assert_eq!(
+                f64::from_be_bytes(*value),
+                5.0,
+                "command {cmmd} type {data_type}"
+            );
+        }
+    }
+
     /// epics-base #934 (4128a7c07): `write_notify_action` cross-checks
     /// `dbr_size_n(m_dataType, m_count)` against `m_postsize` AFTER the
     /// access gate — a declared count whose DBR size exceeds the received

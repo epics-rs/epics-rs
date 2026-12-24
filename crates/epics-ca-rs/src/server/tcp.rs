@@ -3080,7 +3080,7 @@ where
                             }
                             Err(e) => break 'client_loop Err(e.into()),
                         }
-                        if let Err(e) = answer_parked_read(&state, &outbox, sid, &read, result) {
+                        if let Err(e) = answer_parked_read(&state, &db, &outbox, sid, &read, result) {
                             let _ = writer.flushed(&outbox).await;
                             print_forcing_disconnect(peer);
                             break 'client_loop Err(e);
@@ -3776,15 +3776,9 @@ pub(crate) fn on_read(
     // meanwhile. A channel with a read still parked parks this one
     // too, so one channel's replies leave in request order.
     if !state.parked_reads.holds(sid) {
-        if let Some(snapshot) = try_get_read_snapshot_local(db, &entry.target) {
-            answer_read(
-                writer,
-                &read,
-                entry,
-                Ok(snapshot),
-                state.client_minor_version(),
-            )?;
-            return Ok(ReadStep::Done);
+        let minor = state.client_minor_version();
+        if let Some(answered) = read_and_answer(writer, db, &read, entry, None, minor) {
+            return answered.map(|()| ReadStep::Done);
         }
     }
     #[cfg(tokio_backend)]
@@ -9002,15 +8996,17 @@ impl ParkedReads {
 #[cfg(tokio_backend)]
 fn answer_parked_read(
     state: &ClientState,
+    db: &PvDatabase,
     writer: &Outbox,
     sid: u32,
     read: &ReadRequest,
     result: ReadResult,
 ) -> CaResult<()> {
-    match state.channels.get(&sid) {
-        Some(entry) => answer_read(writer, read, entry, result, state.client_minor_version()),
-        None => Ok(()),
-    }
+    let Some(entry) = state.channels.get(&sid) else {
+        return Ok(());
+    };
+    let minor = state.client_minor_version();
+    read_and_answer(writer, db, read, entry, Some(result), minor).unwrap_or(Ok(()))
 }
 
 /// One queued update of `m`, framed into the send buffer under its gate:
@@ -9268,13 +9264,35 @@ pub(crate) enum UnloadedReply {
     ReadReply,
 }
 
+/// Answer `read` with what the PV holds now, or with `fetched` where only a
+/// fetch can answer it; `None` when neither can. The value is read and its
+/// reply appended under one hold of the send lock, as C's `read_reply` calls
+/// `dbChannel_get` under `SEND_LOCK` (`camessage.c:504-530`): an update posted
+/// after the read cannot leave ahead of the reply.
+fn read_and_answer(
+    writer: &Outbox,
+    db: &PvDatabase,
+    read: &ReadRequest,
+    entry: &ChannelEntry,
+    fetched: Option<ReadResult>,
+    client_minor: u16,
+) -> Option<CaResult<()>> {
+    writer.with_send_lock(|sink| {
+        let snapshot = match try_get_read_snapshot_local(db, &entry.target) {
+            Some(snapshot) => Ok(snapshot),
+            None => fetched?,
+        };
+        Some(answer_read(sink, read, entry, snapshot, client_minor))
+    })
+}
+
 /// The reply to one READ / READ_NOTIFY whose snapshot is in hand: C
 /// `read_action` / `read_reply` past `dbChannel_get`, and PCAS `readResponse`
 /// / `readNotifyResponse` for one that completed through `ParkedReads`. One
 /// function, so a read answered late cannot answer differently from one
 /// answered at once.
 fn answer_read(
-    writer: &Outbox,
+    writer: &crate::server::outbox::SendLocked<'_>,
     read: &ReadRequest,
     entry: &ChannelEntry,
     snapshot: ReadResult,
@@ -17129,12 +17147,40 @@ mod destroyed_channel_teardown_tests {
                     .await
                     .expect("a parked GET settles");
             for (read, result) in state.parked_reads.settle(settled) {
-                answer_parked_read(&state, &outbox, sid, &read, result).expect("answered");
+                answer_parked_read(&state, &db, &outbox, sid, &read, result).expect("answered");
             }
             answered.extend(read_notify_ioids(&mut drain));
         }
         assert_eq!(answered, [1, 2]);
         assert!(!state.parked_reads.holds(sid), "the channel has none left");
+    }
+
+    /// A parked GET answers with what the PV holds when the reply is appended,
+    /// not with what its fetch brought: a value set in between has already left
+    /// as an update.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_parked_get_answers_with_the_value_set_after_its_fetch() {
+        let (db, pending) = parked_read_db().await;
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
+            .await
+            .expect("parked");
+        ready(&pending);
+        let settled =
+            tokio::time::timeout(fact_budget::FACT_BUDGET, state.parked_reads.next_settled())
+                .await
+                .expect("the parked GET settles");
+        pending.set(EpicsValue::Double(10.0)).expect("set");
+
+        for (read, result) in state.parked_reads.settle(settled) {
+            answer_parked_read(&state, &db, &outbox, sid, &read, result).expect("answered");
+        }
+        let answer = std::iter::from_fn(|| drain.try_next().map(|frame| frame.to_vec()))
+            .find(|frame| u16::from_be_bytes([frame[0], frame[1]]) == CA_PROTO_READ_NOTIFY)
+            .expect("the GET is answered");
+        let value = answer.last_chunk::<8>().expect("a double");
+        assert_eq!(f64::from_be_bytes(*value), 10.0);
     }
 
     /// A GET of a field with no value is refused in the frame its command is
@@ -17153,7 +17199,7 @@ mod destroyed_channel_teardown_tests {
             hdr.cid = sid;
             hdr.available = 7;
             let read = ReadRequest { hdr, count: 1 };
-            answer_parked_read(&state, &outbox, sid, &read, Ok(None)).expect("answered");
+            answer_parked_read(&state, &db, &outbox, sid, &read, Ok(None)).expect("answered");
             let frame = drain.try_next().expect("a refusal").to_vec();
             assert!(drain.try_next().is_none(), "one frame");
             frame

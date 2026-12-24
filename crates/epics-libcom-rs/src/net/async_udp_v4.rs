@@ -2019,9 +2019,11 @@ mod tests {
             let (n, from) = rx.recv_from(&mut buf).unwrap();
             assert_eq!(&buf[..n], b"m");
             assert_eq!(from, (Ipv4Addr::LOCALHOST, nic_port(nic)).into());
-            rx.set_nonblocking(true).unwrap();
-            assert!(rx.recv_from(&mut buf).is_err(), "exactly one datagram");
-            rx.set_nonblocking(false).unwrap();
+            // macOS delivers on loopback after the send returned, in order.
+            rx.send_to(b"end", (Ipv4Addr::LOCALHOST, dest.port()))
+                .unwrap();
+            let n = rx.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"end", "exactly one datagram");
         }
     }
 

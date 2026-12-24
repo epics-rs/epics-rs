@@ -78,7 +78,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize,
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 
-use super::callback_queue::{BandQueue, Parking, Push, ReadyCursor, Returns};
+use super::callback_queue::{BandQueue, Crew, Parking, Push, ReadyCursor, Returns};
 use super::delayed_timer::{CellTimer, TimerHandle};
 use super::facility::{run_facility_loop, run_isolated};
 use super::future_exec::OwnedTasks;
@@ -107,10 +107,10 @@ pub const DEFAULT_THREADS_PER_PRIORITY: usize = 1;
 /// `callbackParallelThreads` write before `callbackInit` reads them.
 ///
 /// They are module state for the same reason C's are: the pool is built
-/// once, from a `OnceLock` initialiser that takes no arguments, and the
-/// iocsh commands that size it run long before anything touches it.
-/// Writing one after the pool exists changes nothing, which is why both
-/// commands refuse once the pool is up.
+/// once, from a `OnceLock` initialiser that takes no arguments. The
+/// process's own pool reads them when it is first armed, however long it has
+/// carried spawned tasks by then. Writing one after that changes nothing,
+/// which is why both commands refuse from then on.
 static CONFIGURED_QUEUE_SIZE: AtomicUsize = AtomicUsize::new(DEFAULT_QUEUE_SIZE);
 static CONFIGURED_THREADS: [AtomicUsize; NUM_CALLBACK_PRIORITIES] = [
     AtomicUsize::new(DEFAULT_THREADS_PER_PRIORITY),
@@ -399,6 +399,7 @@ mod admit_hook {
 
 /// One worker's count of the requests it has run, on a line of its own so
 /// the count costs its worker one store and nobody else anything.
+#[derive(Default)]
 #[repr(align(128))]
 struct Finished(AtomicU64);
 
@@ -465,10 +466,19 @@ pub struct CallbackCell<B> {
 impl<B: CallbackBody> CallbackCell<B> {
     /// A cell running `body`, idle. Allocated here, once, by its owner.
     pub fn new(body: B) -> Arc<Self> {
-        Arc::new(CallbackCell {
+        Self::new_cyclic(|_| body)
+    }
+
+    /// [`new`](Self::new) for a body that requests its own cell: a run serves
+    /// one of its waiting items and requests the next, which goes behind what
+    /// the band has queued meanwhile, as each item's own `callbackRequest`
+    /// does in C. For a queue without a limit see
+    /// [`QueueTurns`](super::QueueTurns).
+    pub fn new_cyclic(body: impl FnOnce(&std::sync::Weak<Self>) -> B) -> Arc<Self> {
+        Arc::new_cyclic(|cell| CallbackCell {
             queued: AtomicBool::new(false),
             delayed: CellTimer::new(),
-            body,
+            body: body(cell),
         })
     }
 
@@ -648,7 +658,6 @@ impl Drop for TaskEntry {
 /// One priority band: a bounded lock-free FIFO plus the park slots its workers
 /// sleep in. Mirrors C `cbQueueSet` (`callback.c:53-62`).
 struct PriorityQueue {
-    capacity: usize,
     queue: BandQueue<Queued>,
     /// The deepest the ring has been since the last reset — C
     /// `epicsRingPointerGetHighWaterMark`, which `callbackQueueShow` reports
@@ -668,7 +677,7 @@ struct PriorityQueue {
     word: AtomicU64,
     /// What each worker has run of them; the count equal to their sum is a
     /// drained band.
-    finished: Box<[Finished]>,
+    finished: Crew<Finished>,
     /// A worker's loop unwound, maybe holding a request it never counts as
     /// run: the rest exit on an empty band instead of on the count.
     lost: AtomicBool,
@@ -683,16 +692,22 @@ struct PriorityQueue {
 impl PriorityQueue {
     fn new(capacity: usize, workers: usize, state: u64) -> Self {
         PriorityQueue {
-            capacity,
             queue: BandQueue::new(capacity, workers),
             high_water: AtomicUsize::new(0),
             overflows: AtomicU64::new(0),
             word: AtomicU64::new(state),
-            finished: (0..workers).map(|_| Finished(AtomicU64::new(0))).collect(),
+            finished: Crew::new(workers),
             lost: AtomicBool::new(false),
             parking: Parking::new(workers),
             tasks: OwnedTasks::new(),
         }
+    }
+
+    /// Size a band made with no ring and one worker, which runs meanwhile.
+    fn open(&self, capacity: usize, workers: usize) {
+        self.finished.widen(workers);
+        self.parking.widen(workers);
+        self.queue.open(capacity, workers);
     }
 
     /// The band's answer to a request. An admitted one is counted here, and
@@ -977,7 +992,7 @@ impl PriorityQueue {
             }
         };
         CallbackQueueStats {
-            size: self.capacity,
+            size: self.queue.capacity(),
             num_used: used,
             max_used: mark,
             num_overflow: self.overflows.load(Ordering::Relaxed),
@@ -1048,14 +1063,20 @@ const FACILITY: &str = "callback band";
 /// workers chain the nodes they have run ([`BandQueue::returns`]) decided here
 /// and nowhere else: the chain handle and the loop that fills it are picked
 /// together, so a worker cannot run a loop that disagrees with its handle.
+/// Decided again when the band has been widened under its first worker.
 fn worker_loop(pq: &PriorityQueue, slot: usize) {
-    // callback.c:618-620 — the nodes this worker has run and not yet given
-    // back. Holding the handle is what guarantees they are given back.
-    let returns = pq.queue.returns(slot);
-    if returns.is_batched() {
-        drain_band::<true>(pq, slot, returns);
-    } else {
-        drain_band::<false>(pq, slot, returns);
+    loop {
+        // callback.c:618-620 — the nodes this worker has run and not yet given
+        // back. Holding the handle is what guarantees they are given back.
+        let returns = pq.queue.returns(slot);
+        let done = if returns.is_batched() {
+            drain_band::<true>(pq, slot, returns)
+        } else {
+            drain_band::<false>(pq, slot, returns)
+        };
+        if done {
+            return;
+        }
     }
 }
 
@@ -1066,11 +1087,14 @@ fn worker_loop(pq: &PriorityQueue, slot: usize) {
 /// not chain pays nothing for the one that does: threading it through as a
 /// runtime field instead costs a single worker's drain 11% (62.5 → 67.7 ns per
 /// entry on this box), which is more than chaining ever saved it.
+///
+/// `true` when the worker is to exit, `false` when the band has outgrown
+/// `returns`.
 fn drain_band<const BATCHED: bool>(
     pq: &PriorityQueue,
     slot: usize,
     mut returns: Returns<'_, Queued>,
-) {
+) -> bool {
     let parked = pq.parking.waiter(slot);
     // callback.c:617 — the root as this worker last left it.
     let mut at = ReadyCursor::new();
@@ -1090,7 +1114,10 @@ fn drain_band<const BATCHED: bool>(
                 // The run that settled the count woke nobody, and a co-worker
                 // may be parked on it.
                 pq.parking.wake_all();
-                return;
+                return true;
+            }
+            if returns.is_outgrown() {
+                return false;
             }
             parked.park_until(|| !pq.queue.is_empty() || pq.may_exit());
             // callback.c:695 — a sleep makes the carried root worthless: every
@@ -1219,12 +1246,11 @@ impl std::fmt::Debug for CallbackHandle {
 /// `callbackStop`/`callbackCleanup`, `callback.c:237-284`).
 pub struct CallbackPool {
     queues: [Arc<PriorityQueue>; NUM_CALLBACK_PRIORITIES],
-    workers: Vec<JoinHandle<()>>,
     /// The pool's [`pool_state`].
     state: AtomicU8,
     /// Held by the one thread in [`pool_state::STARTING`] or in
     /// [`Self::cleanup`]'s band move; waiting out a start is taking it.
-    moving: UnlistedPriorityInheritanceMutex<()>,
+    workers: UnlistedPriorityInheritanceMutex<Vec<JoinHandle<()>>>,
 }
 
 #[cfg(test)]
@@ -1261,17 +1287,14 @@ impl CallbackPool {
         queue_size: usize,
         threads_per_priority: [usize; NUM_CALLBACK_PRIORITIES],
     ) -> Self {
-        Self::build(queue_size, threads_per_priority, pool_state::RUN)
+        Self::build(queue_size.max(1), threads_per_priority, pool_state::RUN)
     }
 
-    /// [`Self::new`] for the IOC's own pool, whose bands wait at C `cbInit`
-    /// for [`Self::init`]: constructing it is not `callbackInit`.
+    /// The IOC's own pool, whose bands wait at C `cbInit`
+    /// for [`Self::init`]: constructing it is not `callbackInit`. Until then
+    /// a band is one worker for spawned tasks, and [`Self::start`] sizes it.
     pub(super) fn new_uninitialized() -> Self {
-        Self::build(
-            CONFIGURED_QUEUE_SIZE.load(Ordering::Relaxed),
-            CallbackPriority::ALL.map(|p| CONFIGURED_THREADS[p.index()].load(Ordering::Relaxed)),
-            pool_state::INIT,
-        )
+        Self::build(0, [1; NUM_CALLBACK_PRIORITIES], pool_state::INIT)
     }
 
     /// A pool at `state`, [`pool_state::INIT`] or [`pool_state::RUN`].
@@ -1284,72 +1307,89 @@ impl CallbackPool {
             pool_state::INIT => band_state::INIT,
             _ => band_state::RUN,
         };
-        let capacity = queue_size.max(1);
-        let threads_per_priority = threads_per_priority.map(|n| n.max(1));
-        let queues: [Arc<PriorityQueue>; NUM_CALLBACK_PRIORITIES] =
-            CallbackPriority::ALL.map(|p| {
-                Arc::new(PriorityQueue::new(
-                    capacity,
-                    threads_per_priority[p.index()],
-                    bands,
-                ))
-            });
-
-        let mut workers = Vec::with_capacity(threads_per_priority.iter().sum::<usize>());
-        for prio in CallbackPriority::ALL {
-            let pq = &queues[prio.index()];
-            let threads = threads_per_priority[prio.index()];
-            for j in 0..threads {
-                // callback.c:324-327 — `cbLow` when single, `cbLow-<n>` when
-                // parallel.
-                let name = if threads > 1 {
-                    format!("{}-{}", prio.name_prefix(), j)
-                } else {
-                    prio.name_prefix().to_string()
-                };
-                let pq = Arc::clone(pq);
-                let watched_name = name.clone();
-                let (started, wait) = crate::runtime::sync::start_latch();
-                // A band with no worker is a band whose queued callbacks never
-                // run again — deferred record processing, delayed callbacks,
-                // monitor tails. There is no error path out of a constructor
-                // reached through a `OnceLock` initialiser, so the failure is
-                // fatal by `MandatoryThread` rather than a panic that would
-                // unwind on whichever thread happened to touch the pool first.
-                let handle = MandatoryThread::new(
-                    name,
-                    // callback.c:322 — `opts.priority = threadPriority[i]`,
-                    // applied best-effort to this OS thread.
-                    prio.os_priority(),
-                    // callback.c:323 — `opts.stackSize = epicsThreadStackBig`.
-                    StackSizeClass::Big,
-                )
-                .spawn(move || {
-                    // C `callbackTask` registers itself and removes on the way
-                    // out (`callback.c:215`, `:234`). Unbounded: a callback
-                    // band with an empty queue is parked on its semaphore, and
-                    // an idle IOC is not a fault.
-                    let _watched = crate::runtime::taskwd::taskwd_insert(
-                        watched_name,
-                        crate::runtime::taskwd::CheckIn::Unbounded,
-                        None,
-                    );
-                    WORKER_OF.set(Arc::as_ptr(&pq) as usize);
-                    drop(started);
-                    run_facility_loop(FACILITY, || worker_loop(&pq, j), || pq.lose());
-                });
-                // callback.c:216, :333 — `callbackInit` waits on
-                // `startStopEvent` until the thread has registered.
-                wait.wait();
-                workers.push(handle);
-            }
-        }
-
+        let mut workers = Vec::new();
+        let queues = CallbackPriority::ALL.map(|prio| {
+            let threads = threads_per_priority[prio.index()].max(1);
+            let pq = Arc::new(PriorityQueue::new(queue_size, threads, bands));
+            Self::spawn_workers(&pq, prio, 0..threads, &mut workers);
+            pq
+        });
         CallbackPool {
             queues,
-            workers,
             state: AtomicU8::new(state),
-            moving: UnlistedPriorityInheritanceMutex::new(()),
+            workers: UnlistedPriorityInheritanceMutex::new(workers),
+        }
+    }
+
+    /// Start the workers `ordinals` of a band that is `ordinals.end` wide.
+    fn spawn_workers(
+        pq: &Arc<PriorityQueue>,
+        prio: CallbackPriority,
+        ordinals: std::ops::Range<usize>,
+        workers: &mut Vec<JoinHandle<()>>,
+    ) {
+        let threads = ordinals.end;
+        for j in ordinals {
+            // callback.c:324-327 — `cbLow` when single, `cbLow-<n>` when
+            // parallel.
+            let name = if threads > 1 {
+                format!("{}-{}", prio.name_prefix(), j)
+            } else {
+                prio.name_prefix().to_string()
+            };
+            let pq = Arc::clone(pq);
+            let watched_name = name.clone();
+            let (started, wait) = crate::runtime::sync::start_latch();
+            // A band with no worker is a band whose queued callbacks never
+            // run again — deferred record processing, delayed callbacks,
+            // monitor tails. There is no error path out of a constructor
+            // reached through a `OnceLock` initialiser, so the failure is
+            // fatal by `MandatoryThread` rather than a panic that would
+            // unwind on whichever thread happened to touch the pool first.
+            let handle = MandatoryThread::new(
+                name,
+                // callback.c:322 — `opts.priority = threadPriority[i]`,
+                // applied best-effort to this OS thread.
+                prio.os_priority(),
+                // callback.c:323 — `opts.stackSize = epicsThreadStackBig`.
+                StackSizeClass::Big,
+            )
+            .spawn(move || {
+                // C `callbackTask` registers itself and removes on the way
+                // out (`callback.c:215`, `:234`). Unbounded: a callback
+                // band with an empty queue is parked on its semaphore, and
+                // an idle IOC is not a fault.
+                let _watched = crate::runtime::taskwd::taskwd_insert(
+                    watched_name,
+                    crate::runtime::taskwd::CheckIn::Unbounded,
+                    None,
+                );
+                WORKER_OF.set(Arc::as_ptr(&pq) as usize);
+                drop(started);
+                run_facility_loop(FACILITY, || worker_loop(&pq, j), || pq.lose());
+            });
+            // callback.c:216, :333 — `callbackInit` waits on
+            // `startStopEvent` until the thread has registered.
+            wait.wait();
+            workers.push(handle);
+        }
+    }
+
+    /// Whether the bands have their configured sizes: from their first
+    /// arming on, whatever [`Self::cleanup`] does later.
+    pub(crate) fn is_sized(&self) -> bool {
+        self.queues.iter().all(|pq| pq.queue.capacity() != 0)
+    }
+
+    /// `callbackInit`'s reading of what `callbackSetQueueSize` and
+    /// `callbackParallelThreads` left (`callback.c:300-335`).
+    fn size_bands(&self, workers: &mut Vec<JoinHandle<()>>) {
+        let capacity = CONFIGURED_QUEUE_SIZE.load(Ordering::Relaxed);
+        for prio in CallbackPriority::ALL {
+            let threads = CONFIGURED_THREADS[prio.index()].load(Ordering::Relaxed);
+            let pq = &self.queues[prio.index()];
+            pq.open(capacity, threads);
+            Self::spawn_workers(pq, prio, 1..threads, workers);
         }
     }
 
@@ -1375,10 +1415,13 @@ impl CallbackPool {
         loop {
             match self.settled() {
                 pool_state::INIT => {
-                    let _moving = self.moving.lock();
+                    let mut workers = self.workers.lock();
                     if self.move_pool(pool_state::INIT, pool_state::STARTING) {
                         #[cfg(test)]
                         start_hook::fire_inside();
+                        if !self.is_sized() {
+                            self.size_bands(&mut workers);
+                        }
                         self.move_bands(band_state::INIT, band_state::RUN);
                         self.state.store(to, Ordering::Release);
                         return true;
@@ -1401,7 +1444,7 @@ impl CallbackPool {
                 pool_state::STARTING => {
                     #[cfg(test)]
                     start_hook::fire_waiting();
-                    drop(self.moving.lock());
+                    drop(self.workers.lock());
                 }
                 state => return state,
             }
@@ -1457,7 +1500,7 @@ impl CallbackPool {
     /// C `callbackCleanup`'s state half (`callback.c:262-268`): `cbStop` back
     /// to `cbInit`, the only way the bands are armed again.
     pub fn cleanup(&self) {
-        let _moving = self.moving.lock();
+        let _moving = self.workers.lock();
         if self.state.load(Ordering::Acquire) == pool_state::STOPPED {
             // Bands first: a starter that finds `cbInit` finds them there.
             self.move_bands(band_state::STOPPED, band_state::INIT);
@@ -1511,7 +1554,8 @@ impl CallbackPool {
         for pq in &self.queues {
             pq.request_shutdown();
         }
-        for w in self.workers.drain(..) {
+        let workers = std::mem::take(&mut *self.workers.lock());
+        for w in workers {
             let _ = w.join();
         }
     }
@@ -2620,7 +2664,7 @@ mod tests {
         let mut pool = CallbackPool::with_config(8, 1);
         let handle = pool.handle();
         let medium = Arc::clone(&pool.queues[CallbackPriority::Medium.index()]);
-        let worker = Arc::new(pool.workers.remove(CallbackPriority::Medium.index()));
+        let worker = Arc::new(pool.workers.lock().remove(CallbackPriority::Medium.index()));
         let (held_tx, held) = mpsc::channel();
         let (go, release) = mpsc::channel::<()>();
         pool.request(
@@ -3559,6 +3603,127 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
     }
 
+    /// Boundary: a band part of the way through [`PriorityQueue::open`]. Its
+    /// first worker, idle, sleeps there as before and after it.
+    #[test]
+    fn an_idle_worker_sleeps_while_its_band_is_being_widened() {
+        let pq = Arc::new(PriorityQueue::new(0, 1, band_state::INIT));
+        pq.finished.widen(2);
+        pq.parking.widen(2);
+        let band = pq.clone();
+        let worker = std::thread::spawn(move || worker_loop(&band, 0));
+        let started = Instant::now();
+        while pq.parking.sleepers() == 0 {
+            assert!(
+                started.elapsed() < fact_budget::FACT_BUDGET,
+                "the worker circles instead of sleeping"
+            );
+            std::thread::yield_now();
+        }
+        pq.request_shutdown();
+        worker.join().unwrap();
+    }
+
+    /// `callbackInit` reads the sizes (`callback.c:300-335`): the first arming
+    /// does, under the futures already on the bands, and nothing after it.
+    #[test]
+    fn the_first_arming_sizes_the_bands_under_what_runs_on_them() {
+        use super::super::future_exec::spawn_future;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        const BUDGET: Duration = fact_budget::FACT_BUDGET;
+        const LOW: CallbackPriority = CallbackPriority::Low;
+        const SIZE: usize = 5;
+        const WORKERS: usize = 3;
+        let pool = CallbackPool::new_uninitialized();
+        let sizes = |pool: &CallbackPool| CallbackPriority::ALL.map(|p| pool.stats(p, false).size);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        let held = done_tx.clone();
+        let _held = spawn_future(&pool.handle(), LOW, async move {
+            gone.await.unwrap();
+            held.send(()).unwrap();
+        });
+        let ran = done_tx.clone();
+        let _ran = spawn_future(&pool.handle(), LOW, async move { ran.send(()).unwrap() });
+        assert_eq!(done_rx.recv_timeout(BUDGET), Ok(()), "a future before init");
+        assert!(!pool.is_sized());
+
+        set_queue_size(SIZE);
+        set_parallel_threads(WORKERS, Some(LOW));
+        const SPAWNS: usize = 2_000;
+        let (spawned_tx, spawned_rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..SPAWNS {
+                        let tx = spawned_tx.clone();
+                        drop(spawn_future(&pool.handle(), LOW, async move {
+                            tx.send(()).unwrap()
+                        }));
+                    }
+                });
+            }
+            spawned_rx.recv_timeout(BUDGET).unwrap();
+            pool.init();
+        });
+        for n in 1..4 * SPAWNS {
+            let ran = spawned_rx.recv_timeout(BUDGET);
+            assert_eq!(ran, Ok(()), "future {n} spawned beside the arming");
+        }
+        assert_eq!(sizes(&pool), [SIZE; NUM_CALLBACK_PRIORITIES]);
+        go.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(BUDGET), Ok(()), "the held future");
+
+        // Every worker of the widened band takes a callback of its own.
+        let inside = Arc::new(AtomicUsize::new(0));
+        let (met_tx, met_rx) = mpsc::channel();
+        for _ in 0..WORKERS {
+            let (inside, met) = (inside.clone(), met_tx.clone());
+            let all_in = move || {
+                inside.fetch_add(1, Ordering::SeqCst);
+                let deadline = crate::runtime::time::deadline_from_now(BUDGET);
+                while inside.load(Ordering::SeqCst) < WORKERS && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                met.send(inside.load(Ordering::SeqCst)).unwrap();
+            };
+            pool.request(LOW, Box::new(all_in)).unwrap();
+        }
+        for _ in 0..WORKERS {
+            assert_eq!(met_rx.recv(), Ok(WORKERS), "workers inside a callback");
+        }
+
+        // A band of one holds its size, and one more is an overflow.
+        let (in_tx, in_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel::<()>();
+        let pin = move || {
+            in_tx.send(()).unwrap();
+            let _ = out_rx.recv();
+        };
+        let high = CallbackPriority::High;
+        pool.request(high, Box::new(pin)).unwrap();
+        in_rx.recv_timeout(BUDGET).unwrap();
+        for _ in 0..SIZE {
+            pool.request(high, Box::new(|| {})).unwrap();
+        }
+        assert_eq!(
+            pool.request(high, Box::new(|| {})),
+            Err(CallbackError::QueueFull)
+        );
+        drop(out_tx);
+
+        set_queue_size(SIZE + 1);
+        set_parallel_threads(WORKERS + 1, None);
+        pool.stop();
+        pool.cleanup();
+        pool.init();
+        assert_eq!(sizes(&pool), [SIZE; NUM_CALLBACK_PRIORITIES]);
+        assert_eq!(pool.workers.lock().len(), WORKERS + 2);
+    }
+
     /// A second `callbackInit` warns and changes nothing (`callback.c:292-295`).
     #[test]
     fn a_second_init_leaves_the_bands_armed() {
@@ -3661,6 +3826,58 @@ mod tests {
             pool.stop();
             assert!(ran.load(Ordering::SeqCst), "{workers} workers");
         }
+    }
+
+    /// Takes one item a run and requests the next one's.
+    struct Turns {
+        cell: std::sync::Weak<CallbackCell<Turns>>,
+        band: CallbackHandle,
+        left: AtomicUsize,
+        order: mpsc::Sender<&'static str>,
+    }
+
+    impl CallbackBody for Turns {
+        fn run(&self) {
+            self.order.send("item").unwrap();
+            if self.left.fetch_sub(1, Ordering::SeqCst) > 1 {
+                let cell = self.cell.upgrade().unwrap();
+                self.band
+                    .request_cell(CallbackPriority::Low, &cell)
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A cell that requests itself for each item left goes behind what the
+    /// band has queued, and every item runs before `callbackStop` returns.
+    #[test]
+    fn a_cell_taking_turns_alternates_with_the_band_and_ends_before_the_stop() {
+        let pool = CallbackPool::with_config(8, 1);
+        let gate = hold_worker(&pool);
+        let (order_tx, order) = mpsc::channel();
+        let turns = CallbackCell::new_cyclic(|cell| Turns {
+            cell: cell.clone(),
+            band: pool.handle(),
+            left: AtomicUsize::new(3),
+            order: order_tx.clone(),
+        });
+        pool.request_cell(CallbackPriority::Low, &turns).unwrap();
+        for _ in 0..2 {
+            let (handle, order) = (pool.handle(), order_tx.clone());
+            let again = Box::new(move || {
+                order.send("other").unwrap();
+                let last = Box::new(move || order.send("last").unwrap());
+                handle.request(CallbackPriority::Low, last).unwrap();
+            });
+            pool.request(CallbackPriority::Low, again).unwrap();
+        }
+        drop(gate);
+        pool.stop();
+        let ran: Vec<_> = order.try_iter().collect();
+        assert_eq!(
+            ran,
+            ["item", "other", "other", "item", "last", "last", "item"]
+        );
     }
 
     /// A band drained before another refuses what that one's callbacks still

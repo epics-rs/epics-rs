@@ -24,7 +24,7 @@ use super::dbr_delivery::{DeliveryStage, with_live_options};
 use super::filters::FilterChain;
 use super::link_set::{
     DynLinkSet, EnumString, LinkDbfType, LinkDiagnostics, LinkMetadata, LinkPutDone, LinkPutOp,
-    LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission, StagedValue,
+    LinkRef, LinkSerial, LinkSet, LinkShape, OpenPass, PutAdmission, StagedValue,
 };
 use super::{
     CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkRead, LinkStamp,
@@ -488,16 +488,14 @@ impl LinkSet for CaLinks {
             // With no network half the link can never connect; dropping
             // `init` releases `dbCaRun` rather than holding it forever.
             None => match self.network() {
-                // `dbCaTask` services no `CA_CONNECT` before `dbCaRun`
-                // (`dbCa.c:1106-1108`), and by then `dbInitServers` has bound
-                // this IOC's own server: an earlier first search could be lost.
-                Some(net) => {
-                    self.ca_run.reached().await;
-                    net.connect_link(link, init).await
-                }
+                Some(net) => net.connect_link(link, init).await,
                 None => drop(init),
             },
         }
+    }
+
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        self.network()?.begin_open_pass()
     }
 
     /// A link not routed yet starts after this, from the routes lock
@@ -526,8 +524,7 @@ impl LinkSet for CaLinks {
 
     /// `dbCaPutLinkCallback`'s `!pca->isConnected || !pca->hasWriteAccess`
     /// (`dbCa.c:529-532`); a local channel has every right
-    /// (`cacChannel::accessRights`). An unopened link is staged, and its
-    /// put performs the open.
+    /// (`cacChannel::accessRights`).
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
         if !self.ca_run.has_run() {
             return PutAdmission::Refused;
@@ -600,7 +597,10 @@ impl LinkSet for CaLinks {
         }
         match self.open(link).await {
             Some(local) => match value.take_to_wait() {
-                Ok((value, op)) => local.write(name, holder, value, op).await,
+                Ok((value, op)) => match value.for_target(self.link_shape(link)) {
+                    Some(value) => local.write(name, holder, value, op).await,
+                    None => (LinkPutDone::Callback, Ok(())),
+                },
                 Err(removed) => removed,
             },
             None => match self.network() {

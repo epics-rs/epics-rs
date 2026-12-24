@@ -12,10 +12,10 @@
 //! priority-banded callback pool and the `scanOnce` ring in
 //! `epics_libcom_rs::runtime::background` — through the process-global
 //! executor in `runtime::task`. The two sizing commands and
-//! `callbackParallelThreads` write module state that the pool reads
-//! once, when it is built, which is why C refuses them after
-//! `callbackInit` and why this port refuses them after
-//! `background_started()`.
+//! `callbackParallelThreads` write module state that `iocInit` reads
+//! once, when it arms the bands. One that comes later changes nothing
+//! and says so, as C's do after `callbackInit`; C's
+//! `scanOnceSetQueueSize` says nothing.
 //!
 //! Two C error paths in `callbackParallelThreads` (`callback.c:181-190`)
 //! are not reproduced because they cannot arise here: `pdbbase not set`
@@ -47,6 +47,9 @@ const CALLBACK_NOT_INIT: &str =
 /// verbatim.
 const SCAN_ONCE_NOT_INIT: &str =
     "scanOnce system not initialized, yet. Please run iocInit before using this command.";
+
+/// What a `scanOnceSetQueueSize` that comes too late prints.
+const SCAN_ONCE_ALREADY_INIT: &str = "scanOnce system already initialized";
 
 /// C `scanParallelThreads`'s refusal and its two clamp reports
 /// (`dbScan.c:302`, `:311-312`, `:320-321`).
@@ -135,8 +138,8 @@ fn priority_from_name(prio: Option<&str>) -> Result<Option<CallbackPriority>, ()
 
 /// `scanOnceSetQueueSize <size>` — C `scanOnceSetQueueSize`
 /// (`dbScan.c:728-732`), the bare assignment `onceQueueSize = size`. It
-/// validates nothing, prints nothing, and always returns 0, so the line
-/// never fails however absurd the size.
+/// validates nothing and always returns 0, so the line never fails, however
+/// absurd the size or late the line; a late one says it has no effect.
 fn cmd_scan_once_set_queue_size() -> CommandDef {
     CommandDef::new(
         "scanOnceSetQueueSize",
@@ -146,7 +149,11 @@ fn cmd_scan_once_set_queue_size() -> CommandDef {
         }],
         "scanOnceSetQueueSize <size> — Change size of Scan once queue. \
          Must be called before iocInit().",
-        |args: &[ArgValue], _ctx: &CommandContext| {
+        |args: &[ArgValue], ctx: &CommandContext| {
+            if crate::runtime::task::background_scan_once_stats(false).is_some() {
+                ctx.eprintln(SCAN_ONCE_ALREADY_INIT);
+                return Ok(CommandOutcome::Continue);
+            }
             let size = ival(args, 0);
             crate::runtime::background::scan_once::set_queue_size(size.max(1) as usize);
             Ok(CommandOutcome::Continue)
@@ -754,6 +761,7 @@ mod tests {
     #[test]
     fn both_show_commands_print_c_s_row_names_once_the_pool_is_up() {
         crate::runtime::task::background_init();
+        crate::runtime::task::background_scan_once_start();
         let ctx = make_ctx();
 
         let (out, err, failed) = run(&ctx, "callbackQueueShow", &["0"]);
@@ -796,9 +804,34 @@ mod tests {
         );
     }
 
-    /// Both sizing commands refuse once the pool exists, because the
-    /// pool read the knob when it was built (`callback.c:106-109`,
-    /// `:162-165`).
+    /// Boundary: `background_init`, `iocInit`'s step, not the worker's start
+    /// on the scan thread, which `iocInit` does not wait for. C's line succeeds
+    /// on either side of it (`dbScan.c:728-732`); the later one has no effect,
+    /// and says so.
+    #[test]
+    fn a_late_scan_once_size_says_so_and_changes_nothing() {
+        use crate::runtime::task::{
+            background_init, background_scan_once_start, background_scan_once_stats,
+        };
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let ctx = make_ctx();
+        let size = || background_scan_once_stats(false).map(|st| st.size);
+        let (out, err, failed) = run(&ctx, "scanOnceSetQueueSize", &["5000"]);
+        assert_eq!((out.as_str(), err.as_str(), failed), ("", "", false));
+        assert_eq!(size(), None);
+        background_init();
+        assert_eq!(size(), Some(5000));
+        let (out, err, failed) = run(&ctx, "scanOnceSetQueueSize", &["6000"]);
+        assert_eq!((out.as_str(), failed), ("", false));
+        assert_eq!(err.trim_end(), SCAN_ONCE_ALREADY_INIT);
+        background_scan_once_start();
+        assert_eq!(size(), Some(5000));
+    }
+
+    /// Both sizing commands refuse once the bands are armed, because arming
+    /// them read the knobs (`callback.c:106-109`, `:162-165`).
     #[test]
     fn the_sizing_commands_refuse_once_the_pool_is_up() {
         crate::runtime::task::background_init();

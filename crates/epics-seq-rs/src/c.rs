@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::runtime::{crt_errno, stdio, stdlib};
-use epics_libcom_rs::cfmt::{self, Directive, Length, Spec};
+use epics_libcom_rs::cfmt::{self, Bounded, Directive, Length, Sink, Spec};
 
 use crate::prog::seq_find_state_set;
 use crate::seq::SeqThreadId;
@@ -424,7 +424,7 @@ enum Refused {
 
 /// One directive of `printf`, its arguments taken from `args`.
 fn convert(
-    out: &mut Vec<u8>,
+    out: &mut impl Sink,
     d: &Directive,
     args: &mut slice::Iter<'_, CArg<'_>>,
     errno: &io::Error,
@@ -453,7 +453,7 @@ fn convert(
         ..s
     };
     match s.conv {
-        b'%' => out.push(b'%'),
+        b'%' => out.put(b"%"),
         b'm' => {
             let text = crt_errno::strerror(errno);
             cfmt::print_str(out, &Spec { conv: b's', ..s }, text.as_bytes());
@@ -461,23 +461,8 @@ fn convert(
         b'n' => {
             arg()?;
         }
-        b'd' | b'i' => {
-            let v = match d.length {
-                Length::None => int()? as c_int as i64,
-                Length::Hh => int()? as i8 as i64,
-                Length::H => int()? as i16 as i64,
-                _ => int()?,
-            };
-            cfmt::print_int(out, &s, v);
-        }
-        b'o' | b'u' | b'x' | b'X' => {
-            let v = match d.length {
-                Length::None => int()? as u32 as i64,
-                Length::Hh => int()? as u8 as i64,
-                Length::H => int()? as u16 as i64,
-                _ => int()?,
-            };
-            cfmt::print_int(out, &s, v);
+        b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => {
+            cfmt::print_int(out, &s, d.int_arg(int()?));
         }
         b'c' | b'C' => {
             let v = int()?;
@@ -510,35 +495,33 @@ fn convert(
     Ok(())
 }
 
-/// `fmt` formatted with `args` as glibc's printf formats it, and what C
-/// returns: its length, or -1 with the text up to the directive that
-/// failed.
+/// `fmt` formatted with `args` into `out` as glibc's printf formats it, and
+/// what C returns: its length, or -1, where a directive failed with the text
+/// before it.
 ///
 /// glibc's undefined behaviour is not copied: a directive whose argument is
 /// missing or of a class C would misread (a double under `%d`, an integer
 /// under `%f`, a nonzero one under `%s`) is printed back as written; it
 /// takes the argument all the same. Positional `%n$` is not supported and
 /// prints back the same way. `%n` stores nothing.
-fn format(fmt: &[u8], args: &[CArg<'_>], errno: &io::Error) -> (Vec<u8>, c_int) {
-    let mut out = Vec::new();
+fn format(out: &mut Bounded<impl Sink>, fmt: &[u8], args: &[CArg<'_>], errno: &io::Error) -> c_int {
     let mut args = args.iter();
     let mut i = 0;
     while let Some(n) = fmt[i..].iter().position(|&c| c == b'%') {
-        out.extend_from_slice(&fmt[i..i + n]);
+        out.put(&fmt[i..i + n]);
         let d = Directive::parse(fmt, i + n);
         if d.base.conv == 0 {
-            return (out, -1);
+            return -1;
         }
-        match convert(&mut out, &d, &mut args, errno) {
+        match convert(out, &d, &mut args, errno) {
             Ok(()) => {}
-            Err(Refused::Verbatim) => out.extend_from_slice(&fmt[i + n..d.end]),
-            Err(Refused::Error) => return (out, -1),
+            Err(Refused::Verbatim) => out.put(&fmt[i + n..d.end]),
+            Err(Refused::Error) => return -1,
         }
         i = d.end;
     }
-    out.extend_from_slice(&fmt[i..]);
-    let len = c_int::try_from(out.len()).unwrap_or(-1);
-    (out, len)
+    out.put(&fmt[i..]);
+    out.c_len()
 }
 
 /// C's `s + n` read as a string, copied: from offset `n` of the buffer to
@@ -562,21 +545,41 @@ pub fn char_at(s: impl CSrc, n: isize) -> c_char {
     b.expect("string offset outside the buffer") as c_char
 }
 
+/// The IOC's stdout, in one write unless the text is past `BLOCK`.
+#[derive(Default)]
+struct Stdout(Vec<u8>);
+
+impl Stdout {
+    const BLOCK: usize = 64 * 1024;
+
+    fn flush(&mut self) {
+        stdio::stdout_bytes(&self.0);
+        self.0.clear();
+    }
+}
+
+impl Sink for Stdout {
+    fn put(&mut self, text: &[u8]) {
+        self.0.extend_from_slice(text);
+        if self.0.len() > Self::BLOCK {
+            self.flush();
+        }
+    }
+}
+
 /// `printf`, through the IOC's stdout.
 pub fn printf(fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
     let errno = io::Error::last_os_error();
-    let (text, len) = format(&fmt.to_c_vec(), args, &errno);
-    stdio::stdout_bytes(&text);
+    let mut out = Bounded::new(Stdout::default(), usize::MAX);
+    let len = format(&mut out, &fmt.to_c_vec(), args, &errno);
+    out.out.flush();
     len
 }
 
 /// `sprintf`, bounded by the destination; the length returned is C's, the
 /// text's whole length.
 pub fn sprintf(dst: impl CDst, fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
-    let errno = io::Error::last_os_error();
-    let (text, len) = format(&fmt.to_c_vec(), args, &errno);
-    dst.with_c_dst(|b| put_terminated(b, 0, &text));
-    len
+    epicsSnprintf(dst, usize::MAX, fmt, args)
 }
 
 /// `epicsSnprintf`, C99's `snprintf`: at most `size - 1` bytes and the
@@ -585,11 +588,20 @@ pub fn sprintf(dst: impl CDst, fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
 #[allow(non_snake_case)]
 pub fn epicsSnprintf(dst: impl CDst, size: usize, fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
     let errno = io::Error::last_os_error();
-    let (text, len) = format(&fmt.to_c_vec(), args, &errno);
-    if let Some(room) = size.checked_sub(1) {
-        dst.with_c_dst(|b| put_terminated(b, 0, &text[..text.len().min(room)]));
-    }
-    len
+    let fmt = fmt.to_c_vec();
+    let text = |room| {
+        let mut out = Bounded::new(Vec::new(), room);
+        let len = format(&mut out, &fmt, args, &errno);
+        (out.out, len)
+    };
+    let Some(room) = size.checked_sub(1) else {
+        return text(0).1;
+    };
+    dst.with_c_dst(|b| {
+        let (text, len) = text(room.min(b.len()));
+        put_terminated(b, 0, &text);
+        len
+    })
 }
 
 use epics_libcom_rs::runtime::scanf::{self, ScanNum};
@@ -922,6 +934,13 @@ mod tests {
         assert_eq!(&*s, b"m1m1");
     }
 
+    fn formatted(fmt: &str, args: &[CArg<'_>], errno: i32) -> (Vec<u8>, c_int) {
+        let mut out = Bounded::new(Vec::new(), usize::MAX);
+        let errno = io::Error::from_raw_os_error(errno);
+        let n = format(&mut out, fmt.as_bytes(), args, &errno);
+        (out.out, n)
+    }
+
     /// `format` against glibc's `snprintf`, each argument given as C passes
     /// it and as the port does.
     #[cfg(all(unix, target_env = "gnu"))]
@@ -938,8 +957,7 @@ mod tests {
             };
             let len = buf.iter().position(|&b| b == 0).unwrap();
             let want = if n < 0 { &buf[..len] } else { &buf[..n as usize] };
-            let errno = io::Error::from_raw_os_error($errno);
-            let got = format($fmt.as_bytes(), &[$(CArg::from($rs)),*], &errno);
+            let got = formatted($fmt, &[$(CArg::from($rs)),*], $errno);
             assert_eq!((&got.0[..], got.1), (want, n), "{}", $fmt);
         }};
     }
@@ -978,11 +996,12 @@ mod tests {
         same_as_glibc!(0, "ab%-5");
         same_as_glibc!(0, "ab%d%", 3 => 3);
         same_as_glibc!(0, "a%lc|", 0xe9 as std::ffi::c_uint => 0xe9);
+        same_as_glibc!(0, "ab%2147483648d|", 3 => 3);
+        same_as_glibc!(0, "ab%.99999999999999999999999d|", 3 => 3);
     }
 
     #[test]
     fn a_misread_or_missing_argument_prints_the_directive_back() {
-        let errno = io::Error::from_raw_os_error(0);
         let cases: [(&str, Vec<CArg<'_>>, &str); 7] = [
             (
                 "%d|%f|%s|",
@@ -1001,7 +1020,7 @@ mod tests {
             ("%p %x", vec![2.5.into(), (-1).into()], "%p ffffffff"),
         ];
         for (fmt, args, want) in cases {
-            let (out, n) = format(fmt.as_bytes(), &args, &errno);
+            let (out, n) = formatted(fmt, &args, 0);
             assert_eq!(
                 (&out[..], n),
                 (want.as_bytes(), want.len() as c_int),
@@ -1023,6 +1042,33 @@ mod tests {
         assert_eq!(text(&v), b"");
         assert_eq!(epicsSnprintf(&v, 40, "%s", &["abcdefghij".into()]), 10);
         assert_eq!(text(&v), b"abcdefg");
+    }
+
+    /// The counts are the program's own or an operator's, by a `*`.
+    #[test]
+    fn a_huge_count_fills_only_the_destination() {
+        let v = <SeqVar<[c_char; 8]>>::zeroed();
+        let max = c_int::MAX;
+        for (fmt, args, len, want) in [
+            (
+                "a%*d",
+                vec![2_000_000_000.into(), 7.into()],
+                2_000_000_001,
+                "a      ",
+            ),
+            ("%.*d", vec![max.into(), 7.into()], max, "0000000"),
+            (
+                "%.*f",
+                vec![2_000_000_000.into(), 1.5.into()],
+                2_000_000_002,
+                "1.50000",
+            ),
+            ("a%*d", vec![max.into(), 7.into()], -1, "a      "),
+            ("a%2147483648d", vec![7.into()], -1, "a"),
+        ] {
+            assert_eq!(epicsSnprintf(&v, 8, fmt, &args), len, "{fmt}");
+            assert_eq!(text(&v), want.as_bytes(), "{fmt}");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::runtime::background::{CallbackPriority, OnBand};
 use crate::runtime::sync::Sleeper;
+use crate::runtime::turn;
 
 /// A synchronous caller asked to block on an async operation from a thread
 /// where blocking cannot be made sound.
@@ -615,16 +616,22 @@ fn background() -> &'static crate::runtime::background::BackgroundExecutor {
 /// second call before [`background_callback_cleanup`] prints C's warning and
 /// changes nothing (callback.c:292-295). The executor a lazy first use
 /// builds leaves the bands unarmed, refusing requests as C's do before
-/// `callbackInit`.
+/// `callbackInit`. The `scanOnce` ring takes its size here too: C's does in
+/// `scanInit`, later in the same `iocBuild`.
 pub fn background_init() {
-    background().callbacks().init();
+    let exec = background();
+    exec.callbacks().init();
+    exec.scan_once().fix_size();
 }
 
 /// Arm the callback bands if they are in `cbInit`, silently otherwise, for
 /// what needs them where no `iocBuild` has called `callbackInit`. It is not
 /// that call: a later [`background_init`] is still the first.
 pub fn background_arm() {
-    background().callbacks().arm();
+    let exec = background();
+    if exec.callbacks().arm() {
+        exec.scan_once().fix_size();
+    }
 }
 
 /// C `callbackStop` (callback.c:237-260), from `iocShutdown`: the queued
@@ -645,19 +652,22 @@ pub fn background_callback_cleanup() {
     }
 }
 
-/// Has the process-global background executor been built yet?
+/// Have the callback bands been armed yet?
 ///
 /// C's twin is `epicsAtomicGetIntT(&cbState) != cbInit` — the guard
 /// `callbackSetQueueSize` and `callbackParallelThreads` refuse on
-/// (`callback.c:107`, `:162`). Sizing knobs are read once, when the pool
-/// is constructed, so a write after this returns `true` changes nothing
-/// and has to be reported rather than silently accepted.
+/// (`callback.c:107`, `:162`). Sizing knobs are read once, when the bands
+/// are first armed, so a write after this returns `true` changes nothing
+/// and has to be reported rather than silently accepted. A spawned task or a
+/// timer wait builds the executor and leaves this `false`.
 pub fn background_started() -> bool {
-    BACKGROUND.get().is_some()
+    BACKGROUND
+        .get()
+        .is_some_and(|exec| exec.callbacks().is_sized())
 }
 
-/// Queue statistics for all three callback bands, or `None` when the
-/// background executor has not been built yet — C `callbackQueueStatus`
+/// Queue statistics for all three callback bands, or `None` until they are
+/// first armed — C `callbackQueueStatus`
 /// (`callback.c:115-141`), whose `-1` return is exactly this `None` and
 /// is what `callbackQueueShow` turns into its "not initialized, yet"
 /// diagnostic. `reset` puts every band's high-water mark back to the
@@ -672,7 +682,7 @@ pub fn background_callback_stats(
     [crate::runtime::background::CallbackQueueStats;
         crate::runtime::background::NUM_CALLBACK_PRIORITIES],
 > {
-    let exec = BACKGROUND.get()?;
+    let exec = BACKGROUND.get().filter(|_| background_started())?;
     Some(
         crate::runtime::background::CallbackPriority::ALL.map(|p| exec.callbacks().stats(p, reset)),
     )
@@ -727,13 +737,14 @@ pub fn background_scan_once_record(cb: crate::runtime::background::OnceCallback)
     background().scan_once().scan_once_record(cb)
 }
 
-/// Ring statistics for the `scanOnce` facility, or `None` before the
-/// background executor exists — C `scanOnceQueueStatus` (`dbScan.c:734-757`)
+/// Ring statistics for the `scanOnce` facility, or `None` before the bands
+/// are armed or its worker starts — C `scanOnceQueueStatus` (`dbScan.c:734-757`)
 /// and its `if (!onceQ) return -1` guard.
 pub fn background_scan_once_stats(
     reset: bool,
 ) -> Option<crate::runtime::background::ScanOnceQueueStats> {
-    Some(BACKGROUND.get()?.scan_once().stats(reset))
+    let stats = BACKGROUND.get()?.scan_once().stats(reset);
+    (stats.size != 0).then_some(stats)
 }
 
 /// Handle to a task spawned on the process-global background executor —
@@ -1554,6 +1565,8 @@ struct FinalStretch {
     deadline: Instant,
     /// Built at the first pending poll, with the waker `pace` is polled with.
     handoff: Option<(Arc<Handoff>, Waker)>,
+    /// See [`turn::poll_due`].
+    put_off: bool,
 }
 
 #[cfg(tokio_backend)]
@@ -1562,6 +1575,7 @@ impl FinalStretch {
         Self {
             deadline,
             handoff: None,
+            put_off: false,
         }
     }
 
@@ -1593,6 +1607,7 @@ impl FinalStretch {
                 return Poll::Pending;
             }
         }
+        std::task::ready!(turn::poll_due(cx, &mut self.put_off));
         // A held `Sleep` stays armed past its wait: neither the wall-clock
         // entry nor the task's waker on `wheel` may wake the task again.
         if let Some((handoff, _)) = &self.handoff {
@@ -1875,15 +1890,11 @@ pub const SIGNIFICANT_DELAY: Duration = Duration::from_micros(1);
 /// expired budget in C decides on state alone; nothing races it. One poll of
 /// `fut` is that same "is the work already done" test, and the `Pending` arm is
 /// C's immediate `ECA_TIMEOUT`.
-async fn poll_once_then_expire<F: Future>(fut: F) -> Result<F::Output, Elapsed> {
-    let mut fut = std::pin::pin!(fut);
-    std::future::poll_fn(move |cx| {
-        Poll::Ready(match fut.as_mut().poll(cx) {
-            Poll::Ready(v) => Ok(v),
-            Poll::Pending => Err(Elapsed(())),
-        })
-    })
-    .await
+async fn poll_once_then_expire<F: Future>(
+    mut fut: std::pin::Pin<&mut F>,
+) -> Result<F::Output, Elapsed> {
+    let done = turn::look(|_| fut.as_mut().poll(&mut Context::from_waker(Waker::noop())));
+    done.await.ok_or(Elapsed(()))
 }
 
 /// Await `fut`, giving up after `duration` — the seam's only bounded wait.
@@ -1911,11 +1922,11 @@ async fn poll_once_then_expire<F: Future>(fut: F) -> Result<F::Output, Elapsed> 
 /// [`sleep`] now picks a timer the calling thread can reach, so the race below
 /// fires wherever it is polled.
 pub async fn timeout<F: Future>(duration: Duration, fut: F) -> Result<F::Output, Elapsed> {
+    let mut fut = std::pin::pin!(fut);
     if duration < SIGNIFICANT_DELAY {
         return poll_once_then_expire(fut).await;
     }
     let mut sleep = std::pin::pin!(sleep(duration));
-    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Ok(v));
@@ -1940,11 +1951,11 @@ pub async fn timeout<F: Future>(duration: Duration, fut: F) -> Result<F::Output,
 /// Raced against [`sleep_until`], the absolute-deadline twin of what
 /// [`timeout`] races against, and one body for the same reason.
 pub async fn timeout_at<F: Future>(deadline: Instant, fut: F) -> Result<F::Output, Elapsed> {
+    let mut fut = std::pin::pin!(fut);
     if deadline.saturating_duration_since(Instant::now()) < SIGNIFICANT_DELAY {
         return poll_once_then_expire(fut).await;
     }
     let mut sleep = std::pin::pin!(sleep_until(deadline));
-    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Ok(v));
@@ -2863,8 +2874,8 @@ fn truncate_thread_name(name: &str) -> &str {
 /// C `epicsThreadOSD`'s `isSuspended` flag and its `suspendEvent`
 /// (`osdThread.c:179`, `:793-801`), as one cell instead of two.
 ///
-/// A thread is suspended *exactly while* it is blocked in
-/// [`suspend_self`]. The bit the `STATE` column prints, the bit
+/// A thread is suspended *exactly while* its [`SelfSuspension`] lives and
+/// nothing has resumed it. The bit the `STATE` column prints, the bit
 /// `epicsThreadResume` tests, and the condition the parked thread waits on
 /// are one `bool` under one mutex, so a `SUSPEND` row and a resume that
 /// refuses cannot disagree: there is no second flag to fall out of step.
@@ -2886,13 +2897,8 @@ impl Suspension {
         self.suspended.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// C `epicsThreadSuspendSelf` (`osdThread.c:785-795`): raise the flag,
-    /// then wait. C does the two under no lock and relies on its event
-    /// latching if a resume lands between them; holding the mutex across
-    /// both closes that window instead of depending on the latch.
-    fn suspend(&self) {
+    fn wait_resumed(&self) {
         let mut suspended = self.lock();
-        *suspended = true;
         while *suspended {
             suspended = self.cv.wait(suspended).unwrap_or_else(|e| e.into_inner());
         }
@@ -2938,12 +2944,44 @@ fn current_suspension() -> Arc<Suspension> {
 /// reason the state has a single writer: `epicsThreadShowAll` reports what
 /// this call is doing, it does not learn it from a flag someone else set.
 pub fn suspend_self() {
-    // C `epicsThreadSuspendSelf` reaches `createImplicit` for a thread with no
-    // row (`osdThread.c:790-793`), so parking always leaves something for
-    // `epicsThreadShowAll` to mark `SUSPEND` and for `epicsThreadResume` to
-    // name. Without it a thread could be suspended and unreachable.
-    thread_registry::register_current_implicit();
-    current_suspension().suspend();
+    SelfSuspension::begin().park();
+}
+
+/// [`suspend_self`] in two steps, for a thread others may resume before it
+/// can wait: a resume from [`Self::begin`] on ends the [`Self::park`], as the
+/// event C signals does (`osdThread.c:797-802`).
+#[must_use = "a thread marked suspended parks"]
+pub struct SelfSuspension {
+    cell: Arc<Suspension>,
+    /// Only the thread that began it parks.
+    _own_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl SelfSuspension {
+    pub fn begin() -> Self {
+        // C `epicsThreadSuspendSelf` reaches `createImplicit` for a thread with
+        // no row (`osdThread.c:790-793`), so parking always leaves something
+        // for `epicsThreadShowAll` to mark `SUSPEND` and for
+        // `epicsThreadResume` to name. Without it a thread could be suspended
+        // and unreachable.
+        thread_registry::register_current_implicit();
+        let cell = current_suspension();
+        *cell.lock() = true;
+        Self {
+            cell,
+            _own_thread: std::marker::PhantomData,
+        }
+    }
+
+    pub fn park(self) {
+        self.cell.wait_resumed();
+    }
+}
+
+impl Drop for SelfSuspension {
+    fn drop(&mut self) {
+        *self.cell.lock() = false;
+    }
 }
 
 /// A thread that cannot proceed (C `cantProceed`, `cantProceed.c:54-72`), from
@@ -7010,6 +7048,25 @@ mod tests {
         );
     }
 
+    /// Boundary: resumed between the mark and the wait, and a mark given up
+    /// without one.
+    #[test]
+    fn a_resume_before_the_park_ends_it_and_a_dropped_mark_is_gone() {
+        std::thread::spawn(|| {
+            let _ = enter_ioc_thread(ThreadPriority::ScanLow);
+            let id = current_thread_id();
+            let suspension = SelfSuspension::begin();
+            assert!(resume_thread(id));
+            suspension.park();
+
+            drop(SelfSuspension::begin());
+            assert!(!thread_by_id(id).expect("row").is_suspended());
+            assert!(!resume_thread(id));
+        })
+        .join()
+        .expect("join");
+    }
+
     /// The suspended state end to end, and the boundary a naive latch gets
     /// wrong.
     ///
@@ -7267,9 +7324,22 @@ mod tests {
         assert_eq!(r.ok(), Some(7));
     }
 
-    /// [`timeout_at`] carries the same rule against an absolute deadline: a
-    /// loop that re-uses one deadline reaches it already past, which is the
-    /// `pvlist-rs` receive loop's shape.
+    /// A wait holds what it bounds twice, as its argument and pinned: nested
+    /// waits would multiply a third copy.
+    #[test]
+    fn a_wait_holds_its_op_twice() {
+        let op = || async {
+            let held = std::hint::black_box([1u8; 4096]);
+            std::future::pending::<()>().await;
+            std::hint::black_box(&held);
+        };
+        let twice = 2 * std::mem::size_of_val(&op());
+        let least = |wait: usize| assert!(wait < twice + 1024, "{wait} of {twice}");
+        least(std::mem::size_of_val(&timeout(Duration::ZERO, op())));
+        least(std::mem::size_of_val(&timeout_at(Instant::now(), op())));
+    }
+
+    /// [`timeout_at`] carries the same rule against an absolute deadline.
     #[epics_macros_rs::epics_test]
     async fn a_deadline_already_in_the_past_expires_without_racing_the_work() {
         let past = Instant::now() - Duration::from_secs(1);

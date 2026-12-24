@@ -2,8 +2,10 @@
 //! `<pv> PVA link put ERROR: <reason>` (`ioc/pvalink_channel.cpp:193`), for
 //! an OUT write and a forward link alike, the reason being the server's
 //! message. softIocPVX 1.5.3 writing to a p4p PV with no put handler prints
-//! `NOV:PV PVA link put ERROR: Put not supported`; a put whose server is
-//! stopped and then killed under it prints nothing, retry or not.
+//! `NOV:PV PVA link put ERROR: Put not supported`. A write that gets no
+//! answer because its server is stopped and then killed prints nothing
+//! there; here the lost one prints `channel disconnected`, and a `retry`
+//! link's, which waits for the next circuit, nothing.
 #![cfg(all(feature = "pvalink", feature = "qsrv", tokio_backend, unix))]
 
 use crate::common;
@@ -121,7 +123,10 @@ fn a_refused_pva_link_put_prints_the_pvxs_line() {
         "the retry write's put ended at the disconnect:\n{text}"
     );
     sh.capture_until("dbjlr WR 1", "conn=F Put #disconn=1");
-    // absence-window: no third put-error line follows the disconnect.
+    drop(server);
+    sh.capture_until("dbjlr O 0", "conn=F");
+    // absence-window: no line follows for WRT's write, nor for the refused
+    // ones, which their answers ended.
     std::thread::sleep(Duration::from_millis(500));
     sh.line("exit");
     drop(sh);
@@ -134,8 +139,13 @@ fn a_refused_pva_link_put_prints_the_pvxs_line() {
         "both puts reached the server"
     );
     assert_eq!(
-        seen, ["NOV:PV PVA link put ERROR: Put not supported"; 2],
-        "each refused put prints pvxs's line, once"
+        seen,
+        [
+            "NOV:PV PVA link put ERROR: Put not supported",
+            "NOV:PV PVA link put ERROR: Put not supported",
+            "REM PVA link put ERROR: channel disconnected",
+        ],
+        "one line for each write that failed"
     );
 }
 

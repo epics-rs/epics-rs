@@ -1693,7 +1693,8 @@ fn cascade_smoothed_next(
 /// the initial burst and a poked tick keep `nSearch` and requeue it in the
 /// bucket it was sent from (`ninc = 0`) — after a poked tick that bucket
 /// comes round again only when the fast revolution wraps. Every requeue is
-/// cascade-smoothed, so a burst past 100 spills into the bucket after.
+/// cascade-smoothed, so one name sent alone past 100 spills into the bucket
+/// after; [`requeue_sent`] decides for a run.
 fn rearm_after_send(
     backoff: bool,
     current_bucket: usize,
@@ -1710,6 +1711,61 @@ fn rearm_after_send(
         cascade_smoothed_next(current_bucket, ninc, bucket_sizes),
         next_n_search,
     )
+}
+
+/// The searches one tick may hold before a requeued run is cut: 64 datagrams
+/// of 40-character names, the most libca sends in one pass (`framesPerTry`).
+const WHOLE_RUN_MAX: usize = 2000;
+
+/// Requeues the searches just `sent`, in that order. A run of one `nSearch`
+/// stays in one bucket up to [`WHOLE_RUN_MAX`]: of names lost together, one
+/// found a tick late misses what a link found before it makes its record
+/// write. Above that each bucket gets as many as [`rearm_after_send`] puts
+/// there one by one, but the run is cut once instead of dealt out in turns.
+fn requeue_sent(
+    sent: &[u32],
+    backoff: bool,
+    current_bucket: usize,
+    pending: &mut HashMap<u32, Pending>,
+    search_buckets: &mut [Vec<u32>],
+) {
+    let live: Vec<(u32, u32)> = sent
+        .iter()
+        .filter_map(|sid| Some((*sid, pending.get(sid)?.n_search)))
+        .collect();
+    for run in live.chunk_by(|a, b| a.1 == b.1) {
+        let sent_with = run[0].1;
+        let (next, n_search) = rearm_after_send(backoff, current_bucket, sent_with, |_| 0);
+        let after = (next + 1) % N_SEARCH_BUCKETS;
+        // A found search leaves its id behind until its bucket is drained.
+        let waiting = |b: usize| {
+            let held = |sid: &&u32| pending.get(*sid).is_some_and(|p| p.bucket == Some(b));
+            search_buckets[b].iter().filter(held).count()
+        };
+        let already = waiting(next);
+        let kept = if already + run.len() <= WHOLE_RUN_MAX {
+            run.len()
+        } else {
+            let (mut at_next, mut at_after) = (already, waiting(after));
+            for _ in run {
+                let sizes = |i| if i == next { at_next } else { at_after };
+                if rearm_after_send(backoff, current_bucket, sent_with, sizes).0 == next {
+                    at_next += 1;
+                } else {
+                    at_after += 1;
+                }
+            }
+            at_next - already
+        };
+        for (i, (sid, _)) in run.iter().enumerate() {
+            let bucket = if i < kept { next } else { after };
+            search_buckets[bucket].push(*sid);
+            if let Some(p) = pending.get_mut(sid) {
+                p.n_search = n_search;
+                p.bucket = Some(bucket);
+            }
+        }
+    }
 }
 
 /// Deduplicate name-server targets, preserving first-seen order.
@@ -2294,29 +2350,14 @@ async fn run_engine(
                     poked_by_replies = replies.poke;
                 }
 
-                // Phase 3: re-arm each sent search into its next retry
-                // bucket via the single owner of the post-send retry
-                // decision. Done in send order so the cascade-smoothing
-                // rule observes bucket sizes grow exactly as before
-                // (broadcast does not mutate the buckets, so deferring
-                // the re-arm past the sends is size-equivalent). Every
-                // tick counts, sent or not, as in pvxs.
-                for sid in rearm_ids {
-                    if let Some(p) = pending.get(&sid) {
-                        let n_search = p.n_search;
-                        let (next, next_n_search) = {
-                            let bucket_sizes = |idx: usize| search_buckets[idx].len();
-                            rearm_after_send(!poked, current_bucket, n_search, bucket_sizes)
-                        };
-                        // Update the pending's bucket/n_search BEFORE the
-                        // push so the in-place state and the buckets agree.
-                        if let Some(p) = pending.get_mut(&sid) {
-                            p.n_search = next_n_search;
-                            p.bucket = Some(next);
-                        }
-                        search_buckets[next].push(sid);
-                    }
-                }
+                // Phase 3: every tick counts, sent or not, as in pvxs.
+                requeue_sent(
+                    &rearm_ids,
+                    !poked,
+                    current_bucket,
+                    &mut pending,
+                    &mut search_buckets,
+                );
                 current_bucket = (current_bucket + 1) % N_SEARCH_BUCKETS;
 
                 // 3. pvxs `tickSearchS` (src/client.cpp:1248-1268): re-arm
@@ -2708,7 +2749,7 @@ async fn send_searches(
 ///
 /// pvxs `tickSearch(SearchKind::initial)` (`src/client.cpp:1053-1170`): the
 /// channels that accrued during the [`INITIAL_SEARCH_DELAY`] window are
-/// broadcast once and requeued through [`rearm_after_send`] with `nSearch`
+/// broadcast once and requeued through [`requeue_sent`] with `nSearch`
 /// still 0, so the next tick or the one after retransmits them. A sid that was
 /// deduped/cancelled, or whose caller dropped the responder during the
 /// window, is neither returned nor placed (its `pending` entry is gone, or
@@ -2731,14 +2772,10 @@ fn flush_initial_searches(
             continue;
         }
         reply_windows.open(sid, &mut p.responder, now);
-        let (bucket, n_search) = rearm_after_send(false, current_bucket, p.n_search, |i| {
-            search_buckets[i].len()
-        });
-        p.n_search = n_search;
-        p.bucket = Some(bucket);
-        search_buckets[bucket].push(sid);
         entries.push((sid, p.pv_name.clone()));
     }
+    let sent: Vec<u32> = entries.iter().map(|(sid, _)| *sid).collect();
+    requeue_sent(&sent, false, current_bucket, pending, search_buckets);
     entries
 }
 
@@ -3641,6 +3678,35 @@ async fn ns_run_once(
             }
         }
     }
+}
+
+/// The names searched for at `sink`, a client's only destination, each at its
+/// first SEARCH, once there are `wanted`.
+#[cfg(test)]
+pub(crate) async fn searched_names(sink: &std::net::UdpSocket, wanted: usize) -> Vec<String> {
+    use epics_base_rs::runtime::time::deadline_from_now;
+    sink.set_nonblocking(true).unwrap();
+    let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+    let mut names = Vec::new();
+    let mut buf = [0u8; 2048];
+    while names.len() < wanted {
+        let Ok(n) = sink.recv(&mut buf) else {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "searched only {names:?}"
+            );
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+        let request = crate::server_native::search::parse_search_request(&buf[..n]);
+        for (_, name) in request.map(|r| r.queries).unwrap_or_default() {
+            let name = name.to_string();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 #[cfg(test)]
@@ -5429,13 +5495,22 @@ mod tests {
     }
 
     /// pvxs `tickSearch(SearchKind::initial)` requeues the burst at `idx`
-    /// with `nSearch` still 0 and smooths it (src/client.cpp:1141-1160): the
-    /// bucket the next tick takes holds at most 100 more than the one after.
+    /// with `nSearch` still 0 (src/client.cpp:1141-1160). Up to
+    /// `WHOLE_RUN_MAX` names stay together for the next tick, where pvxs deals
+    /// them out from 100 on; above it that tick gets at most 100 more than the
+    /// one after.
     #[test]
-    fn the_initial_burst_spills_past_100_into_the_next_bucket() {
+    fn the_initial_burst_spills_past_the_bound_into_the_next_bucket() {
+        let bound = WHOLE_RUN_MAX as u32;
+        for (n, kept) in [(300, 300), (bound, bound), (bound + 100, bound / 2 + 100)] {
+            initial_burst(n, kept);
+        }
+    }
+
+    fn initial_burst(n: u32, kept: u32) {
         let current = N_SEARCH_BUCKETS - 1;
         let mut awaiting = Vec::new();
-        let mut pending: HashMap<u32, Pending> = (0..300)
+        let mut pending: HashMap<u32, Pending> = (0..n)
             .map(|sid| {
                 let (tx, rx) = oneshot::channel::<SearchHit>();
                 awaiting.push(rx);
@@ -5448,7 +5523,7 @@ mod tests {
                 (sid, p)
             })
             .collect();
-        let mut initial: Vec<u32> = (0..300).collect();
+        let mut initial: Vec<u32> = (0..n).collect();
         let mut buckets = vec![Vec::new(); N_SEARCH_BUCKETS];
         let sent = flush_initial_searches(
             &mut initial,
@@ -5457,11 +5532,107 @@ mod tests {
             &mut ReplyWindows::default(),
             current,
         );
-        assert_eq!(sent.len(), 300);
-        assert_eq!((buckets[current].len(), buckets[0].len()), (200, 100));
+        assert_eq!(sent.len(), n as usize);
+        assert_eq!(buckets[current], (0..kept).collect::<Vec<_>>());
+        assert_eq!(buckets[0], (kept..n).collect::<Vec<_>>());
         for (b, sids) in buckets.iter().enumerate() {
             for sid in sids {
                 assert_eq!((pending[sid].bucket, pending[sid].n_search), (Some(b), 0));
+            }
+        }
+    }
+
+    /// A requeued run stays whole while its bucket holds `WHOLE_RUN_MAX` or
+    /// less. Above that it is cut in two at the most, and each bucket gets as
+    /// many searches as pvxs's rule gives it one by one
+    /// (`client.cpp:1147-1160`). A search answered since its bucket was filled
+    /// takes no place there.
+    #[test]
+    fn a_requeued_run_is_cut_once_and_only_above_the_bound() {
+        const MAX: usize = WHOLE_RUN_MAX;
+        let run = |n: u32, n_search: u32| std::iter::repeat_n(n_search, n as usize);
+        for current in [0, 7, N_SEARCH_BUCKETS - 1] {
+            for backoff in [false, true] {
+                for (ahead, behind, found) in [
+                    (0, 0, 0),
+                    (MAX - 100, 0, 0),
+                    (MAX - 100, MAX, 0),
+                    (0, 150, 0),
+                    (0, 0, MAX),
+                    (MAX - 100, 0, 150),
+                ] {
+                    for sent_with in [
+                        run(1, 1).collect::<Vec<_>>(),
+                        run(100, 1).collect(),
+                        run(101, 1).collect(),
+                        run(MAX as u32, 0).collect(),
+                        run(MAX as u32 + 1, 0).collect(),
+                        run(120, 1).chain(run(130, 2)).chain(run(120, 1)).collect(),
+                    ] {
+                        let next = rearm_after_send(backoff, current, sent_with[0], |_| 0).0;
+                        let after = (next + 1) % N_SEARCH_BUCKETS;
+                        let waiting = std::iter::repeat_n(next, ahead)
+                            .chain(std::iter::repeat_n(after, behind))
+                            .zip(5000..);
+
+                        let mut one_by_one = vec![0; N_SEARCH_BUCKETS];
+                        one_by_one[next] = ahead;
+                        one_by_one[after] = behind;
+                        let mut counts = Vec::new();
+                        for run in sent_with.chunk_by(|a, b| a == b) {
+                            let first = rearm_after_send(backoff, current, run[0], |_| 0).0;
+                            let whole = one_by_one[first] + run.len() <= MAX;
+                            for n in run {
+                                let sizes = |i: usize| if whole { 0 } else { one_by_one[i] };
+                                let (b, n) = rearm_after_send(backoff, current, *n, sizes);
+                                one_by_one[b] += 1;
+                                counts.push(n);
+                            }
+                        }
+
+                        let mut awaiting = Vec::new();
+                        let mut search = |sid: u32, n_search: u32, bucket: Option<usize>| {
+                            let (tx, rx) = oneshot::channel::<SearchHit>();
+                            awaiting.push(rx);
+                            let p = Pending {
+                                pv_name: format!("PV{sid}"),
+                                responder: Responder::Single(tx.into()),
+                                n_search,
+                                bucket,
+                            };
+                            (sid, p)
+                        };
+                        let mut buckets = vec![Vec::new(); N_SEARCH_BUCKETS];
+                        buckets[next].extend((10_000..).take(found));
+                        let mut pending = HashMap::new();
+                        for (bucket, sid) in waiting {
+                            buckets[bucket].push(sid);
+                            pending.extend([search(sid, 1, Some(bucket))]);
+                        }
+                        let sent: Vec<u32> = (0..sent_with.len() as u32).collect();
+                        for sid in &sent {
+                            pending.extend([search(*sid, sent_with[*sid as usize], None)]);
+                        }
+                        requeue_sent(&sent, backoff, current, &mut pending, &mut buckets);
+
+                        let mut sizes = vec![0; N_SEARCH_BUCKETS];
+                        for p in pending.values() {
+                            sizes[p.bucket.unwrap()] += 1;
+                        }
+                        assert_eq!(sizes, one_by_one);
+                        let placed = |sid: &u32| pending[sid].bucket.unwrap();
+                        for sid in &sent {
+                            assert!(buckets[placed(sid)].contains(sid));
+                            assert_eq!(pending[sid].n_search, counts[*sid as usize]);
+                        }
+                        let runs =
+                            sent.chunk_by(|a, b| sent_with[*a as usize] == sent_with[*b as usize]);
+                        for run in runs {
+                            let cuts = run.windows(2).filter(|w| placed(&w[0]) != placed(&w[1]));
+                            assert!(cuts.count() <= 1);
+                        }
+                    }
+                }
             }
         }
     }

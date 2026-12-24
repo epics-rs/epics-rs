@@ -14,13 +14,14 @@ use std::task::Poll;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::log::errlog_printf;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
+use epics_base_rs::runtime::task::{CallbackPriority, requeue_background, spawn_background};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::pv::{MonitorEvent, SubscribeRefused};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::RecordCell;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_libcom_rs::cfmt::{self, Bounded, Count, Directive, Length, Sink, Spec};
 
 use super::scaler_asyn::{ScalerAsynDeviceSupport, ScalerDriver};
 use super::scaler_soft::{CountSource, SoftScalerDriver};
@@ -29,110 +30,43 @@ use crate::records::scaler::MAX_SCALER_CHANNELS;
 /// C `char pvName[MAX_PVNAME_SIZE]` (`drvScalerSoft.c:48`, `:564`).
 const MAX_PVNAME_SIZE: usize = 40;
 
-/// One printf integer conversion: `%<flags><width>.<precision>d` (or `i`).
-#[derive(Default)]
-struct IntSpec {
-    left: bool,
-    plus: bool,
-    space: bool,
-    zero: bool,
-    width: usize,
-    precision: Option<usize>,
-}
-
-impl IntSpec {
-    fn format(&self, n: i64) -> String {
-        let mut digits = n.unsigned_abs().to_string();
-        if let Some(p) = self.precision {
-            if digits.len() < p {
-                digits.insert_str(0, &"0".repeat(p - digits.len()));
-            }
-        }
-        let sign = if n < 0 {
-            "-"
-        } else if self.plus {
-            "+"
-        } else if self.space {
-            " "
-        } else {
-            ""
-        };
-        let pad = self.width.saturating_sub(sign.len() + digits.len());
-        if self.left {
-            format!("{sign}{digits}{}", " ".repeat(pad))
-        } else if self.zero && self.precision.is_none() {
-            format!("{sign}{}{digits}", "0".repeat(pad))
-        } else {
-            format!("{}{sign}{digits}", " ".repeat(pad))
-        }
-    }
-}
-
 /// A `drvScalerSoftConfigure` template, parsed once: C hands it to
 /// `epicsSnprintf(pvName, 40, pvTemplate, i+1)` (`drvScalerSoft.c:569`), so
 /// it is a printf format taking at most one `int`.
 enum Piece {
-    Text(String),
-    Int(IntSpec),
+    Text(Vec<u8>),
+    Int(Spec),
 }
 
 fn parse_template(template: &str) -> Result<Vec<Piece>, String> {
     let mut pieces = Vec::new();
-    let mut text = String::new();
-    let mut chars = template.chars().peekable();
+    let mut text = Vec::new();
     let mut ints = 0;
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            text.push(c);
+    let mut rest = template.as_bytes();
+    while let Some(at) = rest.iter().position(|&c| c == b'%') {
+        text.extend_from_slice(&rest[..at]);
+        let d = Directive::parse(rest, at);
+        let directive = &rest[at..d.end];
+        rest = &rest[d.end..];
+        if directive == b"%%" {
+            text.push(b'%');
             continue;
         }
-        if chars.peek() == Some(&'%') {
-            chars.next();
-            text.push('%');
-            continue;
-        }
-        let mut spec = IntSpec::default();
-        while let Some(&f) = chars.peek() {
-            match f {
-                '-' => spec.left = true,
-                '+' => spec.plus = true,
-                ' ' => spec.space = true,
-                '0' => spec.zero = true,
-                // No effect on `d`.
-                '#' => {}
-                _ => break,
-            }
-            chars.next();
-        }
-        let number = |chars: &mut std::iter::Peekable<std::str::Chars>| {
-            let mut n = 0usize;
-            while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
-                n = n * 10 + d as usize;
-                chars.next();
-            }
-            n
-        };
-        spec.width = number(&mut chars);
-        if chars.peek() == Some(&'.') {
-            chars.next();
-            spec.precision = Some(number(&mut chars));
-        }
-        match chars.next() {
-            Some('d' | 'i') => {}
-            other => {
-                return Err(format!(
-                    "PV template {template:?}: %{} is not an int conversion",
-                    other.map(String::from).unwrap_or_default()
-                ));
-            }
+        let int = matches!(d.base.conv, b'd' | b'i') && d.length == Length::None;
+        if !int || d.width == Count::Arg || d.prec == Count::Arg {
+            return Err(format!(
+                "PV template {template:?}: {} is not an int conversion",
+                String::from_utf8_lossy(directive)
+            ));
         }
         ints += 1;
         if ints > 1 {
             return Err(format!("PV template {template:?} takes more than one int"));
         }
         pieces.push(Piece::Text(std::mem::take(&mut text)));
-        pieces.push(Piece::Int(spec));
+        pieces.push(Piece::Int(d.spec(|| 0)));
     }
+    text.extend_from_slice(rest);
     pieces.push(Piece::Text(text));
     Ok(pieces)
 }
@@ -140,19 +74,17 @@ fn parse_template(template: &str) -> Result<Vec<Piece>, String> {
 /// C `epicsSnprintf(pvName, MAX_PVNAME_SIZE, template, n)`: the output cut to
 /// the buffer, less its NUL.
 fn pv_name(pieces: &[Piece], n: i64) -> String {
-    let mut name = String::new();
+    let mut name = Bounded::new(Vec::new(), MAX_PVNAME_SIZE - 1);
     for piece in pieces {
         match piece {
-            Piece::Text(t) => name.push_str(t),
-            Piece::Int(spec) => name.push_str(&spec.format(n)),
+            Piece::Text(t) => name.put(t),
+            Piece::Int(spec) => {
+                cfmt::print_int(&mut name, spec, n);
+            }
         }
     }
-    let mut cut = name.len().min(MAX_PVNAME_SIZE - 1);
-    while !name.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    name.truncate(cut);
-    name
+    let whole = name.out.utf8_chunks().next().map_or("", |c| c.valid());
+    whole.to_string()
 }
 
 /// An input PV as `dbNameToAddr` parses it: the record, and the field
@@ -257,6 +189,9 @@ struct Delivery {
     readers: Vec<EventReader>,
     records: Vec<Arc<RecordCell>>,
     closed: [bool; MAX_SCALER_CHANNELS],
+    /// The input asked first, the one behind the last served: one that never
+    /// stops posting takes turns with the others.
+    first: usize,
     db: Arc<PvDatabase>,
 }
 
@@ -281,16 +216,20 @@ impl Delivery {
         let zero = self.inputs.zero.notified();
         let mut zero = std::pin::pin!(zero);
         let (readers, closed) = (&mut self.readers, &mut self.closed);
+        let first = &mut self.first;
         std::future::poll_fn(|cx| {
             if zero.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Next::Zero);
             }
-            for (i, reader) in readers.iter_mut().enumerate() {
+            for i in (*first..readers.len()).chain(0..*first) {
                 if closed[i] {
                     continue;
                 }
-                match reader.poll_recv(cx) {
-                    Poll::Ready(Some(ev)) => return Poll::Ready(Next::Event(i, ev)),
+                match readers[i].poll_recv(cx) {
+                    Poll::Ready(Some(ev)) => {
+                        *first = i + 1;
+                        return Poll::Ready(Next::Event(i, ev));
+                    }
                     Poll::Ready(None) => closed[i] = true,
                     Poll::Pending => {}
                 }
@@ -342,6 +281,8 @@ impl Delivery {
         self.inputs.delivered.send_modify(|n| *n += 1);
     }
 
+    /// One post a turn: C takes them on the CA client's thread, not on the
+    /// band the scaler's own callback runs on.
     async fn run(mut self) {
         loop {
             match self.next().await {
@@ -356,6 +297,7 @@ impl Delivery {
                     self.inputs.delivered.send_modify(|n| *n += 1);
                 }
             }
+            requeue_background().await;
         }
     }
 }
@@ -526,6 +468,7 @@ impl SoftScalerPorts {
                 readers: inputs,
                 records,
                 closed: [false; MAX_SCALER_CHANNELS],
+                first: 0,
                 db: Arc::clone(db),
             };
             spawn_background(CallbackPriority::Medium, delivery.run());
@@ -571,6 +514,18 @@ mod tests {
                 5,
                 "abcdefghijklmnopqrstuvwxyz0123456789AB0",
             ),
+            ("c%i\u{e9}", 1, "c1\u{e9}"),
+            (
+                "abcdefghijklmnopqrstuvwxyz0123456789A%d\u{e9}",
+                5,
+                "abcdefghijklmnopqrstuvwxyz0123456789A5",
+            ),
+            ("c%.70000d", 7, "c00000000000000000000000000000000000000"),
+            (
+                "c%2147483647d",
+                7,
+                "c                                      ",
+            ),
         ];
         for (template, n, c) in rows {
             assert_eq!(name(template, n), c, "{template:?} {n}");
@@ -579,7 +534,16 @@ mod tests {
 
     #[test]
     fn a_template_reading_other_than_one_int_is_refused() {
-        for template in ["c%s", "c%ld", "c%d%d", "c%"] {
+        for template in [
+            "c%s",
+            "c%ld",
+            "c%*d",
+            "c%.*d",
+            "c%d%d",
+            "c%",
+            "c%2147483648d",
+            "c%99999999999999999999999d",
+        ] {
             assert!(parse_template(template).is_err(), "{template:?}");
         }
     }

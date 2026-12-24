@@ -132,6 +132,95 @@ pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHand
     assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
 }
 
+/// Capture=1 while a Stream capture of a `processor` runs closes the running
+/// file under its own name and opens the next, LazyOpen or not, with a
+/// TempSuffix or without; `frames` counts the frames in a closed file.
+pub(crate) fn capture_again_while_streaming<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    name: &str,
+    processor: impl Fn() -> P,
+    frames: impl Fn(&std::path::Path) -> usize,
+) {
+    for (lazy, suffix) in [(0, ""), (0, ".tmp"), (1, ""), (1, ".tmp")] {
+        let what = format!("{name} lazy {lazy} suffix {suffix:?}");
+        let dir = std::env::temp_dir().join(format!(
+            "again-{}-{name}-{lazy}{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (handle, _rx, _jh) = running(&format!("{name}_{lazy}{suffix}"), processor());
+        let port = handle.port_runtime().port_handle();
+        let p = &handle.ndarray_params;
+        let octet = |reason, value: &str| {
+            port.submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: value.as_bytes().to_vec(),
+                },
+                asyn_rs::user::AsynUser::new(reason),
+            )
+            .unwrap();
+        };
+        let put = |reason, value| port.write_int32_blocking(reason, 0, value).unwrap();
+        let read = |reason| {
+            assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+            port.read_int32_blocking(reason, 0).unwrap()
+        };
+
+        // A Single save leaves the frame a Stream capture opens on.
+        let single = dir.join("single");
+        auto_save_to(&handle, &single);
+        publish(&handle, &frame(0));
+        wait_saved(&handle, 1);
+        std::fs::remove_file(&single).unwrap();
+        octet(p.file_name, "old");
+        octet(p.file_template, "%s%s_%d");
+        octet(p.temp_suffix, suffix);
+        for (reason, value) in [
+            (p.auto_increment, 1),
+            (p.file_number, 0),
+            (p.num_capture, 0),
+            (p.lazy_open, lazy),
+            (
+                p.file_write_mode,
+                ad_core_rs::plugin::file_base::NDFileMode::Stream as i32,
+            ),
+        ] {
+            put(reason, value);
+        }
+        put(p.capture, 1);
+        for id in 1..=2 {
+            publish(&handle, &frame(id));
+            wait_saved(&handle, id + 1);
+        }
+        assert_eq!(read(p.num_captured), 2, "{what}");
+
+        octet(p.file_name, "new");
+        put(p.capture, 1);
+        assert_eq!(read(p.capture), 1, "{what}");
+        assert_eq!(read(p.num_captured), 0, "{what}");
+        for id in 3..=5 {
+            publish(&handle, &frame(id));
+            wait_saved(&handle, id + 1);
+        }
+        assert_eq!(read(p.num_captured), 3, "{what}");
+        put(p.capture, 0);
+        assert_eq!(read(p.capture), 0, "{what}");
+        assert_eq!(read(p.file_write_status), 0, "{what}");
+
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().into_string().unwrap(), frames(&e.path())))
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [("new_1".to_string(), 3), ("old_0".to_string(), 2)],
+            "{what}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A running `processor` with callbacks on: the handle, what its address-0
 /// output delivers, and its data thread.
 pub(crate) fn running<P: ad_core_rs::plugin::runtime::NDPluginProcess>(

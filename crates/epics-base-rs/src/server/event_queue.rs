@@ -103,6 +103,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::runtime::sync::Arc;
+use crate::runtime::turn;
 use crate::server::pv::{LogData, LogParts, MonitorEvent, PostLog};
 use crate::server::recgbl::EventMask;
 use crate::server::record::{FieldDesc, Special};
@@ -1076,12 +1077,8 @@ impl EvQue {
         outcome
     }
 
-    /// C `event_read` (`dbEvent.c:932-1014`), reader half.
-    async fn next(&self, id: AttachId) -> Option<MonitorEvent> {
-        std::future::poll_fn(|cx| self.poll_next(id, cx)).await
-    }
-
-    /// One poll of [`Self::next`]: deliver, or park `cx` as the `event_user`'s
+    /// C `event_read` (`dbEvent.c:932-1014`), reader half, for one poll of
+    /// [`EventReader::recv`]: deliver, or park `cx` as the `event_user`'s
     /// consumer and return [`Poll::Pending`](std::task::Poll::Pending).
     ///
     /// This is what lets ONE task await MANY subscriptions — the QSRV group
@@ -1090,10 +1087,10 @@ impl EvQue {
     /// the queue lock, so a post landing between the check and the `Pending`
     /// return finds it parked.
     ///
-    /// [`Poll::Ready`](std::task::Poll::Ready)`(None)` matches [`Self::next`]'s `None`: the
+    /// [`Poll::Ready`](std::task::Poll::Ready)`(None)` matches `recv`'s `None`: the
     /// subscription is detached, or its producer is gone and the queue
     /// drained. An entry withheld by EVENTS_OFF parks exactly where
-    /// [`Self::next`] suspends (`flowCtrlMode && nDuplicates == 0`, no drain
+    /// `recv` suspends (`flowCtrlMode && nDuplicates == 0`, no drain
     /// pass in flight) and is released by the same [`Self::wake_readers`]
     /// call `flow_ctrl_off` makes.
     fn poll_next(
@@ -1150,7 +1147,7 @@ impl EvQue {
         false
     }
 
-    /// Non-blocking [`Self::next`]: same gate, no suspension.
+    /// Non-blocking [`Self::poll_next`]: same gate, no suspension.
     fn try_next(&self, id: AttachId) -> Result<MonitorEvent, TryRecvError> {
         let mut guard = self.lock_retiring();
         let flow_on = self.flow.is_on();
@@ -1698,7 +1695,7 @@ impl EventReader {
     /// `event_read` does (`flowCtrlMode && nDuplicates == 0`, no drain pass in
     /// flight). `None` = producer gone and queue drained.
     pub async fn recv(&mut self) -> Option<MonitorEvent> {
-        self.que.next(self.id).await
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
     /// Non-blocking [`Self::recv`].
@@ -1717,7 +1714,7 @@ impl EventReader {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<MonitorEvent>> {
-        self.que.poll_next(self.id, cx)
+        turn::poll(cx, |cx| self.que.poll_next(self.id, cx))
     }
 
     /// The queue this subscription is attached to — a read-only handle for
@@ -2566,6 +2563,41 @@ mod tests {
             EpicsValue::Long(v) => v,
             ref other => panic!("expected Long, got {other:?}"),
         }
+    }
+
+    /// A monitor whose posts come faster than it is read, first of two tasks
+    /// on one worker.
+    #[test]
+    fn a_monitor_that_always_has_an_update_does_not_keep_its_worker() {
+        use crate::runtime::background::{CallbackPool, CallbackPriority, spawn_future};
+        use crate::runtime::task::block_on_sync;
+        const BAND: CallbackPriority = CallbackPriority::Medium;
+        let pool = CallbackPool::with_config(16, 1);
+        let (queued, both_queued) = std::sync::mpsc::channel::<()>();
+        pool.request(BAND, Box::new(move || both_queued.recv().expect("queued")))
+            .expect("request");
+        let user = EventUser::new();
+        let (sink, mut reader) = attach(&user, 1, LogKind::Val);
+        let read = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&read);
+        let monitor = spawn_future(&pool.handle(), BAND, async move {
+            for v in 0..5 * i32::from(turn::UNITS) {
+                sink.post(ev(v));
+                assert_eq!(val(&reader.recv().await.expect("open")), v);
+                read.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let next = spawn_future(
+            &pool.handle(),
+            BAND,
+            async move { seen.load(Ordering::Relaxed) },
+        );
+        queued.send(()).expect("the worker waits");
+        assert_eq!(
+            block_on_sync(next).unwrap().expect("next"),
+            usize::from(turn::UNITS)
+        );
+        block_on_sync(monitor).unwrap().expect("monitor");
     }
 
     /// Boundary `npend == 0`: C appends (`dbEvent.c:832-852`) — there is no last

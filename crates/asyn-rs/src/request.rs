@@ -1,6 +1,7 @@
 //! Request types for the port actor.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
@@ -847,6 +848,71 @@ impl QueueTimer {
     }
 }
 
+/// Which params the port's writes have set, for a thread that decides its own
+/// sets under a lock the writes take too and hands them over after it. C
+/// holds the port lock across both, so the set of the later section is the
+/// one that stays; here a write can come between, and an [`AsOf`] set from
+/// before it is dropped where the port would store it.
+#[derive(Debug, Default)]
+pub struct ParamWrites {
+    writes: Mutex<Writes>,
+    /// The latest section that recorded a write, stored with `writes` held.
+    latest: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct Writes {
+    /// Sections dated so far.
+    count: u64,
+    /// `(reason, addr)` to the section of the last write that set it.
+    written: HashMap<(usize, i32), u64>,
+}
+
+impl ParamWrites {
+    /// The date of the locked section the caller is in, later than every date
+    /// before.
+    pub fn as_of(self: &Arc<Self>) -> AsOf {
+        let mut writes = self.writes.lock();
+        writes.count += 1;
+        AsOf {
+            at: writes.count,
+            writes: Arc::clone(self),
+        }
+    }
+}
+
+/// When a set was decided, against the writes of its [`ParamWrites`].
+#[derive(Debug, Clone)]
+pub struct AsOf {
+    writes: Arc<ParamWrites>,
+    at: u64,
+}
+
+impl AsOf {
+    /// A write set `params`, `(reason, addr)` each, in this section.
+    pub fn record_write(&self, params: impl IntoIterator<Item = (usize, i32)>) {
+        let ParamWrites { writes, latest } = &*self.writes;
+        let mut writes = writes.lock();
+        latest.fetch_max(self.at, AtomicOrdering::Release);
+        for param in params {
+            let last = writes.written.entry(param).or_default();
+            *last = self.at.max(*last);
+        }
+    }
+
+    /// Whether no write has set the param since.
+    pub fn stands(&self, reason: usize, addr: i32) -> bool {
+        let ParamWrites { writes, latest } = &*self.writes;
+        let since = |last: &u64| *last > self.at;
+        !since(&latest.load(AtomicOrdering::Acquire))
+            || !writes
+                .lock()
+                .written
+                .get(&(reason, addr))
+                .is_some_and(since)
+    }
+}
+
 /// A param value to set directly in the store (no writeInt32/on_param_change).
 /// Mirrors C ADCore's setIntegerParam/setDoubleParam.
 ///
@@ -867,6 +933,13 @@ pub enum ParamSetValue {
         reason: usize,
         addr: i32,
         value: ParamValue,
+    },
+    /// [`Self::Value`], dropped if a write has set the param since `as_of`.
+    ValueAsOf {
+        reason: usize,
+        addr: i32,
+        value: ParamValue,
+        as_of: AsOf,
     },
     /// asynUInt32Digital masked set — C `setUIntDigitalParam(reason, value,
     /// mask, interruptMask)`, whose write mask and forced-callback mask a plain
@@ -992,6 +1065,7 @@ impl ParamSetValue {
     pub fn addr(&self) -> i32 {
         match self {
             Self::Value { addr, .. }
+            | Self::ValueAsOf { addr, .. }
             | Self::UInt32Digital { addr, .. }
             | Self::Status { addr, .. }
             | Self::AlarmStatus { addr, .. }
@@ -1008,6 +1082,7 @@ impl ParamSetValue {
     pub fn list(&self) -> Option<i32> {
         match self {
             Self::Value { addr, .. }
+            | Self::ValueAsOf { addr, .. }
             | Self::UInt32Digital { addr, .. }
             | Self::Status { addr, .. }
             | Self::AlarmStatus { addr, .. }
@@ -2390,11 +2465,11 @@ mod tests {
 
     impl CellBody for Parked {
         fn process(&self, _: &mut dyn PortCalls) {
-            self.log.lock().push("process");
             let cell = self.cell.get().unwrap().upgrade().unwrap();
             if self.requeue {
                 cell.queue(&crate::user::AsynUser::new(0)).unwrap();
             }
+            self.log.lock().push("process");
             if self.cancel_itself {
                 assert!(!cell.cancel());
             } else {
@@ -2431,16 +2506,21 @@ mod tests {
     }
 
     /// What a cancel from another thread returned, and the log as it returned,
-    /// with the parked `process` let go only while the cancel is under way.
+    /// with the parked `process` let go only after the cancel has logged
+    /// `begun`.
     fn cancel_while_parked(
         body: &Arc<Parked>,
         cell: &Arc<RequestCell>,
         runner: std::thread::JoinHandle<()>,
+        begun: Option<&'static str>,
     ) -> (bool, Vec<&'static str>) {
         let canceler = std::thread::spawn({
             let (body, cell) = (Arc::clone(body), Arc::clone(cell));
             move || (cell.cancel(), body.log.lock().clone())
         });
+        while begun.is_some_and(|what| !body.log.lock().contains(&what)) {
+            std::thread::yield_now();
+        }
         // absence-window: a cancel that does not wait returns before the let-go.
         std::thread::sleep(std::time::Duration::from_millis(100));
         body.let_go();
@@ -2454,7 +2534,7 @@ mod tests {
     #[test]
     fn a_cancel_returns_after_the_running_callback_and_its_done() {
         let (body, cell, runner) = running(Parked::default());
-        let (was_queued, log) = cancel_while_parked(&body, &cell, runner);
+        let (was_queued, log) = cancel_while_parked(&body, &cell, runner, None);
         assert!(!was_queued);
         assert_eq!(log, ["process", "done"]);
     }
@@ -2467,7 +2547,7 @@ mod tests {
             requeue: true,
             ..Parked::default()
         });
-        let (was_queued, log) = cancel_while_parked(&body, &cell, runner);
+        let (was_queued, log) = cancel_while_parked(&body, &cell, runner, Some("canceled"));
         assert!(was_queued);
         assert_eq!(log, ["process", "canceled", "done", "done"]);
     }

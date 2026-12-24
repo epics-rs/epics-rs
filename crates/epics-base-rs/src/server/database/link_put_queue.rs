@@ -69,8 +69,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Weak;
 
-use super::link_set::{DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, StagedValue};
-use crate::types::EpicsValue;
+use super::link_set::{
+    DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, QueuedValue, StagedValue,
+};
 
 /// The channel an external link addresses: the scheme of the one lset it
 /// belongs to, the name that lset is addressed with, and the link itself.
@@ -225,7 +226,7 @@ pub(crate) enum PutWaiter<'a> {
 /// One link's pending value — `pca->pputNative` plus the `putType` /
 /// `putCallback` pair that names its flavour (`dbCaPvt.h:81-84`).
 struct StagedPut {
-    value: EpicsValue,
+    value: QueuedValue,
     op: LinkPutOp,
     /// `Some` only for [`LinkPutOp::Async`] — C's `CA_PUT_CALLBACK`.
     completion: Option<PutCompletion>,
@@ -443,6 +444,9 @@ enum OpenState {
     Done,
 }
 
+/// An open with what rides on it: iocInit's wait and its pass.
+type ReadyOpen = (Channel, Option<super::CaLinkInit>, Option<super::OpenPass>);
+
 #[derive(Default)]
 struct QueueInner {
     /// Each link's value not issued yet. Its key is in `ready`, a put task
@@ -469,7 +473,7 @@ struct QueueInner {
     /// (`dbCa.c:582-583`). Never pending for the `dbCaSync` barrier.
     unsent: std::collections::HashSet<Site>,
     opens: HashMap<Channel, OpenState>,
-    ready_opens: VecDeque<(Channel, Option<super::CaLinkInit>)>,
+    ready_opens: VecDeque<ReadyOpen>,
     /// Per-link count of staged values a later put on the same link
     /// overwrote — C's `pca->nNoWrite` (`dbCa.c:548`, `:582`), which lives on
     /// the `caLink` and is therefore per link, not per IOC. Keyed rather than
@@ -627,7 +631,7 @@ impl LinkPutQueue {
     pub(crate) fn stage_put(
         &self,
         key: LinkKey,
-        value: EpicsValue,
+        value: impl Into<QueuedValue>,
         waiter: PutWaiter<'_>,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
         let (op, completion, rx) = match waiter {
@@ -647,7 +651,7 @@ impl LinkPutQueue {
             ),
         };
         let staged = StagedPut {
-            value,
+            value: value.into(),
             op,
             completion,
             renewed: true,
@@ -889,6 +893,7 @@ impl LinkPutQueue {
     pub(crate) fn stage_open(
         &self,
         key: Channel,
+        pass: Option<super::OpenPass>,
         init: impl FnOnce() -> Option<super::CaLinkInit>,
     ) -> bool {
         let staged = {
@@ -897,7 +902,7 @@ impl LinkPutQueue {
                 false
             } else {
                 inner.opens.insert(key.clone(), OpenState::Queued);
-                inner.ready_opens.push_back((key, init()));
+                inner.ready_opens.push_back((key, init(), pass));
                 true
             }
         };
@@ -908,14 +913,14 @@ impl LinkPutQueue {
     }
 
     /// Owner-only: take the next link to open, `Queued` → `InFlight`.
-    fn take_ready_open(&self) -> Option<(Channel, Option<super::CaLinkInit>)> {
+    fn take_ready_open(&self) -> Option<ReadyOpen> {
         let mut inner = self.inner.lock();
         loop {
-            let (key, init) = inner.ready_opens.pop_front()?;
+            let (key, init, pass) = inner.ready_opens.pop_front()?;
             match inner.opens.get_mut(&key) {
                 Some(state @ OpenState::Queued) => {
                     *state = OpenState::InFlight;
-                    return Some((key, init));
+                    return Some((key, init, pass));
                 }
                 // Only `Queued` is ever in the deque.
                 _ => continue,
@@ -995,7 +1000,7 @@ impl LinkPutQueue {
         inner
             .opens
             .retain(|c, state| c.link.serial() != link || *state == OpenState::InFlight);
-        inner.ready_opens.retain(|(c, _)| c.link.serial() != link);
+        inner.ready_opens.retain(|(c, ..)| c.link.serial() != link);
         inner
             .coalesced
             .retain(|(_, _, c), _| c.link.serial() != link);
@@ -1084,13 +1089,19 @@ impl LinkPutQueue {
     /// Owner-only: the links to open now, as [`Self::ready_puts`].
     fn ready_opens(
         self: &Arc<Self>,
-    ) -> impl Iterator<Item = (TakenOpen, Option<super::CaLinkInit>)> + '_ {
+    ) -> impl Iterator<
+        Item = (
+            TakenOpen,
+            Option<super::CaLinkInit>,
+            Option<super::OpenPass>,
+        ),
+    > + '_ {
         let ready = self.inner.lock().ready_opens.len();
         std::iter::from_fn(|| self.take_ready_open())
             .take(ready)
-            .map(|(key, init)| {
+            .map(|(key, init, pass)| {
                 let queue = self.clone();
-                (TakenOpen { queue, key }, init)
+                (TakenOpen { queue, key }, init, pass)
             })
     }
 
@@ -1137,7 +1148,7 @@ impl LinkPutQueue {
 impl HeldValue for LinkPutQueue {
     /// Off its link as the put is issued: one staged from here on is another.
     /// `None` for a link removed since its turn came.
-    fn take(&self, put: u64, waits: bool) -> Option<(EpicsValue, LinkPutOp)> {
+    fn take(&self, put: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)> {
         let inner = &mut *self.inner.lock();
         let put = inner.in_flight.get_mut(&put)?;
         if put.key.channel.removed() {
@@ -1186,6 +1197,7 @@ async fn owner_loop(
     );
     drop(started);
     let ca_run = db.upgrade().map(|inner| inner.ca_run.clone());
+    let mut open_lines = HashMap::<&'static str, OpenLine>::new();
     loop {
         // Register on the wake signal BEFORE draining, so a put staged
         // during the drain cannot be missed.
@@ -1203,7 +1215,7 @@ async fn owner_loop(
                     // is waiting on, and C services `CA_CONNECT` on the same
                     // task ahead of that link's other actions
                     // (`dbCa.c:1133-1160`).
-                    for (open, init) in q.ready_opens() {
+                    for (open, init, pass) in q.ready_opens() {
                         let key = &open.key;
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.scheme);
@@ -1220,14 +1232,24 @@ async fn owner_loop(
                         } else {
                             init
                         };
+                        // `dbCaTask` services no `CA_CONNECT` before `dbCaRun`
+                        // (`dbCa.c:1106-1108`), and by then `dbInitServers` has
+                        // bound this IOC's own server: an earlier first search
+                        // could be lost.
+                        let gate = ca_run.clone().filter(|_| key.scheme == "ca");
+                        let turn = open_lines.entry(key.scheme).or_default().turn(gate);
                         let net = on_link_reactor(reactor, lset.as_deref(), key.link_ref());
                         net.spawn(async move {
-                            match lset {
-                                Some(lset) if !open.key.link.is_removed() => {
-                                    lset.connect_link(open.key.link_ref(), init).await
+                            turn.run(async {
+                                match lset {
+                                    Some(lset) if !open.key.link.is_removed() => {
+                                        lset.connect_link(open.key.link_ref(), init).await
+                                    }
+                                    _ => drop(init),
                                 }
-                                _ => drop(init),
-                            }
+                            })
+                            .await;
+                            drop(pass);
                             drop(open);
                         });
                     }
@@ -1253,7 +1275,7 @@ async fn owner_loop(
                                 // Each put callback goes out: its writer
                                 // waits for its own completion.
                                 Some(LinkPutOp::Async) => match queue.take(put.turn.number, true) {
-                                    Some((value, op)) => StagedValue::new(value, op),
+                                    Some((value, op)) => StagedValue::queued(value, op),
                                     None => held(),
                                 },
                             };
@@ -1341,6 +1363,51 @@ async fn owner_loop(
                 .await
             }
             None => notified.await,
+        }
+    }
+}
+
+/// The order one scheme's opens start in. `dbCaTask` makes each
+/// `ca_create_channel` itself, in `workList` order (`dbCa.c:1140-1158`); here
+/// an open is a task of its own, and has its first poll once the one staged
+/// before it has had its own. One that then waits holds up none.
+#[derive(Default)]
+struct OpenLine {
+    last: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl OpenLine {
+    /// The next open's turn, not reached before `gate` has run.
+    fn turn(&mut self, gate: Option<Arc<super::processing::CaRunGate>>) -> OpenTurn {
+        let (started, next) = tokio::sync::oneshot::channel();
+        OpenTurn {
+            before: self.last.replace(next),
+            gate,
+            started,
+        }
+    }
+}
+
+/// One open's place in its [`OpenLine`], passed on however it is dropped.
+struct OpenTurn {
+    before: Option<tokio::sync::oneshot::Receiver<()>>,
+    gate: Option<Arc<super::processing::CaRunGate>>,
+    started: tokio::sync::oneshot::Sender<()>,
+}
+
+impl OpenTurn {
+    async fn run(self, open: impl std::future::Future<Output = ()>) {
+        if let Some(before) = self.before {
+            let _ = before.await;
+        }
+        if let Some(gate) = self.gate {
+            gate.reached().await;
+        }
+        let mut open = std::pin::pin!(open);
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(open.as_mut().poll(cx))).await;
+        drop(self.started);
+        if first.is_pending() {
+            open.await;
         }
     }
 }
@@ -1447,7 +1514,7 @@ impl Drop for CpWorker {
 }
 
 /// Offer `f` the one lset `scheme` names, if registered. Single owner of the
-/// scheme → lset mapping, shared with `PvDatabase::resolve_external_pv` so a
+/// scheme → lset mapping, shared with `PvDatabase::read_external` so a
 /// link's cached read and its staged open address the same lset. Allocates
 /// nothing: a cycle asks it.
 pub(super) fn find_lset<T>(
@@ -1521,6 +1588,7 @@ async fn run_put(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::EpicsValue;
 
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
@@ -1584,7 +1652,7 @@ mod tests {
         let (key, turn) = q.take_ready()?;
         q.start(&key, &turn)?;
         let (value, _) = q.take(turn.number, true)?;
-        Some((key, turn, value))
+        Some((key, turn, value.for_target(None)?))
     }
 
     /// Read a completion out of its receiver with no runtime at all.
@@ -1865,7 +1933,7 @@ mod tests {
 
         q.start(&a, &turn).expect("A's turn");
         let (value, _) = q.take(turn.number, true).expect("A's value");
-        assert_eq!(value, EpicsValue::Long(3));
+        assert_eq!(value.for_target(None), Some(EpicsValue::Long(3)));
         assert_eq!(coalesced(&q, &a), 1);
         assert_eq!(issue(&q).expect("ready").0, key("B"));
         assert!(q.take_ready().is_none(), "A was enqueued once");
@@ -1879,7 +1947,9 @@ mod tests {
     }
 
     fn value_of(q: &LinkPutQueue, turn: &PutTurn) -> EpicsValue {
-        q.take(turn.number, true).expect("a value").0
+        q.take(turn.number, true)
+            .and_then(|(value, _)| value.for_target(None))
+            .expect("a value")
     }
 
     /// Boundary: a value staged after its link's put came to its turn and
@@ -1947,7 +2017,8 @@ mod tests {
                 .stage_put(key("A"), EpicsValue::Long(2), PutWaiter::Notify)
                 .expect("a completion");
             let (value, op) = q.take(turn.number, true).expect("a value");
-            assert_eq!((value, op), (EpicsValue::Long(2), LinkPutOp::Async));
+            assert_eq!(value.for_target(None), Some(EpicsValue::Long(2)));
+            assert_eq!(op, LinkPutOp::Async);
             put(&q, "A", 3);
             let (_, next, _) = issue(&q).expect("a put callback holds nothing");
             q.finish(&turn, written(unsent));

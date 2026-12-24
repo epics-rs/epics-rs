@@ -83,6 +83,8 @@ enum Drain {
 }
 
 struct OnceState {
+    /// The ring's size, 0 until [`Self::fix_size`].
+    capacity: usize,
     queue: Requests,
     /// The requests queued on the ring, the ones `capacity` bounds.
     on_ring: usize,
@@ -100,7 +102,6 @@ struct OnceState {
 }
 
 struct Inner {
-    capacity: usize,
     workers: WorkerLine,
     /// C `onceQ`, an `epicsRingBytesLocked` (`dbScan.c:778`) whose lock is an
     /// `epicsSpin`, so it is not on `epicsMutexShowAll`'s list.
@@ -129,6 +130,7 @@ impl Inner {
             Drain::Shut => return None,
             Drain::Idle => {}
         }
+        st.fix_size();
         let worker = Arc::new(Worker {
             wake: Event::new(),
             last: UnlistedPriorityInheritanceMutex::new(VecDeque::new()),
@@ -195,7 +197,7 @@ impl Inner {
             return Ok(());
         };
         let mut report = false;
-        let result = if st.on_ring >= self.capacity {
+        let result = if st.on_ring >= st.capacity {
             // dbScan.c:682-687 — ring full: log once per episode, then count.
             report = st.new_overflow;
             st.new_overflow = false; // dbScan.c:686
@@ -244,7 +246,7 @@ impl Inner {
     fn stats(&self, reset: bool) -> ScanOnceQueueStats {
         let mut st = self.state.lock();
         let out = ScanOnceQueueStats {
-            size: self.capacity,
+            size: st.capacity,
             num_used: st.on_ring,
             max_used: st.high_water,
             num_overflow: st.overflows,
@@ -257,6 +259,14 @@ impl Inner {
 }
 
 impl OnceState {
+    /// Take the configured size, unless the ring has one: C `initOnce` reads
+    /// `onceQueueSize` where it creates the ring (`dbScan.c:774`).
+    fn fix_size(&mut self) {
+        if self.capacity == 0 {
+            self.capacity = CONFIGURED_ONCE_QUEUE_SIZE.load(Ordering::Relaxed);
+        }
+    }
+
     fn push(&mut self, cb: OnceCallback, on_ring: bool) {
         self.queue.push_back((cb, on_ring));
         if on_ring {
@@ -399,7 +409,8 @@ impl ScanOnceHandle {
 /// ([`ScanOnceQueue::scan_once_record`]) is not on the ring and not counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanOnceQueueStats {
-    /// Ring capacity — C `stats.size`.
+    /// Ring capacity — C `stats.size`; 0 until it is fixed, see
+    /// [`ScanOnceQueue::new`].
     pub size: usize,
     /// Entries queued right now — C `stats.numUsed`.
     pub num_used: usize,
@@ -409,7 +420,7 @@ pub struct ScanOnceQueueStats {
     pub num_overflow: u64,
 }
 
-/// The capacity [`ScanOnceQueue::new`] will use — C's `onceQueueSize`
+/// The capacity [`ScanOnceQueue::fix_size`] takes — C's `onceQueueSize`
 /// file-static (`dbScan.c:64`), which `scanOnceSetQueueSize` writes and
 /// `initOnce` reads when it creates the ring (`dbScan.c:774`).
 static CONFIGURED_ONCE_QUEUE_SIZE: AtomicUsize = AtomicUsize::new(DEFAULT_ONCE_QUEUE_SIZE);
@@ -429,17 +440,22 @@ pub struct ScanOnceQueue {
 }
 
 impl ScanOnceQueue {
-    /// Build with the C default capacity (`onceQueueSize`, `dbScan.c:64`).
+    /// Build with C's `onceQueueSize` (`dbScan.c:64`), read when
+    /// `iocInit` arms the callback bands or the first worker starts.
     pub fn new() -> Self {
-        Self::with_capacity(CONFIGURED_ONCE_QUEUE_SIZE.load(Ordering::Relaxed))
+        Self::build(0)
     }
 
     /// Build with an explicit ring capacity (clamped to at least 1).
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::build(capacity.max(1))
+    }
+
+    fn build(capacity: usize) -> Self {
         let inner = Arc::new(Inner {
-            capacity: capacity.max(1),
             workers: WorkerLine::new(),
             state: UnlistedPriorityInheritanceMutex::new(OnceState {
+                capacity,
                 queue: VecDeque::new(),
                 on_ring: 0,
                 high_water: 0,
@@ -449,6 +465,12 @@ impl ScanOnceQueue {
             }),
         });
         ScanOnceQueue { inner }
+    }
+
+    /// Fix the ring's size at what `scanOnceSetQueueSize` left. The first
+    /// worker's start does it too, where no `iocInit` came before.
+    pub(crate) fn fix_size(&self) {
+        self.inner.state.lock().fix_size();
     }
 
     /// Create the drain thread now — C `initOnce` (`dbScan.c:768-780`), which
@@ -611,6 +633,24 @@ mod tests {
         q.scan_once("REC", Box::new(move || tx.send(7u32).unwrap()))
             .unwrap();
         assert_eq!(rx.recv_timeout(T).unwrap(), 7);
+    }
+
+    /// `initOnce` reads the size where it creates the ring (`dbScan.c:774`),
+    /// not where the queue is built; a later worker does not read it again.
+    #[test]
+    fn the_first_worker_fixes_the_size() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let q = ScanOnceQueue::new();
+        set_queue_size(7);
+        assert_eq!(q.stats(false).size, 0);
+        q.start();
+        assert_eq!(q.stats(false).size, 7);
+        set_queue_size(9);
+        q.stop();
+        q.start();
+        assert_eq!(q.stats(false).size, 7);
     }
 
     #[test]

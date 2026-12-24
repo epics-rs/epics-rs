@@ -105,6 +105,9 @@ struct EntryPoint {
     /// process starts, never after it: a request made while the entry
     /// processes is still owed.
     scheduled: bool,
+    /// Whether that process is a device callback's: every pass it stands for
+    /// was.
+    callback: bool,
 }
 
 /// What `run_process_frame` must do, decided by
@@ -134,6 +137,8 @@ struct LockSet {
     /// C `pnode->current_ep` — the entry point the stopped record was reached
     /// through, named in the "within Entrypoint" half of the stop message.
     current_ep: Option<RecordName>,
+    /// [`EntryPoint::callback`] of the requests `current_ep` answers.
+    current_callback: bool,
     /// C `pnode->bp_list`, in insertion order: `dbstat` prints it in that
     /// order and `dbd` removes by identity.
     breakpoints: Vec<RecordName>,
@@ -165,7 +170,7 @@ struct LockSet {
 /// breakpoint.
 ///
 /// The park itself is the thread registry's, not this module's: the
-/// continuation thread suspends itself with `runtime::task::suspend_self`, so
+/// continuation thread suspends itself with `runtime::task::SelfSuspension`, so
 /// the cell `epicsThreadShowAll`'s `STATE` column prints and the cell this
 /// clears are the same one. A `SUSPEND` row and an `epicsThreadResume` that
 /// refuses therefore cannot disagree, and `epicsThreadResume bkptCont` does
@@ -393,11 +398,14 @@ impl BreakpointTable {
     /// `:672-675`. In particular `pact` is checked *after* entry-point
     /// queuing, so the entry-point statistics `dbstat` reports count an async
     /// record's cycles rather than only its completions (C `:754-758`).
-    pub fn before_process(&self, db: &PvDatabase, record: &[u8]) -> Before {
+    ///
+    /// `callback` says whether the pass is a device callback's, for
+    /// [`Self::goes_on_as_callback`].
+    pub fn before_process(&self, db: &PvDatabase, record: &[u8], callback: bool) -> Before {
         let Some(rec) = db.get_record(record) else {
             return Before::Run;
         };
-        let id = {
+        let (id, suspension) = {
             let mut stack = self.lock();
             let Some(idx) = stack.index_of_record(db, record) else {
                 // No breakpoints in this record's lock set. C `:684-687`.
@@ -430,7 +438,7 @@ impl BreakpointTable {
             let mine = stack.sets[idx].cont.is_none()
                 || CONTINUATION_FOR.with(|c| *c.borrow() == Some(id));
             if !mine {
-                stack.sets[idx].note_entrypoint(record, !pact);
+                stack.sets[idx].note_entrypoint(record, !pact, callback);
                 if !pact {
                     let ex = stack.sets[idx].ex.clone();
                     drop(stack);
@@ -470,21 +478,32 @@ impl BreakpointTable {
             // `dbc`/`dbs` with no argument.
             let node = stack.sets.remove(idx).expect("index just used");
             stack.sets.push_front(node);
-            id
+            // Under the stack: whoever sees the stop can resume it.
+            (id, crate::runtime::task::SelfSuspension::begin())
         };
 
         // Parked with the stack mutex dropped and the lock set given up,
         // which is C's state at `:794-796`: it releases both before
         // suspending so the debugger commands still work and other records
-        // of the set still process while one is stopped. The thread marks
-        // itself suspended here and nowhere else, so what
-        // `epicsThreadShowAll` reports is this call, not a flag beside it.
-        rec.unheld(db, crate::runtime::task::suspend_self);
+        // of the set still process while one is stopped.
+        rec.unheld(db, || suspension.park());
         // The values put during the stop are this process's to use.
         if let Some(set) = self.lock().set_mut(id) {
             set.entry_starts(record);
         }
         Before::Run
+    }
+
+    /// Whether this continuation thread's pass of its entry point is a device
+    /// callback's. Asked as the pass goes on: a put joins it while it is
+    /// stopped.
+    pub fn goes_on_as_callback(&self, record: &[u8]) -> bool {
+        let Some(id) = CONTINUATION_FOR.with(|c| *c.borrow()) else {
+            return false;
+        };
+        self.lock()
+            .set_mut(id)
+            .is_some_and(|set| set.current_callback && set.current_ep.as_deref() == Some(record))
     }
 
     /// C `dbPrint()` (`dbBkpt.c:806-822`), called after record support.
@@ -554,6 +573,7 @@ impl BreakpointTable {
                     id,
                     stopped_at: None,
                     current_ep: None,
+                    current_callback: false,
                     breakpoints: Vec::new(),
                     ep_queue: Vec::new(),
                     step: false,
@@ -743,13 +763,14 @@ impl Default for BreakpointTable {
 impl LockSet {
     /// C `:707-739` — add the entry point if new, otherwise bump its count,
     /// and mark it scheduled when `pact` is clear.
-    fn note_entrypoint(&mut self, record: &[u8], schedule: bool) {
+    fn note_entrypoint(&mut self, record: &[u8], schedule: bool, callback: bool) {
         match self.ep_queue.iter_mut().find(|e| *e.name == *record) {
             Some(ep) => {
                 if ep.count < MAX_EP_COUNT {
                     ep.count += 1;
                 }
                 if schedule {
+                    ep.callback = callback && (ep.callback || !ep.scheduled);
                     ep.scheduled = true;
                 }
             }
@@ -758,6 +779,7 @@ impl LockSet {
                 count: 1,
                 first_seen: Instant::now(),
                 scheduled: schedule,
+                callback,
             }),
         }
     }
@@ -770,6 +792,7 @@ impl LockSet {
         *at = next + 1;
         let entry = &mut self.ep_queue[next];
         entry.scheduled = false;
+        self.current_callback = entry.callback;
         self.current_ep = Some(entry.name.clone());
         self.current_ep.clone()
     }
@@ -780,6 +803,7 @@ impl LockSet {
         if self.current_ep.as_ref().is_some_and(|ep| **ep == *record)
             && let Some(ep) = self.ep_queue.iter_mut().find(|e| *e.name == *record)
         {
+            self.current_callback &= ep.callback || !ep.scheduled;
             ep.scheduled = false;
         }
     }
@@ -932,7 +956,7 @@ pub fn continuation_loop(db: PvDatabase, id: u64, handle: Arc<BinarySemaphoreHan
             // C `:604-606`: lock the lock set, process, unlock. This is the
             // one call in the port that may park inside, which is why it runs
             // here and not on a runtime worker.
-            let _ = db.process_record_for_breakpoint(&entry);
+            let _ = db.process_record_for_breakpoint(&entry, false);
             if let Some(set) = table.lock().set_mut(id) {
                 // C `:610`: reset stepping AFTER processing.
                 set.step = false;
@@ -952,7 +976,7 @@ pub fn continuation_loop(db: PvDatabase, id: u64, handle: Arc<BinarySemaphoreHan
     };
     CONTINUATION_FOR.with(|c| *c.borrow_mut() = None);
     for entry in owed.iter().filter(|e| e.scheduled) {
-        let _ = db.process_record_for_breakpoint(&entry.name);
+        let _ = db.process_record_for_breakpoint(&entry.name, entry.callback);
     }
     // C `:619` decrements `lset_stack_count`; here the whole observer goes
     // once the last lock set does, so the hot path is a `None` load again.
@@ -1177,7 +1201,7 @@ mod tests {
         let table = BreakpointTable::new();
         table.set(&db, "BP:a", |_, _| {}).expect("dbb");
 
-        assert_eq!(table.before_process(&db, b"BP:far"), Before::Run);
+        assert_eq!(table.before_process(&db, b"BP:far", false), Before::Run);
         assert!(table.lock().sets[0].ep_queue.is_empty());
     }
 
@@ -1192,8 +1216,8 @@ mod tests {
         let table = BreakpointTable::new();
         table.set(&db, "BP:a", |_, _| {}).expect("dbb");
 
-        assert_eq!(table.before_process(&db, b"BP:a"), Before::Skip);
-        assert_eq!(table.before_process(&db, b"BP:a"), Before::Skip);
+        assert_eq!(table.before_process(&db, b"BP:a", false), Before::Skip);
+        assert_eq!(table.before_process(&db, b"BP:a", false), Before::Skip);
         {
             let stack = table.lock();
             let ep = &stack.sets[0].ep_queue[0];
@@ -1209,7 +1233,7 @@ mod tests {
             let mut stack = table.lock();
             stack.sets[0].ep_queue[0].scheduled = false;
         }
-        assert_eq!(table.before_process(&db, b"BP:a"), Before::Skip);
+        assert_eq!(table.before_process(&db, b"BP:a", false), Before::Skip);
         let stack = table.lock();
         let ep = &stack.sets[0].ep_queue[0];
         assert_eq!(
@@ -1217,6 +1241,57 @@ mod tests {
             (3, false),
             "pact is checked after queuing, so the count moves and the schedule does not"
         );
+    }
+
+    /// A put among the passes put off keeps its own work.
+    #[epics_macros_rs::epics_test]
+    async fn passes_put_off_as_one_are_a_callbacks_only_if_each_was() {
+        let db = db_with(&["BP:a"]).await;
+        let table = BreakpointTable::new();
+        table.set(&db, "BP:a", |_, _| {}).expect("dbb");
+        for (passes, callback) in [
+            (&[true][..], true),
+            (&[false], false),
+            (&[true, true], true),
+            (&[true, false], false),
+            (&[false, true], false),
+        ] {
+            for &pass in passes {
+                assert_eq!(table.before_process(&db, b"BP:a", pass), Before::Skip);
+            }
+            let ep = &mut table.lock().sets[0].ep_queue[0];
+            assert_eq!(ep.callback, callback, "{passes:?}");
+            // As the continuation thread leaves it.
+            ep.scheduled = false;
+        }
+    }
+
+    /// A put that joins a callback's pass before it starts makes it an ordinary
+    /// one; a put during the pass is owed one of its own.
+    #[epics_macros_rs::epics_test]
+    async fn a_callbacks_pass_ends_as_one_unless_a_put_joins_it_before_its_start() {
+        let db = db_with(&["BP:a"]).await;
+        let table = BreakpointTable::new();
+        table.set(&db, "BP:a", |_, _| {}).expect("dbb");
+        let put_off = |callback| {
+            assert_eq!(table.before_process(&db, b"BP:a", callback), Before::Skip);
+        };
+        for (put_before, put_during) in [(false, false), (false, true), (true, false)] {
+            put_off(true);
+            assert!(table.lock().sets[0].take_scheduled(&mut 0).is_some());
+            if put_before {
+                put_off(false);
+            }
+            table.lock().sets[0].entry_starts(b"BP:a");
+            if put_during {
+                put_off(false);
+            }
+            let set = &mut table.lock().sets[0];
+            assert_eq!(set.current_callback, !put_before);
+            assert_eq!(set.ep_queue[0].scheduled, put_during);
+            assert!(!(put_during && set.ep_queue[0].callback));
+            set.ep_queue[0].scheduled = false;
+        }
     }
 
     /// C `:690-702`: a disabled record returns 0 so `dbProcess` still raises
@@ -1234,7 +1309,7 @@ mod tests {
             inst.common.disv = 1;
         }
 
-        assert_eq!(table.before_process(&db, b"BP:a"), Before::Run);
+        assert_eq!(table.before_process(&db, b"BP:a", false), Before::Run);
         assert!(table.lock().sets[0].ep_queue.is_empty());
     }
 
@@ -1285,7 +1360,7 @@ mod tests {
                     claim_continuation(set_id, &taskid);
                     let _gate = db.lock_instance(&db.get_record("BP:a").expect("record"));
                     tx.send("entered").expect("send");
-                    assert_eq!(table.before_process(&db, b"BP:a"), Before::Run);
+                    assert_eq!(table.before_process(&db, b"BP:a", false), Before::Run);
                     tx.send("resumed").expect("send");
                 },
             )
@@ -1338,7 +1413,7 @@ mod tests {
                 move || {
                     claim_continuation(set_id, &taskid);
                     let _gate = db.lock_instance(&db.get_record("BP:a").expect("record"));
-                    assert_eq!(table.before_process(&db, b"BP:a"), Before::Run);
+                    assert_eq!(table.before_process(&db, b"BP:a", false), Before::Run);
                 },
             )
             .expect("spawn")
@@ -1391,7 +1466,7 @@ mod tests {
                     claim_continuation(set_id, &taskid);
                     let _gate = db.lock_instance(&db.get_record("BP:a").expect("record"));
                     tx.send("entered").expect("send");
-                    assert_eq!(table.before_process(&db, b"BP:a"), Before::Run);
+                    assert_eq!(table.before_process(&db, b"BP:a", false), Before::Run);
                     tx.send("resumed").expect("send");
                 },
             )
@@ -2176,6 +2251,38 @@ mod tests {
                     assert_eq!(number(&db, "BPQ:n"), cycles, "{case}");
                 }
             }
+        }
+    }
+
+    /// Boundary: `dbc` and the last `dbd` as soon as the stop can be seen, the
+    /// thread still on its way to its park.
+    #[epics_macros_rs::epics_test]
+    async fn a_stop_ends_by_a_command_given_as_it_is_seen() {
+        let db = db_with(&["BP:a"]).await;
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let on_time = |what: &str, round| {
+            assert!(Instant::now() < deadline, "round {round}: {what}");
+            std::thread::yield_now();
+        };
+        for round in 0..200 {
+            let table = db.breakpoints_or_install();
+            let thread = break_at(&db, &table, "BP:a");
+            enter(&db, "BP:a").await;
+            let stopped = || table.lock().sets[0].stopped_at.is_some();
+            while !stopped() {
+                on_time("no stop", round);
+            }
+            if round % 2 == 0 {
+                table.cont(&db, None).expect("dbc");
+                while stopped() {
+                    on_time("dbc was lost", round);
+                }
+            }
+            table.clear(&db, "BP:a").expect("dbd");
+            while !thread.is_finished() {
+                on_time("the last dbd was lost", round);
+            }
+            thread.join().expect("the thread ended without a panic");
         }
     }
 

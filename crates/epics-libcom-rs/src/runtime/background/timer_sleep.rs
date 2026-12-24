@@ -71,6 +71,7 @@ use std::time::{Duration, Instant};
 
 use super::delayed_timer::{TimerHandle, WakeKey};
 use crate::runtime::task::Period;
+use crate::runtime::turn;
 
 /// Shared between a [`Sleep`] and its armed timer callback.
 struct SleepState {
@@ -96,6 +97,8 @@ pub struct Sleep {
     /// has to mean two things: "we tried" and "we hold one" are different
     /// facts, and it is the second that governs the memory.
     entry: Option<WakeKey>,
+    /// See [`turn::poll_due`].
+    put_off: bool,
 }
 
 /// A future completing `dur` from now — mirrors `tokio::time::sleep`. The
@@ -117,6 +120,7 @@ pub fn sleep_until(timer: &TimerHandle, deadline: Instant) -> Sleep {
         })),
         armed: false,
         entry: None,
+        put_off: false,
     }
 }
 
@@ -135,6 +139,7 @@ impl Sleep {
         }));
         self.deadline = deadline;
         self.armed = false;
+        self.put_off = false;
     }
 }
 
@@ -148,21 +153,15 @@ impl Future for Sleep {
 
         {
             let mut st = this.state.lock().unwrap();
-            if st.fired {
-                return Poll::Ready(());
-            }
-            if Instant::now() >= this.deadline {
+            if st.fired || Instant::now() >= this.deadline {
                 st.fired = true;
-                // A later poll is the clock crossing the deadline before the
-                // timer callback landed. A first one yields: see the module
-                // docs.
-                if this.armed {
-                    return Poll::Ready(());
-                }
-                this.armed = true;
                 drop(st);
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+                // The first poll yields: see the module docs.
+                if !std::mem::replace(&mut this.armed, true) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                return turn::poll_due(cx, &mut this.put_off);
             }
             st.waker = Some(cx.waker().clone());
         }

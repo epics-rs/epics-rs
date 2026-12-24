@@ -32,7 +32,7 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector, Resolver};
 use super::login::Login;
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg, RpcOp,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutEnd, PutOp, PutSession, RpcArg, RpcOp,
     SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
     op_rpc_open, op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
@@ -847,6 +847,13 @@ impl PvaClient {
 
     pub(crate) async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
         self.channel_with_forced(pv_name, None).await
+    }
+
+    /// [`Channel::is_found`] of the client's channel to `pv_name`; false with
+    /// none.
+    pub(crate) fn is_found(&self, pv_name: &str) -> bool {
+        let channels = self.inner.channels.read();
+        channels.get(pv_name).is_some_and(|e| e.chan.is_found())
     }
 
     async fn channel_with_forced(
@@ -1751,6 +1758,17 @@ impl PvaClient {
         request: Option<&crate::pv_request::PvRequestExpr>,
         fetch_present: bool,
     ) -> PvaResult<PutOp> {
+        Ok((self.pvput_begin_or_end(pv_name, request, fetch_present)).await?)
+    }
+
+    /// [`Self::pvput_begin_unbounded`], saying of a put that failed whether it
+    /// was answered.
+    pub(crate) async fn pvput_begin_or_end(
+        &self,
+        pv_name: &str,
+        request: Option<&crate::pv_request::PvRequestExpr>,
+        fetch_present: bool,
+    ) -> Result<PutOp, PutEnd> {
         let ch = self.channel(pv_name).await?;
         crate::client_native::ops_v2::op_put_begin_unbounded(&ch, request, fetch_present).await
     }

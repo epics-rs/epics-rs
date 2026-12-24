@@ -319,7 +319,8 @@ const SEND_DONTWAIT: libc::c_int = libc::MSG_DONTWAIT;
 /// the write path has one rule rather than an RTEMS branch.
 pub(super) trait WaitWritable {
     /// `None` is a wait with no deadline — C's negative `pasynUser->timeout`,
-    /// which reaches `poll` as its own `-1` (drvAsynIPPort.c:662-664).
+    /// which reaches `poll` as its own `-1` (drvAsynIPPort.c:662-664). A
+    /// deadline that has passed is one look without a wait.
     fn wait_writable(&self, deadline: Option<std::time::Instant>) -> std::io::Result<bool>;
 }
 
@@ -401,16 +402,7 @@ impl<T: socket::Pollable> BoundNextRead for T {
 
 impl<T: socket::Pollable> WaitWritable for T {
     fn wait_writable(&self, deadline: Option<std::time::Instant>) -> std::io::Result<bool> {
-        let remaining = match deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Ok(false);
-                }
-                Some(remaining)
-            }
-            None => None,
-        };
+        let remaining = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
         socket::poll_ready(self, socket::Readiness::Writable, remaining)
     }
 }
@@ -458,6 +450,57 @@ impl WriteFailure {
             Self::Returned(e) | Self::Broke(e) => e,
         }
     }
+
+    fn after(self, sent: usize) -> Self {
+        match self {
+            Self::Returned(e) => Self::Returned(e.with_partial_write(sent)),
+            Self::Broke(e) => Self::Broke(e.with_partial_write(sent)),
+        }
+    }
+}
+
+/// What one pass of `writeIt`'s loop came to, unless it failed.
+pub(super) enum WritePass {
+    Took(usize),
+    /// The deadline came before room for a byte.
+    NoRoom,
+    /// `send` would block or was interrupted: C tries again.
+    Refused,
+}
+
+/// One pass of C's loop (drvAsynIPPort.c:680-750): wait for room until
+/// `deadline`, then send what fits.
+pub(super) fn write_pass(
+    stream: &(impl WaitWritable + SendWithoutParking),
+    data: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<WritePass, WriteFailure> {
+    match stream.wait_writable(deadline) {
+        Ok(true) => {}
+        Ok(false) => return Ok(WritePass::NoRoom),
+        Err(e) => return Err(WriteFailure::Returned(AsynError::Io(e))),
+    }
+    match stream.send_without_parking(data) {
+        Ok(0) => Err(WriteFailure::Broke(AsynError::Status {
+            status: AsynStatus::Timeout,
+            message: "write returned 0 bytes".into(),
+        })),
+        Ok(n) => Ok(WritePass::Took(n)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::Interrupted =>
+        {
+            Ok(WritePass::Refused)
+        }
+        Err(e) => Err(WriteFailure::Broke(AsynError::Io(e))),
+    }
+}
+
+pub(super) fn write_timeout() -> AsynError {
+    AsynError::Status {
+        status: AsynStatus::Timeout,
+        message: "write timeout".into(),
+    }
 }
 
 /// Write `data` to the stream, retrying short writes until the deadline.
@@ -482,11 +525,6 @@ impl WriteFailure {
 /// partial count where C returns success, so an `asynOctetWrite` record raised
 /// a WRITE alarm and published NAWT below NOWT (DRV-58).
 ///
-/// `cap` is not C's. It is the outer budget a caller may impose over the whole
-/// transfer — the server port's broadcast states one timeout for all its slots,
-/// so slot N+1 inherits what slot N left rather than restarting the clock. A
-/// caller that wants C's rule alone passes `None`.
-///
 /// Shared with [`super::ip_server_port::ClientSlot`], whose accepted sockets
 /// need the same bound and the same partial count. C shares it the same way:
 /// each accepted connection is served by a real `drvAsynIPPort` child
@@ -496,7 +534,6 @@ pub(super) fn write_with_retry(
     stream: &(impl WaitWritable + SendWithoutParking),
     data: &[u8],
     poll: Option<Duration>,
-    cap: Option<std::time::Instant>,
 ) -> Result<usize, WriteFailure> {
     let mut offset = 0;
     // C's `haveStartTime`/`startTime` (drvAsynIPPort.c:679, 711-723): stamped at
@@ -510,76 +547,27 @@ pub(super) fn write_with_retry(
     // returned at all, on any deadline the caller gave it.
     let mut retry_since: Option<std::time::Instant> = None;
     while offset < data.len() {
-        // `poll == None` is C's negative timeout — an unbounded wait, which
-        // only the caller's own budget (`cap`) can cut short.
-        let deadline = match (poll.map(deadline_from_now), cap) {
-            (Some(pass), Some(cap)) => Some(pass.min(cap)),
-            (Some(pass), None) => Some(pass),
-            (None, cap) => cap,
-        };
-        match stream.wait_writable(deadline) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(WriteFailure::Returned(
-                    AsynError::Status {
-                        status: AsynStatus::Timeout,
-                        message: "write timeout".into(),
-                    }
-                    .with_partial_write(offset),
-                ));
-            }
-            Err(e) => {
-                return Err(WriteFailure::Returned(
-                    AsynError::Io(e).with_partial_write(offset),
-                ));
-            }
-        }
-        match stream.send_without_parking(&data[offset..]) {
-            Ok(0) => {
-                return Err(WriteFailure::Broke(
-                    AsynError::Status {
-                        status: AsynStatus::Timeout,
-                        message: "write returned 0 bytes".into(),
-                    }
-                    .with_partial_write(offset),
-                ));
-            }
-            Ok(n) => offset += n,
-            // C retries both of these against `pasynUser->timeout`
-            // (`drvAsynIPPort.c:710-724`) and sleeps `SEND_RETRY_DELAY`
-            // between attempts; the wait at the top of this loop is that
-            // sleep, so the retry needs none of its own — but it is not the
-            // bound, because it re-arms.
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::Interrupted =>
-            {
-                // C compares against `pasynUser->timeout`; `poll` is that value
-                // with C's own zero-to-1 ms floor already applied
-                // (`socket_poll_timeout`), which is the whole difference.
-                // `None` is C's negative timeout, whose retry burst C leaves
-                // unbounded too (`else if (pasynUser->timeout >= 0)`).
-                match retry_since {
-                    None => retry_since = Some(std::time::Instant::now()),
-                    Some(since) => {
-                        // C's `thisWrite = 0; break;` (:719-721): the
-                        // `send() returned 0` exit.
-                        if poll.is_some_and(|p| since.elapsed() > p) {
-                            return Err(WriteFailure::Broke(
-                                AsynError::Status {
-                                    status: AsynStatus::Timeout,
-                                    message: "write timeout".into(),
-                                }
-                                .with_partial_write(offset),
-                            ));
-                        }
-                    }
+        // `poll == None` is C's negative timeout — an unbounded wait.
+        let pass = write_pass(stream, &data[offset..], poll.map(deadline_from_now));
+        match pass.map_err(|f| f.after(offset))? {
+            WritePass::Took(n) => offset += n,
+            WritePass::NoRoom => return Err(WriteFailure::Returned(write_timeout()).after(offset)),
+            // C retries against `pasynUser->timeout` (`drvAsynIPPort.c:710-724`)
+            // and sleeps `SEND_RETRY_DELAY` between attempts; the wait at the
+            // top of the pass is that sleep, so the retry needs none of its
+            // own — but it is not the bound, because it re-arms.
+            //
+            // `poll` is that value with C's own zero-to-1 ms floor already
+            // applied (`socket_poll_timeout`), which is the whole difference.
+            // `None` is C's negative timeout, whose retry burst C leaves
+            // unbounded too (`else if (pasynUser->timeout >= 0)`).
+            WritePass::Refused => {
+                let since = *retry_since.get_or_insert_with(std::time::Instant::now);
+                // C's `thisWrite = 0; break;` (:719-721): the
+                // `send() returned 0` exit.
+                if poll.is_some_and(|p| since.elapsed() > p) {
+                    return Err(WriteFailure::Broke(write_timeout()).after(offset));
                 }
-            }
-            Err(e) => {
-                return Err(WriteFailure::Broke(
-                    AsynError::Io(e).with_partial_write(offset),
-                ));
             }
         }
     }
@@ -808,7 +796,7 @@ impl IpIoState {
         // `write_with_retry`, which is what C does everywhere but RTEMS. See
         // `WaitWritable`.
         match inner {
-            IpIoInner::Tcp(stream) => write_with_retry(stream, data, poll, None),
+            IpIoInner::Tcp(stream) => write_with_retry(stream, data, poll),
             IpIoInner::Udp(socket, peer) => {
                 // C polls `POLLOUT` before the datagram too — `writeIt` shares
                 // one loop across `SOCK_DGRAM` and `SOCK_STREAM`
@@ -833,7 +821,7 @@ impl IpIoState {
                     .map_err(|e| WriteFailure::Broke(e.into()))
             }
             #[cfg(asyn_af_unix)]
-            IpIoInner::Unix(stream) => write_with_retry(stream, data, poll, None),
+            IpIoInner::Unix(stream) => write_with_retry(stream, data, poll),
         }
     }
 }
@@ -3762,7 +3750,7 @@ mod tests {
         };
         // Six passes of 20 ms against a 50 ms bound: every individual wait is
         // inside the bound, the whole transfer is far outside it.
-        let n = write_with_retry(&peer, b"abcdef", Some(Duration::from_millis(50)), None)
+        let n = write_with_retry(&peer, b"abcdef", Some(Duration::from_millis(50)))
             .expect("a peer that keeps accepting bytes must not time out");
         assert_eq!(n, 6);
     }
@@ -3775,7 +3763,7 @@ mod tests {
             chunk: 1,
             delay: Duration::from_millis(50),
         };
-        let err = write_with_retry(&peer, b"abcdef", Some(Duration::from_millis(5)), None)
+        let err = write_with_retry(&peer, b"abcdef", Some(Duration::from_millis(5)))
             .expect_err("a wait longer than the bound is C's asynTimeout");
         // C returns from inside the loop (:697-701): no end line.
         let WriteFailure::Returned(err) = err else {
@@ -3814,7 +3802,6 @@ mod tests {
             &WritableButRefusing,
             b"abcdef",
             Some(Duration::from_millis(50)),
-            None,
         )
         .expect_err("a send that never accepts a byte is C's asynTimeout");
         // C's `thisWrite = 0; break;` (:719-721), which prints the end line.
@@ -3840,7 +3827,7 @@ mod tests {
             chunk: 6,
             delay: Duration::ZERO,
         };
-        let n = write_with_retry(&peer, b"abcdef", Some(Duration::MAX), None).unwrap();
+        let n = write_with_retry(&peer, b"abcdef", Some(Duration::MAX)).unwrap();
         assert_eq!(n, 6);
     }
 
@@ -3861,26 +3848,6 @@ mod tests {
         let mut buf = [0u8; 8];
         let (n, _) = server.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"ping");
-    }
-
-    /// The caller's own budget still caps the transfer where one exists — the
-    /// server port's broadcast states a single timeout for all its slots.
-    #[test]
-    fn a_caller_budget_still_caps_a_progressing_transfer() {
-        let peer = DribblePeer {
-            chunk: 1,
-            delay: Duration::from_millis(20),
-        };
-        let cap = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_millis(50));
-        let err = write_with_retry(&peer, b"abcdef", Some(Duration::from_millis(50)), Some(cap))
-            .expect_err("the caller's budget bounds the whole call")
-            .into_error();
-        assert_eq!(err.status(), AsynStatus::Timeout);
-        assert!(
-            matches!(err.partial_write(), Some(n) if (1..6).contains(&n)),
-            "the accepted count rides out on the failure, got {:?}",
-            err.partial_write()
-        );
     }
 
     #[test]

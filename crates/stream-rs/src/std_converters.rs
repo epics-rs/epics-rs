@@ -134,8 +134,7 @@ impl StreamFormatConverter for StdLongConverter {
         if fmt.width != 0 && (fmt.conv == b'x' || fmt.conv == b'X') && fmt.width < 16 {
             value &= !(-1i64 << (fmt.width * 4));
         }
-        cprintf::print_long(output, fmt.info, value);
-        true
+        cprintf::print_long(output, fmt.info, value)
     }
 
     fn scan_long(&self, fmt: &StreamFormat, input: CPtr<'_>, value: &mut i64) -> isize {
@@ -209,8 +208,7 @@ impl StreamFormatConverter for StdDoubleConverter {
     }
 
     fn print_double(&self, fmt: &StreamFormat, output: &mut StreamBuffer, value: f64) -> bool {
-        cprintf::print_double(output, fmt.info, value);
-        true
+        cprintf::print_double(output, fmt.info, value)
     }
 
     fn scan_double(&self, fmt: &StreamFormat, input: CPtr<'_>, value: &mut f64) -> isize {
@@ -317,7 +315,7 @@ impl StreamFormatConverter for StdStringConverter {
                 output.append_repeat(0, fill);
             }
         } else {
-            cprintf::print_string(output, fmt.info, value);
+            return cprintf::print_string(output, fmt.info, value);
         }
         true
     }
@@ -393,8 +391,7 @@ impl StreamFormatConverter for StdCharsConverter {
     }
 
     fn print_long(&self, fmt: &StreamFormat, output: &mut StreamBuffer, value: i64) -> bool {
-        cprintf::print_char(output, fmt.info, value);
-        true
+        cprintf::print_char(output, fmt.info, value)
     }
 
     fn scan_string(

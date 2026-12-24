@@ -891,9 +891,16 @@ impl SseqRecord {
 
         // C `default: break` — the target's class resolves to nothing this
         // record can put (empty/constant `LNKn`, a name that resolves nowhere,
-        // an `INT64`/`UINT64` destination). No put, and therefore no wait.
+        // an `INT64`/`UINT64` destination). No put, and therefore no wait. A
+        // PV Access link that has no type yet may still take the write.
+        let untyped = target.final_field_type.is_none() && target.link_type == LinkType::Json;
         self.cursor += 1;
-        self.advance_sequence(live)
+        let mut next = self.advance_sequence(live);
+        if untyped {
+            let link_field = LNK_FIELDS[i];
+            (next.actions).insert(0, ProcessAction::WriteDbLinkByTarget { link_field });
+        }
+        next
     }
 
     /// A `WAITn` step's put-with-completion, for this cycle to make: record it

@@ -1,0 +1,330 @@
+//! The database links opened in one pass or lost with one circuit.
+//!
+//! An input that processes its record may forward to a record whose own link
+//! is still being connected, and that record's write is then refused. So the
+//! subscription of a CP or CPP link goes out only when every link of its set
+//! is created, refused, gone or unanswered. C has this from `dbCaTask`, which
+//! issues the creates of its whole work list before it flushes any request.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use epics_base_rs::runtime::time::deadline_after;
+
+/// How long after its first answer a set may hold anything.
+const LIMIT: Duration = Duration::from_secs(1);
+
+/// The coordinator's sets. A method that can complete a set returns the
+/// channels it held, whose subscriptions go out now.
+#[derive(Default)]
+pub(super) struct LinkSets {
+    /// Every database link's channel, and the set it is in.
+    links: HashMap<u32, Option<u64>>,
+    sets: BTreeMap<u64, LinkSet>,
+    /// The passes under way, and the set each fills.
+    passes: HashMap<u64, u64>,
+    next: u64,
+}
+
+struct LinkSet {
+    /// Its pass may still add links.
+    forming: bool,
+    /// The members nothing is known of yet.
+    waiting: BTreeSet<u32>,
+    /// The members connected.
+    up: BTreeSet<u32>,
+    /// `LIMIT` after the first answer.
+    until: Option<Instant>,
+}
+
+impl LinkSets {
+    fn form(&mut self, forming: bool, waiting: BTreeSet<u32>) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.sets.insert(
+            id,
+            LinkSet {
+                forming,
+                waiting,
+                up: BTreeSet::new(),
+                until: None,
+            },
+        );
+        id
+    }
+
+    /// A link's channel is made, by `pass` if one is under way.
+    pub(super) fn opened(&mut self, cid: u32, pass: Option<u64>) {
+        let set = pass.and_then(|pass| {
+            let id = match self.passes.get(&pass) {
+                Some(&id) => id,
+                None => {
+                    let id = self.form(true, BTreeSet::new());
+                    self.passes.insert(pass, id);
+                    id
+                }
+            };
+            self.sets.get_mut(&id)?.waiting.insert(cid);
+            Some(id)
+        });
+        self.links.insert(cid, set);
+    }
+
+    /// `pass` opens no more links. The second list is what to ask for at once,
+    /// its server having answered already.
+    pub(super) fn end_pass(&mut self, pass: u64) -> (Vec<u32>, Vec<u32>) {
+        let Some(id) = self.passes.remove(&pass) else {
+            return Default::default();
+        };
+        let Some(set) = self.sets.get_mut(&id) else {
+            return Default::default();
+        };
+        set.forming = false;
+        let sought = match set.until {
+            Some(_) => set.waiting.iter().copied().collect(),
+            None => Vec::new(),
+        };
+        (self.complete(id), sought)
+    }
+
+    /// One circuit was lost with the channels `cids`.
+    pub(super) fn lost(&mut self, cids: &[u32]) -> Vec<u32> {
+        let mut released = Vec::new();
+        let mut links = BTreeSet::new();
+        for &cid in cids {
+            if self.links.contains_key(&cid) {
+                released.extend(self.left(cid));
+                links.insert(cid);
+            }
+        }
+        if links.len() > 1 {
+            let id = self.form(false, links.clone());
+            for cid in links {
+                self.links.insert(cid, Some(id));
+            }
+        }
+        released
+    }
+
+    /// A server answered `cid`'s search. Returns what to ask for at once: the
+    /// rest of its set, at the set's first answer.
+    pub(super) fn found(&mut self, cid: u32, now: Instant) -> Vec<u32> {
+        let Some(set) = self.set_of(cid).and_then(|id| self.sets.get_mut(&id)) else {
+            return Vec::new();
+        };
+        if set.until.is_some() {
+            return Vec::new();
+        }
+        set.until = Some(deadline_after(now, LIMIT));
+        if set.forming {
+            return Vec::new();
+        }
+        set.waiting.iter().copied().filter(|&c| c != cid).collect()
+    }
+
+    pub(super) fn connected(&mut self, cid: u32) -> Vec<u32> {
+        let Some(id) = self.set_of(cid) else {
+            return Vec::new();
+        };
+        if let Some(set) = self.sets.get_mut(&id)
+            && set.waiting.remove(&cid)
+        {
+            set.up.insert(cid);
+        }
+        self.complete(id)
+    }
+
+    /// `cid` keeps its set waiting no longer: refused, unanswered, or taken
+    /// away by its server.
+    pub(super) fn left(&mut self, cid: u32) -> Vec<u32> {
+        let Some(id) = self.links.get_mut(&cid).and_then(Option::take) else {
+            return Vec::new();
+        };
+        if let Some(set) = self.sets.get_mut(&id) {
+            set.waiting.remove(&cid);
+            set.up.remove(&cid);
+        }
+        self.complete(id)
+    }
+
+    /// `cid`'s channel is closed.
+    pub(super) fn dropped(&mut self, cid: u32) -> Vec<u32> {
+        let released = self.left(cid);
+        self.links.remove(&cid);
+        released
+    }
+
+    /// Whether `cid`'s set still waits for a member.
+    pub(super) fn holds(&self, cid: u32) -> bool {
+        self.set_of(cid)
+            .is_some_and(|id| self.sets.contains_key(&id))
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.sets.values().filter_map(|set| set.until).min()
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) -> Vec<u32> {
+        let mut released = Vec::new();
+        self.sets.retain(|_, set| {
+            let over = set.until.is_some_and(|until| until <= now);
+            if over {
+                released.extend(std::mem::take(&mut set.up));
+            }
+            !over
+        });
+        released
+    }
+
+    fn set_of(&self, cid: u32) -> Option<u64> {
+        self.links.get(&cid).copied().flatten()
+    }
+
+    fn complete(&mut self, id: u64) -> Vec<u32> {
+        match self.sets.get(&id) {
+            Some(set) if !set.forming && set.waiting.is_empty() => self
+                .sets
+                .remove(&id)
+                .map_or_else(Vec::new, |set| set.up.into_iter().collect()),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASS: u64 = 7;
+
+    /// The set of a pass that opened `cids` and is over.
+    fn opened(cids: std::ops::Range<u32>) -> LinkSets {
+        let mut sets = LinkSets::default();
+        for cid in cids {
+            sets.opened(cid, Some(PASS));
+        }
+        assert_eq!(sets.end_pass(PASS), Default::default());
+        sets
+    }
+
+    #[test]
+    fn a_set_holds_until_its_last_member_is_known() {
+        let mut sets = opened(0..4);
+        assert_eq!(sets.connected(0), Vec::<u32>::new());
+        assert_eq!(sets.connected(2), Vec::<u32>::new());
+        assert_eq!(sets.left(1), Vec::<u32>::new());
+        assert!(sets.holds(0) && sets.holds(2) && !sets.holds(1));
+        assert_eq!(sets.connected(3), [0, 2, 3]);
+        assert!((0..4).all(|cid| !sets.holds(cid)));
+        assert!(sets.sets.is_empty() && sets.passes.is_empty());
+    }
+
+    #[test]
+    fn a_member_that_is_dropped_or_lost_again_holds_nothing() {
+        for go in [
+            LinkSets::dropped,
+            LinkSets::left,
+            |sets: &mut LinkSets, cid| sets.lost(&[cid]),
+        ] {
+            let mut sets = opened(0..2);
+            assert_eq!(sets.connected(0), Vec::<u32>::new());
+            assert_eq!(go(&mut sets, 1), [0]);
+
+            let mut sets = opened(0..2);
+            assert_eq!(sets.connected(0), Vec::<u32>::new());
+            assert_eq!(go(&mut sets, 0), Vec::<u32>::new());
+            assert_eq!(sets.connected(1), [1]);
+        }
+    }
+
+    #[test]
+    fn a_pass_under_way_holds_what_it_opened() {
+        let mut sets = LinkSets::default();
+        sets.opened(0, Some(PASS));
+        assert_eq!(sets.connected(0), Vec::<u32>::new());
+        assert!(sets.holds(0));
+        sets.opened(1, Some(PASS));
+        assert_eq!(sets.end_pass(PASS), Default::default());
+        assert!(sets.holds(0));
+        assert_eq!(sets.connected(1), [0, 1]);
+
+        let mut sets = LinkSets::default();
+        sets.opened(0, Some(PASS));
+        assert_eq!(sets.connected(0), Vec::<u32>::new());
+        assert_eq!(sets.end_pass(PASS), (vec![0], vec![]));
+        assert_eq!(sets.end_pass(PASS + 1), Default::default());
+    }
+
+    #[test]
+    fn a_link_opened_later_is_in_no_older_set() {
+        let mut sets = opened(0..2);
+        sets.opened(2, None);
+        sets.opened(3, Some(PASS + 1));
+        assert!(!sets.holds(2));
+        assert_eq!(sets.connected(0), Vec::<u32>::new());
+        assert_eq!(sets.connected(1), [0, 1]);
+        assert!(sets.holds(3));
+    }
+
+    #[test]
+    fn a_lost_circuit_makes_a_set_of_its_links() {
+        let mut sets = opened(0..6);
+        (0..6).for_each(|cid| drop(sets.connected(cid)));
+        assert_eq!(sets.lost(&[1, 2, 9]), Vec::<u32>::new());
+        assert!(sets.holds(1) && sets.holds(2));
+        assert!(!sets.holds(0) && !sets.holds(9));
+        assert_eq!(sets.lost(&[4]), Vec::<u32>::new());
+        assert!(!sets.holds(4), "one link has nothing to wait for");
+        assert_eq!(sets.connected(1), Vec::<u32>::new());
+        assert_eq!(sets.connected(2), [1, 2]);
+    }
+
+    /// The limit runs once, from the first answer: a later one, a later member
+    /// or a later set moves nothing.
+    #[test]
+    fn a_set_holds_for_the_limit_and_no_longer() {
+        let t0 = Instant::now();
+        let mut sets = opened(0..3);
+        assert_eq!(sets.deadline(), None);
+        assert_eq!(sets.found(0, t0), [1, 2]);
+        assert_eq!(sets.connected(0), Vec::<u32>::new());
+        assert_eq!(
+            sets.found(1, deadline_after(t0, LIMIT / 2)),
+            Vec::<u32>::new()
+        );
+        assert_eq!(sets.connected(1), Vec::<u32>::new());
+        assert_eq!(sets.deadline(), Some(deadline_after(t0, LIMIT)));
+        assert_eq!(
+            sets.expire(deadline_after(t0, LIMIT - Duration::from_nanos(1))),
+            Vec::<u32>::new()
+        );
+        assert!(sets.holds(0));
+        assert_eq!(sets.expire(deadline_after(t0, LIMIT)), [0, 1]);
+        assert!(!sets.holds(0));
+        assert_eq!(sets.deadline(), None);
+        assert_eq!(sets.found(2, deadline_after(t0, LIMIT)), Vec::<u32>::new());
+        assert_eq!(sets.connected(2), Vec::<u32>::new());
+        assert!(!sets.holds(2));
+    }
+
+    /// A pass still opening is asked for as a whole when it ends, and one that
+    /// outlives the limit adds to no set.
+    #[test]
+    fn a_pass_answered_while_it_opens_seeks_the_rest_at_its_end() {
+        let t0 = Instant::now();
+        let mut sets = LinkSets::default();
+        (0..3).for_each(|cid| sets.opened(cid, Some(PASS)));
+        assert_eq!(sets.found(0, t0), Vec::<u32>::new());
+        assert_eq!(sets.connected(0), Vec::<u32>::new());
+        assert_eq!(sets.end_pass(PASS), (vec![], vec![1, 2]));
+
+        let mut sets = LinkSets::default();
+        sets.opened(0, Some(PASS));
+        assert_eq!(sets.found(0, t0), Vec::<u32>::new());
+        assert_eq!(sets.connected(0), Vec::<u32>::new());
+        assert_eq!(sets.expire(deadline_after(t0, LIMIT)), [0]);
+        sets.opened(1, Some(PASS));
+        assert!(!sets.holds(1));
+        assert_eq!(sets.end_pass(PASS), Default::default());
+    }
+}

@@ -1885,6 +1885,9 @@ pub(crate) enum PutSrc<'a> {
         rec: InFrame<'a>,
         soft: bool,
     },
+    /// The writing record's answers for an external link that does not know
+    /// its target's type. Built only by `out_forms`.
+    ByTarget(Box<super::PutForms>),
 }
 
 /// What [`PvDatabase::db_put_at`] stores: a [`PutSrc`], or C `dbPutLinkLS`'s
@@ -1946,7 +1949,9 @@ impl<'a> PutSrc<'a> {
         match self {
             PutSrc::Owned(v) => Some(v),
             PutSrc::Value(v) => Some(v),
-            PutSrc::Num(_) | PutSrc::LongStr(_) | PutSrc::Field { .. } => None,
+            PutSrc::Num(_) | PutSrc::LongStr(_) | PutSrc::Field { .. } | PutSrc::ByTarget(_) => {
+                None
+            }
         }
     }
 
@@ -1990,6 +1995,16 @@ impl<'a> PutSrc<'a> {
             PutSrc::Num(n) => n.into(),
             PutSrc::LongStr(c) => EpicsValue::CharArray(c),
             PutSrc::Field { rec, soft } => field_value(rec, soft),
+            // The name came to be served here since the record was asked.
+            PutSrc::ByTarget(forms) => {
+                let double = super::LinkShape {
+                    dbf_type: Some(super::LinkDbfType::Double),
+                    element_count: Some(1),
+                };
+                (forms.for_target(None).or(forms.for_target(Some(double))))
+                    .cloned()
+                    .unwrap_or(EpicsValue::Double(0.0))
+            }
         }
     }
 }
@@ -2119,6 +2134,7 @@ fn partition_special_actions(
         matches!(
             a,
             A::WriteDbLink { .. }
+                | A::WriteDbLinkByTarget { .. }
                 | A::WriteDbLinkOrReturn { .. }
                 | A::ReadDbLink { .. }
                 | A::GetLink { .. }

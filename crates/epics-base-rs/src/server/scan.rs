@@ -229,6 +229,7 @@ impl ScanControl {
         let wakes = |admits| {
             Arc::new(IoIntrWakes(parking_lot::Mutex::new(Wakes {
                 rx,
+                ahead: None,
                 judged: std::collections::VecDeque::new(),
                 admits,
             })))
@@ -427,6 +428,8 @@ pub(crate) struct IoIntrWakes(parking_lot::Mutex<Wakes>);
 
 struct Wakes {
     rx: crate::runtime::sync::mpsc::Receiver<()>,
+    /// The next wake, taken from `rx` and judged already.
+    ahead: Option<bool>,
     /// The wakes queued before each transition and not yet taken, oldest
     /// first: how many, and whether they were admitted. Those queued since
     /// the last transition are judged by `admits`.
@@ -442,13 +445,26 @@ impl IoIntrWakes {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<bool>> {
         let mut wakes = self.0.lock();
-        let woke = std::task::ready!(wakes.rx.poll_recv(cx));
-        std::task::Poll::Ready(woke.map(|()| wakes.take_judged()))
+        match wakes.ahead.take() {
+            Some(admitted) => std::task::Poll::Ready(Some(admitted)),
+            None => wakes.poll_rx(cx),
+        }
+    }
+
+    /// Whether [`poll_next`](Self::poll_next) has a wake to give; `false`
+    /// once the device has dropped its sender and the last wake is taken.
+    pub(crate) fn poll_queued(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<bool> {
+        let mut wakes = self.0.lock();
+        if wakes.ahead.is_none() {
+            wakes.ahead = std::task::ready!(wakes.poll_rx(cx));
+        }
+        std::task::Poll::Ready(wakes.ahead.is_some())
     }
 
     /// How many wakes are queued.
     pub(crate) fn len(&self) -> usize {
-        self.0.lock().rx.len()
+        let wakes = self.0.lock();
+        wakes.rx.len() + usize::from(wakes.ahead.is_some())
     }
 
     fn judge(&self, admits: bool) {
@@ -464,6 +480,11 @@ impl IoIntrWakes {
 }
 
 impl Wakes {
+    fn poll_rx(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<bool>> {
+        let woke = std::task::ready!(self.rx.poll_recv(cx));
+        std::task::Poll::Ready(woke.map(|()| self.take_judged()))
+    }
+
     fn take_judged(&mut self) -> bool {
         let Some((n, admitted)) = self.judged.front_mut() else {
             return self.admits;

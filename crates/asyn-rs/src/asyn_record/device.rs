@@ -17,8 +17,9 @@
 use std::sync::Arc;
 
 use epics_base_rs::error::CaResult;
-use epics_base_rs::server::device_support::{DeviceInitOutcome, DeviceSupport};
+use epics_base_rs::server::device_support::{DeviceInitOutcome, DeviceSupport, DeviceUdf};
 use epics_base_rs::server::record::Record;
+use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 
 use super::AsynRecord;
 use super::io_intr::IoIntrScan;
@@ -65,10 +66,28 @@ impl DeviceSupport for AsynRecordDevice {
         ASYN_RECORD_DTYP
     }
 
+    /// The `interruptAccept` every callback asks (asynRecord.c:716,738,759,780).
+    fn bind_interrupt_gate(&mut self, gate: &Arc<InterruptGate>) {
+        if let Some(scan) = &self.scan {
+            scan.bind_gate(gate);
+        }
+    }
+
+    fn arm_readback_callback(&mut self) -> DeviceUdf {
+        if let Some(scan) = &self.scan {
+            scan.slot().pass_begins();
+        }
+        DeviceUdf::Untouched
+    }
+
+    fn reconcile_readback_callback(&mut self) {
+        if let Some(scan) = &self.scan {
+            scan.slot().pass_ends();
+        }
+    }
+
     /// C `getIoIntInfo`'s `*iopvt = pasynRecPvt->ioScanPvt` (asynRecord.c:595) —
-    /// the scan list the driver callbacks fire into. Taking it also arms the
-    /// record's `interruptAccept` gate: this call happens at `iocInit`, which is
-    /// the first moment an interrupt may legally drive a scan (:716,:738,:759,:780).
+    /// the scan list the driver callbacks fire into.
     fn io_intr_receiver(&mut self) -> Option<tokio::sync::mpsc::Receiver<()>> {
         self.scan.as_ref()?.take_receiver()
     }
@@ -82,8 +101,8 @@ impl DeviceSupport for AsynRecordDevice {
     /// construction. The framework's alternative gate (re-check `SCAN` on every
     /// wakeup) would be a second, weaker copy of the same rule; declaring the
     /// device SCAN-independent says "the source decides", which is what C does.
-    /// No wakeup can exist here without an armed registration, and no
-    /// registration can exist with SCAN off `I/O Intr`.
+    /// A wake still out when SCAN leaves `I/O Intr` must have its pass all the
+    /// same: `Slot` rings no other until that one is over.
     fn io_intr_scan_independent(&self) -> bool {
         true
     }

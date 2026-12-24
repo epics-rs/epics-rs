@@ -3309,6 +3309,7 @@ pub fn register_save_data() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::server::database::PvDatabase;
 
     /// A stray character in `[scanRecord]` is stepped over; C spins on it.
     #[test]
@@ -3632,25 +3633,34 @@ mod tests {
     /// Run `drive` as the task thread, over an outer scan (0) that starts an
     /// inner one (1), neither with a channel but what `drive` gives it.
     async fn on_task_thread(drive: impl FnOnce(&mut Task) + Send + 'static) {
-        use epics_base_rs::runtime::sync::oneshot;
-        use epics_base_rs::server::ioc_builder::IocBuilder;
+        let db = ioc(
+            "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n\
+             record(waveform, \"A\") { field(FTVL, \"FLOAT\") field(NELM, \"2\") }\n\
+             record(waveform, \"P\") { field(FTVL, \"DOUBLE\") field(NELM, \"2\") }\n\
+             record(ai, \"PV\") { field(DESC, \"new\") field(EGU, \"mm\") }\n\
+             record(ao, \"D0\") {}\nrecord(ao, \"D1\") {}\nrecord(ao, \"D2\") {}\n\
+             record(ao, \"H0\") {}\nrecord(ao, \"H1\") {}\nrecord(ao, \"H2\") {}\n\
+             record(ao, \"B0\") {}\nrecord(ao, \"B1\") {}\nrecord(ao, \"B2\") {}\n\
+             record(ao, \"C0\") {}\nrecord(ao, \"C1\") {}\nrecord(ao, \"C2\") {}\n",
+        )
+        .await;
+        on_task_thread_of(&db, drive).await;
+    }
 
-        let (db, _) = IocBuilder::new()
-            .db_string(
-                "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n\
-                 record(waveform, \"A\") { field(FTVL, \"FLOAT\") field(NELM, \"2\") }\n\
-                 record(waveform, \"P\") { field(FTVL, \"DOUBLE\") field(NELM, \"2\") }\n\
-                 record(ai, \"PV\") { field(DESC, \"new\") field(EGU, \"mm\") }\n\
-                 record(ao, \"D0\") {}\nrecord(ao, \"D1\") {}\nrecord(ao, \"D2\") {}\n\
-                 record(ao, \"H0\") {}\nrecord(ao, \"H1\") {}\nrecord(ao, \"H2\") {}\n\
-                 record(ao, \"B0\") {}\nrecord(ao, \"B1\") {}\nrecord(ao, \"B2\") {}\n\
-                 record(ao, \"C0\") {}\nrecord(ao, \"C1\") {}\nrecord(ao, \"C2\") {}\n",
-                &std::collections::HashMap::new(),
-            )
+    async fn ioc(records: &str) -> Arc<PvDatabase> {
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(records, &std::collections::HashMap::new())
             .unwrap()
             .build()
             .await
             .unwrap();
+        db
+    }
+
+    /// [`on_task_thread`] with the records of `db`.
+    async fn on_task_thread_of(db: &PvDatabase, drive: impl FnOnce(&mut Task) + Send + 'static) {
+        use epics_base_rs::runtime::sync::oneshot;
+
         let (tx, rx) = mpsc::channel(64);
         let ca = Ca {
             ctx: db.ca_client(),
@@ -3685,6 +3695,103 @@ mod tests {
             .await
             .expect("the task thread ends");
         thread.join().expect("the task thread's checks hold");
+    }
+
+    /// A `.CPT` monitor and a description are given up while a value of
+    /// theirs waits for room in the full queue: the task goes on, and the
+    /// queue holds what it held.
+    #[epics_base_rs::epics_test]
+    async fn a_scan_gives_up_its_monitors_while_the_queue_is_full() {
+        on_task_thread(|t| {
+            let mut queued = 0;
+            let point = |val| Msg::Cpt { scan: 1, val };
+            while t.ca.tx.try_send(point(queued)).is_ok() {
+                queued += 1;
+            }
+            let waiting = |t: &Task, name| {
+                let ch = t.ca.search(name).expect("served here");
+                let (entered_tx, entered) = std::sync::mpsc::channel();
+                let sub = t.ca.monitor(&ch, DBR_LONG, 1, DBE_VALUE, move |_| {
+                    let _ = entered_tx.send(());
+                    Some((Msg::Cpt { scan: 0, val: -1 }, true))
+                });
+                let first = entered.recv_timeout(fact_budget::FACT_BUDGET);
+                first.expect("the first value");
+                (ch, sub)
+            };
+
+            t.chans[0].cpt_sub = waiting(t, "C0").1;
+            t.real_time_1d = 0;
+            t.scans[0].trg[0].txcd = 0.0;
+            t.update_scan(0);
+            assert!(t.chans[0].cpt_sub.is_none());
+
+            let (_ch, _sub) = waiting(t, "PV");
+            let _alive = Arc::new(());
+            t.chans[0].pxds[0] = Some(Watched { _ch, _sub, _alive });
+            t.proc_scan_pxnv(0, 0, 1);
+            assert!(t.chans[0].pxds[0].is_none());
+
+            for val in 0..queued {
+                let msg = t.rx.try_recv();
+                assert!(matches!(msg, Ok(Msg::Cpt { scan: 1, val: v }) if v == val));
+            }
+            assert!(t.rx.try_recv().is_err(), "a value of a monitor given up");
+        })
+        .await;
+    }
+
+    /// While a monitor of another IOC's PV waits for room in the queue, the
+    /// PV of that IOC a positioner names is read as at any other time.
+    #[epics_base_rs::epics_test]
+    async fn a_remote_positioner_is_read_while_a_monitor_waits_for_room() {
+        use epics_ca_rs::server::blocking::BlockingCaServer;
+
+        let Some([port]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::tcp],
+            own_process::ca_name_servers,
+        ) else {
+            return;
+        };
+        let far = ioc(
+            "record(ao, \"FAR\") { field(DESC, \"far\") field(EGU, \"mm\") }\n\
+             record(ao, \"BUSY\") {}\n",
+        )
+        .await;
+        let server = Arc::new(BlockingCaServer::bind(("127.0.0.1", port), far).unwrap());
+        let accept = std::thread::spawn({
+            let server = server.clone();
+            move || server.serve()
+        });
+        let here = ioc("record(stringin, \"N\") { field(VAL, \"FAR\") }\n").await;
+        let reactor = epics_base_rs::runtime::task::Reactor::current().unwrap();
+        epics_ca_rs::calink::install_calink_resolver(&here, reactor).await;
+        on_task_thread_of(&here, |t| {
+            let budget = fact_budget::FACT_BUDGET.as_secs_f64();
+            while t.ca.tx.try_send(Msg::Cpt { scan: 1, val: 0 }).is_ok() {}
+            let (busy, up) = t.ca.connect("BUSY", budget);
+            assert!(up, "BUSY is served");
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let monitor =
+                t.ca.monitor(&busy.unwrap(), DBR_LONG, 1, DBE_VALUE, move |_| {
+                    let _ = entered_tx.send(());
+                    Some((Msg::Cpt { scan: 0, val: 1 }, true))
+                });
+            assert!(monitor.is_some(), "BUSY is monitored");
+            entered
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("BUSY's first value");
+
+            t.chans[0].pxpv[0] = t.ca.search("N");
+            t.proc_scan_pxnv(0, 0, XXNV_OK);
+            let p = &t.scans[0].pos[0];
+            let read = (&p.pxpv, &p.pxds, &p.pxeu);
+            assert_eq!(read, (&"FAR".into(), &"far".into(), &"mm".into()));
+            assert!(t.chans[0].pxds[0].is_some(), "the description is watched");
+        })
+        .await;
+        server.shutdown();
+        let _ = accept.join();
     }
 
     impl Task {

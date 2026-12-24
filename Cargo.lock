@@ -4283,6 +4283,7 @@ dependencies = [
  "fact-budget",
  "futures-util",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
  "record-seam-gate",

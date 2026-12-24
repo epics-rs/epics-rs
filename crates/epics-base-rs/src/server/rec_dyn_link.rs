@@ -28,11 +28,13 @@
 //! dropped, which is what `ca_set_puser(chid, NULL)` does for C.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
-use epics_base_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
+use epics_base_rs::runtime::interrupt_accept::{
+    EdgeDone, InterruptGate, Outstanding, OutstandingClaim,
+};
 use epics_base_rs::runtime::sync::{Event, EventWaiter, UnlistedPriorityInheritanceMutex};
 use epics_base_rs::runtime::task::{
     StackSizeClass, TaskHandle, ThreadPriority, spawn_dedicated_thread,
@@ -359,7 +361,11 @@ impl Drop for Ended<'_> {
             state.requests = 0;
             std::mem::take(&mut state.entries)
         };
-        drop(rest);
+        for entry in rest {
+            if let Entry::Cmd(link, Cmd::Search) = entry {
+                link.started();
+            }
+        }
     }
 }
 
@@ -368,6 +374,8 @@ impl Drop for Ended<'_> {
 pub(crate) struct RecDynLinks {
     inp: Arc<CmdQueue>,
     out: Arc<CmdQueue>,
+    gate: Arc<InterruptGate>,
+    starting: Arc<Outstanding>,
 }
 
 impl RecDynLinks {
@@ -396,7 +404,16 @@ impl RecDynLinks {
         Self {
             inp: start("recDynInp"),
             out: start("recDynOut"),
+            gate: gate.clone(),
+            starting: Arc::default(),
         }
+    }
+
+    /// The links added while the gate was closed that `iocRun` still waits
+    /// for: each until its record has applied the connection and, for an
+    /// input, the first value. Not one to another IOC's record.
+    pub(crate) fn starting(&self) -> &Arc<Outstanding> {
+        &self.starting
     }
 
     fn queue(&self, io: Io) -> &CmdQueue {
@@ -430,6 +447,34 @@ struct LinkChan {
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     /// Set by the search, before the record can learn of a connect.
     route: OnceLock<Route>,
+    /// Its place among [`RecDynLinks::starting`].
+    starting: Mutex<Option<OutstandingClaim>>,
+}
+
+impl LinkChan {
+    fn is_starting(&self) -> bool {
+        self.starting.lock().unwrap().is_some()
+    }
+
+    fn started(&self) {
+        let claim = self.starting.lock().unwrap().take();
+        drop(claim);
+    }
+}
+
+/// Ends `link`'s start with its search, however that ends, unless the record
+/// has been handed the event that ends it.
+struct Searched<'a> {
+    link: &'a LinkChan,
+    handed: Arc<AtomicBool>,
+}
+
+impl Drop for Searched<'_> {
+    fn drop(&mut self) {
+        if !self.handed.load(Ordering::Relaxed) {
+            self.link.started();
+        }
+    }
 }
 
 enum Route {
@@ -489,6 +534,8 @@ struct Pvt<K> {
     state: State,
     /// `ca_state(chid) == cs_conn`.
     connected: bool,
+    /// An input added while the gate was closed that has had no value.
+    first_due: bool,
     nelem: u32,
     access: (bool, bool),
     buffer: Vec<f64>,
@@ -567,6 +614,8 @@ impl<K: Copy> RecDynLink<K> {
         }
         self.generation += 1;
         let generation = self.generation;
+        let starting = (!links.gate.is_open()).then(|| links.starting.claim());
+        let first_due = starting.is_some() && spec.io == Io::Input;
         let chan = Arc::new(LinkChan {
             pvname: pvname.to_owned(),
             io: spec.io,
@@ -574,6 +623,7 @@ impl<K: Copy> RecDynLink<K> {
             scalar: spec.scalar,
             deliver: Arc::new(move |event| deliver(generation, event)),
             route: OnceLock::new(),
+            starting: Mutex::new(starting),
         });
         let search = Entry::Cmd(chan.clone(), Cmd::Search);
         if !links.queue(spec.io).push(search) {
@@ -582,6 +632,7 @@ impl<K: Copy> RecDynLink<K> {
                 Io::Output => "recDynLinkAddOutput",
             };
             tracing::error!("{add}: epicsMessageQueueTrySend error");
+            chan.started();
         }
         self.pvt = Some(Pvt {
             io: spec.io,
@@ -589,6 +640,7 @@ impl<K: Copy> RecDynLink<K> {
             scalar: spec.scalar,
             state: State::Starting,
             connected: false,
+            first_due,
             nelem: 0,
             access: (false, false),
             buffer: Vec::new(),
@@ -791,6 +843,9 @@ impl<K: Copy> RecDynLink<K> {
                 // again, and its first value may already be in.
                 p.buffer.resize(p.n_request, 0.0);
                 p.state = State::Connected;
+                if p.io == Io::Output {
+                    p.chan.started();
+                }
                 p.search_callback
             }
             LinkEvent::Down => {
@@ -800,6 +855,9 @@ impl<K: Copy> RecDynLink<K> {
             }
             LinkEvent::Monitor(values) => {
                 p.store(values);
+                if std::mem::take(&mut p.first_due) {
+                    p.chan.started();
+                }
                 p.monitor_callback
             }
             LinkEvent::Read(values) => {
@@ -937,6 +995,10 @@ impl Dispatcher {
     /// `ca_add_array_event` all run here, in that order, and the first
     /// monitor event is queued behind whatever the context already holds.
     fn search(&self, link: &Arc<LinkChan>) {
+        let searched = Searched {
+            link,
+            handed: Arc::default(),
+        };
         let Some(chan) = self.ctx.create_in_process(&link.pvname) else {
             let _ = link.route.set(Route::Network(OnceLock::new()));
             self.forward(link, Cmd::Search);
@@ -968,15 +1030,31 @@ impl Dispatcher {
             }
         };
         (link.deliver)(LinkEvent::Ctrl(meta));
+        if link.io == Io::Output {
+            searched.handed.store(true, Ordering::Relaxed);
+        }
         let sub = (link.io == Io::Input).then(|| {
             let count = if link.scalar { 1 } else { nelem };
             let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-            let callback = ordered_events(link.ca_type, link.deliver.clone());
+            let events = ordered_events(link.ca_type, link.deliver.clone());
+            let handed = searched.handed.clone();
+            let callback = move |event| {
+                let value = matches!(event, Ordered::Event(Ok(_)));
+                events(event);
+                if value {
+                    handed.store(true, Ordering::Relaxed);
+                }
+            };
             chan.subscribe_ordered(link.ca_type.time_dbr(), count, mask, callback)
                 .inspect_err(|e| tracing::error!("ca_add_array_event: {e}"))
                 .ok()
         });
         settle.to(sub.flatten());
+        // A filter can keep the first value back, so only what the context
+        // holds now is waited for.
+        if link.io == Io::Input && link.is_starting() {
+            let _ = self.ctx.events().deliver();
+        }
     }
 
     /// A get or put on a channel served here, made on this thread as

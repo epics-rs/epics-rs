@@ -1720,6 +1720,18 @@ impl AsyncDbHandle {
         links.clone().downcast().ok()
     }
 
+    /// [`RecDynLinks::starting`], where a record has asked for the queues.
+    ///
+    /// [`RecDynLinks::starting`]: crate::server::rec_dyn_link::RecDynLinks::starting
+    pub(super) fn rec_dyn_links_starting(
+        &self,
+    ) -> Option<Arc<crate::runtime::interrupt_accept::Outstanding>> {
+        let inner = self.inner.upgrade()?;
+        let links = inner.rec_dyn_links.get()?.clone();
+        let links = links.downcast::<crate::server::rec_dyn_link::RecDynLinks>();
+        Some(links.ok()?.starting().clone())
+    }
+
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread
     /// that holds no record: asynRecord's `exceptCallback` (asynRecord.c:911-916).
     /// The marks `f` leaves are posted under the same hold. A no-op if the

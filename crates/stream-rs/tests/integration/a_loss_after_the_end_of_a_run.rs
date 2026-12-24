@@ -5,7 +5,7 @@
 use asyn_rs::port_handle::PortHandle;
 use epics_base_rs::runtime::task::test_block_on;
 
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
+use super::a_driver_callback_waits_for_no_record::{Ioc, PORT, ioc, wait_until};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, event, input, polls};
 
 const RECORDS: &str = r#"
@@ -91,7 +91,8 @@ fn a_line_and_more_of_the_next_than_is_kept() {
     });
 }
 
-/// The run whose end comes before the loss is the `@init` handler's.
+/// The run whose end comes before the loss is the `@init` handler's, of a
+/// device that connects again.
 #[test]
 fn after_the_init_handler() {
     if crate::common::ran_in_own_process() {
@@ -99,21 +100,28 @@ fn after_the_init_handler() {
     }
     test_block_on(async {
         let ioc = ioc(LINE, RECORDS, true, |_| {}).await;
-        takes(&ioc, "7").await;
         let init = "Terminator = LF; p { @init { out \"I\"; event(4); } in \"%d\"; }";
         let reload = ioc.reload("REC", init, WAITS);
+        driver(&ioc, event);
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+        wait_until("the I/O Intr run", || polls(&ioc));
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                input(port, "7\n");
+                stream_rs::asyn::stream_reinit(Some(PORT), 0, &mut Vec::new());
+            });
+        });
+        wait_until("@init", || ioc.report("REC", WAITS));
+        ioc.until("REC", "7").await;
         ioc.while_held("REC", || {
             driver(&ioc, |port| {
                 event(port);
                 for _ in 0..17 {
-                    input(port, &"0".repeat(KEPT / 16));
+                    input(port, &"1".repeat(KEPT / 16));
                 }
                 input(port, "\n");
             });
         });
-        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
-        wait_until("the I/O Intr run", || polls(&ioc));
-        takes(&ioc, "8").await;
-        takes(&ioc, "9").await;
+        ioc.until("REC.SEVR", "3").await;
     });
 }

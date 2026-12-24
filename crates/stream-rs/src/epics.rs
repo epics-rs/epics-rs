@@ -1852,7 +1852,7 @@ impl StreamCoreHooks for StreamHooks {
             core.flags.set(core.flags.get() | ACCEPT_INPUT);
         }
         let terminating = TERMINATING.load(Ordering::Acquire);
-        if flags & (INIT_RUN | ABORTED) == INIT_RUN {
+        if turn == Turn::Running && flags & (INIT_RUN | ABORTED) == INIT_RUN {
             let waited = self.shared.init_done.lock().take();
             // C tests `record->proc` alone, which a put to a disabled record
             // leaves at 2 whatever run this is

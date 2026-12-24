@@ -73,7 +73,7 @@ impl<'a> CPtr<'a> {
     /// `strlen(p)`
     pub fn strlen(&self) -> usize {
         let rest = self.rest();
-        rest.iter().position(|&b| b == 0).unwrap_or(rest.len())
+        memchr::memchr(0, rest).unwrap_or(rest.len())
     }
 
     /// The C string at `p`, without its terminator.

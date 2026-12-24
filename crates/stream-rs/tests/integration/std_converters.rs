@@ -4,6 +4,7 @@
 //! (see `tests/oracle/conv/run-c.sh`).
 
 use std::fmt::Write;
+use std::time::Instant;
 
 use epics_base_rs::runtime::stdlib::strtod;
 use stream_rs::StreamBuffer;
@@ -14,7 +15,7 @@ use stream_rs::error::{
     set_stream_msg_time_stamped, take_captured,
 };
 use stream_rs::format::{
-    ALT_FLAG, LEFT_FLAG, SIGN_FLAG, SIGNED_FORMAT, STRING_FORMAT, StreamFormat,
+    ALT_FLAG, DOUBLE_FORMAT, LEFT_FLAG, SIGN_FLAG, SIGNED_FORMAT, STRING_FORMAT, StreamFormat,
     UNSIGNED_FORMAT, ZERO_FLAG,
 };
 use stream_rs::protocol::FormatType;
@@ -365,6 +366,72 @@ fn binary_scan_with_a_nul_digit_ends_with_the_input() {
         let mut val = 0;
         assert_eq!(c.scan_long(&fmt, CPtr::new(input), &mut val), n, "{case}");
         assert_eq!(val, value, "{case}");
+    }
+}
+
+/// An array's elements are scanned one by one, each with the rest of the
+/// input behind it: what one costs must not grow with that rest.
+#[test]
+fn a_value_is_scanned_without_reading_the_input_behind_it() {
+    let short = b"1234-5678 ".as_slice();
+    let long = short.repeat(200_000);
+    for format in [
+        "%f",
+        "%10f",
+        "%d",
+        "%10d",
+        "%x",
+        "%8x",
+        "%m",
+        "%{1|2}",
+        "%s",
+        "%8s",
+        "%c",
+        "%[0-9]",
+        "%8[0-9]",
+        "%b",
+        "%2D",
+        "%2r",
+        "%4R",
+        "%T(%s)",
+        "%8/[0-9]+/",
+    ] {
+        let source = [format.as_bytes(), b"\0"].concat();
+        let mut fmt = StreamFormat::default();
+        let mut info = StreamBuffer::new();
+        let t = parse_format(
+            &mut CPtr::new(&source),
+            FormatType::ScanFormat,
+            &mut fmt,
+            &mut info,
+        );
+        let mut info = info.bytes().to_vec();
+        fmt.type_ = t;
+        fmt.infolen = info.len() as u64;
+        info.push(0);
+        fmt.info = &info;
+        let c = &find(fmt.conv).unwrap().converter;
+        let cost = |input: &[u8]| {
+            let of_100 = || {
+                let start = Instant::now();
+                for _ in 0..100 {
+                    let input = CPtr::new(input);
+                    let n = match t {
+                        DOUBLE_FORMAT => c.scan_double(&fmt, input, &mut 0.0),
+                        STRING_FORMAT => c.scan_string(&fmt, input, &mut [0; 40], &mut 40),
+                        _ => c.scan_long(&fmt, input, &mut 0),
+                    };
+                    assert!(n > 0, "{format}");
+                }
+                start.elapsed()
+            };
+            (0..5).map(|_| of_100()).min().unwrap()
+        };
+        let (alone, before_many) = (cost(short), cost(&long));
+        assert!(
+            before_many < alone * 100,
+            "{format}: {alone:?} alone, {before_many:?} before 200,000 more"
+        );
     }
 }
 

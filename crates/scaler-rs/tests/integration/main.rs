@@ -28,6 +28,7 @@ mod refresh_rate_is_compared_in_double;
 mod rset_supplies_only_precision;
 mod scaler_tests;
 mod scan_order_places_scaler_by_name;
+mod soft_port_configure_command;
 mod soft_port_connect;
 mod soft_port_inputs;
 mod special_posts_on_a_link_put;

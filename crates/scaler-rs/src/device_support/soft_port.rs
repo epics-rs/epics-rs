@@ -12,7 +12,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::log::errlog_printf;
 use epics_base_rs::server::database::{AsyncDbHandle, DbAddr, PvDatabase};
+use epics_base_rs::server::ioc_app::{InitHookState, init_hook_register};
+use epics_base_rs::server::iocsh::registry::{
+    ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome,
+};
 use epics_base_rs::server::record::ProcessAction;
 use epics_base_rs::types::{DbFieldType, EpicsValue, RecordName};
 use epics_libcom_rs::cfmt::{self, Bounded, Count, Directive, Length, Sink, Spec};
@@ -206,6 +211,51 @@ impl SoftScalerPorts {
             },
         );
         Ok(())
+    }
+
+    /// The iocsh command `drvScalerSoftConfigure` (`drvScalerSoft.c:642-665`)
+    /// for these ports, which connects them once the IOC accepts interrupts,
+    /// as C's `scalerSimCallbacks` thread does. A port that is refused prints
+    /// its reason and the script goes on: C sets no iocsh error either.
+    pub fn configure_command(self: &Arc<Self>) -> CommandDef {
+        let ports = Arc::clone(self);
+        let arg = |name, arg_type| ArgDesc { name, arg_type };
+        CommandDef::new(
+            "drvScalerSoftConfigure",
+            vec![
+                arg("Port name", ArgType::String),
+                arg("Max. channels", ArgType::Int),
+                arg("PV template", ArgType::String),
+            ],
+            "",
+            move |args: &[ArgValue], ctx: &CommandContext| {
+                let [
+                    ArgValue::String(port),
+                    ArgValue::Int(max_chans),
+                    ArgValue::String(template),
+                ] = args
+                else {
+                    return Err("drvScalerSoftConfigure: port name, max. channels and \
+                                PV template are required"
+                        .into());
+                };
+                let (port, template) = (port.to_str()?, template.to_str()?);
+                let configured = usize::try_from(*max_chans)
+                    .map_err(|_| format!("{port}: {max_chans} channels"))
+                    .and_then(|max_chans| ports.configure(port, max_chans, template));
+                if let Err(e) = configured {
+                    errlog_printf(&format!("drvScalerSoftConfigure ERROR: {e}\n"));
+                    return Ok(CommandOutcome::Continue);
+                }
+                let (ports, db) = (Arc::clone(&ports), Arc::clone(ctx.db()));
+                init_hook_register(Arc::new(move |state| {
+                    if state == InitHookState::AfterInterruptAccept {
+                        ports.connect(&db);
+                    }
+                }));
+                Ok(CommandOutcome::Continue)
+            },
+        )
     }
 
     /// `Asyn Scaler` device support on `port`, or `None` for a port nobody

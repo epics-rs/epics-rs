@@ -39,6 +39,9 @@ pub static CLIENTS: Mutex<Vec<(String, Weak<dyn Client>)>> = Mutex::new(Vec::new
 struct Dev {
     client: Weak<dyn Client>,
     last: Mutex<String>,
+    /// Inputs given with a reply's first, each the answer to a read to come:
+    /// a reply has `\x1e` between them.
+    given: AtomicUsize,
     inline: bool,
     feed: bool,
 }
@@ -61,12 +64,14 @@ impl Dev {
 
     fn reply(&self, reply: Option<String>) -> bool {
         self.answer(move |c| {
-            match reply {
-                Some(r) => {
-                    c.read_callback(StreamIoStatus::StreamIoEnd, ReadInput::Bytes(r.as_bytes()))
-                }
-                None => c.read_callback(StreamIoStatus::StreamIoNoReply, ReadInput::Bytes(b"")),
+            let Some(reply) = reply else {
+                c.read_callback(StreamIoStatus::StreamIoNoReply, ReadInput::Bytes(b""));
+                return;
             };
+            for input in reply.split('\x1e') {
+                let input = ReadInput::Bytes(input.as_bytes());
+                c.read_callback(StreamIoStatus::StreamIoEnd, input);
+            }
         })
     }
 }
@@ -106,6 +111,13 @@ impl StreamBusInterface for Dev {
             let n = ASYNC_FED.fetch_add(1, Ordering::AcqRel) + 1;
             return self.reply(Some(format!("{n} {n}\n")));
         }
+        let given = |n: usize| n.checked_sub(1);
+        if (self.given)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, given)
+            .is_ok()
+        {
+            return true;
+        }
         let last = std::mem::take(&mut *self.last.lock());
         let once = {
             let mut once = REPLIES_ONCE.lock();
@@ -121,6 +133,8 @@ impl StreamBusInterface for Dev {
                     .map(|(_, r)| *r)
             })
             .map(|r| format!("{r}\n"));
+        let more = reply.as_ref().map_or(0, |r| r.matches('\x1e').count());
+        self.given.store(more, Ordering::Release);
         self.reply(reply)
     }
     fn supports_async_read(&self) -> bool {
@@ -146,6 +160,7 @@ fn dev(
     Some(Box::new(Dev {
         client,
         last: Mutex::new(String::new()),
+        given: AtomicUsize::new(0),
         inline,
         feed,
     }))

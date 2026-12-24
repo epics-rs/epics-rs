@@ -26,6 +26,7 @@ use epics_pva_rs::server::iocsh::{
 use epics_pva_rs::server_native::SharedPV;
 use fact_budget::FACT_BUDGET;
 use named_port::HeldPort;
+use named_port::verdict::held_texts;
 
 use crate::pvxs_registrar_binds_before_the_script::{PVAS_ENV, db_servers};
 
@@ -176,10 +177,13 @@ async fn ports_in_the_script_move_the_server() {
         .register_startup_command(command("addPv", || pvxs_add_pv(ADDED, open_pv()).unwrap()))
         .register_startup_command(command("probe", move || {
             let server = pvxs_report().expect("the registrar's server");
-            let client = TcpStream::connect((Ipv4Addr::LOCALHOST, server.bound_tcp_port()));
+            let client =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, server.bound_tcp_port())).unwrap();
+            // macOS refuses the option once the server has reset the connection.
+            client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
             let searcher = udp_socket();
             search(&searcher, server.report().udp_port);
-            *probe.lock().unwrap() = Some((client.unwrap(), searcher));
+            *probe.lock().unwrap() = Some((client, searcher));
         }));
     let script = [
         "addPv".into(),
@@ -192,7 +196,6 @@ async fn ports_in_the_script_move_the_server() {
         // The sockets both were sent to are closed, so what they had to say
         // has arrived.
         let (mut client, searcher) = early.lock().unwrap().take().unwrap();
-        client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
         let mut said = [0; 64];
         match client.read(&mut said) {
             Ok(0) => {}
@@ -303,8 +306,14 @@ async fn a_search_port_in_the_script_that_is_taken_leaves_no_pvaccess() {
         let ioc = ioc.output();
         let said = String::from_utf8_lossy(&ioc.stderr);
         assert!(ioc.status.success(), "{said}");
-        let line = "Error in pvxsBaseRegistrar : Address already in use\n";
-        assert_eq!(said.matches(line).count(), 1, "{said}");
+        let held = |what: &str| {
+            let text = format!("{what} (os error ");
+            held_texts().iter().any(|held| held.starts_with(&text))
+        };
+        let lines = said
+            .lines()
+            .filter_map(|line| line.strip_prefix("Error in pvxsBaseRegistrar : "));
+        assert_eq!(lines.filter(|what| held(what)).count(), 1, "{said}");
         return;
     }
     let taken = HeldPort::closed_udp();

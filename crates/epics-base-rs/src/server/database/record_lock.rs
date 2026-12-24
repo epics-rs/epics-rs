@@ -50,12 +50,18 @@
 //! `dbCommon::lset`. That cell is [`LockRecord`], and a record is born with
 //! one pointing at the **bootstrap set** ([`bootstrap_set`], id 0, never on
 //! the active or free list) — C's null `lset` made lockable — until the
-//! registry adopts the cell at registration ([`Registry::adopt`]) and moves
-//! it onto a set of its own ([`Registry::mint_for`]). A record published once
-//! [`PvDatabase::build_lock_sets`] has run is minted a set first
-//! ([`PvDatabase::hold_membership`]), so no registered record is ever on the
-//! bootstrap set then and no set-taker after `iocInit` needs to reach for
-//! id 0.
+//! registry adopts the cell at registration ([`Registry::adopt`]). Which set
+//! that is depends on the database's [`Partition`].
+//!
+//! **Rule C — every partition a thread can see is closed under DB links.** A
+//! thread processing a record takes its links' targets under the set it
+//! holds, so two linked records behind different sets are an AB-BA with a
+//! chain running the other way, or with a mover that takes the two in id
+//! order. One set for the whole database is closed, and so are the connected
+//! components; [`PvDatabase::build_lock_sets`] replaces the one by the others
+//! in a single step. A database that owes no `iocInit` has no such step ahead
+//! and may be served for good as it is, so there no record waits for another:
+//! each has a set of its own, and the rule does not hold.
 //!
 //! * A plain CA/PVA write (`put_record_field_from_ca`, `put_pv`,
 //!   `process_record`) takes the target record's set for the duration of the
@@ -109,7 +115,8 @@
 //! in the order C performs them — `dbLockInitRecords` gives every record its
 //! own set, then one merge per DB link (`iocInit.c:178-179`) — which is why
 //! `dbLockShowLocked` reports `0` and `0` before `iocInit` and why the sets a
-//! merge empties show up on the free list rather than vanishing.
+//! merge empties show up on the free list rather than vanishing. The steps
+//! between are not published (Rule C).
 //!
 //! ### The runtime relink, and who owns it
 //!
@@ -117,13 +124,15 @@
 //! components of the DB-link graph over the records the database currently
 //! has. No path may leave a link field written and the partition unchanged.
 //!
-//! **Owner.** [`PvDatabase::relink_lock_sets`] is the only mutator of the
-//! partition after [`PvDatabase::build_lock_sets`], and it is private:
-//! nothing outside this module can call it. The only way to reach it is to
-//! hold a [`LockSetEdit`], whose destructor calls it — so a link-field
-//! write that does not relink is not something a caller can forget to do,
-//! it is something they cannot express. Every exit path of the write body
-//! (`?`, an early `return`, a panic unwind) drops the token and relinks.
+//! **Owner.** [`PvDatabase::relink_lock_sets`], with
+//! [`PvDatabase::join_lock_sets`] for a lock partner gained, is the only
+//! mutator of the partition after [`PvDatabase::build_lock_sets`], and it is
+//! private: nothing outside this module can call it. The only way for a link
+//! write to reach it is to hold a [`LockSetEdit`], whose destructor calls
+//! it — so a link-field write that does not relink is not something a
+//! caller can forget to do, it is something they cannot express. Every exit
+//! path of the write body (`?`, an early `return`, a panic unwind) drops
+//! the token and relinks.
 //!
 //! **A link put is C's pair.** `dbPutFieldLink` splits the record's set from
 //! the field's old target and then merges it with the new one
@@ -137,7 +146,7 @@
 //! calls.
 //!
 //! A change C has no verb for — a record added, removed or re-aliased after
-//! `iocInit`, or a device's lock partners — re-derives the affected
+//! `iocInit`, or a lock partner its device drops — re-derives the affected
 //! component from the live link text and re-partitions it
 //! ([`Registry::repartition`]). Its set ids follow C's rules: the component
 //! holding the seed keeps its id, a component that splits off takes a set
@@ -254,11 +263,11 @@
 //! alias table is written under it in one place, [`MembershipHold::alias`]; no
 //! alias-table guard is held while it is taken.
 //!
-//! **Owner/Gate:** [`PvDatabase::update_scan_index`],
-//! [`PvDatabase::hold_membership`] (which `add_loaded_record`,
-//! `remove_record` and `add_alias` change the database through) and
-//! `init_sets` are the **only** production functions that take L46 from
-//! inside an L1-held window. The first two do it the same way: the record or
+//! **Owner/Gate:** [`PvDatabase::update_scan_index`]
+//! and [`PvDatabase::hold_membership`] (which `add_loaded_record`,
+//! `remove_record` and `add_alias` change the database through) are the
+//! **only** production functions that take L46 from inside an L1-held
+//! window. Both do it the same way: the record or
 //! name is looked up, its set taken, the gate taken, and the entry
 //! re-verified by `Arc::ptr_eq` under the gate, retrying if it changed. Every
 //! other L46 holder (`add_pv`, `add_pv_with_hooks_full`, `remove_simple_pv`,
@@ -359,10 +368,10 @@
 // so none of them needs a reactor and there is nothing to account for.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
+use std::sync::{Arc, Weak};
 
 use crate::server::record::RecordCell;
 use crate::server::record::record_instance::{HeldMut, RecordRef};
@@ -387,7 +396,7 @@ use crate::types::RecordName;
 /// `repr(C)` in the order the compiler had chosen, with [`Self::trace`] last:
 /// the scan walk prefetches only the fields before it, which a cycle reads.
 #[repr(C)]
-struct LockSet {
+pub(super) struct LockSet {
     /// C's `lockSet::lock` (`dbLockPvt.h:32`) — the mutex `dbScanLock` takes.
     lock: PriorityInheritanceMutex<()>,
     /// C's `lockSet::id` (`:33`). Assigned once by
@@ -428,11 +437,12 @@ struct LockSet {
     /// `dbProcess` is running under this set, as [`InFrame::trace_enter`]'s
     /// token, or 0. Written only under `lock`.
     trace: AtomicUsize,
-    /// Records whose `cvt_dbaddr` a lock-free resolve found busy
-    /// ([`owe_cvt`]): the next fresh hold of this set runs it
-    /// ([`Self::admit_owed`]) before the holder reads any of them. A leaf
-    /// lock, taken with or without the set.
-    owed: std::sync::Mutex<Vec<Arc<RecordCell>>>,
+    /// Records whose `cvt_dbaddr` a lock-free resolve found busy, or whose
+    /// device a driver's callback left a value with ([`owe_fresh_hold`]): the
+    /// next fresh hold of this set sees to both ([`Self::admit_owed`]) before
+    /// the holder reads any of them. A leaf lock, taken with or without the
+    /// set. Weak, as a set outlives its database.
+    owed: std::sync::Mutex<VecDeque<Weak<RecordCell>>>,
     /// Driver callbacks that reached a member record on the holding thread
     /// while it had the record borrowed or lent to a dset call
     /// ([`owe_callback`]), in arrival order: the record's frame runs its own
@@ -484,7 +494,7 @@ const _: () = assert!(std::mem::offset_of!(LockSet, trace) == 64);
 /// `'static` borrow of the mutex, and a set outlives every record it holds —
 /// C keeps its emptied sets on `lockSetsFree` for the same reason and frees
 /// them only in `dbLockCleanupRecords` (`dbLock.c:563-576`).
-type Set = &'static LockSet;
+pub(super) type Set = &'static LockSet;
 
 /// C's `lockRecord` (`dbLockPvt.h:52-60`) — the cell `dbCommon::lset` points
 /// at, and the ONLY way a record reaches its lock set.
@@ -555,20 +565,10 @@ impl LockRecord {
         &self.hints
     }
 
-    /// The cell a record is born with — C's null `lset` before
-    /// `dbLockInitRecords`, spelled as a pointer at the one shared
-    /// [`bootstrap_set`] so that the record's data is guarded from its first
-    /// access, before the registry has given it a set of its own.
+    /// The cell a record is born with, at the one shared [`bootstrap_set`]
+    /// so that its data is guarded before a registry adopts it.
     pub(crate) fn bootstrap() -> Arc<Self> {
         Self::new(bootstrap_set())
-    }
-
-    /// Whether this record still locks through the bootstrap set, which is
-    /// what `dblsr` reports as "no lock set" (`dbLock.c:900-901`).
-    pub(crate) fn is_bootstrap(&self) -> bool {
-        // The bootstrap set is the one set whose id is 0 (`FIRST_SET_ID` is 2),
-        // so the question is one load, not a `OnceLock` probe.
-        self.set().id == 0
     }
 
     /// C `dbScanLock`'s body (`dbLock.c:184-213`) — take the set the cell
@@ -680,6 +680,19 @@ pub(crate) fn owe_callback(cell: &Arc<RecordCell>, job: OwedCallback) {
     let mut callbacks = set.callbacks.lock().unwrap_or_else(|e| e.into_inner());
     callbacks.push_back((Arc::clone(cell), job));
     set.release_owed.fetch_or(OWED_CALLBACKS, Ordering::Relaxed);
+}
+
+/// Run what `cell`, whose set this thread holds, was owed inside the dset call
+/// that has returned ([`owe_callback`]), in arrival order. The record's borrow
+/// must be down and its device back.
+#[inline(always)]
+pub(crate) fn run_callbacks_owed_to(cell: &RecordCell) {
+    let set = cell.lock_record().set();
+    if set.release_owed.load(Ordering::Relaxed) & OWED_CALLBACKS != 0 {
+        for job in set.take_callbacks(Some(cell)) {
+            job();
+        }
+    }
 }
 
 /// Owe `read` to the set its record is in, held by another thread: its
@@ -906,17 +919,19 @@ impl Drop for ReadWait {
     }
 }
 
-/// Owe `cell`'s pending `cvt_dbaddr` to the set it is in, for that set's next
-/// fresh hold — a lock-free `dbNameToAddr` that found the record busy. The
-/// re-check closes a merge that moved the record between the read of its set
-/// and the push: the entry is pushed again behind the new set, and the stale
-/// one is skipped by the drain.
-pub(crate) fn owe_cvt(cell: &Arc<RecordCell>) {
+/// Owe `cell` to the next fresh hold of the set it is in: its pending
+/// `cvt_dbaddr`, from a lock-free `dbNameToAddr` that found the record busy,
+/// and its device's `land_callback`. The re-check closes a merge that moved
+/// the record between the read of its set and the push: the entry is pushed
+/// again behind the new set, and the stale one is skipped by the drain.
+pub(crate) fn owe_fresh_hold(cell: &Arc<RecordCell>) {
     loop {
         let set = cell.lock_record().set();
         {
             let mut owed = set.owed.lock().unwrap_or_else(|e| e.into_inner());
-            owed.push(Arc::clone(cell));
+            if !owed.iter().any(|c| std::ptr::eq(c.as_ptr(), &**cell)) {
+                owed.push_back(Arc::downgrade(cell));
+            }
             set.has_owed.store(true, Ordering::Release);
         }
         if std::ptr::eq(cell.lock_record().set(), set) {
@@ -979,6 +994,9 @@ pub mod fresh_hold_hook {
 /// costs nothing and makes an A/B against a C IOC read straight across.
 const FIRST_SET_ID: u64 = 2;
 
+/// The id of every [`Partition::Whole`] set, which no report shows.
+const UNBUILT_SET_ID: u64 = 1;
+
 /// Mint one set. Every `LockSet` in the process comes from here.
 fn new_set(id: u64) -> Set {
     std::sync::LazyLock::force(&WAITS);
@@ -997,15 +1015,15 @@ fn new_set(id: u64) -> Set {
         release_owed: AtomicU8::new(0),
         held: std::cell::UnsafeCell::new(None),
         trace: AtomicUsize::new(0),
-        owed: std::sync::Mutex::new(Vec::new()),
+        owed: std::sync::Mutex::new(VecDeque::new()),
         callbacks: std::sync::Mutex::new(std::collections::VecDeque::new()),
         reads: std::sync::Mutex::new(Vec::new()),
     }))
 }
 
-/// The set every record locks through until a registry gives it one — C's
-/// null `lset` made lockable, so that a record's data is guarded by a lock
-/// set from its first access rather than only from `iocInit` on.
+/// The set every record locks through until a registry adopts it — C's null
+/// `lset` made lockable, so that a record's data is guarded by a lock set
+/// from its first access rather than only from its registration on.
 ///
 /// One per process, never in any registry's `active` or `free` list, and
 /// its id `0` is never a set id (`FIRST_SET_ID` is 2). It comes from
@@ -1149,7 +1167,9 @@ impl LockSet {
             return self.reenter();
         }
         self.lock_fresh(me);
-        SetGuard::of(self)
+        let guard = SetGuard::of(self);
+        self.admit_owed();
+        guard
     }
 
     /// One more level on a thread that already holds the set. The caller
@@ -1219,7 +1239,6 @@ impl LockSet {
         self.depth.store(1, Ordering::Relaxed);
         #[cfg(debug_assertions)]
         SETS_HELD.with(|n| n.set(n.get() + 1));
-        self.admit_owed();
     }
 
     /// Wait for the mutex linked as a [`Taker`] of this set, for
@@ -1238,9 +1257,10 @@ impl LockSet {
         guard
     }
 
-    /// Run what [`owe_cvt`] left on this set. Called wherever a hold is taken
-    /// fresh — [`Self::lock_fresh`], and the callers of
-    /// [`Self::try_lock_fresh`] — where no borrow of any member can be live.
+    /// See to what [`owe_fresh_hold`] left on this set. Called wherever a hold
+    /// is taken fresh — by the callers of [`Self::lock_fresh`] and
+    /// [`Self::try_lock_fresh`] — where no borrow of any member can be live,
+    /// and once a guard gives the hold up if a landing panics.
     #[inline(always)]
     fn admit_owed(&'static self) {
         #[cfg(feature = "test-hooks")]
@@ -1250,39 +1270,54 @@ impl LockSet {
         }
     }
 
+    /// One cell at a time, so that a landing that panics leaves the others
+    /// owed; as many as there are now, so that a driver cannot keep a holder
+    /// here.
     #[cold]
     #[inline(never)]
     fn drain_owed(&'static self) {
-        let cells = {
-            let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
-            self.has_owed.store(false, Ordering::Relaxed);
-            std::mem::take(&mut *owed)
-        };
-        for cell in cells {
+        let mut turns = usize::MAX;
+        loop {
+            let cell = {
+                let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
+                turns = turns.min(owed.len());
+                if turns == 0 {
+                    self.has_owed.store(!owed.is_empty(), Ordering::Relaxed);
+                    return;
+                }
+                turns -= 1;
+                owed.pop_front()
+            };
             // An entry a merge moved elsewhere was forwarded by
-            // `Registry::place` or re-owed by `owe_cvt`'s re-check.
-            if std::ptr::eq(cell.lock_record().set(), self) {
+            // `Registry::place` or re-owed by `owe_fresh_hold`'s re-check.
+            if let Some(cell) = cell.and_then(|cell| cell.upgrade())
+                && std::ptr::eq(cell.lock_record().set(), self)
+            {
                 // SAFETY: this thread took the set fresh, so no borrow of any
                 // member record is live.
                 unsafe { cell.apply_cvt_pending() };
+                cell.land_callback();
             }
         }
     }
 
     /// Move `lr`'s owed cells to `to` — [`Registry::place`] moving the record.
     ///
-    /// Always under `owed`, never on a `has_owed` test: [`owe_cvt`] stores the
-    /// flag and then loads the record's set, this stores the set and then
-    /// would load the flag, and both loads may see the old value. The mutex
-    /// orders the two: either this sees the entry, or `owe_cvt`'s re-check
-    /// sees the new set and owes it there. Merges are cold.
+    /// Always under `owed`, never on a `has_owed` test: [`owe_fresh_hold`]
+    /// stores the flag and then loads the record's set, this stores the set
+    /// and then would load the flag, and both loads may see the old value. The
+    /// mutex orders the two: either this sees the entry, or
+    /// `owe_fresh_hold`'s re-check sees the new set and owes it there. Merges
+    /// are cold.
     fn forward_owed(&self, lr: &LockRecord, to: Set) {
         let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
         let mut moved = Vec::new();
         owed.retain(|cell| {
-            let mine = std::ptr::eq(&**cell.lock_record(), lr);
+            let mine = cell
+                .upgrade()
+                .is_some_and(|cell| std::ptr::eq(&**cell.lock_record(), lr));
             if mine {
-                moved.push(Arc::clone(cell));
+                moved.push(cell.clone());
             }
             !mine
         });
@@ -1591,12 +1626,6 @@ impl SetGuard {
         }
     }
 
-    /// Whether this is a hold on [`bootstrap_set`] (id 0).
-    #[inline(always)]
-    fn on_bootstrap(&self) -> bool {
-        self.set.id == 0
-    }
-
     /// C `*dbLockSetAddrTrace(precord)`.
     #[inline]
     pub(crate) fn tracing(&self) -> bool {
@@ -1644,6 +1673,7 @@ fn hold_sorted(sets: &[Set]) -> Vec<SetGuard> {
 /// C's `lockSetsActive` / `lockSetsFree` / `next_id` (`dbLock.c:42-70`) plus
 /// the record-to-set mapping C keeps in `dbCommon::lset`.
 struct Registry {
+    partition: Partition,
     /// C `lockSetsActive`, keyed by set id. The list ORDER `dblsr` and
     /// `dbLockShowLocked` walk is [`SetState::listed`], not the id: a set
     /// handed back off the free list keeps its low id but goes on the end.
@@ -1676,13 +1706,22 @@ struct Registry {
     /// move records out of, and re-reads it under the registry lock: equal
     /// means the sets it holds are the sets those records are still behind.
     revision: u64,
-    /// Whether `dbLockInitRecords` has run — [`PvDatabase::build_lock_sets`].
-    /// C reaches `dbLockSetMerge` only from links opened after it
-    /// (`dbDbInitLink`/`dbDbAddLink`), so a link written before it merges
-    /// nothing, even though this port's write gate has already minted the
-    /// two records their sets. The flag is that moment, kept apart from
-    /// "some set exists", which the gate makes true earlier.
-    built: bool,
+}
+
+/// How a database's records are spread over sets. Before
+/// [`Partition::Built`] the sets are on neither list and no set to a report,
+/// as C's records have none before `iocInit`, and a link written merges
+/// nothing: C reaches `dbLockSetMerge` only from links opened after
+/// `dbLockInitRecords` (`dbDbInitLink`/`dbDbAddLink`).
+#[derive(Clone, Copy)]
+enum Partition {
+    /// No `iocInit` is owed ([`super::DbInitPhase::Unloaded`]): each record is
+    /// behind its own.
+    PerRecord,
+    /// `iocInit` is owed: all are behind this one.
+    Whole(Set),
+    /// [`PvDatabase::build_lock_sets`] has run.
+    Built,
 }
 
 /// One entry of [`Registry::active`]: the shared cell plus C's
@@ -1700,6 +1739,7 @@ struct SetState {
 impl Default for Registry {
     fn default() -> Self {
         Self {
+            partition: Partition::PerRecord,
             active: BTreeMap::new(),
             free: VecDeque::new(),
             of_record: HashMap::new(),
@@ -1708,12 +1748,15 @@ impl Default for Registry {
             link_added: HashMap::new(),
             links_added: 0,
             revision: 0,
-            built: false,
         }
     }
 }
 
 impl Registry {
+    fn built(&self) -> bool {
+        matches!(self.partition, Partition::Built)
+    }
+
     /// C `makeSet` (`dbLock.c:72-101`): reuse a freed set, keeping its id and
     /// its mutex, or mint one, and put it on the end of the active list with
     /// `members`.
@@ -1746,6 +1789,13 @@ impl Registry {
     }
 
     fn members_of(&self, sets: &[Set]) -> Vec<Arc<LockRecord>> {
+        if !self.built() {
+            let cells = self.of_record.values();
+            return cells
+                .filter(|lr| sets.iter().any(|set| std::ptr::eq(*set, lr.set())))
+                .cloned()
+                .collect();
+        }
         sets.iter()
             .filter_map(|set| self.active.get(&set.id))
             .flat_map(|state| &state.members)
@@ -1753,46 +1803,48 @@ impl Registry {
             .collect()
     }
 
-    /// The cell `name` locks through, or `None` when the name has none —
-    /// including a registered record that is still on the bootstrap set,
-    /// which is C's null `lset` and what `dblsr` reports as no set at all
-    /// (`dbLock.c:900-901`).
+    /// The lock set of `name` as C has one: none before `iocInit`, C's null
+    /// `lset` and what `dblsr` reports as no set at all (`dbLock.c:900-901`).
     fn real_set_of(&self, name: &[u8]) -> Option<Set> {
-        self.of_record
-            .get(name)
-            .map(|lr| lr.set())
-            .filter(|set| !std::ptr::eq(*set, bootstrap_set()))
+        let lr = self.of_record.get(name).filter(|_| self.built())?;
+        Some(lr.set())
     }
 
     /// [`Self::real_set_of`] for a relink after `iocInit`, where a name the
     /// link graph reaches either has a real set or is no longer registered
     /// at all — it was removed between the graph read and this call, and
-    /// its cell went with it. A registered name still on the bootstrap set
-    /// is the invariant [`Self::adopt`] keeps, broken.
+    /// its cell went with it.
     fn set_of_registered(&self, name: &[u8]) -> Option<Set> {
         let set = self.real_set_of(name);
         debug_assert!(
             set.is_some() || !self.of_record.contains_key(name),
-            "registered record {} is on the bootstrap set after iocInit",
+            "registered record {} has no set after iocInit",
             String::from_utf8_lossy(name)
         );
         set
     }
 
-    /// The cell a NAME reaches, minting a one-member set for a name that has
-    /// none — C `createLockRecord` (`dbLock.c:505-527`) for
-    /// [`PvDatabase::lock_records`]' callers, which may name a record that
-    /// never existed (`dbLockerAlloc` accepts the pointers it is given).
-    ///
-    /// Never mints for a registered record: its cell was adopted from the
-    /// record itself ([`Self::adopt`]) and points at the bootstrap set until
-    /// [`Self::mint_for`] moves it, under the hold that move requires.
+    /// The set a name that has none goes behind — C `createLockRecord`
+    /// (`dbLock.c:505-527`) after `iocInit`.
+    fn set_for(&mut self, name: &[u8]) -> Set {
+        match self.partition {
+            Partition::PerRecord => {
+                self.next_id += 1;
+                new_set(self.next_id)
+            }
+            Partition::Whole(set) => set,
+            Partition::Built => self.make_set(vec![RecordName::from(name)]),
+        }
+    }
+
+    /// The cell a NAME reaches, given a set if it has none: the callers of
+    /// [`PvDatabase::lock_records`] may name a record that never existed
+    /// (`dbLockerAlloc` accepts the pointers it is given).
     fn lock_record_of(&mut self, name: &[u8]) -> Arc<LockRecord> {
         if let Some(lr) = self.of_record.get(name) {
             return lr.clone();
         }
-        let set = self.make_set(vec![RecordName::from(name)]);
-        let lr = LockRecord::new(set);
+        let lr = LockRecord::new(self.set_for(name));
         self.of_record.insert(RecordName::from(name), lr.clone());
         lr
     }
@@ -1803,45 +1855,17 @@ impl Registry {
     /// to "which set". Called before the record is published, so nothing can
     /// hold it yet and the cell may be re-pointed without a hold.
     ///
-    /// A name that was many-locked before its record existed already has a
-    /// registry-only cell with a real set; the record's cell takes that set
-    /// over, so the epoch that holds it goes on excluding the record.
-    ///
-    /// After [`PvDatabase::build_lock_sets`] there always is one
-    /// ([`PvDatabase::hold_membership`] mints it), so that a registered record
-    /// is never on the bootstrap set once the IOC is initialised. That is what
-    /// lets every set-taker after `iocInit` ([`Registry::every_set`],
-    /// [`PvDatabase::relink_lock_sets`]) leave the bootstrap set alone: a
-    /// `LinkEdit` relink runs under a put that already holds the seed's set,
-    /// and reaching for id 0 from there would invert the id order.
+    /// The record's cell takes over the set the name is behind, which
+    /// [`PvDatabase::hold_membership`] or an earlier many-lock gave it, so
+    /// whoever holds it goes on excluding the record.
     fn adopt(&mut self, name: &[u8], lr: &Arc<LockRecord>) {
-        match self.of_record.get(name) {
-            Some(existing) if Arc::ptr_eq(existing, lr) => {}
-            Some(existing) => {
-                lr.store(existing.set());
-                self.of_record.insert(RecordName::from(name), lr.clone());
-                self.revision += 1;
-            }
-            None => {
-                debug_assert!(!self.built, "a record joined without a set");
-                self.of_record.insert(RecordName::from(name), lr.clone());
-            }
-        }
-    }
-
-    /// Give a bootstrap cell a set of its own — `dbLockInitRecords`'
-    /// `createLockRecord` for one record. **The caller holds the bootstrap
-    /// set**: the cell is being moved out of it, and [`Self::place`]'s rule is
-    /// that a mover holds the set it moves a record out of.
-    fn mint_for(&mut self, name: &[u8], lr: &Arc<LockRecord>) {
-        if !lr.is_bootstrap() {
+        let existing = self.lock_record_of(name);
+        if Arc::ptr_eq(&existing, lr) {
             return;
         }
-        let set = self.make_set(vec![RecordName::from(name)]);
-        lr.store(set);
-        self.of_record
-            .entry(RecordName::from(name))
-            .or_insert_with(|| lr.clone());
+        lr.store(existing.set());
+        self.of_record.insert(RecordName::from(name), lr.clone());
+        self.revision += 1;
     }
 
     /// Move every member of `component` behind `set` — the ONE way a record
@@ -1854,11 +1878,12 @@ impl Registry {
     /// would let a holder of the destination in beside it. Holding the source
     /// is what makes the store safe; the destination needs no hold, because
     /// nothing is inside a record the mover has just excluded everyone from.
-    /// Every caller — [`Self::merge`], [`Self::repartition`],
-    /// [`Self::mint_for`] — is reached only through a [`PvDatabase`] method
-    /// that took those sets first, in id order, and re-read
-    /// [`Self::revision`] under the registry lock to prove they are still the
-    /// records' sets.
+    /// [`Self::merge`] and [`Self::repartition`] are reached only
+    /// through a [`PvDatabase`] method that took those sets first, in id
+    /// order, and re-read [`Self::revision`] under the registry lock to prove
+    /// they are still the records' sets, or on the registry
+    /// [`PvDatabase::build_lock_sets`] has not published yet;
+    /// [`PvDatabase::gather_lock_sets`] holds the one record's it moves.
     fn place(&mut self, names: impl IntoIterator<Item = RecordName>, set: Set) {
         self.revision += 1;
         for name in names {
@@ -1885,8 +1910,8 @@ impl Registry {
     /// (`dbDbLink.c:110` passes `plink->precord` first), so which id ends up
     /// holding a component depends on link order exactly as in C.
     ///
-    /// Both names have real sets — [`PvDatabase::merge_sets`] gave them one
-    /// and holds `second`'s, which is the one records move out of.
+    /// Both names have real sets, and the caller holds `second`'s, which is
+    /// the one records move out of.
     fn merge(&mut self, first: &[u8], second: &[u8]) {
         let (Some(a), Some(b)) = (self.real_set_of(first), self.real_set_of(second)) else {
             return;
@@ -2034,7 +2059,7 @@ impl Registry {
         // set's list first, then the other touched sets' in id order — the
         // order `dbLockSetMerge`'s append leaves when one link joins two sets.
         // Every member is on one of those lists, since relinks run only after
-        // `built` and a registered record is then never on the bootstrap set.
+        // `built` and a registered record then has a set.
         let ordered: Vec<Vec<RecordName>> = components
             .iter()
             .zip(&assigned)
@@ -2235,11 +2260,7 @@ impl Registry {
         }
     }
 
-    /// Every set a registered record can be behind after `iocInit`: the
-    /// active ones. Not the bootstrap set — [`Self::adopt`] mints a set for
-    /// every record registered after [`PvDatabase::build_lock_sets`], and
-    /// [`PvDatabase::init_sets`] for every one registered before it, so no
-    /// record a relink can reach is on id 0.
+    /// Every set a registered record can be behind after `iocInit`.
     fn every_set(&self) -> Vec<Set> {
         self.active.values().map(|state| state.set).collect()
     }
@@ -2294,7 +2315,7 @@ pub struct LockSetReport {
 ///
 /// Every record is behind exactly one set, and a DB link puts both of its
 /// records behind the same one. Sets are created by
-/// [`PvDatabase::build_lock_sets`] at IOC init, and lazily for a name that
+/// [`PvDatabase::build_lock_sets`] at IOC init, and after it for a name that
 /// reaches [`PvDatabase::lock_record`] without one.
 ///
 /// Nothing is ever destroyed: a merged-away set moves to the free list, and
@@ -2316,11 +2337,10 @@ impl RecordLockRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The partition's [`Registry::revision`], once `iocInit` has built it;
-    /// before that a name's set is still minted on demand and not counted.
+    /// The partition's [`Registry::revision`], once `iocInit` has built it.
     fn built_revision(&self) -> Option<u64> {
         let registry = self.lock();
-        registry.built.then_some(registry.revision)
+        registry.built().then_some(registry.revision)
     }
 
     fn partners_of(&self, record: &[u8]) -> Vec<RecordName> {
@@ -2331,6 +2351,13 @@ impl RecordLockRegistry {
             .cloned()
             .unwrap_or_default()
     }
+
+    fn every_partner(&self) -> HashMap<RecordName, Vec<RecordName>> {
+        self.partners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl PvDatabase {
@@ -2338,9 +2365,10 @@ impl PvDatabase {
     /// `dbLockSetMerge` every DB link performs as it is opened
     /// (`iocInit.c:178-179`, `dbDbLink.c:110`).
     ///
-    /// Called once from `ioc_init`, which is why `dbLockShowLocked` on a
-    /// loaded-but-not-initialised IOC reports `0` and `0` exactly as C's does:
-    /// before this runs no record has a set.
+    /// Called where `iocInit` calls C's, ahead of the first `init_record`,
+    /// which is why `dbLockShowLocked` on a loaded-but-not-initialised IOC
+    /// reports `0` and `0` exactly as C's does: before this runs no record
+    /// has a set (`lock_sets_built`).
     ///
     /// C merges incrementally because it cannot afford to recompute; the
     /// result is the same either way, because `dbLockSetSplit` is itself a
@@ -2348,122 +2376,117 @@ impl PvDatabase {
     /// one set per record, then one merge per link — is what reproduces the
     /// free-list count, which a components-first construction would report as
     /// zero.
+    ///
+    /// C can merge set by set because nothing processes before `iocRun`. Here
+    /// a driver's callback may, so the sets are built aside and published in
+    /// one step (Rule C). `Partition::Whole`'s is the only set waited for;
+    /// it keeps out everyone inside a record and every `MembershipHold`. The
+    /// caller holds no set: its record would leave the one it holds.
     pub fn build_lock_sets(&self) {
-        // C's `forEachRecord` order, which is both the order sets are minted
-        // in (their ids) and the order links merge in (their member lists).
-        let names: Vec<RecordName> = self
-            .iterate_records()
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        self.init_sets(&names);
-        // Read once `built` is up: a record added before it is in this walk,
-        // and one added after it joins through its own [`MembershipHold`].
-        // Collected BEFORE the registry lock is taken: `record_link_fields`
-        // reads the record map and each record's own lock, and neither may be
-        // acquired underneath the registry.
-        let mut edges: Vec<(RecordName, Option<String>, RecordName)> = Vec::new();
-        for (name, _) in self.iterate_records() {
-            for (field, target) in self.db_links(&name) {
-                edges.push((name.clone(), field, target));
-            }
-        }
-        {
-            let mut registry = self.inner.record_locks.lock();
-            for (from, field, _) in &edges {
-                if let Some(field) = field {
-                    registry.link_added(from, field);
-                }
-            }
-        }
-        for (from, _, to) in edges {
-            self.merge_sets(&from, &to);
-        }
-    }
-
-    /// C `dbLockInitRecords` (`dbLock.c:526-532`) through `createLockRecord`:
-    /// one set per record, before any link has merged anything. The
-    /// bootstrap set is held across the whole pass, because every record
-    /// given a set here is being moved out of it.
-    ///
-    /// Every cell the registry has adopted is minted, not only `names`: a
-    /// record adopted after `names` was read is registered but unnamed, and
-    /// `built` promises that no registered record is on the bootstrap set
-    /// from here on ([`Registry::every_set`]).
-    ///
-    /// `built` goes up under L46, so it stands still for a
-    /// [`MembershipHold`].
-    fn init_sets(&self, names: &[RecordName]) {
-        let _out_of = bootstrap_set().acquire();
-        let _gate = self.lock_registration("init_sets");
-        let mut registry = self.inner.record_locks.lock();
-        for name in names {
-            let lr = registry.lock_record_of(name);
-            registry.mint_for(name, &lr);
-        }
-        let mut adopted: Vec<(RecordName, Arc<LockRecord>)> = registry
-            .of_record
-            .iter()
-            .filter(|(_, lr)| lr.is_bootstrap())
-            .map(|(name, lr)| (name.clone(), lr.clone()))
-            .collect();
-        adopted.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, lr) in &adopted {
-            registry.mint_for(name, lr);
-        }
-        registry.built = true;
-    }
-
-    /// C `dbLockSetMerge` under C's protocol: both sets are taken before
-    /// the registry decides anything, in id order, and the merge happens
-    /// only if they are still the two records' sets once it is held.
-    fn merge_sets(&self, first: &[u8], second: &[u8]) {
-        loop {
-            let (a, b) = {
-                let registry = self.inner.record_locks.lock();
-                match (registry.real_set_of(first), registry.real_set_of(second)) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => return,
-                }
-            };
-            if std::ptr::eq(a, b) {
-                return;
-            }
-            let _held = hold_sorted(&[a, b]);
-            let mut registry = self.inner.record_locks.lock();
-            let unchanged = registry
-                .real_set_of(first)
-                .is_some_and(|set| std::ptr::eq(set, a))
-                && registry
-                    .real_set_of(second)
-                    .is_some_and(|set| std::ptr::eq(set, b));
-            if unchanged {
-                registry.merge(first, second);
-                return;
-            }
-        }
-    }
-
-    /// The cell `name` locks through, with a real set — minted now if the
-    /// name has none. The by-name form of [`Self::ensure_set_for`].
-    fn ensure_set(&self, name: &[u8]) -> Arc<LockRecord> {
-        let lr = self.inner.record_locks.lock().lock_record_of(name);
-        self.ensure_set_for(name, &lr);
-        lr
-    }
-
-    /// Move `lr` off the bootstrap set onto one of its own, if it is still
-    /// there — `createLockRecord` for a record that reached a lock before
-    /// `iocInit`; after it [`Registry::adopt`] has already done this. The
-    /// bootstrap set is taken first and the registry under it: a mover holds
-    /// the set it moves out of, and no set is ever taken under the registry
-    /// lock.
-    fn ensure_set_for(&self, name: &[u8], lr: &Arc<LockRecord>) {
-        if !lr.is_bootstrap() {
+        let Some(unbuilt) = self.gather_lock_sets() else {
+            return;
+        };
+        let _out_of = unbuilt.acquire();
+        if self.inner.record_locks.lock().built() {
             return;
         }
-        let _out_of = bootstrap_set().acquire();
-        self.inner.record_locks.lock().mint_for(name, lr);
+        let mut next = Registry {
+            partition: Partition::Built,
+            ..Registry::default()
+        };
+        // C's `forEachRecord` order, which is both the order sets are minted
+        // in (their ids) and the order links merge in (their member lists).
+        let records = self.iterate_records();
+        for (name, _) in &records {
+            next.lock_record_of(name);
+        }
+        let mut edges: Vec<(&RecordName, RecordName)> = Vec::new();
+        for (name, _) in &records {
+            for (field, target) in self.db_links(name) {
+                if let Some(field) = field {
+                    next.link_added(name, &field);
+                }
+                edges.push((name, target));
+            }
+        }
+        for (from, to) in edges {
+            next.merge(from, &to);
+        }
+        // Held until every cell is stored: a thread in a set with a cell not
+        // yet moved would go on to wait for `unbuilt` under it.
+        let _into = hold_sorted(&next.every_set());
+        #[cfg(test)]
+        tests::graph_read(self);
+        let mut registry = self.inner.record_locks.lock();
+        // Read again under the lock that publishes: a partner declared since
+        // the edges were read found no sets to join.
+        for (record, partners) in self.inner.record_locks.every_partner() {
+            for partner in partners {
+                next.merge(&record, &partner);
+            }
+        }
+        for (name, lr) in registry.of_record.drain() {
+            // A name that is no record keeps no cell; its locker re-checks.
+            if let Some(cell) = next.of_record.get_mut(&name) {
+                let set = cell.set();
+                lr.store(set);
+                unbuilt.forward_owed(&lr, set);
+                *cell = lr;
+            }
+        }
+        *registry = next;
+    }
+
+    /// C's `precord->lset != NULL`, which `dbLockInitRecords` makes true of
+    /// every record at once.
+    pub(crate) fn lock_sets_built(&self) -> bool {
+        self.inner.record_locks.lock().built()
+    }
+
+    /// Owe an `iocInit`: put every record there is, and every one to come,
+    /// behind the one set, which is returned; `None` once the sets are built.
+    /// Each record's own is waited for with no other held, so a record that
+    /// is processing holds this up and nothing else.
+    pub(super) fn gather_lock_sets(&self) -> Option<Set> {
+        #[cfg(debug_assertions)]
+        assert!(
+            SETS_HELD.with(std::cell::Cell::get) == 0,
+            "the lock sets were built under a hold"
+        );
+        loop {
+            let (whole, apart) = {
+                let mut registry = self.inner.record_locks.lock();
+                let whole = match registry.partition {
+                    Partition::PerRecord => new_set(UNBUILT_SET_ID),
+                    Partition::Whole(set) => set,
+                    Partition::Built => return None,
+                };
+                registry.partition = Partition::Whole(whole);
+                let apart: Vec<(RecordName, Arc<LockRecord>)> = registry
+                    .of_record
+                    .iter()
+                    .filter(|(_, lr)| !std::ptr::eq(lr.set(), whole))
+                    .map(|(name, lr)| (name.clone(), lr.clone()))
+                    .collect();
+                (whole, apart)
+            };
+            if apart.is_empty() {
+                return Some(whole);
+            }
+            for (name, lr) in apart {
+                let _own = lr.acquire();
+                let mut registry = self.inner.record_locks.lock();
+                if registry.built() {
+                    return None;
+                }
+                registry.place([name], whole);
+            }
+        }
+    }
+
+    /// The cell `name` locks through.
+    fn lock_record_of(&self, name: &[u8]) -> Arc<LockRecord> {
+        self.inner.record_locks.lock().lock_record_of(name)
     }
 
     /// The records `record`'s DB links reach, canonicalised, and the
@@ -2538,11 +2561,12 @@ impl PvDatabase {
     /// second set taken under it is an ABBA with a record redirecting back.
     ///
     /// Before [`Self::build_lock_sets`] this only records the edges, which
-    /// the build merges. After it the seed's component is re-derived from
-    /// the link graph, a partner dropped since the last call split off
-    /// unless something else still joins it. That relink takes the sets in
-    /// id order, so the caller holds none: the device declares its partners
-    /// between the holds of an [`InitHold`](super::InitHold).
+    /// the build merges. After it a partner gained merges its set with the
+    /// record's, and for one dropped since the last call the seed's component
+    /// is re-derived from the link graph, which splits it off unless
+    /// something else still joins it. Either takes the sets in id order, so
+    /// the caller holds none: the device declares its partners between the
+    /// holds of an [`InitHold`](super::InitHold).
     pub(crate) fn set_lock_partners(
         &self,
         record: impl AsRef<[u8]>,
@@ -2557,23 +2581,31 @@ impl PvDatabase {
             .map(|name| self.resolve_alias(&name).unwrap_or(name))
             .filter(|name| *name != canonical)
             .collect();
-        let edit = self.inner.record_locks.lock().built.then(|| LockSetEdit {
-            db: self,
-            record: canonical.clone(),
-            scope: RelinkScope::Partners,
-        });
-        #[cfg(debug_assertions)]
-        assert!(
-            edit.is_none() || SETS_HELD.with(std::cell::Cell::get) == 0,
-            "lock partners declared under a hold"
-        );
-        self.inner
+        let before = self
+            .inner
             .record_locks
             .partners
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(canonical, partners);
-        drop(edit);
+            .insert(canonical.clone(), partners.clone())
+            .unwrap_or_default();
+        if !self.lock_sets_built() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        assert!(
+            SETS_HELD.with(std::cell::Cell::get) == 0,
+            "lock partners declared under a hold"
+        );
+        if before.iter().any(|name| !partners.contains(name)) {
+            self.relink_lock_sets(&canonical, &RelinkScope::PartnerDropped);
+            return;
+        }
+        // One declared before too: another thread's declaration of it may
+        // still be waiting for the sets.
+        for partner in &partners {
+            self.join_lock_sets(&canonical, partner);
+        }
     }
 
     /// C's `lockSetsActive` and `lockSetsFree` as `dblsr("*", n)` and
@@ -2636,7 +2668,7 @@ impl PvDatabase {
         if !self.is_dbf_link_field(&canonical, field) {
             return None;
         }
-        if !self.inner.record_locks.lock().built {
+        if !self.inner.record_locks.lock().built() {
             return None;
         }
         let old_target = self.db_link_of(&canonical, field);
@@ -2658,7 +2690,7 @@ impl PvDatabase {
         record: &RecordName,
         fields: Vec<&'static str>,
     ) -> Option<LockSetEdit<'a>> {
-        self.inner.record_locks.lock().built.then(|| LockSetEdit {
+        self.inner.record_locks.lock().built().then(|| LockSetEdit {
             db: self,
             record: record.clone(),
             scope: RelinkScope::Post(fields),
@@ -2672,9 +2704,8 @@ impl PvDatabase {
     /// After `iocInit` that is every set, in id order, with L46 under them: a
     /// link in any set may name `name`, and a thread that followed it to a
     /// record not yet in its set would take a second set out of id order.
-    /// Before `iocInit` no set spans a link and names are still minted theirs
-    /// on demand, so only the set `name` is behind is held, and for a new
-    /// record the one it will be behind.
+    /// Before `iocInit` that is the one set there is, or where none is owed
+    /// the set `name` is behind.
     ///
     /// The caller holds no set after `iocInit`.
     pub(super) fn hold_membership(
@@ -2683,25 +2714,21 @@ impl PvDatabase {
         change: Membership,
         site: &'static str,
     ) -> MembershipHold<'_> {
-        if change == Membership::Leaves {
-            self.ensure_set(name);
-        }
         loop {
             let (built, revision, cell, region) = {
                 let mut registry = self.inner.record_locks.lock();
-                let built = registry.built;
-                let cell = if built && change == Membership::Joins {
+                let cell = if change == Membership::Joins {
                     Some(registry.lock_record_of(name))
                 } else {
                     registry.of_record.get(name).cloned()
                 };
-                let region = match &cell {
-                    _ if built => registry.every_set(),
-                    Some(cell) => vec![cell.set()],
-                    None if change == Membership::Joins => vec![bootstrap_set()],
-                    None => Vec::new(),
+                let mut region = match registry.partition {
+                    Partition::PerRecord => Vec::new(),
+                    Partition::Whole(set) => vec![set],
+                    Partition::Built => registry.every_set(),
                 };
-                (built, registry.revision, cell, region)
+                region.extend(cell.iter().map(|cell| cell.set()));
+                (registry.built(), registry.revision, cell, region)
             };
             #[cfg(debug_assertions)]
             assert!(
@@ -2724,7 +2751,7 @@ impl PvDatabase {
             };
             let current = {
                 let registry = self.inner.record_locks.lock();
-                registry.built == built
+                registry.built() == built
                     && (!built || registry.revision == revision)
                     && hold.holds_name(&registry)
             };
@@ -2741,9 +2768,10 @@ impl PvDatabase {
     /// in and re-partitions every set that component touches
     /// ([`Registry::repartition`]). See the module doc.
     ///
-    /// Private, and reachable only by dropping a [`LockSetEdit`]. A change of
-    /// membership re-partitions from its [`MembershipHold`], which already
-    /// holds every set.
+    /// Private, and reached by dropping a [`LockSetEdit`] or a lock partner;
+    /// one gained is [`Self::join_lock_sets`]'s. A change of membership
+    /// re-partitions from its [`MembershipHold`], which already holds every
+    /// set.
     ///
     /// The sets are the records' data locks, so the region is taken before
     /// it is read and held while it is re-partitioned — C's `dbPutFieldLink`
@@ -2757,11 +2785,6 @@ impl PvDatabase {
     /// every OTHER link of the region inside it; a target found outside is an
     /// invariant already broken, and the loop widens the region to it rather
     /// than move a record it does not hold.
-    ///
-    /// No scope takes the bootstrap set: after `iocInit` no registered record
-    /// is on it ([`PvDatabase::hold_membership`] mints the set before the
-    /// record is published), and a `LinkEdit` relink, entered under the
-    /// seed's set, could not take id 0 in id order anyway.
     ///
     /// Sets are taken first and the registry lock under them, never the
     /// reverse; [`Registry::revision`] proves, under that lock, that the sets
@@ -2820,6 +2843,8 @@ impl PvDatabase {
                     .collect(),
                 _ => Vec::new(),
             };
+            #[cfg(test)]
+            tests::graph_read(self);
             let mut registry = self.inner.record_locks.lock();
             if registry.revision != revision {
                 drop(registry);
@@ -2848,7 +2873,7 @@ impl PvDatabase {
                     new_target.as_deref(),
                     &adjacency,
                 ),
-                RelinkScope::Partners => registry.repartition(record, &adjacency, &region),
+                RelinkScope::PartnerDropped => registry.repartition(record, &adjacency, &region),
                 RelinkScope::Post(_) => {
                     for (field, is_link) in posted {
                         registry.link_removed(record, field);
@@ -2858,6 +2883,48 @@ impl PvDatabase {
                     }
                     registry.repartition(record, &adjacency, &region)
                 }
+            }
+            return;
+        }
+    }
+
+    /// [`Self::relink_lock_sets`] for a lock partner gained. No set can split,
+    /// so like C's `dbLockSetMerge` it reads no link, and the smaller set
+    /// moves: every stream record comes here at its init, and all may end in
+    /// one set.
+    fn join_lock_sets(&self, record: &[u8], partner: &[u8]) {
+        loop {
+            // A record that comes later finds the declaration when its
+            // [`MembershipHold`] settles.
+            if self.get_record_no_resolve(partner).is_none() {
+                return;
+            }
+            let sets = |registry: &Registry| {
+                Some([
+                    registry.real_set_of(record)?,
+                    registry.set_of_registered(partner)?,
+                ])
+            };
+            let Some(pair) = sets(&self.inner.record_locks.lock()) else {
+                return;
+            };
+            // One shared set too: a link put may be splitting it, on a graph
+            // it read before this declaration.
+            let _held = hold_sorted(&pair);
+            let mut registry = self.inner.record_locks.lock();
+            let still = sets(&registry)
+                .is_some_and(|now| now.iter().zip(&pair).all(|(a, b)| std::ptr::eq(*a, *b)));
+            if !still {
+                continue;
+            }
+            if std::ptr::eq(pair[0], pair[1]) {
+                return;
+            }
+            let size = |set: Set| registry.active[&set.id].members.len();
+            if size(pair[0]) < size(pair[1]) {
+                registry.merge(partner, record);
+            } else {
+                registry.merge(record, partner);
             }
             return;
         }
@@ -2886,6 +2953,8 @@ impl PvDatabase {
         names: &[RecordName],
         without: Option<(&[u8], &str)>,
     ) -> Adjacency {
+        #[cfg(test)]
+        tests::LINKS_READ_OF.with(|read| read.set(read.get() + names.len()));
         let mut adjacency: Adjacency = names
             .iter()
             .map(|name| (name.clone(), DbLinks::default()))
@@ -3133,8 +3202,9 @@ enum RelinkScope {
         field: String,
         old_target: Option<RecordName>,
     },
-    /// The seed's lock partners were declared, with no set held.
-    Partners,
+    /// The seed's device declared its lock partners without one it had, with
+    /// no set held.
+    PartnerDropped,
     /// The seed's own post stored these link fields at once, holding what a
     /// put of each would hold. No put of C stores more than one.
     Post(Vec<&'static str>),
@@ -3310,10 +3380,7 @@ impl<'a> InFrame<'a> {
     #[cold]
     #[inline(never)]
     pub(crate) fn run_owed_callbacks(&self) {
-        let set = self.cell.lock_record().set();
-        for job in set.take_callbacks(Some(self.cell)) {
-            job();
-        }
+        run_callbacks_owed_to(self.cell);
     }
 }
 
@@ -3383,7 +3450,7 @@ impl PvDatabase {
         let record = record.as_ref();
         loop {
             let resolved = self.resolve_alias(record);
-            let lr = self.ensure_set(resolved.as_deref().unwrap_or(record));
+            let lr = self.lock_record_of(resolved.as_deref().unwrap_or(record));
             let guard = lr.acquire();
             if self.holds_as_resolved(&[record], &[(resolved, lr.set())]) {
                 return RecordWriteGuard { _guard: guard };
@@ -3402,33 +3469,8 @@ impl PvDatabase {
     /// the records map — that was 0.85 us of a 11.5 us calc cycle, measured
     /// on 2000 records at 10 Hz.
     pub fn lock_instance(&self, rec: &Arc<RecordCell>) -> RecordWriteGuard {
-        let lr = rec.lock_record();
-        let guard = lr.acquire();
-        if guard.on_bootstrap() {
-            return self.lock_instance_off_bootstrap(rec, lr, guard);
-        }
-        RecordWriteGuard { _guard: guard }
-    }
-
-    /// First gate this record has ever been given. C mints the set in
-    /// `dbLockInitRecords` before anything can lock; the port allows a
-    /// database with no `iocInit` at all, so the set is minted on demand
-    /// here — once per record, off every later pass. The name is read and
-    /// the bootstrap hold dropped BEFORE the move: a guard taken through the
-    /// bootstrap set must not outlive the record's stay in it.
-    #[cold]
-    #[inline(never)]
-    fn lock_instance_off_bootstrap(
-        &self,
-        rec: &Arc<RecordCell>,
-        lr: &Arc<LockRecord>,
-        bootstrap: SetGuard,
-    ) -> RecordWriteGuard {
-        let name = rec.read().name.clone();
-        drop(bootstrap);
-        self.ensure_set_for(&name, lr);
         RecordWriteGuard {
-            _guard: lr.acquire(),
+            _guard: rec.lock_record().acquire(),
         }
     }
 
@@ -3503,14 +3545,13 @@ impl PvDatabase {
         }
     }
 
-    /// Each of `records`' alias target, if any, and the set it is behind,
-    /// minted for a name that has none.
+    /// Each of `records`' alias target, if any, and the set it is behind.
     fn resolve_sets(&self, records: &[RecordName]) -> Vec<(Option<RecordName>, Set)> {
         let cells: Vec<(Option<RecordName>, Arc<LockRecord>)> = records
             .iter()
             .map(|record| {
                 let target = self.resolve_alias(record);
-                let cell = self.ensure_set(target.as_ref().unwrap_or(record));
+                let cell = self.lock_record_of(target.as_ref().unwrap_or(record));
                 (target, cell)
             })
             .collect();
@@ -3543,8 +3584,9 @@ impl PvDatabase {
             records.iter().zip(resolved).all(|(record, (target, set))| {
                 let name = target.as_deref().unwrap_or(record.as_ref());
                 registry
-                    .real_set_of(name)
-                    .is_some_and(|now| std::ptr::eq(now, *set))
+                    .of_record
+                    .get(name)
+                    .is_some_and(|lr| std::ptr::eq(lr.set(), *set))
             })
         }
     }
@@ -3694,6 +3736,65 @@ mod tests {
         /// names and reading their sets.
         pub(super) static AFTER_RESOLVE: std::cell::Cell<Option<fn(&PvDatabase)>> =
             const { std::cell::Cell::new(None) };
+        /// Runs once in this thread's next relink or build, between reading
+        /// the link graph and locking the registry to apply it.
+        static GRAPH_READ: std::cell::Cell<Option<Box<dyn FnOnce(&PvDatabase)>>> =
+            const { std::cell::Cell::new(None) };
+        /// The records whose links this thread has read for a relink.
+        pub(super) static LINKS_READ_OF: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn graph_read(db: &PvDatabase) {
+        if let Some(step) = GRAPH_READ.take() {
+            step(db);
+        }
+    }
+
+    /// Declare `partner` as `record`'s on another thread once `apply`, a
+    /// relink or a build, has read the graph. `apply` goes on when that
+    /// thread has declared it or waits for the set `partner` was behind.
+    fn declared_while_applying(
+        db: &PvDatabase,
+        record: &'static str,
+        partner: &'static str,
+        apply: impl FnOnce(),
+    ) {
+        let set = db.lock_record_of(partner.as_bytes()).set();
+        let (tx, declaring) = std::sync::mpsc::channel();
+        GRAPH_READ.set(Some(Box::new(move |db| {
+            let db = db.clone();
+            let thread = std::thread::spawn(move || {
+                db.set_lock_partners(record, [RecordName::from(partner)]);
+            });
+            while !thread.is_finished() && !waited_for(set) {
+                std::thread::yield_now();
+            }
+            tx.send(thread).unwrap();
+        })));
+        apply();
+        declaring.recv().unwrap().join().unwrap();
+    }
+
+    /// A link put's merge of `second`'s set into `first`'s.
+    fn merge(db: &PvDatabase, first: &[u8], second: &[u8]) {
+        let sets = [first, second].map(|name| db.lock_record_of(name).set());
+        let _held = hold_sorted(&sets);
+        db.inner.record_locks.lock().merge(first, second);
+    }
+
+    /// A database that owes an `iocInit`.
+    fn loading() -> PvDatabase {
+        let db = PvDatabase::new();
+        db.begin_load().unwrap();
+        db
+    }
+
+    fn unbuilt(db: &PvDatabase) -> Set {
+        match db.inner.record_locks.lock().partition {
+            Partition::Whole(set) => set,
+            _ => panic!("no iocInit is owed"),
+        }
     }
 
     /// A single-record gate excludes a concurrent same-record locker.
@@ -3833,6 +3934,7 @@ mod tests {
     #[test]
     fn disjoint_epochs_do_not_block_each_other() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         let _g1 = db.lock_records(&["X1".to_string()]);
         // Disjoint set: must acquire immediately without blocking.
         let _g2 = db.lock_records(&["X2".to_string()]);
@@ -3843,12 +3945,19 @@ mod tests {
     #[test]
     fn a_name_reaches_one_set_and_two_unlinked_records_reach_two() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         assert!(
-            std::ptr::eq(db.ensure_set(b"REC:A").set(), db.ensure_set(b"REC:A").set()),
+            std::ptr::eq(
+                db.lock_record_of(b"REC:A").set(),
+                db.lock_record_of(b"REC:A").set()
+            ),
             "the same canonical name must map to the same lock set"
         );
         assert!(
-            !std::ptr::eq(db.ensure_set(b"REC:A").set(), db.ensure_set(b"REC:B").set()),
+            !std::ptr::eq(
+                db.lock_record_of(b"REC:A").set(),
+                db.lock_record_of(b"REC:B").set()
+            ),
             "records no link joins must not share a lock set"
         );
     }
@@ -3859,11 +3968,11 @@ mod tests {
     fn a_many_lock_planned_before_a_merge_holds_the_merged_set() {
         let db = PvDatabase::new();
         db.build_lock_sets();
-        db.ensure_set(b"ML:C");
+        db.lock_record_of(b"ML:C");
         let lock = ManyLock::new(["ML:A", "ML:B"]);
         drop(db.lock_many(&lock));
-        db.merge_sets(b"ML:C", b"ML:A");
-        let merged = db.ensure_set(b"ML:C").set();
+        merge(&db, b"ML:C", b"ML:A");
+        let merged = db.lock_record_of(b"ML:C").set();
 
         let held = db.lock_many(&lock);
         assert!(
@@ -3881,8 +3990,8 @@ mod tests {
     fn a_name_re_pointed_while_a_many_lock_is_planned_is_planned_again() {
         let db = PvDatabase::new();
         db.build_lock_sets();
-        let old = db.ensure_set(b"RP:OLD").set();
-        let new = db.ensure_set(b"RP:NEW").set();
+        let old = db.lock_record_of(b"RP:OLD").set();
+        let new = db.lock_record_of(b"RP:NEW").set();
         db.inner.aliases.write().insert(
             RecordName::from("RP:AL"),
             super::super::AliasNode {
@@ -3922,9 +4031,9 @@ mod tests {
             ready(db.add_record(name, Box::new(AiRecord::new(0.0)))).expect("add_record");
         }
         db.build_lock_sets();
-        let stall = db.ensure_set(b"AW:STALL").set();
-        let target = db.ensure_set(b"AW:Y").set();
-        let stray = db.ensure_set(b"AW:AL").set();
+        let stall = db.lock_record_of(b"AW:STALL").set();
+        let target = db.lock_record_of(b"AW:Y").set();
+        let stray = db.lock_record_of(b"AW:AL").set();
         let lock = ManyLock::new(["AW:AL"]);
         drop(db.lock_many(&lock));
         assert!(stall.id < target.id && stall.id < stray.id);
@@ -3987,7 +4096,7 @@ mod tests {
             db.build_lock_sets();
             assert_eq!(ready(db.remove_record(name)), removed);
 
-            let linking = db.ensure_set(b"NA:A").set();
+            let linking = db.lock_record_of(b"NA:A").set();
             let held = db.lock_record("NA:A");
             std::thread::scope(|s| {
                 let changing = s.spawn(|| make(&db));
@@ -4019,7 +4128,7 @@ mod tests {
         let db = PvDatabase::new();
         add_ao(&db, "NT:A").unwrap();
         db.build_lock_sets();
-        let set = db.ensure_set(b"NT:A").set();
+        let set = db.lock_record_of(b"NT:A").set();
         let held = db.lock_record("NT:A");
         std::thread::scope(|s| {
             let adding = s.spawn(|| add_ao(&db, "NT:B"));
@@ -4043,21 +4152,26 @@ mod tests {
         ready(db.add_pv("NT:B", crate::types::EpicsValue::Long(0))).expect("NT:B is free again");
     }
 
-    /// Boundary: a record added before `iocInit` built the partition, and
-    /// published after, joins the partition.
+    /// Boundary: a record whose add began before `iocInit` built the
+    /// partition, and that is published after, joins the partition.
     #[test]
     fn an_add_that_build_lock_sets_overtakes_joins_the_partition() {
-        let db = PvDatabase::new();
+        let db = loading();
         add_linking(&db, "BO:A", "BO:B");
-        let held = bootstrap_set().acquire();
+        let held = unbuilt(&db).acquire();
         std::thread::scope(|s| {
+            let building = s.spawn(|| db.build_lock_sets());
+            while waiting(unbuilt(&db)) < 1 {
+                assert!(!building.is_finished());
+                std::thread::yield_now();
+            }
             let adding = s.spawn(|| add_ao(&db, "BO:B"));
-            while !waited_for(bootstrap_set()) {
+            while waiting(unbuilt(&db)) < 2 {
                 assert!(!adding.is_finished());
                 std::thread::yield_now();
             }
-            db.build_lock_sets();
             drop(held);
+            building.join().unwrap();
             adding.join().unwrap().expect("add_record");
         });
         let set = db.inner.record_locks.set_id_of(b"BO:B");
@@ -4079,7 +4193,7 @@ mod tests {
         let link = crate::server::record::parse_output_link_v2("LT:B");
         let held = db.lock_with_link_targets(&"LT:A".into(), std::iter::once(&link));
         for name in ["LT:A", "LT:B"] {
-            let set = db.ensure_set(name.as_bytes()).set();
+            let set = db.lock_record_of(name.as_bytes()).set();
             assert_eq!(set.owner.load(Ordering::Relaxed), thread_key(), "{name}");
         }
         drop(held);
@@ -4181,12 +4295,17 @@ mod tests {
         assert!(!EARLY.load(Ordering::Relaxed), "processed before pass 1");
     }
 
-    /// Whether a thread is waiting to take `set`.
-    fn waited_for(set: Set) -> bool {
+    /// How many threads are waiting to take `set`.
+    fn waiting(set: Set) -> usize {
         WAITS
             .lock()
             .takers()
-            .any(|taker| std::ptr::eq(taker.taking.load(Ordering::Acquire), set))
+            .filter(|taker| std::ptr::eq(taker.taking.load(Ordering::Acquire), set))
+            .count()
+    }
+
+    fn waited_for(set: Set) -> bool {
+        waiting(set) > 0
     }
 
     /// Boundary: `add_alias` re-points a name only under the set the name
@@ -4200,8 +4319,8 @@ mod tests {
         db.build_lock_sets();
         let lock = ManyLock::new(["AH:AL"]);
         let held = db.lock_many(&lock);
-        let stray = db.ensure_set(b"AH:AL").set();
-        let target = db.ensure_set(b"AH:Y").set();
+        let stray = db.lock_record_of(b"AH:AL").set();
+        let target = db.lock_record_of(b"AH:Y").set();
         assert_eq!(stray.owner.load(Ordering::Relaxed), thread_key());
 
         std::thread::scope(|s| {
@@ -4230,6 +4349,7 @@ mod tests {
     #[test]
     fn a_name_given_a_cell_after_its_hold_is_not_aliased_through_it() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         let node = || super::super::AliasNode {
             target: RecordName::from("NC:Y"),
             order: 0,
@@ -4252,7 +4372,11 @@ mod tests {
     #[test]
     fn a_locker_waiting_on_a_re_pointed_name_holds_its_new_target_s_set() {
         fn holds_target(db: &PvDatabase) -> bool {
-            db.ensure_set(b"AQ:Y").set().owner.load(Ordering::Relaxed) == thread_key()
+            db.lock_record_of(b"AQ:Y")
+                .set()
+                .owner
+                .load(Ordering::Relaxed)
+                == thread_key()
         }
         let lockers: [(&str, fn(&PvDatabase) -> bool); 3] = [
             ("lock_record", |db| {
@@ -4271,7 +4395,7 @@ mod tests {
         for (locker, locks) in lockers {
             let db = PvDatabase::new();
             db.build_lock_sets();
-            let stray = db.ensure_set(b"AQ:AL").set();
+            let stray = db.lock_record_of(b"AQ:AL").set();
             let holding = db.lock_record("AQ:AL");
             std::thread::scope(|s| {
                 let waiting = s.spawn(|| locks(&db));
@@ -4305,7 +4429,7 @@ mod tests {
         let mut ours = Vec::new();
         for db in [&first, &second] {
             db.build_lock_sets();
-            ours.push(db.ensure_set(b"TD:A").set());
+            ours.push(db.lock_record_of(b"TD:A").set());
         }
         assert_eq!(
             first.inner.record_locks.built_revision(),
@@ -4383,6 +4507,7 @@ mod tests {
     #[test]
     fn every_set_reports_the_row_of_its_own_mutex() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         for name in ["MS:1", "MS:2", "MS:3"] {
             drop(db.lock_record(name));
         }
@@ -4412,27 +4537,10 @@ mod tests {
     /// set when it is not.
     #[test]
     fn read_in_rides_the_held_set_and_takes_another() {
-        use crate::server::record::{RecordCell, RecordInstance};
-        use crate::server::records::calc::CalcRecord;
         let db = PvDatabase::new();
-        let cell = |name: &str| {
-            let cell = RecordCell::new(
-                RecordInstance::new(name, CalcRecord::default()),
-                0,
-                false,
-                None,
-            );
-            db.inner
-                .record_locks
-                .lock()
-                .adopt(name.as_bytes(), cell.lock_record());
-            db.ensure_set_for(name.as_bytes(), cell.lock_record());
-            cell
-        };
-        let reader = cell("RI:A");
-        let linked = cell("RI:B");
-        let apart = cell("RI:C");
-        db.merge_sets(b"RI:A", b"RI:B");
+        db.build_lock_sets();
+        let [reader, linked, apart] = ["RI:A", "RI:B", "RI:C"].map(|name| joined_cell(&db, name));
+        merge(&db, b"RI:A", b"RI:B");
 
         let gate = db.lock_instance(&reader);
         let mut held = reader.write_in(gate.set());
@@ -4452,6 +4560,7 @@ mod tests {
     #[test]
     fn the_set_is_released_when_the_guard_drops() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         drop(db.lock_record("RE:SEQ"));
         drop(db.lock_record("RE:SEQ"));
         drop(db.lock_records(&["RE:SEQ".to_string()]));
@@ -4477,7 +4586,6 @@ mod tests {
         let cell = unadopted_cell(name);
         let mut hold = db.hold_membership(name.as_bytes(), Membership::Joins, "a_test");
         assert!(hold.join(&cell));
-        assert!(!cell.lock_record().is_bootstrap());
         assert_eq!(
             cell.lock_record().set().owner.load(Ordering::Relaxed),
             thread_key()
@@ -4506,23 +4614,23 @@ mod tests {
         use crate::server::records::acalcout::AcalcoutRecord;
         use crate::types::EpicsValue;
         let db = PvDatabase::new();
+        db.build_lock_sets();
         let cell = RecordCell::new(
             RecordInstance::new("OW:CALC", AcalcoutRecord::new()),
             0,
             false,
             None,
         );
-        db.inner
-            .record_locks
-            .lock()
-            .adopt(b"OW:CALC", cell.lock_record());
-        db.build_lock_sets();
-        db.ensure_set(b"OW:B");
+        {
+            let mut hold = db.hold_membership(b"OW:CALC", Membership::Joins, "a_test");
+            assert!(hold.join(&cell));
+        }
+        db.lock_record_of(b"OW:B");
         let amem = |cell: &RecordCell| cell.read().record.get_field("AMEM");
 
         let busy = cell.write();
         assert_eq!(cell.resolve_addr("AA"), Some(1));
-        db.merge_sets(b"OW:B", b"OW:CALC");
+        merge(&db, b"OW:B", b"OW:CALC");
         drop(busy);
         assert_eq!(
             db.inner.record_locks.set_id_of(b"OW:CALC"),
@@ -4824,19 +4932,462 @@ mod tests {
         assert_eq!(counted(), Some(3), "NUSE array restore");
     }
 
-    /// Boundary `built == false`: a record adopted before `iocInit` waits on
-    /// the bootstrap set, as C's null `lset` does until `dbLockInitRecords`.
+    /// Boundary: while `iocInit` is owed every record of a database, a name
+    /// that is none, and a record that has been locked, are behind its one
+    /// set, which is no other database's and to a report no set.
     #[test]
-    fn adopt_before_build_leaves_the_record_on_the_bootstrap_set() {
+    fn before_the_build_a_database_has_one_set_of_its_own() {
+        let [db, other] = [(); 2].map(|_| loading());
+        let set = unbuilt(&db);
+        for name in ["AD:A", "AD:B"] {
+            add_ao(&db, name).unwrap();
+            let cell = db.get_record(name).unwrap();
+            drop(db.lock_instance(&cell));
+            drop(db.lock_record(name));
+            assert!(std::ptr::eq(cell.lock_record().set(), set));
+            assert_eq!(db.inner.record_locks.set_id_of(name.as_bytes()), None);
+        }
+        drop(db.lock_record("AD:NONE"));
+        assert!(std::ptr::eq(db.lock_record_of(b"AD:NONE").set(), set));
+        assert!(!std::ptr::eq(unbuilt(&other), set));
+        assert_eq!(db.lock_set_report().active.len(), 0);
+
+        db.build_lock_sets();
+        for name in ["AD:A", "AD:B"] {
+            let cell = db.get_record(name).unwrap();
+            assert_eq!(
+                db.inner.record_locks.set_id_of(name.as_bytes()),
+                Some(cell.lock_record().set().id)
+            );
+        }
+        assert!(!set.is_locked());
+    }
+
+    /// Boundary: a thread that holds one end of a DB link when `iocInit`
+    /// builds the sets reaches the other end, and then a target it did not
+    /// hold while the build waits for it; both ends are behind one set after.
+    #[test]
+    fn a_thread_processing_a_link_pair_does_not_wedge_the_build() {
+        let db = loading();
+        add_ao(&db, "PB:A").unwrap();
+        add_linking(&db, "PB:B", "PB:A");
+        // The target first, so that it is first in the order of set ids.
+        drop(db.lock_record("PB:A"));
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let processing = {
+            let db = db.clone();
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                let target = db.get_record("PB:A").unwrap();
+                let mut from = db.lock_record("PB:B");
+                held_tx.send(()).unwrap();
+                loop {
+                    while !waited_for(from.set().set) {
+                        std::thread::yield_now();
+                    }
+                    // By the build, unless this thread's hold is on it too.
+                    if target.lock_record().set().is_locked() {
+                        break;
+                    }
+                    drop(from);
+                    from = db.lock_record("PB:B");
+                }
+                drop(db.lock_record("PB:A"));
+                drop(from);
+                done_tx.send(()).unwrap();
+            })
+        };
+        held.recv().unwrap();
+        let building = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                db.build_lock_sets();
+                done_tx.send(()).unwrap();
+            })
+        };
+        for _ in 0..2 {
+            done.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the build wedged against a thread inside a record");
+        }
+        processing.join().unwrap();
+        building.join().unwrap();
+        assert_eq!(
+            db.inner.record_locks.set_id_of(b"PB:A"),
+            db.inner.record_locks.set_id_of(b"PB:B")
+        );
+    }
+
+    /// Boundary: where no `iocInit` is owed, a record that blocks holds up no
+    /// other: they are locked, written, added, and taken out of the names.
+    #[test]
+    fn a_blocked_record_holds_up_no_other_where_no_ioc_init_is_owed() {
+        use crate::types::EpicsValue;
+
         let db = PvDatabase::new();
-        let cell = adopted_cell(&db, "AD:PRE");
-        assert!(cell.lock_record().is_bootstrap());
-        assert_eq!(db.inner.record_locks.set_id_of(b"AD:PRE"), None);
+        for name in ["PR:N", "PR:M", "PR:K"] {
+            add_ao(&db, name).unwrap();
+        }
+        let blocked = db.lock_record("PR:N");
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let others = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                drop(db.lock_records(["PR:M", "PR:K", "PR:NONE"]));
+                ready(db.put_record_field_from_ca("PR:M", "VAL", EpicsValue::Double(3.0))).unwrap();
+                add_ao(&db, "PR:NEW").unwrap();
+                done_tx.send(()).unwrap();
+                ready(db.remove_record("PR:M"))
+            })
+        };
+        done.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("a record waited for one it has nothing to do with");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while db.get_record("PR:M").is_some() {
+            assert!(std::time::Instant::now() < deadline, "PR:M is still there");
+            std::thread::yield_now();
+        }
+        drop(blocked);
+        assert!(others.join().unwrap());
+        assert_eq!(db.lock_set_report().active.len(), 0);
+    }
+
+    /// Boundary: a load, or `iocInit` itself, that finds records with sets of
+    /// their own waits for one inside of which a thread is, while that thread
+    /// goes on to a link's target.
+    #[test]
+    fn records_with_their_own_sets_are_gathered_one_at_a_time() {
+        let gathers: [fn(&PvDatabase); 2] =
+            [|db| db.begin_load().unwrap(), |db| db.build_lock_sets()];
+        for gather in gathers {
+            let db = PvDatabase::new();
+            add_ao(&db, "GA:A").unwrap();
+            add_linking(&db, "GA:B", "GA:A");
+            let from = db.lock_record("GA:B");
+            let own = from.set().set;
+            std::thread::scope(|s| {
+                let gathering = s.spawn(|| gather(&db));
+                while !waited_for(own) {
+                    assert!(!gathering.is_finished());
+                    std::thread::yield_now();
+                }
+                drop(db.lock_record("GA:A"));
+                s.spawn(|| add_ao(&db, "GA:C").unwrap()).join().unwrap();
+                drop(from);
+                gathering.join().unwrap();
+            });
+            assert!(!own.is_locked());
+            let set = |name: &str| db.lock_record_of(name.as_bytes()).set().id;
+            assert_eq!(set("GA:A"), set("GA:B"));
+            db.build_lock_sets();
+            assert_eq!(set("GA:A"), set("GA:B"));
+            assert_ne!(set("GA:A"), set("GA:C"));
+            assert_eq!(db.lock_set_report().active.len(), 2);
+        }
+    }
+
+    /// Boundary: a thread that waited for a record while the sets were built
+    /// is in the set the record is behind now, and in no other.
+    #[test]
+    fn a_locker_the_build_overtakes_holds_the_record_s_new_set() {
+        let db = loading();
+        add_ao(&db, "WB:A").unwrap();
+        let old = unbuilt(&db);
+        let lockers: [fn(&PvDatabase); 3] = [
+            |db| {
+                let held = db.lock_record("WB:A");
+                assert!(held.set().holds(&db.lock_record_of(b"WB:A")));
+            },
+            |db| {
+                let cell = db.get_record("WB:A").unwrap();
+                let held = db.lock_instance(&cell);
+                assert!(held.set().holds(cell.lock_record()));
+            },
+            |db| drop(db.lock_records(["WB:A", "WB:NONE"])),
+        ];
+        std::thread::scope(|s| {
+            let held = old.acquire();
+            let building = s.spawn(|| db.build_lock_sets());
+            while waiting(old) < 1 {
+                std::thread::yield_now();
+            }
+            let waiters = lockers.map(|locks| {
+                let db = &db;
+                s.spawn(move || locks(db))
+            });
+            while waiting(old) < 1 + waiters.len() {
+                std::thread::yield_now();
+            }
+            drop(held);
+            building.join().unwrap();
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+        });
+        assert!(!old.is_locked());
+        assert_eq!(old.many_holds.load(Ordering::Relaxed), 0);
+    }
+
+    /// Boundary: a declaration after the build that gains a partner, repeats
+    /// the list, names no record yet and drops one, against the partition a
+    /// build finds for the same declarations.
+    #[test]
+    fn partners_declared_after_the_build_are_those_a_build_would_join() {
+        let db = loading();
+        add_linking(&db, "DP:HEAD", "DP:TAIL");
+        for name in ["DP:TAIL", "DP:S", "DP:U"] {
+            add_ao(&db, name).unwrap();
+        }
+        db.build_lock_sets();
+        let locks = &db.inner.record_locks;
+        let id = |name: &str| locks.set_id_of(name.as_bytes());
+        let declare = |names: &[&str]| {
+            db.set_lock_partners("DP:S", names.iter().map(|name| RecordName::from(*name)))
+        };
+        let head = id("DP:HEAD");
+        let links_read = LINKS_READ_OF.get();
+
+        declare(&["DP:TAIL"]);
+        assert_eq!(id("DP:S"), head, "the smaller set moves");
+        assert_eq!(id("DP:HEAD"), head);
+        assert_ne!(id("DP:U"), head);
+
+        let revision = locks.built_revision();
+        declare(&["DP:TAIL"]);
+        declare(&["DP:TAIL", "DP:HEAD"]);
+        declare(&["DP:TAIL", "DP:HEAD", "DP:LATE"]);
+        assert_eq!(locks.built_revision(), revision, "nothing moved");
+        assert_eq!(LINKS_READ_OF.get(), links_read, "no set can split");
+        assert_eq!(id("DP:LATE"), None);
+        add_ao(&db, "DP:LATE").unwrap();
+        assert_eq!(id("DP:LATE"), id("DP:S"));
+
+        declare(&["DP:U"]);
+        assert_eq!(id("DP:U"), id("DP:S"));
+        assert_eq!(id("DP:TAIL"), id("DP:HEAD"));
+        assert_ne!(id("DP:HEAD"), id("DP:S"));
+        assert_ne!(id("DP:LATE"), id("DP:S"));
+    }
+
+    /// Boundary: a partner's set that moves while a declaration waits for it.
+    #[test]
+    fn a_partner_whose_set_moves_during_the_wait_is_joined_where_it_went() {
+        let db = loading();
+        for name in ["MP:A", "MP:B", "MP:C1", "MP:C2"] {
+            add_ao(&db, name).unwrap();
+        }
+        db.build_lock_sets();
+        db.set_lock_partners("MP:C1", [RecordName::from("MP:C2")]);
+        let set = |name: &str| db.lock_record_of(name.as_bytes()).set();
+        let old = set("MP:B");
+        std::thread::scope(|s| {
+            let held = [set("MP:C1"), old].map(|set| set.acquire());
+            let declaring = s.spawn(|| db.set_lock_partners("MP:A", [RecordName::from("MP:B")]));
+            while waiting(old) < 1 {
+                std::thread::yield_now();
+            }
+            db.inner.record_locks.lock().merge(b"MP:C1", b"MP:B");
+            drop(held);
+            declaring.join().unwrap();
+        });
+        assert!(std::ptr::eq(set("MP:A"), set("MP:C1")));
+        assert!(std::ptr::eq(set("MP:B"), set("MP:C1")));
+        assert!(!old.is_locked());
+    }
+
+    /// Boundary: a link put that splits two records' set has read the graph
+    /// when one declares the other its partner.
+    #[test]
+    fn a_partner_declared_while_a_link_put_splits_its_set_is_joined() {
+        use crate::types::EpicsValue;
+
+        let db = loading();
+        add_ao(&db, "SP:P").unwrap();
+        add_linking(&db, "SP:S", "SP:P");
+        db.build_lock_sets();
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert_eq!(id("SP:S"), id("SP:P"));
+        declared_while_applying(&db, "SP:S", "SP:P", || {
+            let none = EpicsValue::String("".into());
+            ready(db.put_record_field_from_ca("SP:S", "FLNK", none)).unwrap();
+        });
+        assert_eq!(id("SP:S"), id("SP:P"));
+    }
+
+    /// Boundary: the build has read the graph when a partner is declared.
+    #[test]
+    fn a_partner_declared_during_the_build_is_joined() {
+        let db = loading();
+        for name in ["BD:S", "BD:P"] {
+            add_ao(&db, name).unwrap();
+        }
+        declared_while_applying(&db, "BD:S", "BD:P", || db.build_lock_sets());
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert!(id("BD:S").is_some());
+        assert_eq!(id("BD:S"), id("BD:P"));
+        assert_eq!(db.lock_set_report().active.len(), 1);
+    }
+
+    /// Boundary: a second declaration of a partner the first still waits for.
+    #[test]
+    fn a_partner_declared_twice_is_joined_when_the_second_returns() {
+        let db = loading();
+        for name in ["TD:S", "TD:P"] {
+            add_ao(&db, name).unwrap();
+        }
+        db.build_lock_sets();
+        let set = |name: &str| db.lock_record_of(name.as_bytes()).set();
+        let sets = [set("TD:S"), set("TD:P")];
+        let waiting = || sets.iter().map(|set| waiting(set)).sum::<usize>();
+        std::thread::scope(|s| {
+            let held = sets[1].acquire();
+            let declare = || db.set_lock_partners("TD:S", [RecordName::from("TD:P")]);
+            let first = s.spawn(declare);
+            while waiting() < 1 {
+                std::thread::yield_now();
+            }
+            let second = s.spawn(declare);
+            while waiting() < 2 && !second.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(!second.is_finished(), "answered before the sets are one");
+            drop(held);
+            for declaring in [first, second] {
+                declaring.join().unwrap();
+            }
+        });
+        assert!(std::ptr::eq(set("TD:S"), set("TD:P")));
+    }
+
+    /// Boundary: a link put and a value put that come while the build is at
+    /// work wait for it, and then work on the partition it published.
+    #[test]
+    fn puts_during_the_build_wait_and_find_the_final_partition() {
+        use crate::types::EpicsValue;
+
+        let db = loading();
+        for name in ["BP:B", "BP:C", "BP:D"] {
+            add_ao(&db, name).unwrap();
+        }
+        add_linking(&db, "BP:A", "BP:B");
+        let old = unbuilt(&db);
+        std::thread::scope(|s| {
+            // The build reads the partners inside its hold.
+            let at_work = db.inner.record_locks.partners.lock().unwrap();
+            let building = s.spawn(|| db.build_lock_sets());
+            while !old.is_locked() {
+                std::thread::yield_now();
+            }
+            let puts = [
+                ("BP:A", "FLNK", EpicsValue::String("BP:C".into())),
+                ("BP:D", "VAL", EpicsValue::Double(3.0)),
+            ]
+            .map(|(record, field, value)| {
+                let db = &db;
+                s.spawn(move || {
+                    ready(db.put_record_field_from_ca(record, field, value)).unwrap();
+                })
+            });
+            while waiting(old) < puts.len() {
+                std::thread::yield_now();
+            }
+            assert!(!building.is_finished());
+            drop(at_work);
+            building.join().unwrap();
+            for put in puts {
+                put.join().unwrap();
+            }
+        });
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert!(id("BP:A").is_some());
+        assert_eq!(id("BP:A"), id("BP:C"));
+        assert_ne!(id("BP:A"), id("BP:B"));
+        assert_eq!(db.get_pv("BP:D.VAL").unwrap(), EpicsValue::Double(3.0));
+        assert!(!old.is_locked());
+    }
+
+    /// The run-time half: links put across two chains from both ends, and cut
+    /// again, wedge neither each other nor the threads processing the chains.
+    #[test]
+    fn links_put_across_two_processing_chains_wedge_nothing() {
+        use crate::types::EpicsValue;
+
+        const ROUNDS: usize = 200;
+        let db = PvDatabase::new();
+        for chain in ["RC0", "RC1"] {
+            add_ao(&db, &format!("{chain}:TAIL")).unwrap();
+            add_linking(&db, &format!("{chain}:HEAD"), &format!("{chain}:TAIL"));
+        }
+        db.build_lock_sets();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        for (own, other) in [("RC0", "RC1"), ("RC1", "RC0")] {
+            let (tail, head) = (format!("{own}:TAIL"), format!("{own}:HEAD"));
+            let across = format!("{other}:HEAD");
+            let put_across = {
+                let (db, done_tx) = (db.clone(), done_tx.clone());
+                move || {
+                    for _ in 0..ROUNDS {
+                        for link in [across.as_str(), ""] {
+                            let link = EpicsValue::String(link.into());
+                            ready(db.put_record_field_from_ca(&tail, "FLNK", link)).unwrap();
+                        }
+                    }
+                    done_tx.send(()).unwrap();
+                }
+            };
+            let process = {
+                let (db, done_tx) = (db.clone(), done_tx.clone());
+                move || {
+                    for _ in 0..ROUNDS {
+                        let one = EpicsValue::Double(1.0);
+                        ready(db.put_record_field_from_ca(&head, "PROC", one)).unwrap();
+                    }
+                    done_tx.send(()).unwrap();
+                }
+            };
+            std::thread::spawn(put_across);
+            std::thread::spawn(process);
+        }
+        for _ in 0..4 {
+            done.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("a link put wedged against a processing chain");
+        }
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert_eq!(id("RC0:HEAD"), id("RC0:TAIL"));
+        assert_eq!(id("RC1:HEAD"), id("RC1:TAIL"));
+        assert_ne!(id("RC0:HEAD"), id("RC1:HEAD"));
+    }
+
+    /// Boundary: a record held in one database holds up neither the build of
+    /// another in the same process nor a record of it, before and after.
+    #[test]
+    fn a_held_record_holds_up_no_other_database() {
+        let [held_db, db] = [(); 2].map(|_| loading());
+        for db in [&held_db, &db] {
+            add_ao(db, "TD:B").unwrap();
+            add_linking(db, "TD:A", "TD:B");
+        }
+        let _held = held_db.lock_record("TD:A");
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let other = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                drop(db.lock_record("TD:A"));
+                db.build_lock_sets();
+                drop(db.lock_record("TD:A"));
+                done_tx.send(()).unwrap();
+            })
+        };
+        done.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("one database waited for a record of the other");
+        other.join().unwrap();
+        let id = |db: &PvDatabase, name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert_eq!(id(&held_db, "TD:A"), None);
+        assert_eq!(id(&db, "TD:A"), id(&db, "TD:B"));
     }
 
     /// Boundary `built == true`: a record that joins after `iocInit` has a
-    /// real set, held, when it is published, so no relink has to reach for
-    /// the bootstrap set on its behalf.
+    /// real set, held, when it is published.
     #[test]
     fn a_record_that_joins_after_build_has_a_set_of_its_own() {
         let db = PvDatabase::new();
@@ -4848,19 +5399,6 @@ mod tests {
         );
     }
 
-    /// A cell adopted before `build_lock_sets` but absent from the records
-    /// map it reads its names from is still minted by `init_sets`: `built`
-    /// promises no registered record is on the bootstrap set.
-    #[test]
-    fn build_lock_sets_mints_every_adopted_cell() {
-        let db = PvDatabase::new();
-        let cell = adopted_cell(&db, "AD:STRAGGLER");
-        assert!(cell.lock_record().is_bootstrap());
-        db.build_lock_sets();
-        assert!(!cell.lock_record().is_bootstrap());
-        assert!(db.inner.record_locks.set_id_of(b"AD:STRAGGLER").is_some());
-    }
-
     /// Boundary: a fresh set taken under a records-map read guard is the
     /// reader `remove_record` can be waiting on while it holds that
     /// set. Debug builds fail on the offending thread.
@@ -4869,6 +5407,7 @@ mod tests {
     #[should_panic(expected = "read guard on the records map")]
     fn a_fresh_set_under_the_map_read_guard_is_refused() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         let _map = db.inner.records.read();
         let _g = db.lock_record("MR:FRESH");
     }
@@ -4879,6 +5418,7 @@ mod tests {
     #[should_panic(expected = "read guard on the records map")]
     fn a_fresh_set_under_the_alias_read_guard_is_refused() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         let _map = db.inner.aliases.read();
         let _g = db.lock_record("MR:ALIAS");
     }
@@ -4890,6 +5430,7 @@ mod tests {
     #[test]
     fn re_entry_under_the_map_read_guard_and_a_fresh_set_after_it_are_fine() {
         let db = PvDatabase::new();
+        db.build_lock_sets();
         let _held = db.lock_record("MR:HELD");
         {
             let _map = db.inner.records.read();
@@ -4898,22 +5439,19 @@ mod tests {
         drop(db.lock_record("MR:OTHER"));
     }
 
-    /// The sets a [`MembershipHold`] takes never include the bootstrap set,
-    /// so no relink can invert id order against a `LinkEdit` relink that
-    /// enters already holding a seed's set.
+    /// The sets a [`MembershipHold`] takes after the build never include
+    /// [`Partition::Whole`]'s, which no record is behind.
     #[test]
-    fn every_set_after_build_excludes_the_bootstrap_set() {
-        let db = PvDatabase::new();
-        adopted_cell(&db, "AD:ES1");
+    fn every_set_after_build_excludes_the_unbuilt_set() {
+        let db = loading();
+        let unbuilt = unbuilt(&db);
+        add_ao(&db, "AD:ES1").unwrap();
         db.build_lock_sets();
         joined_cell(&db, "AD:ES2");
         let registry = db.inner.record_locks.lock();
         let sets = registry.every_set();
         assert_eq!(sets.len(), 2);
-        assert!(
-            sets.iter().all(|set| !std::ptr::eq(*set, bootstrap_set())),
-            "every_set() must not hand a relink the bootstrap set"
-        );
+        assert!(sets.iter().all(|set| !std::ptr::eq(*set, unbuilt)));
     }
 
     /// Boundary: the hold that gives the mutex up is the one that takes the
@@ -4950,7 +5488,7 @@ mod tests {
     #[test]
     fn a_many_epoch_counts_its_reference_and_returns_it() {
         let db = PvDatabase::new();
-        let lr = db.ensure_set(b"RE:MANY");
+        let lr = db.lock_record_of(b"RE:MANY");
         let set = lr.set();
         let _plain = db.lock_record("RE:MANY");
         assert_eq!(set.many_holds.load(Ordering::Relaxed), 0);
@@ -4966,8 +5504,9 @@ mod tests {
     #[test]
     fn a_merge_while_a_thread_waits_sends_it_to_the_new_set() {
         let db = PvDatabase::new();
-        let a = db.ensure_set(b"MG:A");
-        db.ensure_set(b"MG:B");
+        db.build_lock_sets();
+        let a = db.lock_record_of(b"MG:A");
+        db.lock_record_of(b"MG:B");
         let held = db.lock_record("MG:A");
 
         let db2 = db.clone();
@@ -4981,7 +5520,7 @@ mod tests {
             )
         });
         std::thread::sleep(SETTLE);
-        db.merge_sets(b"MG:A", b"MG:B");
+        merge(&db, b"MG:A", b"MG:B");
         drop(held);
         let (holds, id, registry_id) = h.join().unwrap();
         assert!(holds, "the guard holds the set the record is behind");
@@ -5001,8 +5540,9 @@ mod tests {
     #[test]
     fn a_many_epoch_waiting_on_a_set_a_merge_empties_lets_it_go() {
         let db = PvDatabase::new();
-        let a = db.ensure_set(b"ME:A").set();
-        db.ensure_set(b"ME:B");
+        db.build_lock_sets();
+        let a = db.lock_record_of(b"ME:A").set();
+        db.lock_record_of(b"ME:B");
         let held = db.lock_record("ME:A");
 
         let (taken_tx, taken_rx) = std::sync::mpsc::channel();
@@ -5015,34 +5555,16 @@ mod tests {
             drop(epoch);
         });
         std::thread::sleep(SETTLE);
-        db.merge_sets(b"ME:B", b"ME:A");
+        merge(&db, b"ME:B", b"ME:A");
         drop(held);
         taken_rx.recv().unwrap();
 
         assert_eq!(a.many_holds.load(Ordering::Relaxed), 0);
-        let fresh = db.ensure_set(b"ME:C").set();
+        let fresh = db.lock_record_of(b"ME:C").set();
         assert!(std::ptr::eq(fresh, a), "the emptied set is re-used");
         assert!(!fresh.is_locked(), "the epoch let the emptied set go");
         done_tx.send(()).unwrap();
         h.join().unwrap();
-    }
-
-    /// Boundary: a first lock on a record still behind the bootstrap set
-    /// (id 0) mints its set, and the guard returned is on that set, not on
-    /// the bootstrap one.
-    #[test]
-    fn locking_an_instance_on_the_bootstrap_set_moves_it_off_first() {
-        if own_process::rerun_with_env::<&str>(&[]) {
-            return;
-        }
-        let db = PvDatabase::new();
-        let cell = adopted_cell(&db, "BS:ONE");
-        assert!(cell.lock_record().is_bootstrap());
-        let guard = db.lock_instance(&cell);
-        assert!(!cell.lock_record().is_bootstrap());
-        assert!(guard._guard.holds(cell.lock_record()));
-        drop(guard);
-        assert!(!bootstrap_set().is_locked(), "the bootstrap hold is gone");
     }
 
     /// Boundary: a write under the frame's own set guard touches the borrow
@@ -5078,8 +5600,9 @@ mod tests {
     #[should_panic(expected = "another lock set")]
     fn a_hold_under_the_guard_of_another_set_is_refused() {
         let db = PvDatabase::new();
-        let one = adopted_cell(&db, "FR:A");
-        let other = adopted_cell(&db, "FR:B");
+        db.build_lock_sets();
+        let one = joined_cell(&db, "FR:A");
+        let other = joined_cell(&db, "FR:B");
         let gate = db.lock_instance(&other);
         let _held = one.write_in(gate.set());
     }
@@ -5228,7 +5751,7 @@ mod tests {
                 while !waited_for(split) {
                     std::thread::yield_now();
                 }
-                db.merge_sets(b"KP:C", b"KP:B");
+                merge(&db, b"KP:C", b"KP:B");
             }));
             held.recv().unwrap();
         });
@@ -5444,6 +5967,52 @@ mod tests {
         assert!(!set.is_locked());
         assert_eq!(set.owner.load(Ordering::Relaxed), 0);
         assert_eq!(set.depth.load(Ordering::Relaxed), 0);
+    }
+
+    /// Boundary: a landing unwinds out of a fresh hold. The set is given up,
+    /// and what the other records of the set are owed waits for the next hold.
+    #[test]
+    fn a_panic_inside_a_landing_leaves_the_other_records_owed() {
+        use crate::error::CaResult;
+        use crate::server::device_support::{DevicePost, DeviceSupport};
+        use crate::server::record::{CommonFields, Record};
+        struct Lands(Arc<AtomicUsize>, bool);
+        impl DeviceSupport for Lands {
+            fn write(&mut self, _: &mut dyn Record) -> CaResult<()> {
+                Ok(())
+            }
+            fn dtyp(&self) -> &str {
+                "Lands"
+            }
+            fn land_callback(
+                &mut self,
+                _: &mut dyn Record,
+                _: &mut CommonFields,
+            ) -> Option<DevicePost> {
+                assert!(!self.1, "landing unwound");
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+        let db = PvDatabase::new();
+        let (bad, good) = (adopted_cell(&db, "OL:BAD"), adopted_cell(&db, "OL:GOOD"));
+        db.build_lock_sets();
+        merge(&db, b"OL:BAD", b"OL:GOOD");
+        let landed = Arc::new(AtomicUsize::new(0));
+        for (cell, panics) in [(&bad, true), (&good, false)] {
+            cell.write().device = crate::server::device_support::DeviceSlot::Here(Box::new(Lands(
+                landed.clone(),
+                panics,
+            )));
+        }
+        owe_fresh_hold(&bad);
+        owe_fresh_hold(&good);
+        let hold = || drop(db.lock_instance(&good));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold)).is_err());
+        assert!(!good.lock_record().set().is_locked());
+        assert_eq!(landed.load(Ordering::Relaxed), 0);
+        hold();
+        assert_eq!(landed.load(Ordering::Relaxed), 1);
     }
 
     /// Boundary: the same unwind out of the park's release. The set is

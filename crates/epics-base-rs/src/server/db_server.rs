@@ -162,7 +162,7 @@ fn ignored_by_env(name: &str) -> bool {
 
 /// C `dbRegisterServer` (`dbServer.c:30-72`). Returns whether the layer was
 /// accepted. One that `EPICS_IOC_IGNORE_SERVERS` names is, as in C (it
-/// returns 0); [`db_init_servers`] drops it.
+/// returns 0); `db_init_servers` drops it.
 ///
 /// Refuses outside the `registering` phase, on a name containing a space, and
 /// on a duplicate name — each with C's own diagnostic.

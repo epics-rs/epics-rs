@@ -42,6 +42,32 @@ const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(10);
 /// attempt (asynManager.c:3312).
 const DEFAULT_SECONDS_BETWEEN_PORT_CONNECT: Duration = Duration::from_secs(20);
 
+/// A link's connects and disconnects so far, odd while it is up. A port that
+/// looks late still sees that the link it knew has gone, however soon the next
+/// one came up in its place.
+#[derive(Debug)]
+pub(crate) struct LinkEdges(AtomicU64);
+
+impl LinkEdges {
+    pub(crate) fn new(up: bool) -> Self {
+        Self(AtomicU64::new(up.into()))
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_up(&self) -> bool {
+        self.count() % 2 == 1
+    }
+
+    pub(crate) fn set(&self, up: bool) {
+        if self.is_up() != up {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// One C `dpCommon`'s `connected` / `enabled` / `autoConnect`, as cells only
 /// the port's actor writes.
 ///
@@ -51,7 +77,7 @@ const DEFAULT_SECONDS_BETWEEN_PORT_CONNECT: Duration = Duration::from_secs(20);
 /// to, as C keeps `pdevice`, so those reads wait on no driver call.
 #[derive(Debug, Clone)]
 pub struct DpCells {
-    connected: Arc<AtomicBool>,
+    connected: Arc<LinkEdges>,
     enabled: Arc<AtomicBool>,
     auto_connect: Arc<AtomicBool>,
 }
@@ -59,14 +85,14 @@ pub struct DpCells {
 impl DpCells {
     fn new(connected: bool, enabled: bool, auto_connect: bool) -> Self {
         Self {
-            connected: Arc::new(AtomicBool::new(connected)),
+            connected: Arc::new(LinkEdges::new(connected)),
             enabled: Arc::new(AtomicBool::new(enabled)),
             auto_connect: Arc::new(AtomicBool::new(auto_connect)),
         }
     }
 
     pub fn connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.connected.is_up()
     }
 
     pub fn enabled(&self) -> bool {
@@ -107,7 +133,7 @@ impl DeviceState {
     /// [`PortDriverBase::set_addr_connected`], [`PortDriverBase::set_addr_enabled`]
     /// and [`PortDriverBase::set_auto_connect_addr`].
     pub(crate) fn put_connected(&self, yes: bool) {
-        self.cells.connected.store(yes, Ordering::Release);
+        self.cells.connected.set(yes);
     }
 
     pub(crate) fn put_enabled(&self, yes: bool) {
@@ -416,14 +442,15 @@ pub fn port_get_address(space: AddressSpace, addr: i32) -> Result<i32, i32> {
 use crate::error::{AsynError, AsynResult, AsynStatus, QueueRefusal};
 use crate::exception::{AsynException, ExceptionCallbackGuard, ExceptionEvent, ExceptionManager};
 pub use crate::interfaces::InterfaceMask;
-use crate::interfaces::InterfaceType;
+use crate::interfaces::{InterfaceType, Registered};
 use crate::interpose::{
     EomReason, EosSet, OctetInterpose, OctetInterposeStack, OctetNext, OctetReadResult,
 };
 use crate::interrupt::{InterruptManager, InterruptValue, OctetFanOut};
 use crate::param::{EnumEntry, InterruptReason, ParamList, ParamType, ParamValue, driver_list};
+use crate::request::AnswerHold;
 use crate::trace::TraceManager;
-use crate::user::{AsynUser, ConnectCheck};
+use crate::user::{AsynUser, ConnectCheck, LeavePass};
 
 /// C asyn `queueRequest` priority. In asyn-rs this exists as compatibility
 /// metadata only — there is no actual request queue or priority-based scheduling.
@@ -498,19 +525,15 @@ impl Default for PortFlags {
 /// disconnected" unrepresentable rather than merely unlikely.
 #[derive(Debug, Clone)]
 enum Connection {
-    Own(Arc<AtomicBool>),
-    Shared(Arc<AtomicBool>),
+    Own(Arc<LinkEdges>),
+    Shared(Arc<LinkEdges>),
 }
 
 impl Connection {
-    fn cell(&self) -> &Arc<AtomicBool> {
+    fn cell(&self) -> &Arc<LinkEdges> {
         match self {
             Connection::Own(cell) | Connection::Shared(cell) => cell,
         }
-    }
-
-    fn get(&self) -> bool {
-        self.cell().load(Ordering::Acquire)
     }
 }
 
@@ -523,7 +546,7 @@ impl Connection {
 pub(crate) struct QueueGate {
     port_name: Arc<str>,
     enabled: Arc<AtomicBool>,
-    connected: Arc<AtomicBool>,
+    connected: Arc<LinkEdges>,
 }
 
 impl QueueGate {
@@ -535,7 +558,7 @@ impl QueueGate {
         Self {
             port_name: "".into(),
             enabled: Arc::new(AtomicBool::new(true)),
-            connected: Arc::new(AtomicBool::new(true)),
+            connected: Arc::new(LinkEdges::new(true)),
         }
     }
 
@@ -550,13 +573,13 @@ impl QueueGate {
 fn gate_check<'a>(
     port_name: &'a str,
     enabled: &AtomicBool,
-    connected: &AtomicBool,
+    connected: &LinkEdges,
     connect: ConnectCheck,
 ) -> Result<(), QueueRefusal<'a>> {
     if !enabled.load(Ordering::Acquire) {
         return Err(QueueRefusal::PortDisabled(port_name));
     }
-    if connect == ConnectCheck::Required && !connected.load(Ordering::Acquire) {
+    if connect == ConnectCheck::Required && !connected.is_up() {
         return Err(QueueRefusal::PortNotConnected(port_name));
     }
     Ok(())
@@ -619,13 +642,29 @@ pub type RuntimeHook = Box<
 /// A step [`PortDriverBase::defer_to_driver`] queued.
 pub(crate) type DeferredStep = Box<dyn FnOnce(&mut dyn PortDriver) + Send + Sync>;
 
+/// The end of the work [`PortDriverBase::leave_port`] left, back on the
+/// driver; its result is the request's.
+pub type LeftFinish = Box<dyn FnOnce(&mut dyn PortDriver) -> AsynResult<()> + Send>;
+
+/// Work [`PortDriverBase::leave_port`] leaves for after the call.
+pub(crate) type LeftWork = Box<dyn FnOnce() -> LeftFinish + Send + Sync>;
+
+/// What a driver call leaves the port actor to do once it returned.
+pub(crate) enum AfterCall {
+    Step(DeferredStep),
+    /// See [`PortDriverBase::hold_answer`].
+    Answer(AnswerHold),
+    /// See [`PortDriverBase::leave_port`].
+    Leave(LeftWork),
+}
+
 pub struct PortDriverBase {
     pub port_name: Arc<str>,
     pub max_addr: usize,
     pub flags: PortFlags,
     /// See [`GetAddress`].
     get_address: GetAddress,
-    interface_mask: InterfaceMask,
+    interfaces: Registered,
     interrupt_mask: InterfaceMask,
     pub params: ParamList,
     pub interrupts: InterruptManager,
@@ -646,11 +685,11 @@ pub struct PortDriverBase {
     /// read and write, forever (R13-50). Such a port shares the owner's cell
     /// instead of copying it, so that state cannot be constructed.
     connected: Connection,
-    /// The last value fanned out to listeners. Memory for the edge detector in
-    /// [`Self::sync_connection_edge`], never an answer to "is the port up?" —
-    /// [`Self::is_connected`] is the only thing that answers that, and it reads
-    /// the truth.
-    last_announced: bool,
+    /// The [`LinkEdges::count`] fanned out to listeners. Memory for the edge
+    /// detector in [`Self::sync_connection_edge`], never an answer to "is the
+    /// port up?" — [`Self::is_connected`] is the only thing that answers that,
+    /// and it reads the truth.
+    announced_edges: u64,
     /// Whether the port is enabled — read it with [`Self::is_enabled`], move it
     /// with [`Self::set_enabled`]. A cell so that [`QueueGate`] reads it.
     enabled: Arc<AtomicBool>,
@@ -756,7 +795,9 @@ pub struct PortDriverBase {
     pub(crate) runtime_hooks: Vec<RuntimeHook>,
     /// Run by the port actor after each driver call; see
     /// [`Self::defer_to_driver`].
-    pub(crate) deferred: Vec<DeferredStep>,
+    pub(crate) deferred: Vec<AfterCall>,
+    /// See [`Self::run_off_port`]; empty for nearly every port.
+    off_port: Vec<usize>,
     /// Port-level anchor for the 2s auto-reconnect throttle — the
     /// monotonic instant of the last connect/disconnect transition or
     /// auto-connect attempt (C `dpCommon.lastConnectDisconnect`). `None`
@@ -923,15 +964,15 @@ impl PortDriverBase {
             max_addr,
             flags,
             get_address: port_get_address,
-            interface_mask,
+            interfaces: Registered::new(interface_mask),
             interrupt_mask,
             params: ParamList::new(max_addr),
             interrupts: InterruptManager::with_masks(interface_mask, interrupt_mask),
             callback_thread: false,
             // C `dpCommonInit` (asynManager.c:523): every port starts down and
             // comes up through its driver's connect, which registration queues.
-            connected: Connection::Own(Arc::new(AtomicBool::new(false))),
-            last_announced: false,
+            connected: Connection::Own(Arc::new(LinkEdges::new(false))),
+            announced_edges: 0,
             enabled: Arc::new(AtomicBool::new(true)),
             auto_connect: Arc::new(AtomicBool::new(true)),
             shared: Arc::default(),
@@ -953,6 +994,7 @@ impl PortDriverBase {
             octet_writer: OctetWriter::ASYN_PORT_DRIVER,
             runtime_hooks: Vec::new(),
             deferred: Vec::new(),
+            off_port: Vec::new(),
             last_connect_disconnect: None,
             connect_retry_at: None,
             seconds_between_port_connect: DEFAULT_SECONDS_BETWEEN_PORT_CONNECT,
@@ -962,7 +1004,11 @@ impl PortDriverBase {
 
     /// The interfaces this port registers (asynPortDriver.cpp:4055-4071).
     pub fn interface_mask(&self) -> InterfaceMask {
-        self.interface_mask
+        self.interfaces.mask()
+    }
+
+    pub(crate) fn registered_interfaces(&self) -> Registered {
+        self.interfaces.clone()
     }
 
     /// The interfaces that can generate interrupts (asynPortDriver.cpp:4074-4086).
@@ -977,7 +1023,7 @@ impl PortDriverBase {
         gate: Arc<epics_libcom_rs::runtime::interrupt_accept::InterruptGate>,
     ) {
         self.interrupts =
-            InterruptManager::owned_by(gate, self.interface_mask, self.interrupt_mask);
+            InterruptManager::owned_by(gate, self.interface_mask(), self.interrupt_mask);
     }
 
     /// The EOS entry the given `asynUser` addr selects — see [`eos_device_key`].
@@ -1066,7 +1112,13 @@ impl PortDriverBase {
 
     /// Query whether the port is connected — the truth, wherever it lives.
     pub fn is_connected(&self) -> bool {
-        self.connected.get()
+        self.connected.cell().is_up()
+    }
+
+    /// The [`LinkEdges::count`] of the link whose traffic this port may hold:
+    /// what its listeners and its interpose stack last heard of.
+    pub(crate) fn announced_edges(&self) -> u64 {
+        self.announced_edges
     }
 
     /// The port's initial connection state, set while it is being constructed and
@@ -1079,8 +1131,8 @@ impl PortDriverBase {
     /// than a silent overwrite of the owner's truth.
     pub fn init_connected(&mut self, connected: bool) {
         if let Connection::Own(c) = &self.connected {
-            c.store(connected, Ordering::Release);
-            self.last_announced = connected;
+            c.set(connected);
+            self.announced_edges = c.count();
         }
     }
 
@@ -1088,8 +1140,8 @@ impl PortDriverBase {
     /// cell the port's truth from now on — see [`Connection::Shared`]. Called at
     /// construction by a port that serves someone else's link (the IP-server
     /// child port and its `ClientSlot`).
-    pub(crate) fn share_connection(&mut self, cell: Arc<AtomicBool>) {
-        self.last_announced = cell.load(Ordering::Acquire);
+    pub(crate) fn share_connection(&mut self, cell: Arc<LinkEdges>) {
+        self.announced_edges = cell.count();
         self.connected = Connection::Shared(cell);
     }
 
@@ -1450,7 +1502,7 @@ impl PortDriverBase {
     /// happened); `false` if the call was a no-op.
     pub fn set_connected(&mut self, connected: bool) -> bool {
         if let Connection::Own(c) = &self.connected {
-            c.store(connected, Ordering::Release);
+            c.set(connected);
         }
         self.sync_connection_edge()
     }
@@ -1469,11 +1521,16 @@ impl PortDriverBase {
     ///
     /// Returns `true` if an edge was published.
     pub fn sync_connection_edge(&mut self) -> bool {
-        let connected = self.connected.get();
-        if self.last_announced == connected {
-            return false;
+        let edges = self.connected.cell().count();
+        let moved = self.announced_edges != edges;
+        while self.announced_edges != edges {
+            self.announced_edges += 1;
+            self.publish_connection_edge(self.announced_edges % 2 == 1);
         }
-        self.last_announced = connected;
+        moved
+    }
+
+    fn publish_connection_edge(&mut self, connected: bool) {
         if !connected {
             // C `exceptionDisconnect` stamps `lastConnectDisconnect` on
             // every disconnect (asynManager.c:2186) so the auto-reconnect
@@ -1512,7 +1569,6 @@ impl PortDriverBase {
         // same struct behind the same lock.
         self.interpose_octet.connection_changed();
         self.announce_exception(AsynException::Connect, -1);
-        true
     }
 
     /// Per-address variant — for multi-device ports. Same edge
@@ -2327,7 +2383,63 @@ impl PortDriverBase {
     /// it, or as it takes the driver when the base had no actor yet; a base
     /// never handed to an actor never does.
     pub fn defer_to_driver(&mut self, f: impl FnOnce(&mut dyn PortDriver) + Send + Sync + 'static) {
-        self.deferred.push(Box::new(f));
+        self.deferred.push(AfterCall::Step(Box::new(f)));
+    }
+
+    /// Hold back the answer of the request the driver call in progress runs
+    /// for until every copy of the returned hold is dropped: for work the call
+    /// leaves to another thread.
+    pub fn hold_answer(&mut self) -> AnswerHold {
+        self.answer_held().unwrap_or_else(|| {
+            let hold = AnswerHold::new();
+            self.deferred.push(AfterCall::Answer(hold.clone()));
+            hold
+        })
+    }
+
+    /// The hold [`Self::hold_answer`] gave out in this driver call, if any.
+    pub fn answer_held(&self) -> Option<AnswerHold> {
+        self.deferred.iter().find_map(|after| match after {
+            AfterCall::Answer(hold) => Some(hold.clone()),
+            AfterCall::Step(_) | AfterCall::Leave(_) => None,
+        })
+    }
+
+    /// Run `work` once the driver call in progress returned, with the port
+    /// let go, as C's `unlock()` around a file write does
+    /// (NDPluginFile.cpp:158-184), then what `work` returns on the driver
+    /// again. The request is answered after that, with the first error of
+    /// the three. Until then the port keeps other clients' requests waiting,
+    /// as C's port thread does, and runs those of its own frames and of the
+    /// threads that do another port's work ([`crate::port_handle::Serving`]).
+    ///
+    /// The `pass` is [`Self::may_leave_port`]'s.
+    pub fn leave_port(
+        &mut self,
+        _pass: LeavePass,
+        work: impl FnOnce() -> LeftFinish + Send + Sync + 'static,
+    ) {
+        self.deferred.push(AfterCall::Leave(Box::new(work)));
+    }
+
+    /// Have every request of `reasons` run on a thread beside the port's, for
+    /// a driver whose calls of them may [leave the port](Self::leave_port).
+    pub fn run_off_port(&mut self, reasons: &[usize]) {
+        self.off_port.extend_from_slice(reasons);
+    }
+
+    /// Whether [`Self::run_off_port`] named `reason`.
+    #[inline]
+    pub(crate) fn runs_off_port(&self, reason: usize) -> bool {
+        !self.off_port.is_empty() && self.off_port.contains(&reason)
+    }
+
+    /// The leave a request of a reason [`Self::run_off_port`] names has, once.
+    /// `None` where the thread cannot let the port go or the caller goes on as
+    /// soon as the driver returns, as code that already has the driver does:
+    /// the call then does all of its work itself.
+    pub fn may_leave_port(&self, user: &mut AsynUser) -> Option<LeavePass> {
+        user.leave_pass.take_if(|_| self.runs_off_port(user.reason))
     }
 
     /// Name `writer` in [`Self::write_octet`]'s line and error message, for a
@@ -2628,6 +2740,12 @@ impl PortDriverBase {
                 addr,
                 ref as_of,
                 ..
+            }
+            | P::ArrayAsOf {
+                reason,
+                addr,
+                ref as_of,
+                ..
             } if !as_of.stands(reason, addr) => Ok(()),
             P::Value {
                 reason,
@@ -2666,6 +2784,12 @@ impl PortDriverBase {
                 reason,
                 addr,
                 ref value,
+            }
+            | P::ArrayAsOf {
+                reason,
+                addr,
+                ref value,
+                ..
             } => self.do_callbacks_array(reason, addr, value.clone()),
             P::Callbacks { addr } => self.call_param_callbacks(addr),
         }
@@ -2714,6 +2838,7 @@ impl PortDriverBase {
     /// (asynInterposeEcho.c:176, asynInterposeDelay.c:187,200). On a port that is
     /// not multi-device every addr resolves to the port itself.
     pub fn install_octet_interpose_addr(&mut self, addr: i32, layer: Box<dyn OctetInterpose>) {
+        self.interfaces.register(layer.interfaces());
         self.interpose_octet.install(addr, layer);
     }
 
@@ -3981,12 +4106,14 @@ impl OctetNext for DriverOctetLink<'_> {
 /// is the chain's base, so the two are lifted apart for the duration of one
 /// transfer and the chain is put straight back. The actor owns the driver and is
 /// the only caller, so no other code can observe the port between the take and
-/// the restore.
+/// the restore. An edge published in between did not reach the layers, so they
+/// hear it here.
 fn with_octet_chain<T>(
     driver: &mut dyn PortDriver,
     f: impl FnOnce(&mut OctetInterposeStack, &mut DriverOctetLink<'_>) -> T,
 ) -> T {
     let multi_device = driver.base().flags.multi_device;
+    let edges = driver.base().announced_edges;
     let mut chain = std::mem::replace(
         &mut driver.base_mut().interpose_octet,
         OctetInterposeStack::new(multi_device),
@@ -3997,6 +4124,9 @@ fn with_octet_chain<T>(
         };
         f(&mut chain, &mut link)
     };
+    if driver.base().announced_edges != edges {
+        chain.connection_changed();
+    }
     driver.base_mut().interpose_octet = chain;
     result
 }
@@ -4144,6 +4274,40 @@ pub(crate) mod tests {
         // A record of an earlier section takes nothing back.
         before.record_write([(written, 0)]);
         assert_eq!(set(written, 0, &before), 0);
+    }
+
+    /// A dated array post follows the same rule as a dated set.
+    #[test]
+    fn a_dated_array_is_dropped_where_a_later_write_set_the_param() {
+        use crate::request::{ParamSetValue, ParamWrites};
+        let mut base = PortDriverBase::new(
+            "dated_array",
+            2,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        base.own_interrupts(InterruptGate::opened());
+        let wave = base.create_param("WAVE", ParamType::Float64Array).unwrap();
+        let mut rx = base.interrupts.subscribe_async(256, 4096);
+        let writes = Arc::new(ParamWrites::default());
+        let (before, write, after) = (writes.as_of(), writes.as_of(), writes.as_of());
+        write.record_write([(wave, 0)]);
+        for (addr, as_of, posted) in [
+            (0, &before, false),
+            (0, &write, true),
+            (0, &after, true),
+            (1, &before, true),
+        ] {
+            base.set_param(&ParamSetValue::ArrayAsOf {
+                reason: wave,
+                addr,
+                value: ParamValue::Float64Array(vec![1.0].into()),
+                as_of: as_of.clone(),
+            })
+            .unwrap();
+            assert_eq!(rx.try_recv().is_ok(), posted, "{as_of:?} at {addr}");
+        }
     }
 
     /// A driver whose `io_read_octet` hands back one scripted chunk per
@@ -5632,6 +5796,48 @@ pub(crate) mod tests {
         // Reconnect edge → reset again (C exceptionConnect).
         assert!(base.set_connected(true));
         assert_eq!(resets.load(Ordering::Relaxed), 2);
+
+        // The owner of a shared link moves it unseen: each edge still counts,
+        // a connect followed by a disconnect too.
+        let link = Arc::new(LinkEdges::new(true));
+        base.share_connection(link.clone());
+        let connects = base.number_connects;
+        link.set(false);
+        link.set(true);
+        assert!(base.sync_connection_edge());
+        assert_eq!(resets.load(Ordering::Relaxed), 4);
+        assert_eq!(base.number_connects, connects + 1);
+        link.set(false);
+        assert!(base.sync_connection_edge());
+        link.set(true);
+        link.set(false);
+        assert!(base.sync_connection_edge());
+        assert_eq!(resets.load(Ordering::Relaxed), 7);
+        assert_eq!(base.number_connects, connects + 2);
+        assert!(!base.sync_connection_edge());
+
+        // An edge published by the driver inside a transfer reaches the
+        // layers that transfer runs through.
+        struct Drops(PortDriverBase, Arc<LinkEdges>);
+        impl PortDriver for Drops {
+            fn base(&self) -> &PortDriverBase {
+                &self.0
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.0
+            }
+            fn io_read_octet(&mut self, _user: &AsynUser, _buf: &mut [u8]) -> OctetReadResult {
+                self.1.set(true);
+                self.0.sync_connection_edge();
+                OctetReadResult::ok(0, EomReason::END)
+            }
+        }
+        let mut port = Drops(base, link);
+        for heard in [8, 8] {
+            let read = octet_read_chain(&mut port, &AsynUser::default(), &mut [0; 8]);
+            assert_eq!(read.unwrap().0, 0);
+            assert_eq!(resets.load(Ordering::Relaxed), heard);
+        }
     }
 
     #[test]

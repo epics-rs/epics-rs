@@ -97,6 +97,7 @@ pub mod transform;
 mod test_util;
 
 mod jpeg_encode;
+mod named_file;
 mod xml_file;
 
 #[cfg(feature = "pva")]

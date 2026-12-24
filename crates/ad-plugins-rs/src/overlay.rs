@@ -376,8 +376,17 @@ fn ellipse_pixels(k: &EllipseKey) -> Vec<(usize, usize)> {
     let n_steps = 2 * (xsize + ysize);
     let theta_step = std::f64::consts::FRAC_PI_2 / n_steps as f64;
     let mut pixels: Vec<(usize, usize)> = Vec::new();
+    let most = k.x_size.saturating_mul(k.y_size).saturating_mul(2);
+    let unique = |pixels: &mut Vec<(usize, usize)>| {
+        pixels.sort_unstable_by_key(|&(x, y)| (y, x));
+        pixels.dedup();
+    };
     let mut add = |x: i64, y: i64| {
         if (0..k.x_size as i64).contains(&x) && (0..k.y_size as i64).contains(&y) {
+            // The frame bounds the list, whatever the ellipse's sizes.
+            if pixels.len() >= most {
+                unique(&mut pixels);
+            }
             pixels.push((x as usize, y as usize));
         }
     };
@@ -395,8 +404,7 @@ fn ellipse_pixels(k: &EllipseKey) -> Vec<(usize, usize)> {
         }
         theta += theta_step;
     }
-    pixels.sort_unstable_by_key(|&(x, y)| (y, x));
-    pixels.dedup();
+    unique(&mut pixels);
     pixels
 }
 
@@ -2024,6 +2032,24 @@ mod tests {
             drive(&p, &mut base, idx.size_y.unwrap(), 8);
             assert_eq!(drawn(&p), [], "font {font}");
         }
+    }
+
+    /// The sizes multiply the steps of the ellipse, not the memory: the list
+    /// is held to a few times the pixels of the frame.
+    #[test]
+    fn an_ellipse_keeps_no_more_pixels_than_the_frame_holds() {
+        let pixels = ellipse_pixels(&EllipseKey {
+            x: -500,
+            y: -500,
+            size_x: 1000,
+            size_y: 1000,
+            width_x: 500,
+            x_size: 6,
+            y_size: 5,
+        });
+        // All but the centre, which no layer reaches.
+        assert_eq!(pixels.len(), 29);
+        assert!(pixels.capacity() <= 4 * 30, "{}", pixels.capacity());
     }
 
     /// Ellipse line width is MIN(WidthX, SizeX-1) on the raw SizeX and the

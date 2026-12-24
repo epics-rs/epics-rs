@@ -45,22 +45,20 @@ fn fatal(args: std::fmt::Arguments<'_>) -> i64 {
 
 /// `((type *)aai->bptr)[i] = value` for the long and double arms, or
 /// `None` where readData's switch has no case for FTVL.
-fn store(val: &mut EpicsValue, nelm: usize, i: usize, value: Number) -> Option<()> {
+fn store(val: &mut EpicsValue, i: usize, value: Number) -> Option<()> {
     use EpicsValue::*;
     match (val, value) {
-        (DoubleArray(v), Number::Double(d)) => v.make_mut_resized(nelm, 0.0)[i] = d,
-        (FloatArray(v), Number::Double(d)) => v.make_mut_resized(nelm, 0.0)[i] = d as f32,
-        (DoubleArray(v), Number::Long(l)) => v.make_mut_resized(nelm, 0.0)[i] = l as f64,
-        (FloatArray(v), Number::Long(l)) => v.make_mut_resized(nelm, 0.0)[i] = l as f32,
-        (Int64Array(v), Number::Long(l)) => v.make_mut_resized(nelm, 0)[i] = l,
-        (UInt64Array(v), Number::Long(l)) => v.make_mut_resized(nelm, 0)[i] = l as u64,
-        (LongArray(v), Number::Long(l)) => v.make_mut_resized(nelm, 0)[i] = l as i32,
-        (ULongArray(v), Number::Long(l)) => v.make_mut_resized(nelm, 0)[i] = l as u32,
-        (ShortArray(v), Number::Long(l)) => v.make_mut_resized(nelm, 0)[i] = l as i16,
-        (UShortArray(v) | EnumArray(v), Number::Long(l)) => {
-            v.make_mut_resized(nelm, 0)[i] = l as u16
-        }
-        (CharArray(v) | UCharArray(v), Number::Long(l)) => v.make_mut_resized(nelm, 0)[i] = l as u8,
+        (DoubleArray(v), Number::Double(d)) => v.make_mut()[i] = d,
+        (FloatArray(v), Number::Double(d)) => v.make_mut()[i] = d as f32,
+        (DoubleArray(v), Number::Long(l)) => v.make_mut()[i] = l as f64,
+        (FloatArray(v), Number::Long(l)) => v.make_mut()[i] = l as f32,
+        (Int64Array(v), Number::Long(l)) => v.make_mut()[i] = l,
+        (UInt64Array(v), Number::Long(l)) => v.make_mut()[i] = l as u64,
+        (LongArray(v), Number::Long(l)) => v.make_mut()[i] = l as i32,
+        (ULongArray(v), Number::Long(l)) => v.make_mut()[i] = l as u32,
+        (ShortArray(v), Number::Long(l)) => v.make_mut()[i] = l as i16,
+        (UShortArray(v) | EnumArray(v), Number::Long(l)) => v.make_mut()[i] = l as u16,
+        (CharArray(v) | UCharArray(v), Number::Long(l)) => v.make_mut()[i] = l as u8,
         _ => return None,
     }
     Some(())
@@ -98,39 +96,37 @@ fn read_data(
                         ftvl_name(ftvl)
                     ));
                 }
-                store(&mut aai.val, nelm, nord, Number::Double(dval));
+                store(aai.val_buffer(), nord, Number::Double(dval));
             }
             Dbf::Ulong | Dbf::Long | Dbf::Enum => {
                 let mut lval = 0;
                 if io.scanf_long(format, &mut lval) == ERROR {
                     return if nord != 0 { OK } else { ERROR };
                 }
-                if store(&mut aai.val, nelm, nord, Number::Long(lval)).is_none() {
+                if store(aai.val_buffer(), nord, Number::Long(lval)).is_none() {
                     return fatal(format_args!(
                         "readData {name}: can't convert from long to {}\n",
                         ftvl_name(ftvl)
                     ));
                 }
             }
-            Dbf::String => match &mut aai.val {
+            Dbf::String => match aai.val_buffer() {
                 EpicsValue::StringArray(v) => {
                     let mut buf = [0u8; MAX_STRING_SIZE];
                     if io.scanf_string(format, &mut buf) == ERROR as isize {
                         return if nord != 0 { OK } else { ERROR };
                     }
                     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                    v.make_mut_resized(nelm, PvString::new())[nord] =
-                        PvString::from_bytes(&buf[..len]);
+                    v.make_mut()[nord] = PvString::from_bytes(&buf[..len]);
                 }
                 EpicsValue::CharArray(v) | EpicsValue::UCharArray(v) => {
-                    aai.nord = 0;
-                    let bptr = v.make_mut_resized(nelm, 0);
+                    let bptr = v.make_mut();
                     let length = io.scanf_string(format, bptr);
                     if length == ERROR as isize {
                         return ERROR;
                     }
-                    if (length as usize) < nelm {
-                        bptr[length as usize] = 0;
+                    if let Some(end) = bptr.get_mut(length as usize) {
+                        *end = 0;
                     }
                     aai.nord = length as i32;
                     return OK;
@@ -164,10 +160,10 @@ fn read_data(
 fn load_double(val: &EpicsValue, i: usize) -> Option<f64> {
     use EpicsValue::*;
     Some(match val {
-        DoubleArray(v) => v.buffer()[i],
-        FloatArray(v) => v.buffer()[i] as f64,
-        Int64Array(v) => v.buffer()[i] as f64,
-        UInt64Array(v) => v.buffer()[i] as f64,
+        DoubleArray(v) => v[i],
+        FloatArray(v) => v[i] as f64,
+        Int64Array(v) => v[i] as f64,
+        UInt64Array(v) => v[i] as f64,
         _ => load_long(val, i)? as f64,
     })
 }
@@ -176,15 +172,15 @@ fn load_double(val: &EpicsValue, i: usize) -> Option<f64> {
 fn load_long(val: &EpicsValue, i: usize) -> Option<i64> {
     use EpicsValue::*;
     Some(match val {
-        Int64Array(v) => v.buffer()[i],
-        UInt64Array(v) => v.buffer()[i] as i64,
-        LongArray(v) => v.buffer()[i] as i64,
-        ULongArray(v) => v.buffer()[i] as i64,
-        ShortArray(v) => v.buffer()[i] as i64,
-        EnumArray(v) => v.buffer()[i] as i16 as i64,
-        UShortArray(v) => v.buffer()[i] as i64,
-        CharArray(v) => v.buffer()[i] as i8 as i64,
-        UCharArray(v) => v.buffer()[i] as i64,
+        Int64Array(v) => v[i],
+        UInt64Array(v) => v[i] as i64,
+        LongArray(v) => v[i] as i64,
+        ULongArray(v) => v[i] as i64,
+        ShortArray(v) => v[i] as i64,
+        EnumArray(v) => v[i] as i16 as i64,
+        UShortArray(v) => v[i] as i64,
+        CharArray(v) => v[i] as i8 as i64,
+        UCharArray(v) => v[i] as i64,
         _ => return None,
     })
 }
@@ -196,8 +192,7 @@ fn write_data(
     format: &Format<'_>,
 ) -> i64 {
     let aai = aai(record);
-    let nelm = aai.nelm.max(0) as usize;
-    let nord = aai.nord.max(0) as usize;
+    let nord = (aai.nord.max(0) as usize).min(aai.val.count() as usize);
     let ftvl = aai.ftvl();
     let name = io.name();
 
@@ -225,17 +220,17 @@ fn write_data(
                     return ERROR;
                 }
             }
-            Dbf::String => match &mut aai.val {
+            Dbf::String => match aai.val_buffer() {
                 EpicsValue::StringArray(v) => {
-                    if io.printf_string(format, v.buffer()[nowd].as_bytes()) != OK {
+                    if io.printf_string(format, v[nowd].as_bytes()) != OK {
                         return ERROR;
                     }
                 }
                 EpicsValue::CharArray(v) | EpicsValue::UCharArray(v) => {
                     // print aai as a null-terminated string: C writes the
                     // terminator into VAL, over the last element when full
-                    let bptr = v.make_mut_resized(nelm, 0);
-                    bptr[if nord < nelm { nord } else { nelm - 1 }] = 0;
+                    let bptr = v.make_mut();
+                    bptr[nord.min(bptr.len() - 1)] = 0;
                     if io.printf_string(format, bptr) != OK {
                         return ERROR;
                     }
@@ -263,11 +258,9 @@ fn write_data(
 struct Aai;
 
 impl StreamRecordType for Aai {
-    fn init_record(&self, record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
-        // calloc(nelm, dbValueSize(ftvl)), NORD untouched; Rust aborts
-        // where C reports "can't allocate memory for data array"
-        let aai = aai(record);
-        aai.val = aai.ftvl().zeroed(aai.nelm.max(0) as usize);
+    /// C callocs `bptr` first (`devaaiStream.c:301`); here the record's own
+    /// init allocates VAL.
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.inp().to_string(),
             read_data: Some(read_data),

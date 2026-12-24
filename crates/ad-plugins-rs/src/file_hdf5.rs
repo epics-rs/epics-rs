@@ -9,6 +9,7 @@ use ad_core_rs::codec::{Codec, CodecName};
 use ad_core_rs::color::NDColorMode;
 use ad_core_rs::error::{ADError, ADResult};
 use ad_core_rs::finalize::Finalize;
+use ad_core_rs::memory::{checked_product, try_reserve, try_with_capacity, try_zeroed};
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
@@ -17,9 +18,9 @@ use ad_core_rs::plugin::file_controller::{
     FileControl, FileEnd, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{
-    NDPluginProcess, ParamChangeResult, ParamChangeValue, ParamPost, ParamUpdate, PluginAttributes,
-    PluginParamSnapshot, PluginPool, PortPost, ProcessResult, WriteOutcome, WritePort,
-    WriteVerdict,
+    NDPluginProcess, OffPort, ParamChangeResult, ParamChangeValue, ParamPost, ParamUpdate,
+    PluginAttributes, PluginParamSnapshot, PluginPool, PortPost, ProcessResult, SettledWrite,
+    WriteOutcome, WritePort, WriteVerdict,
 };
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
@@ -288,17 +289,29 @@ enum AttrShape {
     Scalar,
 }
 
-/// Where an attribute dataset's per-frame elements go.
+/// Where an attribute dataset's per-frame elements go. Both files make their
+/// datasets at the open, as C does (NDFileHDF5.cpp:297-326).
 enum AttrSink {
-    /// Standard path: the little-endian elements at their row-major
-    /// positions, `fill` between, written whole at close.
-    Buffer(Vec<u8>),
-    /// SWMR path: the writer's streaming dataset, created before `start_swmr`
-    /// as C creates it (NDFileHDF5.cpp:297-326) and appended frame by frame.
+    /// The open has not made the dataset.
+    Unmade,
+    /// An [`AttrShape::Series`] of a standard file, and its rows.
+    Rows {
+        ds: rust_hdf5::H5Dataset,
+        rows: RowTail,
+    },
+    /// An [`AttrShape::Grid`] of a standard file, as [`Self::SwmrGrid`].
+    Grid {
+        ds: rust_hdf5::H5Dataset,
+        cells: Vec<u8>,
+        dirty: std::collections::BTreeSet<Vec<u64>>,
+    },
+    /// An [`AttrShape::Scalar`] of a standard file, as [`Self::SwmrScalar`].
+    Scalar(rust_hdf5::H5Dataset),
+    /// SWMR path: the writer's streaming dataset, appended frame by frame.
     Swmr(usize),
     /// SWMR path of an [`AttrShape::Grid`]: the writer's grid dataset, the
-    /// whole grid (fill where nothing landed), and the chunks changed since
-    /// [`flush_swmr_writer`] last wrote them.
+    /// grid up to its last cell written (fill where nothing landed), and the
+    /// chunks changed since [`AttributeDataset::write_held`] last wrote them.
     SwmrGrid {
         index: usize,
         cells: Vec<u8>,
@@ -309,77 +322,205 @@ enum AttrSink {
     SwmrScalar(usize),
 }
 
-/// The positioned `cells` of a row-major grid of `dims`, `fill` to its end.
-fn grid_cells(cells: &[u8], dims: &[u64], fill: &[u8]) -> Vec<u8> {
-    let total = dims.iter().product::<u64>() as usize;
-    let mut all = cells.to_vec();
-    all.extend(fill.repeat(total.saturating_sub(cells.len() / fill.len())));
-    all
+/// The index in a row-major grid of `dims` of the cell at `coords`; `None`
+/// past the grid's edge, and past any index there is.
+fn grid_index(coords: impl IntoIterator<Item = u64>, dims: &[u64]) -> Option<usize> {
+    let mut at = coords.into_iter().zip(dims);
+    let lin = at.try_fold(0u64, |lin, (x, &d)| {
+        (x < d).then(|| lin.checked_mul(d)?.checked_add(x))?
+    })?;
+    usize::try_from(lin).ok()
 }
 
-/// The chunk at `coords` of the grid `cells`, `fill` past the grid's edge.
-fn grid_tile(cells: &[u8], dims: &[u64], chunk: &[u64], coords: &[u64], fill: &[u8]) -> Vec<u8> {
-    let es = fill.len();
-    let n: u64 = chunk.iter().product();
-    let mut tile = Vec::with_capacity(n as usize * es);
-    for i in 0..n {
-        let at = Hdf5Writer::unravel(i, chunk)
-            .iter()
-            .zip(coords.iter().zip(chunk).zip(dims))
-            .try_fold(0, |lin, (&p, ((&c, &ch), &d))| {
-                let x = c * ch + p;
-                (x < d).then_some(lin * d + x)
-            });
-        match at.map(|lin| lin as usize) {
-            Some(lin) => tile.extend_from_slice(&cells[lin * es..(lin + 1) * es]),
-            None => tile.extend_from_slice(fill),
+/// A dataset of either file, written by whole chunks.
+enum ChunkTarget<'a> {
+    File(&'a rust_hdf5::H5Dataset),
+    Swmr(SwmrDataset<'a>),
+}
+
+impl ChunkTarget<'_> {
+    fn write_chunk_at(&mut self, coords: &[u64], chunk: &[u8]) -> ADResult<()> {
+        match (self, coords) {
+            // `write_chunk_at` grows the extent over the chunk's padding, and
+            // cutting it back reads the chunk into memory.
+            (Self::File(ds), &[at]) => ds.write_chunk(at, chunk),
+            (Self::File(ds), _) => ds.write_chunk_at(coords, chunk),
+            (Self::Swmr(SwmrDataset(writer, index)), _) => {
+                writer.write_chunk_at(*index, coords, chunk)
+            }
+        }
+        .map_err(|e| ADError::UnsupportedConversion(format!("HDF5 chunk write error: {e}")))
+    }
+
+    fn set_extent(&mut self, dims: &[u64]) -> ADResult<()> {
+        match self {
+            Self::File(ds) => ds.set_extent(dims),
+            Self::Swmr(SwmrDataset(writer, index)) => writer.set_extent(*index, dims),
+        }
+        .map_err(|e| ADError::UnsupportedConversion(format!("HDF5 extent error: {e}")))
+    }
+}
+
+/// The rows of a dataset that grows along its first axis: those not in the
+/// file yet, in a standard file less than a chunk unless a write was refused,
+/// in a SWMR file all that it keeps.
+struct RowTail {
+    /// Rows to a chunk, and a row's elements, one axis or none.
+    chunk: u64,
+    row: Option<u64>,
+    row_bytes: usize,
+    /// Chunks in the file.
+    written: u64,
+    held: Vec<u8>,
+}
+
+impl RowTail {
+    fn new(chunk: u64, row: Option<u64>, element: usize) -> Self {
+        Self {
+            chunk,
+            row,
+            row_bytes: row.unwrap_or(1) as usize * element,
+            written: 0,
+            held: Vec::new(),
         }
     }
-    tile
+
+    fn hold(&mut self, row: &[u8]) -> ADResult<()> {
+        try_reserve(&mut self.held, row.len())?;
+        self.held.extend_from_slice(row);
+        Ok(())
+    }
+
+    /// Past `usize`, a chunk no memory holds and no rows make whole.
+    fn chunk_bytes(&self) -> usize {
+        (self.chunk as usize).saturating_mul(self.row_bytes)
+    }
+
+    /// Write each whole chunk held; from one that fails on they stay held.
+    fn write_whole(&mut self, target: &mut ChunkTarget) -> ADResult<()> {
+        let chunk = self.chunk_bytes();
+        let first = self.written;
+        let mut whole = 0;
+        let written = self.held.chunks_exact(chunk).try_for_each(|rows| {
+            let at = first + whole;
+            target.write_chunk_at(&self.at(at, 0), rows)?;
+            // A SWMR chunk is past the extent until this.
+            target.set_extent(&self.at((at + 1) * self.chunk, self.row.unwrap_or(0)))?;
+            whole += 1;
+            Ok(())
+        });
+        self.held.drain(..whole as usize * chunk);
+        self.written = first + whole;
+        written
+    }
+
+    /// Write every row held, the last chunk zero-padded, and end the extent
+    /// after the last row.
+    fn write_all(&mut self, target: &mut ChunkTarget) -> ADResult<()> {
+        self.write_whole(target)?;
+        let held = self.held.len();
+        if held > 0 {
+            // Zeroed pages take memory only where the rows are copied in.
+            let mut last = try_zeroed(self.chunk_bytes())?;
+            last[..held].copy_from_slice(&self.held);
+            target.write_chunk_at(&self.at(self.written, 0), &last)?;
+        }
+        let rows = self.written * self.chunk + (held / self.row_bytes) as u64;
+        target.set_extent(&self.at(rows, self.row.unwrap_or(0)))
+    }
+
+    /// `first` on the growing axis, and `rest` on a row's own.
+    fn at(&self, first: u64, rest: u64) -> Vec<u64> {
+        std::iter::once(first)
+            .chain(self.row.map(|_| rest))
+            .collect()
+    }
+}
+
+/// The cell of the grid `dims` after `count` others, in C's order
+/// (`extendDataSet`, NDFileHDF5Dataset.cpp:137-157). C goes round to the
+/// first cell again; past the last there is none to write without losing
+/// another's data.
+fn next_cell(count: usize, dims: &[u64]) -> ADResult<Vec<u64>> {
+    let total = dims.iter().fold(1u64, |n, &d| n.saturating_mul(d));
+    if count as u64 >= total {
+        return Err(ADError::UnsupportedConversion(format!(
+            "HDF5 extra-dimension capacity exceeded: frame {count} >= {total}"
+        )));
+    }
+    Ok(Hdf5Writer::unravel(count as u64, dims))
+}
+
+/// The element `cell` of `cells`, which grows by `fill` to hold it.
+fn cell_mut<'a>(cells: &'a mut Vec<u8>, cell: usize, fill: &[u8]) -> ADResult<&'a mut [u8]> {
+    let end = checked_product([cell.saturating_add(1), fill.len()])?;
+    try_reserve(cells, end.saturating_sub(cells.len()))?;
+    while cells.len() < end {
+        cells.extend_from_slice(fill);
+    }
+    Ok(&mut cells[end - fill.len()..end])
+}
+
+/// The chunk at `coords` of the grid `cells`, `fill` past its last cell and
+/// past the grid's edge.
+fn grid_tile(
+    cells: &[u8],
+    dims: &[u64],
+    chunk: &[u64],
+    coords: &[u64],
+    fill: &[u8],
+) -> ADResult<Vec<u8>> {
+    let n = checked_product(chunk.iter().map(|&c| c as usize))?;
+    let mut tile = try_with_capacity(checked_product([n, fill.len()])?)?;
+    for i in 0..n as u64 {
+        let within = Hdf5Writer::unravel(i, chunk);
+        let at = within.iter().zip(coords.iter().zip(chunk));
+        let cell = grid_index(at.map(|(&p, (&c, &ch))| c * ch + p), dims);
+        let held = cell.and_then(|cell| cells.chunks_exact(fill.len()).nth(cell));
+        tile.extend_from_slice(held.unwrap_or(fill));
+    }
+    Ok(tile)
 }
 
 /// The one way the SWMR writer flushes: the grid chunks changed since the
 /// last flush are written first, so a reader never sees a grid lag its data.
-fn flush_swmr_writer(
+/// A failure carries the line C prints for each of `detectors`, the datasets
+/// it was asked to flush (`NDFileHDF5Dataset::flushDataset`,
+/// NDFileHDF5Dataset.cpp:395-400).
+fn flush_swmr_writer<'a>(
     attr_datasets: &mut [AttributeDataset],
     writer: &mut SwmrFileWriter,
+    detectors: impl Iterator<Item = &'a str>,
 ) -> ADResult<()> {
-    write_swmr_attribute_grids(attr_datasets, writer)?;
-    writer
+    let grids = write_held_attributes(attr_datasets, Some(writer));
+    let flushed = writer
         .flush()
-        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR flush error: {e}")))
+        .map_err(|e| ADError::UnsupportedConversion(format!("SWMR flush error: {e}")));
+    grids.and(flushed).map_err(|e| ADError::Reported {
+        lines: detectors
+            .map(|name| {
+                format!(
+                    "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [{name}]\n"
+                )
+            })
+            .collect(),
+        message: e.to_string(),
+        cause: Some(e.to_string()),
+    })
 }
 
-/// Write the attribute grid chunks changed since the last flush, and each
-/// grid's extent. A close needs no flush after them: finalizing the file
-/// writes every changed chunk index, syncing only by the close rule.
-fn write_swmr_attribute_grids(
+/// [`AttributeDataset::write_held`] on each dataset, whatever another's came
+/// to; the first failure is returned. A close needs no flush after it:
+/// finalizing the file writes every changed chunk index, syncing only by the
+/// close rule.
+fn write_held_attributes(
     attr_datasets: &mut [AttributeDataset],
-    writer: &mut SwmrFileWriter,
+    mut swmr: Option<&mut SwmrFileWriter>,
 ) -> ADResult<()> {
-    let err = |e: rust_hdf5::Hdf5Error| {
-        ADError::UnsupportedConversion(format!("SWMR attribute grid error: {e}"))
-    };
-    for ad in attr_datasets.iter_mut() {
-        let fill = ad.fill();
-        let (
-            AttrShape::Grid { dims, chunk },
-            AttrSink::SwmrGrid {
-                index,
-                cells,
-                dirty,
-            },
-        ) = (&ad.shape, &mut ad.sink)
-        else {
-            continue;
-        };
-        for coords in std::mem::take(dirty) {
-            let tile = grid_tile(cells, dims, chunk, &coords, &fill);
-            writer.write_chunk_at(*index, &coords, &tile).map_err(err)?;
-        }
-        writer.set_extent(*index, &ad.extent).map_err(err)?;
-    }
-    Ok(())
+    attr_datasets
+        .iter_mut()
+        .map(|ad| ad.write_held(swmr.as_deref_mut()))
+        .fold(Ok(()), keep_first)
 }
 
 /// C `writeAttributeDataset(whenToSave, positionMode, offsets)`
@@ -387,7 +528,8 @@ fn write_swmr_attribute_grids(
 /// element, read out of the sticky file list (`pFileAttributes->find`, :2957);
 /// a miss is skipped as C's `continue`. With the frame's `offsets` the element
 /// goes to its position, else to the next odometer slot. `swmr` is the writer
-/// that owns every `AttrSink::Swmr` dataset.
+/// that owns every `AttrSink::Swmr` dataset. A dataset that refuses its
+/// element costs none of the others theirs; the first failure is returned.
 fn write_attribute_datasets(
     attr_datasets: &mut [AttributeDataset],
     file_attributes: &FileAttributes,
@@ -395,15 +537,15 @@ fn write_attribute_datasets(
     offsets: Option<&[u64]>,
     mut swmr: Option<&mut SwmrFileWriter>,
 ) -> ADResult<()> {
-    for ad in attr_datasets.iter_mut().filter(|ad| ad.when == when) {
-        let Some(attr) = file_attributes.get(&ad.name) else {
-            continue;
-        };
-        let element = ad.element(&attr.value);
-        let at = offsets.and_then(|o| ad.position(o));
-        ad.put(&element, at, swmr.as_deref_mut())?;
-    }
-    Ok(())
+    attr_datasets
+        .iter_mut()
+        .filter(|ad| ad.when == when)
+        .filter_map(|ad| {
+            let element = ad.element(&file_attributes.get(&ad.name)?.value);
+            let at = offsets.and_then(|o| ad.position(o));
+            Some(ad.put(&element, at, swmr.as_deref_mut()))
+        })
+        .fold(Ok(()), keep_first)
 }
 
 /// C's attribute dataset starts at extent 1 and its first write fills that
@@ -413,11 +555,11 @@ fn pad_unwritten_attribute_datasets(
     attr_datasets: &mut [AttributeDataset],
     mut swmr: Option<&mut SwmrFileWriter>,
 ) -> ADResult<()> {
-    for ad in attr_datasets.iter_mut().filter(|ad| ad.count == 0) {
-        let fill = ad.fill();
-        ad.put(&fill, None, swmr.as_deref_mut())?;
-    }
-    Ok(())
+    attr_datasets
+        .iter_mut()
+        .filter(|ad| ad.count == 0)
+        .map(|ad| ad.put(&ad.fill(), None, swmr.as_deref_mut()))
+        .fold(Ok(()), keep_first)
 }
 
 /// C `NDAttribute` source-type string (NDAttribute.cpp:49-62), recorded as the
@@ -448,10 +590,11 @@ impl AttributeDataset {
         // `ndAttr->getDataType()` when the node was constructed
         // (NDFileHDF5.cpp:2797, :2830). Nothing re-runs it, so a concrete
         // value arriving in a later frame cannot change either. An attribute
-        // with no value takes the `default:` arm — `H5T_NATIVE_FLOAT` with an
+        // with no type takes the `default:` arm — `H5T_NATIVE_FLOAT` with an
         // `epicsNAN` fill (`:366-370`) — not the type of whichever value
         // happens to arrive first.
-        let undefined = matches!(attr.value, NDAttrValue::Undefined);
+        let value = attr.typed_value();
+        let undefined = matches!(*value, NDAttrValue::Undefined);
         Self {
             name: attr.name.clone(),
             description: attr.description.clone(),
@@ -460,7 +603,7 @@ impl AttributeDataset {
             data_type: if undefined {
                 NDAttrDataType::Float32
             } else {
-                attr.value.data_type()
+                value.data_type()
             },
             undefined,
             group,
@@ -473,7 +616,7 @@ impl AttributeDataset {
             },
             shape,
             offset_axes,
-            sink: AttrSink::Buffer(Vec::new()),
+            sink: AttrSink::Unmade,
             count: 0,
         }
     }
@@ -498,67 +641,124 @@ impl AttributeDataset {
         at: Option<Vec<u64>>,
         swmr: Option<&mut SwmrFileWriter>,
     ) -> ADResult<()> {
-        let count = self.count as u64;
-        let coords = at.unwrap_or_else(|| match &self.shape {
-            AttrShape::Series { .. } => vec![count],
-            AttrShape::Grid { dims, .. } => {
-                Hdf5Writer::unravel(count % dims.iter().product::<u64>(), dims)
-            }
-            AttrShape::Scalar => Vec::new(),
-        });
-        let cell = match &self.shape {
-            AttrShape::Series { .. } => coords[0],
-            AttrShape::Grid { dims, .. } => {
-                if coords.iter().zip(dims).any(|(c, d)| c >= d) {
-                    return Err(ADError::UnsupportedConversion(format!(
-                        "attribute {} position {coords:?} is past its grid {dims:?}",
-                        self.name
-                    )));
-                }
-                coords.iter().zip(dims).fold(0, |l, (c, d)| l * d + c)
-            }
-            AttrShape::Scalar => 0,
-        } as usize;
-        for (e, c) in self.extent.iter_mut().zip(&coords) {
-            *e = (*e).max(c + 1);
-        }
-        let fill = self.fill();
-        let es = element.len();
+        let coords = match (at, &self.shape) {
+            (Some(at), _) => at,
+            (None, AttrShape::Series { .. }) => vec![self.count as u64],
+            (None, AttrShape::Grid { dims, .. }) => next_cell(self.count, dims)?,
+            (None, AttrShape::Scalar) => Vec::new(),
+        };
+        let fill = match self.shape {
+            AttrShape::Grid { .. } => self.fill(),
+            _ => Vec::new(),
+        };
         match (&mut self.sink, swmr) {
-            (AttrSink::Buffer(cells), _) => {
-                while cells.len() <= cell * es {
-                    cells.extend_from_slice(&fill);
-                }
-                cells[cell * es..(cell + 1) * es].copy_from_slice(element);
+            (AttrSink::Rows { ds, rows }, _) => {
+                rows.hold(element)?;
+                // C drops the write's status (NDFileHDF5.cpp:2968-2990). A
+                // refused chunk stays held, and the close reports it.
+                let _ = rows.write_whole(&mut ChunkTarget::File(ds));
             }
-            // A stream only appends; SWMR fixes PositionMode at open, so a
+            // A stream only appends; PositionMode is fixed at open, so a
             // positioned series is a grid.
             (AttrSink::Swmr(index), Some(writer)) => {
                 writer.append_frame(*index, element).map_err(|e| {
                     ADError::UnsupportedConversion(format!("SWMR attribute append error: {e}"))
                 })?
             }
-            // Its chunk is written by the next `flush_swmr_writer`.
-            (AttrSink::SwmrGrid { cells, dirty, .. }, _) => {
-                let AttrShape::Grid { chunk, .. } = &self.shape else {
-                    unreachable!("a SwmrGrid sink holds a Grid shape");
+            // Its chunk is written by the next `write_held`.
+            (AttrSink::Grid { cells, dirty, .. } | AttrSink::SwmrGrid { cells, dirty, .. }, _) => {
+                let AttrShape::Grid { dims, chunk } = &self.shape else {
+                    unreachable!("a grid sink holds a Grid shape");
                 };
-                cells[cell * es..(cell + 1) * es].copy_from_slice(element);
+                if coords.iter().zip(dims).any(|(c, d)| c >= d) {
+                    return Err(ADError::UnsupportedConversion(format!(
+                        "attribute {} position {coords:?} is past its grid {dims:?}",
+                        self.name
+                    )));
+                }
+                let cell = grid_index(coords.iter().copied(), dims).unwrap_or(usize::MAX);
+                cell_mut(cells, cell, &fill)?.copy_from_slice(element);
                 dirty.insert(coords.iter().zip(chunk).map(|(p, c)| p / c).collect());
             }
+            (AttrSink::Scalar(ds), _) => ds.write_raw_bytes(element).map_err(|e| {
+                ADError::UnsupportedConversion(format!("HDF5 attribute write error: {e}"))
+            })?,
             (AttrSink::SwmrScalar(index), Some(writer)) => {
                 writer.write_dataset_raw(*index, element).map_err(|e| {
                     ADError::UnsupportedConversion(format!("SWMR attribute write error: {e}"))
                 })?
             }
-            (AttrSink::Swmr(_) | AttrSink::SwmrScalar(_), None) => {
+            (AttrSink::Swmr(_) | AttrSink::SwmrScalar(_) | AttrSink::Unmade, _) => {
                 return Err(ADError::UnsupportedConversion(
-                    "SWMR attribute dataset written without its writer".into(),
+                    "attribute dataset written without its file".into(),
                 ));
             }
         }
+        for (e, c) in self.extent.iter_mut().zip(&coords) {
+            *e = (*e).max(c + 1);
+        }
         self.count += 1;
         Ok(())
+    }
+
+    /// Write what the file does not have yet: a standard series' rows short
+    /// of a chunk, a grid's chunks changed since the last write, and the
+    /// extent. A chunk that fails stays held, for the next flush or the
+    /// close, and stops none of the others; the first failure is returned.
+    fn write_held(&mut self, swmr: Option<&mut SwmrFileWriter>) -> ADResult<()> {
+        let fill = self.fill();
+        let (mut target, cells, dirty) = match (&mut self.sink, swmr) {
+            (AttrSink::Rows { ds, rows }, _) => {
+                return rows.write_all(&mut ChunkTarget::File(ds));
+            }
+            (AttrSink::Grid { ds, cells, dirty }, _) => (ChunkTarget::File(ds), cells, dirty),
+            (
+                AttrSink::SwmrGrid {
+                    index,
+                    cells,
+                    dirty,
+                },
+                Some(writer),
+            ) => (ChunkTarget::Swmr(SwmrDataset(writer, *index)), cells, dirty),
+            _ => return Ok(()),
+        };
+        let AttrShape::Grid { dims, chunk } = &self.shape else {
+            unreachable!("a grid sink holds a Grid shape");
+        };
+        let mut failure = None;
+        let mut store = |coords: &[u64]| -> ADResult<()> {
+            let tile = grid_tile(cells, dims, chunk, coords, &fill)?;
+            target.write_chunk_at(coords, &tile)
+        };
+        dirty.retain(|coords| match store(coords) {
+            Ok(()) => false,
+            Err(e) => {
+                failure.get_or_insert(e);
+                true
+            }
+        });
+        if let Err(e) = target.set_extent(&self.extent) {
+            failure.get_or_insert(e);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// The dataset in `group` of a standard file.
+    fn create(&self, group: &rust_hdf5::H5Group) -> ADResult<rust_hdf5::H5Dataset> {
+        let new = group
+            .new_dataset::<u8>()
+            .datatype(self.datatype())
+            .fill_value_bytes(&self.fill());
+        match &self.shape {
+            AttrShape::Series { chunk } => new.shape([1]).chunk(&[*chunk]).max_shape(&[None]),
+            AttrShape::Grid { dims, chunk } => new
+                .shape(vec![1; dims.len()])
+                .chunk(chunk)
+                .max_shape(&vec![None; dims.len()]),
+            AttrShape::Scalar => new.scalar(),
+        }
+        .create(&self.dset_name)
+        .map_err(|e| ADError::UnsupportedConversion(format!("HDF5 attribute dataset error: {e}")))
     }
 
     /// Dataset path, without the leading `/`.
@@ -812,6 +1012,7 @@ impl FrameBand {
         if self.frames == 0 {
             self.bytes.clear();
         }
+        try_reserve(&mut self.bytes, self.elements * self.stored)?;
         extend_le(data, self.elements, self.stored, &mut self.bytes);
         self.frames += 1;
         if self.frames < depth {
@@ -855,30 +1056,18 @@ impl FrameBand {
     }
 }
 
-/// One more step of a file's end: the first failure is the end's, and a
-/// later one goes to stderr, where C's HDF5 prints each call that fails.
-fn keep_first(ended: ADResult<()>, step: ADResult<()>) -> ADResult<()> {
-    match (ended, step) {
+/// One more of the steps that all run whatever the others gave, as a file's
+/// end or one flush of its attribute datasets: the first failure is theirs,
+/// and a later one goes to stderr, where C's HDF5 prints each call that fails.
+fn keep_first(so_far: ADResult<()>, step: ADResult<()>) -> ADResult<()> {
+    match (so_far, step) {
         (Ok(()), step) => step,
         (Err(first), Err(later)) => {
-            epics_base_rs::stderr_println!("NDFileHDF5: ending the file: {later}");
+            epics_base_rs::stderr_println!("NDFileHDF5: {later}");
             Err(first)
         }
-        (ended, Ok(())) => ended,
+        (so_far, Ok(())) => so_far,
     }
-}
-
-/// When a standard file writes its layout's element attributes: C's
-/// `storeOnOpenAttributes` and `storeOnCloseAttributes`.
-#[derive(Clone, Copy, PartialEq)]
-enum ElementPhase {
-    /// The open's, on what the open made.
-    Open,
-    /// The open's, on the attribute datasets the file makes at its end: C
-    /// has them at the open, before the performance dataset and the
-    /// hardlinks (NDFileHDF5.cpp:297-321).
-    AttributeDatasets,
-    Close,
 }
 
 /// A writer's file, standard or SWMR. However it is let go, by `close` or
@@ -1009,6 +1198,9 @@ enum Hdf5Handle {
         /// first, or `None` when the one frame axis extends: C's
         /// `virtualdims`, fixed from open until close.
         leading: Option<Vec<u64>>,
+        /// The performance `timestamp` dataset and its rows, when
+        /// StorePerform was set at open.
+        perf: Option<(rust_hdf5::H5Dataset, RowTail)>,
         shape: OpenShape,
     },
     Swmr {
@@ -1025,17 +1217,23 @@ enum Hdf5Handle {
         /// odometer positions via `write_chunks_at`. `None` for the common
         /// single frame-axis case, which streams via `append_frame`.
         grid: Option<SwmrGridLayout>,
-        /// The performance `timestamp` dataset, when StorePerform was set at
-        /// open.
-        perf: Option<usize>,
+        /// The performance dataset, as the standard file's.
+        perf: Option<(usize, RowTail)>,
         shape: OpenShape,
     },
 }
 
 impl Hdf5Handle {
-    fn shape(&self) -> &OpenShape {
+    fn performance(&mut self) -> Option<(&mut RowTail, ChunkTarget<'_>)> {
         match self {
-            Self::Standard { shape, .. } | Self::Swmr { shape, .. } => shape,
+            Self::Standard { perf, .. } => {
+                let (ds, rows) = perf.as_mut()?;
+                Some((rows, ChunkTarget::File(ds)))
+            }
+            Self::Swmr { perf, writer, .. } => {
+                let (index, rows) = perf.as_mut()?;
+                Some((rows, ChunkTarget::Swmr(SwmrDataset(writer, *index))))
+            }
         }
     }
 
@@ -1861,19 +2059,17 @@ pub struct Hdf5Writer {
     /// that supports multiple arrays, is opened without Multiple.
     multi_frame: bool,
     num_capture: i32,
+    /// C `numPerformancePoints` (NDFileHDF5.cpp:2569-2589): the performance
+    /// rows a SWMR file keeps at most, those of the largest capture so far.
+    performance_rows: usize,
     pub swmr_cb_counter: u32,
     /// Whether a file syncs when it is finalized: the rule each [`OpenFile`]
     /// is created with. Off, as C's `H5Fclose` over libhdf5's sec2 driver
     /// never syncs (NDFileHDF5.cpp:1545, :1607); `AD_HDF5_FSYNC_ON_CLOSE`
     /// opts in.
     fsync_on_close: bool,
-    pub total_runtime: f64,
-    pub total_bytes: u64,
-    /// Per-frame I/O timing rows for the `timestamp` performance dataset.
-    /// Each row is the 5 doubles C++ `writePerformanceDataset` records.
-    perf_rows: Vec<[f64; 5]>,
-    perf_prev: Option<std::time::Instant>,
-    perf_first: Option<std::time::Instant>,
+    /// The open file's times.
+    times: Option<FileTimes>,
     /// Open NDAttribute time-series datasets, keyed by attribute name.
     attr_datasets: Vec<AttributeDataset>,
     /// C `pFileAttributes` (NDFileHDF5.cpp:243, :1437): the writer's own
@@ -1920,13 +2116,10 @@ impl Hdf5Writer {
             frame_cfg: FrameSettings(WriterSettings::new(Hdf5Settings::default())),
             multi_frame: false,
             num_capture: 1,
+            performance_rows: 0,
             swmr_cb_counter: 0,
             fsync_on_close: Self::env_fsync_on_close(),
-            total_runtime: 0.0,
-            total_bytes: 0,
-            perf_rows: Vec::new(),
-            perf_prev: None,
-            perf_first: None,
+            times: None,
             attr_datasets: Vec::new(),
             file_attributes: FileAttributes::default(),
             plugin_attributes: NDAttributeList::new(),
@@ -2277,13 +2470,19 @@ impl Hdf5Writer {
         self.frame_count
     }
 
-    /// Trigger a SWMR flush. No-op if not in SWMR mode.
-    pub fn flush_swmr(&mut self) {
-        if let Some(Hdf5Handle::Swmr { ref mut writer, .. }) = self.handle {
-            if flush_swmr_writer(&mut self.attr_datasets, writer).is_ok() {
-                self.swmr_cb_counter += 1;
-            }
+    /// Trigger a SWMR flush of every dataset. No-op if not in SWMR mode.
+    pub fn flush_swmr(&mut self) -> ADResult<()> {
+        if let Some(Hdf5Handle::Swmr {
+            ref mut writer,
+            ref detectors,
+            ..
+        }) = self.handle
+        {
+            let names = detectors.datasets.iter().map(|d| d.name.as_str());
+            flush_swmr_writer(&mut self.attr_datasets, writer, names)?;
+            self.swmr_cb_counter += 1;
         }
+        Ok(())
     }
 
     /// Returns true if SWMR is currently active.
@@ -2455,14 +2654,6 @@ impl Hdf5Writer {
         (shape, dims, leading)
     }
 
-    /// The open file's [`OpenShape`].
-    fn open_shape(&self) -> ADResult<&OpenShape> {
-        self.handle
-            .as_ref()
-            .map(Hdf5Handle::shape)
-            .ok_or_else(|| ADError::UnsupportedConversion("no HDF5 file open".into()))
-    }
-
     /// C maxdims (NDFileHDF5.cpp:3196-3218) of the `standard_layout` shape:
     /// a single frame axis is NumCapture, unlimited when that is 0; every
     /// other axis is its size.
@@ -2527,7 +2718,7 @@ impl Hdf5Writer {
         chunk: &[u64],
         elem_size: usize,
     ) -> ADResult<()> {
-        let writes = Self::band_chunk_writes(leading_coords, frames, frame_dims, chunk, elem_size);
+        let writes = Self::band_chunk_writes(leading_coords, frames, frame_dims, chunk, elem_size)?;
         let chunks: Vec<(&[u64], &[u8])> = writes.iter().map(|(c, b)| (&c[..], &b[..])).collect();
         ds.write_chunks_at(&chunks).map_err(|e| {
             ADError::UnsupportedConversion(format!("HDF5 write_chunks_at error: {}", e))
@@ -2637,7 +2828,7 @@ impl Hdf5Writer {
         frame_dims: &[u64],
         chunk: &[u64],
         elem_size: usize,
-    ) -> Vec<(Vec<u64>, std::borrow::Cow<'a, [u8]>)> {
+    ) -> ADResult<Vec<(Vec<u64>, std::borrow::Cow<'a, [u8]>)>> {
         let lead = leading_coords.len();
         let fc = Self::frames_per_chunk(chunk, lead);
         let tile = &chunk[lead..];
@@ -2645,7 +2836,7 @@ impl Hdf5Writer {
         if tile == frame_dims && frames.len() == fc * frame_len {
             let mut coords = leading_coords.to_vec();
             coords.resize(chunk.len(), 0);
-            return vec![(coords, std::borrow::Cow::Borrowed(frames))];
+            return Ok(vec![(coords, std::borrow::Cow::Borrowed(frames))]);
         }
         let grid: Vec<u64> = frame_dims
             .iter()
@@ -2662,12 +2853,13 @@ impl Hdf5Writer {
         let tile_rows: u64 = row_chunk.iter().product();
         let bytes = |elements: u64| elements as usize * elem_size;
         let tile_len = bytes(tile_rows * run);
+        let chunk_len = checked_product([fc, tile_len])?;
         (0..grid.iter().product::<u64>())
             .map(|t| {
                 let at = Self::unravel(t, &grid);
                 let col = at.last().map_or(0, |&c| c * run);
                 let width = bytes(run.min(inner - col));
-                let mut buf = vec![0u8; fc * tile_len];
+                let mut buf = try_zeroed(chunk_len)?;
                 for r in 0..tile_rows {
                     let within = Self::unravel(r, row_chunk);
                     let mut src_row = 0;
@@ -2689,7 +2881,7 @@ impl Hdf5Writer {
                 }
                 let mut coords = leading_coords.to_vec();
                 coords.extend(at);
-                (coords, std::borrow::Cow::Owned(buf))
+                Ok((coords, std::borrow::Cow::Owned(buf)))
             })
             .collect()
     }
@@ -2902,37 +3094,27 @@ impl Hdf5Writer {
         // C `createFileLayout` from the open array (NDFileHDF5.cpp:278); a
         // failure drops `file`, which finalizes it.
         let detectors = self.create_detector_datasets(&file, &plan, array)?;
+        // C `createAttributeDataset`, `writeAttributeDataset(OnFileOpen)`,
+        // `storeOnOpenAttributes` and `createPerformanceDataset`
+        // (NDFileHDF5.cpp:297-316).
+        self.create_attribute_datasets(&file, &plan.shape);
+        write_attribute_datasets(
+            &mut self.attr_datasets,
+            &self.file_attributes,
+            LayoutWhen::OnFileOpen,
+            None,
+            None,
+        )?;
+        self.flush_ndattr_element_attrs(&file, &detectors, false);
+        let perf = self.create_performance_dataset(&file, plan.shape.attr_chunk);
         self.handle = Some(Hdf5Handle::Standard {
             _claim: claim,
             file,
             detectors,
             leading: plan.leading,
+            perf,
             shape: plan.shape,
         });
-        let mut opening = Finalize::new(self, |w: &mut Self| w.handle = None);
-        // C `createAttributeDataset` and `writeAttributeDataset(OnFileOpen)`
-        // (NDFileHDF5.cpp:297-299).
-        opening.run(|w| {
-            w.attr_datasets = w.attribute_datasets(w.open_shape()?);
-            write_attribute_datasets(
-                &mut w.attr_datasets,
-                &w.file_attributes,
-                LayoutWhen::OnFileOpen,
-                None,
-                None,
-            )?;
-            // C `storeOnOpenAttributes` (NDFileHDF5.cpp:303).
-            if let Some(Hdf5Handle::Standard {
-                ref file,
-                ref detectors,
-                ..
-            }) = w.handle
-            {
-                w.flush_ndattr_element_attrs(file, detectors, ElementPhase::Open);
-            }
-            ADResult::Ok(())
-        })?;
-        opening.disarm();
         Ok(())
     }
 
@@ -3576,8 +3758,7 @@ impl Hdf5Writer {
             let det = &mut detectors.datasets[index];
 
             // The frame's leading-axis coordinates: its positions, or the
-            // per-dataset odometer, which a fixed extra-dim layout bounds by
-            // the product of the extra-dim sizes.
+            // per-dataset odometer.
             let frame_idx = det.frame_count as u64;
             // Frames in order along the one extensible axis go out a whole
             // `fc`-deep chunk at a time.
@@ -3585,16 +3766,7 @@ impl Hdf5Writer {
             let coords = match (positions, &leading) {
                 (Some(offsets), _) => offsets,
                 (None, Some(lead)) => {
-                    let total: u64 = lead.iter().product();
-                    if frame_idx >= total {
-                        return Err(FrameError::Dataset(ADError::UnsupportedConversion(
-                            format!(
-                                "HDF5 extra-dimension capacity exceeded: frame {} >= {}",
-                                frame_idx, total
-                            ),
-                        )));
-                    }
-                    Self::unravel(frame_idx, lead)
+                    next_cell(det.frame_count, lead).map_err(FrameError::Dataset)?
                 }
                 (None, None) => vec![frame_idx],
             };
@@ -3734,6 +3906,21 @@ impl Hdf5Writer {
                     ),
                     _ => (shape.clone(), axes.clone()),
                 };
+                // Rows only append, so a positioned series is a grid. It has no
+                // edge of its own (C `extendIndexDataSet`): `check_positions`
+                // bounds the frames of a file with a frame axis, and a Single
+                // file's go to any position.
+                let shape = match shape {
+                    AttrShape::Series { chunk }
+                        if open.extra_dims.positioned && !axes.is_empty() =>
+                    {
+                        AttrShape::Grid {
+                            dims: vec![u64::MAX],
+                            chunk: vec![chunk],
+                        }
+                    }
+                    shape => shape,
+                };
                 Some(AttributeDataset::new(
                     attr, group, dset_name, when, shape, axes,
                 ))
@@ -3844,31 +4031,20 @@ impl Hdf5Writer {
         &self,
         file: &H5File,
         detectors: &Detectors<rust_hdf5::H5Dataset>,
-        phase: ElementPhase,
+        at_close: bool,
     ) {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
         for e in layout.ndattribute_element_attrs() {
-            if (e.when == LayoutWhen::OnFileClose) != (phase == ElementPhase::Close) {
+            if (e.when == LayoutWhen::OnFileClose) != at_close {
                 continue;
             }
             let path = e.element_path.trim_start_matches('/');
-            if phase == ElementPhase::AttributeDatasets
-                && !(e.is_dataset && self.attr_datasets.iter().any(|ad| ad.path() == path))
-            {
-                continue;
-            }
             let Some(value) = self.ndattr_element_value(&e) else {
                 continue;
             };
             if e.is_dataset {
-                // A detector dataset retains its create-time write handle in
-                // `detectors` (keyed by leading-slash full name); the lazily-
-                // created attribute/performance datasets do not. Both exist on
-                // disk by now (close-path ordering), so reopen the latter by
-                // full path in write mode (rust-hdf5 0.2.22 `dataset_writer`,
-                // which registers names as slash-trimmed full paths).
                 if let Some(det) = detectors.get(&e.element_path) {
                     let _ = write_ndattr_value(
                         &mut self.created_attrs.on(path, &det.ds),
@@ -3967,7 +4143,7 @@ impl Hdf5Writer {
         &self,
         swmr: &mut SwmrFileWriter,
         attr_chunk: u64,
-    ) -> Option<usize> {
+    ) -> Option<(usize, RowTail)> {
         let group = self.performance_group()?;
         let path = if group.is_empty() {
             "timestamp".to_owned()
@@ -3982,7 +4158,8 @@ impl Hdf5Writer {
             &[attr_chunk, 5],
             None,
         );
-        left_out(&self.open_posts, made, |_| [performance_dataset_left_out()])
+        let index = left_out(&self.open_posts, made, |_| [performance_dataset_left_out()])?;
+        Some((index, RowTail::new(attr_chunk, Some(5), 8)))
     }
 
     /// C `createAttributeDataset` (NDFileHDF5.cpp:2707-2867) on a
@@ -3990,26 +4167,10 @@ impl Hdf5Writer {
     /// with C's datatype, fill and chunk, its layout constants and
     /// descriptors. `write_swmr` writes the values.
     fn create_swmr_attribute_datasets(&mut self, swmr: &mut SwmrFileWriter, open: &OpenShape) {
-        let OpenExtraDims {
-            sizes: bounds,
-            positioned,
-            ..
-        } = &open.extra_dims;
         let mut made = Vec::new();
         for mut ad in self.attribute_datasets(open) {
             let path = ad.path();
             let fill = ad.fill();
-            ad.shape = match std::mem::replace(&mut ad.shape, AttrShape::Scalar) {
-                // A stream only appends, so a positioned series is a grid
-                // over the positions of its axis.
-                AttrShape::Series { chunk } if *positioned && !ad.offset_axes.is_empty() => {
-                    AttrShape::Grid {
-                        dims: vec![bounds[ad.offset_axes[0]]],
-                        chunk: vec![chunk],
-                    }
-                }
-                shape => shape,
-            };
             let created = match &ad.shape {
                 // C `dims_` 1 and `maxdims_` unlimited on every axis
                 // (NDFileHDF5AttributeDataset.cpp:251-255, :298-304).
@@ -4024,7 +4185,7 @@ impl Hdf5Writer {
                     )
                     .map(|index| AttrSink::SwmrGrid {
                         index,
-                        cells: grid_cells(&[], dims, &fill),
+                        cells: Vec::new(),
                         dirty: Default::default(),
                     }),
                 AttrShape::Series { chunk } => swmr
@@ -4058,15 +4219,7 @@ impl Hdf5Writer {
                 continue;
             };
             ad.sink = sink;
-            let mut target = self.created_attrs.on(&path, SwmrDataset(swmr, index));
-            for a in self
-                .ndattr_dataset_layout_attrs(&ad.name)
-                .iter()
-                .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Constant)
-            {
-                let _ = target.layout_constant(a);
-            }
-            write_ndattr_descriptors(&mut target, &ad);
+            self.describe_attribute_dataset(&ad, SwmrDataset(swmr, index));
             made.push(ad);
         }
         self.attr_datasets = made;
@@ -4081,158 +4234,71 @@ impl Hdf5Writer {
             .map_or(&[], |(_, d)| d.attributes.as_slice())
     }
 
-    /// Flush accumulated NDAttribute datasets into the open standard file,
-    /// each in its group with its [`AttrShape`].
-    fn flush_attribute_datasets(&mut self) {
-        if self.attr_datasets.is_empty() {
-            return;
-        }
-        let layout_attrs: Vec<_> = self
-            .attr_datasets
-            .iter()
-            .map(|ad| self.ndattr_dataset_layout_attrs(&ad.name))
-            .collect();
-        let h5file = match self.handle {
-            Some(Hdf5Handle::Standard { ref file, .. }) => file,
-            _ => return,
-        };
-        // Group handles, cached by path; `build_layout_groups` created them.
-        let mut group_cache: std::collections::HashMap<String, rust_hdf5::H5Group> =
-            std::collections::HashMap::new();
-
-        for (ad, layout_attrs) in self.attr_datasets.iter().zip(layout_attrs) {
-            let group_path = &ad.group;
-            let AttrSink::Buffer(buffer) = &ad.sink else {
-                continue;
-            };
-            if !group_cache.contains_key(group_path) {
-                let group = Self::open_write_group(h5file, group_path);
-                let Some(g) = left_out(&self.open_posts, group, |e| {
-                    [attribute_dataset_left_out(&ad.path(), e)]
-                }) else {
-                    continue;
-                };
-                group_cache.insert(group_path.clone(), g);
-            }
-            let group = &group_cache[group_path];
-
-            let made = match ad.data_type {
-                NDAttrDataType::Int8 => write_standard_attribute_dataset::<i8>(group, ad, buffer),
-                NDAttrDataType::UInt8 => write_standard_attribute_dataset::<u8>(group, ad, buffer),
-                NDAttrDataType::Int16 => write_standard_attribute_dataset::<i16>(group, ad, buffer),
-                NDAttrDataType::UInt16 => {
-                    write_standard_attribute_dataset::<u16>(group, ad, buffer)
-                }
-                NDAttrDataType::Int32 => write_standard_attribute_dataset::<i32>(group, ad, buffer),
-                NDAttrDataType::UInt32 => {
-                    write_standard_attribute_dataset::<u32>(group, ad, buffer)
-                }
-                NDAttrDataType::Int64 => write_standard_attribute_dataset::<i64>(group, ad, buffer),
-                NDAttrDataType::UInt64 => {
-                    write_standard_attribute_dataset::<u64>(group, ad, buffer)
-                }
-                NDAttrDataType::Float32 => {
-                    write_standard_attribute_dataset::<f32>(group, ad, buffer)
-                }
-                NDAttrDataType::Float64 => {
-                    write_standard_attribute_dataset::<f64>(group, ad, buffer)
-                }
-                // C stores a string attribute as a fixed 256-byte `H5T_C_S1`
-                // element, not a byte axis (NDFileHDF5AttributeDataset.cpp:321-323);
-                // the buffer already holds one 256-byte field per element.
-                NDAttrDataType::String => {
-                    write_standard_attribute_dataset::<FixedStr256>(group, ad, buffer)
-                }
-            };
-            let Some(ds) = left_out(&self.open_posts, made, |e| {
+    /// The standard file's counterpart of
+    /// [`Self::create_swmr_attribute_datasets`].
+    fn create_attribute_datasets(&mut self, file: &H5File, open: &OpenShape) {
+        let mut made = Vec::new();
+        for mut ad in self.attribute_datasets(open) {
+            let created = Self::open_write_group(file, &ad.group).and_then(|g| ad.create(&g));
+            let Some(ds) = left_out(&self.open_posts, created, |e| {
                 [attribute_dataset_left_out(&ad.path(), e)]
             }) else {
                 continue;
             };
-
-            // C writes the layout dataset's constant <attribute> nodes
-            // (NDFileHDF5.cpp:2816), then up to four self-describing string
-            // attributes, each only when non-empty (:2817-2822).
-            let mut target = self.created_attrs.on(&ad.path(), &ds);
-            for a in layout_attrs
-                .iter()
-                .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Constant)
-            {
-                let _ = target.layout_constant(a);
-            }
-            write_ndattr_descriptors(&mut target, ad);
+            self.describe_attribute_dataset(&ad, &ds);
+            ad.sink = match &ad.shape {
+                AttrShape::Series { chunk } => AttrSink::Rows {
+                    ds,
+                    rows: RowTail::new(*chunk, None, ad.element_size()),
+                },
+                AttrShape::Grid { .. } => AttrSink::Grid {
+                    ds,
+                    cells: Vec::new(),
+                    dirty: Default::default(),
+                },
+                AttrShape::Scalar => AttrSink::Scalar(ds),
+            };
+            made.push(ad);
         }
+        self.attr_datasets = made;
     }
 
-    /// C `createPerformanceDataset` (NDFileHDF5.cpp:2596-2671) in the open
-    /// standard file: `[1, 5]` doubles, unwritten. C creates it at open after
-    /// the attribute datasets; this port creates those at close, so both
-    /// close paths call this after them, and an aborted file keeps it
-    /// unwritten as C's does (:1522-1557). `None` where C only warns and
-    /// keeps none (:313-316, :2661-2668), as when an NDAttribute holds
-    /// `timestamp`.
-    fn create_performance_dataset(&self) -> Option<rust_hdf5::H5Dataset> {
+    /// C writes the layout dataset's constant `<attribute>` nodes
+    /// (NDFileHDF5.cpp:2816), then up to four self-describing strings
+    /// (:2817-2822).
+    fn describe_attribute_dataset(&self, ad: &AttributeDataset, target: impl AttrTarget) {
+        let mut target = self.created_attrs.on(&ad.path(), target);
+        for a in self
+            .ndattr_dataset_layout_attrs(&ad.name)
+            .iter()
+            .filter(|a| a.source == crate::hdf5_layout::LayoutSource::Constant)
+        {
+            let _ = target.layout_constant(a);
+        }
+        write_ndattr_descriptors(&mut target, ad);
+    }
+
+    /// C `createPerformanceDataset` (NDFileHDF5.cpp:2596-2671) in a standard
+    /// file: `[1, 5]` doubles, unwritten. `None` where C only warns and keeps
+    /// none (:313-316, :2661-2668), as when an NDAttribute holds `timestamp`.
+    fn create_performance_dataset(
+        &self,
+        file: &H5File,
+        attr_chunk: u64,
+    ) -> Option<(rust_hdf5::H5Dataset, RowTail)> {
         let perf_group = self.performance_group()?;
-        let Some(Hdf5Handle::Standard {
-            ref file,
-            ref shape,
-            ..
-        }) = self.handle
-        else {
-            return None;
-        };
         let made = Self::open_write_group(file, perf_group).and_then(|group| {
             group
                 .new_dataset::<f64>()
                 .shape([1, 5])
-                .chunk(&[shape.attr_chunk, 5])
+                .chunk(&[attr_chunk, 5])
                 // C `maxdims = {H5S_UNLIMITED, H5S_UNLIMITED}` (NDFileHDF5.cpp:2600).
                 .max_shape(&[None, None])
                 .create("timestamp")
                 .map_err(|e| ADError::UnsupportedConversion(e.to_string()))
         });
-        left_out(&self.open_posts, made, |_| [performance_dataset_left_out()])
-    }
-
-    /// Write the `timestamp` performance dataset (`[nframes, 5]` doubles)
-    /// into the open standard file. Mirrors C++ `writePerformanceDataset`.
-    /// The rows' write fails silently as C's does (:2689-2696).
-    fn flush_performance_dataset(&mut self) {
-        let Some(ds) = self.create_performance_dataset() else {
-            return;
-        };
-        let Ok(attr_chunk) = self.open_shape().map(|s| s.attr_chunk) else {
-            return;
-        };
-        let n = self.perf_rows.len();
-        let _: rust_hdf5::Result<()> = (|| {
-            for (c, chunk) in (0..).zip(self.performance_chunks(attr_chunk)) {
-                ds.write_chunk_at(&[c, 0], &chunk)?;
-            }
-            // The written chunks extend the extent to whole chunks, so trim it
-            // to the `n` rows C's `H5Dset_extent` sets (NDFileHDF5.cpp:2690).
-            ds.set_extent(&[n as u64, 5])
-        })();
-    }
-
-    /// The `timestamp` rows as the `[chunking, 5]` little-endian chunks of
-    /// C's two-unlimited-axis dataset (NDFileHDF5.cpp:2600, :2645-2647), a
-    /// v2 B-tree written by grid coordinate; the last is zero-padded.
-    fn performance_chunks(&self, attr_chunk: u64) -> Vec<Vec<u8>> {
-        let band = attr_chunk as usize * 5 * 8;
-        let raw: Vec<u8> = self
-            .perf_rows
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        raw.chunks(band)
-            .map(|rows| {
-                let mut chunk = rows.to_vec();
-                chunk.resize(band, 0);
-                chunk
-            })
-            .collect()
+        let ds = left_out(&self.open_posts, made, |_| [performance_dataset_left_out()])?;
+        Some((ds, RowTail::new(attr_chunk, Some(5), 8)))
     }
 
     /// C `verifyChunking` (NDFileHDF5Dataset.cpp:191-230) and the chunk C's
@@ -4344,10 +4410,13 @@ impl Hdf5Writer {
 
         // A grid frame's leading coordinates: its positions, or this
         // dataset's odometer (C `nextRecord_`).
-        let leading_coords = grid.as_ref().map(|g| match positions {
-            Some(p) => std::borrow::Cow::Borrowed(p),
-            None => std::borrow::Cow::Owned(Self::unravel(det.frame_count as u64, &g.leading)),
-        });
+        let leading_coords = match (grid, positions) {
+            (None, _) => None,
+            (Some(_), Some(p)) => Some(std::borrow::Cow::Borrowed(p)),
+            (Some(g), None) => Some(std::borrow::Cow::Owned(
+                next_cell(det.frame_count, &g.leading).map_err(FrameError::Dataset)?,
+            )),
+        };
         let staged = match chunk_bytes {
             Some(_) => None,
             None => Some(
@@ -4430,7 +4499,8 @@ impl Hdf5Writer {
                         &g.frame_dims,
                         &g.chunk,
                         g.elem_size,
-                    );
+                    )
+                    .map_err(FrameError::Dataset)?;
                     let chunks: Vec<(&[u64], &[u8])> =
                         writes.iter().map(|(c, b)| (&c[..], &b[..])).collect();
                     writer.write_chunks_at(ds_index, &chunks).map_err(|e| {
@@ -4474,19 +4544,9 @@ impl Hdf5Writer {
         let count = self.frame_count + 1; // will be incremented after return
         let flush = self.frame_cfg.flush_nth_frame();
         if flush > 0 && count % flush == 0 {
-            // C flushes the destination's dataset
-            // (`NDFileHDF5Dataset::flushDataset`, NDFileHDF5.cpp:1597-1600,
-            // NDFileHDF5Dataset.cpp:395-400).
-            flush_swmr_writer(&mut self.attr_datasets, writer).map_err(|e| {
-                FrameError::Flush(ADError::Reported {
-                    lines: vec![format!(
-                        "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [{}]\n",
-                        det.name
-                    )],
-                    message: e.to_string(),
-                    cause: Some(e.to_string()),
-                })
-            })?;
+            // C flushes the destination's dataset (NDFileHDF5.cpp:1597-1600).
+            let name = std::iter::once(det.name.as_str());
+            flush_swmr_writer(&mut self.attr_datasets, writer, name).map_err(FrameError::Flush)?;
         }
         Ok(())
     }
@@ -4536,20 +4596,31 @@ impl Hdf5Writer {
         let was_open = self.handle.is_some();
         let mut ending = Finalize::new(self, move |w: &mut Self| {
             w.handle = None;
+            w.attr_datasets.clear();
             w.current_path = None;
             if was_open {
-                w.open_posts.lock().push([OpenPost::SwmrRunning(false)]);
+                let times = w.times.take().filter(|_| closed);
+                let totals = times.map(|t| t.totals(w.frame_count));
+                let posts = [Some(OpenPost::SwmrRunning(false)), totals];
+                w.open_posts.lock().push(posts.into_iter().flatten());
             }
         });
         ending.run(|w| {
             // Every step runs whatever an earlier one returned; the first
             // failure is the end's.
             let mut ended = Ok(());
+            // C `writePerformanceDataset` (NDFileHDF5.cpp:1666), which fails
+            // silently (:2689-2696); an abort does not call it (:1522-1557).
+            if closed
+                && let Some((rows, mut target)) =
+                    w.handle.as_mut().and_then(Hdf5Handle::performance)
+            {
+                let _ = rows.write_all(&mut target);
+            }
             match w.handle {
                 Some(Hdf5Handle::Standard { .. }) => {
                     // Flush each detector dataset's partial frame band and trim its
-                    // extent, then emit the accumulated attribute and performance
-                    // datasets before the file is finalised.
+                    // extent, then what the attribute datasets hold.
                     ended = keep_first(ended, w.finalize_standard_datasets());
                     // C `writeAttributeDataset(OnFileClose)` (NDFileHDF5.cpp:1661-1662).
                     if closed && w.cfg.store_attributes {
@@ -4568,24 +4639,7 @@ impl Hdf5Writer {
                         ended,
                         pad_unwritten_attribute_datasets(&mut w.attr_datasets, None),
                     );
-                    w.flush_attribute_datasets();
-                    if let Some(Hdf5Handle::Standard {
-                        ref file,
-                        ref detectors,
-                        ..
-                    }) = w.handle
-                    {
-                        w.flush_ndattr_element_attrs(
-                            file,
-                            detectors,
-                            ElementPhase::AttributeDatasets,
-                        );
-                    }
-                    if closed {
-                        w.flush_performance_dataset();
-                    } else {
-                        drop(w.create_performance_dataset());
-                    }
+                    ended = keep_first(ended, write_held_attributes(&mut w.attr_datasets, None));
                     // Materialise layout `<hardlink>` elements last, once every
                     // dataset a link may target exists on disk.
                     if let Some(Hdf5Handle::Standard {
@@ -4597,7 +4651,7 @@ impl Hdf5Writer {
                         w.build_layout_hardlinks(file);
                         if closed {
                             // C `storeOnCloseAttributes` (NDFileHDF5.cpp:1663).
-                            w.flush_ndattr_element_attrs(file, detectors, ElementPhase::Close);
+                            w.flush_ndattr_element_attrs(file, detectors, true);
                         }
                     }
                     // Detector dataset handles are released only after the file
@@ -4626,7 +4680,6 @@ impl Hdf5Writer {
                         mut writer,
                         detectors,
                         grid,
-                        perf,
                         shape,
                         ..
                     }) = w.handle.take()
@@ -4675,22 +4728,9 @@ impl Hdf5Writer {
                                 ended = keep_first(ended, appended);
                             }
                         }
-                        // C `writePerformanceDataset` (NDFileHDF5.cpp:1666,
-                        // :2689-2696): every row, then the extent to the rows,
-                        // failing silently.
-                        if let Some(index) = perf.filter(|_| closed && w.cfg.store_performance) {
-                            let _: rust_hdf5::Result<()> = (|| {
-                                for (c, chunk) in
-                                    w.performance_chunks(shape.attr_chunk).iter().enumerate()
-                                {
-                                    writer.write_chunk_at(index, &[c as u64, 0], chunk)?;
-                                }
-                                writer.set_extent(index, &[w.perf_rows.len() as u64, 5])
-                            })();
-                        }
                         ended = keep_first(
                             ended,
-                            write_swmr_attribute_grids(&mut w.attr_datasets, &mut writer),
+                            write_held_attributes(&mut w.attr_datasets, Some(writer.as_mut())),
                         );
                         ended = keep_first(
                             ended,
@@ -4705,26 +4745,66 @@ impl Hdf5Writer {
             ended
         })
     }
+}
 
-    /// Record one frame's I/O timing into the performance buffer.
-    fn record_performance(&mut self, write_duration: f64, frame_bytes: usize) {
+/// What C times a file by, for the rows of `timestamp` and the totals the
+/// close posts. The callers count the frames in the file: C's NumCaptured is
+/// one behind in a Stream mode row, and 0 at the close of a Capture mode file.
+struct FileTimes {
+    /// C `opents` (NDFileHDF5.cpp:232-233).
+    opened: std::time::Instant,
+    /// C `firstFrame` (:1411), the start of the first frame's write.
+    first: Option<std::time::Instant>,
+    /// C `prevts`, the end of the last frame's write, the open before one.
+    prev: std::time::Instant,
+    /// C `frameSize` (:236): the open's frame, uncompressed, in Mbit.
+    frame_mbit: f64,
+}
+
+impl FileTimes {
+    fn open(array: &NDArray) -> Self {
         let now = std::time::Instant::now();
-        let first = *self.perf_first.get_or_insert(now);
-        let runtime = now.duration_since(first).as_secs_f64();
-        let period = match self.perf_prev {
-            Some(prev) => now.duration_since(prev).as_secs_f64(),
-            None => write_duration,
-        };
-        self.perf_prev = Some(now);
-        let fb = frame_bytes as f64;
-        let inst_speed = if period > 0.0 { fb / period } else { 0.0 };
-        let avg_speed = if runtime > 0.0 {
-            (self.perf_rows.len() as f64 + 1.0) * fb / runtime
+        Self {
+            opened: now,
+            first: None,
+            prev: now,
+            frame_mbit: 8.0 * array.info().total_bytes as f64 / (1024.0 * 1024.0),
+        }
+    }
+
+    /// `frames` of the file in `secs`, in Mbit/s.
+    fn speed(&self, frames: usize, secs: f64) -> f64 {
+        if secs > 0.0 {
+            frames as f64 * self.frame_mbit / secs
         } else {
             0.0
-        };
-        self.perf_rows
-            .push([write_duration, period, runtime, inst_speed, avg_speed]);
+        }
+    }
+
+    /// The row of the file's frame `n`, counted from 1, whose write began at
+    /// `start` and ends now (NDFileHDF5.cpp:1579-1593): write time, period,
+    /// run time, and the speed over each of the last two.
+    fn row(&mut self, n: usize, start: std::time::Instant) -> [f64; 5] {
+        let now = std::time::Instant::now();
+        let since = |then| now.duration_since(then).as_secs_f64();
+        let period = since(std::mem::replace(&mut self.prev, now));
+        let runtime = since(*self.first.get_or_insert(start));
+        [
+            since(start),
+            period,
+            runtime,
+            self.speed(1, period),
+            self.speed(n, runtime),
+        ]
+    }
+
+    /// The numbers `closeFile` posts over a file of `frames` (:1744-1751).
+    fn totals(&self, frames: usize) -> OpenPost {
+        let runtime = self.opened.elapsed().as_secs_f64();
+        OpenPost::Totals {
+            runtime,
+            io_speed: self.speed(frames, runtime),
+        }
     }
 }
 
@@ -4969,88 +5049,6 @@ fn stored_fill(fill: f64, data_type: NDDataType, stored: usize) -> Vec<u8> {
         bytes.reverse();
     }
     bytes
-}
-
-/// Write `buffer` into a chunked dataset, one `chunk_bytes`-sized chunk at a
-/// time at consecutive linear indices. The trailing partial chunk is
-/// zero-padded to a full chunk, which `rust-hdf5`'s `write_chunk` requires.
-fn write_chunked_buffer(
-    ds: &rust_hdf5::H5Dataset,
-    buffer: &[u8],
-    chunk_bytes: usize,
-) -> ADResult<()> {
-    for (c, slice) in (0..).zip(buffer.chunks(chunk_bytes.max(1))) {
-        if slice.len() == chunk_bytes {
-            ds.write_chunk(c, slice)
-        } else {
-            let mut padded = vec![0u8; chunk_bytes];
-            padded[..slice.len()].copy_from_slice(slice);
-            ds.write_chunk(c, &padded)
-        }
-        .map_err(|e| ADError::UnsupportedConversion(format!("HDF5 chunk write error: {}", e)))?;
-    }
-    Ok(())
-}
-
-/// One standard-path attribute dataset of `T`, holding the elements of
-/// `buffer` in `ad.shape`.
-fn write_standard_attribute_dataset<T: rust_hdf5::types::H5Type>(
-    group: &rust_hdf5::H5Group,
-    ad: &AttributeDataset,
-    buffer: &[u8],
-) -> ADResult<rust_hdf5::H5Dataset> {
-    let err = |e: rust_hdf5::Hdf5Error| {
-        ADError::UnsupportedConversion(format!("HDF5 attribute dataset error: {e}"))
-    };
-    let es = ad.element_size();
-    let n = buffer.len() / es;
-    let builder = group.new_dataset::<T>();
-    match &ad.shape {
-        AttrShape::Series { chunk } => {
-            // The chunk is not clamped to the element count: the axis is
-            // unlimited (`calculateAttributeChunking` → numCapture).
-            let ds = builder
-                .shape([n as u64])
-                .chunk(&[*chunk])
-                .max_shape(&[None])
-                .create(&ad.dset_name)
-                .map_err(err)?;
-            write_chunked_buffer(&ds, buffer, *chunk as usize * es)?;
-            Ok(ds)
-        }
-        AttrShape::Grid { dims, chunk } => {
-            let extent = &ad.extent;
-            let ds = builder
-                .shape(extent)
-                .chunk(chunk)
-                .max_shape(&vec![None; dims.len()])
-                .create(&ad.dset_name)
-                .map_err(err)?;
-            let fill = ad.fill();
-            let cells = grid_cells(buffer, dims, &fill);
-            let tiles: Vec<u64> = extent
-                .iter()
-                .zip(chunk)
-                .map(|(e, c)| e.div_ceil(*c))
-                .collect();
-            for t in 0..tiles.iter().product() {
-                let coords = Hdf5Writer::unravel(t, &tiles);
-                ds.write_chunk_at(&coords, &grid_tile(&cells, dims, chunk, &coords, &fill))
-                    .map_err(err)?;
-            }
-            // write_chunk_at rounds the extent up to whole chunks.
-            ds.set_extent(extent).map_err(err)?;
-            Ok(ds)
-        }
-        AttrShape::Scalar => {
-            let ds = builder.scalar().create(&ad.dset_name).map_err(err)?;
-            // Every write lands on the one element; the last stands.
-            if let Some(last) = buffer.len().checked_sub(es) {
-                ds.write_raw_bytes(&buffer[last..]).map_err(err)?;
-            }
-            Ok(ds)
-        }
-    }
 }
 
 /// Attach the four self-describing string HDF5 attributes C writes on each
@@ -5617,11 +5615,7 @@ impl NDFileWriter for Hdf5Writer {
         self.multi_frame = mode.contains(NDFileOpenMode::MULTIPLE);
         let extra_dims = OpenExtraDims::of(&self.cfg, self.multi_frame);
         self.frame_count = 0;
-        self.total_runtime = 0.0;
-        self.total_bytes = 0;
-        self.perf_rows.clear();
-        self.perf_prev = None;
-        self.perf_first = None;
+        self.times = Some(FileTimes::open(array));
         self.attr_datasets.clear();
         self.created_attrs = CreatedAttrs::default();
         // C `openFile` clears `pFileAttributes`, adds the default attributes,
@@ -5632,6 +5626,13 @@ impl NDFileWriter for Hdf5Writer {
         set.copy_from(&self.plugin_attributes);
         self.file_attributes.open(&set, array);
         self.configure_chunking(array);
+        if self.cfg.store_performance {
+            let rows = match self.num_capture {
+                0 => 1_000_000,
+                n => n as usize,
+            };
+            self.performance_rows = self.performance_rows.max(rows);
+        }
         let attr_chunk = self.attribute_chunking();
         let plan = self.plan_open(path, array, extra_dims, attr_chunk)?;
         if self.cfg.swmr_mode {
@@ -5679,12 +5680,23 @@ impl NDFileWriter for Hdf5Writer {
         }
         self.frame_count += 1;
 
-        let elapsed = start.elapsed().as_secs_f64();
-        let frame_bytes = array.data().as_u8_slice().len();
-        if self.cfg.store_performance {
-            self.total_runtime += elapsed;
-            self.total_bytes += frame_bytes as u64;
-            self.record_performance(elapsed, frame_bytes);
+        // C `writePerformanceDataset` fails silently (NDFileHDF5.cpp:2689-2696).
+        if let Some(times) = self.times.as_mut()
+            && let Some((rows, mut target)) = self.handle.as_mut().and_then(Hdf5Handle::performance)
+        {
+            let row = times.row(self.frame_count, start).map(f64::to_le_bytes);
+            let row = row.as_flattened();
+            match target {
+                ChunkTarget::File(_) => {
+                    let _ = rows.hold(row).and_then(|()| rows.write_whole(&mut target));
+                }
+                // These wait for the close, as C's do: the flush after a new
+                // chunk writes the index of every chunk again.
+                ChunkTarget::Swmr(_) if rows.held.len() / row.len() < self.performance_rows => {
+                    let _ = rows.hold(row);
+                }
+                ChunkTarget::Swmr(_) => {}
+            }
         }
         Ok(())
     }
@@ -5954,6 +5966,12 @@ enum OpenPost {
     /// closed (:1549-1552 sets only Capture and WriteFile), a stale readback
     /// not copied.
     SwmrRunning(bool),
+    /// RunTime and IOSpeed, in s and Mbit/s, set by a close whether or not
+    /// StorePerform is on (:1744-1751), not by an abort.
+    Totals {
+        runtime: f64,
+        io_speed: f64,
+    },
 }
 
 impl OpenPost {
@@ -6024,6 +6042,10 @@ impl Hdf5FileProcessor {
             OpenPost::NFramesChunks(v) => [int(p.n_frames_chunks, v), None],
             OpenPost::FlushNthFrame(v) => [int(p.flush_nth_frame, v), None],
             OpenPost::SwmrRunning(on) => [int(p.swmr_running, on as i32), None],
+            OpenPost::Totals { runtime, io_speed } => {
+                [(p.total_runtime, runtime), (p.total_io_speed, io_speed)]
+                    .map(|(idx, v)| idx.map(|i| ParamUpdate::float64(i, v)))
+            }
         }
         .into_iter()
         .flatten()
@@ -6106,13 +6128,21 @@ impl Hdf5FileProcessor {
                     let Some(writer) = writer.upgrade() else {
                         continue;
                     };
-                    let sets = {
+                    let (flushed, sets) = {
                         let mut w = writer.lock();
-                        w.flush_swmr();
-                        flush_sets(&w, counter, request)
+                        (w.flush_swmr(), flush_sets(&w, counter, request))
                     };
                     drop(writer);
-                    PortPost::of(attributes.as_ref()).post(sets);
+                    let mut port = PortPost::of(attributes.as_ref());
+                    if let Err(e) = flushed {
+                        for line in e.lines() {
+                            port.print(TraceMask::ERROR, line);
+                        }
+                        if let Some(reason) = e.unstated() {
+                            epics_base_rs::stderr_println!("NDFileHDF5::flushTask: {reason}");
+                        }
+                    }
+                    port.post(sets);
                 }
             });
             wake
@@ -6704,37 +6734,16 @@ impl NDPluginProcess for Hdf5FileProcessor {
         // reports.
         result.trace.splice(0..0, lines);
 
-        // One snapshot under one lock: the writer mutex is not reentrant, so
-        // a second `writer.lock()` inside the same statement (its first guard
-        // still live as a temporary) deadlocks this thread against itself —
-        // and, as it holds `ctrl`, the whole port with it.
-        let (flushed, perf) = {
-            let w = ctrl.writer.lock();
-            (
-                w.is_swmr_active()
-                    .then(|| flush_sets(&w, self.hdf5_params.swmr_cb_counter, None)),
-                w.cfg
-                    .store_performance
-                    .then(|| (w.as_of(), w.total_runtime, w.total_bytes)),
-            )
+        // The port thread takes `ctrl`, so it is let go before a wait for a
+        // put or a flush that has the writer.
+        let writer = Arc::clone(&ctrl.writer);
+        drop(ctrl);
+        let flushed = {
+            let w = writer.lock();
+            w.is_swmr_active()
+                .then(|| flush_sets(&w, self.hdf5_params.swmr_cb_counter, None))
         };
         result.param_updates.extend(flushed.into_iter().flatten());
-        if let Some((at, total_runtime, total_bytes)) = perf {
-            result.param_updates.push(ParamUpdate::AsOf(at));
-            if let Some(idx) = self.hdf5_params.total_runtime {
-                result
-                    .param_updates
-                    .push(ParamUpdate::float64(idx, total_runtime));
-            }
-            if let Some(idx) = self.hdf5_params.total_io_speed {
-                let speed = if total_runtime > 0.0 {
-                    total_bytes as f64 / total_runtime / 1_000_000.0
-                } else {
-                    0.0
-                };
-                result.param_updates.push(ParamUpdate::float64(idx, speed));
-            }
-        }
 
         result
     }
@@ -6929,6 +6938,24 @@ impl NDPluginProcess for Hdf5FileProcessor {
         self.end_put(put, out)
     }
 
+    fn off_port_writes(&self) -> Vec<usize> {
+        self.ctrl.lock().off_port_writes()
+    }
+
+    fn int32_off_port(
+        &self,
+        reason: usize,
+        _addr: i32,
+        value: i32,
+        verdict: WriteVerdict<i32>,
+        mut port: OffPort,
+    ) -> SettledWrite {
+        let put = PutPosts::begin(&self.open_posts);
+        let mut ctrl = self.ctrl.lock();
+        let out = ctrl.write_int32(reason, value, verdict, &mut port);
+        port.settle(self.end_put(put, out))
+    }
+
     fn validate_float64(
         &self,
         reason: usize,
@@ -6977,6 +7004,7 @@ mod b41_gzip_layout;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ad_core_rs::plugin::runtime::SideParam;
 
     /// Each element's little-endian bytes, one at a time: the oracle
     /// `extend_le` is checked against.
@@ -7562,50 +7590,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The template seeds HDF5_storePerformance = 1, so the performance
-    /// block runs on every IOC's first frame. It must take the writer lock
-    /// once: v0.32.0 took it twice in one statement and deadlocked the
-    /// worker against itself, with `ctrl` held, hanging the whole port.
-    #[test]
-    fn a_frame_with_store_performance_posts_io_speed() {
-        let (proc, mut base) = hdf5_port();
-        let dir = std::env::temp_dir().join(format!("h5perf_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, v) in [
-            ("FILE_PATH", format!("{}/", dir.display())),
-            ("FILE_NAME", "p".to_owned()),
-            ("FILE_TEMPLATE", "%s%s.h5".to_owned()),
-        ] {
-            proc.validate_octet(
-                idx(&base, name),
-                0,
-                v.as_bytes(),
-                WriteVerdict::Accept(v.clone().into_bytes()),
-                &base,
-            );
-        }
-        let speed = idx(&base, "HDF5_totalIoSpeed");
-        let runtime = idx(&base, "HDF5_totalRuntime");
-        let mut int = |name: &str, v: i32| {
-            let mut port = ad_core_rs::plugin::runtime::WritePort::new(&mut base);
-            let reason = idx(&port, name);
-            proc.validate_int32(reason, 0, v, WriteVerdict::Accept(v), &mut port)
-        };
-        int("WRITE_MODE", 0);
-        int("AUTO_SAVE", 1);
-        int("HDF5_storePerformance", 1);
-        let out = proc.process_array(&Arc::new(ramp_u16(4, 5)), &NDArrayPool::new(0));
-        let posted = |want: usize| {
-            out.param_updates.iter().rev().find_map(|u| match u {
-                ParamUpdate::Float64 { reason, value, .. } if *reason == want => Some(*value),
-                _ => None,
-            })
-        };
-        assert!(posted(runtime).is_some(), "totalRuntime posted");
-        assert!(posted(speed).is_some(), "totalIoSpeed posted");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
     /// C `openFile` runs `verifyLayoutXMLFile` on every open, a read
     /// included, before it returns (NDFileHDF5.cpp:213-217): the C oracle
     /// posts LayoutValid and LayoutErrorMsg and prints the verify line ahead
@@ -8057,6 +8041,550 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Fails every write past `len` bytes of a file, `None` ends that.
+    #[cfg(target_os = "linux")]
+    fn limit_files_to(len: Option<u64>) {
+        own_process::assert_alone("a file size limit");
+        let limit = libc::rlimit {
+            rlim_cur: len.unwrap_or(libc::RLIM_INFINITY),
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: `limit` is live across the call; ignoring SIGXFSZ turns
+        // the refused write into EFBIG.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+    }
+
+    /// A SWMR file of `HDF5_dimAttDatasets` grids of 3 x 2, `tile` frames of
+    /// the N axis to a chunk, holding frames 1 to 4 with nothing flushed
+    /// since the open.
+    #[cfg(target_os = "linux")]
+    fn unflushed_grids(w: &mut Hdf5Writer, path: &Path, tile: usize) {
+        w.set_swmr_mode(true);
+        w.set_store_attributes(true);
+        w.set_dim_att_datasets(true);
+        w.set_n_extra_dims(1);
+        w.set_extra_dim_size(0, 2);
+        w.set_extra_dim_size(1, 3);
+        w.set_flush_nth_frame(100);
+        w.set_ndattr_chunk(tile);
+        w.set_num_capture(6);
+        let frame = |i: i32| {
+            let mut arr = attr_frame(i);
+            arr.time_stamp = f64::from(i);
+            arr.timestamp.sec = i as u32;
+            arr.timestamp.nsec = i as u32;
+            arr
+        };
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        w.open_file(path, multi, &frame(9)).unwrap();
+        for i in 1..=4 {
+            w.write_file(&Arc::new(frame(i))).unwrap();
+        }
+    }
+
+    /// An attribute grid chunk whose write is refused is written by the next
+    /// flush, or by the close when none comes, whichever of the grids and of
+    /// its chunks it is; the refused flush says so and counts no flush.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_attribute_grid_chunk_is_written_by_the_next_flush_or_the_close() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for tile in [0, 1] {
+            // The chunks that still fit: none, one, some of the first grid's.
+            for room in [0, 8, 20] {
+                for flush_again in [true, false] {
+                    let what = format!("tile={tile} room={room} flush_again={flush_again}");
+                    let path = dir.path().join(format!("{tile}_{room}_{flush_again}.h5"));
+                    let mut w = Hdf5Writer::new();
+                    unflushed_grids(&mut w, &path, tile);
+                    let counted = w.swmr_cb_counter;
+                    limit_files_to(Some(std::fs::metadata(&path).unwrap().len() + room));
+                    let refused = w.flush_swmr();
+                    limit_files_to(None);
+                    assert_eq!(
+                        refused.expect_err(&what).lines(),
+                        ["NDFileHDF5Dataset::flushDataset ERROR Unable to flush the \
+                             dataset [data]\n"],
+                        "{what}"
+                    );
+                    assert_eq!(w.swmr_cb_counter, counted, "{what}");
+                    if flush_again {
+                        w.flush_swmr().unwrap();
+                        assert_eq!(w.swmr_cb_counter, counted + 1, "{what}");
+                        let mut r = rust_hdf5::swmr::SwmrFileReader::open(&path).unwrap();
+                        let ids: Vec<i32> = r
+                            .read_dataset("entry/instrument/NDAttributes/NDArrayUniqueId")
+                            .unwrap();
+                        assert_eq!(ids, [1, 2, 3, 4], "{what}");
+                    }
+                    w.close_file().unwrap();
+                    let h5 = H5File::open(&path).unwrap();
+                    let read = |name: &str| {
+                        h5.dataset(&format!("entry/instrument/NDAttributes/{name}"))
+                            .unwrap()
+                    };
+                    let stamps = read("NDArrayTimeStamp").read_raw::<f64>().unwrap();
+                    assert_eq!(stamps, [1.0, 2.0, 3.0, 4.0], "{what}");
+                    for name in ["NDArrayEpicsTSSec", "NDArrayEpicsTSnSec"] {
+                        let ts = read(name).read_raw::<u32>().unwrap();
+                        assert_eq!(ts, [1, 2, 3, 4], "{what} {name}");
+                    }
+                    for name in ["A", "NDArrayUniqueId"] {
+                        let ids = read(name).read_raw::<i32>().unwrap();
+                        assert_eq!(ids, [1, 2, 3, 4], "{what} {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rows of `timestamp` and the values of `NDArrayTimeStamp` in a
+    /// closed file.
+    fn rows_and_stamps(path: &Path) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let h5 = H5File::open(path).unwrap();
+        let read = |name: &str| h5.dataset(name).unwrap().read_raw::<f64>().unwrap();
+        let rows = read("entry/instrument/performance/timestamp");
+        let stamps = read("entry/instrument/NDAttributes/NDArrayTimeStamp");
+        (rows.chunks(5).map(<[f64]>::to_vec).collect(), stamps)
+    }
+
+    fn stamped_frame(i: i32) -> Arc<NDArray> {
+        let mut arr = attr_frame(i);
+        arr.time_stamp = 1e6 + f64::from(i);
+        Arc::new(arr)
+    }
+
+    /// Chunk `at` of the timestamps in the open standard file, `None` before it
+    /// is written; Windows lets only the writer's own handle read the file.
+    fn chunk_of_stamps(w: &Hdf5Writer, at: usize) -> Option<Vec<f64>> {
+        let mut sets = w.attr_datasets.iter();
+        let stamps = sets.find(|d| d.name == "NDArrayTimeStamp").unwrap();
+        let AttrSink::Rows { ds, .. } = &stamps.sink else {
+            panic!("not a standard file's rows");
+        };
+        let (bytes, _) = ds.read_chunk_raw_at(&[at as u64]).ok()?;
+        let values = bytes.as_chunks().0.iter();
+        Some(values.map(|&v| f64::from_le_bytes(v)).collect())
+    }
+
+    /// Each whole chunk of attribute values and of performance rows is in a
+    /// standard file while it is open, and none of a SWMR file's performance
+    /// rows; the close adds the rest, and no frame of any count loses its row.
+    #[test]
+    fn rows_go_into_the_open_file_by_whole_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        for swmr in [false, true] {
+            for (chunk, frames) in [(1, 4), (2, 1), (2, 2), (2, 5), (3, 6)] {
+                let what = format!("swmr={swmr} chunk={chunk} frames={frames}");
+                let path = dir.path().join(format!("{swmr}_{chunk}_{frames}.h5"));
+                let mut w = Hdf5Writer::new();
+                w.set_swmr_mode(swmr);
+                w.set_store_attributes(true);
+                w.set_store_performance(true);
+                w.set_ndattr_chunk(chunk);
+                w.set_num_capture(0);
+                let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+                w.open_file(&path, multi, &stamped_frame(0)).unwrap();
+                for i in 1..=frames {
+                    w.write_file(&stamped_frame(i)).unwrap();
+                }
+                let whole = (frames as usize / chunk) * chunk;
+                let stamps: Vec<f64> = (1..=frames).map(|i| 1e6 + f64::from(i)).collect();
+                if swmr {
+                    w.flush_swmr().unwrap();
+                    let mut r = rust_hdf5::swmr::SwmrFileReader::open(&path).unwrap();
+                    let mut read = |name: &str| r.read_dataset::<f64>(name).unwrap();
+                    let seen = read("entry/instrument/NDAttributes/NDArrayTimeStamp");
+                    assert_eq!(seen, stamps, "{what}");
+                    // C's dataset is made as one unwritten row (:2605-2606).
+                    let seen = read("entry/instrument/performance/timestamp");
+                    assert_eq!(seen, [0.0; 5], "{what}");
+                } else {
+                    for (i, rows) in stamps.chunks(chunk).enumerate() {
+                        let rows = (i < whole / chunk).then_some(rows);
+                        assert_eq!(
+                            chunk_of_stamps(&w, i),
+                            rows.map(<[f64]>::to_vec),
+                            "{what} chunk {i}"
+                        );
+                    }
+                }
+                w.close_file().unwrap();
+                let (rows, stored) = rows_and_stamps(&path);
+                assert_eq!(stored, stamps, "{what}");
+                assert_eq!(rows.len(), frames as usize, "{what}");
+                assert!(rows.iter().flatten().all(|&v| v > 0.0), "{what} {rows:?}");
+                assert!(rows.is_sorted_by(|a, b| a[2] < b[2]), "{what} {rows:?}");
+            }
+        }
+    }
+
+    /// No frame does work that grows with the frames before it: the writes of
+    /// the costliest of 9000 are no more than those of the first 1000's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_frame_writes_more_for_the_frames_before_it() {
+        /// This thread's writes so far.
+        fn writes() -> usize {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let count = io.lines().find_map(|l| l.strip_prefix("syscw: "));
+            count.unwrap().parse().unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|threads| {
+            for case in 0..8 {
+                let (swmr, table) = (case & 1 != 0, case & 2 != 0);
+                let chunk = if case & 4 != 0 { 16 } else { 1 };
+                let path = dir.path().join(format!("{case}.h5"));
+                threads.spawn(move || {
+                    let mut w = Hdf5Writer::new();
+                    w.set_swmr_mode(swmr);
+                    w.set_store_attributes(true);
+                    w.set_store_performance(table);
+                    w.set_ndattr_chunk(chunk);
+                    w.set_flush_nth_frame(1);
+                    w.set_num_capture(0);
+                    let frame = stamped_frame(1);
+                    let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+                    w.open_file(&path, multi, &frame).unwrap();
+                    let mut most = |frames: usize| {
+                        let costs = (0..frames).map(|_| {
+                            let before = writes();
+                            w.write_file(&frame).unwrap();
+                            writes() - before
+                        });
+                        costs.max().unwrap()
+                    };
+                    let (first, rest) = (most(1000), most(8000));
+                    let what = format!("swmr={swmr} table={table} chunk={chunk}");
+                    assert!(rest <= first, "{what}: {first}, then {rest} writes");
+                    w.close_file().unwrap();
+                });
+            }
+        });
+    }
+
+    /// A SWMR file keeps C's count of performance rows, that of the largest
+    /// capture its plugin has opened; a standard file a row for each frame.
+    #[test]
+    fn a_swmr_file_keeps_as_many_performance_rows_as_c() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.h5");
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        // The planned frames, those written, and the file's rows.
+        let planned = [(4, 3, 3), (4, 4, 4), (4, 5, 4), (6, 7, 6), (4, 7, 6)];
+        const MOST: i32 = 1_000_000;
+        let endless = [-1, 0, 1].map(|past| (0, MOST + past, MOST + past.min(0)));
+        for swmr in [false, true] {
+            let mut w = Hdf5Writer::new();
+            w.set_swmr_mode(swmr);
+            w.set_store_performance(true);
+            w.set_ndattr_chunk(MOST as usize / 10);
+            for (num_capture, frames, kept) in planned.into_iter().chain(endless) {
+                w.set_num_capture(num_capture);
+                w.open_file(&path, multi, &stamped_frame(0)).unwrap();
+                // Rows of the frames before the last three.
+                let before = (frames - 3) as usize;
+                let (rows, _) = w.handle.as_mut().unwrap().performance().unwrap();
+                rows.hold(&[1f64.to_le_bytes(); 5].as_flattened().repeat(before))
+                    .unwrap();
+                for i in 1..=3 {
+                    // C takes the count at the open.
+                    w.set_num_capture(MOST);
+                    w.write_file(&stamped_frame(i)).unwrap();
+                }
+                w.close_file().unwrap();
+                let h5 = H5File::open(&path).unwrap();
+                let ds = h5
+                    .dataset("entry/instrument/performance/timestamp")
+                    .unwrap();
+                let kept = if swmr { kept } else { frames } as u64;
+                let what = format!("swmr={swmr} planned={num_capture} frames={frames}");
+                assert_eq!(ds.shape().unwrap(), [kept, 5], "{what}");
+                let rows = ds.read_raw::<f64>().unwrap();
+                assert!(rows.iter().all(|&v| v > 0.0), "{what}");
+            }
+        }
+    }
+
+    /// A close refused the memory of an attribute's last chunk says so, and
+    /// writes every other's rows.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_without_memory_for_a_last_chunk_is_an_error() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_store_attributes(true);
+        w.set_num_capture(1_000_000);
+        let mut frame = attr_frame(1);
+        let text = NDAttrValue::String("a text".into());
+        let attr = NDAttribute::new_static("S", "", NDAttrSource::Driver, text);
+        frame.attributes.add(attr);
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        w.open_file(&path, multi, &frame).unwrap();
+        w.write_file(&Arc::new(frame)).unwrap();
+        // A string's chunk is 256 MB, another attribute's at most 8 MB.
+        let pages = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: u64 = pages.split(' ').next().unwrap().parse().unwrap();
+        // SAFETY: plain calls; the limit is a live value.
+        unsafe {
+            let most = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + 200_000_000;
+            let limit = libc::rlimit {
+                rlim_cur: most,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_AS, &limit), 0);
+        }
+        let refused = w.close_file().unwrap_err().to_string();
+        assert!(
+            refused.contains("no memory for 256000000 x 1 bytes"),
+            "{refused}"
+        );
+        let h5 = H5File::open(&path).unwrap();
+        let ds = h5.dataset("entry/instrument/NDAttributes/A").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1]);
+    }
+
+    /// A chunk of rows the file refuses fails no frame, as in C, and is
+    /// written with the next row or by the close.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_chunk_of_rows_is_written_by_the_next_row_or_the_close() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for frames in [2, 3] {
+            let path = dir.path().join(format!("{frames}.h5"));
+            let mut w = unwritten_band(&path);
+            w.write_file(&stamped_frame(1)).unwrap();
+            limit_files_to(Some(std::fs::metadata(&path).unwrap().len()));
+            w.write_file(&stamped_frame(2)).unwrap();
+            limit_files_to(None);
+            if frames > 2 {
+                w.write_file(&stamped_frame(3)).unwrap();
+                assert_eq!(chunk_of_stamps(&w, 0), Some(vec![1e6 + 1.0, 1e6 + 2.0]));
+            }
+            w.close_file().unwrap();
+            let (rows, stamps) = rows_and_stamps(&path);
+            assert_eq!(rows.len(), frames as usize);
+            assert!(rows.iter().flatten().all(|&v| v > 0.0), "{rows:?}");
+            assert!(
+                stamps
+                    .iter()
+                    .copied()
+                    .eq((1..=frames).map(|i| 1e6 + f64::from(i)))
+            );
+        }
+    }
+
+    /// The close of a capture stopped after a few frames takes memory for its
+    /// rows, not for the planned chunk an attribute's dataset is padded to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_capture_closes_without_memory_for_its_planned_frames() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let peak = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+            let kib = peak.unwrap().trim().strip_suffix(" kB").unwrap();
+            kib.parse::<usize>().unwrap() * 1024
+        };
+        let planned = 200_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stopped.h5");
+        let mut w = Hdf5Writer::new();
+        w.set_store_attributes(true);
+        w.set_num_capture(planned);
+        let mut frame = attr_frame(1);
+        let text = NDAttrValue::String("a text".into());
+        let attr = NDAttribute::new_static("S", "", NDAttrSource::Driver, text);
+        frame.attributes.add(attr);
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        w.open_file(&path, multi, &frame).unwrap();
+        w.write_file(&Arc::new(frame)).unwrap();
+        let before = peak();
+        w.close_file().unwrap();
+        let chunk = planned as usize * 256;
+        assert!(std::fs::metadata(&path).unwrap().len() > chunk as u64);
+        // The kernel's figure is approximate and may fall.
+        let grown = peak().saturating_sub(before);
+        assert!(grown < chunk / 4, "{grown} bytes for one frame");
+        let h5 = H5File::open(&path).unwrap();
+        let ds = h5.dataset("entry/instrument/NDAttributes/S").unwrap();
+        assert_eq!(ds.shape().unwrap(), [1]);
+    }
+
+    /// A close that cannot write an attribute's rows says so, and writes
+    /// every other's.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_close_reports_the_rows_it_cannot_write() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.h5");
+        let mut w = unwritten_band(&path);
+        // Two NDArrayTimeStamp values; no other dataset writes 16 bytes.
+        fail_writes_of(16);
+        for i in 1..=2 {
+            w.write_file(&stamped_frame(i)).unwrap();
+        }
+        assert!(w.close_file().is_err());
+        let h5 = H5File::open(&path).unwrap();
+        for name in ["A", "NDArrayUniqueId", "NDArrayEpicsTSSec"] {
+            let ds = h5.dataset(&format!("entry/instrument/NDAttributes/{name}"));
+            assert_eq!(ds.unwrap().shape().unwrap(), [2], "{name}");
+        }
+        let ids = h5.dataset("entry/instrument/NDAttributes/A").unwrap();
+        assert_eq!(ids.read_raw::<i32>().unwrap(), [1, 2]);
+    }
+
+    /// A frame past the last cell of the extra dimensions is refused, and
+    /// writes over none of the frames or attribute values before it.
+    #[test]
+    fn a_frame_past_the_extra_dimensions_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for (swmr, dim_att) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("swmr={swmr} dim_att={dim_att}");
+            let path = dir.path().join(format!("{swmr}_{dim_att}.h5"));
+            let mut w = Hdf5Writer::new();
+            w.set_swmr_mode(swmr);
+            w.set_store_attributes(true);
+            w.set_dim_att_datasets(dim_att);
+            w.set_n_extra_dims(1);
+            w.set_extra_dim_size(0, 2);
+            w.set_extra_dim_size(1, 3);
+            w.set_num_capture(6);
+            let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+            w.open_file(&path, multi, &stamped_frame(0)).unwrap();
+            // A client's put of 0 while the file is open: the capture goes on.
+            w.set_num_capture(0);
+            for i in 1..=6 {
+                w.write_file(&stamped_frame(i)).unwrap();
+            }
+            let past = w.write_file(&stamped_frame(7));
+            assert!(matches!(past, Err(ADError::Aborted(_))), "{what} {past:?}");
+            let h5 = H5File::open(&path).unwrap();
+            let data = h5.dataset("entry/instrument/detector/data").unwrap();
+            assert_eq!(data.shape().unwrap()[..2], [3, 2], "{what}");
+            let ids = h5.dataset("entry/instrument/NDAttributes/A").unwrap();
+            assert_eq!(ids.read_raw::<i32>().unwrap(), [1, 2, 3, 4, 5, 6], "{what}");
+            let stamps = h5
+                .dataset("entry/instrument/NDAttributes/NDArrayTimeStamp")
+                .unwrap();
+            let want: Vec<f64> = (1..=6).map(|i| 1e6 + f64::from(i)).collect();
+            assert_eq!(stamps.read_raw::<f64>().unwrap(), want, "{what}");
+        }
+    }
+
+    /// The cells of a grid in order, the last included, and none after it.
+    #[test]
+    fn an_attribute_grid_takes_an_element_a_cell() {
+        let attr = NDAttribute::new_static("A", "", NDAttrSource::Driver, NDAttrValue::Int32(0));
+        let shape = AttrShape::Grid {
+            dims: vec![2, 3],
+            chunk: vec![2, 3],
+        };
+        let mut ds = AttributeDataset::new(
+            &attr,
+            String::new(),
+            "A".into(),
+            LayoutWhen::OnFrame,
+            shape,
+            Vec::new(),
+        );
+        ds.sink = AttrSink::SwmrGrid {
+            index: 0,
+            cells: Vec::new(),
+            dirty: Default::default(),
+        };
+        for i in 0..6i32 {
+            ds.put(&i.to_le_bytes(), None, None).unwrap();
+        }
+        assert!(ds.put(&6i32.to_le_bytes(), None, None).is_err());
+        let AttrSink::SwmrGrid { cells, .. } = &ds.sink else {
+            unreachable!()
+        };
+        let want: Vec<u8> = (0..6i32).flat_map(i32::to_le_bytes).collect();
+        assert_eq!((cells, ds.count), (&want, 6));
+    }
+
+    /// An open file whose frames wait in their band, so that only the rows,
+    /// two to a chunk, are written.
+    #[cfg(target_os = "linux")]
+    fn unwritten_band(path: &Path) -> Hdf5Writer {
+        let mut w = Hdf5Writer::new();
+        w.set_store_attributes(true);
+        w.set_store_performance(true);
+        w.set_ndattr_chunk(2);
+        w.set_n_frames_chunks(8);
+        w.set_num_capture(8);
+        let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        w.open_file(path, multi, &stamped_frame(0)).unwrap();
+        w
+    }
+
+    /// C's flush thread prints `flushDataset`'s line (NDFileHDF5.cpp:357-361)
+    /// and ends the request whatever the flush came to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_swmr_flush_now_prints_c_s_line() {
+        use crate::test_util::running;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flush_now.h5");
+        let proc = Hdf5FileProcessor::new();
+        let writer = Arc::clone(&proc.ctrl.lock().writer);
+        let (handle, _rx, _jh) = running("HDF5_FLUSH_REFUSED", proc);
+        let port = handle.port_runtime().port_handle();
+        let reason = |name: &str| {
+            port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+                .unwrap()
+                .reason
+        };
+        let log = dir.path().join("trace.log");
+        port.trace().set_trace_file(
+            Some("HDF5_FLUSH_REFUSED"),
+            asyn_rs::trace::TraceFile::File(Arc::new(std::sync::Mutex::new(
+                std::fs::File::create(&log).unwrap(),
+            ))),
+        );
+        let flush_now = reason("HDF5_SWMRFlushNow");
+        unflushed_grids(&mut writer.lock(), &path, 0);
+        limit_files_to(Some(std::fs::metadata(&path).unwrap().len()));
+        port.write_int32_blocking(flush_now, 0, 1).unwrap();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while port.read_int32_blocking(flush_now, 0).unwrap() != 0 {
+            assert!(std::time::Instant::now() < deadline, "never cleared");
+            std::thread::yield_now();
+        }
+        limit_files_to(None);
+        let printed = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            printed.contains(
+                "NDFileHDF5Dataset::flushDataset ERROR Unable to flush the dataset [data]\n"
+            ),
+            "{printed:?}"
+        );
+        writer.lock().close_file().unwrap();
+    }
+
     /// C `openFile` runs `configureCompression` for a SWMR file as well
     /// (NDFileHDF5.cpp:279, :3890), so the frame's codec reaches the params.
     #[test]
@@ -8097,7 +8625,8 @@ mod tests {
     }
 
     /// An abort clears SWMRRunning as a close does: the file is closed. C
-    /// leaves it at 1 (NDFileHDF5.cpp:1519-1556 clears it nowhere).
+    /// leaves it at 1 (NDFileHDF5.cpp:1519-1556 clears it nowhere). RunTime
+    /// and IOSpeed are a close's alone, as C's.
     #[test]
     fn an_abort_clears_swmr_running() {
         let path = temp_path("hdf5_swmr_running_abort");
@@ -8149,8 +8678,6 @@ mod tests {
             writer
                 .open_file(&path, NDFileOpenMode::WRITE, &arr)
                 .unwrap();
-            writer.write_file(&Arc::new(arr)).unwrap();
-            writer.close_file().unwrap();
             assert_eq!(
                 posted(&writer),
                 [
@@ -8160,11 +8687,12 @@ mod tests {
                     OpenPost::ChunkSize(1, 4),
                     OpenPost::FlushNthFrame(1),
                     OpenPost::Compression(CompressionParam::NbitOffset, want.0),
-                    OpenPost::Compression(CompressionParam::NbitPrecision, want.1),
-                    OpenPost::SwmrRunning(false)
+                    OpenPost::Compression(CompressionParam::NbitPrecision, want.1)
                 ],
                 "{dt:?} precision {precision} offset {offset}"
             );
+            writer.write_file(&Arc::new(arr)).unwrap();
+            writer.close_file().unwrap();
             std::fs::remove_file(&path).ok();
         }
     }
@@ -8521,9 +9049,9 @@ mod tests {
     }
 
     /// A put and a frame meet while one of them is in the new file's open,
-    /// held there by a FIFO layout. The port applies the frame's result after
-    /// the put, and SWMRRunning must then say what the writer does.
-    #[cfg(unix)]
+    /// held there in the read of its layout. The port applies the frame's
+    /// result after the put, and SWMRRunning must then say what the writer
+    /// does.
     #[test]
     fn a_frame_beside_a_put_leaves_swmr_running_to_it() {
         let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
@@ -8544,17 +9072,7 @@ mod tests {
             };
             let frame = |id| proc.process_array(&Arc::new(attr_frame(id)), &NDArrayPool::new(0));
             let spec = dir.path().join("layout.xml");
-            let (plain, fifo) = (dir.path().join("plain.xml"), dir.path().join("fifo.xml"));
-            std::fs::write(&plain, xml).unwrap();
-            let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: a NUL-terminated path in a directory this test owns.
-            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-            let point_at = |layout: &Path| {
-                let next = dir.path().join("layout.next");
-                std::os::unix::fs::symlink(layout, &next).unwrap();
-                std::fs::rename(&next, &spec).unwrap();
-            };
-            point_at(&plain);
+            std::fs::write(&spec, xml).unwrap();
             {
                 let mut c = proc.ctrl.lock();
                 c.file_base.file_path = format!("{}/", dir.path().display()).into();
@@ -8571,10 +9089,10 @@ mod tests {
             put(&mut base, "WRITE_MODE", 2);
             put(&mut base, "NUM_CAPTURE", 0);
             put(&mut base, "CAPTURE", 1);
-            point_at(&fifo);
 
             let beside = std::sync::Barrier::new(2);
             let (put, frame) = std::thread::scope(|scope| {
+                let (held, release) = crate::test_util::hold_open(&spec);
                 let puts = scope.spawn(|| {
                     if !restart {
                         beside.wait();
@@ -8587,19 +9105,25 @@ mod tests {
                     }
                     frame(1)
                 });
-                // Opening a FIFO to write waits for its reader.
-                let mut held = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-                point_at(&plain);
+                held.recv().unwrap();
                 beside.wait();
-                // The other one takes the port lock and waits for the writer.
+                // The other one decides its step beside the open.
+                let decided = || {
+                    let c = proc.ctrl.lock();
+                    let latest = c.latest_array.as_ref().map(|a| a.unique_id);
+                    if restart {
+                        latest == Some(1)
+                    } else {
+                        !c.capture_active
+                    }
+                };
                 let deadline =
                     epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                while proc.ctrl.try_lock().is_some() {
+                while !decided() {
                     assert!(std::time::Instant::now() < deadline, "restart {restart}");
                     std::thread::yield_now();
                 }
-                std::io::Write::write_all(&mut held, xml.as_bytes()).unwrap();
-                drop(held);
+                drop(release);
                 (puts.join().unwrap(), frames.join().unwrap())
             });
             let puts = put.side.iter().rev().find_map(|p| match p {
@@ -8668,13 +9192,16 @@ mod tests {
             port
         }
 
-        fn put(&mut self, name: &str, value: i32) -> Option<i32> {
+        fn write(&mut self, name: &str, value: i32) -> WriteOutcome<i32> {
             let reason = idx(&self.base, name);
             let verdict = WriteVerdict::Accept(value);
             let mut port = WritePort::new(&mut self.base);
-            let out = self
-                .proc
-                .validate_int32(reason, 0, value, verdict, &mut port);
+            self.proc
+                .validate_int32(reason, 0, value, verdict, &mut port)
+        }
+
+        fn put(&mut self, name: &str, value: i32) -> Option<i32> {
+            let out = self.write(name, value);
             matches!(out.verdict, WriteVerdict::Accept(_)).then(|| out.verdict.kept())
         }
 
@@ -8775,16 +9302,11 @@ mod tests {
         assert_eq!(int_stored(&frame, valid), None);
     }
 
-    /// The totals are read after the write, whatever the date of the open's
-    /// posts before them.
+    /// The totals are the close's, whatever the date of the open's posts
+    /// before them.
     #[test]
-    fn a_frames_totals_stand_over_a_put_made_during_its_open() {
-        let port = FilePort::new(&[
-            ("HDF5_storePerformance", 1),
-            ("WRITE_MODE", 2),
-            ("NUM_CAPTURE", 0),
-            ("CAPTURE", 1),
-        ]);
+    fn a_closes_totals_stand_over_a_put_made_during_its_open() {
+        let port = FilePort::new(&[("WRITE_MODE", 2), ("NUM_CAPTURE", 1), ("CAPTURE", 1)]);
         let runtime = idx(&port.base, "HDF5_totalRuntime");
         let opened = [OpenPost::SwmrCbCounter(0)];
         port.proc.open_posts.lock().push(opened);
@@ -8798,38 +9320,158 @@ mod tests {
         ));
     }
 
-    /// A FIFO holds a frame in the check of the layout file it opens with; the
-    /// name put meanwhile decides LayoutValid (:2104).
-    #[cfg(unix)]
+    /// `closeFile` posts RunTime, the time from the open to the close, and
+    /// IOSpeed, the Mbit of the file's frames over it, with StorePerform or
+    /// without (NDFileHDF5.cpp:1744-1751); a frame that leaves the file open
+    /// posts neither.
+    #[test]
+    fn every_close_posts_the_files_run_time_and_speed() {
+        type Settings<'a> = &'a [(&'a str, i32)];
+        // (what closes, its settings, the frames of the file, the put after them)
+        let closes: [(&str, Settings, usize, Option<(&str, i32)>); 5] = [
+            ("AutoSave", &[("WRITE_MODE", 0), ("AUTO_SAVE", 1)], 1, None),
+            (
+                "NumCapture",
+                &[("WRITE_MODE", 2), ("NUM_CAPTURE", 3), ("CAPTURE", 1)],
+                3,
+                None,
+            ),
+            (
+                "Capture 0",
+                &[("WRITE_MODE", 2), ("NUM_CAPTURE", 0), ("CAPTURE", 1)],
+                2,
+                Some(("CAPTURE", 0)),
+            ),
+            (
+                "Capture 0 of a SWMR file",
+                &[
+                    ("HDF5_SWMRMode", 1),
+                    ("WRITE_MODE", 2),
+                    ("NUM_CAPTURE", 0),
+                    ("CAPTURE", 1),
+                ],
+                2,
+                Some(("CAPTURE", 0)),
+            ),
+            (
+                "WriteFile",
+                &[("WRITE_MODE", 1), ("NUM_CAPTURE", 2), ("CAPTURE", 1)],
+                2,
+                Some(("WRITE_FILE", 1)),
+            ),
+        ];
+        for perform in [0, 1] {
+            for (what, settings, frames, put) in closes {
+                let mut port = FilePort::new(&[("HDF5_storePerformance", perform)]);
+                for (name, value) in settings {
+                    port.put(name, *value);
+                }
+                let names = ["HDF5_totalRuntime", "HDF5_totalIoSpeed"];
+                let totals = names.map(|name| idx(&port.base, name));
+                let posted = |sets: &[SideParam]| {
+                    totals.map(|total| {
+                        sets.iter().rev().find_map(|set| match set {
+                            SideParam::Float64 { reason, value, .. } if *reason == total => {
+                                Some(*value)
+                            }
+                            _ => None,
+                        })
+                    })
+                };
+                let mut steps = Vec::new();
+                for i in 0..frames {
+                    let sets = port.frame(&attr_frame(i as i32));
+                    let sets: Vec<_> = sets.into_iter().filter_map(SideParam::of).collect();
+                    steps.push(posted(&sets));
+                }
+                if let Some((name, value)) = put {
+                    steps.push(posted(&port.write(name, value).side));
+                }
+                let closed = steps.pop().unwrap();
+                assert!(steps.iter().all(|step| *step == [None; 2]), "{what}");
+                let [Some(runtime), Some(speed)] = closed else {
+                    panic!("StorePerform {perform}, {what}: {closed:?}");
+                };
+                let mbit = frames as f64 * 8.0 * 32.0 / (1024.0 * 1024.0);
+                assert!(
+                    runtime > 0.0 && (speed * runtime / mbit - 1.0).abs() < 1e-9,
+                    "StorePerform {perform}, {what}: {runtime} s, {speed} Mbit/s"
+                );
+            }
+        }
+    }
+
+    /// The columns of `timestamp` (NDFileHDF5.cpp:1579-1593): write time,
+    /// period since the frame before or the open, run time since the first
+    /// frame's start, and the speed over each of the two in Mbit/s of the
+    /// uncompressed frame.
+    #[test]
+    fn the_performance_columns_hold_c_s_units() {
+        let raw = ramp_u16(4, 5);
+        let zlib = crate::codec::compress_zlib(&raw, 4).unwrap();
+        for (swmr, frame) in [(false, &raw), (true, &raw), (false, &zlib), (true, &zlib)] {
+            let what = format!("swmr={swmr} codec={}", frame.codec.is_some());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("columns.h5");
+            let mut w = Hdf5Writer::new();
+            w.set_swmr_mode(swmr);
+            w.set_num_capture(0);
+            w.set_store_performance(true);
+            let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+            w.open_file(&path, multi, frame).unwrap();
+            for _ in 0..3 {
+                w.write_file(&Arc::new(frame.clone())).unwrap();
+            }
+            w.close_file().unwrap();
+            let rows: Vec<f64> = H5File::open(&path)
+                .unwrap()
+                .dataset("entry/instrument/performance/timestamp")
+                .unwrap()
+                .read_raw()
+                .unwrap();
+            let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            let mbit = 8.0 * 40.0 / (1024.0 * 1024.0);
+            assert_eq!(rows.len(), 15, "{what}");
+            let mut run_before = None;
+            for (i, row) in rows.chunks(5).enumerate() {
+                let &[write, period, run, speed, mean] = row else {
+                    unreachable!()
+                };
+                assert!(write > 0.0 && period > write, "{what} {i}: {row:?}");
+                let run_wanted = run_before.map_or(write, |before| before + period);
+                assert!(close(run, run_wanted), "{what} {i}: {row:?}");
+                assert!(close(speed * period, mbit), "{what} {i}: {row:?}");
+                let sum = (i + 1) as f64 * mbit;
+                assert!(close(mean * run, sum), "{what} {i}: {row:?}");
+                run_before = Some(run);
+            }
+        }
+    }
+
+    /// A frame is held in the check of the layout file it opens with; the name
+    /// put meanwhile decides LayoutValid (:2104).
     #[test]
     fn a_layout_put_beside_an_open_has_the_last_verdict() {
         let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
         let mut port = FilePort::new(&[("AUTO_SAVE", 1)]);
         let valid = idx(&port.base, "HDF5_layoutValid");
-        let [spec, plain] = ["layout.xml", "plain.xml"].map(|name| port._dir.path().join(name));
+        let spec = port._dir.path().join("layout.xml");
         std::fs::write(&spec, xml).unwrap();
         port.put_text("HDF5_layoutFilename", spec.to_str().unwrap());
         let frame = port.frame(&attr_frame(1));
         assert_eq!(int_stored(&frame, valid), Some(1), "with no put beside it");
 
-        std::fs::rename(&spec, &plain).unwrap();
-        let c = std::ffi::CString::new(spec.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: a NUL-terminated path in a directory this test owns.
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let FilePort { proc, base, .. } = &port;
         let frame = std::thread::scope(|scope| {
+            let (held, release) = crate::test_util::hold_open(&spec);
             let frame =
                 scope.spawn(|| proc.process_array(&Arc::new(attr_frame(2)), &NDArrayPool::new(0)));
-            // Opening a FIFO to write waits for its reader.
-            let mut held = std::fs::OpenOptions::new().write(true).open(&spec).unwrap();
-            // For the reads after the held one.
-            std::fs::rename(&plain, &spec).unwrap();
+            held.recv().unwrap();
             let missing = b"/no/such/layout.xml";
             let verdict = WriteVerdict::Accept(missing.to_vec());
             let reason = idx(base, "HDF5_layoutFilename");
             proc.validate_octet(reason, 0, missing, verdict, base);
-            std::io::Write::write_all(&mut held, xml.as_bytes()).unwrap();
-            drop(held);
+            drop(release);
             frame.join().unwrap()
         });
         assert_eq!(int_stored(&frame.param_updates, valid), None);
@@ -8912,7 +9554,7 @@ mod tests {
         let writer = Arc::clone(&port.proc.ctrl.lock().writer);
         let flushed = || {
             let mut w = writer.lock();
-            w.flush_swmr();
+            w.flush_swmr().unwrap();
             flush_sets(&w, Some(counter), Some(request))
         };
 
@@ -8929,6 +9571,83 @@ mod tests {
         assert_eq!(int_stored(&second, counter), Some(2));
         port.put("CAPTURE", 1);
         assert_eq!(int_stored(&second, counter), None, "the next file");
+    }
+
+    /// C stores the written 1 before it sets a refused start or flush back to
+    /// 0 (NDPluginFile.cpp:803, :853; NDFileHDF5.cpp:1780, :2047): the busy
+    /// record's put ends on that 0, though the param held 0 all along.
+    #[test]
+    fn a_refused_capture_or_flush_posts_the_zero_its_busy_record_waits_for() {
+        use crate::test_util::{auto_save_to, publish, registered, wait_saved};
+        let missing = temp_path("hdf5_refused_busy_missing").join("none/");
+        for blocking in [0, 1] {
+            let (handle, _rx, _jh) = registered(
+                &format!("HDF5_REFUSED_BUSY_{blocking}"),
+                Hdf5FileProcessor::new(),
+            );
+            let port = handle.port_runtime().port_handle();
+            let p = &handle.ndarray_params;
+            let flush = port
+                .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(
+                    "HDF5_SWMRFlushNow",
+                    0,
+                ))
+                .unwrap()
+                .reason;
+            port.write_int32_blocking(handle.plugin_params.blocking_callbacks, 0, blocking)
+                .unwrap();
+            let posts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let _monitors = [p.capture, flush].map(|reason| {
+                let log = Arc::clone(&posts);
+                port.interrupts()
+                    .register_sync_callback(
+                        asyn_rs::interrupt::InterruptFilter {
+                            reason: Some(reason),
+                            ..Default::default()
+                        },
+                        move |iv| {
+                            if let asyn_rs::param::ParamValue::Int32(v) = iv.value {
+                                log.lock().push(v);
+                            }
+                        },
+                    )
+                    .unwrap()
+            });
+            let put = |reason, value| {
+                let ok = port.write_int32_blocking(reason, 0, value).is_ok();
+                assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+                (ok, std::mem::take(&mut *posts.lock()))
+            };
+            let mode = |mode: NDFileMode| {
+                port.write_int32_blocking(p.file_write_mode, 0, mode as i32)
+                    .unwrap()
+            };
+
+            for m in [NDFileMode::Stream, NDFileMode::Capture, NDFileMode::Single] {
+                mode(m);
+                assert_eq!(put(p.capture, 1), (false, vec![0]), "no array, {m:?}");
+            }
+            assert_eq!(put(flush, 1), (false, vec![0]), "no open file");
+
+            let path = temp_path(&format!("hdf5_refused_busy_{blocking}"));
+            auto_save_to(&handle, &path);
+            publish(&handle, &attr_frame(0));
+            wait_saved(&handle, 1);
+            assert_eq!(put(p.capture, 1), (false, vec![0]), "Single mode");
+
+            mode(NDFileMode::Stream);
+            assert_eq!(put(p.capture, 1), (true, vec![1]));
+            assert_eq!(put(p.capture, 0), (true, vec![0]));
+            port.submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: missing.to_str().unwrap().into(),
+                },
+                asyn_rs::user::AsynUser::new(p.file_path),
+            )
+            .unwrap_err();
+            assert_eq!(put(p.capture, 1), (false, vec![0]), "no such directory");
+            std::fs::remove_file(&path).ok();
+        }
     }
 
     /// C's flush thread clears SWMRFlushNow once it has flushed (:398); the
@@ -9403,37 +10122,15 @@ mod tests {
 
     /// A setting written while an open runs does not reach that file: C
     /// reads the chunk and compression groups once each (NDFileHDF5.cpp:
-    /// 3246-3283, :3316-3346). The layout file is a FIFO, so the write lands
-    /// inside `load_layout`, ahead of the NBIT readback in
-    /// `configure_compression`; read there, nFramesChunks 0 made a 0 chunk
-    /// rust-hdf5 refuses, and the open failed.
-    #[cfg(unix)]
+    /// 3246-3283, :3316-3346). The write lands inside `load_layout`, ahead of
+    /// the NBIT readback in `configure_compression`; read there, nFramesChunks
+    /// 0 made a 0 chunk rust-hdf5 refuses, and the open failed.
     #[test]
     fn a_setting_written_during_the_open_does_not_reach_its_file() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::AtomicUsize;
-        // verify_layout reads the file twice, load_layout once.
-        const READS: usize = 3;
         let dir = tempfile::tempdir().unwrap();
-        // One FIFO per read, so a read's writer never meets an earlier read's
-        // reader; the layout name is a symlink moved on to the next FIFO once
-        // a reader has opened the current one.
-        let fifos: Vec<PathBuf> = (0..READS)
-            .map(|i| {
-                let fifo = dir.path().join(format!("layout{i}.xml"));
-                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-                // SAFETY: a NUL-terminated path in a directory this test owns.
-                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-                fifo
-            })
-            .collect();
         let spec = dir.path().join("layout.xml");
-        let point_at = |fifo: &Path| {
-            let next = dir.path().join("layout.next");
-            std::os::unix::fs::symlink(fifo, &next).unwrap();
-            std::fs::rename(&next, &spec).unwrap();
-        };
-        point_at(&fifos[0]);
+        let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        std::fs::write(&spec, xml).unwrap();
         let mut w = Hdf5Writer::new();
         w.set_layout_filename(spec.to_str().unwrap());
         w.set_compression_type(COMPRESS_NBIT);
@@ -9441,37 +10138,15 @@ mod tests {
         w.set_n_frames_chunks(2);
         w.set_num_capture(4);
         let store = w.settings();
-        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
-        let fed = AtomicUsize::new(0);
+        // verify_layout reads the file twice, load_layout once.
+        crate::test_util::at_open(&spec, 2, move || store.update(|s| s.set_n_frames_chunks(0)));
         let path = dir.path().join("mid_open.h5");
-        let opened = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for (read, fifo) in fifos.iter().enumerate() {
-                    // Opening a FIFO to write waits for its reader.
-                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
-                    fed.fetch_add(1, Ordering::SeqCst);
-                    match fifos.get(read + 1) {
-                        Some(next) => point_at(next),
-                        None => store.update(|s| s.set_n_frames_chunks(0)),
-                    }
-                    f.write_all(xml).unwrap();
-                    drop(f);
-                }
-            });
-            let opened = w.open_file(
-                &path,
-                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                &attr_frame(0),
-            );
-            // An open that read fewer times leaves the feeder waiting.
-            while fed.load(Ordering::SeqCst) < READS {
-                std::fs::File::open(&spec)
-                    .unwrap()
-                    .read_to_end(&mut Vec::new())
-                    .unwrap();
-            }
-            opened
-        });
+        let opened = w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        );
+        assert_eq!(w.settings().get(|s| s.chunk.n_frames_chunks), 0);
         opened.unwrap();
         w.write_file(&Arc::new(attr_frame(0))).unwrap();
         w.close_file().unwrap();
@@ -9483,67 +10158,28 @@ mod tests {
     /// C's configureDims reads flushNthFrame and raises it to nFramesChunks
     /// under the port lock (NDFileHDF5.cpp:3278-3284), so a FlushNthFrame
     /// written during the open stands. The write lands after the claim's
-    /// copy, in verify_layout's second read of a FIFO layout.
-    #[cfg(unix)]
+    /// copy, in verify_layout's second read of the layout.
     #[test]
     fn flush_nth_frame_written_during_the_open_is_kept() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        const READS: usize = 3;
         let dir = tempfile::tempdir().unwrap();
-        let fifos: Vec<PathBuf> = (0..READS)
-            .map(|i| {
-                let fifo = dir.path().join(format!("layout{i}.xml"));
-                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-                // SAFETY: `c` is a NUL-terminated path live across the call.
-                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-                fifo
-            })
-            .collect();
         let spec = dir.path().join("layout.xml");
-        let point_at = |fifo: &Path| {
-            let next = dir.path().join("layout.next");
-            std::os::unix::fs::symlink(fifo, &next).unwrap();
-            std::fs::rename(&next, &spec).unwrap();
-        };
-        point_at(&fifos[0]);
+        let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        std::fs::write(&spec, xml).unwrap();
         let mut w = Hdf5Writer::new();
         w.set_layout_filename(spec.to_str().unwrap());
         w.set_n_frames_chunks(2);
         w.set_flush_nth_frame(0);
         w.set_num_capture(4);
         let store = w.settings();
-        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
-        let fed = AtomicUsize::new(0);
-        let path = dir.path().join("flush_mid_open.h5");
-        let opened = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for (read, fifo) in fifos.iter().enumerate() {
-                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
-                    fed.fetch_add(1, Ordering::SeqCst);
-                    if read == 1 {
-                        store.update(|s| s.set_flush_nth_frame(10));
-                    }
-                    if let Some(next) = fifos.get(read + 1) {
-                        point_at(next);
-                    }
-                    f.write_all(xml).unwrap();
-                    drop(f);
-                }
-            });
-            let opened = w.open_file(
-                &path,
-                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                &attr_frame(0),
-            );
-            while fed.load(Ordering::SeqCst) < READS {
-                std::fs::File::open(&spec)
-                    .unwrap()
-                    .read_to_end(&mut Vec::new())
-                    .unwrap();
-            }
-            opened
+        crate::test_util::at_open(&spec, 1, move || {
+            store.update(|s| s.set_flush_nth_frame(10))
         });
+        let path = dir.path().join("flush_mid_open.h5");
+        let opened = w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        );
         opened.unwrap();
         assert_eq!(w.settings().get(|s| s.flush_nth_frame), 10);
         assert!(
@@ -12461,7 +13097,7 @@ mod tests {
                     AttrSink::Swmr(i)
                     | AttrSink::SwmrGrid { index: i, .. }
                     | AttrSink::SwmrScalar(i) => i,
-                    AttrSink::Buffer(_) => unreachable!("a SWMR file buffers no attribute"),
+                    _ => unreachable!("a SWMR file's dataset has its index"),
                 })
                 .collect();
             assert!(created.is_sorted(), "{created:?}");
@@ -12720,7 +13356,10 @@ mod tests {
 
     /// A Single file has no extra dimensions: C sets nExtraDims to 0 as it
     /// opens one (NDFileHDF5.cpp:225-230), so a positioned frame needs only
-    /// its first position and the file is the one nExtraDims 0 writes.
+    /// its first position and the file is the one nExtraDims 0 writes. That
+    /// position may lie past extraDimSizeN, which bounds no axis of the file:
+    /// the attribute `HDF5_posIndexDimN` names is a series up to it (C
+    /// `extendIndexDataSet`).
     fn assert_single_files_have_no_extra_dimensions(swmr: bool) {
         let xml = std::env::temp_dir().join(format!(
             "adcore_layout_hdf5_single_extra_{swmr}_{}.xml",
@@ -12786,6 +13425,16 @@ mod tests {
         };
         for attrs in [&[("PosN", 1)][..], &[("PosN", 1), ("PosX", 2)]] {
             assert_eq!(write(1, attrs), write(0, attrs), "swmr={swmr} {attrs:?}");
+        }
+        for pos in [1, 2, 5] {
+            let (.., [index, _]) = write(0, &[("PosN", pos)]);
+            let mut series = vec![0; pos as usize];
+            series.push(pos);
+            assert_eq!(
+                index,
+                Some((vec![series.len() as u64], series)),
+                "swmr={swmr}"
+            );
         }
         std::fs::remove_file(&xml).ok();
     }
@@ -13148,6 +13797,61 @@ mod tests {
             "swmr={swmr}"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The grid's sizes are PVs, so a position in it can lie past all memory:
+    /// that element fails, and the dataset takes the next one as before.
+    #[test]
+    fn a_position_with_no_memory_before_it_leaves_the_grid_as_it_was() {
+        const MOST: u64 = i32::MAX as u64;
+        let attr = NDAttribute::new_static("PosX", "", NDAttrSource::Driver, NDAttrValue::Int32(0));
+        let dir = tempfile::tempdir().unwrap();
+        for swmr in [false, true] {
+            // 2^62 bytes, and more than a `usize` counts.
+            for dims in [vec![1 << 30, 1 << 30], vec![MOST, MOST, MOST]] {
+                let last: Vec<u64> = dims.iter().map(|d| d - 1).collect();
+                let zero = vec![0; dims.len()];
+                let chunk = vec![1; dims.len()];
+                let shape = AttrShape::Grid { dims, chunk };
+                let name = ("entry".to_string(), "PosX".to_string());
+                let mut ds = AttributeDataset::new(
+                    &attr,
+                    name.0,
+                    name.1,
+                    LayoutWhen::OnFrame,
+                    shape,
+                    (0..zero.len()).collect(),
+                );
+                let file = H5File::create(dir.path().join("grid.h5")).unwrap();
+                let (cells, dirty) = Default::default();
+                ds.sink = if swmr {
+                    let index = 0;
+                    AttrSink::SwmrGrid {
+                        index,
+                        cells,
+                        dirty,
+                    }
+                } else {
+                    let ds = ds.create(&file.root_group()).unwrap();
+                    AttrSink::Grid { ds, cells, dirty }
+                };
+                for (at, taken) in [(&zero, true), (&last, false), (&zero, true)] {
+                    let put = ds.put(&7i32.to_le_bytes(), Some(at.clone()), None);
+                    if !taken {
+                        assert!(matches!(put, Err(ADError::OutOfMemory(_))), "{put:?}");
+                    } else {
+                        put.unwrap();
+                    }
+                }
+                let (AttrSink::Grid { cells, dirty, .. } | AttrSink::SwmrGrid { cells, dirty, .. }) =
+                    &ds.sink
+                else {
+                    unreachable!()
+                };
+                assert_eq!((&cells[..], dirty.len()), (&7i32.to_le_bytes()[..], 1));
+                assert_eq!((ds.count, ds.extent), (2, vec![1; zero.len()]));
+            }
+        }
     }
 
     #[test]

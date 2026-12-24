@@ -177,6 +177,9 @@ pub struct ScanControl {
     /// Open from C `finishDevSup` on: when a dset's `init(after=1)` ran.
     /// Never closes, and opens before `gate` can.
     dev_sup: Arc<crate::runtime::interrupt_accept::InterruptGate>,
+    /// Open while the `recDynLink`s' commands are served: closed by a build
+    /// ([`BuildHold`]) and by `pause`.
+    dyn_links: Arc<crate::runtime::interrupt_accept::InterruptGate>,
     /// Set by C `scanInit`'s `buildScanLists`; never cleared.
     lists_built: std::sync::atomic::AtomicBool,
     /// The I/O Intr pumps' wakes, judged at each transition.
@@ -205,6 +208,7 @@ impl ScanControl {
             claimed: std::sync::atomic::AtomicBool::new(false),
             gate: crate::runtime::interrupt_accept::InterruptGate::new(),
             dev_sup: crate::runtime::interrupt_accept::InterruptGate::new(),
+            dyn_links: crate::runtime::interrupt_accept::InterruptGate::opened(),
             lists_built: std::sync::atomic::AtomicBool::new(false),
             io_intr: parking_lot::Mutex::default(),
             once: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
@@ -225,6 +229,7 @@ impl ScanControl {
         let wakes = |admits| {
             Arc::new(IoIntrWakes(parking_lot::Mutex::new(Wakes {
                 rx,
+                ahead: None,
                 judged: std::collections::VecDeque::new(),
                 admits,
             })))
@@ -281,6 +286,13 @@ impl ScanControl {
     /// record's I/O Intr subscription binds its port to.
     pub fn interrupt_gate(&self) -> &Arc<crate::runtime::interrupt_accept::InterruptGate> {
         &self.gate
+    }
+
+    /// The gate of the `recDynLink`s' commands. C holds them back while
+    /// `interruptAccept` is FALSE (`recDynLink.c:830`, `:930`), which a
+    /// database that is served without an `iocRun` would leave for good.
+    pub(crate) fn dyn_links_gate(&self) -> &Arc<crate::runtime::interrupt_accept::InterruptGate> {
+        &self.dyn_links
     }
 
     /// The facility's current state — what every gate reads.
@@ -341,6 +353,7 @@ impl ScanControl {
         self.finish_dev_sup();
         self.judge_io_intr(true);
         self.gate.set(true);
+        self.dyn_links.set(true);
     }
 
     /// C `scanPause` (`dbScan.c:225-237`). The periodic threads stay alive
@@ -351,6 +364,7 @@ impl ScanControl {
             .store(SCAN_CTL_PAUSE, std::sync::atomic::Ordering::Release);
         // C `scanPause` clears `interruptAccept` (`dbScan.c:241`).
         self.gate.set(false);
+        self.dyn_links.set(false);
         self.judge_io_intr(false);
     }
 
@@ -371,6 +385,42 @@ impl ScanControl {
     }
 }
 
+/// A build's hold on its database: the link sets hear
+/// [`LinkSet::ioc_building`](crate::server::database::LinkSet::ioc_building)
+/// and the `recDynLink`s' commands wait. Every way out of the build ends it.
+#[must_use]
+pub(crate) struct BuildHold {
+    db: Arc<PvDatabase>,
+    /// An `iocRun` follows, whose [`ScanControl::run`] serves the commands.
+    runs: bool,
+}
+
+impl BuildHold {
+    /// A build of `db` begins.
+    pub(crate) fn of(db: &Arc<PvDatabase>) -> Self {
+        db.scan_control().dyn_links.set(false);
+        db.ioc_building();
+        Self {
+            db: db.clone(),
+            runs: false,
+        }
+    }
+
+    /// The build is `iocBuilt`.
+    pub(crate) fn ioc_built(mut self) {
+        self.runs = true;
+    }
+}
+
+impl Drop for BuildHold {
+    fn drop(&mut self) {
+        self.db.ioc_built();
+        if !self.runs {
+            self.db.scan_control().dyn_links.set(true);
+        }
+    }
+}
+
 /// One record's I/O Intr wakes, each carrying whether it was admitted when
 /// it was sent: C `ioscanCallback` processes what `scanIoRequest` queued
 /// whatever the state by then (`dbScan.c:961-970`).
@@ -378,6 +428,8 @@ pub(crate) struct IoIntrWakes(parking_lot::Mutex<Wakes>);
 
 struct Wakes {
     rx: crate::runtime::sync::mpsc::Receiver<()>,
+    /// The next wake, taken from `rx` and judged already.
+    ahead: Option<bool>,
     /// The wakes queued before each transition and not yet taken, oldest
     /// first: how many, and whether they were admitted. Those queued since
     /// the last transition are judged by `admits`.
@@ -393,13 +445,26 @@ impl IoIntrWakes {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<bool>> {
         let mut wakes = self.0.lock();
-        let woke = std::task::ready!(wakes.rx.poll_recv(cx));
-        std::task::Poll::Ready(woke.map(|()| wakes.take_judged()))
+        match wakes.ahead.take() {
+            Some(admitted) => std::task::Poll::Ready(Some(admitted)),
+            None => wakes.poll_rx(cx),
+        }
+    }
+
+    /// Whether [`poll_next`](Self::poll_next) has a wake to give; `false`
+    /// once the device has dropped its sender and the last wake is taken.
+    pub(crate) fn poll_queued(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<bool> {
+        let mut wakes = self.0.lock();
+        if wakes.ahead.is_none() {
+            wakes.ahead = std::task::ready!(wakes.poll_rx(cx));
+        }
+        std::task::Poll::Ready(wakes.ahead.is_some())
     }
 
     /// How many wakes are queued.
     pub(crate) fn len(&self) -> usize {
-        self.0.lock().rx.len()
+        let wakes = self.0.lock();
+        wakes.rx.len() + usize::from(wakes.ahead.is_some())
     }
 
     fn judge(&self, admits: bool) {
@@ -415,6 +480,11 @@ impl IoIntrWakes {
 }
 
 impl Wakes {
+    fn poll_rx(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<bool>> {
+        let woke = std::task::ready!(self.rx.poll_recv(cx));
+        std::task::Poll::Ready(woke.map(|()| self.take_judged()))
+    }
+
     fn take_judged(&mut self) -> bool {
         let Some((n, admitted)) = self.judged.front_mut() else {
             return self.admits;

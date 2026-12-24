@@ -13,7 +13,7 @@ use crate::channel::AccessRights;
 use crate::client::callbacks::{CallbackLane, LaneQueue};
 use crate::client::state::ChannelState;
 use crate::client::subscription::SubscriptionSink;
-use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS};
+use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS, ECA_PUTFAIL};
 
 // --- Virtual-circuit identity ---
 
@@ -41,6 +41,9 @@ pub(crate) const SEND_BACKLOG_WAIT_ABOVE: usize = 0x58000;
 /// How far the wait drains the queue: C `comQueSend::flushBlockThreshold`.
 pub(crate) const SEND_BACKLOG_RESUME_AT: usize = 16 * crate::protocol::COM_BUF_SIZE;
 
+/// The queue a circuit's writer drains.
+type WriteTx = mpsc::UnboundedSender<Vec<u8>>;
+
 /// Cloneable write handle for an established virtual circuit.
 ///
 /// Each channel's snapshot carries the one of the circuit it was created
@@ -52,7 +55,7 @@ pub(crate) const SEND_BACKLOG_RESUME_AT: usize = 16 * crate::protocol::COM_BUF_S
 pub(crate) struct DirectServerWriter {
     /// Private, so a frame reaches the circuit only through
     /// [`Self::send_frame`], which counts it.
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    write_tx: WriteTx,
     /// The circuit's own IO table: a request sent through this writer
     /// registers here, so its answer and its disconnect come from the
     /// circuit that carries it.
@@ -60,7 +63,7 @@ pub(crate) struct DirectServerWriter {
 }
 
 impl DirectServerWriter {
-    pub(crate) fn new(write_tx: mpsc::UnboundedSender<Vec<u8>>, io: Arc<CircuitIo>) -> Self {
+    pub(crate) fn new(write_tx: WriteTx, io: Arc<CircuitIo>) -> Self {
         Self { write_tx, io }
     }
 
@@ -74,21 +77,7 @@ impl DirectServerWriter {
     /// counts each of them once.
     #[inline]
     pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
-        self.io.send.queued(frame.len());
-        self.send_counted(frame)
-    }
-
-    /// [`Self::send_frame`] for a frame the backlog counts already. Out of
-    /// line, or the channel's `send` is a call for every put.
-    #[inline(never)]
-    fn send_counted(&self, frame: Vec<u8>) -> CaResult<()> {
-        let len = frame.len();
-        if self.write_tx.send(frame).is_err() {
-            // Nothing will drain it: the writer that would has ended.
-            self.io.send.uncount(&[len]);
-            return Err(CaError::Disconnected);
-        }
-        Ok(())
+        self.io.send.send_frame(&self.write_tx, frame)
     }
 
     /// The client is done with the circuit: admit no further request, and
@@ -161,7 +150,7 @@ impl SendBacklog {
             while self.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_RESUME_AT
                 && let Some((_, waiting)) = gate.line.waiting.pop_first()
             {
-                waiting.queue(&gate.holds, &mut told);
+                waiting.queue(self, &gate.holds, &mut told);
             }
         }
         for sent in told {
@@ -183,6 +172,26 @@ impl SendBacklog {
         SEND_BACKLOG_WAIT_ABOVE
             .saturating_add(largest)
             .saturating_mul(2)
+    }
+
+    /// [`DirectServerWriter::send_frame`], on the circuit's `write_tx`.
+    #[inline]
+    fn send_frame(&self, write_tx: &WriteTx, frame: Vec<u8>) -> CaResult<()> {
+        self.queued(frame.len());
+        self.send_counted(write_tx, frame)
+    }
+
+    /// [`Self::send_frame`] for a frame counted already. Out of line, or the
+    /// channel's `send` is a call for every put.
+    #[inline(never)]
+    fn send_counted(&self, write_tx: &WriteTx, frame: Vec<u8>) -> CaResult<()> {
+        let len = frame.len();
+        if write_tx.send(frame).is_err() {
+            // Nothing will drain it: the writer that would has ended.
+            self.uncount(&[len]);
+            return Err(CaError::Disconnected);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -313,9 +322,10 @@ enum Request {
     Late(Box<dyn FnOnce(&Admission<'_>) + Send>),
 }
 
-/// One frame a request in the line queues in its turn.
+/// One frame a request in the line queues in its turn, on the line's own
+/// circuit: it holds no [`DirectServerWriter`], which holds that circuit.
 struct Act {
-    writer: DirectServerWriter,
+    write_tx: WriteTx,
     cid: u32,
     frame: Vec<u8>,
     /// The [`HeldPlace`] its channel holds behind `frame`, and whom to tell.
@@ -324,12 +334,19 @@ struct Act {
 
 impl Waiting {
     /// `told` is told once the admission is released.
-    fn queue(self, holds: &RefCell<Holds>, told: &mut Vec<oneshot::Sender<()>>) {
+    fn queue(
+        self,
+        send: &SendBacklog,
+        holds: &RefCell<Holds>,
+        told: &mut Vec<oneshot::Sender<()>>,
+    ) {
         let admission = Admission { holds, line: None };
         let queued = match self.request {
             Request::Made(acts) => {
                 let some = !acts.is_empty();
-                let sent = acts.into_iter().map(|act| act.queue(&admission, told));
+                let sent = acts
+                    .into_iter()
+                    .map(|act| act.queue(send, &admission, told));
                 some & sent.fold(true, |all, sent| all & sent)
             }
             Request::Late(enqueue) => {
@@ -345,11 +362,18 @@ impl Waiting {
 }
 
 impl Act {
-    fn queue(self, admission: &Admission<'_>, told: &mut Vec<oneshot::Sender<()>>) -> bool {
+    fn queue(
+        self,
+        send: &SendBacklog,
+        admission: &Admission<'_>,
+        told: &mut Vec<oneshot::Sender<()>>,
+    ) -> bool {
         match self.place {
-            None => admission.send(&self.writer, self.cid, self.frame).is_ok(),
+            None => admission
+                .send_in_turn(send, &self.write_tx, self.cid, self.frame)
+                .is_ok(),
             Some((token, placed)) => {
-                let sent = self.writer.send_frame(self.frame).is_ok();
+                let sent = send.send_frame(&self.write_tx, self.frame).is_ok();
                 if sent {
                     admission.holds.borrow_mut().place(self.cid, token);
                     told.push(placed);
@@ -434,20 +458,30 @@ impl Admission<'_> {
     fn send_behind(&self, writer: &DirectServerWriter, cid: u32, frame: Vec<u8>) -> CaResult<()> {
         if let Some(line) = self.line {
             line.borrow_mut().push(Act {
-                writer: writer.clone(),
+                write_tx: writer.write_tx.clone(),
                 cid,
                 frame,
                 place: None,
             });
             return Ok(());
         }
+        self.send_in_turn(&writer.io.send, &writer.write_tx, cid, frame)
+    }
+
+    fn send_in_turn(
+        &self,
+        send: &SendBacklog,
+        write_tx: &WriteTx,
+        cid: u32,
+        frame: Vec<u8>,
+    ) -> CaResult<()> {
         match self.holds.borrow_mut().channels.get_mut(&cid) {
             Some(held) => {
-                writer.io.send.queued(frame.len());
+                send.queued(frame.len());
                 held.push_back(Held::Frame(frame));
                 Ok(())
             }
-            None => writer.send_frame(frame),
+            None => send.send_frame(write_tx, frame),
         }
     }
 
@@ -473,7 +507,7 @@ impl Admission<'_> {
         if let Some(line) = self.line {
             let (placed, reached) = oneshot::channel();
             line.borrow_mut().push(Act {
-                writer: writer.clone(),
+                write_tx: writer.write_tx.clone(),
                 cid,
                 frame: read,
                 place: Some((token, placed)),
@@ -563,7 +597,7 @@ impl HeldPlace {
             }
         }
         while let Some(Held::Frame(frame)) = held.front_mut() {
-            let _ = self.writer.send_counted(std::mem::take(frame));
+            let _ = send.send_counted(&self.writer.write_tx, std::mem::take(frame));
             held.pop_front();
         }
         if held.is_empty() {
@@ -1476,44 +1510,65 @@ pub(crate) enum ReadWaiter {
     States { cid: u32, reply_tx: ReadReplyTx },
 }
 
-/// The completion of a get answered in its channel's order: called once,
-/// among its channel's deliveries on the client's lane, with
-/// `Disconnected` when the get ends unanswered.
-pub(crate) struct OrderedRead {
-    done: Option<Box<dyn FnOnce(CaResult<ReadReply>) + Send>>,
-    channel: Arc<super::callbacks::ChannelLane>,
+/// The completion of a request answered in its circuit's order: called once,
+/// with `Disconnected` when the request ends unanswered.
+pub(crate) struct OrderedReply<T: Send + 'static> {
+    done: Option<Box<dyn FnOnce(CaResult<T>) + Send>>,
+    /// The channel among whose deliveries on the client's lane it is called;
+    /// `None`: whoever answers calls it.
+    channel: Option<Arc<super::callbacks::ChannelLane>>,
 }
 
-impl OrderedRead {
+pub(crate) type OrderedRead = OrderedReply<ReadReply>;
+
+impl<T: Send + 'static> OrderedReply<T> {
     /// `done` runs among `channel`'s deliveries.
     pub(crate) fn new(
         channel: &super::state::ConnEventsView,
-        done: impl FnOnce(CaResult<ReadReply>) + Send + 'static,
+        done: impl FnOnce(CaResult<T>) + Send + 'static,
     ) -> Self {
         Self {
             done: Some(Box::new(done)),
-            channel: channel.lane().clone(),
+            channel: Some(channel.lane().clone()),
         }
     }
 
-    pub(crate) fn answer(mut self, result: CaResult<ReadReply>) {
+    /// `done` runs where the request is answered: on the circuit's read loop,
+    /// in the place of the answer among everything the circuit delivers. It
+    /// must neither block nor panic.
+    pub(crate) fn direct(done: impl FnOnce(CaResult<T>) + Send + 'static) -> Self {
+        Self {
+            done: Some(Box::new(done)),
+            channel: None,
+        }
+    }
+
+    pub(crate) fn answer(mut self, result: CaResult<T>) {
         self.complete(result);
     }
 
-    fn complete(&mut self, result: CaResult<ReadReply>) {
+    /// The request was never sent, which its caller is told instead.
+    pub(crate) fn refuse(mut self) {
+        self.done = None;
+    }
+
+    fn complete(&mut self, result: CaResult<T>) {
         let Some(done) = self.done.take() else {
             return;
         };
-        self.channel.answer(move || {
+        let Some(channel) = &self.channel else {
+            return done(result);
+        };
+        channel.answer(move || {
             let call = std::panic::AssertUnwindSafe(move || done(result));
             if epics_base_rs::runtime::background::facility::contain(call).is_err() {
-                tracing::error!("CA ordered get callback panicked");
+                tracing::error!("CA ordered reply callback panicked");
             }
         });
     }
 }
 
-impl Drop for OrderedRead {
+impl<T: Send + 'static> Drop for OrderedReply<T> {
     fn drop(&mut self) {
         self.complete(Err(CaError::Disconnected));
     }
@@ -1544,6 +1599,86 @@ impl ReadWaiter {
             }
             Self::Ordered { done, .. } => done.answer(answer.result),
         }
+    }
+
+    /// The get was never sent, which its caller is told instead.
+    pub(crate) fn refuse(self) {
+        if let Self::Ordered { done, .. } = self {
+            done.refuse();
+        }
+    }
+}
+
+/// What a put-callback's completion answers.
+pub(crate) struct WriteWaiter {
+    /// The text of a number put to an ENUM channel.
+    pub(crate) number: Option<Box<NumberText>>,
+    to: WriteReplyTo,
+}
+
+enum WriteReplyTo {
+    OneShot(WriteReplyTx),
+    /// Answered by its circuit's read loop, as [`ReadWaiter::Ordered`] is.
+    Ordered(OrderedReply<()>),
+}
+
+impl From<WriteReplyTx> for WriteWaiter {
+    fn from(reply_tx: WriteReplyTx) -> Self {
+        Self {
+            number: None,
+            to: WriteReplyTo::OneShot(reply_tx),
+        }
+    }
+}
+
+impl WriteWaiter {
+    pub(crate) fn ordered(done: OrderedReply<()>) -> Self {
+        Self {
+            number: None,
+            to: WriteReplyTo::Ordered(done),
+        }
+    }
+
+    pub(crate) fn is_ordered(&self) -> bool {
+        matches!(self.to, WriteReplyTo::Ordered(_))
+    }
+
+    pub(crate) fn send(self, mut answer: Answer<()>) {
+        if let (Some(number), Err(CaError::WriteFailed(ECA_PUTFAIL))) =
+            (self.number, &answer.result)
+        {
+            answer.result = Err(number.refused());
+        }
+        match self.to {
+            WriteReplyTo::OneShot(reply_tx) => {
+                let _ = reply_tx.send(answer);
+            }
+            WriteReplyTo::Ordered(done) => done.answer(answer.result),
+        }
+    }
+
+    /// The put was never sent, which its caller is told instead.
+    pub(crate) fn refuse(self) {
+        if let WriteReplyTo::Ordered(done) = self.to {
+            done.refuse();
+        }
+    }
+}
+
+/// A number given as text, which a server takes for a state's string first and
+/// refuses with a bare ECA_PUTFAIL.
+pub(crate) struct NumberText {
+    pub(crate) pv_name: Arc<[u8]>,
+    pub(crate) text: PvString,
+}
+
+impl NumberText {
+    fn refused(&self) -> CaError {
+        CaError::InvalidValue(format!(
+            "{}: the record has no state {:?}, or takes no put; put a number as a number, not as text",
+            String::from_utf8_lossy(&self.pv_name),
+            self.text.as_str_lossy()
+        ))
     }
 }
 
@@ -1645,8 +1780,24 @@ enum IoTable {
 #[derive(Default)]
 struct OpenIo {
     reads: std::collections::HashMap<u32, ReadIo>,
-    writes: std::collections::HashMap<u32, (u32, WriteReplyTx)>,
+    writes: std::collections::HashMap<u32, (u32, WriteWaiter)>,
     subs: std::collections::HashMap<u32, Arc<SubscriptionSink>>,
+    /// The `ioid` registered last.
+    newest: u32,
+}
+
+/// A request that ends unanswered, and its `ioid`.
+enum Unanswered {
+    Read(u32, ReadWaiter),
+    Write(u32, WriteWaiter),
+}
+
+impl Unanswered {
+    fn ioid(&self) -> u32 {
+        match self {
+            Self::Read(ioid, _) | Self::Write(ioid, _) => *ioid,
+        }
+    }
 }
 
 /// A subscription's place in the table of the circuit its EVENT_ADD went
@@ -1720,38 +1871,49 @@ impl OpenIo {
 
     /// Take out every IO of `cids`, but not what a held request waits for if
     /// it stays `held`.
-    fn extract_of(
-        &mut self,
-        cids: &std::collections::HashSet<u32>,
-        held: bool,
-    ) -> (Vec<ReadWaiter>, Vec<WriteReplyTx>) {
+    fn extract_of(&mut self, cids: &std::collections::HashSet<u32>, held: bool) -> Vec<Unanswered> {
         let stays = |io: &ReadIo| held && matches!(io, ReadIo::Get(ReadWaiter::States { .. }));
         let reads = self
             .reads
-            .extract_if(|_, io| cids.contains(&io.cid()) && !stays(io))
-            .filter_map(|(_, io)| io.into_get())
-            .collect();
-        let writes = self
-            .writes
-            .extract_if(|_, (cid, _)| cids.contains(cid))
-            .map(|(_, (_, tx))| tx)
-            .collect();
-        (reads, writes)
+            .extract_if(|_, io| cids.contains(&io.cid()) && !stays(io));
+        let writes = self.writes.extract_if(|_, (cid, _)| cids.contains(cid));
+        Self::unanswered(self.newest, reads, writes)
+    }
+
+    /// The requests among them, the oldest first, as libca ends a channel's IO
+    /// (`cac::disconnectAllIO`).
+    fn unanswered(
+        newest: u32,
+        reads: impl Iterator<Item = (u32, ReadIo)>,
+        writes: impl Iterator<Item = (u32, (u32, WriteWaiter))>,
+    ) -> Vec<Unanswered> {
+        let reads = reads.filter_map(|(ioid, io)| Some(Unanswered::Read(ioid, io.into_get()?)));
+        let writes = writes.map(|(ioid, (_, waiter))| Unanswered::Write(ioid, waiter));
+        let mut all: Vec<_> = reads.chain(writes).collect();
+        all.sort_unstable_by_key(|io| std::cmp::Reverse(newest.wrapping_sub(io.ioid())));
+        all
     }
 
     /// Fail each with `Disconnected`, settled at `after`.
-    fn fail(
-        reads: impl IntoIterator<Item = ReadWaiter>,
-        writes: impl IntoIterator<Item = WriteReplyTx>,
-        after: FencePoint,
-    ) {
-        for waiter in reads {
-            waiter.send(Answer::new(Err(CaError::Disconnected), after.clone()));
-        }
-        for tx in writes {
-            let _ = tx.send(Answer::new(Err(CaError::Disconnected), after.clone()));
+    fn fail(unanswered: Vec<Unanswered>, after: FencePoint) {
+        for io in unanswered {
+            let after = after.clone();
+            match io {
+                Unanswered::Read(_, waiter) => {
+                    waiter.send(Answer::new(Err(CaError::Disconnected), after))
+                }
+                Unanswered::Write(_, waiter) => {
+                    waiter.send(Answer::new(Err(CaError::Disconnected), after))
+                }
+            }
         }
     }
+}
+
+/// Whether a request made on the calling thread is to go without a wait for
+/// its circuit: see [`CircuitIo::admit_and_queue`].
+fn never_waits() -> bool {
+    super::callbacks::in_callback() || epics_base_rs::server::database::on_client_callback_thread()
 }
 
 impl CircuitIo {
@@ -1881,18 +2043,21 @@ impl CircuitIo {
     /// itself, in turn, as it drains to [`SEND_BACKLOG_RESUME_AT`], and which
     /// fail only once it is unresponsive or gone. `enqueue` makes the request
     /// now, whichever it is, so no other is behind its caller; `line` is given
-    /// the place of one in the line, and dropping that takes it out. User code running
-    /// as a client callback never waits, as on libca's callback thread
+    /// the place of one in the line, and dropping that takes it out. User code
+    /// running as a client callback, or on the thread an IOC's client context
+    /// calls its own on, never waits, as on libca's callback thread
     /// (`tcpiiu.cpp:1719`): it would hold up every other callback of its
     /// client. A request that does not wait is refused once the queue is past
-    /// its cap.
+    /// its cap, and every one of a circuit given up, whatever room it has: its
+    /// channels' disconnect may still be on its way, and the request would be
+    /// lost with nobody told.
     #[inline]
     pub(crate) fn take<R>(
         self: &Arc<Self>,
         line: &mut Option<LinePlace>,
         enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return self.admit_at_once(enqueue);
         }
         let mut gate = self.send.admission.lock();
@@ -1941,7 +2106,7 @@ impl CircuitIo {
         self: &Arc<Self>,
         enqueue: impl FnOnce(&Admission<'_>) -> R + Send + 'static,
     ) -> Result<R, Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return self.admit_at_once(enqueue);
         }
         let (made, request) = oneshot::channel();
@@ -1972,7 +2137,7 @@ impl CircuitIo {
         self: &Arc<Self>,
         enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return self.admit_at_once(enqueue);
         }
         let mut left = match self.admit_new(enqueue) {
@@ -1991,7 +2156,7 @@ impl CircuitIo {
     /// The wait of [`Self::take`], for a request queued by other means: a
     /// subscription, which the coordinator sends, and which no cap refuses.
     pub(crate) async fn send_backlog_drained(self: &Arc<Self>) -> Result<(), Refused> {
-        if super::callbacks::in_callback() {
+        if never_waits() {
             return Ok(());
         }
         self.take_late(|_| ()).await
@@ -2001,7 +2166,7 @@ impl CircuitIo {
     /// one that waits.
     #[inline]
     fn takes_new(&self, gate: &Gate) -> bool {
-        !self.is_finished()
+        !self.lost()
             && self.send.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_WAIT_ABOVE
             && gate.line.waiting.is_empty()
     }
@@ -2022,13 +2187,11 @@ impl CircuitIo {
     fn admit_at_once<R>(&self, enqueue: impl FnOnce(&Admission<'_>) -> R) -> Result<R, Refused> {
         let cap = self.send.cap();
         let gate = self.send.admission.lock();
-        if self.is_finished() || self.send.bytes.load(Ordering::SeqCst) > cap {
-            drop(gate);
-            return Err(if self.lost() {
-                Refused::Gone
-            } else {
-                Refused::Full
-            });
+        if self.lost() {
+            return Err(Refused::Gone);
+        }
+        if self.send.bytes.load(Ordering::SeqCst) > cap {
+            return Err(Refused::Full);
         }
         let holds = &gate.holds;
         Ok(enqueue(&Admission { holds, line: None }))
@@ -2096,6 +2259,7 @@ impl CircuitIo {
         };
         let ioid = open.alloc_read_ioid(in_flight);
         open.reads.insert(ioid, ReadIo::Get(waiter));
+        open.newest = ioid;
         Ok(ioid)
     }
 
@@ -2114,23 +2278,26 @@ impl CircuitIo {
         };
         let ioid = open.alloc_read_ioid(in_flight);
         open.reads.insert(ioid, io);
+        open.newest = ioid;
         Ok(ioid)
     }
 
     /// [`Self::register_read`] for the completion of channel `cid`'s
-    /// put-callback.
+    /// put-callback: `waiter` stays when the circuit is gone.
     pub(crate) fn register_write(
         &self,
         in_flight: &InFlightOps,
         cid: u32,
-        reply_tx: WriteReplyTx,
+        waiter: &mut Option<WriteWaiter>,
     ) -> CaResult<u32> {
         let mut table = self.table.lock();
         let IoTable::Open(open) = &mut *table else {
             return Err(CaError::Disconnected);
         };
         let ioid = open.alloc_write_ioid(in_flight);
-        open.writes.insert(ioid, (cid, reply_tx));
+        open.writes
+            .extend(waiter.take().map(|waiter| (ioid, (cid, waiter))));
+        open.newest = ioid;
         Ok(ioid)
     }
 
@@ -2201,10 +2368,10 @@ impl CircuitIo {
         }
     }
 
-    /// The reply channel of the put-callback `ioid` completes.
-    pub(crate) fn claim_write(&self, ioid: u32) -> Option<WriteReplyTx> {
+    /// What the put-callback `ioid` answers, taken out unanswered.
+    pub(crate) fn claim_write(&self, ioid: u32) -> Option<WriteWaiter> {
         match &mut *self.table.lock() {
-            IoTable::Open(open) => open.writes.remove(&ioid).map(|(_, tx)| tx),
+            IoTable::Open(open) => open.writes.remove(&ioid).map(|(_, waiter)| waiter),
             IoTable::Closed => None,
         }
     }
@@ -2213,11 +2380,11 @@ impl CircuitIo {
     /// settled at `after`. What they hold back stays, as what is queued does,
     /// for the circuit to send once it answers.
     pub(crate) fn fail_io_of(&self, cids: &std::collections::HashSet<u32>, after: FencePoint) {
-        let (reads, writes) = match &mut *self.table.lock() {
+        let unanswered = match &mut *self.table.lock() {
             IoTable::Open(open) => open.extract_of(cids, true),
             IoTable::Closed => return,
         };
-        OpenIo::fail(reads, writes, after);
+        OpenIo::fail(unanswered, after);
     }
 
     /// `cids` leave the circuit, which stays up: their IO fails as in
@@ -2238,8 +2405,8 @@ impl CircuitIo {
         };
         // What they held back was in the queue's bytes.
         self.send.advance();
-        if let Some((reads, writes)) = io {
-            OpenIo::fail(reads, writes, after);
+        if let Some(unanswered) = io {
+            OpenIo::fail(unanswered, after);
         }
     }
 
@@ -2265,11 +2432,9 @@ impl CircuitIo {
                 .drain(),
         );
         self.send.refuse_waiting();
-        OpenIo::fail(
-            open.reads.into_values().filter_map(ReadIo::into_get),
-            open.writes.into_values().map(|(_, tx)| tx),
-            after,
-        );
+        let unanswered =
+            OpenIo::unanswered(open.newest, open.reads.into_iter(), open.writes.into_iter());
+        OpenIo::fail(unanswered, after);
     }
 
     #[cfg(test)]
@@ -2313,9 +2478,9 @@ impl CircuitIo {
 
     /// Test-only: park channel `cid`'s put-callback under a chosen `ioid`.
     #[cfg(test)]
-    pub(crate) fn insert_write(&self, ioid: u32, cid: u32, reply_tx: WriteReplyTx) {
+    pub(crate) fn insert_write(&self, ioid: u32, cid: u32, waiter: impl Into<WriteWaiter>) {
         if let IoTable::Open(open) = &mut *self.table.lock() {
-            open.writes.insert(ioid, (cid, reply_tx));
+            open.writes.insert(ioid, (cid, waiter.into()));
         }
     }
 }
@@ -2705,6 +2870,24 @@ mod send_backlog_tests {
     }
 
     #[test]
+    fn a_lost_circuit_takes_no_request_even_with_room() {
+        let losses: [fn(&CircuitIo); 2] = [
+            |io| io.set_unresponsive(true),
+            |io| io.close(FencePoint::none()),
+        ];
+        for lose in losses {
+            let (io, _frames) = queued(0);
+            lose(&io);
+            assert!(matches!(
+                poll(pin!(io.admit_and_queue(|_| ()))),
+                Poll::Ready(Err(Refused::Gone))
+            ));
+            let blocking = io.admit_and_queue_blocking(|_| ());
+            assert!(matches!(blocking, Err(Refused::Gone)));
+        }
+    }
+
+    #[test]
     fn a_request_from_user_code_does_not_wait() {
         let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2848,11 +3031,16 @@ mod send_backlog_tests {
     #[test]
     fn a_current_thread_runtime_sends_at_once() {
         let (io, _frames) = queued(SEND_BACKLOG_WAIT_ABOVE + 1);
-        io.set_unresponsive(true);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let got = rt.block_on(async { io.admit_and_queue_blocking(|_| ()) });
+        let (tx, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(async { io.admit_and_queue_blocking(|_| ()) }));
+        });
+        let got = got
+            .recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("never waits");
         assert!(matches!(got, Ok(())), "{got:?}");
     }
 
@@ -3329,7 +3517,7 @@ mod id_alloc_tests {
         circuit.insert_write(2, 7, tx);
         f.seed_next_ioid(2);
         let (tx, _rx) = oneshot::channel();
-        let id = circuit.register_write(&f, 7, tx).unwrap();
+        let id = circuit.register_write(&f, 7, &mut Some(tx.into())).unwrap();
         assert_ne!(
             id, 2,
             "must not reissue an ioid whose write is still in flight"
@@ -3624,6 +3812,8 @@ impl TransportEvent {
             | Self::CircuitUnresponsive { applied, .. }
             | Self::CircuitResponsive { applied, .. } => applied,
             Self::AccessRightsChanged(update) => &mut update.applied,
+            Self::ChannelCreated(created) => &mut created.applied,
+            Self::ChannelRefused(refused) => &mut refused.applied,
             _ => return,
         };
         std::mem::replace(applied, applying().0).done();
@@ -3674,6 +3864,20 @@ pub(crate) struct ChannelCreated {
     pub(crate) priority: u8,
     /// The circuit the channel is now installed on.
     pub(crate) writer: DirectServerWriter,
+    pub(crate) applied: Applied,
+}
+
+/// Boxed in its event, as [`ChannelCreated`].
+pub(crate) struct ChannelRefused {
+    pub(crate) cid: u32,
+    /// As [`ChannelCreated::sid`].
+    pub(crate) sid: Option<u32>,
+    pub(crate) data_type: u16,
+    pub(crate) server_addr: SocketAddr,
+    pub(crate) priority: u8,
+    /// The circuit whose server allocated `sid`.
+    pub(crate) circuit: Arc<CircuitIo>,
+    pub(crate) applied: Applied,
 }
 
 /// Boxed in its event: inline, its `circuit` cost each monitor update
@@ -3696,16 +3900,7 @@ pub(crate) enum TransportEvent {
     ChannelCreated(Box<ChannelCreated>),
     /// A CREATE_CH_RESP whose native type is no DBF type: the channel is
     /// not created, though the server allocated `sid` for it.
-    ChannelRefused {
-        cid: u32,
-        /// As [`ChannelCreated::sid`].
-        sid: Option<u32>,
-        data_type: u16,
-        server_addr: SocketAddr,
-        priority: u8,
-        /// The circuit whose server allocated `sid`.
-        circuit: Arc<CircuitIo>,
-    },
+    ChannelRefused(Box<ChannelRefused>),
     SubscriptionGone {
         subid: u32,
     },

@@ -17,9 +17,10 @@
 //! `=N` string length is returned from `drv_user_create` as the per-record
 //! octet cap (`DrvUserInfo::max_octet_len`), which the binding applies to its
 //! octet buffer length — the asyn-rs analogue of C `getStringLen` capping the
-//! asyn octet `maxLen`. The `=N` suffix is validated as C does: it is legal
-//! only for the eight string types and must be a non-negative integer, so an
-//! invalid `drvInfo` fails record init rather than being silently accepted.
+//! asyn octet `maxLen`; the driver counts a string's terminating zero into it.
+//! The `=N` suffix is validated as C does: it is legal only for the eight
+//! string types and must be a non-negative integer, so an invalid `drvInfo`
+//! fails record init rather than being silently accepted.
 //!
 //! # Absolute addressing
 //!
@@ -37,7 +38,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -48,12 +49,13 @@ use asyn_rs::interrupt::{ClientId, InterruptClient, InterruptFilter, InterruptVa
 use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{DrvUser, DrvUserInfo, DrvUserRequest, PortDriver, PortDriverBase, PortFlags};
-use asyn_rs::request::OctetRead;
+use asyn_rs::request::{OctetRead, RequestOp};
 use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::create_port_runtime;
 use asyn_rs::sync_io::SyncIOHandle;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::iocsh::registry::*;
 use epics_base_rs::types::c_parse;
 
@@ -328,6 +330,8 @@ pub struct SyncIoTransport {
     mbap: Option<MbapAccumulator>,
     /// What failed in the exchange the last `write_read` began.
     failure: Option<TransportFailure>,
+    /// When the last read gives up; `None` when it waits forever.
+    deadline: Option<Instant>,
 }
 
 impl SyncIoTransport {
@@ -349,7 +353,12 @@ impl SyncIoTransport {
             write_delay,
             mbap: matches!(link, LinkType::Tcp).then(MbapAccumulator::new),
             failure: None,
+            deadline: None,
         }
+    }
+
+    fn start_timeout(&mut self) {
+        self.deadline = self.handle.timeout().map(deadline_from_now);
     }
 
     /// The single reader: every byte this transport takes off the port passes
@@ -371,8 +380,12 @@ impl SyncIoTransport {
         &mut self,
         expected: usize,
         first: Option<LinkRead>,
+        rest: Option<Duration>,
     ) -> crate::error::ModbusResult<Vec<u8>> {
-        let handle = &self.handle;
+        let handle = match rest {
+            Some(rest) => &self.handle.with_timeout(rest),
+            None => &self.handle,
+        };
         let failure = &mut self.failure;
         let mut first = first;
         let mut read_chunk = move |need: usize| match first.take() {
@@ -400,7 +413,7 @@ impl SyncIoTransport {
 /// back: a reply shorter than the `replySize` the read asked for leaves the EOS
 /// layer waiting out the timeout, so C rescues the transfer for the Modbus
 /// exception that case really is (modbusInterpose.c:350-354). Here the framing
-/// layer's own completeness test — the MBAP `cmd_length`, or the RTU CRC —
+/// layer's own completeness test — the end of the MBAP frame, or the RTU CRC —
 /// decides, instead of C's hard-coded nine bytes.
 fn rescue(
     read: OctetRead,
@@ -497,12 +510,32 @@ impl OctetTransport for SyncIoTransport {
         expected: usize,
         _timeout: Duration,
     ) -> crate::error::ModbusResult<Vec<u8>> {
-        self.frame_from(expected, None)
+        self.start_timeout();
+        self.frame_from(expected, None, None)
     }
 
-    /// C `asynOctetSyncIO.c:231-276` through `SyncIOHandle::write_read`: the
-    /// flush, the write and the read are one port-actor op, so no other client
-    /// of this octet port is served between the halves.
+    fn read_on(&mut self, expected: usize) -> crate::error::ModbusResult<Vec<u8>> {
+        let rest = self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        self.frame_from(expected, None, rest)
+    }
+
+    fn hold(&mut self) -> crate::error::ModbusResult<Box<dyn std::any::Any>> {
+        match self.handle.queue_lock_port() {
+            Ok(lock) => Ok(Box::new(lock)),
+            Err(e) => {
+                self.failure = Some(TransportFailure {
+                    wrote: false,
+                    nread: 0,
+                    message: e.message(),
+                });
+                Err(from_asyn(e))
+            }
+        }
+    }
+
+    /// C `asynOctetSyncIO.c:231-276` through `SyncIOHandle::write_read`.
     ///
     /// The flush reaches the octet port's own input buffer and nothing above
     /// it, so what it discards is unread bytes on the link — a late reply from
@@ -520,12 +553,16 @@ impl OctetTransport for SyncIoTransport {
             std::thread::sleep(self.write_delay);
         }
         self.failure = None;
+        if let Some(acc) = self.mbap.as_mut() {
+            acc.begin(data);
+        }
+        self.start_timeout();
         let first = rescue(
             self.handle.write_read(0, data, expected),
             false,
             &mut self.failure,
         )?;
-        self.frame_from(expected, Some(first))
+        self.frame_from(expected, Some(first), None)
     }
 }
 
@@ -546,6 +583,28 @@ struct ModbusDrvUser {
 impl ModbusDrvUser {
     fn of(drv_user: Option<&DrvUser>) -> Option<&Self> {
         drv_user?.downcast_ref()
+    }
+
+    /// The characters this client's string may take, its terminating zero
+    /// among them; no bound without an `=N` (C `getStringLen`).
+    fn string_len(drv_user: Option<&DrvUser>) -> usize {
+        Self::of(drv_user).and_then(|d| d.len).unwrap_or(usize::MAX)
+    }
+}
+
+/// The `drv_user` of the poller's own write to `MODBUS_READ`: hand out the
+/// block kept for `interruptAccept`. Every other write there reads the slave.
+struct DeliverKept;
+
+impl DeliverKept {
+    fn user(read_reason: usize) -> AsynUser {
+        AsynUser::new(read_reason)
+            .with_addr(0)
+            .with_drv_user(Some(Arc::new(Self)))
+    }
+
+    fn asked_by(user: &AsynUser) -> bool {
+        user.drv_user.as_ref().is_some_and(|d| d.is::<Self>())
     }
 }
 
@@ -709,7 +768,8 @@ pub struct ModbusPortDriver {
     /// runtime POLL_DELAY write retunes it (C `pollDelay_`).
     poll_delay: Arc<AtomicU64>,
     /// Wakes the poller when POLL_DELAY changes so the new period takes effect
-    /// immediately, not after the current sleep (C `readPollerEventId_`).
+    /// immediately, not after the current sleep (C `readPollerEventId_`), and
+    /// when a block is kept for the gate (`fanout_pending`).
     poll_wake: Arc<Notify>,
     /// Previous poll's register block — the baseline for the on-change gate
     /// (C `prevData`, drvModbusAsyn.cpp:1612/1934). Empty until the first poll.
@@ -735,8 +795,8 @@ pub struct ModbusPortDriver {
     poll_backoff: Arc<AtomicBool>,
     /// A poll ran while `interruptAccept` was closed and its callbacks are
     /// held for the gate: C's poller sits between its I/O and its callbacks
-    /// until the gate opens (drvModbusAsyn.cpp:1663-1667). The next cycle
-    /// delivers it with no I/O; the poller task waits for the gate first.
+    /// until the gate opens (drvModbusAsyn.cpp:1663-1667). The poller task
+    /// waits for the gate and asks for them with [`DeliverKept`].
     fanout_pending: Arc<AtomicBool>,
     /// The clients whose data type has already been reported as not fitting
     /// its offset: the line prints at a record's first failing poll only.
@@ -873,6 +933,18 @@ impl ModbusPortDriver {
         })
     }
 
+    /// The type a record's own read or write converts by: on a coil function
+    /// one word a coil, whatever the client's type (drvModbusAsyn.cpp:684-688,
+    /// :754-759). The poller's callbacks convert by the client's (:1735).
+    fn accessor_type(&self, user: &AsynUser) -> Option<ModbusDataType> {
+        let data_type = self.datatype_of(user.reason, user.drv_user.as_ref())?;
+        Some(if self.engine.config().function.is_bit() {
+            ModbusDataType::UInt16
+        } else {
+            data_type
+        })
+    }
+
     /// C's `"%s::%s port %s <what>"` accessor refusal at `ASYN_TRACE_ERROR`,
     /// and the `asynError` it returns.
     fn refuse(&self, accessor: Accessor, what: std::fmt::Arguments<'_>) -> AsynError {
@@ -917,13 +989,12 @@ impl ModbusPortDriver {
         accessor: Accessor,
         user: &AsynUser,
     ) -> AsynResult<ModbusDataType> {
-        self.datatype_of(user.reason, user.drv_user.as_ref())
-            .ok_or_else(|| {
-                self.refuse(
-                    accessor,
-                    format_args!("invalid pasynUser->reason {}", user.reason),
-                )
-            })
+        self.accessor_type(user).ok_or_else(|| {
+            self.refuse(
+                accessor,
+                format_args!("invalid pasynUser->reason {}", user.reason),
+            )
+        })
     }
 
     /// Modbus address for `offset`, relative to the configured start address.
@@ -961,9 +1032,11 @@ impl ModbusPortDriver {
         // encodings are over-read harmlessly, exactly as C over-reads them.
         // `read_absolute_words` clamps the count to `config.length`,
         // matching C's `min(maxChars, modbusLength_)`.
-        let regs = self.read_registers(Accessor::ReadOctet, user.addr, buf.len().max(1))?;
-        // String length comes from the record buffer (`NELM`).
-        let (bytes, _) = datatype::read_string(dt, &regs, buf.len()).map_err(to_asyn)?;
+        let len = ModbusDrvUser::string_len(user.drv_user.as_ref());
+        let words = buf.len().min(len).max(1);
+        let regs = self.read_registers(Accessor::ReadOctet, user.addr, words)?;
+        let room = buf.len().min(len.saturating_sub(1));
+        let (bytes, _) = datatype::read_string(dt, &regs, room).map_err(to_asyn)?;
         let n = bytes.len().min(buf.len());
         buf[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
@@ -1065,13 +1138,6 @@ impl ModbusPortDriver {
         if !self.engine.config().function.is_read() {
             return Ok(());
         }
-        if self.fanout_pending.load(Ordering::Relaxed) {
-            if self.base.interrupts.accepting() {
-                self.fanout_pending.store(false, Ordering::Relaxed);
-                self.run_poll_cycle();
-            }
-            return Ok(());
-        }
 
         // The acquisition's I/O status is *port state*, not the outcome of this
         // request: C `readPoller` stores it in `ioStatus_` (drvModbusAsyn.cpp:
@@ -1111,20 +1177,25 @@ impl ModbusPortDriver {
             self.force_callback = true;
         }
 
-        // Callbacks fanned out into a closed gate are lost to the records,
-        // yet would advance `prev_io_status`, so a failure would never be
-        // delivered at all.
-        if !self.base.interrupts.accepting() {
-            self.fanout_pending.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
-
-        // The cycle always runs to the end of the interrupt list — a binding
-        // that cannot be decoded is skipped by `fire_binding`, not raised —
-        // so the baseline advances and the force clears exactly once per
-        // cycle (C :1928-1934), with no abort path to recover from.
-        self.run_poll_cycle();
+        self.fan_out_or_keep();
         Ok(())
+    }
+
+    /// Callbacks fanned out into a closed gate are lost to the records, yet
+    /// would advance `prev_io_status`, so a failure would never be delivered
+    /// at all: the block is kept, and the poller woken to wait for the gate.
+    fn fan_out_or_keep(&mut self) {
+        let accepting = self.base.interrupts.accepting();
+        self.fanout_pending.store(!accepting, Ordering::Relaxed);
+        if accepting {
+            // The cycle always runs to the end of the interrupt list — a binding
+            // that cannot be decoded is skipped by `fire_binding`, not raised —
+            // so the baseline advances and the force clears exactly once per
+            // cycle (C :1928-1934), with no abort path to recover from.
+            self.run_poll_cycle();
+        } else {
+            self.poll_wake.notify_one();
+        }
     }
 
     /// The body of one poll cycle: fire every bound interface with the
@@ -1393,12 +1464,10 @@ impl ModbusPortDriver {
             }
             Some(InterfaceType::Octet) if port_gate && dt.is_string() => {
                 // C `getStringLen(pasynUser, sizeof(stringBuffer))` (:1914).
-                let room = regs.len() * 2;
-                let len = ModbusDrvUser::of(filter.drv_user.as_ref())
-                    .and_then(|d| d.len)
-                    .map_or(room, |len| len.min(room));
+                let len = ModbusDrvUser::string_len(filter.drv_user.as_ref());
+                let room = (regs.len() * 2).min(len.saturating_sub(1));
                 let (bytes, _) =
-                    datatype::read_string(dt, regs, len).map_err(|e| fit(to_asyn(e)))?;
+                    datatype::read_string(dt, regs, room).map_err(|e| fit(to_asyn(e)))?;
                 // The register block goes to the subscriber as the bytes it
                 // is: a PLC's string registers are not required to hold UTF-8.
                 ParamValue::Octet(bytes.into())
@@ -1733,7 +1802,7 @@ impl PortDriver for ModbusPortDriver {
         // `P_Data` reason runs the Modbus decode path; every other reason
         // (statistics/control params) delegates to `asynPortDriver::readInt32`,
         // whose `getAddress` reads list 0 at any asyn address.
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.read_int32_param(user);
         };
         self.accessor_offset(Accessor::ReadInt32, user.addr)?;
@@ -1748,7 +1817,7 @@ impl PortDriver for ModbusPortDriver {
 
     fn read_int64(&mut self, user: &AsynUser) -> AsynResult<i64> {
         // Non-data reason → cached parameter value (see `read_int32`).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.read_int64_param(user);
         };
         self.accessor_offset(Accessor::ReadInt64, user.addr)?;
@@ -1760,7 +1829,7 @@ impl PortDriver for ModbusPortDriver {
 
     fn read_float64(&mut self, user: &AsynUser) -> AsynResult<f64> {
         // Non-data reason → cached parameter value (see `read_int32`).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.read_float64_param(user);
         };
         self.accessor_offset(Accessor::ReadFloat64, user.addr)?;
@@ -1773,10 +1842,7 @@ impl PortDriver for ModbusPortDriver {
     fn read_uint32_digital(&mut self, user: &AsynUser, mask: u32) -> AsynResult<u32> {
         // Non-data reason (e.g. ENABLE_HISTOGRAM) → cached parameter value;
         // see `read_int32` for the C parity reference.
-        if self
-            .datatype_of(user.reason, user.drv_user.as_ref())
-            .is_none()
-        {
+        if self.accessor_type(user).is_none() {
             return self.base.read_uint32_digital_param(user, mask);
         }
         self.accessor_offset(Accessor::ReadUInt32Digital, user.addr)?;
@@ -1941,6 +2007,12 @@ impl PortDriver for ModbusPortDriver {
         // AMCI ang1 pair that made C retry a 1-step move. That is a C defect,
         // not copied: do not turn this back into a signal.
         if user.reason == self.read_reason {
+            if DeliverKept::asked_by(user) {
+                if self.fanout_pending.load(Ordering::Relaxed) {
+                    self.fan_out_or_keep();
+                }
+                return Ok(());
+            }
             // Nothing collects this status: the poller task holds a
             // `PortHandle` and has no caller of its own, exactly as C's
             // `readPoller` thread has none. So the cycle reports its own
@@ -1970,7 +2042,7 @@ impl PortDriver for ModbusPortDriver {
         }
         // Any other non-data reason is C's `asynPortDriver::writeInt32`
         // (drvModbusAsyn.cpp:805), whose callbacks also post the statistics.
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.write_int32_param(user, value);
         };
         self.accessor_offset(Accessor::WriteInt32, user.addr)?;
@@ -1982,7 +2054,7 @@ impl PortDriver for ModbusPortDriver {
     fn write_int64(&mut self, user: &mut AsynUser, value: i64) -> AsynResult<()> {
         // C `writeInt64` hands a non-data reason to `asynPortDriver::writeInt64`
         // (drvModbusAsyn.cpp:951).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.write_int64_param(user, value);
         };
         self.accessor_offset(Accessor::WriteInt64, user.addr)?;
@@ -2010,7 +2082,7 @@ impl PortDriver for ModbusPortDriver {
         }
         // C `writeFloat64` ignores any other non-data reason and returns
         // asynSuccess (drvModbusAsyn.cpp:1094-1101).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return Ok(());
         };
         self.accessor_offset(Accessor::WriteFloat64, user.addr)?;
@@ -2040,10 +2112,7 @@ impl PortDriver for ModbusPortDriver {
         }
         // Any other non-data reason is C's `asynPortDriver::writeUInt32Digital`
         // (drvModbusAsyn.cpp:643).
-        if self
-            .datatype_of(user.reason, user.drv_user.as_ref())
-            .is_none()
-        {
+        if self.accessor_type(user).is_none() {
             return self.base.write_uint32_digital_param(user, value, mask);
         }
         self.accessor_offset(Accessor::WriteUInt32Digital, user.addr)?;
@@ -2111,31 +2180,19 @@ impl PortDriver for ModbusPortDriver {
         } else {
             self.engine.config().length - user.addr as usize
         };
-        // C `writeOctet` (drvModbusAsyn.cpp:1519-1529) writes a terminating
-        // zero for the Z-string types: it builds a copy guaranteed to end in
-        // '\0' and sizes the register write at `getStringLen(maxChars + 1)`, so
-        // the NUL lands in the registers (and is then excluded from the
-        // reported character count). Append it here so the PLC receives the
-        // terminator; `write_string` caps the output at `budget` registers.
-        let payload;
-        let bytes: &[u8] = if dt.is_zero_terminated_string() {
-            payload = {
-                let mut v = Vec::with_capacity(data.len() + 1);
-                v.extend_from_slice(data);
-                v.push(0);
-                v
-            };
-            &payload
-        } else {
-            data
-        };
-        let (regs, consumed) = datatype::write_string(dt, bytes, budget).map_err(to_asyn)?;
+        // C `writeOctet` (drvModbusAsyn.cpp:1519-1531): a Z string's zero goes
+        // to the device inside the `=N`, and is not among the characters
+        // reported back.
+        let len = ModbusDrvUser::string_len(user.drv_user.as_ref());
+        let zero = dt.is_zero_terminated_string();
+        let text = &data[..data.len().min(len.saturating_sub(zero as usize))];
+        let mut bytes = text.to_vec();
+        if zero && len > 0 {
+            bytes.push(0);
+        }
+        let (regs, consumed) = datatype::write_string(dt, &bytes, budget).map_err(to_asyn)?;
         self.flush_write_staged(user.addr, &regs)?;
-        // Bytes transferred = caller chars written, capped by the register
-        // budget and excluding the appended NUL terminator for Z-strings
-        // (C `writeOctet` reports the character count, not the NUL,
-        // drvModbusAsyn.cpp:1519-1529).
-        Ok(consumed.min(data.len()))
+        Ok(consumed.min(text.len()))
     }
 }
 
@@ -2607,7 +2664,6 @@ async fn read_poller(
     poll_backoff: Arc<AtomicBool>,
     fanout_pending: Arc<AtomicBool>,
 ) {
-    let mut deliver = false;
     loop {
         // Read the live period each cycle so a runtime POLL_DELAY write retunes
         // it. A wake (POLL_DELAY changed) ends the wait early — C signals
@@ -2616,17 +2672,27 @@ async fn read_poller(
         // C `readPoller` (drvModbusAsyn.cpp:1631-1635): a positive delay is a
         // timed wait, anything else blocks until the poller is signalled. A
         // zero-delay port is C's on-demand mode, not a max-rate loop.
-        if !std::mem::take(&mut deliver) {
-            match poll_period(f64::from_bits(poll_delay.load(Ordering::Relaxed))) {
-                Some(period) => {
-                    let _ =
-                        epics_base_rs::runtime::task::timeout(period, poll_wake.notified()).await;
-                }
-                None => poll_wake.notified().await,
+        match poll_period(f64::from_bits(poll_delay.load(Ordering::Relaxed))) {
+            Some(period) => {
+                let _ = epics_base_rs::runtime::task::timeout(period, poll_wake.notified()).await;
             }
+            None => poll_wake.notified().await,
         }
         if handle.is_closed() {
             break;
+        }
+        // C re-reads `interruptAccept` every 0.1 s (drvModbusAsyn.cpp:1665).
+        if fanout_pending.load(Ordering::Relaxed) {
+            while !handle.interrupts().accepting() && !handle.is_closed() {
+                tokio::time::sleep(INTERRUPT_ACCEPT_RECHECK).await;
+            }
+            let _ = handle
+                .submit_async(
+                    RequestOp::Int32Write { value: 1 },
+                    DeliverKept::user(read_reason),
+                )
+                .await;
+            continue;
         }
         // The cycle's own I/O status reaches the records as their callback
         // status; an `Err` here is an internal fault, and the driver has
@@ -2638,13 +2704,6 @@ async fn read_poller(
         let _ = handle.write_int32(read_reason, 0, 1).await;
         if poll_backoff.swap(false, Ordering::Relaxed) {
             tokio::time::sleep(POLL_ERROR_BACKOFF).await;
-        }
-        // C re-reads `interruptAccept` every 0.1 s (drvModbusAsyn.cpp:1665).
-        if fanout_pending.load(Ordering::Relaxed) {
-            while !handle.interrupts().accepting() && !handle.is_closed() {
-                tokio::time::sleep(INTERRUPT_ACCEPT_RECHECK).await;
-            }
-            deliver = true;
         }
     }
 }
@@ -2945,6 +3004,267 @@ mod tests {
         }
     }
 
+    /// An octet port shared with another client: every call of the Modbus
+    /// exchange finds one more request of that client in the queue. Reads take
+    /// `replies` in turn, `None` being a read that times out.
+    struct SharedOctetPort {
+        base: PortDriverBase,
+        port: Arc<std::sync::OnceLock<asyn_rs::port_handle::PortHandle>>,
+        replies: std::vec::IntoIter<Option<Vec<u8>>>,
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    const OTHER: &[u8] = b"other client";
+
+    impl SharedOctetPort {
+        fn call(&self, what: &'static str) {
+            self.log.lock().unwrap().push(what);
+            let request = asyn_rs::request::RequestOp::OctetWrite {
+                data: OTHER.to_vec(),
+            };
+            let port = self.port.get().expect("set before the exchange");
+            port.try_submit(request, AsynUser::new(0).with_addr(0))
+                .expect("the queue has room");
+        }
+    }
+
+    impl PortDriver for SharedOctetPort {
+        fn base(&self) -> &PortDriverBase {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.base
+        }
+        fn io_flush(&mut self, _user: &mut AsynUser) -> AsynResult<()> {
+            self.call("flush");
+            Ok(())
+        }
+        fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+            if data == OTHER {
+                self.log.lock().unwrap().push("other");
+            } else {
+                self.call("write");
+            }
+            Ok(data.len())
+        }
+        fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+            self.call("read");
+            match self.replies.next().flatten() {
+                Some(bytes) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    OctetReadResult::ok(bytes.len(), EomReason::empty())
+                }
+                None => OctetReadResult::failed(AsynError::Status {
+                    status: AsynStatus::Timeout,
+                    message: "no reply".into(),
+                }),
+            }
+        }
+    }
+
+    /// C holds the octet port from the flush to the last read
+    /// (modbusInterpose.c:346-369 runs inside asynOctetSyncIO.c:231-276): a
+    /// reply in two parts, one behind an old transaction ID's and one after a
+    /// UDP resend each come with no other client served in between.
+    #[test]
+    fn an_exchange_of_several_port_calls_lets_no_other_client_between_them() {
+        let reply = holding_reply(1, 2);
+        let old = holding_reply(0, 2);
+        let (head, tail) = reply.split_at(9);
+        let cases = [
+            (
+                "split",
+                LinkType::Tcp,
+                vec![Some(head.to_vec()), Some(tail.to_vec())],
+                &["flush", "write", "read", "read"][..],
+            ),
+            (
+                "old_id",
+                LinkType::Tcp,
+                vec![Some(old), Some(reply.clone())],
+                &["flush", "write", "read", "read"],
+            ),
+            (
+                "resend",
+                LinkType::Udp,
+                vec![None, Some(reply.clone())],
+                &["flush", "write", "read", "write", "read"],
+            ),
+        ];
+        for (case, link, replies, own) in cases {
+            let log = Arc::<std::sync::Mutex<Vec<&'static str>>>::default();
+            let port = Arc::new(std::sync::OnceLock::new());
+            let (runtime, _jh) = create_port_runtime_unclaimed(
+                SharedOctetPort {
+                    base: PortDriverBase::new(
+                        &format!("MB_SHARED_{case}"),
+                        1,
+                        PortFlags {
+                            can_block: true,
+                            ..PortFlags::default()
+                        },
+                        InterfaceMask::OCTET,
+                        InterfaceMask::NONE,
+                    ),
+                    port: Arc::clone(&port),
+                    replies: replies.into_iter(),
+                    log: Arc::clone(&log),
+                },
+                RuntimeConfig::default(),
+            )
+            .expect("port runtime must start");
+            assert!(port.set(runtime.port_handle().clone()).is_ok());
+            let handle = SyncIOHandle::from_handle(
+                runtime.port_handle().clone(),
+                0,
+                crate::driver::READ_TIMEOUT,
+                InterfaceType::Octet,
+            )
+            .unwrap();
+            let mut driver = test_driver(
+                &format!("MB_HELD_{case}"),
+                test_config(0, 2),
+                link,
+                Box::new(SyncIoTransport::new(handle, link)),
+            )
+            .unwrap();
+
+            driver.poll_cycle().expect("the cycle must complete");
+            assert_eq!(driver.io_status, AsynStatus::Success, "{case}");
+            assert_eq!(log.lock().unwrap()[..own.len()], *own, "{case}");
+            runtime.shutdown();
+        }
+    }
+
+    /// C's `writeRead` ends where the port refuses its lock
+    /// (asynOctetSyncIO.c:245-248): nothing is sent, a UDP link does not
+    /// resend, and the port's own status and message are the failure.
+    #[test]
+    fn a_refused_port_lock_ends_the_exchange() {
+        let log = Arc::<std::sync::Mutex<Vec<&'static str>>>::default();
+        let (runtime, _jh) = create_port_runtime_unclaimed(
+            SharedOctetPort {
+                base: PortDriverBase::new(
+                    "MB_UNLOCKABLE",
+                    1,
+                    PortFlags::default(),
+                    InterfaceMask::OCTET,
+                    InterfaceMask::NONE,
+                ),
+                port: Arc::default(),
+                replies: Vec::new().into_iter(),
+                log: Arc::clone(&log),
+            },
+            RuntimeConfig::default(),
+        )
+        .expect("port runtime must start");
+        let port = runtime.port_handle().clone();
+        port.submit_blocking(
+            asyn_rs::request::RequestOp::SetEnable { yes: false },
+            AsynUser::default(),
+        )
+        .unwrap();
+        let handle =
+            SyncIOHandle::from_handle(port, 0, crate::driver::READ_TIMEOUT, InterfaceType::Octet)
+                .unwrap();
+        let mut transport = SyncIoTransport::new(handle, LinkType::Udp);
+        let mut engine =
+            crate::driver::ModbusEngine::new(test_config(0, 2), LinkType::Udp).unwrap();
+
+        let refused = engine.poll(&mut transport).unwrap_err();
+        assert!(
+            matches!(refused, ModbusError::Io(IoStatus::Disabled, _)),
+            "{refused:?}"
+        );
+        let failure = transport.transport_failure().unwrap();
+        assert!(!failure.wrote);
+        assert!(failure.message.contains("disabled"), "{}", failure.message);
+        assert!(log.lock().unwrap().is_empty());
+        runtime.shutdown();
+    }
+
+    /// The write delay is a pause of the link, not of the client
+    /// (modbusInterpose.c:246 sleeps under the port's lock): no request
+    /// follows another client's reply sooner than that.
+    #[test]
+    fn a_write_delay_keeps_the_link_quiet_before_every_request() {
+        const DELAY: Duration = Duration::from_millis(5);
+
+        struct Paced {
+            base: PortDriverBase,
+            replied: Option<Instant>,
+            gaps: Arc<std::sync::Mutex<Vec<Duration>>>,
+            slave: u8,
+        }
+        impl PortDriver for Paced {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+            fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+                self.slave = data[0];
+                if let Some(replied) = self.replied {
+                    self.gaps.lock().unwrap().push(replied.elapsed());
+                }
+                Ok(data.len())
+            }
+            fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+                buf[0] = self.slave;
+                self.replied = Some(Instant::now());
+                OctetReadResult::ok(1, EomReason::empty())
+            }
+        }
+
+        let gaps = Arc::<std::sync::Mutex<Vec<Duration>>>::default();
+        let (runtime, _jh) = create_port_runtime_unclaimed(
+            Paced {
+                base: PortDriverBase::new(
+                    "MB_PACED",
+                    1,
+                    PortFlags {
+                        can_block: true,
+                        ..PortFlags::default()
+                    },
+                    InterfaceMask::OCTET,
+                    InterfaceMask::NONE,
+                ),
+                replied: None,
+                gaps: Arc::clone(&gaps),
+                slave: 0,
+            },
+            RuntimeConfig::default(),
+        )
+        .expect("port runtime must start");
+        let clients = [1u8, 2].map(|slave| {
+            let handle = SyncIOHandle::from_handle(
+                runtime.port_handle().clone(),
+                0,
+                crate::driver::READ_TIMEOUT,
+                InterfaceType::Octet,
+            )
+            .unwrap();
+            let mut transport = SyncIoTransport::with_write_delay(handle, DELAY, LinkType::Rtu);
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    let _held = transport.hold().unwrap();
+                    let reply = transport
+                        .write_read(&[slave], 1, crate::driver::READ_TIMEOUT)
+                        .unwrap();
+                    assert_eq!(reply, [slave]);
+                }
+            })
+        });
+        for client in clients {
+            client.join().unwrap();
+        }
+        let gaps = gaps.lock().unwrap();
+        assert_eq!(gaps.len(), 39);
+        assert!(gaps.iter().all(|gap| *gap >= DELAY), "{gaps:?}");
+        runtime.shutdown();
+    }
+
     /// An octet port that answers every read the way a silent slave does: the
     /// port's own read deadline expires and it reports `asynTimeout`.
     struct TimingOutOctetPort {
@@ -3134,6 +3454,107 @@ mod tests {
         frame
     }
 
+    /// A slave that keeps answering late must not keep the request of another
+    /// one alive: what is read past its reply is read in the time that is
+    /// left. An old transaction ID starts the time again, as C's re-read does
+    /// (modbusInterpose.c:348-366).
+    #[test]
+    fn a_skipped_serial_reply_does_not_renew_the_timeout() {
+        const REPLY_TIME: Duration = Duration::from_millis(5);
+
+        struct SlowReplies {
+            base: PortDriverBase,
+            replies: std::vec::IntoIter<Vec<u8>>,
+            waits: Arc<Mutex<Vec<Duration>>>,
+        }
+        impl PortDriver for SlowReplies {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+            fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+                Ok(data.len())
+            }
+            fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+                self.waits.lock().unwrap().push(user.timeout.unwrap());
+                // not-a-wait: the time a reply takes on the line.
+                std::thread::sleep(REPLY_TIME);
+                let reply = self.replies.next().expect("a read past the own reply");
+                buf[..reply.len()].copy_from_slice(&reply);
+                OctetReadResult::ok(reply.len(), EomReason::empty())
+            }
+        }
+
+        let late = rtu_response(&[0x02, 0x03, 0x02, 0x22, 0x22]);
+        let own = [0x01, 0x03, 0x02, 0x11, 0x11];
+        let cases = [
+            (
+                "MB_LATE_RTU",
+                LinkType::Rtu,
+                vec![late.clone(), late, rtu_response(&own)],
+            ),
+            (
+                "MB_LATE_TCP",
+                LinkType::Tcp,
+                vec![
+                    tcp_response(9, &own),
+                    tcp_response(9, &own),
+                    tcp_response(1, &own),
+                ],
+            ),
+        ];
+        for (name, link, replies) in cases {
+            let waits = Arc::<Mutex<Vec<Duration>>>::default();
+            let (runtime, _jh) = create_port_runtime_unclaimed(
+                SlowReplies {
+                    base: PortDriverBase::new(
+                        name,
+                        1,
+                        PortFlags {
+                            can_block: true,
+                            ..PortFlags::default()
+                        },
+                        InterfaceMask::OCTET,
+                        InterfaceMask::NONE,
+                    ),
+                    replies: replies.into_iter(),
+                    waits: Arc::clone(&waits),
+                },
+                RuntimeConfig::default(),
+            )
+            .expect("port runtime must start");
+            let handle = SyncIOHandle::from_handle(
+                runtime.port_handle().clone(),
+                0,
+                crate::driver::READ_TIMEOUT,
+                InterfaceType::Octet,
+            )
+            .unwrap();
+            let mut engine = crate::driver::ModbusEngine::new(test_config(0, 1), link).unwrap();
+            engine
+                .poll(&mut SyncIoTransport::new(handle, link))
+                .unwrap();
+            assert_eq!(engine.data(), [0x1111], "{name}");
+            runtime.shutdown();
+
+            let waits = waits.lock().unwrap();
+            let used = |n: u32| match link {
+                LinkType::Rtu => REPLY_TIME * n,
+                _ => Duration::ZERO,
+            };
+            assert_eq!(waits.len(), 3, "{name}");
+            for (n, wait) in (0..).zip(waits.iter()) {
+                assert!(
+                    *wait <= crate::driver::READ_TIMEOUT - used(n),
+                    "{name}: {waits:?}"
+                );
+                assert_eq!(*wait == crate::driver::READ_TIMEOUT, used(n).is_zero());
+            }
+        }
+    }
+
     /// Finding 1: C runs every Modbus transaction through
     /// `pasynOctetSyncIO->writeRead`, which flushes the port's input buffer
     /// inside the lock before the write (`asynOctetSyncIO.c:250`). Without
@@ -3260,7 +3681,11 @@ mod tests {
                     message: "no more chunks".into(),
                 });
             }
-            let c = g.remove(0);
+            let mut c = g.remove(0);
+            if c.len() > buf.len() {
+                let rest = c.split_off(buf.len());
+                g.insert(0, rest);
+            }
             buf[..c.len()].copy_from_slice(&c);
             asyn_rs::interpose::OctetReadResult::ok(c.len(), asyn_rs::interpose::EomReason::empty())
         }
@@ -3326,6 +3751,129 @@ mod tests {
         );
         assert_eq!(driver.engine.data()[124], 124);
 
+        runtime.shutdown();
+    }
+
+    /// The octet port of one test, its reads scripted through the returned list.
+    fn scripted_octet_port(
+        name: &str,
+    ) -> (
+        asyn_rs::runtime::port::PortRuntimeHandle,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) {
+        let chunks = Arc::<std::sync::Mutex<Vec<Vec<u8>>>>::default();
+        let base = PortDriverBase::new(
+            name,
+            1,
+            PortFlags::default(),
+            InterfaceMask::OCTET,
+            InterfaceMask::NONE,
+        );
+        let port = SplitReplyPort {
+            base,
+            chunks: Arc::clone(&chunks),
+        };
+        let (runtime, _jh) = create_port_runtime_unclaimed(port, RuntimeConfig::default())
+            .expect("port runtime must start");
+        (runtime, chunks)
+    }
+
+    fn transport_on(
+        runtime: &asyn_rs::runtime::port::PortRuntimeHandle,
+        link: LinkType,
+    ) -> SyncIoTransport {
+        let port = runtime.port_handle().clone();
+        let timeout = crate::driver::READ_TIMEOUT;
+        let handle = SyncIOHandle::from_handle(port, 0, timeout, InterfaceType::Octet).unwrap();
+        SyncIoTransport::new(handle, link)
+    }
+
+    /// The reply to a write of 2 at address 5, its header declaring `echo`
+    /// bytes behind the function code.
+    fn write_reply(function: ModbusFunctionCode, echo: u8) -> Vec<u8> {
+        let mut frame = vec![0, 1, 0, 0, 0, 2 + echo, 1, function.wire_code()];
+        frame.extend_from_slice(&[0, 5, 0, 2]);
+        frame
+    }
+
+    /// C takes what one read gave (modbusInterpose.c:366-378) and looks only at
+    /// the function code (drvModbusAsyn.cpp:2324-2345), so a device that leaves
+    /// out the address or the value is served there.
+    #[test]
+    fn a_write_reply_that_ends_before_its_echo_does_ends_the_write() {
+        let (runtime, chunks) = scripted_octet_port("MB_OCTET_CUT_ECHO");
+        for function in [
+            ModbusFunctionCode::WriteSingleRegister,
+            ModbusFunctionCode::WriteMultipleRegisters,
+        ] {
+            for link in [LinkType::Tcp, LinkType::Udp] {
+                for echo in 0..=4 {
+                    let case = format!("{function:?} {link:?}, {echo} bytes of echo");
+                    let mut reply = write_reply(function, echo);
+                    reply.truncate(8 + usize::from(echo));
+                    *chunks.lock().unwrap() = vec![reply];
+                    let mut engine =
+                        crate::driver::ModbusEngine::new(write_config(function, 8), link).unwrap();
+                    engine
+                        .write_absolute(&mut transport_on(&runtime, link), function, 5, &[2])
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!((engine.stats.write_ok, engine.stats.io_errors), (1, 0));
+                }
+            }
+        }
+        runtime.shutdown();
+    }
+
+    /// A header that declares less than the device sends ends the write at the
+    /// first segment; the rest may come after the flush of the next exchange,
+    /// here of another Modbus port on the same octet port.
+    #[test]
+    fn the_late_end_of_a_write_reply_does_not_reach_the_next_exchange() {
+        let (runtime, chunks) = scripted_octet_port("MB_OCTET_LATE_ECHO");
+        let link = LinkType::Tcp;
+        for function in [
+            ModbusFunctionCode::WriteSingleRegister,
+            ModbusFunctionCode::WriteMultipleRegisters,
+        ] {
+            for echo in 0..4 {
+                for flushed in 0..=4 - echo {
+                    let mut head = write_reply(function, echo);
+                    let late = head.split_off(8 + usize::from(echo + flushed));
+                    head.truncate(8 + usize::from(echo));
+                    let next = [late, holding_reply(2, 2)].concat();
+                    for split in 1..=next.len() {
+                        let case = format!(
+                            "{function:?}, {echo} bytes in time, {flushed} flushed, split {split}"
+                        );
+                        let counter = TransactionIdCounter::default();
+                        let engine = |config| {
+                            crate::driver::ModbusEngine::with_transaction_counter(
+                                config,
+                                link,
+                                counter.clone(),
+                            )
+                            .unwrap()
+                        };
+                        let mut writer = engine(write_config(function, 8));
+                        let mut reader = engine(test_config(0, 2));
+
+                        *chunks.lock().unwrap() = vec![head.clone()];
+                        writer
+                            .write_absolute(&mut transport_on(&runtime, link), function, 5, &[2])
+                            .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+                        let (one, two) = next.split_at(split);
+                        *chunks.lock().unwrap() = vec![one.to_vec(), two.to_vec()];
+                        chunks.lock().unwrap().retain(|chunk| !chunk.is_empty());
+                        reader
+                            .poll(&mut transport_on(&runtime, link))
+                            .unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!(reader.data(), [1000, 1001], "{case}");
+                        assert!(chunks.lock().unwrap().is_empty(), "{case}");
+                    }
+                }
+            }
+        }
         runtime.shutdown();
     }
 
@@ -3559,7 +4107,7 @@ mod tests {
     /// so the read it answers cannot meet its count and the EOS layer hands up
     /// `asynTimeout` with the nine bytes attached. C rescues exactly that case
     /// by byte count (`nbytesActual == 9` and the exception bit,
-    /// modbusInterpose.c:350-354); here the MBAP `cmd_length` says the frame is
+    /// modbusInterpose.c:350-354); here the function code says the frame is
     /// whole, so the rescue needs no magic number — and the exception must
     /// reach the caller as an exception, with no I/O error counted
     /// (drvModbusAsyn.cpp:2229-2246).
@@ -4108,6 +4656,114 @@ mod tests {
         );
     }
 
+    /// `=N` counts the terminating zero (drvModbusAsyn.cpp:1454, :1914, :3045):
+    /// a read and a poll callback give N - 1 characters at most.
+    #[test]
+    fn a_string_length_counts_the_terminating_zero_when_read() {
+        let text = b"HELLOWORLD";
+        let mut pdu = vec![0x01u8, 0x03, 20];
+        pdu.extend(text.iter().flat_map(|&c| [c, 0]));
+        let mut cfg = test_config(0, 10);
+        cfg.data_type = ModbusDataType::StringHigh;
+        let mut driver = test_driver(
+            "MB_STR_LEN_R",
+            cfg,
+            LinkType::Tcp,
+            Box::new(ReplayTransport::new(vec![Ok(tcp_response(1, &pdu))])),
+        )
+        .expect("relative string config must build");
+        let cases = [
+            ("STRING_HIGH=0", 0),
+            ("STRING_HIGH=1", 0),
+            ("STRING_HIGH=2", 1),
+            ("STRING_HIGH=6", 5),
+            ("STRING_HIGH=10", 9),
+            ("STRING_HIGH=11", 10),
+            ("STRING_HIGH", 10),
+        ]
+        .map(|(info, n)| {
+            let info = driver.drv_user_create(&DrvUserRequest::new(info, 0));
+            (info.unwrap(), &text[..n])
+        });
+        let logs = cases.each_ref().map(|(info, _)| {
+            let log = FireLog::default();
+            let sub = log.client(
+                &driver.base.interrupts,
+                asyn_rs::interrupt::InterruptFilter {
+                    reason: Some(info.reason),
+                    drv_user: info.drv_user.clone(),
+                    addr: Some(0),
+                    user_addr: Some(0),
+                    iface: Some(InterfaceType::Octet),
+                    ..Default::default()
+                },
+            );
+            (log, sub)
+        });
+        driver.poll_cycle().expect("the poll must succeed");
+        for ((info, want), (mut log, _sub)) in cases.into_iter().zip(logs) {
+            let len = info.max_octet_len;
+            let user = AsynUser::new(info.reason)
+                .with_drv_user(info.drv_user)
+                .with_addr(0);
+            let mut buf = [0u8; 40];
+            let read = driver.read_octet(&user, &mut buf);
+            read.status.expect("the cached read must succeed");
+            assert_eq!(&buf[..read.nbytes_transferred], want, "read, N = {len:?}");
+            let fires = drain_addr0_fires(&mut log, info.reason);
+            let [fire] = &fires[..] else {
+                panic!("one callback per poll, got {}", fires.len());
+            };
+            let ParamValue::Octet(got) = &fire.value else {
+                panic!("an octet callback carries bytes, got {:?}", fire.value);
+            };
+            assert_eq!(&got[..], want, "poll callback, N = {len:?}");
+        }
+    }
+
+    /// A write never leaves the string's `=N` registers: a Z string's zero is
+    /// the last of them and is not counted (drvModbusAsyn.cpp:1519-1552).
+    #[test]
+    fn a_string_length_bounds_the_registers_a_write_touches() {
+        for (info, text, sent, count) in [
+            ("ZSTRING_HIGH=6", &b"HELL"[..], &b"HELL\0"[..], 4),
+            ("ZSTRING_HIGH=6", b"HELLO", b"HELLO\0", 5),
+            ("ZSTRING_HIGH=6", b"HELLOW", b"HELLO\0", 5),
+            ("ZSTRING_HIGH=6", b"HELLOWORLD", b"HELLO\0", 5),
+            ("ZSTRING_HIGH=1", b"HELLO", b"\0", 0),
+            ("ZSTRING_HIGH=12", b"HELLOWORLD", b"HELLOWORLD\0", 10),
+            ("ZSTRING_HIGH", b"HELLOWORLD", b"HELLOWORLD\0", 10),
+            ("STRING_HIGH=6", b"HELLOW", b"HELLOW", 6),
+            ("STRING_HIGH=6", b"HELLOWORLD", b"HELLOW", 6),
+        ] {
+            let echo = [0x01, 0x10, 0, 0, 0, sent.len() as u8];
+            let transport = ReplayTransport::new(vec![Ok(tcp_response(1, &echo))]);
+            let written = transport.written_handle();
+            let mut driver = test_driver(
+                "MB_STR_LEN_W",
+                write_config(ModbusFunctionCode::WriteMultipleRegisters, 16),
+                LinkType::Tcp,
+                Box::new(transport),
+            )
+            .expect("relative string config must build");
+            let du = driver
+                .drv_user_create(&DrvUserRequest::new(info, 0))
+                .unwrap();
+            let mut user = AsynUser::new(du.reason)
+                .with_drv_user(du.drv_user)
+                .with_addr(0);
+            let n = driver.write_octet(&mut user, text).expect("string write");
+            let registers: Vec<u8> = sent.iter().flat_map(|&c| [c, 0]).collect();
+            let label = String::from_utf8_lossy(text);
+            assert_eq!(
+                written.lock().unwrap()[0][13..],
+                registers,
+                "{info} {label}"
+            );
+            assert_eq!(n, count, "{info} {label}");
+        }
+    }
+
     /// Unit-level coverage of the `strtol` base-0 accept/reject set the
     /// drvUser validator depends on (drvModbusAsyn.cpp:398-404).
     #[test]
@@ -4481,7 +5137,7 @@ mod tests {
         let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
         while written.lock().unwrap().is_empty() {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "the signalled poller never issued its cycle"
             );
             tokio::task::yield_now().await;
@@ -4795,7 +5451,7 @@ mod tests {
         let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
         while requests.lock().unwrap().is_empty() {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "writing POLL_DELAY never started the port: no poller was spawned"
             );
             tokio::task::yield_now().await;
@@ -5755,6 +6411,148 @@ mod tests {
             &frames[0][6..12],
             &[0x01, 0x05, 0x00, 0x05, 0xFF, 0x00],
             "single FC05 coil write set ON"
+        );
+    }
+
+    const WIDE_AND_NOT: [ModbusDataType; 7] = [
+        ModbusDataType::UInt16,
+        ModbusDataType::Int32Be,
+        ModbusDataType::Int32Le,
+        ModbusDataType::Float32Be,
+        ModbusDataType::Float32Le,
+        ModbusDataType::Float64Be,
+        ModbusDataType::StringHigh,
+    ];
+
+    /// A port of eight coils of `function` whose first reply sets 1 and 7.
+    fn coil_port(
+        function: ModbusFunctionCode,
+        data_type: ModbusDataType,
+        echoes: &[&[u8]],
+    ) -> (ModbusPortDriver, WriteLog) {
+        let mut replies = vec![Ok(tcp_response(1, &[0x01, 0x01, 0x01, 0b1000_0010]))];
+        replies.extend(
+            (2..)
+                .zip(echoes)
+                .map(|(txid, pdu)| Ok(tcp_response(txid, pdu))),
+        );
+        let transport = ReplayTransport::new(replies);
+        let written = transport.written_handle();
+        let config = ModbusConfig {
+            function,
+            data_type,
+            ..test_config(0, 8)
+        };
+        let name = format!("MB_COIL_{function:?}_{data_type:?}_{}", echoes.len());
+        let mut driver = test_driver(&name, config, LinkType::Tcp, Box::new(transport)).unwrap();
+        if function.is_read() {
+            driver.poll_cycle().unwrap();
+        }
+        written.lock().unwrap().clear();
+        (driver, written)
+    }
+
+    /// Up to the port's last coil: one of a wider type would need the coils
+    /// after it.
+    #[test]
+    fn a_coil_reads_as_one_word_whatever_the_type() {
+        for function in [
+            ModbusFunctionCode::ReadCoils,
+            ModbusFunctionCode::WriteSingleCoil,
+            ModbusFunctionCode::WriteMultipleCoils,
+        ] {
+            for dt in WIDE_AND_NOT {
+                let (mut driver, _) = coil_port(function, dt, &[]);
+                for (addr, coil) in [(0, 0), (1, 1), (6, 0), (7, 1)] {
+                    let user = AsynUser::new(driver.data_reason).with_addr(addr);
+                    let what = format!("{function:?} {dt:?} coil {addr}");
+                    assert_eq!(driver.read_int32(&user).unwrap(), coil, "{what}");
+                    assert_eq!(driver.read_int64(&user).unwrap(), i64::from(coil), "{what}");
+                    assert_eq!(
+                        driver.read_float64(&user).unwrap(),
+                        f64::from(coil),
+                        "{what}"
+                    );
+                }
+                let user = AsynUser::new(driver.data_reason).with_addr(1);
+                let (mut ints, mut floats) = ([9; 8], [9.0; 8]);
+                let n = driver.read_int32_array(&user, &mut ints).unwrap();
+                assert_eq!(ints[..n], [1, 0, 0, 0, 0, 0, 1], "{function:?} {dt:?}");
+                let n = driver.read_float64_array(&user, &mut floats).unwrap();
+                assert_eq!(
+                    floats[..n],
+                    ints[..7].iter().map(|&v| v.into()).collect::<Vec<f64>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_coil_is_written_from_one_word_whatever_the_type() {
+        let on = [0x01, 0x05, 0x00, 0x07, 0xFF, 0x00];
+        let off = [0x01, 0x05, 0x00, 0x07, 0x00, 0x00];
+        let three = [0x01, 0x0F, 0x00, 0x05, 0x00, 0x03];
+        for dt in WIDE_AND_NOT {
+            let (mut driver, written) = coil_port(
+                ModbusFunctionCode::WriteSingleCoil,
+                dt,
+                &[&on, &off, &on, &off, &on, &off],
+            );
+            let mut user = AsynUser::new(driver.data_reason).with_addr(7);
+            driver.write_int32(&mut user, 1).unwrap();
+            driver.write_int32(&mut user, 0).unwrap();
+            driver.write_int64(&mut user, 1).unwrap();
+            driver.write_int64(&mut user, 0).unwrap();
+            driver.write_float64(&mut user, 1.0).unwrap();
+            driver.write_float64(&mut user, 0.0).unwrap();
+            let sent: Vec<_> = written
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f[6..].to_vec())
+                .collect();
+            assert_eq!(sent, [on, off, on, off, on, off], "{dt:?}");
+
+            // Five values for the three coils that are left from coil 5 on.
+            let (mut driver, written) = coil_port(
+                ModbusFunctionCode::WriteMultipleCoils,
+                dt,
+                &[&three, &three],
+            );
+            let user = AsynUser::new(driver.data_reason).with_addr(5);
+            driver.write_int32_array(&user, &[1, 0, 1, 1, 1]).unwrap();
+            driver
+                .write_float64_array(&user, &[1.0, 0.0, 1.0, 1.0, 1.0])
+                .unwrap();
+            for frame in written.lock().unwrap().iter() {
+                assert_eq!(frame[6..], [&three[..], &[0x01, 0b101]].concat(), "{dt:?}");
+            }
+            assert_eq!(written.lock().unwrap().len(), 2);
+        }
+    }
+
+    /// C's poller converts a coil by the client's own type.
+    #[test]
+    fn a_callback_converts_a_coil_by_its_client_s_type() {
+        let (mut driver, _) =
+            coil_port(ModbusFunctionCode::ReadCoils, ModbusDataType::Int32Be, &[]);
+        let mut log = FireLog::default();
+        let _client = log.client(
+            &driver.base.interrupts,
+            asyn_rs::interrupt::InterruptFilter {
+                reason: Some(driver.data_reason),
+                addr: Some(0),
+                user_addr: Some(1),
+                iface: Some(InterfaceType::Int32),
+                ..Default::default()
+            },
+        );
+        driver.run_poll_cycle();
+        let fired = log.try_recv().unwrap();
+        assert!(
+            matches!(fired.value, ParamValue::Int32(0x1_0000)),
+            "{:?}",
+            fired.value
         );
     }
 
@@ -8332,11 +9130,145 @@ mod tests {
         );
         assert!(driver.fanout_pending.load(Ordering::Relaxed));
 
+        let mut deliver = DeliverKept::user(driver.read_reason);
+        driver.write_int32(&mut deliver, 1).unwrap();
+        assert!(int32_fires(&mut rx).is_empty(), "the gate is still closed");
+        assert!(driver.fanout_pending.load(Ordering::Relaxed));
+
         gate.set(true);
-        driver.poll_cycle().unwrap();
-        assert_eq!(int32_fires(&mut rx), vec![AsynStatus::Timeout]);
+        for fires in [vec![AsynStatus::Timeout], vec![]] {
+            driver.write_int32(&mut deliver, 1).unwrap();
+            assert_eq!(int32_fires(&mut rx), fires);
+            assert!(!driver.fanout_pending.load(Ordering::Relaxed));
+        }
         assert_eq!(driver.engine.stats.io_errors, 1, "the delivery did no I/O");
-        assert!(!driver.fanout_pending.load(Ordering::Relaxed));
+    }
+
+    /// MODBUS_READ reads the slave whether or not a block is kept, and the
+    /// records get the newest one only.
+    #[test]
+    fn a_modbus_read_never_stands_in_for_a_kept_block() {
+        use epics_base_rs::runtime::interrupt_accept::InterruptGate;
+        let block = |txid, first| Ok(tcp_response(txid, &regs_pdu([first, 2, 3, 4])));
+        let mut driver = test_driver(
+            "MB_READ_KEPT",
+            test_config(0, 4),
+            LinkType::Tcp,
+            Box::new(ReplayTransport::new(vec![
+                block(1, 111),
+                block(2, 222),
+                block(3, 333),
+            ])),
+        )
+        .unwrap();
+        let gate = InterruptGate::new();
+        driver.base.own_interrupts(gate.clone());
+        let (mut rx, _sub) = int32_client(&driver);
+        let mut read = AsynUser::new(driver.read_reason).with_addr(0);
+
+        driver.write_int32(&mut read, 1).unwrap();
+        driver.write_int32(&mut read, 1).unwrap();
+        assert!(int32_values(&mut rx).is_empty());
+        assert_eq!(driver.engine.data()[0], 222);
+
+        gate.set(true);
+        driver.write_int32(&mut read, 1).unwrap();
+        assert_eq!(int32_values(&mut rx), [333]);
+        driver
+            .write_int32(&mut DeliverKept::user(driver.read_reason), 1)
+            .unwrap();
+        assert!(int32_values(&mut rx).is_empty());
+    }
+
+    /// The I/O Intr client of a longin on register 0.
+    fn int32_client(
+        driver: &ModbusPortDriver,
+    ) -> (FireLog, asyn_rs::interrupt::SyncCallbackSubscription) {
+        let (reason, _) = data_param(driver, ModbusDataType::UInt16);
+        let log = FireLog::default();
+        let client = log.client(
+            &driver.base.interrupts,
+            InterruptFilter {
+                reason: Some(reason),
+                addr: Some(0),
+                user_addr: Some(0),
+                iface: Some(InterfaceType::Int32),
+                ..Default::default()
+            },
+        );
+        (log, client)
+    }
+
+    fn int32_values(log: &mut FireLog) -> Vec<i32> {
+        std::iter::from_fn(|| log.try_recv().ok())
+            .map(|iv| match iv.value {
+                ParamValue::Int32(v) => v,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A PINI record's MODBUS_READ runs before `iocInit` ends, on a port that
+    /// polls on demand or hardly ever: its block reaches the records at the
+    /// open, and the next MODBUS_READ brings the slave's new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_before_ioc_init_ends_is_delivered_at_its_end() {
+        use epics_base_rs::runtime::interrupt_accept::InterruptGate;
+        for (name, poll_delay) in [
+            ("MB_PINI_READ_0", Duration::ZERO),
+            ("MB_PINI_READ_LONG", fact_budget::FACT_BUDGET * 10),
+        ] {
+            let mut config = test_config(0, 4);
+            config.poll_delay = poll_delay;
+            let transport = ReplayTransport::new(vec![
+                Ok(tcp_response(1, &regs_pdu([111, 2, 3, 4]))),
+                Ok(tcp_response(2, &regs_pdu([222, 2, 3, 4]))),
+            ]);
+            let written = transport.written_handle();
+            let mut driver = test_driver(name, config, LinkType::Tcp, Box::new(transport)).unwrap();
+            let gate = InterruptGate::new();
+            driver.base.own_interrupts(gate.clone());
+            let (mut rx, _sub) = int32_client(&driver);
+            let read_reason = driver.read_reason;
+            let (delay, wake) = (driver.poll_delay.clone(), driver.poll_wake.clone());
+            let backoff = driver.poll_backoff.clone();
+            let pending = driver.fanout_pending.clone();
+            let (runtime, _jh) =
+                create_port_runtime_unclaimed(driver, RuntimeConfig::default()).unwrap();
+            let handle = runtime.port_handle().clone();
+            let poller = tokio::spawn(read_poller(
+                handle.clone(),
+                read_reason,
+                delay,
+                wake,
+                backoff,
+                pending,
+            ));
+
+            handle.write_int32(read_reason, 0, 1).await.unwrap();
+            assert!(int32_values(&mut rx).is_empty());
+            gate.set(true);
+            let values = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                loop {
+                    let values = int32_values(&mut rx);
+                    if !values.is_empty() {
+                        break values;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the open must deliver the kept block");
+            assert_eq!(values, [111]);
+            assert_eq!(written.lock().unwrap().len(), 1, "the delivery did no I/O");
+
+            handle.write_int32(read_reason, 0, 1).await.unwrap();
+            assert_eq!(int32_values(&mut rx), [222]);
+            assert_eq!(written.lock().unwrap().len(), 2);
+
+            runtime.shutdown();
+            poller.abort();
+        }
     }
 
     /// R8-69: the read-poller task survives Modbus I/O errors. On the unfixed
@@ -8394,7 +9326,7 @@ mod tests {
                 break;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "the poller must keep polling after the I/O errors and recover — READ_OK={read_ok}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -8458,10 +9390,7 @@ mod tests {
 
         let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
         while written.lock().unwrap().is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the poller never polled"
-            );
+            assert!(Instant::now() < deadline, "the poller never polled");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Many poll delays for a poll the gate should hold.

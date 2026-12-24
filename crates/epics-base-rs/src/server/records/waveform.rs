@@ -51,10 +51,8 @@ pub struct WaveformRecord {
     /// index↔element-type mapping, so an FTVL the buffer has no storage for is
     /// unrepresentable.
     ///
-    /// Private, and written only by [`Self::set_ftvl`], which reallocates VAL in
-    /// the same breath, and by the `.db` store, which C makes before `bptr`
-    /// exists; `init_record` then allocates VAL of its type ([`Self::size_val`])
-    /// as C allocates `bptr` from `dbValueSize(ftvl)`. A `pub` field let a
+    /// Private, and written only by [`Self::set_ftvl`] and the `.db` store,
+    /// which both give VAL its type in the same breath. A `pub` field let a
     /// caller retype FTVL while VAL kept its old element variant — the desync
     /// the `field_list`/`get_field` pair then reports two different native
     /// types from.
@@ -546,15 +544,34 @@ impl WaveformRecord {
         self.nord = 0;
     }
 
+    /// VAL at every element the record allocated, C's `bptr`: a put may have
+    /// left the buffer as short as itself (`land_val_in_buffer`), so whoever
+    /// writes elements by index takes VAL from here, not from the field.
+    pub fn val_buffer(&mut self) -> &mut EpicsValue {
+        self.resize_val_preserving();
+        &mut self.val
+    }
+
     /// C `init_record`'s `callocMustSucceed(capacity, dbValueSize(prec->ftvl))`,
     /// keeping a builder's elements when they are already of FTVL's type.
     fn size_val(&mut self) {
-        let typed = std::mem::discriminant(&self.ftvl.zeroed(0));
-        if std::mem::discriminant(&self.val) == typed {
+        if self.val_is_typed() && self.val.count() > 0 {
             self.resize_val_preserving();
         } else {
             self.reallocate_val();
         }
+    }
+
+    /// Give VAL its FTVL's type, at the width it has and with no element read.
+    fn type_val(&mut self) {
+        if !self.val_is_typed() {
+            self.val = self.ftvl.zeroed(self.val.count() as usize);
+            self.nord = 0;
+        }
+    }
+
+    fn val_is_typed(&self) -> bool {
+        std::mem::discriminant(&self.val) == std::mem::discriminant(&self.ftvl.zeroed(0))
     }
 
     /// Resize the VAL buffer to the current [`Self::val_capacity`] **while
@@ -1556,9 +1573,11 @@ impl Record for WaveformRecord {
         }
     }
 
-    /// A `.db` NELM or FTVL is stored, not sized: `init_record` allocates VAL
-    /// from both (`size_val`), so the `.db` order cannot matter.
+    /// A `.db` NELM is stored, not sized: `init_record` allocates VAL from it
+    /// and FTVL (`size_val`), so the `.db` order cannot matter.
     /// areaDetector loads NELM=0 (NDStats YSIZE=0), which init turns into 1.
+    /// FTVL types VAL at once: the lock sets are built from that type ahead
+    /// of `init_record`.
     fn load_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
         match name {
             "NELM" if !matches!(self.kind, ArrayKind::SubArray) => match count_put(&value) {
@@ -1572,6 +1591,7 @@ impl Record for WaveformRecord {
                 EpicsValue::Short(v) => match Ftype::from_index(v) {
                     Some(ftvl) => {
                         self.ftvl = ftvl;
+                        self.type_val();
                         Ok(())
                     }
                     None => self.put_field(name, value),
@@ -2630,6 +2650,28 @@ mod array_kind_tests {
         }
     }
 
+    /// A builder's elements are gone once a `.db` gives the array another
+    /// type, so none are counted.
+    #[test]
+    fn a_loaded_ftvl_that_drops_the_elements_counts_none() {
+        for kind in [
+            ArrayKind::Waveform,
+            ArrayKind::Aai,
+            ArrayKind::Aao,
+            ArrayKind::SubArray,
+        ] {
+            let mut rec = WaveformRecord::with_kind(kind);
+            rec.nelm = 4;
+            rec.malm = 4;
+            rec.put_field("VAL", EpicsValue::DoubleArray(vec![1.0, 2.0].into()))
+                .unwrap();
+            let long = Ftype::Long.index();
+            rec.load_field("FTVL", EpicsValue::Short(long)).unwrap();
+            rec.init_record(0).unwrap();
+            assert_eq!(rec.nord, 0, "{kind:?}");
+        }
+    }
+
     /// A buffer that is not the FTVL-typed array is replaced by the source
     /// landed as one.
     #[test]
@@ -2645,6 +2687,41 @@ mod array_kind_tests {
                 .unwrap();
             assert_eq!(wf.val, EpicsValue::LongArray(vec![1, 2].into()));
             assert_eq!(wf.nord, 2);
+        }
+    }
+
+    /// `val_buffer` gives the elements the record allocated whatever the last
+    /// put left, with what that put stored at their head and NORD as it was.
+    #[test]
+    fn val_buffer_is_the_allocated_elements_after_any_put() {
+        for ftvl in Ftype::ALL {
+            for nelm in [1, 4] {
+                for n in [0, 1, nelm - 1, nelm] {
+                    for held in [false, true] {
+                        let mut wf = WaveformRecord::new(nelm as i32, DbFieldType::Double);
+                        wf.kind = ArrayKind::Waveform;
+                        wf.ftvl = ftvl;
+                        wf.val = ftvl.zeroed(nelm);
+                        let before = held.then(|| wf.val.clone());
+                        let sent = EpicsValue::StringArray(vec![PvString::from("7"); n].into());
+                        wf.put_field("VAL", sent).unwrap();
+                        let stored = wf.val.head(n);
+                        let case = format!("{ftvl:?} {nelm} {n} {held}");
+                        let buffer = wf.val_buffer();
+                        assert_eq!(buffer.count() as usize, nelm, "{case}");
+                        assert_eq!(buffer.head(n), stored, "{case}");
+                        assert_eq!(
+                            std::mem::discriminant(buffer),
+                            std::mem::discriminant(&ftvl.zeroed(0)),
+                            "{case}"
+                        );
+                        assert_eq!(wf.nord as usize, n, "{case}");
+                        if let Some(before) = before {
+                            assert_eq!(before, ftvl.zeroed(nelm), "{case}");
+                        }
+                    }
+                }
+            }
         }
     }
 

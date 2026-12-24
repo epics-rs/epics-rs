@@ -199,6 +199,65 @@ impl DrvAsynPrologixPort {
         })
     }
 
+    /// Every operation on the TCP link or on `read_carry`, and the only place that
+    /// says whether the GPIB port is up: while the link is, or bytes that had
+    /// arrived wait for their reader. C sets it by itself, so its port stays
+    /// connected on a lost link, which nothing dials again.
+    fn on_link<R>(&mut self, operation: impl FnOnce(&mut Self) -> R) -> R {
+        let result = operation(self);
+        let unread = !self.state.lock().unwrap().read_carry.is_empty();
+        self.base
+            .set_connected(self.inner.base().is_connected() || unread);
+        result
+    }
+
+    fn dial(&mut self, user: &AsynUser) -> AsynResult<()> {
+        let mut link = HandshakeLink::open(&mut self.inner, user)?;
+        // 8-line init burst — sent as one TCP write to match
+        // C asyn (single `pasynOctetSyncIO->write`). C hardcodes
+        // `++eot_enable 1` here (drvPrologixGPIB.c:182) because its
+        // driver-level eos is always -1 (the never-store bug). This port
+        // does eos at the driver level, so the EOT mode must follow the
+        // configured eos even when it was set before connect: derive it
+        // from State.eos (default None -> 1, matching C's common case).
+        let eot_enable = Self::eot_enable_arg(self.state.lock().unwrap().eos);
+        let init = format!(
+            "++savecfg 0\n++mode 1\n++ifc\n++eos 3\n++eoi 1\n\
+                 ++eot_char {EOT_MARKER}\n++eot_enable {eot_enable}\n++ver\n",
+        );
+        let mut tu = AsynUser::default().with_timeout(Duration::from_secs(1));
+        link.port().write_octet(&mut tu, init.as_bytes())?;
+        // Read the version response — chars accumulate until the
+        // bridge sends `\r\n`. C asyn caps at 200 bytes total.
+        let mut acc = Vec::with_capacity(64);
+        let mut buf = [0u8; 64];
+        loop {
+            let ru = AsynUser::default().with_timeout(Duration::from_millis(500));
+            let read = link.port().io_read_octet(&ru, &mut buf);
+            let n = read.status.map(|()| read.nbytes_transferred)?;
+            if n == 0 {
+                return Err(AsynError::Status {
+                    status: AsynStatus::Error,
+                    message: "Prologix: bridge closed during version handshake".into(),
+                });
+            }
+            acc.extend_from_slice(&buf[..n]);
+            if acc.len() > 200 {
+                return Err(AsynError::Status {
+                    status: AsynStatus::Error,
+                    message: "Prologix: version string too long".into(),
+                });
+            }
+            if acc.len() >= 2 && acc[acc.len() - 2] == b'\r' && acc[acc.len() - 1] == b'\n' {
+                let v = String::from_utf8_lossy(&acc[..acc.len() - 2]).to_string();
+                self.state.lock().unwrap().version = v;
+                break;
+            }
+        }
+        link.commit();
+        Ok(())
+    }
+
     /// Bridge version string captured during connect (or empty
     /// before connect). Diagnostic-only.
     pub fn version(&self) -> String {
@@ -235,15 +294,15 @@ impl DrvAsynPrologixPort {
         if self.state.lock().unwrap().eos == eos {
             return Ok(());
         }
-        // Re-issue the bridge EOT mode only while connected; otherwise the
+        // Re-issue the bridge EOT mode only while the link is up; otherwise the
         // connect handshake applies it (it derives `++eot_enable` from this
         // state). Commit `State.eos` only after a successful bridge write, so a
         // failed write never leaves the cached mode out of sync with the
         // device (the DRV-35 commit-after-apply rule).
-        if self.base.is_connected() {
+        if self.inner.base().is_connected() {
             let cmd = format!("++eot_enable {}\n", Self::eot_enable_arg(eos));
             let mut bridge_user = AsynUser::default().with_timeout(Duration::from_secs(1));
-            self.inner.write_octet(&mut bridge_user, cmd.as_bytes())?;
+            self.on_link(|port| port.inner.write_octet(&mut bridge_user, cmd.as_bytes()))?;
         }
         self.state.lock().unwrap().eos = eos;
         Ok(())
@@ -385,7 +444,9 @@ impl DrvAsynPrologixPort {
             // C adds a chunk's count only on asynSuccess (drvPrologixGPIB.c:299-303).
             let read = self.inner.io_read_octet(&ru, &mut chunk);
             match read.status.map(|()| read.nbytes_transferred) {
-                Ok(0) => break,
+                Ok(0) if at_eot => break,
+                // Closed inside the reply: C's next read is refused by the manager.
+                Ok(0) => self.inner.base().check_ready()?,
                 Ok(n) => {
                     acc.extend_from_slice(&chunk[..n]);
                     if let Some(&last) = acc.last() {
@@ -408,20 +469,12 @@ impl DrvAsynPrologixPort {
                     ..
                 }) if at_eot => break,
                 Err(e) => {
-                    // C `prologixRead` (drvPrologixGPIB.c:297-303): a failed
-                    // chunk read `return status` *without* touching
-                    // `pdpvt->bufCount`, which line 303 has already advanced
-                    // over every chunk that did arrive. Those bytes stay in
-                    // `pdpvt->buf`, and because the accumulate block is gated on
-                    // `bufCount == 0` (:250) the next `prologixRead` skips the
-                    // bridge entirely and delivers them. The retention is
-                    // deliberate: the resize-failure path two lines up (:288-290)
-                    // *does* reset `bufCount = 0` before returning.
-                    //
-                    // The bytes are staged verbatim — C's `bufCount--` that drops
-                    // the EOT marker (:330-331) is below the loop and never runs
-                    // on this path, so a marker already in `acc` is served as data.
-                    if !acc.is_empty() {
+                    // C `prologixRead` keeps `bufCount` over a failed chunk read
+                    // (drvPrologixGPIB.c:301-303), so its next call delivers what
+                    // had arrived, a marker included, without asking the bridge
+                    // (:250). Only while the link is up: the rest of a cut-off
+                    // reply never comes.
+                    if self.inner.base().is_connected() {
                         self.stage_read_carry(acc);
                     }
                     return Err(e);
@@ -550,56 +603,13 @@ impl PortDriver for DrvAsynPrologixPort {
         // staged-read-discard invariant). disconnect clears it, but a
         // reconnect driven without an intervening disconnect (e.g. the inner
         // ip_port auto-disconnected on a read error) would otherwise leak it.
-        self.clear_read_carry();
+        self.on_link(|port| port.clear_read_carry());
         // Port-level connect: address < 0 in C asyn. For per-device
         // connect (address >= 0) C asyn does nothing protocol-side
         // beyond announcing the exception, since GPIB devices live
         // behind the single shared TCP socket.
         if user.addr < 0 {
-            let mut link = HandshakeLink::open(&mut self.inner, user)?;
-            // 8-line init burst — sent as one TCP write to match
-            // C asyn (single `pasynOctetSyncIO->write`). C hardcodes
-            // `++eot_enable 1` here (drvPrologixGPIB.c:182) because its
-            // driver-level eos is always -1 (the never-store bug). This port
-            // does eos at the driver level, so the EOT mode must follow the
-            // configured eos even when it was set before connect: derive it
-            // from State.eos (default None -> 1, matching C's common case).
-            let eot_enable = Self::eot_enable_arg(self.state.lock().unwrap().eos);
-            let init = format!(
-                "++savecfg 0\n++mode 1\n++ifc\n++eos 3\n++eoi 1\n\
-                 ++eot_char {EOT_MARKER}\n++eot_enable {eot_enable}\n++ver\n",
-            );
-            let mut tu = AsynUser::default().with_timeout(Duration::from_secs(1));
-            link.port().write_octet(&mut tu, init.as_bytes())?;
-            // Read the version response — chars accumulate until the
-            // bridge sends `\r\n`. C asyn caps at 200 bytes total.
-            let mut acc = Vec::with_capacity(64);
-            let mut buf = [0u8; 64];
-            loop {
-                let ru = AsynUser::default().with_timeout(Duration::from_millis(500));
-                let read = link.port().io_read_octet(&ru, &mut buf);
-                let n = read.status.map(|()| read.nbytes_transferred)?;
-                if n == 0 {
-                    return Err(AsynError::Status {
-                        status: AsynStatus::Error,
-                        message: "Prologix: bridge closed during version handshake".into(),
-                    });
-                }
-                acc.extend_from_slice(&buf[..n]);
-                if acc.len() > 200 {
-                    return Err(AsynError::Status {
-                        status: AsynStatus::Error,
-                        message: "Prologix: version string too long".into(),
-                    });
-                }
-                if acc.len() >= 2 && acc[acc.len() - 2] == b'\r' && acc[acc.len() - 1] == b'\n' {
-                    let v = String::from_utf8_lossy(&acc[..acc.len() - 2]).to_string();
-                    self.state.lock().unwrap().version = v;
-                    break;
-                }
-            }
-            link.commit();
-            self.base.set_connected(true);
+            self.on_link(|port| port.dial(user))?;
         } else {
             // Device-level connect. C `prologixConnect` does no protocol work
             // for it (the `address < 0` guard, drvPrologixGPIB.c:171) and then
@@ -616,11 +626,12 @@ impl PortDriver for DrvAsynPrologixPort {
 
     fn disconnect(&mut self, user: &AsynUser) -> AsynResult<()> {
         if user.addr < 0 {
-            self.inner.disconnect(user)?;
             // Drop any buffered read remainder — it belongs to the old
             // connection and must not leak into the next session.
-            self.clear_read_carry();
-            self.base.set_connected(false);
+            self.on_link(|port| {
+                port.clear_read_carry();
+                port.inner.disconnect(user)
+            })?;
         } else {
             // Device-level disconnect. C `prologixDisconnect` drops the shared
             // TCP link only for `address < 0` (drvPrologixGPIB.c:226-230),
@@ -637,8 +648,10 @@ impl PortDriver for DrvAsynPrologixPort {
         // The transport flush cannot see `read_carry` (an application
         // buffer), so clear it here too or a stale carry would be
         // returned as the response to the new command.
-        self.clear_read_carry();
-        self.inner.io_flush(user)
+        self.on_link(|port| {
+            port.clear_read_carry();
+            port.inner.io_flush(user)
+        })
     }
 
     // C parity: prologix is an asynGpibPort whose octet EOS interface maps to
@@ -690,26 +703,28 @@ impl PortDriver for DrvAsynPrologixPort {
         // write, discarding any reply tail the previous read left staged —
         // otherwise the next read returns that stale data as the response to
         // *this* command (cross-transaction leak).
-        self.clear_read_carry();
-        self.set_address(user)?;
-        let eos = self.state.lock().unwrap().eos;
-        let mut out: Vec<u8> = Vec::with_capacity(data.len() + 4);
-        for &c in data {
-            Self::stash_char(&mut out, c);
-        }
-        if let Some(c) = eos {
-            Self::stash_char(&mut out, c);
-        }
-        out.push(b'\n');
+        self.on_link(|port| {
+            port.clear_read_carry();
+            port.set_address(user)?;
+            let eos = port.state.lock().unwrap().eos;
+            let mut out: Vec<u8> = Vec::with_capacity(data.len() + 4);
+            for &c in data {
+                Self::stash_char(&mut out, c);
+            }
+            if let Some(c) = eos {
+                Self::stash_char(&mut out, c);
+            }
+            out.push(b'\n');
+            port.inner.write_octet(user, &out)
+        })?;
         // Report the caller's data length as bytes transferred, not the
-        // GPIB-framed wire length (`out`): on a successful inner write all of
+        // GPIB-framed wire length: on a successful inner write all of
         // `data` was accepted (C asyn reports the application payload count).
-        self.inner.write_octet(user, &out)?;
         Ok(data.len())
     }
 
     fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
-        self.read_eom(user, buf).into()
+        self.on_link(|port| port.read_eom(user, buf)).into()
     }
 
     // --- asynGpib, C `prologixMethods` (drvPrologixGPIB.c:527-545) ---
@@ -748,7 +763,7 @@ impl PortDriver for DrvAsynPrologixPort {
     /// the caller's.
     fn gpib_ifc(&mut self, _user: &mut AsynUser) -> AsynResult<()> {
         let mut bridge_user = AsynUser::default().with_timeout(Duration::from_secs(1));
-        self.inner.write_octet(&mut bridge_user, b"++ifc\n")?;
+        self.on_link(|port| port.inner.write_octet(&mut bridge_user, b"++ifc\n"))?;
         Ok(())
     }
 
@@ -766,8 +781,18 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::thread;
+    use std::time::Instant;
+
+    use epics_libcom_rs::runtime::time::deadline_from_now;
+
+    use fact_budget::FACT_BUDGET;
+
+    use crate::exception::AsynException;
+    use crate::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
+    use crate::sync_io::SyncIOHandle;
 
     #[test]
     fn decode_addr_primary_only() {
@@ -1018,6 +1043,274 @@ mod tests {
     #[test]
     fn an_overlong_version_string_leaves_the_gpib_port_retryable() {
         assert_handshake_exit_is_retryable(BridgeReply::Overlong);
+    }
+
+    /// A bridge whose first link ends with the handshake; it serves every
+    /// later one. Counts the links it accepted.
+    fn start_bridge_that_closes_its_first_link() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let links = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&links);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let mut seen = Vec::new();
+                    while !seen.ends_with(b"++ver\n") {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    stream.write_all(b"Prologix Test 1.0\r\n").unwrap();
+                    while !first && matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (host, links)
+    }
+
+    fn within_budget(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while !done() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whichever transfer finds the link gone, the GPIB port goes down with it
+    /// and the next connect dials.
+    #[test]
+    fn every_transfer_that_loses_the_link_takes_the_gpib_port_down() {
+        type Transfer = fn(&mut DrvAsynPrologixPort, &mut AsynUser);
+        let transfers: [(&str, Transfer); 4] = [
+            ("write", |drv, user| drop(drv.write_octet(user, b"*IDN?"))),
+            ("read", |drv, user| {
+                drop(drv.io_read_octet(user, &mut [0u8; 64]))
+            }),
+            ("eos", |drv, _| {
+                let next = drv.eos().is_none().then_some(b'\n');
+                drop(drv.set_eos(next))
+            }),
+            ("ifc", |drv, user| drop(drv.gpib_ifc(user))),
+        ];
+        for (what, transfer) in transfers {
+            let (host, links) = start_bridge_that_closes_its_first_link();
+            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
+            let port_user = AsynUser::default().with_addr(-1);
+            drv.connect(&port_user).unwrap();
+
+            let mut user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
+            within_budget(what, || {
+                transfer(&mut drv, &mut user);
+                !drv.inner.base().is_connected()
+            });
+            assert!(!drv.base.is_connected(), "{what}");
+
+            drv.connect(&port_user).unwrap();
+            assert_eq!(drv.write_octet(&mut user, b"*IDN?").unwrap(), 5, "{what}");
+            assert_eq!(links.load(Ordering::SeqCst), 2, "{what}");
+        }
+    }
+
+    fn device_7(port: &crate::port_handle::PortHandle) -> SyncIOHandle {
+        let octet = crate::interfaces::InterfaceType::Octet;
+        SyncIOHandle::from_handle(port.clone(), 7, Duration::from_secs(1), octet).unwrap()
+    }
+
+    #[test]
+    fn an_auto_connect_port_dials_again_after_the_bridge_closed() {
+        let (host, links) = start_bridge_that_closes_its_first_link();
+        let drv = DrvAsynPrologixPort::new("PLX_AUTO", &host, false).unwrap();
+        let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
+        let port = rt.port_handle();
+        let io = device_7(port);
+
+        within_budget("a write on the second link", || {
+            io.write_octet(0, b"*IDN?").is_ok() && links.load(Ordering::SeqCst) == 2
+        });
+        assert!(port.is_connected_blocking(-1).unwrap());
+    }
+
+    #[test]
+    fn a_port_without_auto_connect_stays_down_until_it_is_connected() {
+        for operator_disconnects in [false, true] {
+            let (host, links) = start_bridge_that_closes_its_first_link();
+            let drv = DrvAsynPrologixPort::new("PLX_NOAUTO", &host, true).unwrap();
+            let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
+            let port = rt.port_handle();
+            let io = device_7(port);
+            port.connect_blocking().unwrap();
+            port.connect_addr_blocking(7).unwrap();
+            if operator_disconnects {
+                port.disconnect_blocking().unwrap();
+            }
+
+            within_budget("the port goes down", || {
+                let _ = io.write_octet(0, b"*IDN?");
+                !port.is_connected_blocking(-1).unwrap()
+            });
+            io.write_octet(0, b"*IDN?").expect_err("the port is down");
+            assert_eq!(links.load(Ordering::SeqCst), 1);
+
+            port.connect_blocking().unwrap();
+            io.write_octet(0, b"*IDN?").unwrap();
+            assert_eq!(links.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    /// A bridge that closes each link after `reply` to the first `++read`.
+    fn start_bridge_that_closes_after(reply: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+        start_bridge_for_links(usize::MAX, reply)
+    }
+
+    fn start_bridge_for_links(max: usize, reply: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let links = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&links);
+        thread::spawn(move || {
+            for stream in listener.incoming().take(max) {
+                let Ok(mut stream) = stream else { break };
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let mut seen = Vec::new();
+                for (command, answer) in [
+                    (&b"++ver"[..], &b"Prologix Test 1.0\r\n"[..]),
+                    (b"++read", reply),
+                ] {
+                    while !(seen.ends_with(b"\n")
+                        && seen.windows(command.len()).any(|w| w == command))
+                    {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    stream.write_all(answer).unwrap();
+                }
+            }
+        });
+        (host, links)
+    }
+
+    /// A complete reply that arrived before the link went away reaches its
+    /// reader, and then the port goes down.
+    #[test]
+    fn a_reply_the_close_follows_is_read_to_its_end() {
+        let (host, links) = start_bridge_that_closes_after(b"REPLY\xEF");
+        let drv = DrvAsynPrologixPort::new("PLX_CUT", &host, false).unwrap();
+        let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default()).unwrap();
+        let io = device_7(rt.port_handle());
+        within_budget("a write on the first link", || {
+            io.write_octet(0, b"*IDN?").is_ok()
+        });
+
+        for part in [&b"RE"[..], b"PL", b"Y"] {
+            let (data, status) = io.read_octet(0, 2).into_parts();
+            status.unwrap();
+            assert_eq!(data, part);
+        }
+        within_budget("a second link", || links.load(Ordering::SeqCst) == 2);
+    }
+
+    /// Only the marker or the EOS byte says that a reply is complete; the close
+    /// never does.
+    #[test]
+    fn a_reply_cut_off_by_the_close_is_an_error() {
+        for (eos, reply) in [
+            (None, &b""[..]),
+            (None, b"1.2"),
+            (None, b"1\xEF.2"),
+            (Some(b'\n'), b""),
+            (Some(b'\n'), b"1.2"),
+        ] {
+            let (host, _links) = start_bridge_that_closes_after(reply);
+            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
+            drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+            drv.set_eos(eos).unwrap();
+            let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
+            for read in ["the cut-off reply", "the read after it"] {
+                let err = drv.io_read_octet(&user, &mut [0u8; 64]).unwrap_err();
+                assert_eq!(err.status(), AsynStatus::Disconnected, "{read}: {reply:?}");
+            }
+            assert!(!drv.base.is_connected(), "{reply:?}");
+        }
+    }
+
+    /// What gives the unread bytes up also gives the lost link up.
+    #[test]
+    fn a_lost_link_with_unread_bytes_ends_with_them() {
+        type Transfer = fn(&mut DrvAsynPrologixPort, &mut AsynUser);
+        let transfers: [(&str, Transfer); 3] = [
+            ("read", |drv, user| {
+                drv.io_read_octet(user, &mut [0u8; 64])
+                    .into_count()
+                    .unwrap();
+            }),
+            ("write", |drv, user| drop(drv.write_octet(user, b"*IDN?"))),
+            ("flush", |drv, user| drop(drv.io_flush(user))),
+        ];
+        for (what, transfer) in transfers {
+            let (host, _links) = start_bridge_that_closes_after(b"REPLY\xEF");
+            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
+            drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+            let mut user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
+            let (n, _) = drv.io_read_octet(&user, &mut [0u8; 2]).unwrap();
+            assert_eq!(n, 2, "{what}");
+            assert!(!drv.inner.base().is_connected(), "{what}");
+            assert!(drv.base.is_connected(), "{what}");
+
+            transfer(&mut drv, &mut user);
+            assert!(!drv.base.is_connected(), "{what}");
+        }
+    }
+
+    /// A connect gives the unread bytes up, so the port goes down before it dials.
+    #[test]
+    fn a_connect_over_unread_bytes_announces_the_old_link_and_the_new_one() {
+        for bridge_is_back in [true, false] {
+            let links = if bridge_is_back { 2 } else { 1 };
+            let (host, _links) = start_bridge_for_links(links, b"REPLY\xEF");
+            let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
+            let everyone = AsynUser::default().with_addr(-1);
+            drv.connect(&everyone).unwrap();
+            let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
+            let (n, _) = drv.io_read_octet(&user, &mut [0u8; 2]).unwrap();
+            assert_eq!(n, 2);
+            assert!(!drv.inner.base().is_connected());
+
+            let edges = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&edges);
+            let table = drv.base.device_table();
+            let _guard = table.exception_callback_add(-1, move |event| {
+                assert_eq!(event.exception, AsynException::Connect);
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(drv.connect(&everyone).is_ok(), bridge_is_back);
+            assert_eq!(drv.base.is_connected(), bridge_is_back);
+            assert_eq!(edges.load(Ordering::SeqCst), links);
+        }
+    }
+
+    #[test]
+    fn an_eos_set_with_unread_bytes_on_a_lost_link_is_kept() {
+        let (host, _links) = start_bridge_that_closes_after(b"REPLY\xEF");
+        let mut drv = DrvAsynPrologixPort::new("p", &host, false).unwrap();
+        drv.connect(&AsynUser::default().with_addr(-1)).unwrap();
+        let user = AsynUser::default().with_addr(7).with_timeout(FACT_BUDGET);
+        drv.io_read_octet(&user, &mut [0u8; 2])
+            .into_count()
+            .unwrap();
+        assert!(!drv.inner.base().is_connected());
+
+        drv.set_input_eos(&AsynUser::default(), b"\n").unwrap();
+        assert_eq!(drv.eos(), Some(b'\n'));
+        let (n, _) = drv.io_read_octet(&user, &mut [0u8; 8]).unwrap();
+        assert_eq!(n, 3, "the rest of the reply");
     }
 
     /// DRV-54. C takes `pasynUser->timeout` verbatim (`double timeout =

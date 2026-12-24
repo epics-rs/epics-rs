@@ -14,11 +14,16 @@ use crate::own_errlog::OwnErrlog;
 use crate::program::{
     ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
 };
-use crate::pv::{PvEventType, PvSystem};
+use crate::pv::{PvEvent, PvEventType, PvSystem};
 use crate::pvt::{Chan, PvReq, QueueElem, SeqEvent, SeqMacros, SeqQueue, VarBlock};
 use crate::seq::fixture::hold_cac_event;
-use crate::types::{NOEVFLAG, PrimType, SeqMask, nwords};
+use crate::types::{NOEVFLAG, PrimType, PvType, SeqMask, nwords};
 use crate::var::{ChanCell, SeqVar, Zeroed};
+
+mod circuit;
+mod failed_event;
+mod late_client;
+mod outcome;
 
 #[derive(Clone)]
 pub(super) struct Vars {
@@ -221,8 +226,9 @@ fn program_over(
                 wakeup_time: Mutex::new(f64::INFINITY),
                 sync_sem: SeqEvent::default(),
                 dead: SeqEvent::default(),
-                get_req: per_chan(nch, || Mutex::new(None)),
-                put_req: per_chan(nch, || Mutex::new(None)),
+                get_req: per_chan(nch, Mutex::default),
+                put_req: per_chan(nch, Mutex::default),
+                told: per_chan(nch, Mutex::default),
                 meta: per_chan(nch, || Mutex::new(PvMeta::zeroed())),
                 dirty: per_chan(nch, || AtomicBool::new(false)),
             })
@@ -352,6 +358,7 @@ fn meta(status: PvStat, severity: PvSevr, message: &str, secs: u64) -> PvMeta {
         status,
         severity,
         message: CharPtr::from_bytes(message.as_bytes()),
+        ..PvMeta::zeroed()
     }
 }
 
@@ -616,26 +623,45 @@ fn an_unsynced_queue_leaves_the_flags_alone() {
 }
 
 /// Make a request of state set `index` pending on `ch`.
-fn pend(prog: &Program<Vars>, ev: PvEventType, index: usize, ch: ChId) -> Arc<PvReq> {
-    let req = Arc::new(PvReq { ch, ss: index });
-    let ss = &prog.ss[index];
-    let slot = match ev {
-        PvEventType::Get => &ss.get_req[ch.index()],
-        _ => &ss.put_req[ch.index()],
-    };
-    *slot.lock() = Some(Arc::clone(&req));
-    req
+fn pend(prog: &Arc<Program<Vars>>, ev: PvEventType, index: usize, ch: ChId) -> Arc<PvReq> {
+    let s = ss(prog, index);
+    s.new_req(ev, ch)
 }
 
-fn pending(prog: &Program<Vars>, ev: PvEventType, index: usize, ch: ChId) -> Option<Arc<PvReq>> {
-    let ss = &prog.ss[index];
-    match ev {
-        PvEventType::Get => ss.get_req[ch.index()].lock().clone(),
-        _ => ss.put_req[ch.index()].lock().clone(),
+fn pending(
+    prog: &Arc<Program<Vars>>,
+    ev: PvEventType,
+    index: usize,
+    ch: ChId,
+) -> Option<Arc<PvReq>> {
+    match &*ss(prog, index).req_slot(ev, ch).lock() {
+        ReqState::Pending(req) => Some(req.clone()),
+        _ => None,
     }
 }
 
-/// What `proc_db_events` does when the request completes, after `ms`.
+/// `req` ends as the pv layer says: `Ok` answered, without a value.
+fn complete(prog: &Program<Vars>, ev: PvEventType, req: &Arc<PvReq>, status: PvStat) {
+    let (severity, message) = match status {
+        PvStat::Ok => (PvSevr::None, "Normal successful completion"),
+        _ => (PvSevr::Minor, "refused"),
+    };
+    let event = PvEvent {
+        evt: ev,
+        ty: PvType::TimeLong,
+        count: 1,
+        value: None,
+        status,
+        severity,
+        message: Some(message),
+    };
+    match ev {
+        PvEventType::Get => prog.seq_get_handler(req, event),
+        _ => prog.seq_put_handler(req, event),
+    }
+}
+
+/// The request pending on `ch` is answered after `ms`.
 fn complete_after(
     prog: &Arc<Program<Vars>>,
     ev: PvEventType,
@@ -645,12 +671,8 @@ fn complete_after(
     let prog = Arc::clone(prog);
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
-        let ss = &prog.ss[0];
-        match ev {
-            PvEventType::Get => *ss.get_req[ch.index()].lock() = None,
-            _ => *ss.put_req[ch.index()].lock() = None,
-        }
-        ss.sync_sem.signal();
+        let req = pending(&prog, ev, 0, ch).expect("a request");
+        complete(&prog, ev, &req, PvStat::Ok);
     })
 }
 
@@ -831,6 +853,7 @@ fn wait_complete_cancels_the_request_on_timeout() {
     }
 }
 
+/// An answer counts, whatever became of the circuit since.
 #[test]
 fn wait_complete_returns_with_the_completion() {
     for connected in [true, false] {
@@ -839,12 +862,8 @@ fn wait_complete_returns_with_the_completion() {
         pend(&p, PvEventType::Put, 0, W);
         let done = complete_after(&p, PvEventType::Put, W, 20);
         let s = ss(&p, 0);
-        let want = if connected {
-            PvStat::Ok
-        } else {
-            PvStat::Disconn
-        };
-        assert_eq!(s.wait_complete(PvEventType::Put, W, 5.0), want);
+        assert_eq!(s.wait_complete(PvEventType::Put, W, 5.0), PvStat::Ok);
+        assert_eq!(meta_of(&s, W), OK);
         done.join().unwrap();
     }
 }
@@ -917,15 +936,17 @@ fn safe_mode_pv_get_complete_copies_the_value_in() {
     assert_eq!(s.var().n.get(), 9);
 }
 
-/// M[0] pending, M[1] done but disconnected: without a completion array
+/// M[0] pending, M[1] lost with its circuit: without a completion array
 /// the loop stops at the first element that decides the answer.
 #[test]
 fn pv_array_get_complete_answers_any_or_all() {
     let setup = || {
         let p = reentrant(1);
         assign(&p, M, "xxx:m0", true);
-        assign(&p, M.offset(1), "xxx:m1", false);
+        assign(&p, M.offset(1), "xxx:m1", true);
         pend(&p, PvEventType::Get, 0, M);
+        let lost = pend(&p, PvEventType::Get, 0, M.offset(1));
+        complete(&p, PvEventType::Get, &lost, PvStat::Disconn);
         p
     };
     let p = setup();
@@ -1190,15 +1211,16 @@ fn pv_put_complete_of_an_unassigned_channel_is_complete() {
     }
 }
 
-/// M[0] put pending, M[1] done but disconnected.
+/// M[0] put pending, M[1] lost with its circuit.
 #[test]
 fn pv_put_complete_answers_any_or_all() {
     let setup = || {
         let p = reentrant(1);
         assign(&p, M, "xxx:m0", true);
-        assign(&p, M.offset(1), "xxx:m1", false);
+        assign(&p, M.offset(1), "xxx:m1", true);
         pend(&p, PvEventType::Put, 0, M);
-        pend(&p, PvEventType::Get, 0, M.offset(1));
+        let lost = pend(&p, PvEventType::Put, 0, M.offset(1));
+        complete(&p, PvEventType::Put, &lost, PvStat::Disconn);
         p
     };
     let p = setup();
@@ -1420,7 +1442,8 @@ fn served_db() -> &'static PvDatabase {
                 let db = PvDatabase::new();
                 for name in [
                     "rv:a", "rv:b", "rv:c", "rv:d", "rv:u", "rv:e", "rv:f", "rv:g", "rv:h", "rv:j",
-                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t",
+                    "rv:k", "rv:l", "rv:n", "rv:o", "rv:p", "rv:q", "rv:r", "rv:s", "rv:t", "rv:v",
+                    "rv:w",
                 ] {
                     db.add_record(
                         name,
@@ -1428,6 +1451,11 @@ fn served_db() -> &'static PvDatabase {
                     )
                     .await
                     .unwrap();
+                }
+                for name in ["rv:text", "rv:text2"] {
+                    let record =
+                        epics_base_rs::server::records::stringin::StringinRecord::new("abc");
+                    db.add_record(name, Box::new(record)).await.unwrap();
                 }
                 // A put of 1 completes only when another put sets it back to 0.
                 for name in ["rv:busy", "rv:busy2", "rv:busy3", "rv:busy4"] {

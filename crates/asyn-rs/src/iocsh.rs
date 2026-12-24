@@ -3889,6 +3889,138 @@ mod tests {
         );
     }
 
+    /// `delay` is the delay layer's own option (asynInterposeDelay.c:132-168),
+    /// on the device's layers first and then on the port's; any other key
+    /// reaches the driver as it was written.
+    #[test]
+    fn the_delay_option_reads_and_sets_the_delay_layer() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
+        struct OptPort {
+            base: PortDriverBase,
+        }
+        impl PortDriver for OptPort {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+            fn set_option(&mut self, _: &mut AsynUser, key: &str, val: &str) -> AsynResult<()> {
+                Err(AsynError::Status {
+                    status: AsynStatus::Error,
+                    message: format!("driver: {key}={val}"),
+                })
+            }
+            fn get_option(&self, _: &AsynUser, key: &str) -> AsynResult<String> {
+                Ok(format!("driver: {key}"))
+            }
+        }
+        let mgr = Arc::new(PortManager::new());
+        let base = PortDriverBase::new(
+            "dly",
+            8,
+            PortFlags {
+                multi_device: true,
+                ..PortFlags::default()
+            },
+            InterfaceMask::OPTION | InterfaceMask::OCTET,
+            InterfaceMask::NONE,
+        );
+        mgr.register_port_unclaimed(OptPort { base }, &crate::registry::open_owner())
+            .unwrap();
+        assert_eq!(
+            shell_output(
+                &own,
+                mgr,
+                &[
+                    r#"asynShowOption("dly", 4, "delay")"#,
+                    r#"asynInterposeDelay("dly", 4, 0.25)"#,
+                    r#"asynInterposeEosConfig("dly", 4, 1, 1)"#,
+                    r#"asynShowOption("dly", 4, "delay")"#,
+                    r#"asynSetOption("dly", 4, "DELAY", "0.001 s")"#,
+                    r#"asynShowOption("dly", 4, "Delay")"#,
+                    r#"asynSetOption("dly", 4, "delay", "soon")"#,
+                    r#"asynShowOption("dly", 4, "delay")"#,
+                    r#"asynSetOption("dly", 4, "Parity", "Even")"#,
+                    r#"asynShowOption("dly", 4, "Parity")"#,
+                    r#"asynShowOption("dly", 2, "delay")"#,
+                    r#"asynInterposeDelay("dly", -1, 0.125)"#,
+                    r#"asynInterposeEosConfig("dly", 3, 1, 1)"#,
+                    r#"asynShowOption("dly", 2, "delay")"#,
+                    r#"asynShowOption("dly", 3, "delay")"#,
+                    r#"asynShowOption("dly", 4, "delay")"#,
+                ]
+            ),
+            "delay=driver: delay\n\
+             delay=0.25\n\
+             Delay=0.001\n\
+             setOption failed Bad number soon\n\
+             delay=0.001\n\
+             setOption failed driver: Parity=Even\n\
+             Parity=driver: Parity\n\
+             delay=driver: delay\n\
+             delay=0.125\n\
+             delay=0.125\n\
+             delay=0.001\n"
+        );
+    }
+
+    /// A port without asynOption gets it from the delay layer
+    /// (asynInterposeDelay.c:203-204), also for those who found the port before.
+    #[test]
+    fn the_delay_layer_gives_asyn_option_to_a_port_without_it() {
+        let Some(own) = OwnProcess::rerun() else {
+            return;
+        };
+        struct OctetPort {
+            base: PortDriverBase,
+        }
+        impl PortDriver for OctetPort {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+        }
+        let mgr = Arc::new(PortManager::new());
+        let base = PortDriverBase::new(
+            "dly_none",
+            1,
+            PortFlags::default(),
+            InterfaceMask::OCTET,
+            InterfaceMask::NONE,
+        );
+        mgr.register_port_unclaimed(OctetPort { base }, &crate::registry::open_owner())
+            .unwrap();
+        let found_before = mgr.find_port_handle("dly_none").unwrap();
+        assert!(!found_before.has_interface(crate::interfaces::InterfaceType::Option));
+        assert_eq!(
+            shell_output(
+                &own,
+                mgr,
+                &[
+                    r#"asynShowOption("dly_none", 0, "delay")"#,
+                    r#"asynInterposeEosConfig("dly_none", 0, 1, 1)"#,
+                    r#"asynShowOption("dly_none", 0, "delay")"#,
+                    r#"asynInterposeDelay("dly_none", 0, 0.25)"#,
+                    r#"asynShowOption("dly_none", 0, "delay")"#,
+                    r#"asynSetOption("dly_none", 0, "delay", "0.001")"#,
+                    r#"asynShowOption("dly_none", 0, "delay")"#,
+                    r#"asynShowOption("dly_none", 0, "baud")"#,
+                ]
+            ),
+            "Port dly_none does not provide required asynOption interface\n\
+             Port dly_none does not provide required asynOption interface\n\
+             delay=0.25\n\
+             delay=0.001\n\
+             getOption failed asynPortDriver:readOption not implemented\n"
+        );
+        assert!(found_before.has_interface(crate::interfaces::InterfaceType::Option));
+    }
+
     /// C prints a failed EOS command as `Set EOS failed: <errorMessage>`
     /// (asynShellCommands.c:250, :301) and an unknown port through
     /// findInterface's `Port %s connectDevice failed: %s` (:80). An IP port with

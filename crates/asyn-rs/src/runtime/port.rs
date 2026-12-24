@@ -308,7 +308,7 @@ pub fn create_port_runtime_boxed(
 
     // Actor channel
     let (tx, rx) = mpsc::unbounded_channel();
-    let actor = PortActor::new(driver, rx);
+    let mut actor = PortActor::new(driver, rx);
     let actor_link = actor.link();
     let exit_end = actor.end();
 
@@ -326,6 +326,7 @@ pub fn create_port_runtime_boxed(
         p if can_block && p != 0 => ThreadPriority::Custom(p),
         _ => ThreadPriority::Medium,
     };
+    actor.priority = priority;
     let stack = match config.stack_size {
         raw if can_block && raw != 0 => StackSpec::from_c(raw),
         _ => StackSpec::Class(StackSizeClass::Medium),

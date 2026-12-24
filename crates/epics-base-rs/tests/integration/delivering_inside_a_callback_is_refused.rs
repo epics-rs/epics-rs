@@ -54,7 +54,7 @@ fn monitor(
     ctx.create_in_process(record)
         .expect(record)
         .subscribe(DBR_DOUBLE, 1, mask, move |s| {
-            value(s.value.to_f64().unwrap())
+            value(s.unwrap().value.to_f64().unwrap())
         })
         .unwrap()
 }

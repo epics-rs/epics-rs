@@ -1915,7 +1915,9 @@ impl Members<'_> {
 fn epics_pva_path() -> proc_macro2::TokenStream {
     if let Ok(found) = crate_name("epics-pva-rs") {
         match found {
-            FoundCrate::Itself => quote!(crate),
+            // As in `epics_base_path`: a doctest or a bin of the package sees
+            // `crate` as its own root.
+            FoundCrate::Itself => quote!(::epics_pva_rs),
             FoundCrate::Name(name) => {
                 let ident = proc_macro2::Ident::new(&name, proc_macro2::Span::call_site());
                 quote!(::#ident)
@@ -1934,26 +1936,181 @@ fn epics_pva_path() -> proc_macro2::TokenStream {
     }
 }
 
+/// The member an NTScalar carries for a `#[nt(meta)]` field of this name
+/// (pvxs `NTScalar::build`, `nt.cpp`).
+fn nt_scalar_member(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "alarm" => "alarm",
+        "timestamp" | "time_stamp" | "timeStamp" => "timeStamp",
+        "display" => "display",
+        "control" => "control",
+        "value_alarm" | "valueAlarm" => "valueAlarm",
+        _ => return None,
+    })
+}
+
+/// A name pvxs accepts for a member (`type.cpp`, `name_validate`).
+fn is_member_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+struct NtMeta {
+    ident: syn::Ident,
+    ty: syn::Type,
+    member: String,
+}
+
+struct NtScalarFields {
+    value: (syn::Ident, syn::Type),
+    meta: Vec<NtMeta>,
+}
+
+impl NtScalarFields {
+    fn parse(input: &DeriveInput) -> syn::Result<Self> {
+        let name = &input.ident;
+        let fields = match &input.data {
+            Data::Struct(s) => match &s.fields {
+                Fields::Named(named) => &named.named,
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        name,
+                        "NTScalar derive requires a struct with named fields",
+                    ));
+                }
+            },
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    name,
+                    "NTScalar derive only works on structs",
+                ));
+            }
+        };
+
+        let mut value = None;
+        let mut meta: Vec<NtMeta> = Vec::new();
+        for field in fields {
+            let Some(ident) = field.ident.clone() else {
+                continue;
+            };
+            let (tagged, rename) = nt_field_args(field)?;
+            let field_name = ident.unraw().to_string();
+            if field_name == "value" {
+                if tagged || rename.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        ident,
+                        "NTScalar derive: `value` is the value itself and takes no #[nt(...)]",
+                    ));
+                }
+                value = Some((ident, field.ty.clone()));
+                continue;
+            }
+            if !tagged {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    "NTScalar derive: only `value` and `#[nt(meta)]`-tagged fields allowed",
+                ));
+            }
+            let member = match rename {
+                Some(lit) if is_member_name(&lit.value()) => lit.value(),
+                Some(lit) => {
+                    return Err(syn::Error::new_spanned(
+                        lit,
+                        "NTScalar derive: a member name is [a-zA-Z_][a-zA-Z0-9_]*",
+                    ));
+                }
+                None => match nt_scalar_member(&field_name) {
+                    Some(member) => member.to_string(),
+                    None => {
+                        return Err(syn::Error::new_spanned(
+                            ident,
+                            format!(
+                                "NTScalar derive: `{field_name}` names no NTScalar member; \
+                                 `alarm`, `timestamp`, `display`, `control` and \
+                                 `value_alarm` do. For another member give its name: \
+                                 #[nt(meta, rename = \"...\")]"
+                            ),
+                        ));
+                    }
+                },
+            };
+            if member == "value" || meta.iter().any(|m| m.member == member) {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    format!("NTScalar derive: two fields for the member `{member}`"),
+                ));
+            }
+            meta.push(NtMeta {
+                ident,
+                ty: field.ty.clone(),
+                member,
+            });
+        }
+        match value {
+            Some(value) => Ok(Self { value, meta }),
+            None => Err(syn::Error::new_spanned(
+                name,
+                "NTScalar derive requires a `value` field",
+            )),
+        }
+    }
+}
+
+/// `#[nt(meta)]` and `#[nt(rename = "...")]` of one field.
+fn nt_field_args(field: &syn::Field) -> syn::Result<(bool, Option<syn::LitStr>)> {
+    let mut meta = false;
+    let mut rename: Option<syn::LitStr> = None;
+    for attr in field.attrs.iter().filter(|a| a.path().is_ident("nt")) {
+        attr.parse_nested_meta(|m| {
+            if m.path.is_ident("meta") {
+                meta = true;
+            } else if m.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(m.error("NTScalar derive: a field has one `rename`"));
+                }
+                rename = Some(m.value()?.parse()?);
+            } else {
+                return Err(m.error("#[nt(...)] takes `meta` and `rename = \"...\"`"));
+            }
+            Ok(())
+        })?;
+    }
+    Ok((meta, rename))
+}
+
 /// `#[derive(NTScalar)]` — generate a `TypedNT` impl for the
 /// annotated struct. The struct must have:
 ///
 /// - exactly one field named `value` of a primitive type (`f64`,
 ///   `i32`, `String`, etc.) — encoded as the NTScalar `value` slot
-/// - any number of additional fields. Fields tagged
-///   `#[nt(meta)]` get encoded as their type's
-///   `TypedNT` impl (`Alarm`, `TimeStamp`, custom meta structs).
+/// - any number of additional fields, each tagged `#[nt(meta)]` and
+///   encoded as its type's `TypedNT` impl (`Alarm`, `TimeStamp`, custom
+///   meta structs).
+///
+/// A meta field goes out as the NTScalar member it is named after:
+///
+/// | field | member |
+/// | --- | --- |
+/// | `alarm` | `alarm` |
+/// | `timestamp`, `time_stamp` | `timeStamp` |
+/// | `display` | `display` |
+/// | `control` | `control` |
+/// | `value_alarm` | `valueAlarm` |
+///
+/// Any other name does not compile, unless
+/// `#[nt(meta, rename = "...")]` gives the member's name.
 ///
 /// The wrapper structure id is taken from the `value` type's own
 /// `TypedNT` descriptor (`epics:nt/NTScalar:1.0`,
 /// `epics:nt/NTScalarArray:1.0`, or `epics:nt/NTEnum:1.0`). The
 /// mandatory metadata members for that id — `alarm` and `timeStamp`
 /// (and `display` for NTEnum) — are always present in the generated
-/// descriptor and value: a `#[nt(meta)]` field with the matching name
+/// descriptor and value: the `#[nt(meta)]` field for that member
 /// supplies its own type/value, otherwise a default is filled in.
 /// A derived type therefore cannot claim a normative structure id while
 /// omitting the members that id requires.
 ///
-/// ```ignore
+/// ```
 /// use epics_pva_rs::nt::{Alarm, TimeStamp};
 ///
 /// #[derive(epics_macros_rs::NTScalar)]
@@ -1962,6 +2119,10 @@ fn epics_pva_path() -> proc_macro2::TokenStream {
 ///     #[nt(meta)] alarm: Alarm,
 ///     #[nt(meta)] timestamp: TimeStamp,
 /// }
+/// # use epics_pva_rs::{nt::{NTScalar, TypedNT}, pvdata::ScalarType};
+/// # let standard = NTScalar::new(ScalarType::Double);
+/// # assert_eq!(MotorPos::descriptor(), standard.build());
+/// # MotorPos::from_pv_field(&standard.create()).unwrap();
 /// ```
 #[proc_macro_derive(NTScalar, attributes(nt))]
 pub fn derive_nt_scalar(input: TokenStream) -> TokenStream {
@@ -1985,71 +2146,16 @@ pub fn derive_nt_scalar(input: TokenStream) -> TokenStream {
         .into();
     }
 
-    let fields = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(named) => &named.named,
-            _ => {
-                return syn::Error::new_spanned(
-                    name,
-                    "NTScalar derive requires a struct with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new_spanned(name, "NTScalar derive only works on structs")
-                .to_compile_error()
-                .into();
-        }
+    let NtScalarFields {
+        value: (value_ident, value_ty),
+        meta,
+    } = match NtScalarFields::parse(&input) {
+        Ok(fields) => fields,
+        Err(e) => return e.to_compile_error().into(),
     };
-
-    let mut value_field: Option<(syn::Ident, syn::Type)> = None;
-    let mut meta_fields: Vec<(syn::Ident, syn::Type)> = Vec::new();
-    for field in fields {
-        let Some(ident) = field.ident.clone() else {
-            continue;
-        };
-        let is_meta = field.attrs.iter().any(|a| {
-            a.path().is_ident("nt")
-                && a.parse_nested_meta(|m| {
-                    if m.path.is_ident("meta") {
-                        Ok(())
-                    } else {
-                        Err(m.error("unknown #[nt(...)] arg"))
-                    }
-                })
-                .is_ok()
-        });
-        if is_meta {
-            meta_fields.push((ident, field.ty.clone()));
-        } else if ident == "value" {
-            value_field = Some((ident, field.ty.clone()));
-        } else {
-            // Other fields are forbidden so the generated descriptor
-            // stays predictable. Operators that need richer NT shapes
-            // can still implement TypedNT manually.
-            return syn::Error::new_spanned(
-                ident,
-                "NTScalar derive: only `value` and `#[nt(meta)]`-tagged fields allowed",
-            )
-            .to_compile_error()
-            .into();
-        }
-    }
-
-    let Some((value_ident, value_ty)) = value_field else {
-        return syn::Error::new_spanned(name, "NTScalar derive requires a `value` field")
-            .to_compile_error()
-            .into();
-    };
-
-    let meta_field_names: Vec<String> = meta_fields
-        .iter()
-        .map(|(i, _)| i.unraw().to_string())
-        .collect();
-    let meta_field_idents: Vec<&syn::Ident> = meta_fields.iter().map(|(i, _)| i).collect();
-    let meta_field_tys: Vec<&syn::Type> = meta_fields.iter().map(|(_, t)| t).collect();
+    let meta_member_names: Vec<&String> = meta.iter().map(|m| &m.member).collect();
+    let meta_field_idents: Vec<&syn::Ident> = meta.iter().map(|m| &m.ident).collect();
+    let meta_field_tys: Vec<&syn::Type> = meta.iter().map(|m| &m.ty).collect();
 
     let value_ty_path = quote!(<#value_ty as #krate::nt::TypedNT>::descriptor());
     let value_to_field =
@@ -2114,7 +2220,7 @@ pub fn derive_nt_scalar(input: TokenStream) -> TokenStream {
                 __fields.push(("value".into(), __value_field));
                 #(
                     __fields.push((
-                        #meta_field_names.into(),
+                        #meta_member_names.into(),
                         <#meta_field_tys as #krate::nt::TypedNT>::descriptor(),
                     ));
                 )*
@@ -2155,7 +2261,7 @@ pub fn derive_nt_scalar(input: TokenStream) -> TokenStream {
                 __s.fields.push(("value".into(), __value_slot));
                 #(
                     __s.fields.push((
-                        #meta_field_names.into(),
+                        #meta_member_names.into(),
                         <#meta_field_tys as #krate::nt::TypedNT>::to_pv_field(&self.#meta_field_idents),
                     ));
                 )*
@@ -2191,8 +2297,8 @@ pub fn derive_nt_scalar(input: TokenStream) -> TokenStream {
                 #(
                     let #meta_field_idents: #meta_field_tys = {
                         let raw = __s
-                            .get_field(#meta_field_names)
-                            .ok_or_else(|| __rt::missing(#meta_field_names))?;
+                            .get_field(#meta_member_names)
+                            .ok_or_else(|| __rt::missing(#meta_member_names))?;
                         <#meta_field_tys as #krate::nt::TypedNT>::from_pv_field(raw)?
                     };
                 )*
@@ -2338,8 +2444,8 @@ pub fn pva_service(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// `#[derive(NTTable)]` — generate a `TypedNT` impl for a
 /// table-shaped struct. Every field of the annotated struct must
-/// be a `Vec<T>` where `T: TypedNT` (the column type). Field
-/// names become column labels.
+/// be a `Vec<T>` where `T: TypedNT` (the column type), or it does
+/// not compile. Field names become column labels as they are.
 ///
 /// Wire shape:
 /// ```text
@@ -2356,7 +2462,7 @@ pub fn pva_service(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// }
 /// ```
 ///
-/// ```ignore
+/// ```
 /// use epics_pva_rs::nt::derive::NTTable;
 ///
 /// #[derive(NTTable)]
@@ -2364,6 +2470,17 @@ pub fn pva_service(_attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     timestamp: Vec<f64>,
 ///     position:  Vec<f64>,
 ///     intensity: Vec<f64>,
+/// }
+/// ```
+///
+/// `alarm` and `timeStamp` are not columns and cannot be given:
+///
+/// ```compile_fail,E0277
+/// # use epics_pva_rs::nt::{Alarm, derive::NTTable};
+/// #[derive(NTTable)]
+/// struct ScanResult {
+///     position: Vec<f64>,
+///     alarm: Alarm,
 /// }
 /// ```
 #[proc_macro_derive(NTTable)]
@@ -2428,8 +2545,7 @@ pub fn derive_nt_table(input: TokenStream) -> TokenStream {
                 let mut __value_fields: ::std::vec::Vec<(::std::string::String, __rt::FieldDesc)> =
                     ::std::vec::Vec::new();
                 #(
-                    let __inner = <#col_tys as #krate::nt::TypedNT>::descriptor();
-                    let __slot = match __inner {
+                    let __slot = match __rt::column_descriptor::<#col_tys>() {
                         __rt::FieldDesc::Structure { fields, .. } => {
                             fields.into_iter()
                                 .find(|(n, _)| n == "value")
@@ -2542,4 +2658,92 @@ pub fn derive_nt_table(input: TokenStream) -> TokenStream {
 #[ctor::ctor(unsafe)]
 fn loopback_env() {
     unsafe { own_process::install_loopback_env() }
+}
+
+#[cfg(test)]
+mod nt_scalar_tests {
+    use super::NtScalarFields;
+    use syn::parse_quote;
+
+    fn members(input: syn::DeriveInput) -> Result<Vec<String>, String> {
+        NtScalarFields::parse(&input)
+            .map(|f| f.meta.into_iter().map(|m| m.member).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_meta_field_goes_out_as_the_member_it_is_named_after() {
+        let snake = members(parse_quote! {
+            struct S {
+                #[nt(meta)] alarm: A,
+                #[nt(meta)] time_stamp: T,
+                value: f64,
+                #[nt(meta)] display: D,
+                #[nt(meta)] control: C,
+                #[nt(meta)] value_alarm: V,
+            }
+        });
+        let wire = ["alarm", "timeStamp", "display", "control", "valueAlarm"];
+        assert_eq!(snake.unwrap(), wire);
+        let same = members(parse_quote! {
+            struct S { value: f64, #[nt(meta)] timeStamp: T, #[nt(meta)] valueAlarm: V }
+        });
+        assert_eq!(same.unwrap(), ["timeStamp", "valueAlarm"]);
+        let word = members(parse_quote! { struct S { value: f64, #[nt(meta)] timestamp: T } });
+        assert_eq!(word.unwrap(), ["timeStamp"]);
+    }
+
+    #[test]
+    fn another_name_needs_a_rename() {
+        for input in [
+            parse_quote! { struct S { value: f64, #[nt(meta)] stamp: T } },
+            parse_quote! { struct S { value: f64, #[nt(meta)] Alarm: T } },
+            parse_quote! { struct S { value: f64, #[nt(meta)] r#ref: T } },
+        ] {
+            let refused = members(input).unwrap_err();
+            assert!(refused.contains("names no NTScalar member"), "{refused}");
+        }
+        let given = members(parse_quote! {
+            struct S {
+                value: f64,
+                #[nt(meta, rename = "timeStamp")] stamp: T,
+                #[nt(meta)] #[nt(rename = "timestamp")] timestamp: T,
+                #[nt(rename = "_x9", meta)] r#ref: T,
+            }
+        });
+        assert_eq!(given.unwrap(), ["timeStamp", "timestamp", "_x9"]);
+        for bad in ["", "9x", "a-b", "a b", "\u{e9}"] {
+            let refused = members(parse_quote! {
+                struct S { value: f64, #[nt(meta, rename = #bad)] x: T }
+            });
+            assert!(refused.unwrap_err().contains("a member name is"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_is_given_once() {
+        for input in [
+            parse_quote! { struct S { value: f64, #[nt(meta)] timestamp: T, #[nt(meta)] time_stamp: T } },
+            parse_quote! { struct S { value: f64, #[nt(meta)] alarm: T, #[nt(meta, rename = "alarm")] a: T } },
+            parse_quote! { struct S { value: f64, #[nt(meta, rename = "value")] a: T } },
+        ] {
+            let refused = members(input).unwrap_err();
+            assert!(refused.contains("two fields for the member"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_argument_that_does_nothing_is_refused() {
+        for input in [
+            parse_quote! { struct S { #[nt(foo)] value: f64 } },
+            parse_quote! { struct S { #[nt(meta)] value: f64 } },
+            parse_quote! { struct S { #[nt(rename = "v")] value: f64 } },
+            parse_quote! { struct S { value: f64, #[nt(rename = "alarm")] alarm: T } },
+            parse_quote! { struct S { value: f64, #[nt(meta, rename)] alarm: T } },
+            parse_quote! { struct S { value: f64, #[nt(meta, rename = "a")] #[nt(rename = "b")] x: T } },
+            parse_quote! { struct S { value: f64, #[nt] alarm: T } },
+        ] {
+            assert!(members(input).is_err());
+        }
+    }
 }

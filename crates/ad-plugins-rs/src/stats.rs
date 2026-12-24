@@ -12,6 +12,8 @@ use std::sync::Arc;
 use crate::par_util;
 
 use ad_core_rs::color::NDColorMode;
+use ad_core_rs::error::ADResult;
+use ad_core_rs::memory::{try_copy, try_with_capacity, try_zeroed};
 use ad_core_rs::ndarray::{NDArray, NDArrayInfo, NDDataBuffer, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::runtime::{
@@ -136,6 +138,21 @@ pub struct ProfileResult {
     pub centroid_y: Vec<f64>,
     pub cursor_x: Vec<f64>,
     pub cursor_y: Vec<f64>,
+}
+
+impl ProfileResult {
+    fn zeroed(x: usize, y: usize) -> ADResult<Self> {
+        Ok(Self {
+            avg_x: try_zeroed(x)?,
+            avg_y: try_zeroed(y)?,
+            threshold_x: try_zeroed(x)?,
+            threshold_y: try_zeroed(y)?,
+            centroid_x: try_zeroed(x)?,
+            centroid_y: try_zeroed(y)?,
+            cursor_x: try_zeroed(x)?,
+            cursor_y: try_zeroed(y)?,
+        })
+    }
 }
 
 /// Compute min/max/mean/sigma/total from an NDDataBuffer, with min/max positions
@@ -1457,7 +1474,8 @@ fn centroid_from(p: &Projection) -> CentroidResult {
     }
 }
 
-/// Compute histogram of pixel values.
+/// Compute histogram of pixel values; panics on bins the system has no
+/// memory for.
 ///
 /// Returns (histogram, below_count, above_count, entropy), binned as C
 /// `doComputeHistogramT` (NDPluginStats.cpp:42-56):
@@ -1477,6 +1495,7 @@ pub fn compute_histogram(
     hist_max: f64,
 ) -> (Vec<f64>, f64, f64, f64) {
     histogram(data, hist_size, hist_min, hist_max, &KeptTable::default())
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// [`compute_histogram`], through the slot table `kept` keeps.
@@ -1486,11 +1505,12 @@ fn histogram(
     hist_min: f64,
     hist_max: f64,
     kept: &KeptTable,
-) -> (Vec<f64>, f64, f64, f64) {
+) -> ADResult<(Vec<f64>, f64, f64, f64)> {
     let counts = ad_core_rs::with_buffer!(data, |v| histogram_of(
         v, hist_size, hist_min, hist_max, kept
-    ));
-    let histogram: Vec<f64> = counts.bins().iter().map(|&c| c as f64).collect();
+    ))?;
+    let mut histogram = try_with_capacity(hist_size)?;
+    histogram.extend(counts.bins().iter().map(|&c| c as f64));
 
     // Compute entropy matching C++: -sum(count * ln(count)) / nElements
     // Zero-count bins are treated as count=1 (so ln(1)=0, effectively skipped)
@@ -1501,12 +1521,12 @@ fn histogram(
     }
     let entropy = -ent / data.len() as f64;
 
-    (
+    Ok((
         histogram,
         counts.below() as f64,
         counts.above() as f64,
         entropy,
-    )
+    ))
 }
 
 /// Slot counts of one histogram pass, or of several merged: the bins, then
@@ -1516,10 +1536,9 @@ struct HistCounts {
 }
 
 impl HistCounts {
-    fn zeroed(hist_size: usize) -> Self {
-        Self {
-            slots: vec![0; hist_size + 2],
-        }
+    fn zeroed(hist_size: usize) -> ADResult<Self> {
+        let slots = try_zeroed(hist_size + 2)?;
+        Ok(Self { slots })
     }
 
     fn bins(&self) -> &[u64] {
@@ -1693,7 +1712,7 @@ fn histogram_of<T: StatsElem + Sync>(
     hist_min: f64,
     hist_max: f64,
     kept: &KeptTable,
-) -> HistCounts {
+) -> ADResult<HistCounts> {
     let map = SlotMap::new::<T>(hist_size, hist_min, hist_max, kept);
     #[cfg(feature = "parallel")]
     let split = par_util::Split::new(v.len(), 1, PAR_CHUNK);
@@ -1712,15 +1731,19 @@ fn histogram_of<T: StatsElem + Sync>(
             v,
             split,
             || HistCounts::zeroed(hist_size),
-            |acc, chunk| map.count(acc, chunk),
+            |acc, chunk| {
+                if let Ok(acc) = acc {
+                    map.count(acc, chunk);
+                }
+            },
         ))
         .into_iter()
-        .reduce(HistCounts::merge)
+        .reduce(|a, b| Ok(a?.merge(b?)))
         .expect("the caller counts at least one chunk");
     }
-    let mut acc = HistCounts::zeroed(hist_size);
+    let mut acc = HistCounts::zeroed(hist_size)?;
     map.count(&mut acc, v);
-    acc
+    Ok(acc)
 }
 
 /// Compute profile projections for a 2D image.
@@ -1882,7 +1905,7 @@ impl StatsProcessor {
         params: &asyn_rs::port::PortDriverBase,
         written: usize,
         value: f64,
-    ) -> Vec<ParamUpdate> {
+    ) -> ADResult<ParamUpdate> {
         let p = &self.params;
         let read = |reason: usize| {
             if reason == written {
@@ -1896,8 +1919,25 @@ impl StatsProcessor {
         let size = (read(p.hist_size) as i32).max(1);
         let (min, max) = (read(p.hist_min), read(p.hist_max));
         let scale = (max - min) / f64::from(size);
-        let hist_x = (0..size).map(|i| min + f64::from(i) * scale).collect();
-        vec![ParamUpdate::float64_array(p.hist_x_array, hist_x)]
+        let mut hist_x = try_with_capacity(size as usize)?;
+        hist_x.extend((0..size).map(|i| min + f64::from(i) * scale));
+        Ok(ParamUpdate::float64_array(p.hist_x_array, hist_x))
+    }
+}
+
+/// The write that posts `hist_x`, or fails with no memory for it.
+fn with_hist_x<T: Clone>(
+    hist_x: ADResult<ParamUpdate>,
+    function: &str,
+    verdict: ad_core_rs::plugin::runtime::WriteVerdict<T>,
+) -> ad_core_rs::plugin::runtime::WriteOutcome<T> {
+    use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
+    match hist_x {
+        Ok(hist_x) => WriteOutcome::from(verdict).set_updates(vec![hist_x]),
+        Err(e) => WriteOutcome::from(WriteVerdict::Refuse {
+            keep: verdict.kept(),
+            message: format!("NDPluginStats::{function}: {e}"),
+        }),
     }
 }
 
@@ -1942,7 +1982,7 @@ impl NDPluginProcess for StatsProcessor {
         };
         if reason == self.params.hist_size {
             let hist_x = self.hist_x(params, reason, f64::from(verdict.kept()));
-            return ad_core_rs::plugin::runtime::WriteOutcome::from(verdict).set_updates(hist_x);
+            return with_hist_x(hist_x, "writeInt32", verdict);
         }
         verdict.into()
     }
@@ -1958,7 +1998,7 @@ impl NDPluginProcess for StatsProcessor {
         let p = &self.params;
         if reason == p.hist_min || reason == p.hist_max {
             let hist_x = self.hist_x(params, reason, verdict.kept());
-            return ad_core_rs::plugin::runtime::WriteOutcome::from(verdict).set_updates(hist_x);
+            return with_hist_x(hist_x, "writeFloat64", verdict);
         }
         verdict.into()
     }
@@ -1996,59 +2036,64 @@ impl NDPluginProcess for StatsProcessor {
         {
             centroid = centroid_from(p);
         }
+        // What the system had no memory for; its waveforms are not posted.
+        let mut refused = Vec::new();
+        let mut profiles_made = false;
         if cfg.do_compute_profiles {
             let profiles = match &projection {
                 // C fills the average and threshold profiles only inside
                 // doComputeCentroidT (NDPluginStats.cpp:207-240), so it posts
                 // them as zeros with ComputeCentroid off; the docs make each
                 // calculation independent, and that C defect is not copied.
-                Some(p) => profiles_from(
+                Some(p) => Ok(profiles_from(
                     p,
                     array.data(),
                     centroid.centroid_x,
                     centroid.centroid_y,
                     cfg.cursor_x,
                     cfg.cursor_y,
-                ),
+                )),
                 // A refused array still posts the profiles C calloc'd at
                 // profileSize (NDPluginStats.cpp:468-479).
-                None => {
-                    let (x, y) = (vec![0.0; size_x], vec![0.0; size_y]);
-                    ProfileResult {
-                        avg_x: x.clone(),
-                        avg_y: y.clone(),
-                        threshold_x: x.clone(),
-                        threshold_y: y.clone(),
-                        centroid_x: x.clone(),
-                        centroid_y: y.clone(),
-                        cursor_x: x,
-                        cursor_y: y,
-                    }
-                }
+                None => ProfileResult::zeroed(size_x, size_y),
             };
-            result.profile_avg_x = profiles.avg_x;
-            result.profile_avg_y = profiles.avg_y;
-            result.profile_threshold_x = profiles.threshold_x;
-            result.profile_threshold_y = profiles.threshold_y;
-            result.profile_centroid_x = profiles.centroid_x;
-            result.profile_centroid_y = profiles.centroid_y;
-            result.profile_cursor_x = profiles.cursor_x;
-            result.profile_cursor_y = profiles.cursor_y;
+            match profiles {
+                Ok(profiles) => {
+                    profiles_made = true;
+                    result.profile_avg_x = profiles.avg_x;
+                    result.profile_avg_y = profiles.avg_y;
+                    result.profile_threshold_x = profiles.threshold_x;
+                    result.profile_threshold_y = profiles.threshold_y;
+                    result.profile_centroid_x = profiles.centroid_x;
+                    result.profile_centroid_y = profiles.centroid_y;
+                    result.profile_cursor_x = profiles.cursor_x;
+                    result.profile_cursor_y = profiles.cursor_y;
+                }
+                Err(e) => refused.push(e),
+            }
         }
 
         // Histogram computation
+        let mut hist_array = None;
         if cfg.do_compute_histogram {
-            let (histogram, below, above, entropy) = histogram(
+            let computed = histogram(
                 array.data(),
                 cfg.hist_size,
                 cfg.hist_min,
                 cfg.hist_max,
                 &self.hist_table,
-            );
-            result.histogram = histogram;
-            result.hist_below = below;
-            result.hist_above = above;
-            result.hist_entropy = entropy;
+            )
+            .and_then(|h| Ok((try_copy(&h.0)?, h)));
+            match computed {
+                Ok((copy, (histogram, below, above, entropy))) => {
+                    hist_array = Some(copy);
+                    result.histogram = histogram;
+                    result.hist_below = below;
+                    result.hist_above = above;
+                    result.hist_entropy = entropy;
+                }
+                Err(e) => refused.push(e),
+            }
         }
 
         // Compute cursor value: pixel at (cursor_x, cursor_y). C clamps the
@@ -2094,7 +2139,7 @@ impl NDPluginProcess for StatsProcessor {
                 ParamUpdate::float64(p.orientation, centroid.orientation),
             ]);
         }
-        if cfg.do_compute_histogram {
+        if hist_array.is_some() {
             updates.extend([
                 ParamUpdate::int32(p.hist_below, result.hist_below as i32),
                 ParamUpdate::int32(p.hist_above, result.hist_above as i32),
@@ -2113,50 +2158,30 @@ impl NDPluginProcess for StatsProcessor {
 
         // Profile waveforms: emit the computed X/Y projections to asyn
         // clients (C++ doCallbacksFloat64Array for each PROFILE_* waveform).
-        if cfg.do_compute_profiles {
-            updates.push(ParamUpdate::float64_array(
-                p.profile_average_x,
-                result.profile_avg_x.clone(),
-            ));
-            updates.push(ParamUpdate::float64_array(
-                p.profile_average_y,
-                result.profile_avg_y.clone(),
-            ));
-            updates.push(ParamUpdate::float64_array(
-                p.profile_threshold_x,
-                result.profile_threshold_x.clone(),
-            ));
-            updates.push(ParamUpdate::float64_array(
-                p.profile_threshold_y,
-                result.profile_threshold_y.clone(),
-            ));
-            updates.push(ParamUpdate::float64_array(
-                p.profile_centroid_x,
-                result.profile_centroid_x.clone(),
-            ));
-            updates.push(ParamUpdate::float64_array(
-                p.profile_centroid_y,
-                result.profile_centroid_y.clone(),
-            ));
-            updates.push(ParamUpdate::float64_array(
-                p.profile_cursor_x,
-                result.profile_cursor_x.clone(),
-            ));
-            updates.push(ParamUpdate::float64_array(
-                p.profile_cursor_y,
-                result.profile_cursor_y.clone(),
-            ));
+        if profiles_made {
+            let posts: ADResult<Vec<_>> = [
+                (p.profile_average_x, &result.profile_avg_x),
+                (p.profile_average_y, &result.profile_avg_y),
+                (p.profile_threshold_x, &result.profile_threshold_x),
+                (p.profile_threshold_y, &result.profile_threshold_y),
+                (p.profile_centroid_x, &result.profile_centroid_x),
+                (p.profile_centroid_y, &result.profile_centroid_y),
+                (p.profile_cursor_x, &result.profile_cursor_x),
+                (p.profile_cursor_y, &result.profile_cursor_y),
+            ]
+            .into_iter()
+            .map(|(reason, v)| Ok(ParamUpdate::float64_array(reason, try_copy(v)?)))
+            .collect();
+            match posts {
+                Ok(posts) => updates.extend(posts),
+                Err(e) => refused.push(e),
+            }
         }
 
         // Histogram waveform: the counts (HIST_ARRAY), after the profiles
         // as C posts it (NDPluginStats.cpp:637). The bin X axis is posted
         // by the HistSize/HistMin/HistMax write (`on_param_change`).
-        if cfg.do_compute_histogram {
-            updates.push(ParamUpdate::float64_array(
-                p.hist_array,
-                result.histogram.clone(),
-            ));
-        }
+        updates.extend(hist_array.map(|h| ParamUpdate::float64_array(p.hist_array, h)));
 
         // C posts the time-series point at address 1 every frame
         // (NDPluginStats.cpp:555-586), whatever ArrayCallbacks says.
@@ -2196,6 +2221,12 @@ impl NDPluginProcess for StatsProcessor {
         // C++ Stats forwards the input array to downstream plugins
         let mut out = ProcessResult::forward(array, updates);
         out.addressed.extend(ts_point.map(|a| (1, a)));
+        out.trace.extend(refused.into_iter().map(|e| {
+            (
+                asyn_rs::trace::TraceMask::ERROR,
+                format!("NDPluginStats::processCallbacks: error, {e}\n"),
+            )
+        }));
         out
     }
 
@@ -3168,7 +3199,7 @@ mod tests {
             ("data type back", &u16s, 4, 10.0, 40.0),
         ] {
             assert_eq!(
-                histogram(data, size, lo, hi, &kept),
+                histogram(data, size, lo, hi, &kept).unwrap(),
                 compute_histogram(data, size, lo, hi),
                 "{what}"
             );
@@ -3574,6 +3605,25 @@ mod tests {
         assert_eq!(array_of(&r, p.profile_cursor_x), Some(row));
         assert_eq!(array_of(&r, p.profile_cursor_y), Some(vec![10.0]));
         assert_eq!(float64_of(&r, p.cursor_val), Some(10.0));
+    }
+
+    /// A frame without data can name any size; no memory holds these.
+    #[test]
+    fn profiles_with_no_memory_are_not_posted() {
+        let proc = registered_proc("_stats_no_memory_");
+        proc.config.lock().do_compute_profiles = true;
+        let dims = [usize::MAX / 16, 1, 0].map(NDDimension::new);
+        let frame = NDArray::with_data(dims.to_vec(), NDDataBuffer::from_vec::<u8>(Vec::new()));
+
+        let r = proc.process_array(&Arc::new(frame), &NDArrayPool::new(0));
+
+        let p = proc.params;
+        assert_eq!(array_of(&r, p.profile_average_x), None);
+        assert_eq!(array_of(&r, p.profile_cursor_y), None);
+        let [(_, line)] = r.trace.as_slice() else {
+            panic!("{:?}", r.trace.len());
+        };
+        assert!(line.contains("no memory for "), "{line}");
     }
 
     /// Every value a frame posts lands on the drvInfo C creates it under

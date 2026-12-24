@@ -70,6 +70,24 @@ pub(crate) fn wait_millis(budget: std::time::Duration) -> u128 {
     budget.as_nanos().div_ceil(1_000_000)
 }
 
+/// `ReadIntervalTimeout`, `ReadTotalTimeoutMultiplier` and
+/// `ReadTotalTimeoutConstant` for a read that ends with the first bytes the
+/// device sends, as C's one-byte `ReadFile` does (drvAsynSerialPortWin32.c:610).
+/// Windows gives that to a longer buffer only for MAXDWORD, MAXDWORD and a
+/// constant above 0 and below MAXDWORD; with any other interval, every reply
+/// shorter than the buffer waits that long after its last byte.
+#[cfg(any(windows, test))]
+pub(crate) fn comm_read_timeouts(timeout: Option<std::time::Duration>) -> [u32; 3] {
+    match timeout {
+        Some(t) if t.is_zero() => [u32::MAX, 0, 0],
+        Some(t) => {
+            let ms = wait_millis(t).min(u128::from(u32::MAX - 1)) as u32;
+            [u32::MAX, u32::MAX, ms]
+        }
+        None => [u32::MAX, u32::MAX, u32::MAX - 1],
+    }
+}
+
 /// An OS error's own text — C's `strerror(errno)` and
 /// `epicsSocketConvertErrnoToString` — without std's ` (os error N)`.
 pub(crate) fn errno_text(e: &std::io::Error) -> String {
@@ -209,6 +227,29 @@ mod tests {
         assert_eq!(wait_millis(Duration::from_millis(1)), 1);
         assert_eq!(wait_millis(Duration::from_micros(1500)), 2);
         assert_eq!(wait_millis(Duration::from_millis(250)), 250);
+    }
+
+    #[test]
+    fn a_serial_read_on_windows_ends_with_the_first_bytes_not_with_the_timeout() {
+        const MAX: u32 = u32::MAX;
+        let waits_for_a_byte = |ms| [MAX, MAX, ms];
+        for (timeout, want) in [
+            (Some(Duration::ZERO), [MAX, 0, 0]),
+            (Some(Duration::from_nanos(1)), waits_for_a_byte(1)),
+            (Some(Duration::from_secs(1)), waits_for_a_byte(1000)),
+            (
+                Some(Duration::from_millis(u64::from(MAX) - 1)),
+                waits_for_a_byte(MAX - 1),
+            ),
+            (
+                Some(Duration::from_millis(u64::from(MAX))),
+                waits_for_a_byte(MAX - 1),
+            ),
+            (Some(Duration::MAX), waits_for_a_byte(MAX - 1)),
+            (None, waits_for_a_byte(MAX - 1)),
+        ] {
+            assert_eq!(comm_read_timeouts(timeout), want, "{timeout:?}");
+        }
     }
 
     /// C-Win32 prints the bare `GetLastError()` number, `"%s read error: %ld"`

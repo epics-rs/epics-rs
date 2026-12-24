@@ -309,7 +309,7 @@ struct Aao;
 impl StreamRecordType for Aao {
     /// C callocs `bptr` first (`devaaoStream.c:329`); here the record's own
     /// init allocates VAL.
-    fn init_record(&self, _record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.out().to_string(),
             read_data: Some(read_data),

@@ -140,7 +140,7 @@ fn write_data(
 struct MbboDirect;
 
 impl StreamRecordType for MbboDirect {
-    fn init_record(&self, record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
+    fn init_record(&self, record: &mut dyn Record, common: &mut CommonFields) {
         let m = mbbo_direct(record);
         // C's `mbboD->mask <<= mbboD->shft` is undefined for a SHFT of 32 or
         // more; 0 is the fully shifted-out mask, as the record's RVAL shift.
@@ -150,6 +150,9 @@ impl StreamRecordType for MbboDirect {
         // Put to VAL overwrites value to 0 if SEVR is INVALID_ALARM
         // Thus first write may send a wrong value.
         common.sevr = AlarmSeverity::NoAlarm;
+    }
+
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.out().to_string(),
             read_data: Some(read_data),

@@ -258,11 +258,9 @@ fn write_data(
 struct Aai;
 
 impl StreamRecordType for Aai {
-    fn init_record(&self, record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
-        // calloc(nelm, dbValueSize(ftvl)), NORD untouched; Rust aborts
-        // where C reports "can't allocate memory for data array"
-        let aai = aai(record);
-        aai.val = aai.ftvl().zeroed(aai.nelm.max(0) as usize);
+    /// C callocs `bptr` first (`devaaiStream.c:301`); here the record's own
+    /// init allocates VAL.
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.inp().to_string(),
             read_data: Some(read_data),

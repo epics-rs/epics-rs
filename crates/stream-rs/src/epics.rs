@@ -337,12 +337,15 @@ impl StreamInitArgs {
 
 /// A record type's `dev*Stream.c`.
 pub trait StreamRecordType: Send + Sync + 'static {
-    /// The dset's `init_record`: C's `initRecord` up to its call of
-    /// `streamInitRecord`, which the caller makes after it, with what it
-    /// returns. A record type's own init (`mask <<= shft`, `sevr = 0`)
-    /// thus runs before `streamInitRecord` prints SEVR, on every
-    /// `init_record`, `streamReload`'s too.
-    fn init_record(&self, record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs;
+    /// What C's `initRecord` changes in the record (`mask <<= shft`,
+    /// `sevr = 0`) before its call of `streamInitRecord`: once, when the
+    /// record is initialized. C's `streamReload` runs it again, which shifts
+    /// MASK out from under the value.
+    fn init_record(&self, _record: &mut dyn Record, _common: &mut CommonFields) {}
+
+    /// What C's `initRecord` passes `streamInitRecord`, on every
+    /// `streamReload` too: it cannot change the record.
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs;
 
     /// Whether the dset's I/O entry writes (`streamWrite`); else it reads.
     fn is_output(&self) -> bool;
@@ -2516,8 +2519,9 @@ impl Stream {
         });
     }
 
-    /// `record->dset->init_record(record)` as `streamReload` calls it: the
-    /// record type's `initRecord`, which reaches `streamInitRecord` again.
+    /// `record->dset->init_record(record)` as `streamReload` calls it, less
+    /// what the record type's `initRecord` changes in the record:
+    /// `streamInitRecord` again.
     ///
     /// C holds no record lock here, so the process callback of the protocol
     /// it aborts runs while the record re-initializes: in practice before
@@ -2532,8 +2536,8 @@ impl Stream {
         let mut pass = self.init_pass();
         let status = db.with_init_hold(name, |hold| {
             let (args, staged) = hold.held(|held| {
-                let args = held.with(|record, common| {
-                    let args = record_type.init_record(record, common);
+                let args = held.with(|_, common| {
+                    let args = record_type.init_args(common);
                     debug!(format!(
                         "streamInitRecord({name}): SEVR={}\n",
                         common.sevr as i32
@@ -2580,9 +2584,9 @@ fn glob(name: &str, pattern: &str) -> bool {
     epics_base_rs::runtime::epics_string::epics_str_glob_match(name.as_bytes(), pattern.as_bytes())
 }
 
-/// `streamReload(recordname)`: run the `init_record` of each stream's
-/// record, all of them for no name or an empty one, which stops its
-/// protocol and reads the protocol file again; `out` is the shell's stdout.
+/// `streamReload(recordname)`: stop the protocol of each stream, all of them
+/// for no name or an empty one, and read its protocol file again; the record
+/// is otherwise left as it is. `out` is the shell's stdout.
 pub fn stream_reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
     let old_stream_error = STREAM_ERROR.swap(1, Ordering::Relaxed);
     // The shell that runs this has a database: C's "No database has been
@@ -2819,7 +2823,10 @@ impl DeviceSupport for StreamDevice {
         let record_type = &self.record_type;
         let (args, staged) = hold.held(|held| {
             let args = held.with(|record, common| {
-                let args = record_type.init_record(record, common);
+                if created {
+                    record_type.init_record(record, common);
+                }
+                let args = record_type.init_args(common);
                 debug!(format!(
                     "streamInitRecord({name}): SEVR={}\n",
                     common.sevr as i32
@@ -3013,7 +3020,7 @@ mod tests {
     struct NoRecordType;
 
     impl StreamRecordType for NoRecordType {
-        fn init_record(&self, _: &mut dyn Record, _: &mut CommonFields) -> StreamInitArgs {
+        fn init_args(&self, _: &CommonFields) -> StreamInitArgs {
             unreachable!("never initialized")
         }
 

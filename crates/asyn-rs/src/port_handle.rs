@@ -5204,12 +5204,15 @@ mod tests {
     /// is an I/O timeout masquerading as a queue timeout.
     #[test]
     fn a_running_request_is_never_aborted_by_its_queue_deadline() {
-        let (handle, reads) = slow_port(Duration::from_millis(200));
+        // The port thread must get the CPU within the deadline, beside the
+        // real-time threads of the tests that run at the same time.
+        let deadline = Duration::from_millis(500);
+        let (handle, reads) = slow_port(deadline + Duration::from_millis(200));
 
         let res = handle
             .submit_blocking(
                 RequestOp::Int32Read,
-                AsynUser::new(0).with_queue_timeout(Duration::from_millis(20)),
+                AsynUser::new(0).with_queue_timeout(deadline),
             )
             .expect("dequeued at once: the deadline never applies");
         assert_eq!(res.int_val, Some(7));

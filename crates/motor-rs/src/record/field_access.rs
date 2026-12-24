@@ -182,7 +182,7 @@ pub(crate) fn motor_put_field(
     // C special() runs only on a database put: a dbLoadRecords field() is a
     // raw struct write, and init_record reconciles what it loaded.
     if !rec.internal.init_invariants_synced {
-        return motor_store_field(rec, name, value);
+        return motor_load_field(rec, name, value);
     }
     check_loadpos(rec, name)?;
     match name {
@@ -195,6 +195,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
+            rec.ask(Drive::Val, v == rec.pos.val);
             if rec.conv.set != 0 && rec.conv.igset == 0 && rec.conv.foff.is_frozen() {
                 rec.pos.val = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -209,6 +210,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
+            rec.ask(Drive::Dval, v == rec.pos.dval);
             if rec.conv.set != 0 && rec.conv.igset == 0 {
                 rec.pos.dval = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -220,6 +222,7 @@ pub(crate) fn motor_put_field(
         }
         "RVAL" => {
             let v = as_long(value, name)?;
+            rec.ask(Drive::Rval, v == rec.pos.rval);
             // Under closed-loop OMSL with a DB-link DOL the collection
             // never reads RVAL (1994): the put stays inert, and is not a
             // SET-mode redefinition either.
@@ -250,13 +253,23 @@ pub(crate) fn motor_put_field(
                     if !v.is_finite() {
                         return Err(refused(name, "offset is not finite"));
                     }
+                    rec.collect_put();
+                    for load in &mut rec.internal.loads {
+                        load.off = v;
+                        if v != rec.pos.off {
+                            load.dol = None;
+                        }
+                    }
                     rec.pos.off = v;
                     // Recalculate user coords from dial
                     rec.pos.val = coordinate::dial_to_user(rec.pos.dval, rec.conv.dir, rec.pos.off);
                     rec.pos.rbv = coordinate::dial_to_user(rec.pos.drbv, rec.conv.dir, rec.pos.off);
                     // C: also update LVAL so offset change doesn't trigger false retarget
-                    rec.internal.lval =
-                        coordinate::dial_to_user(rec.internal.ldvl, rec.conv.dir, rec.pos.off);
+                    rec.internal.set_lval(coordinate::dial_to_user(
+                        rec.internal.ldvl,
+                        rec.conv.dir,
+                        rec.pos.off,
+                    ));
                     // C special OFF (2786-2793).
                     rec.mark(m::VAL | m::RBV);
                     rec.set_userlimits();
@@ -270,6 +283,7 @@ pub(crate) fn motor_put_field(
             match value {
                 EpicsValue::Short(v) => {
                     let dir = MotorDir(v);
+                    rec.collect_put();
                     // C: branch on FOFF
                     if rec.conv.foff.is_frozen() {
                         // FOFF=Frozen: recalculate VAL from DVAL
@@ -287,6 +301,7 @@ pub(crate) fn motor_put_field(
                             return Err(refused(name, "offset is not finite"));
                         };
                         rec.pos.off = off;
+                        rec.reframe_loads(dir, None);
                         rec.mark(m::OFF);
                     }
                     rec.conv.dir = dir;
@@ -596,7 +611,6 @@ pub(crate) fn motor_put_field(
                     rec.mark(m::DLLM);
                 }
                 rec.mark(m::HLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -627,7 +641,6 @@ pub(crate) fn motor_put_field(
                     rec.mark(m::DHLM);
                 }
                 rec.mark(m::LLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -639,7 +652,6 @@ pub(crate) fn motor_put_field(
                 // dbLoadRecords field() is a raw write.
                 rec.set_dial_limit(true);
                 rec.mark(m::DHLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -650,7 +662,6 @@ pub(crate) fn motor_put_field(
                 // C special() runs set_dial_lowlimit (2811).
                 rec.set_dial_limit(false);
                 rec.mark(m::DLLM);
-                detect_inverted_limits(&mut rec.limits, rec.pos.dval);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -878,28 +889,42 @@ pub(crate) fn motor_put_field(
     }
 }
 
-/// A raw field write: the whole put at load, and the put of every field
-/// with no special() case at runtime.
+/// C's `dbPutString`, a `field()` of the load and autosave's restore in both
+/// passes: the raw write, with no special() after init either.
+pub(super) fn motor_load_field(
+    rec: &mut MotorRecord,
+    name: &str,
+    value: EpicsValue,
+) -> CaResult<()> {
+    motor_store_field(rec, name, value)?;
+    match name {
+        "VAL" => rec.internal.asked = Some(Drive::Val),
+        "DVAL" => rec.internal.asked = Some(Drive::Dval),
+        "RVAL" => rec.internal.asked = Some(Drive::Rval),
+        _ => {}
+    }
+    // was_position_restored reads the source, and the init readback drops it
+    // before any pass.
+    if !rec.internal.init_invariants_synced {
+        rec.last_write = match name {
+            "VAL" => Some(CommandSource::Val),
+            "DVAL" => Some(CommandSource::Dval),
+            "RVAL" => Some(CommandSource::Rval),
+            "RLV" => Some(CommandSource::Rlv),
+            _ => rec.last_write,
+        };
+    }
+    Ok(())
+}
+
+/// A raw field write: the whole of a load, and the put of every field with
+/// no special() case at runtime.
 fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> CaResult<()> {
     match name {
-        // A position write keeps its source: was_position_restored reads
-        // it, and the init readback drops it before any pass.
-        "VAL" => as_f64(value, name).map(|v| {
-            rec.pos.val = v;
-            rec.last_write = Some(CommandSource::Val);
-        }),
-        "DVAL" => as_f64(value, name).map(|v| {
-            rec.pos.dval = v;
-            rec.last_write = Some(CommandSource::Dval);
-        }),
-        "RVAL" => as_long(value, name).map(|v| {
-            rec.pos.rval = v;
-            rec.last_write = Some(CommandSource::Rval);
-        }),
-        "RLV" => as_f64(value, name).map(|v| {
-            rec.pos.rlv = v;
-            rec.last_write = Some(CommandSource::Rlv);
-        }),
+        "VAL" => as_f64(value, name).map(|v| rec.pos.val = v),
+        "DVAL" => as_f64(value, name).map(|v| rec.pos.dval = v),
+        "RVAL" => as_long(value, name).map(|v| rec.pos.rval = v),
+        "RLV" => as_f64(value, name).map(|v| rec.pos.rlv = v),
         "OFF" => as_f64(value, name).map(|v| rec.pos.off = v),
         "DIR" => as_i16(value, name).map(|v| rec.conv.dir = MotorDir(v)),
         "FOF" => as_i16(value, name).map(|v| rec.conv.fof = v),
@@ -1307,7 +1332,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         },
         "LVAL" => match value {
             EpicsValue::Double(v) => {
-                rec.internal.lval = v;
+                rec.internal.set_lval(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),
@@ -1850,24 +1875,6 @@ pub(crate) fn motor_sync_limits_at_init(rec: &mut MotorRecord) {
                 rec.mark(m::RHLM);
             }
         }
-    }
-}
-
-/// Re-evaluate LVIO after a soft-limit put.
-/// C: `270347df` (PR #108) — an inverted high/low pair (LLM > HLM or
-/// DLLM > DHLM) sets LVIO immediately, without waiting for the next poll.
-/// When the pair is valid again, LVIO is recomputed from the current DVAL
-/// so a corrected limit clears the latched violation even on an idle axis
-/// that is not being polled.
-fn detect_inverted_limits(limits: &mut LimitFields, dval: f64) {
-    if limits.dllm > limits.dhlm || limits.llm > limits.hlm {
-        limits.lvio = 1;
-    } else {
-        limits.lvio = i16::from(coordinate::check_soft_limits(
-            dval,
-            limits.dhlm,
-            limits.dllm,
-        ));
     }
 }
 

@@ -271,6 +271,17 @@ impl DeviceTable {
         Ok(())
     }
 
+    /// [`PortDriverBase::check_device_enabled`] off the actor.
+    pub(crate) fn check_device_enabled(&self, addr: i32) -> AsynResult<()> {
+        let disabled = dp_common_key(self.multi_device, addr).is_some_and(|addr| {
+            (self.devices.lock().get(&addr)).is_some_and(|device| !device.enabled())
+        });
+        if disabled {
+            return Err(device_disabled(&self.port_name, addr));
+        }
+        Ok(())
+    }
+
     /// C `shutdownPort` (asynManager.c:2253-2310), the one way a port becomes
     /// defunct: under the `devices` lock, refuse a port that is not
     /// destructible, clear `enabled` on the port and on every device, set
@@ -563,6 +574,14 @@ impl QueueGate {
 
     pub(crate) fn check(&self, connect: ConnectCheck) -> Result<(), QueueRefusal<'_>> {
         gate_check(&self.port_name, &self.enabled, &self.connected, connect)
+    }
+}
+
+fn device_disabled(port_name: &str, addr: i32) -> AsynError {
+    AsynError::Status {
+        status: AsynStatus::Disabled,
+        // C's double space is verbatim (asynManager.c:1566).
+        message: format!("port {port_name}  or device {addr} not enabled"),
     }
 }
 
@@ -1867,11 +1886,7 @@ impl PortDriverBase {
     /// so there is nothing device-level left to refuse.
     pub fn check_device_enabled(&self, addr: i32) -> AsynResult<()> {
         if self.device(addr, DeviceState::enabled) == Some(false) {
-            return Err(AsynError::Status {
-                status: AsynStatus::Disabled,
-                // C's double space is verbatim (asynManager.c:1566).
-                message: format!("port {}  or device {} not enabled", self.port_name, addr),
-            });
+            return Err(device_disabled(&self.port_name, addr));
         }
         Ok(())
     }

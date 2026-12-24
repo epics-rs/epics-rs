@@ -107,6 +107,9 @@ impl RegressionIoc {
             })
             .poll_interval(Duration::from_millis(50))
             .build_axis();
+        let reporter = axis
+            .status_reporter(&sim)
+            .expect("the axis was built on sim");
         // Registered before the IOC exists, so no interruptAccept gate yet.
         motor_rs::devices::register_controller_port(
             &asyn_rs::registry::open_owner(),
@@ -116,7 +119,7 @@ impl RegressionIoc {
         )?;
         motor_rs::devices::register_axis(axis)?;
         tokio::spawn(poll_loop.start());
-        SimMotor::start_task(&sim, &poll_cmd_tx);
+        SimMotor::start_task(reporter);
         let (motor_type, motor_record_factory) = motor_rs::motor_record_factory();
 
         // dbCa, which every C IOC links, and pvxs's `lsetPVX`.

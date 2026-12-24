@@ -742,6 +742,11 @@ pub(crate) struct ActorMessage {
     /// on ([`Reply::Nobody`]) has none and always runs.
     pub cancel: Option<CancelToken>,
     pub reply: Reply,
+    /// Refused where C passes a request over: while its port is disabled or
+    /// down, or its device disabled ([`PortHandle::submit_blocking_or_refuse`]).
+    ///
+    /// [`PortHandle::submit_blocking_or_refuse`]: super::port_handle::PortHandle::submit_blocking_or_refuse
+    never_parked: bool,
     pub seq: u64,
     pub priority: QueuePriority,
     /// Where the message sorts ahead of `seq`. Set only by
@@ -781,6 +786,19 @@ impl ActorMessage {
         )
     }
 
+    /// [`Self::new`] for a waiter the queue must not hold for an enable.
+    pub(crate) fn never_parked(
+        op: RequestOp,
+        user: AsynUser,
+        cancel: CancelToken,
+        reply: oneshot::Sender<AsynResult<RequestResult>>,
+    ) -> Self {
+        Self {
+            never_parked: true,
+            ..Self::new(op, user, cancel, reply)
+        }
+    }
+
     /// A request whose waiter runs it with the actor lent ([`Lend`]).
     pub(crate) fn lending(
         op: RequestOp,
@@ -817,6 +835,7 @@ impl ActorMessage {
             user,
             cancel,
             reply,
+            never_parked: false,
             seq: next_seq(),
             priority,
             rank: Rank::Arrival,
@@ -837,6 +856,7 @@ impl ActorMessage {
             user,
             cancel: Some(cell.token().clone()),
             reply: Reply::Cell,
+            never_parked: false,
             seq,
             priority: request.priority,
             rank: Rank::Arrival,
@@ -865,6 +885,16 @@ impl ActorMessage {
         }
     }
 
+    /// What becomes of the request where C `portThread` passes it over, for
+    /// `e`.
+    fn passed_over(&self, e: AsynError) -> Settle {
+        if self.never_parked {
+            Settle::Refuse(e.into_queue_refusal())
+        } else {
+            Settle::Park
+        }
+    }
+
     /// The device-not-connected exit, which C sends to the request's
     /// `timeoutUser` (asynManager.c:877-888).
     fn time_out(self, port: String) {
@@ -877,11 +907,12 @@ impl ActorMessage {
     }
 
     /// C `timeoutUser != 0` (asynManager.c:886): a waiter's reply channel
-    /// always is one, and a request nobody waits on has none.
+    /// is one, except for a request that is never parked: it runs on a
+    /// disconnected device, as a request nobody waits on does.
     fn timeout_user(&self) -> bool {
         match &self.op {
             RequestOp::Cell(cell) => cell.timeout_user(),
-            _ if matches!(self.reply, Reply::Nobody) => false,
+            _ if self.never_parked || matches!(self.reply, Reply::Nobody) => false,
             RequestOp::WithDriverAfterQueue(_) => true,
             _ => true,
         }
@@ -2894,8 +2925,8 @@ impl PortActor {
         } else {
             connect
         };
-        if base.check_gate(connect).is_err() {
-            return Scan::Settle(Settle::Park);
+        if let Err(e) = base.check_gate(connect) {
+            return Scan::Settle(msg.passed_over(e.into()));
         }
         if let Err(e) = base.check_queue(msg.user.addr, connect) {
             return Scan::Settle(Settle::Refuse(e));
@@ -2909,8 +2940,8 @@ impl PortActor {
         // the queue: it runs when the device is re-enabled, and its queue
         // timer still expires under it if it never is.
         let addr = msg.user.addr;
-        if base.check_device_enabled(addr).is_err() {
-            return Scan::Settle(Settle::Park);
+        if let Err(e) = base.check_device_enabled(addr) {
+            return Scan::Settle(msg.passed_over(e));
         }
         if self.device_attempt_due(addr) {
             return Scan::Connect(Attempt::Device {
@@ -5258,6 +5289,7 @@ mod tests {
                 user: AsynUser::new(0),
                 cancel: Some(CancelToken::new()),
                 reply: Reply::Result(reply),
+                never_parked: false,
                 seq,
                 priority: QueuePriority::Medium,
                 rank: Rank::Band(QueuePriority::Medium),
@@ -5526,6 +5558,7 @@ mod tests {
                 user: AsynUser::new(0),
                 cancel: Some(CancelToken::new()),
                 reply: Reply::Result(reply),
+                never_parked: false,
                 seq,
                 priority,
                 rank: Rank::Band(priority),

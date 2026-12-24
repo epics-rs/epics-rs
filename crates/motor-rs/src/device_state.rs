@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::controller_port::WriteValue;
+use crate::flags::MotorCommand;
 use crate::trace::MotorTrace;
 
 /// Stamped motor status with sequence number for change detection.
@@ -43,7 +44,7 @@ pub struct DelayRequest {
 /// Atomic bundle of actions from Record → DeviceSupport.
 #[derive(Debug, Default)]
 pub struct DeviceActions {
-    pub commands: Vec<crate::flags::MotorCommand>,
+    pub commands: Vec<MotorCommand>,
     /// Poll now and post even an unchanged status, for
     /// [`ProcessEffects::request_poll`](crate::flags::ProcessEffects).
     pub force_poll: bool,
@@ -98,6 +99,9 @@ pub struct MotorDeviceState {
     ///
     /// [`Model1Motor::poll_in_motion`]: asyn_rs::interfaces::motor::Model1Motor::poll_in_motion
     pub(crate) driver_cdir: Option<bool>,
+    /// What the port's queue refused of the record's last commands
+    /// ([`Self::take_refused`]).
+    refused: Vec<MotorCommand>,
 
     // Record → DeviceSupport
     pub pending_actions: Option<DeviceActions>,
@@ -125,8 +129,6 @@ pub struct Callbacks {
     move_request_pending: u32,
     /// devMotorAsyn's `dbScanLockOK`, here its database's `finishDevSup` gate.
     accepting: bool,
-    /// `pmr->stat == COMM_ALARM` as the record's last pass committed it.
-    comm_alarm: bool,
     dset: MotorDset,
     /// The record's database, which [`call_back`] locks it in.
     db: Option<RecordDb>,
@@ -346,11 +348,7 @@ pub(crate) fn start_settle_delay(
 /// C `asynCallback`'s tail for a finished move-class command
 /// (devMotorAsyn.c:717-729). motordevCom has none: only the driver's
 /// `motor_callback` processes its record (motordevCom.cc:534-556).
-pub(crate) fn async_callback(
-    state: &SharedDeviceState,
-    record: &str,
-    command: &crate::flags::MotorCommand,
-) {
+pub(crate) fn async_callback(state: &SharedDeviceState, record: &str, command: &MotorCommand) {
     if state
         .lock()
         .map_or(true, |ds| ds.callbacks.dset.is_drvset())
@@ -360,6 +358,19 @@ pub(crate) fn async_callback(
     call_back(state, record, MotorDeviceState::move_done, |ds| {
         ds.move_done_before_init(command)
     });
+}
+
+/// The port's queue refused `commands` of `record`
+/// ([`MotorDeviceState::commands_refused`]).
+fn refused_callback(state: &SharedDeviceState, record: &str, commands: &[MotorCommand]) {
+    let moves = commands.iter().filter(|c| c.is_move()).count() as u32;
+    let commands = commands.to_vec();
+    call_back(
+        state,
+        record,
+        move |ds| ds.commands_refused(commands, moves),
+        |ds| ds.move_ended(moves),
+    );
 }
 
 impl MotorDeviceState {
@@ -404,19 +415,49 @@ impl MotorDeviceState {
     /// `async_callback`): the last move to finish processes the record
     /// with the last status posted.
     pub fn move_done(&mut self) -> IoIntrAction {
-        let callbacks = &mut self.callbacks;
-        callbacks.move_request_pending = callbacks.move_request_pending.saturating_sub(1);
-        if callbacks.move_request_pending > 0 {
+        self.refused.clear();
+        self.end_moves(1)
+    }
+
+    /// Commands the port's queue refused, `moves` of them move-class: the
+    /// pass that ends a move, with what the record is to end unmoved.
+    pub(crate) fn commands_refused(
+        &mut self,
+        commands: Vec<MotorCommand>,
+        moves: u32,
+    ) -> IoIntrAction {
+        if !commands.iter().any(MotorCommand::is_awaited) {
+            return IoIntrAction::Skip;
+        }
+        self.refused.extend(commands);
+        self.end_moves(moves)
+    }
+
+    /// Which of the record's commands were refused, for its pass on the
+    /// status that ends them. `None` with a move still pending: what becomes
+    /// of that one decides.
+    pub(crate) fn take_refused(&mut self) -> Option<Vec<MotorCommand>> {
+        (self.callbacks.move_request_pending == 0).then(|| std::mem::take(&mut self.refused))
+    }
+
+    fn end_moves(&mut self, moves: u32) -> IoIntrAction {
+        self.move_ended(moves);
+        if self.callbacks.move_request_pending > 0 {
             return IoIntrAction::Skip;
         }
         self.latest_status = Some(self.stamp(self.callbacks.status.clone()));
         IoIntrAction::Process
     }
 
+    fn move_ended(&mut self, moves: u32) {
+        let pending = &mut self.callbacks.move_request_pending;
+        *pending = pending.saturating_sub(moves);
+    }
+
     /// `asynCallback` before `dbScanLockOK` (devMotorAsyn.c:728-729): a
     /// SET_POSITION clears the pending count.
-    pub fn move_done_before_init(&mut self, command: &crate::flags::MotorCommand) {
-        if matches!(command, crate::flags::MotorCommand::SetPosition { .. }) {
+    pub fn move_done_before_init(&mut self, command: &MotorCommand) {
+        if matches!(command, MotorCommand::SetPosition { .. }) {
             self.callbacks.move_request_pending = 0;
         }
     }
@@ -441,27 +482,16 @@ impl MotorDeviceState {
         self.callbacks.accepting
     }
 
-    /// The record's `stat` as its passes before this batch committed it;
-    /// COMM_ALARM or not is all `build_trans` reads of it.
-    pub fn set_comm_alarm(&mut self, comm_alarm: bool) {
-        self.callbacks.comm_alarm = comm_alarm;
-    }
-
     /// The C device support the record's callbacks run as.
     pub fn set_dset(&mut self, dset: MotorDset) {
         self.callbacks.dset = dset;
     }
 
     /// Whether `build_trans` refuses a record whose stat is COMM_ALARM
-    /// (devMotorAsyn.c:529-532); motordevCom queues regardless.
+    /// (devMotorAsyn.c:529-532): it queues nothing, so counts no move pending
+    /// either. motordevCom queues regardless.
     pub(crate) fn refuses_in_comm_alarm(&self) -> bool {
         !self.callbacks.dset.is_drvset()
-    }
-
-    /// C `build_trans` refusing a record in COMM_ALARM: it queues nothing,
-    /// so counts no move pending either.
-    pub(crate) fn comm_alarm(&self) -> bool {
-        self.callbacks.comm_alarm && self.refuses_in_comm_alarm()
     }
 
     /// init_record_com's `initSem` and its swap to `motor_init_callback`
@@ -840,7 +870,7 @@ impl AxisSubscribers {
 
     /// `record`'s move-class command finished: its `asynCallback`
     /// (`async_callback`).
-    pub fn move_done(&self, record: RecordId, command: &crate::flags::MotorCommand) {
+    pub fn move_done(&self, record: RecordId, command: &MotorCommand) {
         let Some((state, trace)) = self
             .lock()
             .records
@@ -850,6 +880,18 @@ impl AxisSubscribers {
             return;
         };
         async_callback(&state, trace.record(), command);
+    }
+
+    /// The port's queue refused `commands` of `record`.
+    pub(crate) fn refused(&self, record: RecordId, commands: &[MotorCommand]) {
+        let bound = self
+            .lock()
+            .records
+            .get(record)
+            .map(|bound| (bound.device_state.clone(), bound.trace.clone()));
+        if let Some((state, trace)) = bound {
+            refused_callback(&state, trace.record(), commands);
+        }
     }
 }
 
@@ -999,7 +1041,6 @@ pub(crate) mod passes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::MotorCommand;
 
     fn seq_of(state: &SharedDeviceState) -> Option<u64> {
         state.lock().unwrap().latest_status.as_ref().map(|s| s.seq)
@@ -1185,6 +1226,27 @@ mod tests {
             "nothing pending"
         );
         assert_eq!(read(&mut ds), Some(6.0));
+    }
+
+    /// A status older than the last move says nothing about it.
+    #[test]
+    fn what_was_refused_is_known_once_no_move_is_pending() {
+        let load = || MotorCommand::SetPosition { position: 1.0 };
+        let state = accepting();
+        let mut ds = state.lock().unwrap();
+        ds.move_queued();
+        ds.move_queued();
+        assert_eq!(ds.take_refused(), None);
+        assert_eq!(ds.commands_refused(vec![load()], 1), IoIntrAction::Skip);
+        assert_eq!(ds.take_refused(), None);
+        assert_eq!(ds.commands_refused(vec![load()], 1), IoIntrAction::Process);
+        assert_eq!(ds.take_refused(), Some(vec![load(), load()]));
+
+        ds.move_queued();
+        ds.move_queued();
+        ds.commands_refused(vec![load()], 1);
+        assert_eq!(ds.move_done(), IoIntrAction::Process);
+        assert_eq!(ds.take_refused(), Some(Vec::new()));
     }
 
     // motordevCom: a move processes nothing itself, and every driver

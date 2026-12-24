@@ -510,12 +510,127 @@ pub mod m {
     pub const PUT_URIP: u128 = 1 << 76;
 }
 
+/// A `load_pos` on its way to the controller, and what the record goes back to
+/// when it is refused. A put that shifts the user frame shifts this one too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionLoad {
+    /// What its SetPosition carries.
+    pub position: f64,
+    /// The last target without it.
+    pub dval: f64,
+    /// The target sent last without it.
+    pub(crate) sent: f64,
+    pub off: f64,
+    /// What DOL gave in a closed loop, until an OFF put makes that value ask
+    /// for another place.
+    pub dol: Option<f64>,
+}
+
+/// What ends a motion short of its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The record's own stop (NTM): the axis tries again.
+    WrongWay,
+    /// SPMG Pause: Go sends it on. Where C ends the motion with the stop (its
+    /// `pp`: a leg was to follow, 2523) that holds until the axis rests.
+    Pause,
+    /// STOP, SPMG Stop, a target past a limit, an RDBL that cannot be read.
+    Stop,
+    /// A jog or a home asked for while the axis moves, or a jog let go.
+    Button,
+    LimitSwitch,
+}
+
+/// The last target the axis was sent to, and what became of the motion there.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Sent {
+    pub to: f64,
+    pub phase: Phase,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// On its way, the legs still to come included.
+    Running,
+    /// Over by itself, a jog or a home since then included; a retry may go on
+    /// with it.
+    #[default]
+    Rested,
+    /// Ended short of the target, which waits in `next` if the axis is to go on
+    /// to it.
+    GivenUp,
+    /// Given up for good: VAL, DVAL and RVAL take the place where the axis comes
+    /// to rest.
+    Owed,
+    /// Given up for good, and VAL stays: a closed loop keeps DOL's value, for
+    /// another VAL would let DOL drive the axis again, and a STOP of an axis at
+    /// rest moves no VAL.
+    Dropped,
+}
+
+impl Sent {
+    pub(crate) fn running(to: f64) -> Self {
+        Self {
+            to,
+            phase: Phase::Running,
+        }
+    }
+
+    pub(crate) fn rested(to: f64) -> Self {
+        Self {
+            to,
+            phase: Phase::Rested,
+        }
+    }
+
+    /// Given up for good, and nothing went to another target since.
+    pub(crate) fn is_over(&self) -> bool {
+        matches!(self.phase, Phase::Dropped | Phase::Owed)
+    }
+
+    pub(crate) fn rest(&mut self) {
+        if self.phase == Phase::Running {
+            self.phase = Phase::Rested;
+        }
+    }
+
+    /// Nothing is to go on to it, and nothing owes a readback.
+    pub(crate) fn leave(&mut self) {
+        self.phase = Phase::Rested;
+    }
+}
+
+/// What gives a target. The relative fields count from the target put last and
+/// become [`Drive::Val`]. A closed loop reads VAL and RVAL puts no more: `Dol`
+/// is the VAL its source gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drive {
+    Val,
+    Dval,
+    Rval,
+    Dol,
+}
+
 /// Internal bookkeeping fields (not directly exposed as PVs).
 #[derive(Debug, Clone, Default)]
 pub struct InternalFields {
     pub lval: f64,
     pub ldvl: f64,
     pub lrvl: i32,
+    /// What C's `currpos`, "where we are" (2268), is made of; only
+    /// `MotorRecord::place` says where that is. C takes LDVL, which a target
+    /// too close to go to becomes too, unchecked by the limits.
+    pub(crate) sent: Sent,
+    /// The drive field put last, as long as its target waits for do_work to
+    /// serve it. C infers it from the fields that differ from their lasts, so
+    /// a second put loses to the first.
+    pub(crate) asked: Option<Drive>,
+    /// The target the limits admitted last while a motion kept it waiting:
+    /// what a put refused after it goes back to once that motion is given up.
+    pub(crate) next: Option<f64>,
+    /// A command that can set the axis going went out, and MOVN does not know of
+    /// it yet.
+    pub(crate) in_flight: bool,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until
@@ -526,9 +641,24 @@ pub struct InternalFields {
     /// by the cycle ([`m`] has the bits). A loaded word keeps all 32 bits.
     pub mmap: u32,
     pub nmap: u32,
-    /// The last pass committed STAT = COMM_ALARM: what C `build_trans`
-    /// reads during the next pass's `do_work`, ahead of its `alarm_sub`.
+    /// The record's STAT is COMM_ALARM, as the last pass committed it and as
+    /// a put finds it: what C `build_trans` reads in `do_work`, ahead of
+    /// `alarm_sub`, and in `special()`. Not that of a refusal, which
+    /// says nothing about the controller: the next command must reach the
+    /// port to find it enabled.
     pub comm_alarm: bool,
+    /// The commands the last pass learned the port's queue refused, its own or
+    /// an earlier pass's.
+    pub refused: Vec<MotorCommand>,
+    /// COMM_ALARM for a refused command that acts on the axis, from its pass up
+    /// to a later one the queue takes or the end of a motion.
+    pub refusal_stands: bool,
+    /// The `load_pos` sent and not yet answered, oldest first.
+    pub loads: Vec<PositionLoad>,
+    /// The value DOL gave for a load the port refused: no new target as long as
+    /// DOL gives it, LVAL is the target the refusal went back to, and no put
+    /// asks for DOL's value.
+    pub dol_refused: Option<f64>,
     /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.
@@ -593,11 +723,23 @@ pub struct InternalFields {
     /// C 1345 gate off it — a GET_INFO acknowledgement is not a motion
     /// completion — and `after_outputs` consumes it.
     pub stup_ack: bool,
-    /// Outcome of this cycle's closed-loop DOL read (C motorRecord.cc
-    /// 1999-2005): `Some(true)` — the dbGetLink failed, VAL is
-    /// undefined (C `udf = TRUE; return(ERROR)`); `Some(false)` — the
-    /// read succeeded (C `udf = FALSE`). Latched by
-    /// `set_resolved_input_links`, consumed by `before_outputs`, which
-    /// owns the framework `CommonFields.udf` handoff.
+    /// The UDF do_work's closed-loop DOL read leaves (1999-2005), which
+    /// `before_outputs` hands to the framework.
     pub dol_udf: Option<bool>,
+}
+
+impl InternalFields {
+    /// No drive field is new to do_work.
+    pub(crate) fn served(&mut self) {
+        self.asked = None;
+        self.next = None;
+    }
+
+    /// LVAL's one writer: beside another target a refused DOL value is new.
+    pub(crate) fn set_lval(&mut self, lval: f64) {
+        if self.lval != lval {
+            self.dol_refused = None;
+        }
+        self.lval = lval;
+    }
 }

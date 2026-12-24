@@ -31,6 +31,15 @@ bitflags! {
     }
 }
 
+impl MipFlags {
+    /// The parts of a motion to VAL.
+    pub(crate) const TARGETED: Self = Self::MOVE
+        .union(Self::MOVE_BL)
+        .union(Self::RETRY)
+        .union(Self::JOG_BL1)
+        .union(Self::JOG_BL2);
+}
+
 bitflags! {
     /// Motor status flags (MSTA field).
     /// Bit positions match C motorRecord msta_field for wire compatibility.
@@ -500,6 +509,22 @@ impl MotorCommand {
         )
     }
 
+    /// A move that begins a motion of the record's; a new jog speed does not.
+    pub(crate) fn starts_motion(&self) -> bool {
+        self.is_move() && !matches!(self, Self::JogVelocity { .. })
+    }
+
+    /// A command whose answer the record waits for. A put that `special()`
+    /// answers waits for none.
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.acts_on_axis() || matches!(self, Self::Poll)
+    }
+
+    /// A command whose refusal leaves the axis other than it was told to be.
+    pub(crate) fn acts_on_axis(&self) -> bool {
+        self.is_move() || matches!(self, Self::Stop { .. })
+    }
+
     /// Whether this command closes its C transaction: every INIT_MSG ..
     /// SEND_MSG in motorRecord.cc, and each of motordevCom.cc's init
     /// transactions (:326-376), carries one such command, after the speed
@@ -694,13 +719,13 @@ impl MotorCommand {
 }
 
 /// Effects returned by process logic.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessEffects {
     pub commands: Vec<MotorCommand>,
     pub schedule_delay: Option<std::time::Duration>,
     /// A forced poll no C GET_INFO asks for: it prints nothing and posts
-    /// even an unchanged status. A C GET_INFO is a [`MotorCommand::Poll`].
-    /// Only a callback pass that deferred do_work's sections sets it.
+    /// even an unchanged status. The record core sets it nowhere: a C GET_INFO
+    /// is a [`MotorCommand::Poll`].
     pub request_poll: bool,
     /// The pass leaves through C `goto process_exit` (motorRecord.cc:1379,
     /// 1425, 1454), past do_work and the RLNK put at 1495.
@@ -710,16 +735,6 @@ pub struct ProcessEffects {
     /// the record core neither sets nor reads this. Retained only so
     /// the public struct shape is unchanged.
     pub suppress_forward_link: bool,
-}
-
-impl ProcessEffects {
-    /// Append the effects of a later step of the same pass.
-    pub(crate) fn absorb(&mut self, later: ProcessEffects) {
-        self.commands.extend(later.commands);
-        self.schedule_delay = later.schedule_delay.or(self.schedule_delay);
-        self.request_poll |= later.request_poll;
-        self.process_exit |= later.process_exit;
-    }
 }
 
 /// Motor record errors.

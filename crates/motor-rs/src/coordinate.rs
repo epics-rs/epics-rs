@@ -58,16 +58,6 @@ pub fn dial_limits_to_user(dhlm: f64, dllm: f64, dir: MotorDir, off: f64) -> (f6
     }
 }
 
-/// Check soft limit violation.
-/// Returns true if target violates limits.
-/// C: limits disabled only when dhlm == dllm == 0.0.
-pub fn check_soft_limits(dval: f64, dhlm: f64, dllm: f64) -> bool {
-    if dhlm == dllm && dllm == 0.0 {
-        return false;
-    }
-    dval > dhlm || dval < dllm
-}
-
 /// Calculate offset from user and dial values: off = user - dir.sign() * dial.
 ///
 /// A C defect not copied: C stores this offset unchecked (motorRecord.cc
@@ -216,14 +206,6 @@ mod tests {
         assert_eq!(hlm, -20.0);
         assert_eq!(llm, -10.0);
         assert!(hlm < llm, "inverted pair must be carried through");
-    }
-
-    #[test]
-    fn test_check_soft_limits() {
-        assert!(check_soft_limits(110.0, 100.0, -100.0));
-        assert!(check_soft_limits(-110.0, 100.0, -100.0));
-        assert!(!check_soft_limits(50.0, 100.0, -100.0));
-        assert!(!check_soft_limits(50.0, 0.0, 0.0)); // disabled
     }
 
     #[test]

@@ -511,7 +511,7 @@ impl CaLink {
     /// `connectionCallback` sets and clears. Whether a value is cached is
     /// [`Self::value`]'s question; an OUT link never caches one.
     ///
-    /// Moved in the circuit's order ([`LinkIntake`]): a record another link's
+    /// Moved in the circuit's order (`LinkIntake`): a record another link's
     /// later event processed finds the connect here when it puts to this one.
     pub fn is_connected(&self) -> bool {
         self.connected.is_set()
@@ -1276,7 +1276,7 @@ impl LinkSet for CaLinkResolver {
 
     /// C `dbCaGetLink` (`dbCa.c:419-506`): copy out of the buffer the CA
     /// monitor keeps fresh, never open and never wait. Here that buffer is
-    /// [`CaLink::value`], refreshed by [`LinkIntake::value`] on every
+    /// [`CaLink::value`], refreshed by `LinkIntake::value` on every
     /// subscription event (the `eventCallback` analogue, `dbCa.c:891`).
     ///
     /// The difference from [`Self::get_value`] is the missing

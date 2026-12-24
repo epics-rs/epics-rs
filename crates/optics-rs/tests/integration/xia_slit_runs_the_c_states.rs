@@ -1397,3 +1397,99 @@ async fn each_move_is_busy_once() {
     quiet().await;
     assert_eq!(posted(), [1.0, 0.0], "back");
 }
+
+/// Positions past the DRVL or DRVH of each of the eight targets: the record
+/// holds its limit, the blades stay. A record's event is posted as disabled
+/// once after each put of a client, so each target gets one first.
+#[epics_base_rs::epics_test]
+async fn a_position_past_the_drive_limits_moves_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| {
+        hsc.set("V-1", |m| {
+            m.outer = 4800;
+            m.origin = 800;
+            m.a = 1600;
+            m.b = 1200;
+        })
+    })
+    .await;
+    v_at(&rig, 1.0, 2.0).await;
+    let from = rig.hsc.seen().len();
+    for (a, b, blades) in [
+        (200, 1600, [-1.0, 2.0, 1.75, 0.5]),
+        (1600, 200, [2.0, -1.0, -1.75, 0.5]),
+        (200, 5000, [-1.0, 10.0, 5.5, 9.0]),
+        (5000, 200, [10.0, -1.0, -5.5, 9.0]),
+        (200, 200, [-1.0, -1.0, 0.0, 0.0]),
+        (5000, 5000, [10.0, 10.0, 0.0, 20.0]),
+    ] {
+        epics_base_rs::stderr_println!("{a} {b}");
+        for (a, b, [low, high, center, gap]) in [(1200, 1600, [1.0, 2.0, 0.5, 3.0]), (a, b, blades)]
+        {
+            rig.hsc.set("H-1", |m| (m.a, m.b) = (a, b));
+            rig.hsc.set("V-1", |m| (m.a, m.b) = (b, a));
+            put_hsc(&rig, "locate", "1").await;
+            settled(
+                &rig,
+                &[("l", low), ("r", high), ("h0", center), ("width", gap)],
+            )
+            .await;
+            settled(
+                &rig,
+                &[("b", low), ("t", high), ("v0", center), ("height", gap)],
+            )
+            .await;
+            quiet().await;
+            assert_eq!(orders(&rig, from), [""; 0]);
+            settled(&rig, &[("h_Busy", 0.0), ("v_Busy", 0.0)]).await;
+            if a == 1200 {
+                for pv in ["l", "r", "h0", "width", "b", "t", "v0", "height"] {
+                    put_hsc(&rig, pv, &v(&rig, pv).to_string()).await;
+                }
+                quiet().await;
+            }
+        }
+    }
+}
+
+/// A blade past its record's DRVL stays when the other one is asked to move,
+/// and goes to the limit when a client asks for that.
+#[epics_base_rs::epics_test]
+async fn a_put_of_the_drive_limit_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.a = 200);
+    put_hsc(&rig, "locate", "1").await;
+    settled(&rig, &[("l", -1.0), ("h0", 1.75)]).await;
+    put_hsc(&rig, "r", "3").await;
+    settled(&rig, &[("rRB", 3.0), ("h0", 2.25), ("h_Busy", 0.0)]).await;
+    put_hsc(&rig, "l", "-1").await;
+    h_at(&rig, -1.0, 3.0).await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 200 2000", "!H-1 M 400 2000"]);
+}
+
+/// The program disables an event only within its own load, which no client's
+/// put can enter. Held by hand: the value put is taken all the same.
+#[epics_base_rs::epics_test]
+async fn a_put_into_a_disabled_event_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for pv in ["l", "r", "h0", "width", "b", "t", "v0", "height"] {
+        let set = |r: &str| rig.db.lock_set_of(format!("T:hsc1:{r}")).unwrap().id;
+        let load = set(&format!("load_{pv}"));
+        assert_eq!([set(pv), set(&format!("{pv}_event"))], [load; 2]);
+    }
+    put_hsc(&rig, "l", "1.5").await;
+    h_at(&rig, 1.5, 2.0).await;
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "l_event.DISA", "1").await;
+    put_hsc(&rig, "l", "1").await;
+    h_at(&rig, 1.0, 2.0).await;
+}

@@ -650,7 +650,7 @@ string  hsc_response;
     VAR##_set = VAR##_ask = VAR;        \
 }
 /* The last put wins. A put of the value that its record holds posts the
-** event alone. */
+** event alone; so does our own load, once, as it disables the event. */
 #define TAKE(VAR)                                       \
 {                                                       \
     if (efTestAndClear(VAR##_event_mon))                \
@@ -661,7 +661,8 @@ string  hsc_response;
             VAR##_ask = VAR;                            \
             ++count;                                    \
         }                                               \
-        if (!count && VAR##_ask == VAR##_set)           \
+        if (!count && VAR##_ask == VAR##_set            \
+        &&  pvStatus(VAR##_event) != pvStatDISABLE)     \
         {                                               \
             pvGet(VAR,SYNC);                            \
             VAR##_ask = VAR;                            \

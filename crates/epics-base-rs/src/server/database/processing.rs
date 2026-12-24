@@ -2828,7 +2828,7 @@ impl PvDatabase {
         let value = match at.put.field().slot() {
             Some(slot) => instance.record.get_slot_f64(slot).map(Ok),
             None => self
-                .read_field_through_link(&instance, field, at.put.field())
+                .read_field_through_link(&instance, field, at)
                 .map(|value| value.into_double()),
         };
         let alarm = inherits.then(|| LinkAlarm::committed(&instance.common));
@@ -14899,14 +14899,11 @@ impl DbGetField {
         dbr: DbFieldType,
         value: EpicsValue,
     ) -> Option<EpicsValue> {
-        let value = self.at.dbget_source(value);
         if dbr != DbFieldType::Enum {
-            return Some(value);
+            return Some(self.at.dbget_source(value));
         }
-        let long_string = self
-            .at
-            .is_long_string()
-            .then(|| super::char_view::long_string_len(record, &self.name));
+        let long_string = self.at.is_long_string().then(|| value.count() as usize);
+        let value = self.at.dbget_source(value);
         let Some(s) = crate::server::record::cvt_st_e_input(&value, long_string) else {
             return Some(value);
         };

@@ -1627,7 +1627,7 @@ impl PvDatabase {
             value = char_image_after_hold(instance, &target.field);
             render = None;
         } else {
-            value = self.read_field_through_link(&instance, &target.field, at.put.field());
+            value = self.read_field_through_link(&instance, &target.field, at);
             alarm = db_link_alarm(db, at, &instance);
             // A `$` source is a `DBF_CHAR` array, which renders with nothing
             // of the record's; a string renders as itself.
@@ -1680,11 +1680,10 @@ impl PvDatabase {
             .chain
             .as_deref()
             .map(|chain| (chain, instance.log_head()));
-        let addr = at.put.field();
-        let value = if addr.char_view() {
+        let value = if at.put.field().char_view() {
             char_image_after_hold(instance, &target.field)
         } else {
-            self.read_field_through_link(&instance, &target.field, addr)
+            self.read_field_through_link(&instance, &target.field, at)
         };
         let value = match filter {
             Some((chain, head)) => value.map(|v| filter_read(chain, head, v)),
@@ -1702,13 +1701,17 @@ impl PvDatabase {
         &self,
         instance: &crate::server::record::RecordInstance,
         field: &str,
-        addr: crate::server::record::record_instance::FieldAddr,
+        at: &crate::server::record::record_instance::ResolvedTarget,
     ) -> Option<EpicsValue> {
+        let addr = at.put.field();
+        // printf's `cvt_dbaddr` keeps `SPC_DBADDR`: `dbGet` counts its LEN,
+        // and one element of an empty one is `S_db_onlyOne`. A copy in a
+        // filtered link's log is one element.
+        let counts_len =
+            || addr.is_dbaddr() && !at.chain.as_ref().is_some_and(|chain| chain.holds_copy());
         match self.read_field_at(instance, field, addr) {
-            // printf's `cvt_dbaddr` keeps `SPC_DBADDR`: `dbGet` counts its
-            // LEN, and one element of an empty one is `S_db_onlyOne`.
             Some(EpicsValue::CharArray(b))
-                if addr.is_long_string() && !(b.is_empty() && addr.is_dbaddr()) =>
+                if addr.is_long_string() && !(b.is_empty() && counts_len()) =>
             {
                 Some(super::char_view::long_string_field_text(
                     EpicsValue::CharArray(b),
@@ -2122,7 +2125,7 @@ impl PvDatabase {
     /// The elements of a long string's `text` where `dbGet` runs its array
     /// convert on them (`dbAccess.c:982-1021`): it counts `LEN`
     /// (`get_array_info`), and `cvt_dbaddr` allows one. `None` where one
-    /// element converts as a scalar.
+    /// element converts as a scalar, as the copy in a filtered link's log is.
     fn long_string_elements(
         &self,
         held: Option<&crate::server::database::SetGuard>,
@@ -2131,7 +2134,9 @@ impl PvDatabase {
         text: &PvString,
     ) -> Option<EpicsValue> {
         let at = self.long_string_addr(link)?;
-        if n_request == 1 && !at.put.field().is_dbaddr() {
+        if (n_request == 1 && !at.put.field().is_dbaddr())
+            || at.chain.as_ref().is_some_and(|chain| chain.holds_copy())
+        {
             return None;
         }
         let source = match held {

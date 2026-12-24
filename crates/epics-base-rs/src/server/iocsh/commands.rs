@@ -2754,6 +2754,10 @@ fn cmd_dbtgf() -> CommandDef {
             let inst = addr.rec.read();
             let (class, native) = addr.types(snap.as_ref().map(|s| &s.value));
             let at = FieldAddr::resolve_in(&addr.rec, &addr.field);
+            let long_string = snap
+                .as_ref()
+                .filter(|_| at.is_long_string())
+                .map(|snap| snap.value.count() as usize);
             let snap = snap.map(|mut snap| {
                 snap.value = at.dbget_source(snap.value);
                 snap
@@ -2805,9 +2809,6 @@ fn cmd_dbtgf() -> CommandDef {
                 }
                 return Ok(CommandOutcome::Continue);
             };
-            let long_string = at
-                .is_long_string()
-                .then(|| long_string_len(&*inst.record, &addr.field));
             for (dbr, target) in DBTGF_REQUEST_TYPES {
                 let float_string = (target == crate::types::DbFieldType::String)
                     .then(|| dbtgf_string_elements(&snap))

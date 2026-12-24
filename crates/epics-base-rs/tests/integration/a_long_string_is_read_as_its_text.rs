@@ -15,9 +15,10 @@ use epics_base_rs::server::database::channel_io::{
 };
 use epics_base_rs::server::database::char_view::long_string_field_text;
 use epics_base_rs::server::database::db_access::{DbChannel, DbMultiMonitor, DbSubscription};
-use epics_base_rs::server::database::dbr_delivery::prepare_read;
-use epics_base_rs::server::database::filters::FilterChain;
+use epics_base_rs::server::database::dbr_delivery::{DeliveryStage, Update, prepare_read};
+use epics_base_rs::server::database::filters::{FilterChain, try_parse_filter_chain};
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::server::snl::PutQueue;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
@@ -168,25 +169,32 @@ async fn db_get_converts_the_text() {
     }
 }
 
-/// A CA client's `DBR_ENUM` read, which `rsrv` passes to the same `dbGet`.
-fn client_enum(db: &PvDatabase, record: &str, field: &str) -> String {
-    let target = ChannelTarget::RecordField {
+fn target(db: &PvDatabase, record: &str, field: &str) -> ChannelTarget {
+    ChannelTarget::RecordField {
         record: db.get_record(record).unwrap(),
         field: field.into(),
-    };
+    }
+}
+
+/// The rest of a CA client's read, once `read` is taken of the record.
+fn client(target: &ChannelTarget, chain: FilterChain, dbr: DbFieldType, read: Snapshot) -> String {
     let read = prepare_read(
-        &target,
-        FilterChain::new(),
+        target,
+        chain,
         LongStringMode::NativeString,
-        60,
-        DbFieldType::Enum as u16,
         1,
-        get_full_snapshot(db, &target).unwrap(),
+        dbr as u16,
+        1,
+        read,
     );
-    shown(
-        read.ok()
-            .and_then(|s| s.value.get_convert(DbFieldType::Enum).ok()),
-    )
+    shown(read.ok().and_then(|s| s.value.get_convert(dbr).ok()))
+}
+
+/// A CA client's `DBR_ENUM` read, which `rsrv` passes to the same `dbGet`.
+fn client_enum(db: &PvDatabase, record: &str, field: &str) -> String {
+    let target = target(db, record, field);
+    let read = get_full_snapshot(db, &target).unwrap();
+    client(&target, FilterChain::new(), DbFieldType::Enum, read)
 }
 
 #[epics_macros_rs::epics_test]
@@ -196,6 +204,62 @@ async fn a_client_reads_an_enum_as_db_get_does() {
         put(&db, text).await;
         let got = client_enum(&db, "LS", "VAL");
         assert_eq!(Some(got.as_str()), want.split(' ').next_back(), "{text:?}");
+    }
+}
+
+/// `dbGet` takes the text and its `LEN` under one lock.
+#[epics_macros_rs::epics_test]
+async fn a_put_after_the_read_does_not_change_its_count() {
+    let db = ioc().await;
+    let target = target(&db, "LO", "VAL");
+    let read = || get_full_snapshot(&db, &target).unwrap();
+    let never = read();
+    put(&db, "").await;
+    let empty = read();
+    put(&db, "44").await;
+    let text = read();
+    let shown = |read| client(&target, FilterChain::new(), DbFieldType::Enum, read);
+    assert_eq!([shown(never), shown(empty)], ["[]", "!"]);
+    put(&db, "").await;
+    assert_eq!(shown(text), "44");
+}
+
+/// `dbGet` counts a log that holds a copy, never `LEN` (`dbAccess.c:936-956`),
+/// and `ts` makes one element of any text. softIoc's `caget -d`.
+#[epics_macros_rs::epics_test]
+async fn a_client_reads_one_element_through_a_ts_filter() {
+    let db = built(DB).await;
+    for text in [None, Some(""), Some("7"), Some("44")] {
+        if let Some(text) = text {
+            put(&db, text).await;
+        }
+        for (record, json) in [
+            ("LS", r#"{"ts":{}}"#),
+            ("LO", r#"{"ts":{}}"#),
+            ("PF", r#"{"ts":{}}"#),
+            ("LO", r#"{"ts":{"str":"iso"}}"#),
+        ] {
+            let case = format!("{record} {json} {text:?}");
+            let target = target(&db, record, "VAL");
+            let chain = try_parse_filter_chain(json).unwrap().open(1);
+            let read = |dbr| {
+                let read = get_full_snapshot(&db, &target).unwrap();
+                client(&target, chain.clone(), dbr, read)
+            };
+            assert_eq!(read(DbFieldType::Enum), "!", "{case}");
+            if json == r#"{"ts":{}}"# {
+                let want = text.filter(|t| !t.is_empty()).unwrap_or("-");
+                assert_eq!(read(DbFieldType::String), want, "{case}");
+            }
+
+            let dbr = DbFieldType::Enum as u16;
+            let mode = LongStringMode::NativeString;
+            let stage = DeliveryStage::new(&target, chain.split().1, mode, 1, dbr);
+            let (mut read, mut log) = (get_full_snapshot(&db, &target).unwrap(), None);
+            let sent = Update::of_read(&mut read).prepare(&stage, 1, &mut log);
+            let encoded = sent.unwrap().encode_dbr_into(&mut Vec::new(), dbr);
+            assert!(encoded.is_err(), "{case}: a monitor");
+        }
     }
 }
 
@@ -454,6 +518,51 @@ async fn an_input_link_reads_the_text_or_the_number_in_it() {
         }
         let want: Vec<&str> = reads.iter().map(|r| r[i]).collect();
         assert_eq!(got, want, "{text:?}");
+    }
+}
+
+/// `dbDbGetValue` runs the link's filters over a log of its own, which
+/// `dbChannelGet` counts (`dbDbLink.c:206-219`). softIoc's records.
+#[epics_macros_rs::epics_test]
+async fn an_input_link_reads_one_element_through_a_ts_filter() {
+    let links = [
+        ("LO.VAL", "waveform", "ENUM", "0 1"),
+        (r#"LO.VAL{\"ts\":{}}"#, "waveform", "ENUM", "3 0"),
+        (
+            r#"LO.VAL{\"ts\":{\"str\":\"iso\"}}"#,
+            "waveform",
+            "ENUM",
+            "3 0",
+        ),
+        ("LN.VAL", "waveform", "DOUBLE", "0 0"),
+        (r#"LN.VAL{\"ts\":{}}"#, "waveform", "DOUBLE", "0 1"),
+        ("LN.VAL", "waveform", "STRING", "0 0"),
+        (r#"LN.VAL{\"ts\":{}}"#, "waveform", "STRING", "0 1"),
+        ("PN.VAL", "ai", "", "3 -"),
+        (r#"PN.VAL{\"ts\":{}}"#, "ai", "", "0 -"),
+    ];
+    let mut source = String::from(
+        "record(lso, \"LO\") { field(SIZV, \"60\") }\n\
+         record(lso, \"LN\") { field(SIZV, \"60\") }\n\
+         record(printf, \"PN\") { field(SIZV, \"60\") field(FMT, \"44\") }\n",
+    );
+    for (n, (link, rtyp, ftvl, _)) in links.iter().enumerate() {
+        let array = match *ftvl {
+            "" => String::new(),
+            ftvl => format!("field(FTVL, \"{ftvl}\") field(NELM, \"5\")"),
+        };
+        source += &format!("record({rtyp}, \"R{n}\") {{ field(INP, \"{link}\") {array} }}\n");
+    }
+    let db = built(&source).await;
+    db.put_pv("LO", EpicsValue::String("44".into()))
+        .await
+        .unwrap();
+    for (n, (link, _, ftvl, want)) in links.iter().enumerate() {
+        let _ = db.process_record(&format!("R{n}")).await;
+        let field = |f| db.get_pv(format!("R{n}.{f}")).ok().and_then(|v| v.to_f64());
+        let nord = field("NORD").map_or("-".into(), |n| n.to_string());
+        let got = format!("{} {nord}", field("SEVR").unwrap());
+        assert_eq!(got, *want, "{link} into {ftvl}");
     }
 }
 

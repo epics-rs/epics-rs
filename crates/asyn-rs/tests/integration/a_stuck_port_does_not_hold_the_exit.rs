@@ -1,7 +1,7 @@
 //! A port in a driver call that does not return is named and left when the
 //! IOC ends; the ports after it get their time all the same.
 
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,10 +13,10 @@ use asyn_rs::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
 use epics_libcom_rs::runtime::exit::{self, CALL_LIMIT};
 
-/// Its write takes `takes`, its shutdown `closes_for`.
+/// Its write returns once `returns` says so, its shutdown takes `closes_for`.
 struct Slow {
     base: PortDriverBase,
-    takes: Duration,
+    returns: Mutex<mpsc::Receiver<()>>,
     closes_for: Duration,
     called: mpsc::Sender<()>,
 }
@@ -32,8 +32,9 @@ impl PortDriver for Slow {
 
     fn write_int32(&mut self, _: &mut AsynUser, _: i32) -> AsynResult<()> {
         let _ = self.called.send(());
+        let _ = self.returns.get_mut().unwrap().recv();
         // not-a-wait: the driver's own time
-        thread::sleep(self.takes);
+        thread::sleep(Duration::from_millis(500));
         Ok(())
     }
 
@@ -45,8 +46,15 @@ impl PortDriver for Slow {
     }
 }
 
-/// The port, and what its driver says when a write has begun.
-fn port(name: &str, takes: Duration, closes_for: Duration) -> (PortHandle, mpsc::Receiver<()>) {
+struct Port {
+    handle: PortHandle,
+    /// What its driver says when a write has begun.
+    called: mpsc::Receiver<()>,
+    /// What lets a write return.
+    returns: mpsc::Sender<()>,
+}
+
+fn port(name: &str, closes_for: Duration) -> Port {
     let flags = PortFlags {
         can_block: true,
         ..PortFlags::default()
@@ -55,38 +63,41 @@ fn port(name: &str, takes: Duration, closes_for: Duration) -> (PortHandle, mpsc:
     let mut base = PortDriverBase::new(name, 1, flags, mask, mask);
     base.create_param("VAL", ParamType::Int32).unwrap();
     let (called, calls) = mpsc::channel();
+    let (returns, may_return) = mpsc::channel();
     let driver = Slow {
         base,
-        takes,
+        returns: Mutex::new(may_return),
         closes_for,
         called,
     };
     let (port, _) = create_port_runtime_unclaimed(driver, RuntimeConfig::default()).unwrap();
-    (port.port_handle().clone(), calls)
+    Port {
+        handle: port.port_handle().clone(),
+        called: calls,
+        returns,
+    }
 }
 
 /// `port` in its write by the time this returns.
-fn write((port, calls): &(PortHandle, mpsc::Receiver<()>)) {
-    let port = port.clone();
-    thread::spawn(move || port.write_int32_blocking(0, 0, 1));
-    calls.recv().unwrap();
+fn write(port: &Port) {
+    let handle = port.handle.clone();
+    thread::spawn(move || handle.write_int32_blocking(0, 0, 1));
+    port.called.recv().unwrap();
 }
 
-/// They end last made first: STUCK takes the ten seconds of the calls that
-/// ran before, then come LATE, in a call begun since, CLOSES, whose own
-/// shutdown is long, and IDLE.
+/// They end last made first: after STUCK come LATE, whose call returns only
+/// then, CLOSES, whose own shutdown is long, and IDLE.
 #[test]
-fn each_port_after_it_has_its_own_time() {
-    const NONE: Duration = Duration::ZERO;
-    let late_ends = CALL_LIMIT + Duration::from_secs(4);
+fn each_port_after_it_has_its_time() {
     let closes_for = CALL_LIMIT + Duration::from_secs(2);
     if own_process::is_child() {
-        let _idle = port("IDLE", NONE, NONE);
-        let _closes = port("CLOSES", NONE, closes_for);
-        let late = port("LATE", late_ends, NONE);
-        let stuck = port("STUCK", Duration::MAX, NONE);
+        let _idle = port("IDLE", Duration::ZERO);
+        let _closes = port("CLOSES", closes_for);
+        let late = port("LATE", Duration::ZERO);
+        let returns = late.returns.clone();
+        exit::at_exit("after STUCK", move || returns.send(()).unwrap());
+        let stuck = port("STUCK", Duration::ZERO);
         write(&stuck);
-        exit::begin();
         write(&late);
         exit::call_at_exits();
         println!("over");
@@ -120,14 +131,35 @@ fn each_port_after_it_has_its_own_time() {
     assert_eq!(
         waited,
         [
-            "exit: waiting for port 'STUCK', 9 s at most, \
-             then 10 s at most for each of 3 exit callbacks",
-            "exit: waiting for port 'LATE', 9 s at most, \
-             then 10 s at most for each of 2 exit callbacks",
+            "exit: waiting for port 'STUCK', 5 s at most, \
+             then 2 s at most for all other calls",
             "exit: still waiting for port 'CLOSES' to close",
             "exit: still waiting for port 'CLOSES' to close",
         ],
         "{stderr}"
     );
-    assert!(took >= late_ends + closes_for, "{took:?}");
+    assert!(took >= closes_for, "{took:?}");
+}
+
+/// `docker stop` kills after ten seconds.
+#[test]
+fn eight_that_are_stuck_are_left_before_ten_seconds() {
+    if own_process::is_child() {
+        let ports: Vec<_> = (1..=8)
+            .map(|nr| port(&format!("STUCK{nr}"), Duration::ZERO))
+            .collect();
+        ports.iter().for_each(write);
+        let begun = Instant::now();
+        exit::call_at_exits();
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        return;
+    }
+    let output = own_process::Child::of_this_test().output();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let left = stderr.lines().filter(|l| l.contains("not waiting"));
+    let ports = (1..=8).rev();
+    let named = ports.map(|nr| format!("exit: port 'STUCK{nr}' has not ended, not waiting for it"));
+    assert_eq!(left.collect::<Vec<_>>(), named.collect::<Vec<_>>());
 }

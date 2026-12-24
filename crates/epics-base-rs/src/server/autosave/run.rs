@@ -19,8 +19,9 @@ use crate::server::database::PvDatabase;
 /// callbacks have run. A save under way by then is finished before this
 /// returns, its drop does or the callbacks do, as C's `save_restoreShutdown`
 /// waits for its task (save_restore.c:771-775). A task that hangs in anything
-/// but a save has 10 s ([`exit::CALL_LIMIT`]). A drop blocks its thread for that wait: a `main` that drops its runner
-/// returns next, and runs no exit callback.
+/// but a save is left within [`exit::CALL_LIMIT`]. A drop blocks its thread for
+/// that wait: a `main` that drops its runner returns next, and runs no exit
+/// callback.
 pub async fn with_autosave<T>(
     db: &Arc<PvDatabase>,
     manager: Option<Arc<AutosaveManager>>,
@@ -107,7 +108,7 @@ impl SaveTask {
             manager.shutdown();
         }
         // An IOC may be dropped by a process that goes on.
-        self.saver.end_wait().own_limit(!exit::begun())
+        self.saver.end_wait().limited()
     }
 
     async fn stop(&self) {

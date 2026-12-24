@@ -6,7 +6,7 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use epics_base_rs::runtime::exit::{self, CALL_LIMIT, Closer};
+use epics_base_rs::runtime::exit::{self, Closer};
 use epics_base_rs::server::ioc_app::IocApplication;
 use epics_base_rs::types::EpicsValue;
 
@@ -182,23 +182,24 @@ record(calc, "N") {field(INPA, "ELSEWHERE CA")}
 
 const FOREVER: u64 = 1_000_000;
 
+const WAITS: &str = "exit: waiting for a call of record 'S', 5 s at most, \
+                     then 2 s at most for all other calls";
+
+/// When `docker stop` kills.
+const KILLED: Duration = Duration::from_secs(10);
+
 #[test]
 fn one_that_returns_in_time_is_waited_for() {
     if is_the_ioc() {
         return;
     }
     for ioc in ended("one_that_returns_in_time_is_waited_for", LINKED, 3, 0) {
-        assert_eq!(
-            ioc.of_the_record(),
-            ["exit: waiting for a call of record 'S', 9 s at most, \
-              then 10 s at most for each of 2 exit callbacks"]
-        );
+        assert_eq!(ioc.of_the_record(), [WAITS]);
         let last = &ioc.out[ioc.out.len() - 3..];
         assert_eq!(
             last,
             ["the call has returned", FILES_CLOSE, "the files are closed"]
         );
-        assert!(ioc.took < CALL_LIMIT, "{:?}", ioc.took);
     }
 }
 
@@ -210,7 +211,7 @@ fn one_past_the_bound_is_named_and_left() {
     }
     let test = "one_past_the_bound_is_named_and_left";
     let [late, never] = std::thread::scope(|all| {
-        [(12, 4), (FOREVER, 0)]
+        [(8, 4), (FOREVER, 0)]
             .map(|(takes, closes)| all.spawn(move || ended(test, LINKED, takes, closes)))
             .map(|iocs| iocs.join().unwrap())
     });
@@ -219,15 +220,14 @@ fn one_past_the_bound_is_named_and_left() {
             assert_eq!(
                 ioc.of_the_record(),
                 [
-                    "exit: waiting for a call of record 'S', 9 s at most, \
-                     then 10 s at most for each of 2 exit callbacks",
+                    WAITS,
                     "exit: a call of record 'S' has not ended, not waiting for it",
                 ]
             );
             let returned = ioc.out.iter().any(|l| l == "the call has returned");
             assert_eq!(returned, returns);
             assert!(ioc.out.iter().any(|l| l == "the files are closed"));
-            assert!(ioc.took >= CALL_LIMIT, "{:?}", ioc.took);
+            assert!(returns || ioc.took < KILLED, "{:?}", ioc.took);
         }
     }
 }
@@ -331,7 +331,7 @@ mod told_by_a_signal {
             assert_eq!(count(SECOND), caught);
             assert_eq!(count("a call of record 'S' has not ended"), caught);
             assert_eq!(count("the files are closed"), caught);
-            assert_eq!(begun.elapsed() >= CALL_LIMIT, cfg!(tokio_backend));
+            assert!(begun.elapsed() < KILLED);
         });
     }
 

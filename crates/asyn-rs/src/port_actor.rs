@@ -12,11 +12,11 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Instant, SystemTime};
 
 use epics_libcom_rs::SharedArray;
-use epics_libcom_rs::runtime::exit::{self, Closer, Closing};
+use epics_libcom_rs::runtime::exit::{Closer, Closing};
 use epics_libcom_rs::runtime::task::block_on_thread_loop;
 use tokio::sync::{mpsc, oneshot};
 
@@ -104,36 +104,26 @@ pub(crate) fn queue_request_gate(
 /// :830, :909, :1800), which the report's own thread try-locks (:1053). The
 /// actor is the only holder; a [`crate::port_handle::PortHandle`] only looks.
 #[derive(Clone, Default)]
-pub(crate) struct SyncLock(Arc<Holds>);
-
-#[derive(Default)]
-struct Holds {
-    count: AtomicU32,
-    /// The outermost hold began before the way out of the process did.
-    early: AtomicBool,
-}
+pub(crate) struct SyncLock(Arc<AtomicU32>);
 
 impl SyncLock {
     /// Whether C's `epicsMutexTryLock` would fail now.
     pub(crate) fn is_held(&self) -> bool {
-        self.0.count.load(AtomicOrdering::Acquire) != 0
+        self.0.load(AtomicOrdering::Acquire) != 0
     }
 
     fn hold(&self) -> SyncLockHeld {
-        if self.0.count.load(AtomicOrdering::Relaxed) == 0 {
-            self.0.early.store(!exit::begun(), AtomicOrdering::Relaxed);
-        }
-        self.0.count.fetch_add(1, AtomicOrdering::Release);
+        self.0.fetch_add(1, AtomicOrdering::Release);
         SyncLockHeld(Arc::clone(&self.0))
     }
 }
 
 /// One hold of [`SyncLock`], released on every exit from the span.
-struct SyncLockHeld(Arc<Holds>);
+struct SyncLockHeld(Arc<AtomicU32>);
 
 impl Drop for SyncLockHeld {
     fn drop(&mut self) {
-        self.0.count.fetch_sub(1, AtomicOrdering::Release);
+        self.0.fetch_sub(1, AtomicOrdering::Release);
     }
 }
 
@@ -294,16 +284,12 @@ pub(crate) struct PortEnd {
     id: ActorId,
     /// The driver's own shutdown and its drop.
     closer: Closer,
-    sync_lock: SyncLock,
 }
 
 impl PortEnd {
-    /// Wait for the driver to be `gone`. Only a call that has run since the
-    /// way out began shares its time with the others that have.
+    /// Wait for the driver to be `gone`.
     pub(crate) fn wait(&self, mut gone: impl FnMut() -> bool) {
-        let early =
-            self.sync_lock.is_held() && self.sync_lock.0.early.load(AtomicOrdering::Relaxed);
-        (self.closer.end_wait().own_limit(!early))
+        (self.closer.end_wait())
             .for_itself(current_actor() == Some(self.id))
             .wait(|_| gone());
     }
@@ -1771,7 +1757,6 @@ impl PortActor {
         PortEnd {
             id: self.id,
             closer: self.closer.clone(),
-            sync_lock: self.sync_lock.clone(),
         }
     }
 

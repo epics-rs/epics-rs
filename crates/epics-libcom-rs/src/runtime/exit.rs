@@ -38,10 +38,10 @@
 //!
 //! C ends by a signal without running any of this, so nothing of C's can keep
 //! the process. Here a device call that does not return would. Every wait of
-//! the way out is therefore an [`EndWait`]: a call that was running when the
-//! end began has [`CALL_LIMIT`], once for all of them, and is then named and
-//! left as it is. What closes something, a driver's own shutdown, a data file
-//! or a save, says so with a [`Closer`], and from then on no time cuts it.
+//! the way out is therefore an [`EndWait`]: all calls that do not return have
+//! [`CALL_LIMIT`] together, each most of what is left of it, and are then named
+//! and left as they are. What closes something, a driver's own shutdown, a data
+//! file or a save, says so with a [`Closer`], and from then on no time cuts it.
 //!
 //! C's per-thread half (`epicsAtThreadExit`, `epicsExitCallAtThreadExits`) has
 //! no caller here and is not ported: Rust's thread-local `Drop` already runs
@@ -81,8 +81,8 @@ struct Exits {
     closing: Vec<Closes>,
     /// How many have begun to close.
     begun: u64,
-    /// How many callbacks come after the one that runs.
-    left: usize,
+    /// How much of [`CALL_LIMIT`] is used.
+    waited: Duration,
     way_out: WayOut,
 }
 
@@ -106,17 +106,16 @@ impl Closes {
     }
 }
 
-/// How far the way out is, and when it began.
+/// How far the way out is.
 #[derive(Clone, Copy)]
 enum WayOut {
     Not,
-    Began(Instant),
+    Began,
     /// The callbacks have run and `main` goes on: one registered now is
     /// another IOC's.
-    Ran(Instant),
+    Ran,
     /// The thread ends the process once what closes now has closed.
     Over {
-        began: Instant,
         by: ThreadId,
         /// [`Exits::begun`] at that time.
         nr: u64,
@@ -124,18 +123,22 @@ enum WayOut {
 }
 
 impl Exits {
-    fn began(&self) -> Option<Instant> {
-        match self.way_out {
-            WayOut::Not => None,
-            WayOut::Began(at) | WayOut::Ran(at) | WayOut::Over { began: at, .. } => Some(at),
-        }
+    /// What is left of [`CALL_LIMIT`].
+    fn unused(&self) -> Duration {
+        CALL_LIMIT.saturating_sub(self.waited)
+    }
+
+    /// What one wait may take: not all that is left, so that a port after a
+    /// stuck one still has time to end.
+    fn share(&self) -> Duration {
+        (self.unused() * 3 / 4).max(LEAST)
     }
 
     /// Whether something may begin to close on this thread. With the way out
     /// over, only for what closes already, which may wait for it: a thread
     /// that closes one file after the other does not hold up the end.
     fn may_close(&self) -> bool {
-        let WayOut::Over { by, nr, .. } = self.way_out else {
+        let WayOut::Over { by, nr } = self.way_out else {
             return true;
         };
         let this = thread::current().id();
@@ -162,7 +165,7 @@ static EXITS: Mutex<Exits> = Mutex::new(Exits {
     running: Vec::new(),
     closing: Vec::new(),
     begun: 0,
-    left: 0,
+    waited: Duration::ZERO,
     way_out: WayOut::Not,
 });
 
@@ -192,35 +195,37 @@ impl Drop for Running {
         if let Some(at) = exits.running.iter().rposition(|t| *t == this) {
             exits.running.remove(at);
         }
-        if let WayOut::Began(at) = exits.way_out
-            && exits.running.is_empty()
-            && !exiting()
-        {
-            exits.way_out = WayOut::Ran(at);
+        if matches!(exits.way_out, WayOut::Began) && exits.running.is_empty() && !exiting() {
+            exits.way_out = WayOut::Ran;
         }
         RAN.notify_all();
     }
 }
 
-/// How long the way out waits for a call that was running when it began: a
-/// record held by a device call, a port thread in a read.
-pub const CALL_LIMIT: Duration = Duration::from_secs(10);
+/// How long the way out waits for calls that do not return, all its waits
+/// together: a record held by a device call, a port thread in a read. What
+/// closes meanwhile has its own time. Below the 10 s after which `docker stop`
+/// kills.
+pub const CALL_LIMIT: Duration = Duration::from_secs(8);
 
-/// What a wait has when those before it have used [`CALL_LIMIT`] up.
-const LEAST: Duration = Duration::from_secs(1);
+/// What a wait has when those before it have used [`CALL_LIMIT`] up: an idle
+/// port's thread has begun its shutdown by then.
+const LEAST: Duration = Duration::from_millis(100);
+
+/// A wait is named once it has taken this.
+const SAY_AFTER: Duration = Duration::from_secs(1);
 
 /// The way out begins, unless it has, or goes on after the callbacks.
 pub fn begin() {
     let this = thread::current().id();
     let mut exits = exits();
-    let at = match exits.way_out {
-        WayOut::Not => Instant::now(),
-        WayOut::Ran(at) => at,
+    match exits.way_out {
+        WayOut::Not | WayOut::Ran => {}
         // `main` is over, and what called it goes on.
-        WayOut::Over { by, .. } if by == this => Instant::now(),
-        WayOut::Began(_) | WayOut::Over { .. } => return,
-    };
-    exits.way_out = WayOut::Began(at);
+        WayOut::Over { by, .. } if by == this => exits.waited = Duration::ZERO,
+        WayOut::Began | WayOut::Over { .. } => return,
+    }
+    exits.way_out = WayOut::Began;
     BEGUN.store(true, Ordering::Relaxed);
     BEGINS.notify_waiters();
     RAN.notify_all();
@@ -234,7 +239,7 @@ pub fn begun() -> bool {
 /// Whether the process is on its way out now: not once the callbacks have run
 /// and `main` goes on.
 pub fn under_way() -> bool {
-    matches!(exits().way_out, WayOut::Began(_) | WayOut::Over { .. })
+    matches!(exits().way_out, WayOut::Began | WayOut::Over { .. })
 }
 
 /// Returns once [`under_way`].
@@ -360,38 +365,37 @@ impl Drop for Closing {
     }
 }
 
-/// One wait of the way out. Without [`Self::own_limit`] it has no limit while
-/// the way out has not begun.
+/// One wait of the way out. Without [`Self::limited`] it has no limit while the
+/// way out has not begun.
 pub struct EndWait {
     what: Arc<str>,
     closer: Option<Closer>,
-    /// Its own [`CALL_LIMIT`] runs from here.
-    own: Option<Instant>,
     itself: bool,
-    /// Not passed by before this.
-    least: Instant,
+    /// What it may still take, but for the time its [`Closer`] closes.
+    left: Option<Duration>,
+    looked: Instant,
     say_at: Instant,
 }
 
 impl EndWait {
-    /// For what may be in a call since the way out began.
+    /// For what may be in a call that does not return.
     pub fn new(what: impl Into<Arc<str>>) -> Self {
-        let least = deadline_after(Instant::now(), LEAST);
+        let now = Instant::now();
         Self {
             what: what.into(),
             closer: None,
-            own: None,
             itself: false,
-            least,
-            say_at: least,
+            left: None,
+            looked: now,
+            say_at: deadline_after(now, SAY_AFTER),
         }
     }
 
-    /// A [`CALL_LIMIT`] of its own, from now on, for what has been seen to
-    /// work since the way out began.
-    pub fn own_limit(self, own_limit: bool) -> Self {
+    /// With the limit it has on the way out, also before that has begun; the
+    /// way out has the less then.
+    pub fn limited(self) -> Self {
         Self {
-            own: own_limit.then(Instant::now),
+            left: Some(exits().share()),
             ..self
         }
     }
@@ -405,38 +409,42 @@ impl EndWait {
     /// How long to wait before the next look; `None` to pass it by.
     fn rest(&mut self) -> Option<Duration> {
         let now = Instant::now();
+        let took = now - std::mem::replace(&mut self.looked, now);
         let closer = self.closer.as_ref();
         let closes = closer.is_some_and(Closer::under_way);
-        if closes {
-            // At least LEAST from its end, for this looks as often.
-            self.least = deadline_after(now, 2 * LEAST);
-        }
         let itself = self.itself || !closes && closer.is_some_and(Closer::on_this_thread);
-        let (began, after) = {
-            let exits = exits();
-            (exits.began(), exits.left + exits.registered.len())
+        let others = {
+            let mut exits = exits();
+            match &mut self.left {
+                // At least LEAST from its end, for this looks as often.
+                Some(left) if closes => *left = (*left).max(2 * LEAST),
+                Some(left) => {
+                    *left = left.saturating_sub(took);
+                    exits.waited += took;
+                }
+                None if matches!(exits.way_out, WayOut::Not) => {}
+                None => self.left = Some(exits.share()),
+            }
+            exits.unused().saturating_sub(self.left.unwrap_or_default())
         };
-        let until = (self.own.or(began)).map(|at| deadline_after(at, CALL_LIMIT).max(self.least));
-        let left = until.map(|until| until.saturating_duration_since(now));
-        if itself || left == Some(Duration::ZERO) {
+        if itself || self.left == Some(Duration::ZERO) {
             crate::stderr_println!("exit: {} has not ended, not waiting for it", self.what);
             return None;
         }
         if now >= self.say_at {
             self.say_at = deadline_after(now, CALL_LIMIT);
             let closes = self.closer.as_ref().is_some_and(Closer::say);
-            if let (false, Some(left)) = (closes, left) {
-                let left = left.as_millis().div_ceil(1000);
-                let limit = CALL_LIMIT.as_secs();
-                let then = match after {
-                    0 => String::new(),
-                    n => format!(", then {limit} s at most for each of {n} exit callbacks"),
-                };
-                crate::stderr_println!("exit: waiting for {}, {left} s at most{then}", self.what);
+            if let (false, Some(left)) = (closes, self.left) {
+                let [left, others] = [left, others].map(|time| time.as_millis().div_ceil(1000));
+                crate::stderr_println!(
+                    "exit: waiting for {}, {left} s at most, \
+                     then {others} s at most for all other calls",
+                    self.what
+                );
             }
         }
         let rest = (self.say_at - now).min(LEAST);
-        Some(left.map_or(rest, |left| left.min(rest)))
+        Some(self.left.map_or(rest, |left| left.min(rest)))
     }
 
     /// Whether `done` came true; if not, what was waited for has been named.
@@ -491,7 +499,6 @@ fn wait_while(held: impl Fn(&Exits) -> bool) -> MutexGuard<'static, Exits> {
 fn over(with_callbacks: bool) {
     let mut exits = wait_while(|exits| with_callbacks && !exits.running.is_empty());
     exits.way_out = WayOut::Over {
-        began: exits.began().unwrap_or_else(Instant::now),
         by: thread::current().id(),
         nr: exits.begun,
     };
@@ -500,8 +507,8 @@ fn over(with_callbacks: bool) {
 }
 
 /// Run `main` on `runtime` as the last thing a program does, which is what
-/// `#[epics_main]` makes of its `main`: the calls on the runtime have
-/// [`CALL_LIMIT`] then, and what closes closes to its end.
+/// `#[epics_main]` makes of its `main`: the calls on the runtime have their
+/// share of [`CALL_LIMIT`] then, and what closes closes to its end.
 pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Output {
     struct Ends(Option<tokio::runtime::Runtime>);
     impl Drop for Ends {
@@ -510,11 +517,12 @@ pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Outp
                 return;
             };
             begin();
+            let share = exits().share();
             let asked = Instant::now();
-            let since = exits().began().map_or(Duration::ZERO, |at| asked - at);
-            let limit = CALL_LIMIT.saturating_sub(since).max(LEAST);
-            runtime.shutdown_timeout(limit);
-            if asked.elapsed() >= limit {
+            runtime.shutdown_timeout(share);
+            let took = asked.elapsed();
+            exits().waited += took;
+            if took >= share {
                 crate::stderr_println!(
                     "exit: a call on the runtime has not ended, not waiting for it"
                 );
@@ -552,9 +560,10 @@ where
     };
     let mut exits = exits();
     exits.registered.push(node);
-    let ended = matches!(exits.way_out, WayOut::Ran(_) | WayOut::Over { .. });
+    let ended = matches!(exits.way_out, WayOut::Ran | WayOut::Over { .. });
     if ended && exits.running.is_empty() && !exiting() {
         exits.way_out = WayOut::Not;
+        exits.waited = Duration::ZERO;
         BEGUN.store(false, Ordering::Relaxed);
         RAN.notify_all();
     }
@@ -581,8 +590,7 @@ pub fn call_at_exits() {
         std::mem::take(&mut exits.registered)
     };
     let _running = Running;
-    for (left, node) in nodes.into_iter().enumerate().rev() {
-        exits().left = left;
+    for node in nodes.into_iter().rev() {
         tracing::debug!(target: "epics_libcom_rs::exit", name = %node.name, "atExit");
         run_isolated(&format!("atExit {}", node.name), node.func);
     }
@@ -847,33 +855,33 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{stdout}");
     }
 
-    /// All that ran when the way out began share one limit; what is asked
-    /// when that is spent still has a moment, or a limit of its own.
+    /// Each has less than the one before it, and all together the limit.
     #[test]
-    fn a_call_that_never_returns_is_passed_by() {
+    fn calls_that_never_return_are_passed_by() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
+        let asked = Instant::now();
+        assert!(!EndWait::new("a first call").limited().wait(|_| false));
+        assert!(asked.elapsed() < CALL_LIMIT);
         begin();
-        let asked = Instant::now();
-        assert!(!EndWait::new("a first call").wait(|_| false));
-        assert!(asked.elapsed() >= CALL_LIMIT);
 
-        let asked = Instant::now();
-        assert!(!EndWait::new("a second call").wait(|_| false));
-        assert!((LEAST..CALL_LIMIT).contains(&asked.elapsed()));
+        // One that returns after it, in the time that is left.
+        let returns_at = deadline_after(Instant::now(), SAY_AFTER);
+        assert!(EndWait::new("a second call").wait(|_| Instant::now() >= returns_at));
 
-        let asked = Instant::now();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let never = EndWait::new("a third call").wait_async(std::future::pending::<()>());
-        assert_eq!(runtime.block_on(never), None);
-        assert!((LEAST..CALL_LIMIT).contains(&asked.elapsed()));
+        for _ in 0..3 {
+            let never = EndWait::new("a further call").wait_async(std::future::pending::<()>());
+            assert_eq!(runtime.block_on(never), None);
+        }
+        let all = CALL_LIMIT..CALL_LIMIT + SAY_AFTER;
+        assert!(all.contains(&asked.elapsed()), "{:?}", asked.elapsed());
 
-        let returns_at = deadline_after(Instant::now(), 3 * LEAST);
-        let own = EndWait::new("a call begun since").own_limit(true);
-        assert!(own.wait(|_| Instant::now() >= returns_at));
+        let returns_at = deadline_after(Instant::now(), LEAST / 2);
+        assert!(EndWait::new("a last call").wait(|_| Instant::now() >= returns_at));
     }
 
     /// Closing by the time this returns; true once closed.
@@ -901,6 +909,10 @@ mod tests {
         let closer = Closer::new("a file");
         let closed = closes_past_the_limit(&closer);
         assert!(closer.end_wait().wait(|_| closed.load(Ordering::Relaxed)));
+
+        // It has used nothing of what calls have.
+        let returns_at = deadline_after(Instant::now(), SAY_AFTER);
+        assert!(EndWait::new("a call").wait(|_| Instant::now() >= returns_at));
     }
 
     /// Neither the runtime's stuck call nor the end of `main` cuts it.

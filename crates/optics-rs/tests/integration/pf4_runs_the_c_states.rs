@@ -1,8 +1,10 @@
 //! The compiled `pf4.st` on `pf4common.db`/`pf4bank.db` and four `bo`
 //! hardware bits: the `{BP}{Bn}` monitors, `displayBit` as a NoMon output,
 //! and the `bankctl` 3→2→1 cascade through its own posts
-//! (`pf4.st:282-347`). The hand port's cases, on C's states.
+//! (`pf4.st:292-357`). The hand port's cases, on C's states.
 
+#[cfg(tokio_backend)]
+use crate::guarded_motor;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -50,33 +52,8 @@ async fn boot_with(extra: &str) -> Pf4 {
 
 /// [`boot_with`] on the hardware records `hw`.
 async fn boot_on(hw: &str, extra: &str) -> Pf4 {
-    let p = macros(&[("P", "PF:"), ("H", "pf:"), ("A", "A"), ("B", "B")]);
-    let ioc = IocBuilder::new()
-        .register_record_type("transform", || Box::new(TransformRecord::default()))
-        .register_record_type("busy", || Box::new(BusyRecord::default()))
-        .db_string(hw, &macros(&[]))
-        .unwrap()
-        .db_file(&format!("{DB}pf4common.db"), &p)
-        .unwrap()
-        .db_file(
-            &format!("{DB}pf4bank.db"),
-            &macros(&[("P", "PF:"), ("H", "pf:"), ("B", "A")]),
-        )
-        .unwrap()
-        .db_string(extra, &macros(&[]))
-        .unwrap()
-        .build_served()
-        .await
-        .unwrap()
-        .0;
-    let scan = ScanOwner::start(ioc.clone());
-    let tid = seq(
-        &pf4,
-        "P=PF:,H=pf:,B=A,BP=PF:,B1=A1,B2=A2,B3=A3,B4=A4,M=PF:mono",
-        0,
-        &ioc,
-    )
-    .expect("pf4 starts");
+    let (ioc, scan) = pf4_ioc(IocBuilder::new(), hw, extra).await;
+    let tid = start(&ioc, "A");
     settle().await;
     put(&ioc, "PF:pf:f1A", EpicsValue::Double(0.2)).await;
     put(&ioc, "PF:pf:f2A", EpicsValue::Double(0.02)).await;
@@ -90,6 +67,42 @@ async fn boot_on(hw: &str, extra: &str) -> Pf4 {
         _scan: scan,
         tid,
     }
+}
+
+/// Bank `b`'s program, on the hardware bits `PF:{b}1`..`PF:{b}4`.
+fn start(ioc: &Arc<PvDatabase>, b: &str) -> SeqThreadId {
+    let args = format!("P=PF:,H=pf:,B={b},BP=PF:,B1={b}1,B2={b}2,B3={b}3,B4={b}4,M=PF:mono");
+    seq(&pf4, &args, 0, ioc).expect("pf4 starts")
+}
+
+/// The records of both banks on `builder`, no program running.
+async fn pf4_ioc(builder: IocBuilder, hw: &str, extra: &str) -> (Arc<PvDatabase>, ScanOwner) {
+    let p = macros(&[("P", "PF:"), ("H", "pf:"), ("A", "A"), ("B", "B")]);
+    let ioc = builder
+        .register_record_type("transform", || Box::new(TransformRecord::default()))
+        .register_record_type("busy", || Box::new(BusyRecord::default()))
+        .db_string(hw, &macros(&[]))
+        .unwrap()
+        .db_file(&format!("{DB}pf4common.db"), &p)
+        .unwrap()
+        .db_file(
+            &format!("{DB}pf4bank.db"),
+            &macros(&[("P", "PF:"), ("H", "pf:"), ("B", "A")]),
+        )
+        .unwrap()
+        .db_file(
+            &format!("{DB}pf4bank.db"),
+            &macros(&[("P", "PF:"), ("H", "pf:"), ("B", "B")]),
+        )
+        .unwrap()
+        .db_string(extra, &macros(&[]))
+        .unwrap()
+        .build_served()
+        .await
+        .unwrap()
+        .0;
+    let scan = ScanOwner::start(ioc.clone());
+    (ioc, scan)
 }
 
 async fn settle() {
@@ -361,7 +374,7 @@ async fn a_display_bit_put_leaves_the_hardware_bit() {
 }
 
 /// `PVPUT` is `pvPut(var, SYNC)` (`seqPVmacros.h:167-171`): `filterPos` puts
-/// `b1` and waits for it before `displayBit1` (`pf4.st:246`). With `b1` a
+/// `b1` and waits for it before `displayBit1` (`pf4.st:256`). With `b1` a
 /// `busy` left set, `displayBit1` stays 0 while the put is pending, and
 /// the busy reset completes it. `A2`-`A4` are processed at init, so taking
 /// them out posts nothing: a first process posts its alarm change, which
@@ -395,4 +408,192 @@ record(ao, "PF:mono") { field(VAL, "10") }
     settle().await;
     assert_eq!(f64_of(&f.ioc, "PF:pf:displayBit1A").await, 1.0);
     seq_stop(f.tid);
+}
+
+/// `useMono` and `E:local`.
+async fn energy(ioc: &PvDatabase) -> (f64, f64) {
+    (
+        f64_of(ioc, "PF:pf:useMono").await,
+        f64_of(ioc, "PF:pf:E:local").await,
+    )
+}
+
+/// [`energy`] once it is `want`, or as it is after 20 s.
+#[cfg(tokio_backend)]
+async fn energy_until(ioc: &PvDatabase, want: (f64, f64)) -> (f64, f64) {
+    for _ in 0..400 {
+        if energy(ioc).await == want {
+            break;
+        }
+        task::sleep(Duration::from_millis(50)).await;
+    }
+    energy(ioc).await
+}
+
+const BANK_B: &str = r#"
+record(bo, "PF:B1") {}
+record(bo, "PF:B2") {}
+record(bo, "PF:B3") {}
+record(bo, "PF:B4") {}
+"#;
+
+/// C defect fixed: the echo of `init`'s own put to `E:local` was taken for
+/// an operator's change, so `useMono` went to "local E" at every start that
+/// changed `E:local`, and the bank stayed at that energy.
+#[epics_base_rs::epics_test]
+async fn a_start_keeps_following_the_mono() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot().await;
+    assert_eq!(energy(&f.ioc).await, (1.0, 10.0));
+    put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
+    task::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(energy(&f.ioc).await, (1.0, 12.0));
+    // The bank is calculated for 12 keV: Al 0.2 mm and Ti 0.02 mm.
+    let (bits, xmit) = (SeqVar::new([0i16; 16]), SeqVar::new([0.0; 16]));
+    RecalcFilters(
+        12.0, &bits, &xmit, 0, 3, 0, 1, 0, 0, 0.2, 0.02, 0.0, 0.0, "", "", "", "",
+    );
+    assert_eq!(
+        string_of(&f.ioc, "PF:pf:fPosA.FFST").await,
+        format!("{:.3}e-01", xmit.get()[15] * 10.0)
+    );
+    seq_stop(f.tid);
+}
+
+/// A bank saved on is calculated for the mono's energy soon after the start.
+#[epics_base_rs::epics_test]
+async fn a_bank_saved_on_is_calculated_at_the_start() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let saved = r#"
+record(ao, "PF:pf:f1A") { field(VAL, "0.2") }
+record(ao, "PF:pf:f2A") { field(VAL, "0.02") }
+record(ao, "PF:pf:f3A") { field(VAL, "0") }
+record(ao, "PF:pf:f4A") { field(VAL, "0") }
+record(mbbo, "PF:pf:Z2A") { field(VAL, "1") }
+record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
+"#;
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), HW, saved).await;
+    let tid = start(&ioc, "A");
+    task::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(energy(&ioc).await, (1.0, 10.0));
+    assert_eq!(string_of(&ioc, "PF:pf:fPosA.FFST").await, "9.263e-02");
+    seq_stop(tid);
+}
+
+/// The two banks of a PF4 share `E:local` and `useMono`: neither takes the
+/// other's put for an operator's, also when it comes in `filterPos`'s 0.2 s
+/// sleep.
+#[epics_base_rs::epics_test]
+async fn two_banks_keep_following_the_mono() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(BANK_B).await;
+    let b = start(&f.ioc, "B");
+    settle().await;
+    assert_eq!(energy(&f.ioc).await, (1.0, 10.0));
+    let (_, bits) = bank();
+    for (kev, pattern) in [(11.0, 1), (12.0, 2), (13.0, 3)] {
+        let pos = numInArray(16, &bits, pattern) as u16;
+        put(&f.ioc, "PF:pf:fPosA", EpicsValue::Enum(pos)).await;
+        task::sleep(Duration::from_millis(50)).await;
+        put(&f.ioc, "PF:mono", EpicsValue::Double(kev)).await;
+        settle().await;
+        assert_eq!(energy(&f.ioc).await, (1.0, kev));
+    }
+    seq_stop(f.tid);
+    seq_stop(b);
+}
+
+/// An operator's put to `E:local` selects "local E", as in C, and is kept
+/// from the mono until `useMono` is set again. With "local E" a put of the
+/// mono's own energy is the operator's too, and recalculates the bank.
+#[epics_base_rs::epics_test]
+async fn an_operators_energy_selects_local() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot().await;
+    let at_10 = string_of(&f.ioc, "PF:pf:fPosA.FFST").await;
+    put(&f.ioc, "PF:pf:E:local", EpicsValue::Double(20.0)).await;
+    settle().await;
+    assert_eq!(energy(&f.ioc).await, (0.0, 20.0));
+    assert_ne!(string_of(&f.ioc, "PF:pf:fPosA.FFST").await, at_10);
+    put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
+    settle().await;
+    put(&f.ioc, "PF:mono", EpicsValue::Double(10.0)).await;
+    settle().await;
+    assert_eq!(energy(&f.ioc).await, (0.0, 20.0));
+    put(&f.ioc, "PF:pf:E:local", EpicsValue::Double(10.0)).await;
+    settle().await;
+    assert_eq!(energy(&f.ioc).await, (0.0, 10.0));
+    assert_eq!(string_of(&f.ioc, "PF:pf:fPosA.FFST").await, at_10);
+    put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
+    put(&f.ioc, "PF:pf:useMono", EpicsValue::Enum(1)).await;
+    settle().await;
+    assert_eq!(energy(&f.ioc).await, (1.0, 12.0));
+    seq_stop(f.tid);
+}
+
+/// A mono energy that is NaN for a while is followed like any other.
+#[epics_base_rs::epics_test]
+async fn a_nan_from_the_mono_keeps_it_followed() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot().await;
+    put(&f.ioc, "PF:mono", EpicsValue::Double(f64::NAN)).await;
+    settle().await;
+    let (use_mono, local) = energy(&f.ioc).await;
+    assert_eq!((use_mono, local.is_nan()), (1.0, true));
+    put(&f.ioc, "PF:mono", EpicsValue::Double(12.0)).await;
+    settle().await;
+    assert_eq!(energy(&f.ioc).await, (1.0, 12.0));
+    seq_stop(f.tid);
+}
+
+/// Both banks started and switched on while the mono's IOC is down: `init`
+/// puts 0, as C does, and the mono is followed once it is there.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let hw = HW.replace(r#"record(ao, "PF:mono") { field(VAL, "10") }"#, BANK_B);
+    let saved = r#"record(ao, "PF:pf:E:local") { field(VAL, "8") }"#;
+    let (ioc, _scan) = pf4_ioc(guarded_motor::client(), &hw, saved).await;
+    let programs = [start(&ioc, "A"), start(&ioc, "B")];
+    settle().await;
+    put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
+    put(&ioc, "PF:pf:bankB", EpicsValue::Enum(1)).await;
+    settle().await;
+    assert_eq!(energy(&ioc).await, (1.0, 0.0));
+
+    let server = epics_ca_rs::server::CaServer::builder()
+        .port(port)
+        .tcp_port(0)
+        .db_string(
+            r#"record(ao, "PF:mono") { field(VAL, "12") field(PINI, "YES") }"#,
+            &macros(&[]),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let mono = server.database().clone();
+    let serving = tokio::spawn(async move { server.run().await });
+    assert_eq!(energy_until(&ioc, (1.0, 12.0)).await, (1.0, 12.0));
+    settle().await;
+    assert_eq!(energy(&ioc).await, (1.0, 12.0));
+    put(&mono, "PF:mono", EpicsValue::Double(13.0)).await;
+    assert_eq!(energy_until(&ioc, (1.0, 13.0)).await, (1.0, 13.0));
+    for tid in programs {
+        seq_stop(tid);
+    }
+    serving.abort();
 }

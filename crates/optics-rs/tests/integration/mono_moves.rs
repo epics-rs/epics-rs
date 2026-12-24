@@ -266,7 +266,11 @@ struct Rig {
 
 /// `prog` started on motors in its own IOC, and on `records`.
 async fn local(prog: &'static Prog, axes: &[Axis], records: &str) -> Rig {
-    let (builder, sims) = with_motors(IocBuilder::new(), axes);
+    local_on(IocBuilder::new(), prog, axes, records).await
+}
+
+async fn local_on(builder: IocBuilder, prog: &'static Prog, axes: &[Axis], records: &str) -> Rig {
+    let (builder, sims) = with_motors(builder, axes);
     let builder = builder.db_string(records, &HashMap::new()).unwrap();
     let (ioc, tid, scan) = start(prog, builder).await;
     Rig {
@@ -523,6 +527,12 @@ fn scene(prog: &'static Prog, mut axes: Vec<Axis>) -> Scene {
             "Only Theta Motor Moved"
         },
     }
+}
+
+/// The program to hold in calcMovements, and until when.
+struct Hold {
+    tid: SeqThreadId,
+    until: std::sync::mpsc::Receiver<()>,
 }
 
 /// How often each motor of the program was stopped.
@@ -1260,6 +1270,50 @@ impl Scene {
         self.put_to(&r, 10.5).await;
     }
 
+    /// 11 degrees, Put and 10.5 come before the motors are sent to 11. That one
+    /// waits for a Put of its own, in the move or after it.
+    async fn an_energy_after_put(self, target: &str, put_in_the_move: bool) {
+        let hold = Arc::<Mutex<Option<Hold>>>::default();
+        let held = hold.clone();
+        let builder = IocBuilder::new().register_subroutine("hold", move |_| {
+            let here = |h: &mut Hold| seq_current_state(h.tid) == Some("calcMovements");
+            let hold = held.lock().unwrap().take_if(here);
+            if let Some(hold) = hold {
+                let _ = hold.until.recv();
+            }
+            Ok(0)
+        });
+        let records = format!(
+            "record(ao, \"{target}\") {{ field(FLNK, \"M:hold\") }}\n\
+             record(sub, \"M:hold\") {{ field(SNAM, \"hold\") }}\n"
+        );
+        let r = local_on(builder, self.prog, &self.axes, &records).await;
+        self.auto(&r).await;
+        r.ready(0.0).await;
+        let (go, until) = std::sync::mpsc::channel();
+        *hold.lock().unwrap() = Some(Hold { tid: r.tid, until });
+        self.request(&r, 11.0).await;
+        r.until("the program held", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.put(self.prog.put, 1.0).await;
+        self.request(&r, 10.5).await;
+        drop(go);
+        self.under_way(&r).await;
+        if !put_in_the_move {
+            r.until("the move over", |r| {
+                (self.at(r) - 11.0).abs() < 1e-3 && seq_idle_state(r.tid) == Some("waitForCmnd")
+            })
+            .await;
+            self.stays(&r).await;
+            assert_eq!(r.f(self.prog.moving), 1.0, "{}", r.shown());
+        }
+        r.put(self.prog.put, 1.0).await;
+        r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
+            .await;
+        r.rests().await;
+        self.there(&r, 10.5);
+    }
+
     /// A new lattice typed in a move is taken after it, as at rest.
     async fn a_lattice_change_in_a_move(self) {
         let (r, _) = self.on_the_way().await;
@@ -1980,6 +2034,8 @@ cases! {
     kohzu_a_request_in_a_move: kohzu().free().a_request_in_a_move();
     kohzu_a_request_after_a_lattice_change: kohzu().free().a_request_after_a_lattice_change();
     kohzu_a_request_in_a_manual_move: kohzu().free().a_request_in_a_manual_move();
+    kohzu_an_energy_after_put: kohzu().free().an_energy_after_put("M:KohzuThetaSetAO", false);
+    kohzu_an_energy_after_put_and_its_own_put: kohzu().free().an_energy_after_put("M:KohzuThetaSetAO", true);
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
     kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
     kohzu_a_typed_energy_waits_for_put: kohzu().free().a_typed_energy_waits_for_put();
@@ -2004,6 +2060,8 @@ cases! {
     kohzu_soft_a_request_in_a_move: kohzu_soft().free().a_request_in_a_move();
     kohzu_soft_a_request_after_a_lattice_change: kohzu_soft().free().a_request_after_a_lattice_change();
     kohzu_soft_a_request_in_a_manual_move: kohzu_soft().free().a_request_in_a_manual_move();
+    kohzu_soft_an_energy_after_put: kohzu_soft().free().an_energy_after_put("M:m:ThetaSet", false);
+    kohzu_soft_an_energy_after_put_and_its_own_put: kohzu_soft().free().an_energy_after_put("M:m:ThetaSet", true);
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
@@ -2029,6 +2087,8 @@ cases! {
     ml_mono_a_request_in_a_move: ml_mono().free().a_request_in_a_move();
     ml_mono_a_request_after_a_lattice_change: ml_mono().free().a_request_after_a_lattice_change();
     ml_mono_a_request_in_a_manual_move: ml_mono().free().a_request_in_a_manual_move();
+    ml_mono_an_energy_after_put: ml_mono().free().an_energy_after_put("M:ml_monoThetaSet", false);
+    ml_mono_an_energy_after_put_and_its_own_put: ml_mono().free().an_energy_after_put("M:ml_monoThetaSet", true);
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
     ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
     ml_mono_a_typed_energy_waits_for_put: ml_mono().free().a_typed_energy_waits_for_put();
@@ -2057,6 +2117,8 @@ cases! {
     hr_a_request_in_a_move: hr().free().a_request_in_a_move();
     hr_a_request_after_a_lattice_change: hr().free().a_request_after_a_lattice_change();
     hr_a_request_in_a_manual_move: hr().free().a_request_in_a_manual_move();
+    hr_an_energy_after_put: hr().free().an_energy_after_put("M:HR1_phi1SetAO", false);
+    hr_an_energy_after_put_and_its_own_put: hr().free().an_energy_after_put("M:HR1_phi1SetAO", true);
     hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();
     hr_a_lattice_change_alone: hr().free().a_lattice_change_alone();
     hr_a_typed_energy_waits_for_put: hr().free().a_typed_energy_waits_for_put();

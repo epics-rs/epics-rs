@@ -1068,6 +1068,7 @@ state moveKohzu {
 			kohzuDone = 1;
 		} else {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
+			TAKE_PUT;
 			speedsSet = speedControl;
 			if (speedsSet) {
 				thSpeedCmd = newThSpeed;
@@ -1105,7 +1106,7 @@ state moveKohzu {
 				RECALL(LS_Z, zStop);
 				MOVE_REFUSED;
 			}
-			PUT_DONE;
+			kohzuDone = 0;
 			causedMove = 1;
 			LS_COMMANDED;
 		}

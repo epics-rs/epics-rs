@@ -1133,6 +1133,7 @@ state move_ml_mono {
 
 	when (autoMode || putVals || useSetMode) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono:auto|put\n");
+		TAKE_PUT;
 		thSpeedCmd = newThSpeed;
 		th2SpeedCmd = newTh2Speed;
 		zSpeedCmd = newZSpeed;
@@ -1161,7 +1162,7 @@ state move_ml_mono {
 			RECALL(LS_Z, zStop);
 			MOVE_REFUSED;
 		}
-		PUT_DONE;
+		ml_monoDone = 0;
 		causedMove = 1;
 		LS_COMMANDED;
 	} state updateRdbk

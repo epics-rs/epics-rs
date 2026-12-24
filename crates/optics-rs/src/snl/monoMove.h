@@ -138,14 +138,9 @@ double	own;
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
 
-/* The motors were sent. A Put that came with a newer request is kept for it. */
-#define PUT_DONE \
-	DONE = 0; \
-	REQUESTS; \
-	if (!asked) { \
-		putVals = 0; \
-		pvPut(putVals); \
-	}
+/* Put is for what is shown when the drive begins. What is typed or put after
+ * that waits: a request for its own Put, and a Put for the next drive. */
+#define TAKE_PUT	putVals = 0; pvPut(putVals)
 
 /* The motor did not end where it was sent, and was not left there either. */
 #define STRAYED(MOTOR, CMD, TARGET) \

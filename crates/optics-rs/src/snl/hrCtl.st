@@ -1429,6 +1429,7 @@ ss hr_Ctl
 
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
+			TAKE_PUT;
 			sent = 0;
 			refused = 0;
 			if (opMode != 0) {
@@ -1444,7 +1445,7 @@ ss hr_Ctl
 				RECALL(LS_PHI2, phi2MotStop);
 				MOVE_REFUSED;
 			}
-			PUT_DONE;
+			hr_Done = 0;
 			causedMove = 1;
 			LS_COMMANDED;
 		} state updateRdbk

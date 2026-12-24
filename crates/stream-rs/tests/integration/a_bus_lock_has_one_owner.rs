@@ -211,6 +211,46 @@ fn a_reload_as_the_port_grants() {
     });
 }
 
+/// The port refuses the write behind the grant. An I/O Intr run stays for a
+/// second then, without the port: the hold leaves it no end before `OTHER`'s.
+#[test]
+fn a_write_refused_behind_the_grant() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with("out \"X\"; in \"%s\";", async |ioc, debug| {
+        ioc.while_held("REC", || {
+            ioc.put("REC", "SCAN", "I/O Intr");
+            wait_until("the grant", || debug.count(GRANT) == 1);
+            ioc.port.set_enable(0, false).unwrap();
+        });
+        wait_until("the refusal", || ioc.report("REC", "WaitPending"));
+        ioc.port.set_enable(0, true).unwrap();
+        ioc.while_held("REC", || {
+            ioc.put("OTHER", "PROC", "1");
+            wait_until("OTHER's end", || ioc.get("M") == "1");
+        });
+        assert_eq!(ioc.get("OTHER.SEVR"), NO_ALARM, "{:?}", ioc.wrote());
+    });
+}
+
+/// A port that cannot block grants none, and the run ends with that.
+#[test]
+fn a_lock_the_port_cannot_grant() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { out \"X\"; }", RECORDS, false, |_| {}).await;
+        for run in ["1", "2"] {
+            ioc.put("REC", "PROC", "1");
+            ioc.until("N", run).await;
+            assert_eq!(ioc.get("REC.STAT"), "10");
+        }
+        assert!(ioc.wrote().is_empty());
+    });
+}
+
 type OnLock = Box<dyn Fn(&dyn StreamBusInterface) + Send + Sync>;
 
 /// A bus's client by itself, whose lockCallback runs `on_lock`.

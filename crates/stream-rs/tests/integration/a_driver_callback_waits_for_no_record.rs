@@ -141,6 +141,9 @@ impl PortDriver for Dev {
             self.base.interrupts.notify(octet("HELLO"));
         } else if value == 3 {
             self.wait_to_go();
+        } else if value == 5 {
+            self.wait_to_go();
+            self.base.set_addr_connected(0, false);
         } else if value == 4 {
             std::thread::scope(|threads| {
                 threads.spawn(|| self.base.interrupts.notify(octet("4\n")));
@@ -1921,6 +1924,10 @@ fn an_early_event_puts_no_later_run_ahead() {
 /// `REC` waiting for its poll, which the port has queued behind a write that
 /// lasts until it is told to end.
 async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) {
+    a_poll_queued_behind(3, multi_device, commands).await
+}
+
+async fn a_poll_queued_behind(write: i32, multi_device: bool, commands: &str) -> (Ioc, Sender<()>) {
     let protocol = format!("Terminator = LF; PollPeriod = 2; p {{ {commands} }}");
     let flags = PortFlags {
         multi_device,
@@ -1939,7 +1946,7 @@ async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) 
     let (go, wait) = channel();
     *ioc.go.lock().unwrap() = Some(wait);
     let port = ioc.port.clone();
-    std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
+    std::thread::spawn(move || port.write_int32_blocking(0, 0, write));
     ioc.in_a_read();
     // the port is in the write: the request it has not taken is behind it
     wait_until("a poll", || {
@@ -1988,36 +1995,42 @@ fn a_poll_the_port_refuses_is_made_again() {
 
 /// Input the driver calls back with ends `REC`'s read while its poll is still
 /// queued: C has asyn refuse `command`, as the `pasynUser` is queued.
-fn a_command_beside_a_queued_poll(multi_device: bool, command: &str) {
+/// The device is gone by the time of a `connect`.
+fn a_command_beside_a_queued_poll(command: &str) {
+    let connect = command.starts_with("connect");
+    let write = if connect { 5 } else { 3 };
     test_block_on(async {
-        let (ioc, go) = a_queued_poll(multi_device, &format!("in \"%d\"; {command}")).await;
+        let commands = format!("in \"%d\"; {command}");
+        let (ioc, go) = a_poll_queued_behind(write, connect, &commands).await;
         ioc.driver(|port| port.interrupts().notify(octet("5\n")));
         go.send(()).unwrap();
         ioc.until("N", "1").await;
         assert_eq!(ioc.get("REC.STAT"), NO_ALARM);
         let out = ioc.writes.lock().unwrap().contains(&b"A\n".to_vec());
         assert_eq!(out, command.starts_with("out"));
+        let connected = ioc.port.is_connected_blocking(0).unwrap();
+        assert_eq!(connected, command != "disconnect;");
     });
 }
 
 #[test]
 fn an_output_beside_a_queued_poll() {
     if !crate::common::ran_in_own_process() {
-        a_command_beside_a_queued_poll(false, "out \"A\";");
+        a_command_beside_a_queued_poll("out \"A\";");
     }
 }
 
 #[test]
 fn a_connect_beside_a_queued_poll() {
     if !crate::common::ran_in_own_process() {
-        a_command_beside_a_queued_poll(true, "connect 1000;");
+        a_command_beside_a_queued_poll("connect 1000;");
     }
 }
 
 #[test]
 fn a_disconnect_beside_a_queued_poll() {
     if !crate::common::ran_in_own_process() {
-        a_command_beside_a_queued_poll(false, "disconnect;");
+        a_command_beside_a_queued_poll("disconnect;");
     }
 }
 

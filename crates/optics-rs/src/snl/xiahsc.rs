@@ -1,16 +1,20 @@
 //! `xiahsc.st`, compiled by snc-rs from `build.rs` and run on
-//! `epics-seq-rs`. Its escaped C is three `#include`s, the
-//! `validateResponse` prototype and definition here in Rust under its C
-//! name, and the `communications error` `sprintf` in `idle`.
+//! `epics-seq-rs`. Its escaped C is four `#include`s, the
+//! `validateResponse` prototype and definition and `putTime` here in Rust
+//! under their C names, and the `communications error` `sprintf` in `idle`.
 
 use std::ffi::c_int;
 
+use epics_base_rs::types::WallTime;
 use epics_seq_rs::c::*;
 
 macro_rules! seqg_escaped {
     (r#"#include <math.h>"#) => {};
     (r#"#include <string.h>"#) => {};
     (r#"#include <epicsThread.h>"#) => {};
+    (r#"#include <epicsTime.h>"#) => {};
+    // Below in Rust.
+    (r#"static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }"#) => {};
     (r#"int validateResponse(char *out, char *in);"#) => {};
     // Below in Rust.
     (r#"int validateResponse(char *out, char *in) { int return_val; int k=1; if (strlen(in) == 0) { return_val = 0; } else { while (out[k] != ' ') { if (out[k] != in[k]) { return_val = 0; break; } else { return_val = 1; k += 1; } } } return return_val; }"#) => {};
@@ -50,6 +54,12 @@ fn validateResponse(out: impl CSrc, input: impl CSrc) -> c_int {
         }
         return_val
     })
+}
+
+/// `putTime`: when a put was made, in seconds.
+#[allow(non_snake_case)]
+fn putTime(at: WallTime) -> f64 {
+    at.since_unix_epoch().as_secs_f64()
 }
 
 #[cfg(test)]

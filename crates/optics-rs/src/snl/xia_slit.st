@@ -89,6 +89,9 @@ option -w;  /* Suppress SNC warnings */
 %%#include <math.h>
 %%#include <string.h>
 %% #include <epicsThread.h>
+%% #include <epicsTime.h>
+
+%% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 #include "seqPVmacros.h"
 
 
@@ -387,6 +390,7 @@ double  pos_bg;
 double  center;
 double  gap;
 double  held;
+double  first;
 /*
 long    l_raw;
 long    r_raw;
@@ -400,27 +404,35 @@ short   hasID;
 string  hscErrors[14];
 double  t_set;
 double  t_ask;
+double  t_at;
 double  t_old;
 double  l_set;
 double  l_ask;
+double  l_at;
 double  l_old;
 double  b_set;
 double  b_ask;
+double  b_at;
 double  b_old;
 double  r_set;
 double  r_ask;
+double  r_at;
 double  r_old;
 double  width_set;
 double  width_ask;
+double  width_at;
 double  width_old;
 double  height_set;
 double  height_ask;
+double  height_at;
 double  height_old;
 double  h0_set;
 double  h0_ask;
+double  h0_at;
 double  h0_old;
 double  v0_set;
 double  v0_ask;
+double  v0_at;
 double  v0_old;
 int     i;
 int     delta;
@@ -628,8 +640,8 @@ string  hsc_response;
  *   x        what the record holds: the last value seen, or our own
  *   x_set    the target in force; h_state or v_state says what it is.
  *            Only this is ever sent.
- *   x_ask    the value of a client's put that is not taken yet (x_event_mon
- *            is set then), else x_set
+ *   x_ask    a client's put that is not in the target yet, made at the time
+ *            x_at; there is none while x_at is 0
  *   x_old    as read back
  */
 #define TARGET_LOST     (0)     /* origin or outer limit not read: no moves */
@@ -638,42 +650,58 @@ string  hsc_response;
 #define TARGET_ASKED    (3)     /* taken from a client, not sent */
 #define TARGET_SENT     (4)     /* sent, the end of the move not seen */
 
-#define ASKED(LOW,HIGH,CENTER,GAP)                          \
+#define PUT_SEEN(LOW,HIGH,CENTER,GAP)                       \
     (efTest(LOW##_event_mon) || efTest(HIGH##_event_mon)    \
      || efTest(CENTER##_event_mon) || efTest(GAP##_event_mon))
+#define ASKED(LOW,HIGH,CENTER,GAP)                          \
+    (PUT_SEEN(LOW,HIGH,CENTER,GAP)                          \
+     || LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)
 
 #define STOP_ASKED      (efTest(stop_mon) && stop)
 
-#define FIRST(VAR)                      \
-{                                       \
-    pvGet(VAR,SYNC);                    \
-    VAR##_set = VAR##_ask = VAR;        \
+#define FIRST(VAR)                                                            \
+{                                                                             \
+    pvGet(VAR,SYNC);                                                          \
+    VAR##_set = VAR;                                                          \
 }
-/* The last put wins. A put of the value that its record holds posts the
-** event alone; so does our own load, once, as it disables the event. */
-#define TAKE(VAR)                                       \
-{                                                       \
-    if (efTestAndClear(VAR##_event_mon))                \
-    {                                                   \
-        count = 0;                                      \
-        while (pvGetQ(VAR))                             \
-        {                                               \
-            VAR##_ask = VAR;                            \
-            ++count;                                    \
-        }                                               \
-        if (!count && VAR##_ask == VAR##_set            \
-        &&  pvStatus(VAR##_event) != pvStatDISABLE)     \
-        {                                               \
-            pvGet(VAR,SYNC);                            \
-            VAR##_ask = VAR;                            \
-        }                                               \
-    }                                                   \
+#define KEEP(VAR)                                                             \
+{                                                                             \
+    VAR##_ask = VAR;                                                          \
+    VAR##_at = putTime(pvTimeStamp(VAR));                                     \
 }
-#define DROP(VAR)                       \
-{                                       \
-    efClear(VAR##_event_mon);           \
-    while (pvGetQ(VAR)) {}              \
-    VAR##_ask = VAR##_set;              \
+/* The last put is the one the record holds. A put of the value that it held
+** already posts the event alone; so does our own load, once, as it disables
+** the event. */
+#define TAKE(VAR)                                                             \
+{                                                                             \
+    if (efTestAndClear(VAR##_event_mon))                                      \
+    {                                                                         \
+        count = 0;                                                            \
+        while (pvGetQ(VAR)) ++count;                                          \
+        if (count || (!VAR##_at && pvStatus(VAR##_event) != pvStatDISABLE))   \
+        {                                                                     \
+            pvGet(VAR,SYNC);                                                  \
+            KEEP(VAR);                                                        \
+        }                                                                     \
+    }                                                                         \
+}
+/* A put that an earlier TAKE did not see is taken before a later one of
+** another target. */
+#define TAKE_ALL(LOW,HIGH,CENTER,GAP)                                         \
+{                                                                             \
+    while (PUT_SEEN(LOW,HIGH,CENTER,GAP) && !STOP_ASKED)                      \
+    {                                                                         \
+        TAKE(LOW);                                                            \
+        TAKE(HIGH);                                                           \
+        TAKE(CENTER);                                                         \
+        TAKE(GAP);                                                            \
+    }                                                                         \
+}
+#define DROP(VAR)                                                             \
+{                                                                             \
+    efClear(VAR##_event_mon);                                                 \
+    while (pvGetQ(VAR)) {}                                                    \
+    VAR##_at = 0;                                                             \
 }
 #define DROP_ALL(LOW,HIGH,CENTER,GAP)   \
 {                                       \
@@ -687,27 +715,30 @@ string  hsc_response;
 ** came just before it is ahead of it in the queue, and its event is seen by
 ** then. The record may limit our value (DRVH, DRVL): "held" is what it took. */
 #define SHOW_TICKS      (100)
-#define SHOW(VAR)                                               \
-{                                                               \
-    while (pvGetQ(VAR)) VAR##_ask = VAR;                        \
-    if (VAR != VAR##_set && !efTest(VAR##_event_mon))           \
-    {                                                           \
-        PVPUT(load_##VAR, VAR##_set);                           \
-        pvGet(VAR,SYNC);                                        \
-        held = VAR;                                             \
-        echo = 0;                                               \
-        for (i = 0; !echo && i < SHOW_TICKS; i++)               \
-        {                                                       \
-            while (!echo && pvGetQ(VAR))                        \
-            {                                                   \
-                if (VAR == VAR##_set || VAR == held) echo = 1;  \
-                else VAR##_ask = VAR;                           \
-            }                                                   \
-            if (!echo) epicsThreadSleep(0.002);                 \
-        }                                                       \
-        VAR = VAR##_set;                                        \
-    }                                                           \
-    if (!efTest(VAR##_event_mon)) VAR##_ask = VAR##_set;        \
+#define SHOW(VAR)                                                   \
+{                                                                   \
+    if (!VAR##_at)                                                  \
+    {                                                               \
+        while (pvGetQ(VAR)) KEEP(VAR);                              \
+        if (VAR != VAR##_set && !efTest(VAR##_event_mon))           \
+        {                                                           \
+            PVPUT(load_##VAR, VAR##_set);                           \
+            pvGet(VAR,SYNC);                                        \
+            held = VAR;                                             \
+            echo = 0;                                               \
+            for (i = 0; !echo && i < SHOW_TICKS; i++)               \
+            {                                                       \
+                while (!echo && pvGetQ(VAR))                        \
+                {                                                   \
+                    if (VAR == VAR##_set || VAR == held) echo = 1;  \
+                    else KEEP(VAR);                                 \
+                }                                                   \
+                if (!echo) epicsThreadSleep(0.002);                 \
+            }                                                       \
+            VAR = VAR##_set;                                        \
+        }                                                           \
+        if (!efTest(VAR##_event_mon)) VAR##_at = 0;                 \
+    }                                                               \
 }
 #define SHOW_ALL(LOW,HIGH,CENTER,GAP)   \
 {                                       \
@@ -715,11 +746,6 @@ string  hsc_response;
     SHOW(HIGH);                         \
     SHOW(CENTER);                       \
     SHOW(GAP);                          \
-}
-#define SET(VAR,VAL)                                    \
-{                                                       \
-    if (VAR##_ask == VAR##_set) VAR##_ask = (VAL);      \
-    VAR##_set = (VAL);                                  \
 }
 /* Every end of a move ends here, once the targets show it. A put that waits
 ** keeps the busy record for its own move. */
@@ -736,18 +762,18 @@ string  hsc_response;
     AXIS##_state = STATE;                                                   \
     if (AXIS##_state == TARGET_READ)                                        \
     {                                                                       \
-        SET(LOW, LOW##_old);                                                \
-        SET(HIGH, HIGH##_old);                                              \
-        SET(CENTER, CENTER##_old);                                          \
-        SET(GAP, GAP##_old);                                                \
+        LOW##_set = LOW##_old;                                              \
+        HIGH##_set = HIGH##_old;                                            \
+        CENTER##_set = CENTER##_old;                                        \
+        GAP##_set = GAP##_old;                                              \
         SHOW_ALL(LOW,HIGH,CENTER,GAP);                                      \
     }                                                                       \
     if (AXIS##_state == TARGET_ASKED)                                       \
     {                                                                       \
-        SET(LOW, pos_ag);                                                   \
-        SET(HIGH, pos_bg);                                                  \
-        SET(CENTER, center);                                                \
-        SET(GAP, gap);                                                      \
+        LOW##_set = pos_ag;                                                 \
+        HIGH##_set = pos_bg;                                                \
+        CENTER##_set = center;                                              \
+        GAP##_set = gap;                                                    \
         /* The move before may have ended after this put raised it.         \
         ** Not SYNC: that waits for the busy record to go off. */           \
         AXIS##_BusyOn = 1;                                                  \
@@ -784,31 +810,46 @@ string  hsc_response;
     else if (AXIS##_state != TARGET_ASKED)                  \
         ENTER(AXIS,TARGET_READ,LOW,HIGH,CENTER,GAP)         \
 }
-/* Take the puts of an axis: all four targets change, or none does. A put of
-** the target in force asks for nothing. */
+#define EARLIER(A,B)    (((A) > 0) && (((B) == 0) || ((A) < (B))) ? (A) : (B))
+#define OBEY(VAR,PLACE,FOLLOW)                              \
+{                                                           \
+    if (VAR##_at == first)                                  \
+    {                                                       \
+        VAR##_at = 0;                                       \
+        if (PLACE != VAR##_ask)                             \
+        {                                                   \
+            PLACE = VAR##_ask;                              \
+            FOLLOW                                          \
+        }                                                   \
+    }                                                       \
+}
+#define SLIT_FOLLOWS    center = (pos_bg - pos_ag) / 2;  gap = pos_bg + pos_ag;
+#define BLADES_FOLLOW   pos_ag = gap / 2 - center;  pos_bg = gap / 2 + center;
+/* Take the puts of an axis in the order of their times: all four targets
+** change, or none does. A put of the target in force asks for nothing. */
 #define TAKE_ORDER(AXIS,LOW,HIGH,CENTER,GAP,NAME)                           \
 {                                                                           \
-    TAKE(LOW);                                                              \
-    TAKE(HIGH);                                                             \
-    TAKE(CENTER);                                                           \
-    TAKE(GAP);                                                              \
-    if (LOW##_ask != LOW##_set || HIGH##_ask != HIGH##_set                  \
-    ||  CENTER##_ask != CENTER##_set || GAP##_ask != GAP##_set)             \
+    TAKE_ALL(LOW,HIGH,CENTER,GAP);                                          \
+    pos_ag = LOW##_set;                                                     \
+    pos_bg = HIGH##_set;                                                    \
+    center = CENTER##_set;                                                  \
+    gap = GAP##_set;                                                        \
+    if (!STOP_ASKED)                                                        \
     {                                                                       \
-        pos_ag = LOW##_ask;                                                 \
-        pos_bg = HIGH##_ask;                                                \
-        center = CENTER##_ask;                                              \
-        gap = GAP##_ask;                                                    \
-        if (LOW##_ask != LOW##_set || HIGH##_ask != HIGH##_set)             \
+        while (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)            \
         {                                                                   \
-            if (center == CENTER##_set) center = (pos_bg - pos_ag) / 2;     \
-            if (gap == GAP##_set) gap = pos_bg + pos_ag;                    \
+            first = EARLIER(LOW##_at, HIGH##_at);                           \
+            first = EARLIER(first, CENTER##_at);                            \
+            first = EARLIER(first, GAP##_at);                               \
+            OBEY(LOW, pos_ag, SLIT_FOLLOWS);                                \
+            OBEY(HIGH, pos_bg, SLIT_FOLLOWS);                               \
+            OBEY(CENTER, center, BLADES_FOLLOW);                            \
+            OBEY(GAP, gap, BLADES_FOLLOW);                                  \
         }                                                                   \
-        if (CENTER##_ask != CENTER##_set || GAP##_ask != GAP##_set)         \
-        {                                                                   \
-            pos_ag = gap / 2 - center;                                      \
-            pos_bg = gap / 2 + center;                                      \
-        }                                                                   \
+    }                                                                       \
+    if (pos_ag != LOW##_set || pos_bg != HIGH##_set                         \
+    ||  center != CENTER##_set || gap != GAP##_set)                         \
+    {                                                                       \
         if (AXIS##_state == TARGET_LOST)                                    \
         {                                                                   \
             refused = ERROR_COMM_ERROR;                                     \
@@ -826,10 +867,6 @@ string  hsc_response;
             refused = ERROR_SOFT_LIMITS;                                    \
             PVPUTSTR(errMsg, NAME " soft limits exceeded");                 \
         }                                                                   \
-        LOW##_ask = LOW##_set;                                              \
-        HIGH##_ask = HIGH##_set;                                            \
-        CENTER##_ask = CENTER##_set;                                        \
-        GAP##_ask = GAP##_set;                                              \
         if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }      \
     }                                                                       \
     SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \

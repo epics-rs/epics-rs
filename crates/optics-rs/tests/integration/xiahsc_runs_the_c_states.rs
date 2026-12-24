@@ -955,6 +955,42 @@ async fn a_put_while_a_position_is_shown_is_taken() {
     }
 }
 
+/// The program is inside a pass of 100 ms when this returns.
+async fn in_a_pass(rig: &Rig) {
+    let n = rig.hsc.seen().len();
+    let t = if v(rig, "t") == 0.0 { "1" } else { "0" };
+    put_hsc(rig, "t", t).await;
+    let sent = || rig.hsc.seen()[n..].iter().any(|c| c.starts_with("!V-1 M "));
+    assert!(eventually(sent).await);
+}
+
+/// A center and a blade that one pass takes are obeyed in the order of their
+/// puts: the later one says where its blades go.
+#[epics_base_rs::epics_test]
+async fn puts_of_one_pass_keep_their_order() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (puts, l, r) in [
+        ([("h0", "1"), ("l", "1.5")], 1.5, 2.5),
+        ([("l", "1.5"), ("h0", "1")], 0.75, 2.75),
+        ([("width", "4"), ("r", "1")], 1.5, 1.0),
+        ([("r", "1"), ("width", "4")], 2.0, 2.0),
+    ] {
+        epics_base_rs::stderr_println!("{puts:?}");
+        in_a_pass(&rig).await;
+        for (pv, target) in puts {
+            put_hsc(&rig, pv, target).await;
+        }
+        h_axis(&rig, l, r).await;
+        put_hsc(&rig, "l", "1").await;
+        h_axis(&rig, 1.0, r).await;
+        put_hsc(&rig, "r", "2").await;
+        h_axis(&rig, 1.0, 2.0).await;
+    }
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

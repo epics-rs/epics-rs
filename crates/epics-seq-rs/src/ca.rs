@@ -375,9 +375,9 @@ impl<V: ProgramVars> Program<V> {
             );
         }
         match (ev.evt, req) {
-            (PvEventType::Put, Some(req)) => self.request_done(d, req),
+            (PvEventType::Put, Some(req)) => self.request_done(d, req, ev.status),
             (PvEventType::Get, Some(req)) => {
-                self.request_done(d, req);
+                self.request_done(d, req, ev.status);
                 // Under `+s` a get's effect is local to its state set.
                 if !self.table.vars.safe() {
                     self.wake_others(req.ss, def.event_num);
@@ -391,10 +391,12 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// The pending `req` is answered.
-    fn request_done(&self, d: &mut ProgDyn, req: &Arc<PvReq>) {
+    /// The pending `req` completed with `status`: answered, unless its
+    /// circuit went.
+    fn request_done(&self, d: &mut ProgDyn, req: &Arc<PvReq>, status: PvStat) {
         d.end_req(req);
-        req.answered.store(true, Ordering::Relaxed);
+        req.answered
+            .store(status != PvStat::Disconn, Ordering::Relaxed);
         self.request_ended(req);
     }
 

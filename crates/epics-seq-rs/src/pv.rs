@@ -75,7 +75,8 @@ pub struct PvEvent<'a> {
     pub ty: PvType,
     pub count: u32,
     pub value: Option<&'a Snapshot>,
-    /// `statFromCA` of the request's CA status.
+    /// `statFromCA` of the request's CA status, but [`PvStat::Disconn`] for
+    /// a request the disconnect ended.
     pub status: PvStat,
     /// `sevrFromCA` of the request's CA status; the value's own alarm is in
     /// `value`.
@@ -485,7 +486,10 @@ impl Shared {
                     ty: p.ty,
                     count,
                     value,
-                    status: PvStat::Ok,
+                    status: match eca {
+                        Eca::Disconn => PvStat::Disconn,
+                        _ => eca.stat(),
+                    },
                     severity: eca.severity(),
                     message: Some(eca.text()),
                 })
@@ -1172,7 +1176,11 @@ mod tests {
     fn record(log: &Log, tag: &'static str) -> Done {
         let log = log.clone();
         Box::new(move |ev: PvEvent<'_>| {
-            assert_eq!(ev.status, PvStat::Ok);
+            let status = match ev.message {
+                Some("Virtual circuit disconnect") => PvStat::Disconn,
+                _ => PvStat::Ok,
+            };
+            assert_eq!(ev.status, status);
             log.lock()
                 .push(format!("{tag} {:?} {}", ev.severity, ev.message.unwrap()));
         })

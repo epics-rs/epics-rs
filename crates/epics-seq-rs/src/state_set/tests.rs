@@ -997,6 +997,33 @@ fn wait_complete_returns_with_the_completion() {
     }
 }
 
+/// The disconnect completes the request before the program hears of it, or
+/// the channel is back before the waiter runs: no value came either way.
+#[test]
+fn a_request_the_disconnect_completes_has_no_answer() {
+    for ev in [PvEventType::Get, PvEventType::Put] {
+        for reconnected in [false, true] {
+            let p = reentrant(1);
+            assign(&p, W, "xxx:w", true);
+            let req = pend(&p, ev, 0, W);
+            let gone = PvEvent {
+                status: PvStat::Disconn,
+                severity: PvSevr::Minor,
+                message: Some("Virtual circuit disconnect"),
+                ..answer(ev)
+            };
+            p.seq_req_handler(&req, gone);
+            if reconnected {
+                let binding = p.dynamic.lock().dbch(W).unwrap().binding;
+                p.seq_conn_handler(W, binding, None);
+                p.seq_conn_handler(W, binding, Some(1));
+            }
+            let status = ss(&p, 0).wait_complete(&req, 5.0);
+            assert_eq!(status, PvStat::Disconn, "{ev:?} {reconnected}");
+        }
+    }
+}
+
 /// Other events keep signalling syncSem; the timeout still runs out.
 #[test]
 fn wait_complete_times_out_under_other_wakeups() {

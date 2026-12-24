@@ -1,10 +1,11 @@
 use asyn_rs::port::InterfaceMask;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttributeList};
 use ad_core_rs::error::{ADError, ADResult};
-use ad_core_rs::ndarray::{NDArray, NDDataType, NDDataView};
+use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{FileControl, FileEnd, FilePluginController};
@@ -240,6 +241,7 @@ struct OpenFile {
     /// and never re-orders (C's comment at :418 requires the set not change).
     attrs: Vec<(H5Dataset, NDAttrValue)>,
     records: u64,
+    refused: RefusedRecord,
 }
 
 impl NetcdfWriter {
@@ -250,6 +252,19 @@ impl NetcdfWriter {
             file_attributes: FileAttributes::default(),
             plugin_attributes: NDAttributeList::new(),
         }
+    }
+
+    /// Close a file nobody closed.
+    fn abandon_file(&mut self) {
+        if let Err(e) = self.close_file() {
+            epics_base_rs::stderr_println!("NDFileNetCDF: closing the file failed: {e}");
+        }
+    }
+}
+
+impl Drop for NetcdfWriter {
+    fn drop(&mut self) {
+        self.abandon_file();
     }
 }
 
@@ -278,10 +293,10 @@ fn create_dim_scale(file: &H5File, name: &str, len: u64) -> ADResult<H5Dataset> 
 }
 
 /// Create a variable whose leading axis is `numArrays`, empty until the first
-/// record. That axis is chunked one record deep so every append writes its
-/// record at once instead of holding a partial chunk; it is unlimited for a
-/// multi-array file and fixed at 1 otherwise (C :117-119), the netCDF-4
-/// spelling of NC_UNLIMITED being an HDF5 axis with no maximum.
+/// record. That axis is chunked one record deep, the chunk [`write_record`]
+/// writes; it is unlimited for a multi-array file and fixed at 1 otherwise
+/// (C :117-119), the netCDF-4 spelling of NC_UNLIMITED being an HDF5 axis
+/// with no maximum.
 fn create_record_var<T: rust_hdf5::types::H5Type>(
     file: &H5File,
     name: &str,
@@ -329,6 +344,73 @@ fn create_attr_var(
         NDAttrValue::Undefined => create_record_var::<i8>,
     };
     create(file, name, &[], multiple)
+}
+
+/// Write a variable's record `record` from its little-endian elements. They
+/// are in the file on return, not in a chunk cache whose write fails a later
+/// frame, and writing the same record again replaces them.
+fn write_record(ds: &H5Dataset, record: u64, stored: &[u8]) -> rust_hdf5::Result<()> {
+    let mut extent = ds.shape()?;
+    let mut chunk = vec![0; extent.len()];
+    chunk[0] = record;
+    ds.write_chunk_at(&chunk, stored)?;
+    // Only an unlimited axis grows with the chunk.
+    extent[0] = record + 1;
+    ds.extend(&extent)
+}
+
+/// The variable whose record a full disk refused last, and a dataset that
+/// size. `rust-hdf5` gives a chunk whose write is refused new room at every
+/// try, so each frame of a run would add its record to the file. A contiguous
+/// dataset keeps its room: the run is tried there, and the first write that
+/// succeeds frees that room for the chunk.
+#[derive(Default)]
+struct RefusedRecord(Option<(String, H5Dataset)>);
+
+impl RefusedRecord {
+    const NAME: &str = "refused";
+
+    /// [`write_record`], at the cost of one record's room for a run of
+    /// refused ones.
+    fn write_record(
+        &mut self,
+        file: &H5File,
+        ds: &H5Dataset,
+        record: u64,
+        stored: &[u8],
+    ) -> ADResult<()> {
+        if let Some((_, room)) = self.0.as_ref().filter(|(of, _)| of == ds.name()) {
+            room.write_raw_bytes(stored).map_err(map_h5)?;
+            self.release(file)?;
+        }
+        let written = write_record(ds, record, stored);
+        // With room held for another variable, this one was written before
+        // that one was refused: its chunk has its place.
+        if matches!(written, Err(rust_hdf5::Hdf5Error::Io(_))) && self.0.is_none() {
+            let room = file.new_dataset::<u8>().shape([stored.len() as u64]);
+            let room = room.create(Self::NAME).ok();
+            self.0 = room.map(|room| (ds.name().to_string(), room));
+        }
+        written.map_err(map_h5)
+    }
+
+    fn release(&mut self, file: &H5File) -> ADResult<()> {
+        match self.0.take() {
+            Some(_) => file.delete_dataset(Self::NAME).map_err(map_h5),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A frame's elements in the little-endian order its variable declares.
+fn stored_elements(data: &NDDataBuffer, little_endian_host: bool) -> Cow<'_, [u8]> {
+    let bytes = data.as_u8_slice();
+    let width = data.data_type().element_size();
+    if little_endian_host || width == 1 {
+        return Cow::Borrowed(bytes);
+    }
+    let elements = bytes.chunks_exact(width);
+    elements.flat_map(|e| e.iter().rev().copied()).collect()
 }
 
 /// One record of an `Attr_<name>` variable, in the variable's type.
@@ -433,33 +515,28 @@ impl AttrRecord {
         })
     }
 
-    fn append(&self, ds: &H5Dataset) -> ADResult<()> {
+    fn write(&self, write: impl FnOnce(&[u8]) -> ADResult<()>) -> ADResult<()> {
         match self {
-            Self::I8(v) => ds.append(&[*v]),
-            Self::U8(v) => ds.append(&[*v]),
-            Self::I16(v) => ds.append(&[*v]),
-            Self::U16(v) => ds.append(&[*v]),
-            Self::I32(v) => ds.append(&[*v]),
-            Self::U32(v) => ds.append(&[*v]),
-            Self::I64(v) => ds.append(&[*v]),
-            Self::U64(v) => ds.append(&[*v]),
-            Self::F32(v) => ds.append(&[*v]),
-            Self::F64(v) => ds.append(&[*v]),
+            Self::I8(v) => write(&v.to_le_bytes()),
+            Self::U8(v) => write(&v.to_le_bytes()),
+            Self::I16(v) => write(&v.to_le_bytes()),
+            Self::U16(v) => write(&v.to_le_bytes()),
+            Self::I32(v) => write(&v.to_le_bytes()),
+            Self::U32(v) => write(&v.to_le_bytes()),
+            Self::I64(v) => write(&v.to_le_bytes()),
+            Self::U64(v) => write(&v.to_le_bytes()),
+            Self::F32(v) => write(&v.to_le_bytes()),
+            Self::F64(v) => write(&v.to_le_bytes()),
             Self::Text(text) => {
                 // Cut to 255 bytes and a NUL. C strncpy's 256 (NDAttribute.cpp:355),
                 // so longer text has no NUL for its strlen (NDFileNetCDF.cpp:466);
                 // not copied. The rest of the row is the NUL fill C leaves.
-                let mut row = [NcChar(0); ATTR_STRING_SIZE];
-                for (cell, &byte) in row
-                    .iter_mut()
-                    .zip(&text.as_bytes()[..text.len().min(ATTR_STRING_SIZE - 1)])
-                {
-                    *cell = NcChar(byte);
-                }
-                ds.append(&row)
+                let mut row = [0; ATTR_STRING_SIZE];
+                let len = text.len().min(ATTR_STRING_SIZE - 1);
+                row[..len].copy_from_slice(&text.as_bytes()[..len]);
+                write(&row)
             }
         }
-        .map_err(map_h5)
     }
 }
 
@@ -609,6 +686,7 @@ impl OpenFile {
             epics_ts_nsec,
             attrs: attr_vars,
             records: 0,
+            refused: RefusedRecord::default(),
         })
     }
 
@@ -656,35 +734,50 @@ impl OpenFile {
                 })
             })
             .collect::<ADResult<Vec<_>>>()?;
-        self.unique_id.append(&[array.unique_id]).map_err(map_h5)?;
-        self.time_stamp
-            .append(&[array.time_stamp])
-            .map_err(map_h5)?;
-        self.epics_ts_sec
-            .append(&[array.timestamp.sec as i32])
-            .map_err(map_h5)?;
-        self.epics_ts_nsec
-            .append(&[array.timestamp.nsec as i32])
-            .map_err(map_h5)?;
-        let ds = &self.array_data;
-        match array.data().view() {
-            NDDataView::I8(v) => ds.append(v),
-            NDDataView::U8(v) => ds.append(v),
-            NDDataView::I16(v) => ds.append(v),
-            NDDataView::U16(v) => ds.append(v),
-            NDDataView::I32(v) => ds.append(v),
-            NDDataView::U32(v) => ds.append(v),
-            NDDataView::I64(v) => ds.append(v),
-            NDDataView::U64(v) => ds.append(v),
-            NDDataView::F32(v) => ds.append(v),
-            NDDataView::F64(v) => ds.append(v),
+        // C writes them all at `nextRecord` and raises it after the last
+        // (:365, :485), so the frame after a refused one takes its record.
+        let n = self.records;
+        let (file, refused) = (&self.file, &mut self.refused);
+        let mut write = |ds: &H5Dataset, stored: &[u8]| refused.write_record(file, ds, n, stored);
+        write(&self.unique_id, &array.unique_id.to_le_bytes())?;
+        write(&self.time_stamp, &array.time_stamp.to_le_bytes())?;
+        let (sec, nsec) = (array.timestamp.sec, array.timestamp.nsec);
+        write(&self.epics_ts_sec, &sec.to_le_bytes())?;
+        write(&self.epics_ts_nsec, &nsec.to_le_bytes())?;
+        let mut elements = stored_elements(array.data(), cfg!(target_endian = "little"));
+        // C writes one element of a frame without dimensions, for which
+        // `NDArray::new` holds none.
+        if array.dims.is_empty() {
+            elements.to_mut().resize(self.data_type.element_size(), 0);
         }
-        .map_err(map_h5)?;
+        write(&self.array_data, &elements)?;
         for ((ds, _), record) in self.attrs.iter().zip(&records) {
-            record.append(ds)?;
+            record.write(|stored| write(ds, stored))?;
         }
-        self.records += 1;
-        self.frame_scale.extend(&[self.records]).map_err(map_h5)
+        self.frame_scale.extend(&[n + 1]).map_err(map_h5)?;
+        self.records = n + 1;
+        Ok(())
+    }
+
+    /// Cut off what a refused last frame wrote.
+    fn cut_to_records(&self) -> ADResult<()> {
+        let fixed = [
+            &self.frame_scale,
+            &self.unique_id,
+            &self.time_stamp,
+            &self.epics_ts_sec,
+            &self.epics_ts_nsec,
+            &self.array_data,
+        ];
+        let mut all = Ok(());
+        for ds in fixed.into_iter().chain(self.attrs.iter().map(|(ds, _)| ds)) {
+            let cut = ds.shape().and_then(|mut extent| {
+                extent[0] = self.records;
+                ds.set_extent(&extent)
+            });
+            all = all.and(cut.map_err(map_h5));
+        }
+        all
     }
 }
 
@@ -692,7 +785,7 @@ impl NDFileWriter for NetcdfWriter {
     fn open_file(&mut self, path: &Path, mode: NDFileOpenMode, array: &NDArray) -> ADResult<()> {
         // NDFileNetCDF.cpp:64-67
         mode.refuse_read_or_append("NDFileNetCDF")?;
-        self.open = None;
+        self.abandon_file();
         self.current_path = Some(path.to_path_buf());
         // C `openFile` clears `pFileAttributes`, gets the plugin's set and
         // copies this frame's list on top (NDFileNetCDF.cpp:72-77).
@@ -724,16 +817,20 @@ impl NDFileWriter for NetcdfWriter {
     /// still releases it.
     fn close_file(&mut self) -> ADResult<()> {
         self.current_path = None;
-        let Some(open) = self.open.take() else {
+        let Some(mut open) = self.open.take() else {
             return Ok(());
         };
+        let released = open.refused.release(&open.file);
+        let cut = open.cut_to_records();
         // netcdf-c records a dimension's length in its scale's `NAME`.
-        open.frame_scale
+        let named = open
+            .frame_scale
             .set_scale(Some(&dim_scale_name(open.records)))
-            .map_err(map_h5)?;
-        // Not left to `Drop`: closing writes the superblock and the root
-        // header, and that failure has to be reported.
-        open.file.close().map_err(map_h5)
+            .map_err(map_h5);
+        // Not left to `Drop`, whatever failed before: closing writes the
+        // superblock and the root header, and that failure has to be reported.
+        let closed = open.file.close().map_err(map_h5);
+        released.and(cut).and(named).and(closed)
     }
 
     /// C `readFile` returns asynError (NDFileNetCDF.cpp:491-496).
@@ -853,7 +950,7 @@ impl NDPluginProcess for NetcdfFileProcessor {
 mod tests {
     use super::*;
     use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
-    use ad_core_rs::ndarray::{NDDataBuffer, NDDataViewMut, NDDimension};
+    use ad_core_rs::ndarray::{NDDataView, NDDataViewMut, NDDimension};
     use ad_core_rs::plugin::file_base::{NDFileMode, NDPluginFileBase};
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -2223,5 +2320,324 @@ mod tests {
         );
         let data = H5File::open(&file).unwrap().dataset(VAR_NAME).unwrap();
         assert_eq!(data.shape().unwrap(), [3, 4, 4]);
+    }
+
+    #[test]
+    fn a_frame_without_dimensions_is_a_record_of_one_element() {
+        let empty = NDArray::new(Vec::new(), NDDataType::UInt16);
+        let one = NDArray::with_data(Vec::new(), NDDataBuffer::from_slice(&[7u16]));
+        let path = write_frames("nc_no_dims", NDFileMode::Stream, &[empty, one]);
+        let file = H5File::open(&path).unwrap();
+        let image = file.dataset(VAR_NAME).unwrap();
+        assert_eq!(image.read_raw::<u16>().unwrap(), [0, 7]);
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_big_endian_host_stores_little_endian_elements() {
+        let buf = NDDataBuffer::from_slice(&[1i32, -2]);
+        let of = |little_endian_host| stored_elements(&buf, little_endian_host).into_owned();
+        let little = [1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff];
+        assert_eq!(of(cfg!(target_endian = "little")), little);
+        let swapped = [0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe];
+        assert_eq!(of(!cfg!(target_endian = "little")), swapped);
+    }
+
+    /// Frame `k`, every variable's record of which tells `k`.
+    fn numbered(k: i32) -> Arc<NDArray> {
+        let mut arr = NDArray::new(
+            vec![NDDimension::new(8), NDDimension::new(4)],
+            NDDataType::UInt16,
+        );
+        if let NDDataViewMut::U16(v) = arr.data_mut().view_mut() {
+            v.fill(k as u16);
+        }
+        arr.unique_id = k;
+        arr.time_stamp = k.into();
+        arr.timestamp.sec = k as u32;
+        arr.timestamp.nsec = k as u32;
+        for (name, value) in [
+            ("count", NDAttrValue::Int64(k.into())),
+            ("label", NDAttrValue::String(k.to_string())),
+            ("gain", NDAttrValue::Float32(k as f32)),
+        ] {
+            arr.attributes.add(NDAttribute::new_static(
+                name,
+                "",
+                NDAttrSource::Driver,
+                value,
+            ));
+        }
+        Arc::new(arr)
+    }
+
+    /// The frames of a file of [`numbered`] ones, by what every variable
+    /// tells of each record.
+    fn numbers_in(path: &Path) -> Vec<Vec<i32>> {
+        let file = H5File::open(path).unwrap();
+        let ds = |name: &str| file.dataset(name).unwrap();
+        let scale = ds(DIM_UNLIMITED);
+        let records = scale.shape().unwrap()[0];
+        assert_eq!(
+            scale.attr("NAME").unwrap().read_string().unwrap(),
+            dim_scale_name(records)
+        );
+        let image = ds(VAR_NAME).read_raw::<u16>().unwrap();
+        let image: Vec<_> = image
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|frame| {
+                assert!(frame.iter().all(|v| *v == frame[0]), "a torn image");
+                i32::from(frame[0])
+            })
+            .collect();
+        let label = ds("Attr_label").read_raw::<NcChar>().unwrap();
+        let label = label
+            .as_chunks::<ATTR_STRING_SIZE>()
+            .0
+            .iter()
+            .map(|row| {
+                let text: String = (row.iter().map(|c| char::from(c.0)))
+                    .take_while(|c| *c != '\0')
+                    .collect();
+                text.parse().unwrap_or(-1)
+            })
+            .collect();
+        let of_f64 = |v: Vec<f64>| v.into_iter().map(|v| v as i32).collect();
+        let of_i64 = |v: Vec<i64>| v.into_iter().map(|v| v as i32).collect();
+        let of_f32 = |v: Vec<f32>| v.into_iter().map(|v| v as i32).collect();
+        let all = vec![
+            ds("uniqueId").read_raw::<i32>().unwrap(),
+            of_f64(ds("timeStamp").read_raw::<f64>().unwrap()),
+            ds("epicsTSSec").read_raw::<i32>().unwrap(),
+            ds("epicsTSNsec").read_raw::<i32>().unwrap(),
+            image,
+            of_i64(ds("Attr_count").read_raw::<i64>().unwrap()),
+            label,
+            of_f32(ds("Attr_gain").read_raw::<f32>().unwrap()),
+        ];
+        assert_eq!(all[0].len() as u64, records);
+        all
+    }
+
+    /// Makes a write past `bytes` of a file fail, as a full disk fails it,
+    /// until the next call; `None` gives the space back.
+    #[cfg(unix)]
+    fn limit_file_size(bytes: Option<u64>) {
+        own_process::assert_alone("a file size limit");
+        // SAFETY: plain calls; `limit` outlives both that take it.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = bytes.map_or(limit.rlim_max, |b| b as libc::rlim_t);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+    }
+
+    /// C writes every variable at one `nextRecord` and raises it after the
+    /// last (NDFileNetCDF.cpp:365, :485), so the frame after a refused one
+    /// takes its record. The disk is full at each byte a frame adds in turn,
+    /// for 20 frames, and then has space again.
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_a_full_disk_refuses_leaves_no_variable_a_record_ahead() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let root = tempfile::tempdir().expect("fixture root");
+        let single = NDFileOpenMode::WRITE;
+        let multiple = single | NDFileOpenMode::MULTIPLE;
+        // How many variables had a refused record.
+        let mut refused_after = std::collections::BTreeSet::new();
+        // Records 0 and 4 also add blocks of the chunk index.
+        for (mode, before, after, step) in [
+            (multiple, 3, 2, 4),
+            (multiple, 3, 0, 16),
+            (multiple, 0, 2, 32),
+            (multiple, 4, 2, 32),
+            (single, 0, 1, 16),
+            (single, 0, 0, 16),
+        ] {
+            let path = root.path().join("full.nc");
+            let open = || {
+                let mut writer = NetcdfWriter::new();
+                writer.open_file(&path, mode, &numbered(0)).unwrap();
+                for k in 1..=before {
+                    writer.write_file(&numbered(k)).unwrap();
+                }
+                writer
+            };
+            let size = || std::fs::metadata(&path).unwrap().len();
+            let mut writer = open();
+            let start = size();
+            writer.write_file(&numbered(before + 1)).unwrap();
+            let end = size();
+            drop(writer);
+
+            for limit in (start..end).step_by(step) {
+                let mut writer = open();
+                let mut ok: Vec<i32> = (1..=before).collect();
+                let mut write = |writer: &mut NetcdfWriter, k| {
+                    if writer.write_file(&numbered(k)).is_ok() {
+                        ok.push(k);
+                    }
+                };
+                limit_file_size(Some(limit));
+                write(&mut writer, 101);
+                let o = writer.open.as_ref().unwrap();
+                let vars = [
+                    &o.unique_id,
+                    &o.time_stamp,
+                    &o.epics_ts_sec,
+                    &o.epics_ts_nsec,
+                    &o.array_data,
+                ];
+                let ahead = (vars.into_iter().chain(o.attrs.iter().map(|(ds, _)| ds)))
+                    .filter(|ds| ds.shape().unwrap()[0] > o.records)
+                    .count();
+                refused_after.insert(ahead);
+                for k in 102..=120 {
+                    write(&mut writer, k);
+                }
+                limit_file_size(None);
+                for k in 201..201 + after {
+                    write(&mut writer, k);
+                }
+                writer.close_file().unwrap();
+                assert_eq!(
+                    numbers_in(&path),
+                    vec![ok; 8],
+                    "{before} frames before, {after} after, full at {limit} of {start}..{end}"
+                );
+            }
+        }
+        assert_eq!(refused_after, (0..8).collect(), "not every variable");
+    }
+
+    /// The disk is full at the first byte of each variable's record in turn,
+    /// for 1000 frames, and has space again for one more frame or only for
+    /// the close.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_of_refused_frames_costs_the_file_no_more_than_one() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let root = tempfile::tempdir().expect("fixture root");
+        let path = root.path().join("full.nc");
+        let size = || std::fs::metadata(&path).unwrap().len();
+        let names = || H5File::open(&path).unwrap().dataset_names().unwrap();
+        let open = || {
+            let mut writer = NetcdfWriter::new();
+            let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+            writer.open_file(&path, mode, &numbered(0)).unwrap();
+            for k in 1..=3 {
+                writer.write_file(&numbered(k)).unwrap();
+            }
+            writer
+        };
+        let mut writer = open();
+        let start = size();
+        writer.write_file(&numbered(4)).unwrap();
+        let end = size();
+        writer.close_file().unwrap();
+        let variables = names();
+
+        let mut limit = start;
+        for (variable, record) in [
+            ("/uniqueId", 4),
+            ("/timeStamp", 8),
+            ("/epicsTSSec", 4),
+            ("/epicsTSNsec", 4),
+            ("/array_data", 64),
+            ("/Attr_count", 8),
+            ("/Attr_label", 256),
+            ("/Attr_gain", 4),
+        ] {
+            for frame_after in [true, false] {
+                let mut writer = open();
+                let mut ok = vec![1, 2, 3];
+                for k in 101..=1100 {
+                    // Every other frame is refused at its first variable,
+                    // whose record the frames before it have written.
+                    limit_file_size(Some(if k % 2 == 1 { limit } else { start }));
+                    writer.write_file(&numbered(k)).unwrap_err();
+                }
+                limit_file_size(None);
+                let refused = writer.open.as_ref().unwrap().refused.0.as_ref();
+                assert_eq!(refused.unwrap().0, variable);
+                if frame_after {
+                    writer.write_file(&numbered(2000)).unwrap();
+                    ok.push(2000);
+                }
+                assert!(
+                    size() <= end + (end - start),
+                    "{variable}: {start} bytes, {end} with a frame, now {}",
+                    size()
+                );
+                writer.close_file().unwrap();
+                assert_eq!(numbers_in(&path), vec![ok; 8], "{variable}");
+                assert_eq!(names(), variables);
+            }
+            limit += record;
+        }
+        assert_eq!(limit, end, "a variable is missing here");
+    }
+
+    /// A writer dropped with its file open, or opening the next one, closes
+    /// it as `close_file` does.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_left_open_at_a_refused_frame_holds_the_frames_before_it() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let root = tempfile::tempdir().expect("fixture root");
+        let path = root.path().join("left.nc");
+        let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        let ends: [fn(NetcdfWriter, &Path); 3] = [
+            |mut writer, _| writer.close_file().unwrap(),
+            |writer, _| drop(writer),
+            |mut writer, next| {
+                let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+                writer.open_file(next, mode, &numbered(0)).unwrap();
+            },
+        ];
+        let [closed, dropped, reopened] = ends.map(|end| {
+            let mut writer = NetcdfWriter::new();
+            writer.open_file(&path, mode, &numbered(0)).unwrap();
+            writer.write_file(&numbered(1)).unwrap();
+            // Room for the record of `uniqueId`, none for `timeStamp`'s.
+            limit_file_size(Some(std::fs::metadata(&path).unwrap().len() + 4));
+            writer.write_file(&numbered(2)).unwrap_err();
+            limit_file_size(None);
+            end(writer, &root.path().join("next.nc"));
+            let names = H5File::open(&path).unwrap().dataset_names().unwrap();
+            (numbers_in(&path), names)
+        });
+        assert_eq!(closed.0, vec![vec![1]; 8]);
+        assert_eq!(dropped, closed);
+        assert_eq!(reopened, closed);
+    }
+
+    #[test]
+    fn a_frame_with_a_short_buffer_is_the_only_one_refused() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let path = root.path().join("short.nc");
+        let mut writer = NetcdfWriter::new();
+        let mode = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+        writer.open_file(&path, mode, &numbered(0)).unwrap();
+        writer.write_file(&numbered(1)).unwrap();
+        let mut short = NDArray::clone(&numbered(2));
+        short.data_mut().resize(31);
+        writer.write_file(&Arc::new(short)).unwrap_err();
+        for k in 3..=4 {
+            writer.write_file(&numbered(k)).unwrap();
+        }
+        writer.close_file().unwrap();
+        assert_eq!(numbers_in(&path), vec![vec![1, 3, 4]; 8]);
     }
 }

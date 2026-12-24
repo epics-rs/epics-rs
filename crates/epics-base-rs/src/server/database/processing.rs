@@ -1767,16 +1767,40 @@ impl AsyncDbHandle {
         super::CaClientContext::from_weak(self.inner.clone())
     }
 
+    /// [`PvDatabase::lacks_ca_client`]; a database that is gone lacks none.
+    pub(crate) fn lacks_ca_client(&self) -> bool {
+        self.db().is_some_and(|db| db.lacks_ca_client())
+    }
+
+    /// Changes whenever [`Self::lacks_ca_client`] may. `None` once the
+    /// database is gone.
+    pub(crate) fn ca_client_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.inner.upgrade()?.ca_links.network_changes())
+    }
+
     /// The database's `recDynLink` queues and their threads. `None` once
     /// the database is gone.
     pub(crate) fn rec_dyn_links(&self) -> Option<Arc<crate::server::rec_dyn_link::RecDynLinks>> {
         let inner = self.inner.upgrade()?;
         let links = inner.rec_dyn_links.get_or_init(|| {
             Arc::new(crate::server::rec_dyn_link::RecDynLinks::new(
-                self.ca_client(),
+                self.clone(),
+                inner.scan_ctl.dyn_links_gate(),
             ))
         });
         links.clone().downcast().ok()
+    }
+
+    /// [`RecDynLinks::starting`], where a record has asked for the queues.
+    ///
+    /// [`RecDynLinks::starting`]: crate::server::rec_dyn_link::RecDynLinks::starting
+    pub(super) fn rec_dyn_links_starting(
+        &self,
+    ) -> Option<Arc<crate::runtime::interrupt_accept::Outstanding>> {
+        let inner = self.inner.upgrade()?;
+        let links = inner.rec_dyn_links.get()?.clone();
+        let links = links.downcast::<crate::server::rec_dyn_link::RecDynLinks>();
+        Some(links.ok()?.starting().clone())
     }
 
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread
@@ -5870,8 +5894,7 @@ impl PvDatabase {
 
     /// Run `f` with the frame gate of `rec`, for code outside any frame that
     /// needs a frame function: the set `rec` is in is taken (or recursed into)
-    /// for the call, as `RecordCell::write` always did, so a record not yet in
-    /// a lock set stays in the bootstrap set.
+    /// for the call, as `RecordCell::write` always did.
     #[inline]
     pub(crate) fn with_frame<R>(
         &self,
@@ -8488,7 +8511,7 @@ impl PvDatabase {
                     self.run_process_actions(name, rec, process_actions, visited, &mut Ok(()))
                 {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end);
+                    self.return_from_process(name, rec, cycle_end);
                     return cycle_status.frame_result(guard);
                 }
                 // A record left idle replays a queued notify straight away; one
@@ -8566,7 +8589,7 @@ impl PvDatabase {
                     ControlFlow::Continue(status) => cycle_status.record(status),
                     ControlFlow::Break(e) => {
                         cycle_status.record(Err(e.status));
-                        self.return_from_process(name, rec, e.pact, cycle_end);
+                        self.return_from_process(name, rec, cycle_end);
                         return cycle_status.frame_result(guard);
                     }
                 }
@@ -9471,7 +9494,7 @@ impl PvDatabase {
                 ControlFlow::Continue(status) => cycle_status.record(status),
                 ControlFlow::Break(e) => {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end);
+                    self.return_from_process(name, rec, cycle_end);
                     return ControlFlow::Break(cycle_status.frame_result(guard));
                 }
             }
@@ -10626,9 +10649,10 @@ impl PvDatabase {
         ControlFlow::Continue(status)
     }
 
-    /// A failed [`ProcessAction::WriteDbLinkOrReturn`]: C's `process()` has
-    /// returned, so the cycle ends here; a held PACT is left for nothing to
-    /// release.
+    /// The end of a cycle whose [`ProcessAction::WriteDbLinkOrReturn`] failed.
+    /// C's `process()` returned ahead of `recGblFwdLink`: no forward link runs.
+    /// Deliberate deviation: the put that drove the cycle is answered, where C
+    /// leaves its callback waiting for good.
     ///
     /// [`ProcessAction::WriteDbLinkOrReturn`]: crate::server::record::ProcessAction::WriteDbLinkOrReturn
     #[cold]
@@ -10636,13 +10660,15 @@ impl PvDatabase {
         &self,
         name: &[u8],
         rec: InFrame<'_>,
-        pact: crate::server::record::ReturnPact,
         cycle_end: &mut CycleEndGuard<'_>,
     ) {
-        if pact == crate::server::record::ReturnPact::Held {
-            cycle_end.hold_pact(&rec.read());
-        }
-        self.apply_pact_exit(name, cycle_end.take());
+        let exit = cycle_end.take();
+        let left = {
+            let mut inst = rec.write();
+            inst.common.putf = false;
+            inst.leave_pact().merge(inst.leave_notify())
+        };
+        self.apply_pact_exit(name, exit.merge(left));
     }
 
     #[cold]
@@ -10736,15 +10762,11 @@ impl PvDatabase {
                 ProcessAction::WriteDbLinkByTarget { link_field } => {
                     self.write_db_link_by_target(rec, link_field, visited);
                 }
-                ProcessAction::WriteDbLinkOrReturn {
-                    link_field,
-                    value,
-                    pact,
-                } => {
+                ProcessAction::WriteDbLinkOrReturn { link_field, value } => {
                     let (put, more) =
                         self.write_db_link_action(rec, link_field, value, None, visited, returned);
                     if let Err(status) = put {
-                        returned_from = Some(Returned { status, pact });
+                        returned_from = Some(Returned { status });
                         answers = Answers::default();
                     }
                     answers.push(more);
@@ -14550,13 +14572,12 @@ impl Answers {
 }
 
 /// A failed [`ProcessAction::WriteDbLinkOrReturn`]: the status C's
-/// `process()` returned, and PACT as it left it.
+/// `process()` returned.
 ///
 /// [`ProcessAction::WriteDbLinkOrReturn`]: crate::server::record::ProcessAction::WriteDbLinkOrReturn
 #[derive(Clone, Copy, Debug)]
 struct Returned {
     status: DbStatus,
-    pact: crate::server::record::ReturnPact,
 }
 
 /// [`PvDatabase::fetch_input_link`]'s answer: C `dbGetLink`'s status and what

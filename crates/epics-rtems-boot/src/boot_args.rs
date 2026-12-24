@@ -45,7 +45,7 @@
 //!
 //! `csrc/rtems_init.c` builds it, from the same two sources base uses and in
 //! the same precedence: the compile-time default `EPICS_RTEMS_CMDLINE` (base's
-//! `bootp_cmdline_init`, `:103`) overridden by the DHCP option `rtems_cmdline`
+//! `bootp_cmdline_init`, `:103`) overridden by DHCP option 129, `rtems_cmdline`
 //! (base reads it as `new_rtems_cmdline` from the dhcpcd environment, `:762`).
 //! The shim splits it on whitespace into `argv[1..]`; this module gives the
 //! tokens their meaning.

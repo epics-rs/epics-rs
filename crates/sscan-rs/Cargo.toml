@@ -22,10 +22,14 @@ epics-seq-rs = { workspace = true, features = ["snc"] }
 [features]
 
 [dev-dependencies]
+async-trait = "0.1"
 ctor = { workspace = true }
 record-seam-gate = { path = "../../tools/record-seam-gate" }
 fact-budget = { path = "../fact-budget" }
 own-process = { path = "../own-process" }
+raw-ca = { path = "../raw-ca" }
+named-port = { path = "../named-port" }
 tempfile = "3"
 epics-ca-rs = { workspace = true }
+epics-pva-rs = { path = "../epics-pva-rs" }
 tokio = { version = "1", features = ["full", "test-util"] }

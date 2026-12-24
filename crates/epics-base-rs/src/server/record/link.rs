@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::error::{CaError, CaResult, CalcSaid, LinkRefusal, LinkWhy};
+use crate::json5::name_text;
 use crate::runtime::json_string::{decode_json_string, decode_json_string_token};
 use crate::runtime::stdlib::{c_isspace, scanf_long};
 use crate::server::database::LinkSerial;
@@ -277,6 +278,7 @@ impl HwLink {
 /// read of a constant is a copy, not a re-parse of the text.
 #[derive(Debug)]
 pub struct ConstantLink {
+    /// Empty for a `{const: …}` link, which has a parsed value instead.
     text: String,
     value: EpicsValue,
     /// `Some` for a `{const: …}` link: the value `lnkConst` parsed, which its
@@ -287,15 +289,36 @@ pub struct ConstantLink {
 
 /// `const_link.type` and its value (`lnkConst.c:26-38`), one variant per
 /// state the yajl callbacks can leave it in; `Empty` is `a0`, `[]`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum LnkConst {
     Integer(i64),
     Double(f64),
-    String(String),
+    String(PvString),
     Integers(Vec<i64>),
     Doubles(Vec<f64>),
-    Strings(Vec<String>),
+    Strings(Vec<PvString>),
     Empty,
+}
+
+/// Doubles by their bits, so that `{const:NaN}` equals itself.
+impl PartialEq for LnkConst {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |a: &[f64], b: &[f64]| {
+            a.iter()
+                .map(|d| d.to_bits())
+                .eq(b.iter().map(|d| d.to_bits()))
+        };
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Double(a), Self::Double(b)) => same(&[*a], &[*b]),
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Integers(a), Self::Integers(b)) => a == b,
+            (Self::Doubles(a), Self::Doubles(b)) => same(a, b),
+            (Self::Strings(a), Self::Strings(b)) => a == b,
+            (Self::Empty, Self::Empty) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Why a constant link's `loadArray` stored nothing.
@@ -312,47 +335,6 @@ pub enum ConstLoadError {
 const DBR_STRING_CAPACITY: usize = 39;
 
 impl LnkConst {
-    /// The yajl callbacks `lnkConst_integer` / `_double` / `_string` /
-    /// `_boolean` over the link's value. `None` is a value they refuse: null,
-    /// a map, a nested array, strings mixed with numbers, or an integer yajl
-    /// overflows on.
-    fn of(v: &serde_json::Value) -> Option<Self> {
-        use serde_json::Value as J;
-        let int = |v: &J| match v {
-            J::Bool(b) => Some(i64::from(*b)),
-            J::Number(n) => n.as_i64(),
-            _ => None,
-        };
-        let real = |v: &J| match v {
-            J::Number(n) if n.is_f64() => n.as_f64(),
-            v => int(v).map(|i| i as f64),
-        };
-        Some(match v {
-            J::String(s) => Self::String(s.clone()),
-            J::Array(items) if items.is_empty() => Self::Empty,
-            J::Array(items) => {
-                if let Some(v) = items.iter().map(int).collect::<Option<Vec<_>>>() {
-                    Self::Integers(v)
-                } else if let Some(v) = items.iter().map(real).collect::<Option<Vec<_>>>() {
-                    // `lnkConst_double` promotes an `ai64` array to `af64`.
-                    Self::Doubles(v)
-                } else {
-                    Self::Strings(
-                        items
-                            .iter()
-                            .map(|v| v.as_str().map(str::to_owned))
-                            .collect::<Option<_>>()?,
-                    )
-                }
-            }
-            v => match (int(v), real(v)) {
-                (Some(i), _) => Self::Integer(i),
-                (None, Some(d)) => Self::Double(d),
-                (None, None) => return None,
-            },
-        })
-    }
-
     /// C `lnkConst_loadArray` (`lnkConst.c:451-541`): every element through
     /// `dbFastPutConvertRoutine[its own type][dbrType]` with a NULL `paddr`.
     fn load_array(&self, dbr_type: DbFieldType, nreq: usize) -> Result<EpicsValue, ConstLoadError> {
@@ -369,9 +351,7 @@ impl LnkConst {
             // The long-string branch: a `strncpy` of `nReq` bytes, NUL
             // forced into the last, NORD counting the NUL.
             Self::String(s) if row == DbFieldType::Char => {
-                let bytes = s.as_bytes();
-                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                let mut chars = bytes[..end.min(nreq.saturating_sub(1))].to_vec();
+                let mut chars = s.as_bytes()[..s.len().min(nreq.saturating_sub(1))].to_vec();
                 if nreq > 0 {
                     chars.push(0);
                 }
@@ -403,7 +383,7 @@ impl LnkConst {
             DbFieldType::Enum => DbFieldType::UShort,
             t => t,
         };
-        let strings = |v: &[String]| match strings_into(row, v) {
+        let strings = |v: &[PvString]| match strings_into(row, v) {
             (loaded, true) => Ok(loaded),
             (_, false) => Err(ConstLoadError::Conversion),
         };
@@ -445,7 +425,7 @@ fn doubles_into(row: DbFieldType, v: &[f64]) -> EpicsValue {
 }
 
 /// `cvt_st_*`, and whether every element converted; a refused element is 0.
-fn strings_into(row: DbFieldType, v: &[String]) -> (EpicsValue, bool) {
+fn strings_into(row: DbFieldType, v: &[PvString]) -> (EpicsValue, bool) {
     use crate::types::c_parse::{Converted, NumericField, put_string};
     let Some(numeric) = NumericField::of(row) else {
         return (
@@ -456,7 +436,7 @@ fn strings_into(row: DbFieldType, v: &[String]) -> (EpicsValue, bool) {
     let mut converted = true;
     let elems: Vec<Option<EpicsValue>> = v
         .iter()
-        .map(|s| match put_string("INP", numeric, s) {
+        .map(|s| match put_string("INP", numeric, &s.as_str_lossy()) {
             Ok(Converted::Stored(x)) => Some(x),
             Ok(Converted::Unchanged) => None,
             Err(_) => {
@@ -524,6 +504,26 @@ impl ConstantLink {
             text,
             value,
             json: None,
+        }
+    }
+
+    fn from_json(json: LnkConst) -> Self {
+        let value = match &json {
+            LnkConst::Integer(i) => EpicsValue::Double(*i as f64),
+            LnkConst::Double(d) => EpicsValue::Double(*d),
+            LnkConst::String(s) => match parse_c_double(&s.as_str_lossy()) {
+                Some(d) => EpicsValue::Double(d),
+                None => EpicsValue::String(s.clone()),
+            },
+            LnkConst::Integers(v) => EpicsValue::DoubleArray(v.iter().map(|i| *i as f64).collect()),
+            LnkConst::Doubles(v) => EpicsValue::DoubleArray(v.clone().into()),
+            LnkConst::Strings(v) => EpicsValue::StringArray(v.clone().into()),
+            LnkConst::Empty => EpicsValue::DoubleArray(Vec::new().into()),
+        };
+        Self {
+            text: String::new(),
+            value,
+            json: Some(json),
         }
     }
 
@@ -617,8 +617,8 @@ impl ConstantLink {
     }
 }
 
-/// Equal by text and source: the value is a function of them, and comparing
-/// the value would make a `nan` constant unequal to itself.
+/// Equal by source: the value is a function of it, and comparing the value
+/// would make a `nan` constant unequal to itself.
 impl PartialEq for ConstantLink {
     fn eq(&self, other: &Self) -> bool {
         self.text == other.text && self.json == other.json
@@ -2701,20 +2701,16 @@ impl ParsedLink {
         ParsedLink::Constant(std::sync::Arc::new(ConstantLink::new(text)))
     }
 
-    /// A `{const: <value>}` link, `value` being the JSON text. A quoted string
-    /// is a yajl string — its escapes are decoded here (`lnkConst.c:199`
-    /// receives the DECODED bytes from `yajl_parser.c:273-281`); a bare token
-    /// is taken verbatim, as is an array. `{const:""}` is a constant too: its
-    /// `sc40` loads like any string (`cvt_st_d` of "" is 0, a CHAR array gets
-    /// the lone NUL), unlike an empty CONSTANT link `dbConstLoad*` refuses.
+    /// A `{const: <value>}` link, `value` being the JSON text; the plain
+    /// constant `value` when lnkConst refuses it. `{const:""}` is a constant
+    /// too: its `sc40` loads like any string (`cvt_st_d` of "" is 0, a CHAR
+    /// array gets the lone NUL), unlike an empty CONSTANT link `dbConstLoad*`
+    /// refuses.
     pub fn json_constant(value: &str) -> Self {
-        let decoded = decode_json_string_token(value).unwrap_or_else(|| value.to_string());
-        let json = serde_json::from_str(value)
-            .ok()
-            .and_then(|v| LnkConst::of(&v));
-        let mut constant = ConstantLink::new(decoded);
-        constant.json = json;
-        ParsedLink::Constant(std::sync::Arc::new(constant))
+        match parse_json_link(&format!("{{const:{value}}}"), LinkFieldType::In) {
+            JsonLinkParse::Parsed(link) => link,
+            _ => Self::constant(value),
+        }
     }
 
     /// C `dbJLinkReport` (`dbJLink.c:468-471`): the link type's own
@@ -3034,7 +3030,7 @@ pub fn parse_c_double(s: &str) -> Option<f64> {
 pub enum LsLoad {
     /// The link delivered a string: copy it into VAL (truncated at `SIZV-1`),
     /// `LEN = strlen + 1`.
-    Text(String),
+    Text(PvString),
     /// C's number case. `dbLSConvertJSON` (dbConvertJSON.c:191-236) never calls
     /// `yajl_complete_parse`, so a bare number is still a pending token when the
     /// parse ends: NO callback fires, the destination buffer is untouched, and
@@ -3064,18 +3060,12 @@ pub fn load_link_ls(text: impl AsRef<[u8]>) -> Option<LsLoad> {
     if s.is_empty() {
         return None;
     }
-    // JSON link: only `{const:…}` has a `loadLS`, and only its string forms
-    // (`sc40`, and `ac40`'s first element) deliver text.
-    //
-    // Through the dialect first, as `parse_json_link` does. C reaches this
-    // text through `dbJLinkParse` → yajl (`dbJLink.c:402-406`), so the link
-    // body is already comment-free and its keys already lexed by the time
-    // `lnkConst`'s callbacks see it; reading the raw `.db` bytes here meant
-    // `{const: /*why*/ "hi"}` loaded nothing at all.
+    // JSON link: only `{const:…}` has a `loadLS`.
     if s.starts_with('{') && s.ends_with('}') {
-        let normalized = crate::json5::relaxed_to_strict(s).ok()?;
-        let value = json_const_value(&normalized)?;
-        return json_string_value(value).map(LsLoad::Text);
+        return match parse_json_link(s, LinkFieldType::In) {
+            JsonLinkParse::Parsed(ParsedLink::Constant(c)) => c.load_ls(),
+            _ => None,
+        };
     }
     // Plain link: `loadLS` exists only on the CONSTANT lset (a number or a
     // `[…]`, `dbStaticLib.c:2346-2356`), which hands the text to
@@ -3085,40 +3075,9 @@ pub fn load_link_ls(text: impl AsRef<[u8]>) -> Option<LsLoad> {
         return None;
     }
     match crate::server::db_convert_json::db_ls_convert_json(s).ok()? {
-        Some(text) => Some(LsLoad::Text(text.as_str_lossy().into_owned())),
+        Some(text) => Some(LsLoad::Text(text)),
         None => Some(LsLoad::LenOnly),
     }
-}
-
-/// The raw (un-dequoted) value text of a `{const: …}` JSON link, or `None` when
-/// `s` is some other JSON link.
-pub(crate) fn json_const_value(s: &str) -> Option<&str> {
-    let inner = s[1..s.len() - 1].trim_start();
-    let (key, rest) = inner.split_once(':')?;
-    let key = key.trim().trim_matches('"');
-    if key != "const" {
-        return None;
-    }
-    Some(rest.trim().trim_end_matches(',').trim())
-}
-
-/// The JSON string a `{const:…}` link carries, DECODED — `"hi"` and the
-/// string-array shorthand `["hi", …]` (C `ac40`, whose `loadLS` takes element 0).
-/// A numeric value is not a string: `lnkConst_loadLS`'s `default` arm returns
-/// `S_db_badField`, so nothing is loaded and LEN stays 0 — and so does an empty
-/// `[]` (`a0`).
-///
-/// The decode is yajl's, not this function's: a `{…}` value's escapes are
-/// translated by `dbJLinkParse` → yajl, never by the `.db` lexer
-/// ([`decode_json_string_token`]). An array goes through the same yajl scan,
-/// because a comma inside an element (`["a,b"]`) is not a separator.
-fn json_string_value(value: &str) -> Option<String> {
-    let v = value.trim();
-    if v.starts_with('[') {
-        let first = crate::server::db_convert_json::db_ls_convert_json(v).ok()??;
-        return Some(first.as_str_lossy().into_owned());
-    }
-    decode_json_string_token(v)
 }
 
 /// The JSON link types this port has a jlif for — what a C binary has LINKED,
@@ -3352,8 +3311,14 @@ pub(crate) fn parse_json_link_in(
     if !s.starts_with('{') || !s.ends_with('}') || s.len() < 2 {
         return JsonLinkParse::NotJson;
     }
-    if let Some(refusal) = jlink_syntax_refusal(s, ftype, lookup) {
-        return JsonLinkParse::Rejected(refusal);
+    match walk_json_link(s, ftype, lookup) {
+        Ok(Some(Jlif::Const(LnkConstParse(Some(json))))) => {
+            return JsonLinkParse::Parsed(ParsedLink::Constant(std::sync::Arc::new(
+                ConstantLink::from_json(json),
+            )));
+        }
+        Ok(_) => {}
+        Err(refusal) => return JsonLinkParse::Rejected(refusal),
     }
     // Read the link type from the NORMALIZED text. A comment is whitespace in
     // this dialect, so `{/*which*/calc:{…}}` names the type `calc`, but
@@ -3450,9 +3415,7 @@ impl Jlif {
             }
             ("calc", LinkFieldType::Fwd) => failed("calc", "lnkCalc: No support for forward links"),
             ("state", LinkFieldType::Fwd) => failed("state", "lnkState: DBF_FWDLINK not supported"),
-            ("const", _) => Ok(Self::Const(LnkConstParse {
-                shape: ConstShape::S0,
-            })),
+            ("const", _) => Ok(Self::Const(LnkConstParse(None))),
             ("calc", _) => Ok(Self::Calc(LnkCalcParse::new(ftype))),
             ("state", _) => Ok(Self::State),
             ("pva", _) => Ok(Self::Pva),
@@ -3464,9 +3427,9 @@ impl Jlif {
         matches!(self, Self::Pva | Self::Opaque)
     }
 
-    fn boolean(&mut self, said: &mut Said) -> bool {
+    fn boolean(&mut self, value: bool, said: &mut Said) -> bool {
         match self {
-            Self::Const(c) => c.number(said),
+            Self::Const(c) => c.integer(i64::from(value), said),
             Self::Pva | Self::Opaque => true,
             Self::Calc(_) | Self::State => false,
         }
@@ -3474,7 +3437,7 @@ impl Jlif {
 
     fn integer(&mut self, value: i64, said: &mut Said) -> bool {
         match self {
-            Self::Const(c) => c.number(said),
+            Self::Const(c) => c.integer(value, said),
             Self::Calc(c) => c.integer(value, said),
             Self::Pva | Self::Opaque => true,
             Self::State => false,
@@ -3483,7 +3446,7 @@ impl Jlif {
 
     fn double(&mut self, value: f64, said: &mut Said) -> bool {
         match self {
-            Self::Const(c) => c.number(said),
+            Self::Const(c) => c.double(value, said),
             Self::Calc(c) => c.double(value, said),
             Self::Opaque => true,
             Self::Pva | Self::State => false,
@@ -3492,7 +3455,7 @@ impl Jlif {
 
     fn string(&mut self, bytes: &[u8], said: &mut Said) -> bool {
         match self {
-            Self::Const(c) => c.string(said),
+            Self::Const(c) => c.string(bytes, said),
             Self::Calc(c) => c.string(bytes, said),
             Self::State | Self::Pva | Self::Opaque => true,
         }
@@ -3553,6 +3516,8 @@ impl Jlif {
 struct Dbjl<'a> {
     lookup: LinkLookup<'a>,
     stack: Vec<Jlink>,
+    /// The outermost link, once its value is complete.
+    done: Option<Jlif>,
     slot: ChildSlot,
     /// What stopped the parse, if a callback or `dbjl` itself said why.
     said: Said,
@@ -3565,10 +3530,10 @@ impl Dbjl<'_> {
         if !ok {
             return false;
         }
-        if self.stack.last().is_some_and(|top| top.depth == 0) {
-            self.stack.pop();
-            if let Some(parent) = self.stack.last_mut() {
-                parent.jlif.end_child(&mut self.said);
+        if let Some(link) = self.stack.pop_if(|top| top.depth == 0) {
+            match self.stack.last_mut() {
+                Some(parent) => parent.jlif.end_child(&mut self.said),
+                None => self.done = Some(link.jlif),
             }
         }
         true
@@ -3584,8 +3549,10 @@ impl crate::server::db_convert_json::Callbacks for Dbjl<'_> {
         let ok = self.top().is_some_and(|(top, _)| top.jlif.null());
         self.value(ok)
     }
-    fn boolean(&mut self, _value: bool) -> bool {
-        let ok = self.top().is_some_and(|(top, said)| top.jlif.boolean(said));
+    fn boolean(&mut self, value: bool) -> bool {
+        let ok = self
+            .top()
+            .is_some_and(|(top, said)| top.jlif.boolean(value, said));
         self.value(ok)
     }
     fn integer(&mut self, value: i64) -> bool {
@@ -3677,20 +3644,21 @@ impl crate::server::db_convert_json::Callbacks for Dbjl<'_> {
     }
 }
 
-/// C `dbJLinkParse` (`dbJLink.c:379-445`) as a gate: text yajl rejects is
-/// reported with yajl's rendered error; a callback's stop prints only what
-/// the callbacks said.
-fn jlink_syntax_refusal(
+/// C `dbJLinkParse` (`dbJLink.c:379-445`): the link its callbacks built,
+/// `None` for `{}`. Text yajl rejects is reported with yajl's rendered error;
+/// a callback's stop prints only what the callbacks said.
+fn walk_json_link(
     s: &str,
     ftype: LinkFieldType,
     lookup: LinkLookup<'_>,
-) -> Option<LinkRefusal> {
+) -> Result<Option<Jlif>, LinkRefusal> {
     use crate::server::db_convert_json::{Parser, Status};
 
     let txt = s.as_bytes();
     let mut parser = Parser::new(Dbjl {
         lookup,
         stack: Vec::new(),
+        done: None,
         slot: Some(ftype),
         said: None,
     });
@@ -3699,36 +3667,23 @@ fn jlink_syntax_refusal(
         status = parser.finish();
     }
     match status {
-        Status::Ok => None,
+        Status::Ok => Ok(parser.ctx.done.take()),
         // A stop with no word is still a refusal: the top link's type
         // refused its value, or there was no link to take it.
-        Status::ClientCanceled => Some(parser.ctx.said.take().unwrap_or_else(|| {
+        Status::ClientCanceled => Err(parser.ctx.said.take().unwrap_or_else(|| {
             LinkRefusal::new(match parser.ctx.stack.last() {
                 Some(top) => LinkWhy::ValueRejected(top.key),
                 None => LinkWhy::NoTypeKey,
             })
         })),
-        Status::Error => Some(LinkRefusal::new(LinkWhy::Yajl(parser.error(txt)))),
+        Status::Error => Err(LinkRefusal::new(LinkWhy::Yajl(parser.error(txt)))),
     }
 }
 
-/// The shape C `lnkConst`'s callbacks (`lnkConst.c:91-262`) have built so
-/// far: its `type` with the element kind folded to number or string, which is
-/// all that decides a refusal.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConstShape {
-    S0,
-    Scalar,
-    A0,
-    Numbers,
-    Strings,
-}
-
-/// `lnkConstIf`'s parse half. A boolean is `lnkConst_integer`; `parse_null`
+/// `lnkConstIf`'s parse half (`lnkConst.c:91-262`), holding the value built so
+/// far, `None` in state `s0`. A boolean is `lnkConst_integer`; `parse_null`
 /// and `parse_start_map` are NULL, so they stop without a word.
-struct LnkConstParse {
-    shape: ConstShape,
-}
+struct LnkConstParse(Option<LnkConst>);
 
 impl LnkConstParse {
     fn mixed(said: &mut Said) -> bool {
@@ -3738,34 +3693,55 @@ impl LnkConstParse {
         false
     }
 
-    fn number(&mut self, said: &mut Said) -> bool {
-        match self.shape {
-            ConstShape::S0 => self.shape = ConstShape::Scalar,
-            ConstShape::A0 | ConstShape::Numbers => self.shape = ConstShape::Numbers,
-            ConstShape::Strings => return Self::mixed(said),
-            ConstShape::Scalar => return false,
+    fn integer(&mut self, num: i64, said: &mut Said) -> bool {
+        match &mut self.0 {
+            None => self.0 = Some(LnkConst::Integer(num)),
+            Some(LnkConst::Empty) => self.0 = Some(LnkConst::Integers(vec![num])),
+            Some(LnkConst::Integers(v)) => v.push(num),
+            Some(LnkConst::Doubles(v)) => v.push(num as f64),
+            Some(LnkConst::Strings(_)) => return Self::mixed(said),
+            Some(_) => return false,
         }
         true
     }
 
-    fn string(&mut self, said: &mut Said) -> bool {
-        match self.shape {
-            ConstShape::S0 => self.shape = ConstShape::Scalar,
-            ConstShape::A0 | ConstShape::Strings => self.shape = ConstShape::Strings,
-            ConstShape::Numbers => return Self::mixed(said),
-            ConstShape::Scalar => return false,
+    fn double(&mut self, num: f64, said: &mut Said) -> bool {
+        match &mut self.0 {
+            None => self.0 = Some(LnkConst::Double(num)),
+            Some(LnkConst::Empty) => self.0 = Some(LnkConst::Doubles(vec![num])),
+            Some(LnkConst::Integers(v)) => {
+                let promoted = v.iter().map(|i| *i as f64).chain([num]).collect();
+                self.0 = Some(LnkConst::Doubles(promoted));
+            }
+            Some(LnkConst::Doubles(v)) => v.push(num),
+            Some(LnkConst::Strings(_)) => return Self::mixed(said),
+            Some(_) => return false,
+        }
+        true
+    }
+
+    fn string(&mut self, bytes: &[u8], said: &mut Said) -> bool {
+        // `strncpy` into a C string: it ends at the first NUL.
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let str = PvString::from_bytes(&bytes[..end]);
+        match &mut self.0 {
+            None => self.0 = Some(LnkConst::String(str)),
+            Some(LnkConst::Empty) => self.0 = Some(LnkConst::Strings(vec![str])),
+            Some(LnkConst::Strings(v)) => v.push(str),
+            Some(LnkConst::Integers(_) | LnkConst::Doubles(_)) => return Self::mixed(said),
+            Some(_) => return false,
         }
         true
     }
 
     fn start_array(&mut self, said: &mut Said) -> bool {
-        if self.shape != ConstShape::S0 {
+        if self.0.is_some() {
             *said = Some(LinkRefusal::new(LinkWhy::ConstStop(Some(
                 "lnkConst: Embedded array value\n",
             ))));
             return false;
         }
-        self.shape = ConstShape::A0;
+        self.0 = Some(LnkConst::Empty);
         true
     }
 }
@@ -4029,7 +4005,6 @@ fn try_parse_json_link_body(
     };
     let key = key_raw.trim_matches('"');
     match key {
-        "const" => Some(ParsedLink::json_constant(rest.trim_end_matches(',').trim())),
         "ca" | "pva" => {
             // pvxs accepts the link value in two forms (pvxs/ioc/pvalink_jlif.cpp:24-31
             // documents the string shorthand; pva_parse_string at :143-149
@@ -4089,7 +4064,7 @@ fn try_parse_json_link_body(
                     // name. Do NOT split `?` — it is link data (pvxs treats a
                     // string pvalink as the channel name in full). It is still a
                     // yajl string, so its escapes are decoded by the one owner.
-                    let name = decode_json_string(name.trim());
+                    let name = name_text(&decode_json_string(name));
                     if key == "ca" {
                         Some(ParsedLink::Ca(CaLink::json(name, ftype)))
                     } else {
@@ -4107,7 +4082,9 @@ fn try_parse_json_link_body(
             // where `{state:"X"}` loads.
             let value = rest.trim_end_matches(',').trim();
             let text = decode_json_string_token(value)?;
-            Some(ParsedLink::State(StateLink::from_link_value(&text)))
+            Some(ParsedLink::State(StateLink::from_link_value(&name_text(
+                &text,
+            ))))
         }
         "calc" => {
             // C `lnkCalc_map_key` (`lnkCalc.c:247-296`) knows expr, args,
@@ -4120,7 +4097,7 @@ fn try_parse_json_link_body(
             // through `crate::json5` before dispatching here.
             let val: serde_json::Value = serde_json::from_str(body).ok()?;
             let obj = val.as_object()?;
-            // `jlink_syntax_refusal` has already held an input link to an
+            // `walk_json_link` has already held an input link to an
             // `expr` and an output link to an `out` (`lnkCalc_end_map`).
             let text = |key| match obj.get(key) {
                 None => Some(None),
@@ -4310,7 +4287,7 @@ impl crate::server::db_convert_json::Callbacks for PvaMembers {
         false
     }
     fn string(&mut self, bytes: &[u8]) -> bool {
-        self.member(JlinkValue::Str(String::from_utf8_lossy(bytes).into_owned()))
+        self.member(JlinkValue::Str(name_text(bytes)))
     }
     fn start_map(&mut self) -> bool {
         self.key = None;
@@ -5034,6 +5011,29 @@ mod json_link_tests {
         );
     }
 
+    /// lnkConst keeps what yajl's callback gave it: a double yajl reads as
+    /// NaN, a boolean as an integer, an integer after a double as a double.
+    #[test]
+    fn json_const_holds_the_value_yajl_read() {
+        let load = |value: &str| {
+            let ParsedLink::Constant(c) = ParsedLink::json_constant(value) else {
+                panic!("{value}: not a constant");
+            };
+            c.load_array(DbFieldType::Double, 9).unwrap()
+        };
+        let nan = ParsedLink::json_constant("NaN");
+        assert_eq!(nan, nan.clone());
+        assert_ne!(nan, ParsedLink::json_constant("Infinity"));
+        assert!(matches!(load("NaN"), EpicsValue::DoubleArray(v) if v[0].is_nan()));
+        assert_eq!(load("true"), EpicsValue::DoubleArray(vec![1.0].into()));
+        for mixed in ["[1, 2.5, 3]", "[1.0, 2.5, 3]"] {
+            assert_eq!(
+                load(mixed),
+                EpicsValue::DoubleArray(vec![1.0, 2.5, 3.0].into())
+            );
+        }
+    }
+
     #[test]
     fn json_const_empty_is_a_constant() {
         // An `sc40` "" (`lnkConst.c:199`), not the empty link: it loads.
@@ -5085,6 +5085,48 @@ mod json_link_tests {
             parse_link_v2(r#"{pva: "TARGET:AI"}"#),
             ParsedLink::Pva(PvaChannelLink::new("TARGET:AI"))
         );
+    }
+
+    /// Names that differ in one byte are two channels and two states, and the
+    /// short and the long form of one name are one channel.
+    #[test]
+    fn json_link_names_of_other_bytes_stay_apart() {
+        for ty in ["pva", "ca", "state"] {
+            let name = |hex: &str| parse_link_v2(format!(r#"{{{ty}: "S\x{hex}"}}"#));
+            assert_ne!(name("b0"), ParsedLink::None, "{ty}");
+            assert_ne!(name("b0"), name("b1"), "{ty}");
+        }
+        for body in [r"S\xb0", r"S\xa0", r"\x85S", " S "] {
+            assert_eq!(
+                parse_link_v2(format!(r#"{{pva: "{body}"}}"#)),
+                parse_link_v2(format!(r#"{{pva: {{pv: "{body}"}}}}"#)),
+                "{body}"
+            );
+        }
+    }
+
+    /// A group file names its group by the text of the decoded bytes.
+    #[test]
+    fn json_pva_link_names_a_group_of_escaped_utf8() {
+        let group = crate::json5::name_text(b"S\xc2\xb0");
+        for link in [
+            r#"{pva: "S\xc2\xb0"}"#,
+            r#"{pva: {pv: "S\xc2\xb0"}}"#,
+            r#"{calc: {expr: "A", args: [{pva: "S\xc2\xb0"}]}}"#,
+        ] {
+            let parsed = match parse_link_v2(link) {
+                ParsedLink::Calc(calc) => match &calc.args[0] {
+                    CalcArg::Link(inner) => (**inner).clone(),
+                    CalcArg::Literal(_) => panic!("{link}"),
+                },
+                parsed => parsed,
+            };
+            assert_eq!(
+                parsed,
+                ParsedLink::Pva(PvaChannelLink::new(group.as_str())),
+                "{link}"
+            );
+        }
     }
 
     #[test]

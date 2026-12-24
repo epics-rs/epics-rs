@@ -2,7 +2,7 @@
 name = "raw-ca"
 version.workspace = true
 edition.workspace = true
-description = "Test-only: a raw-socket CA client for epics-ca-rs's blocking front-end suites"
+description = "Test-only: a raw-socket CA client and a scripted CA server"
 license-file = "LICENSE"
 authors.workspace = true
 repository.workspace = true
@@ -14,3 +14,4 @@ publish = false
 epics-base-rs = { workspace = true }
 epics-ca-rs = { workspace = true }
 fact-budget = { path = "../fact-budget" }
+named-port = { path = "../named-port" }

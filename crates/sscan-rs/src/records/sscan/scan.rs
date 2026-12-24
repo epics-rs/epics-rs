@@ -27,17 +27,45 @@ impl SscanRecord {
         self.num_pos_cb != 0
             || self.num_trig_cb != 0
             || self.num_aread_cb != 0
-            || self.num_get_cb != 0
+            || self.gets_waiting() != 0
+    }
+
+    /// The gets the scan waits for (C `numGetCallbacks`).
+    pub(crate) fn gets_waiting(&self) -> usize {
+        self.lpvt[INPUTS]
+            .iter()
+            .filter(|l| l.get.is_waited_for())
+            .count()
+    }
+
+    /// `PAUS` holds a running scan. One that was aborted, or that waits for
+    /// its last arrays, goes on to its end.
+    pub(crate) fn held(&self) -> bool {
+        self.paus != 0 && self.xsc != 0 && self.dstate != dstate::ARRAY_GET_CALLBACK_WAIT
+    }
+
+    /// A running scan goes on from `RDLY`, `PDLY` and `DDLY` only when the
+    /// timer ends them: C's goes on with any pass, and reads the point early.
+    fn timed(&self) -> bool {
+        self.timer.is_some() && self.busy != 0 && self.xsc != 0
     }
 
     fn zero_callbacks(&mut self) {
         self.num_pos_cb = 0;
         self.num_trig_cb = 0;
         self.num_aread_cb = 0;
-        self.num_get_cb = 0;
+        for l in &mut self.lpvt[INPUTS] {
+            l.get = match l.get {
+                UserGet::None | UserGet::Answered(_) => UserGet::None,
+                _ => UserGet::Abandoned,
+            };
+        }
     }
 
     fn clear_waits(&mut self) {
+        self.puts_due = false;
+        self.settling = None;
+        self.cancel_delay();
         if self.wait != 0 {
             self.wait = 0;
             self.post(WAIT);
@@ -55,7 +83,10 @@ impl SscanRecord {
     fn cb_counts(&self) -> String {
         format!(
             "{}_{}_{}_{:02}",
-            self.num_pos_cb, self.num_trig_cb, self.num_aread_cb, self.num_get_cb
+            self.num_pos_cb,
+            self.num_trig_cb,
+            self.num_aread_cb,
+            self.gets_waiting()
         )
     }
 
@@ -69,22 +100,26 @@ impl SscanRecord {
     /// PV, else `recDynLinkGet`. `None` leaves C's target untouched.
     fn input_get1(&mut self, own: OwnFrame<'_>, li: usize, ty: DbFieldType) -> Option<f64> {
         if self.lpvt[li].local.is_some() {
-            return self.db_get_value(own, li, ty, 1).and_then(|v| v.to_f64());
+            let value = self.db_get_value(own, li, ty, 1)?;
+            return value.first_element().unwrap_or(value).to_f64();
         }
         self.link_get1(li)
     }
 
-    /// [`Self::input_get1`] of up to `n` elements. A failed get reads no
-    /// elements, so the caller's zero-fill past the read zeroes it all. C
-    /// ignores the status and leaves its buffer as it was, which a non-add
-    /// read keeps from two scans before and an add read sums from the
-    /// previous detector (CBUG-AB5, sscanRecord.c:3777-3806).
+    /// [`Self::input_get1`] of up to `n` elements, a remote PV's from the
+    /// answer to a get of that many. The caller zero-fills past what a get
+    /// read, all of it after a failed one. C ignores the status and
+    /// leaves the rest of its buffer as it was, which a non-add read keeps
+    /// from two scans before and an add read sums from the previous detector
+    /// (CBUG-AB5, sscanRecord.c:3777-3806).
     fn input_get(&mut self, own: OwnFrame<'_>, li: usize, ty: DbFieldType, n: usize) -> Vec<f64> {
         if self.lpvt[li].local.is_none() {
-            return self.links[li]
-                .get(n)
-                .map(<[f64]>::to_vec)
-                .unwrap_or_default();
+            return match self.lpvt[li].get {
+                UserGet::Answered(asked) if asked >= n => self.links[li].get(n),
+                _ => None,
+            }
+            .map(<[f64]>::to_vec)
+            .unwrap_or_default();
         }
         match self.db_get_value(own, li, ty, n) {
             Some(EpicsValue::DoubleArray(v)) => v.iter().copied().collect(),
@@ -112,19 +147,16 @@ impl SscanRecord {
                 self.set_smsg("NOTE: detector still active");
             } else if self.num_aread_cb != 0 {
                 self.set_smsg("NOTE: array-read still active");
-            } else if self.num_get_cb != 0 {
+            } else if self.gets_waiting() != 0 {
                 self.set_smsg("NOTE: outstanding getCallback(s)");
             }
             self.set_alrt(0);
-            self.zero_callbacks();
             if self.dstate <= dstate::PACKED {
                 if self.await_ != 0 && !self.user_set_await {
                     self.await_ = 0;
                     self.post(AWAIT);
                 }
-                if self.dstate == dstate::ARRAY_READ_WAIT {
-                    self.set_dstate(dstate::SAVE_DATA_WAIT);
-                } else if self.dstate == dstate::SAVE_DATA_WAIT && self.kill > 2 {
+                if self.dstate == dstate::SAVE_DATA_WAIT && self.kill > 2 {
                     self.set_dstate(dstate::PACKED);
                     self.await_ = 0;
                     self.post(AWAIT);
@@ -137,6 +169,7 @@ impl SscanRecord {
                 self.pack_data(own);
                 self.check_monitors();
             }
+            self.zero_callbacks();
             if self.dstate == dstate::SAVE_DATA_WAIT {
                 return false;
             }
@@ -149,15 +182,16 @@ impl SscanRecord {
             return true;
         }
 
-        if self.xsc != 0 {
-            if self.paus != 0 {
-                self.set_smsg("Scan is paused ...");
-                return false;
-            }
-            if self.wtng != 0 {
-                self.set_smsg("waiting for client ...");
-                return false;
-            }
+        if self.held() {
+            self.set_smsg("Scan is paused ...");
+            return false;
+        }
+        if self.xsc != 0 && self.wtng != 0 {
+            self.set_smsg("waiting for client ...");
+            return false;
+        }
+        if self.timed() {
+            return false;
         }
 
         if self.scan_by_search {
@@ -230,7 +264,7 @@ impl SscanRecord {
             self.clear_waits();
             self.errlog(&format!("{}:process: Scan aborted by operator", self.name));
             self.end_scan(own);
-        } else if self.faze == faze::BEFORE_SCAN_WAIT {
+        } else if self.xsc == 1 && self.faze == faze::BEFORE_SCAN_WAIT {
             self.init_scan();
         } else if self.xsc == 1 {
             if self.bad_output {
@@ -245,29 +279,26 @@ impl SscanRecord {
                     self.name
                 ));
                 self.end_scan(own);
-            } else if matches!(
-                self.dstate,
-                dstate::SAVE_DATA_WAIT | dstate::ARRAY_READ_WAIT | dstate::RECORD_ARRAY_DATA
-            ) {
+            } else if self.dstate != dstate::UNPACKED {
                 self.end_scan(own);
             } else {
                 self.cont_scan(own);
             }
-        } else if self.busy != 0 {
+        } else if self.busy != 0
+            // A scan its limits refused stays UNPACKED and busy until killed.
+            && (dstate::TRIG_ARRAY_READ..dstate::PACKED).contains(&self.dstate)
+        {
+            self.end_scan(own);
             if self.dstate < dstate::PACKED {
-                self.pack_data(own);
-                if self.dstate < dstate::PACKED {
-                    self.set_smsg("waiting for packData");
-                    return false;
-                }
+                self.set_smsg("waiting for packData");
+                return false;
             }
+        } else if self.busy != 0 {
             match self.faze {
+                faze::RETRACE_MOVE => self.request_do_puts(),
                 faze::RETRACE_WAIT => return false,
                 faze::AFTER_SCAN_DO => self.after_scan(),
                 faze::AFTER_SCAN_WAIT | faze::SCAN_DONE => self.set_faze(faze::SCAN_DONE),
-                faze::READ_DETCTRS | faze::CHECK_MOTORS if self.dstate == dstate::PACKED => {
-                    self.end_scan(own)
-                }
                 _ => self.errlog(&format!(
                     "{}:process: How did I get here? (faze='{}', dstate='{}', calledBy = {})",
                     self.name,
@@ -361,11 +392,16 @@ impl SscanRecord {
 
     /// C `contScan`.
     fn cont_scan(&mut self, own: OwnFrame<'_>) {
-        let mut stage = self.faze;
-        if stage == faze::TRIG_DETCTRS {
+        // A pause may have held them.
+        if self.puts_due {
             self.request_do_puts();
             return;
         }
+        if let Some(after) = self.settling {
+            self.settle(after, self.called_by);
+            return;
+        }
+        let mut stage = self.faze;
         if stage == faze::CHECK_MOTORS {
             for i in 0..NUM_POS {
                 if self.pos[i].r_dl == 0.0 || self.nv[R1_IN + i] != PV_OK || self.nv[i] != PV_OK {
@@ -423,29 +459,13 @@ impl SscanRecord {
             stage = faze::READ_DETCTRS;
         }
         if stage == faze::READ_DETCTRS {
-            // The preset keeps a callback from reaching zero before every
-            // get is queued.
-            self.num_get_cb = 1;
-            // A local PV is read by `dbGet` when its data are recorded.
-            for i in 0..NUM_POS {
-                let li = R1_IN + i;
-                if self.nv[li] == PV_OK && self.lpvt[li].local.is_none() {
-                    self.get_callback(li, 1);
-                }
-            }
-            for i in 0..self.val_det {
-                let li = D1_IN + i;
-                if self.acq[i]
-                    && self.det_buf[i].is_some()
-                    && self.nv[li] == PV_OK
-                    && self.lpvt[li].local.is_none()
-                {
-                    self.get_callback(li, 1);
+            for li in INPUTS {
+                if self.is_remote_input(li) {
+                    self.ask(li, 1);
                 }
             }
             self.set_faze(faze::RECORD_SCALAR_DATA);
-            self.num_get_cb -= 1;
-            if self.num_get_cb != 0 {
+            if self.gets_waiting() != 0 {
                 return;
             }
             stage = faze::RECORD_SCALAR_DATA;
@@ -455,15 +475,35 @@ impl SscanRecord {
         }
     }
 
-    /// `numGetCallbacks++` then `recDynLinkGetCallback(.., userGetCallback)`.
-    fn get_callback(&mut self, li: usize, n: usize) {
-        self.num_get_cb += 1;
-        let mut n = n;
-        // C ignores the status, so a get that was never queued keeps the
-        // count raised and the scan waits for a callback that cannot come.
-        if self.links[li].get_callback(&mut n, Cb::UserGet) != 0 {
-            self.num_get_cb -= 1;
+    /// Whether the scan reads `li` by a get-callback. A local PV is read by
+    /// `dbGet` when its data are recorded.
+    fn is_remote_input(&self, li: usize) -> bool {
+        self.nv[li] == PV_OK
+            && self.lpvt[li].local.is_none()
+            && li
+                .checked_sub(D1_IN)
+                .is_none_or(|i| self.acq[i] && self.det_buf[i].is_some())
+    }
+
+    /// Get `n` elements of input `li`, once an earlier get is answered: the
+    /// link keeps one answer, of the size last asked for.
+    fn ask(&mut self, li: usize, n: usize) {
+        match self.lpvt[li].get {
+            UserGet::None | UserGet::Answered(_) => self.send_get(li, n),
+            _ => self.lpvt[li].get = UserGet::Again(n),
         }
+    }
+
+    /// `recDynLinkGetCallback(.., userGetCallback)`. C ignores the status, so
+    /// a get that was never queued is waited for and never answered.
+    pub(crate) fn send_get(&mut self, li: usize, n: usize) {
+        let mut count = n;
+        let queued = self.links[li].get_callback(&mut count, Cb::UserGet) == 0;
+        self.lpvt[li].get = if queued {
+            UserGet::Out(n)
+        } else {
+            UserGet::None
+        };
     }
 
     /// `contScan`'s `sscanFAZE_RECORD_SCALAR_DATA` case.
@@ -579,35 +619,41 @@ impl SscanRecord {
         }
     }
 
-    /// C `readArrays`.
-    fn read_arrays(&mut self, own: OwnFrame<'_>) {
-        let npts = self.npts.max(0) as usize;
-        if self.dstate == dstate::ARRAY_READ_WAIT {
-            for i in 0..NUM_POS {
-                let li = R1_IN + i;
-                if self.lpvt[li].nelem > 1 && self.nv[li] == PV_OK && self.lpvt[li].local.is_none()
-                {
-                    self.queue_array_get(li, npts);
-                }
+    /// The wait for the scan's arrays (C `readArrays`, first half): asks for
+    /// them once the array-read trigger is done, and is `true` when the last
+    /// answer is in. C counts a get when the queueing FAILED (`if (status)
+    /// numGetCallbacks++`), so it reads the arrays before their answers.
+    fn arrays_in(&mut self) -> bool {
+        match self.dstate {
+            dstate::UNPACKED if self.val_atrig != 0 => {
+                self.set_dstate(dstate::TRIG_ARRAY_READ);
+                self.request_do_puts();
+                return false;
             }
-            for i in 0..self.val_det {
-                let li = D1_IN + i;
-                if self.acq[i]
-                    && self.det_buf[i].is_some()
-                    && self.lpvt[li].nelem > 1
-                    && self.nv[li] == PV_OK
-                    && self.lpvt[li].local.is_none()
-                {
-                    self.queue_array_get(li, npts);
-                }
+            dstate::TRIG_ARRAY_READ => {
+                self.request_do_puts();
+                return false;
             }
-            if self.num_get_cb != 0 {
+            dstate::ARRAY_READ_WAIT if self.num_aread_cb != 0 => return false,
+            dstate::ARRAY_GET_CALLBACK_WAIT => {}
+            _ => {
+                let npts = self.npts.max(0) as usize;
+                for li in INPUTS {
+                    if self.lpvt[li].nelem > 1 && self.is_remote_input(li) {
+                        self.ask(li, npts);
+                    }
+                }
                 self.dstate = dstate::ARRAY_GET_CALLBACK_WAIT;
-                return;
             }
-            self.dstate = dstate::RECORD_ARRAY_DATA;
         }
+        !self.lpvt[INPUTS]
+            .iter()
+            .any(|l| l.nelem > 1 && l.get.is_waited_for())
+    }
 
+    /// C `readArrays`, second half.
+    fn record_arrays(&mut self, own: OwnFrame<'_>) {
+        let npts = self.npts.max(0) as usize;
         let fill = self.fill();
         for i in 0..NUM_POS {
             let li = R1_IN + i;
@@ -670,17 +716,6 @@ impl SscanRecord {
         }
     }
 
-    /// `readArrays`' `recDynLinkGetCallback` of `npts` elements.
-    fn queue_array_get(&mut self, li: usize, npts: usize) {
-        let mut n = npts;
-        // C counts the get when the queueing FAILED (`if (status)
-        // numGetCallbacks++`), so a queued get is not waited for and a failed
-        // one is waited for forever; counted on success here.
-        if self.links[li].get_callback(&mut n, Cb::UserGet) == 0 {
-            self.num_get_cb += 1;
-        }
-    }
-
     /// C `copyLastPoint`: repeat point `pn` to `copy_to` (-1: MPTS).
     pub(crate) fn copy_last_point(&mut self, pn: i32, copy_to: i64) {
         let mpts = i64::from(self.mpts);
@@ -724,34 +759,22 @@ impl SscanRecord {
         if self.dstate == dstate::PACKED {
             return;
         }
-        match self.dstate {
-            dstate::UNPACKED | dstate::ARRAY_READ_WAIT | dstate::RECORD_ARRAY_DATA => {
-                if self.dstate == dstate::UNPACKED {
-                    if self.val_atrig != 0 {
-                        self.set_dstate(dstate::TRIG_ARRAY_READ);
-                        self.request_do_puts();
-                        return;
-                    }
-                    self.dstate = dstate::ARRAY_READ_WAIT;
-                }
-                self.read_arrays(own);
-                if self.dstate == dstate::ARRAY_GET_CALLBACK_WAIT {
-                    return;
-                }
-                if self.await_ != 0 {
-                    self.set_dstate(dstate::SAVE_DATA_WAIT);
-                    return;
-                }
+        if self.dstate < dstate::SAVE_DATA_WAIT {
+            if self.kill == 0 && !self.arrays_in() {
+                return;
             }
-            dstate::SAVE_DATA_WAIT => {
-                if self.await_ != 0 {
-                    return;
-                }
+            // A killed scan takes no array whose trigger is not done.
+            if self.dstate == dstate::ARRAY_GET_CALLBACK_WAIT
+                || (self.dstate == dstate::UNPACKED && self.val_atrig == 0)
+            {
+                self.record_arrays(own);
             }
-            _ => self.errlog(&format!(
-                "{}:packData: unexpected dstate ({})",
-                self.name, self.dstate
-            )),
+            if self.await_ != 0 {
+                self.set_dstate(dstate::SAVE_DATA_WAIT);
+                return;
+            }
+        } else if self.await_ != 0 {
+            return;
         }
 
         self.set_dstate(dstate::PACKED);
@@ -930,36 +953,62 @@ impl SscanRecord {
         self.links[li].put_callback(value, Cb::Notify)
     }
 
-    /// The tail notifyCallback would have run had it counted the triggers
-    /// to zero: shared by `doPuts` and `notifyCallback`.
-    pub(crate) fn triggers_done(&mut self, called_by: u16) {
-        if self.paus != 0 {
+    /// The point's moves or triggers have completed. A pause leaves their
+    /// wait due, and the scan comes back here for it; C's goes on at once
+    /// (sscanRecord.c:1506-1535).
+    pub(crate) fn settle(&mut self, after: After, called_by: u16) {
+        self.settling = Some(after);
+        if self.held() {
             self.set_smsg("Scan paused by operator");
             return;
         }
-        if self.ddly < 0.001 {
-            if self.wcnt != 0 {
-                self.wtng = 1;
-                self.post(WTNG);
-                self.set_smsg("Waiting for client");
-            } else {
-                self.called_by = called_by;
+        self.called_by = called_by;
+        match (self.own_delay(after), after) {
+            (Some(secs), _) => self.request_delay(Timer::Settle, secs),
+            (None, After::Moves) => {
+                self.settling = None;
                 self.scan_once();
             }
+            (None, After::Triggers) => self.wait_for_client(),
+        }
+    }
+
+    pub(crate) fn own_delay(&self, after: After) -> Option<f32> {
+        match after {
+            After::Moves if self.pdly == 0.0 => None,
+            After::Moves => Some(self.pdly),
+            After::Triggers if self.ddly < 0.001 => None,
+            After::Triggers => Some(self.ddly),
+        }
+    }
+
+    /// The last of a point's waits.
+    pub(crate) fn wait_for_client(&mut self) {
+        self.settling = None;
+        if self.wcnt != 0 {
+            self.wtng = 1;
+            self.post(WTNG);
+            self.set_smsg("Waiting for client");
         } else {
-            self.called_by = called_by;
-            self.request_delay(self.ddly);
+            self.scan_once();
         }
     }
 
     /// C `doPuts`: the writes of each scan step, run as a callback.
     pub(crate) fn do_puts(&mut self) {
-        if self.paus != 0 {
+        if !self.puts_due {
+            return;
+        }
+        let arrays = self.dstate == dstate::TRIG_ARRAY_READ;
+        if self.paus != 0 && (self.held() || !arrays) {
             self.set_smsg("Scan paused by operator");
             return;
         }
-
-        if self.dstate == dstate::TRIG_ARRAY_READ {
+        if self.timed() {
+            return;
+        }
+        self.puts_due = false;
+        if arrays {
             self.set_dstate(dstate::ARRAY_READ_WAIT);
             if self.nv[A1_OUT] == 0 {
                 self.num_aread_cb += 1;
@@ -974,6 +1023,10 @@ impl SscanRecord {
                     self.set_smsg("Array-read trigger 1 is busy");
                 }
             }
+            return;
+        }
+        // The points are over: what an aborted scan had requested is not put.
+        if (dstate::ARRAY_READ_WAIT..dstate::PACKED).contains(&self.dstate) {
             return;
         }
 
@@ -1107,7 +1160,8 @@ impl SscanRecord {
             if self.ddly == 0.0 {
                 self.scan_once();
             } else {
-                self.request_delay(self.ddly);
+                self.settling = Some(After::Triggers);
+                self.request_delay(Timer::Settle, self.ddly);
             }
             return;
         }
@@ -1127,7 +1181,7 @@ impl SscanRecord {
         if self.num_trig_cb > 0 {
             return;
         }
-        self.triggers_done(called_by::DO_PUTS_TRIG);
+        self.settle(After::Triggers, called_by::DO_PUTS_TRIG);
     }
 
     /// `doPuts`' `sscanFAZE_AFTER_SCAN_DO` case.

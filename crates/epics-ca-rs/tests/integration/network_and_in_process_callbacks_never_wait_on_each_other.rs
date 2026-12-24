@@ -2,10 +2,12 @@
 //! its in-process ones apart, so neither waits on the other: in C the
 //! network callbacks run on libca's receive thread under the context's
 //! `cbMutex` (`tcpiiu.cpp:498-519`) and the in-process ones on `CAC-event`,
-//! which takes only the context's `mutex` (`dbContext.cpp:176-192`).
+//! which takes only the context's `mutex` (`dbContext.cpp:176-192`). Nor does
+//! waiting for a network channel to connect wait on them, as C's `ca_pend_io`
+//! does for the `cbMutex` its connect is counted under.
 #![cfg(feature = "client-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(1): measured - both tests pass under
+// RTEMS-EXEC-MODEL-ALLOW(1): measured - all four tests pass under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread`, where the tokio runtime that hosts
 // them here is not built.
 
@@ -14,16 +16,19 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use epics_base_rs::runtime::task::{background_init, block_on_sync};
+use epics_base_rs::runtime::task::{background_init, block_on_sync, timeout};
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, PvDatabase,
+    CaClientContext, ClientChannel, ClientSubscription, Connect, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::types::{DBR_DOUBLE, EpicsValue};
+use epics_base_rs::types::{DBR_DOUBLE, DbFieldType, EpicsValue};
 use epics_ca_rs::calink::install_calink_resolver;
 use epics_ca_rs::server::blocking::BlockingCaServer;
 
-const UPSTREAM_DB: &str = "record(ao, \"NETIND:AO\") { field(VAL, \"0\") }\n";
+const UPSTREAM_DB: &str = r#"
+record(ao, "NETIND:AO") { field(VAL, "0") }
+record(longin, "NETIND:LI") {}
+"#;
 const DOWN_DB: &str = r#"
 record(ao, "A") { field(FLNK, "S") }
 record(sub, "S") { field(SNAM, "hold") }
@@ -230,7 +235,7 @@ fn network_value_while_in_process_put_held(port: u16) {
     let a = ctx.create_in_process("A").expect("A");
     let _a = a
         .subscribe(DBR_DOUBLE, 1, MASK, move |s| {
-            let _ = a_tx.send(s.value.to_f64().unwrap());
+            let _ = a_tx.send(s.unwrap().value.to_f64().unwrap());
         })
         .expect("subscribe A");
     assert_eq!(a_rx.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
@@ -290,7 +295,7 @@ fn in_process_value_while_network_callback_held(port: u16) {
     let b = ctx.create_in_process("B").expect("B");
     let _b = b
         .subscribe(DBR_DOUBLE, 1, MASK, move |s| {
-            let _ = b_tx.send(s.value.to_f64().unwrap());
+            let _ = b_tx.send(s.unwrap().value.to_f64().unwrap());
         })
         .expect("subscribe B");
     assert_eq!(b_rx.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
@@ -305,4 +310,56 @@ fn in_process_value_while_network_callback_held(port: u16) {
         "the in-process monitor while the network callback is held"
     );
     drop(release);
+}
+
+/// While the context's network monitor callback is held, a channel the
+/// context makes connects.
+#[test]
+fn a_new_channel_connects_while_a_network_callback_is_held() {
+    channel_connects_while_network_callback_held(false);
+}
+
+/// The same of a channel that is connected already.
+#[test]
+fn a_connected_channel_says_so_while_a_network_callback_is_held() {
+    channel_connects_while_network_callback_held(true);
+}
+
+fn channel_connects_while_network_callback_held(up_before: bool) {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
+        return;
+    };
+    on_a_blocking_thread(move || {
+        let gate = Arc::new(Gate::default());
+        let iocs = Iocs::start(port, &gate);
+        let ctx = iocs.downstream.ca_client();
+        let before = up_before.then(|| connect(&ctx, "NETIND:LI"));
+
+        let net = connect(&ctx, "NETIND:AO");
+        let held = gate.clone();
+        let _n = monitor(&*net, move |_| held.hold());
+        let release = Release(&gate);
+        gate.until_held();
+
+        let found = block_on_sync(async {
+            let ch = match before {
+                Some(ch) => ch,
+                None => ctx.create_network("NETIND:LI").await.expect("channel"),
+            };
+            timeout(fact_budget::FACT_BUDGET, ch.connected()).await
+        })
+        .expect("a plain test thread may block");
+        assert_eq!(
+            found,
+            Ok(Some(Connect {
+                native_type: DbFieldType::Long,
+                element_count: 1,
+                access: (true, true),
+            })),
+            "the connect while the network callback is held"
+        );
+        drop(release);
+    });
 }

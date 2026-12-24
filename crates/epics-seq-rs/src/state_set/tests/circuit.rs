@@ -519,8 +519,8 @@ fn a_wait_ends_with_its_circuit_and_the_next_put_goes_to_the_new_one() {
         {
             let mut served = circuit.server.monitored("P").await;
             puts.still_waiting(before, &done);
-            // Puts may go on before the loss is told: Windows' `shutdown`
-            // empties the closing peer's buffer.
+            // The stalled server reads nothing behind its `close`. Puts may go
+            // on all the same before the loss is told: see `still_waiting`.
             served.close();
             assert_eq!(done.recv_timeout(FACT_BUDGET), Ok(PvStat::Disconn));
         }

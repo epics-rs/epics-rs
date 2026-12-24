@@ -4435,16 +4435,23 @@ mod tests {
             let _ = shell.execute_script(&path);
             let _ = tx.send(());
         });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(750))
-                .is_err(),
-            "'on error halt' must leave the shell thread suspended"
-        );
-
-        let halted = crate::runtime::task::thread_report()
-            .into_iter()
-            .find(|t| t.is_suspended())
-            .expect("the halted shell must be a SUSPEND row, not an OK one");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let halted = loop {
+            assert_eq!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty),
+                "'on error halt' must leave the shell thread suspended"
+            );
+            let threads = crate::runtime::task::thread_report();
+            if let Some(halted) = threads.into_iter().find(|t| t.is_suspended()) {
+                break halted;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the halted shell must be a SUSPEND row, not an OK one"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert!(
             halted.show_line().ends_with(" SUSPEND"),
             "C's STATE column reads SUSPEND \

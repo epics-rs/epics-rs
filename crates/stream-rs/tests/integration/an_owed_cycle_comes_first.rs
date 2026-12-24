@@ -19,8 +19,8 @@ use fact_budget::FACT_BUDGET;
 use stream_rs::error::{set_stream_debug, set_stream_debug_file, set_stream_error};
 
 use super::a_bus_lock_has_one_owner::Debug;
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, octet, wait_until};
-use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, event, input, polls};
+use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, octet, reconnect, wait_until};
+use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, event, input, polls, wrote};
 
 /// A report's sign that no run goes on.
 pub(super) const ENDED: &str = "active command=none ";
@@ -348,6 +348,80 @@ fn before_the_init_run_of_ioc_run() {
         ioc.until("REC.PACT", "0").await;
         assert_eq!(counts(&ioc), ("1".into(), "1".into()));
     });
+}
+
+/// The first command of the `@init` is refused, by its format.
+#[test]
+fn before_an_init_run_that_is_refused() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = RECORDS.replace("\"VAL+1\")", "\"VAL+1\") field(A, \"9\")");
+        let ioc = ioc("Terminator = LF; p { in \"%d\"; }", &records, true, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        let band = LowBand::all(1);
+        driver(&ioc, |port| input(port, "5\n"));
+        wait_until("the end", || ioc.report("REC", ENDED));
+        let init = "Terminator = LF; p { @init { out \"%(N.A){a|b}\"; } in \"%d\"; }";
+        let reload = ioc.reload("REC", init, "");
+        wait_until("the new protocol", || ioc.report("REC", "@Init {"));
+        assert_eq!(counts(&ioc), ("0".into(), "0".into()));
+        drop(band);
+        let output = reload.output();
+        assert!(!output.contains("reloaded"), "{output}");
+        ioc.until("N", "1").await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        driver(&ioc, |port| input(port, "8\n"));
+        ioc.until("REC", "8").await;
+        ioc.until("REC.SEVR", "0").await;
+        assert_eq!(*ioc.writes.lock().unwrap(), [b""; 0]);
+    });
+}
+
+/// The device connects again behind a run that failed, its cycle's callback
+/// waiting for its turn or `at_the_pass`.
+async fn before_the_init_run_of_a_reconnect(workers: usize, at_the_pass: bool) {
+    let init = "@init { out \"I\"; }";
+    let protocol = format!("Terminator = LF; p {{ {init} in \"%d\"; out \"%(N.A){{a|b}}\"; }}");
+    let ioc = ioc(&protocol, RECORDS, true, |_| {}).await;
+    wait_until("the I/O Intr run", || polls(&ioc));
+    ioc.db_put("N", "A", "9");
+    let mut band = LowBand::all(workers);
+    driver(&ioc, |port| input(port, "5\n"));
+    wait_until("the end", || ioc.report("REC", ENDED));
+    ioc.db_put("N", "A", "0");
+    if at_the_pass {
+        band = LowBand::at_the_pass(band);
+    }
+    driver(&ioc, reconnect);
+    assert!(ioc.report("REC", ENDED));
+    drop(band);
+    wrote(&ioc, &["I\n", "I\n"]);
+    wait_until("the I/O Intr run", || polls(&ioc));
+    assert_eq!(counts(&ioc), ("1".into(), "1".into()));
+    driver(&ioc, |port| input(port, "8\n"));
+    ioc.until("REC", "8").await;
+    ioc.until("N", "2").await;
+    assert_eq!(counts(&ioc), ("2".into(), "1".into()));
+    wrote(&ioc, &["I\n", "I\n", "a\n"]);
+}
+
+#[test]
+fn before_the_init_run_of_a_new_connection() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(before_the_init_run_of_a_reconnect(1, false));
+}
+
+#[test]
+fn before_the_init_run_of_a_new_connection_with_two_callback_threads() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    set_parallel_threads(2, None);
+    test_block_on(before_the_init_run_of_a_reconnect(2, true));
 }
 
 /// `again` takes the record out of "I/O Intr" and back while the cycle of a

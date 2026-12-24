@@ -16,6 +16,7 @@ use super::a_bus_lock_has_one_owner::Debug;
 use super::a_driver_callback_waits_for_no_record::{
     Ioc, event, ioc, octet, reconnect, suspended_at_a_link_put, wait_until,
 };
+use super::an_owed_cycle_comes_first::LowBand;
 
 /// Records of protocol `p`; `N` counts the cycles of `REC`.
 const IO_INTR: &str = r#"
@@ -732,8 +733,8 @@ fn an_init_that_sends_the_value() {
     });
 }
 
-/// `REC` beside `H`, whose run has the bus until [`release`].
-fn beside_a_bus_owner(protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
+/// `REC` with `H`, whose run has the bus until [`release`].
+fn with_h(protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
     let records = format!(
         "{PASSIVE} record(stringin, \"H\") {{ field(DTYP, \"stream\")
             field(INP, \"@p.proto h DEV 0\") }}"
@@ -741,6 +742,12 @@ fn beside_a_bus_owner(protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
     let holds = "h { out \"H\"; event(5) 100000; }";
     with_ioc(&records, &format!("{holds} {protocol}"), async |ioc| {
         no_auto_connect(ioc);
+        go(ioc).await;
+    });
+}
+
+fn beside_a_bus_owner(protocol: &str, go: impl AsyncFnOnce(&Ioc)) {
+    with_h(protocol, async |ioc| {
         ioc.put("H", "PROC", "1");
         sent(ioc, "I H");
         ioc.driver(reconnect);
@@ -764,6 +771,29 @@ fn a_loss_while_the_init_waits_for_the_bus() {
         asks(ioc, [RequestOp::Connect]);
         release(ioc);
         sent(ioc, "I H I");
+    });
+}
+
+/// The `@init` gave the bus back for its `exec` and waits for it once more:
+/// the new device has got nothing of it.
+#[test]
+fn a_loss_while_a_begun_init_waits_for_the_bus() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "@init { out \"A\"; exec \"epicsEnvSet A 1\"; out \"B\"; }";
+    with_h(&format!("p {{ out \"G\"; {init} }}"), async |ioc| {
+        sent(ioc, "A B");
+        let band = LowBand::all(1);
+        ioc.driver(reconnect);
+        wait_until("the exec", || ioc.report("REC", "active command=exec "));
+        ioc.put("H", "PROC", "1");
+        sent(ioc, "A B A H");
+        drop(band);
+        wait_until("the second wait", || ioc.report("REC", "LockPending"));
+        held(ioc, || ioc.driver(reconnect));
+        release(ioc);
+        sent(ioc, "A B A H A B");
     });
 }
 

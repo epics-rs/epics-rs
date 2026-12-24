@@ -526,3 +526,23 @@ fn before_a_reconnect_in_one_hold() {
         shows(ioc, "10 13 90");
     });
 }
+
+/// Unless its start is lost as well: its end is no line then.
+#[test]
+fn on_both_sides_of_a_reconnect() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(LINES, async |ioc| {
+        waits_in(ioc, "AsyncMode");
+        held(ioc, |port| {
+            too_much(port, "1\n", "0");
+            reconnect(port);
+            piece(port, "12");
+        });
+        shows(ioc, "10 13");
+        give(ioc, "34\n");
+        give(ioc, "9\n");
+        shows(ioc, "10 13 90");
+    });
+}

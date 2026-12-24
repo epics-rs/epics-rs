@@ -113,33 +113,60 @@ fn a_line_kept_after_the_init_handler() {
 
 fn listens_on_after_init(kept: &'static str, (field, value): (&str, &str)) {
     test_block_on(async {
-        let ioc = ioc(LINE, RECORDS, true, |_| {}).await;
-        let init = "Terminator = LF; p { @init { out \"I\"; event(4); } in \"%d\"; }";
-        let reload = ioc.reload("REC", init, WAITS);
-        driver(&ioc, event);
-        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
-        wait_until("the I/O Intr run", || polls(&ioc));
-        ioc.while_held("REC", || {
-            driver(&ioc, |port| {
-                input(port, "7\n");
-                stream_rs::asyn::stream_reinit(Some(PORT), 0, &mut Vec::new());
-            });
-        });
-        wait_until("@init", || ioc.report("REC", WAITS));
-        ioc.until("REC", "7").await;
-        ioc.while_held("REC", || {
-            driver(&ioc, move |port| {
-                event(port);
-                input(port, kept);
-                for _ in 0..17 {
-                    input(port, &"1".repeat(KEPT / 16));
-                }
-                input(port, "\n");
-            });
-        });
+        let ioc = loses_after_init("in \"%d\";", "7\n", kept).await;
         ioc.until(field, value).await;
         takes(&ioc, "8").await;
         takes(&ioc, "9").await;
+    });
+}
+
+/// `commands`' record read 7 of `first` before the device connected again, and
+/// has lost what came behind `kept` and the end of the `@init`.
+async fn loses_after_init(commands: &str, first: &'static str, kept: &'static str) -> Ioc {
+    let ioc = ioc(LINE, RECORDS, true, |_| {}).await;
+    let init = format!("Terminator = LF; p {{ @init {{ out \"I\"; event(4); }} {commands} }}");
+    let reload = ioc.reload("REC", &init, WAITS);
+    driver(&ioc, event);
+    assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+    wait_until("the I/O Intr run", || polls(&ioc));
+    ioc.while_held("REC", || {
+        driver(&ioc, move |port| {
+            input(port, first);
+            stream_rs::asyn::stream_reinit(Some(PORT), 0, &mut Vec::new());
+        });
+    });
+    wait_until("@init", || ioc.report("REC", WAITS));
+    ioc.until("REC", "7").await;
+    ioc.while_held("REC", || {
+        driver(&ioc, move |port| {
+            event(port);
+            input(port, kept);
+            for _ in 0..17 {
+                input(port, &"1".repeat(KEPT / 16));
+            }
+            input(port, "\n");
+        });
+    });
+    ioc
+}
+
+/// The run that had the first line of a pair ends at the loss of the second:
+/// the pairs behind it are read in step.
+#[test]
+fn a_loss_between_the_lines_of_a_pair() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let pair = "in \"%*d\"; in \"%d\";";
+        let ioc = loses_after_init(pair, "600\n7\n", "500\n").await;
+        ioc.until("REC.SEVR", "3").await;
+        assert_eq!(ioc.get("REC"), "7");
+        for (lines, value) in [("901\n1\n", "1"), ("902\n2\n", "2"), ("903\n3\n", "3")] {
+            driver(&ioc, |port| input(port, lines));
+            ioc.until("REC", value).await;
+            ioc.until("REC.SEVR", "0").await;
+        }
     });
 }
 

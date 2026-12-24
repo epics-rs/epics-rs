@@ -189,6 +189,25 @@ fn after_a_handler_that_fails() {
     });
 }
 
+/// The handler's first command is refused, by its format.
+#[test]
+fn after_a_handler_that_cannot_start() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let init = "p { @init { out \"%(L){a|b}\"; } in \"%5c\"; }";
+        let records = format!("{RECORDS} record(longin, \"L\") {{ field(VAL, \"9\") }}");
+        let ioc = ioc(PLAIN, &records, true, |_| {}).await;
+        takes_input(&ioc).await;
+        for _ in 0..2 {
+            assert_eq!(ioc.reload("REC", init, "").output(), "");
+            takes_input(&ioc).await;
+        }
+        wrote(&ioc, &[]);
+    });
+}
+
 /// SCAN put away in the handler: nothing comes back until it is I/O Intr
 /// again.
 #[test]

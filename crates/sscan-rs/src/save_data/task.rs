@@ -640,6 +640,7 @@ struct Io<'a> {
     status_ch: Option<&'a Chan>,
     message_ch: Option<&'a Chan>,
     filename_ch: Option<&'a Chan>,
+    last_named: usize,
     extra: &'a [Arc<ExtraPv>],
 }
 
@@ -657,10 +658,12 @@ impl Env for Io<'_> {
         self.ca.put(self.message_ch, EpicsValue::String(msg));
     }
 
-    fn writing_to(&mut self, fname: &PvString) {
+    fn writing_to(&mut self, i: usize, fname: &PvString) {
         self.user_message(message("Writing to ", fname));
-        self.ca
-            .put(self.filename_ch, EpicsValue::String(fname.clone()));
+        if i == self.last_named {
+            self.ca
+                .put(self.filename_ch, EpicsValue::String(fname.clone()));
+        }
     }
 
     fn extra_pvs(&self) -> &[Arc<ExtraPv>] {
@@ -683,6 +686,8 @@ struct Task {
     save_status_ch: Option<Chan>,
     message_ch: Option<Chan>,
     filename_ch: Option<Chan>,
+    /// The scan whose run got its file's name last.
+    last_named: usize,
     full_pathname_ch: Option<Chan>,
     counter_ch: Option<Chan>,
     file_subdir_ch: Option<Chan>,
@@ -723,6 +728,7 @@ impl Task {
             save_status_ch: None,
             message_ch: None,
             filename_ch: None,
+            last_named: 0,
             full_pathname_ch: None,
             counter_ch: None,
             file_subdir_ch: None,
@@ -900,6 +906,7 @@ impl Task {
                 status_ch: self.save_status_ch.as_ref(),
                 message_ch: self.message_ch.as_ref(),
                 filename_ch: self.filename_ch.as_ref(),
+                last_named: self.last_named,
                 extra: &self.extra,
             },
         )
@@ -2486,8 +2493,9 @@ impl Task {
             let counter = self.scans[scan].counter;
             let stem = [self.basename.as_bytes(), format!("{counter:04}").as_bytes()].concat();
             self.scans[scan].name_file(&self.server_pathname, &stem);
+            self.last_named = scan;
             let (scans, _, mut io) = self.io();
-            io.writing_to(&scans[scan].fname);
+            io.writing_to(scan, &scans[scan].fname);
             self.put_long(self.counter_ch.as_ref(), counter + 1);
             self.get_extra_pvs();
         }
@@ -4816,6 +4824,47 @@ mod tests {
             let files = scan_2d_beside(&taken, t, 0, 8);
             assert_eq!(files.len(), 2);
             assert!(files.values().all(|v| v == b"kept"));
+        })
+        .await;
+    }
+
+    /// `[filename]` stays at the run named last when an earlier one, its
+    /// header still owed, takes another name.
+    #[epics_base_rs::epics_test]
+    async fn a_header_written_late_leaves_the_name_of_a_later_run() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            t.filename_ch = t.ca.search("N");
+            t.ca.pend(&[t.filename_ch.as_ref()], 5.0);
+            let (mut s, inner) = (Scan::new("other"), &t.scans[1]);
+            (s.data, s.mpts, s.next_npts, s.counter) = (1, 2, 2, 2);
+            s.det = inner.det.clone();
+            t.add(s);
+            let dir = tempfile::tempdir().unwrap();
+            let (here, there) = (dir.path().join("here"), dir.path().join("there"));
+            for later_run_over in [false, true] {
+                std::fs::create_dir(&here).unwrap();
+                std::fs::write(here.join("t_0001.mda"), "kept").unwrap();
+                t.directory(&here);
+                std::fs::rename(&here, &there).unwrap();
+                t.scans[0].counter = 1;
+                t.data(0, 0);
+                std::fs::rename(&there, &here).unwrap();
+                t.data(2, 0);
+                if later_run_over {
+                    t.finish(2, 1.0);
+                }
+                t.data(0, 1);
+                if !later_run_over {
+                    t.finish(2, 1.0);
+                }
+                let names: Vec<_> = files(&here).into_keys().collect();
+                assert_eq!(names, ["t_0001.mda", "t_0001_01.mda", "t_0002.mda"]);
+                let told = t.filename_ch.as_ref().unwrap();
+                let told = t.ca.get(told, DBR_STRING, 1, 5.0).unwrap();
+                assert_eq!(told.value, EpicsValue::String("t_0002.mda".into()));
+                std::fs::remove_dir_all(&here).unwrap();
+            }
         })
         .await;
     }

@@ -415,15 +415,16 @@ pub struct ExtraPvState {
 }
 
 /// What the file writes reach beyond the scan: `save_status` and its PV,
-/// the `[message]` PV, and the extra PVs.
+/// the `[message]` and `[filename]` PVs, and the extra PVs.
 pub trait Env {
     fn save_status(&self) -> i16;
     /// `save_status = status`, then the put to the `[status]` PV.
     fn set_save_status(&mut self, status: i16);
     /// `sendUserMessage`.
     fn user_message(&mut self, msg: PvString);
-    /// Tell the name of a run's file: as a message and in the `[filename]` PV.
-    fn writing_to(&mut self, fname: &PvString);
+    /// Tell the name of the file of scan `i`'s run: as a message, and in the
+    /// `[filename]` PV unless another run was named since.
+    fn writing_to(&mut self, i: usize, fname: &PvString);
     fn extra_pvs(&self) -> &[Arc<ExtraPv>];
 }
 
@@ -509,10 +510,11 @@ fn mda_file(file: File) -> MdaFile {
     Xdr::new(BufWriter::new(file))
 }
 
-/// Open the file of `scan`'s run, empty. Its name was free when the run got
+/// Open the file of scan `i`'s run, empty. Its name was free when the run got
 /// it, but maybe only because the directory was away: a file there that this
 /// run did not make stays, and the run takes the next free name.
-fn make(scan: &mut Scan, env: &mut impl Env) -> std::io::Result<MdaFile> {
+fn make(scans: &mut [Scan], i: usize, env: &mut impl Env) -> std::io::Result<MdaFile> {
+    let scan = &mut scans[i];
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     if scan.made {
@@ -531,7 +533,7 @@ fn make(scan: &mut Scan, env: &mut impl Env) -> std::io::Result<MdaFile> {
         }
     };
     if scan.nn != told {
-        env.writing_to(&scan.fname);
+        env.writing_to(i, &scan.fname);
     }
     scan.made |= new.is_ok();
     new.map(mda_file)
@@ -617,7 +619,7 @@ fn write_scan_rec_in_progress(
     );
     let file = match outer {
         Some(_) => open(&scans[i].ffname),
-        None => make(&mut scans[i], env),
+        None => make(scans, i, env),
     };
     let opened = match file {
         Ok(fd) => match file_status(&scans[i].ffname) {
@@ -1154,7 +1156,7 @@ mod tests {
         fn user_message(&mut self, msg: PvString) {
             self.messages.push(msg);
         }
-        fn writing_to(&mut self, fname: &PvString) {
+        fn writing_to(&mut self, _: usize, fname: &PvString) {
             self.user_message(message("Writing to ", fname));
         }
         fn extra_pvs(&self) -> &[Arc<ExtraPv>] {

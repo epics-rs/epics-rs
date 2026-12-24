@@ -45,6 +45,7 @@ mod blocking_write_completes_on_the_callback_band;
 mod boot_flush_fires_no_array;
 mod boot_flush_is_its_owner_gates_job;
 mod boot_sweep_runs_behind_the_queue;
+mod callbacks_beside_a_hold;
 mod cp_first_event_waits_for_the_ports_sweep;
 mod declared_variant_float_unsigned;
 mod devasyn_scan_move_reregisters;

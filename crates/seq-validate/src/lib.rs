@@ -171,6 +171,43 @@ program!(init_rows, "initRows",
         }
     }
 );
+program!(init_shapes, "initShapes",
+    r#"#define ROW {1, 2}"# => {},
+    r#"#define ROW3 {1, 2, 3}"# => {},
+    r#"#define NONE {}"# => {},
+    r#"#define ONE 11"# => {},
+    r#"#define TEXT "text""# => {},
+    r#"struct arr { int n; int a[3]; };"# => {},
+    r#"#define ARR {4, {5, 6, 7}}"# => {};
+    use Arr as arr;
+    use epics_seq_rs::{Zeroed, c::strcmp};
+    const ROW: [i32; 2] = [1, 2];
+    const ROW3: [i32; 3] = [1, 2, 3];
+    const NONE: [i32; 0] = [];
+    const ONE: i32 = 11;
+    const TEXT: &str = "text";
+    #[derive(Clone)]
+    pub struct Arr {
+        pub n: i32,
+        pub a: [i32; 3],
+    }
+    const ARR: Arr = Arr { n: 4, a: [5, 6, 7] };
+    impl Zeroed for Arr {
+        fn zeroed() -> Self {
+            Arr { n: 0, a: [0; 3] }
+        }
+    }
+    impl From<(i32, [i32; 3])> for Arr {
+        fn from((n, a): (i32, [i32; 3])) -> Self {
+            Arr { n, a }
+        }
+    }
+    impl From<(i32, (i32, i32))> for Arr {
+        fn from((n, (a, b)): (i32, (i32, i32))) -> Self {
+            Arr { n, a: [a, b, 0] }
+        }
+    }
+);
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
 program!(member_cond, "memberCond",
     r#"struct foo { int i; int j; double d; };"# => {},

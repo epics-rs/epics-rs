@@ -165,10 +165,24 @@ async fn a_new_disable_gets_its_own_max_secs() {
     put(&db, "X:SR_disable", 1).await;
     sleep(Duration::from_millis(1500)).await;
     put(&db, "X:SR_disable", 0).await;
+    let beat = read(&db, "X:SR_heartbeat");
     sleep(Duration::from_millis(2500)).await;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while read(&db, "X:SR_heartbeat") == beat {
+        assert!(Instant::now() < deadline, "no pass once enabled");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let disabled = Instant::now();
+    mgr.ops_served().await;
     put(&db, "X:SR_disable", 1).await;
-    sleep(Duration::from_millis(1200)).await;
-    assert_eq!(read(&db, "X:SR_disable"), 1.0);
+    while read(&db, "X:SR_disable") != 0.0 {
+        assert!(
+            disabled.elapsed() < fact_budget::FACT_BUDGET,
+            "never enabled"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert!(disabled.elapsed() > Duration::from_secs(2));
     mgr.shutdown();
     let _ = handle.await;
 }

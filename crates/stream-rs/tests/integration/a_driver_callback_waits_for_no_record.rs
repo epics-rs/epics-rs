@@ -894,6 +894,27 @@ fn a_process_of_an_empty_protocol_in_the_init_of_a_reload() {
     });
 }
 
+/// A reload waits for the call a run it ends still has in the driver, as C's
+/// `cancelRequest` does.
+#[test]
+fn a_reload_during_a_read() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let commands = "in \"%d\";";
+        let (ioc, go) = hearing(commands, b"P12\n").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let reload = ioc.reload("REC", "p { in \"%d\"; }", "REC");
+        // absence-window: a reload that does not wait is done long before
+        let early = reload.0.recv_timeout(Duration::from_millis(300));
+        assert!(early.is_err(), "{early:?} during the read");
+        go.send(()).unwrap();
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+    });
+}
+
 /// So does the run a put of SCAN to I/O Intr starts.
 #[test]
 fn scan_io_intr_in_the_init_of_a_reload() {

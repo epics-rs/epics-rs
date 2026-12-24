@@ -165,6 +165,8 @@ struct Bound {
 struct Requests {
     cell: Arc<RequestCell>,
     handler: Arc<Handler>,
+    /// The cells a callback of an ended run was last seen on.
+    retired: Vec<Arc<RequestCell>>,
 }
 
 impl Requests {
@@ -176,6 +178,7 @@ impl Requests {
         Self {
             cell: port.new_cell(handler.clone()),
             handler,
+            retired: Vec::new(),
         }
     }
 }
@@ -711,11 +714,15 @@ impl Inner {
         self.timer.cancel();
         let bound = self.bound.get().expect("a live interface is bound");
         let mut requests = bound.requests.lock();
+        requests.retired.retain(|cell| !cell.give_up());
         if requests.cell.give_up() {
             requests.handler.run.store(run, Ordering::Relaxed);
         } else {
             let inner = requests.handler.inner.clone();
-            *requests = Requests::new(&bound.port, inner, run);
+            let next = Requests::new(&bound.port, inner, run);
+            requests.handler = next.handler;
+            let ended = std::mem::replace(&mut requests.cell, next.cell);
+            requests.retired.push(ended);
         }
         drop(requests);
         debug!(format!(
@@ -2023,8 +2030,14 @@ impl Drop for AsynDriverInterface {
         let events = self.0.events.lock().take();
         let octet = self.0.octet.lock().take();
         drop((events, octet));
-        if self.0.bound.get().is_some() {
-            self.0.cell().cancel();
+        if let Some(bound) = self.0.bound.get() {
+            let mut requests = bound.requests.lock();
+            let mut cells = std::mem::take(&mut requests.retired);
+            cells.push(requests.cell.clone());
+            drop(requests);
+            for cell in cells {
+                cell.cancel();
+            }
         }
     }
 }

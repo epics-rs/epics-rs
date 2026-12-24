@@ -101,19 +101,26 @@ async fn a_disable_holds_the_passes_until_its_max_secs() {
     assert_eq!(saved_a(&path).await.as_deref(), Some("7"));
 
     put(&db, "X:SR_disableMaxSecs", 2).await;
-    put(&db, "X:SR_disable", 1).await;
+    // The task serves ops between two passes: the pass that first sees the
+    // disable starts after this clock, and the one under way at the put has
+    // ended before `beat` is read.
     let disabled = Instant::now();
-    sleep(Duration::from_millis(700)).await;
+    mgr.ops_served().await;
+    put(&db, "X:SR_disable", 1).await;
+    mgr.ops_served().await;
     let beat = read(&db, "X:SR_heartbeat");
     db.put_record_field_from_ca_no_notify("A", "VAL", EpicsValue::Double(8.0))
         .await
         .unwrap();
-    sleep(Duration::from_millis(1000)).await;
-    assert_eq!(read(&db, "X:SR_heartbeat"), beat, "no pass while disabled");
-    assert_eq!(read(&db, "X:SR_disable"), 1.0);
-    assert_eq!(saved_a(&path).await.as_deref(), Some("7"), "no save");
-
-    while read(&db, "X:SR_disable") != 0.0 {
+    loop {
+        let (now, saved) = (read(&db, "X:SR_heartbeat"), saved_a(&path).await);
+        // Read last: while it still holds, both above are from before the
+        // pass that ends it.
+        if read(&db, "X:SR_disable") == 0.0 {
+            break;
+        }
+        assert_eq!(now, beat, "no pass while disabled");
+        assert_eq!(saved.as_deref(), Some("7"), "no save");
         assert!(
             disabled.elapsed() < fact_budget::FACT_BUDGET,
             "never enabled"

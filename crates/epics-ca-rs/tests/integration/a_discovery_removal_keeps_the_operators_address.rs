@@ -104,7 +104,9 @@ async fn a_discovery_removal_keeps_the_operators_address() {
     }
     // A SEARCH here is of a round that came after the removal.
     searched(&found, "the address discovered last").await;
+    // macOS delivers on loopback after the send returned, in order.
+    found.send_to(b"end", addr).await.unwrap();
     let mut earlier = [0u8; 2048];
-    while named.try_recv(&mut earlier).is_ok() {}
+    while named.recv(&mut earlier).await.unwrap() != b"end".len() {}
     searched(&named, "the operator's address after the removal").await;
 }

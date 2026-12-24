@@ -107,9 +107,11 @@ The rules that shape:
   [`c::CDst`] where other callers pass a pointer.
 - Literals. A string literal is a `&str`, or `&b"..."[..]` when it is
   not UTF-8.
-- Texts in braces. Where a brace list initializes a `string` or character
-  arrays with a foreign value, that value's Rust type tells whether it is
-  a text or one character: a [`c::CSrc`] or a number (`c::InitList`).
+- Arrays in braces. Where an array in a brace list starts with a foreign
+  value, that value's Rust type tells whether it is the whole array or its
+  first element: for `int m[2][2] = {ROW, 3}` an `[i32; 2]` or an `i32`,
+  for a `string` or a character array a [`c::CSrc`] or a number
+  (`c::InitList`).
 - `true` and `false` are Rust's, 1 and 0 where C reads a number.
 - Calls. A run-time call is `seqg_env.<snake_case>(...)`, with every
   argument snc fills in written out. A foreign call passes each argument

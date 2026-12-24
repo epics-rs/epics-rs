@@ -142,6 +142,35 @@ program!(init_foreign, "initForeign",
         ["name0", "name1"][i as usize]
     }
 );
+program!(init_rows, "initRows",
+    r#"#define ROW {1, 2}"# => {},
+    r#"#define LONG_ROW {1.9, 2.5, 3}"# => {},
+    r#"#define MAC {1, 0, 3, 4, 5, 255}"# => {},
+    r#"#define MAT {{1, 2}, {3, 4}}"# => {},
+    r#"#define ONE 11"# => {},
+    r#"#define TEXT "text""# => {},
+    r#"struct pt { int x; double y; };"# => {},
+    r#"#define PT {5, 6.5}"# => {};
+    use Pt as pt;
+    use epics_seq_rs::{Zeroed, c::strcmp};
+    const ROW: [i32; 2] = [1, 2];
+    const LONG_ROW: [f64; 3] = [1.9, 2.5, 3.0];
+    const MAC: [u8; 6] = [1, 0, 3, 4, 5, 255];
+    const MAT: [[i32; 2]; 2] = [[1, 2], [3, 4]];
+    const ONE: i32 = 11;
+    const TEXT: &str = "text";
+    #[derive(Clone)]
+    pub struct Pt {
+        pub x: i32,
+        pub y: f64,
+    }
+    const PT: Pt = Pt { x: 5, y: 6.5 };
+    impl Zeroed for Pt {
+        fn zeroed() -> Self {
+            Pt { x: 0, y: 0.0 }
+        }
+    }
+);
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
 program!(member_cond, "memberCond",
     r#"struct foo { int i; int j; double d; };"# => {},

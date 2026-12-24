@@ -427,6 +427,7 @@ own!(
     "initForeign",
     30
 );
+own!(own_init_rows, init_rows::initRowsTest, "initRows", 30);
 own!(own_init_text, init_text::initTextTest, "initText", 30);
 own!(
     own_member_cond,

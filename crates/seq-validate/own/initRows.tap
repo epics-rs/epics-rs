@@ -1,0 +1,16 @@
+1..15
+ok  1 - two rows
+ok  2 - a whole array
+ok  3 - elements after a row
+ok  4 - a row after elements
+ok  5 - elements
+ok  6 - rows of rows
+ok  7 - a row in braces
+ok  8 - numbers of a double
+ok  9 - rows shorter than the array's
+ok 10 - a block's
+ok 11 - characters
+ok 12 - rows of characters
+ok 13 - a text beside characters
+ok 14 - structs
+ok 15 - a row for each PV

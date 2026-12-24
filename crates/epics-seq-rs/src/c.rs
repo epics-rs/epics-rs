@@ -336,124 +336,239 @@ impl<const N: usize> InitText for [i8; N] {
     }
 }
 
-/// `char dst[N] = "src";`
-pub fn init_text<T: InitText>(src: impl CSrc) -> T {
-    src.with_c_buffer(T::init_text)
+/// `char dst[N] = src;` of a text or, where only its Rust type tells, an
+/// array of characters.
+pub fn init_text<T: InitText>(src: impl InitValue<Char>) -> T {
+    let mut dst = T::init_text(&[]);
+    InitList::new().with(src).text(&mut dst);
+    dst
 }
 
-/// C's initializer list of one text or several, with a value whose C type
-/// snc-rs does not know: its Rust type tells a text from a character.
-#[derive(Default)]
-pub struct InitList {
-    items: VecDeque<Init>,
-    /// What follows the braces of each array [open](Self::open), `None` of
-    /// one without.
-    after: Vec<Option<VecDeque<Init>>>,
+/// C's initializers of an array of `T` ([`Char`] for texts), with a value
+/// whose C type snc-rs does not know: its Rust type tells an array or a text
+/// from one element.
+pub struct InitList<T> {
+    items: VecDeque<Init<T>>,
 }
 
-enum Init {
+enum Init<T> {
+    Value(T),
     Text(Vec<u8>),
-    Char(u8),
-    Braces(InitList),
+    Braces(InitList<T>),
 }
 
-impl InitList {
+impl<T> Default for InitList<T> {
+    fn default() -> Self {
+        InitList {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> InitList<T> {
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Append `v`.
-    pub fn with(mut self, v: impl InitValue) -> Self {
+    pub fn with(mut self, v: impl InitValue<T>) -> Self {
         v.push_to(&mut self);
         self
     }
 
-    /// The next array or `string`: a text, what is in its own braces, or as
-    /// many characters as it holds.
-    pub fn text<T: InitText>(&mut self) -> T {
-        let mut chars = Vec::new();
-        while chars.len() < T::LEN {
-            match self.items.pop_front() {
-                Some(Init::Char(c)) => chars.push(c),
-                Some(Init::Text(t)) if chars.is_empty() => return T::init_text(&t),
-                Some(Init::Braces(mut l)) if chars.is_empty() => return l.text(),
-                Some(Init::Braces(l)) => chars.push(l.char()),
-                Some(text) => {
-                    self.items.push_front(text);
-                    break;
-                }
-                None => break,
+    /// The next array: its elements, each stored by `each`, take what is in
+    /// its own braces or, without them, what they hold of this list. An
+    /// element past the end of the list keeps its value.
+    pub fn array<E>(&mut self, elems: impl IntoIterator<Item = E>, each: impl Fn(&mut Self, E)) {
+        let mut own = self.braces();
+        let list = own.as_mut().unwrap_or(self);
+        for e in elems {
+            if list.items.is_empty() {
+                break;
             }
-        }
-        T::init_text(&chars)
-    }
-
-    /// A character's own braces, which C lets hold more than it takes.
-    fn char(mut self) -> u8 {
-        match self.items.pop_front() {
-            Some(Init::Char(c)) => c,
-            Some(Init::Braces(l)) => l.char(),
-            Some(Init::Text(_)) | None => 0,
+            each(list, e);
         }
     }
 
-    /// Begin an array of texts, which takes what is in its own braces or,
-    /// without them, what it holds of this list.
-    pub fn open(&mut self) {
-        let after = match self.items.pop_front() {
-            Some(Init::Braces(l)) => Some(std::mem::replace(&mut self.items, l.items)),
-            Some(v) => {
+    /// The next element.
+    pub fn value(&mut self, dst: &mut T) {
+        if let Some(v) = self.scalar() {
+            *dst = v;
+        }
+    }
+
+    fn braces(&mut self) -> Option<Self> {
+        match self.items.pop_front()? {
+            Init::Braces(l) => Some(l),
+            v => {
                 self.items.push_front(v);
                 None
             }
-            None => None,
-        };
-        self.after.push(after);
+        }
     }
 
-    /// End the array [`Self::open`] began: C ignores what its braces have
-    /// left over.
-    pub fn close(&mut self) {
-        if let Some(Some(after)) = self.after.pop() {
-            self.items = after;
+    /// The next element, whose own braces C lets hold more than it takes. A
+    /// text stays for the array after this one.
+    fn scalar(&mut self) -> Option<T> {
+        match self.items.pop_front()? {
+            Init::Value(v) => Some(v),
+            Init::Braces(mut l) => l.scalar(),
+            text => {
+                self.items.push_front(text);
+                None
+            }
         }
     }
 }
 
-/// A value of an [`InitList`]: any [`CSrc`], a number, or the list in its
-/// braces.
-#[diagnostic::on_unimplemented(
-    message = "C initializes a character array or a `string` with a text or a number, not `{Self}`"
-)]
-pub trait InitValue {
+impl<T> InitList<Exact<T>> {
+    /// The next element, a companion's struct or union.
+    pub fn exact(&mut self, dst: &mut T) {
+        if let Some(Exact(v)) = self.scalar() {
+            *dst = v;
+        }
+    }
+}
+
+impl InitList<Char> {
+    /// The next character array or `string`: a text, or its characters.
+    pub fn text<T: InitText>(&mut self, dst: &mut T) {
+        let mut own = self.braces();
+        let list = own.as_mut().unwrap_or(self);
+        if let Some(Init::Text(t)) = list.items.front() {
+            *dst = T::init_text(t);
+            list.items.pop_front();
+            return;
+        }
+        let mut chars = vec![0; T::LEN];
+        list.array(&mut chars, |l, c| *c = l.scalar().map_or(0, |Char(c)| c));
+        *dst = T::init_text(&chars);
+    }
+}
+
+/// An element of a text in an [`InitList`].
+pub struct Char(u8);
+
+/// An element of an [`InitList`] C converts nothing to.
+pub struct Exact<T>(T);
+
+/// A number C converts an initializer to.
+pub trait InitNum {
     #[doc(hidden)]
-    fn push_to(self, list: &mut InitList);
+    fn from_int(i: i128) -> Self;
+    #[doc(hidden)]
+    fn from_float(f: f64) -> Self;
 }
 
-impl<T: CSrc> InitValue for T {
-    fn push_to(self, list: &mut InitList) {
-        list.items
-            .push_back(Init::Text(self.with_c_buffer(<[u8]>::to_vec)));
-    }
-}
-
-impl InitValue for InitList {
-    fn push_to(self, list: &mut InitList) {
-        list.items.push_back(Init::Braces(self));
-    }
-}
-
-macro_rules! init_char {
+macro_rules! init_num {
     ($($t:ty)*) => {$(
-        impl InitValue for $t {
-            fn push_to(self, list: &mut InitList) {
-                list.items.push_back(Init::Char(self as i64 as u8));
+        impl InitNum for $t {
+            fn from_int(i: i128) -> Self {
+                i as $t
+            }
+            fn from_float(f: f64) -> Self {
+                f as $t
             }
         }
     )*};
 }
 
-init_char!(i8 u8 i16 u16 i32 u32 i64 u64 isize usize f32 f64 bool char);
+init_num!(i8 u8 i16 u16 i32 u32 i64 u64 f32 f64);
+
+impl InitNum for Char {
+    fn from_int(i: i128) -> Self {
+        Char(i as u8)
+    }
+    fn from_float(f: f64) -> Self {
+        Char(f as i64 as u8)
+    }
+}
+
+/// An element an array in an [`InitList`] converts its own to.
+pub trait InitElem {}
+
+impl<T: InitNum> InitElem for T {}
+impl<T> InitElem for Ptr<T> {}
+
+/// An initializer of a `T` or of an array of them in an [`InitList`].
+#[diagnostic::on_unimplemented(
+    message = "C does not initialize a `{T}` or an array of them with a `{Self}`",
+    note = "a character array or a `string` takes a text, a number or an array of numbers"
+)]
+pub trait InitValue<T> {
+    #[doc(hidden)]
+    fn push_to(self, list: &mut InitList<T>);
+}
+
+impl<T> InitValue<T> for InitList<T> {
+    fn push_to(self, list: &mut InitList<T>) {
+        list.items.push_back(Init::Braces(self));
+    }
+}
+
+impl<T: InitElem, V: InitValue<T>, const N: usize> InitValue<T> for [V; N] {
+    fn push_to(self, list: &mut InitList<T>) {
+        self.into_iter()
+            .fold(InitList::new(), InitList::with)
+            .push_to(list);
+    }
+}
+
+impl<T, V> InitValue<Ptr<T>> for V
+where
+    Ptr<T>: From<V>,
+{
+    fn push_to(self, list: &mut InitList<Ptr<T>>) {
+        list.items.push_back(Init::Value(self.into()));
+    }
+}
+
+macro_rules! init_from_number {
+    ($($t:ty)* => $from:ident as $as:ty) => {$(
+        impl<T: InitNum> InitValue<T> for $t {
+            fn push_to(self, list: &mut InitList<T>) {
+                list.items.push_back(Init::Value(T::$from(self as $as)));
+            }
+        }
+    )*};
+}
+
+init_from_number!(i8 u8 i16 u16 i32 u32 i64 u64 isize usize bool char => from_int as i128);
+init_from_number!(f32 f64 => from_float as f64);
+
+macro_rules! init_from_text {
+    ($([$($g:tt)*] $t:ty),* $(,)?) => {$(
+        impl<$($g)*> InitValue<Char> for $t {
+            fn push_to(self, list: &mut InitList<Char>) {
+                list.items
+                    .push_back(Init::Text(self.with_c_buffer(<[u8]>::to_vec)));
+            }
+        }
+    )*};
+}
+
+init_from_text!([S: CSrc + ?Sized] &S, [] SeqString, [] Arc<[u8]>, [] CharPtr);
+
+impl<T> InitValue<Exact<T>> for T {
+    fn push_to(self, list: &mut InitList<Exact<T>>) {
+        list.items.push_back(Init::Value(Exact(self)));
+    }
+}
+
+// each depth by name: `[V; N]` for any `V` could be the `T` above
+macro_rules! init_from_exact {
+    ($([$($n:ident)*] $t:ty),* $(,)?) => {$(
+        impl<T, $(const $n: usize),*> InitValue<Exact<T>> for $t {
+            fn push_to(self, list: &mut InitList<Exact<T>>) {
+                self.into_iter()
+                    .fold(InitList::new(), InitList::with)
+                    .push_to(list);
+            }
+        }
+    )*};
+}
+
+init_from_exact!([A] [T; A], [A B] [[T; A]; B], [A B C] [[[T; A]; B]; C]);
 
 /// `strncpy`: at most `n` bytes, NUL-padded to `n`, unterminated when
 /// `src` has `n` or more.
@@ -915,19 +1030,64 @@ mod tests {
         assert_eq!(s.as_buffer()[MAX_STRING_SIZE - 2..], *b"x\0");
     }
 
+    fn next_text<T: InitText>(l: &mut InitList<Char>) -> T {
+        let mut dst = T::init_text(&[]);
+        l.text(&mut dst);
+        dst
+    }
+
     #[test]
     fn init_list_gives_a_row_a_text_or_its_characters() {
         let mut l = InitList::new().with(b'a').with(98).with('c').with("de");
-        assert_eq!(l.text::<[u8; 2]>(), *b"ab");
-        assert_eq!(l.text::<[i8; 2]>(), [b'c' as i8, 0]);
-        assert_eq!(l.text::<[u8; 2]>(), *b"de");
-        assert_eq!(l.text::<[u8; 2]>(), [0; 2]);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"ab");
+        assert_eq!(next_text::<[i8; 2]>(&mut l), [b'c' as i8, 0]);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"de");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), [0; 2]);
         let mut l = InitList::new().with("abc").with(b'd');
-        assert_eq!(l.text::<[u8; 2]>(), *b"ab");
-        assert_eq!(l.text::<SeqString>().as_buffer()[..2], *b"d\0");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"ab");
+        assert_eq!(next_text::<SeqString>(&mut l).as_buffer()[..2], *b"d\0");
         let mut l = (0..=MAX_STRING_SIZE).fold(InitList::new(), |l, _| l.with(b'x'));
-        assert_eq!(l.text::<SeqString>().as_bytes().len(), MAX_STRING_SIZE - 1);
-        assert_eq!(l.text::<[u8; 2]>(), *b"x\0");
+        let s: SeqString = next_text(&mut l);
+        assert_eq!(s.as_bytes().len(), MAX_STRING_SIZE - 1);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"x\0");
+    }
+
+    /// A value a row short, as long, one longer than the row, and one that
+    /// is an element; braces end with their row.
+    #[test]
+    fn init_list_gives_a_row_an_array_or_its_elements() {
+        fn fill(braces: InitList<i32>) -> [[i32; 2]; 3] {
+            let mut m = [[0; 2]; 3];
+            let mut l = InitList::new().with(braces);
+            l.array(&mut m, |l, row| l.array(row, InitList::value));
+            m
+        }
+        let l = || InitList::new();
+        assert_eq!(
+            fill(l().with([1u8]).with([2.9, 3.0])),
+            [[1, 0], [2, 3], [0; 2]]
+        );
+        assert_eq!(fill(l().with([1, 2, 3]).with(4)), [[1, 2], [4, 0], [0; 2]]);
+        assert_eq!(
+            fill(l().with(1).with(2).with([3, 4])),
+            [[1, 2], [3, 4], [0; 2]]
+        );
+        assert_eq!(
+            fill(l().with(1).with([2, 9]).with(3)),
+            [[1, 2], [3, 0], [0; 2]]
+        );
+        assert_eq!(
+            fill(l().with(l().with([[1, 2], [3, 4]]).with([5, 6]))),
+            [[1, 5], [0; 2], [0; 2]],
+        );
+        assert_eq!(fill(l().with([[1, 2], [3, 4]])), [[1, 3], [0; 2], [0; 2]]);
+    }
+
+    /// C's characters of a whole array, those after a 0 too.
+    #[test]
+    fn init_text_takes_an_array_of_characters() {
+        assert_eq!(init_text::<[u8; 4]>([1, 0, 3]), [1, 0, 3, 0]);
+        assert_eq!(init_text::<[i8; 2]>([255u8, 0, 7]), [-1, 0]);
     }
 
     #[test]

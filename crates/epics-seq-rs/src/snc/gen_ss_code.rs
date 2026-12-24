@@ -1066,13 +1066,8 @@ impl<'a> Gen<'a> {
     /// element, a string literal as the bytes of a character array.
     fn init_place(&mut self, place: Place, init: NodeId, out: &mut Vec<Stmt>) {
         let ast = self.ast;
-        if ast[init].tag == NodeTag::EInit
-            && let PlaceTy::Snl(t) = place.ty
-            && self.members(place.ty).is_some()
-        {
-            // the companion's `From` takes C's braces as nested tuples
-            let ty = value_type(ast, t).expect("a foreign type");
-            let v = Expr::call(format!("{ty}::from"), vec![self.init_tuple(init)]);
+        if ast[init].tag == NodeTag::EInit && self.members(place.ty).is_some() {
+            let v = self.init_struct(place.ty, init);
             out.push(Stmt::Expr(place.expr.method("set", vec![v])));
             return;
         }
@@ -1116,76 +1111,120 @@ impl<'a> Gen<'a> {
         out.push(Stmt::Expr(place.expr.method("set", vec![v])));
     }
 
-    /// Fill the texts in `place` from the brace list `init`, if a value's
-    /// type is only known to rustc, on which it depends how much of the list
-    /// a text takes.
+    /// Fill the arrays in `place` from the brace list `init`, if a value in it
+    /// whose type only rustc knows stands where one of them starts: that type
+    /// tells whether it is the whole array or its first element.
     fn init_unknown(&mut self, place: &Place, init: NodeId, out: &mut Vec<Stmt>) -> bool {
-        let mut texts = Vec::new();
-        if !self.is_unknown(init) || self.texts(place, init, &mut texts).is_none() {
+        let ast = self.ast;
+        let arrays = match self.elem_kind(place.ty, place.multi) {
+            _ if self.is_text(place.ty) => !place.multi,
+            Some((elem, _)) => self.elem_kind(elem, false).is_some(),
+            None => false,
+        };
+        let mut elems = ast.list(ast[init].child(child::INIT_ELEMS));
+        if !arrays || !elems.any(|e| ast[e].tag != NodeTag::EInit && self.is_unknown(e)) {
             return false;
         }
+        let (item, leaf) = self.init_leaf(place.ty);
+        let list = Expr::call(format!("seqg_rt::c::InitList::<{item}>::new"), Vec::new());
+        let items = self.init_list(place.ty, &leaf, init);
         out.push(Stmt::Let {
             pat: "mut seqg_list".into(),
             ty: None,
-            init: Some(self.init_list(init)),
+            init: Some(list.method("with", vec![items])),
         });
-        out.extend(texts);
+        let take = if place.multi {
+            self.init_take(place.ty, true, Expr::unary("&", place.expr.clone()))
+        } else {
+            modify(
+                place.expr.clone(),
+                self.init_take(place.ty, false, Expr::atom("seqg_v")),
+            )
+        };
+        out.push(Stmt::Expr(take));
         true
     }
 
-    /// The `c::InitList` of the brace list `init`, braces within a list too.
-    fn init_list(&mut self, init: NodeId) -> Expr {
+    /// What a `c::InitList` for the arrays in a `t` holds, and the type C
+    /// converts such a value to; [`Ty::Ref`] for texts.
+    fn init_leaf(&self, t: PlaceTy) -> (String, Ty) {
+        if self.is_text(t) {
+            return ("seqg_rt::c::Char".into(), Ty::Ref);
+        }
+        if let Some((elem, _)) = self.elem_kind(t, false) {
+            return self.init_leaf(elem);
+        }
+        let PlaceTy::Snl(t) = t else {
+            unreachable!("an initialized variable holds SNL types");
+        };
+        let ty = value_type(self.ast, t).expect("a declared type");
+        match self.value_ty(t) {
+            leaf @ (Ty::Num(_) | Ty::Ptr(_)) => (ty, leaf),
+            Ty::Foreign => (format!("seqg_rt::c::Exact<{ty}>"), Ty::Num(ty)),
+            leaf => (format!("seqg_rt::c::Exact<{ty}>"), leaf),
+        }
+    }
+
+    /// The `c::InitList` of the brace list `init` of a `t`, braces within a
+    /// list too.
+    fn init_list(&mut self, t: PlaceTy, leaf: &Ty, init: NodeId) -> Expr {
         let ast = self.ast;
+        let elem = self.elem_kind(t, false).map_or(t, |(elem, _)| elem);
         let list = Expr::call("seqg_rt::c::InitList::new", Vec::new());
         ast.list(ast[init].child(child::INIT_ELEMS))
             .fold(list, |l, e| {
                 let v = match ast[e].tag {
-                    NodeTag::EInit => self.init_list(e),
-                    _ => self.arg_value(e),
+                    NodeTag::EInit if self.members(elem).is_some() => self.init_struct(elem, e),
+                    NodeTag::EInit => self.init_list(elem, leaf, e),
+                    _ => match leaf {
+                        Ty::Ref => self.arg_value(e),
+                        Ty::Ptr(_) if !self.is_unknown(e) => self.stored(e, leaf),
+                        _ => match self.expr(e) {
+                            v if v.ty == Ty::Foreign => v.e,
+                            v => conv(v, leaf),
+                        },
+                    },
                 };
-                // a character here, never a text
-                let v = if is_null_name(&v) { v.cast("i32") } else { v };
+                // a number, never a text
+                let v = match leaf {
+                    Ty::Ptr(_) => v,
+                    _ if is_null_name(&v) => v.cast("i32"),
+                    _ => v,
+                };
                 l.method("with", vec![v])
             })
     }
 
-    /// Take the texts in `place` from `seqg_list`, as many as `init` may
-    /// reach; `None` if it holds something else.
-    fn texts(&self, place: &Place, init: NodeId, out: &mut Vec<Stmt>) -> Option<()> {
-        let take = |m| Expr::atom("seqg_list").method(m, Vec::new());
-        if self.is_text(place.ty) && !place.multi {
-            out.push(Stmt::Expr(
-                place.expr.clone().method("set", vec![take("text")]),
-            ));
-            return Some(());
-        }
-        let elem = self.elem_kind(place.ty, place.multi)?;
-        let (values, braces) = self.init_size(init);
-        for i in 0..self.elem_count(place.ty)?.min(values + braces) {
-            let sub = index_place(place, elem, int_val(i));
-            let opens = braces > 0 && !self.is_text(sub.ty);
-            if opens {
-                out.push(Stmt::Expr(take("open")));
-            }
-            self.texts(&sub, init, out)?;
-            if opens {
-                out.push(Stmt::Expr(take("close")));
-            }
-        }
-        Some(())
+    /// `v`, a `t`, filled from `seqg_list`; a multi-PV array has a variable
+    /// per element.
+    fn init_take(&self, t: PlaceTy, multi: bool, v: Expr) -> Expr {
+        let take = |m, args| Expr::atom("seqg_list").method(m, args);
+        let Some((elem, _)) = self.elem_kind(t, multi).filter(|_| !self.is_text(t)) else {
+            let leaf = match t {
+                _ if self.is_text(t) => "text",
+                PlaceTy::Snl(t) if matches!(self.value_ty(t), Ty::Num(_) | Ty::Ptr(_)) => "value",
+                _ => "exact",
+            };
+            return take(leaf, vec![v]);
+        };
+        let each = self.init_take(elem, false, Expr::atom("seqg_v"));
+        let each = if multi {
+            modify(Expr::atom("seqg_v"), each)
+        } else {
+            each
+        };
+        let each = Expr::Closure("seqg_list, seqg_v".into(), Box::new(each));
+        take("array", vec![v, each])
     }
 
-    /// The values in the brace list `init`, and the braces within it.
-    fn init_size(&self, init: NodeId) -> (usize, usize) {
-        let ast = self.ast;
-        ast.list(ast[init].child(child::INIT_ELEMS))
-            .fold((0, 0), |(values, braces), e| match ast[e].tag {
-                NodeTag::EInit => {
-                    let (v, b) = self.init_size(e);
-                    (values + v, braces + b + 1)
-                }
-                _ => (values + 1, braces),
-            })
+    /// The struct or union `t` of the brace list `init`, which the
+    /// companion's `From` takes as nested tuples.
+    fn init_struct(&mut self, t: PlaceTy, init: NodeId) -> Expr {
+        let PlaceTy::Snl(t) = t else {
+            unreachable!("an initialized variable holds SNL types");
+        };
+        let ty = value_type(self.ast, t).expect("a foreign type");
+        Expr::call(format!("{ty}::from"), vec![self.init_tuple(init)])
     }
 
     /// Whether the type of the value `ep`, or of one in the brace list `ep`,
@@ -5225,24 +5264,59 @@ mod tests {
         assert_eq!(diag, "");
         let code = words(&code);
         for e in [
-            "= seqg_rt::c::InitList::new().with(ONE); seqg_local_s.set(seqg_list.text());",
+            "let mut seqg_list = seqg_rt::c::InitList::<seqg_rt::c::Char>::new()\
+             .with(seqg_rt::c::InitList::new().with(ONE)); \
+             seqg_local_s.modify(|seqg_v| seqg_list.text(seqg_v));",
             "seqg_local_c.set(seqg_rt::c::init_text(ONE));",
-            "InitList::new().with(ONE).with(\"x\"); seqg_local_t.at(0).set(seqg_list.text()); \
-             seqg_local_t.at(1).set(seqg_list.text());",
-            "InitList::new().with(CH).with(97).with(f(1)); \
-             seqg_local_m.at(0).at(0).set(seqg_list.text()); \
-             seqg_local_m.at(0).at(1).set(seqg_list.text()); \
-             seqg_local_m.at(1).at(0).set(seqg_list.text());",
-            "InitList::new().with(seqg_rt::c::InitList::new().with(CH).with(97)).with(ONE); \
-             seqg_local_n.at(0).set(seqg_list.text()); seqg_local_n.at(1).set(seqg_list.text());",
+            "InitList::new().with(ONE).with(\"x\")); seqg_local_t.modify(|seqg_v| \
+             seqg_list.array(seqg_v, |seqg_list, seqg_v| seqg_list.text(seqg_v)));",
+            "InitList::new().with(CH).with(97).with(f(1)));",
+            "InitList::new().with(seqg_rt::c::InitList::new().with(CH).with(97)).with(ONE));",
             "InitList::new().with(seqg_rt::c::InitList::new().with(120).with(121)).with(CH)\
-             .with(98).with(seqg_rt::c::InitList::new().with(99)); \
-             seqg_local_x.at(0).set(seqg_list.text());",
-            "seqg_list.open(); seqg_local_d.at(0).at(0).set(seqg_list.text()); \
-             seqg_local_d.at(0).at(1).set(seqg_list.text()); seqg_list.close(); seqg_list.open(); \
-             seqg_local_d.at(1).at(0).set(seqg_list.text());",
-            "InitList::new().with(CH).with(seqg_rt::PvSevr::Major as i32);",
+             .with(98).with(seqg_rt::c::InitList::new().with(99)));",
+            "InitList::new().with(CH).with(seqg_rt::PvSevr::Major as i32));",
             "seqg_local_i.at(0).set(CH as _);",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    /// A list with a foreign value where a row starts goes by that value's
+    /// Rust type; one where C's walk is known keeps its elements.
+    #[test]
+    fn rustc_tells_a_foreign_row_from_its_first_element() {
+        let (code, diag) = translate(
+            "program p\n%%struct inn { int i; };\nint g[3][2] = {ROW, 1, 2.5};\n\
+             double v[2][2] = {ROW, {1, 2}};\nassign v to {\"\", \"\"};\n\
+             ss a {\nstate s {\nwhen () {\nint x;\n\
+             struct inn n[2][2] = {{{1}, INN}, INN};\nint *q[2][2] = {{&x}, PTR};\n\
+             int a[2] = {ROW};\nint b[2] = ROW;\nint c[2][2] = {{ROW, 1}, 2};\n\
+             unsigned char m[6] = MAC;\nint l[1][1][2] = {{ROW}};\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "let mut seqg_list = seqg_rt::c::InitList::<i32>::new()\
+             .with(seqg_rt::c::InitList::new().with(ROW).with(1).with(2.5 as i32)); \
+             seqg_var.g.modify(|seqg_v| seqg_list.array(seqg_v, |seqg_list, seqg_v| \
+             seqg_list.array(seqg_v, |seqg_list, seqg_v| seqg_list.value(seqg_v))));",
+            "InitList::<f64>::new()\
+             .with(seqg_rt::c::InitList::new().with(ROW)\
+             .with(seqg_rt::c::InitList::new().with(1.0).with(2.0))); \
+             seqg_list.array(&seqg_var.v, |seqg_list, seqg_v| seqg_v.modify(|seqg_v| \
+             seqg_list.array(seqg_v, |seqg_list, seqg_v| seqg_list.value(seqg_v))));",
+            "InitList::<seqg_rt::c::Exact<inn>>::new().with(seqg_rt::c::InitList::new()\
+             .with(seqg_rt::c::InitList::new().with(inn::from((1,))).with(INN)).with(INN));",
+            "seqg_list.exact(seqg_v)",
+            "InitList::<seqg_rt::Ptr<i32>>::new().with(seqg_rt::c::InitList::new()\
+             .with(seqg_rt::c::InitList::new().with(seqg_local_x.ptr())).with(PTR));",
+            "seqg_local_a.at(0).set(ROW as _);",
+            "seqg_local_b.set(ROW);",
+            "seqg_local_c.at(0).at(0).set(ROW as _); seqg_local_c.at(0).at(1).set(1); \
+             seqg_local_c.at(1).at(0).set(2);",
+            "seqg_local_m.set(seqg_rt::c::init_text(MAC));",
+            "InitList::<i32>::new().with(seqg_rt::c::InitList::new().with(ROW)); \
+             seqg_local_l.at(0).modify(",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -5372,7 +5446,7 @@ mod tests {
             "&[seqg_rt::c::CArg::from(seqg_rt::seqg_null!())]",
             "other.set(seqg_rt::seqg_null!().into());",
             "2, false, None, );",
-            ".with(97).with(seqg_rt::seqg_null!() as i32).with(98);",
+            ".with(97).with(seqg_rt::seqg_null!() as i32).with(98));",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }

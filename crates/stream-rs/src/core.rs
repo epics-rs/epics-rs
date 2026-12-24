@@ -1361,6 +1361,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             return false;
         }
         if self.running() {
+            self.active_command.set(END);
             self.leave_bus();
         }
         // entries of the run before this one are dropped from here on

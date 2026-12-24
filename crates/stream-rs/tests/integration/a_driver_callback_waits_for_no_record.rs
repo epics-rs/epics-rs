@@ -872,6 +872,28 @@ fn a_process_in_the_init_of_a_reload() {
     });
 }
 
+/// A process with nothing to run ends that `@init` run all the same: a
+/// reconnect runs it again.
+#[test]
+fn a_process_of_an_empty_protocol_in_the_init_of_a_reload() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
+        let reload = ioc.reload("REC", "p { @init { out \"I\"; event(4); } }", "AcceptEvent");
+        ioc.put("REC", "VAL", "7");
+        reload.output();
+        assert_eq!(
+            stream_rs::asyn::stream_reinit(Some(PORT), 0, &mut Vec::new()),
+            0
+        );
+        wait_until("the second @init", || {
+            *ioc.writes.lock().unwrap() == [b"I", b"I"]
+        });
+    });
+}
+
 /// So does the run a put of SCAN to I/O Intr starts.
 #[test]
 fn scan_io_intr_in_the_init_of_a_reload() {

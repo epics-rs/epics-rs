@@ -550,9 +550,12 @@ int willViolateLimit;
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
-#define MOTORS_DONE	(AT_REST(LS_THETA, thetaMotCmd, thetaDmov) \
-	&& AT_REST(LS_Y, yMotCmd, yDmov) \
-	&& AT_REST(LS_Z, zMotCmd, zDmov))
+#define MOTORS_DONE	(AT_REST(LS_THETA, thetaDmov) \
+	&& AT_REST(LS_Y, yDmov) \
+	&& AT_REST(LS_Z, zDmov))
+#define MOTORS_LOST	(LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas) \
+	|| LOST(LS_Y, yMotCmd, yMotDesired, yMotWas) \
+	|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
@@ -1093,12 +1096,15 @@ state moveKohzu {
 					WITHIN(zMotDesired, zMotHiLim, zMotLoLim, "Z will exceed soft limits");
 				}
 			}
-			DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas);
+			DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas, pvPut(thetaMotCmd));
 			if (ccMode == 0 || ccMode == 2) {
-				DRIVE(LS_Y, yMotCmd, yMotDesired, yMotCmdMon, yMotWas);
+				DRIVE(LS_Y, yMotCmd, yMotDesired, yMotCmdMon, yMotWas, pvPut(yMotCmd));
 			}
 			if (ccMode == 0 || ccMode == 3) {
-				DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas);
+				DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, pvPut(zMotCmd));
+			}
+			if (!refused && MOTORS_LOST) {
+				REFUSE("A motor refused the move");
 			}
 			if (refused) {
 				RECALL(LS_THETA, thetaMotStop);
@@ -1231,10 +1237,7 @@ state thetaMotStopped {
 			pvPut(zSpeedCmd);
 		}
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped: ySpeed = %f\n", ySpeed);
-		if (!refused && limitStop == NO_LIMIT
-			&& (LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas)
-			|| LOST(LS_Y, yMotCmd, yMotDesired, yMotWas)
-			|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))) {
+		if (!refused && limitStop == NO_LIMIT && MOTORS_LOST) {
 			REFUSE("A motor refused the move");
 			MOVE_REFUSED;
 		}

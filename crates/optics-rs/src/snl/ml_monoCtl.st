@@ -564,9 +564,12 @@ double temp;
 #define LS_THETA	1
 #define LS_THETA2	4
 #define LS_Z	16
-#define MOTORS_DONE	(AT_REST(LS_THETA, thetaMotCmd, thetaDmov) \
-	&& AT_REST(LS_THETA2, theta2MotCmd, theta2Dmov) \
-	&& AT_REST(LS_Z, zMotCmd, zDmov))
+#define MOTORS_DONE	(AT_REST(LS_THETA, thetaDmov) \
+	&& AT_REST(LS_THETA2, theta2Dmov) \
+	&& AT_REST(LS_Z, zDmov))
+#define MOTORS_LOST	(LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas) \
+	|| LOST(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotWas) \
+	|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
@@ -1151,10 +1154,13 @@ state move_ml_mono {
 				WITHIN(zMotDesired, zMotHiLim, zMotLoLim, "Z will exceed soft limits");
 			}
 		}
-		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas);
-		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotCmdMon, theta2MotWas);
+		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas, pvPut(thetaMotCmd));
+		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotCmdMon, theta2MotWas, pvPut(theta2MotCmd));
 		if (ccMode == MODE_NORMAL) {
-			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas);
+			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, pvPut(zMotCmd));
+		}
+		if (!refused && MOTORS_LOST) {
+			REFUSE("A motor refused the move");
 		}
 		if (refused) {
 			RECALL(LS_THETA, thetaMotStop);
@@ -1279,10 +1285,7 @@ state thetaMotStopped {
 		pvPut(thSpeedCmd);
 		pvPut(th2SpeedCmd);
 		pvPut(zSpeedCmd);
-		if (!refused && limitStop == NO_LIMIT
-			&& (LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas)
-			|| LOST(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotWas)
-			|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))) {
+		if (!refused && limitStop == NO_LIMIT && MOTORS_LOST) {
 			REFUSE("A motor refused the move");
 			MOVE_REFUSED;
 		}

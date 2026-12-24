@@ -805,10 +805,10 @@ impl Scene {
     }
 }
 
-/// A forward link of the first motor that takes a second.
+/// A forward link of hrCtl's first motor that takes a second.
 const SETTLE: &str = r#"
-record(motor, "M:th") { field(FLNK, "M:settle") }
-record(seq, "M:settle") { field(DLY1, "1") field(DOL1, "M:th.VAL") field(LNK1, "M:settled PP") }
+record(motor, "M:p1") { field(FLNK, "M:settle") }
+record(seq, "M:settle") { field(DLY1, "1") field(DOL1, "M:p1.VAL") field(LNK1, "M:settled PP") }
 record(ao, "M:settled") { field(PREC, "6") }
 "#;
 
@@ -862,6 +862,66 @@ impl Scene {
         self.done_means_there(&r).await;
     }
 
+    /// *Dmov tells that the motors run long after they were sent.
+    #[cfg(tokio_backend)]
+    async fn motors_told_of_late(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        line.events_late();
+        self.done_means_there(&r).await;
+    }
+
+    /// `last` needs seconds more than `first`.
+    async fn motors_that_end_one_by_one(mut self, first: &str, last: &str) {
+        for a in &mut self.axes {
+            match format!("M:{}", a.name) {
+                m if m == first => a.velo *= 4.0,
+                m if m == last => a.accl = 4.0,
+                _ => {}
+            }
+        }
+        let (r, _) = self.start().await;
+        let moving = self.sent(&r).await;
+        let rests = |r: &Rig| [first, last].map(|m| r.f(&format!("{m}.DMOV")));
+        r.until("both on their way", |r| rests(r) == [0.0, 0.0])
+            .await;
+        r.until("the first one there", |r| rests(r) == [1.0, 0.0])
+            .await;
+        self.there_when_done(&r, moving).await;
+    }
+
+    /// Put sends one motor back, and the others to where they stand.
+    async fn a_put_where_others_stand(self) {
+        let (r, _) = self.start().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        r.ready(0.0).await;
+        let e = r.f(self.prog.e);
+        self.drive(&r, 10.0).await;
+        r.until("the move told", |r| r.s(r.prog.msg1) == self.moved)
+            .await;
+        r.rests().await;
+        r.put(self.prog.e, e).await;
+        r.idle().await;
+        self.put_to(&r, 11.0).await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    /// The way there with the backlash passes the first motor's limit, which
+    /// the program does not look at.
+    async fn a_limit_the_motor_alone_sees(self) {
+        let (r, _) = self.start().await;
+        r.put(&self.first("HLM"), 14.5 * self.degree).await;
+        r.put(&self.first("BDST"), -self.degree).await;
+        r.ready(1.0).await;
+        self.request(&r, 14.0).await;
+        self.refused(&r).await;
+        assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
+        r.put(&self.first("BDST"), 0.0).await;
+        self.put_again(&r).await;
+    }
+
     /// The line is lost once the motors run, before the program hears of it.
     #[cfg(tokio_backend)]
     async fn a_line_lost_in_the_move(self, ports: [u16; 2]) {
@@ -901,12 +961,12 @@ impl Scene {
         self.there_when_done(&r, moving).await;
     }
 
-    /// The put is complete only when what it processes is.
+    /// hrCtl's put is complete only when what it processes is.
     async fn a_motor_that_settles(self) {
         let r = local(self.prog, &self.axes, SETTLE).await;
         self.auto(&r).await;
         self.done_means_there(&r).await;
-        assert_eq!(r.f("M:settled"), r.f("M:th.VAL"), "{}", r.shown());
+        assert_eq!(r.f("M:settled"), r.f("M:p1.VAL"), "{}", r.shown());
     }
 
     /// What a move that a motor did not take leaves for the operator.
@@ -1139,6 +1199,56 @@ impl Scene {
         assert!(gone.abs() < 2.0, "it went on alone; {}", r.shown());
     }
 
+    /// Theirs is a put with completion: ours must not wait behind it and start
+    /// the motor after a STOP.
+    async fn stopped_in_somebody_else_s_motion(self, r: Rig) {
+        let (m, velo) = (self.prog.motors[1], self.axes[1].velo);
+        let theirs = EpicsValue::Double(r.f(&format!("{m}.VAL")) - 4.0 * velo);
+        let put = r.motors.put_record_field_from_ca(m, "VAL", theirs);
+        let _theirs = put.await.unwrap().into_handle();
+        r.until("their motion", |r| r.f(&format!("{m}.DMOV")) == 0.0)
+            .await;
+        self.request(&r, 11.0).await;
+        self.under_way(&r).await;
+        for m in r.prog.motors {
+            r.put(&format!("{m}.STOP"), 1.0).await;
+        }
+        let at = r.f(&format!("{m}.RBV"));
+        r.idle().await;
+        let off = (r.f(&format!("{m}.RBV")) - at).abs();
+        assert!(off < 0.3 * velo, "{off} after the STOP: {}", r.shown());
+    }
+
+    async fn a_stop_in_somebody_else_s_motion(self) {
+        let (r, _) = self.start().await;
+        self.stopped_in_somebody_else_s_motion(r).await;
+    }
+
+    /// Their put with completion comes in our move: it must not wait for the end
+    /// of ours and start the motor after a STOP.
+    async fn a_stop_with_somebody_else_behind(self) {
+        let (r, _) = self.start().await;
+        self.request(&r, 14.0).await;
+        self.under_way(&r).await;
+        let theirs = self.callback_of(&r, &self.first("VAL"), 17.0).await;
+        for m in r.prog.motors {
+            r.put(&format!("{m}.STOP"), 1.0).await;
+        }
+        let at = self.at(&r);
+        self.completes(&r, theirs).await;
+        let off = (self.at(&r) - at).abs();
+        assert!(off < 0.3, "{off} after the STOP: {}", r.shown());
+    }
+
+    /// Their motion begins just before, and *Dmov does not tell of it yet.
+    #[cfg(tokio_backend)]
+    async fn a_stop_in_a_motion_not_yet_told(self, ports: [u16; 2]) {
+        let _line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        self.stopped_in_somebody_else_s_motion(r).await;
+    }
+
     #[cfg(tokio_backend)]
     async fn motors_that_are_gone(self, ports: [u16; 2]) {
         let line = SlowLine::lay(ports).await;
@@ -1269,10 +1379,8 @@ impl Scene {
         self.stays(&r).await;
         self.put_to(&r, 10.5).await;
     }
-
-    /// 11 degrees, Put and 10.5 come before the motors are sent to 11. That one
-    /// waits for a Put of its own, in the move or after it.
-    async fn an_energy_after_put(self, target: &str, put_in_the_move: bool) {
+    /// `target`, a setpoint of the motors, can hold the program in calcMovements.
+    async fn start_held_by(&self, target: &str) -> (Rig, Arc<Mutex<Option<Hold>>>) {
         let hold = Arc::<Mutex<Option<Hold>>>::default();
         let held = hold.clone();
         let builder = IocBuilder::new().register_subroutine("hold", move |_| {
@@ -1289,12 +1397,30 @@ impl Scene {
         );
         let r = local_on(builder, self.prog, &self.axes, &records).await;
         self.auto(&r).await;
-        r.ready(0.0).await;
+        (r, hold)
+    }
+
+    /// The program stands in calcMovements until the sender is dropped.
+    async fn held_before_the_drive(
+        &self,
+        r: &Rig,
+        hold: &Mutex<Option<Hold>>,
+        degrees: f64,
+    ) -> std::sync::mpsc::Sender<()> {
         let (go, until) = std::sync::mpsc::channel();
         *hold.lock().unwrap() = Some(Hold { tid: r.tid, until });
-        self.request(&r, 11.0).await;
+        self.request(r, degrees).await;
         r.until("the program held", |_| hold.lock().unwrap().is_none())
             .await;
+        go
+    }
+
+    /// 11 degrees, Put and 10.5 come before the motors are sent to 11. That one
+    /// waits for a Put of its own, in the move or after it.
+    async fn an_energy_after_put(self, target: &str, put_in_the_move: bool) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(0.0).await;
+        let go = self.held_before_the_drive(&r, &hold, 11.0).await;
         r.put(self.prog.put, 1.0).await;
         self.request(&r, 10.5).await;
         drop(go);
@@ -1663,6 +1789,20 @@ impl Scene {
     }
 
     /// The last motor takes nothing, which shows when the first is there.
+    async fn a_refusal_at_the_drive_with_a_request_waiting(self, target: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        let last = format!("{}.DISP", self.prog.motors.last().unwrap());
+        r.put(&last, 1.0).await;
+        let go = self.held_before_the_drive(&r, &hold, 11.0).await;
+        self.request(&r, 10.6).await;
+        drop(go);
+        self.refused(&r).await;
+        self.stays(&r).await;
+        r.put(&last, 0.0).await;
+        self.put_to(&r, 10.6).await;
+    }
+
+    /// hrCtl hears of it at the end of the move.
     async fn a_refusal_with_a_request_waiting(self) {
         let (r, _) = self.start().await;
         let last = format!("{}.DISP", self.prog.motors.last().unwrap());
@@ -1992,9 +2132,26 @@ cases! {
     hr_two_switches: hr().two_switches_stop_all_once("Theta 2 motor hit a limit switch !", 210_000.0, 220_000.0);
     hr_a_switch_left_and_met_again: hr().a_switch_left_and_met_again_counts();
 
-    kohzu_a_motor_that_settles: kohzu().free().a_motor_that_settles();
-    kohzu_soft_a_motor_that_settles: kohzu_soft().free().a_motor_that_settles();
-    ml_mono_a_motor_that_settles: ml_mono().free().a_motor_that_settles();
+    hr_a_motor_that_settles: hr().free().a_motor_that_settles();
+
+    kohzu_the_first_motor_ends_last: kohzu().free().motors_that_end_one_by_one("M:z", "M:th");
+    kohzu_the_first_motor_ends_first: kohzu().free().motors_that_end_one_by_one("M:th", "M:z");
+    kohzu_soft_the_first_motor_ends_last: kohzu_soft().free().motors_that_end_one_by_one("M:z", "M:th");
+    kohzu_soft_the_first_motor_ends_first: kohzu_soft().free().motors_that_end_one_by_one("M:th", "M:z");
+    ml_mono_the_first_motor_ends_last: ml_mono().free().motors_that_end_one_by_one("M:z", "M:th");
+    ml_mono_the_first_motor_ends_first: ml_mono().free().motors_that_end_one_by_one("M:th", "M:z");
+    hr_the_first_motor_ends_last: hr().free().motors_that_end_one_by_one("M:p1", "M:p2");
+    hr_the_first_motor_ends_first: hr().free().motors_that_end_one_by_one("M:p2", "M:p1");
+
+    kohzu_a_put_where_two_stand: kohzu().free().a_put_where_others_stand();
+    kohzu_soft_a_put_where_two_stand: kohzu_soft().free().a_put_where_others_stand();
+    ml_mono_a_put_where_two_stand: ml_mono().free().a_put_where_others_stand();
+    hr_a_put_where_one_stands: hr().free().a_put_where_others_stand();
+
+    kohzu_a_limit_the_motor_alone_sees: kohzu().free().a_limit_the_motor_alone_sees();
+    kohzu_soft_a_limit_the_motor_alone_sees: kohzu_soft().free().a_limit_the_motor_alone_sees();
+    ml_mono_a_limit_the_motor_alone_sees: ml_mono().free().a_limit_the_motor_alone_sees();
+    hr_a_limit_the_motor_alone_sees: hr().free().a_limit_the_motor_alone_sees();
 
     kohzu_the_first_motor_refuses: kohzu().free().a_disabled_motor("M:th");
     kohzu_the_last_motor_refuses: kohzu().free().a_disabled_motor("M:z");
@@ -2049,7 +2206,7 @@ cases! {
     kohzu_a_put_callback_in_a_move: kohzu().free().a_put_callback_in_a_move();
     kohzu_a_put_callback_over_a_stop: kohzu().free().a_put_callback_over_a_stop();
     kohzu_a_switch_met_with_a_request_waiting: kohzu().a_switch_met_with_a_request_waiting();
-    kohzu_a_refusal_with_a_request_waiting: kohzu().free().a_refusal_with_a_request_waiting();
+    kohzu_a_refusal_with_a_request_waiting: kohzu().free().a_refusal_at_the_drive_with_a_request_waiting("M:KohzuThetaSetAO");
     kohzu_a_same_value_again: kohzu().free().a_same_value_again();
     kohzu_a_same_value_after_a_stop: kohzu().free().a_same_value_after_a_stop();
     kohzu_a_same_value_in_manual: kohzu().free().a_same_value_in_manual();
@@ -2078,7 +2235,7 @@ cases! {
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_callback_over_a_stop: kohzu_soft().free().a_put_callback_over_a_stop();
     kohzu_soft_a_switch_met_with_a_request_waiting: kohzu_soft().a_switch_met_with_a_request_waiting();
-    kohzu_soft_a_refusal_with_a_request_waiting: kohzu_soft().free().a_refusal_with_a_request_waiting();
+    kohzu_soft_a_refusal_with_a_request_waiting: kohzu_soft().free().a_refusal_at_the_drive_with_a_request_waiting("M:m:ThetaSet");
     kohzu_soft_a_scan: kohzu_soft().free().a_scan();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_limit_under_theta: kohzu_soft().free().a_limit_under_the_motor_in_auto("M:th.HLM");
@@ -2105,7 +2262,7 @@ cases! {
     ml_mono_a_put_callback_in_a_move: ml_mono().free().a_put_callback_in_a_move();
     ml_mono_a_put_callback_over_a_stop: ml_mono().free().a_put_callback_over_a_stop();
     ml_mono_a_switch_met_with_a_request_waiting: ml_mono().a_switch_met_with_a_request_waiting();
-    ml_mono_a_refusal_with_a_request_waiting: ml_mono().free().a_refusal_with_a_request_waiting();
+    ml_mono_a_refusal_with_a_request_waiting: ml_mono().free().a_refusal_at_the_drive_with_a_request_waiting("M:ml_monoThetaSet");
     ml_mono_a_same_value_again: ml_mono().free().a_same_value_again();
     ml_mono_a_same_value_after_a_stop: ml_mono().free().a_same_value_after_a_stop();
     ml_mono_a_same_value_in_manual: ml_mono().free().a_same_value_in_manual();
@@ -2148,6 +2305,14 @@ cases! {
     hr_a_tweak_after_a_lattice_change: hr().free().a_tweak_after_a_lattice_change();
     hr_the_limits_follow_what_they_are_made_of: hr().free().the_limits_follow_what_they_are_made_of();
     hr_a_lattice_change_in_set_mode: hr().free().a_lattice_change_in_set_mode();
+
+    kohzu_a_stop_in_somebody_else_s_motion: kohzu().free().a_stop_in_somebody_else_s_motion();
+    kohzu_soft_a_stop_in_somebody_else_s_motion: kohzu_soft().free().a_stop_in_somebody_else_s_motion();
+    ml_mono_a_stop_in_somebody_else_s_motion: ml_mono().free().a_stop_in_somebody_else_s_motion();
+    hr_a_stop_in_somebody_else_s_motion: hr().free().a_stop_in_somebody_else_s_motion();
+    kohzu_a_stop_with_somebody_else_behind: kohzu().free().a_stop_with_somebody_else_behind();
+    kohzu_soft_a_stop_with_somebody_else_behind: kohzu_soft().free().a_stop_with_somebody_else_behind();
+    ml_mono_a_stop_with_somebody_else_behind: ml_mono().free().a_stop_with_somebody_else_behind();
 }
 
 #[cfg(tokio_backend)]
@@ -2156,6 +2321,10 @@ remote_cases! {
     kohzu_soft_a_move_over_a_slow_line: kohzu_soft().free(), a_move_over_a_slow_line;
     ml_mono_a_move_over_a_slow_line: ml_mono().free(), a_move_over_a_slow_line;
     hr_a_move_over_a_slow_line: hr().free(), a_move_over_a_slow_line;
+    kohzu_motors_told_of_late: kohzu().free(), motors_told_of_late;
+    kohzu_soft_motors_told_of_late: kohzu_soft().free(), motors_told_of_late;
+    ml_mono_motors_told_of_late: ml_mono().free(), motors_told_of_late;
+    hr_motors_told_of_late: hr().free(), motors_told_of_late;
     kohzu_a_line_lost_in_the_move: kohzu().free(), a_line_lost_in_the_move;
     kohzu_soft_a_line_lost_in_the_move: kohzu_soft().free(), a_line_lost_in_the_move;
     ml_mono_a_line_lost_in_the_move: ml_mono().free(), a_line_lost_in_the_move;
@@ -2177,4 +2346,8 @@ remote_cases! {
     kohzu_soft_motors_that_are_gone: kohzu_soft().free(), motors_that_are_gone;
     ml_mono_motors_that_are_gone: ml_mono().free(), motors_that_are_gone;
     hr_motors_that_are_gone: hr().free(), motors_that_are_gone;
+    kohzu_a_stop_in_a_motion_not_yet_told: kohzu().free(), a_stop_in_a_motion_not_yet_told;
+    kohzu_soft_a_stop_in_a_motion_not_yet_told: kohzu_soft().free(), a_stop_in_a_motion_not_yet_told;
+    ml_mono_a_stop_in_a_motion_not_yet_told: ml_mono().free(), a_stop_in_a_motion_not_yet_told;
+    hr_a_stop_in_a_motion_not_yet_told: hr().free(), a_stop_in_a_motion_not_yet_told;
 }

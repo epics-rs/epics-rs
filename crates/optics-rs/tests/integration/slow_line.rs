@@ -4,9 +4,11 @@
 use epics_base_rs::error::eca::ECA_GETFAIL;
 use epics_base_rs::runtime::task::deadline_from_now;
 use epics_ca_rs::protocol::{
-    CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN, CaHeader,
+    CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
+    CA_PROTO_SERVER_DISCONN, CaHeader,
 };
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,6 +20,8 @@ use tokio::time::{Instant, sleep_until};
 
 /// More than any pass of a program takes.
 const LAG: Duration = Duration::from_millis(200);
+/// More than a program asks between its puts and its look at the motors.
+const EVENT_LAG: Duration = Duration::from_secs(2);
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 pub struct SlowLine {
@@ -30,6 +34,7 @@ struct Fault {
     /// While any is named, reads fail.
     lost: watch::Sender<Vec<String>>,
     refused: watch::Sender<usize>,
+    events_late: AtomicBool,
 }
 
 /// The line's port, on which the client searches, and the server's.
@@ -61,6 +66,11 @@ impl SlowLine {
     pub fn lose(&self, pvs: &[&str]) {
         let pvs = pvs.iter().map(|pv| pv.to_string()).collect();
         self.fault.lost.send_replace(pvs);
+    }
+
+    /// What a monitor says arrives long after what a read behind it says.
+    pub fn events_late(&self) {
+        self.fault.events_late.store(true, Ordering::Relaxed);
     }
 
     pub fn mend(&self) {
@@ -122,14 +132,25 @@ async fn message(from: &mut OwnedReadHalf) -> Option<(CaHeader, Vec<u8>)> {
     Some((header, said))
 }
 
+type Said = Vec<u8>;
+
+/// Passes on each message when it is due.
+async fn lag(mut due: mpsc::UnboundedReceiver<(Instant, Said)>, now: mpsc::UnboundedSender<Said>) {
+    while let Some((at, said)) = due.recv().await {
+        sleep_until(at).await;
+        let _ = now.send(said);
+    }
+}
+
 async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
     let Ok(far) = TcpStream::connect((HOST, server)).await else {
         return;
     };
     let (mut from_client, mut to_client) = near.into_split();
     let (mut from_server, mut to_server) = far.into_split();
-    let (late, mut due) = mpsc::unbounded_channel();
-    let (now, mut at_once) = mpsc::unbounded_channel();
+    let (now, mut due) = mpsc::unbounded_channel::<Said>();
+    let (late, answers) = mpsc::unbounded_channel();
+    let (later, events) = mpsc::unbounded_channel();
     let mut lost = fault.lost.subscribe();
     let channels = Mutex::new(Vec::new());
     let give_up = async {
@@ -167,23 +188,17 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
         }
     };
     let hear = async {
-        while let Some((_, said)) = message(&mut from_server).await {
-            let _ = late.send((deadline_from_now(LAG), said));
+        while let Some((header, said)) = message(&mut from_server).await {
+            let _ =
+                if header.cmmd == CA_PROTO_EVENT_ADD && fault.events_late.load(Ordering::Relaxed) {
+                    later.send((deadline_from_now(EVENT_LAG), said))
+                } else {
+                    late.send((deadline_from_now(LAG), said))
+                };
         }
     };
     let tell = async {
-        let mut next = None;
-        loop {
-            let at = next.as_ref().map_or_else(Instant::now, |(at, _)| *at);
-            let said = tokio::select! {
-                Some(said) = at_once.recv() => said,
-                _ = sleep_until(at), if next.is_some() => next.take().unwrap().1,
-                Some(said) = due.recv(), if next.is_none() => {
-                    next = Some(said);
-                    continue;
-                }
-                else => break,
-            };
+        while let Some(said) = due.recv().await {
             if to_client.write_all(&said).await.is_err() {
                 break;
             }
@@ -193,6 +208,8 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
         _ = give_up => {}
         _ = ask => {}
         _ = hear => {}
+        _ = lag(answers, now.clone()) => {}
+        _ = lag(events, now.clone()) => {}
         _ = tell => {}
     }
 }

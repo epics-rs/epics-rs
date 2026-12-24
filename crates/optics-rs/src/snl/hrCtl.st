@@ -661,8 +661,14 @@ short	tuned;
 	}
 #define LS_PHI1	1
 #define LS_PHI2	4
-#define MOTORS_DONE	(AT_REST(LS_PHI1, phi1MotCmd, phi1Dmov) \
-	&& AT_REST(LS_PHI2, phi2MotCmd, phi2Dmov))
+/* A put of ours may still be under way, and a second one would be refused.
+ * Behind a motion of somebody else the put has no completion, see DRIVE. RESTS
+ * is read, as the event of that motion may still be on the way. */
+#define PUT_PHI(CMD, RESTS) \
+	(pvPutCancel(CMD), RESTS = 0, pvGet(RESTS), RESTS ? pvPut(CMD, ASYNC) : pvPut(CMD))
+#define COMPLETE(MOTOR, CMD)	(!(sent & (MOTOR)) || pvPutComplete(CMD))
+#define MOTORS_DONE	(AT_REST(LS_PHI1, phi1Dmov) && COMPLETE(LS_PHI1, phi1MotCmd) \
+	&& AT_REST(LS_PHI2, phi2Dmov) && COMPLETE(LS_PHI2, phi2MotCmd))
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
 #define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
 	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)
@@ -1437,9 +1443,9 @@ ss hr_Ctl
 			}
 			WITHIN(phi1MotDesired, phi1MotHiLim, phi1MotLoLim, "Phi 1 will exceed soft limits");
 			if ((opMode == 1) || (opMode == 2)) {
-				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotCmdMon, phi2MotWas);
+				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotCmdMon, phi2MotWas, PUT_PHI(phi2MotCmd, phi2Rests));
 			}
-			DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotCmdMon, phi1MotWas);
+			DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotCmdMon, phi1MotWas, PUT_PHI(phi1MotCmd, phi1Rests));
 			if (refused) {
 				RECALL(LS_PHI1, phi1MotStop);
 				RECALL(LS_PHI2, phi2MotStop);

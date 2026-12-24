@@ -2,9 +2,10 @@
  * monoMove.h -- how kohzuCtl, kohzuCtl_soft, ml_monoCtl and hrCtl make and
  * watch a move
  *
- * A move is over when every motor it was sent to has completed the put and
- * rests. C defect: kohzuCtl, kohzuCtl_soft and ml_monoCtl looked at *Dmov
- * alone, which still reads 1 until a motor in another IOC has answered.
+ * A move is over when every motor it was sent to rests, as its DMOV reads
+ * behind the put on the same circuit. C defect: kohzuCtl, kohzuCtl_soft and
+ * ml_monoCtl looked at the monitored *Dmov alone, which still reads 1 until a
+ * motor in another IOC has answered.
  *
  * A move is sent when every motor of it may go. C defect: a limit was looked at
  * when the energy was typed, if at all, and Put drove the other motors.
@@ -37,6 +38,7 @@
  *	DONE	no move and no typed setpoint is open
  *	REQUESTS	ASK of every setpoint, the one that wins last
  *	MOTORS_DONE	AT_REST of every motor
+ *	MOTORS_LOST	LOST of any motor
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its commands lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
@@ -61,14 +63,14 @@ int	refused;
 		REFUSE(TEXT); \
 	}
 
-/* A put of ours may still be under way, and a second one would be refused.
- * WAS is where the motor was sent before, by the monitor MON. */
-#define DRIVE(MOTOR, CMD, TARGET, MON, WAS) \
+/* WAS is where the motor was sent before, by the monitor MON. PUT puts CMD, and
+ * to a motor in motion without completion: its IOC keeps a put with completion
+ * waiting behind another client's, and would start the motor after a STOP. */
+#define DRIVE(MOTOR, CMD, TARGET, MON, WAS, PUT) \
 	if (!refused) { \
 		WAS = MON; \
 		CMD = TARGET; \
-		pvPutCancel(CMD); \
-		if (pvPut(CMD, ASYNC) == pvStatOK) { \
+		if (PUT == pvStatOK) { \
 			sent = sent | (MOTOR); \
 		} else { \
 			REFUSE("A motor refused the move"); \
@@ -161,9 +163,9 @@ double	own;
 		} \
 	}
 
-/* A put lost with its circuit counts as complete, so that must be there. */
-#define AT_REST(MOTOR, CMD, DMOV) \
-	(DMOV && (!(sent & (MOTOR)) || (pvConnected(DMOV) && pvPutComplete(CMD))))
+/* DMOV keeps its last value while the motor's IOC is away. */
+#define AT_REST(MOTOR, DMOV) \
+	(DMOV && (!(sent & (MOTOR)) || pvConnected(DMOV)))
 
 /* A get that fails leaves the variable, and may still return pvStatOK: only
  * an answer sets RESTS. */

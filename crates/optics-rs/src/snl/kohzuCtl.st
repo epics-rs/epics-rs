@@ -585,6 +585,7 @@ double prev_zMotDesired;
 int willViolateLimit;
 
 #include "monoMove.h"
+#define DONE	kohzuDone
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
@@ -696,6 +697,7 @@ state initSequence {
 		initSeq = 3;
 		lsSeen = LS_CLOSED;
 		limitStop = NO_LIMIT;
+		kohzuDone = 1;
 	} state updateRdbk
 
 	when ((initSeq == 3) && delay(1.)) {
@@ -761,11 +763,9 @@ state waitForCmndReady {
 		pvPut(opAck);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: kohzuMoving=%d; kohzuDone=%d\n", kohzuMoving, kohzuDone);
 		READY_FOR_REQUESTS;
-		if (asked) {
-			kohzuDone = 0;
-		} else if (kohzuMoving && kohzuDone) {
+		if (MOVING_ENDS) {
 			if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: asserting 'done'.\n");
-			kohzuMoving=0; kohzuDone = 0;
+			kohzuMoving=0;
 			pvPut(kohzuMoving);
 		}
 		/* store previous values, in case we have to restore them */
@@ -856,17 +856,17 @@ state waitForCmnd {
 state request {
 	when (asked == ASKED_E) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:E_mon\n");
-		TAKE(E);
+		OPEN(E);
 	} state eChanged
 
 	when (asked == ASKED_LAMBDA) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:lambda_mon\n");
-		TAKE(lambda);
+		OPEN(lambda);
 	} state lChanged
 
 	when (asked == ASKED_THETA) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:theta_mon\n");
-		TAKE(theta);
+		OPEN(theta);
 	} state thChanged
 
 	when (asked == ASKED_AGAIN) {
@@ -884,6 +884,7 @@ state tweak {
 		if ((temp>=ELo) && (temp<=EHi)) {
 			E = temp;
 			pvPut(E);
+			kohzuDone = 0;
 		} else {
 			sprintf(seqMsg1, "E tweak exceeds limit");
 			pvPut(seqMsg1);
@@ -905,6 +906,7 @@ state tweak {
 		if ((temp>=lambdaLo) && (temp<=lambdaHi)) {
 			lambda = temp;
 			pvPut(lambda);
+			kohzuDone = 0;
 		} else {
 			sprintf(seqMsg1, "Lambda tweak exceeds limit");
 			pvPut(seqMsg1);
@@ -926,6 +928,7 @@ state tweak {
 		if ((temp>=thetaLo) && (temp<=thetaHi)) {
 			theta = temp;
 			pvPut(theta);
+			kohzuDone = 0;
 		} else {
 			sprintf(seqMsg1, "Theta tweak exceeds limit");
 			pvPut(seqMsg1);
@@ -1002,6 +1005,7 @@ state busyChanged {
 	} state request
 	when (movingNow > 0) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Moving but unclear why");
+		kohzuDone = 0;
 	} state eChanged
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:busyChanged\n to Done");
@@ -1248,7 +1252,6 @@ state moveKohzu {
 state checkDone {
 	when (MOTORS_DONE) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:checkDone: done\n");
-		kohzuDone = 1;
 	} state waitForCmndEnter
 
 	when (!MOTORS_DONE) {

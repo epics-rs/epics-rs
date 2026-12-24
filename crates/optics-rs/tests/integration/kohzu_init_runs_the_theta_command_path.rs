@@ -1252,7 +1252,7 @@ async fn debug_prints_c_lines() {
         // (dbContext.cpp), RTEMS's outcome: it has landed, so kMbusy (:791)
         // wins over the pending yOffset_mon (:803). busyChanged's Done arm
         // then skips waitForCmndEnter, whose initSeqDone line C prints there
-        // (C defect).
+        // (C defect). Done reads 1 at rest, where C cleared it.
         assert_eq!(
             trace,
             [
@@ -1277,7 +1277,7 @@ async fn debug_prints_c_lines() {
                 "kohzuCtl:waitForCmndEnter: kohzuMoving=1; kohzuDone=1",
                 "kohzuCtl:waitForCmndEnter: asserting 'done'.",
                 "kohzuCtl:waitForCmnd:thetaMotRdbk_mon",
-                "kohzuCtl:updateRdbk:*Dmov (done=0,moving=0)",
+                "kohzuCtl:updateRdbk:*Dmov (done=1,moving=0)",
                 "kohzuCtl:updateRdbk: done",
                 "kohzuCtl:thetaMotStopped:!causedMove (done=1,moving=0)",
                 "kohzuCtl:thChanged",
@@ -1288,12 +1288,12 @@ async fn debug_prints_c_lines() {
                 "kohzuCtl:waitForCmndEnter: asserting 'done'.",
                 "kohzuCtl:waitForCmnd:kMbusy",
                 "kohzuCtl:busyChanged",
-                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=0",
+                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=1",
                 "kohzuCtl:waitForCmnd:yOffset_mon",
                 "kohzuCtl:calcMovements",
                 "kohzuCtl:moveKohzu",
                 "kohzuCtl:waitForCmndEnter:initSeqDone",
-                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=0",
+                "kohzuCtl:waitForCmndEnter: kohzuMoving=0; kohzuDone=1",
             ]
         );
         return;

@@ -85,6 +85,8 @@ assign  kohzuMoving to "{P}{MONO}Moving";
 monitor kohzuMoving;
 evflag  kMbusy;
 sync    kohzuMoving kMbusy;
+short   movingNow;
+assign  movingNow to "{P}{MONO}Moving";
 
 short   kohzuDone; 
 
@@ -540,6 +542,7 @@ double prev_zMotDesired;
 int willViolateLimit;
 
 #include "monoMove.h"
+#define DONE	kohzuDone
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, 0, 0); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, 0, 0); \
 	ASK(ASKED_E, E, E_mon, 0, 0)
@@ -651,6 +654,7 @@ state initSequence {
 		initSeq = 3;
 		lsSeen = LS_CLOSED;
 		limitStop = NO_LIMIT;
+		kohzuDone = 1;
 	} state updateRdbk
 
 	when ((initSeq == 3) && delay(1.)) {
@@ -713,7 +717,7 @@ state waitForCmndReady {
 		pvPut(opAck);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: kohzuMoving=%d; kohzuDone=%d\n", kohzuMoving, kohzuDone);
 		READY_FOR_REQUESTS;
-		if (!asked && kohzuMoving && kohzuDone && !putVals) {
+		if (MOVING_ENDS) {
 			if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: asserting 'done'.\n");
 			kohzuMoving=0;
 			pvPut(kohzuMoving);
@@ -801,20 +805,17 @@ state waitForCmnd {
 state request {
 	when (asked == ASKED_E) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:E_mon\n");
-		TAKE(E);
-		kohzuDone = 0;
+		OPEN(E);
 	} state eChanged
 
 	when (asked == ASKED_LAMBDA) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:lambda_mon\n");
-		TAKE(lambda);
-		kohzuDone = 0;
+		OPEN(lambda);
 	} state lChanged
 
 	when (asked == ASKED_THETA) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:theta_mon\n");
-		TAKE(theta);
-		kohzuDone = 0;
+		OPEN(theta);
 	} state thChanged
 
 	when (asked == ASKED_AGAIN) {
@@ -1063,6 +1064,7 @@ state moveKohzu {
 			pvPut(zMotDesired);
 			sprintf(seqMsg2, "Command ignored");
 			pvPut(seqMsg2);
+			kohzuDone = 1;
 		} else {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
 			if (speedControl) {
@@ -1115,7 +1117,6 @@ state moveKohzu {
 state checkDone {
 	when (MOTORS_DONE) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:checkDone: done\n");
-		kohzuDone = 1;
 	} state waitForCmndEnter
 
 	when (!MOTORS_DONE) {

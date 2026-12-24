@@ -26,7 +26,12 @@
  * A stop is never followed by a move of its own: a request, or a Put, that
  * waited for a move which ended elsewhere is not sent until somebody asks again.
  *
+ * Moving stays 1 as long as a move or a typed setpoint is open, and no longer.
+ * C defect: the program's own puts, of E's limits for a new lattice, set it
+ * until the next move, and a new soft limit cleared it with a setpoint open.
+ *
  * A program defines
+ *	DONE	no move and no typed setpoint is open
  *	REQUESTS	ASK of every setpoint, the one that wins last
  *	MOTORS_DONE	AT_REST of every motor
  *	LS_CLOSED	LS_BITS of all motors
@@ -116,13 +121,17 @@ double	own;
 		} \
 	}
 
-/* Between two passes: a hold ends with the request it was for. */
-#define READY_FOR_REQUESTS	REQUESTS; if (!asked) held = 0
+/* Between two passes: a hold ends with the request it was for. Moving is read
+ * first, so a request that raised it is seen. */
+#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked) held = 0
+#define MOVING_ENDS	(movingNow && DONE && !asked && !putVals)
 #define TAKE(VAR)	asked = 0; VAR = wanted
+#define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
 
 /* The motors were sent. A Put that came with a newer request is kept for it. */
 #define PUT_DONE \
+	DONE = 0; \
 	REQUESTS; \
 	if (!asked) { \
 		putVals = 0; \

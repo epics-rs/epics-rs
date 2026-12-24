@@ -1205,6 +1205,43 @@ impl Scene {
         assert_eq!(r.s(self.prog.msg2), "Set to Manual Mode", "{}", r.shown());
     }
 
+    /// The limits put for it raise Moving, and no motor moves.
+    async fn a_lattice_change_alone(self) {
+        let (r, _) = self.start().await;
+        let was = r.f(self.prog.e);
+        r.put(self.prog.lattice, r.f(self.prog.lattice) * 0.99)
+            .await;
+        r.until("the lattice change taken", |r| r.f(r.prog.e) != was)
+            .await;
+        r.idle().await;
+        r.idle().await;
+        assert_eq!(r.f(self.prog.moving), 0.0, "{}", r.shown());
+        self.request(&r, 11.0).await;
+        self.stays(&r).await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    /// Neither a new lattice nor a new soft limit does what was typed.
+    async fn a_typed_energy_waits_for_put(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        let put = self.put_callback(&r, 11.0).await;
+        let low = self.first("LLM");
+        for (pv, to) in [
+            (self.prog.lattice, r.f(self.prog.lattice) * 0.99),
+            (&*low, r.f(&low) + self.degree * 0.1),
+        ] {
+            self.stays(&r).await;
+            assert_eq!(r.f(self.prog.moving), 1.0, "before {pv}: {}", r.shown());
+            r.put(pv, to).await;
+            self.stays(&r).await;
+            assert_eq!(r.f(self.prog.moving), 1.0, "after {pv}: {}", r.shown());
+        }
+        r.put(self.prog.put, 1.0).await;
+        self.completes(&r, put).await;
+        assert!((self.at(&r) - 11.0).abs() < 1e-3, "{}", r.shown());
+    }
+
     async fn a_stop_with_a_request_waiting(self) {
         let (r, _) = self.on_the_way().await;
         let e = self.energy(&r, 10.6);
@@ -1273,7 +1310,8 @@ impl Scene {
         let done = task::timeout(fact_budget::FACT_BUDGET, put).await;
         done.unwrap_or_else(|_| panic!("never complete: {}", r.shown()))
             .unwrap();
-        assert_eq!(r.f(self.prog.moving), 0.0, "{}", r.shown());
+        // The motors' new limits of a move in Set mode raise it once more.
+        r.moving_ends().await;
     }
 
     async fn a_put_callback_in_a_move(self) {
@@ -1520,6 +1558,8 @@ cases! {
     kohzu_a_request_after_a_lattice_change: kohzu().free().a_request_after_a_lattice_change();
     kohzu_a_request_in_a_manual_move: kohzu().free().a_request_in_a_manual_move();
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
+    kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
+    kohzu_a_typed_energy_waits_for_put: kohzu().free().a_typed_energy_waits_for_put();
     kohzu_a_stop_with_a_request_waiting: kohzu().free().a_stop_with_a_request_waiting();
     kohzu_a_new_request_after_the_held_one: kohzu().free().a_new_request_after_the_held_one();
     kohzu_a_stop_with_no_request: kohzu().free().a_stop_with_no_request();
@@ -1540,6 +1580,9 @@ cases! {
     kohzu_soft_a_request_after_a_lattice_change: kohzu_soft().free().a_request_after_a_lattice_change();
     kohzu_soft_a_request_in_a_manual_move: kohzu_soft().free().a_request_in_a_manual_move();
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
+    kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_typed_energy_waits_for_put: kohzu_soft().free().a_typed_energy_waits_for_put();
     kohzu_soft_a_stop_with_a_request_waiting: kohzu_soft().free().a_stop_with_a_request_waiting();
     kohzu_soft_a_new_request_after_the_held_one: kohzu_soft().free().a_new_request_after_the_held_one();
     kohzu_soft_a_stop_with_no_request: kohzu_soft().free().a_stop_with_no_request();
@@ -1560,6 +1603,8 @@ cases! {
     ml_mono_a_request_after_a_lattice_change: ml_mono().free().a_request_after_a_lattice_change();
     ml_mono_a_request_in_a_manual_move: ml_mono().free().a_request_in_a_manual_move();
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
+    ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
+    ml_mono_a_typed_energy_waits_for_put: ml_mono().free().a_typed_energy_waits_for_put();
     ml_mono_a_stop_with_a_request_waiting: ml_mono().free().a_stop_with_a_request_waiting();
     ml_mono_a_new_request_after_the_held_one: ml_mono().free().a_new_request_after_the_held_one();
     ml_mono_a_stop_with_no_request: ml_mono().free().a_stop_with_no_request();
@@ -1581,6 +1626,8 @@ cases! {
     hr_a_request_after_a_lattice_change: hr().free().a_request_after_a_lattice_change();
     hr_a_request_in_a_manual_move: hr().free().a_request_in_a_manual_move();
     hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();
+    hr_a_lattice_change_alone: hr().free().a_lattice_change_alone();
+    hr_a_typed_energy_waits_for_put: hr().free().a_typed_energy_waits_for_put();
     hr_a_stop_with_a_request_waiting: hr().free().a_stop_with_a_request_waiting();
     hr_a_new_request_after_the_held_one: hr().free().a_new_request_after_the_held_one();
     hr_a_stop_with_no_request: hr().free().a_stop_with_no_request();

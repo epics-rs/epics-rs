@@ -609,7 +609,7 @@ async fn debug_prints_c_lines() {
                 "hrCtl:moveHR: NOT putting to motors",
                 "hrCtl:waitForCmndEnter: entry",
                 "hrCtl:waitForCmdEnter: initSeqDone",
-                "hrCtl:waitForCmndEnter: Moving=0; Done=0",
+                "hrCtl:waitForCmndEnter: Moving=0; Done=1",
                 "hrCtl:waitForCmnd: entry",
             ]
         );

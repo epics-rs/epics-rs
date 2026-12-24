@@ -542,6 +542,7 @@ double radConv;
 double temp;
 
 #include "monoMove.h"
+#define DONE	ml_monoDone
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
@@ -653,6 +654,7 @@ state initSequence {
 		initSeq = 3;
 		lsSeen = LS_CLOSED;
 		limitStop = NO_LIMIT;
+		ml_monoDone = 1;
 	} state updateRdbk
 
 	when ((initSeq == 3) && delay(1.)) {
@@ -722,11 +724,9 @@ state waitForCmndReady {
 			%%	ml_monoMoving, ml_monoDone);
 		}
 		READY_FOR_REQUESTS;
-		if (asked) {
-			ml_monoDone = 0;
-		} else if (ml_monoMoving && ml_monoDone) {
+		if (MOVING_ENDS) {
 			if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmndEnter: asserting 'done'.\n");
-			ml_monoMoving=0; ml_monoDone = 0;
+			ml_monoMoving=0;
 			pvPut(ml_monoMoving);
 		}
 	} state waitForCmnd  
@@ -828,17 +828,17 @@ state waitForCmnd {
 state request {
 	when (asked == ASKED_E) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:E_mon\n");
-		TAKE(E);
+		OPEN(E);
 	} state eChanged
 
 	when (asked == ASKED_LAMBDA) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:lambda_mon\n");
-		TAKE(lambda);
+		OPEN(lambda);
 	} state lChanged
 
 	when (asked == ASKED_THETA) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta_mon\n");
-		TAKE(theta);
+		OPEN(theta);
 	} state thChanged
 
 	when (asked == ASKED_AGAIN) {
@@ -853,6 +853,7 @@ state busyChanged {
 	when (asked) {
 	} state request
 	when (movingNow > 0) {
+		ml_monoDone = 0;
 	} state eChanged
 	when () {
 	} state waitForCmndReady
@@ -865,6 +866,7 @@ state tweak {
 		if ((temp>=ELo) && (temp<=EHi)) {
 			E = temp;
 			pvPut(E);
+			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "E tweak exceeds limit");
 			pvPut(seqMsg1);
@@ -886,6 +888,7 @@ state tweak {
 		if ((temp>=lambdaLo) && (temp<=lambdaHi)) {
 			lambda = temp;
 			pvPut(lambda);
+			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "Lambda tweak exceeds limit");
 			pvPut(seqMsg1);
@@ -907,6 +910,7 @@ state tweak {
 		if ((temp>=thetaLo) && (temp<=thetaHi)) {
 			theta = temp;
 			pvPut(theta);
+			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "Theta tweak exceeds limit");
 			pvPut(seqMsg1);
@@ -1149,7 +1153,6 @@ state move_ml_mono {
 state checkDone {
 	when (MOTORS_DONE) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:checkDone: done\n");
-		ml_monoDone = 1;
 	} state waitForCmndEnter
 
 	when (!MOTORS_DONE) {

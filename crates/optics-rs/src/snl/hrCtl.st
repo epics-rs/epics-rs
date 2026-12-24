@@ -531,6 +531,7 @@ double D2uR;
 double temp;
 
 #include "monoMove.h"
+#define DONE	hr_Done
 #define ASKED_THETA2	5
 #define ASKED_WORLD	6
 #define REQUESTS	ASK(ASKED_WORLD, worldOff, worldOff_mon, 0, 0); \
@@ -629,6 +630,7 @@ ss hr_Ctl
 			initSeq = 3;
 			lsSeen = LS_CLOSED;
 			limitStop = NO_LIMIT;
+			hr_Done = 1;
 		} state updateRdbk
 
 		when (initSeq == 3) {
@@ -736,11 +738,9 @@ ss hr_Ctl
 			pvPut(opAck);
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmndEnter: Moving=%d; Done=%d\n", pVar->hr_Moving, pVar->hr_Done);
 			READY_FOR_REQUESTS;
-			if (asked) {
-				hr_Done = 0;
-			} else if (hr_Moving && hr_Done) {
+			if (MOVING_ENDS) {
 				if (hrCtlDebug) %%printf("hrCtl:waitForCmndEnter: asserting 'done'.\n");
-				hr_Moving=0; hr_Done = 0;
+				hr_Moving=0;
 				pvPut(hr_Moving);
 			}
 		} state waitForCmnd  
@@ -875,22 +875,22 @@ ss hr_Ctl
 	state request {
 		when (asked == ASKED_E) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: E_mon\n");
-			TAKE(E);
+			OPEN(E);
 		} state eChanged
 
 		when (asked == ASKED_LAMBDA) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: lambda_mon\n");
-			TAKE(lambda);
+			OPEN(lambda);
 		} state lChanged
 
 		when (asked == ASKED_THETA) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: theta*_mon\n");
-			TAKE(theta1);
+			OPEN(theta1);
 		} state thChanged
 
 		when (asked == ASKED_THETA2) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: theta*_mon\n");
-			TAKE(theta2);
+			OPEN(theta2);
 		} state thChanged
 
 		when (asked == ASKED_WORLD) {
@@ -916,6 +916,7 @@ ss hr_Ctl
 		 * answered with Done, also where a stop had left the motors short
 		 * of it. */
 		when (movingNow > 0) {
+			hr_Done = 0;
 		} state eChanged
 		when () {
 		} state waitForCmnd
@@ -1009,7 +1010,6 @@ ss hr_Ctl
 		}
 		when (MOTORS_DONE) {
 			if (hrCtlDebug) %%printf("hrCtl:checkDone: done\n");
-			hr_Done = 1;
 		} state waitForCmndEnter
 
 		when (1) {
@@ -1067,6 +1067,7 @@ ss hr_Ctl
 			if (useSetMode || ((temp>=ELo) && (temp<=EHi))) {
 				E = temp;
 				pvPut(E);
+				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked E");
 				pvPut(seqMsg1);
 			} else {
@@ -1092,6 +1093,7 @@ ss hr_Ctl
 			if (useSetMode || ((temp>=lambdaLo) && (temp<=lambdaHi))) {
 				lambda = temp;
 				pvPut(lambda);
+				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked Lambda");
 				pvPut(seqMsg1);
 			} else {
@@ -1116,6 +1118,7 @@ ss hr_Ctl
 			if (useSetMode || ((temp>=theta1Lo) && (temp<=theta1Hi))) {
 				theta1 = temp;
 				pvPut(theta1);
+				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked Theta 1");
 				pvPut(seqMsg1);
 			} else {
@@ -1140,6 +1143,7 @@ ss hr_Ctl
 			if (useSetMode || ((temp>=theta2Lo) && (temp<=theta2Hi))) {
 				theta2 = temp;
 				pvPut(theta2);
+				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked Theta 2");
 				pvPut(seqMsg1);
 			} else {
@@ -1472,7 +1476,10 @@ ss hr_Ctl
 			}
 			pvPut(lambdaRdbk);
 			pvPut(ERdbk);
-			hr_Done = 1;
+			/* The setpoints stay when somebody else moved a motor. */
+			if (causedMove) {
+				hr_Done = 1;
+			}
 			LS_REST;
 		} state motorsStopped
 	}

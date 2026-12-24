@@ -568,12 +568,12 @@ async fn a_theta_request_during_a_theta_pass_leaves_e_for_theta_set() {
     assert_near(&ioc, "K:m:E", 12.3984244 / (d * (theta / RAD_CONV).sin())).await;
 }
 
-/// kohzuMoving is a monitor variable (kohzuCtl_soft.st:83-85): a Moving
-/// write that posts nothing (dbPut through an NPP link, dbAccess.c:1416)
-/// leaves it 0, so the next waitForCmndEnter does not clear Moving (C
-/// kohzuIoc oracle: Moving stays Busy, "kohzuMoving=0; kohzuDone=1").
+/// A Moving write that posts nothing (dbPut through an NPP link,
+/// dbAccess.c:1416) ends with the next pass, as any other that no move
+/// caused. C defect: looked at the monitored kohzuMoving, still 0, and Moving
+/// stayed Busy.
 #[epics_base_rs::epics_test]
-async fn a_moving_write_with_no_monitor_is_not_cleared() {
+async fn a_moving_write_with_no_monitor_is_cleared() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -589,7 +589,7 @@ async fn a_moving_write_with_no_monitor_is_not_cleared() {
         .unwrap();
     // The idle step ends with waitForCmndEnter past the limits pass's own.
     ready(&ioc, "Theta Motor Soft Limits Changed").await;
-    assert_eq!(f64_of(&ioc, "K:m:Moving").await, 1.0);
+    assert_eq!(f64_of(&ioc, "K:m:Moving").await, 0.0);
 }
 
 /// Readbacks at the yOffset pass's own Y and Z for theta 10 leave every

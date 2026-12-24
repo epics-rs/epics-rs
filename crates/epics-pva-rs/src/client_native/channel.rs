@@ -254,8 +254,36 @@ pub(crate) struct Binding {
     /// Pulsed as the SID ends, after `destroyed`.
     ended: Notify,
     /// What the channel's bindings share; none for a bare registration.
-    link: Option<Arc<Link>>,
+    link: Option<Arc<dyn SidEnd>>,
     cid: u32,
+}
+
+/// Told of a SID's end by its [`Binding`]. A circuit holds the bindings, so
+/// they name no type of the channel: see [`ChannelRef`].
+trait SidEnd: Send + Sync {
+    fn ended(&self, binding: &Binding, after: FencePoint);
+}
+
+/// The channel, as what it owns points back at it. Erased: a type that names
+/// its owner makes rustc prove `Channel: Send` round the loop, up to its
+/// recursion limit.
+struct ChannelRef(std::sync::Weak<dyn std::any::Any + Send + Sync>);
+
+impl ChannelRef {
+    fn new(ch: &Arc<Channel>) -> Self {
+        let ch = Arc::downgrade(ch);
+        Self(ch)
+    }
+
+    fn upgrade(&self) -> Option<Arc<Channel>> {
+        self.0.upgrade()?.downcast().ok()
+    }
+}
+
+impl Default for ChannelRef {
+    fn default() -> Self {
+        Self(std::sync::Weak::<Channel>::new())
+    }
 }
 
 /// What a channel's bindings share.
@@ -285,7 +313,7 @@ struct Connectors {
     bound: Option<std::sync::Weak<Binding>>,
     list: Vec<Arc<Connector>>,
     /// Set by the first registration, so an end can resolve the channel again.
-    channel: std::sync::Weak<Channel>,
+    channel: ChannelRef,
     /// [`reconnect_forced`] while it runs, with its number: an aborted one
     /// may still finish an attempt after another has replaced it.
     resolving: Option<(u64, epics_base_rs::runtime::task::TaskHandle<()>)>,
@@ -295,7 +323,7 @@ struct Connectors {
 impl Binding {
     fn of(ch: &Channel) -> Arc<Self> {
         Arc::new(Self {
-            link: Some(Arc::clone(&ch.link)),
+            link: Some(Arc::<Link>::clone(&ch.link)),
             cid: ch.cid,
             ..Self::default()
         })
@@ -332,7 +360,7 @@ impl Binding {
     }
 }
 
-impl Link {
+impl SidEnd for Link {
     /// `binding` ended: a late end of a SID the channel has since replaced
     /// tells no one, and one the channel had not entered yet only puts it back
     /// in its search.
@@ -362,7 +390,9 @@ impl Link {
         }
         self.ended.notify_waiters();
     }
+}
 
+impl Link {
     /// The channel enters `Active` on `binding`, under its state lock so no
     /// resolver sees it active before its connectors are told. False if the
     /// SID ended since the bind: that end found it unbound and told no one,
@@ -574,12 +604,12 @@ enum Search {
 
 /// A server answered the channel's search ([`Channel::is_found`]): it goes
 /// with the answer, and is dropped as the attempt the answer led to has ended.
-struct Coming(std::sync::Weak<Channel>);
+struct Coming(ChannelRef);
 
 impl Coming {
     fn of(ch: &Arc<Channel>) -> Self {
         ch.coming.fetch_add(1, Ordering::Release);
-        Self(Arc::downgrade(ch))
+        Self(ChannelRef::new(ch))
     }
 }
 
@@ -752,7 +782,7 @@ pub struct ConnectionPool {
     /// `PvaClient::close` reaches a forced-server one that is not in the
     /// client's map, as pvxs reaches every channel of each circuit
     /// (`clientconn.cpp:186-203`).
-    watched: parking_lot::Mutex<std::collections::HashMap<u32, std::sync::Weak<Channel>>>,
+    watched: parking_lot::Mutex<std::collections::HashMap<u32, ChannelRef>>,
     /// The thread the rest of this client's tasks run on (circuits,
     /// heartbeats, search, reconnects), as pvxs runs a context's I/O and
     /// timers on its own `PVXCTCP` worker (`client.cpp:1386`); unbound they
@@ -2348,8 +2378,8 @@ impl Channel {
         self.pool
             .watched
             .lock()
-            .insert(self.cid, Arc::downgrade(self));
-        c.channel = Arc::downgrade(self);
+            .insert(self.cid, ChannelRef::new(self));
+        c.channel = ChannelRef::new(self);
         connector.first(c.bound.is_some());
         c.list.push(Arc::clone(connector));
         self.deliver(connector);

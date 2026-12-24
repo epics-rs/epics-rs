@@ -1,6 +1,6 @@
 //! ml_monoCtl reads autoMode and ccMode as C's monitored variables, written
 //! as each monitor arrives (ml_monoCtl.st:55-64, no efflag), and its
-//! updateSet state set ties UseSet to the motor .SET fields (:1354-1419).
+//! updateSet state set ties UseSet to the motor .SET fields (:1473-1538).
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
@@ -25,7 +25,7 @@ record(motor, "M:z") { field(HLM, "500") field(LLM, "-500") }
 record(motor, "M:m12") { field(HLM, "90") field(LLM, "-10") }
 "#;
 const MACROS: &str = "P=M:, M_THETA=th, M_THETA2=th2, M_Y=y, M_Z=z, Y_OFF=35";
-/// initSequence's hc and radConv (ml_monoCtl.st:532-533).
+/// initSequence's hc and radConv (ml_monoCtl.st:570-571).
 const HC: f64 = 12.3984244;
 const RAD_CONV: f64 = 57.2958;
 
@@ -133,7 +133,7 @@ async fn idle(db: &PvDatabase, ack: &str, msg1: &str) {
 }
 
 /// Run `posts` once the sequencer waits for a command again: OperAck sends
-/// it through waitForCmndReady (ml_monoCtl.st:648-697), whose `opAck = 0` is
+/// it through waitForCmndReady (ml_monoCtl.st:684-734), whose `opAck = 0` is
 /// near its end. Its puts are queued, so no record lock can hold it inside.
 async fn post_after_enter(db: &PvDatabase, posts: impl FnOnce(&PvDatabase)) {
     idle(db, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
@@ -223,7 +223,7 @@ async fn theta_driven_to(ioc: &PvDatabase, want: f64) {
     );
 }
 
-/// OperAck 0 makes no waitForCmnd clause true (ml_monoCtl.st:779), so the
+/// OperAck 0 makes no waitForCmnd clause true (ml_monoCtl.st:817), so the
 /// state set stays put and the E put that follows drives theta as in C.
 #[epics_base_rs::epics_test]
 async fn an_oper_ack_0_leaves_the_e_put_after_it() {
@@ -275,8 +275,8 @@ async fn a_theta_readback_of_0_holds_init_in_chk_motor_limits() {
 }
 
 /// The yOffset initSequence puts, `atof(Y_OFF)` or 35 outside [1, 60]
-/// (ml_monoCtl.st:585-595). updatePsuedo puts the y readback on its first
-/// monitor (:1295-1298), so y reads 20, which no case gives, and of the two
+/// (ml_monoCtl.st:628-638). updatePsuedo puts the y readback on its first
+/// monitor (:1414-1417), so y reads 20, which no case gives, and of the two
 /// posts the one that is not 20 is initSequence's; MDEL -1 posts it when it
 /// equals the DOL's 1. updatePsuedo writing yOffset between initSequence's
 /// assignment and its put, as C's threads can, no longer turns that put
@@ -366,7 +366,7 @@ fn post_y_rbv(ioc: &PvDatabase, rbv: f64) {
     inst.notify_field("RBV", EventMask::VALUE | EventMask::LOG);
 }
 
-/// updatePsuedo puts each y readback as yOffset (ml_monoCtl.st:1303-1306).
+/// updatePsuedo puts each y readback as yOffset (ml_monoCtl.st:1422-1425).
 /// The previous readback's yOffset event landing between a pass's
 /// assignment and its put must not be put in the new readback's place. th
 /// at 0 holds the main state set in chkMotorLimits, whose waitForCmndEnter
@@ -387,7 +387,7 @@ async fn a_y_readback_is_put_over_the_previous_ones_event() {
 }
 
 /// waitForCmndEnter's pass puts the y readback as yOffset
-/// (ml_monoCtl.st:656-658), 0.1 s after the enter. A yOffset post landing
+/// (ml_monoCtl.st:692-694), 0.1 s after the enter. A yOffset post landing
 /// between that assignment and its put must not be put in the readback's
 /// place; the next enter, after the post's yOffset arm, would put the
 /// readback again. updateRdbk's arm for a theta readback of 0 sends the idle
@@ -444,7 +444,7 @@ async fn a_move_put_just_after_an_operator_ack_is_taken() {
     theta_driven_to(&ioc, 9.89998).await;
 }
 
-/// C's TwoD from the standing D and Order (ml_monoCtl.st:1441).
+/// C's TwoD from the standing D and Order (ml_monoCtl.st:1560).
 async fn two_d(ioc: &PvDatabase) -> f64 {
     (2.0 * f64_of(ioc, "M:ml_monoD").await) / f64_of(ioc, "M:ml_monoOrder").await
 }
@@ -567,7 +567,7 @@ async fn e_move_speeds(presets: &[(&str, f64)], want: impl Fn(f64, f64) -> [f64;
 }
 
 /// Theta at VELO 0, as speed control leaves it after a move without theta
-/// travel, takes zero time (ml_monoCtl.st:999-1002): Z is the slower, so it
+/// travel, takes zero time (ml_monoCtl.st:1080-1083): Z is the slower, so it
 /// keeps its speed and theta gets its travel over Z's time. C took an
 /// infinite thTime and put 0 into every VELO.
 #[epics_base_rs::epics_test]
@@ -597,8 +597,8 @@ async fn a_zero_z_speed_takes_no_time() {
 
 /// Readbacks at the yOffset pass's own theta and Z leave both motors
 /// nothing to do, so thTime is 0: Put keeps Z's speed, where C put 0/0, a
-/// NaN, into its VELO (ml_monoCtl.st:1009-1018). th.VELO stays only if the
-/// pass took that thTime >= zTime branch.
+/// NaN, into its VELO (ml_monoCtl.st:1092-1102). th.VELO stays only if the
+/// pass took every time as 0.
 #[epics_base_rs::epics_test]
 async fn a_put_with_nothing_to_do_keeps_the_motor_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -732,7 +732,7 @@ async fn move_at_speeds() -> (Arc<PvDatabase>, ScanOwner) {
 }
 
 /// The motors done before the echo of move_ml_mono's th.VELO put is in get
-/// their old speeds back (C defect, ml_monoCtl.st:363-373).
+/// their old speeds back (C defect, ml_monoCtl.st:380-390).
 #[epics_base_rs::epics_test]
 async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -748,7 +748,7 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
 }
 
 /// A move started before the echo of the previous move's speed restore is
-/// in gets its own speeds (C defect, ml_monoCtl.st:363-373).
+/// in gets its own speeds (C defect, ml_monoCtl.st:380-390).
 #[epics_base_rs::epics_test]
 async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -785,7 +785,7 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
 }
 
 /// The next move puts back the speeds VELO holds, though this move's speed
-/// echo is in only after its restore (C defect, ml_monoCtl.st:987-993).
+/// echo is in only after its restore (C defect, ml_monoCtl.st:1068-1074).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -835,7 +835,7 @@ async fn use_set_and_flags_reach(ioc: &PvDatabase, use_set: f64, flags: [f64; 4]
 
 /// UseSet put twice leaves th, th2 and z .SET at the second value, though
 /// the first pass's .SET echo is in only during the second pass's put
-/// (C defect, ml_monoCtl.st:426-440).
+/// (C defect, ml_monoCtl.st:443-457).
 #[epics_base_rs::epics_test]
 async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -854,7 +854,7 @@ async fn use_set_put_twice_leaves_the_motor_sets_at_the_second() {
 }
 
 /// The same for a motor .SET put twice and the UseSet echo
-/// (C defect, ml_monoCtl.st:426-440).
+/// (C defect, ml_monoCtl.st:443-457).
 #[epics_base_rs::epics_test]
 async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -871,7 +871,7 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 }
 
 /// UseSet off again before the first pass's .SET echoes are in stays off:
-/// the late echoes are not mirrored back (C defect, ml_monoCtl.st:1372-1376).
+/// the late echoes are not mirrored back (C defect, ml_monoCtl.st:1491-1495).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -891,7 +891,7 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 }
 
 /// The same for th.SET off again before the UseSet echo is in
-/// (C defect, ml_monoCtl.st:1372-1376).
+/// (C defect, ml_monoCtl.st:1491-1495).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -922,7 +922,7 @@ async fn stays(sub: &mut DbSubscription, want: f64) {
 }
 
 /// Put goes where the last pass calculated, though the previous pass's
-/// Desired echoes are in only after it (C defect, ml_monoCtl.st:259-263).
+/// Desired echoes are in only after it (C defect, ml_monoCtl.st:272-276).
 #[epics_base_rs::epics_test]
 async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -942,7 +942,7 @@ async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
 }
 
 /// A Desired edit before Put is dropped: Put goes where the pass
-/// calculated, where C took the edit (C defect, ml_monoCtl.st:259-263).
+/// calculated, where C took the edit (C defect, ml_monoCtl.st:272-276).
 #[epics_base_rs::epics_test]
 async fn a_desired_edit_before_put_is_dropped() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1024,7 +1024,7 @@ fn trace_of() -> Vec<String> {
 }
 
 /// With ml_monoCtlDebug set, an E put in manual mode prints C's lines
-/// (ml_monoCtl.st:744-747, :906-1055, :627-697).
+/// (ml_monoCtl.st:781-783, :987-1150, :673-734).
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {
     if !own_process::is_child() {
@@ -1048,7 +1048,7 @@ async fn debug_prints_c_lines() {
     let tid = seq(&ml_monoCtl, MACROS, 0, &ioc).expect("ml_monoCtl starts");
     settled(&ioc, "y offset changed to 35.000000").await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
-    // waitForCmndReady puts opAck = 0 before it reads the flag (ml_monoCtl.st:685-690).
+    // waitForCmndReady puts opAck = 0 before it reads the flag (ml_monoCtl.st:721-726).
     reaches(tid, "waitForCmnd").await;
     post(&ioc, "M:ml_monoCtlDebug", EpicsValue::Long(1));
     // In-process monitors reach the program in post order: the flag before E.

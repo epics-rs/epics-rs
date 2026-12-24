@@ -3,6 +3,7 @@
 //! the record then processes or not. C's callback waits for the hold and
 //! copies the value itself (devAsynOctet.c:490-509,
 //! devAsynXXXArray.cpp:412-428).
+#![cfg(feature = "epics")]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};

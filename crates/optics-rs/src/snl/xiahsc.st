@@ -198,6 +198,7 @@ double b_at;          double r_at;
 double width_at;      double height_at;
 double h0_at;         double v0_at;
 double first;
+double shown;
 double voided;
 double center;        double gap;
 int    refused;       int    echo;
@@ -373,18 +374,29 @@ int    v_valid;
 }
 
 /*
- * The last put wins. A put of the value that the record held already posts
- * nothing: when one waits, the record's time says if it was made again. The
+ * A monitor is a put if its value is another than the one before. A change of
+ * alarm alone, as at the first processing of a record, posts too.
+ */
+#define NEWS(VAR) {							\
+  if (VAR != shown) KEEP (VAR);						\
+  shown = VAR;								\
+}
+
+/*
+ * The last put wins. A put of the value that the record held already is no
+ * news: when one waits, the record's time says if it was made again. The
  * pvGet sets x_mon, and the pvGetQ that finds no more clears it.
  */
 #define TAKE(VAR) {							\
+  shown = VAR;								\
   if (efTestAndClear (VAR##_mon)) {					\
-    while (pvGetQ (VAR)) KEEP (VAR);					\
+    while (pvGetQ (VAR)) NEWS (VAR);					\
   }									\
   if (VAR##_at) {							\
     pvGet (VAR);							\
     if (VAR == VAR##_ask) VAR##_at = putTime (pvTimeStamp (VAR));	\
-    while (pvGetQ (VAR)) KEEP (VAR);					\
+    while (pvGetQ (VAR)) NEWS (VAR);					\
+    VAR = shown;	/* a put since then is still in the queue */	\
   }									\
 }
 /*
@@ -413,11 +425,12 @@ int    v_valid;
  */
 #define SHOW(VAR) {							\
   if (VAR != VAR##_set && !VAR##_at && !efTest (VAR##_mon)) {		\
+    shown = VAR;							\
     PVPUT (VAR, VAR##_set);						\
     echo = 0;								\
     for (i = 0; !echo && i < SHOW_TICKS; i++) {				\
       while (!echo && pvGetQ (VAR)) {					\
-        if (VAR == VAR##_set) echo = 1; else KEEP (VAR);		\
+        if (VAR == VAR##_set) echo = 1; else NEWS (VAR);		\
       }									\
       if (!echo) epicsThreadSleep(.002);				\
     }									\

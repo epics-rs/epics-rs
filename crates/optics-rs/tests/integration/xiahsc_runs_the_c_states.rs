@@ -1244,3 +1244,49 @@ async fn an_axis_without_a_position_is_read_again() {
     h_axis(&rig, 1.0, 1.5).await;
     settled(&rig, &[("error", 0.0), ("l.LOPR", -2.5)]).await;
 }
+
+/// The program with init's first read sent and no position read yet.
+async fn reading_at_start() -> Rig {
+    let rig = rig::start(
+        &xiahsc,
+        "xiahsc.db",
+        HV,
+        |hsc| {
+            h1(hsc);
+            hsc.set("V-1", |m| (m.a, m.b) = (600, 800));
+        },
+        IDS,
+    )
+    .await;
+    seen_n(&rig, 2).await;
+    rig
+}
+
+/// The first processing of a target ends its UDF alarm, and that posts the
+/// value again: no put. At start the record does not show the position yet.
+#[epics_base_rs::epics_test]
+async fn a_target_first_processed_at_start_moves_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = reading_at_start().await;
+    put_hsc(&rig, "h0.PROC", "1").await;
+    put_hsc(&rig, "v0.PROC", "1").await;
+    booted(&rig).await;
+    h_axis(&rig, 1.0, 2.0).await;
+    v_axis(&rig, 1.0, 0.5).await;
+    assert_eq!(orders(&rig, 0), ["!ALL K"]);
+}
+
+/// A client's put before the first position is read is sent after it.
+#[epics_base_rs::epics_test]
+async fn a_put_while_the_first_position_is_read_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = reading_at_start().await;
+    put_hsc(&rig, "h0", "0.75").await;
+    h_axis(&rig, 0.75, 2.25).await;
+    v_axis(&rig, 1.0, 0.5).await;
+    assert_eq!(orders(&rig, 0), ["!ALL K", "!H-1 M 1100 1700"]);
+}

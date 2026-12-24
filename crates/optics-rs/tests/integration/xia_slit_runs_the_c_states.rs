@@ -65,9 +65,15 @@ async fn booted(rig: &Rig) {
 /// The program on H-1 / V-1 ([`h1`], then `setup`) after init has loaded
 /// H's targets.
 async fn boot(setup: impl FnOnce(&Hsc1)) -> Rig {
-    let rig = rig::start(
+    boot_at_site("", setup).await
+}
+
+/// [`boot`] with a site's own records.
+async fn boot_at_site(site: &str, setup: impl FnOnce(&Hsc1)) -> Rig {
+    let rig = rig::start_at_site(
         &xia_slit,
         "xia_slit.db",
+        site,
         HV,
         |hsc| {
             h1(hsc);
@@ -1373,6 +1379,138 @@ async fn a_put_repeated_after_a_second_stop_is_taken() {
     }
 }
 
+/// After a stop on the way, a target put again at its old value asks for the
+/// stopped move again, and a new value goes on top of it, whichever is first.
+#[epics_base_rs::epics_test]
+async fn a_put_repeated_after_a_stop_is_kept_beside_a_new_one() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let blades = ([("l", "1.5"), ("r", "2.5")], 1800);
+    let slit = ([("h0", "0.75"), ("width", "4")], 1900);
+    for ((asked, raw_r), again, l, r) in [
+        (blades, [("l", "1.5"), ("r", "3")], 1.5, 3.0),
+        (blades, [("r", "3"), ("l", "1.5")], 1.5, 3.0),
+        (slit, [("h0", "0.75"), ("width", "5")], 1.75, 3.25),
+        (slit, [("width", "5"), ("h0", "0.75")], 1.75, 3.25),
+    ] {
+        epics_base_rs::stderr_println!("{again:?}");
+        put_hsc(&rig, "l", "1").await;
+        put_hsc(&rig, "r", "2").await;
+        h_at(&rig, 1.0, 2.0).await;
+        rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+        for (pv, to) in asked {
+            put_hsc(&rig, pv, to).await;
+        }
+        assert!(eventually(|| rig.hsc.module("H-1").b == raw_r).await);
+        rig.hsc.set("H-1", |m| {
+            (m.a, m.b, m.busy_polls) = (1280, 1720, 0);
+        });
+        put_hsc(&rig, "stop", "1").await;
+        for (pv, to) in again {
+            put_hsc(&rig, pv, to).await;
+        }
+        h_at(&rig, l, r).await;
+    }
+}
+
+/// Two puts that a stop voids are both asked again by the same puts after it.
+#[epics_base_rs::epics_test]
+async fn two_puts_repeated_after_a_stop_are_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (puts, l, r) in [
+        ([("l", "1.5"), ("r", "2.5")], 1.5, 2.5),
+        ([("h0", "0.75"), ("width", "5")], 1.75, 3.25),
+    ] {
+        epics_base_rs::stderr_println!("{puts:?}");
+        in_a_pass(&rig).await;
+        for (pv, to) in puts {
+            put_hsc(&rig, pv, to).await;
+        }
+        put_hsc(&rig, "stop", "1").await;
+        for (pv, to) in puts {
+            put_hsc(&rig, pv, to).await;
+        }
+        h_at(&rig, l, r).await;
+    }
+}
+
+/// A target last processed before a stop says nothing after it: it does not
+/// keep another one's repeated put out, nor void it by its own time.
+#[epics_base_rs::epics_test]
+async fn a_put_repeated_after_a_stop_is_taken_beside_an_older_one() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let (blade, slit) = (("l", "1.5"), ("h0", "0.75"));
+    for (older, put, l, r) in [
+        (("r", "2.5"), blade, 1.5, 2.5),
+        (("h0.PROC", "1"), blade, 1.5, 2.5),
+        (("width.PROC", "1"), blade, 1.5, 2.5),
+    ] {
+        epics_base_rs::stderr_println!("{older:?}");
+        put_hsc(&rig, "l", "1").await;
+        put_hsc(&rig, "r", "2").await;
+        h_at(&rig, 1.0, 2.0).await;
+        rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+        put_hsc(&rig, "l", "1.5").await;
+        put_hsc(&rig, "r", "2.5").await;
+        assert!(eventually(|| rig.hsc.module("H-1").b == 1800).await);
+        in_a_pass(&rig).await;
+        rig.hsc.set("H-1", |m| {
+            (m.a, m.b, m.busy_polls) = (1280, 1720, 0);
+        });
+        for (pv, to) in [older, ("stop", "1"), put] {
+            put_hsc(&rig, pv, to).await;
+        }
+        h_at(&rig, l, r).await;
+    }
+    put_hsc(&rig, "l", "1").await;
+    put_hsc(&rig, "r", "2").await;
+    h_at(&rig, 1.0, 2.0).await;
+    in_a_pass(&rig).await;
+    for (pv, to) in [blade, slit, ("stop", "1"), slit] {
+        put_hsc(&rig, pv, to).await;
+    }
+    h_at(&rig, 0.75, 2.25).await;
+}
+
+/// xia_slit.st's IDLE_POLL_INTERVAL.
+const IDLE_POLL: Duration = Duration::from_secs(30);
+
+/// A put refused right after a stop does not leave the axis busy until the
+/// idle poll.
+#[epics_base_rs::epics_test]
+async fn a_put_refused_after_a_stop_ends_its_busy() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    in_a_pass(&rig).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1").await;
+    put_hsc(&rig, "b", "0.5").await;
+    let killed = || rig.hsc.seen()[n..].contains(&"!H-1 K".into());
+    assert!(eventually(killed).await);
+    // V's move waits for the one of H.
+    rig.hsc.set("H-1", |m| m.busy_polls = 0);
+    let start = Instant::now();
+    for (pv, to) in [("stop", "1"), ("b", "0.5"), ("t", "-2")] {
+        put_hsc(&rig, pv, to).await;
+    }
+    v_at(&rig, 0.0, 0.0).await;
+    let took = start.elapsed();
+    assert!(took < IDLE_POLL, "at rest after {took:?}");
+    assert_eq!(orders(&rig, n), ["!H-1 K", "!ALL K"]);
+}
+
 /// A position of before the move can come after its `M`. The move is still
 /// one to interrupt.
 #[epics_base_rs::epics_test]
@@ -1480,25 +1618,91 @@ async fn an_axis_is_read_again_while_puts_go_on() {
     h_at(&rig, 3.0, 2.0).await;
 }
 
-/// A put of the value that the record shows posts its event alone. The program
-/// loads a position over it: the put is taken all the same.
+/// A site's calculation that reads one target when another changes, and
+/// processes the one it reads.
+const READ_BY_A_CALC: &str = r#"
+record(calc, "T:h") { field(INPA, "T:hsc1:h0 PP NMS") field(INPB, "T:hsc1:l CP NMS") }
+record(calc, "T:v") { field(INPA, "T:hsc1:v0 PP NMS") field(INPB, "T:hsc1:b CP NMS") }
+"#;
+
+/// `h0` and `v0` are processed by a scan.
+fn scanned(period: &str) -> String {
+    ["h0", "v0"]
+        .map(|pv| format!("record(ao, \"T:hsc1:{pv}\") {{ field(SCAN, \"{period}\") }}\n"))
+        .concat()
+}
+
+/// The program's own loads at start change the targets one by one. A
+/// processing of one between them is no put.
+async fn a_start_moves_nothing(site: &str) {
+    let rig = boot_at_site(site, |hsc| hsc.set("V-1", |m| (m.a, m.b) = (600, 800))).await;
+    assert_eq!(orders(&rig, 0), ["!ALL K"]);
+    h_at(&rig, 1.0, 2.0).await;
+    v_at(&rig, 1.0, 0.5).await;
+}
+
 #[epics_base_rs::epics_test]
-async fn a_put_of_the_shown_value_just_before_a_load_is_taken() {
+async fn a_target_read_by_a_calc_moves_nothing_at_start() {
     if rig::rerun() {
         return;
     }
-    let rig = boot(|_| {}).await;
-    put_hsc(&rig, "l_tweakVal.OUT", "T:hsc1:l PP").await;
-    put_hsc(&rig, "l_tweakVal", "1").await;
-    // The program's put of the load would wait for the busy record.
-    put_hsc(&rig, "l_event.FLNK", "").await;
-    put_hsc(&rig, "load_l.INPD", "T:hsc1:l_tweakVal PP").await;
+    a_start_moves_nothing(READ_BY_A_CALC).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_scanned_target_moves_nothing_at_start() {
+    if rig::rerun() {
+        return;
+    }
+    a_start_moves_nothing(&scanned(".1 second")).await;
+}
+
+/// A target that is only processed holds the value of before a client's put of
+/// another one. It does not take the put back, at rest or during a move.
+async fn puts_are_sent_once(site: &str) {
+    let rig = boot_at_site(site, |_| {}).await;
     let n = rig.hsc.seen().len();
-    rig.hsc.set("H-1", |m| m.a = 1400);
-    put_hsc(&rig, "locate", "1").await;
-    assert!(eventually(|| !orders(&rig, n).is_empty()).await);
-    h_at(&rig, 1.0, 2.0).await;
-    assert_eq!(orders(&rig, n), ["!H-1 M 1200 1600"]);
+    put_hsc(&rig, "l", "1.5").await;
+    h_at(&rig, 1.5, 2.0).await;
+    put_hsc(&rig, "b", "0.5").await;
+    v_at(&rig, 0.5, 0.0).await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    put_hsc(&rig, "r", "3").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    quiet().await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 0);
+    put_hsc(&rig, "l", "1").await;
+    h_at(&rig, 1.0, 3.0).await;
+    quiet().await;
+    assert_eq!(
+        orders(&rig, n),
+        [
+            "!H-1 M 1400 1600",
+            "!V-1 M 400 600",
+            "!H-1 M 1400 2000",
+            "!H-1 K",
+            "!H-1 M 1200 2000"
+        ]
+    );
+    h_at(&rig, 1.0, 3.0).await;
+    v_at(&rig, 0.5, 0.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_target_read_by_a_calc_overrules_no_put() {
+    if rig::rerun() {
+        return;
+    }
+    puts_are_sent_once(READ_BY_A_CALC).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_scanned_target_overrules_no_put() {
+    if rig::rerun() {
+        return;
+    }
+    // Slower than the poll of a move, which each event puts off, as in C.
+    puts_are_sent_once(&scanned(".5 second")).await;
 }
 
 /// The command of a move was lost, or the move killed at the front panel: once
@@ -1845,4 +2049,51 @@ async fn a_put_into_a_disabled_event_is_taken() {
     put_hsc(&rig, "l_event.DISA", "1").await;
     put_hsc(&rig, "l", "1").await;
     h_at(&rig, 1.0, 2.0).await;
+}
+
+/// The program with init's first read sent and no position read yet.
+async fn reading_at_start() -> Rig {
+    let rig = rig::start(
+        &xia_slit,
+        "xia_slit.db",
+        HV,
+        |hsc| {
+            h1(hsc);
+            hsc.set("V-1", |m| (m.a, m.b) = (600, 800));
+        },
+        IDS,
+    )
+    .await;
+    assert!(eventually(|| rig.hsc.seen().len() >= 2).await);
+    rig
+}
+
+/// The first processing of a target ends its UDF alarm, and that posts the
+/// value again: no put. At start the record does not show the position yet.
+#[epics_base_rs::epics_test]
+async fn a_target_first_processed_at_start_moves_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = reading_at_start().await;
+    put_hsc(&rig, "h0.PROC", "1").await;
+    put_hsc(&rig, "v0.PROC", "1").await;
+    booted(&rig).await;
+    h_at(&rig, 1.0, 2.0).await;
+    v_at(&rig, 1.0, 0.5).await;
+    quiet().await;
+    assert_eq!(orders(&rig, 0), ["!ALL K"]);
+}
+
+/// A client's put before the first position is read is sent after it.
+#[epics_base_rs::epics_test]
+async fn a_put_while_the_first_position_is_read_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = reading_at_start().await;
+    put_hsc(&rig, "h0", "0.75").await;
+    h_at(&rig, 0.75, 2.25).await;
+    v_at(&rig, 1.0, 0.5).await;
+    assert_eq!(orders(&rig, 0), ["!ALL K", "!H-1 M 1100 1700"]);
 }

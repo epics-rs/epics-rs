@@ -379,6 +379,8 @@ int     h_state;
 int     v_state;
 int     h_silent;           /* locates in a row without a position or BUSY of the axis */
 int     v_silent;
+double  h_again;            /* the target in force was asked again then, or 0 */
+double  v_again;
 int     refused;
 int     arrived;
 int     was;
@@ -394,7 +396,6 @@ double  center;
 double  gap;
 double  held;
 double  shown;
-double  event;
 double  first;
 double  voided;
 /*
@@ -660,9 +661,15 @@ string  hsc_response;
 #define PUT_SEEN(LOW,HIGH,CENTER,GAP)                       \
     (efTest(LOW##_event_mon) || efTest(HIGH##_event_mon)    \
      || efTest(CENTER##_event_mon) || efTest(GAP##_event_mon))
-#define ASKED(LOW,HIGH,CENTER,GAP)                          \
-    (PUT_SEEN(LOW,HIGH,CENTER,GAP)                          \
-     || LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)
+#define WAITS(LOW,HIGH,CENTER,GAP)                          \
+    (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)
+#define ASKED(AXIS,LOW,HIGH,CENTER,GAP)                     \
+    (PUT_SEEN(LOW,HIGH,CENTER,GAP) || AXIS##_again          \
+     || WAITS(LOW,HIGH,CENTER,GAP))
+
+/* the next answer of the axis says what its target is */
+#define ANSWER_DUE(AXIS)    \
+    (AXIS##_state == TARGET_STALE || AXIS##_state == TARGET_BESIDE)
 
 /* also set by a release and by our own putting back: idle looks */
 #define STOP_SEEN       efTest(stop_mon)
@@ -670,39 +677,72 @@ string  hsc_response;
 #define FIRST(VAR)                                                            \
 {                                                                             \
     pvGet(VAR,SYNC);                                                          \
-    VAR##_set = VAR;                                                          \
+    VAR##_set = VAR##_old = VAR;                                              \
 }
 #define KEEP(VAR)                                                             \
 {                                                                             \
     VAR##_ask = VAR;                                                          \
     VAR##_at = putTime(pvTimeStamp(VAR));                                     \
 }
-/* The last put is the one the record holds. A put of the value that it held
-** already posts the event alone; so does our own load, once, as it disables
-** the event. A put that waits is not in the record if our load came after it. */
-#define TAKE(VAR)                                                             \
+/* A monitor of a target is a put if the value is another than the one that
+** the target variable has from before: a change of alarm alone, as at the
+** first processing, posts too. */
+#define NEWS(VAR)                                                             \
+{                                                                             \
+    if (VAR != shown) KEEP(VAR);                                              \
+    shown = VAR;                                                              \
+}
+#define PUTS(VAR)                                                             \
+{                                                                             \
+    shown = VAR;                                                              \
+    while (pvGetQ(VAR)) NEWS(VAR);                                            \
+}
+/* made after the last stop or calibration, or the clock was set back since */
+#define SINCE_VOID(AT)  ((AT) > voided || voided > timeNow())
+/* Each processing of a target posts its event. An event alone is a put of the
+** value that the record held, or no put at all (SCAN, FLNK, PP link): the two
+** look the same. It counts as in C, where the record differs from what was
+** read back. One that shows the target in force asks for all of that again;
+** another one must not overrule a put that waits (A and B: the targets that
+** VAR would change). One of before the last stop is void. Our own load disables
+** the event. */
+#define TAKE(AXIS,VAR,A,B)                                                    \
 {                                                                             \
     if (efTestAndClear(VAR##_event_mon))                                      \
     {                                                                         \
-        count = 0;                                                            \
-        while (pvGetQ(VAR)) ++count;                                          \
-        if (count || pvStatus(VAR##_event) != pvStatDISABLE)                  \
+        PUTS(VAR);                                                            \
+        if (pvStatus(VAR##_event) != pvStatDISABLE)                           \
         {                                                                     \
             pvGet(VAR,SYNC);                                                  \
-            if (count || !VAR##_at || VAR == VAR##_ask) KEEP(VAR);            \
+            if (VAR != VAR##_old && SINCE_VOID(putTime(pvTimeStamp(VAR))))    \
+            {                                                                 \
+                if (VAR == VAR##_set)                                         \
+                    AXIS##_again = putTime(pvTimeStamp(VAR));                 \
+                else if (!A##_at && !B##_at) KEEP(VAR);                       \
+            }                                                                 \
+            VAR = shown;    /* a put since PUTS is still in the queue */      \
         }                                                                     \
     }                                                                         \
 }
-/* A put that an earlier TAKE did not see is taken before a later one of
+#define TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP)                                   \
+{                                                                             \
+    TAKE(AXIS,LOW,CENTER,GAP);                                                \
+    TAKE(AXIS,HIGH,CENTER,GAP);                                               \
+    TAKE(AXIS,CENTER,LOW,HIGH);                                               \
+    TAKE(AXIS,GAP,LOW,HIGH);                                                  \
+}
+#define TAKE_PUTS(VAR)  { if (efTest(VAR##_event_mon)) PUTS(VAR); }
+/* A put that an earlier round did not see is taken before a later one of
 ** another target. */
-#define TAKE_ALL(LOW,HIGH,CENTER,GAP)                                         \
+#define TAKE_ALL(AXIS,LOW,HIGH,CENTER,GAP)                                    \
 {                                                                             \
     while (PUT_SEEN(LOW,HIGH,CENTER,GAP) && !STOP_SEEN)                       \
     {                                                                         \
-        TAKE(LOW);                                                            \
-        TAKE(HIGH);                                                           \
-        TAKE(CENTER);                                                         \
-        TAKE(GAP);                                                            \
+        TAKE_PUTS(LOW);                                                       \
+        TAKE_PUTS(HIGH);                                                      \
+        TAKE_PUTS(CENTER);                                                    \
+        TAKE_PUTS(GAP);                                                       \
+        TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP);                                  \
     }                                                                         \
 }
 #define DROP(VAR)                                                             \
@@ -711,8 +751,9 @@ string  hsc_response;
     while (pvGetQ(VAR)) {}                                                    \
     VAR##_at = 0;                                                             \
 }
-#define DROP_ALL(LOW,HIGH,CENTER,GAP)   \
+#define DROP_ALL(AXIS,LOW,HIGH,CENTER,GAP)  \
 {                                       \
+    AXIS##_again = 0;                   \
     DROP(LOW);                          \
     DROP(HIGH);                         \
     DROP(CENTER);                       \
@@ -721,19 +762,15 @@ string  hsc_response;
 /* Put the target in force into its record, unless a client's put is there.
 ** Our own value comes back as a monitor without an event. A client's put that
 ** came just before it is ahead of it in the queue, and its event is seen by
-** then. The record may limit our value (DRVH, DRVL): "held" is what it took.
-** A put of the value the record showed is overwritten without a monitor: its
-** event is new, and older than our value. */
-#define EVENT_TIME(VAR) putTime(pvTimeStamp(VAR##_event))
+** then. The record may limit our value (DRVH, DRVL): "held" is what it took. */
 #define SHOW_TICKS      (100)
 #define SHOW(VAR)                                                   \
 {                                                                   \
     if (!VAR##_at)                                                  \
     {                                                               \
-        while (pvGetQ(VAR)) KEEP(VAR);                              \
-        shown = VAR;                                                \
-        event = EVENT_TIME(VAR);                                    \
-        if (VAR != VAR##_set && !efTest(VAR##_event_mon))           \
+        PUTS(VAR);                                                  \
+        if (VAR != VAR##_set                                        \
+        &&  !(VAR##_at && efTest(VAR##_event_mon)))                 \
         {                                                           \
             PVPUT(load_##VAR, VAR##_set);                           \
             pvGet(VAR,SYNC);                                        \
@@ -744,15 +781,9 @@ string  hsc_response;
                 while (!echo && pvGetQ(VAR))                        \
                 {                                                   \
                     if (VAR == VAR##_set || VAR == held) echo = 1;  \
-                    else KEEP(VAR);                                 \
+                    else NEWS(VAR);                                 \
                 }                                                   \
                 if (!echo) epicsThreadSleep(0.002);                 \
-            }                                                       \
-            if (echo && !VAR##_at && event < EVENT_TIME(VAR)        \
-            &&  EVENT_TIME(VAR) < putTime(pvTimeStamp(VAR)))        \
-            {                                                       \
-                VAR##_ask = shown;                                  \
-                VAR##_at = EVENT_TIME(VAR);                         \
             }                                                       \
             VAR = VAR##_set;                                        \
         }                                                           \
@@ -770,7 +801,7 @@ string  hsc_response;
 ** keeps the busy record for its own move. */
 #define BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP)                              \
 {                                                                       \
-    if (!ASKED(LOW,HIGH,CENTER,GAP)) PVPUT(AXIS##_BusyOff, 0);          \
+    if (!ASKED(AXIS,LOW,HIGH,CENTER,GAP)) PVPUT(AXIS##_BusyOff, 0);     \
 }
 /* The one place that changes the state of an axis' targets. READ takes them
 ** from what was read, ASKED from pos_ag, pos_bg, center and gap. The axis is
@@ -813,29 +844,40 @@ string  hsc_response;
 /* Killed or calibrated at the time "voided": what was read or sent, and what
 ** was asked until then, is void. A later put waits for the next position. One
 ** that is dated in the future was made before the clock was set back. */
-#define VOID(VAR)                                                           \
-{                                                                           \
-    TAKE(VAR);                                                              \
-    if (VAR##_at <= voided || VAR##_at > timeNow()) VAR##_at = 0;           \
+#define VOID(AT)    { if (AT <= voided || AT > timeNow()) AT = 0; }
+#define VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP)         \
+{                                                   \
+    VOID(LOW##_at);                                 \
+    VOID(HIGH##_at);                                \
+    VOID(CENTER##_at);                              \
+    VOID(GAP##_at);                                 \
+    VOID(AXIS##_again);                             \
 }
 #define VOID_ORDERS(AXIS,LOW,HIGH,CENTER,GAP)       \
 {                                                   \
     if (AXIS##_state != TARGET_LOST)                \
     {                                               \
-        VOID(LOW);                                  \
-        VOID(HIGH);                                 \
-        VOID(CENTER);                               \
-        VOID(GAP);                                  \
+        PUTS(LOW);                                  \
+        PUTS(HIGH);                                 \
+        PUTS(CENTER);                               \
+        PUTS(GAP);                                  \
+        VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
+        /* the same put again after it is an event alone */ \
+        TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
+        VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
         ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);\
     }                                               \
 }
 /* A position was read: the axis stands, and the position is the target unless
 ** one waits to be sent. One beside the target of a move can be of before the
 ** move, or the move is over (command lost, killed at the front panel): it goes
-** on until the next answer says. */
+** on until the next answer says. One beside a target that was asked again since
+** it was void has it sent again, with the puts that wait. */
 #define TARGETS_READ(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)            \
 {                                                                   \
-    if (AXIS##_state == TARGET_SENT && !arrived)                    \
+    if ((AXIS##_state == TARGET_SENT                                \
+         || (AXIS##_state == TARGET_STALE && AXIS##_again))         \
+    &&  !arrived)                                                   \
         ENTER(AXIS,TARGET_BESIDE,LOW,HIGH,CENTER,GAP)               \
     else                                                            \
     {                                                               \
@@ -865,7 +907,7 @@ string  hsc_response;
 ** the move to it may be over. */
 #define TAKE_ORDER(AXIS,LOW,HIGH,CENTER,GAP,NAME)                           \
 {                                                                           \
-    TAKE_ALL(LOW,HIGH,CENTER,GAP);                                          \
+    TAKE_ALL(AXIS,LOW,HIGH,CENTER,GAP);                                     \
     pos_ag = LOW##_set;                                                     \
     pos_bg = HIGH##_set;                                                    \
     center = CENTER##_set;                                                  \
@@ -873,7 +915,9 @@ string  hsc_response;
     first = 0;                                                              \
     if (!STOP_SEEN)                                                         \
     {                                                                       \
-        while (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)            \
+        first = AXIS##_again;                                               \
+        AXIS##_again = 0;                                                   \
+        while (WAITS(LOW,HIGH,CENTER,GAP))                                  \
         {                                                                   \
             first = EARLIER(LOW##_at, HIGH##_at);                           \
             first = EARLIER(first, CENTER##_at);                            \
@@ -1122,8 +1166,8 @@ ss xiahsc {
       while (pvGetQ(stop)) {}
 
       h_silent = v_silent = 0;
-      DROP_ALL(l, r, h0, width);
-      DROP_ALL(b, t, v0, height);
+      DROP_ALL(h, l, r, h0, width);
+      DROP_ALL(v, b, t, v0, height);
       ENTER(h, TARGET_LOST, l, r, h0, width);
       ENTER(v, TARGET_LOST, b, t, v0, height);
       PVPUT(calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
@@ -1246,8 +1290,8 @@ ss xiahsc {
     /*
      * target value has changed
      */
-    when ((ASKED(l, r, h0, width) && h_state != TARGET_STALE)
-    ||    (ASKED(b, t, v0, height) && v_state != TARGET_STALE)) {
+    when ((ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
+    ||    (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE)) {
       DEBUG_PRINT(2,"efTest() -> premove");
     } state premove
 
@@ -1363,7 +1407,7 @@ ss xiahsc {
     /*
      * things to do in the background ...
      */
-    when ((hBusy || vBusy || h_state == TARGET_STALE || v_state == TARGET_STALE)
+    when ((hBusy || vBusy || ANSWER_DUE(h) || ANSWER_DUE(v))
     &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */
     } state idle
@@ -1378,9 +1422,9 @@ ss xiahsc {
   state premove { 
     when () { 
       refused = NO_ERROR;
-      if (ASKED(l, r, h0, width) && h_state != TARGET_STALE)
+      if (ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
         TAKE_ORDER(h, l, r, h0, width, "H");
-      if (ASKED(b, t, v0, height) && v_state != TARGET_STALE)
+      if (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE)
         TAKE_ORDER(v, b, t, v0, height, "V");
     } state idle
   }
@@ -1481,6 +1525,7 @@ ss xiahsc {
       if (!strcmp(id, hID)) { 
         h_silent = 0;
         if (h_state != TARGET_LOST) {
+          if (h_state == TARGET_STALE) TAKE_ALL(h, l, r, h0, width);
           pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
           pos_bg = RAW_TO_DIAL(pos_b, hOrigin);
           if (hOrient == ORIENT_LEFT_RIGHT) { 
@@ -1506,6 +1551,7 @@ ss xiahsc {
       if (!strcmp(id, vID)) { 
         v_silent = 0;
         if (v_state != TARGET_LOST) {
+          if (v_state == TARGET_STALE) TAKE_ALL(v, b, t, v0, height);
           pos_ag = RAW_TO_DIAL(pos_a, vOrigin);
           pos_bg = RAW_TO_DIAL(pos_b, vOrigin);
           if (vOrient == ORIENT_TOP_BOTTOM) { 

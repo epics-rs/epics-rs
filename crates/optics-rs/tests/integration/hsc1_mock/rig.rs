@@ -120,6 +120,18 @@ pub async fn start<V: ProgramVars>(
     setup: impl FnOnce(&Hsc1),
     pre: &[(&str, &str)],
 ) -> Rig {
+    start_at_site(prog, template, "", ids, setup, pre).await
+}
+
+/// [`start`] with a site's own records beside the template.
+pub async fn start_at_site<V: ProgramVars>(
+    prog: &'static SeqProgram<V>,
+    template: &str,
+    site: &str,
+    ids: &[&str],
+    setup: impl FnOnce(&Hsc1),
+    pre: &[(&str, &str)],
+) -> Rig {
     static PORTS: AtomicUsize = AtomicUsize::new(0);
     let port = format!("HSC{}", PORTS.fetch_add(1, Ordering::Relaxed));
     let hsc = Hsc1::start(ids);
@@ -145,6 +157,8 @@ pub async fn start<V: ProgramVars>(
         )
         .unwrap()
         .db_file(&format!("{DB}{template}"), &macros)
+        .unwrap()
+        .db_string(site, &HashMap::new())
         .unwrap()
         .build_served()
         .await

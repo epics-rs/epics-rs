@@ -1241,17 +1241,20 @@ impl CallbackBody for RecordProcess {
                 self.0.served(self.1);
             }
         }
-        let _served = Served(&shared, shared.process_requested.load(Ordering::Acquire));
+        let request = shared.process_requested.load(Ordering::Acquire);
+        let _served = Served(&shared, request);
         if shared.process_due.swap(false, Ordering::AcqRel) {
             shared.process_record();
         }
         if let Some(lock) = shared.lock.get().and_then(Weak::upgrade) {
             // restart protocol for next turn
             shared.held(|scan| {
-                if !shared.process_due.load(Ordering::Acquire) {
-                    // a simulated record's cycle asks no device
-                    lock.lock().hooks.cycle_over();
+                if shared.process_requested.load(Ordering::Acquire) != request {
+                    // the later request's run goes on from here
+                    return;
                 }
+                // a simulated record's cycle asks no device
+                lock.lock().hooks.cycle_over();
                 shared.restart(&lock, scan, |name| {
                     format!("recordProcessCallback({name}) restart async protocol\n")
                 });

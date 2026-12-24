@@ -951,19 +951,11 @@ impl Record for MotorRecord {
         };
 
         // Write effects to shared mailbox for DeviceSupport.write() to consume.
-        // If a previous batch has not been consumed yet (two process() cycles
-        // without an intervening write()), fold the new batch into it rather
-        // than overwriting — otherwise the earlier move command is lost.
         if let Some(state) = self.device_state.clone() {
             let actions = self.effects_to_actions(&effects);
+            let settling = self.settling();
             if let Ok(mut ds) = state.lock() {
-                match ds.pending_actions.take() {
-                    Some(mut prev) => {
-                        prev.merge_newer(actions);
-                        ds.pending_actions = Some(prev);
-                    }
-                    None => ds.pending_actions = Some(actions),
-                }
+                ds.hand_over(actions, settling);
             }
         }
 

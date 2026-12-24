@@ -116,6 +116,8 @@ pub struct MotorDeviceState {
     pub callbacks: Callbacks,
     /// The record's settle delay, made by its first request.
     settle: Option<SettleDelay>,
+    /// The request the record waits out, as its last pass left it.
+    settling: Option<u64>,
 }
 
 /// devMotorAsyn's per-record callback state (`motorAsynPvt`): the single
@@ -691,10 +693,30 @@ impl MotorDeviceState {
 
     /// The settle delay expired, for the next pass to read. True when the
     /// caller must pulse io_intr; before the gate the expiry only waits for
-    /// the next pass.
+    /// the next pass. One the record no longer waits out says nothing.
     pub fn delay_expired(&mut self, id: u64) -> bool {
+        if self.settling != Some(id) {
+            return false;
+        }
         self.expired_delay_id = Some(id);
         self.callbacks.accepting
+    }
+
+    /// A pass's `actions`, for `write` to take, and the settle delay it leaves
+    /// the record waiting out. One that a move or a home replaced ends here,
+    /// with its expiry (C callbackFunc, motorRecord.cc:469).
+    pub(crate) fn hand_over(&mut self, actions: DeviceActions, settling: Option<u64>) {
+        let mut actions = match self.pending_actions.take() {
+            Some(mut earlier) => {
+                earlier.merge_newer(actions);
+                earlier
+            }
+            None => actions,
+        };
+        actions.schedule_delay = actions.schedule_delay.filter(|d| settling == Some(d.id));
+        self.pending_actions = Some(actions);
+        self.expired_delay_id = self.expired_delay_id.filter(|id| settling == Some(*id));
+        self.settling = settling;
     }
 
     /// The C device support the record's callbacks run as.
@@ -1764,10 +1786,36 @@ mod tests {
     /// C sets MIP_DELAY_ACK beside a pending `needUpdate`
     /// (motorRecord.cc:470-477): the next pass reads both (1276, 1280).
     #[test]
+    fn a_replaced_wait_ends_with_its_request_and_its_expiry() {
+        let asks = |id| DeviceActions {
+            schedule_delay: Some(DelayRequest {
+                id,
+                duration: std::time::Duration::ZERO,
+            }),
+            ..Default::default()
+        };
+        for next in [None, Some(7), Some(8)] {
+            let kept = next == Some(7);
+            let state = new_shared_state();
+            let mut ds = state.lock().unwrap();
+            ds.callbacks.accepting = true;
+            ds.hand_over(asks(7), Some(7));
+            assert!(ds.delay_expired(7));
+            ds.hand_over(DeviceActions::default(), next);
+            let asked = ds.pending_actions.take().and_then(|a| a.schedule_delay);
+            assert_eq!(asked.is_some(), kept, "{next:?}");
+            assert_eq!(ds.expired_delay_id.take().is_some(), kept, "{next:?}");
+            assert_eq!(ds.delay_expired(7), kept, "{next:?}");
+            assert_eq!(ds.expired_delay_id.is_some(), kept, "{next:?}");
+        }
+    }
+
+    #[test]
     fn a_delay_expiry_and_a_post_before_it_reach_the_next_pass() {
         let state = accepting();
         let mut ds = state.lock().unwrap();
         assert!(sim_post(&mut ds, 1.0));
+        ds.hand_over(DeviceActions::default(), Some(7));
         assert!(ds.delay_expired(7));
         assert_eq!(read(&mut ds), Some(1.0));
         assert_eq!(ds.expired_delay_id, Some(7));
@@ -1841,10 +1889,11 @@ mod tests {
         let mut pulse = dev.io_intr_receiver().unwrap();
         let mut rec = crate::MotorRecord::new();
         let mut request = |id, duration| {
-            state.lock().unwrap().pending_actions = Some(DeviceActions {
+            let actions = DeviceActions {
                 schedule_delay: Some(DelayRequest { id, duration }),
                 ..Default::default()
-            });
+            };
+            state.lock().unwrap().hand_over(actions, Some(id));
             dev.write(&mut rec).unwrap();
         };
         let held = Arc::strong_count(&state);

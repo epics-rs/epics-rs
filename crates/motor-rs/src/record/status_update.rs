@@ -41,18 +41,23 @@ impl MotorRecord {
             self.stat.cdir = i16::from(cdir);
         }
         self.trace_update_values(update.is_some());
-        // A stale delay (its wait rescinded by a later dispatch) is ignored.
-        let delay = delay_id.is_some_and(|id| id == self.next_delay_id.wrapping_sub(1));
 
         // The GET_INFO response has arrived. STUP itself stays BUSY until
         // process_exit (`after_outputs`).
         self.internal.stup_ack = update.is_some() && self.stat.stup == 2;
-        if delay {
+        if delay_id.is_some() {
             self.delay_update = update;
             return Some(MotorEvent::DelayExpired);
         }
         // C process_reason == CALLBACK_DATA, whatever the record is doing.
         update.map(MotorEvent::DeviceUpdate)
+    }
+
+    /// The settle delay the record waits out: the last one asked for, until
+    /// whatever takes MIP over.
+    pub(super) fn settling(&self) -> Option<u64> {
+        let waits = self.stat.mip.contains(MipFlags::DELAY_REQ);
+        waits.then(|| self.next_delay_id.wrapping_sub(1))
     }
 
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.

@@ -2117,14 +2117,9 @@ impl MotorRecord {
                         return effects;
                     }
                 }
-                // C callbackFunc (motorRecord.cc:460-480): the delay
-                // watchdog may have been rescinded between arming and
-                // firing — a new move dispatched during the wait replaces
-                // MIP wholesale and drops DELAY_REQ. Only a still-armed
-                // DELAY_REQ turns into ACK (plus the GET_INFO-equivalent
-                // status refresh); an orphaned expiry does nothing, so it
-                // cannot inject a stale completion evaluation into the
-                // new motion.
+                // C callbackFunc (motorRecord.cc:460-480): only a still-armed
+                // DELAY_REQ turns into ACK, plus the GET_INFO-equivalent
+                // status refresh.
                 let mut effects = ProcessEffects::default();
                 // Unmarked: MIP posts when the GET_INFO pass ends the wait
                 // (1429-1430).
@@ -2135,10 +2130,6 @@ impl MotorRecord {
                     // C 1416-1426: the ACK pass leaves through process_exit;
                     // a put that rode it waits for the next pass.
                     effects.process_exit = true;
-                } else if self.put_rides() {
-                    // The orphan's pass is the put's.
-                    self.recompute_lvio_during_motion();
-                    self.do_work(&mut effects, ProcReason::NothingDone);
                 }
                 effects
             }
@@ -2155,13 +2146,6 @@ impl MotorRecord {
                 effects
             }
         }
-    }
-
-    /// Whether a put left do_work to this pass: the src a field put
-    /// wrote, or the resolution re-anchor a pp(TRUE) MRES-family put
-    /// marked.
-    pub(super) fn put_rides(&self) -> bool {
-        self.last_write.is_some() || self.internal.res_reanchor
     }
 
     /// do_work at a callback-block exit, behind C's gate (1487-1492). A put

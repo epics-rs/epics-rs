@@ -5850,3 +5850,42 @@ fn a_target_beside_the_end_of_a_backlash_move_counts_rval() {
         assert_eq!(rval, (520, 520), "BDST {bdst}");
     }
 }
+
+/// DLY 0 lets the end of the motion ask for no wait of its own.
+#[test]
+fn a_replaced_wait_s_expiry_hides_no_end_of_a_motion() {
+    for home in [false, true] {
+        for dly in [0.1, 0.0] {
+            let how = format!("home {home} DLY {dly}");
+            let mut axis = Axis::new();
+            axis.write("DLY", 0.1);
+            axis.write("VAL", 5.0);
+            assert_eq!(axis.pass(), [Move(5.0)]);
+            assert_eq!(axis.stopped(5.0), []);
+            let replaced = axis.rec.next_delay_id - 1;
+            axis.put("VAL", EpicsValue::Double(8.0));
+            assert_eq!(axis.pass(), []);
+            axis.write("DLY", dly);
+            if home {
+                axis.set("HOMF", 1);
+                assert_eq!(axis.pass(), [Home], "{how}");
+            } else {
+                axis.set("SPMG", MOVE);
+                assert_eq!(axis.pass(), [Move(8.0)], "{how}");
+            }
+            assert_eq!(axis.moving(6.0), []);
+            assert!(!axis.state.lock().unwrap().delay_expired(replaced));
+            axis.stopped(8.0);
+            // The target put stands where the home ends.
+            if dly != 0.0 && !home {
+                assert!(axis.rec.stat.mip.contains(MipFlags::DELAY_REQ));
+                let id = axis.rec.next_delay_id - 1;
+                axis.state.lock().unwrap().delay_expired(id);
+                axis.pass();
+                axis.stopped(8.0);
+            }
+            let stat = &axis.rec.stat;
+            assert_eq!((stat.dmov, stat.mip), (1, MipFlags::empty()), "{how}");
+        }
+    }
+}

@@ -675,17 +675,17 @@ string  hsc_response;
 }
 /* The last put is the one the record holds. A put of the value that it held
 ** already posts the event alone; so does our own load, once, as it disables
-** the event. */
+** the event. A put that waits is not in the record if our load came after it. */
 #define TAKE(VAR)                                                             \
 {                                                                             \
     if (efTestAndClear(VAR##_event_mon))                                      \
     {                                                                         \
         count = 0;                                                            \
         while (pvGetQ(VAR)) ++count;                                          \
-        if (count || (!VAR##_at && pvStatus(VAR##_event) != pvStatDISABLE))   \
+        if (count || pvStatus(VAR##_event) != pvStatDISABLE)                  \
         {                                                                     \
             pvGet(VAR,SYNC);                                                  \
-            KEEP(VAR);                                                        \
+            if (count || !VAR##_at || VAR == VAR##_ask) KEEP(VAR);            \
         }                                                                     \
     }                                                                         \
 }

@@ -1055,6 +1055,30 @@ async fn a_put_between_two_stops_is_not_sent() {
     }
 }
 
+/// A put that a second stop voids is asked again by the same put after it,
+/// though the record's value does not change.
+#[epics_base_rs::epics_test]
+async fn a_put_repeated_after_a_second_stop_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (stop, r) in [("stop", 2.0), ("calib", 0.0)] {
+        epics_base_rs::stderr_println!("{stop}");
+        in_a_pass(&rig).await;
+        let n = rig.hsc.seen().len();
+        put_hsc(&rig, "stop", "1").await;
+        put_hsc(&rig, "l", "1.5").await;
+        let killed = || rig.hsc.seen()[n..].contains(&"!ALL K".into());
+        assert!(eventually(killed).await);
+        put_hsc(&rig, stop, "1").await;
+        put_hsc(&rig, "l", "1.5").await;
+        h_axis(&rig, 1.5, r).await;
+        put_hsc(&rig, "l", "1").await;
+        h_axis(&rig, 1.0, r).await;
+    }
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

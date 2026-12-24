@@ -371,9 +371,18 @@ int    v_valid;
   VAR##_at = putTime (pvTimeStamp (VAR));				\
 }
 
-/* the last put wins (no pvGet: it would set x_mon again) */
+/*
+ * The last put wins. A put of the value that the record held already posts
+ * nothing: when one waits, the record's time says if it was made again. The
+ * pvGet sets x_mon, and the pvGetQ that finds no more clears it.
+ */
 #define TAKE(VAR) {							\
   if (efTestAndClear (VAR##_mon)) {					\
+    while (pvGetQ (VAR)) KEEP (VAR);					\
+  }									\
+  if (VAR##_at) {							\
+    pvGet (VAR);							\
+    if (VAR == VAR##_ask) VAR##_at = putTime (pvTimeStamp (VAR));	\
     while (pvGetQ (VAR)) KEEP (VAR);					\
   }									\
 }

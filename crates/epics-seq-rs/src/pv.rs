@@ -31,11 +31,12 @@
 //! What libca refuses at once (disconnected, no access, too many elements)
 //! is refused here at once, before anything is queued, and so is a request
 //! whose circuit is lost while it waits. A get or put callback refused so
-//! returns [`PvStat::Error`] and is never called; `statFromCA`
-//! makes those warning-class codes OK, and C's seq then keeps the request
-//! pending for good. A request libca accepted is completed
-//! exactly once: by the server, or with `ECA_DISCONN` when the channel
-//! disconnects first, ahead of the connection handler's `false`.
+//! is never called, and its request returns [`PvStat::Disconn`] or
+//! [`PvStat::Error`]; `statFromCA` makes those warning-class codes OK, and
+//! C's seq then keeps the request pending for good. A request libca
+//! accepted is completed exactly once: by the server, or with
+//! `ECA_DISCONN` when the channel disconnects first, ahead of the
+//! connection handler's `false`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -81,7 +82,9 @@ pub struct PvEvent<'a> {
     pub ty: PvType,
     pub count: u32,
     pub value: Option<&'a Snapshot>,
-    /// `statFromCA` of the request's CA status.
+    /// Of a get or put, how it ended: `Ok` answered, `Disconn` lost with
+    /// its circuit, `Error` refused. Of a monitor, `statFromCA` of its CA
+    /// status.
     pub status: PvStat,
     /// `sevrFromCA` of the request's CA status; the value's own alarm is in
     /// `value`.
@@ -216,6 +219,16 @@ impl Eca {
     fn stat(self) -> PvStat {
         match self.severity() {
             PvSevr::None | PvSevr::Minor => PvStat::Ok,
+            _ => PvStat::Error,
+        }
+    }
+
+    /// How a request with a callback ended with this status. By
+    /// [`Self::stat`] a refusal, a libca warning, is an answer.
+    fn ended(self) -> PvStat {
+        match self {
+            Eca::NORMAL => PvStat::Ok,
+            Eca::DISCONN => PvStat::Disconn,
             _ => PvStat::Error,
         }
     }
@@ -399,10 +412,11 @@ impl Shared {
     }
 
     /// [`Self::refuse`] a request whose callback then never comes, which
-    /// [`PvStat::Ok`] would promise.
+    /// [`PvStat::Ok`] would promise: its caller is told what the callback
+    /// would be.
     fn refuse_callback(&self, eca: Eca, expr: &str) -> PvStat {
         self.refuse(eca, expr);
-        PvStat::Error
+        eca.ended()
     }
 
     /// Run `call` as a libca callback, unless the channel was destroyed or
@@ -465,7 +479,7 @@ impl Shared {
                     ty: p.ty,
                     count,
                     value,
-                    status: PvStat::Ok,
+                    status: eca.ended(),
                     severity: eca.severity(),
                     message: Some(eca.text()),
                 })
@@ -895,9 +909,9 @@ impl PvVar {
         if pending.is_none() {
             return PvStat::Ok;
         }
-        self.shared
-            .refuse_for(refusal.eca(failed), expr, refusal.text());
-        PvStat::Error
+        let eca = refusal.eca(failed);
+        self.shared.refuse_for(eca, expr, refusal.text());
+        eca.ended()
     }
 
     /// What the caller of a plain put is told of one that was not sent. No
@@ -1151,9 +1165,11 @@ mod tests {
     fn record(log: &Log, tag: &'static str) -> Done {
         let log = log.clone();
         Box::new(move |ev: PvEvent<'_>| {
-            assert_eq!(ev.status, PvStat::Ok);
-            log.lock()
-                .push(format!("{tag} {:?} {}", ev.severity, ev.message.unwrap()));
+            let (status, severity) = (ev.status, ev.severity);
+            log.lock().push(format!(
+                "{tag} {status:?} {severity:?} {}",
+                ev.message.unwrap()
+            ));
         })
     }
 
@@ -1175,8 +1191,8 @@ mod tests {
         assert_eq!(
             *log.lock(),
             [
-                "get Minor Virtual circuit disconnect",
-                "put Minor Virtual circuit disconnect",
+                "get Disconn Minor Virtual circuit disconnect",
+                "put Disconn Minor Virtual circuit disconnect",
                 "conn false",
             ]
         );
@@ -1190,7 +1206,10 @@ mod tests {
         let id = accept(&var, PvEventType::Get, &log, "get");
         var.shared.connection_change(None, &|_| {});
         var.shared.complete(id, Ok(None));
-        assert_eq!(*log.lock(), ["get Minor Virtual circuit disconnect"]);
+        assert_eq!(
+            *log.lock(),
+            ["get Disconn Minor Virtual circuit disconnect"]
+        );
     }
 
     /// A put's failure that comes in while the client's thread is reporting
@@ -1221,7 +1240,7 @@ mod tests {
             .expect("the completion returned");
         assert_eq!(
             *log.lock(),
-            ["put Minor Virtual circuit disconnect", "conn false"]
+            ["put Disconn Minor Virtual circuit disconnect", "conn false"]
         );
     }
 
@@ -1244,7 +1263,10 @@ mod tests {
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("returned while the handler runs");
         drop(running);
-        assert_eq!(*log.lock(), ["put Minor Virtual circuit disconnect"]);
+        assert_eq!(
+            *log.lock(),
+            ["put Disconn Minor Virtual circuit disconnect"]
+        );
     }
 
     #[test]
@@ -2014,14 +2036,14 @@ mod tests {
                     ended
                 }
             };
-            let told: &[&str] = &["get Minor Virtual circuit disconnect"];
+            let told: &[&str] = &["get Disconn Minor Virtual circuit disconnect"];
             match told_first {
                 true => {
                     assert_eq!(ended, [Some(PvStat::Ok)]);
                     assert_eq!(*log.lock(), told);
                 }
                 false => {
-                    assert_eq!(ended, [Some(PvStat::Error)]);
+                    assert_eq!(ended, [Some(PvStat::Disconn)]);
                     assert!(log.lock().is_empty(), "refused, so never called back");
                 }
             }
@@ -2070,7 +2092,7 @@ mod tests {
 
         let lost = || CaError::Disconnected;
         assert_eq!(refused(lost(), &put), told(PvStat::Disconn, Eca::DISCONN));
-        assert_eq!(refused(lost(), &get), told(PvStat::Error, Eca::DISCONN));
+        assert_eq!(refused(lost(), &get), told(PvStat::Disconn, Eca::DISCONN));
         let no_write = CaError::WriteFailed(ECA_NOWTACCESS);
         assert_eq!(refused(no_write, &put), told(PvStat::Ok, Eca::NOWTACCESS));
         let no_read = CaError::ServerError(ECA_NORDACCESS);
@@ -2228,8 +2250,8 @@ mod tests {
         assert_eq!(
             *log.lock(),
             [
-                "get Minor Channel read request failed",
-                "put Minor Channel write request failed",
+                "get Error Minor Channel read request failed",
+                "put Error Minor Channel write request failed",
             ]
         );
     }
@@ -2271,13 +2293,13 @@ mod tests {
         let get = var.get_callback(PvType::TimeDouble, 1, move |_| {
             c.store(true, Ordering::SeqCst)
         });
-        assert_eq!(get, PvStat::Error);
+        assert_eq!(get, PvStat::Disconn);
         assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
         let c = called.clone();
         let put = var.put_callback(PvType::Double, 1, EpicsValue::Double(1.0), move |_| {
             c.store(true, Ordering::SeqCst)
         });
-        assert_eq!(put, PvStat::Error);
+        assert_eq!(put, PvStat::Disconn);
         assert_eq!(
             var.put_no_block(PvType::Double, 1, EpicsValue::Double(1.0)),
             PvStat::Disconn

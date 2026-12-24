@@ -22,10 +22,10 @@ use crate::types::PvType;
 
 /// A program whose `w` is assigned to `P` and monitored, on a server the test
 /// writes the segments of.
-struct Circuit {
-    server: Arc<Server>,
+pub(super) struct Circuit {
+    pub(super) server: Arc<Server>,
     hold: Hold,
-    prog: Arc<Program<Vars>>,
+    pub(super) prog: Arc<Program<Vars>>,
 }
 
 impl Circuit {
@@ -44,14 +44,14 @@ impl Circuit {
     }
 
     /// Waits until the program was called with all its circuit was sent.
-    async fn called(&self) {
+    pub(super) async fn called(&self) {
         self.hold.during(async || ()).await;
     }
 }
 
 /// Runs `body` with the program, in a process of its own: `None` in the
 /// parent.
-fn with_circuit<R>(body: impl AsyncFnOnce(&Circuit) -> R) -> Option<R> {
+pub(super) fn with_circuit<R>(body: impl AsyncFnOnce(&Circuit) -> R) -> Option<R> {
     with_circuit_env(&[], body)
 }
 
@@ -106,12 +106,15 @@ fn a_plain_gets_value_keeps_its_place_among_the_events() {
 #[test]
 fn a_put_completes_behind_the_events_before_it() {
     with_circuit(async |circuit| {
-        for (event, status) in [(2.0, ECA_NORMAL), (3.0, ECA_PUTFAIL)] {
+        for (event, status, ended) in [
+            (2.0, ECA_NORMAL, PvStat::Ok),
+            (3.0, ECA_PUTFAIL, PvStat::Error),
+        ] {
             let prog = circuit.prog.clone();
             let done = spawn(move || {
                 let s = ss(&prog, 0);
-                let done = s.pv_put(W, CompType::Sync);
-                (done, s.var().w.get()[0])
+                s.pv_put(W, CompType::Sync);
+                (s.pv_status(W), s.var().w.get()[0])
             });
             let deliver = async || {
                 let mut served = circuit.server.written("P").await;
@@ -119,7 +122,7 @@ fn a_put_completes_behind_the_events_before_it() {
                 served.segment([served.event("P", event), put]);
             };
             circuit.hold.during(deliver).await;
-            assert_eq!(done.join().unwrap(), (PvStat::Ok, event));
+            assert_eq!(done.join().unwrap(), (ended, event));
         }
     });
 }
@@ -175,7 +178,9 @@ fn a_disconnect_ends_the_gets_and_puts_behind_what_was_delivered() {
         circuit.called().await;
         assert_eq!(circuit.w(), 3.0);
         assert!(s.pv_get_complete(W));
+        assert_eq!(meta_of(&s, W), OK);
         assert!(s.pv_put_complete(W, 1, false, None));
+        assert_eq!(meta_of(&s, W), err(PvStat::Disconn, Some("disconnected")));
     });
 }
 

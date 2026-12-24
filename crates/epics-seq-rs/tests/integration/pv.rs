@@ -26,8 +26,13 @@ enum Ev {
 }
 
 fn event(pv: &'static str, ev: PvEvent<'_>) -> Ev {
-    assert_eq!(ev.status, PvStat::Ok, "statFromCA");
     let normal = ev.message == Some("Normal successful completion");
+    let status = match ev.message {
+        _ if normal => PvStat::Ok,
+        Some("Virtual circuit disconnect") => PvStat::Disconn,
+        _ => PvStat::Error,
+    };
+    assert_eq!(ev.status, status, "{:?}", ev.message);
     assert_eq!(ev.severity == PvSevr::None, normal, "{:?}", ev.message);
     Ev::Done {
         pv,
@@ -632,7 +637,7 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
             ai.get_callback(PvType::TimeDouble, 1, move |_| {
                 let _ = tx.send(());
             }),
-            PvStat::Error
+            PvStat::Disconn
         );
         assert_eq!(ai.message().as_deref(), Some(DISCONN));
         assert!(matches!(

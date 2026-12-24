@@ -406,16 +406,14 @@ impl<V: ProgramVars> Program<V> {
             };
             let listed = |&ch: &ChId| safe || st.pv_assigned(ch);
             let chans = || (0..self.chans.len() as u32).map(ChId).filter(listed);
-            pr!("  Get in progress = [");
-            for ch in chans() {
-                pr!("{}", i32::from(!st.pv_get_complete(ch)));
+            // C asks the program's own complete calls, which take the outcome.
+            for (what, slots) in [("Get", &ss.get_req), ("Put", &ss.put_req)] {
+                pr!("  {what} in progress = [");
+                for ch in chans() {
+                    pr!("{}", i32::from(slots[ch.index()].lock().is_pending()));
+                }
+                pr!("]\n");
             }
-            pr!("]\n");
-            pr!("  Put in progress = [");
-            for ch in chans() {
-                pr!("{}", i32::from(!st.pv_put_complete(ch, 1, false, None)));
-            }
-            pr!("]\n");
 
             if safe {
                 pr!(
@@ -528,9 +526,9 @@ impl<V: ProgramVars> Program<V> {
                 } else {
                     ch.var_lock.lock().clone()
                 };
-                pr!("  Status = {}\n", meta.status as i32);
-                pr!("  Severity = {}\n", meta.severity as i32);
-                let message = &meta.message;
+                let (status, severity, message) = meta.told();
+                pr!("  Status = {}\n", status as i32);
+                pr!("  Severity = {}\n", severity as i32);
                 let message = if message.is_null() {
                     Vec::new()
                 } else {
@@ -619,7 +617,7 @@ mod tests {
     use crate::prog::{seq_add_prog, seq_del_prog};
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, ProgDyn, PvMeta, PvReq, SeqEvent, Sscb, VarBlock};
+    use crate::pvt::{Chan, ProgDyn, PvFailure, PvMeta, PvReq, ReqState, SeqEvent, Sscb, VarBlock};
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
     use crate::var::{ChanCell, ElemKind};
 
@@ -766,6 +764,7 @@ mod tests {
             message: message.map_or_else(crate::types::CharPtr::default, |m| {
                 crate::types::CharPtr::from_bytes(m.as_bytes())
             }),
+            ..PvMeta::zeroed()
         }
     }
 
@@ -813,8 +812,8 @@ mod tests {
                     wakeup_time: Mutex::new(f64::INFINITY),
                     sync_sem: SeqEvent::default(),
                     dead: SeqEvent::default(),
-                    get_req: (0..n).map(|_| Mutex::new(None)).collect(),
-                    put_req: (0..n).map(|_| Mutex::new(None)).collect(),
+                    get_req: (0..n).map(|_| Mutex::default()).collect(),
+                    put_req: (0..n).map(|_| Mutex::default()).collect(),
                     meta: (0..n).map(|_| Mutex::new(disconnected())).collect(),
                     dirty: (0..n).map(|_| AtomicBool::new(false)).collect(),
                 })
@@ -1036,8 +1035,10 @@ mod tests {
             let prog = instance(leak(table("qryReq", vars, three_chans(), &["ss"])));
             assigned(&prog);
             let ss = &prog.ss[0];
-            *ss.get_req[1].lock() = Some(Arc::new(PvReq { ch: ChId(1), ss: 0 }));
-            *ss.put_req[2].lock() = Some(Arc::new(PvReq { ch: ChId(2), ss: 0 }));
+            for (slot, ch) in [(&ss.get_req[1], ChId(1)), (&ss.put_req[2], ChId(2))] {
+                let (ss, told) = (0, None);
+                *slot.lock() = ReqState::Pending(Arc::new(PvReq { ch, ss, told }));
+            }
             let prog = Arc::new(prog);
             let out = capture(b"", || prog.show_with(&|| 0.0));
             out.lines()
@@ -1053,6 +1054,28 @@ mod tests {
             in_progress(VarModel::Safe),
             ["  Get in progress = [010]", "  Put in progress = [001]"]
         );
+    }
+
+    /// The program has yet to be told how its request ended.
+    #[test]
+    fn show_leaves_a_requests_outcome_to_the_program() {
+        for vars in [VarModel::Reentrant, VarModel::Safe] {
+            let prog = instance(leak(table("qryEnd", vars, three_chans(), &["ss"])));
+            assigned(&prog);
+            let prog = Arc::new(prog);
+            let slots = [&prog.ss[0].get_req[1], &prog.ss[0].put_req[1]];
+            for slot in slots {
+                *slot.lock() = ReqState::Failed {
+                    failure: Arc::new(PvFailure::disconnected()),
+                    told: false,
+                };
+            }
+            let out = capture(b"", || prog.show_with(&|| 0.0));
+            for slot in slots {
+                let end = slot.lock().take_end();
+                assert!(matches!(end, ReqState::Failed { told: false, .. }), "{out}");
+            }
+        }
     }
 
     fn chan_program(prog_name: &'static str, tid: u64) -> Running {
@@ -1182,7 +1205,8 @@ mod tests {
             ..Vars::zeroed()
         });
         *prog.ss[0].meta[1].lock() = meta(PvStat::High, PvSevr::Minor, Some("ss"));
-        let out = capture(b"", || prog.chan_show(0, Some("ioc:c")));
+        let show = || capture(b"", || prog.chan_show(0, Some("ioc:c")));
+        let out = show();
         assert!(
             out.contains(
                 "  Value = 7\n  Assigned to \"ioc:c\"\n  Connected\n  Monitored\n  \
@@ -1190,6 +1214,10 @@ mod tests {
             ),
             "{out}"
         );
+        prog.ss[0].meta[1].lock().failure = Some(Arc::new(PvFailure::disconnected()));
+        let out = show();
+        let told = "  Status = -2\n  Severity = -1\n  Message = disconnected\n";
+        assert!(out.contains(told), "{out}");
     }
 
     #[test]

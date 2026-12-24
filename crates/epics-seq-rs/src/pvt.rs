@@ -30,13 +30,40 @@ pub use crate::qry::SeqStats;
 pub use crate::queue::{QueueElem, SeqQueue};
 pub use crate::task::BufSrc;
 
-/// `struct pv_meta_data`: what the last get or monitor reported.
+/// `struct pv_meta_data`: what the last get or monitor reported, and the
+/// failure of a request since, which C writes over it.
 #[derive(Debug, Clone)]
 pub struct PvMeta {
     pub timestamp: WallTime,
     pub status: PvStat,
     pub severity: PvSevr,
     pub message: CharPtr,
+    /// Told until the channel's next value, or the answer to a request made
+    /// after it.
+    pub failure: Option<Arc<PvFailure>>,
+    /// The values the shared meta has taken; in a state set's copy, those
+    /// of them older than what it says.
+    pub values: u64,
+}
+
+/// What `pvStatus`, `pvSeverity` and `pvMessage` say of a request that got
+/// no answer or could not be made.
+#[derive(Debug, Clone)]
+pub struct PvFailure {
+    pub status: PvStat,
+    pub severity: PvSevr,
+    pub message: CharPtr,
+}
+
+impl PvFailure {
+    /// The channel has no circuit, or lost it with the request.
+    pub fn disconnected() -> Self {
+        PvFailure {
+            status: PvStat::Disconn,
+            severity: PvSevr::Error,
+            message: CharPtr::from_bytes(b"disconnected"),
+        }
+    }
 }
 
 impl PvMeta {
@@ -48,6 +75,16 @@ impl PvMeta {
             status: PvStat::Ok,
             severity: PvSevr::None,
             message: CharPtr::default(),
+            failure: None,
+            values: 0,
+        }
+    }
+
+    /// `pvStatus`, `pvSeverity` and `pvMessage`.
+    pub fn told(&self) -> (PvStat, PvSevr, &CharPtr) {
+        match &self.failure {
+            Some(f) => (f.status, f.severity, &f.message),
+            None => (self.status, self.severity, &self.message),
         }
     }
 }
@@ -97,6 +134,69 @@ pub struct Chan<V: 'static> {
 pub struct PvReq {
     pub ch: ChId,
     pub ss: usize,
+    /// The failure told when the request was made. Its answer takes this
+    /// one back, none told since.
+    pub told: Option<Arc<PvFailure>>,
+}
+
+/// `ss->getReq[ch]` / `ss->putReq[ch]`. C's is null as soon as the request
+/// is over, whatever became of it.
+#[derive(Default)]
+pub enum ReqState {
+    /// No request, or one whose end its state set was told.
+    #[default]
+    Idle,
+    Pending(Arc<PvReq>),
+    Answered,
+    /// Refused, lost with its circuit or out of time. `told` by a call for
+    /// several channels, of which others are pending.
+    Failed {
+        failure: Arc<PvFailure>,
+        told: bool,
+    },
+    /// Failed, and `pvAssign` gave the channel another pv since, which has
+    /// no part in the failure: the status is for the call that waits.
+    Replaced(PvStat),
+}
+
+impl ReqState {
+    pub fn is_pending(&self) -> bool {
+        matches!(self, ReqState::Pending(_))
+    }
+
+    /// Whether `req` is the pending one.
+    pub fn awaits(&self, req: &Arc<PvReq>) -> bool {
+        matches!(self, ReqState::Pending(p) if Arc::ptr_eq(p, req))
+    }
+
+    /// End the pending request, with `failure` or answered. The first end
+    /// stands.
+    pub fn end(&mut self, failure: Option<PvFailure>) {
+        if self.is_pending() {
+            *self = failure.map_or(ReqState::Answered, |failure| ReqState::Failed {
+                failure: Arc::new(failure),
+                told: false,
+            });
+        }
+    }
+
+    /// The request's end, which its state set alone takes: a call of its
+    /// may be about to return it.
+    pub fn take_end(&mut self) -> ReqState {
+        if self.is_pending() {
+            return ReqState::Idle;
+        }
+        std::mem::take(self)
+    }
+
+    /// The channel gets another pv.
+    pub fn replace_pv(&mut self) {
+        match self {
+            ReqState::Failed { failure, .. } => *self = ReqState::Replaced(failure.status),
+            ReqState::Answered => *self = ReqState::Idle,
+            ReqState::Idle | ReqState::Pending(_) | ReqState::Replaced(_) => {}
+        }
+    }
 }
 
 /// The `lock`-protected half of `struct program_instance`: `dynamic`.
@@ -296,9 +396,9 @@ pub struct Sscb<V: 'static> {
     /// this one.
     pub sync_sem: SeqEvent,
     pub dead: SeqEvent,
-    /// Per channel: the pending get / put.
-    pub get_req: Box<[Mutex<Option<Arc<PvReq>>>]>,
-    pub put_req: Box<[Mutex<Option<Arc<PvReq>>>]>,
+    /// Per channel: its get / put.
+    pub get_req: Box<[Mutex<ReqState>]>,
+    pub put_req: Box<[Mutex<ReqState>]>,
     /// Per channel, safe mode: meta data, and whether the buffer changed
     /// since this state set last copied it.
     pub meta: Box<[Mutex<PvMeta>]>,

@@ -19,15 +19,16 @@ use crate::c::CSrc;
 use crate::program::ProgOptions;
 use crate::pv::{PvEventType, PvVar, pv_time_get_current_double};
 use crate::pvt::{
-    BufSrc, Chan, DbChan, ProgDyn, Program, PvMeta, PvReq, QueueElem, SeqQueue, Sscb,
+    BufSrc, Chan, DbChan, ProgDyn, Program, PvFailure, PvMeta, PvReq, QueueElem, ReqState,
+    SeqQueue, Sscb,
 };
 use crate::types::{
     ChId, CharPtr, CompType, EfId, NOEVFLAG, PvSevr, PvStat, bit_clear, bit_set, bit_test,
 };
 use crate::var::{ProgramVars, SeqVar};
 
-/// A pending get or put of one channel in one state set.
-type ReqSlot = parking_lot::Mutex<Option<Arc<PvReq>>>;
+/// A get or put of one channel in one state set.
+type ReqSlot = parking_lot::Mutex<ReqState>;
 
 /// A `PVMETA` message from a C string literal.
 fn message(s: &str) -> CharPtr {
@@ -114,20 +115,11 @@ impl<V: ProgramVars> StateSet<V> {
         f(self.prog.dynamic.lock().dbch(ch))
     }
 
-    /// `metaPtr(ch, ss)`: the state set's copy in safe mode, else the
-    /// shared buffer's.
-    fn with_meta<R>(&self, ch: ChId, f: impl FnOnce(&mut PvMeta) -> R) -> R {
-        if self.safe() {
-            f(&mut self.sscb().meta[ch.index()].lock())
-        } else {
-            f(&mut self.chan(ch).var_lock.lock())
-        }
-    }
-
-    /// [`Self::with_meta`] of an assigned channel, `None` if `ch` is not
+    /// [`Program::view`] of an assigned channel, `None` if `ch` is not
     /// assigned.
     fn assigned_meta<R>(&self, ch: ChId, f: impl FnOnce(&mut PvMeta) -> R) -> Option<R> {
-        self.pv_assigned(ch).then(|| self.with_meta(ch, f))
+        self.pv_assigned(ch)
+            .then(|| f(&mut self.prog.view(self.index, ch)))
     }
 
     /// `ch->queue`.
@@ -145,33 +137,54 @@ impl<V: ProgramVars> StateSet<V> {
         }
     }
 
-    /// Set `metaPtr(ch, ss)` of an assigned channel to an error; returns
-    /// `status`.
-    fn set_error(&self, ch: ChId, status: PvStat, message: CharPtr) -> PvStat {
-        self.assigned_meta(ch, |m| {
-            m.status = status;
-            m.severity = PvSevr::Error;
-            m.message = message;
-        });
+    /// Let `metaPtr(ch, ss)` of an assigned channel tell `failure`; returns
+    /// its status. A `pvAssign` in between would leave it to the next pv.
+    fn tell(&self, d: &ProgDyn, ch: ChId, failure: Arc<PvFailure>) -> PvStat {
+        let status = failure.status;
+        if d.dbch(ch).is_some() {
+            let mut view = self.chan(ch).var_lock.lock();
+            if self.safe() {
+                let values = view.values;
+                view = self.sscb().meta[ch.index()].lock();
+                view.values = values;
+            }
+            view.failure = Some(failure);
+        }
         status
+    }
+
+    /// [`Self::tell`] of a request that could not be made.
+    fn set_error(&self, ch: ChId, status: PvStat, message: CharPtr) -> PvStat {
+        let severity = PvSevr::Error;
+        let failure = PvFailure {
+            status,
+            severity,
+            message,
+        };
+        self.tell(&self.prog.dynamic.lock(), ch, Arc::new(failure))
     }
 
     /// `check_connected`.
     fn check_connected(&self, ch: ChId) -> PvStat {
-        if self.with_dbch(ch, |d| d.is_some_and(DbChan::connected)) {
+        let d = self.prog.dynamic.lock();
+        if d.dbch(ch).is_some_and(DbChan::connected) {
             return PvStat::Ok;
         }
-        self.set_error(ch, PvStat::Disconn, message("disconnected"))
+        self.tell(&d, ch, Arc::new(PvFailure::disconnected()))
     }
 
     /// `completion_timeout`. C picks the text with `pvEventGet ? ...`,
     /// which is always "put" since `pvEventGet` is 0; here `ev` picks it.
-    fn completion_timeout(&self, ev: PvEventType, ch: ChId) -> PvStat {
+    fn completion_timeout(ev: PvEventType) -> PvFailure {
         let text = match ev {
             PvEventType::Get => "get completion failure",
             PvEventType::Put | PvEventType::Monitor => "put completion failure",
         };
-        self.set_error(ch, PvStat::Timeout, message(text))
+        PvFailure {
+            status: PvStat::Timeout,
+            severity: PvSevr::Error,
+            message: message(text),
+        }
     }
 
     /// The pv name of an assigned channel, for an errlog line.
@@ -200,7 +213,7 @@ impl<V: ProgramVars> StateSet<V> {
                     return PvStat::Error;
                 }
                 let start = Instant::now();
-                while slot.lock().is_some() {
+                while slot.lock().is_pending() {
                     let left = tmo - start.elapsed().as_secs_f64();
                     if self.prog.sync_wait(self.index, left) {
                         let status = self.check_connected(ch);
@@ -220,11 +233,12 @@ impl<V: ProgramVars> StateSet<V> {
                             self.db_name(ch)
                         ),
                     );
-                    return self.completion_timeout(ev, ch);
+                    let failure = Arc::new(Self::completion_timeout(ev));
+                    return self.tell(&self.prog.dynamic.lock(), ch, failure);
                 }
             }
             CompType::Async => {
-                if slot.lock().is_some() {
+                if slot.lock().is_pending() {
                     errlog_sev_vprintf(
                         ErrlogSevEnum::Major,
                         format_args!(
@@ -245,28 +259,36 @@ impl<V: ProgramVars> StateSet<V> {
 
     /// Make `req` the pending request of `slot`.
     fn new_req(&self, slot: &ReqSlot, ch: ChId) -> Arc<PvReq> {
-        let req = Arc::new(PvReq { ch, ss: self.index });
-        let mut pending = slot.lock();
-        assert!(pending.is_none(), "check_pending left a request pending");
-        *pending = Some(Arc::clone(&req));
+        let told = self.prog.view(self.index, ch).failure.clone();
+        let ss = self.index;
+        let req = Arc::new(PvReq { ch, ss, told });
+        let mut slot = slot.lock();
+        assert!(!slot.is_pending(), "check_pending left a request pending");
+        *slot = ReqState::Pending(Arc::clone(&req));
         req
     }
 
-    /// `wait_complete`: wait for the pending request's callback.
+    /// `wait_complete`: wait for the pending request's end, and tell its
+    /// failure.
     fn wait_complete(&self, ev: PvEventType, ch: ChId, tmo: f64) -> PvStat {
         let slot = self.req_slot(ev, ch);
         let start = Instant::now();
-        while slot.lock().is_some() {
+        while slot.lock().is_pending() {
             // Any event of this state set signals syncSem, and C waits the
             // whole tmo again after each one, so a state set with a busy
             // monitor never timed out. The deadline here is the request's.
             let left = tmo - start.elapsed().as_secs_f64();
             if !self.prog.sync_wait(self.index, left) {
-                *slot.lock() = None;
-                return self.completion_timeout(ev, ch);
+                slot.lock().end(Some(Self::completion_timeout(ev)));
             }
         }
-        self.check_connected(ch)
+        let d = self.prog.dynamic.lock();
+        let end = slot.lock().take_end();
+        match end {
+            ReqState::Failed { failure, .. } => self.tell(&d, ch, failure),
+            ReqState::Replaced(status) => status,
+            ReqState::Idle | ReqState::Pending(_) | ReqState::Answered => PvStat::Ok,
+        }
     }
 
     /// Call the pv layer on `ch`'s pv, cloned out of `dynamic`, with
@@ -308,18 +330,20 @@ impl<V: ProgramVars> StateSet<V> {
         );
     }
 
-    /// `seq_pvArrayGetComplete` / `seq_pvArrayPutComplete` over `done`.
+    /// `seq_pvArrayGetComplete` / `seq_pvArrayPutComplete`.
     fn array_complete(
         &self,
+        ev: PvEventType,
         ch: ChId,
         length: u32,
         any: bool,
         complete: Option<&dyn CompleteFlags>,
-        done: impl Fn(ChId) -> bool,
     ) -> bool {
         let (mut any_done, mut all_done) = (false, true);
+        let mut ended = Vec::new();
         for n in 0..length {
-            let d = done(ch.offset(n.into()));
+            let ch = ch.offset(n.into());
+            let d = self.single_complete(ev, ch, &mut ended);
             any_done |= d;
             all_done &= d;
             match complete {
@@ -328,7 +352,46 @@ impl<V: ProgramVars> StateSet<V> {
                 None => {}
             }
         }
-        if any { any_done } else { all_done }
+        let done = if any { any_done } else { all_done };
+        for ch in ended {
+            self.tell_end(ev, ch, done);
+        }
+        done
+    }
+
+    /// Tell the end of `ch`'s request to a complete call that is `done` or
+    /// has other channels pending. A failure is told to the first call, which
+    /// may set the channel's flag, and to the one that is done, when a program
+    /// that waits for all of an array asks for each channel's status. Those in
+    /// between leave what an event has said since.
+    fn tell_end(&self, ev: PvEventType, ch: ChId, done: bool) {
+        let d = self.prog.dynamic.lock();
+        let mut slot = self.req_slot(ev, ch).lock();
+        let mut failed = None;
+        let copy = match &mut *slot {
+            ReqState::Failed { failure, told } => {
+                if done || !std::mem::replace(told, true) {
+                    failed = Some(Arc::clone(failure));
+                }
+                false
+            }
+            ReqState::Answered => true,
+            // With no get to tell of C copies a connected channel's too.
+            ReqState::Idle | ReqState::Pending(_) | ReqState::Replaced(_) => {
+                d.dbch(ch).is_some_and(DbChan::connected)
+            }
+        };
+        if done {
+            slot.take_end();
+        }
+        drop(slot);
+        if let Some(failure) = failed {
+            self.tell(&d, ch, failure);
+        }
+        drop(d);
+        if copy && ev == PvEventType::Get && self.safe() {
+            self.prog.ss_read_buffer(self.index, ch, false);
+        }
     }
 
     /// A user error for an unassigned channel, which safe mode takes as
@@ -425,17 +488,23 @@ impl<V: ProgramVars> StateSet<V> {
             .unwrap_or(PvStat::Ok)
     }
 
-    /// `pvPut`'s single channel of `pvPutComplete`.
-    fn single_put_complete(&self, ch: ChId) -> bool {
+    /// `seq_pvGetComplete` / `seq_pvSinglePutComplete`. C tells whether the
+    /// channel is connected by now, not how the request ended: a channel that
+    /// has an end to tell of is added to `ended`.
+    fn single_complete(&self, ev: PvEventType, ch: ChId, ended: &mut Vec<ChId>) -> bool {
         if !self.pv_assigned(ch) {
-            self.not_assigned(ErrlogSevEnum::Major, "pvPutComplete", ch);
+            let call = match ev {
+                PvEventType::Get => "pvGetComplete",
+                PvEventType::Put | PvEventType::Monitor => "pvPutComplete",
+            };
+            self.not_assigned(ErrlogSevEnum::Major, call, ch);
             return true;
         }
-        if self.req_slot(PvEventType::Put, ch).lock().is_some() {
-            return false;
+        let complete = !self.req_slot(ev, ch).lock().is_pending();
+        if complete {
+            ended.push(ch);
         }
-        self.check_connected(ch);
-        true
+        complete
     }
 
     /// The database `seq` started this program on: where a companion makes
@@ -530,7 +599,7 @@ impl<V: ProgramVars> StateSet<V> {
         });
         if status != PvStat::Ok {
             self.call_failure("pvGet", "pvVarGetCallback", ch, status);
-            *slot.lock() = None;
+            *slot.lock() = ReqState::Idle;
             self.check_connected(ch);
             return status;
         }
@@ -568,6 +637,7 @@ impl<V: ProgramVars> StateSet<V> {
                     m.status = elem.meta.status;
                     m.severity = elem.meta.severity;
                     m.timestamp = elem.meta.timestamp;
+                    m.failure = None;
                 }
             };
             let count = chan.db_count.load(Ordering::Relaxed);
@@ -653,7 +723,7 @@ impl<V: ProgramVars> StateSet<V> {
         });
         if status != PvStat::Ok {
             self.call_failure("pvPut", "pvVarPutCallback", ch, status);
-            *slot.lock() = None;
+            *slot.lock() = ReqState::Idle;
             self.check_connected(ch);
             return status;
         }
@@ -667,17 +737,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// `seq_pvGetComplete`. In safe mode a completed get also copies the
     /// value in.
     pub fn pv_get_complete(&self, ch: ChId) -> bool {
-        if !self.pv_assigned(ch) {
-            self.not_assigned(ErrlogSevEnum::Major, "pvGetComplete", ch);
-            return true;
-        }
-        if self.req_slot(PvEventType::Get, ch).lock().is_some() {
-            return false;
-        }
-        if self.check_connected(ch) == PvStat::Ok && self.safe() {
-            self.prog.ss_read_buffer(self.index, ch, false);
-        }
-        true
+        self.pv_array_get_complete(ch, 1, false, None)
     }
 
     /// `seq_pvPutComplete(ss, ch, length, any, complete)`.
@@ -697,7 +757,7 @@ impl<V: ProgramVars> StateSet<V> {
             self.not_assigned(ErrlogSevEnum::Minor, "pvGetCancel", ch);
             return;
         }
-        *self.req_slot(PvEventType::Get, ch).lock() = None;
+        *self.req_slot(PvEventType::Get, ch).lock() = ReqState::Idle;
     }
 
     /// `seq_pvPutCancel`.
@@ -706,7 +766,7 @@ impl<V: ProgramVars> StateSet<V> {
             self.not_assigned(ErrlogSevEnum::Minor, "pvPutCancel", ch);
             return;
         }
-        *self.req_slot(PvEventType::Put, ch).lock() = None;
+        *self.req_slot(PvEventType::Put, ch).lock() = ReqState::Idle;
     }
 
     /// `seq_pvAssignSubst`: `pvAssign` after macro substitution.
@@ -736,6 +796,14 @@ impl<V: ProgramVars> StateSet<V> {
             drop(d);
             let destroyed = old.pvid.as_deref().map_or(PvStat::Ok, PvVar::destroy);
             d = self.prog.dynamic.lock();
+            // The next pv has nothing to tell of the old one's requests, and
+            // `tell` holds dynamic.
+            for (n, ss) in self.prog.ss.iter().enumerate() {
+                for slot in [&ss.get_req[ch.index()], &ss.put_req[ch.index()]] {
+                    slot.lock().replace_pv();
+                }
+                self.prog.view(n, ch).failure = None;
+            }
             if destroyed != PvStat::Ok {
                 status = destroyed;
                 errlog_sev_vprintf(
@@ -810,14 +878,15 @@ impl<V: ProgramVars> StateSet<V> {
         self.chan(ch).db_count.load(Ordering::Relaxed)
     }
 
-    /// `seq_pvStatus`.
+    /// `seq_pvStatus`: the last event's status, or a request's failure from
+    /// the call that told it until the pv's next value or answered request.
     pub fn pv_status(&self, ch: ChId) -> PvStat {
-        self.assigned_meta(ch, |m| m.status).unwrap_or(PvStat::Ok)
+        self.assigned_meta(ch, |m| m.told().0).unwrap_or(PvStat::Ok)
     }
 
     /// `seq_pvSeverity`.
     pub fn pv_severity(&self, ch: ChId) -> PvSevr {
-        self.assigned_meta(ch, |m| m.severity).unwrap_or(PvSevr::OK)
+        self.assigned_meta(ch, |m| m.told().1).unwrap_or(PvSevr::OK)
     }
 
     /// `seq_pvTimeStamp`: now, for an unassigned channel.
@@ -828,7 +897,7 @@ impl<V: ProgramVars> StateSet<V> {
 
     /// `seq_pvMessage`: `""` for an unassigned channel.
     pub fn pv_message(&self, ch: ChId) -> CharPtr {
-        self.assigned_meta(ch, |m| m.message.clone())
+        self.assigned_meta(ch, |m| m.told().2.clone())
             .unwrap_or_else(|| message(""))
     }
 
@@ -922,7 +991,7 @@ impl<V: ProgramVars> StateSet<V> {
         any: bool,
         complete: Option<&dyn CompleteFlags>,
     ) -> bool {
-        self.array_complete(ch, length, any, complete, |c| self.pv_get_complete(c))
+        self.array_complete(PvEventType::Get, ch, length, any, complete)
     }
 
     /// `seq_pvArrayPutComplete`.
@@ -933,7 +1002,7 @@ impl<V: ProgramVars> StateSet<V> {
         any: bool,
         complete: Option<&dyn CompleteFlags>,
     ) -> bool {
-        self.array_complete(ch, length, any, complete, |c| self.single_put_complete(c))
+        self.array_complete(PvEventType::Put, ch, length, any, complete)
     }
 
     /// `seq_pvArrayGetCancel`.

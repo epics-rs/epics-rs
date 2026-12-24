@@ -900,6 +900,22 @@ async fn a_singular_user_a0_fails() {
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
 }
 
+/// A user's A0 that can be inverted is good, also after one that could not.
+#[epics_base_rs::epics_test]
+async fn a_good_user_a0_ends_a_failed_one() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot().await;
+    let a0_11 = f64_of(&ioc, &format!("{P}A0_11")).await;
+    put(&db, "A0_11", 0.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    put(&db, "A0_11", a0_11).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 1.0).await;
+    put(&db, "H", 4.0).await;
+    wait_near(&ioc, &format!("{P}TTH"), 24.3414).await;
+}
+
 /// A user's OMTX element is checked against the secondary reflection of
 /// the last calc_OMTX; one that fails sends newOMTX to manual
 /// (orient_st.st:721-747, :977-979).
@@ -1137,7 +1153,8 @@ async fn a_drive_a_motor_refuses_at_once_is_done() {
 }
 
 /// a=0 live gives calc_A0 a NaN matrix, which invertArray's
-/// `fabs(det) > SMALL` refuses, so A0 fails and is left identity.
+/// `fabs(det) > SMALL` refuses, so A0 fails and is left identity. The
+/// identity orient puts can be inverted, but it is no user's A0.
 #[epics_base_rs::epics_test]
 async fn a_zero_a_live_fails_a0() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1147,6 +1164,8 @@ async fn a_zero_a_live_fails_a0() {
     put(&db, "a", 0.0).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
     assert_eq!(f64_of(&ioc, &format!("{P}A0_11")).await, 1.0);
+    task::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 2.0);
 }
 
 /// The four RBV connect monitors raise motRBV_mon (orient_st.st:155-158),

@@ -1138,7 +1138,8 @@ fn a_process_of_an_empty_protocol_in_the_init_of_a_reload() {
     }
     test_block_on(async {
         let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
-        let reload = ioc.reload("REC", "p { @init { out \"I\"; event(4); } }", "AcceptEvent");
+        let protocol = "p { @init { out \"I\"; event(4); } }";
+        let reload = ioc.reload("REC", protocol, "active command=event ");
         ioc.put("REC", "VAL", "7");
         reload.output();
         assert_eq!(

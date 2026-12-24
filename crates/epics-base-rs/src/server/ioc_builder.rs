@@ -20,6 +20,7 @@ use super::ioc_app::{
     BuildSteps, BuildWalk, DeviceSupportContext, Installed, LinkSetInstaller, Registrations,
     ServerInitArgs,
 };
+use super::scan::BuildHold;
 use super::{autosave, db_loader};
 
 /// Builder that performs all IOC-level database population, record
@@ -46,7 +47,7 @@ pub struct IocBuilder {
     /// load.
     database: Option<Arc<PvDatabase>>,
     /// [`Self::server_args`].
-    server_args: ServerInitArgs,
+    server_args: Option<ServerInitArgs>,
     /// [`Self::build_mode`].
     build_mode: crate::server::ioc_app::BuildMode,
     /// [`Self::as_set_filename`], for the database's cell.
@@ -124,11 +125,7 @@ impl IocBuilder {
             registrations: Registrations::default(),
             autosave_config: None,
             database: None,
-            // The SERVER-side port, as `IocApplication::new` resolves it.
-            server_args: ServerInitArgs {
-                port: crate::runtime::net::cas_server_port(),
-                tcp_port: None,
-            },
+            server_args: None,
             build_mode: crate::server::ioc_app::BuildMode::Servers,
             as_filename: None,
             as_substitutions: None,
@@ -146,10 +143,10 @@ impl IocBuilder {
     /// The ports [`Self::build_ioc`] hands each listed server's
     /// [`DbServer::init`](super::db_server::DbServer::init) at C's
     /// `dbInitServers()` (`iocInit.c:222`); [`BareIoc::servers`] hands back
-    /// what each returned. Defaults to the CA server port, as
-    /// `IocApplication`'s.
+    /// what each returned. Defaults to the CA server port the environment
+    /// names at that point, as `IocApplication`'s.
     pub fn server_args(mut self, args: ServerInitArgs) -> Self {
-        self.server_args = args;
+        self.server_args = Some(args);
         self
     }
 
@@ -365,6 +362,8 @@ impl IocBuilder {
     /// registered through [`Self::register_link_type`] to serve one; their
     /// CA connects are left to the caller, as are PINI=YES and the periodic
     /// scans, which [`ScanOwner::start`](super::scan::ScanOwner::start) runs.
+    /// A record's `recDynLink`s, held back during the build, are served from
+    /// its end, there being no `iocRun` to wait for.
     /// An IOC process builds with [`Self::build_ioc`] instead; a server over
     /// this database, with [`Self::build_served`].
     pub async fn build(
@@ -400,8 +399,10 @@ impl IocBuilder {
         Arc<PvDatabase>,
         Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     )> {
-        let (db, autosave_config, _) = self.build_through(begin_unsequenced, link_init).await?;
-        db.ioc_built();
+        let (db, autosave_config, _, held) =
+            self.build_through(begin_unsequenced, link_init).await?;
+        drop(held);
+        db.wait_for_starting_rec_dyn_links().await;
         Ok((db, autosave_config))
     }
 
@@ -423,7 +424,7 @@ impl IocBuilder {
         let server_args = self.server_args;
         let mode = self.build_mode;
         let out = |line: &str| crate::epics_println!("{line}");
-        let (db, autosave_config, build) = self
+        let (db, autosave_config, build, held) = self
             .build_through(
                 || crate::server::ioc_app::BuildSequence::begin_mode(mode, out),
                 LinkInit::Build,
@@ -433,7 +434,8 @@ impl IocBuilder {
         if !crate::server::ioc_app::build_as_init(&db, &out, &err) {
             return Err(crate::server::ioc_app::as_init_failed());
         }
-        let servers = build.finish(&db, Some(server_args)).await?;
+        let server_args = server_args.unwrap_or_else(|| ServerInitArgs::at_init(None, None));
+        let servers = build.finish(&db, held, Some(server_args)).await?;
         Ok(BareIoc {
             db,
             autosave_config,
@@ -575,7 +577,8 @@ impl IocBuilder {
     }
 
     /// `build`'s body. `iocinit_begins` runs once the load has succeeded and
-    /// before any deferred `init_record`; `None` from it fails the build.
+    /// before any deferred `init_record`; `None` from it fails the build. The
+    /// hold is [`ioc_build`](crate::server::ioc_app::ioc_build)'s.
     async fn build_through<T: BuildSteps>(
         mut self,
         iocinit_begins: impl FnOnce() -> Option<T>,
@@ -584,6 +587,7 @@ impl IocBuilder {
         Arc<PvDatabase>,
         Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
         T,
+        BuildHold,
     )> {
         let (db, link_set_installers) = self.load_records().await?;
         let Some(mut begun) = iocinit_begins() else {
@@ -605,7 +609,7 @@ impl IocBuilder {
         }
         // `build` leaves the CA connects to its caller. Link status is FINAL
         // when `build` returns, as it is when C's `iocInit` returns.
-        crate::server::ioc_app::ioc_build(
+        let held = crate::server::ioc_app::ioc_build(
             &mut begun,
             &db,
             link_set_installers,
@@ -614,7 +618,7 @@ impl IocBuilder {
             hooks,
         )
         .await;
-        Ok((db, self.autosave_config, begun))
+        Ok((db, self.autosave_config, begun, held))
     }
 }
 
@@ -804,7 +808,7 @@ mod tests {
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let begun = Arc::clone(&log);
-        IocBuilder::new()
+        let _ = IocBuilder::new()
             .record("INLINE", InitProbe(Arc::clone(&log)))
             .build_through(
                 move || {
@@ -826,13 +830,13 @@ mod tests {
     /// set registered at its `dbCaLinkInit` hears it once.
     #[epics_macros_rs::epics_test]
     async fn an_unsequenced_build_tells_its_link_sets_once_built() {
-        use crate::server::database::CountsIocBuilt;
+        use crate::server::database::HearsBuilds;
         use crate::server::record::{FieldDesc, ProcessOutcome};
         use std::sync::Mutex;
 
         struct Pass1Probe {
-            lset: Arc<CountsIocBuilt>,
-            heard: Arc<Mutex<Option<usize>>>,
+            lset: Arc<HearsBuilds>,
+            heard: Arc<Mutex<Option<Vec<&'static str>>>>,
         }
         impl Record for Pass1Probe {
             fn record_type(&self) -> &'static str {
@@ -859,7 +863,7 @@ mod tests {
         }
 
         for served in [false, true] {
-            let lset = Arc::new(CountsIocBuilt::default());
+            let lset = Arc::new(HearsBuilds::default());
             let heard = Arc::new(Mutex::new(None));
             let installed = Arc::clone(&lset);
             let builder = IocBuilder::new()
@@ -879,8 +883,12 @@ mod tests {
             } else {
                 builder.build().await.unwrap();
             }
-            assert_eq!(*heard.lock().unwrap(), Some(0), "served={served}");
-            assert_eq!(lset.heard(), 1, "served={served}");
+            assert_eq!(
+                *heard.lock().unwrap(),
+                Some(vec!["building"]),
+                "served={served}"
+            );
+            assert_eq!(lset.heard(), ["building", "built"], "served={served}");
         }
     }
 
@@ -1387,7 +1395,7 @@ record(ai, "AI:DYN") {
         let rec = db.get_record("AI:DYN").unwrap();
         let inst = rec.read();
         assert!(
-            inst.device.is_some(),
+            inst.device.here().is_some(),
             "dynamic factory must attach when static factories miss"
         );
     }
@@ -1473,7 +1481,7 @@ record(ai, "REC:B") { field(DTYP, "DTB") }
         for name in ["REC:A", "REC:B"] {
             let rec = db.get_record(name).unwrap();
             assert!(
-                rec.read().device.is_some(),
+                rec.read().device.here().is_some(),
                 "factory chaining failed for {name}"
             );
         }

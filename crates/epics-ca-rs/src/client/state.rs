@@ -285,7 +285,17 @@ pub(crate) enum Announce {
 /// channel whose callbacks lag holds a state, not a backlog of events.
 pub(crate) struct ConnEvents {
     lane: Arc<ChannelLane>,
+    pub(crate) observer: Option<ConnObserver>,
+    /// The [`LaneQueue::id`] of the circuit the channel is on, or was last.
+    circuit: u64,
 }
+
+/// Called by the coordinator with every state it announces of a channel, in
+/// the place the circuit gave it: before the circuit's read loop delivers
+/// anything it read after it. With it comes the [`LaneQueue::id`] of that
+/// circuit. Must not block. The end of the channel is its last call, a
+/// disconnect if it was connected.
+pub(crate) type ConnObserver = Box<dyn FnMut(ConnState, u64) + Send>;
 
 /// The receiving side of [`ConnEvents`], held by every `CaChannel`: its
 /// events, their fold, and the channel's deliveries.
@@ -494,7 +504,12 @@ impl ConnEvents {
         lane: CallbackLane,
     ) -> (Self, broadcast::Receiver<ConnectionEvent>) {
         let (lane, rx) = ChannelLane::new(events, capacity, lane);
-        (Self { lane }, rx)
+        let events = Self {
+            lane,
+            observer: None,
+            circuit: 0,
+        };
+        (events, rx)
     }
 
     pub fn view(&self) -> ConnEventsView {
@@ -511,16 +526,26 @@ impl ConnEvents {
 
     /// Private: the coordinator announces through [`ChannelInner`].
     fn send(&mut self, what: Announce) {
-        self.lane.announce(|state| state.after(what));
+        let announced = self.lane.announce(|state| state.after(what));
+        self.show(announced);
     }
 
     fn connected(&mut self, rights: AccessRights, native: Option<DbFieldType>, count: u32) {
-        self.lane
+        let announced = self
+            .lane
             .announce(|state| state.connected(rights, native, count));
+        self.show(announced);
+    }
+
+    fn show(&mut self, announced: Option<ConnState>) {
+        if let (Some(observer), Some(state)) = (&mut self.observer, announced) {
+            observer(state, self.circuit);
+        }
     }
 
     /// The circuit whose lane queue the channel's deliveries go to.
     fn on(&mut self, queue: Arc<LaneQueue>) {
+        self.circuit = queue.id();
         self.lane.on(queue);
     }
 }
@@ -530,6 +555,8 @@ impl ConnEvents {
 impl Drop for ConnEvents {
     fn drop(&mut self) {
         self.lane.end_waits();
+        let end = self.lane.announced().after(Announce::Disconnected);
+        self.show(Some(end));
     }
 }
 
@@ -540,11 +567,6 @@ impl ConnEventsView {
 
     pub fn fold(&self) -> ConnFold {
         self.lane.fold()
-    }
-
-    /// The state the channel's receivers were last sent.
-    pub(crate) fn sent(&self) -> ConnState {
-        self.lane.sent()
     }
 
     /// The channel's deliveries, where its subscription callbacks and

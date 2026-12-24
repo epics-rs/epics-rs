@@ -11,7 +11,9 @@
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
-use epics_base_rs::server::device_support::{DeviceAlarm, DeviceReadOutcome, DeviceSupport};
+use epics_base_rs::server::device_support::{
+    DeviceAlarm, DeviceReadOutcome, DeviceSlot, DeviceSupport,
+};
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::record::{AlarmSeverity, FieldDesc, ProcessOutcome, Record};
 use epics_base_rs::server::records::ai::AiRecord;
@@ -54,7 +56,7 @@ async fn read_into(
         let mut inst = rec.write();
         inst.common.dtyp = "FailingReader".into();
         inst.common.udf = 0;
-        inst.device = Some(Box::new(FailingReader { reports }));
+        inst.device = DeviceSlot::Here(Box::new(FailingReader { reports }));
     }
     let mut visited = ProcStack::new();
     let _ = db.process_record_with_links("AI", &mut visited).await;

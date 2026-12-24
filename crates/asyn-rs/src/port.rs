@@ -448,8 +448,9 @@ use crate::interpose::{
 };
 use crate::interrupt::{InterruptManager, InterruptValue, OctetFanOut};
 use crate::param::{EnumEntry, InterruptReason, ParamList, ParamType, ParamValue, driver_list};
+use crate::request::AnswerHold;
 use crate::trace::TraceManager;
-use crate::user::{AsynUser, ConnectCheck};
+use crate::user::{AsynUser, ConnectCheck, LeavePass};
 
 /// C asyn `queueRequest` priority. In asyn-rs this exists as compatibility
 /// metadata only — there is no actual request queue or priority-based scheduling.
@@ -641,6 +642,22 @@ pub type RuntimeHook = Box<
 /// A step [`PortDriverBase::defer_to_driver`] queued.
 pub(crate) type DeferredStep = Box<dyn FnOnce(&mut dyn PortDriver) + Send + Sync>;
 
+/// The end of the work [`PortDriverBase::leave_port`] left, back on the
+/// driver; its result is the request's.
+pub type LeftFinish = Box<dyn FnOnce(&mut dyn PortDriver) -> AsynResult<()> + Send>;
+
+/// Work [`PortDriverBase::leave_port`] leaves for after the call.
+pub(crate) type LeftWork = Box<dyn FnOnce() -> LeftFinish + Send + Sync>;
+
+/// What a driver call leaves the port actor to do once it returned.
+pub(crate) enum AfterCall {
+    Step(DeferredStep),
+    /// See [`PortDriverBase::hold_answer`].
+    Answer(AnswerHold),
+    /// See [`PortDriverBase::leave_port`].
+    Leave(LeftWork),
+}
+
 pub struct PortDriverBase {
     pub port_name: Arc<str>,
     pub max_addr: usize,
@@ -778,7 +795,9 @@ pub struct PortDriverBase {
     pub(crate) runtime_hooks: Vec<RuntimeHook>,
     /// Run by the port actor after each driver call; see
     /// [`Self::defer_to_driver`].
-    pub(crate) deferred: Vec<DeferredStep>,
+    pub(crate) deferred: Vec<AfterCall>,
+    /// See [`Self::run_off_port`]; empty for nearly every port.
+    off_port: Vec<usize>,
     /// Port-level anchor for the 2s auto-reconnect throttle — the
     /// monotonic instant of the last connect/disconnect transition or
     /// auto-connect attempt (C `dpCommon.lastConnectDisconnect`). `None`
@@ -975,6 +994,7 @@ impl PortDriverBase {
             octet_writer: OctetWriter::ASYN_PORT_DRIVER,
             runtime_hooks: Vec::new(),
             deferred: Vec::new(),
+            off_port: Vec::new(),
             last_connect_disconnect: None,
             connect_retry_at: None,
             seconds_between_port_connect: DEFAULT_SECONDS_BETWEEN_PORT_CONNECT,
@@ -2363,7 +2383,63 @@ impl PortDriverBase {
     /// it, or as it takes the driver when the base had no actor yet; a base
     /// never handed to an actor never does.
     pub fn defer_to_driver(&mut self, f: impl FnOnce(&mut dyn PortDriver) + Send + Sync + 'static) {
-        self.deferred.push(Box::new(f));
+        self.deferred.push(AfterCall::Step(Box::new(f)));
+    }
+
+    /// Hold back the answer of the request the driver call in progress runs
+    /// for until every copy of the returned hold is dropped: for work the call
+    /// leaves to another thread.
+    pub fn hold_answer(&mut self) -> AnswerHold {
+        self.answer_held().unwrap_or_else(|| {
+            let hold = AnswerHold::new();
+            self.deferred.push(AfterCall::Answer(hold.clone()));
+            hold
+        })
+    }
+
+    /// The hold [`Self::hold_answer`] gave out in this driver call, if any.
+    pub fn answer_held(&self) -> Option<AnswerHold> {
+        self.deferred.iter().find_map(|after| match after {
+            AfterCall::Answer(hold) => Some(hold.clone()),
+            AfterCall::Step(_) | AfterCall::Leave(_) => None,
+        })
+    }
+
+    /// Run `work` once the driver call in progress returned, with the port
+    /// let go, as C's `unlock()` around a file write does
+    /// (NDPluginFile.cpp:158-184), then what `work` returns on the driver
+    /// again. The request is answered after that, with the first error of
+    /// the three. Until then the port keeps other clients' requests waiting,
+    /// as C's port thread does, and runs those of its own frames and of the
+    /// threads that do another port's work ([`crate::port_handle::Serving`]).
+    ///
+    /// The `pass` is [`Self::may_leave_port`]'s.
+    pub fn leave_port(
+        &mut self,
+        _pass: LeavePass,
+        work: impl FnOnce() -> LeftFinish + Send + Sync + 'static,
+    ) {
+        self.deferred.push(AfterCall::Leave(Box::new(work)));
+    }
+
+    /// Have every request of `reasons` run on a thread beside the port's, for
+    /// a driver whose calls of them may [leave the port](Self::leave_port).
+    pub fn run_off_port(&mut self, reasons: &[usize]) {
+        self.off_port.extend_from_slice(reasons);
+    }
+
+    /// Whether [`Self::run_off_port`] named `reason`.
+    #[inline]
+    pub(crate) fn runs_off_port(&self, reason: usize) -> bool {
+        !self.off_port.is_empty() && self.off_port.contains(&reason)
+    }
+
+    /// The leave a request of a reason [`Self::run_off_port`] names has, once.
+    /// `None` where the thread cannot let the port go or the caller goes on as
+    /// soon as the driver returns, as code that already has the driver does:
+    /// the call then does all of its work itself.
+    pub fn may_leave_port(&self, user: &mut AsynUser) -> Option<LeavePass> {
+        user.leave_pass.take_if(|_| self.runs_off_port(user.reason))
     }
 
     /// Name `writer` in [`Self::write_octet`]'s line and error message, for a
@@ -2664,6 +2740,12 @@ impl PortDriverBase {
                 addr,
                 ref as_of,
                 ..
+            }
+            | P::ArrayAsOf {
+                reason,
+                addr,
+                ref as_of,
+                ..
             } if !as_of.stands(reason, addr) => Ok(()),
             P::Value {
                 reason,
@@ -2702,6 +2784,12 @@ impl PortDriverBase {
                 reason,
                 addr,
                 ref value,
+            }
+            | P::ArrayAsOf {
+                reason,
+                addr,
+                ref value,
+                ..
             } => self.do_callbacks_array(reason, addr, value.clone()),
             P::Callbacks { addr } => self.call_param_callbacks(addr),
         }
@@ -4186,6 +4274,40 @@ pub(crate) mod tests {
         // A record of an earlier section takes nothing back.
         before.record_write([(written, 0)]);
         assert_eq!(set(written, 0, &before), 0);
+    }
+
+    /// A dated array post follows the same rule as a dated set.
+    #[test]
+    fn a_dated_array_is_dropped_where_a_later_write_set_the_param() {
+        use crate::request::{ParamSetValue, ParamWrites};
+        let mut base = PortDriverBase::new(
+            "dated_array",
+            2,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        base.own_interrupts(InterruptGate::opened());
+        let wave = base.create_param("WAVE", ParamType::Float64Array).unwrap();
+        let mut rx = base.interrupts.subscribe_async(256, 4096);
+        let writes = Arc::new(ParamWrites::default());
+        let (before, write, after) = (writes.as_of(), writes.as_of(), writes.as_of());
+        write.record_write([(wave, 0)]);
+        for (addr, as_of, posted) in [
+            (0, &before, false),
+            (0, &write, true),
+            (0, &after, true),
+            (1, &before, true),
+        ] {
+            base.set_param(&ParamSetValue::ArrayAsOf {
+                reason: wave,
+                addr,
+                value: ParamValue::Float64Array(vec![1.0].into()),
+                as_of: as_of.clone(),
+            })
+            .unwrap();
+            assert_eq!(rx.try_recv().is_ok(), posted, "{as_of:?} at {addr}");
+        }
     }
 
     /// A driver whose `io_read_octet` hands back one scripted chunk per

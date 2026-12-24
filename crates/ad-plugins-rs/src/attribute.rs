@@ -237,9 +237,12 @@ impl NDPluginProcess for AttributeProcessor {
         _addr: i32,
         value: i32,
         verdict: ad_core_rs::plugin::runtime::WriteVerdict<i32>,
-        _params: &mut ad_core_rs::plugin::runtime::WritePort<'_>,
+        params: &mut ad_core_rs::plugin::runtime::WritePort<'_>,
     ) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
         use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
+        if reason == self.params.reset {
+            params.answer_when_applied();
+        }
         WriteOutcome::from(match verdict {
             WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
                 keep,
@@ -581,6 +584,22 @@ mod tests {
         crate::test_util::publish(&handle, &make_array_with_attr("Count", 10.0, 3));
         assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
         assert_eq!(h.read_float64_blocking(sum, 0).unwrap(), 10.0);
+    }
+
+    /// C zeroes and posts the sums inside the write
+    /// (NDPluginAttribute.cpp:122-136).
+    #[test]
+    fn a_reset_is_answered_after_its_zeros_are_posted() {
+        let processor = AttributeProcessor::new(2);
+        processor.set_attr_name("Count");
+        let (handle, _rx, _jh) = crate::test_util::registered("ATTR_RESET_DONE", processor);
+        crate::test_util::publish(&handle, &make_array_with_attr("Count", 10.0, 1));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+        let port = handle.port_runtime().port_handle();
+        assert!(crate::test_util::answered_after_the_callback(
+            (port, "ATTR_RESET"),
+            (port, "ATTR_VAL_SUM"),
+        ));
     }
 
     /// The ASYN_TRACE_FLOW lines C prints per channel

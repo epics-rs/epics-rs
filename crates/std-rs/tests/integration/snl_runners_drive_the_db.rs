@@ -411,6 +411,57 @@ async fn the_active_flag_does_not_survive_into_the_next_standby_cycle() {
     seq_stop(task);
 }
 
+/// `standby` during `waiting` resumes the wait afterwards; a wait that
+/// `disable` ends is over, so a later standby with no activity runs nothing.
+#[tokio::test]
+async fn a_disabled_wait_is_not_resumed_after_a_later_standby() {
+    let Some(server) = delay_do_ioc().await else {
+        return;
+    };
+    let task = start_delay_do(&server);
+    let reaches = async |state: &str| {
+        assert!(
+            eventually(async || state_of(&server).await == state).await,
+            "{:?}, want {state}",
+            state_of(&server).await
+        );
+    };
+    let enable = format!("{P}{R}:enable");
+    reaches("idle").await;
+    for activity in [false, true] {
+        ca_put(&server, &format!("{P}{R}:delay"), EpicsValue::Double(2.0)).await;
+        put_calc(&server, "activeCalc", 1.0).await;
+        reaches("active").await;
+        put_calc(&server, "activeCalc", 0.0).await;
+        reaches("waiting").await;
+        put_calc(&server, "standbyCalc", 1.0).await;
+        reaches("standby").await;
+        put_calc(&server, "standbyCalc", 0.0).await;
+        reaches("waiting").await;
+        if activity {
+            put_calc(&server, "activeCalc", 1.0).await;
+            reaches("active").await;
+        }
+        ca_put(&server, &enable, EpicsValue::Enum(0)).await;
+        reaches("disable").await;
+        put_calc(&server, "activeCalc", 0.0).await;
+        ca_put(&server, &format!("{P}{R}:delay"), EpicsValue::Double(0.0)).await;
+        ca_put(&server, &enable, EpicsValue::Enum(1)).await;
+        reaches("idle").await;
+        put_calc(&server, "standbyCalc", 1.0).await;
+        reaches("standby").await;
+        put_calc(&server, "standbyCalc", 0.0).await;
+        // `action` puts doSeq, SYNC, before it shows "idle".
+        reaches("idle").await;
+        assert_eq!(
+            server.get("TEST:dd:sink").await.unwrap(),
+            EpicsValue::Double(0.0),
+            "activity {activity}"
+        );
+    }
+    seq_stop(task);
+}
+
 /// `DEBUG_PRINT_HEADER` prints `SNLtaskName` with `%s`; delayDo.st leaves it
 /// unset in C, so `init` now assigns it. The program prints on stdout, so the
 /// case re-runs itself as a child process and reads the line from there.
@@ -457,18 +508,27 @@ async fn femto_ioc() -> Option<CaServer> {
 /// `bits`, so `init` reads them; in a process of its own as
 /// [`delay_do_ioc`] is.
 async fn femto_ioc_with_bits(bits: [i32; 4]) -> Option<CaServer> {
+    femto_ioc_with_bits_taking(bits, "0").await
+}
+
+/// The same, with a put of a bit PV completing `delay` seconds later, as an
+/// amplifier's own IOC may take.
+async fn femto_ioc_with_bits_taking(bits: [i32; 4], delay: &str) -> Option<CaServer> {
     if own_process::rerun_with_env::<&str>(&[]) {
         return None;
     }
     let template =
         std::fs::read_to_string(format!("{}/femto.db", std_rs::STD_DB_DIR)).expect("femto.db");
-    let db_str = format!(
-        "{template}\n\
-         record(longout, \"TEST:fem:bit0\") {{ field(VAL, \"{}\") }}\n\
-         record(longout, \"TEST:fem:bit1\") {{ field(VAL, \"{}\") }}\n\
-         record(longout, \"TEST:fem:bit2\") {{ field(VAL, \"{}\") }}\n\
-         record(longout, \"TEST:fem:noise\") {{ field(VAL, \"{}\") }}\n",
-        bits[0], bits[1], bits[2], bits[3]
+    let mut db_str = template;
+    for (bit, v) in ["bit0", "bit1", "bit2", "noise"].iter().zip(bits) {
+        let flnk = if delay == "0" { "" } else { "TEST:fem:slow" };
+        db_str += &format!(
+            "\nrecord(longout, \"TEST:fem:{bit}\") {{ field(VAL, \"{v}\") field(FLNK, \"{flnk}\") }}"
+        );
+    }
+    db_str += &format!(
+        "\nrecord(ao, \"TEST:fem:done\") {{ }}\n\
+         record(seq, \"TEST:fem:slow\") {{ field(DLY1, \"{delay}\") field(DOL1, \"1\") field(LNK1, \"TEST:fem:done\") }}\n"
     );
     let macros: HashMap<String, String> = [("P", "TEST:"), ("H", "fem"), ("F", "01")]
         .into_iter()
@@ -487,11 +547,8 @@ async fn femto_ioc_with_bits(bits: [i32; 4]) -> Option<CaServer> {
 
 /// [`femto_ioc_with_bits`] at index 8, the noise bit alone, with each bit and
 /// `gainidx` processed once, for a case that puts `gainidx`: the startup then
-/// writes only what they hold and posts nothing. A bit monitor of its own can
-/// land after `changeGain` clears the flags (`femto.st:330-334`), and in
-/// `idle` it outranks a `gainidx` one and takes `updateGain`, which writes
-/// back the index the bits give (`:141-143`, `:348-353`). A record loaded with
-/// VAL is still undefined, so its first processing posts.
+/// writes only what they hold and posts nothing. A record loaded with VAL is
+/// still undefined, so its first processing posts.
 async fn femto_ioc_holding_index_8() -> Option<CaServer> {
     let server = femto_ioc_with_bits([0, 0, 0, 1]).await?;
     for (bit, v) in [("bit0", 0), ("bit1", 0), ("bit2", 0), ("noise", 1)] {
@@ -502,10 +559,9 @@ async fn femto_ioc_holding_index_8() -> Option<CaServer> {
 }
 
 /// Starts the program and returns once it is in `idle`, the one state with a
-/// clause for a bit or `gainidx` event (`femto.st:340-362`). `init` publishes
-/// `gain` before `changeGain` applies the index and clears every flag
-/// (`:98-114`, `:327-334`), so a put made once `gain` reads can be cleared
-/// before the program waits for it.
+/// clause for a bit or `gainidx` event. `init` publishes `gain` before it
+/// clears every flag, so a put made once `gain` reads can be cleared before
+/// the program waits for it.
 async fn start_femto(server: &CaServer) -> SeqThreadId {
     server.database().mark_pini_done();
     let macros =
@@ -755,4 +811,94 @@ async fn femto_bit_put_between_read_and_use_leaves_the_program_running() {
     let g = server.get("TEST:fem01gain").await.unwrap();
     seq_stop(task);
     assert!(alive, "program dead, gain {g:?}");
+}
+
+/// The program ends on index `req`, in the record, the gain and the bits.
+async fn femto_ends_on(server: &CaServer, req: i16, what: &str) {
+    let bits: Vec<_> = (0..4)
+        .map(|n| EpicsValue::Long(i32::from(req >> n & 1)))
+        .collect();
+    let gain = EpicsValue::Double(10f64.powi(i32::from(req) + 5));
+    let read = async || {
+        let mut now = Vec::new();
+        for pv in ["bit0", "bit1", "bit2", "noise"] {
+            now.push(server.get(&format!("TEST:fem:{pv}")).await.unwrap());
+        }
+        (
+            server.get("TEST:fem01gainidx").await.unwrap(),
+            server.get("TEST:fem01gain").await.unwrap(),
+            now,
+        )
+    };
+    let want = (EpicsValue::Enum(req as u16), gain, bits);
+    assert!(
+        eventually(async || read().await == want).await,
+        "{what}: {:?}, want {want:?}",
+        read().await
+    );
+}
+
+async fn the_later_request_holds(server: &CaServer, first: i16, second: i16, gap: Duration) {
+    ca_put(server, "TEST:fem01gainidx", EpicsValue::Short(first)).await;
+    // not-a-wait: the second request comes `gap` into the first one's work.
+    tokio::time::sleep(gap).await;
+    ca_put(server, "TEST:fem01gainidx", EpicsValue::Short(second)).await;
+    femto_ends_on(server, second, &format!("{first}, {second} after {gap:?}")).await;
+}
+
+/// A gain asked for while the bits of the one before are being written is
+/// the next one applied.
+#[tokio::test]
+async fn femto_takes_a_request_made_while_it_writes_the_bits() {
+    let Some(server) = femto_ioc_with_bits_taking([0, 0, 0, 1], "0.1").await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    for (first, second) in [(3, 5), (5, 3)] {
+        the_later_request_holds(&server, first, second, Duration::from_millis(150)).await;
+    }
+    seq_stop(task);
+}
+
+/// A bit changed from outside in that time is what the amplifier holds, so
+/// the index and the gain follow it; a request made as well goes first.
+#[tokio::test]
+async fn femto_follows_a_bit_changed_while_it_writes_the_bits() {
+    let Some(server) = femto_ioc_with_bits_taking([0, 0, 0, 1], "0.1").await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    let writes_bit2 = async |v: i32| {
+        assert!(
+            eventually(async || server.get("TEST:fem:bit2").await.unwrap() == EpicsValue::Long(v))
+                .await
+        );
+    };
+    ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(5)).await;
+    writes_bit2(1).await;
+    ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(0)).await;
+    femto_ends_on(&server, 4, "bit 0 off while 5 is written").await;
+
+    ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(3)).await;
+    writes_bit2(0).await;
+    ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(6)).await;
+    ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(0)).await;
+    femto_ends_on(&server, 6, "bit 0 off and 6 asked for while 3 is written").await;
+    seq_stop(task);
+}
+
+/// Bits written at once: the request comes with the bits' own monitors, which
+/// must not put the index before it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn femto_keeps_a_request_that_comes_with_its_own_bits() {
+    let Some(server) = femto_ioc().await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    for step in 0..40 {
+        let gap = Duration::from_micros(50 * step);
+        the_later_request_holds(&server, 3, 5, gap).await;
+        the_later_request_holds(&server, 5, 3, gap).await;
+    }
+    seq_stop(task);
 }

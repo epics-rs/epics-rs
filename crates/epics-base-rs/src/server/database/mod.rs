@@ -11,6 +11,8 @@ pub mod dbr_delivery;
 mod field_io;
 pub mod filters;
 mod io_intr_turn;
+#[cfg(test)]
+mod lent_device_tests;
 mod link_check;
 mod link_put_queue;
 mod link_set;
@@ -28,10 +30,10 @@ mod subroutine_context;
 
 pub use crate::server::record::OwnRecord;
 pub use ca_client::{
-    Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture, ClientSubscription,
-    Connect, Connection, EvDisallow, GetSlot, InProcessChannel, InProcessEvents,
-    InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkValues, Ordered,
-    OrderedReads, OrderedSubscription, PutCompletion,
+    AnswerCallback, Answered, CaClientContext, CaClientService, ClientChannel, ClientFuture,
+    ClientSubscription, Connect, Connection, EvDisallow, GetSlot, InProcessChannel,
+    InProcessEvents, InProcessOrderedSubscription, InProcessSubscription, IssuedGet, NetworkCalls,
+    Ordered, OrderedReads, OrderedSubscription, PutCompletion, on_client_callback_thread,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
 pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp, LinkString};
@@ -45,7 +47,7 @@ pub(crate) use field_io::{
 pub use link_put_queue::CpWorker;
 pub(crate) use link_put_queue::LinkId;
 #[cfg(test)]
-pub(crate) use link_set::CountsIocBuilt;
+pub(crate) use link_set::HearsBuilds;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRead,
@@ -1106,8 +1108,10 @@ struct PvDatabaseInner {
     /// [`DbInitPhase`], [`PvDatabase::begin_load`],
     /// [`PvDatabase::schedule_record_init`] and [`PvDatabase::ioc_init`].
     init_phase: std::sync::Mutex<DbInitPhase>,
-    /// [`PvDatabase::ioc_built`] has run.
-    ioc_built: std::sync::Mutex<bool>,
+    /// While a build of this database is under way, from
+    /// [`PvDatabase::ioc_building`] to [`PvDatabase::ioc_built`]: the link
+    /// sets that heard [`LinkSet::ioc_building`], each owed its end.
+    building: std::sync::Mutex<Option<Vec<link_set::DynLinkSet>>>,
     /// Record inits parked because the record they classify is not registered
     /// yet — see [`PvDatabase::schedule_record_init`]. Keyed by record name and
     /// released by [`PvDatabase::add_loaded_record`] the moment that name lands
@@ -1919,7 +1923,7 @@ impl PvDatabase {
                     ),
                     names_in_creation: Default::default(),
                     init_phase: std::sync::Mutex::new(DbInitPhase::Unloaded),
-                    ioc_built: std::sync::Mutex::new(false),
+                    building: std::sync::Mutex::new(None),
                     record_init_waiting: std::sync::Mutex::new(HashMap::new()),
                     empty_link_assignments: std::sync::Mutex::new(HashMap::new()),
                     links_prepared: std::sync::atomic::AtomicBool::new(false),
@@ -2144,7 +2148,7 @@ impl PvDatabase {
         names
             .iter()
             .filter_map(|name| self.get_record(name))
-            .filter(|rec| rec.read().device.is_some())
+            .filter(|rec| rec.read().device.here().is_some())
             .count()
     }
 
@@ -2402,18 +2406,17 @@ impl PvDatabase {
     /// network half, reached only for the names it does not.
     pub async fn register_link_set(&self, scheme: &str, lset: link_set::DynLinkSet) {
         {
-            let built = self.inner.ioc_built.lock().unwrap();
-            let told: link_set::DynLinkSet = if scheme == "ca" {
-                self.inner.ca_links.set_network(lset);
-                self.inner.ca_links.clone()
+            let mut building = self.inner.building.lock().unwrap();
+            if scheme == "ca" {
+                self.inner.ca_links.set_network(lset.clone());
             } else {
                 self.inner
                     .link_sets
                     .update(|r| r.register(scheme, lset.clone()));
-                lset
-            };
-            if *built {
-                told.ioc_built();
+            }
+            if let Some(told) = &mut *building {
+                lset.ioc_building();
+                told.push(lset);
             }
         }
         // A forward link loaded after `iocInit` with no lset in place is
@@ -2421,15 +2424,28 @@ impl PvDatabase {
         self.open_unopened_forwards();
     }
 
-    /// C `initHookAfterIocBuilt` for this database, once: every link set
-    /// registered on it hears [`LinkSet::ioc_built`], under the lock
-    /// [`Self::register_link_set`] tells a later one under.
-    pub(crate) fn ioc_built(&self) {
-        let mut built = self.inner.ioc_built.lock().unwrap();
-        if std::mem::replace(&mut *built, true) {
-            return;
+    /// A build of this database begins: every link set registered on it hears
+    /// [`LinkSet::ioc_building`], under the lock [`Self::register_link_set`]
+    /// tells a later one under. [`BuildHold`](crate::server::scan::BuildHold)
+    /// alone calls this and [`Self::ioc_built`].
+    pub(crate) fn ioc_building(&self) {
+        let mut building = self.inner.building.lock().unwrap();
+        let link_sets = self.inner.link_sets.load();
+        let told: Vec<_> = (link_sets.each().cloned())
+            .chain(self.inner.ca_links.network())
+            .collect();
+        for lset in &told {
+            lset.ioc_building();
         }
-        for lset in self.inner.link_sets.load().each() {
+        *building = Some(told);
+    }
+
+    /// The build ended, at C `initHookAfterIocBuilt` or in a failure: every
+    /// link set that heard it begin, one replaced since among them, hears
+    /// [`LinkSet::ioc_built`].
+    pub(crate) fn ioc_built(&self) {
+        let mut building = self.inner.building.lock().unwrap();
+        for lset in building.take().into_iter().flatten() {
             lset.ioc_built();
         }
     }
@@ -3064,13 +3080,15 @@ impl PvDatabase {
     /// the phase, because an `st.cmd` issues several loads and they are all one
     /// `iocInit` (R18-92).
     ///
-    /// # Refused once the IOC is running (R19-63)
+    /// # Refused once the records have their lock sets (R19-63)
     ///
     /// C admits no record creation after `iocInit`: `dbReadCOM`
     /// (`dbLexRoutines.c:236`) fails every `.db`/`.dbd` read with `-2` once
     /// `getIocState() != iocVoid`, and `dbCreateRecordCallFunc`
     /// (`dbStaticIocRegister.c:288-291` at `f4ccf7bc8`, a command no release
-    /// tag carries) fails with `S_dbLib_postInitRecRegister`.
+    /// tag carries) fails with `S_dbLib_postInitRecRegister`. Here a load is
+    /// taken until `iocInit` builds the lock sets, which is after its first
+    /// init hooks and ahead of the first `init_record`.
     /// Asking to create records IS asking to enter the load phase, so the answer
     /// lives here and is a `Result` the caller cannot ignore — a creator that
     /// never asked cannot be written by accident, and one that asked cannot
@@ -3084,11 +3102,18 @@ impl PvDatabase {
     #[must_use = "C refuses a load after iocInit (dbReadCOM, dbLexRoutines.c:236); \
                   the refusal must be reported and no record created"]
     pub fn begin_load(&self) -> Result<(), IocAlreadyInitialized> {
+        // The links a load brings now would join no sets: the build that reads
+        // them is past.
+        if self.lock_sets_built() {
+            return Err(IocAlreadyInitialized);
+        }
         let mut phase = self.inner.init_phase.lock().unwrap();
         match *phase {
             // The only producer of `Loading`.
             DbInitPhase::Unloaded => {
                 *phase = DbInitPhase::Loading(Vec::new());
+                drop(phase);
+                self.gather_lock_sets();
                 Ok(())
             }
             // An `st.cmd` issues several loads; they are all one `iocInit`.
@@ -3099,15 +3124,8 @@ impl PvDatabase {
         }
     }
 
-    /// Has [`Self::ioc_init`] run?
-    ///
-    /// C's `dbtr` / `dbtgf` / `dbtpf` refuse to touch a record whose
-    /// `lset` is still NULL — the field `iocInit` fills — each printing
-    /// `<its own name> only works after iocInit` and returning −1
-    /// (`dbTest.c:476-478`, `:520-522`, `:621-623`). This is the port's
-    /// twin of that test: the phase is the one owner of "has iocInit
-    /// run", so the shell asks it rather than probing a record for an
-    /// initialised-only side effect.
+    /// Has [`Self::ioc_init`] run? What C asks by `precord->lset`, true
+    /// before the first `init_record`, is `lock_sets_built`.
     pub fn ioc_is_running(&self) -> bool {
         matches!(*self.inner.init_phase.lock().unwrap(), DbInitPhase::Running)
     }
@@ -3287,11 +3305,6 @@ impl PvDatabase {
         for init in owed {
             init.await;
         }
-        // C `dbLockInitRecords` plus the merges `initDatabase` drives as it
-        // opens each DB link (`iocInit.c:178-179`). It runs after the per-record
-        // init pass for the same reason C runs it after `prepareLinks`: the link
-        // fields must have their final text before the graph is read.
-        self.build_lock_sets();
         // C `scanInit` (`iocInit.c:186`), whose `buildScanLists` creates the
         // events every `SCAN = "Event"` record names.
         self.build_event_table();
@@ -3993,7 +4006,15 @@ impl PvDatabase {
     /// lines go.
     pub(crate) fn drain_deferred_record_inits(&self, err: &dyn Fn(&str)) {
         self.db_init_record_links();
+        // C `dbLockInitRecords` (`iocInit.c:178`): past `prepareLinks`, so
+        // every link has its final text, and ahead of the first
+        // `init_record`, whose device may work on any record. Whether a `$`
+        // link stays in this IOC is its target's type, which the load moved.
         let records = self.iterate_records();
+        for (_, rec_arc) in &records {
+            rec_arc.settle_addr_facts(&rec_arc.read());
+        }
+        self.build_lock_sets();
         let owed = records.iter().cloned();
         self.init_owed_records(owed.map(|(name, rec)| (name, rec, None)).collect(), err);
         for (_, rec_arc) in &records {
@@ -4141,6 +4162,7 @@ impl PvDatabase {
         };
         drop(guard);
         {
+            let _loan = processing::LoanEnd::new(rec, crate::server::device_support::LentTo::Init);
             let _init = InitPass::enter();
             let outcome = owed.init_held(&mut InitHold::new(self, rec));
             let gate = FrameGate::of_instance(self, rec);

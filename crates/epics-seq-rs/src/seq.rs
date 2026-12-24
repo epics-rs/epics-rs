@@ -291,8 +291,9 @@ impl<V: ProgramVars> InitProg<V> {
                 wakeup_time: Mutex::new(f64::INFINITY),
                 sync_sem: SeqEvent::default(),
                 dead: SeqEvent::default(),
-                get_req: (0..nch).map(|_| Mutex::new(None)).collect(),
-                put_req: (0..nch).map(|_| Mutex::new(None)).collect(),
+                get_req: (0..nch).map(|_| Mutex::default()).collect(),
+                put_req: (0..nch).map(|_| Mutex::default()).collect(),
+                told: (0..nch).map(|_| Mutex::default()).collect(),
                 meta: (0..safe_nch)
                     .map(|_| Mutex::new(PvMeta::zeroed()))
                     .collect(),

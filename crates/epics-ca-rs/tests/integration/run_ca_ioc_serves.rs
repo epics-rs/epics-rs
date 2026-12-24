@@ -7,13 +7,14 @@
 #![cfg(all(feature = "client", unix))]
 
 use std::io::Write;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::types::EpicsValue;
 
-const CHILD: &str = "RUN_CA_IOC_CHILD_DB";
+const CHILD: &str = "RUN_CA_IOC_CHILD_ST_CMD";
 
 const DB: &str = "\
 record(ai, \"E2E:X\") { field(VAL, \"4.5\") }
@@ -28,10 +29,9 @@ fn ioc_child() {
     if !own_process::is_child() {
         return;
     }
-    let db = std::env::var(CHILD).expect(CHILD);
+    let st_cmd = std::env::var(CHILD).expect(CHILD);
     if let Err(e) = test_block_on(epics_ca_rs::server::run_ca_ioc_app(
-        epics_base_rs::server::ioc_app::IocApplication::new()
-            .startup_line(&format!("dbLoadRecords(\"{db}\")")),
+        epics_base_rs::server::ioc_app::IocApplication::new().startup_script(&st_cmd),
     )) {
         panic!("run_ca_ioc_app: {e}");
     }
@@ -43,10 +43,8 @@ fn ioc_child() {
 #[test]
 fn a_held_search_port_reads_as_taken() {
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("e2e.db");
-    std::fs::write(&db, DB).unwrap();
     let held = named_port::HeldPort::closed_udp();
-    let out = ioc_child_on(&db, held.port).output();
+    let out = ioc_child_on(dir.path(), "", held.port).output();
     let log = format!(
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
@@ -62,18 +60,31 @@ fn a_held_search_port_reads_as_taken() {
 fn run_ca_ioc_serves_records_links_and_casr() {
     let Some([port]) =
         named_port::rerun_holding_ports([named_port::HeldPort::tcp_and_udp], |[port]| {
-            let client = ca_env(port).into_iter();
-            client
-                .filter(|(k, _)| !k.starts_with("EPICS_CAS_"))
-                .collect()
+            client_env(port)
         })
     else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("e2e.db");
-    std::fs::write(&db, DB).unwrap();
-    serves_on(&db, port);
+    serves_on(ioc_child_on(dir.path(), "", port), port);
+}
+
+/// C reads both halves' settings inside `iocInit` (`caservertask.c:491-499`,
+/// `dbCa.c:1162`), so the `st.cmd` ahead of it names the server's port and the
+/// address and port its `ca` links search.
+#[test]
+fn the_script_s_environment_reaches_the_server_and_its_links() {
+    let Some([early, port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp; 2],
+        |[_early, port]| client_env(port),
+    ) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let lines = ca_env(port).map(|(name, value)| format!("epicsEnvSet(\"{name}\", \"{value}\")\n"));
+    let mut child = ioc_child_on(dir.path(), &lines.concat(), early);
+    child.command().env("EPICS_CA_ADDR_LIST", "127.0.0.2");
+    serves_on(child, port);
 }
 
 /// `pv` once it reads 4.5, or `None` past `deadline`.
@@ -102,16 +113,29 @@ fn ca_env(port: u16) -> [(&'static str, String); 5] {
     ]
 }
 
-/// [`ioc_child`] serving `db` on `port`.
-fn ioc_child_on(db: &std::path::Path, port: u16) -> own_process::Child {
+/// [`ca_env`]'s client half.
+fn client_env(port: u16) -> Vec<(&'static str, String)> {
+    let client = ca_env(port).into_iter();
+    client
+        .filter(|(k, _)| !k.starts_with("EPICS_CAS_"))
+        .collect()
+}
+
+/// [`ioc_child`] serving [`DB`] out of `dir`, started with `port` in its
+/// environment and `lines` ahead of its `st.cmd`'s `iocInit`.
+fn ioc_child_on(dir: &Path, lines: &str, port: u16) -> own_process::Child {
+    let (db, st_cmd) = (dir.join("e2e.db"), dir.join("st.cmd"));
+    std::fs::write(&db, DB).unwrap();
+    let load = format!("{lines}dbLoadRecords(\"{}\")\niocInit\n", db.display());
+    std::fs::write(&st_cmd, load).unwrap();
     let mut child = own_process::Child::new("run_ca_ioc_serves::ioc_child");
-    child.command().env(CHILD, db).envs(ca_env(port));
+    child.command().env(CHILD, st_cmd).envs(ca_env(port));
     child
 }
 
-/// One run on the held `port`, which the client half of [`ca_env`] names.
-fn serves_on(db: &std::path::Path, port: u16) {
-    let mut child = ioc_child_on(db, port);
+/// One run of `child`, which is to serve on the held `port` that
+/// [`client_env`] names.
+fn serves_on(mut child: own_process::Child, port: u16) {
     child.command().stdin(Stdio::piped());
     let mut child = child.spawn();
     let mut stdin = child.process().stdin.take().unwrap();

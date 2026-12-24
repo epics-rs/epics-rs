@@ -252,7 +252,7 @@ record(scaler, "TEST:SC5") {
 // ============================================================
 
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::device_support::DeviceSupport;
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::DbFieldType;
@@ -333,7 +333,7 @@ async fn test_count_start_posts_pr1_tp_freq_monitor_events() {
         scaler.freq = 1e7;
         scaler.tp = 1.0; // requested 1 s count
         scaler.init_record(1).unwrap();
-        inst.device = Some(Box::new(support));
+        inst.device = DeviceSlot::Here(Box::new(support));
     }
 
     // Subscribe to PR1/TP/FREQ with DBE_VALUE — the C `db_post_events`
@@ -438,7 +438,7 @@ async fn test_value_change_post_is_value_only_no_log_bit() {
         scaler.freq = 1e7;
         scaler.tp = 1.0;
         scaler.init_record(1).unwrap();
-        inst.device = Some(Box::new(support));
+        inst.device = DeviceSlot::Here(Box::new(support));
     }
 
     // Two subscribers on the SAME value-only field (FREQ): one that
@@ -550,7 +550,7 @@ async fn test_count_start_guard_triggers_tp_recompute_and_post() {
             scaler.pr[0], 10_000_000,
             "user TP write -> truncating tp_to_pr1"
         );
-        inst.device = Some(Box::new(support));
+        inst.device = DeviceSlot::Here(Box::new(support));
     }
 
     let mut tp_rx = {

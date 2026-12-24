@@ -180,7 +180,7 @@ impl MotorFixture {
             let arc = db.get_record("M1").unwrap();
             let mut inst = arc.write();
             inst.common.dtyp = "simMotor".into();
-            inst.device = Some(Box::new(dev));
+            inst.device = epics_base_rs::server::device_support::DeviceSlot::Here(Box::new(dev));
         }
 
         // init took the cached status (seq 1); the startup pass reads the

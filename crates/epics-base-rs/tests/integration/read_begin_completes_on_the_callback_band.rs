@@ -13,7 +13,7 @@ use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::task::CallbackPriority;
 use epics_base_rs::server::database::{DeviceDone, DeviceDoneSource, PvDatabase};
 use epics_base_rs::server::device_support::{
-    DeviceReadOutcome, DeviceSupport, DeviceUdf, ReadStart,
+    DeviceReadOutcome, DeviceSlot, DeviceSupport, DeviceUdf, ReadStart,
 };
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::ai::AiRecord;
@@ -93,7 +93,7 @@ async fn completes_on(prio: i16) -> Vec<String> {
         let mut inst = rec.write();
         inst.set_prio(prio);
         inst.common.dtyp = "Queues".into();
-        inst.device = Some(Box::new(Queues {
+        inst.device = DeviceSlot::Here(Box::new(Queues {
             pending: Arc::clone(&pending),
             begins: Arc::clone(&begins),
             reads: Arc::clone(&reads),
@@ -104,7 +104,7 @@ async fn completes_on(prio: i16) -> Vec<String> {
         let mut inst = rec.write();
         inst.common.udf = 0;
         inst.common.dtyp = "Sink".into();
-        inst.device = Some(Box::new(Sink(Arc::clone(&passes))));
+        inst.device = DeviceSlot::Here(Box::new(Sink(Arc::clone(&passes))));
     }
 
     db.process_record("AI").await.unwrap();
@@ -182,7 +182,7 @@ async fn queueing_ai(db: &PvDatabase, pending: &Pending) -> Arc<AtomicUsize> {
     let rec = db.get_record("AI").unwrap();
     let mut inst = rec.write();
     inst.common.dtyp = "Queues".into();
-    inst.device = Some(Box::new(Queues {
+    inst.device = DeviceSlot::Here(Box::new(Queues {
         pending: Arc::clone(pending),
         begins: Arc::default(),
         reads: Arc::clone(&reads),

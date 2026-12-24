@@ -1061,8 +1061,8 @@ impl AdIoc {
 
         asyn_rs::asyn_record::register_asyn_record_type();
 
-        // `IocApplication::new()` already resolves the server port through
-        // C `envGetInetPortConfigParam` (`runtime::net::cas_server_port`);
+        // `iocInit` resolves the server port through C
+        // `envGetInetPortConfigParam` (`runtime::net::cas_server_port`);
         // re-reading EPICS_CA_SERVER_PORT here with a strict parse dropped
         // that parity (no 5000 floor, no sscanf leniency, no diagnostics).
         let mut app = IocApplication::new();

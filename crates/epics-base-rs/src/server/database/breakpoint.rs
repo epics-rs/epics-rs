@@ -1007,11 +1007,10 @@ mod tests {
     /// through `record_link_fields`, and the parsed link the processing chain
     /// dispatches on. A test that sets only one of them measures only one.
     ///
-    /// Rebuilding afterwards is C's per-link `dbLockSetMerge`: the write is a
-    /// direct field poke, not the put path that would hand out a
-    /// `LockSetEdit`, so the merge has to be asked for. Merging is idempotent,
-    /// which is why a second call costs nothing.
+    /// The write is a direct field poke, not the put path that would hand out
+    /// a `LockSetEdit`, so the merge has to be asked for.
     fn set_flnk(db: &PvDatabase, from: &str, to: &str) {
+        let _merge = db.link_field_write(from.as_bytes(), "FLNK");
         let rec = db.get_record(from).expect("record");
         {
             let mut inst = rec.write();
@@ -1019,7 +1018,6 @@ mod tests {
         }
         // The poke stands in for a load, so it gets iocInit's `dbInitLink`.
         db.open_record_links(&rec);
-        db.build_lock_sets();
     }
 
     /// The identity `dbb` keys a lock set by must be the one `dblsr` prints,
@@ -2005,6 +2003,7 @@ mod tests {
                     .await
                     .expect("add_record");
             }
+            db.build_lock_sets();
             for link in NAMES[1..].windows(2) {
                 set_flnk(&db, link[0], link[1]);
             }

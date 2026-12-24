@@ -1192,6 +1192,39 @@ async fn an_a0_typed_after_a_failed_one_is_good_when_it_is_whole() {
     wait_for(&ioc, &format!("{P}A0_state"), 1.0).await;
 }
 
+/// An A0 that comes good after a failed one may stand half typed: in Auto no
+/// motor moves to its angles, and Auto is the user's to set again.
+#[epics_base_rs::epics_test]
+async fn an_a0_that_comes_good_moves_no_motor_by_itself() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot_sim().await;
+    let mut k_busy = DbSubscription::subscribe(&db, format!("{P}K_busy"))
+        .await
+        .unwrap();
+    post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
+    put_h4_k4(&db).await;
+    rise_and_fall(&mut k_busy).await;
+    let sent = f64_of(&ioc, "X:m:tth.VAL").await;
+    let a0_11 = f64_of(&ioc, &format!("{P}A0_11")).await;
+    put(&db, "A0_11", 0.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    put(&db, "A0_11", 1.1 * a0_11).await;
+    wait_for_msg(&ioc, "New A0 is good; motPut_Auto now Manual").await;
+    wait_for(&ioc, &format!("{P}Alert"), 1.0).await;
+    put(&db, "K", 4.0).await;
+    rise_and_fall(&mut k_busy).await;
+    let angle = f64_of(&ioc, &format!("{P}TTH")).await;
+    assert!((angle - sent).abs() > 1.0, "TTH {angle}, was {sent}");
+    assert_eq!(f64_of(&ioc, "X:m:tth.VAL").await, sent);
+    assert_eq!(f64_of(&ioc, &format!("{P}motPut_Auto")).await, 0.0);
+
+    post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
+    put(&db, "K", 4.0).await;
+    wait_near(&ioc, "X:m:tth.VAL", angle).await;
+}
+
 /// The four RBV connect monitors raise motRBV_mon (orient_st.st:155-158),
 /// so once both matrices are good ss readback converts the standing
 /// readbacks without any motor moving.

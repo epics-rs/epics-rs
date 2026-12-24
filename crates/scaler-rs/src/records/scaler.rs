@@ -118,8 +118,7 @@ pub struct ScalerRecord {
     dset: Option<ScalerDset>,
 
     /// C devScalerAsyn `pPvt->done`: raised by the driver's done interrupt
-    /// ([`DoneInterrupt`](crate::device_support::scaler_asyn::DoneInterrupt)),
-    /// read and cleared by `process()`.
+    /// ([`DoneInterrupt`]), read and cleared by `process()`.
     #[state]
     done: Arc<AtomicBool>,
 

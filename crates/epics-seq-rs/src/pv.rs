@@ -35,8 +35,8 @@
 //! [`PvStat::Error`]; `statFromCA` makes those warning-class codes OK, and
 //! C's seq then keeps the request pending for good. A request libca
 //! accepted is completed exactly once: by the server, or with
-//! `ECA_DISCONN` when the channel disconnects first, ahead of the
-//! connection handler's `false`.
+//! `ECA_DISCONN` when its circuit is lost, ahead of the connection
+//! handler's `false`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -358,11 +358,8 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     /// libca's `cbMutex`, per channel: held across every callback, and taken
-    /// by destroy and monitor-off, so none runs once they return. A get or
-    /// put callback leaves `pending` in the hold that runs it, and a
-    /// disconnect fails what is left and tells the handler in one hold, so
-    /// the handler never hears of it between the two. Reentrant, so a
-    /// callback may destroy its own channel.
+    /// by destroy and monitor-off, so none runs once they return. Reentrant,
+    /// so a callback may destroy its own channel.
     callback: ReentrantMutex<()>,
 }
 
@@ -377,25 +374,11 @@ impl Shared {
         }
     }
 
-    /// One connection change. A disconnect first completes each accepted get
-    /// and put with `ECA_DISCONN`, in the order they were made
-    /// (`cac::disconnectAllIO`), then calls the handler.
+    /// One connection change. A disconnect ends no request: the client
+    /// answers those of the lost circuit ahead of it (`cac::disconnectAllIO`),
+    /// and what is pending by now may be of the next circuit.
     fn connection_change(&self, connect: Option<u32>, conn: &dyn Fn(Option<u32>)) {
-        let _cb = self.callback.lock();
-        let up = connect.is_some();
-        let mut lost: Vec<_> = {
-            let mut st = self.state.lock();
-            st.connected = up;
-            if up {
-                Vec::new()
-            } else {
-                std::mem::take(&mut st.pending).into_iter().collect()
-            }
-        };
-        lost.sort_by_key(|(id, _)| *id);
-        for (_, p) in lost {
-            self.deliver(p, None, Eca::DISCONN);
-        }
+        self.state.lock().connected = connect.is_some();
         self.callback(None, |_| true, || conn(connect));
     }
 
@@ -441,27 +424,13 @@ impl Shared {
         call();
     }
 
-    fn is_pending(&self, id: u64) -> bool {
-        self.state.lock().pending.contains_key(&id)
-    }
-
-    /// The server's answer to request `id`, unless a disconnect or destroy
-    /// took the request first.
+    /// The answer to request `id`, unless a destroy took the request first.
     fn complete(&self, id: u64, result: Result<Option<Snapshot>, String>) {
-        if !self.is_pending(id) {
-            return;
-        }
-        let _cb = self.callback.lock();
-        let (pending, connected) = {
-            let mut st = self.state.lock();
-            (st.pending.remove(&id), st.connected)
-        };
+        let pending = self.state.lock().pending.remove(&id);
         let Some(p) = pending else { return };
-        // The client fails its waiters before it reports the disconnect, so
-        // the handler may not have heard of it yet.
         let (value, eca) = match result {
             Ok(value) => (value, Eca::NORMAL),
-            Err(e) if !connected || libca_status(&e) == Some(Eca::DISCONN) => (None, Eca::DISCONN),
+            Err(e) if libca_status(&e) == Some(Eca::DISCONN) => (None, Eca::DISCONN),
             Err(_) if p.evt == PvEventType::Get => (None, Eca::GETFAIL),
             Err(_) => (None, Eca::PUTFAIL),
         };
@@ -902,8 +871,7 @@ impl PvVar {
     }
 
     /// What the caller of callback request `id` is told of one that was not
-    /// sent. The disconnect it lost its circuit to, or a destroy, may have
-    /// taken it already, as one that was sent.
+    /// sent. A destroy may have taken it already, as one that was sent.
     fn unsent(&self, id: u64, refusal: &Refusal, failed: Eca, expr: &str) -> PvStat {
         let pending = self.shared.state.lock().pending.remove(&id);
         if pending.is_none() {
@@ -1178,80 +1146,51 @@ mod tests {
             .unwrap_or_else(|eca| panic!("{eca:?}"))
     }
 
+    /// Each request has its own answer, those behind the disconnect too.
     #[test]
-    fn a_disconnect_completes_accepted_requests_before_the_handler() {
+    fn a_disconnect_ends_no_accepted_request() {
         let var = var();
         let log = Log::default();
-        accept(&var, PvEventType::Get, &log, "get");
-        accept(&var, PvEventType::Put, &log, "put");
+        let [lost, got, put] = [
+            (PvEventType::Put, "lost"),
+            (PvEventType::Get, "got"),
+            (PvEventType::Put, "put"),
+        ]
+        .map(|(evt, tag)| accept(&var, evt, &log, tag));
         let conn_log = log.clone();
-        var.shared.connection_change(None, &move |connect| {
-            conn_log.lock().push(format!("conn {}", connect.is_some()))
-        });
+        let conn =
+            move |connect: Option<u32>| conn_log.lock().push(format!("conn {}", connect.is_some()));
+        let failed = || Err(CaError::Timeout.to_string());
+        var.shared
+            .complete(lost, Err(CaError::Disconnected.to_string()));
+        assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
+        var.shared.connection_change(None, &conn);
+        var.shared.complete(put, failed());
+        var.shared.connection_change(Some(1), &conn);
+        var.shared.complete(got, Ok(None));
+        for answered in [lost, got, put] {
+            var.shared.complete(answered, failed());
+        }
         assert_eq!(
             *log.lock(),
             [
-                "get Disconn Minor Virtual circuit disconnect",
-                "put Disconn Minor Virtual circuit disconnect",
+                "lost Disconn Minor Virtual circuit disconnect",
                 "conn false",
+                "put Error Minor Channel write request failed",
+                "conn true",
+                "got Ok None Normal successful completion",
             ]
         );
-        assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
     }
 
+    /// The answer to a request a destroy already took returns without
+    /// waiting for a callback that is running.
     #[test]
-    fn a_completion_after_the_disconnect_runs_nothing() {
-        let var = var();
-        let log = Log::default();
-        let id = accept(&var, PvEventType::Get, &log, "get");
-        var.shared.connection_change(None, &|_| {});
-        var.shared.complete(id, Ok(None));
-        assert_eq!(
-            *log.lock(),
-            ["get Disconn Minor Virtual circuit disconnect"]
-        );
-    }
-
-    /// A put's failure that comes in while the client's thread is reporting
-    /// the disconnect waits for it, and the report fails the put first: the
-    /// handler never hears of the disconnect ahead of the put's callback.
-    #[test]
-    fn a_completion_racing_the_disconnect_runs_before_the_handler() {
+    fn a_completion_of_a_taken_request_does_not_wait_for_a_callback() {
         let var = var();
         let log = Log::default();
         let id = accept(&var, PvEventType::Put, &log, "put");
-        let reporting = var.shared.callback.lock();
-        let shared = var.shared.clone();
-        let (returned, completed) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            shared.complete(id, Err(CaError::Disconnected.to_string()));
-            let _ = returned.send(());
-        });
-        // absence-window: a completion waiting on the report gives no sign.
-        let early = completed.recv_timeout(SETTLE);
-        assert!(early.is_err(), "completed inside the report");
-        let conn_log = log.clone();
-        var.shared.connection_change(None, &move |connect| {
-            conn_log.lock().push(format!("conn {}", connect.is_some()))
-        });
-        drop(reporting);
-        completed
-            .recv_timeout(fact_budget::FACT_BUDGET)
-            .expect("the completion returned");
-        assert_eq!(
-            *log.lock(),
-            ["put Disconn Minor Virtual circuit disconnect", "conn false"]
-        );
-    }
-
-    /// The answer to a request a disconnect already failed returns without
-    /// waiting for a handler that is running.
-    #[test]
-    fn a_completion_of_a_taken_request_does_not_wait_for_a_handler() {
-        let var = var();
-        let log = Log::default();
-        let id = accept(&var, PvEventType::Put, &log, "put");
-        var.shared.connection_change(None, &|_| {});
+        var.shared.close();
         let running = var.shared.callback.lock();
         let shared = var.shared.clone();
         let (returned, completed) = std::sync::mpsc::channel();
@@ -1261,12 +1200,9 @@ mod tests {
         });
         completed
             .recv_timeout(fact_budget::FACT_BUDGET)
-            .expect("returned while the handler runs");
+            .expect("returned while the callback runs");
         drop(running);
-        assert_eq!(
-            *log.lock(),
-            ["put Disconn Minor Virtual circuit disconnect"]
-        );
+        assert!(log.lock().is_empty());
     }
 
     #[test]
@@ -2006,11 +1942,10 @@ mod tests {
         assert_eq!(*log.lock(), ["get good", "put slow"]);
     }
 
-    /// A caller waits while its circuit is lost: its request is refused, or
-    /// completed by the connection handler's disconnect, whichever is
-    /// first, and never both.
+    /// A caller waits while its circuit is lost: its request is refused, and
+    /// never called back, whether the disconnect is told before or after.
     #[test]
-    fn a_request_whose_circuit_is_lost_meanwhile_ends_once() {
+    fn a_request_whose_circuit_is_lost_meanwhile_is_refused() {
         let db = served(&[]);
         let sys = PvSystem::create(&db);
         for told_first in [false, true] {
@@ -2036,17 +1971,8 @@ mod tests {
                     ended
                 }
             };
-            let told: &[&str] = &["get Disconn Minor Virtual circuit disconnect"];
-            match told_first {
-                true => {
-                    assert_eq!(ended, [Some(PvStat::Ok)]);
-                    assert_eq!(*log.lock(), told);
-                }
-                false => {
-                    assert_eq!(ended, [Some(PvStat::Disconn)]);
-                    assert!(log.lock().is_empty(), "refused, so never called back");
-                }
-            }
+            assert_eq!(ended, [Some(PvStat::Disconn)]);
+            assert!(log.lock().is_empty(), "refused, so never called back");
             assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
         }
     }

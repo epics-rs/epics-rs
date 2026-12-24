@@ -278,7 +278,7 @@ impl<V: ProgramVars> Program<V> {
             }
             for ss in &self.ss {
                 for slot in [&ss.get_req[n], &ss.put_req[n]] {
-                    slot.lock().end(Some(PvFailure::disconnected()));
+                    slot.lock().disconnect();
                 }
                 ss.sync_sem.signal();
             }
@@ -762,25 +762,26 @@ mod tests {
     }
 
     #[test]
-    fn a_disconnect_ends_every_state_sets_pending_requests() {
+    fn a_disconnect_ends_the_requests_no_answer_comes_to() {
         let p = prog(false);
         conn(&p, Some(1));
         p.ready.wait_timeout(0.0);
-        let slots = [&p.ss[0].get_req[0], &p.ss[1].put_req[0]];
-        for slot in slots {
-            *slot.lock() = ReqState::Pending(req());
+        for ss in &p.ss {
+            *ss.get_req[0].lock() = ReqState::Orphaned(req());
+            *ss.put_req[0].lock() = ReqState::Pending(req());
         }
         conn(&p, None);
         assert_eq!(counts(&p), (0, 0));
-        for (ss, slot) in p.ss.iter().zip(slots) {
-            let ReqState::Failed(failure) = slot.lock().clone() else {
-                panic!("the request outlived its circuit");
-            };
-            assert_eq!(failure.status, PvStat::Disconn);
+        for ss in &p.ss {
+            assert!(matches!(
+                *ss.get_req[0].lock(),
+                ReqState::Replaced(PvStat::Disconn)
+            ));
+            assert!(
+                matches!(*ss.put_req[0].lock(), ReqState::Pending(_)),
+                "its own circuit's to answer"
+            );
             assert!(ss.sync_sem.wait_timeout(0.0));
-        }
-        for idle in [&p.ss[0].put_req[0], &p.ss[1].get_req[0]] {
-            assert!(matches!(*idle.lock(), ReqState::Idle));
         }
         conn(&p, None);
         assert_eq!(counts(&p), (0, 0), "a second disconnect changes nothing");

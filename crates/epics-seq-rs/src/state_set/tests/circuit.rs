@@ -17,8 +17,9 @@ use fact_budget::FACT_BUDGET;
 use raw_ca::scripted::{self, Hold, Server};
 
 use super::*;
+use crate::pv::PvEvent;
 use crate::pvt::ProgInstance;
-use crate::types::PvType;
+use crate::types::{PvSevr, PvType};
 
 /// A program whose `w` is assigned to `P` and monitored, on a server the test
 /// writes the segments of.
@@ -607,5 +608,64 @@ fn an_exit_blocks_put_waits_for_its_circuit() {
         });
         let before = PUTS.waiting();
         assert_eq!(PUTS.last(before, &done, || drop(stall)), PvStat::Ok);
+    });
+}
+
+/// A put on the circuit made after a loss is answered by that one, the loss
+/// told only after it was made.
+#[test]
+fn a_put_on_the_next_circuit_is_not_lost_with_the_one_before() {
+    with_circuit(async |circuit| {
+        let (q, connections) = connected(&circuit.prog.pv_sys, "q");
+        assert_eq!(q.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
+        let (tx, answered) = channel();
+        let put = async || {
+            circuit.server.monitored("q").await.close();
+            drop(circuit.server.reconnected("q").await);
+            let one = EpicsValue::Double(1.0);
+            let answer = move |event: PvEvent<'_>| tx.send(event.severity).unwrap();
+            q.put_callback(PvType::Double, 1, one, answer)
+        };
+        assert_eq!(circuit.hold.during(put).await, PvStat::Ok);
+        for connect in [false, true] {
+            assert_eq!(connections.recv_timeout(FACT_BUDGET), Ok(connect));
+        }
+        {
+            let mut served = circuit.server.written("q").await;
+            let answer = served.written("q", ECA_NORMAL);
+            served.segment([answer]);
+        }
+        assert_eq!(answered.recv_timeout(FACT_BUDGET), Ok(PvSevr::None));
+    });
+}
+
+/// A state set's get and put on the next circuit outlast the loss of the one
+/// before, as `seq_conn_handler` tells of it late.
+#[test]
+fn a_loss_ends_no_request_of_the_next_circuit() {
+    with_circuit(async |circuit| {
+        let s = ss(&circuit.prog, 0);
+        assert_eq!(s.pv_assign(W, "q"), PvStat::Ok);
+        drop(circuit.server.monitored("q").await);
+        let ask = async || {
+            circuit.server.monitored("q").await.close();
+            drop(circuit.server.reconnected("q").await);
+            let [get, put] = [s.pv_get(W, CompType::Async), s.pv_put(W, CompType::Async)];
+            assert_eq!([get, put], [PvStat::Ok; 2]);
+        };
+        circuit.hold.during(ask).await;
+        circuit.called().await;
+        assert!(s.pv_connected(W), "back, as the loss before it was told");
+        assert!(!s.pv_get_complete(W));
+        assert!(!s.pv_put_complete(W, 1, false, None));
+        {
+            let mut served = circuit.server.written("q").await;
+            let answers = [served.read("q", 3.0), served.written("q", ECA_NORMAL)];
+            served.segment(answers);
+        }
+        until("the answers", || s.pv_put_complete(W, 1, false, None));
+        assert_eq!(meta_of(&s, W), OK);
+        assert!(s.pv_get_complete(W));
+        assert_eq!((meta_of(&s, W), circuit.w()), (OK, 3.0));
     });
 }

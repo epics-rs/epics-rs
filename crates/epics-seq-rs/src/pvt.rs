@@ -180,6 +180,14 @@ impl ReqState {
         }
     }
 
+    /// The channel's pv lost its circuit. The requests of that circuit ended
+    /// ahead of this, and a pending one may be of the next.
+    pub fn disconnect(&mut self) {
+        if matches!(self, ReqState::Orphaned(_)) {
+            self.end(Some(PvFailure::disconnected()));
+        }
+    }
+
     /// The next request could not be made, for `failure`. A pending one is
     /// still the last.
     pub fn refuse(&mut self, failure: PvFailure) {

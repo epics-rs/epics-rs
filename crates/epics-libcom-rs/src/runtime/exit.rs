@@ -40,10 +40,13 @@
 //! the process. Here a device call that does not return would. Every wait of
 //! the way out is therefore an [`EndWait`]: they have [`CALL_LIMIT`] together,
 //! each most of what is left of it, and what has not ended by then is named and
-//! left as it is. When little is left, all that [`at_exit_asks`] registered is
-//! asked at once and waited for together, a second at least: C asks every port
-//! and waits for none. What closes something, a driver's own shutdown, a data
-//! file or a save, says so with a [`Closer`], and from then on no time cuts it.
+//! left as it is. The ports, registered with [`at_exit_asks`], have a second of
+//! it at least. C shuts them down one after the other on the exit's own thread
+//! (`destroyPortDriver`, `asynManager.c:2028`), so a driver can still say
+//! goodbye over the port it was built on; here a port that does not end in its
+//! part of the time goes on ending while the next is asked. What closes
+//! something, a driver's own shutdown, a data file or a save, says so with a
+//! [`Closer`], and from then on no time cuts it.
 //!
 //! C's per-thread half (`epicsAtThreadExit`, `epicsExitCallAtThreadExits`) has
 //! no caller here and is not ported: Rust's thread-local `Drop` already runs
@@ -78,11 +81,82 @@ type Callback = Box<dyn FnOnce() + Send>;
 
 enum Func {
     Runs(Callback),
-    /// What it returns waits for what it asked.
-    Asks(Box<dyn FnOnce() -> Wait + Send>),
+    Asks(Ask),
 }
 
-type Wait = Box<dyn FnOnce(Option<Instant>) + Send>;
+/// Asks something to end; what it returns waits for it and says whether it has.
+type Ask = Box<dyn FnOnce() -> (EndWait, Ended) + Send>;
+
+type Ended = Box<dyn FnMut() -> bool>;
+
+/// The time of all that [`at_exit_asks`] registered: one is asked when the one
+/// before it has ended or its slice is over, for it may be built on that one.
+struct Slices {
+    /// How much of it they have taken.
+    own: Duration,
+    /// How many have not been asked.
+    to_ask: u32,
+    /// What each of these keeps of it, however long those before it take.
+    least: Duration,
+    /// Not ended in their slice.
+    go_on: Vec<(String, EndWait, Ended)>,
+}
+
+impl Slices {
+    fn of(to_ask: u32, used: Duration) -> Self {
+        let mut slices = Self {
+            own: Duration::ZERO,
+            to_ask,
+            least: Duration::ZERO,
+            go_on: Vec::new(),
+        };
+        slices.least = (slices.end(used) - used) / (2 * to_ask);
+        slices
+    }
+
+    /// What [`Time::used`] is when their time is over, if it is `used` now.
+    /// They have [`TOGETHER`] whatever others take before and between them.
+    fn end(&self, used: Duration) -> Duration {
+        CALL_LIMIT.max(used.saturating_sub(self.own) + TOGETHER)
+    }
+
+    /// What the next one asked may take of what is `left`: its own part, and
+    /// most of what is no other's, so that one slow port of many has more than
+    /// an equal part of the time.
+    fn next(&mut self, left: Duration) -> Duration {
+        let least = self.least.min(left / self.to_ask);
+        let spare = left - least * self.to_ask;
+        self.to_ask -= 1;
+        least + spare * 3 / 4
+    }
+
+    fn ask(&mut self, facility: String, ask: Ask) {
+        let used = exits().time.used;
+        let end = self.end(used);
+        let slice = self.next(end.saturating_sub(used));
+        run_isolated(&facility.clone(), || {
+            let (mut wait, mut ended) = ask();
+            wait.end = Some(end);
+            if !wait.ends_in(slice, &mut ended) {
+                self.go_on.push((facility, wait, ended));
+            }
+        });
+        self.own += exits().time.used.saturating_sub(used);
+    }
+
+    fn wait_for_the_rest(self) {
+        let end = self.end(exits().time.used);
+        for (facility, mut wait, mut ended) in self.go_on {
+            wait.end = Some(end);
+            let left = exits().time.left_of(end);
+            run_isolated(&facility, || {
+                if !wait.ends_in(left, &mut ended) {
+                    wait.pass_by();
+                }
+            });
+        }
+    }
+}
 
 /// C's `pExitPvtPerProcess` (`epicsExit.c:53`) behind its `exitPvtLock`
 /// (`:54`).
@@ -104,15 +178,12 @@ struct Time {
     used: Duration,
     /// Up to when that is counted.
     counted: Option<Instant>,
-    /// One was passed by.
-    stuck: bool,
 }
 
 impl Time {
     const ALL: Self = Self {
         used: Duration::ZERO,
         counted: None,
-        stuck: false,
     };
 
     /// A wait goes on that last looked at `since`.
@@ -122,19 +193,19 @@ impl Time {
         self.counted = Some(from.max(now));
     }
 
+    /// What is left of `limit`.
+    fn left_of(&self, limit: Duration) -> Duration {
+        limit.saturating_sub(self.used)
+    }
+
     fn unused(&self) -> Duration {
-        CALL_LIMIT.saturating_sub(self.used)
+        self.left_of(CALL_LIMIT)
     }
 
     /// What one wait may take: not all that is left, so that a port after a
     /// stuck one still has time to end.
     fn share(&self) -> Duration {
         self.unused() * 3 / 4
-    }
-
-    /// Whether to ask all at once instead of one after the other.
-    fn is_short(&self) -> bool {
-        self.stuck || self.share() < TOGETHER
     }
 }
 
@@ -248,7 +319,7 @@ impl Drop for Running {
 /// closes uses nothing of it. Below the 10 s after which `docker stop` kills.
 pub const CALL_LIMIT: Duration = Duration::from_secs(8);
 
-/// What those that are asked at once have at least.
+/// What all that [`at_exit_asks`] registered have at least.
 const TOGETHER: Duration = Duration::from_secs(1);
 
 /// What any other wait has, for a thread that only has to be told.
@@ -415,8 +486,8 @@ pub struct EndWait {
     itself: bool,
     /// What it may still take, but for the time its [`Closer`] closes.
     left: Option<Duration>,
-    /// Instead of that: when the time of all that were asked at once is over.
-    until: Option<Instant>,
+    /// What [`Slices::end`] says, for one that [`at_exit_asks`] registered.
+    end: Option<Duration>,
     /// Not passed by before, whatever is left.
     least: Instant,
     looked: Instant,
@@ -432,7 +503,7 @@ impl EndWait {
             closer: None,
             itself: false,
             left: None,
-            until: None,
+            end: None,
             least: deadline_after(now, LEAST),
             looked: now,
             say_at: deadline_after(now, SAY_AFTER),
@@ -448,24 +519,13 @@ impl EndWait {
         }
     }
 
-    /// With the time [`at_exit_asks`] gives what it asked with others, if it
-    /// did; what has begun to close is waited for past it.
-    pub fn until(self, until: Option<Instant>) -> Self {
-        let least = until.map_or(self.least, |_| self.looked);
-        Self {
-            until,
-            least,
-            ..self
-        }
-    }
-
     /// Passed by at the first look if `itself`: this thread is the one waited
     /// for. What its [`Closer`] closes on this thread is known without it.
     pub fn for_itself(self, itself: bool) -> Self {
         Self { itself, ..self }
     }
 
-    /// How long to wait before the next look; `None` to pass it by.
+    /// How long to wait before the next look; `None` once its time is over.
     fn rest(&mut self) -> Option<Duration> {
         let now = Instant::now();
         let since = std::mem::replace(&mut self.looked, now);
@@ -486,15 +546,9 @@ impl EndWait {
         if on_way_out {
             self.left.get_or_insert_with(|| exits.time.share());
         }
-        let left = self.left.map(|left| {
-            self.until
-                .map_or(left, |until| until.saturating_duration_since(now))
-                .max(self.least.saturating_duration_since(now))
-        });
+        let least = self.least.saturating_duration_since(now);
+        let left = self.left.map(|left| left.max(least));
         if itself || left == Some(Duration::ZERO) {
-            exits.time.stuck |= on_way_out && !itself;
-            drop(exits);
-            crate::stderr_println!("exit: {} has not ended, not waiting for it", self.what);
             return None;
         }
         // What it takes before the way out is not the others'.
@@ -502,21 +556,25 @@ impl EndWait {
             (true, Some(left)) => exits.time.unused().saturating_sub(left).max(TOGETHER),
             _ => CALL_LIMIT,
         };
+        let all = self.end.map(|end| exits.time.left_of(end));
         drop(exits);
         if now >= self.say_at {
             self.say_at = deadline_after(now, CALL_LIMIT);
             let closes = self.closer.as_ref().is_some_and(Closer::say);
             if let (false, Some(left)) = (closes, left) {
                 let what = &self.what;
-                let [left, others] = [left, others].map(|time| time.as_millis().div_ceil(1000));
-                if self.until.is_some() {
+                let seconds = |time: Duration| time.as_millis().div_ceil(1000);
+                if let Some(all) = all {
                     crate::stderr_println!(
-                        "exit: waiting for {what} and all other calls, {left} s at most"
+                        "exit: waiting for {what} and all other calls, {} s at most",
+                        seconds(all)
                     );
                 } else {
                     crate::stderr_println!(
-                        "exit: waiting for {what}, {left} s at most, \
-                         then {others} s at most for all other calls"
+                        "exit: waiting for {what}, {} s at most, \
+                         then {} s at most for all other calls",
+                        seconds(left),
+                        seconds(others)
                     );
                 }
             }
@@ -527,7 +585,28 @@ impl EndWait {
 
     /// Whether `done` came true; if not, what was waited for has been named.
     /// `done` may name it anew at each look.
-    pub fn wait(mut self, mut done: impl FnMut(&mut Arc<str>) -> bool) -> bool {
+    pub fn wait(mut self, done: impl FnMut(&mut Arc<str>) -> bool) -> bool {
+        let ended = self.ends(done);
+        if !ended {
+            self.pass_by();
+        }
+        ended
+    }
+
+    fn pass_by(&self) {
+        crate::stderr_println!("exit: {} has not ended, not waiting for it", self.what);
+    }
+
+    /// Whether `ended` comes true in `left` from now.
+    fn ends_in(&mut self, left: Duration, mut ended: impl FnMut() -> bool) -> bool {
+        self.left = Some(left);
+        self.looked = Instant::now();
+        self.least = self.looked;
+        self.ends(|_| ended())
+    }
+
+    /// Whether `done` comes true before its time is over.
+    fn ends(&mut self, mut done: impl FnMut(&mut Arc<str>) -> bool) -> bool {
         let mut pause = Duration::from_micros(20);
         loop {
             if done(&mut self.what) {
@@ -552,7 +631,10 @@ impl EndWait {
             crate::runtime::select! {
                 biased;
                 done = &mut done => return Some(done),
-                rest = rest => rest?,
+                rest = rest => if rest.is_none() {
+                    self.pass_by();
+                    return None;
+                },
             }
         }
     }
@@ -635,19 +717,19 @@ where
 }
 
 /// [`at_exit`] for what is asked to end and then ends on its own: `ask` asks,
-/// and what it returns waits, with [`EndWait::until`] what it is given. Once a
-/// call is stuck, or little time is left, all that are left are asked before the
-/// first is waited for, and the callbacks of [`at_exit`] between them run
-/// meanwhile.
-pub fn at_exit_asks<F, W>(name: impl Into<String>, ask: F)
+/// and returns the wait for it and what says whether it has ended. What comes
+/// after it runs once it has, or once its part of the time is over; it then goes
+/// on ending, and is waited for with all others like it after the last callback.
+pub fn at_exit_asks<A, E>(name: impl Into<String>, ask: A)
 where
-    F: FnOnce() -> W + Send + 'static,
-    W: FnOnce(Option<Instant>) + Send + 'static,
+    A: FnOnce() -> (EndWait, E) + Send + 'static,
+    E: FnMut() -> bool + 'static,
 {
-    register(
-        name.into(),
-        Func::Asks(Box::new(move || Box::new(ask()) as Wait)),
-    );
+    let ask = move || {
+        let (wait, ended) = ask();
+        (wait, Box::new(ended) as Ended)
+    };
+    register(name.into(), Func::Asks(Box::new(ask)));
 }
 
 fn register(name: String, func: Func) {
@@ -683,30 +765,23 @@ pub fn call_at_exits() {
         std::mem::take(&mut exits.registered)
     };
     let _running = Running;
-    let mut asked = Vec::new();
+    let to_ask = nodes.iter().filter(|n| matches!(n.func, Func::Asks(_)));
+    let to_ask = to_ask.count() as u32;
+    let mut slices = None;
     while let Some(ExitNode { name, func }) = nodes.pop() {
         tracing::debug!(target: "epics_libcom_rs::exit", %name, "atExit");
         let facility = format!("atExit {name}");
-        let ask = match func {
+        match func {
             Func::Runs(func) => {
                 run_isolated(&facility, func);
-                continue;
             }
-            Func::Asks(ask) => ask,
-        };
-        let (mut wait, mut until) = (None, None);
-        run_isolated(&facility, || wait = Some(ask()));
-        asked.extend(wait.map(|wait| (facility, wait)));
-        if exits().time.is_short() {
-            if nodes.iter().any(|node| matches!(node.func, Func::Asks(_))) {
-                continue;
-            }
-            let left = exits().time.unused().max(TOGETHER);
-            until = Some(deadline_after(Instant::now(), left));
+            Func::Asks(ask) => slices
+                .get_or_insert_with(|| Slices::of(to_ask, exits().time.used))
+                .ask(facility, ask),
         }
-        for (facility, wait) in asked.drain(..) {
-            run_isolated(&facility, || wait(until));
-        }
+    }
+    if let Some(slices) = slices {
+        slices.wait_for_the_rest();
     }
     let begun = exits().begun;
     drop(wait_while(|exits| exits.closes_elsewhere(begun)));
@@ -1016,87 +1091,120 @@ mod tests {
         save.left = Some(LEAST);
         assert!(!save.wait(|_| false));
         begin();
-        let exits = exits();
-        assert_eq!(exits.time.unused(), CALL_LIMIT);
-        assert!(!exits.time.is_short());
+        assert_eq!(exits().time.unused(), CALL_LIMIT);
     }
 
-    /// Registers what says when it is asked and ends `after` that; says so, and
-    /// is true, once it has been waited for until it ended.
-    fn ends_when_asked(name: &'static str, after: Duration, says: &Says) -> Arc<AtomicBool> {
-        let ended = Arc::new(AtomicBool::new(false));
-        let (end, says) = (ended.clone(), says.clone());
+    /// Registers what says when it is asked and when it is seen to have ended,
+    /// `after` that.
+    fn ends_when_asked(name: &'static str, after: Duration, says: &Says) {
+        let says = says.clone();
         at_exit_asks(name, move || {
-            says.lock().unwrap().push(name);
+            says.lock().unwrap().push(name.into());
             let returns_at = deadline_after(Instant::now(), after);
-            move |until| {
-                let wait = EndWait::new(name).until(until);
-                if wait.wait(|_| Instant::now() >= returns_at) {
-                    says.lock().unwrap().push("ended");
-                    end.store(true, Ordering::Relaxed);
+            let ended = move || {
+                let ended = Instant::now() >= returns_at;
+                if ended {
+                    says.lock().unwrap().push(format!("{name} ended"));
                 }
-            }
+                ended
+            };
+            (EndWait::new(name), ended)
         });
-        ended
     }
 
-    type Says = Arc<StdMutex<Vec<&'static str>>>;
+    type Says = Arc<StdMutex<Vec<String>>>;
 
-    /// The callbacks keep their order, also where all are asked at once.
+    /// Each of the stuck ones has its part and is waited for with the others at
+    /// the end, and the last still has the time it takes.
     #[test]
-    fn after_a_stuck_call_all_are_asked_before_the_first_is_waited_for() {
+    fn one_is_asked_when_the_one_before_has_ended_or_had_its_time() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
         let forever = 10 * CALL_LIMIT;
         let says = Says::default();
-        let first = ends_when_asked("first", SAY_AFTER, &says);
-        let stuck: Vec<_> = (0..40)
-            .map(|_| ends_when_asked("one more", forever, &says))
-            .collect();
-        let sink = says.clone();
-        // Another thread's callbacks leave these the time they have together.
-        at_exit_asks("others", || {
-            |_| {
-                let others = thread::spawn(|| {
-                    at_exit_asks("another's", || |_| {});
-                    call_at_exits();
-                });
-                others.join().unwrap();
-            }
+        ends_when_asked("first", Duration::ZERO, &says);
+        ends_when_asked("second", LEAST / 2, &says);
+        (0..40).for_each(|_| ends_when_asked("stuck", forever, &says));
+        // Another thread's callbacks leave these their time.
+        at_exit("others", || {
+            let others = thread::spawn(|| {
+                at_exit_asks("another's", || (EndWait::new("another's"), || true));
+                call_at_exits();
+            });
+            others.join().unwrap();
         });
-        at_exit("files", move || sink.lock().unwrap().push("files"));
-        ends_when_asked("stuck", forever, &says);
-        let last = ends_when_asked("last", LEAST, &says);
+        let sink = says.clone();
+        at_exit("files", move || sink.lock().unwrap().push("files".into()));
+        ends_when_asked("slow", CALL_LIMIT - 2 * SAY_AFTER, &says);
+        ends_when_asked("last", SAY_AFTER, &says);
         let begun = Instant::now();
         call_at_exits();
         let took = begun.elapsed();
 
-        assert!(last.load(Ordering::Relaxed) && first.load(Ordering::Relaxed));
-        assert!(stuck.iter().all(|ended| !ended.load(Ordering::Relaxed)));
-        let mut order = vec!["last", "ended", "stuck", "files"];
-        order.extend(["one more"; 40]);
-        order.extend(["first", "ended"]);
+        let mut order = vec!["last", "last ended", "slow", "files"];
+        order.extend(["stuck"; 40]);
+        order.extend(["second", "second ended", "first", "first ended"]);
+        order.push("slow ended");
         assert_eq!(*says.lock().unwrap(), order);
-        let all = CALL_LIMIT..CALL_LIMIT + TOGETHER;
+        let all = CALL_LIMIT..CALL_LIMIT + SAY_AFTER / 2;
         assert!(all.contains(&took), "{took:?}");
     }
 
-    /// None is passed by before, so the last still has its time.
     #[test]
-    fn once_slow_calls_have_used_the_time_the_rest_is_asked_at_once() {
+    fn a_slice_leaves_the_others_their_part() {
+        let ms = Duration::from_millis;
+        for ports in [1, 2, 42] {
+            for used in [ms(0), ms(6999), ms(7001), CALL_LIMIT, 2 * CALL_LIMIT] {
+                let mut slices = Slices::of(ports, used);
+                let all = slices.end(used) - used;
+                assert_eq!(all, (CALL_LIMIT.saturating_sub(used)).max(TOGETHER));
+
+                // All are stuck.
+                let mut left = all;
+                let stuck: Vec<_> = (0..ports)
+                    .map(|_| {
+                        let slice = slices.next(left);
+                        left = left.checked_sub(slice).expect("no more than is left");
+                        slice
+                    })
+                    .collect();
+                assert!(stuck[0] > all * 3 / 8, "{stuck:?}");
+                let least = all / (2 * ports);
+                assert!(stuck.iter().all(|slice| *slice >= least), "{stuck:?}");
+
+                // The last one alone is slow.
+                let mut slices = Slices::of(ports, used);
+                let last = (0..ports).map(|_| slices.next(all)).last().unwrap();
+                assert!(last > all * 3 / 4 && last <= all, "{last:?}");
+            }
+        }
+        // Of what a stuck one before left, however little.
+        let mut slices = Slices::of(42, Duration::ZERO);
+        assert!((0..42).all(|_| slices.next(Duration::from_micros(1)) > Duration::ZERO));
+    }
+
+    /// Whatever other waits take, also after the first of them has ended.
+    #[test]
+    fn all_that_are_asked_have_a_second_at_least() {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
         let says = Says::default();
-        ends_when_asked("first", LEAST, &says);
-        exits().time.used = CALL_LIMIT - LEAST;
-        ends_when_asked("last", LEAST, &says);
+        ends_when_asked("first", Duration::ZERO, &says);
+        ends_when_asked("stuck", 10 * CALL_LIMIT, &says);
+        at_exit("others", || exits().time.used = CALL_LIMIT + LEAST);
+        ends_when_asked("last", Duration::ZERO, &says);
+        let begun = Instant::now();
         call_at_exits();
-        assert_eq!(*says.lock().unwrap(), ["last", "first", "ended", "ended"]);
+        let took = begun.elapsed();
+        let order = ["last", "last ended", "stuck", "first", "first ended"];
+        assert_eq!(*says.lock().unwrap(), order);
+        let all = TOGETHER..2 * TOGETHER;
+        assert!(all.contains(&took), "{took:?}");
     }
 
-    /// A driver that shuts down while all are waited for joins its own thread.
+    /// A driver that joins its own thread as it shuts down.
     #[test]
     fn a_wait_inside_a_closing_has_its_own_time() {
         if own_process::rerun_with_env::<&str>(&[]) {
@@ -1110,7 +1218,7 @@ mod tests {
             let port = thread::spawn(move || {
                 let _closing = closing.begin();
                 begun.send(()).unwrap();
-                // not-a-wait: by then the time all have together is over
+                // not-a-wait: by then the time of all that are asked is over
                 thread::sleep(TOGETHER + 2 * LEAST);
                 let mut looks = 0;
                 let ends = EndWait::new("its thread").wait(|_| {
@@ -1120,7 +1228,7 @@ mod tests {
                 joined.send(ends).unwrap();
             });
             has_begun.recv().unwrap();
-            move |until| assert!(closer.end_wait().until(until).wait(|_| port.is_finished()))
+            (closer.end_wait(), move || port.is_finished())
         });
         exits().time.used = CALL_LIMIT;
         call_at_exits();

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Instant, SystemTime};
 
 use epics_libcom_rs::SharedArray;
-use epics_libcom_rs::runtime::exit::{Closer, Closing};
+use epics_libcom_rs::runtime::exit::{Closer, Closing, EndWait};
 use epics_libcom_rs::runtime::task::block_on_thread_loop;
 use tokio::sync::{mpsc, oneshot};
 
@@ -287,12 +287,9 @@ pub(crate) struct PortEnd {
 }
 
 impl PortEnd {
-    /// Wait for the driver to be `gone`, `until` then if that is given.
-    pub(crate) fn wait(&self, until: Option<Instant>, mut gone: impl FnMut() -> bool) {
-        (self.closer.end_wait())
-            .until(until)
-            .for_itself(current_actor() == Some(self.id))
-            .wait(|_| gone());
+    /// The wait of this thread for the driver to be gone.
+    pub(crate) fn wait(&self) -> EndWait {
+        (self.closer.end_wait()).for_itself(current_actor() == Some(self.id))
     }
 }
 

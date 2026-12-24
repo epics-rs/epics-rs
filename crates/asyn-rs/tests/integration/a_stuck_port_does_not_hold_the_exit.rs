@@ -14,13 +14,14 @@ use asyn_rs::user::AsynUser;
 use epics_libcom_rs::runtime::exit::{self, CALL_LIMIT};
 
 /// Its write returns `takes` after `returns` says so, its shutdown takes
-/// `closes_for`.
+/// `closes_for` and says goodbye over the port below, if it has one.
 struct Slow {
     base: PortDriverBase,
     returns: Mutex<mpsc::Receiver<()>>,
     takes: Duration,
     closes_for: Duration,
     called: mpsc::Sender<()>,
+    below: Option<PortHandle>,
 }
 
 impl PortDriver for Slow {
@@ -43,7 +44,11 @@ impl PortDriver for Slow {
     fn shutdown(&mut self) -> AsynResult<()> {
         // absence-window: the end must not come in it
         thread::sleep(self.closes_for);
+        let goodbye = (self.below.as_ref()).map(|below| below.write_int32_blocking(0, 0, 1));
         println!("{} is down", self.base.port_name);
+        if let Some(goodbye) = goodbye {
+            println!("goodbye: {goodbye:?}");
+        }
         Ok(())
     }
 }
@@ -59,6 +64,10 @@ struct Port {
 const SOON: Duration = Duration::from_millis(500);
 
 fn port(name: &str, takes: Duration, closes_for: Duration) -> Port {
+    port_over(None, name, takes, closes_for)
+}
+
+fn port_over(below: Option<&Port>, name: &str, takes: Duration, closes_for: Duration) -> Port {
     let flags = PortFlags {
         can_block: true,
         ..PortFlags::default()
@@ -74,6 +83,7 @@ fn port(name: &str, takes: Duration, closes_for: Duration) -> Port {
         takes,
         closes_for,
         called,
+        below: below.map(|below| below.handle.clone()),
     };
     let (port, _) = create_port_runtime_unclaimed(driver, RuntimeConfig::default()).unwrap();
     Port {
@@ -96,8 +106,8 @@ fn returns_at_the_exit(port: &Port) {
     exit::at_exit("just before", move || returns.send(()).unwrap());
 }
 
-/// After STUCK the others are asked at once: LATE, whose call returns only
-/// then, CLOSES, whose own shutdown is long, and IDLE.
+/// After STUCK come LATE, whose call returns only then, CLOSES, whose own
+/// shutdown is long, and IDLE.
 #[test]
 fn each_port_after_it_has_its_time() {
     let closes_for = CALL_LIMIT + Duration::from_secs(2);
@@ -123,7 +133,7 @@ fn each_port_after_it_has_its_time() {
         .collect();
     assert_eq!(
         down,
-        ["IDLE is down", "LATE is down", "CLOSES is down", "over"],
+        ["LATE is down", "CLOSES is down", "IDLE is down", "over"],
         "{stdout}{stderr}"
     );
     let left: Vec<_> = (stderr.lines())
@@ -141,10 +151,10 @@ fn each_port_after_it_has_its_time() {
     assert_eq!(
         waited,
         [
-            "exit: waiting for port 'STUCK', 5 s at most, \
-             then 2 s at most for all other calls",
+            "exit: waiting for port 'STUCK' and all other calls, 7 s at most",
             "exit: still waiting for port 'CLOSES' to close",
             "exit: still waiting for port 'CLOSES' to close",
+            "exit: waiting for port 'STUCK' and all other calls, 4 s at most",
         ],
         "{stderr}"
     );
@@ -174,11 +184,17 @@ fn eight_that_are_stuck_are_left_before_ten_seconds() {
     assert_eq!(left.collect::<Vec<_>>(), named.collect::<Vec<_>>());
 }
 
-/// Whether WORKS, made before them and so asked to end after them, is down once
-/// the process has ended: its write takes what one of an IOC does.
-fn works_after(slow: usize, takes: Option<Duration>) {
+/// WORKS, made over BELOW and before `slow` others, so asked to end after them
+/// and before BELOW, has said its goodbye once the process has ended. Its write
+/// takes `works_for`.
+fn the_goodbye_arrives(idle: usize, works_for: Duration, slow: usize, takes: Option<Duration>) {
     if own_process::is_child() {
-        let works = port("WORKS", SOON, Duration::ZERO);
+        let _idle: Vec<_> = (0..idle)
+            .map(|nr| port(&format!("IDLE{nr}"), Duration::ZERO, Duration::ZERO))
+            .collect();
+        let below = port("BELOW", Duration::ZERO, Duration::ZERO);
+        below.returns.send(()).unwrap();
+        let works = port_over(Some(&below), "WORKS", works_for, Duration::ZERO);
         returns_at_the_exit(&works);
         write(&works);
         let ports: Vec<_> = (0..slow)
@@ -206,16 +222,43 @@ fn works_after(slow: usize, takes: Option<Duration>) {
     let [stdout, stderr] =
         [output.stdout, output.stderr].map(|out| String::from_utf8_lossy(&out).into_owned());
     assert!(output.status.success(), "{stdout}{stderr}");
-    assert!(stdout.contains("WORKS is down"), "{stdout}{stderr}");
+    let said: Vec<_> = (stdout.lines())
+        .filter(|l| {
+            ["goodbye", "WORKS", "BELOW"]
+                .iter()
+                .any(|s| l.starts_with(s))
+        })
+        .collect();
+    assert_eq!(
+        said,
+        ["WORKS is down", "goodbye: Ok(())", "BELOW is down"],
+        "{stdout}{stderr}"
+    );
 }
 
 #[test]
 fn a_port_that_works_ends_after_three_that_are_stuck() {
-    works_after(3, None);
+    the_goodbye_arrives(0, Duration::from_millis(100), 3, None);
 }
 
 /// No call is stuck, but together they take longer than the exit waits.
 #[test]
 fn a_port_that_works_ends_after_six_that_are_slow() {
-    works_after(6, Some(Duration::from_secs(3)));
+    the_goodbye_arrives(
+        0,
+        Duration::from_millis(100),
+        6,
+        Some(Duration::from_secs(3)),
+    );
+}
+
+#[test]
+fn a_port_that_works_ends_after_forty_that_are_stuck() {
+    the_goodbye_arrives(0, Duration::from_millis(20), 40, None);
+}
+
+/// None is stuck: how many are to end after it does not cut its call.
+#[test]
+fn a_slow_call_of_one_port_of_many_ends_before_the_port_below() {
+    the_goodbye_arrives(40, Duration::from_secs(1), 0, None);
 }

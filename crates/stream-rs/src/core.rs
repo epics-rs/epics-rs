@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use epics_libcom_rs::cfmt::CFloat;
-use parking_lot::{Condvar, Mutex, ReentrantMutex, ReentrantMutexGuard};
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 use crate::buffer::StreamBuffer;
 use crate::bus::{self, BusInterface, ClientBus, ReadInput, Released, StreamIoStatus};
@@ -193,6 +193,10 @@ pub trait StreamCoreHooks: Send + Sized + 'static {
     /// The rest of a matchValue that ended in [`ValueMatch::Put`], given the
     /// put's `status` ([`Entry::LinkPut`]): whether the value matched.
     fn link_put_done(&self, core: &StreamCore<Self>, put: Self::LinkPut, status: i32) -> bool;
+    /// `entry` came while the run is suspended at a put: to run after its
+    /// [`Entry::LinkPut`], each once and in order, holding what an entry
+    /// holds. The core is locked.
+    fn put_off(&self, entry: bus::DriverCallback);
     /// `execute`: start the `exec` command in `core.output_line`. The
     /// default is C's: not supported.
     fn execute(&self, core: &StreamCore<Self>) -> bool {
@@ -268,14 +272,10 @@ pub enum Entry<'a> {
 pub struct RunId(Option<NonZeroU64>);
 
 /// The run the entries made now belong to, which the core sets under its
-/// lock and an entry reads outside it, and the suspensions it ended, which
-/// an entry waits on outside it.
+/// lock and an entry reads outside it.
 #[derive(Default)]
 struct RunOwner {
     run: AtomicU64,
-    /// [`RunState::Suspended`]s ended so far.
-    resumes: Mutex<u64>,
-    resumed: Condvar,
 }
 
 impl RunOwner {
@@ -292,39 +292,7 @@ impl RunOwner {
     fn has_ended(&self, run: RunId) -> bool {
         run.0.is_some() && run != self.now()
     }
-
-    /// The suspension in progress, read under the core's lock.
-    fn suspension(&self) -> Resume {
-        Resume(*self.resumes.lock())
-    }
-
-    fn end_suspension(&self) {
-        *self.resumes.lock() += 1;
-        self.resumed.notify_all();
-    }
-
-    /// Until `suspension` has ended.
-    fn wait(&self, suspension: Resume) {
-        let mut resumes = self.resumes.lock();
-        while *resumes == suspension.0 {
-            self.resumed.wait(&mut resumes);
-        }
-    }
 }
-
-/// [`StreamCoreLock::dispatch`]'s answer.
-#[must_use]
-pub enum Dispatch {
-    /// The entry ran, or was dropped: what the bus is answered.
-    Done(isize),
-    /// The run is suspended at a put ([`ValueMatch::Put`]), which C makes
-    /// holding the core: the entry goes in once that is over, the gate
-    /// holding nothing until then.
-    Wait(Resume),
-}
-
-/// The suspension a [`Dispatch::Wait`] waits out.
-pub struct Resume(u64);
 
 /// Where the run stands between entries.
 enum RunState<P> {
@@ -389,7 +357,7 @@ enum Matching<P> {
 /// the record layer takes what it must hold before the core (StreamEpics
 /// takes the record), then calls [`StreamCoreLock::dispatch`].
 pub type EntryGate<H> =
-    Box<dyn Fn(&StreamCoreLock<H>, RunId, Entry<'_>) -> Dispatch + Send + Sync + 'static>;
+    Box<dyn Fn(&StreamCoreLock<H>, RunId, Entry<'_>) -> isize + Send + Sync + 'static>;
 
 /// How a bus driver's callback reaches the core. Its thread may hold the
 /// port, which the holder of the record or the core may be waiting for, so
@@ -449,24 +417,11 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     }
 
     fn enter_as(&self, run: RunId, entry: Entry<'_>) -> isize {
-        if self.core.is_owned_by_current_thread() {
+        match &self.gate {
             // A bus answering inside a request, on the requesting thread,
-            // is behind the gate already; that thread has no suspension
-            // to wait out but its own, which no entry of its can end.
-            return match self.dispatch(run, entry) {
-                Dispatch::Done(r) => r,
-                Dispatch::Wait(_) => 0,
-            };
-        }
-        loop {
-            let dispatched = match &self.gate {
-                Some(gate) => gate(self, run, entry),
-                None => self.dispatch(run, entry),
-            };
-            match dispatched {
-                Dispatch::Done(r) => return r,
-                Dispatch::Wait(suspension) => self.owner.wait(suspension),
-            }
+            // is behind the gate already.
+            Some(gate) if !self.core.is_owned_by_current_thread() => gate(self, run, entry),
+            _ => self.dispatch(run, entry),
         }
     }
 
@@ -476,21 +431,24 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     /// as they are only shared through it. The gate can wait out the end of
     /// `run` and the start of the next, which C's window
     /// (AsynDriverInterface.cc:930 to StreamCore.cc:961) is too short for.
-    pub fn dispatch(&self, run: RunId, entry: Entry<'_>) -> Dispatch {
+    ///
+    /// C makes the put of [`ValueMatch::Put`] holding the core. No thread
+    /// may wait here for a run suspended at one, as the put may need it.
+    pub fn dispatch(&self, run: RunId, entry: Entry<'_>) -> isize {
         let core = self.lock();
         // the bus's timer runs whatever became of the run, as C's does; the
         // callbacks it makes are tested as they come in
         let bus_timer = matches!(entry, Entry::BusTimer(_));
         if !bus_timer && (core.has(ABORTED) || self.owner.has_ended(run)) {
-            return Dispatch::Done(0);
+            return 0;
         }
         match entry {
             Entry::LinkPut(status) => core.link_put_callback(status),
             // only its put's status takes a suspended run on
-            _ if core.suspended() => return Dispatch::Wait(self.owner.suspension()),
+            _ if core.suspended() => core.hooks.put_off(self.put_off(run, entry)),
             Entry::Lock(status) => core.lock_callback(status),
             Entry::Write(status) => core.write_callback(status),
-            Entry::Read(status, input) => return Dispatch::Done(core.read_callback(status, input)),
+            Entry::Read(status, input) => return core.read_callback(status, input),
             Entry::Event(status) => core.event_callback(status),
             Entry::Connect(status) => core.connect_callback(status),
             Entry::Disconnect(status) => core.disconnect_callback(status),
@@ -498,7 +456,40 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
             Entry::Exec(status) => core.exec_callback(status),
             Entry::BusTimer(expire) => expire.run(),
         }
-        Dispatch::Done(0)
+        0
+    }
+
+    /// `entry` of `run` for [`StreamCoreHooks::put_off`]. The bus has its
+    /// answer by then, 0: the `in` after the put asks it to read.
+    fn put_off(&self, run: RunId, entry: Entry<'_>) -> bus::DriverCallback {
+        let me = self.me.clone();
+        let enter = move |entry: Entry<'_>| {
+            if let Some(me) = me.upgrade() {
+                me.dispatch(run, entry);
+            }
+        };
+        let entry: Entry<'static> = match entry {
+            Entry::Read(status, input) => {
+                let input = input.to_owned();
+                return bus::DriverCallback::input(move || {
+                    enter(Entry::Read(status, input.as_input()));
+                    false
+                });
+            }
+            Entry::BusTimer(expire) => {
+                let expire = expire.clone();
+                return bus::DriverCallback::event(move || enter(Entry::BusTimer(&expire)));
+            }
+            Entry::Lock(status) => Entry::Lock(status),
+            Entry::Write(status) => Entry::Write(status),
+            Entry::Event(status) => Entry::Event(status),
+            Entry::Connect(status) => Entry::Connect(status),
+            Entry::Disconnect(status) => Entry::Disconnect(status),
+            Entry::Timer => Entry::Timer,
+            Entry::Exec(status) => Entry::Exec(status),
+            Entry::LinkPut(status) => Entry::LinkPut(status),
+        };
+        bus::DriverCallback::event(move || enter(entry))
     }
 
     /// What takes the place of lost input: a read that failed where it is
@@ -521,15 +512,11 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         })
     }
 
-    /// One step of a bus driver's callback on the core, put off by a
-    /// suspended one as [`Self::dispatch`] does an entry: `Done(1)` with
-    /// another left.
-    pub(crate) fn dispatch_driver(&self, driver: &mut bus::DriverCallback) -> Dispatch {
+    /// One step of a bus driver's callback on the core, whether another is
+    /// left; `None`, and none run, with the run suspended.
+    pub(crate) fn dispatch_driver(&self, driver: &mut bus::DriverCallback) -> Option<bool> {
         let core = self.lock();
-        if core.suspended() {
-            return Dispatch::Wait(self.owner.suspension());
-        }
-        Dispatch::Done(driver.run().into())
+        (!core.suspended()).then(|| driver.run())
     }
 
     /// `MutexLock lock(this)`
@@ -1329,7 +1316,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let RunState::Suspended(suspension) = self.run_state.replace(RunState::Running) else {
             return None;
         };
-        self.owner.end_suspension();
         Some(suspension)
     }
 

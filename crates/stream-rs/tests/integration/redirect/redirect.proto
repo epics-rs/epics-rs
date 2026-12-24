@@ -39,6 +39,7 @@ put_link { out "H7"; in "%(lk.OUT)s"; }
 put_link_mm { out "H8"; in "%(lk.OUT)s"; @mismatch { out "MM"; } }
 put_link_on { out "H9"; in "%(lk.OUT)s %(t.VAL)d"; out "after"; }
 put_links { out "HB"; in "%(lk.OUT)s %(lk2.OUT)s"; out "after"; }
+put_link_two { out "HC"; wait 1; in "%(lk.OUT)s"; in "%(t.VAL)d"; in "%(u.VAL)d"; }
 intr_link { in "%(lk.OUT)s"; out "after"; }
 # names tb, whose lock set joins its record's
 names_tb { out "%(tb.VAL)d"; }

@@ -68,8 +68,8 @@ use parking_lot::{Condvar, Mutex};
 use crate::StreamBuffer;
 use crate::bus::{DriverCallback, DriverCallbackKind, Released};
 use crate::core::{
-    ABORTED, ACCEPT_INPUT, Dispatch, DriverGate, Entry, INIT_RUN, Parsed, ProtocolResult, RunId,
-    SCAN_TRIED, StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
+    ABORTED, ACCEPT_INPUT, DriverGate, Entry, INIT_RUN, Parsed, ProtocolResult, RunId, SCAN_TRIED,
+    StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
 };
 use crate::error::{STREAM_ERROR, stream_debug_print, stream_error};
 use crate::format::{
@@ -537,14 +537,15 @@ struct Shared {
     inbox_callback: Arc<CallbackCell<InboxCallback>>,
 }
 
-/// The bus driver's callbacks, for the record's next hold to run. Each has
+/// The bus driver's callbacks, for the record's next hold to run, and the
+/// entries a suspended run puts off ([`StreamCoreHooks::put_off`]). Each has
 /// its effect in the order they came in, and before any protocol the record
 /// starts after them ([`Shared::start_protocol`]).
 #[derive(Default)]
 struct Inbox {
     /// While it holds any, a landing is owed and the
-    /// [`Shared::inbox_callback`] requested, or the first waits out a
-    /// suspension, whose [`Entry::LinkPut`] runs the rest.
+    /// [`Shared::inbox_callback`] requested, or they are behind a
+    /// suspension, whose [`Entry::LinkPut`] runs them.
     waiting: VecDeque<DriverCallback>,
     /// One is running: those waiting come after it.
     running: bool,
@@ -671,10 +672,10 @@ impl Shared {
                 return;
             };
             match lock.dispatch_driver(&mut callback) {
-                Dispatch::Done(0) => left -= 1,
+                Some(false) => left -= 1,
                 unfinished => {
                     self.inbox.lock().waiting.push_front(callback);
-                    if let Dispatch::Wait(_) = unfinished {
+                    if unfinished.is_none() {
                         return;
                     }
                 }
@@ -788,20 +789,20 @@ impl Shared {
     }
 
     /// The gate: the record, then the core.
-    fn enter(&self, lock: &StreamCoreLock<StreamHooks>, run: RunId, entry: Entry<'_>) -> Dispatch {
+    fn enter(&self, lock: &StreamCoreLock<StreamHooks>, run: RunId, entry: Entry<'_>) -> isize {
         let Some(db) = self.db.get() else {
             return lock.dispatch(run, entry);
         };
         self.with_held(db, |held| {
             self.slot.lend(held, || {
-                let dispatched = lock.dispatch(run, entry);
+                let answer = lock.dispatch(run, entry);
                 if let Entry::LinkPut(_) = entry {
                     self.run_inbox(lock);
                 }
-                dispatched
+                answer
             })
         })
-        .unwrap_or(Dispatch::Done(0))
+        .unwrap_or(0)
     }
 
     /// Every process callback requested up to `request` has run.
@@ -1833,6 +1834,10 @@ impl StreamCoreHooks for StreamHooks {
 
     fn link_put_done(&self, core: &StreamCore<Self>, put: PutShown, status: i32) -> bool {
         self.put_done(core, &put, status)
+    }
+
+    fn put_off(&self, entry: DriverCallback) {
+        self.shared.keep(entry);
     }
 
     fn get_field_address(&self, _core: &StreamCore<Self>, fieldname: &[u8]) -> Option<DbAddr> {

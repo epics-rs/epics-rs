@@ -25,6 +25,7 @@ use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags, QueuePriority};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::{CellBody, OctetReadOp, PortCalls, RequestCell, RequestOp, Unrun};
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::background::callback_executor::set_parallel_threads;
 use epics_base_rs::runtime::task::{
     CallbackPriority, background_arm, sleep, spawn_background, test_block_on,
 };
@@ -45,7 +46,7 @@ pub(super) const PORT: &str = "DEV";
 /// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
 /// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
 /// back as asynOctetBase's do from there on, the first after `go`; the piece
-/// `TIMEOUT` is a read's timeout.
+/// `TIMEOUT` is a read's timeout, `GONE` one that finds the device gone.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -97,9 +98,14 @@ impl PortDriver for Dev {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
-            if piece == b"TIMEOUT" {
+            let status = match piece.as_slice() {
+                b"TIMEOUT" => AsynStatus::Timeout,
+                b"GONE" => AsynStatus::Disconnected,
+                _ => AsynStatus::Success,
+            };
+            if status != AsynStatus::Success {
                 return OctetReadResult::failed(AsynError::Status {
-                    status: AsynStatus::Timeout,
+                    status,
                     message: "no input".into(),
                 });
             }
@@ -679,7 +685,7 @@ fn input_during_a_link_put() {
         return;
     }
     test_block_on(async {
-        let records = format!("{RECORDS}record(ao, \"T\") {{ }}\nrecord(ao, \"TO\") {{ }}\n");
+        let records = format!("{RECORDS}{LINK}");
         let protocol = "Terminator = LF; p { in \"%(T.FLNK)s\"; in \"%s\"; }";
         let ioc = ioc(protocol, &records, false, |_| {}).await;
         let both = |port: &PortHandle| {
@@ -690,6 +696,174 @@ fn input_during_a_link_put() {
         ioc.until("REC", "HELLO").await;
         assert_eq!(ioc.get("T.FLNK"), "TO");
         ioc.until("N", "1").await;
+    });
+}
+
+/// `T`, whose link field an input goes to.
+const LINK: &str = "record(ao, \"T\") { }\nrecord(ao, \"TO\") { }\n";
+
+/// Every thread of the `Low` band is taken from here on, or has too much to do.
+fn low_band_taken() {
+    background_arm();
+    wait_until("the band's threads taken", || {
+        let (ran, runs) = channel();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            let _ = ran.send(());
+        }));
+        // absence-window: a thread that is free runs it at once
+        runs.recv_timeout(Duration::from_millis(200)).is_err()
+    });
+}
+
+/// [`input_during_a_link_put`], the poll timers of `records` expired before
+/// the input: their expiries, always on the `Low` band, wait for the record.
+fn a_link_put_behind_expiries(records: &[&str], prio: &str) {
+    set_parallel_threads(records.len(), Some(CallbackPriority::Low));
+    test_block_on(async {
+        let mut db = format!("{LINK}record(calc, \"N\") {{ field(CALC, \"VAL+1\") }}\n");
+        for name in records {
+            db += &format!(
+                r#"record(stringin, "{name}") {{ field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
+    field(SCAN, "I/O Intr") field(PRIO, "{prio}") field(FLNK, "N") }}
+"#
+            );
+        }
+        let protocol = "Terminator = LF; PollPeriod = 20; p { in \"%(T.FLNK)s\"; in \"%s\"; }";
+        let ioc = ioc(protocol, &db, true, |_| {}).await;
+        ioc.while_held(records[0], || {
+            low_band_taken();
+            ioc.driver(|port| {
+                port.interrupts().notify(octet("TO\n"));
+                port.interrupts().notify(octet("HELLO\n"));
+            });
+        });
+        for name in records {
+            ioc.until(name, "HELLO").await;
+        }
+        assert_eq!(ioc.get("T.FLNK"), "TO");
+        ioc.until("N", &records.len().to_string()).await;
+    });
+}
+
+#[test]
+fn a_link_put_behind_an_expiry_on_its_band() {
+    if !crate::common::ran_in_own_process() {
+        a_link_put_behind_expiries(&["REC"], "LOW");
+    }
+}
+
+#[test]
+fn a_link_put_on_the_medium_band_behind_an_expiry() {
+    if !crate::common::ran_in_own_process() {
+        a_link_put_behind_expiries(&["REC"], "MEDIUM");
+    }
+}
+
+#[test]
+fn a_link_put_on_the_high_band_behind_an_expiry() {
+    if !crate::common::ran_in_own_process() {
+        a_link_put_behind_expiries(&["REC"], "HIGH");
+    }
+}
+
+#[test]
+fn link_puts_behind_an_expiry_on_each_thread_of_their_band() {
+    if !crate::common::ran_in_own_process() {
+        a_link_put_behind_expiries(&["REC", "REC2"], "LOW");
+    }
+}
+
+/// `REC`'s run suspended at its put to `T.FLNK`, whose callback thread is busy
+/// until the sender given back is used.
+fn suspended_at_a_link_put(ioc: &Ioc) -> Sender<()> {
+    let (go, wait) = channel::<()>();
+    let (busy, is_busy) = channel();
+    background_arm();
+    drop(spawn_background(CallbackPriority::Low, async move {
+        let _ = busy.send(());
+        let _ = wait.recv();
+    }));
+    is_busy.recv_timeout(FACT_BUDGET).unwrap();
+    ioc.driver(|port| port.interrupts().notify(octet("TO\n")));
+    go
+}
+
+/// The port's thread does not wait for the put to tell of a lost device, and
+/// the run ends for it once the put is made.
+#[test]
+fn a_device_lost_during_a_link_put() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!("{NUMBER}{LINK}");
+        let (ioc, lost) = hearing_with(&records, "in \"%(T.FLNK)s\"; in \"%d\";", b"PGONE").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let put = suspended_at_a_link_put(&ioc);
+        lost.send(()).unwrap();
+        ioc.driver(Ioc::port_idle);
+        assert_eq!((ioc.get("T.FLNK"), ioc.get("N")), ("".into(), "1".into()));
+        put.send(()).unwrap();
+        ioc.until("N", "2").await;
+        assert_eq!(
+            (ioc.get("T.FLNK"), ioc.get("REC.SEVR")),
+            ("TO".into(), INVALID.into())
+        );
+    });
+}
+
+/// A reconnect during the put, behind the timeout of a read the input came
+/// before, starts `@init` once the run is over.
+#[test]
+fn a_timeout_and_a_reconnect_during_a_link_put() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!("{NUMBER}{LINK}");
+        let commands = "@init { out \"I\"; } in \"%(T.FLNK)s\";";
+        let (ioc, timeout) = hearing_with(&records, commands, b"PTIMEOUT").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let put = suspended_at_a_link_put(&ioc);
+        timeout.send(()).unwrap();
+        ioc.driver(reconnect);
+        assert_eq!((ioc.get("T.FLNK"), ioc.get("N")), ("".into(), "1".into()));
+        put.send(()).unwrap();
+        ioc.until("N", "2").await;
+        assert_eq!(
+            (ioc.get("T.FLNK"), ioc.get("REC.SEVR")),
+            ("TO".into(), NO_ALARM.into())
+        );
+        wait_until("@init", || {
+            *ioc.writes.lock().unwrap() == [b"I\n".to_vec(), b"PTIMEOUT".to_vec(), b"I\n".to_vec()]
+        });
+    });
+}
+
+/// A run that takes the place of a suspended one is not taken on by its put.
+#[test]
+fn a_restart_during_a_link_put() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!("{RECORDS}{LINK}");
+        let protocol = "Terminator = LF; p { in \"%(T.FLNK)s\"; in \"%s\"; }";
+        let ioc = ioc(protocol, &records, true, |_| {}).await;
+        let put = suspended_at_a_link_put(&ioc);
+        ioc.db_put("REC", "SCAN", "Passive");
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        put.send(()).unwrap();
+        wait_until("the put", || ioc.get("T.FLNK") == "TO");
+        // the end of the first run processes the record, as in C
+        ioc.until("N", "1").await;
+        ioc.driver(|port| port.interrupts().notify(octet("REC\n")));
+        wait_until("the new run's put", || ioc.get("T.FLNK") == "REC");
+        assert_eq!((ioc.get("REC"), ioc.get("N")), ("".into(), "1".into()));
+        ioc.driver(|port| port.interrupts().notify(octet("HELLO\n")));
+        ioc.until("REC", "HELLO").await;
     });
 }
 
@@ -1103,11 +1277,15 @@ fn many_lines_that_do_not_match() {
 /// port. The port has `pieces`, and the test ends its next read with what it
 /// is given.
 async fn hearing(commands: &str, pieces: &[u8]) -> (Ioc, Sender<()>) {
+    hearing_with(NUMBER, commands, pieces).await
+}
+
+async fn hearing_with(records: &str, commands: &str, pieces: &[u8]) -> (Ioc, Sender<()>) {
     let protocol = format!(
         "Terminator = LF; LockTimeout = 100000; ReplyTimeout = 100000; ReadTimeout = 100000;
         p {{ {commands} }}"
     );
-    let ioc = ioc(&protocol, NUMBER, true, |_| {}).await;
+    let ioc = ioc(&protocol, records, true, |_| {}).await;
     ioc.put("REC", "SCAN", "Passive");
     // the end of the I/O Intr run processes it once more, as in C
     ioc.until("N", "1").await;

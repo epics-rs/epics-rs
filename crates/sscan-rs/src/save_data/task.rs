@@ -11,7 +11,6 @@
 //! in-process channel, as C's `dbServiceIOInit` gives saveData's
 //! `ca_context_create`; any other goes to the network.
 
-use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
@@ -1764,7 +1763,12 @@ impl Task {
                 self.ahead.push_front(msg);
                 self.work_out(0, d);
             }
-            Msg::Steps(d, steps) => _ = self.tell(d, steps),
+            Msg::Steps(d, []) if d.val == 1 => self.hand_shake_done(d.scan),
+            Msg::Steps(_, []) => {}
+            Msg::Steps(d, _) => {
+                self.ahead.push_front(msg);
+                self.take_step(d.scan);
+            }
             Msg::Npts { scan, val } => {
                 debug!(2, "saveDataTask: MSG_SCAN_NPTS, val={val}\n");
                 self.scans[scan].next_npts = i64::from(val);
@@ -1899,85 +1903,111 @@ impl Task {
         }
     }
 
-    /// Take the starts and ends that `d` told of, unless a record is lost again:
-    /// `false`, with those left first in the queue. What a break hid of the
-    /// scans around `d`'s and inside it may be later in there.
-    fn tell(&mut self, d: Data, mut steps: &'static [i16]) -> bool {
-        if self.is_old(&d) {
-            return true;
-        }
-        if d.val == 1 && steps.is_empty() {
-            self.hand_shake_done(d.scan);
-        }
-        while let [step, ..] = steps {
-            let goes = match step {
-                0 => self.refresh(d.scan) && self.start_around(d.scan),
-                _ => self.tell_inside(d.scan),
-            };
-            if !goes {
-                self.ahead.push_front(Msg::Steps(d, steps));
-                return false;
+    /// The place in the queue of the steps `scan` has yet to take.
+    fn steps_of(&self, scan: usize) -> Option<(usize, Data, &'static [i16])> {
+        let left = |(at, msg): (usize, &Msg)| match *msg {
+            Msg::Steps(d, steps @ [_, ..]) if d.scan == scan && !self.is_old(&d) => {
+                Some((at, d, steps))
             }
-            steps = self.step(&d, steps);
-        }
-        true
-    }
-
-    /// Take the starts of the scans around `scan` that a break hid.
-    fn start_around(&mut self, scan: usize) -> bool {
-        let hidden = |msg: &Msg| match msg {
-            Msg::Steps(d, steps @ [0, ..]) => Some((*d, *steps)),
             _ => None,
         };
-        let mut starts: Vec<_> = self.ahead.iter().filter_map(hidden).collect();
-        starts.retain(|(d, _)| !self.is_old(d));
-        if !starts.iter().all(|(d, _)| self.refresh(d.scan)) {
-            return false;
-        }
-        starts.retain(|(d, _)| mda::chain(&self.scans, d.scan)[1..].contains(&scan));
-        starts.sort_by_key(|(d, _)| Reverse(mda::chain(&self.scans, d.scan).len()));
-        for (d, steps) in starts {
-            let rest = self.step(&d, steps);
-            for msg in &mut self.ahead {
-                match msg {
-                    Msg::Steps(o, steps) if o.scan == d.scan => *steps = rest,
-                    _ => {}
-                }
-            }
-        }
-        true
+        self.ahead.iter().enumerate().find_map(left)
     }
 
-    /// Take what a break hid of the scans inside `scan`.
-    fn tell_inside(&mut self, scan: usize) -> bool {
-        for inner in mda::chain(&self.scans, scan).split_off(1) {
-            let hidden = |msg: &Msg| matches!(msg, Msg::Steps(d, _) if d.scan == inner);
-            while let Some(at) = self.ahead.iter().position(hidden) {
-                if let Some(Msg::Steps(d, steps)) = self.ahead.remove(at)
-                    && !self.tell(d, steps)
-                {
-                    return false;
+    /// Take the next step of `scan`, or the one of another that has to come
+    /// before it. Nothing when a record is lost again.
+    fn take_step(&mut self, scan: usize) {
+        let mut path = vec![scan];
+        let mut next = scan;
+        while let Some(before) = self.before(next) {
+            match before {
+                Some(other) if !path.contains(&other) => {
+                    path.push(other);
+                    next = other;
                 }
+                _ => return self.step(next),
             }
         }
-        true
     }
 
-    /// Take the first of `steps`; the others.
-    fn step(&mut self, d: &Data, steps: &'static [i16]) -> &'static [i16] {
+    /// The scan with a step to take before the next one of `scan`. Before a
+    /// start, one around it that starts, or that ends before this run; before
+    /// an end, the one inside with an end, or with a run in this one. `None`
+    /// when a record is lost before it tells.
+    fn before(&mut self, scan: usize) -> Option<Option<usize>> {
+        let first = |t: &Self, s| t.steps_of(s).map(|(_, _, steps)| steps[0]);
+        let ends = first(self, scan)? == 1;
+        let mut others: Vec<_> = (0..self.scans.len())
+            .filter_map(|s| Some((s, first(self, s)?)))
+            .collect();
+        if ends {
+            others.retain(|&(s, _)| self.scans[s].next_outer == Some(scan));
+            for (inner, step) in others {
+                if step == 1 || self.in_this_run(scan, inner)? {
+                    return Some(Some(inner));
+                }
+            }
+            return Some(None);
+        }
+        for &(s, _) in others.iter().filter(|(_, step)| *step == 0) {
+            if !self.refresh(s) {
+                return None;
+            }
+        }
+        for (outer, step) in others.into_iter().filter(|(s, _)| *s != scan) {
+            // one that ends may have got its link in the break
+            let around = self.scans[scan].next_outer == Some(outer)
+                || self.chans[outer].stale
+                || self.scans[outer].nxt == Some(scan);
+            if around && (step == 0 || !self.in_this_run(outer, scan)?) {
+                return Some(Some(outer));
+            }
+        }
+        Some(None)
+    }
+
+    /// Whether the next run of `inner` is in the one that `outer` ends next. It
+    /// is not if it is still to end, as `outer` waits for that, nor if that
+    /// run's points, which `.BCPT` tells, have had theirs. `None` when the
+    /// record is lost before it tells.
+    fn in_this_run(&self, outer: usize, inner: usize) -> Option<bool> {
+        let ends = self.ahead.iter().any(|msg| match msg {
+            Msg::Data(d) => d.scan == inner && d.val == 1 && !self.is_old(d),
+            Msg::Steps(d, steps) => d.scan == inner && steps.contains(&1) && !self.is_old(d),
+            _ => false,
+        });
+        if !ends {
+            return Some(false);
+        }
+        let c = &self.chans[outer];
+        match (0..8).find_map(|_| fetch_bcpt(&self.ca, c)) {
+            Some(points) => Some(self.scans[outer].inner_runs < points),
+            None => (!c.unsettled.load(Ordering::Relaxed)).then_some(false),
+        }
+    }
+
+    /// Take the first step `scan` has left.
+    fn step(&mut self, scan: usize) {
+        let Some((at, d, steps)) = self.steps_of(scan) else {
+            return;
+        };
         let (&step, rest) = steps.split_first().expect("a step is left");
+        if rest.is_empty() {
+            self.ahead.remove(at);
+        } else {
+            self.ahead[at] = Msg::Steps(d, rest);
+        }
         // `d` has the stamp of its last run only
-        self.chans[d.scan].run = if rest.contains(&0) {
+        self.chans[scan].run = if rest.contains(&0) {
             WallTime::UNIX_EPOCH
         } else {
             d.stamp
         };
-        self.data_monitor(d.scan, step);
-        self.proc_scan_data(d.scan, d.stamp, step);
+        self.data_monitor(scan, step);
+        self.proc_scan_data(scan, d.stamp, step);
         if step == 1 {
-            self.hand_shake_done(d.scan);
+            self.hand_shake_done(scan);
         }
-        rest
     }
 
     /// Give a start of `scan` the settings its record and those inside it hold
@@ -3525,7 +3555,8 @@ mod tests {
                  record(waveform, \"P\") { field(FTVL, \"DOUBLE\") field(NELM, \"2\") }\n\
                  record(ai, \"PV\") { field(DESC, \"new\") field(EGU, \"mm\") }\n\
                  record(ao, \"D0\") {}\nrecord(ao, \"D1\") {}\nrecord(ao, \"D2\") {}\n\
-                 record(ao, \"H0\") {}\nrecord(ao, \"H1\") {}\nrecord(ao, \"H2\") {}\n",
+                 record(ao, \"H0\") {}\nrecord(ao, \"H1\") {}\nrecord(ao, \"H2\") {}\n\
+                 record(ao, \"B0\") {}\nrecord(ao, \"B1\") {}\nrecord(ao, \"B2\") {}\n",
                 &std::collections::HashMap::new(),
             )
             .unwrap()
@@ -3959,12 +3990,11 @@ mod tests {
                 }
                 away = true;
             }
-            // a start waits for the answer to the end before it, and what is
-            // inside for the start
+            // an end waits for the answer to the one before it, a start for none
             let waits = |t: &Task, s: usize| get(t, &t.chans[s].hand_shake).0 != 0;
             let goes_on = |t: &Task| {
                 let step = steps.get(k);
-                step.filter(|&&(s, val)| !(0..s + val as usize).any(|s| waits(t, s)))
+                step.filter(|&&(s, val)| val == 0 || !waits(t, s))
             };
             let returns = away && (k == from + hidden || goes_on(t).is_none());
             if returns {
@@ -3998,6 +4028,10 @@ mod tests {
                 times.push(epics_time_to_strftime(STAMP_FORMAT, stamps[s]));
             } else {
                 t.scans[s].det[0].dxda = Some(vec![k as f32; 2]);
+                let run = steps[..k].iter().rev().take_while(|&&step| step != (s, 0));
+                let points = run.filter(|&&step| step == (s + 1, 1)).count() as i16;
+                let innermost = s + 1 == t.scans.len();
+                set(t, &t.chans[s].bcpt, if innermost { 2 } else { points });
                 set(t, &t.chans[s].hand_shake, 1);
             }
             if !away || !lost.contains(&s) {
@@ -4049,8 +4083,9 @@ mod tests {
             }
             for s in 0..levels {
                 let served = |name| Some(t.ca.search(name).expect("served here"));
-                let (data, hand_shake) = (served(format!("D{s}")), served(format!("H{s}")));
-                (t.chans[s].data, t.chans[s].hand_shake) = (data, hand_shake);
+                let [data, hand_shake, bcpt] = ["D", "H", "B"].map(|f| served(format!("{f}{s}")));
+                let c = &mut t.chans[s];
+                (c.data, c.hand_shake, c.bcpt) = (data, hand_shake, bcpt);
             }
             for inside in 1..=2 {
                 let mut steps = Vec::new();
@@ -4838,36 +4873,135 @@ mod tests {
     }
 
     /// An outer scan linked to its inner one in the break that hid both starts,
-    /// the inner one told first.
+    /// which are told in either order; the outer's run before may end in it too.
+    /// With the inner one linked back to it either may be the outer one.
     #[epics_base_rs::epics_test]
     async fn a_scan_linked_in_a_break_is_inside_the_other() {
         on_task_thread(|t| {
             let dir = tempfile::tempdir().unwrap();
-            t.directory(dir.path());
-            t.scans[0].counter = 1;
-            t.dispatch(Msg::Txnv {
-                scan: 0,
-                i: 0,
-                val: 1,
-            });
-            assert_eq!(t.scans[0].nxt, None);
-            let [ok, one, name] = ["D", "X", "N"].map(|name| t.ca.search(name));
+            let served = |t: &Task, name| Some(t.ca.search(name).expect("served here"));
+            let [ok, one, name] = ["D", "X", "N"].map(|name| served(t, name));
             t.ca.put(ok.as_ref(), EpicsValue::Double(0.0));
             t.ca.put(one.as_ref(), EpicsValue::Double(1.0));
             t.ca.put(name.as_ref(), EpicsValue::String("inner.EXSC".into()));
-            let c = &mut t.chans[0];
-            (c.txnv[0], c.txpv[0], c.txcd[0]) = (ok, name, one);
-            c.unsettled.store(true, Ordering::Relaxed);
-            let stamp = t.chans[0].run + Duration::from_secs(1);
-            t.tells(1, stamp, 0, 1);
-            t.tells(0, stamp, 0, 1);
+            let held = served(t, "H0");
+            let cases = [(0, 1), (1, 0)].into_iter().flat_map(|order| {
+                [(false, false), (true, false), (false, true)]
+                    .map(|(runs, ring)| (order, runs, ring))
+            });
+            for (i, ((first, second), runs, ring)) in cases.enumerate() {
+                let case = format!("{first} told first, one before: {runs}, ring: {ring}");
+                let sub = dir.path().join(i.to_string());
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                (t.scans[0].counter, t.scans[1].counter) = (1, 1);
+                (t.scans[1].trg[0].txsc, t.scans[1].trg[0].txpv_rec) = (0, "outer".into());
+                let (scan, val) = (1, f32::from(u8::from(ring)));
+                t.dispatch(Msg::Txcd { scan, i: 0, val });
+                let (scan, i, val) = (0, 0, 1);
+                t.dispatch(Msg::Txnv { scan, i, val });
+                assert_eq!(t.scans[0].nxt, None);
+                if runs {
+                    t.data(0, 0);
+                    t.chans[0].data = served(t, "D0");
+                    t.ca.put(t.chans[0].data.as_ref(), EpicsValue::Short(0));
+                    t.chans[0].hand_shake = held.clone();
+                    t.ca.put(held.as_ref(), EpicsValue::Short(1));
+                }
+                let c = &mut t.chans[0];
+                (c.txnv[0], c.txpv[0]) = (ok.clone(), name.clone());
+                c.txcd[0] = one.clone();
+                c.unsettled.store(true, Ordering::Relaxed);
+                let stamp = match runs {
+                    true => t.ca.get(c.data.as_ref().unwrap(), DBR_TIME_SHORT, 1, 1.0),
+                    false => None,
+                };
+                let stamp = stamp.map_or(c.run + Duration::from_secs(1), |s| s.timestamp);
+                t.tells(first, stamp, 0, 1);
+                t.tells(second, stamp, 0, 1);
+                t.take_all();
+                t.finish(1, 1.0);
+                t.finish(0, 2.0);
+                assert_eq!(files(&sub).len(), 1 + usize::from(runs), "{case}");
+                if !ring {
+                    assert_eq!(t.scans[1].outer, Some(0), "{case}");
+                }
+                (t.chans[0].data, t.chans[0].hand_shake) = (None, None);
+            }
+        })
+        .await;
+    }
+
+    /// An outer scan's link taken away in its run: the inner scan's start told
+    /// with the end of that run is of a run by itself.
+    #[epics_base_rs::epics_test]
+    async fn a_scan_unlinked_in_a_run_is_not_inside_it() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            t.scans[0].counter = 1;
+            t.data(0, 0);
+            let (scan, i, val) = (0, 0, 0.0);
+            t.dispatch(Msg::Txcd { scan, i, val });
+            t.tells(1, t.chans[1].run + Duration::from_secs(1), 0, 1);
+            t.tells(0, t.chans[0].run, 1, 1);
             t.take_all();
+            assert_eq!(t.scans[1].outer, None);
             t.finish(1, 1.0);
-            t.finish(0, 2.0);
-            assert_eq!(
-                files(dir.path()).into_keys().collect::<Vec<_>>(),
-                ["t_0001.mda"]
-            );
+            assert_eq!(files(dir.path()).len(), 2);
+        })
+        .await;
+    }
+
+    /// An outer record lost again as it is asked how many points its run had is
+    /// asked once it is back; one whose count alone stays away is not waited for.
+    #[epics_base_rs::epics_test]
+    async fn an_outer_count_lost_moves_no_inner_run() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            let dir = tempfile::tempdir().unwrap();
+            let served = |t: &Task, name| Some(t.ca.search(name).expect("served here"));
+            for s in 0..2 {
+                let [data, hand_shake] = ["D", "H"].map(|f| served(t, format!("{f}{s}")));
+                (t.chans[s].data, t.chans[s].hand_shake) = (data, hand_shake);
+            }
+            t.ca.put(served(t, "B0".into()).as_ref(), EpicsValue::Short(2));
+            for (i, line) in [Line::Drops, Line::Down].into_iter().enumerate() {
+                let sub = dir.path().join(i.to_string());
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                (t.scans[0].counter, t.scans[1].counter) = (1, 1);
+                let again = line == Line::Drops;
+                t.data(0, 0);
+                t.data(1, 0);
+                t.finish(1, 1.0);
+                t.chans[0].bcpt = Some(Arc::new(Lined {
+                    chan: served(t, "B0".into()).unwrap(),
+                    line: Arc::new(Mutex::new(line)),
+                    breaks: t.chans[0].breaks.clone(),
+                    unsettled: t.chans[0].unsettled.clone(),
+                    puts: Default::default(),
+                }));
+                // the inner scan's second run, the outer's end and start and
+                // the inner's start are hidden
+                let stamps = [0, 1].map(|s| {
+                    let data = t.chans[s].data.clone();
+                    t.ca.put(data.as_ref(), EpicsValue::Short(0));
+                    t.ca.put(t.chans[s].hand_shake.as_ref(), EpicsValue::Short(1));
+                    let told = t.ca.get(&data.unwrap(), DBR_TIME_SHORT, 1, 1.0);
+                    told.expect("served here").timestamp
+                });
+                t.tells(0, stamps[0], 0, 1 + usize::from(again));
+                t.tells(1, stamps[1], 0, 1);
+                t.take_all();
+                assert_eq!((t.scans[0].data, t.scans[1].data), (0, 0));
+                if again {
+                    let (outer, inner) = (&t.scans[0], &t.scans[1]);
+                    assert_eq!((outer.inner_runs, inner.outer, inner.slot), (1, Some(0), 0));
+                }
+                t.finish(1, 3.0);
+                t.finish(0, 4.0);
+            }
         })
         .await;
     }

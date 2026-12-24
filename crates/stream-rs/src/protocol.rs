@@ -1836,6 +1836,34 @@ impl StreamProtocolParser {
         c
     }
 
+    /// The byte of a quoted string that follows a variable in it. C reads it
+    /// with `readChar`; protocols in use were tried with the one blank it
+    /// makes of several, so that stays and is told.
+    fn read_after_variable(&mut self) -> i32 {
+        let first = self.file.getc();
+        if !c_isspace(first) {
+            return first;
+        }
+        let startline = self.line;
+        let mut blanks = 0;
+        let mut c = first;
+        while c_isspace(c) {
+            blanks += 1;
+            self.line += (c == b'\n' as i32) as i32;
+            c = self.file.getc();
+        }
+        self.file.ungetc(c);
+        if blanks > 1 || first != b' ' as i32 {
+            stream_error_at(
+                startline,
+                self.filename.bytes(),
+                b"Blanks after a variable in a quoted string are read as one blank \
+                  (write \\x20 for each one to keep)\n",
+            );
+        }
+        b' ' as i32
+    }
+
     /// `readToken`: append the next token to `buffer`.
     ///
     /// A token is a string in "" or '' (with escaped \" or \' inside), one of
@@ -1853,7 +1881,11 @@ impl StreamProtocolParser {
         let token = buffer.length();
         let l = self.line;
 
-        let mut c = self.read_char();
+        let mut c = if self.quote != 0 {
+            self.read_after_variable()
+        } else {
+            self.read_char()
+        };
         if c == b'$' as i32 {
             // a variable
             debug2!(b"StreamProtocolParser::readToken: Variable\n");
@@ -1967,11 +1999,18 @@ impl StreamProtocolParser {
         debug2!(b"StreamProtocolParser::readToken: word\n");
         loop {
             buffer.append_byte(c_tolower(c) as u8);
-            c = self.read_char();
+            let ends = if self.quote != 0 {
+                // What follows the name is text of the string.
+                c = self.file.getc();
+                c_isspace(c) || c == b'#' as i32 || c == b'\\' as i32
+            } else {
+                c = self.read_char();
+                false
+            };
             if c == EOF {
                 break;
             }
-            if c_strchr(specialchars, c) {
+            if ends || c_strchr(specialchars, c) {
                 self.file.ungetc(c); // put back char of next token
                 break;
             }

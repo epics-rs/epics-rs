@@ -139,3 +139,47 @@ fn a_reference_in_its_own_value_is_refused() {
         assert_eq!(sent(&core), bytes, "{protocol}");
     }
 }
+
+#[test]
+fn text_after_a_variable_in_quotes_is_text_of_the_string() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    common::setup();
+    const FOLDED: &str = "t.proto line 3: Blanks after a variable in a quoted string";
+    for (string, bytes, told) in [
+        (r#""\$1#Y""#, "A#Y", false),
+        (r#""\$1 #Y""#, "A #Y", false),
+        (r#""\${x}#Y""#, "b#Y", false),
+        (r#""\$x#Y""#, "b#Y", false),
+        (r#""\$x #Y""#, "b #Y", false),
+        (r#""\$1 'Y'""#, "A 'Y'", false),
+        (r#""\$1 X""#, "A X", false),
+        (r#""\$1   X""#, "A X", true),
+        (r#""\${x}  X""#, "b X", true),
+        (r#""\$x  X""#, "b X", true),
+        ("\"\\$1\tX\"", "A X", true),
+        ("\"\\$x\n  X\"", "b X", true),
+        (r#""\$1  ""#, "A ", true),
+        (r#""\$1\x20\x20X   Y""#, "A  X   Y", false),
+        (r#""\$x\x20\x20X""#, "b  X", false),
+        (r#""\$x\r""#, "b\r", false),
+        (r#""\$x\"Y""#, "b\"Y", false),
+        (r#""\$x\$2""#, "bC", false),
+        (r#""\$1\$2   X""#, "AC X", true),
+        (r#""\$1" # Y"#, "A", false),
+    ] {
+        let (_dir, path) = proto_file(&format!("x = b;\n\np {{ out {string}\n; }}\n"));
+        capture_stderr();
+        let (core, ok) = common::load(&path, "p(A,C)", "rec", &[]);
+        let said = String::from_utf8(take_captured()).unwrap();
+        assert!(ok, "{string}: {said}");
+        assert_eq!(sent(&core), bytes, "{string}");
+        assert_eq!(
+            said.matches(FOLDED).count(),
+            told as usize,
+            "{string}: {said}"
+        );
+        assert_eq!(said.lines().count(), told as usize, "{string}: {said}");
+    }
+}

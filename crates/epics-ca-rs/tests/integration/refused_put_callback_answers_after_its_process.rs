@@ -24,10 +24,11 @@ use epics_ca_rs::protocol::{
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::server::blocking::BlockingCaServer;
 
-/// `A` is pp for calcout; `ODLY` holds the process for half a second.
+/// `A` is pp for calcout; `ODLY` holds the process of `CO` for half a second,
+/// that of `COD` for longer than any reply is waited for.
 const DB: &str = r#"
 record(calcout, "CO") { field(CALC, "1") field(ODLY, "0.5") }
-record(calcout, "COD") { field(CALC, "1") field(ODLY, "0.5") field(DISP, "1") }
+record(calcout, "COD") { field(CALC, "1") field(ODLY, "3600") field(DISP, "1") }
 "#;
 
 const DBR_STRING: u16 = 0;
@@ -188,15 +189,11 @@ fn a_refused_put_that_processes_is_answered_after_the_process() {
 /// Boundary — `DISP` refuses the put and nothing processes: PUTFAIL at once.
 #[test]
 fn a_refused_put_that_does_not_process_is_answered_at_once() {
-    for (front, (status, took)) in [
+    for (front, (status, _)) in [
         ("blocking", against_blocking(|a| put(a, "COD.A"))),
         ("async", against_async(|a| put(a, "COD.A"))),
     ] {
         assert_eq!(status, ECA_PUTFAIL, "{front}");
-        assert!(
-            took < DELAY,
-            "{front}: answered {took:?}, waiting out a process"
-        );
     }
 }
 

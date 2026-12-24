@@ -4069,6 +4069,28 @@ fn a_target_nothing_overtook_is_given_up_after_its_retries() {
     }
 }
 
+#[test]
+fn a_refused_target_does_not_hide_that_the_last_retry_missed() {
+    for rmod in [0, 1, 2, 3] {
+        for (field, value) in [
+            ("VAL", EpicsValue::Double(200.0)),
+            ("DVAL", EpicsValue::Double(200.0)),
+            ("RVAL", EpicsValue::Long(20000)),
+        ] {
+            let case = format!("RMOD {rmod}, {field}");
+            let mut axis = Axis::new();
+            let at = last_retry(&mut axis);
+            axis.set("RMOD", rmod);
+            axis.put(field, value);
+            assert_eq!(axis.stopped(at), [], "{case}");
+            assert_eq!(axis.target(), [5.0; 4], "{case}");
+            let (miss, dmov) = (axis.rec.retry.miss, axis.rec.stat.dmov);
+            assert_eq!((miss, dmov, axis.rec.limits.lvio), (1, 1, 1), "{case}");
+            assert_eq!(axis.pass(), [], "{case}");
+        }
+    }
+}
+
 /// DMOV is FALSE until Go has the target gone to, however often the port
 /// reports the axis in the meantime.
 #[test]
@@ -5614,6 +5636,223 @@ fn a_target_restored_after_init_is_gone_to() {
         let mut axis = Axis::new();
         axis.rec.load_field(field, value.clone()).unwrap();
         assert_eq!(axis.pass(), [Move(8.0)], "{field}");
+    }
+}
+
+fn at_five_drifted() -> Axis {
+    let mut axis = Axis::new();
+    assert_eq!(plain_move(&mut axis), 5.0);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!(axis.stopped(3.0), []);
+    axis
+}
+
+/// Of the fields a restore changes C goes by VAL ahead of RVAL ahead of DVAL
+/// (2196-2204), whatever the order in the file.
+#[test]
+fn a_restore_after_init_asks_only_by_what_it_changes() {
+    let there = [
+        ("VAL", EpicsValue::Double(5.0)),
+        ("DVAL", EpicsValue::Double(5.0)),
+        ("RVAL", EpicsValue::Long(500)),
+    ];
+    let mut axis = at_five_drifted();
+    for (field, value) in there {
+        axis.rec.load_field(field, value).unwrap();
+        assert_eq!(axis.pass(), [], "{field}");
+        assert_eq!(axis.rec.stat.dmov, 1, "{field}");
+    }
+
+    let (val, dval, rval) = (
+        ("VAL", EpicsValue::Double(8.0)),
+        ("DVAL", EpicsValue::Double(9.0)),
+        ("RVAL", EpicsValue::Long(700)),
+    );
+    let restored = |fields: &[&(&str, EpicsValue)]| {
+        let mut axis = at_five_drifted();
+        for (field, value) in fields {
+            axis.rec.load_field(field, value.clone()).unwrap();
+        }
+        axis.pass()
+    };
+    assert_eq!(restored(&[&val, &dval, &rval]), [Move(8.0)]);
+    assert_eq!(restored(&[&rval, &dval, &val]), [Move(8.0)]);
+    assert_eq!(restored(&[&dval, &rval]), [Move(7.0)]);
+    assert_eq!(restored(&[&rval, &dval]), [Move(7.0)]);
+
+    // A closed loop reads neither VAL nor RVAL.
+    for others in [vec![&val, &rval], vec![&rval], vec![&val]] {
+        let mut led = at_five_drifted();
+        led.close_the_loop();
+        led.rec.load_field(dval.0, dval.1.clone()).unwrap();
+        for (field, value) in &others {
+            led.rec.load_field(field, value.clone()).unwrap();
+        }
+        assert_eq!(led.pass(), [Move(9.0)], "{others:?}");
+
+        let mut led = Axis::led_to_five();
+        led.set("RTRY", 1);
+        assert_eq!(led.stopped(4.0), [Move(5.0)]);
+        led.rec.load_field(dval.0, dval.1.clone()).unwrap();
+        for (field, value) in &others {
+            led.rec.load_field(field, value.clone()).unwrap();
+        }
+        assert_eq!(led.stopped(4.0), [Move(9.0)], "{others:?}, last retry");
+    }
+
+    let mut opened = at_five_drifted();
+    opened.close_the_loop();
+    opened.rec.load_field(val.0, val.1.clone()).unwrap();
+    let supervisory = EpicsValue::Short(0);
+    opened.rec.load_field("OMSL", supervisory).unwrap();
+    assert_eq!(opened.pass(), [Move(8.0)]);
+}
+
+#[test]
+fn a_restore_goes_by_the_omsl_it_ends_with() {
+    let supervisory = ("OMSL", EpicsValue::Short(0));
+    let closed = ("OMSL", EpicsValue::Short(1));
+    let val = ("VAL", EpicsValue::Double(8.0));
+    let dval = ("DVAL", EpicsValue::Double(9.0));
+    for (before, after, to) in [(0, &closed, 9.0), (1, &supervisory, 8.0)] {
+        for drives in [[&val, &dval], [&dval, &val]] {
+            for file in [
+                [after, drives[0], drives[1]],
+                [drives[0], after, drives[1]],
+                [drives[0], drives[1], after],
+            ] {
+                let mut axis = at_five_drifted();
+                axis.close_the_loop();
+                axis.set("OMSL", before);
+                for (field, value) in file {
+                    axis.rec.load_field(field, value.clone()).unwrap();
+                }
+                assert_eq!(axis.pass(), [Move(to)], "{file:?}");
+            }
+        }
+    }
+}
+
+/// C 2196-2221: RVAL goes into DVAL ahead of the offset VAL asks for.
+#[test]
+fn a_restore_in_set_loads_rval_and_offsets_val() {
+    let val = ("VAL", EpicsValue::Double(8.0));
+    let rval = ("RVAL", EpicsValue::Long(700));
+    for file in [[&val, &rval], [&rval, &val]] {
+        let mut axis = Axis::new();
+        assert_eq!(plain_move(&mut axis), 5.0);
+        assert_eq!(axis.stopped(5.0), []);
+        axis.set("SET", 1);
+        for (field, value) in file {
+            axis.rec.load_field(field, value.clone()).unwrap();
+        }
+        assert_eq!(axis.pass(), [], "{file:?}");
+        assert_eq!((axis.val(), axis.rec.pos.off), (8.0, 1.0), "{file:?}");
+        assert_eq!(axis.pass(), [Load(7.0)], "{file:?}");
+        assert_eq!((axis.val(), axis.rec.pos.off), (8.0, 1.0), "{file:?}");
+    }
+}
+
+/// A restored field replaces a put that waits, as a later put does; in a closed
+/// loop that is DVAL alone.
+#[test]
+fn a_restore_beside_a_waiting_put() {
+    const LED: i16 = 1;
+    // (OMSL, put under Pause, restored, OMSL then, gone to)
+    for (omsl, put, restored, then, to) in [
+        (0, ("VAL", 8.0), ("VAL", 5.0), 0, 5.0),
+        (0, ("VAL", 8.0), ("DVAL", 8.0), 0, 8.0),
+        (0, ("VAL", 8.0), ("DVAL", 9.0), 0, 9.0),
+        (0, ("VAL", 5.0), ("VAL", 5.0), 0, 5.0),
+        (0, ("VAL", 5.0), ("DVAL", 5.0), 0, 5.0),
+        (0, ("VAL", 5.0), ("DVAL", 9.0), 0, 9.0),
+        (0, ("DVAL", 8.0), ("VAL", 5.0), 0, 8.0),
+        (0, ("DVAL", 8.0), ("VAL", 9.0), 0, 9.0),
+        (0, ("DVAL", 8.0), ("DVAL", 9.0), 0, 9.0),
+        (LED, ("DVAL", 8.0), ("VAL", 9.0), LED, 8.0),
+        (LED, ("DVAL", 8.0), ("DVAL", 9.0), LED, 9.0),
+        (0, ("VAL", 8.0), ("VAL", 9.0), LED, 5.0),
+        (0, ("DVAL", 8.0), ("VAL", 9.0), LED, 8.0),
+    ] {
+        let case = format!("OMSL {omsl}, {put:?}, {restored:?}, {then}");
+        let mut axis = at_five_drifted();
+        axis.set("RTRY", 0);
+        axis.close_the_loop();
+        axis.set("OMSL", omsl);
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(3.0), []);
+        axis.put(put.0, EpicsValue::Double(put.1));
+        assert_eq!(axis.pass(), []);
+        let value = EpicsValue::Double(restored.1);
+        axis.rec.load_field(restored.0, value).unwrap();
+        axis.set("OMSL", then);
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [Move(to)], "{case}");
+    }
+}
+
+/// Without a DOL value the retry goes on, and a closed loop reads no VAL.
+#[test]
+fn a_restored_val_leaves_the_retries_of_a_closed_loop() {
+    let mut axis = Axis::led_to_five();
+    assert_eq!(axis.stopped(3.0), [Move(5.0)]);
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(3.0), []);
+    assert_eq!(axis.rec.retry.rcnt, 2);
+    let value = EpicsValue::Double(9.0);
+    axis.rec.load_field("VAL", value).unwrap();
+    axis.dol = LinkRead::Failed;
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    assert_eq!(axis.rec.retry.rcnt, 2);
+}
+
+/// C loads the DVAL of before the restore (1988).
+#[test]
+fn a_restore_leaves_the_position_an_mres_put_loads() {
+    let mut axis = Axis::new();
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    assert_eq!(axis.stopped(5.0), []);
+    axis.rec.load_field("VAL", EpicsValue::Double(8.0)).unwrap();
+    axis.rec.load_field("RVAL", EpicsValue::Long(700)).unwrap();
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+}
+
+/// C's special() overwrites the VAL no pass has read yet (2786-2793).
+#[test]
+fn an_off_put_moves_a_restored_val_along() {
+    let mut axis = Axis::new();
+    axis.rec.load_field("VAL", EpicsValue::Double(8.0)).unwrap();
+    axis.write("OFF", 1.0);
+    assert_eq!(axis.val(), 9.0);
+    assert_eq!(axis.pass(), [Move(8.0)]);
+}
+
+#[test]
+fn a_closed_loop_keeps_a_dval_put_over_a_restored_val() {
+    let mut axis = Axis::led_to_five();
+    axis.write("DVAL", 8.0);
+    let value = EpicsValue::Double(9.0);
+    axis.rec.load_field("VAL", value).unwrap();
+    assert_eq!(axis.stopped(5.0), [Move(8.0)]);
+}
+
+/// DIR leaves LVAL, which is then no measure of VAL (C 2204 loses the DVAL).
+#[test]
+fn a_restore_after_dir_turned_round_is_gone_to() {
+    for (field, value, to) in [("DVAL", 9.0, 9.0), ("VAL", 5.0, -5.0), ("VAL", -4.0, 4.0)] {
+        let mut axis = at_five_drifted();
+        axis.set("FOFF", 1);
+        axis.set("DIR", 1);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.val(), -5.0);
+        let value = EpicsValue::Double(value);
+        axis.rec.load_field(field, value).unwrap();
+        assert_eq!(axis.pass(), [Move(to)], "{field}");
     }
 }
 

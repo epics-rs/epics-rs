@@ -29,6 +29,7 @@ impl MotorRecord {
             self.dispatch_res_reanchor(effects);
             return;
         }
+        self.choose_restored();
         if self.internal.sent.phase == Phase::Owed
             && self.at_rest()
             && !self.closed_loop_dol_collection()
@@ -1257,7 +1258,7 @@ impl MotorRecord {
         match self.internal.asked {
             None => false,
             Some(Drive::Val | Drive::Rval) => !self.closed_loop_dol_collection(),
-            Some(Drive::Dval | Drive::Dol) => true,
+            Some(Drive::Dval | Drive::Dol | Drive::Restored(_)) => true,
         }
     }
 
@@ -1697,6 +1698,39 @@ impl MotorRecord {
         }
     }
 
+    /// A restore has changed `field`. Which field gives the target is asked
+    /// only by the pass, as OMSL may come later in the file; so a DVAL put that
+    /// waits is kept for a closed loop.
+    pub(super) fn ask_restored(&mut self, field: fn(&mut Restored) -> &mut bool) {
+        let mut changed = match self.internal.asked {
+            Some(Drive::Restored(changed)) => changed,
+            waits => Restored {
+                dval: waits == Some(Drive::Dval),
+                ..Restored::default()
+            },
+        };
+        *field(&mut changed) = true;
+        self.internal.asked = Some(Drive::Restored(changed));
+    }
+
+    /// C's order: RVAL goes into DVAL, and VAL ahead of both (2196-2204). A
+    /// closed loop reads DVAL alone.
+    fn choose_restored(&mut self) {
+        let Some(Drive::Restored(changed)) = self.internal.asked else {
+            return;
+        };
+        let led = self.closed_loop_dol_collection();
+        if changed.val && changed.rval && !led {
+            self.pos.dval = coordinate::raw_to_dial(self.pos.rval, self.conv.mres);
+        }
+        self.internal.asked = Some(match changed {
+            Restored { dval: true, .. } if led => Drive::Dval,
+            Restored { val: true, .. } => Drive::Val,
+            Restored { rval: true, .. } => Drive::Rval,
+            _ => Drive::Dval,
+        });
+    }
+
     /// The relative puts no pass has served yet.
     fn drop_relatives(&mut self) {
         self.release_tweaks();
@@ -1741,6 +1775,7 @@ impl MotorRecord {
             .union(MipFlags::JOG_BL1)
             .union(MipFlags::JOG_BL2)
             .union(MipFlags::LOAD_P);
+        self.choose_restored();
         let (dir, off, mres) = (self.conv.dir, self.pos.off, self.conv.mres);
         // A value that is DVAL's in its own field is no other target, though it
         // may not convert back to the same DVAL.
@@ -1858,7 +1893,11 @@ impl MotorRecord {
         ) else {
             return;
         };
-        if self.internal.asked != Some(Drive::Rval) && self.pos.rval != rval {
+        let put = matches!(
+            self.internal.asked,
+            Some(Drive::Rval | Drive::Restored(Restored { rval: true, .. }))
+        );
+        if !put && self.pos.rval != rval {
             self.pos.rval = rval;
             self.mark(m::RVAL);
         }

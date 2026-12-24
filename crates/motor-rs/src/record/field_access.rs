@@ -918,11 +918,12 @@ pub(super) fn motor_load_field(
             return Err(refused(name, "not finite"));
         }
     }
+    let (val, dval, rval) = (rec.pos.val, rec.pos.dval, rec.pos.rval);
     motor_store_field(rec, name, value)?;
     match name {
-        "VAL" => rec.internal.asked = Some(Drive::Val),
-        "DVAL" => rec.internal.asked = Some(Drive::Dval),
-        "RVAL" => rec.internal.asked = Some(Drive::Rval),
+        "VAL" if rec.pos.val != val => rec.ask_restored(|changed| &mut changed.val),
+        "DVAL" if rec.pos.dval != dval => rec.ask_restored(|changed| &mut changed.dval),
+        "RVAL" if rec.pos.rval != rval => rec.ask_restored(|changed| &mut changed.rval),
         _ => {}
     }
     if rec.internal.init_invariants_synced {

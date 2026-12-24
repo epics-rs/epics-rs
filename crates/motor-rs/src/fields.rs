@@ -590,6 +590,16 @@ pub(crate) enum Drive {
     Dval,
     Rval,
     Dol,
+    /// do_work chooses among them.
+    Restored(Restored),
+}
+
+/// The drive fields a restore after init has changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Restored {
+    pub val: bool,
+    pub dval: bool,
+    pub rval: bool,
 }
 
 /// Internal bookkeeping fields (not directly exposed as PVs).

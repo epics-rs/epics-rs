@@ -400,7 +400,7 @@ impl SyncIoTransport {
 /// back: a reply shorter than the `replySize` the read asked for leaves the EOS
 /// layer waiting out the timeout, so C rescues the transfer for the Modbus
 /// exception that case really is (modbusInterpose.c:350-354). Here the framing
-/// layer's own completeness test — the MBAP `cmd_length`, or the RTU CRC —
+/// layer's own completeness test — the end of the MBAP frame, or the RTU CRC —
 /// decides, instead of C's hard-coded nine bytes.
 fn rescue(
     read: OctetRead,
@@ -3553,7 +3553,7 @@ mod tests {
     /// so the read it answers cannot meet its count and the EOS layer hands up
     /// `asynTimeout` with the nine bytes attached. C rescues exactly that case
     /// by byte count (`nbytesActual == 9` and the exception bit,
-    /// modbusInterpose.c:350-354); here the MBAP `cmd_length` says the frame is
+    /// modbusInterpose.c:350-354); here the function code says the frame is
     /// whole, so the rescue needs no magic number — and the exception must
     /// reach the caller as an exception, with no I/O error counted
     /// (drvModbusAsyn.cpp:2229-2246).

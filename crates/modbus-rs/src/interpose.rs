@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use crate::error::{IoStatus, ModbusError, ModbusResult};
 use crate::protocol::{
-    MAX_MODBUS_FRAME_SIZE, MBAP_HEADER_SIZE, MBAP_MIN_CMD_LENGTH, MODBUS_PROTOCOL_ID, MbapHeader,
+    FunctionCode, MAX_MODBUS_FRAME_SIZE, MBAP_HEADER_SIZE, MBAP_MIN_CMD_LENGTH,
+    MODBUS_EXCEPTION_FCN, MODBUS_PROTOCOL_ID, MbapHeader,
 };
 
 /// Default response timeout when none is configured (matches the C
@@ -155,24 +156,58 @@ pub struct UnwrappedResponse {
     pub transaction_id: Option<u16>,
 }
 
-/// Total on-wire length of the frame an MBAP header introduces.
+/// Where the PDU starts in an MBAP frame: past the header and the unit
+/// identifier.
+const MBAP_PDU_OFFSET: usize = MBAP_HEADER_SIZE + 1;
+
+/// The bytes that tell the length of every reply this driver asks for: up to
+/// the byte count, or the code of an exception.
+const MBAP_REPLY_HEAD: usize = MBAP_PDU_OFFSET + 2;
+
+/// On-wire length of the reply at the head of `buf`, or `None` while the bytes
+/// that tell it are still to come.
 ///
-/// `cmd_length` counts the unit identifier plus the PDU. A header declaring
-/// fewer than [`MBAP_MIN_CMD_LENGTH`] bytes, more than the link allows, or a
-/// protocol identifier other than [`MODBUS_PROTOCOL_ID`] is not a Modbus
-/// header at all, so the position of the next frame in the stream is unknown.
-fn mbap_frame_len(header: &MbapHeader) -> ModbusResult<usize> {
+/// The function code and the byte count tell it, not the header's
+/// `cmd_length`: C never reads that field (modbusInterpose.c:346-378), so a
+/// device that fills it in wrongly works there. `cmd_length` is the measure
+/// only for a function code whose reply is not known here.
+///
+/// A header with a protocol identifier other than [`MODBUS_PROTOCOL_ID`] is
+/// not a Modbus header, so where the next frame starts is unknown.
+fn mbap_frame_len(buf: &[u8]) -> ModbusResult<Option<usize>> {
+    if buf.len() < MBAP_HEADER_SIZE {
+        return Ok(None);
+    }
+    let header = MbapHeader::from_bytes(&buf[..MBAP_HEADER_SIZE])?;
     let len = header.cmd_length as usize;
-    if header.protocol_type != MODBUS_PROTOCOL_ID
-        || len < MBAP_MIN_CMD_LENGTH
-        || MBAP_HEADER_SIZE + len > MAX_MODBUS_FRAME_SIZE
-    {
-        return Err(ModbusError::MalformedResponse(format!(
+    let refused = || {
+        ModbusError::MalformedResponse(format!(
             "MBAP header declares protocol {} length {}",
             header.protocol_type, len
-        )));
+        ))
+    };
+    if header.protocol_type != MODBUS_PROTOCOL_ID {
+        return Err(refused());
     }
-    Ok(MBAP_HEADER_SIZE + len)
+    let Some(&function) = buf.get(MBAP_PDU_OFFSET) else {
+        return Ok(None);
+    };
+    let pdu_len = if function & MODBUS_EXCEPTION_FCN != 0 {
+        2
+    } else {
+        match FunctionCode::from_u8(function) {
+            Some(f) if f.is_read() => match buf.get(MBAP_PDU_OFFSET + 1) {
+                Some(&byte_count) => 2 + usize::from(byte_count),
+                None => return Ok(None),
+            },
+            Some(_) => 5,
+            None if len < MBAP_MIN_CMD_LENGTH || MBAP_HEADER_SIZE + len > MAX_MODBUS_FRAME_SIZE => {
+                return Err(refused());
+            }
+            None => len - 1,
+        }
+    };
+    Ok(Some(MBAP_PDU_OFFSET + pdu_len))
 }
 
 /// Reassembles MBAP frames from a byte stream.
@@ -180,10 +215,9 @@ fn mbap_frame_len(header: &MbapHeader) -> ModbusResult<usize> {
 /// Modbus/TCP carries no terminator, so a reader that treats one `recv` as one
 /// frame desynchronises the moment the network splits or coalesces replies:
 /// the tail of a split reply is parsed as the next transaction's MBAP header
-/// and the port stays one frame behind for good. The frame length is the
-/// header's `cmd_length` — the same field [`ModbusFramer::frame_request`]
-/// writes — so this reads until that many bytes are present and keeps whatever
-/// arrived beyond them for the next frame.
+/// and the port stays one frame behind for good. The reply itself says where
+/// it ends, by its function code and byte count, so this reads until that many
+/// bytes are present and keeps whatever arrived beyond them for the next frame.
 ///
 /// UDP needs none of this: a datagram is delivered whole or not at all, and
 /// carrying leftovers between datagrams would desynchronise a link that cannot
@@ -200,8 +234,8 @@ fn mbap_frame_len(header: &MbapHeader) -> ModbusResult<usize> {
 /// tail left on the socket to be parsed as the next transaction's MBAP header.
 /// Only a chunk shorter than 2 bytes makes C loop and re-read.
 ///
-/// This port reads to the length the header declares before returning a frame,
-/// so a split reply is served whole. Reassembling is the divergence; do not
+/// This port reads to the reply's own end before returning a frame, so a split
+/// reply is served whole. Reassembling is the divergence; do not
 /// "restore parity" by reading one chunk per frame.
 #[derive(Debug, Default)]
 pub struct MbapAccumulator {
@@ -219,18 +253,18 @@ impl MbapAccumulator {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// Drop whatever partial frame is buffered.
+    /// Drop whatever is buffered.
     ///
-    /// Bytes held here are only meaningful as the head of the reply to the
-    /// request that is still outstanding. Once that transaction ends without a
-    /// frame, they belong to nothing, and leaving them makes the next reply's
-    /// head read as the tail of a message that will never be completed.
+    /// Bytes held here are only meaningful to the request that is still
+    /// outstanding. Once its transaction ends they belong to nothing — the head
+    /// of a reply that never came whole, or what the device sent past the end
+    /// of one — and would be read as the head of the next reply.
     pub fn reset(&mut self) {
         self.buf.clear();
     }
 
     /// Remove and return the next complete frame, or `None` while the buffered
-    /// bytes are still short of the length its header declares.
+    /// bytes are still short of its end.
     ///
     /// A header that cannot be a Modbus header leaves the stream position
     /// unknown, so the buffer is dropped along with the error rather than
@@ -242,40 +276,34 @@ impl MbapAccumulator {
         }
     }
 
-    /// Total on-wire length of the frame at the head of the buffer, or `None`
-    /// while its header is not yet fully buffered.
+    /// [`mbap_frame_len`] of the buffer, dropping it with the error.
     fn head_frame_len(&mut self) -> ModbusResult<Option<usize>> {
-        if self.buf.len() < MBAP_HEADER_SIZE {
-            return Ok(None);
-        }
-        let header = MbapHeader::from_bytes(&self.buf[..MBAP_HEADER_SIZE])?;
-        mbap_frame_len(&header)
-            .inspect_err(|_| self.buf.clear())
-            .map(Some)
+        mbap_frame_len(&self.buf).inspect_err(|_| self.buf.clear())
     }
 
     /// Bytes to ask the link for next, given `expected` — the whole reply's
     /// on-wire length as the request implies it
     /// ([`ModbusFramer::expected_reply_frame_len`]).
     ///
-    /// Once the header is buffered its `cmd_length` is authoritative and
-    /// `expected` is ignored; until then `expected` is the only count there
-    /// is, and asking for it rather than for a buffer capacity is what keeps
-    /// the read from spending its whole timeout waiting for bytes the reply
-    /// does not contain.
+    /// `expected` is the count to ask for while nothing has come: a read for a
+    /// buffer capacity would spend its whole timeout waiting for bytes the
+    /// reply does not contain. A reply that has begun may be an exception,
+    /// shorter than `expected`, so the read that follows asks for no more than
+    /// the bytes that tell its length.
     ///
     /// Never zero: `next_frame` returned `None`, so the buffer is short of
-    /// both the header size and any length a header declared.
+    /// the frame's end, or of the bytes that tell it.
     fn next_read_len(&mut self, expected: usize) -> ModbusResult<usize> {
         let total = match self.head_frame_len()? {
             Some(need) => need,
-            None => expected.max(MBAP_HEADER_SIZE),
+            None if self.buf.is_empty() => expected.max(MBAP_REPLY_HEAD),
+            None => MBAP_REPLY_HEAD,
         };
         Ok(total - self.buf.len())
     }
 
     /// Return one whole frame, pulling more bytes through `read_chunk` until
-    /// the length its header declares is satisfied.
+    /// it has come to its end.
     ///
     /// `read_chunk` is given the byte count to ask the link for and returns
     /// what that single read produced.
@@ -420,28 +448,18 @@ impl ModbusFramer {
     pub fn unwrap_response(&self, frame: &[u8]) -> ModbusResult<UnwrappedResponse> {
         match self.link_type {
             LinkType::Tcp | LinkType::Udp => {
-                // MBAP header (6) + slave byte (1) + at least the fcode.
-                if frame.len() < MBAP_HEADER_SIZE + 2 {
-                    return Err(ModbusError::FrameTooShort {
-                        got: frame.len(),
-                        need: MBAP_HEADER_SIZE + 2,
-                    });
-                }
-                let header = MbapHeader::from_bytes(&frame[..MBAP_HEADER_SIZE])?;
-                let need = mbap_frame_len(&header)?;
-                // The header's own `cmd_length` delimits the frame: anything
-                // short of it is a truncated reply, and anything past it
-                // belongs to the next transaction, not to this PDU.
+                // Anything short of the reply's end is a truncated reply, and
+                // anything past it is not of this PDU.
+                let need = mbap_frame_len(frame)?.unwrap_or(MBAP_REPLY_HEAD);
                 if frame.len() < need {
                     return Err(ModbusError::FrameTooShort {
                         got: frame.len(),
                         need,
                     });
                 }
-                // Skip MBAP header + the 1-byte slave/unit ID.
-                let pdu = frame[MBAP_HEADER_SIZE + 1..need].to_vec();
+                let header = MbapHeader::from_bytes(&frame[..MBAP_HEADER_SIZE])?;
                 Ok(UnwrappedResponse {
-                    pdu,
+                    pdu: frame[MBAP_PDU_OFFSET..need].to_vec(),
                     transaction_id: Some(header.transaction_id),
                 })
             }
@@ -767,9 +785,8 @@ mod tests {
         assert_eq!(acc.read_frame(second.len(), &mut read).unwrap(), second);
     }
 
-    /// F3: `cmd_length` is the frame delimiter, so a reply cut short of it is a
-    /// truncated frame and not a PDU. It used to be unwrapped into a short PDU
-    /// whose transaction ID still matched.
+    /// F3: a reply cut short of its end is a truncated frame and not a PDU. It
+    /// used to be unwrapped into a short PDU whose transaction ID still matched.
     #[test]
     fn a_truncated_mbap_reply_is_rejected() {
         let framer = ModbusFramer::new(LinkType::Tcp);
@@ -788,17 +805,102 @@ mod tests {
         );
     }
 
-    /// F3: bytes past `cmd_length` are the next transaction's, so they must not
-    /// reach this response's PDU.
+    /// F3: bytes past the reply's end are the next transaction's, so they must
+    /// not reach this response's PDU.
     #[test]
-    fn bytes_past_cmd_length_stay_out_of_the_pdu() {
+    fn bytes_past_the_end_stay_out_of_the_pdu() {
         let framer = ModbusFramer::new(LinkType::Tcp);
         let mut frame = read_125_registers_reply(7);
         frame.extend_from_slice(&read_125_registers_reply(8)[..40]);
 
         let unwrapped = framer.unwrap_response(&frame).unwrap();
         assert_eq!(unwrapped.transaction_id, Some(7));
-        // 253 declared bytes less the unit identifier the unwrap strips.
+        // Function code, byte count and 250 data bytes.
         assert_eq!(unwrapped.pdu.len(), 252);
+    }
+
+    /// A reply carrying `pdu` whose header declares `cmd_length`.
+    fn declaring(cmd_length: u16, txid: u16, pdu: &[u8]) -> Vec<u8> {
+        let mut frame = MbapHeader::new(txid, cmd_length).to_bytes().to_vec();
+        frame.push(0x01);
+        frame.extend_from_slice(pdu);
+        frame
+    }
+
+    /// C never reads `cmd_length`, so a device that fills it in wrongly — zero,
+    /// a copy of the request's, bytes swapped — is served there.
+    #[test]
+    fn a_wrong_mbap_length_moves_no_end_of_a_reply() {
+        let framer = ModbusFramer::new(LinkType::Tcp);
+        let read = [0x03, 4, 0x12, 0x34, 0x56, 0x78];
+        let echo = [0x10, 0x00, 0x05, 0x00, 0x02];
+        let exception = [0x83, 0x02];
+        for pdu in [&read[..], &echo, &exception] {
+            let right = pdu.len() as u16 + 1;
+            for declared in [0, 1, 2, right - 1, right, right + 1, right << 8, u16::MAX] {
+                let stale = declaring(declared, 6, pdu);
+                let own = declaring(declared, 7, pdu);
+                let unwrapped = framer.unwrap_response(&own).unwrap();
+                assert_eq!(unwrapped.pdu, pdu, "declared {declared}");
+                assert_eq!(unwrapped.transaction_id, Some(7));
+                assert!(framer.unwrap_response(&own[..own.len() - 1]).is_err());
+
+                let stream = [&stale[..], &own].concat();
+                for split in 1..stream.len() {
+                    let mut chunks = [&stream[..split], &stream[split..]].into_iter();
+                    let mut acc = MbapAccumulator::new();
+                    let mut read = |need: usize| {
+                        assert!(need > 0);
+                        let chunk = chunks.next().ok_or(ModbusError::Timeout)?;
+                        Ok(LinkRead::Open(chunk.to_vec()))
+                    };
+                    let case = format!("declared {declared}, split at {split}");
+                    assert_eq!(acc.read_frame(12, &mut read).unwrap(), stale, "{case}");
+                    assert_eq!(acc.read_frame(12, &mut read).unwrap(), own, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The EOS layer holds a read until its count has come, so a count past the
+    /// end of an exception costs the whole timeout.
+    #[test]
+    fn no_read_after_the_first_asks_past_the_end_of_an_exception() {
+        let frame = declaring(3, 7, &[0x83, 0x02]);
+        for split in 1..frame.len() {
+            let mut at = 0;
+            let mut acc = MbapAccumulator::new();
+            let got = acc.read_frame(259, |need| {
+                let end = if at == 0 { split } else { at + need };
+                let chunk = frame.get(at..end).ok_or(ModbusError::Timeout)?;
+                at = end;
+                Ok(LinkRead::Open(chunk.to_vec()))
+            });
+            assert_eq!(got.unwrap(), frame, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_function_code_ends_where_the_header_declares() {
+        let framer = ModbusFramer::new(LinkType::Tcp);
+        let pdu = [0x2B, 0x0E, 0x01];
+        let whole = framer.unwrap_response(&declaring(4, 7, &pdu)).unwrap();
+        assert_eq!(whole.pdu, pdu);
+        let shorter = framer.unwrap_response(&declaring(3, 7, &pdu)).unwrap();
+        assert_eq!(shorter.pdu, pdu[..2]);
+        for refused in [1, MAX_MODBUS_FRAME_SIZE as u16 - 5] {
+            assert!(matches!(
+                framer.unwrap_response(&declaring(refused, 7, &pdu)),
+                Err(ModbusError::MalformedResponse(_))
+            ));
+        }
+        let limit = MAX_MODBUS_FRAME_SIZE as u16 - 6;
+        assert!(matches!(
+            framer.unwrap_response(&declaring(limit, 7, &pdu)),
+            Err(ModbusError::FrameTooShort {
+                need: MAX_MODBUS_FRAME_SIZE,
+                ..
+            })
+        ));
     }
 }

@@ -526,13 +526,16 @@ fn resolve_enum_state<R: crate::server::record::Record + ?Sized>(
 /// The string `dbGet` hands [`cvt_st_e`] on a `DBR_ENUM` read of `value`:
 /// one `DBF_STRING` element, the fast path's `no_elements == 1`
 /// (`dbAccess.c:967`). `None` for anything else, which `dbGet`'s conversion
-/// table reads instead.
-pub(crate) fn cvt_st_e_input(value: &EpicsValue) -> Option<&PvString> {
-    match value {
-        EpicsValue::String(s) => Some(s),
-        EpicsValue::StringArray(a) if a.len() == 1 => a.first(),
-        _ => None,
-    }
+/// table reads instead: a long string is one element only where its
+/// [`long_string_len`](crate::server::database::char_view::long_string_len),
+/// `long_string` here, is 1.
+pub(crate) fn cvt_st_e_input(value: &EpicsValue, long_string: Option<usize>) -> Option<&PvString> {
+    let s = match value {
+        EpicsValue::String(s) => s,
+        EpicsValue::StringArray(a) if a.len() == 1 => a.first()?,
+        _ => return None,
+    };
+    long_string.is_none_or(|len| len == 1).then_some(s)
 }
 
 /// C `cvt_st_e` (`dbFastLinkConv.c:247-281`) reading `s` from a field of

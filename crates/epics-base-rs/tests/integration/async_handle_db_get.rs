@@ -684,7 +684,22 @@ async fn an_address_gives_the_value_db_get_does() {
                     (DbFieldType::Double, 40),
                 ] {
                     let by_name = h.db_get(&name, dbr, count, None);
-                    if let Some(served) = served.as_ref().filter(|_| dbr != DbFieldType::String) {
+                    // Not the stored value converted: the text of a long
+                    // string, and one string as DBR_ENUM.
+                    let long_string =
+                        ["lsi", "lso", "printf"].contains(&ty) && ["VAL", "OVAL"].contains(&field);
+                    let one_string = match served.as_ref().map(Option::as_ref) {
+                        Some(Some(snap)) => match &snap.value {
+                            EpicsValue::String(_) => true,
+                            EpicsValue::StringArray(a) => a.len() == 1,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    let converts = dbr != DbFieldType::String
+                        && !long_string
+                        && !(one_string && dbr == DbFieldType::Enum);
+                    if let Some(served) = served.as_ref().filter(|_| converts) {
                         let as_dbr = served.clone().and_then(|mut snap| {
                             snap.value = snap.value.get_convert(dbr).ok()?;
                             snap.value.truncate(count);

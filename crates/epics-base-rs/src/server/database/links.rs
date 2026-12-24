@@ -2138,7 +2138,8 @@ impl PvDatabase {
             Some(set) => at.rec.read_in(set),
             None => at.rec.read(),
         };
-        match super::char_view::long_string_len(&*source) {
+        let field = at.put.field().desc.map_or("VAL", |d| d.name);
+        match super::char_view::long_string_len(&*source.record, field) {
             0 => Some(EpicsValue::StringArray(Vec::new().into())),
             1 => None,
             _ => Some(EpicsValue::StringArray(vec![text.clone()].into())),
@@ -2179,7 +2180,7 @@ impl PvDatabase {
         value: EpicsValue,
     ) -> Option<EpicsValue> {
         let value = element_0(value)?;
-        if let Some(s) = crate::server::record::cvt_st_e_input(&value) {
+        if let Some(s) = crate::server::record::cvt_st_e_input(&value, None) {
             let crate::server::record::ParsedLink::Db(db) = link else {
                 return None;
             };
@@ -4017,9 +4018,11 @@ impl PvDatabase {
             LinkTarget::LocalNotRecord => return None,
             LinkTarget::External => return self.external_link_metadata(db.external()),
         };
-        let no_elements = match self.db_link_answer(db) {
-            crate::server::record::DbLinkAnswer::Local(at) => at.final_no_elements,
-            _ => record.no_elements(&target.field).unwrap_or(1),
+        let (no_elements, field_type) = match self.db_link_answer(db) {
+            crate::server::record::DbLinkAnswer::Local(at) => {
+                (at.final_no_elements, at.final_field_type)
+            }
+            _ => (record.no_elements(&target.field).unwrap_or(1), None),
         };
         // C `dbGet(paddr, DBR_DOUBLE, &buffer, &option, ...)` under the
         // target's lock (`dbDbLink.c:252-256` between `dbScanLock` /
@@ -4048,7 +4051,9 @@ impl PvDatabase {
             // (`dbDbLink.c:157-162`). A local DB link is always connected
             // (`dbDbIsConnected` returns TRUE unconditionally,
             // `dbDbLink.c:146-149`), so these are never `None` here.
-            dbf_type: Some(field_type_to_link_dbf(snapshot.value.db_field_type())),
+            dbf_type: Some(field_type_to_link_dbf(
+                field_type.unwrap_or_else(|| snapshot.value.db_field_type()),
+            )),
             element_count: Some(i64::from(no_elements)),
             graphic_limits: Some(snapshot.graphic_limits().unwrap_or((0.0, 0.0))),
             control_limits: Some(snapshot.control_limits().unwrap_or((0.0, 0.0))),
@@ -7848,6 +7853,25 @@ mod link_metadata_tests {
         assert_eq!(meta.graphic_limits, Some((-10.0, 10.0)));
         assert_eq!(meta.units.as_deref(), Some("mm"));
         assert_eq!(meta.precision, Some(3));
+    }
+
+    /// `dbDbGetDBFtype` is `cvt_dbaddr`'s type: a long string's is
+    /// `DBF_STRING`, its `$` view's `DBF_CHAR`.
+    #[epics_macros_rs::epics_test]
+    async fn db_link_to_a_long_string_reports_the_type_of_its_address() {
+        let db = PvDatabase::new();
+        let lso = crate::server::records::lso::LsoRecord::default();
+        db.add_record("LS", Box::new(lso)).await.unwrap();
+        for (link, dbf) in [
+            ("LS", crate::server::database::LinkDbfType::String),
+            ("LS.OVAL", crate::server::database::LinkDbfType::String),
+            ("LS.VAL$", crate::server::database::LinkDbfType::Char),
+        ] {
+            let meta = db
+                .link_metadata(&parse_link_v2(link), &mut Default::default())
+                .unwrap();
+            assert_eq!(meta.dbf_type, Some(dbf), "{link}");
+        }
     }
 
     /// BOUNDARY: db link -> field whose record type has NO slots at all.

@@ -14885,6 +14885,41 @@ struct DbGetField {
     chars: bool,
 }
 
+impl DbGetField {
+    /// `value`, just read from this field of `cell`, as `dbGet` converts it to
+    /// `dbr` with an `nRequest`: a long string as its text, and one string
+    /// read as `DBR_ENUM` as the state
+    /// [`cvt_st_e`](crate::server::record::cvt_st_e) answers, `None` with C's
+    /// line printed where it fails.
+    #[inline]
+    fn dbget_as(
+        &self,
+        cell: &RecordCell,
+        record: &dyn crate::server::record::Record,
+        dbr: DbFieldType,
+        value: EpicsValue,
+    ) -> Option<EpicsValue> {
+        let value = self.at.dbget_source(value);
+        if dbr != DbFieldType::Enum {
+            return Some(value);
+        }
+        let long_string = self
+            .at
+            .is_long_string()
+            .then(|| super::char_view::long_string_len(record, &self.name));
+        let Some(s) = crate::server::record::cvt_st_e_input(&value, long_string) else {
+            return Some(value);
+        };
+        match crate::server::record::cvt_st_e(record, s) {
+            Ok(state) => Some(EpicsValue::Enum(state)),
+            Err(report) => {
+                report.emit(&cell.name().to_str_lossy(), &self.name);
+                None
+            }
+        }
+    }
+}
+
 /// `dbGet`'s request type and `nRequest`, which a read through a `$`
 /// address, or of an attribute's text, converts in (`CharView::get`).
 #[derive(Clone, Copy)]
@@ -14915,12 +14950,19 @@ fn snapshot_at(
         &field.name,
         &mut visited,
         policy,
-        |reader, backing| match reader {
-            FieldReader::Held(inst) => {
-                let value = held_value_at(db, inst, field)?;
-                Some(inst.finish_field_snapshot(&field.name, value, backing))
-            }
-            FieldReader::Own(..) => reader.snapshot(&field.name, false, backing),
+        |reader, backing| {
+            let (record, mut snap) = match reader {
+                FieldReader::Held(inst) => {
+                    let value = held_value_at(db, inst, field)?;
+                    let snap = inst.finish_field_snapshot(&field.name, value, backing);
+                    (&*inst.record, snap)
+                }
+                FieldReader::Own(own, _) => {
+                    (own.record(), reader.snapshot(&field.name, false, backing)?)
+                }
+            };
+            snap.value = field.dbget_as(cell, record, get.dbr, snap.value)?;
+            Some(snap)
         },
     )
 }
@@ -14937,10 +14979,14 @@ fn value_at(
         return char_get_at(cell, &field.name, get, policy);
     }
     if let Some(own) = policy.own(cell) {
-        return crate::server::record::record_instance::own_client_value(own, &field.name);
+        let value = crate::server::record::record_instance::own_client_value(own, &field.name)?;
+        return field.dbget_as(cell, own.record(), get.dbr, value);
     }
     policy
-        .read(cell, |inst| held_value_at(db, inst, field))
+        .read(cell, |inst| {
+            let value = held_value_at(db, inst, field)?;
+            field.dbget_as(cell, &*inst.record, get.dbr, value)
+        })
         .flatten()
 }
 

@@ -73,6 +73,7 @@ struct StageTransform {
 struct EnumSource {
     record: std::sync::Arc<crate::server::record::RecordCell>,
     field: std::sync::Arc<str>,
+    long_string: bool,
 }
 
 impl EnumSource {
@@ -101,6 +102,7 @@ impl EnumSource {
         string.then(|| Self {
             record: record.clone(),
             field: field.clone(),
+            long_string: mode == LongStringMode::NativeString,
         })
     }
 
@@ -108,10 +110,16 @@ impl EnumSource {
     /// [`cvt_st_e`](crate::server::record::cvt_st_e) answers for one string,
     /// `Err` where it fails, after printing C's line.
     fn read(&self, value: &mut EpicsValue) -> Result<(), GetFailed> {
-        let Some(s) = crate::server::record::cvt_st_e_input(value) else {
+        let inst = self.record.read();
+        let long_string = self.long_string.then(|| {
+            let field = self.record.canonical_field(&self.field);
+            crate::server::database::char_view::long_string_len(&*inst.record, &field)
+        });
+        let Some(s) = crate::server::record::cvt_st_e_input(value, long_string) else {
             return Ok(());
         };
-        let index = crate::server::record::cvt_st_e(&*self.record.read().record, s);
+        let index = crate::server::record::cvt_st_e(&*inst.record, s);
+        drop(inst);
         match index {
             Ok(i) => {
                 *value = EpicsValue::Enum(i);

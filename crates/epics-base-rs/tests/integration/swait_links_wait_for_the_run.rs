@@ -21,6 +21,7 @@ fn num(db: &PvDatabase, pv: &str) -> f64 {
 /// Hold the calling thread until `done`, for at most a fifth of a second:
 /// long enough for a link to open and its first event to process the swait.
 fn hold_until(done: impl Fn() -> bool) {
+    // absence-window: a link that does not wait for the run opens within it.
     let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_millis(200));
     while !done() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
@@ -749,35 +750,40 @@ async fn a_kept_input_that_is_let_go_after_the_start_puts() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let db_file = dir.path().join("late.db");
-    std::fs::write(
-        &db_file,
-        r#"
+    let ioc = epics_base_rs::server::ioc_builder::IocBuilder::new()
+        .register_record_type("swait", || Box::new(SwaitRecord::default()))
+        .register_record_type("kept", || Box::new(Kept))
+        .db_string(
+            r#"
 record(kept, "KL:IN") { }
 record(swait, "KL:W") {
     field(SCAN, "I/O Intr") field(CALC, "A") field(INAN, "KL:IN") field(OUTN, "KL:N.A")
 }
 record(calc, "KL:N") { field(CALC, "VAL+1") }
 "#,
-    )
-    .unwrap();
-    IocApplication::new()
-        .port(56158)
-        .register_record_type("swait", || Box::new(SwaitRecord::default()))
-        .register_record_type("kept", || Box::new(Kept))
-        .startup_line(&format!("dbLoadRecords(\"{}\")", db_file.display()))
-        .run(|config| async move {
-            wait_for(&config.db, "KL:W.OUTV", 0.0).await;
-            epics_base_rs::runtime::task::sleep(Duration::from_millis(1100)).await;
-            RELEASED.store(true, Ordering::Relaxed);
-            wait_for(&config.db, "KL:N", 1.0).await;
-            assert_eq!(num(&config.db, "KL:N.A"), 3.0);
-            Ok(())
-        })
+            &Default::default(),
+        )
+        .unwrap()
+        .build_ioc()
         .await
         .unwrap();
-    assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
+    let db = ioc.database().clone();
+    // Its own thread: the run's last PINI pass looks at the kept record too.
+    let release = std::thread::spawn({
+        let db = db.clone();
+        move || {
+            while num(&db, "KL:W.OUTV") != 0.0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // not-a-wait: how late the input comes, past OUTPUT_SEARCH.
+            std::thread::sleep(Duration::from_millis(1100));
+            RELEASED.store(true, Ordering::Relaxed);
+        }
+    });
+    assert!(ioc.run().await);
+    wait_for(&db, "KL:N", 1.0).await;
+    assert_eq!(num(&db, "KL:N.A"), 3.0);
+    release.join().unwrap();
 }
 
 /// The process asked for in a start's ODLY wait is left out where SCAN has

@@ -2336,8 +2336,8 @@ impl PvDatabase {
     ///
     /// C can merge set by set because nothing processes before `iocRun`. Here
     /// a driver's callback may, so the sets are built aside and published in
-    /// one step (Rule C). [`Partition::Whole`]'s is the only set waited for;
-    /// it keeps out everyone inside a record and every [`MembershipHold`]. The
+    /// one step (Rule C). `Partition::Whole`'s is the only set waited for;
+    /// it keeps out everyone inside a record and every `MembershipHold`. The
     /// caller holds no set: its record would leave the one it holds.
     pub fn build_lock_sets(&self) {
         let Some(unbuilt) = self.gather_lock_sets() else {
@@ -4892,7 +4892,7 @@ mod tests {
         };
         done.recv_timeout(fact_budget::FACT_BUDGET)
             .expect("a record waited for one it has nothing to do with");
-        let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while db.get_record("PR:M").is_some() {
             assert!(std::time::Instant::now() < deadline, "PR:M is still there");
             std::thread::yield_now();

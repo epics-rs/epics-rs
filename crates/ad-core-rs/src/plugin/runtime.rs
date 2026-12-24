@@ -28,6 +28,7 @@ use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime, port_runtime_unavailable};
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::answered;
 use epics_libcom_rs::runtime::task::{
     MandatoryThread, Period, StackSizeClass, StackSpec, ThreadPriority,
 };
@@ -4610,7 +4611,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
     // B14: unbounded so control-plane param changes (e.g. autosave restoring
     // hundreds of PVs at IOC init) are never silently dropped before the
     // data plane sees them.
-    let (param_tx, param_rx) = tokio::sync::mpsc::unbounded_channel::<PluginParamMsg>();
+    let (param_tx, param_rx) = answered::channel::<PluginParamMsg>();
     let handle_param_tx = param_tx.clone();
     // Array channel (data plane). Made first: the port numbers its changes
     // through the same admission the producers stamp arrays from.
@@ -5175,7 +5176,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
     // sender. Weak, so holding it cannot stop this loop seeing its own
     // shutdown.
     queue_handle: crate::plugin::channel::SelfQueueHandle,
-    mut param_rx: tokio::sync::mpsc::UnboundedReceiver<PluginParamMsg>,
+    mut param_rx: answered::Receiver<PluginParamMsg>,
     plugin_params: PluginBaseParams,
     blocking_callbacks: bool,
     sender_port_name: String,

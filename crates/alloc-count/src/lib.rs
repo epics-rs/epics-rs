@@ -160,7 +160,7 @@ pub mod stall {
     /// # Panics
     ///
     /// With `never`, if `fact` does not come true.
-    pub fn wait_for(fact: impl Fn() -> bool, never: &str) {
+    pub fn wait_for(mut fact: impl FnMut() -> bool, never: &str) {
         let start = Instant::now();
         while !fact() {
             assert!(start.elapsed() < FACT_BUDGET, "{never}");

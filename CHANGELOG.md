@@ -55,6 +55,7 @@ Start and stop
 - CA gateway: SIGTERM and SIGINT wait until accepted puts have reached the upstream IOC; a second signal, a second or more later, ends the gateway. Give the service manager's stop timeout room for it.
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
+- optics `filterDrive`: an IOC start leaves the blades where they are; C drives them to the saved `FilterMaskSetpoint`. To have that, put the setpoint after `iocInit`, once `Message` reads `OK`: a put in the first seconds is dropped.
 
 Autosave
 

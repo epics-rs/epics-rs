@@ -1,6 +1,6 @@
 //! The compiled `filterDrive.st` on `filterDrive.db` and
 //! `filterBladeNoSensor.db` blades: the `needRecalc`, `externalIO` and
-//! `STATUS_BUSY` clauses of `waiting` (`filterDrive.st:411-465`), and C's
+//! `STATUS_BUSY` clauses of `waiting` (`filterDrive.st:413-467`), and C's
 //! console lines against snc 2.2.9's build of the same program.
 
 use epics_base_rs::runtime::task;
@@ -43,6 +43,11 @@ struct Fd {
 /// The IOC with `n` blades, booted past C's four seconds of `start`/`init`
 /// sleeps and the `update_filters` passes they end in.
 async fn boot(n: usize) -> Fd {
+    boot_with(n, "").await
+}
+
+/// [`boot`], with `extra` loaded after the blades.
+async fn boot_with(n: usize, extra: &str) -> Fd {
     let mut b = IocBuilder::new()
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
@@ -70,6 +75,7 @@ async fn boot(n: usize) -> Fd {
             )
             .unwrap();
     }
+    let b = b.db_string(extra, &macros(&[])).unwrap();
     let ioc = b.build_served().await.unwrap().0;
     let scan = ScanOwner::start(ioc.clone());
     let tid = seq(
@@ -128,6 +134,39 @@ async fn boot_publishes_the_count_and_clears_busy() {
     seq_stop(f.tid);
 }
 
+/// A start moves no blade: `init` drops the connect event of the mask
+/// setpoint as it does the transmission setpoint's, and a mask put to the
+/// running program drives the blades.
+///
+/// Not as in C, which drove them to the saved mask.
+#[epics_base_rs::epics_test]
+async fn a_start_leaves_the_blades_where_they_are() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(
+        2,
+        r#"
+record(stringout, "F:o1") { field(VAL, "in") }
+record(ao, "F:f:FilterMaskSetpoint") { field(VAL, "2") }
+record(ao, "F:f:TransmissionSetpoint") { field(VAL, "1") }
+"#,
+    )
+    .await;
+    let blades = async || {
+        (
+            string_of(&f.ioc, "F:o1").await,
+            string_of(&f.ioc, "F:o2").await,
+            f64_of(&f.ioc, "F:f:FilterMask").await,
+        )
+    };
+    assert_eq!(blades().await, ("in".into(), "out".into(), 1.0));
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
+    task::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(blades().await, ("out".into(), "in".into(), 2.0));
+    seq_stop(f.tid);
+}
+
 /// `sync THICK needRecalc`: a thickness change recomputes that blade.
 #[epics_base_rs::epics_test]
 async fn a_thickness_change_recomputes_the_blade() {
@@ -177,7 +216,7 @@ async fn an_outside_busy_is_cleared_by_update_filters() {
 }
 
 /// With no blade enabled the table is one pattern, all out, and both steps
-/// fall back to the current transmission (`filterDrive.st:534-625`).
+/// fall back to the current transmission (`filterDrive.st:536-627`).
 #[epics_base_rs::epics_test]
 async fn no_enabled_blade_leaves_one_pattern() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -230,7 +269,7 @@ async fn locked_and_disabled_blades_shape_the_patterns() {
 }
 
 /// A blade in the beam with a NaN thickness leaves the current pattern
-/// unfound (`filterDrive.st:574-580`): the steps fall back to it, and a step
+/// unfound (`filterDrive.st:576-582`): the steps fall back to it, and a step
 /// down selects no pattern and moves nothing. Blade 1 goes in from the
 /// hardware side, as in [`locked_and_disabled_blades_shape_the_patterns`].
 ///
@@ -259,7 +298,7 @@ async fn an_unfound_current_pattern_selects_nothing() {
 }
 
 /// A setpoint below every pattern when none is below 1.0 (both blades 0 um)
-/// keeps the current pattern (`filterDrive.st:672-690`).
+/// keeps the current pattern (`filterDrive.st:674-692`).
 ///
 /// C defect fixed: C took `indMin` from the earlier table, where both blades
 /// in was the lowest, and put them in.
@@ -286,7 +325,7 @@ async fn no_pattern_below_one_keeps_the_current_one() {
 }
 
 /// With `MAX_FILTERS` blades, 16 of them disabled, a mask in range takes
-/// its blades (`filterDrive.st:750-797`).
+/// its blades (`filterDrive.st:752-799`).
 ///
 /// C defect fixed: C bounded the mask by `(1 << 32) - 1`, which x86 makes
 /// `0`, and refused every mask but 0.
@@ -473,7 +512,7 @@ async fn seven_blades_print_c_lines() {
 
 /// More free blades than the table holds: C's line and message, an empty
 /// table, and steps and masks that select no pattern
-/// (`filterDrive.st:521-539`).
+/// (`filterDrive.st:523-541`).
 ///
 /// C defect fixed: C went on to `nPerms = 1 << nEnabled` and filled
 /// `transMis`/`fltrsIn`, sized `MAX_PERMS`, past their end.

@@ -253,7 +253,7 @@ if [[ "$REBUILD_TOOLS" == 1 || ! -x "$PREFIX/bin/$TOOL_TARGET-gcc" ]]; then
 else
     echo "== rtems-bsp: tools: $PREFIX/bin/$TOOL_TARGET-gcc present, RSB skipped (--rebuild-tools forces it)" >&2
 fi
-"$PREFIX/bin/$TOOL_TARGET-gcc" --version | head -1 | sed 's/^/   /' >&2
+"$PREFIX/bin/$TOOL_TARGET-gcc" --version | sed -n '1s/^/   /p' >&2
 
 # ---- 3. kernel --------------------------------------------------------------
 step "kernel: $BSP -> $PREFIX (log $LOGS/kernel.log)"

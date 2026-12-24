@@ -227,11 +227,11 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
     .await;
 }
 
-/// initSeq=3's pass clamps theta to the unset limits while the echo of its
-/// own theta put is in flight, and moves ThetaSet to the clamped theta,
-/// which it already reads: only the readback pass posts ThetaSet.
+/// The first limits draw theta up to 1 deg, and ThetaSet shows it, as Put
+/// would drive it; the readback pass then shows where the motor is. In C
+/// ThetaSet stood at 0 beside a theta of 1.
 #[epics_base_rs::epics_test]
-async fn the_init_theta_pass_moves_theta_set_to_its_clamped_theta() {
+async fn theta_set_shows_the_theta_the_first_limits_drew_in() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -245,11 +245,13 @@ async fn the_init_theta_pass_moves_theta_set_to_its_clamped_theta() {
     while let Ok(event) = set.try_recv_event() {
         seen.push(event.value().as_value().and_then(EpicsValue::to_f64));
     }
-    assert_eq!(seen, [Some(10.0)], "ThetaSet posts");
+    assert_eq!(seen, [Some(1.0), Some(10.0)], "ThetaSet posts");
 }
 
 /// Below thetaLo the readback pass is clamped to 1 deg and Z exceeds its
-/// limit; the yOffset pass is rolled back the same way.
+/// limit; the yOffset pass is rolled back the same way, to what the first
+/// limits left. In C that was E at its own low limit and every motor's
+/// target at 0, where Put would have driven them.
 #[epics_base_rs::epics_test]
 async fn a_readback_below_theta_lo_is_rolled_back_to_the_drive_limits() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -267,12 +269,12 @@ async fn a_readback_below_theta_lo_is_rolled_back_to_the_drive_limits() {
             ("K:BraggThetaAO", 1.0),
             ("K:BraggThetaAO.DRVL", 1.0),
             ("K:BraggThetaAO.DRVH", 89.0),
-            ("K:BraggEAO", 1.97734),
+            ("K:BraggEAO", 113.282),
             ("K:BraggEAO.DRVL", 1.97734),
             ("K:BraggLambdaAO", 0.109448),
-            ("K:KohzuThetaSetAO", 0.0),
-            ("K:KohzuYSetAO", 0.0),
-            ("K:KohzuZSetAO", 0.0),
+            ("K:KohzuThetaSetAO", 1.0),
+            ("K:KohzuYSetAO", -17.5027),
+            ("K:KohzuZSetAO", 1002.73),
             ("K:BraggThetaRdbkAO", 0.5),
         ],
     )

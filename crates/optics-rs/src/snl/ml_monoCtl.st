@@ -1090,7 +1090,6 @@ state calcMovements {
  * after a motor or its speed had changed. */
 state calcSpeeds {
 	when () {
-		if (ml_monoCtlDebug) %%printf("ml_monoCtl:calcSpeeds\n");
 		/* C defect: took the old speeds from thSpeed, th2Speed and zSpeed,
 		 * whose monitors can still hold the previous move's speed after its
 		 * restore, which this move's restore then put back. They are read

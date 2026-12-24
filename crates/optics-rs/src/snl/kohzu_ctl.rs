@@ -133,9 +133,6 @@ macro_rules! seqg_escaped {
     ($env:ident, r#"printf("kohzuCtl:calcMovements\n");"#) => {
         printf("kohzuCtl:calcMovements\n", &[])
     };
-    ($env:ident, r#"printf("kohzuCtl:calcSpeeds\n");"#) => {
-        printf("kohzuCtl:calcSpeeds\n", &[])
-    };
     ($env:ident, r#"printf("kohzuCtl:moveKohzu:auto|put\n");"#) => {
         printf("kohzuCtl:moveKohzu:auto|put\n", &[])
     };

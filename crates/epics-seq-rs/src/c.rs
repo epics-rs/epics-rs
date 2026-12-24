@@ -122,6 +122,13 @@ pub trait CSrc {
         false
     }
 
+    /// Whether it initializes as its characters in braces do, not as a text:
+    /// an array itself, not a reference to one, which is a `b"..."` too.
+    #[doc(hidden)]
+    fn is_row(&self) -> bool {
+        false
+    }
+
     /// The bytes, copied out of any lock.
     fn to_c_vec(&self) -> Vec<u8> {
         self.with_c_bytes(<[u8]>::to_vec)
@@ -174,15 +181,14 @@ fn char_bytes(s: &[c_char]) -> &[u8] {
     bytemuck::cast_slice(s)
 }
 
-impl<const N: usize> CSrc for [u8; N] {
+// the one array: rustc takes the element type of a `[0; 8]` from it
+impl<const N: usize> CSrc for [c_char; N] {
     fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(self)
+        f(char_bytes(self))
     }
-}
 
-impl<const N: usize> CSrc for [i8; N] {
-    fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(bytemuck::cast_slice(self))
+    fn is_row(&self) -> bool {
+        true
     }
 }
 
@@ -492,7 +498,7 @@ impl InitNum for Char {
 }
 
 /// An element an array in an [`InitList`] converts its own to; not
-/// [`Char`], since an array of characters is a text.
+/// [`Char`], since `[c_char; N]` is a [`CSrc`].
 pub trait InitElem {}
 
 impl<T> InitElem for Ptr<T> {}
@@ -549,8 +555,12 @@ init_from_number!(f32 f64 => from_float as f64);
 
 impl<S: CSrc> InitValue<Char> for S {
     fn push_to(self, list: &mut InitList<Char>) {
-        list.items
-            .push_back(Init::Text(self.with_c_buffer(<[u8]>::to_vec)));
+        let bytes = self.with_c_buffer(<[u8]>::to_vec);
+        if self.is_row() {
+            row(bytes).push_to(list);
+        } else {
+            list.items.push_back(Init::Text(bytes));
+        }
     }
 }
 
@@ -565,6 +575,21 @@ macro_rules! init_from_row {
     )*};
 }
 
+/// The byte of the sign `c_char` does not have.
+#[doc(hidden)]
+pub trait OtherSign {
+    type Byte;
+}
+
+impl OtherSign for i8 {
+    type Byte = u8;
+}
+
+impl OtherSign for u8 {
+    type Byte = i8;
+}
+
+init_from_row!([] <c_char as OtherSign>::Byte);
 init_from_row!([] i16, [] u16, [] i32, [] u32, [] i64, [] u64, [] isize, [] usize);
 init_from_row!([] bool, [] char, [] f32, [] f64);
 init_from_row!([] SeqString, [] Arc<[u8]>, [] CharPtr, [S: CSrc + ?Sized,] &S);
@@ -1082,7 +1107,7 @@ mod tests {
     }
 
     /// A companion's type is a text by its `CSrc` alone, in a variable, a row
-    /// and braces; an array of characters is one too, whatever their sign.
+    /// and braces.
     #[test]
     fn every_c_src_initializes_a_text() {
         struct Label(&'static str);
@@ -1097,9 +1122,41 @@ mod tests {
         assert_eq!(next_text::<[u8; 2]>(&mut l), *b"a\0");
         assert_eq!(next_text::<[u8; 2]>(&mut l), *b"b\0");
         assert_eq!(next_text::<[u8; 2]>(&mut l), *b"cd");
+    }
+
+    /// As C's `{2, 3}`: a whole text, a row of it, and in the place of one
+    /// character the first, whatever their sign.
+    #[test]
+    fn an_array_of_characters_initializes_as_braces_do() {
+        fn check<B: Copy>(b: [B; 2])
+        where
+            [B; 2]: InitValue<Char>,
+        {
+            assert_eq!(init_text::<[u8; 3]>(b), [2, 3, 0]);
+            let mut rows = [[0u8; 2]; 2];
+            let mut l = InitList::new().with([b, b]);
+            l.array(rows.iter_mut(), |l, r| l.text(r));
+            assert_eq!(rows, [[2, 3]; 2]);
+            let mut l = InitList::new().with("a").with(b'c').with(b).with(b);
+            assert_eq!(next_text::<[u8; 2]>(&mut l), *b"a\0");
+            assert_eq!(next_text::<[u8; 2]>(&mut l), [b'c', 2]);
+            assert_eq!(next_text::<[u8; 2]>(&mut l), [2, 3]);
+        }
+        check::<u8>([2, 3]);
+        check::<i8>([2, 3]);
         assert_eq!(init_text::<[u8; 2]>([-1i8, 5]), [255, 5]);
-        let mut l = InitList::new().with([[1u8, 2], [3, 4]]);
-        assert_eq!(next_text::<[u8; 2]>(&mut l), [1, 2]);
+        let pointer: &[c_char; 2] = &[2, 3];
+        let braces = InitList::new().with(pointer);
+        assert_eq!(init_text::<[u8; 3]>(braces), [2, 3, 0]);
+    }
+
+    /// A companion's `let mut buf = [0; 8];` is C's `char buf[8]`.
+    #[test]
+    fn a_c_function_tells_the_element_type_of_a_buffer() {
+        let mut buf = [0; 8];
+        buf[0] = 97;
+        let text = &buf;
+        assert_eq!((strcmp(text, "a"), strlen(buf)), (0, 1));
     }
 
     /// A value a row short, as long, one longer than the row, and one that

@@ -25,6 +25,9 @@
  * of what was typed in a move, or within 0.1 s of another change, were cleared
  * as the program's own echoes.
  *
+ * What was typed is not put back. C defect: E and lambda, computed again from
+ * the angle, were, over an energy typed within a ms or so of the first.
+ *
  * Put is taken at rest, behind all that was typed before it. C defect: a pass
  * for an older value found Put pressed, drove that value and cleared Put.
  *
@@ -134,6 +137,18 @@ int	stopping;
 	pvPut(seqMsg2)
 
 #define SAME(A, B)	(A == B || (A != A && B != B))
+
+/* A setpoint computed again: one that comes out as it is was typed, and a newer
+ * one may stand in the PV by now. */
+double	shown;
+#define SHOW(VAR, X) \
+	shown = VAR; \
+	VAR = X; \
+	if (SAME(VAR, shown) || fabs(VAR - shown) < 1e-12*fabs(shown)) { \
+		VAR = shown; \
+	} else { \
+		pvPut(VAR); \
+	}
 
 /* What an ao shows of X. */
 #define CLAMPED(X, LO, HI)	(HI > LO && X > HI ? HI : HI > LO && X < LO ? LO : X)

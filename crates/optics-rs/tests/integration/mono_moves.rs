@@ -1611,6 +1611,39 @@ impl Scene {
         assert_eq!(r.f(r.prog.moving), 0.0, "{shown}");
     }
 
+    /// The second energy lands between the program's put of the first one's lambda
+    /// and what it makes of the first one's angle. `put_moving` is processed with
+    /// every setpoint.
+    async fn an_energy_behind_an_energy(self, put_moving: &str) {
+        let second = Arc::<Mutex<Option<(SeqThreadId, f64)>>>::default();
+        let typed = second.clone();
+        let builder = IocBuilder::new().register_subroutine("second", move |record| {
+            let here =
+                |(tid, _): &mut (SeqThreadId, f64)| seq_current_state(*tid) == Some("eChanged");
+            let e = typed.lock().unwrap().take_if(here).map_or(0.0, |(_, e)| e);
+            record.put_field("VAL", EpicsValue::Double(e))?;
+            Ok(0)
+        });
+        let records = format!(
+            "record(bo, \"{put_moving}\") {{ field(FLNK, \"M:second\") }}\n\
+             record(sub, \"M:second\") {{ field(SNAM, \"second\") field(FLNK, \"M:type\") }}\n\
+             record(calcout, \"M:type\") {{ field(INPA, \"M:second\") field(CALC, \"A\")\
+             field(OOPT, \"When Non-zero\") field(OUT, \"{} PP\") }}\n",
+            self.prog.e
+        );
+        let r = local_on(builder, self.prog, &self.axes, &records).await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
+        *second.lock().unwrap() = Some((r.tid, e));
+        self.request(&r, 11.0).await;
+        r.until("the second typed", |_| second.lock().unwrap().is_none())
+            .await;
+        self.stays(&r).await;
+        assert_eq!(r.f(self.prog.e), e, "{}", r.shown());
+        r.put(self.prog.put, 1.0).await;
+        self.ends_at(&r, e, 10.5).await;
+    }
+
     /// The program looks 0.1 s for more before it takes Put.
     async fn an_energy_while_put_waits(self) {
         let (r, _) = self.start().await;
@@ -1646,6 +1679,41 @@ impl Scene {
         self.stop(&r).await;
         self.held_in(&r, e, 0.0).await;
         self.put_to(&r, 10.6).await;
+    }
+
+    /// Two energies and Put from a client, 0 to 3 ms apart, end at the second.
+    #[cfg(tokio_backend)]
+    async fn energies_and_put_over_the_wire(mut self, [here, motors]: [u16; 2]) {
+        for a in &mut self.axes {
+            a.velo *= 10.0;
+        }
+        let (r, _motors) = remote(self.prog, &self.axes, motors).await;
+        self.auto(&r).await;
+        r.ready(0.0).await;
+        let _here = Server::of(&r.ioc, here).await;
+        let client = epics_ca_rs::client::CaClient::new().await.unwrap();
+        let (e, put) = (r.prog.e, r.prog.put);
+        let (e, put) = (client.create_channel(e), client.create_channel(put));
+        for channel in [&e, &put] {
+            channel
+                .wait_connected(fact_budget::FACT_BUDGET)
+                .await
+                .unwrap();
+        }
+        for round in 0..64_u64 {
+            let to = if round % 2 == 0 { 10.6 } else { 10.4 };
+            let (first, second) = (self.energy(&r, 11.0), self.energy(&r, to));
+            e.put_nowait(&EpicsValue::Double(first)).await.unwrap();
+            task::sleep(Duration::from_millis(round / 4 % 4)).await;
+            e.put_nowait(&EpicsValue::Double(second)).await.unwrap();
+            task::sleep(Duration::from_millis(round / 16)).await;
+            put.put_nowait(&EpicsValue::Short(1)).await.unwrap();
+            // Put has arrived once a read behind it is answered.
+            put.get_with_timeout(fact_budget::FACT_BUDGET)
+                .await
+                .unwrap();
+            self.ends_at(&r, second, to).await;
+        }
     }
 
     /// A script waits for Put to go back to 0, and then looks at the motors.
@@ -2431,14 +2499,14 @@ macro_rules! cases {
     )*};
 }
 
-/// The same for a case with the motors in an IOC of their own, on [`SlowLine`]'s
-/// ports.
+/// The same for a case with the motors in an IOC of their own, on the ports
+/// that `rerun` holds.
 #[cfg(tokio_backend)]
 macro_rules! remote_cases {
-    ($($name:ident: $scene:expr, $case:ident;)*) => {$(
+    ($rerun:expr; $($name:ident: $scene:expr, $case:ident;)*) => {$(
         #[epics_base_rs::epics_test]
         async fn $name() {
-            let Some(ports) = super::slow_line::rerun() else {
+            let Some(ports) = $rerun() else {
                 return;
             };
             $scene.$case(ports).await;
@@ -2568,6 +2636,7 @@ cases! {
     kohzu_an_energy_then_put: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put"]);
     kohzu_put_then_an_energy: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "energy"]);
     kohzu_a_lattice_an_energy_then_put: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["lattice", "energy", "Put"]);
+    kohzu_an_energy_behind_an_energy: kohzu().free().an_energy_behind_an_energy("M:KohzuPutMoving");
     kohzu_an_energy_put_then_auto: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["energy", "Put", "Auto"]);
     kohzu_put_auto_then_an_energy: kohzu().free().one_put_for_all("M:KohzuThetaSetAO", &["Put", "Auto", "energy"]);
     kohzu_an_energy_while_put_waits: kohzu().free().an_energy_while_put_waits();
@@ -2602,6 +2671,8 @@ cases! {
     kohzu_soft_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put"]);
     kohzu_soft_put_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "energy"]);
     kohzu_soft_a_lattice_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["lattice", "energy", "Put"]);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_an_energy_behind_an_energy: kohzu_soft().free().an_energy_behind_an_energy("M:m:PutMoving");
     kohzu_soft_an_energy_put_then_auto: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put", "Auto"]);
     kohzu_soft_put_auto_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "Auto", "energy"]);
     kohzu_soft_an_energy_while_put_waits: kohzu_soft().free().an_energy_while_put_waits();
@@ -2639,6 +2710,7 @@ cases! {
     ml_mono_an_energy_then_put: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put"]);
     ml_mono_put_then_an_energy: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["Put", "energy"]);
     ml_mono_a_lattice_an_energy_then_put: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["lattice", "energy", "Put"]);
+    ml_mono_an_energy_behind_an_energy: ml_mono().free().an_energy_behind_an_energy("M:ml_monoPutMoving");
     ml_mono_an_energy_put_then_auto: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["energy", "Put", "Auto"]);
     ml_mono_put_auto_then_an_energy: ml_mono().free().one_put_for_all("M:ml_monoThetaSet", &["Put", "Auto", "energy"]);
     ml_mono_an_energy_while_put_waits: ml_mono().free().an_energy_while_put_waits();
@@ -2679,6 +2751,7 @@ cases! {
     hr_an_energy_then_put: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put"]);
     hr_put_then_an_energy: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "energy"]);
     hr_a_lattice_an_energy_then_put: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["lattice", "energy", "Put"]);
+    hr_an_energy_behind_an_energy: hr().free().an_energy_behind_an_energy("M:HR1_PutMoving");
     hr_an_energy_put_then_auto: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["energy", "Put", "Auto"]);
     hr_put_auto_then_an_energy: hr().free().one_put_for_all("M:HR1_phi1SetAO", &["Put", "Auto", "energy"]);
     hr_an_energy_while_put_waits: hr().free().an_energy_while_put_waits();
@@ -2725,8 +2798,25 @@ cases! {
     ml_mono_a_stop_with_somebody_else_behind: ml_mono().free().a_stop_with_somebody_else_behind();
 }
 
+/// Two servers' ports, both searched.
+#[cfg(tokio_backend)]
+fn two_servers() -> Option<[u16; 2]> {
+    let port = named_port::HeldPort::tcp_and_udp;
+    named_port::rerun_holding_ports([port, port], own_process::ca_search)
+}
+
 #[cfg(tokio_backend)]
 remote_cases! {
+    two_servers;
+    kohzu_energies_and_put_over_the_wire: kohzu().free(), energies_and_put_over_the_wire;
+    kohzu_soft_energies_and_put_over_the_wire: kohzu_soft().free(), energies_and_put_over_the_wire;
+    ml_mono_energies_and_put_over_the_wire: ml_mono().free(), energies_and_put_over_the_wire;
+    hr_energies_and_put_over_the_wire: hr().free(), energies_and_put_over_the_wire;
+}
+
+#[cfg(tokio_backend)]
+remote_cases! {
+    super::slow_line::rerun;
     kohzu_a_move_over_a_slow_line: kohzu().free(), a_move_over_a_slow_line;
     kohzu_soft_a_move_over_a_slow_line: kohzu_soft().free(), a_move_over_a_slow_line;
     ml_mono_a_move_over_a_slow_line: ml_mono().free(), a_move_over_a_slow_line;

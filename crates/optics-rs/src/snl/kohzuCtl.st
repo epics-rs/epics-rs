@@ -592,10 +592,8 @@ int willViolateLimit;
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
-	lambda = D*sin(theta/radConv); \
-	pvPut(lambda); \
-	E = hc/lambda; \
-	pvPut(E);
+	SHOW(lambda, D*sin(theta/radConv)); \
+	SHOW(E, hc/lambda);
 #define TARGETS	\
 	thetaMotDesired = theta; \
 	if (geom == 1) { \

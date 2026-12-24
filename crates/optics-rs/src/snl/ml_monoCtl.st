@@ -549,10 +549,8 @@ double temp;
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
-	lambda = TwoD*sin(theta/radConv); \
-	pvPut(lambda); \
-	E = hc/lambda; \
-	pvPut(E);
+	SHOW(lambda, TwoD*sin(theta/radConv)); \
+	SHOW(E, hc/lambda);
 #define TARGETS	\
 	thetaMotDesired = theta; \
 	theta2MotDesired = theta; \

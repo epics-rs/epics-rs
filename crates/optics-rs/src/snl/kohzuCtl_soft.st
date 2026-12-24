@@ -927,10 +927,8 @@ state thChanged {
 				willViolateLimit = 1;
 			}
 		}
-		lambda = D*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);            
+		SHOW(lambda, D*sin(theta/radConv));
+		SHOW(E, hc/lambda);
 
 		/* Update the readback values as well */
 		thetaRdbk = thetaMotRdbk;

@@ -602,9 +602,10 @@ double  theta2LoMot;
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
 /* The motors' angles and the energy that belong to theta 1 and theta 2. */
+double	lambdaMade;
 #define ANGLES	\
 	if ((opMode == 0) || (opMode == 1)) { \
-		lambda = D1*sin(theta1*D2R); \
+		lambdaMade = D1*sin(theta1*D2R); \
 		phi1 = theta1; \
 		if (opMode == 1) { \
 			if (Geom == 0) { \
@@ -616,13 +617,13 @@ double  theta2LoMot;
 	} else { \
 		lambdaNom = D1*sin(theta1*D2R); \
 		theta2Nom = asin(lambdaNom/D2) * R2D; \
-		lambda = D2*sin(theta2*D2R); \
+		lambdaMade = D2*sin(theta2*D2R); \
 		phi1 = theta1; \
 		if (Geom == 0) { \
-			phi2 = (phi1 + theta1 + theta2Nom) + R2D * (lambda-lambdaNom) * \
+			phi2 = (phi1 + theta1 + theta2Nom) + R2D * (lambdaMade-lambdaNom) * \
 					(1/(D1*cos(theta1*D2R)) + 1/(D2*cos(theta2Nom*D2R))); \
 		} else { \
-			phi2 = theta2Nom + R2D * (lambda-lambdaNom) * \
+			phi2 = theta2Nom + R2D * (lambdaMade-lambdaNom) * \
 					(1/(D1*cos(theta1*D2R)) + 1/(D2*cos(theta2Nom*D2R))); \
 		} \
 	} \
@@ -630,9 +631,8 @@ double  theta2LoMot;
 	if (opMode != 0) { \
 		pvPut(phi2); \
 	} \
-	pvPut(lambda); \
-	E = hc/lambda; \
-	pvPut(E);
+	SHOW(lambda, lambdaMade); \
+	SHOW(E, hc/lambda);
 
 /* LIMITS, and what they draw in. An energy drawn in takes along the angle it is
  * made of, and crystal 2 if it was tuned to crystal 1; a detuned one stays where

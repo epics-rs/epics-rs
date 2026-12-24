@@ -1557,7 +1557,9 @@ impl MotorRecord {
             self.set_last_target(load.dval);
             self.internal.sent = Sent::rested(load.sent);
             self.internal.dol_refused = dol;
-            self.internal.dol = None;
+            if self.internal.dol == dol {
+                self.internal.dol = None;
+            }
         }
         self.set_userlimits();
         self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);

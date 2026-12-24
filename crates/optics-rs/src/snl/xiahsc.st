@@ -799,12 +799,12 @@ ss xiahsc {
        */
       count = 0;
       while (pvGetQ (stop)) {
-        if (stop) {
-          ++count;
-          voided = putTime (pvTimeStamp (stop));
-        }
+        if (stop) ++count;
       }
       if (count) {
+        /* a 1 put over a 1 is a stop too, and only the record's time shows it */
+        pvGet (stop);
+        voided = putTime (pvTimeStamp (stop));
         /* back at once: only a change of stop is seen, and each counts */
         PVPUT (stop, STOP_IDLE);
         /* nothing asked before the stop is sent after it */
@@ -825,6 +825,7 @@ ss xiahsc {
        * all the way.
        */
       /* what was asked before is in the old coordinates */
+      pvGet (calibrate);
       voided = putTime (pvTimeStamp (calibrate));
       VOID_ORDERS (h, l, r, h0, width);
       VOID_ORDERS (v, b, t, v0, height);

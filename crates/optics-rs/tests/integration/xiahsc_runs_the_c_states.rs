@@ -1032,6 +1032,29 @@ async fn a_put_right_after_a_stop_is_taken() {
     }
 }
 
+/// The last stop is the last word also over a put between two stops that one
+/// pass takes. The second posts nothing: `stop` is still 1.
+#[epics_base_rs::epics_test]
+async fn a_put_between_two_stops_is_not_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (stop, l, r) in [("stop", 1.0, 2.0), ("calib", 0.0, 0.0)] {
+        epics_base_rs::stderr_println!("{stop}");
+        let from = rig.hsc.seen().len();
+        in_a_pass(&rig).await;
+        put_hsc(&rig, stop, "1").await;
+        ms(5).await;
+        put_hsc(&rig, "l", "1.5").await;
+        ms(5).await;
+        put_hsc(&rig, stop, "1").await;
+        quiet().await;
+        h_axis(&rig, l, r).await;
+        assert!(!orders(&rig, from).iter().any(|c| c.starts_with("!H-1 M")));
+    }
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

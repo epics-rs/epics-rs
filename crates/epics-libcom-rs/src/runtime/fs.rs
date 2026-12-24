@@ -119,19 +119,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn close_gives_the_error_of_the_close() {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        let file = tempfile::tempfile().unwrap();
-        // SAFETY: a descriptor of this process, on a number no other test's
-        // open reaches while this one closes it twice.
-        let twice = unsafe {
-            let fd = libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900);
-            assert!(fd >= 900);
-            let twice = std::fs::File::from_raw_fd(fd);
-            assert_eq!(libc::close(fd), 0);
-            twice
-        };
-        assert!(close(file).is_ok());
-        assert_eq!(close(twice).unwrap_err().raw_os_error(), Some(libc::EBADF));
+        use std::os::fd::FromRawFd;
+        assert!(close(tempfile::tempfile().unwrap()).is_ok());
+        // SAFETY: no process may have this many descriptors, so it is nobody's.
+        let none = unsafe { std::fs::File::from_raw_fd(i32::MAX) };
+        assert_eq!(close(none).unwrap_err().raw_os_error(), Some(libc::EBADF));
     }
 
     #[epics_macros_rs::epics_test]

@@ -6153,6 +6153,22 @@ fn a_new_resolution_beside_set_or_a_stop_counts_rval_anew() {
     }
 }
 
+/// C 1950-1955 puts 1.0 in its place where the encoder is there.
+#[test]
+fn a_resolution_near_nothing_is_replaced_before_rval_is_counted() {
+    let mut axis = Axis::new();
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    assert_eq!(axis.stopped(5.0), []);
+    axis.rec.stat.msta |= MstaFlags::ENCODER_PRESENT;
+    axis.set("SET", 1);
+    axis.write("MRES", 1e-10);
+    axis.pass();
+    assert_eq!(axis.rec.conv.mres, 1.0);
+    let rval = (axis.rec.pos.rval, axis.rec.internal.lrvl);
+    assert_eq!(rval, (5, 5));
+}
+
 #[test]
 fn an_rval_put_beside_a_new_resolution_counts_in_it() {
     let mut axis = Axis::to_five();

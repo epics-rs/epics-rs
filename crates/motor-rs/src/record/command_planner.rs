@@ -19,6 +19,7 @@ impl MotorRecord {
         let written = self.last_write.take();
         let res_reanchor = std::mem::take(&mut self.internal.res_reanchor);
         if res_reanchor {
+            self.defend_resolution();
             self.count_rval();
         }
         let stopped = self.stop_or_mode_change(effects);
@@ -1624,19 +1625,6 @@ impl MotorRecord {
     /// With an encoder present the ratio goes down ahead of the position
     /// (SET_ENC_RATIO, 1946-1980).
     pub(crate) fn dispatch_res_reanchor(&mut self, effects: &mut ProcessEffects) {
-        let encoder = self.stat.msta.contains(MstaFlags::ENCODER_PRESENT);
-        if encoder {
-            // C 1950-1959: defend the ratio math against MRES ~ 0 and
-            // an unset ERES.
-            if self.conv.mres.abs() < 1e-9 {
-                self.conv.mres = 1.0;
-            }
-            if self.conv.eres == 0.0 {
-                self.conv.eres = self.conv.mres;
-            }
-        }
-        // C 1972-1973: make sure the retry deadband is achievable.
-        self.enforce_min_retry_deadband();
         if self.conv.set != 0 && self.conv.igset == 0 {
             self.take_counts(effects);
             return;
@@ -1654,6 +1642,20 @@ impl MotorRecord {
         {
             effects.commands.push(MotorCommand::Poll);
         }
+    }
+
+    /// C 1950-1959: defend the ratio math against MRES ~ 0 and an unset ERES;
+    /// 1972-1973: make sure the retry deadband is achievable.
+    fn defend_resolution(&mut self) {
+        if self.stat.msta.contains(MstaFlags::ENCODER_PRESENT) {
+            if self.conv.mres.abs() < 1e-9 {
+                self.conv.mres = 1.0;
+            }
+            if self.conv.eres == 0.0 {
+                self.conv.eres = self.conv.mres;
+            }
+        }
+        self.enforce_min_retry_deadband();
     }
 
     fn send_encoder_ratio(&self, effects: &mut ProcessEffects) {

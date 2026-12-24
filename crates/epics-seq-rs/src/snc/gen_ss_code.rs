@@ -5473,7 +5473,6 @@ mod tests {
         }
     }
 
-    /// A foreign value's Rust type tells which pointer it is.
     /// `<stdbool.h>`'s, or a program's own of the same values, also where C
     /// reads an integer.
     #[test]
@@ -5548,6 +5547,7 @@ mod tests {
         }
     }
 
+    /// A foreign value's Rust type tells which pointer it is.
     #[test]
     fn a_foreign_value_becomes_a_pointer_where_c_wants_one() {
         let (code, diag) = translate(

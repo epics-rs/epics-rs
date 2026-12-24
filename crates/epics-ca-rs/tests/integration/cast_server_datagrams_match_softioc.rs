@@ -2,7 +2,6 @@
 //! from softIoc R7.0.10.1 (8f5015b66) answering the same raw datagrams.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::time::Duration;
 
 use epics_ca_rs::protocol::{CA_PROTO_SEARCH, CA_PROTO_VERSION};
 use serial_test::serial;
@@ -69,7 +68,8 @@ fn reply_cids(dg: &[u8]) -> Vec<u32> {
 
 /// Every reply cid `sock` receives up to the reply carrying `cid`.
 fn replies_until(sock: &UdpSocket, cid: u32) -> Vec<u32> {
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+        .unwrap();
     let mut seen = Vec::new();
     let mut buf = [0u8; 2048];
     while !seen.contains(&cid) {
@@ -182,7 +182,8 @@ const EXTENDED_MINOR_CIDS: [u32; 13] = [
 /// The VERSION header leading the reply to `version` plus a SEARCH, if any.
 fn reply_version(udp: SocketAddr, version: Vec<u8>) -> Option<Vec<u8>> {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+        .unwrap();
     sock.send_to(&[version, search(0x60)].concat(), udp)
         .unwrap();
     let mut buf = [0u8; 2048];

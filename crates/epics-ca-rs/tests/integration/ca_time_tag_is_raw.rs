@@ -67,9 +67,9 @@ fn frame(
 async fn next(sock: &mut TcpStream, cmd: u16) -> Vec<u8> {
     loop {
         let mut h = [0u8; 16];
-        tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut h))
+        tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read_exact(&mut h))
             .await
-            .expect("frame within 5 s")
+            .expect("a frame")
             .unwrap();
         let mut body = vec![0u8; u16::from_be_bytes([h[2], h[3]]) as usize];
         sock.read_exact(&mut body).await.unwrap();

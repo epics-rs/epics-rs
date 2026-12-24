@@ -26,7 +26,7 @@ use epics_ca_rs::server::blocking::BlockingCaServer;
 const DB: &str = "record(ao, \"CBHOLD:A\") {}\nrecord(ao, \"CBHOLD:B\") {}\n";
 const DBE_VALUE: u16 = 1;
 const DBR_DOUBLE: u16 = 6;
-const T: Duration = Duration::from_secs(5);
+const T: Duration = fact_budget::FACT_BUDGET;
 
 /// A wait the user code enters and the bound opens.
 #[derive(Default)]

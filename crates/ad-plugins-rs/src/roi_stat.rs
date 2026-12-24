@@ -1572,6 +1572,7 @@ mod tests {
                 | ParamUpdate::Octet { addr, .. } => ("set", *addr),
                 ParamUpdate::Float64Array { addr, .. } => ("array", *addr),
                 ParamUpdate::Callbacks { addr } => ("flush", *addr),
+                ParamUpdate::AsOf(_) => unreachable!("no dated sets here"),
             })
             .collect();
         seq.dedup();

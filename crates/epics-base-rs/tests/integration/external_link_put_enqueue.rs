@@ -263,6 +263,51 @@ async fn disconnected_link_stages_nothing_and_alarms() {
     );
 }
 
+/// A link whose channel has a server and no type yet takes each write, and
+/// its record alarms in every such pass, not only the first; the pass after
+/// the link connects clears it.
+#[epics_macros_rs::epics_test]
+async fn an_opening_link_stages_the_put_and_alarms() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let db = PvDatabase::new();
+    db.ca_link_init();
+    db.register_link_set(
+        "ca",
+        Arc::new(RecordingLset {
+            admission: PutAdmission::Opening,
+            ..RecordingLset::connected(&writes)
+        }),
+    )
+    .await;
+    db.process_cp_links_on_connect().await;
+    add_ao(&db, "AO_OPENING", "REMOTE:OUT CA", 1.0).await;
+
+    for val in [1.0, 2.0] {
+        set_val(&db, "AO_OPENING", val).await;
+        process(&db, "AO_OPENING").await;
+        db.sync_external_link_puts().await;
+        assert_eq!(
+            alarm_of(&db, "AO_OPENING").await,
+            (alarm_status::LINK_ALARM, AlarmSeverity::Invalid),
+            "{val}"
+        );
+    }
+
+    db.register_link_set("ca", Arc::new(RecordingLset::connected(&writes)))
+        .await;
+    set_val(&db, "AO_OPENING", 3.0).await;
+    process(&db, "AO_OPENING").await;
+    db.sync_external_link_puts().await;
+    assert_eq!(
+        alarm_of(&db, "AO_OPENING").await,
+        (alarm_status::NO_ALARM, AlarmSeverity::NoAlarm)
+    );
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [1.0, 2.0, 3.0].map(|v| (v, LinkPutOp::Plain))
+    );
+}
+
 /// Boundary — "queue full". C has no queue depth per link: one `pputNative`
 /// cell per link, and a put that arrives while one is pending overwrites it
 /// and bumps `pca->nNoWrite` (`dbCa.c:582-583`). Latest-wins, never a backlog.

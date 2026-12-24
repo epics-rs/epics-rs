@@ -91,6 +91,11 @@ fn bind_broadcast_socket() -> PvaResult<AsyncUdpV4> {
         .map_err(|e| PvaError::ResourceExhausted(format!("cannot bind the SEARCH socket: {e}")))
 }
 
+/// Datagrams read after a deadline: what was in the socket's buffer came in
+/// time. Linux's default 208 KiB holds about 280, and a flood refills it for
+/// good.
+const LATE_READS: u32 = 1024;
+
 /// Send a SEARCH for `pv_name` and wait for a SEARCH_RESPONSE.
 ///
 /// Retries with exponential-ish backoff up to `timeout`. If a response is
@@ -161,8 +166,10 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
 
         // Anything but the answer waits on for `resend_at`: pvxs resends only
         // on its search tick (`client.cpp:961-970`, `:1143-1160`).
-        loop {
+        let mut late = 0;
+        while late < LATE_READS {
             let wait = resend_at.saturating_duration_since(Instant::now());
+            late += u32::from(wait.is_zero());
             match timeout(wait, socket.recv_from(&mut buf)).await {
                 Ok(Ok((n, peer))) => {
                     // UDP SearchResponse/Beacon are server-originated — enforce
@@ -277,6 +284,61 @@ mod tests {
         assert!(matches!(outcome, Err(PvaError::Timeout)));
         // Backoff sends at 0, 100 and 300 ms of a 600 ms search.
         assert!(searches <= 4, "{searches} SEARCHes in 600 ms");
+    }
+
+    /// A socket that never runs empty does not hold the search past its
+    /// deadline. The answers are another search's, and long: they take
+    /// longer to read than to send.
+    #[epics_macros_rs::epics_test]
+    async fn a_flooded_search_ends_at_its_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if own_process::rerun_with_env(&[("EPICS_PVA_AUTO_ADDR_LIST", "NO")]) {
+            return;
+        }
+        let target = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("target");
+        let list = target.local_addr().expect("target addr").to_string();
+        // SAFETY: this is the test's own process, and nothing else runs yet.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_ADDR_LIST", list) };
+        // On its own thread: a search that never waits would keep the test's.
+        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+        let (tx, outcome) = tokio::sync::oneshot::channel();
+        let searching = std::thread::spawn(move || {
+            let _ = tx.send(bridge.block_on(search("unanswered", Duration::from_millis(600))));
+        });
+        let others: Vec<u32> = (2..300).collect();
+        let answer = crate::server_native::search::build_search_response_proto(
+            [0; 12],
+            0,
+            1,
+            &others,
+            crate::proto::ByteOrder::Little,
+            "tcp",
+        );
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let flood = std::thread::spawn({
+            let ended = ended.clone();
+            move || {
+                let (_, from) = target.recv_from(&mut [0u8; 2048]).expect("the SEARCH");
+                std::thread::scope(|senders| {
+                    for _ in 0..8 {
+                        senders.spawn(|| {
+                            let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                                .expect("sender");
+                            while !ended.load(Ordering::Relaxed) {
+                                let _ = sender.send_to(&answer, from);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        // Not all of it: a long flood has its gaps, which end the search too.
+        let outcome = timeout(fact_budget::FACT_BUDGET / 6, outcome).await;
+        ended.store(true, Ordering::Relaxed);
+        flood.join().expect("flood");
+        searching.join().expect("searching");
+        let outcome = outcome.expect("the search ends at its deadline");
+        assert!(matches!(outcome, Ok(Err(PvaError::Timeout))));
     }
 
     /// Each destination is told whether it was asked alone: a server answers

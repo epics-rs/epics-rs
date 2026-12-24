@@ -19,11 +19,12 @@
 //! them with spaces, as glibc does. `-0.0` keeps its sign: `-0.000000`,
 //! `-0`.
 //!
-//! Below it is glibc's printf one conversion at a time, into a `Vec<u8>`:
+//! Below it is glibc's printf one conversion at a time, into a [`Sink`]:
 //! [`Directive::parse`] reads a `%` directive, [`Directive::spec`] its `*`
 //! counts, and [`print_int`], [`print_double`], [`print_str`],
 //! [`print_c_str`], [`print_char`], [`print_pointer`] and [`print_unknown`]
-//! convert by the resulting [`Spec`].
+//! convert by the resulting [`Spec`]. A count can be `INT_MAX`: a format from
+//! outside the program prints into a [`Bounded`] sink.
 
 use std::fmt::{self, Write as _};
 
@@ -260,8 +261,9 @@ pub enum Length {
 /// One `%` directive as glibc's printf parses it, positional `n$` aside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Directive {
-    /// The flags and the conversion character, which is 0 when the format
-    /// ends first (glibc's `EINVAL`).
+    /// The flags and the conversion character, which is 0 where glibc's
+    /// printf returns -1: the format ends first (`EINVAL`) or a count is
+    /// past `INT_MAX` (`EOVERFLOW`).
     pub base: Spec,
     pub width: Count,
     pub prec: Count,
@@ -270,13 +272,14 @@ pub struct Directive {
     pub end: usize,
 }
 
-fn digits(s: &[u8], i: &mut usize) -> usize {
-    let mut v = 0usize;
-    while s.get(*i).is_some_and(u8::is_ascii_digit) {
-        v = v.saturating_mul(10).saturating_add((s[*i] - b'0') as usize);
+/// The count at `s[*i]`, `None` past `INT_MAX`.
+fn digits(s: &[u8], i: &mut usize) -> Option<usize> {
+    let mut v = Some(0i32);
+    while let Some(c) = s.get(*i).filter(|c| c.is_ascii_digit()) {
+        v = v.and_then(|v| v.checked_mul(10)?.checked_add(i32::from(c - b'0')));
         *i += 1;
     }
-    v
+    v.map(|v| v as usize)
 }
 
 impl Directive {
@@ -309,15 +312,20 @@ impl Directive {
             i += 1;
             d.width = Count::Arg;
         } else if fmt.get(i).is_some_and(u8::is_ascii_digit) {
-            d.width = Count::Given(digits(fmt, &mut i));
+            let Some(w) = digits(fmt, &mut i) else {
+                return d;
+            };
+            d.width = Count::Given(w);
         }
         if fmt.get(i) == Some(&b'.') {
             i += 1;
             d.prec = if fmt.get(i) == Some(&b'*') {
                 i += 1;
                 Count::Arg
+            } else if let Some(p) = digits(fmt, &mut i) {
+                Count::Given(p)
             } else {
-                Count::Given(digits(fmt, &mut i))
+                return d;
             };
         }
         let twice = |i: usize, c| fmt.get(i + 1) == Some(&c);
@@ -363,6 +371,21 @@ impl Directive {
         };
         s
     }
+
+    /// An integer argument as this directive reads it: cut to its length
+    /// modifier's type, a signed one under `%d` and `%i`.
+    pub fn int_arg(&self, v: i64) -> i64 {
+        let signed = matches!(self.base.conv, b'd' | b'i');
+        match self.length {
+            Length::None if signed => v as i32 as i64,
+            Length::None => v as u32 as i64,
+            Length::Hh if signed => v as i8 as i64,
+            Length::Hh => v as u8 as i64,
+            Length::H if signed => v as i16 as i64,
+            Length::H => v as u16 as i64,
+            _ => v,
+        }
+    }
 }
 
 /// One conversion with its counts read, what the `print_*` functions
@@ -384,89 +407,172 @@ pub struct Spec {
     pub conv: u8,
 }
 
-/// Pad `prefix` + `body` to the width: spaces after with `-`, zeros
-/// between them when `zero`, else spaces before.
-fn pad(out: &mut Vec<u8>, s: &Spec, prefix: &[u8], body: &[u8], zero: bool) {
-    let fill = s.width.saturating_sub(prefix.len() + body.len());
-    if s.left {
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(body);
-        out.resize(out.len() + fill, b' ');
-    } else if zero {
-        out.extend_from_slice(prefix);
-        out.resize(out.len() + fill, b'0');
-        out.extend_from_slice(body);
-    } else {
-        out.resize(out.len() + fill, b' ');
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(body);
+/// What the `print_*` functions print into.
+pub trait Sink {
+    fn put(&mut self, text: &[u8]);
+
+    /// `n` times `byte`, the padding of a width or a precision.
+    fn fill(&mut self, byte: u8, mut n: usize) {
+        let block = [byte; 64];
+        while n > 0 {
+            let k = n.min(block.len());
+            self.put(&block[..k]);
+            n -= k;
+        }
     }
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, text: &[u8]) {
+        self.extend_from_slice(text);
+    }
+
+    fn fill(&mut self, byte: u8, n: usize) {
+        self.resize(self.len() + n, byte);
+    }
+}
+
+/// C `snprintf`'s destination: `out` gets the first `room` bytes, and those
+/// past them are only counted.
+#[derive(Debug)]
+pub struct Bounded<S> {
+    pub out: S,
+    room: usize,
+    len: usize,
+}
+
+impl<S: Sink> Bounded<S> {
+    pub fn new(out: S, room: usize) -> Self {
+        Bounded { out, room, len: 0 }
+    }
+
+    /// What C's printf returns: the length of the whole text, -1 past
+    /// `INT_MAX`.
+    pub fn c_len(&self) -> i32 {
+        i32::try_from(self.len).unwrap_or(-1)
+    }
+
+    /// How many of the next `n` bytes there is room for.
+    fn take(&mut self, n: usize) -> usize {
+        let kept = n.min(self.room);
+        self.room -= kept;
+        self.len = self.len.saturating_add(n);
+        kept
+    }
+}
+
+impl<S: Sink> Sink for Bounded<S> {
+    fn put(&mut self, text: &[u8]) {
+        let kept = self.take(text.len());
+        self.out.put(&text[..kept]);
+    }
+
+    fn fill(&mut self, byte: u8, n: usize) {
+        let kept = self.take(n);
+        self.out.fill(byte, kept);
+    }
+}
+
+/// A conversion's text before its width. The zeros a precision asks for are
+/// counts: there can be `INT_MAX` of them.
+#[derive(Default)]
+struct Body<'a> {
+    prefix: &'a [u8],
+    lead: usize,
+    digits: &'a [u8],
+    trail: usize,
+    exp: &'a [u8],
+}
+
+/// Pad `b` to the width: spaces after with `-`, zeros behind the prefix
+/// when `zero`, else spaces before.
+fn pad(out: &mut impl Sink, s: &Spec, b: Body<'_>, zero: bool) {
+    let len = b.prefix.len() + b.lead + b.digits.len() + b.trail + b.exp.len();
+    let fill = s.width.saturating_sub(len);
+    let (before, zeros, after) = if s.left {
+        (0, 0, fill)
+    } else if zero {
+        (0, fill, 0)
+    } else {
+        (fill, 0, 0)
+    };
+    out.fill(b' ', before);
+    out.put(b.prefix);
+    out.fill(b'0', zeros + b.lead);
+    out.put(b.digits);
+    out.fill(b'0', b.trail);
+    out.put(b.exp);
+    out.fill(b' ', after);
+}
+
+fn pad_text(out: &mut impl Sink, s: &Spec, digits: &[u8]) {
+    let body = Body {
+        digits,
+        ..Body::default()
+    };
+    pad(out, s, body, false);
 }
 
 /// glibc's `printf_unknown`: a conversion character it does not know is
 /// printed back as the spec it parsed, the length modifier left out.
-pub fn print_unknown(out: &mut Vec<u8>, s: &Spec) {
-    out.push(b'%');
+pub fn print_unknown(out: &mut impl Sink, s: &Spec) {
+    out.put(b"%");
     if s.alt {
-        out.push(b'#');
+        out.put(b"#");
     }
     if s.group {
-        out.push(b'\'');
+        out.put(b"'");
     }
     if s.plus {
-        out.push(b'+');
+        out.put(b"+");
     } else if s.space {
-        out.push(b' ');
+        out.put(b" ");
     }
     if s.left {
-        out.push(b'-');
+        out.put(b"-");
     }
     if s.zero {
-        out.push(b'0');
+        out.put(b"0");
     }
     if s.i18n {
-        out.push(b'I');
+        out.put(b"I");
     }
     if s.width != 0 {
-        out.extend_from_slice(s.width.to_string().as_bytes());
+        out.put(s.width.to_string().as_bytes());
     }
     if let Some(p) = s.prec {
-        out.push(b'.');
-        out.extend_from_slice(p.to_string().as_bytes());
+        out.put(b".");
+        out.put(p.to_string().as_bytes());
     }
     if s.conv != 0 {
-        out.push(s.conv);
+        out.put(&[s.conv]);
     }
 }
 
-/// The digits of `mag` in `base`, at least `prec` of them, most
-/// significant first; none for 0 at precision 0.
-fn int_digits(mut mag: u64, base: u64, upper: bool, prec: Option<usize>) -> Vec<u8> {
-    let mut body = Vec::new();
-    if mag != 0 || prec != Some(0) {
-        loop {
-            let d = (mag % base) as u8;
-            body.push(match d {
-                0..=9 => b'0' + d,
-                _ if upper => b'A' + d - 10,
-                _ => b'a' + d - 10,
-            });
-            mag /= base;
-            if mag == 0 {
-                break;
-            }
-        }
+/// The digits of `mag` in `base`, none for 0.
+fn int_digits(mut mag: u64, base: u64, upper: bool, buf: &mut [u8; 22]) -> &[u8] {
+    let mut at = buf.len();
+    while mag != 0 {
+        let d = (mag % base) as u8;
+        at -= 1;
+        buf[at] = match d {
+            0..=9 => b'0' + d,
+            _ if upper => b'A' + d - 10,
+            _ => b'a' + d - 10,
+        };
+        mag /= base;
     }
-    if let Some(p) = prec {
-        body.resize(body.len().max(p), b'0');
-    }
-    body.reverse();
-    body
+    &buf[at..]
+}
+
+/// The zeros before `digits` that make the precision, one digit without one.
+fn int_zeros(s: &Spec, digits: &[u8]) -> usize {
+    s.prec.unwrap_or(1).saturating_sub(digits.len())
 }
 
 /// `%d %i %o %u %x %X` of `value`, an unsigned conversion taking it as
 /// `u64`; any other conversion is [`print_unknown`] and `false`.
-pub fn print_int(out: &mut Vec<u8>, s: &Spec, value: i64) -> bool {
+pub fn print_int(out: &mut impl Sink, s: &Spec, value: i64) -> bool {
     let (signed, base, upper) = match s.conv {
         b'd' | b'i' => (true, 10, false),
         b'u' => (false, 10, false),
@@ -484,9 +590,11 @@ pub fn print_int(out: &mut Vec<u8>, s: &Spec, value: i64) -> bool {
     } else {
         value as u64
     };
-    let mut body = int_digits(mag, base, upper, s.prec);
-    if s.alt && s.conv == b'o' && body.first() != Some(&b'0') {
-        body.insert(0, b'0');
+    let mut buf = [0; 22];
+    let digits = int_digits(mag, base, upper, &mut buf);
+    let mut lead = int_zeros(s, digits);
+    if s.alt && s.conv == b'o' {
+        lead = lead.max(1);
     }
     let prefix: &[u8] = if signed {
         if neg {
@@ -505,17 +613,24 @@ pub fn print_int(out: &mut Vec<u8>, s: &Spec, value: i64) -> bool {
     } else {
         b""
     };
-    pad(out, s, prefix, &body, s.zero && s.prec.is_none());
+    let body = Body {
+        prefix,
+        lead,
+        digits,
+        ..Body::default()
+    };
+    pad(out, s, body, s.zero && s.prec.is_none());
     true
 }
 
 /// `%p` of an address: `(nil)` for 0, padded as a string, else `0x` and
 /// hex digits, which the sign flags, precision and `0` apply to.
-pub fn print_pointer(out: &mut Vec<u8>, s: &Spec, addr: usize) {
+pub fn print_pointer(out: &mut impl Sink, s: &Spec, addr: usize) {
     if addr == 0 {
-        return pad(out, s, b"", b"(nil)", false);
+        return pad_text(out, s, b"(nil)");
     }
-    let body = int_digits(addr as u64, 16, false, s.prec);
+    let mut buf = [0; 22];
+    let digits = int_digits(addr as u64, 16, false, &mut buf);
     let prefix: &[u8] = if s.plus {
         b"+0x"
     } else if s.space {
@@ -523,25 +638,31 @@ pub fn print_pointer(out: &mut Vec<u8>, s: &Spec, addr: usize) {
     } else {
         b"0x"
     };
-    pad(out, s, prefix, &body, s.zero && s.prec.is_none());
+    let body = Body {
+        prefix,
+        lead: int_zeros(s, digits),
+        digits,
+        ..Body::default()
+    };
+    pad(out, s, body, s.zero && s.prec.is_none());
 }
 
 /// `%s` of `value`, cut at the precision; glibc pads a string with
 /// spaces, `0` or not. Any other conversion is [`print_unknown`] and
 /// `false`.
-pub fn print_str(out: &mut Vec<u8>, s: &Spec, value: &[u8]) -> bool {
+pub fn print_str(out: &mut impl Sink, s: &Spec, value: &[u8]) -> bool {
     if s.conv != b's' {
         print_unknown(out, s);
         return false;
     }
     let value = &value[..value.len().min(s.prec.unwrap_or(usize::MAX))];
-    pad(out, s, b"", value, false);
+    pad_text(out, s, value);
     true
 }
 
 /// [`print_str`] of a C string that may be the null pointer, which glibc
 /// prints as `(null)`, or as nothing under a precision below 6.
-pub fn print_c_str(out: &mut Vec<u8>, s: &Spec, value: Option<&[u8]>) -> bool {
+pub fn print_c_str(out: &mut impl Sink, s: &Spec, value: Option<&[u8]>) -> bool {
     match value {
         Some(v) => print_str(out, s, v),
         None if s.prec.is_some_and(|p| p < 6) => print_str(out, s, b""),
@@ -551,12 +672,12 @@ pub fn print_c_str(out: &mut Vec<u8>, s: &Spec, value: Option<&[u8]>) -> bool {
 
 /// `%c` of `value`, which may be 0x00. Any other conversion is
 /// [`print_unknown`] and `false`.
-pub fn print_char(out: &mut Vec<u8>, s: &Spec, value: u8) -> bool {
+pub fn print_char(out: &mut impl Sink, s: &Spec, value: u8) -> bool {
     if s.conv != b'c' {
         print_unknown(out, s);
         return false;
     }
-    pad(out, s, b"", &[value], false);
+    pad_text(out, s, &[value]);
     true
 }
 
@@ -566,19 +687,19 @@ pub fn print_char(out: &mut Vec<u8>, s: &Spec, value: u8) -> bool {
 const MAX_FRACTION: usize = 1100;
 const MAX_SIGNIFICANT: usize = 800;
 
-/// `a` (finite, not negative) as `%.{p}e` does, mantissa and exponent.
-fn exp_digits(a: f64, p: usize) -> (String, i32) {
+/// `a` (finite, not negative) as `%.{p}e` does: the mantissa, the zeros
+/// after it, and the exponent.
+fn exp_digits(a: f64, p: usize) -> (String, usize, i32) {
     let s = format!("{:.*e}", p.min(MAX_SIGNIFICANT), CFloat(a));
     let (m, x) = s.split_once('e').unwrap();
-    let mut m = m.to_string();
-    m.extend(std::iter::repeat_n('0', p.saturating_sub(MAX_SIGNIFICANT)));
-    (m, x.parse().unwrap())
+    let zeros = p.saturating_sub(MAX_SIGNIFICANT);
+    (m.to_string(), zeros, x.parse().unwrap())
 }
 
-fn fixed_digits(a: f64, p: usize) -> String {
-    let mut s = format!("{:.*}", p.min(MAX_FRACTION), CFloat(a));
-    s.extend(std::iter::repeat_n('0', p.saturating_sub(MAX_FRACTION)));
-    s
+/// `a` as `%.{p}f` does, and the zeros after it.
+fn fixed_digits(a: f64, p: usize) -> (String, usize) {
+    let s = format!("{:.*}", p.min(MAX_FRACTION), CFloat(a));
+    (s, p.saturating_sub(MAX_FRACTION))
 }
 
 /// `%g` without `#`: no trailing zeros, and no point left alone.
@@ -590,8 +711,9 @@ fn trim_fraction(m: &mut String) {
 }
 
 /// `%a` of `a` (finite, not negative) after the `0x`: glibc's leading
-/// digit, which a rounding carry can make 2, and binary exponent.
-fn hex_digits(a: f64, prec: Option<usize>, alt: bool, upper: bool) -> String {
+/// digit, which a rounding carry can make 2, with its fraction, the zeros
+/// after it, and the binary exponent.
+fn hex_digits(a: f64, prec: Option<usize>, upper: bool) -> (String, usize, String) {
     let bits = a.to_bits();
     let (mut lead, exp) = match bits >> 52 {
         0 if a == 0.0 => (0u64, 0i64),
@@ -621,18 +743,22 @@ fn hex_digits(a: f64, prec: Option<usize>, alt: bool, upper: bool) -> String {
     } else {
         format!("{frac:0n$x}")
     };
-    match prec {
-        Some(p) => digits.extend(std::iter::repeat_n('0', p.saturating_sub(13))),
-        None => digits.truncate(digits.trim_end_matches('0').len()),
+    if prec.is_none() {
+        digits.truncate(digits.trim_end_matches('0').len());
     }
-    let point = if digits.is_empty() && !alt { "" } else { "." };
-    let s = format!("{lead}{point}{digits}p{exp:+}");
-    if upper { s.to_uppercase() } else { s }
+    let point = if digits.is_empty() { "" } else { "." };
+    let mut m = format!("{lead}{point}{digits}");
+    let mut x = format!("p{exp:+}");
+    if upper {
+        m.make_ascii_uppercase();
+        x.make_ascii_uppercase();
+    }
+    (m, prec.map_or(0, |p| p.saturating_sub(13)), x)
 }
 
 /// `%f %F %e %E %g %G %a %A` of `value`; any other conversion is
 /// [`print_unknown`] and `false`.
-pub fn print_double(out: &mut Vec<u8>, s: &Spec, value: f64) -> bool {
+pub fn print_double(out: &mut impl Sink, s: &Spec, value: f64) -> bool {
     let (style, upper) = match s.conv {
         b'f' => (b'f', false),
         b'F' => (b'f', true),
@@ -664,64 +790,68 @@ pub fn print_double(out: &mut Vec<u8>, s: &Spec, value: f64) -> bool {
             (false, false) => b"inf",
             (false, true) => b"INF",
         };
-        pad(out, s, sign, body, false);
+        let body = Body {
+            prefix: sign,
+            digits: body,
+            ..Body::default()
+        };
+        pad(out, s, body, false);
         return true;
     }
     let a = value.abs();
-    if style == b'a' {
-        let prefix = [sign, if upper { b"0X" } else { b"0x" }].concat();
-        let body = hex_digits(a, s.prec, s.alt, upper);
-        pad(out, s, &prefix, body.as_bytes(), s.zero);
-        return true;
-    }
     let p = s.prec.unwrap_or(6);
-    let exp = |m: String, x: i32| {
-        let mut b = m;
-        if s.alt && !b.contains('.') {
-            b.push('.');
-        }
-        b.push(if upper { 'E' } else { 'e' });
-        b.push(if x < 0 { '-' } else { '+' });
-        b.push_str(&format!("{:02}", x.unsigned_abs()));
-        b
+    let exp = |x: i32| {
+        let e = if upper { 'E' } else { 'e' };
+        let es = if x < 0 { '-' } else { '+' };
+        format!("{e}{es}{:02}", x.unsigned_abs())
     };
-    let body = match style {
-        b'f' => {
-            let mut b = fixed_digits(a, p);
-            if s.alt && p == 0 {
-                b.push('.');
-            }
-            b
+    let fixed = |p| {
+        let (m, zeros) = fixed_digits(a, p);
+        (m, zeros, String::new())
+    };
+    let mut hex_prefix = Vec::new();
+    let mut prefix = sign;
+    let (mut m, mut trail, exp) = match style {
+        b'a' => {
+            hex_prefix.extend_from_slice(sign);
+            hex_prefix.extend_from_slice(if upper { b"0X" } else { b"0x" });
+            prefix = &hex_prefix;
+            hex_digits(a, s.prec, upper)
         }
+        b'f' => fixed(p),
         b'e' => {
-            let (m, x) = exp_digits(a, p);
-            exp(m, x)
+            let (m, zeros, x) = exp_digits(a, p);
+            (m, zeros, exp(x))
         }
         _ => {
             let p = p.max(1);
-            let (mut m, x) = exp_digits(a, p - 1);
+            let (m, zeros, x) = exp_digits(a, p - 1);
             // glibc 2.39 bug not copied: when rounding carries a value
             // below 10^P up to it, `%#g` keeps no zeros (999999.5 is
             // "1.e+06"); C99 7.21.6.1 keeps P-1 of them ("1.00000e+06").
-            if x < -4 || x >= p as i32 {
-                if !s.alt {
-                    trim_fraction(&mut m);
-                }
-                exp(m, x)
+            if x < -4 || i64::from(x) >= p as i64 {
+                (m, zeros, exp(x))
             } else {
-                let mut b = fixed_digits(a, (p as i32 - 1 - x) as usize);
-                if s.alt {
-                    if !b.contains('.') {
-                        b.push('.');
-                    }
-                } else {
-                    trim_fraction(&mut b);
-                }
-                b
+                fixed((p as i64 - 1 - i64::from(x)) as usize)
             }
         }
     };
-    pad(out, s, sign, body.as_bytes(), s.zero);
+    if s.alt {
+        if !m.contains('.') {
+            m.push('.');
+        }
+    } else if style == b'g' {
+        trim_fraction(&mut m);
+        trail = 0;
+    }
+    let body = Body {
+        prefix,
+        lead: 0,
+        digits: m.as_bytes(),
+        trail,
+        exp: exp.as_bytes(),
+    };
+    pad(out, s, body, s.zero);
     true
 }
 
@@ -878,14 +1008,20 @@ mod glibc {
         ($fmt:expr $(, $arg:expr)*) => {{
             let fmt = std::ffi::CString::new($fmt).unwrap();
             let mut buf = vec![0u8; 512];
-            // SAFETY: each conversion in `fmt` takes the argument passed for
-            // it, and `buf` is writable for its whole length, the size passed.
-            let n = unsafe {
-                libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr() $(, $arg)*)
-            };
-            assert!(n >= 0 && (n as usize) < buf.len(), "snprintf {n}");
-            buf.truncate(n as usize);
-            buf
+            loop {
+                // SAFETY: each conversion in `fmt` takes the argument passed
+                // for it, and `buf` is writable for its whole length, the
+                // size passed.
+                let n = unsafe {
+                    libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr() $(, $arg)*)
+                };
+                let n = usize::try_from(n).unwrap();
+                if n < buf.len() {
+                    buf.truncate(n);
+                    break buf;
+                }
+                buf.resize(n + 1, 0);
+            }
         }};
     }
 
@@ -1027,6 +1163,30 @@ mod glibc {
         }
     }
 
+    /// Past the 16 bits a Rust format takes for a width or a precision.
+    #[test]
+    fn counts_past_16_bits_match_glibc() {
+        for count in ["70000", ".70000", "070000", "-70000", "70010.70000"] {
+            for conv in ["ld", "lx"] {
+                let spec = format!("%{count}{conv}");
+                let want = c_printf!(spec.as_str(), -7 as libc::c_long);
+                assert!(rs(&spec, |o, s| print_int(o, s, -7)) == want, "{spec}");
+            }
+            for conv in ["f", "e", "g", "a"] {
+                for x in [0.0, -1.5, 0.1, 5e-324, f64::MAX] {
+                    for spec in [format!("%{count}{conv}"), format!("%#{count}{conv}")] {
+                        let want = c_printf!(spec.as_str(), x);
+                        let got = rs(&spec, |o, s| print_double(o, s, x));
+                        assert!(got == want, "{spec} {x:e}");
+                    }
+                }
+            }
+            let spec = format!("%{count}s");
+            let want = c_printf!(spec.as_str(), c"ab".as_ptr());
+            assert!(rs(&spec, |o, s| print_str(o, s, b"ab")) == want, "{spec}");
+        }
+    }
+
     /// A `*` width below zero is the `-` flag, a `*` precision below zero is
     /// none.
     #[test]
@@ -1130,6 +1290,77 @@ mod tests {
         // The format ends inside the directive.
         for fmt in [&b"%"[..], b"%-5", b"%5.2l", b"%-\0d"] {
             assert_eq!(Directive::parse(fmt, 0).base.conv, 0);
+        }
+    }
+
+    #[test]
+    fn a_directive_with_a_count_past_int_max_is_none() {
+        let max = Count::Given(i32::MAX as usize);
+        let d = Directive::parse(b"%2147483647.2147483647d|", 0);
+        assert_eq!((d.width, d.prec, d.base.conv), (max, max, b'd'));
+        for fmt in [
+            "%2147483648d|",
+            "%.2147483648d|",
+            "%5.99999999999999999999999d|",
+        ] {
+            let d = Directive::parse(fmt.as_bytes(), 0);
+            assert_eq!((d.base.conv, d.end), (0, fmt.len()), "{fmt}");
+        }
+    }
+
+    #[test]
+    fn int_arg_cuts_to_the_length_modifier() {
+        for (fmt, want) in [
+            ("%hhd", -1),
+            ("%hhu", 0xff),
+            ("%hi", -1),
+            ("%hx", 0xffff),
+            ("%d", -1),
+            ("%u", 0xffff_ffff),
+            ("%ld", 0x7fff_ffff_ffff),
+        ] {
+            let d = Directive::parse(fmt.as_bytes(), 0);
+            assert_eq!(d.int_arg(0x7fff_ffff_ffff), want, "{fmt}");
+        }
+    }
+
+    #[test]
+    fn bounded_keeps_its_room_and_counts_the_rest() {
+        for (room, want) in [(0, ""), (3, "ab "), (4, "ab  "), (5, "ab  c"), (6, "ab  c")] {
+            let mut out = Bounded::new(Vec::new(), room);
+            out.put(b"ab");
+            out.fill(b' ', 2);
+            out.put(b"c");
+            assert_eq!((&out.out[..], out.c_len()), (want.as_bytes(), 5), "{room}");
+        }
+    }
+
+    /// glibc 2.39's `snprintf` into 40 bytes, by a C program: the formatted
+    /// length and how its text begins.
+    #[test]
+    fn a_count_up_to_int_max_costs_only_the_room() {
+        let int = |fmt: &str, v| {
+            let d = Directive::parse(fmt.as_bytes(), 0);
+            let mut out = Bounded::new(Vec::new(), 39);
+            print_int(&mut out, &d.spec(|| unreachable!()), v);
+            (out.c_len(), String::from_utf8(out.out).unwrap())
+        };
+        assert_eq!(int("%2147483647d", 7), (i32::MAX, " ".repeat(39)));
+        assert_eq!(int("%.2147483647d", 7), (i32::MAX, "0".repeat(39)));
+        let text = |len: usize, head: &str| format!("{head:0<len$}");
+        assert_eq!(int("%.2147483647d", -7), (-1, text(39, "-")));
+        for (fmt, len, want) in [
+            ("%.2147483640f", 2147483642, text(39, "1.5")),
+            ("%.2147483640e", 2147483646, text(39, "1.5")),
+            ("%.2147483640g", 3, "1.5".into()),
+            ("%#.2147483640g", 2147483641, text(39, "1.5")),
+            ("%.2147483640a", 2147483647, text(39, "0x1.8")),
+            ("%.2147483647f", -1, text(39, "1.5")),
+        ] {
+            let d = Directive::parse(fmt.as_bytes(), 0);
+            let mut out = Bounded::new(Vec::new(), 39);
+            print_double(&mut out, &d.spec(|| unreachable!()), 1.5);
+            assert_eq!((out.c_len(), &out.out[..]), (len, want.as_bytes()), "{fmt}");
         }
     }
 }

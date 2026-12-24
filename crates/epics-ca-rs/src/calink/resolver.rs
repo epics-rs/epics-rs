@@ -21,8 +21,8 @@ use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
     LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRead, LinkRef,
-    LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, PutAdmission, PvDatabase,
-    StagedValue, link_put_convert, report_put_not_issued,
+    LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, OpenPass, PutAdmission,
+    PvDatabase, StagedValue, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
@@ -202,6 +202,8 @@ pub struct CaLink {
     inputs: mpsc::Sender<LinkInput>,
     reactor: task::Reactor,
     pv_name: RecordName,
+    /// A CP or CPP link.
+    processes_holder: bool,
     /// The link's [`run_link`].
     _conn_task: AbortOnDrop,
     /// The link's one processor of CP/CPP holders ([`run_processor`]), on
@@ -338,16 +340,9 @@ struct LinkConnState {
     /// connect's rights, and `true` refuses nothing in that gap.
     read_access: AtomicBool,
     /// C `pca->hasWriteAccess` (`dbCa.c:832`, `:1028`) — the write half of
-    /// the same rights event, consulted by `CaResolver::put_admission`
-    /// because `dbCaPutLinkCallback`'s gate is
-    /// `if (!pca->isConnected || !pca->hasWriteAccess)` (`dbCa.c:529-532`):
-    /// BOTH operands, tested before anything is staged. The client's own
-    /// put path also refuses a write-denied channel (libca `nciu::write`
-    /// ECA_NOWTACCESS parity), but that refusal happens on the link work
-    /// owner, long after the record cycle that issued the write has
-    /// finished — so it lands no LINK/INVALID on the owning record, and the
-    /// put-notify flavour completes its wait-set as a success. The gate has
-    /// to be whole HERE, where C puts it.
+    /// the same rights event, kept to see it change
+    /// ([`Self::note_access_rights`]). A put asks
+    /// [`CaLink::has_write_access`].
     ///
     /// `true` at rest for the same reason as `read_access` above.
     write_access: AtomicBool,
@@ -433,12 +428,6 @@ impl LinkConnState {
         self.read_access.load(Ordering::Acquire)
     }
 
-    /// The write half — `dbCaPutLinkCallback`'s `!pca->hasWriteAccess`
-    /// operand (`dbCa.c:529`).
-    fn has_write_access(&self) -> bool {
-        self.write_access.load(Ordering::Acquire)
-    }
-
     /// C `pca->nDisconnect` (`dbCa.c:822`).
     fn disconnect_count(&self) -> u64 {
         self.n_disconnect.load(Ordering::Relaxed)
@@ -478,7 +467,12 @@ impl LinkConnState {
             if new_connect {
                 self.read_access.store(fold.read, Ordering::Release);
                 self.write_access.store(fold.write, Ordering::Release);
-            } else if (fold.read, fold.write) != (self.has_read_access(), self.has_write_access()) {
+            } else if (fold.read, fold.write)
+                != (
+                    self.has_read_access(),
+                    self.write_access.load(Ordering::Acquire),
+                )
+            {
                 self.note_access_rights(fold.read, fold.write);
             }
         }
@@ -541,16 +535,20 @@ impl CaLink {
     /// C `isConnected` (`dbCa.c:604-612`): `pca->isConnected`, which
     /// `connectionCallback` sets and clears. Whether a value is cached is
     /// [`Self::value`]'s question; an OUT link never caches one.
+    ///
+    /// Asked of the channel, whose state moves in its circuit's order.
+    /// `run_link`'s copy moves when that task runs, which can be after a
+    /// record another link's later event processed has put to this one.
     pub fn is_connected(&self) -> bool {
-        self.connected.is_set()
+        self.channel.conn_fold().connected
     }
 
-    /// The cached write right — `dbCaPutLinkCallback`'s second operand
+    /// The channel's write right — `dbCaPutLinkCallback`'s second operand
     /// (`dbCa.c:529`). Separate from [`Self::is_connected`] because C tests
     /// them separately and a write-denied link is still connected: it keeps
     /// serving values to `dbCaGetLink`, which does not consult this.
     pub fn has_write_access(&self) -> bool {
-        self.connected.has_write_access()
+        self.channel.conn_fold().write
     }
 
     /// The iocInit wait's all-conditions gate for this link — C
@@ -603,11 +601,11 @@ impl CaLink {
     /// this port belongs to the database's link-put queue rather than to the
     /// link.
     ///
-    /// `connected` is the connection-state owner's flag, C's
+    /// `connected` is the channel's own state, C's
     /// `ca_field_type(pca->chid) != TYPENOTCONN` (`dbCaTest.c:97`).
     pub async fn diagnostics(&self) -> LinkDiagnostics {
         LinkDiagnostics {
-            connected: self.connected.is_set(),
+            connected: self.is_connected(),
             // C prints whatever `ca_host_name` returns, and for an
             // unconnected chid libca answers the literal `"<disconnected>"`
             // (`oldChannelNotify.cpp:189-196`).
@@ -617,7 +615,7 @@ impl CaLink {
                 .await
                 .unwrap_or_else(|_| b"<disconnected>".to_vec()),
             read_access: self.connected.has_read_access(),
-            write_access: self.connected.has_write_access(),
+            write_access: self.has_write_access(),
             n_disconnect: self.connected.disconnect_count(),
             input_native: self.connected.used_input_native(),
             input_string: self.events.string_wanted(),
@@ -681,7 +679,7 @@ impl CaLink {
     /// own type and count, set at connect (`dbCa.c:862-864`), not the CTRL
     /// reply [`Self::link_metadata`] waits on.
     pub fn link_shape(&self) -> Option<LinkShape> {
-        if !self.connected.is_set() {
+        if !self.is_connected() {
             return None;
         }
         let (native, count) = channel_native(&self.channel)?;
@@ -723,6 +721,7 @@ impl CaLinkGet for CaLink {
                 self.channel.clone(),
                 self.inputs.clone(),
                 self.pv_name.clone(),
+                self.processes_holder,
             )))
         });
     }
@@ -735,6 +734,7 @@ impl CaLinkGet for CaLink {
                 self.inputs.clone(),
                 monitor,
                 self.pv_name.clone(),
+                self.processes_holder,
             )))
         })
     }
@@ -756,8 +756,14 @@ pub struct CaLinkResolver {
     /// only created once a link is added). Seeded eagerly by
     /// [`Self::with_client`] when a caller wants to share/pin a client.
     client: Arc<tokio::sync::OnceCell<Arc<CaClient>>>,
+    /// Held by the one open that may create the client, and a channel: in
+    /// the order the opens asked, so those the client keeps waiting go on in
+    /// theirs.
+    opening: Arc<tokio::sync::Mutex<()>>,
     /// Open links by [`LinkSerial`], each with its PV name.
     links: Arc<RwLock<HashMap<LinkSerial, (RecordName, Arc<CaLink>)>>>,
+    /// The pass that opens the database's links, while it does.
+    pass: Arc<RwLock<std::sync::Weak<LinkPass>>>,
     /// Database handle the link's processor uses to process external
     /// CP/CPP holder records on each remote change
     /// ([`ExternalCpProcess::run_worker`]). `None` until
@@ -777,6 +783,21 @@ pub struct CaLinkResolver {
     context: Arc<std::sync::OnceLock<Result<Arc<crate::client::context::ContextThread>, String>>>,
 }
 
+/// One [`LinkSet::begin_open_pass`]. Its drop tells the client that the set
+/// of links it opened is complete.
+struct LinkPass {
+    id: u64,
+    client: Arc<tokio::sync::OnceCell<Arc<CaClient>>>,
+}
+
+impl Drop for LinkPass {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.get() {
+            client.end_link_pass(self.id);
+        }
+    }
+}
+
 impl CaLinkResolver {
     /// Build a resolver whose shared [`CaClient`] is created lazily on
     /// the first link open. Infallible — an IOC with no such link never constructs a
@@ -786,7 +807,9 @@ impl CaLinkResolver {
     pub fn new(reactor: task::Reactor) -> Self {
         Self {
             client: Arc::new(tokio::sync::OnceCell::new()),
+            opening: Arc::default(),
             links: Arc::new(RwLock::new(HashMap::new())),
+            pass: Arc::default(),
             db: Arc::new(RwLock::new(None)),
             reactor,
             #[cfg(exec_backend)]
@@ -807,7 +830,9 @@ impl CaLinkResolver {
                 None => std::sync::OnceLock::new(),
             }),
             client: Arc::new(tokio::sync::OnceCell::new_with(Some(client))),
+            opening: Arc::default(),
             links: Arc::new(RwLock::new(HashMap::new())),
+            pass: Arc::default(),
             db: Arc::new(RwLock::new(None)),
         }
     }
@@ -858,7 +883,7 @@ impl CaLinkResolver {
     /// external CP/CPP holder records on each remote change
     /// ([`ExternalCpProcess::run_worker`]). Called by
     /// [`install_calink_resolver`] at IOC assembly — before iocInit's
-    /// `setup_cp_links` warms any external CP link — so the handle is
+    /// `setup_external_link_opens` opens any link — so the handle is
     /// always present by the time the first monitor event fires. The
     /// cross-IOC twin of `pvalink`'s `PvaLinkResolver::attach_database`.
     pub fn attach_database(&self, db: PvDatabase) {
@@ -874,6 +899,7 @@ impl CaLinkResolver {
         if let Some(existing) = self.cached_link(link) {
             return Some(existing);
         }
+        let _opening = self.opening.lock().await;
         let client = self.client().await.ok()?;
         // The link starts as its entry is published, under this lock: two
         // first opens of one link start one channel, and an open the link's
@@ -899,7 +925,12 @@ impl CaLinkResolver {
         // `run_link` is lost for good — no attributes are fetched and the write
         // right stays at its default `true` (C `connectionCallback` scheduling
         // `CA_GET_ATTRIBUTES` and reading `ca_write_access`).
-        let (channel, conn_rx) = client.create_channel_with_events(&pv_name, CA_PRIORITY_DB_LINKS);
+        let pass = self.pass.read().upgrade();
+        let (channel, conn_rx) = client.create_link_channel(
+            &pv_name,
+            CA_PRIORITY_DB_LINKS,
+            pass.as_ref().map(|pass| pass.id),
+        );
         let channel = Arc::new(channel);
         let events = Arc::new(LinkEvents::new());
         let connected = Arc::new(LinkConnState::new(self.db.clone(), link));
@@ -939,6 +970,7 @@ impl CaLinkResolver {
             inputs,
             reactor: reactor.clone(),
             pv_name,
+            processes_holder: link.processes_holder(),
             _conn_task: AbortOnDrop(conn_task),
             _process_task: process_task,
         });
@@ -1075,6 +1107,7 @@ async fn run_monitor(
     channel: Arc<CaChannel>,
     inputs: mpsc::Sender<LinkInput>,
     pv_name: RecordName,
+    processes_holder: bool,
 ) {
     // C `dbCa` opens the record-link monitor with `ca_add_array_event`
     // (`dbCa.c:1225-1229`), whose libca macro expands to
@@ -1085,7 +1118,15 @@ async fn run_monitor(
     // wake a scan) on archive/log-only posts. The default
     // `CaChannel::subscribe()` requests `DBE_VALUE | DBE_LOG |
     // DBE_ALARM`, so request the dbCa mask explicitly here.
-    let mut monitor = match channel.subscribe_with_mask(0.0, CALINK_EVENT_MASK).await {
+    let mut monitor = match channel
+        .subscribe_link(
+            CALINK_EVENT_MASK,
+            EnumReadback::Native,
+            None,
+            processes_holder,
+        )
+        .await
+    {
         Ok(monitor) => monitor,
         // `dbCaTask`'s `ca_add_array_event` failure (`dbCa.c:1230-1233`):
         // the link stays without a value.
@@ -1125,14 +1166,14 @@ async fn run_string_monitor(
     inputs: mpsc::Sender<LinkInput>,
     this: std::sync::Weak<StringMonitor>,
     pv_name: RecordName,
+    processes_holder: bool,
 ) {
     let mut monitor = match channel
-        .subscribe_with_mask_readback_count(
-            0.0,
+        .subscribe_link(
             CALINK_EVENT_MASK,
             EnumReadback::Label,
-            false,
             Some(1),
+            processes_holder,
         )
         .await
     {
@@ -1397,6 +1438,16 @@ impl LinkSet for CaLinkResolver {
         }
     }
 
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pass = Arc::new(LinkPass {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            client: self.client.clone(),
+        });
+        *self.pass.write() = Arc::downgrade(&pass);
+        Some(pass)
+    }
+
     /// A link not opened yet starts after this, from the `links` lock
     /// `Self::open_link` starts it under.
     fn join_cp_link(&self, link: LinkRef<'_>) {
@@ -1413,10 +1464,8 @@ impl LinkSet for CaLinkResolver {
     }
 
     /// C `dbCaPutLinkCallback`'s `if (!pca->isConnected || !pca->hasWriteAccess)
-    /// return -1;` (`dbCa.c:529-532`), answered from cached state: the links
-    /// map plus the `CaLink::connected` owner, which carries both the
-    /// connection flag (`sync`) and the cached rights
-    /// (`note_access_rights`). No I/O — the database asks this on the
+    /// return -1;` (`dbCa.c:529-532`), answered from the links map and the
+    /// channel's state. No I/O — the database asks this on the
     /// record-processing thread, inside the record's advisory write gate.
     ///
     /// BOTH of C's operands are tested here, not just the first. A
@@ -1522,7 +1571,10 @@ impl LinkSet for CaLinkResolver {
             return (LinkPutDone::NotIssued, Err(reason));
         }
         let issued = link.channel.put_link(|name, native, nelements| {
-            let (value, op) = value.take()?;
+            let (value, op) = value.take(LinkShape {
+                dbf_type: Some(native.into()),
+                element_count: Some(i64::from(nelements)),
+            })?;
             match link_put_convert(name, value, native, nelements) {
                 Ok(mut value) => {
                     cut_to_dbr_string(&mut value);
@@ -1602,7 +1654,7 @@ impl LinkSet for CaLinkResolver {
 /// lset scheme. After this, a record whose link field resolves to
 /// `ParsedLink::Ca` (a non-local PV name, or one with a ` CA` modifier)
 /// reads through the monitor-backed CA cache via
-/// `PvDatabase::resolve_external_pv`.
+/// `PvDatabase::read_external`.
 ///
 /// Returns the resolver so the caller can pre-open links
 /// (`CaLinkResolver::open`) at IOC init and query stats.
@@ -1616,9 +1668,8 @@ pub async fn install_calink_resolver(db: &PvDatabase, reactor: task::Reactor) ->
     let resolver = CaLinkResolver::new(reactor);
     // Attach the DB before registering the lset, so the monitor callback
     // can request the holders' process from the first event on.
-    // This runs before iocInit's `setup_cp_links` warms any external CP
-    // link, so the handle is always
-    // present when the first warmed-link event arrives.
+    // This runs before iocInit's `setup_external_link_opens` opens any
+    // link, so the handle is always present when the first event arrives.
     resolver.attach_database(db.clone());
     db.register_link_set("ca", Arc::new(resolver.clone())).await;
     resolver
@@ -2040,6 +2091,63 @@ mod tests {
                 .is_none()
         );
         assert_eq!(tasks(), before, "the removed link's open started a task");
+    }
+
+    /// A put is admitted from the channel's connect on, before the link's
+    /// task has run: a record that a later event of the circuit processes
+    /// finds its `OUT` connected, as every `connectionCallback` before that
+    /// event has set `isConnected` (`dbCa.c:832`), and the type with it
+    /// (`:862`): a record that picks what it puts by the target's type has it.
+    #[epics_base_rs::epics_test]
+    async fn a_put_is_admitted_before_the_links_task_runs() {
+        use crate::channel::AccessRights;
+        let db = PvDatabase::new();
+        db.add_record(
+            "H",
+            Box::new(epics_base_rs::server::records::ao::AoRecord::new(0.0)),
+        )
+        .await
+        .unwrap();
+        db.put_pv_static("H.OUT", "UP:PV CA").await.unwrap();
+        let out = held(&db, "H", "OUT");
+        let ext = out.external().unwrap();
+        let link = LinkRef::new(ext.name, ext.open);
+        let resolver = CaLinkResolver::with_client(Arc::new(CaClient::new().await.unwrap()));
+        let opened = resolver.open_link(link).await.expect("an open");
+        opened._conn_task.0.abort();
+        assert_eq!(resolver.put_admission(link), PutAdmission::Refused);
+
+        for (write, admission) in [
+            (true, PutAdmission::Connected),
+            (false, PutAdmission::Refused),
+        ] {
+            let rights = AccessRights { read: true, write };
+            opened.channel.publish_double(rights);
+            opened
+                .channel
+                .conn_view()
+                .lane()
+                .announce(|s| s.connected(rights, Some(DbFieldType::Double), 1));
+            let sent = || {
+                let fold = opened.channel.conn_fold();
+                fold.connected && fold.write == write
+            };
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !sent() {
+                assert!(std::time::Instant::now() < deadline, "never sent");
+                task::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(resolver.put_admission(link), admission, "write {write}");
+            assert_eq!(
+                resolver.link_shape(link),
+                Some(LinkShape {
+                    dbf_type: Some(DbFieldType::Double.into()),
+                    element_count: Some(1),
+                })
+            );
+        }
+        assert!(!opened.connected.is_set(), "the link's task ran");
     }
 
     /// A first event whose pass ran before the link's CP edge was published

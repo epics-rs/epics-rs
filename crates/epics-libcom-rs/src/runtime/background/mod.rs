@@ -79,8 +79,9 @@ pub struct BackgroundExecutor {
 }
 
 impl BackgroundExecutor {
-    /// Start all three facilities with their C-default sizing, the
-    /// callback bands at C `cbInit` until [`CallbackPool::init`].
+    /// Start all three facilities, the callback bands at C `cbInit` until
+    /// [`CallbackPool::init`]. What the sizing commands leave is read when
+    /// the bands are armed, not here.
     pub fn new() -> Self {
         let callbacks = CallbackPool::new_uninitialized();
         let timer = DelayedTimer::new(callbacks.handle());

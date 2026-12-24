@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::background::facility::{contain, contain_future};
 use epics_base_rs::runtime::task::Period;
+use epics_base_rs::runtime::turn;
 use epics_base_rs::types::RecordName;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -5922,9 +5923,9 @@ fn poll_unbudgeted<T>(
 #[cfg(exec_backend)]
 fn poll_unbudgeted<T>(
     cx: &mut std::task::Context<'_>,
-    mut f: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T>,
+    f: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T>,
 ) -> std::task::Poll<T> {
-    f(cx)
+    turn::outside(cx, f)
 }
 
 /// The writer task's inputs: `rx`, and the MONITOR subscribers it adopted
@@ -7257,7 +7258,9 @@ pub(super) async fn handle_connection_io(
                     // `Pending` read left it, and a `Ready` one leaves the arm due
                     // for whatever `rx` still holds.
                     if let Some(read) = read.as_mut().as_pin_mut()
-                        && let Ready(frame) = arms.poll(Arm::Read, |cx| read.poll(cx))
+                        && let Ready(frame) = arms.poll(Arm::Read, |arm| {
+                            turn::poll_under(cx, arm, |cx| read.poll(cx))
+                        })
                     {
                         return Ready(LoopWake::Frame(frame));
                     }
@@ -26241,6 +26244,187 @@ mod bfr15_tests {
             !channels.get(&sid).unwrap().ops().contains_key(&ioid),
             "DESTROY_REQUEST must remove the op"
         );
+    }
+
+    /// Uses up what the running task may do in one turn, and does one piece
+    /// of ready work after it.
+    async fn past_the_turn() {
+        for _ in 0..=u32::from(turn::UNITS) {
+            #[cfg(tokio_backend)]
+            tokio::task::coop::consume_budget().await;
+            #[cfg(exec_backend)]
+            std::future::poll_fn(|cx| turn::poll(cx, |_| std::task::Poll::Ready(()))).await;
+        }
+    }
+
+    /// Serves once `open`, with more work than one turn holds. Nothing wakes
+    /// it: only the end of its op polls it again.
+    #[derive(Default)]
+    struct SpendsItsTurn {
+        polls: AtomicUsize,
+        open: std::sync::atomic::AtomicBool,
+    }
+
+    impl SpendsItsTurn {
+        async fn serve(&self) {
+            std::future::poll_fn(|_| {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                if self.open.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            past_the_turn().await;
+        }
+    }
+
+    impl crate::server_native::source::ChannelSource for SpendsItsTurn {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["dut".into()]
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            name == b"dut"
+        }
+        async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+            Some(nt_scalar_desc())
+        }
+        async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+            self.serve().await;
+            Some(nt_scalar_value(1.0))
+        }
+        async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+            self.serve().await;
+            Ok(())
+        }
+        async fn rpc(&self, _: &[u8], _: FieldDesc, _: PvField) -> Result<RpcReply, OpError> {
+            self.serve().await;
+            Ok(RpcReply::Empty)
+        }
+        async fn is_writable(&self, _: &[u8]) -> bool {
+            true
+        }
+        async fn subscribe(
+            &self,
+            _: &[u8],
+        ) -> Option<crate::server_native::MonitorStream<PvField>> {
+            None
+        }
+    }
+
+    /// What the client gets of an EXEC of `kind` cancelled once its source is
+    /// done, but for more ready work than a turn holds.
+    async fn reply_of_a_last_poll(kind: OpKind, exec: Frame) -> Option<Vec<u8>> {
+        let order = ByteOrder::Little;
+        let (sid, ioid) = (1u32, 500u32);
+        let peer: SocketAddr = "127.0.0.1:9105".parse().unwrap();
+        let source = Arc::new(SpendsItsTurn::default());
+        let mut channels = channels_with_op(sid, ioid, kind, source.clone());
+        let (tx, mut rx) = test_srv_tx(8);
+        let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
+        let (exec_tx, _exec_rx) = mpsc::unbounded_channel::<ExecFinished>();
+        handle_op(
+            &crate::test_reactor(),
+            &exec,
+            &tx,
+            &mut channels,
+            order,
+            &fixed_out_order(order),
+            kind,
+            &PvaServerConfig::default(),
+            &mut crate::pvdata::encode::EncodeTypeCache::new(),
+            &mut TypeCache::new(),
+            peer,
+            &cred,
+            &mpsc::unbounded_channel::<MonitorFinished>().0,
+            &exec_tx,
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
+        )
+        .await
+        .expect("EXEC");
+        // The read loop's own poll, and its task's first.
+        wait_for(&source.polls, 2).await;
+        source.open.store(true, Ordering::SeqCst);
+        let mut cancel = Vec::new();
+        cancel.put_u32(sid, order);
+        cancel.put_u32(ioid, order);
+        let cancel = synth_frame(Command::CancelRequest, order, cancel);
+        handle_cancel_request(&cancel, &mut channels)
+            .await
+            .expect("CANCEL_REQUEST");
+        rx.try_recv().ok()
+    }
+
+    fn rpc_exec_frame(sid: u32, ioid: u32, order: ByteOrder) -> Frame {
+        let mut payload = Vec::new();
+        payload.put_u32(sid, order);
+        payload.put_u32(ioid, order);
+        payload.put_u8(0x00);
+        let desc = nt_scalar_desc();
+        crate::pvdata::encode::encode_type_desc(&desc, order, &mut payload);
+        crate::pvdata::encode::encode_pv_field(&nt_scalar_value(2.5), &desc, order, &mut payload)
+            .unwrap();
+        synth_frame(Command::Rpc, order, payload)
+    }
+
+    /// An ended op's body is dropped after its last poll, so a spent turn
+    /// must not refuse that poll anything: the reply would be lost.
+    #[epics_macros_rs::epics_test]
+    async fn an_ops_last_poll_is_not_cut_short_by_its_turn() {
+        let order = ByteOrder::Little;
+        let mut unanswered = Vec::new();
+        for (kind, exec) in [
+            (OpKind::Get, get_exec_frame(1, 500, order)),
+            (OpKind::Put, put_exec_frame(1, 500, order)),
+            (OpKind::Rpc, rpc_exec_frame(1, 500, order)),
+        ] {
+            if reply_of_a_last_poll(kind, exec).await.is_none() {
+                unanswered.push(kind);
+            }
+        }
+        assert_eq!(unanswered, []);
+    }
+
+    /// [`an_ops_last_poll_is_not_cut_short_by_its_turn`] for a MONITOR's
+    /// FINISH, which its subscriber sends in the writer's turn.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitors_last_poll_is_not_cut_short_by_the_writers_turn() {
+        let writer = async {
+            let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 256);
+            let mut queues = WriterQueues::new(rx, subscribers);
+            let source = Arc::new(SpendsItsTurn::default());
+            let subscriber = source.clone();
+            let (end, ()) = tx
+                .send_hosting(b"i".to_vec(), |tx| {
+                    let task = async move {
+                        subscriber.serve().await;
+                        let _ = tx.send(b"finish".to_vec()).await;
+                    };
+                    (task, ())
+                })
+                .await;
+            let mut batch = WriteBatch::default();
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+            assert_eq!(batch.frames(), [b"i".to_vec()]);
+
+            source.open.store(true, Ordering::SeqCst);
+            end.ask();
+            std::future::poll_fn(|cx| {
+                while std::pin::pin!(past_the_turn()).poll(cx).is_ready() {}
+                let _ = queues.subscribers.poll_drive(cx);
+                std::task::Poll::Ready(())
+            })
+            .await;
+            queues.subscribers.take_frame().map(|q| q.0.into_vec())
+        };
+        let sent = crate::test_reactor().spawn(writer).await;
+        assert_eq!(sent.expect("the writer task"), Some(b"finish".to_vec()));
     }
 
     /// (d) A completed EXEC returns the op to `Idle`, so a later explicit

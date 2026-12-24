@@ -2659,10 +2659,22 @@ impl PortDriverBase {
     pub fn set_param(&mut self, update: &crate::request::ParamSetValue) -> AsynResult<()> {
         use crate::request::ParamSetValue as P;
         match *update {
+            P::ValueAsOf {
+                reason,
+                addr,
+                ref as_of,
+                ..
+            } if !as_of.stands(reason, addr) => Ok(()),
             P::Value {
                 reason,
                 addr,
                 ref value,
+            }
+            | P::ValueAsOf {
+                reason,
+                addr,
+                ref value,
+                ..
             } => self.set_param_value(reason, addr, value.clone()),
             P::UInt32Digital {
                 reason,
@@ -4134,6 +4146,46 @@ pub(crate) mod tests {
             );
             assert_eq!(base.flags.multi_device, multi, "maxAddr {max_addr}");
         }
+    }
+
+    /// A dated set is stored where no write has set its param since, in the
+    /// order of the dates and not of the arrivals.
+    #[test]
+    fn a_dated_set_is_dropped_where_a_later_write_set_the_param() {
+        use crate::request::{AsOf, ParamSetValue, ParamWrites};
+        let mut base = PortDriverBase::new(
+            "dated",
+            2,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        let written = base.create_param("WRITTEN", ParamType::Int32).unwrap();
+        let other = base.create_param("OTHER", ParamType::Int32).unwrap();
+        let writes = Arc::new(ParamWrites::default());
+        let (before, write, after) = (writes.as_of(), writes.as_of(), writes.as_of());
+        let mut set = |reason, addr, as_of: &AsOf| {
+            base.set_int32_param(reason, addr, 0).unwrap();
+            base.set_param(&ParamSetValue::ValueAsOf {
+                reason,
+                addr,
+                value: ParamValue::Int32(1),
+                as_of: as_of.clone(),
+            })
+            .unwrap();
+            base.get_int32_param(reason, addr).unwrap()
+        };
+
+        assert_eq!(set(written, 0, &before), 1, "no write yet");
+        write.record_write([(written, 0)]);
+        assert_eq!(set(written, 0, &before), 0);
+        assert_eq!(set(written, 0, &write), 1, "the write's own section");
+        assert_eq!(set(written, 0, &after), 1);
+        assert_eq!(set(written, 1, &before), 1, "another address");
+        assert_eq!(set(other, 0, &before), 1, "another param");
+        // A record of an earlier section takes nothing back.
+        before.record_write([(written, 0)]);
+        assert_eq!(set(written, 0, &before), 0);
     }
 
     /// A driver whose `io_read_octet` hands back one scripted chunk per

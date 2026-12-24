@@ -611,6 +611,26 @@ impl Inner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Run `op` on `fd` for one unit of the turn, parking on `interest` while
+    /// it reports `WouldBlock`.
+    fn poll_io<T>(
+        &self,
+        fd: RawFd,
+        interest: Interest,
+        cx: &mut std::task::Context<'_>,
+        op: impl FnOnce() -> io::Result<T>,
+    ) -> std::task::Poll<io::Result<T>> {
+        crate::runtime::turn::poll(cx, |cx| match op() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                match self.arm(fd, interest, cx.waker()) {
+                    Ok(()) => std::task::Poll::Pending,
+                    Err(e) => std::task::Poll::Ready(Err(e)),
+                }
+            }
+            done => std::task::Poll::Ready(done),
+        })
+    }
+
     /// Arm `(fd, interest)` with `waker`, replacing whatever waker that
     /// direction held.
     fn arm(&self, fd: RawFd, interest: Interest, waker: &Waker) -> io::Result<()> {
@@ -1290,37 +1310,24 @@ impl StreamInner {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        // Straight into the unfilled tail, never zeroed first: a caller offers
-        // all the capacity a frame may grow to on every read, so zeroing it
-        // would cost the buffer on each poll rather than the bytes read.
-        //
-        // SAFETY: `recv` only writes, at most `dst.len()` bytes, and nothing
-        // de-initialises `dst`; only the `n` bytes it reports are marked
-        // initialised.
-        let dst = unsafe { buf.unfilled_mut() };
-        let got = unsafe {
-            libc::recv(
-                self.stream.as_raw_fd(),
-                dst.as_mut_ptr().cast(),
-                dst.len(),
-                0,
-            )
-        };
-        match usize::try_from(got).map_err(|_| io::Error::last_os_error()) {
-            Ok(n) => {
-                // SAFETY: `recv` wrote these `n` bytes.
-                unsafe { buf.assume_init(n) };
-                buf.advance(n);
-                std::task::Poll::Ready(Ok(()))
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                match self.arm(Interest::Read, cx.waker()) {
-                    Ok(()) => std::task::Poll::Pending,
-                    Err(e) => std::task::Poll::Ready(Err(e)),
-                }
-            }
-            Err(e) => std::task::Poll::Ready(Err(e)),
-        }
+        let fd = self.stream.as_raw_fd();
+        self.poller.inner.poll_io(fd, Interest::Read, cx, || {
+            // Straight into the unfilled tail, never zeroed first: a caller
+            // offers all the capacity a frame may grow to on every read, so
+            // zeroing it would cost the buffer on each poll rather than the
+            // bytes read.
+            //
+            // SAFETY: `recv` only writes, at most `dst.len()` bytes, and
+            // nothing de-initialises `dst`; only the `n` bytes it reports are
+            // marked initialised.
+            let dst = unsafe { buf.unfilled_mut() };
+            let got = unsafe { libc::recv(fd, dst.as_mut_ptr().cast(), dst.len(), 0) };
+            let n = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
+            // SAFETY: `recv` wrote these `n` bytes.
+            unsafe { buf.assume_init(n) };
+            buf.advance(n);
+            Ok(())
+        })
     }
 
     fn try_write(&self, src: &[u8]) -> io::Result<usize> {
@@ -1333,16 +1340,11 @@ impl StreamInner {
         cx: &mut std::task::Context<'_>,
         src: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        match self.try_write(src) {
-            Ok(n) => std::task::Poll::Ready(Ok(n)),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                match self.arm(Interest::Write, cx.waker()) {
-                    Ok(()) => std::task::Poll::Pending,
-                    Err(e) => std::task::Poll::Ready(Err(e)),
-                }
-            }
-            Err(e) => std::task::Poll::Ready(Err(e)),
-        }
+        self.poller
+            .inner
+            .poll_io(self.stream.as_raw_fd(), Interest::Write, cx, || {
+                self.try_write(src)
+            })
     }
 
     /// Ready once the connect [`Poller::connect`] began has ended. The
@@ -1560,18 +1562,11 @@ impl ReadyDatagram {
         interest: Interest,
         mut op: impl FnMut(&std::net::UdpSocket) -> io::Result<T>,
     ) -> io::Result<T> {
-        std::future::poll_fn(|cx| match op(&self.socket) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                match self
-                    .poller
-                    .inner
-                    .arm(self.socket.as_raw_fd(), interest, cx.waker())
-                {
-                    Ok(()) => std::task::Poll::Pending,
-                    Err(e) => std::task::Poll::Ready(Err(e)),
-                }
-            }
-            done => std::task::Poll::Ready(done),
+        let fd = self.socket.as_raw_fd();
+        std::future::poll_fn(|cx| {
+            self.poller
+                .inner
+                .poll_io(fd, interest, cx, || op(&self.socket))
         })
         .await
     }
@@ -1648,6 +1643,53 @@ mod tests {
         // SAFETY: `fstat` succeeded, so it filled `st`.
         let st = unsafe { st.assume_init() };
         Some((st.st_dev, st.st_ino))
+    }
+
+    /// Two connections, or two sockets, on one worker: the one that always has
+    /// something to read or room to write gives way to the other.
+    #[test]
+    fn a_socket_that_is_always_ready_does_not_keep_its_worker() {
+        use crate::runtime::turn::{UNITS, tests::done_when_the_next_task_runs};
+        use std::sync::atomic::Ordering;
+        const WORK: usize = 5 * UNITS as usize;
+        let poller = Poller::new("RDTa", ThreadPriority::CaServerHigh).expect("poller");
+
+        let (server, mut peer) = pair();
+        peer.write_all(&[7; WORK]).expect("peer write");
+        wait_readable(server.as_raw_fd());
+        let mut stream = poller.stream(server).expect("stream");
+        let read = done_when_the_next_task_runs(|done| async move {
+            for _ in 0..WORK {
+                stream.read_exact(&mut [0]).await.expect("read");
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(read, UNITS as usize, "reads");
+
+        let (server, _peer) = pair();
+        let mut stream = poller.stream(server).expect("stream");
+        let written = done_when_the_next_task_runs(|done| async move {
+            for _ in 0..WORK {
+                stream.write_all(&[7]).await.expect("write");
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(written, UNITS as usize, "writes");
+
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("bind");
+        let to = socket.local_addr().expect("local_addr");
+        let datagram = poller.datagram(socket).expect("datagram");
+        let received = done_when_the_next_task_runs(|done| async move {
+            for _ in 0..WORK {
+                datagram.socket().send_to(&[7], to).expect("send");
+                datagram
+                    .io(Interest::Read, |s| s.recv_from(&mut [0]))
+                    .await
+                    .expect("receive");
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert!(received <= UNITS as usize, "{received} datagrams");
     }
 
     /// Two round trips, not one: the second is what fails if the delete the

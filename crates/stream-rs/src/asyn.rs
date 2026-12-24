@@ -1338,8 +1338,13 @@ impl Inner {
                         );
                         // ignore what we got from here: input was already
                         // handled by asynReadHandler(); read until no more
-                        // input is available
-                        read_more = -1;
+                        // input is available, though not while the run's
+                        // next request, no read, waits behind this one
+                        read_more = if io_action.is_read() || !self.cell().is_queued() {
+                            -1
+                        } else {
+                            0
+                        };
                     } else {
                         debug!(
                             format!(

@@ -46,8 +46,9 @@ pub(super) const PORT: &str = "DEV";
 /// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
 /// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
 /// back as asynOctetBase's do from there on, the first after `go`; the piece
-/// `TIMEOUT` is a read's timeout, `GONE` one that finds the device gone, `EOF`
-/// behind a piece its read finding the connection closed.
+/// `TIMEOUT` is a read's timeout, `SILENCE` one that comes when the read's time
+/// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
+/// finding the connection closed.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -95,7 +96,7 @@ impl PortDriver for Dev {
         }
         Ok(data.len())
     }
-    fn read_octet(&mut self, _: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+    fn read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
@@ -105,6 +106,11 @@ impl PortDriver for Dev {
                 return OctetReadResult::ok(last.len(), EomReason::END);
             }
             let status = match piece.as_slice() {
+                b"SILENCE" => {
+                    let (_quiet, input) = channel::<()>();
+                    let _ = input.recv_timeout(user.timeout.unwrap_or_default());
+                    AsynStatus::Timeout
+                }
                 b"TIMEOUT" => AsynStatus::Timeout,
                 b"GONE" => AsynStatus::Disconnected,
                 _ => AsynStatus::Success,
@@ -2010,6 +2016,28 @@ fn a_command_beside_a_queued_poll(command: &str) {
         assert_eq!(out, command.starts_with("out"));
         let connected = ioc.port.is_connected_blocking(0).unwrap();
         assert_eq!(connected, command != "disconnect;");
+    });
+}
+
+/// The reply ends the `in` from inside the read, which would go on for as long
+/// as `ReadTimeout`; the output behind it has only `WriteTimeout`.
+#[test]
+fn an_output_behind_a_reply_its_read_calls_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { in \"%d\"; }", NUMBER, true, |_| {}).await;
+        let init = "@init { out \"P10;|SILENCE\"; in \"%*d\"; out \"A\"; }";
+        let protocol = format!(
+            "InTerminator = ';'; ReadTimeout = 2000; PollPeriod = 100000; p {{ in \"%d\"; {init} }}"
+        );
+        assert_eq!(
+            ioc.reload("REC", &protocol, "").output(),
+            "REC: Protocol reloaded\n"
+        );
+        let writes = ioc.writes.lock().unwrap();
+        assert_eq!(writes.last().unwrap(), b"A", "{writes:?}");
     });
 }
 

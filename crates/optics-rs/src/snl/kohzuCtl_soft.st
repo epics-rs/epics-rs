@@ -529,12 +529,14 @@ int willViolateLimit;
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
-#define MOTORS_DONE	(thetaDmov && yDmov && zDmov)
+#define MOTORS_DONE	(AT_REST(LS_THETA, thetaMotCmd, thetaDmov) \
+	&& AT_REST(LS_Y, yMotCmd, yDmov) \
+	&& AT_REST(LS_Z, zMotCmd, zDmov))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
-#define LS_READ	pvGet(thetaHls); pvGet(thetaLls); \
-	pvGet(yHls); pvGet(yLls); \
-	pvGet(zHls); pvGet(zLls)
+#define READ_MOTORS	READ_MOTOR(thetaDmov, thetaMotRdbk, thetaHls, thetaLls); \
+	READ_MOTOR(yDmov, yMotRdbk, yHls, yLls); \
+	READ_MOTOR(zDmov, zMotRdbk, zHls, zLls)
 #define LS_AHEAD	((useSetMode == 0) * \
 	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
 	| LS_BITS(LS_Y, yMotCmd > yMotRdbk, yMotCmd < yMotRdbk) \
@@ -1039,19 +1041,13 @@ state moveKohzu {
 					pvPut(zSpeedCmd);
 				}
 			}
-			thetaMotCmd = thetaMotDesired;
-			yMotCmd = yMotDesired;
-			zMotCmd = zMotDesired;
-			pvPut(thetaMotCmd);
-			if (ccMode == 0) {
-				pvPut(yMotCmd);
-				pvPut(zMotCmd);
-			} else if (ccMode == 1) {
-				;
-			} else if (ccMode == 2) {
-				pvPut(yMotCmd);
-			} else if (ccMode == 3) {
-				pvPut(zMotCmd);
+			sent = 0;
+			DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired);
+			if (ccMode == 0 || ccMode == 2) {
+				DRIVE(LS_Y, yMotCmd, yMotDesired);
+			}
+			if (ccMode == 0 || ccMode == 3) {
+				DRIVE(LS_Z, zMotCmd, zMotDesired);
 			}
 			putVals = 0;
 			pvPut(putVals);
@@ -1066,12 +1062,12 @@ state moveKohzu {
 }
 
 state checkDone {
-	when (thetaDmov && yDmov && zDmov) {
+	when (MOTORS_DONE) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:checkDone: done\n");
 		kohzuDone = 1;
 	} state waitForCmndEnter
 
-	when (!thetaDmov || !yDmov || !zDmov) {
+	when (!MOTORS_DONE) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:checkDone: not done\n");
 	} state updateRdbk
 
@@ -1100,7 +1096,7 @@ state updateRdbk {
 	} state updateRdbk
 
 	/* when (thetaDmov && yDmov && zDmov) {  */  /* on linux, some motor readback monitors arrive after *Dmov */
-	when (thetaDmov && yDmov && zDmov && delay(0.01)) {
+	when (MOTORS_DONE && delay(0.01)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = D * sin(thetaRdbk/radConv);
@@ -1154,7 +1150,7 @@ state updateRdbk {
 		pvPut(seqMsg2);
 	} state stopKohzu
 
-	when ((!thetaDmov || !yDmov || !zDmov) && delay(.1)) {
+	when (!MOTORS_DONE && delay(.1)) {
 		if (kohzuCtlDebug>1) %%printf("kohzuCtl:updateRdbk:moving\n");
 		LS_MOVING;
 		thetaRdbk = thetaMotRdbk;
@@ -1179,6 +1175,7 @@ state thetaMotStopped {
 		}
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped: ySpeed = %f\n", ySpeed);
 		causedMove = 0;
+		sent = 0;
 	} state waitForCmndEnter
 
 	/* Someone moved the Theta motor directly */

@@ -529,12 +529,14 @@ double temp;
 #define LS_THETA	1
 #define LS_THETA2	4
 #define LS_Z	16
-#define MOTORS_DONE	(thetaDmov && theta2Dmov && zDmov)
+#define MOTORS_DONE	(AT_REST(LS_THETA, thetaMotCmd, thetaDmov) \
+	&& AT_REST(LS_THETA2, theta2MotCmd, theta2Dmov) \
+	&& AT_REST(LS_Z, zMotCmd, zDmov))
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
-#define LS_READ	pvGet(thetaHls); pvGet(thetaLls); \
-	pvGet(theta2Hls); pvGet(theta2Lls); \
-	pvGet(zHls); pvGet(zLls)
+#define READ_MOTORS	READ_MOTOR(thetaDmov, thetaMotRdbk, thetaHls, thetaLls); \
+	READ_MOTOR(theta2Dmov, theta2MotRdbk, theta2Hls, theta2Lls); \
+	READ_MOTOR(zDmov, zMotRdbk, zHls, zLls)
 #define LS_AHEAD	((useSetMode == 0) * \
 	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
 	| LS_BITS(LS_THETA2, theta2MotCmd > theta2MotRdbk, theta2MotCmd < theta2MotRdbk) \
@@ -1058,13 +1060,11 @@ state move_ml_mono {
 		if (ccMode == MODE_NORMAL) {
 			pvPut(zSpeedCmd);
 		}
-		thetaMotCmd = thetaMotDesired;
-		theta2MotCmd = theta2MotDesired;
-		zMotCmd = zMotDesired;
-		pvPut(thetaMotCmd);
-		pvPut(theta2MotCmd);
+		sent = 0;
+		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired);
+		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired);
 		if (ccMode == MODE_NORMAL) {
-			pvPut(zMotCmd);
+			DRIVE(LS_Z, zMotCmd, zMotDesired);
 		}
 		putVals = 0;
 		pvPut(putVals);
@@ -1078,12 +1078,12 @@ state move_ml_mono {
 }
 
 state checkDone {
-	when (thetaDmov && theta2Dmov && zDmov) {
+	when (MOTORS_DONE) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:checkDone: done\n");
 		ml_monoDone = 1;
 	} state waitForCmndEnter
 
-	when (!thetaDmov || !theta2Dmov ||!zDmov) {
+	when (!MOTORS_DONE) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:checkDone: not done\n");
 	} state updateRdbk
 
@@ -1155,7 +1155,7 @@ state updateRdbk {
 		pvPut(seqMsg2);
 	} state stop_ml_mono
 
-	when ((!thetaDmov || !theta2Dmov ||!zDmov) && delay(.1)) {
+	when (!MOTORS_DONE && delay(.1)) {
 		if (ml_monoCtlDebug>1) %%printf("ml_monoCtl:updateRdbk:moving\n");
 		LS_MOVING;
 		thetaRdbk = thetaMotRdbk;
@@ -1186,6 +1186,7 @@ state thetaMotStopped {
 		pvPut(th2SpeedCmd);
 		pvPut(zSpeedCmd);
 		causedMove = 0;
+		sent = 0;
 	} state waitForCmndEnter
 
 	/* Someone moved the Theta motor directly */

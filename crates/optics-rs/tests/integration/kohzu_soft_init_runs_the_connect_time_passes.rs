@@ -675,6 +675,14 @@ fn post_dmov(db: &PvDatabase, done: bool) {
     }
 }
 
+/// The pass that ends a motor's move: it posts DMOV 1 and completes the put.
+async fn motors_done(db: &PvDatabase) {
+    post_dmov(db, true);
+    for motor in ["K:th", "K:y", "K:z"] {
+        db.process_record(motor).await.unwrap();
+    }
+}
+
 const SPEEDS: [(&str, f64); 3] = [("K:th.VELO", 1.0), ("K:y.VELO", 2.0), ("K:z.VELO", 3.0)];
 
 /// Theta's speed for a move from its readback 10 to `theta`: Z, at
@@ -708,7 +716,7 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     put_process(&ioc, "K:m:Theta", 20.0).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }
@@ -728,7 +736,7 @@ async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     eventually_near(&ioc, "K:m:ThetaVel", th_speed(20.0)).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     eventually_near(&ioc, "K:th.VELO", 1.0).await;
     // DMOV 0 during the restore's readback pass would hold it in updateRdbk.
     post_after_enter(&ioc, "K:m:OperAck", |db| {
@@ -767,7 +775,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     eventually_near(&ioc, "K:th.VELO", 1.0).await;
     // The next move starts once the speed echo is in.
     shows(&mut vel, th_speed(20.0)).await;
@@ -778,7 +786,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     .await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (30.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }

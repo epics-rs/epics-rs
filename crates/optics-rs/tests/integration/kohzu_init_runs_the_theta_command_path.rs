@@ -722,21 +722,9 @@ async fn a_setpoint_put_during_a_move_is_dropped() {
                 .unwrap();
         }
     };
-    // The test motors have no driver, so the test owns DMOV for all three,
-    // posting it as the record would: kohzuCtl reads its monitor.
-    let set_dmov = |done: bool| {
-        for motor in ["K:th", "K:y", "K:z"] {
-            let rec = db.get_record(motor).unwrap();
-            let mut inst = rec.write();
-            inst.record
-                .put_field("DMOV", EpicsValue::Short(i16::from(done)))
-                .unwrap();
-            inst.notify_field("DMOV", EventMask::VALUE | EventMask::LOG);
-        }
-    };
     let drvh = f64_of(&ioc, "K:BraggThetaAO.DRVH").await;
     put("K:KohzuModeBO", 1.0).await;
-    set_dmov(false);
+    post_dmov(&ioc, false);
     put("K:BraggThetaAO", 30.0).await;
     eventually_near(&ioc, "K:th.VAL", 30.0).await;
     put("K:BraggThetaAO", 20.0).await;
@@ -745,7 +733,7 @@ async fn a_setpoint_put_during_a_move_is_dropped() {
     task::sleep(Duration::from_millis(300)).await;
     assert_near(&ioc, "K:th.VAL", 30.0).await;
     assert_near(&ioc, "K:BraggThetaAO.DRVH", drvh).await;
-    set_dmov(true);
+    motors_done(&ioc).await;
     eventually(|| async {
         let msg1 = string_of(&ioc, "K:KohzuSeqMsg1SI").await;
         if msg1 == "Theta Motor Soft Limits Changed" {
@@ -842,12 +830,20 @@ fn post_dmov(db: &PvDatabase, done: bool) {
     }
 }
 
+/// The pass that ends a motor's move: it posts DMOV 1 and completes the put.
+async fn motors_done(db: &PvDatabase) {
+    post_dmov(db, true);
+    for motor in ["K:th", "K:y", "K:z"] {
+        db.process_record(motor).await.unwrap();
+    }
+}
+
 /// The motors done, once a move to `theta` has driven them: Z's VAL is its
 /// last motor put, and each put sets its motor's DMOV back to 0.
 async fn end_drive(ioc: &PvDatabase, theta: f64) {
     eventually_near(ioc, "K:th.VAL", theta).await;
     eventually_near(ioc, "K:z.VAL", 17.5 / (theta / RAD_CONV).sin()).await;
-    post_dmov(ioc, true);
+    motors_done(ioc).await;
 }
 
 const SPEEDS: [(&str, f64); 3] = [("K:th.VELO", 1.0), ("K:y.VELO", 2.0), ("K:z.VELO", 3.0)];
@@ -881,7 +877,7 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     put_process(&ioc, "K:BraggThetaAO", 20.0).await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }
@@ -938,7 +934,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     eventually_near(&ioc, "K:th.VELO", 1.0).await;
     // The next move starts once the speed echo is in.
     shows(&mut vel, th_speed(20.0)).await;
@@ -949,7 +945,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     .await;
     // Z's VAL is Move's last motor put.
     eventually_near(&ioc, "K:z.VAL", 17.5 / (30.0 / RAD_CONV).sin()).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         eventually_near(&ioc, pv, speed).await;
     }
@@ -1125,7 +1121,7 @@ async fn a_request_dropped_during_a_move_is_the_tweak_base(
     .await;
     put_process(&ioc, req, dropped).await;
     task::sleep(Duration::from_millis(300)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     idle(&ioc, "K:KohzuOperAckBO", "K:KohzuSeqMsg1SI").await;
     put_process(&ioc, tweak, step).await;
     put_process(&ioc, inc, 1.0).await;

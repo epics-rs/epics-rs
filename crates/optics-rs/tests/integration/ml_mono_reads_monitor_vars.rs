@@ -694,6 +694,14 @@ fn post_dmov(db: &PvDatabase, done: bool) {
     }
 }
 
+/// The pass that ends a motor's move: it posts DMOV 1 and completes the put.
+async fn motors_done(db: &PvDatabase) {
+    post_dmov(db, true);
+    for motor in ["M:th", "M:th2", "M:z"] {
+        db.process_record(motor).await.unwrap();
+    }
+}
+
 const SPEEDS: [(&str, f64); 3] = [("M:th.VELO", 1.0), ("M:th2.VELO", 1.0), ("M:z.VELO", 3.0)];
 
 /// Z for `theta` at the boot's yOffset 35.
@@ -733,7 +741,7 @@ async fn a_move_done_before_its_speed_echo_puts_the_old_speeds_back() {
     let (ioc, _scan) = move_at_speeds().await;
     // Z's VAL is the move's last motor put.
     wait_near(&ioc, "M:z.VAL", z_of(20.0)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         wait_near(&ioc, pv, speed).await;
     }
@@ -752,7 +760,7 @@ async fn a_move_before_the_restore_echo_puts_its_own_speeds() {
     wait_near(&ioc, "M:ml_monoThetaVel", th_speed(20.0)).await;
     // Z's VAL is the move's last motor put.
     wait_near(&ioc, "M:z.VAL", z_of(20.0)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     wait_near(&ioc, "M:th.VELO", 1.0).await;
     // DMOV 0 during the restore's readback pass would hold it in updateRdbk.
     post_after_enter(&ioc, |db| {
@@ -792,7 +800,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     wait_near(&ioc, "M:th.VELO", th_speed(20.0)).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     wait_near(&ioc, "M:th.VELO", 1.0).await;
     // The next move starts once the speed echo is in.
     if !echoed {
@@ -805,7 +813,7 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     .await;
     // Z's VAL is the move's last motor put.
     wait_near(&ioc, "M:z.VAL", z_of(30.0)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     for (pv, speed) in SPEEDS {
         wait_near(&ioc, pv, speed).await;
     }
@@ -990,7 +998,7 @@ async fn a_theta_request_dropped_during_a_move_is_the_tweak_base() {
     wait_near(&ioc, "M:z.VAL", z_of(20.0)).await;
     post(&ioc, "M:ml_monoTheta", EpicsValue::Double(30.0));
     task::sleep(Duration::from_millis(300)).await;
-    post_dmov(&ioc, true);
+    motors_done(&ioc).await;
     idle(&ioc, "M:ml_monoOperAck", "M:ml_monoSeqMsg1").await;
     put_process(&ioc, "M:ml_monoThetaTweak", 1.0).await;
     put_process(&ioc, "M:ml_monoThetaInc", 1.0).await;

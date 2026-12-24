@@ -9,6 +9,8 @@ mod guarded_motor;
 mod hsc1_mock;
 #[path = "hsc1_mock/rig.rs"]
 mod hsc1_mock_rig;
+#[cfg(tokio_backend)]
+mod slow_line;
 
 mod a_removed_drive_link_writes_nothing;
 mod dbaddr_fields_serve_their_arrays;

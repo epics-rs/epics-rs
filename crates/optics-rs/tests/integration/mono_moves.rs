@@ -1,6 +1,8 @@
 //! The four monochromator programs, each on simulated motors: in the IOC the
 //! program runs in, or on a CA server of their own.
 
+#[cfg(tokio_backend)]
+use super::slow_line::SlowLine;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
@@ -23,6 +25,7 @@ struct Prog {
     mode: &'static str,
     put: &'static str,
     e: &'static str,
+    e_rdbk: &'static str,
     theta: &'static str,
     alert: &'static str,
     msg1: &'static str,
@@ -45,6 +48,7 @@ static KOHZU: Prog = Prog {
     mode: "M:KohzuModeBO",
     put: "M:KohzuPutBO",
     e: "M:BraggEAO",
+    e_rdbk: "M:BraggERdbkAO",
     theta: "M:BraggThetaAO",
     alert: "M:KohzuAlertBO",
     msg1: "M:KohzuSeqMsg1SI",
@@ -67,6 +71,7 @@ static SOFT: Prog = Prog {
     mode: "M:m:Mode",
     put: "M:m:Put",
     e: "M:m:E.VAL",
+    e_rdbk: "M:m:ERdbk",
     theta: "M:m:Theta.VAL",
     alert: "M:m:Alert",
     msg1: "M:m:SeqMsg1",
@@ -89,6 +94,7 @@ static ML: Prog = Prog {
     mode: "M:ml_monoMode",
     put: "M:ml_monoPut",
     e: "M:ml_monoE",
+    e_rdbk: "M:ml_monoERdbk",
     theta: "M:ml_monoTheta",
     alert: "M:ml_monoAlert",
     msg1: "M:ml_monoSeqMsg1",
@@ -111,6 +117,7 @@ static HR: Prog = Prog {
     mode: "M:HR1_ModeBO",
     put: "M:HR1_PutBO",
     e: "M:HR1_EAO",
+    e_rdbk: "M:HR1_ERdbkAO",
     theta: "M:HR1_Theta1AO",
     alert: "M:HR1_AlertBO",
     msg1: "M:HR1_SeqMsg1SI",
@@ -237,9 +244,10 @@ struct Rig {
     _scans: Vec<ScanOwner>,
 }
 
-/// `prog` started on motors in its own IOC.
-async fn local(prog: &'static Prog, axes: &[Axis]) -> Rig {
+/// `prog` started on motors in its own IOC, and on `records`.
+async fn local(prog: &'static Prog, axes: &[Axis], records: &str) -> Rig {
     let (builder, sims) = with_motors(IocBuilder::new(), axes);
+    let builder = builder.db_string(records, &HashMap::new()).unwrap();
     let (ioc, tid, scan) = start(prog, builder).await;
     Rig {
         prog,
@@ -249,6 +257,54 @@ async fn local(prog: &'static Prog, axes: &[Axis]) -> Rig {
         tid,
         _scans: vec![scan],
     }
+}
+
+/// The CA server of the motors' IOC.
+#[cfg(tokio_backend)]
+struct Server(tokio::task::JoinHandle<()>);
+
+#[cfg(tokio_backend)]
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Server {
+    async fn of(motors: &Arc<PvDatabase>, port: u16) -> Self {
+        let server = epics_ca_rs::server::CaServerBuilder::serving(motors.clone(), None, None)
+            .port(port)
+            .tcp_port(port)
+            .build()
+            .await
+            .unwrap();
+        Self(tokio::spawn(async move {
+            let _ = server.run().await;
+        }))
+    }
+}
+
+/// `prog` started on motors in an IOC of their own.
+#[cfg(tokio_backend)]
+async fn remote(prog: &'static Prog, axes: &[Axis], port: u16) -> (Rig, Server) {
+    let (builder, sims) = with_motors(IocBuilder::new(), axes);
+    let motors = builder.build_served().await.unwrap().0;
+    let motors_scan = ScanOwner::start(motors.clone());
+    motors.wait_for_pini().await;
+    let server = Server::of(&motors, port).await;
+    let (name, factory) = motor_rs::motor_record_factory();
+    let client = super::guarded_motor::client().register_record_type(name, factory);
+    let (ioc, tid, scan) = start(prog, client).await;
+    let rig = Rig {
+        prog,
+        motors,
+        ioc,
+        sims,
+        tid,
+        _scans: vec![motors_scan, scan],
+    };
+    (rig, server)
 }
 
 async fn start(
@@ -482,15 +538,20 @@ impl Rig {
 
 impl Scene {
     async fn start(&self) -> (Rig, Stops) {
-        let r = local(self.prog, &self.axes).await;
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        let stops = Stops::of(&r).await;
+        (r, stops)
+    }
+
+    /// The start is over, and `r` in Auto with all its motors in use.
+    async fn auto(&self, r: &Rig) {
         r.ready(0.0).await;
         if std::ptr::eq(self.prog, &HR) {
             r.put("M:HR1_Mode2MO", 1.0).await;
             r.idle().await;
         }
         r.ready(1.0).await;
-        let stops = Stops::of(&r).await;
-        (r, stops)
     }
 
     fn first(&self, field: &str) -> String {
@@ -689,6 +750,88 @@ impl Scene {
     }
 }
 
+/// A forward link of the first motor that takes a second.
+const SETTLE: &str = r#"
+record(motor, "M:th") { field(FLNK, "M:settle") }
+record(seq, "M:settle") { field(DLY1, "1") field(DOL1, "M:th.VAL") field(LNK1, "M:settled PP") }
+record(ao, "M:settled") { field(PREC, "6") }
+"#;
+
+impl Scene {
+    /// The first Moving 0 after a new energy finds every motor at its target
+    /// and the energy read back there.
+    async fn done_means_there(&self, r: &Rig) {
+        let moving = self.sent(r).await;
+        self.there_when_done(r, moving).await;
+    }
+
+    async fn sent(&self, r: &Rig) -> DbSubscription {
+        let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
+            .await
+            .unwrap();
+        self.request(r, 14.0).await;
+        while moving.recv_f64().await != Some(1.0) {}
+        moving
+    }
+
+    async fn there_when_done(&self, r: &Rig, mut moving: DbSubscription) {
+        while moving.recv_f64().await != Some(0.0) {}
+        let shown = r.shown();
+        assert!((self.at(r) - 14.0).abs() < 1e-3, "{shown}");
+        for m in r.prog.motors {
+            let f = |field| r.f(&format!("{m}.{field}"));
+            assert_eq!(f("DMOV"), 1.0, "{shown}");
+            assert!((f("VAL") - f("RBV")).abs() < 1e-3 * self.degree, "{shown}");
+        }
+        let (e, rdbk) = (r.f(r.prog.e), r.f(r.prog.e_rdbk));
+        assert!((rdbk / e - 1.0).abs() < 1e-4, "read back {rdbk}; {shown}");
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_move_over_a_slow_line(self, ports: [u16; 2]) {
+        let _line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        self.done_means_there(&r).await;
+    }
+
+    /// The line is lost once the motors run, before the program hears of it.
+    #[cfg(tokio_backend)]
+    async fn a_line_lost_in_the_move(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let moving = self.sent(&r).await;
+        r.until("the motors run", |r| {
+            r.prog
+                .motors
+                .iter()
+                .all(|m| r.f(&format!("{m}.DMOV")) == 0.0)
+        })
+        .await;
+        line.cut().await;
+        let _line = SlowLine::lay(ports).await;
+        self.there_when_done(&r, moving).await;
+    }
+
+    /// The put is complete only when what it processes is.
+    async fn a_motor_that_settles(self) {
+        let r = local(self.prog, &self.axes, SETTLE).await;
+        self.auto(&r).await;
+        self.done_means_there(&r).await;
+        assert_eq!(r.f("M:settled"), r.f("M:th.VAL"), "{}", r.shown());
+    }
+
+    /// No switches, and the first motor is the last to arrive.
+    fn free(mut self) -> Self {
+        for a in &mut self.axes {
+            a.switches = (-1e9, 1e9);
+            a.accl = 0.01;
+        }
+        self
+    }
+}
+
 /// Each case in a process of its own: a program without option `r` runs once
 /// in a process.
 macro_rules! cases {
@@ -699,6 +842,21 @@ macro_rules! cases {
                 return;
             }
             $case.await;
+        }
+    )*};
+}
+
+/// The same for a case with the motors in an IOC of their own, on [`SlowLine`]'s
+/// ports.
+#[cfg(tokio_backend)]
+macro_rules! remote_cases {
+    ($($name:ident: $scene:expr, $case:ident;)*) => {$(
+        #[epics_base_rs::epics_test]
+        async fn $name() {
+            let Some(ports) = super::slow_line::rerun() else {
+                return;
+            };
+            $scene.$case(ports).await;
         }
     )*};
 }
@@ -755,4 +913,20 @@ cases! {
     hr_a_bouncing_switch: hr().a_bouncing_switch_stops_all_once();
     hr_two_switches: hr().two_switches_stop_all_once("Theta 2 motor hit a limit switch !", 210_000.0, 220_000.0);
     hr_a_switch_left_and_met_again: hr().a_switch_left_and_met_again_counts();
+
+    kohzu_a_motor_that_settles: kohzu().free().a_motor_that_settles();
+    kohzu_soft_a_motor_that_settles: kohzu_soft().free().a_motor_that_settles();
+    ml_mono_a_motor_that_settles: ml_mono().free().a_motor_that_settles();
+}
+
+#[cfg(tokio_backend)]
+remote_cases! {
+    kohzu_a_move_over_a_slow_line: kohzu().free(), a_move_over_a_slow_line;
+    kohzu_soft_a_move_over_a_slow_line: kohzu_soft().free(), a_move_over_a_slow_line;
+    ml_mono_a_move_over_a_slow_line: ml_mono().free(), a_move_over_a_slow_line;
+    hr_a_move_over_a_slow_line: hr().free(), a_move_over_a_slow_line;
+    kohzu_a_line_lost_in_the_move: kohzu().free(), a_line_lost_in_the_move;
+    kohzu_soft_a_line_lost_in_the_move: kohzu_soft().free(), a_line_lost_in_the_move;
+    ml_mono_a_line_lost_in_the_move: ml_mono().free(), a_line_lost_in_the_move;
+    hr_a_line_lost_in_the_move: hr().free(), a_line_lost_in_the_move;
 }

@@ -506,12 +506,13 @@ double temp;
 #include "monoMove.h"
 #define LS_PHI1	1
 #define LS_PHI2	4
-#define MOTORS_DONE	(phi1Dmov && phi2Dmov)
+#define MOTORS_DONE	(AT_REST(LS_PHI1, phi1MotCmd, phi1Dmov) \
+	&& AT_REST(LS_PHI2, phi2MotCmd, phi2Dmov))
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
-#define LS_READ	pvGet(phi1Hls); pvGet(phi1Lls); \
-	pvGet(phi2Hls); pvGet(phi2Lls)
+#define READ_MOTORS	READ_MOTOR(phi1Dmov, phi1MotRdbk, phi1Hls, phi1Lls); \
+	READ_MOTOR(phi2Dmov, phi2MotRdbk, phi2Hls, phi2Lls)
 #define LS_AHEAD	(LS_BITS(LS_PHI1, phi1MotCmd > phi1MotRdbk, phi1MotCmd < phi1MotRdbk) \
-	| (opMode != 0) * LS_BITS(LS_PHI2, phi2MotCmd > phi2MotRdbk, phi2MotCmd < phi2MotRdbk))
+	| LS_BITS(LS_PHI2, phi2MotCmd > phi2MotRdbk, phi2MotCmd < phi2MotRdbk))
 
 ss hr_Ctl
 {
@@ -951,8 +952,7 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:checkDone: entry\n");
 		}
-		/* when (phi1Dmov && phi2Dmov) { */
-		when (pvPutComplete(phi1MotCmd) && pvPutComplete(phi2MotCmd)) {
+		when (MOTORS_DONE) {
 			if (hrCtlDebug) %%printf("hrCtl:checkDone: done\n");
 			hr_Done = 1;
 		} state waitForCmndEnter
@@ -1324,19 +1324,17 @@ ss hr_Ctl
 		}
 		when (autoMode || putVals) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
-			phi1MotCmd = phi1MotDesired;
-			refused = 0;
+			sent = 0;
 			if (opMode == 0) {
-				if (pvPut(phi1MotCmd, ASYNC) != pvStatOK) refused = 1;
+				DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired);
 			} else if ((opMode == 1) || (opMode == 2)) {
-				phi2MotCmd = phi2MotDesired;
-				if (pvPut(phi2MotCmd, ASYNC) != pvStatOK) {
-					refused = 1;
-				} else if (pvPut(phi1MotCmd, ASYNC) != pvStatOK) {
-					refused = 1;
-					pvPut(phi2MotStop);
+				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired);
+				if (sent) {
+					DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired);
+					if (!(sent & LS_PHI1)) pvPut(phi2MotStop);
 				}
-            }
+			}
+			refused = !(sent & LS_PHI1);
 			/* C defect: the status went unread, and a move no motor took
 			 * was reported Done like any other. */
 			if (refused) {
@@ -1410,7 +1408,7 @@ ss hr_Ctl
 			pvPut(ERdbk);
 		} state updateRdbkAfterDelay
 
-		when (pvPutComplete(phi1MotCmd) && pvPutComplete(phi2MotCmd)) {
+		when (MOTORS_DONE) {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: motors stopped\n");
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        
@@ -1439,6 +1437,7 @@ ss hr_Ctl
 		when (causedMove) {
 			if (hrCtlDebug) %%printf("hrCtl:motorsStopped (we started them)\n");
 			causedMove = 0;
+			sent = 0;
 		}  state waitForCmndEnter
 
 		when (!causedMove) {

@@ -374,17 +374,26 @@ impl Ca {
     }
 
     /// Single values, asked for again while an answer is lost. `None` for a
-    /// channel there is not, or that refuses.
-    fn values(&self, reqs: &[(&Option<Chan>, u16)]) -> Option<Vec<Option<Snapshot>>> {
+    /// channel there is not, that refuses or that stays away.
+    fn values(&self, reqs: &[(&Option<Chan>, u16)]) -> Vec<Option<Snapshot>> {
         let asked: Vec<_> = reqs
             .iter()
             .filter_map(|&(ch, t)| Some((ch.as_ref()?, t, 1)))
             .collect();
         let lost = |got: &Result<_, String>| got.as_ref().is_err_and(|e| gone(e));
-        let got = (0..8).find_map(|_| self.gets(&asked, 5.0).filter(|g| !g.iter().any(lost)))?;
-        let mut got = got.into_iter();
-        let value = |(ch, _): &(&Option<Chan>, u16)| ch.as_ref().and_then(|_| got.next()?.ok());
-        Some(reqs.iter().map(value).collect())
+        let mut told = Vec::new();
+        for _ in 0..8 {
+            let Some(got) = self.gets(&asked, 5.0) else {
+                continue;
+            };
+            told = got;
+            if !told.iter().any(lost) {
+                break;
+            }
+        }
+        let mut told = told.into_iter();
+        let value = |(ch, _): &(&Option<Chan>, u16)| ch.as_ref().and_then(|_| told.next()?.ok());
+        reqs.iter().map(value).collect()
     }
 
     /// `ca_array_put`, issued and not waited on.
@@ -2062,9 +2071,7 @@ impl Task {
                 .iter()
                 .flat_map(|l| [(l.0[0], DBR_SHORT), (l.0[1], DBR_STRING)]),
         );
-        let Some(got) = self.ca.values(&reqs) else {
-            return;
-        };
+        let got = self.ca.values(&reqs);
         let mut got = got.into_iter().map(|v| v.map(|v| v.value));
         let mut next = || got.next().flatten();
         let mut told = Vec::new();
@@ -4762,6 +4769,13 @@ mod tests {
                 });
                 Some(chan)
             });
+            let away: Option<Chan> = Some(Arc::new(Lined {
+                chan: t.ca.search("X").expect("served here"),
+                line: Arc::new(Mutex::new(Line::Down)),
+                breaks: Default::default(),
+                unsettled: Default::default(),
+                puts: Default::default(),
+            }));
             let status = ok.clone();
             t.ca.put(one.as_ref(), EpicsValue::Double(1.0));
             t.ca.put(name.as_ref(), EpicsValue::String("PV".into()));
@@ -4809,6 +4823,7 @@ mod tests {
                 ("links lost alone", false),
                 ("the end before missed, lost again", false),
                 ("told, start missed, then links down", false),
+                ("one channel stays away", false),
                 ("told", true),
                 ("start missed", true),
             ]
@@ -4832,7 +4847,11 @@ mod tests {
                     status.as_ref(),
                     EpicsValue::Double(if down { 6.0 } else { 0.0 }),
                 );
-                if case != "told" {
+                t.chans[1].txcd[1] = None;
+                if case == "one channel stays away" {
+                    t.chans[1].txcd[1] = away.clone();
+                    t.chans[1].stale = true;
+                } else if case != "told" {
                     t.chans[1].unsettled.store(true, Ordering::Relaxed);
                 }
                 if case == "end told first" {

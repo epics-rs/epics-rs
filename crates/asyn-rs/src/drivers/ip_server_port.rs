@@ -62,8 +62,9 @@ use parking_lot::{Mutex, MutexGuard};
 use crate::asyn_trace;
 use crate::drivers::errno_text;
 use crate::drivers::ip_port::{
-    DrvAsynIPPort, OWNED_NONBLOCKING, WritePass, is_nonfatal_read_timeout, maxchars_zero_error,
-    nonblock_failure_text, socket_poll_timeout, write_pass, write_timeout, write_with_retry,
+    DrvAsynIPPort, OWNED_NONBLOCKING, SendWithoutParking, WaitWritable, WritePass,
+    is_nonfatal_read_timeout, maxchars_zero_error, nonblock_failure_text, socket_poll_timeout,
+    write_pass, write_timeout, write_with_retry,
 };
 use crate::drivers::option_parse::{parse_yn_option, sscanf_uint_prefix};
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -309,6 +310,51 @@ struct Client {
     peer: SocketAddr,
     /// The [`LinkEdges::count`] of the slot this client is connected at.
     edges: u64,
+    /// Set after `stream` was shut down here.
+    shut: AtomicBool,
+}
+
+/// How long [`Client::wait`] may miss a shutdown by another thread. It ends a
+/// unix `poll` at once, but no `WSAPoll`.
+const SHUT_LOOK: Option<Duration> = if cfg!(windows) {
+    Some(Duration::from_millis(100))
+} else {
+    None
+};
+
+impl Client {
+    /// End every transfer on this connection, the waiting ones too.
+    fn shut_down(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        self.shut.store(true, Ordering::Release);
+    }
+
+    /// Wait for `want` until `deadline`. A connection that was shut down is
+    /// ready: the transfer reports its end.
+    fn wait(&self, want: socket::Readiness, deadline: Option<Instant>) -> std::io::Result<bool> {
+        loop {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let look = left.into_iter().chain(SHUT_LOOK).min();
+            if socket::poll_ready(&self.stream, want, look)? || self.shut.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            if look == left {
+                return Ok(false);
+            }
+        }
+    }
+}
+
+impl WaitWritable for Client {
+    fn wait_writable(&self, deadline: Option<Instant>) -> std::io::Result<bool> {
+        self.wait(socket::Readiness::Writable, deadline)
+    }
+}
+
+impl SendWithoutParking for Client {
+    fn send_without_parking(&self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.send_without_parking(buf)
+    }
 }
 
 /// The right to write to a slot and to change its client, one holder at a time,
@@ -338,6 +384,7 @@ impl SlotTurn<'_> {
             stream,
             peer,
             edges,
+            shut: AtomicBool::new(false),
         };
         *self.slot.client.lock() = Some(Arc::new(client));
         // Publish last: the client is in place before any observer (the child
@@ -354,7 +401,7 @@ impl SlotTurn<'_> {
             return;
         };
         self.slot.link.set(false);
-        let _ = client.stream.shutdown(Shutdown::Both);
+        client.shut_down();
         self.slot.wake_child();
     }
 }
@@ -475,7 +522,7 @@ impl ClientSlot {
     /// Close `client`. The shutdown ends the write in progress on it, which has
     /// the turn.
     fn end(&self, client: &Arc<Client>) {
-        let _ = client.stream.shutdown(Shutdown::Both);
+        client.shut_down();
         self.wait_turn().close_if_held(client);
     }
 
@@ -589,7 +636,7 @@ impl ClientSlot {
         let deadline = socket_poll_timeout(timeout).map(deadline_from_now);
         loop {
             let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            let ready = socket::poll_ready(&client.stream, socket::Readiness::Readable, left());
+            let ready = client.wait(socket::Readiness::Readable, deadline);
             let ended = match (&client.stream).read(buf) {
                 Ok(0) => Ok(SlotRead {
                     n: 0,
@@ -656,7 +703,7 @@ impl ClientSlot {
             .turn(Some(Duration::ZERO), device)
             .or_else(|_| self.turn(poll.map(|t| t.max(busy_wait())), device))?;
         let client = self.connected_client(device)?;
-        write_with_retry(&client.stream, data, poll)
+        write_with_retry(&*client, data, poll)
             .map_err(|f| Self::classify_write_failure(&turn, f.into_error(), device))
     }
 
@@ -773,7 +820,7 @@ impl Offer<'_> {
             && self.sent < data.len()
         {
             let rest = &data[self.sent..];
-            match write_pass(&client.stream, rest, Some(deadline_from_now(wait))) {
+            match write_pass(&**client, rest, Some(deadline_from_now(wait))) {
                 Ok(WritePass::Took(n)) => self.sent += n,
                 Ok(WritePass::NoRoom) => {}
                 // `poll` did not wait: the socket is writable to it, not to `send`.
@@ -4444,6 +4491,34 @@ mod tests {
         assert!(child.base().is_connected());
         assert_eq!(broadcast(&mut srv, FACT_BUDGET).unwrap(), 5);
         assert_got_hello(&mut next);
+    }
+
+    #[test]
+    fn a_write_ends_with_its_client() {
+        let (srv, _clients) = server_with_clients::<1>("srv_write_ends");
+        let slot = Arc::clone(&srv.slots[0]);
+        crate::drivers::ip_port::fill_until_refused(&slot.client().unwrap().stream);
+        let mut child = srv.make_subport(0).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut user = AsynUser {
+                timeout: None,
+                ..AsynUser::default()
+            };
+            let _ = done_tx.send(child.write_octet(&mut user, b"hello"));
+        });
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while !in_transfer(&slot) {
+            assert!(Instant::now() < deadline, "the child never wrote");
+            std::thread::yield_now();
+        }
+
+        slot.clear();
+        let wrote = done_rx
+            .recv_timeout(FACT_BUDGET)
+            .expect("the write outlived its client");
+        assert_eq!(wrote.unwrap_err().status(), AsynStatus::Error);
+        assert!(!slot.is_occupied());
     }
 
     /// `len` bytes the kernel cannot hold: whoever writes them waits for the

@@ -82,7 +82,11 @@ pub trait StreamFormatConverter: Send + Sync {
         false
     }
 
-    /// `scanLong`
+    /// `scanLong`: the bytes consumed, or -1 for no match, where the `?` flag
+    /// gives 0. A fixed width that `input` does not have is returned as it
+    /// is, not as -1: StreamCore refuses it, with that flag too. So is a
+    /// skipped field's match that only the 0x00 behind the end completes:
+    /// `ExtraInput = Ignore` allows it.
     fn scan_long(&self, fmt: &StreamFormat, _input: CPtr<'_>, _value: &mut i64) -> isize {
         stream_error(&cmsg!(
             b"Unimplemented scanLong method for %",

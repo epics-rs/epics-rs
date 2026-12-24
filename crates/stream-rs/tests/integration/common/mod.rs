@@ -186,6 +186,9 @@ impl StreamCoreHooks for TestHooks {
     fn link_put_done(&self, _: &StreamCore<Self>, put: Self::LinkPut, _: i32) -> bool {
         match put {}
     }
+    fn put_off(&self, _: bus::DriverCallback) {
+        unreachable!("no put suspends a run here")
+    }
 
     /// `Stream::getFieldAddress`: `RECORD.FIELD`, else a field of this
     /// (stringout) record, else `FIELD.VAL`.

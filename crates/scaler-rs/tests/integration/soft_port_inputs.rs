@@ -1,7 +1,6 @@
-//! A soft port's input counts whatever field type it names. A string or array
-//! field fails C's `useValque` test, so its post is a log that holds no value
-//! (`dbfl_type_ref`) and the port reads the field at delivery, as C's
-//! `dbGetField` reads it on every scaler read.
+//! A soft port's inputs are read on every scaler read, as C's `dbGetField`
+//! reads them: whatever field type one names, and whether or not its change
+//! was posted.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,7 +8,9 @@ use std::time::Duration;
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::record::{DbLinkType, DevSup, Dset};
 use epics_base_rs::types::EpicsValue;
+use fact_budget::FACT_BUDGET;
 use scaler_rs::MAX_SCALER_CHANNELS;
 use scaler_rs::device_support::soft_port::SoftScalerPorts;
 
@@ -33,24 +34,12 @@ async fn port() -> (Arc<SoftScalerPorts>, Arc<PvDatabase>) {
     (ports, db)
 }
 
-/// Waits, on the port's delivery signal, until channel `ch` counts `want`.
-async fn counts(ports: &SoftScalerPorts, ch: usize, want: u32) {
+/// What a read of the port counts on channel `ch`.
+fn count(ports: &SoftScalerPorts, ch: usize) -> u32 {
     let driver = ports.device_support("P").unwrap().driver();
-    let mut delivered = ports.deliveries("P").unwrap();
-    let wait = async {
-        loop {
-            delivered.borrow_and_update();
-            let mut counts = [0u32; MAX_SCALER_CHANNELS];
-            driver.lock().unwrap().read(&mut counts).unwrap();
-            if counts[ch] == want {
-                return;
-            }
-            delivered.changed().await.unwrap();
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), wait)
-        .await
-        .unwrap_or_else(|_| panic!("channel {ch} never counted {want}"));
+    let mut counts = [0u32; MAX_SCALER_CHANNELS];
+    driver.lock().unwrap().read(&mut counts).unwrap();
+    counts[ch]
 }
 
 async fn put(db: &PvDatabase, record: &str, value: EpicsValue) {
@@ -59,7 +48,7 @@ async fn put(db: &PvDatabase, record: &str, value: EpicsValue) {
         .unwrap();
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(5): checked, not waived — ran and passed on the exec
+// RTEMS-EXEC-MODEL-ALLOW(10): checked, not waived — ran and passed on the exec
 // backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p scaler-rs
 // --test integration soft_port_inputs::`). No CA server is built; the reactor
 // comes from `#[tokio::test]`, which the backend does not remove.
@@ -67,117 +56,65 @@ async fn put(db: &PvDatabase, record: &str, value: EpicsValue) {
 async fn a_one_element_waveform_input_updates_its_count() {
     let (ports, db) = port().await;
     put(&db, "IN1", EpicsValue::LongArray(vec![7].into())).await;
-    counts(&ports, 0, 7).await;
+    assert_eq!(count(&ports, 0), 7);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stringin_input_updates_its_count() {
     let (ports, db) = port().await;
     put(&db, "IN2", EpicsValue::String("12".into())).await;
-    counts(&ports, 1, 12).await;
+    assert_eq!(count(&ports, 1), 12);
+    // C's `dbGetField` fails the conversion and leaves `counts[i]`.
+    put(&db, "IN2", EpicsValue::String("none".into())).await;
+    assert_eq!(count(&ports, 1), 12);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ai_input_updates_its_count() {
     let (ports, db) = port().await;
     put(&db, "IN3", EpicsValue::Double(5.0)).await;
-    counts(&ports, 2, 5).await;
+    assert_eq!(count(&ports, 2), 5);
 }
 
-/// C takes the posts on the CA client's thread, so an input that never stops
-/// posting holds up neither the band the scaler's own callback runs on nor
-/// the inputs behind it.
 #[tokio::test(flavor = "multi_thread")]
-async fn posts_take_turns_with_the_band_and_the_inputs_with_each_other() {
-    use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
+async fn a_change_inside_mdel_is_counted() {
     let (ports, db) = port().await;
-    let driver = ports.device_support("P").unwrap().driver();
-
-    let (started_tx, started) = std::sync::mpsc::channel();
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    drop(spawn_background(CallbackPriority::Medium, async move {
-        started_tx.send(()).unwrap();
-        let _ = held.recv();
-    }));
-    started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
-    for v in [12.0, 13.0] {
-        put(&db, "IN3", EpicsValue::Double(v)).await;
+    for v in [30, 35] {
+        put(&db, "IN4", EpicsValue::Long(v)).await;
+        assert_eq!(count(&ports, 3), v as u32);
     }
-    put(&db, "IN4", EpicsValue::Long(50)).await;
-    let read = move || {
-        let mut counts = [0u32; MAX_SCALER_CHANNELS];
-        driver.lock().unwrap().read(&mut counts).unwrap();
-        counts[2..4].to_vec()
-    };
-    let turns = spawn_background(CallbackPriority::Medium, async move {
-        let first = read();
-        (
-            first,
-            spawn_background(CallbackPriority::Medium, async move { read() }),
-        )
-    });
-    drop(release);
-    let (first, second) = turns.await.unwrap();
-    assert_eq!(first, [12, 0]);
-    assert_eq!(second.await.unwrap(), [12, 50]);
-    counts(&ports, 2, 13).await;
 }
 
-/// C's arm writes 0 to each input and the next read takes the input live. A
-/// longout at 5 with MDEL 10 posts nothing for the zero, so the 5 it posted
-/// before the arm, still queued, is not the input's count after it.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_arm_whose_zero_posts_nothing_counts_zero() {
-    let (ports, db) = port().await;
-    let driver = ports.device_support("P").unwrap().driver();
-    let mut delivered = ports.deliveries("P").unwrap();
-    let read = || {
-        let mut counts = [0u32; MAX_SCALER_CHANNELS];
-        driver.lock().unwrap().read(&mut counts).unwrap();
-        counts[3]
-    };
+static ASYN_SCALER: DevSup = DevSup {
+    name: "devScalerAsyn",
+    choice: "Asyn Scaler",
+    link_type: DbLinkType::InstIo,
+    dset: Dset::new(7, &[2, 4, 5, 6], false),
+};
 
-    // Held, this stops the delivery task at its next delivery signal.
-    let stop = delivered.borrow_and_update();
-    let before = *stop;
-    put(&db, "IN4", EpicsValue::Long(30)).await;
-    // The task has stored the 30 and waits on `stop`.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while read() != 30 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the 30 was never delivered");
-    put(&db, "IN4", EpicsValue::Long(5)).await;
-    driver.lock().unwrap().arm(true).unwrap();
-    drop(stop);
-
-    // The 30's signal, then the arm's.
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        delivered.wait_for(|n| *n >= before + 2),
-    )
-    .await
-    .expect("the arm's zeros were never written")
-    .unwrap();
-    assert_eq!(read(), 0, "IN4's count after the arm");
-}
-
-// RTEMS-EXEC-MODEL-ALLOW(1): checked, not waived — ran and passed on the exec
-// backend, as the four above. No CA server; `#[tokio::test]` gives the reactor.
-/// C's arm zeroes each input with `dbPutField` (drvScalerSoft.c:321), which
-/// writes the zero into a busy input and raises RPRO (dbAccess.c:1263-1273);
-/// only a put-notify waits out the busy cycle unwritten. A calcout held in its
-/// ODLY cycle, its VAL 7 unposted until the cycle ends, therefore counts 0 at
-/// the arm's read.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_arm_writes_the_zero_into_a_busy_input() {
+/// Scaler `SC` on port `P`, whose inputs are `template`'s.
+async fn scaler(template: &str, chans: usize) -> Arc<PvDatabase> {
     let ports = Arc::new(SoftScalerPorts::default());
-    ports.configure("B", 1, "BUSY%d").unwrap();
+    ports.configure("P", chans, template).unwrap();
+    let (name, factory) = scaler_rs::scaler_record_factory();
+    let dsets = Arc::clone(&ports);
     let (db, _) = IocBuilder::new()
+        .register_record_type(name, factory)
+        .register_device_support("scaler", &ASYN_SCALER, move || {
+            Box::new(dsets.device_support("P").expect("P is configured"))
+        })
         .db_string(
-            r#"record(calcout, "BUSY1") { field(CALC, "A") field(ODLY, "5") }"#,
+            r#"
+record(longout, "IN1") { }
+record(longout, "IN2") { field(VAL, "5") }
+record(scaler, "SC") {
+    field(DTYP, "Asyn Scaler")
+    field(OUT,  "@asyn(P 0 0)")
+    field(COUT, "IN1")
+    field(FREQ, "1")
+    field(TP,   "5")
+}
+"#,
             &HashMap::new(),
         )
         .unwrap()
@@ -185,25 +122,89 @@ async fn an_arm_writes_the_zero_into_a_busy_input() {
         .await
         .unwrap();
     ports.connect(&db);
-    let driver = ports.device_support("B").unwrap().driver();
-    let mut delivered = ports.deliveries("B").unwrap();
-    let read = || {
-        let mut counts = [0u32; MAX_SCALER_CHANNELS];
-        driver.lock().unwrap().read(&mut counts).unwrap();
-        counts[0]
-    };
+    db
+}
 
-    db.put_record_field_from_ca_no_notify("BUSY1", "A", EpicsValue::Long(7))
+async fn put_field(db: &PvDatabase, record: &str, field: &str, value: EpicsValue) {
+    db.put_record_field_from_ca_no_notify(record, field, value)
         .await
         .unwrap();
-    let rec = db.get_record(b"BUSY1").unwrap();
-    assert!(rec.read().is_processing(), "ODLY holds the calcout busy");
-    let before = *delivered.borrow_and_update();
-    driver.lock().unwrap().arm(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(4), delivered.wait_for(|n| *n > before))
-        .await
-        .expect("the arm's zeros were never written")
-        .unwrap();
-    assert!(rec.read().is_processing(), "still inside the ODLY cycle");
-    assert_eq!(read(), 0, "BUSY1's count after the arm");
+}
+
+/// The scaler reads its inputs under its own hold, which is theirs: no order
+/// of the two exists that another thread could reverse.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scaler_shares_a_lock_set_with_its_inputs() {
+    let db = scaler("IN%d", 2).await;
+    let set = |record: &str| db.lock_set_of(record).unwrap().id;
+    assert_eq!(set("SC"), set("IN2"));
+}
+
+/// C's arm writes the zeros before `process()` goes on: `COUT` finds its
+/// target cleared, and what it writes there is counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_arms_zeros_precede_its_cout() {
+    let db = scaler("IN%d", 2).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    let inputs = ["IN1", "IN2"].map(|name| db.get_pv(name).unwrap());
+    assert_eq!(inputs, [EpicsValue::Long(1), EpicsValue::Long(0)]);
+    put_field(&db, "SC", "PROC", EpicsValue::Char(1)).await;
+    assert_eq!(db.get_pv("SC.S1").unwrap(), EpicsValue::ULong(1));
+}
+
+/// The zero counts although it posts nothing (IN2 at 5, MDEL 10).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arm_whose_zero_posts_nothing_counts_zero() {
+    let db = scaler("IN%d", 2).await;
+    put_field(&db, "IN2", "MDEL", EpicsValue::Double(10.0)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    assert_eq!(db.get_pv("SC.S2").unwrap(), EpicsValue::ULong(0));
+}
+
+/// C reads the inputs back once the zeros are written: one that refuses its
+/// zero counts what it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_that_keeps_its_count_shows_it_after_a_stop() {
+    let db = scaler("IN%d", 2).await;
+    put_field(&db, "IN2", "DISP", EpicsValue::Char(1)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(0)).await;
+    let shown = ["SC.S1", "SC.S2"].map(|name| db.get_pv(name).unwrap());
+    assert_eq!(shown, [EpicsValue::ULong(0), EpicsValue::ULong(5)]);
+}
+
+/// C `scalerArm(0)` writes the zeros too, and so does the arm that
+/// autocount makes after the record's forward link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disarm_and_an_autocount_arm_zero_the_inputs() {
+    let db = scaler("IN%d", 2).await;
+    // No periodic read of the arm lands after the autocount one.
+    put_field(&db, "SC", "RATE", EpicsValue::Float(0.0)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    put_field(&db, "IN2", "VAL", EpicsValue::Long(9)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(0)).await;
+    assert_eq!(db.get_pv("IN2").unwrap(), EpicsValue::Long(0));
+
+    put_field(&db, "IN2", "VAL", EpicsValue::Long(9)).await;
+    put_field(&db, "SC", "CONT", EpicsValue::Short(1)).await;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while db.get_pv("IN2").unwrap() != EpicsValue::Long(0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "autocount never armed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(db.get_pv("SC.S2").unwrap(), EpicsValue::ULong(9));
+}
+
+/// A field of the scaler itself resolves as an input and counts what it
+/// already held: `process()`, which has the record borrowed, reads it nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scaler_that_counts_itself_processes() {
+    let db = scaler("SC.S%d", 8).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    put_field(&db, "SC", "PROC", EpicsValue::Char(1)).await;
+    assert_eq!(db.get_pv("SC.S1").unwrap(), EpicsValue::ULong(0));
+    assert_eq!(db.get_pv("SC.CNT").unwrap(), EpicsValue::Short(1));
 }

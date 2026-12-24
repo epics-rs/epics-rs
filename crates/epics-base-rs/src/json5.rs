@@ -23,6 +23,9 @@
 
 use std::fmt;
 
+use crate::runtime::json_string::decode_json_string;
+use crate::types::PvString;
+
 /// The only way a relaxed-JSON text can fail *this* pass. Everything else —
 /// unbalanced braces, a bad number, a missing value — is left for `serde_json`
 /// to diagnose, because this pass is not a parser.
@@ -115,7 +118,9 @@ impl std::error::Error for Json5Error {}
 ///     trailing bytes once the document is closed. This pass runs before any
 ///     parse and so cannot know the document ended; it rejects uniformly. It
 ///     is a subset there.
-///   * **LOSSY, and the only lossy rewrite here:** a non-finite number becomes
+///   * **LOSSY:** a string's `\xHH` past `\x7F` is one byte to yajl; here a
+///     run of them is its [`name_text`]. [`parse`] keeps the bytes.
+///   * **LOSSY, and the only other lossy rewrite:** a non-finite number becomes
 ///     `null`. `serde_json::Value` has no non-finite variant and strict JSON
 ///     has no spelling for one — `1e999` is `number out of range` — so `null`
 ///     is the token `serde_json`'s own serialiser writes for `f64::NAN`, and
@@ -142,16 +147,18 @@ impl std::error::Error for Json5Error {}
 /// scanned for the `:` while also consuming comments would have to
 /// special-case that. Removing them first makes the key rule uniform.
 pub fn relaxed_to_strict(src: &str) -> Result<String, Json5Error> {
-    Ok(rewrite_tokens(&strip_comments(src)?, NonFinite::Null))
+    Ok(rewrite_tokens(&strip_comments(src)?, Spelling::Strict))
 }
 
-/// How the rewriter spells a non-finite number.
+/// How the rewriter spells what strict JSON has no token for: a non-finite
+/// number and a string's `\xHH`.
 #[derive(Debug, Clone, Copy)]
-enum NonFinite {
-    /// `null`, the strict token for one: [`relaxed_to_strict`].
-    Null,
-    /// `NaN`, `Infinity` or `-Infinity`, which [`parse`] reads back.
-    Spelled,
+enum Spelling {
+    /// `null` and [`name_text`]: [`relaxed_to_strict`].
+    Strict,
+    /// `NaN`, `Infinity` or `-Infinity`, and a string as it is written, both
+    /// quotes included: [`Reader`].
+    Lossless,
 }
 
 /// A number as yajl lexes it: an integer, or a double, which may be `NaN`
@@ -192,7 +199,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(Number),
-    String(String),
+    String(PvString),
     Array(Vec<Value>),
     /// Every pair in document order, a repeated key each time it appears, as
     /// pvxs keeps them (`json.cpp:33`, `:213`).
@@ -221,7 +228,7 @@ impl fmt::Display for Value {
             Self::Null => f.write_str("null"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Number(n) => write!(f, "{n}"),
-            Self::String(s) => write!(f, "{}", serde_json::Value::from(s.as_str())),
+            Self::String(s) => write!(f, "{}", serde_json::Value::from(s.as_str_lossy())),
             Self::Array(items) => {
                 f.write_str("[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -252,7 +259,7 @@ pub enum Tree<N> {
     Null,
     Bool(bool),
     Number(N),
-    String(String),
+    String(PvString),
     Array(Vec<Tree<N>>),
     Object(Vec<(String, Tree<N>)>),
 }
@@ -279,7 +286,7 @@ impl<N: fmt::Display> fmt::Display for Tree<N> {
             Self::Null => f.write_str("null"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Number(n) => write!(f, "{n}"),
-            Self::String(s) => write!(f, "{}", serde_json::Value::from(s.as_str())),
+            Self::String(s) => write!(f, "{}", serde_json::Value::from(s.as_str_lossy())),
             Self::Array(items) => {
                 f.write_str("[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -392,7 +399,7 @@ fn is_strict_number(token: &str) -> bool {
 type ReadNumber<N> = fn(&Reader<'_, N>, &str) -> Result<N, ParseError>;
 
 fn parse_with<N>(src: &str, number: ReadNumber<N>) -> Result<Tree<N>, ParseError> {
-    let text = rewrite_tokens(&strip_comments(src)?, NonFinite::Spelled);
+    let text = rewrite_tokens(&strip_comments(src)?, Spelling::Lossless);
     let mut reader = Reader {
         text: &text,
         at: 0,
@@ -410,9 +417,8 @@ fn parse_with<N>(src: &str, number: ReadNumber<N>) -> Result<Tree<N>, ParseError
 /// refused.
 const MAX_DEPTH: usize = 128;
 
-/// Reads the rewriter's strict text, in which a non-finite number is
-/// spelled. Strings and finite numbers are each one token `serde_json`
-/// reads; this walks only the structure between them.
+/// Reads the rewriter's [`Spelling::Lossless`] text. A finite number is one
+/// token `serde_json` reads.
 struct Reader<'a, N> {
     text: &'a str,
     at: usize,
@@ -428,7 +434,7 @@ impl<N> Reader<'_, N> {
         match self.peek() {
             Some(b'{') => self.object(depth),
             Some(b'[') => self.array(depth),
-            Some(b'"') => self.string().map(Tree::String),
+            Some(b'"' | b'\'') => self.string().map(Tree::String),
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(c) if is_ident_start_byte(c) => self.word(),
             _ => Err(self.error("expected value")),
@@ -444,10 +450,10 @@ impl<N> Reader<'_, N> {
         }
         loop {
             self.skip_ws();
-            if self.peek() != Some(b'"') {
+            if !matches!(self.peek(), Some(b'"' | b'\'')) {
                 return Err(self.error("expected key"));
             }
-            let key = self.string()?;
+            let key = name_text(self.string()?.as_bytes());
             self.skip_ws();
             if !self.eat(b':') {
                 return Err(self.error("expected ':'"));
@@ -482,18 +488,15 @@ impl<N> Reader<'_, N> {
         }
     }
 
-    fn string(&mut self) -> Result<String, ParseError> {
+    fn string(&mut self) -> Result<PvString, ParseError> {
         let b = self.text.as_bytes();
-        let start = self.at;
-        let mut i = start + 1;
-        while i < b.len() && b[i] != b'"' {
-            i += if b[i] == b'\\' { 2 } else { 1 };
+        let end = string_end(b, self.at).ok_or_else(|| self.error("unterminated string"))?;
+        let body = &b[self.at + 1..end - 1];
+        if !is_string_body(body, true) {
+            return Err(self.error("invalid string"));
         }
-        if i >= b.len() {
-            return Err(self.error("unterminated string"));
-        }
-        self.at = i + 1;
-        serde_json::from_str(&self.text[start..self.at]).map_err(|e| ParseError(e.to_string()))
+        self.at = end;
+        Ok(decode_json_string(body).into())
     }
 
     fn number(&mut self) -> Result<Tree<N>, ParseError> {
@@ -635,7 +638,7 @@ fn comments(src: &[u8]) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> 
 /// of each. Structural characters, whitespace and anything unrecognised are
 /// copied through: this is a rewriter, not a validator, and a text yajl would
 /// reject must still reach `serde_json` for the diagnosis.
-fn rewrite_tokens(src: &str, non_finite: NonFinite) -> String {
+fn rewrite_tokens(src: &str, spelling: Spelling) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(src.len() + 16);
     // Byte offset in `out` of a `,` that followed a value with nothing but
@@ -680,7 +683,14 @@ fn rewrite_tokens(src: &str, non_finite: NonFinite) -> String {
             }
             b'"' | b'\'' => {
                 pending_comma = None;
-                i = push_string(&mut out, src, i);
+                i = match spelling {
+                    Spelling::Strict => push_string(&mut out, src, i),
+                    Spelling::Lossless => {
+                        let end = string_end(b, i).unwrap_or(b.len());
+                        out.push_str(&src[i..end]);
+                        end
+                    }
+                };
                 false
             }
             _ if is_ident_start_byte(c) || matches!(c, b'0'..=b'9' | b'+' | b'-' | b'.') => {
@@ -692,9 +702,9 @@ fn rewrite_tokens(src: &str, non_finite: NonFinite) -> String {
                 // are written `+channel:`; the identifier after it decides.
                 let key = c == b'+' && b.get(i + 1).copied().is_some_and(is_ident_start_byte);
                 i = if key || is_ident_start_byte(c) {
-                    push_word(&mut out, src, i, non_finite)
+                    push_word(&mut out, src, i, spelling)
                 } else {
-                    push_number(&mut out, src, i, non_finite)
+                    push_number(&mut out, src, i, spelling)
                 };
                 true
             }
@@ -715,6 +725,54 @@ fn rewrite_tokens(src: &str, non_finite: NonFinite) -> String {
 /// yajl's whitespace (`yajl_lex.c:655`, `:815`).
 fn is_yajl_space(c: u8) -> bool {
     matches!(c, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' ')
+}
+
+/// A string as the text of a name: a byte that is not UTF-8 is its Latin-1
+/// character, so that names of other bytes stay apart.
+pub fn name_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().map(|&b| char::from(b)));
+    }
+    text
+}
+
+/// The offset past the closing quote of the string that opens at `start`.
+fn string_end(b: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    while *b.get(i)? != b[start] {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    Some(i + 1)
+}
+
+/// The interior of a quoted string is `jsondqchar*` / `jsonsqchar*`
+/// (`dbLex.l:26-33`): no control character, no bare backslash escape of
+/// `u`, `x` or `1`-`9` unless it is the full `\xHH` / `\uHHHH` form. With
+/// `crlf` a backslash takes a whole CR LF, as in `yajl_lex.c:364-368` alone.
+pub(crate) fn is_string_body(body: &[u8], crlf: bool) -> bool {
+    let mut i = 0;
+    while i < body.len() {
+        match body[i] {
+            b'\\' => {
+                let hex = |n: usize| {
+                    body.get(i + 2..i + 2 + n)
+                        .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+                };
+                match body.get(i + 1) {
+                    Some(b'u') if hex(4) => i += 6,
+                    Some(b'x') if hex(2) => i += 4,
+                    Some(b'u' | b'x' | b'1'..=b'9') | None => return false,
+                    Some(b'\r') if crlf && body.get(i + 2) == Some(&b'\n') => i += 3,
+                    Some(_) => i += 2,
+                }
+            }
+            c if c < 0x20 => return false,
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 /// Emit one string literal as a strict double-quoted token, whichever quote
@@ -760,6 +818,12 @@ fn push_string(out: &mut String, src: &str, start: usize) -> usize {
     i
 }
 
+/// The two hexadecimal digits at `i`, as a byte.
+fn hex_byte(b: &[u8], i: usize) -> Option<u8> {
+    let digit = |at: usize| char::from(*b.get(at)?).to_digit(16);
+    u8::try_from(digit(i)? << 4 | digit(i + 1)?).ok()
+}
+
 /// Emit the strict spelling of one escape. `i` is the offset just past the
 /// escaped character; the return value is the offset just past whatever else
 /// the escape consumed.
@@ -781,10 +845,23 @@ fn push_escape(out: &mut String, src: &str, esc: char, mut i: usize) -> usize {
             }
         }
         // `yajl_encode.c:200-207`: `\xNN` is the single BYTE 0xNN. `\u00NN` is
-        // the same character for NN < 0x80, which is the whole range base's own
-        // generator writes (`yajl_encode.c:80-84` escapes control characters
-        // only). NN >= 0x80 is the byte-model gap `runtime::json_string`
-        // already records: one byte in C, one codepoint here.
+        // the same for NN < 0x80, the whole range base's own generator writes
+        // (`yajl_encode.c:80-84` escapes control characters only). Above that
+        // strict JSON has no spelling for the byte. Only the escapes that
+        // follow can end a UTF-8 sequence it begins: the text is UTF-8.
+        'x' if hex_byte(b, i).is_some_and(|byte| byte >= 0x80) => {
+            let mut run = Vec::new();
+            let mut at = i;
+            while let Some(byte) = hex_byte(b, at).filter(|&byte| byte >= 0x80) {
+                run.push(byte);
+                i = at + 2;
+                if b.get(i..i + 2) != Some(b"\\x") {
+                    break;
+                }
+                at = i + 2;
+            }
+            out.push_str(&name_text(&run));
+        }
         'x' => {
             let hi = b.get(i).copied().filter(|c| c.is_ascii_hexdigit());
             let lo = b.get(i + 1).copied().filter(|c| c.is_ascii_hexdigit());
@@ -843,7 +920,7 @@ fn push_json_char(out: &mut String, c: char) {
 ///
 /// `start` may be the `+` of a QSRV option key. Key position is decided the way
 /// yajl's parser decides it, by the `:` that follows.
-fn push_word(out: &mut String, src: &str, start: usize, non_finite: NonFinite) -> usize {
+fn push_word(out: &mut String, src: &str, start: usize, spelling: Spelling) -> usize {
     let b = src.as_bytes();
     let mut i = start;
     if b[i] == b'+' {
@@ -868,9 +945,9 @@ fn push_word(out: &mut String, src: &str, start: usize, non_finite: NonFinite) -
         return i;
     }
     if body == "Infinity" || body == "NaN" {
-        out.push_str(match non_finite {
-            NonFinite::Null => "null",
-            NonFinite::Spelled => body,
+        out.push_str(match spelling {
+            Spelling::Strict => "null",
+            Spelling::Lossless => body,
         });
         return i;
     }
@@ -881,7 +958,7 @@ fn push_word(out: &mut String, src: &str, start: usize, non_finite: NonFinite) -
 /// Emit one number token in its strict spelling and return the offset just past
 /// it. A token that turns out not to be a number at all — a lone sign, a stray
 /// `.` — yields one character so the caller's loop makes progress.
-fn push_number(out: &mut String, src: &str, start: usize, non_finite: NonFinite) -> usize {
+fn push_number(out: &mut String, src: &str, start: usize, spelling: Spelling) -> usize {
     let b = src.as_bytes();
     let mut i = start;
     let negative = b[i] == b'-';
@@ -891,10 +968,10 @@ fn push_number(out: &mut String, src: &str, start: usize, non_finite: NonFinite)
     // `-Infinity` / `+Infinity` (`yajl_lex.c:438`, `:443-459`), the spelling
     // `yajl_gen_double` writes for an infinite double (`yajl_gen.c:232`).
     if src[i..].starts_with("Infinity") {
-        out.push_str(match (non_finite, negative) {
-            (NonFinite::Null, _) => "null",
-            (NonFinite::Spelled, false) => "Infinity",
-            (NonFinite::Spelled, true) => "-Infinity",
+        out.push_str(match (spelling, negative) {
+            (Spelling::Strict, _) => "null",
+            (Spelling::Lossless, false) => "Infinity",
+            (Spelling::Lossless, true) => "-Infinity",
         });
         return i + "Infinity".len();
     }
@@ -1177,6 +1254,28 @@ mod tests {
         assert_eq!(parses(r#"{a:"\x1B["}"#)["a"], "\u{1b}[");
     }
 
+    /// The strict text holds what [`super::name_text`] makes of the bytes
+    /// [`super::parse`] reads, so a link finds the name a group file gives.
+    #[test]
+    fn high_hex_byte_escapes_are_the_text_of_their_bytes() {
+        use super::{Value, name_text, parse};
+        for (body, text) in [
+            (r"S\xb0", "S\u{b0}"),
+            (r"S\xc2\xb0", "S\u{b0}"),
+            (r"\xe2\x82\xac\x41", "\u{20ac}A"),
+            (r"\xe2\x82-\xac", "\u{e2}\u{82}-\u{ac}"),
+            (r"\xc2\x41\xb0", "\u{c2}A\u{b0}"),
+            (r"\xc2\\xb0", "\u{c2}\\xb0"),
+        ] {
+            assert_eq!(parses(&format!(r#"{{a:"{body}"}}"#))["a"], text, "{body}");
+            let Ok(Value::String(bytes)) = parse(&format!(r#""{body}""#)) else {
+                panic!("{body}");
+            };
+            assert_eq!(name_text(bytes.as_bytes()), text, "{body}");
+        }
+        assert!(serde_json::from_str::<serde_json::Value>(&strict(r#""\xb0\xb""#)).is_err());
+    }
+
     /// `yajl_encode.c:188-193`: a backslash before a newline contributes
     /// nothing at all.
     #[test]
@@ -1361,6 +1460,45 @@ mod tests {
         assert!(parse("[1] 2").is_err());
         assert!(parse("[1 /* open").is_err());
         assert!(parse(&format!("{}{}", "[".repeat(200), "]".repeat(200))).is_err());
+    }
+
+    #[test]
+    fn name_text_keeps_names_apart() {
+        use super::name_text;
+        assert_eq!(name_text("G\u{b0}".as_bytes()), "G\u{b0}");
+        assert_eq!(name_text(b"G\xb0.\xb1"), "G\u{b0}.\u{b1}");
+        assert_eq!(name_text(b"\xe2\x82"), "\u{e2}\u{82}");
+        assert_eq!(name_text(b""), "");
+    }
+
+    /// `parse` hands on the bytes yajl decodes: `\xHH` is one
+    /// (`yajl_encode.c:199-207`), `\u00HH` a character. A string yajl's lexer
+    /// refuses (`yajl_lex.c:325-372`) is refused.
+    #[test]
+    fn parse_keeps_the_bytes_of_a_string() {
+        use super::{Value, parse};
+        for (text, bytes) in [
+            (r#""\xb0C""#, &b"\xb0C"[..]),
+            (r"'\xb0C'", b"\xb0C"),
+            (r#""\u00b0C""#, "\u{b0}C".as_bytes()),
+            (r#""\xc2\xb0""#, "\u{b0}".as_bytes()),
+            (r#"'a"b\'c'"#, br#"a"b'c"#),
+            (r#""\q\/\v\0""#, b"q/\x0b\0"),
+            ("'a\\\r\nb'", b"ab"),
+            (r#""\uD800""#, b"?"),
+        ] {
+            assert_eq!(parse(text), Ok(Value::String(bytes.into())), "{text}");
+        }
+        for refused in [
+            r#""\x4""#,
+            r#""\u004""#,
+            r#""\1""#,
+            "\"\t\"",
+            r#""\""#,
+            "'a",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 
     /// `parse` sees yajl's tokens (`yajl_lex.c:423-553`, `:655`): a number

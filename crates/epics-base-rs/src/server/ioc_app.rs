@@ -33,6 +33,7 @@ use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 use crate::server::database::PvDatabase;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
+use crate::server::scan::BuildHold;
 use crate::server::shutdown_signal::{
     Application, ApplicationSignals, application_ends, unless_application_ends,
 };
@@ -330,8 +331,10 @@ fn adopt_scan_owner(owner: crate::server::scan::ScanOwner) {
 /// The port's `iocRun` covers C's `scanRun` and `dbRunServers` halves.
 /// `dbCaRun` has no analogue here: the link sets ([`crate::server::database::LinkSet`])
 /// carry no run or pause method, so external links keep running across a
-/// pause — see [`ioc_pause`]. The first run's connect-time CP pass sits
-/// between the two halves, in `run_built`.
+/// pause — see [`ioc_pause`]. The first run's connect-time CP pass, and every
+/// run's wait for the `recDynLink`s named while the IOC was not running, sit
+/// between the two halves in `run_built`, which `iocInit` and the shell's
+/// `iocRun` go through.
 pub fn ioc_run() -> i32 {
     match ioc_run_begin() {
         Some(running) => {
@@ -1945,11 +1948,13 @@ impl BuildSequence {
     /// has none of (`:233-247`) — then `iocBuilt` and
     /// `initHookAfterIocBuilt`, whose observers read `iocBuilt`. A build that
     /// fails before `iocBuilt`, a server init among them, leaves
-    /// `iocBuilding`, as C's does. `server_args` is `None` for the bare
-    /// shell's build, which has no runner to hand a bound server to.
+    /// `iocBuilding`, as C's does. `held` is [`ioc_build`]'s. `server_args`
+    /// is `None` for the bare shell's build, which has no runner to hand a
+    /// bound server to.
     pub(crate) async fn finish(
         mut self,
         db: &Arc<PvDatabase>,
+        held: BuildHold,
         server_args: Option<ServerInitArgs>,
     ) -> CaResult<InitializedServers> {
         self.reach(InitHookState::AfterScanInit);
@@ -1963,7 +1968,7 @@ impl BuildSequence {
         };
         self.reach(InitHookState::AfterCaServerInit);
         set_ioc_state(IocState::Built);
-        db.ioc_built();
+        held.ioc_built();
         self.reach(InitHookState::AfterIocBuilt);
         // Last, as C sets it after `iocBuild_3` returns (`iocInit.c:229`,
         // `:246`).
@@ -2039,7 +2044,7 @@ pub(crate) struct BuildHooks {
 /// [`BuildSequence::finish`].
 ///
 /// `open_links` runs `initDatabase`'s link passes; `err` is the building
-/// thread's stderr.
+/// thread's stderr. The hold returned is the build's from its first step.
 pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     steps: &mut S,
     db: &Arc<PvDatabase>,
@@ -2047,7 +2052,8 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     open_links: bool,
     err: &E,
     hooks: BuildHooks,
-) {
+) -> BuildHold {
+    let held = BuildHold::of(db);
     steps.reach(InitHookState::AfterCallbackInit);
     // Every external link set is registered here, before any record
     // initialises and before `setup_external_link_opens`, which opens nothing
@@ -2069,6 +2075,7 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     steps.reach(InitHookState::AfterFinishDevSup);
     // Leaves scanning paused (`dbScan.c:199`) until `iocRun`'s `scanRun`.
     scan_init(db).await;
+    held
 }
 
 /// C `iocBuild_2`'s `asInit()` (`iocInit.c:187-191`), after [`ioc_build`]'s
@@ -2224,9 +2231,15 @@ pub(crate) async fn run_built(db: &Arc<PvDatabase>) -> bool {
     let Some(running) = ioc_run_begin() else {
         return false;
     };
-    // C `dbCaRun` (`iocInit.c:260`): the CP/CPP links' connect-time
-    // process, after `scanRun` and before the `iocRun` line.
-    db.process_cp_links_on_connect().await;
+    if running.from == IocState::Built {
+        // C `dbCaRun` (`iocInit.c:260`): the CP/CPP links' connect-time
+        // process, after `scanRun` and before the `iocRun` line.
+        db.process_cp_links_on_connect().await;
+    } else {
+        // The links ran through the pause, and the edge's jobs may hang on a
+        // device: C's `iocRun` waits for neither.
+        db.wait_for_starting_rec_dyn_links().await;
+    }
     running.finish();
     true
 }
@@ -2240,7 +2253,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
         return false;
     };
     let err = |line: &str| crate::stderr_println!("{line}");
-    ioc_build(
+    let held = ioc_build(
         &mut build,
         db,
         Vec::new(),
@@ -2250,7 +2263,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
     )
     .await;
     // With no hook and no server init, only `asInit` can stop the build.
-    build_as_init(db, &out, &err) && build.finish(db, None).await.is_ok()
+    build_as_init(db, &out, &err) && build.finish(db, held, None).await.is_ok()
 }
 
 /// The iocsh `iocRun` line, and the run half of `iocInit`: C `iocRun()`, then
@@ -2259,7 +2272,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
 ///
 /// Out of `iocBuilt` with this `run`'s build to consume, that build runs.
 /// Otherwise — out of `iocPaused`, or in a `CaServerBuilder` binary's shell,
-/// which has no [`IocApplication`] build — the plain [`ioc_run`] does.
+/// which has no [`IocApplication`] build — [`run_built`] alone does.
 pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContext) -> bool {
     match take_lifecycle() {
         Some(IocLifecycle::Built(built)) => {
@@ -2269,7 +2282,7 @@ pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContex
         Some(other) => put_lifecycle(other),
         None => {}
     }
-    if ioc_run() != 0 {
+    if !ctx.bridge().block_on(run_built(ctx.db())) {
         return false;
     }
     run_after_ioc_running(ctx.db(), ctx.bridge(), IocInitBy::Line(ctx));
@@ -2441,7 +2454,7 @@ impl IocBuild {
             return Err(CaError::InvalidValue(build_refusal()));
         };
 
-        ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await;
+        let held = ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await;
         if !build_as_init(&db, &out, &err) {
             // `iocBuild_2` returns -1, so `iocBuild` does, so `iocInit()`
             // does — and a non-zero `iocInit()` is REPORTED, not fatal:
@@ -2466,7 +2479,7 @@ impl IocBuild {
         let server_args = ServerInitArgs::at_init(port, tcp_port);
         // PINI=YES runs in here, before the runner can accept a client, so
         // no `caget` in the IOC's first moments reads a PINI record's UDF.
-        let mut servers = build.finish(&db, Some(server_args)).await?;
+        let mut servers = build.finish(&db, held, Some(server_args)).await?;
         for (name, state) in handed {
             servers.push(name, state);
         }
@@ -5681,7 +5694,8 @@ mod lifecycle_tests {
         let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        build.finish(&db, None).await.unwrap();
+        let held = BuildHold::of(&db);
+        build.finish(&db, held, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         let published = Arc::downgrade(&db);
         drop(db);
@@ -5698,11 +5712,11 @@ mod lifecycle_tests {
     /// observers run, as pvxs opens its links from that hook.
     #[epics_macros_rs::epics_test]
     async fn finish_tells_the_link_sets_once_after_initial_process() {
-        use crate::server::database::CountsIocBuilt;
+        use crate::server::database::HearsBuilds;
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let lset = Arc::new(CountsIocBuilt::default());
+        let lset = Arc::new(HearsBuilds::default());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let (lset, seen) = (Arc::clone(&lset), Arc::clone(&seen));
@@ -5720,15 +5734,16 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin(|line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        build.finish(&db, None).await.unwrap();
+        let held = BuildHold::of(&db);
+        build.finish(&db, held, None).await.unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
             [
-                ("initHookAfterInitialProcess", 0),
-                ("initHookAfterIocBuilt", 1)
+                ("initHookAfterInitialProcess", vec!["building"]),
+                ("initHookAfterIocBuilt", vec!["building", "built"])
             ]
         );
-        assert_eq!(lset.heard(), 1);
+        assert_eq!(lset.heard(), ["building", "built"]);
     }
 
     /// C `asInitCommon` runs `asCaStart` for any IOC (`asDbLib.c:147`), so
@@ -5789,7 +5804,8 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin_mode(mode, |line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(db, Vec::new()).await;
-        build.finish(db, None).await.unwrap();
+        let held = BuildHold::of(db);
+        build.finish(db, held, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         assert_eq!(ioc_shutdown(), 0);
     }

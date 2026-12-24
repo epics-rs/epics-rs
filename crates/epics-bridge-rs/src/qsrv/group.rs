@@ -1932,8 +1932,7 @@ impl GroupChannel {
     }
 
     /// Convert an incoming PvField to an EpicsValue typed against the
-    /// member's actual DBF field. This avoids context-free fallback
-    /// conversions (e.g. ScalarValue::Long → EpicsValue::Double).
+    /// member's actual DBF field.
     ///
     /// For arrays and structures, falls back to `pv_field_to_epics`.
     fn convert_member_value<'m>(

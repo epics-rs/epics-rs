@@ -53,15 +53,15 @@ fn drain(rx: &mut EventReader) -> Vec<f64> {
     out
 }
 
-async fn wait_idle(db: &PvDatabase, rec: &str) {
+async fn wait_for(db: &PvDatabase, pv: &str, value: f64) {
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while std::time::Instant::now() < deadline {
         epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
-        if num(db, &format!("{rec}.PACT")) == 0.0 {
+        if num(db, pv) == value {
             return;
         }
     }
-    panic!("{rec} still PACT");
+    panic!("{pv} is {}, not {value}", num(db, pv));
 }
 
 #[epics_macros_rs::epics_test]
@@ -86,10 +86,10 @@ async fn a_pp_put_into_a_pact_target_stores_and_sets_rpro_only_with_putf() {
     assert_eq!(drain(&mut coa.a), vec![7.0], "A posted by the put");
     assert_eq!(drain(&mut coa.val), Vec::<f64>::new(), "not processed");
     assert_eq!(num(&db, "COA.RPRO"), 1.0);
-    wait_idle(&db, "COA").await;
-    wait_idle(&db, "COA").await;
+    // What the reprocess computes from A.
+    wait_for(&db, "COA", 7.0).await;
+    wait_for(&db, "COA.PACT", 0.0).await;
     assert_eq!(num(&db, "COA.RPRO"), 0.0);
-    assert_eq!(num(&db, "COA"), 7.0, "the reprocess computed from A");
 
     // A scanned source: no putf, so no RPRO and no reprocess.
     let mut cob = watch(&db, "COB");
@@ -104,7 +104,7 @@ async fn a_pp_put_into_a_pact_target_stores_and_sets_rpro_only_with_putf() {
     assert_eq!(num(&db, "COB.A"), 5.0);
     assert_eq!(drain(&mut cob.a).last(), Some(&5.0), "A posted by the put");
     assert_eq!(num(&db, "COB.RPRO"), 0.0);
-    wait_idle(&db, "COB").await;
+    wait_for(&db, "COB.PACT", 0.0).await;
     epics_base_rs::runtime::task::sleep(Duration::from_millis(500)).await;
     assert_eq!(num(&db, "COB.PACT"), 0.0);
     assert_eq!(num(&db, "COB"), 0.0, "COB computed from A before the put");

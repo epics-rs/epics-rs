@@ -12,7 +12,7 @@ use epics_libcom_rs::runtime::background::facility::contain;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
 use crate::controller_port::WriteValue;
@@ -173,7 +173,7 @@ impl std::fmt::Debug for Delivery {
 
 struct Deliver {
     /// Weak: the state holds the cell.
-    state: std::sync::Weak<Mutex<MotorDeviceState>>,
+    state: Weak<Mutex<MotorDeviceState>>,
     trace: Arc<MotorTrace>,
     /// On the [`CallbackThread`]'s queue.
     queued: AtomicBool,
@@ -199,7 +199,9 @@ impl CallbackBody for Deliver {
 /// record keeps no other controller's records waiting. A record whose
 /// controller has no poller running takes the medium callback band.
 #[derive(Clone, Default)]
-pub(crate) struct CallbackThread(Arc<OnceLock<mpsc::Sender<Arc<CallbackCell<Deliver>>>>>);
+pub(crate) struct CallbackThread(Arc<OnceLock<Weak<CallbackQueue>>>);
+
+type CallbackQueue = mpsc::Sender<Arc<CallbackCell<Deliver>>>;
 
 impl std::fmt::Debug for CallbackThread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -208,9 +210,9 @@ impl std::fmt::Debug for CallbackThread {
 }
 
 impl CallbackThread {
-    pub(crate) fn start(&self) -> std::io::Result<()> {
+    pub(crate) fn start(&self) -> std::io::Result<StartedCallbacks> {
         let (queue, records) = mpsc::channel::<Arc<CallbackCell<Deliver>>>();
-        spawn_dedicated_thread(
+        let thread = spawn_dedicated_thread(
             "motorCallback".into(),
             ThreadPriority::Low,
             StackSizeClass::Medium,
@@ -220,15 +222,32 @@ impl CallbackThread {
                 }
             },
         )?;
-        let _ = self.0.set(queue);
-        Ok(())
+        let queue = Arc::new(queue);
+        let _ = self.0.set(Arc::downgrade(&queue));
+        Ok(StartedCallbacks { queue, thread })
     }
 
     /// False with no thread to run it.
     fn request(&self, record: &Arc<CallbackCell<Deliver>>) -> bool {
-        self.0.get().is_some_and(|queue| {
-            record.body().queued.swap(true, SeqCst) || queue.send(record.clone()).is_ok()
-        })
+        let Some(queue) = self.0.get().and_then(Weak::upgrade) else {
+            return false;
+        };
+        record.body().queued.swap(true, SeqCst) || queue.send(record.clone()).is_ok()
+    }
+}
+
+/// A [`CallbackThread`]'s life, its poller's: dropped, the thread ends once
+/// what waits on it has run.
+pub(crate) struct StartedCallbacks {
+    queue: Arc<CallbackQueue>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl StartedCallbacks {
+    /// Waits for records, so no port may be held.
+    pub(crate) fn end(self) {
+        drop(self.queue);
+        let _ = self.thread.join();
     }
 }
 

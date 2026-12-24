@@ -18,6 +18,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use motor_rs::builder::{ControllerAxis, ControllerBuilder};
 use motor_rs::devices::{device_support_factory, devices, register_axis, register_controller_port};
+use motor_rs::poll_loop::{PollCommand, PollerThread};
 use motor_rs::trace::TraceUser;
 
 use crate::common::{startup_pass_ended, wait_until, wait_until_blocking};
@@ -60,25 +61,42 @@ impl AsynMotor for Turning {
 
 /// `name`'s port and two polled axes.
 async fn controller(name: &'static str) -> (PortHandle, [Turning; 2]) {
+    let (port, axes, ..) = started(name).await;
+    (port, axes)
+}
+
+/// [`controller`] with its poller and what ends it.
+async fn started(
+    name: &'static str,
+) -> (
+    PortHandle,
+    [Turning; 2],
+    PollerThread,
+    tokio::sync::mpsc::Sender<PollCommand>,
+) {
     let port = register_controller_port(&open_owner(), name, 2, ()).unwrap();
     let axes = <[Turning; 2]>::default();
     let mut controller = ControllerBuilder::new();
     let mut handles = Vec::new();
+    let mut ends = None;
     for (addr, axis) in (0..).zip(&axes) {
         let user = TraceUser::Asyn {
             port: name.into(),
             addr,
         };
-        let ControllerAxis { axis, .. } = controller.axis(Arc::new(Mutex::new(axis.clone())), user);
+        let ControllerAxis {
+            axis, poll_cmd_tx, ..
+        } = controller.axis(Arc::new(Mutex::new(axis.clone())), user);
         handles.push(axis);
+        ends = Some(poll_cmd_tx);
     }
     let period = Duration::from_millis(5);
-    controller.build(period, period, 0).start();
+    let poller = controller.build(period, period, 0).start();
     startup_pass_ended().await;
     for axis in handles {
         register_axis(axis).unwrap();
     }
-    (port, axes)
+    (port, axes, poller, ends.unwrap())
 }
 
 /// The records `m0` and `m1` on the axes of each of `ports`, each followed by
@@ -237,4 +255,32 @@ async fn a_panic_in_a_motor_s_pass_ends_no_other_pass() {
         "{}",
         seen()
     );
+}
+
+/// A poller has ended once its records had their last pass: a post that still
+/// waits for a held one is not told after it.
+#[tokio::test]
+async fn a_poller_s_last_callbacks_run_before_it_ends() {
+    let (_port, axes, poller, ends) = started("PWENDS").await;
+    let db = ioc(&["PWENDS"], |_| "}".into()).await;
+    let from = readback(&db, "PWENDS:m0");
+    assert!(wait_until(|| readback(&db, "PWENDS:m0") > from + 5).await);
+
+    let (at, holder) = (axes[0].0.clone(), db.clone());
+    let (held, turned) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let hold = std::thread::spawn(move || {
+        let _held = holder.lock_record("PWENDS:m0");
+        let from = at.load(SeqCst);
+        let _ = held.send(wait_until_blocking(|| at.load(SeqCst) > from + 5));
+        let _ = released.recv();
+    });
+    assert!(turned.await.unwrap());
+    ends.send(PollCommand::Shutdown).await.unwrap();
+    ends.closed().await;
+    release.send(()).unwrap();
+    poller.await;
+    let told = readback(&db, "PWENDS:m0");
+    assert_eq!(told, axes[0].0.load(SeqCst));
+    hold.join().unwrap();
 }

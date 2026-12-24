@@ -436,6 +436,7 @@ assign  zSpeedCmd to "{P}{M_Z}.VELO";
 short speedControl;
 assign  speedControl to "{P}KohzuSpeedCtrl";
 monitor speedControl;
+short speedsSet;	/* this move was sent with speeds of its own */
 
 double  thetaMotRdbk;
 assign  thetaMotRdbk to "{P}{M_THETA}.RBV";
@@ -1203,7 +1204,8 @@ state moveKohzu {
 
 	when (autoMode || putVals || useSetMode) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
-		if (speedControl) {
+		speedsSet = speedControl;
+		if (speedsSet) {
 			thSpeedCmd = newThSpeed;
 			ySpeedCmd = newYSpeed;
 			zSpeedCmd = newZSpeed;
@@ -1352,7 +1354,9 @@ state updateRdbk {
 state thetaMotStopped {
 	when (causedMove) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped:causedMove (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
-		if (speedControl) {
+		/* C defect: asked speedControl again, so that speed control switched off
+		 * in a move left the motors at the speeds of that move. */
+		if (speedsSet) {
 			thSpeedCmd = oldThSpeed;
 			ySpeedCmd = oldYSpeed;
 			zSpeedCmd = oldZSpeed;

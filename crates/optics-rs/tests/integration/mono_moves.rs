@@ -463,6 +463,11 @@ impl Rig {
     async fn moving_ends(&self) {
         self.until("Moving 0", |r| r.f(r.prog.moving) == 0.0).await;
     }
+
+    fn speeds(&self) -> Vec<f64> {
+        let velo = |m: &&str| self.f(&format!("{m}.VELO"));
+        self.prog.motors.iter().map(velo).collect()
+    }
 }
 
 /// A program whose first motor meets its high limit switch at 12 degrees on
@@ -1242,6 +1247,35 @@ impl Scene {
         assert!((self.at(&r) - 11.0).abs() < 1e-3, "{}", r.shown());
     }
 
+    /// The motors have their own speeds again, though speed control was switched
+    /// off in the move for which the program had set others.
+    async fn speed_control_off_in_a_move(self, speed_control: &str) {
+        let (r, _) = self.start().await;
+        r.put(speed_control, 1.0).await;
+        let speeds = r.speeds();
+        let moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        assert_ne!(r.speeds(), speeds, "{}", r.shown());
+        r.put(speed_control, 0.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        assert_eq!(r.speeds(), speeds, "{}", r.shown());
+    }
+
+    /// A move sent without speeds puts none back.
+    async fn speed_control_on_in_a_move(self, speed_control: &str) {
+        let (r, _) = self.start().await;
+        r.put(speed_control, 0.0).await;
+        let speeds = r.speeds();
+        let moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        assert_eq!(r.speeds(), speeds, "{}", r.shown());
+        r.put(speed_control, 1.0).await;
+        r.put("M:z.VELO", 15.0).await;
+        let speeds = r.speeds();
+        self.at_when_done(&r, moving, 11.0).await;
+        assert_eq!(r.speeds(), speeds, "{}", r.shown());
+    }
+
     async fn a_stop_with_a_request_waiting(self) {
         let (r, _) = self.on_the_way().await;
         let e = self.energy(&r, 10.6);
@@ -1645,6 +1679,8 @@ cases! {
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
     kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
     kohzu_a_typed_energy_waits_for_put: kohzu().free().a_typed_energy_waits_for_put();
+    kohzu_speed_control_off_in_a_move: kohzu().free().speed_control_off_in_a_move("M:KohzuSpeedCtrl");
+    kohzu_speed_control_on_in_a_move: kohzu().free().speed_control_on_in_a_move("M:KohzuSpeedCtrl");
     kohzu_a_stop_with_a_request_waiting: kohzu().free().a_stop_with_a_request_waiting();
     kohzu_a_new_request_after_the_held_one: kohzu().free().a_new_request_after_the_held_one();
     kohzu_a_stop_with_no_request: kohzu().free().a_stop_with_no_request();
@@ -1668,6 +1704,8 @@ cases! {
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_typed_energy_waits_for_put: kohzu_soft().free().a_typed_energy_waits_for_put();
+    kohzu_soft_speed_control_off_in_a_move: kohzu_soft().free().speed_control_off_in_a_move("M:m:SpeedCtrl");
+    kohzu_soft_speed_control_on_in_a_move: kohzu_soft().free().speed_control_on_in_a_move("M:m:SpeedCtrl");
     kohzu_soft_a_stop_with_a_request_waiting: kohzu_soft().free().a_stop_with_a_request_waiting();
     kohzu_soft_a_new_request_after_the_held_one: kohzu_soft().free().a_new_request_after_the_held_one();
     kohzu_soft_a_stop_with_no_request: kohzu_soft().free().a_stop_with_no_request();

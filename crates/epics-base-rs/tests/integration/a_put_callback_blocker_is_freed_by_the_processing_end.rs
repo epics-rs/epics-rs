@@ -51,8 +51,8 @@ async fn a_second_put_callback_behind_a_held_completion_completes() {
         return;
     }
     let (db, chan) = open().await;
-    let first = chan.put(EpicsValue::Double(1.0), true).await;
     let t0 = Instant::now();
+    let first = chan.put(EpicsValue::Double(1.0), true).await;
     let second = chan
         .put(EpicsValue::Double(2.0), true)
         .await
@@ -63,7 +63,7 @@ async fn a_second_put_callback_behind_a_held_completion_completes() {
     drop(first);
     assert_eq!(done, Ok(()), "after {waited:?}");
     assert!(
-        (Duration::from_millis(600)..Duration::from_secs(5)).contains(&waited),
+        (Duration::from_millis(800)..Duration::from_secs(5)).contains(&waited),
         "completed after {waited:?}; the two processings take 0.8 s"
     );
     assert_eq!(db.get_pv("CO.A").unwrap(), EpicsValue::Double(2.0));

@@ -80,6 +80,11 @@ QSRV groups
 - A group that several records or files define is put together key by key, and the last value of a key wins, files after records, as with pvxs; the first definition of a member won. Look for members defined twice.
 - An `any` member on `VAL` of an lsi, lso or printf is a string; it was an array of bytes. Change clients that decode the bytes.
 
+areaDetector
+
+- HDF5 plugin: `RunTime` is the time from a file's open to its close, and `IOSpeed` the Mbit/s over that time, set at the close of every file, as in C. They were the sum of the write times and MB/s, with `StorePerform` only. The speed columns of the file's `timestamp` table are Mbit/s as well, where they were bytes/s. Change scripts that read them.
+- A file that a PV names (HDF5 layout, NeXus template, positions, bad pixels, a TIFF to read) must be a regular file, of 1 GiB at most unless it is a TIFF. Where a named pipe delivered it, write it to a file first.
+
 Command lines
 
 - procserv-rs reads its options as C procServ does: they end at the first word that is none, or at `--`; an unknown one is refused, where it became the child's command; without `-P` or `--unixpath` the first word is the endpoint. Start each unit file's command line by hand once.
@@ -125,6 +130,8 @@ Command lines
 - asyn: `ParamSetValue` gains `ValueAsOf`, a value with the moment it was decided.
 - modbus: `UnwrappedResponse` gains `slave`.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
+- ad-core: `ADError` gains `OutOfMemory`.
+- ad-plugins: `Hdf5Writer::flush_swmr` returns an `ADResult`, and the fields `total_runtime` and `total_bytes` are removed.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
 - stream: `StreamRecordType::init_record` runs once and returns nothing; the `StreamInitArgs` come from the new `init_args`, which does not get the record. `StreamCoreHooks` gains `put_off`, `StreamCoreLock::dispatch` returns an `isize`, and `core::Dispatch` and `core::Resume` are removed.
@@ -272,6 +279,17 @@ Command lines
 - areaDetector: as the IOC ends, the plugins write the frames still queued and the open files are closed; an HDF5 stream file could not be opened. The frames have up to 10 s and the files 20 s more; what is dropped then is printed with the plugin's name and the number of arrays.
 - areaDetector file plugins: a put of Capture, WriteFile, a file name or a count keeps its value when a frame is being written at that moment; the frame set the older value again, so Capture could read 1 with the capture ended. The same holds for SWMRActive and the chunk, layout and flush settings of the HDF5 plugin, and for the error of a WriteFile refused meanwhile. ArrayCounter and NumCaptured go on counting while a captured series is written.
 - areaDetector file plugins: Capture=1 during a Stream capture closes the running file first; the next frames went on into it. A WriteMode put whose close fails takes effect; it read back as Single and no frame was saved.
+- areaDetector file plugins: a put with callback to Capture or `FlushNow` that the plugin refuses ends, and the record shows the value that stands; it stayed at 1 and the client waited for ever.
+- areaDetector drivers: a start or stop that arrives as a run ends takes effect; it was lost, so Acquire stood at 0 with images still coming, or at 1 with the detector at rest.
+- areaDetector: the JPEG decompression of the Codec plugin and ColorConvert keep each dimension's offset, binning and reverse, as in C; BadPixel behind them corrected the wrong pixels of a cut or binned frame, and files and NTNDArray gave offset 0 and binning 1.
+- areaDetector: a size from a PV, a file or a frame that the system has no memory for is an error of that put or frame; it ended the IOC, or the plugin's thread for good.
+- areaDetector: an attribute of an EPICS PV that is disconnected as a file opens keeps its type; HDF5 stored all later values as 32-bit floats, and netCDF refused every frame whose value did not fit a byte.
+- areaDetector: a file name that leads to a device or a pipe is refused; `/dev/zero` filled the memory of the IOC, and a pipe without a writer stopped the port. A bad pixel file with a UTF-8 byte order mark is loaded, as in C.
+- NeXus plugin: a file that cannot be finished at its close, as on a full disk, shows in `WriteStatus` and `WriteMessage`; the status was 0 over a file nothing can open.
+- netCDF plugin: after a frame that could not be written, the image, the times and the attributes of every later frame stand at the same record; the times ran ahead of the images for the rest of the file.
+- HDF5 plugin: attribute values that a flush of a SWMR file could not write go out with the next flush or the close; they were lost.
+- HDF5 plugin: a long capture no longer grows by some 600 bytes a frame; attribute values and performance rows go to the file as they come. The performance rows of a SWMR file wait for its close, as in C.
+- HDF5 plugin: a SWMR capture that runs past the extra dimensions refuses the frame, as a standard file does; it went round and wrote over the first frames.
 - A width or precision above 65535 in `FileTemplate`, a stream protocol, a seq program's printf or the scaler's PV template no longer ends the IOC; one above 2147483647 is an error, as in C.
 
 ### New
@@ -290,6 +308,7 @@ Command lines
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
+- ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - iocsh: `pvxsi`.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.

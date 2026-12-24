@@ -2351,6 +2351,13 @@ impl RecordLockRegistry {
             .cloned()
             .unwrap_or_default()
     }
+
+    fn every_partner(&self) -> HashMap<RecordName, Vec<RecordName>> {
+        self.partners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl PvDatabase {
@@ -2408,7 +2415,16 @@ impl PvDatabase {
         // Held until every cell is stored: a thread in a set with a cell not
         // yet moved would go on to wait for `unbuilt` under it.
         let _into = hold_sorted(&next.every_set());
+        #[cfg(test)]
+        tests::graph_read(self);
         let mut registry = self.inner.record_locks.lock();
+        // Read again under the lock that publishes: a partner declared since
+        // the edges were read found no sets to join.
+        for (record, partners) in self.inner.record_locks.every_partner() {
+            for partner in partners {
+                next.merge(&record, &partner);
+            }
+        }
         for (name, lr) in registry.of_record.drain() {
             // A name that is no record keeps no cell; its locker re-checks.
             if let Some(cell) = next.of_record.get_mut(&name) {
@@ -2585,7 +2601,9 @@ impl PvDatabase {
             self.relink_lock_sets(&canonical, &RelinkScope::PartnerDropped);
             return;
         }
-        for partner in partners.iter().filter(|name| !before.contains(name)) {
+        // One declared before too: another thread's declaration of it may
+        // still be waiting for the sets.
+        for partner in &partners {
             self.join_lock_sets(&canonical, partner);
         }
     }
@@ -2825,6 +2843,8 @@ impl PvDatabase {
                     .collect(),
                 _ => Vec::new(),
             };
+            #[cfg(test)]
+            tests::graph_read(self);
             let mut registry = self.inner.record_locks.lock();
             if registry.revision != revision {
                 drop(registry);
@@ -2888,15 +2908,17 @@ impl PvDatabase {
             let Some(pair) = sets(&self.inner.record_locks.lock()) else {
                 return;
             };
-            if std::ptr::eq(pair[0], pair[1]) {
-                return;
-            }
+            // One shared set too: a link put may be splitting it, on a graph
+            // it read before this declaration.
             let _held = hold_sorted(&pair);
             let mut registry = self.inner.record_locks.lock();
             let still = sets(&registry)
                 .is_some_and(|now| now.iter().zip(&pair).all(|(a, b)| std::ptr::eq(*a, *b)));
             if !still {
                 continue;
+            }
+            if std::ptr::eq(pair[0], pair[1]) {
+                return;
             }
             let size = |set: Set| registry.active[&set.id].members.len();
             if size(pair[0]) < size(pair[1]) {
@@ -3714,9 +3736,44 @@ mod tests {
         /// names and reading their sets.
         pub(super) static AFTER_RESOLVE: std::cell::Cell<Option<fn(&PvDatabase)>> =
             const { std::cell::Cell::new(None) };
+        /// Runs once in this thread's next relink or build, between reading
+        /// the link graph and locking the registry to apply it.
+        static GRAPH_READ: std::cell::Cell<Option<Box<dyn FnOnce(&PvDatabase)>>> =
+            const { std::cell::Cell::new(None) };
         /// The records whose links this thread has read for a relink.
         pub(super) static LINKS_READ_OF: std::cell::Cell<usize> =
             const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn graph_read(db: &PvDatabase) {
+        if let Some(step) = GRAPH_READ.take() {
+            step(db);
+        }
+    }
+
+    /// Declare `partner` as `record`'s on another thread once `apply`, a
+    /// relink or a build, has read the graph. `apply` goes on when that
+    /// thread has declared it or waits for the set `partner` was behind.
+    fn declared_while_applying(
+        db: &PvDatabase,
+        record: &'static str,
+        partner: &'static str,
+        apply: impl FnOnce(),
+    ) {
+        let set = db.lock_record_of(partner.as_bytes()).set();
+        let (tx, declaring) = std::sync::mpsc::channel();
+        GRAPH_READ.set(Some(Box::new(move |db| {
+            let db = db.clone();
+            let thread = std::thread::spawn(move || {
+                db.set_lock_partners(record, [RecordName::from(partner)]);
+            });
+            while !thread.is_finished() && !waited_for(set) {
+                std::thread::yield_now();
+            }
+            tx.send(thread).unwrap();
+        })));
+        apply();
+        declaring.recv().unwrap().join().unwrap();
     }
 
     /// A link put's merge of `second`'s set into `first`'s.
@@ -5136,6 +5193,70 @@ mod tests {
         assert!(std::ptr::eq(set("MP:A"), set("MP:C1")));
         assert!(std::ptr::eq(set("MP:B"), set("MP:C1")));
         assert!(!old.is_locked());
+    }
+
+    /// Boundary: a link put that splits two records' set has read the graph
+    /// when one declares the other its partner.
+    #[test]
+    fn a_partner_declared_while_a_link_put_splits_its_set_is_joined() {
+        use crate::types::EpicsValue;
+
+        let db = loading();
+        add_ao(&db, "SP:P").unwrap();
+        add_linking(&db, "SP:S", "SP:P");
+        db.build_lock_sets();
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert_eq!(id("SP:S"), id("SP:P"));
+        declared_while_applying(&db, "SP:S", "SP:P", || {
+            let none = EpicsValue::String("".into());
+            ready(db.put_record_field_from_ca("SP:S", "FLNK", none)).unwrap();
+        });
+        assert_eq!(id("SP:S"), id("SP:P"));
+    }
+
+    /// Boundary: the build has read the graph when a partner is declared.
+    #[test]
+    fn a_partner_declared_during_the_build_is_joined() {
+        let db = loading();
+        for name in ["BD:S", "BD:P"] {
+            add_ao(&db, name).unwrap();
+        }
+        declared_while_applying(&db, "BD:S", "BD:P", || db.build_lock_sets());
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert!(id("BD:S").is_some());
+        assert_eq!(id("BD:S"), id("BD:P"));
+        assert_eq!(db.lock_set_report().active.len(), 1);
+    }
+
+    /// Boundary: a second declaration of a partner the first still waits for.
+    #[test]
+    fn a_partner_declared_twice_is_joined_when_the_second_returns() {
+        let db = loading();
+        for name in ["TD:S", "TD:P"] {
+            add_ao(&db, name).unwrap();
+        }
+        db.build_lock_sets();
+        let set = |name: &str| db.lock_record_of(name.as_bytes()).set();
+        let sets = [set("TD:S"), set("TD:P")];
+        let waiting = || sets.iter().map(|set| waiting(set)).sum::<usize>();
+        std::thread::scope(|s| {
+            let held = sets[1].acquire();
+            let declare = || db.set_lock_partners("TD:S", [RecordName::from("TD:P")]);
+            let first = s.spawn(declare);
+            while waiting() < 1 {
+                std::thread::yield_now();
+            }
+            let second = s.spawn(declare);
+            while waiting() < 2 && !second.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(!second.is_finished(), "answered before the sets are one");
+            drop(held);
+            for declaring in [first, second] {
+                declaring.join().unwrap();
+            }
+        });
+        assert!(std::ptr::eq(set("TD:S"), set("TD:P")));
     }
 
     /// Boundary: a link put and a value put that come while the build is at

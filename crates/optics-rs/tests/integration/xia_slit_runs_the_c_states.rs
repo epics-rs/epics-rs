@@ -1480,6 +1480,27 @@ async fn an_axis_is_read_again_while_puts_go_on() {
     h_at(&rig, 3.0, 2.0).await;
 }
 
+/// A put of the value that the record shows posts its event alone. The program
+/// loads a position over it: the put is taken all the same.
+#[epics_base_rs::epics_test]
+async fn a_put_of_the_shown_value_just_before_a_load_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l_tweakVal.OUT", "T:hsc1:l PP").await;
+    put_hsc(&rig, "l_tweakVal", "1").await;
+    // The program's put of the load would wait for the busy record.
+    put_hsc(&rig, "l_event.FLNK", "").await;
+    put_hsc(&rig, "load_l.INPD", "T:hsc1:l_tweakVal PP").await;
+    let n = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.a = 1400);
+    put_hsc(&rig, "locate", "1").await;
+    assert!(eventually(|| !orders(&rig, n).is_empty()).await);
+    h_at(&rig, 1.0, 2.0).await;
+    assert_eq!(orders(&rig, n), ["!H-1 M 1200 1600"]);
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

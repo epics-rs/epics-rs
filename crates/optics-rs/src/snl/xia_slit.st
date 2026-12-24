@@ -393,6 +393,8 @@ double  pos_bg;
 double  center;
 double  gap;
 double  held;
+double  shown;
+double  event;
 double  first;
 double  voided;
 /*
@@ -719,13 +721,18 @@ string  hsc_response;
 /* Put the target in force into its record, unless a client's put is there.
 ** Our own value comes back as a monitor without an event. A client's put that
 ** came just before it is ahead of it in the queue, and its event is seen by
-** then. The record may limit our value (DRVH, DRVL): "held" is what it took. */
+** then. The record may limit our value (DRVH, DRVL): "held" is what it took.
+** A put of the value the record showed is overwritten without a monitor: its
+** event is new, and older than our value. */
+#define EVENT_TIME(VAR) putTime(pvTimeStamp(VAR##_event))
 #define SHOW_TICKS      (100)
 #define SHOW(VAR)                                                   \
 {                                                                   \
     if (!VAR##_at)                                                  \
     {                                                               \
         while (pvGetQ(VAR)) KEEP(VAR);                              \
+        shown = VAR;                                                \
+        event = EVENT_TIME(VAR);                                    \
         if (VAR != VAR##_set && !efTest(VAR##_event_mon))           \
         {                                                           \
             PVPUT(load_##VAR, VAR##_set);                           \
@@ -740,6 +747,12 @@ string  hsc_response;
                     else KEEP(VAR);                                 \
                 }                                                   \
                 if (!echo) epicsThreadSleep(0.002);                 \
+            }                                                       \
+            if (echo && !VAR##_at && event < EVENT_TIME(VAR)        \
+            &&  EVENT_TIME(VAR) < putTime(pvTimeStamp(VAR)))        \
+            {                                                       \
+                VAR##_ask = shown;                                  \
+                VAR##_at = EVENT_TIME(VAR);                         \
             }                                                       \
             VAR = VAR##_set;                                        \
         }                                                           \

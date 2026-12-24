@@ -356,7 +356,7 @@ monitor thSpeed;
 evflag  thetaMotVel_mon;
 sync    thSpeed thetaMotVel_mon;
 
-/* double  th2Time; assume same as thTime */
+double  th2Time;
 double  oldTh2Speed;
 assign  oldTh2Speed to "{P}{M_THETA2}.VELO";
 double  newTh2Speed;
@@ -370,6 +370,7 @@ double  zTime;
 double  oldZSpeed;
 assign  oldZSpeed to "{P}{M_Z}.VELO";
 double  newZSpeed;
+double  moveTime;
 double  zSpeed;
 assign  zSpeed to "{P}{M_Z}.VELO";
 monitor zSpeed;
@@ -1080,27 +1081,25 @@ state calcMovements {
 		if (oldZSpeed > 0) zTime = fabs(zMotDesired-zMotRdbk)/oldZSpeed;
 		thTime = 0.0;
 		if (oldThSpeed > 0) thTime = fabs(theta-thetaMotRdbk)/oldThSpeed;
+		th2Time = 0.0;
+		if (oldTh2Speed > 0) th2Time = fabs(theta-theta2MotRdbk)/oldTh2Speed;
 		/* Frozen motors take zero time to move. (tmm) */
 		if (ccMode == MODE_FREEZE_Z) {
 			/* channel-cut mode: Z frozen */
 			zTime = 0.0;
 		}
 		/*** Test for longest time ***/
-		if (thTime >= zTime) {
-			newThSpeed = oldThSpeed;
-			newTh2Speed = oldTh2Speed;
-			/* C defect: divided by thTime when it was 0, putting 0/0, a NaN,
-			 * into Z's VELO when neither motor had to move. */
-			if (thTime > 0) {
-				newZSpeed = fabs(zMotDesired-zMotRdbk)/thTime;
-			} else {
-				newZSpeed = oldZSpeed;
-			}
-		} else {
-			newThSpeed = fabs(theta-thetaMotRdbk)/zTime;
-			newTh2Speed = newThSpeed;
-			newZSpeed = oldZSpeed;
-		}
+		moveTime = thTime;
+		if (th2Time > moveTime) moveTime = th2Time;
+		if (zTime > moveTime) moveTime = zTime;
+		/* The slowest motor keeps its speed, and the others arrive with it.
+		 * C defect: theta2 was given theta's speed, whatever its own. */
+		newThSpeed = oldThSpeed;
+		newTh2Speed = oldTh2Speed;
+		newZSpeed = oldZSpeed;
+		if (thTime < moveTime) newThSpeed = fabs(theta-thetaMotRdbk)/moveTime;
+		if (th2Time < moveTime) newTh2Speed = fabs(theta-theta2MotRdbk)/moveTime;
+		if (zTime < moveTime) newZSpeed = fabs(zMotDesired-zMotRdbk)/moveTime;
 
 	} state move_ml_mono
 }
@@ -1113,7 +1112,7 @@ state move_ml_mono {
 	when (autoMode || putVals || useSetMode) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono:auto|put\n");
 		thSpeedCmd = newThSpeed;
-		th2SpeedCmd = newThSpeed;
+		th2SpeedCmd = newTh2Speed;
 		zSpeedCmd = newZSpeed;
 		pvPut(thSpeedCmd);
 		pvPut(th2SpeedCmd);

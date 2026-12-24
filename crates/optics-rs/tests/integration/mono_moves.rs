@@ -1261,6 +1261,40 @@ impl Scene {
         assert_eq!(r.speeds(), speeds, "{}", r.shown());
     }
 
+    /// No motor is driven faster than its own speed, and all of them get there
+    /// together.
+    async fn motors_that_arrive_together(mut self, theta2: f64, speed: f64) {
+        self.axes[1].pos = theta2;
+        self.axes[1].velo = speed;
+        let (r, _) = self.start().await;
+        let all = |field: &str| -> Vec<f64> {
+            let of = |m: &&str| r.f(&format!("{m}.{field}"));
+            self.prog.motors.iter().map(of).collect()
+        };
+        let (from, own) = (all("RBV"), r.speeds());
+        let moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        let travel: Vec<f64> = all("VAL")
+            .iter()
+            .zip(from)
+            .map(|(to, at)| (to - at).abs())
+            .collect();
+        let slowest = travel
+            .iter()
+            .zip(&own)
+            .map(|(way, own)| way / own)
+            .fold(0.0, f64::max);
+        for (way, speed) in travel.iter().zip(r.speeds()) {
+            assert!(
+                (way / speed / slowest - 1.0).abs() < 1e-3,
+                "{slowest} s; {}",
+                r.shown()
+            );
+        }
+        self.at_when_done(&r, moving, 11.0).await;
+        assert_eq!(r.speeds(), own, "{}", r.shown());
+    }
+
     /// A move sent without speeds puts none back.
     async fn speed_control_on_in_a_move(self, speed_control: &str) {
         let (r, _) = self.start().await;
@@ -1777,6 +1811,9 @@ cases! {
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
     ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
     ml_mono_a_typed_energy_waits_for_put: ml_mono().free().a_typed_energy_waits_for_put();
+    ml_mono_a_slow_theta2: ml_mono().free().motors_that_arrive_together(10.0, 0.5);
+    ml_mono_a_fast_theta2: ml_mono().free().motors_that_arrive_together(10.0, 2.0);
+    ml_mono_theta2_elsewhere: ml_mono().free().motors_that_arrive_together(9.0, 1.0);
     ml_mono_a_stop_with_a_request_waiting: ml_mono().free().a_stop_with_a_request_waiting();
     ml_mono_a_new_request_after_the_held_one: ml_mono().free().a_new_request_after_the_held_one();
     ml_mono_a_stop_with_no_request: ml_mono().free().a_stop_with_no_request();

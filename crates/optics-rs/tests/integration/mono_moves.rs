@@ -1212,6 +1212,19 @@ impl Scene {
         self.drawn_in(&r, by).await;
     }
 
+    /// A motor record, here the energy's, keeps a setpoint outside new limits.
+    async fn a_typed_energy_past_a_new_limit(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        self.request(&r, 14.0).await;
+        r.idle().await;
+        r.put("M:th.HLM", 12.0).await;
+        self.put_moves_none(&r, "Theta will exceed soft limits")
+            .await;
+        r.put("M:th.HLM", 90.0).await;
+        self.put_again(&r).await;
+    }
+
     fn limits(mut self, motor: &str, lo: f64, hi: f64) -> Self {
         let a = self.axes.iter_mut().find(|a| a.name == motor).unwrap();
         (a.lo, a.hi) = (lo, hi);
@@ -2336,7 +2349,8 @@ cases! {
     hr_the_last_motor_refuses: hr().free().a_disabled_motor("M:p1");
 
     kohzu_a_typed_energy_drawn_in: kohzu().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
-    kohzu_soft_a_typed_energy_drawn_in: kohzu_soft().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_typed_energy_past_a_new_limit: kohzu_soft().free().a_typed_energy_past_a_new_limit();
     ml_mono_a_typed_energy_drawn_in: ml_mono().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
     ml_mono_a_typed_energy_drawn_in_by_theta2: ml_mono().free().a_typed_energy_drawn_in(&[("M:th2.HLM", 12.0)]);
     hr_a_typed_energy_drawn_in: hr().free().a_typed_energy_drawn_in(&[("M:HR1_thetaMax", 12.0)]);

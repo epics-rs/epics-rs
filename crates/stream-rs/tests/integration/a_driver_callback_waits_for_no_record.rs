@@ -1200,7 +1200,12 @@ fn a_process_of_an_empty_protocol_in_the_init_of_a_reload() {
         return;
     }
     test_block_on(async {
-        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
+        // which could connect the port before the reconnect does
+        let off = RequestOp::SetAutoConnect { yes: false };
+        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |port| {
+            port.submit_blocking(off, AsynUser::new(0)).unwrap();
+        })
+        .await;
         let protocol = "p { @init { out \"I\"; event(4); } }";
         let reload = ioc.reload("REC", protocol, "active command=event ");
         ioc.put("REC", "VAL", "7");

@@ -22,6 +22,7 @@ mod io_runs_on_io_db;
 mod kohzu_init_runs_the_theta_command_path;
 mod kohzu_soft_init_runs_the_connect_time_passes;
 mod ml_mono_reads_monitor_vars;
+mod mono_moves;
 mod nomod_fields_refused_by_the_gate;
 mod one_declaration_per_record_type;
 mod orient_reads_monitor_vars;

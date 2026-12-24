@@ -1,0 +1,758 @@
+//! The four monochromator programs, each on simulated motors: in the IOC the
+//! program runs in, or on a CA server of their own.
+
+use epics_base_rs::runtime::task;
+use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_row};
+use epics_base_rs::server::records::busy::BusyRecord;
+use epics_base_rs::server::scan::ScanOwner;
+use epics_base_rs::types::EpicsValue;
+use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_idle_state};
+use motor_rs::sim_motor::SimMotor;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// One of the programs, with the names its database gives the same PVs.
+struct Prog {
+    db: &'static str,
+    start: fn(&PvDatabase) -> Option<SeqThreadId>,
+    moving: &'static str,
+    mode: &'static str,
+    put: &'static str,
+    e: &'static str,
+    theta: &'static str,
+    alert: &'static str,
+    msg1: &'static str,
+    msg2: &'static str,
+    ack: &'static str,
+    motors: &'static [&'static str],
+}
+
+static KOHZU: Prog = Prog {
+    db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq.db"),
+    start: |db| {
+        seq(
+            &optics_rs::snl::kohzu_ctl::kohzuCtl,
+            "P=M:,M_THETA=th,M_Y=y,M_Z=z",
+            0,
+            db,
+        )
+    },
+    moving: "M:KohzuMoving",
+    mode: "M:KohzuModeBO",
+    put: "M:KohzuPutBO",
+    e: "M:BraggEAO",
+    theta: "M:BraggThetaAO",
+    alert: "M:KohzuAlertBO",
+    msg1: "M:KohzuSeqMsg1SI",
+    msg2: "M:KohzuSeqMsg2SI",
+    ack: "M:KohzuOperAckBO",
+    motors: &["M:th", "M:y", "M:z"],
+};
+
+static SOFT: Prog = Prog {
+    db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq_soft.db"),
+    start: |db| {
+        seq(
+            &optics_rs::snl::kohzu_ctl_soft::kohzuCtl_soft,
+            "P=M:,MONO=m:,M_THETA=th,M_Y=y,M_Z=z",
+            0,
+            db,
+        )
+    },
+    moving: "M:m:Moving",
+    mode: "M:m:Mode",
+    put: "M:m:Put",
+    e: "M:m:E.VAL",
+    theta: "M:m:Theta.VAL",
+    alert: "M:m:Alert",
+    msg1: "M:m:SeqMsg1",
+    msg2: "M:m:SeqMsg2",
+    ack: "M:m:OperAck",
+    motors: &["M:th", "M:y", "M:z"],
+};
+
+static ML: Prog = Prog {
+    db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/ml_monoSeq.db"),
+    start: |db| {
+        seq(
+            &optics_rs::snl::ml_mono_ctl::ml_monoCtl,
+            "P=M:, M_THETA=th, M_THETA2=th2, M_Y=y, M_Z=z, Y_OFF=35",
+            0,
+            db,
+        )
+    },
+    moving: "M:ml_monoMoving",
+    mode: "M:ml_monoMode",
+    put: "M:ml_monoPut",
+    e: "M:ml_monoE",
+    theta: "M:ml_monoTheta",
+    alert: "M:ml_monoAlert",
+    msg1: "M:ml_monoSeqMsg1",
+    msg2: "M:ml_monoSeqMsg2",
+    ack: "M:ml_monoOperAck",
+    motors: &["M:th", "M:th2", "M:z"],
+};
+
+static HR: Prog = Prog {
+    db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/hrSeq.db"),
+    start: |db| {
+        seq(
+            &optics_rs::snl::hr_ctl::hrCtl,
+            "P=M:, N=1, M_PHI1=p1, M_PHI2=p2",
+            0,
+            db,
+        )
+    },
+    moving: "M:HR1_Moving",
+    mode: "M:HR1_ModeBO",
+    put: "M:HR1_PutBO",
+    e: "M:HR1_EAO",
+    theta: "M:HR1_Theta1AO",
+    alert: "M:HR1_AlertBO",
+    msg1: "M:HR1_SeqMsg1SI",
+    msg2: "M:HR1_SeqMsg2SI",
+    ack: "M:HR1_OperAckBO",
+    motors: &["M:p1", "M:p2"],
+};
+
+struct Axis {
+    name: &'static str,
+    pos: f64,
+    velo: f64,
+    hi: f64,
+    lo: f64,
+    mres: f64,
+    /// Seconds from rest to `velo`, and back.
+    accl: f64,
+    /// Where the limit switches are.
+    switches: (f64, f64),
+}
+
+type Sims = HashMap<&'static str, (Arc<Mutex<SimMotor>>, f64)>;
+
+fn axis(name: &'static str, pos: f64, velo: f64) -> Axis {
+    let (lo, hi) = if name.starts_with("th") {
+        (-10.0, 90.0)
+    } else {
+        (-500.0, 500.0)
+    };
+    Axis {
+        name,
+        pos,
+        velo,
+        hi,
+        lo,
+        mres: 1e-4,
+        accl: 0.01,
+        switches: (-1e5, 1e5),
+    }
+}
+
+fn kohzu_axes() -> Vec<Axis> {
+    vec![
+        axis("th", 10.0, 10.0),
+        axis("y", 17.8, 100.0),
+        axis("z", 100.0, 100.0),
+    ]
+}
+
+fn ml_axes() -> Vec<Axis> {
+    vec![
+        axis("th", 10.0, 10.0),
+        axis("th2", 10.0, 10.0),
+        axis("y", 35.0, 10.0),
+        axis("z", 100.0, 100.0),
+    ]
+}
+
+fn hr_axes() -> Vec<Axis> {
+    ["p1", "p2"]
+        .map(|name| Axis {
+            hi: 1.5e6,
+            lo: 1e4,
+            mres: 1.0,
+            switches: (-1e9, 1e9),
+            ..axis(name, 200_000.0, 1e6)
+        })
+        .into()
+}
+
+/// `builder` with one simulated motor record `M:<name>` per axis.
+fn with_motors(builder: IocBuilder, axes: &[Axis]) -> (IocBuilder, Sims) {
+    use motor_rs::builder::{AxisSetup, MotorBuilder};
+    let mut records = String::new();
+    let mut sims = Sims::new();
+    for a in axes {
+        let port = format!("SIM_{}", a.name);
+        let sim = Arc::new(Mutex::new(
+            SimMotor::new()
+                .with_limits(a.switches.0 / a.mres, a.switches.1 / a.mres)
+                .with_position(a.pos / a.mres),
+        ));
+        sims.insert(a.name, (sim.clone(), a.mres));
+        let AxisSetup {
+            axis, poll_loop, ..
+        } = MotorBuilder::new(sim)
+            .trace_user(motor_rs::trace::TraceUser::Asyn {
+                port: port.clone(),
+                addr: 0,
+            })
+            .poll_interval(Duration::from_millis(10))
+            .build_axis();
+        motor_rs::devices::register_controller_port(&asyn_rs::registry::open_owner(), &port, 1, ())
+            .unwrap();
+        motor_rs::devices::register_axis(axis).unwrap();
+        poll_loop.start();
+        records += &format!(
+            "record(motor, \"M:{}\") {{ field(DTYP, \"asynMotor\") \
+             field(OUT, \"@asyn({port},0)\") field(MRES, \"{}\") field(PREC, \"5\") \
+             field(VELO, \"{}\") field(VBAS, \"0\") field(ACCL, \"{}\") \
+             field(DHLM, \"{}\") field(DLLM, \"{}\") }}\n",
+            a.name, a.mres, a.velo, a.accl, a.hi, a.lo
+        );
+    }
+    let (name, factory) = motor_rs::motor_record_factory();
+    let builder = builder
+        .register_record_type(name, factory)
+        .register_dynamic_device_support(
+            &motor_rs::devices::devices(),
+            motor_rs::devices::device_support_factory(),
+        )
+        .db_string(&records, &HashMap::new())
+        .unwrap();
+    (builder, sims)
+}
+
+struct Rig {
+    prog: &'static Prog,
+    ioc: Arc<PvDatabase>,
+    /// The IOC the motors are in.
+    motors: Arc<PvDatabase>,
+    sims: Sims,
+    tid: SeqThreadId,
+    _scans: Vec<ScanOwner>,
+}
+
+/// `prog` started on motors in its own IOC.
+async fn local(prog: &'static Prog, axes: &[Axis]) -> Rig {
+    let (builder, sims) = with_motors(IocBuilder::new(), axes);
+    let (ioc, tid, scan) = start(prog, builder).await;
+    Rig {
+        prog,
+        motors: ioc.clone(),
+        ioc,
+        sims,
+        tid,
+        _scans: vec![scan],
+    }
+}
+
+async fn start(
+    prog: &'static Prog,
+    builder: IocBuilder,
+) -> (Arc<PvDatabase>, SeqThreadId, ScanOwner) {
+    // devSoftMotor.dbd's line, which kohzuSeq_soft.db's motors name.
+    static SOFT_MOTOR: DevSup = DevSup {
+        name: "devMotorSoft",
+        choice: "Soft Channel",
+        link_type: DbLinkType::Constant,
+        dset: Dset::new(8, &[2, 4, 5, 6, 7], false),
+    };
+    let macros = [
+        ("P", "M:"),
+        ("MONO", "m:"),
+        ("N", "1"),
+        ("M_THETA", "th"),
+        ("M_Y", "y"),
+        ("M_Z", "z"),
+        ("M_PHI1", "p1"),
+        ("M_PHI2", "p2"),
+        ("yOffLo", "-50"),
+        ("yOffHi", "50"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let mut builder = builder.register_record_type("busy", || Box::new(BusyRecord::default()));
+    if std::ptr::eq(prog, &SOFT) {
+        register_device_row("motor", &SOFT_MOTOR);
+        builder = builder
+            .db_string("record(bo, \"M:m:SpeedCtrl\") {}\n", &HashMap::new())
+            .unwrap();
+    }
+    let ioc = builder
+        .db_file(prog.db, &macros)
+        .unwrap()
+        .build_served()
+        .await
+        .unwrap()
+        .0;
+    let scan = ScanOwner::start(ioc.clone());
+    ioc.wait_for_pini().await;
+    let tid = (prog.start)(&ioc).expect("the program starts");
+    (ioc, tid, scan)
+}
+
+impl Rig {
+    fn db_of(&self, pv: &str) -> &PvDatabase {
+        if self.ioc.get_pv(pv).is_ok() {
+            &self.ioc
+        } else {
+            &self.motors
+        }
+    }
+
+    fn f(&self, pv: &str) -> f64 {
+        self.db_of(pv).get_pv(pv).unwrap().to_f64().unwrap()
+    }
+
+    fn s(&self, pv: &str) -> String {
+        match self.db_of(pv).get_pv(pv).unwrap() {
+            EpicsValue::String(s) => s.to_string(),
+            other => panic!("{pv} is not a string: {other:?}"),
+        }
+    }
+
+    async fn put(&self, pv: &str, v: f64) {
+        optics_rs::db_access::DbChannel::new(self.db_of(pv), pv)
+            .put_f64_process(v)
+            .await
+            .unwrap();
+    }
+
+    /// What a user sees, for the message of a failed case.
+    fn shown(&self) -> String {
+        let p = self.prog;
+        let mut out = String::new();
+        for pv in [p.moving, p.mode, p.put, p.alert, p.e, p.theta] {
+            out += &format!("{pv}={} ", self.f(pv));
+        }
+        out += &format!("{:?} {:?}", self.s(p.msg1), self.s(p.msg2));
+        for m in p.motors {
+            for field in ["VAL", "RBV", "DMOV", "VELO", "HLS"] {
+                let pv = format!("{m}.{field}");
+                out += &format!(" {pv}={}", self.f(&pv));
+            }
+        }
+        out
+    }
+
+    async fn until(&self, what: &str, fact: impl Fn(&Rig) -> bool) {
+        let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !fact(self) {
+            assert!(
+                task::Instant::now() < deadline,
+                "never: {what}; {}",
+                self.shown()
+            );
+            task::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// The program has taken every request put before this and waits for the
+    /// next. OperAck comes last among them; it also clears the messages.
+    async fn idle(&self) {
+        self.put(self.prog.ack, 1.0).await;
+        self.until("OperAck taken", |r| r.f(r.prog.ack) == 0.0)
+            .await;
+        self.until("waitForCmnd", |r| {
+            seq_idle_state(r.tid) == Some("waitForCmnd")
+        })
+        .await;
+    }
+
+    /// The program's start is over; then `mode` is put, 1 for Auto.
+    async fn ready(&self, mode: f64) {
+        self.until("the start over", |r| {
+            seq_idle_state(r.tid) == Some("waitForCmnd")
+        })
+        .await;
+        self.idle().await;
+        self.put(self.prog.mode, mode).await;
+        self.idle().await;
+        assert_eq!(self.f(self.prog.mode), mode, "{}", self.shown());
+        assert_eq!(self.f(self.prog.moving), 0.0, "{}", self.shown());
+    }
+
+    /// The first moment Moving reads 0 again.
+    async fn moving_ends(&self) {
+        self.until("Moving 0", |r| r.f(r.prog.moving) == 0.0).await;
+    }
+}
+
+/// A program whose first motor meets its high limit switch at 12 degrees on
+/// the way from about 10 to 14. The others then need 2 s to stop.
+struct Scene {
+    prog: &'static Prog,
+    axes: Vec<Axis>,
+    /// Motor position of one degree.
+    degree: f64,
+    hit: &'static str,
+    /// What the operator reads after a motor was moved by its own record.
+    moved: &'static str,
+}
+
+const SWITCH: f64 = 12.0;
+
+fn scene(prog: &'static Prog, mut axes: Vec<Axis>) -> Scene {
+    let hr = std::ptr::eq(prog, &HR);
+    let degree = if hr { 1e6 / 57.2958 } else { 1.0 };
+    let first = axes[0].name;
+    for a in &mut axes {
+        if a.name.starts_with("th") || a.name == first {
+            a.velo = degree;
+        } else {
+            a.velo = if hr { 3e4 } else { 20.0 };
+            a.accl = 4.0;
+        }
+    }
+    axes[0].pos = 10.0 * degree;
+    axes[0].switches.1 = SWITCH * degree;
+    Scene {
+        prog,
+        axes,
+        degree,
+        hit: if hr {
+            "Theta 1 motor hit a limit switch !"
+        } else {
+            "Theta Motor hit a limit switch!"
+        },
+        moved: if hr {
+            "Somebody moved one of my motors."
+        } else {
+            "Only Theta Motor Moved"
+        },
+    }
+}
+
+/// How often each motor of the program was stopped.
+struct Stops(Vec<(DbSubscription, usize)>);
+
+impl Stops {
+    async fn of(r: &Rig) -> Self {
+        let mut stops = Vec::new();
+        for m in r.prog.motors {
+            let stop = DbSubscription::subscribe(&r.motors, &format!("{m}.STOP"))
+                .await
+                .unwrap();
+            stops.push((stop, 0));
+        }
+        Self(stops)
+    }
+
+    fn so_far(&mut self) -> Vec<usize> {
+        for (stop, n) in &mut self.0 {
+            while let Ok(event) = stop.try_recv_event() {
+                let v = event.value().as_value().and_then(EpicsValue::to_f64);
+                *n += usize::from(v == Some(1.0));
+            }
+        }
+        self.0.iter().map(|(_, n)| *n).collect()
+    }
+}
+
+impl Rig {
+    /// Every motor and the program are at rest.
+    async fn rests(&self) {
+        self.until("all at rest", |r| {
+            r.prog
+                .motors
+                .iter()
+                .all(|m| r.f(&format!("{m}.DMOV")) == 1.0)
+        })
+        .await;
+        self.moving_ends().await;
+        self.until("waitForCmnd", |r| {
+            seq_idle_state(r.tid) == Some("waitForCmnd")
+        })
+        .await;
+    }
+
+    /// The limit switches of motor `name` stand at `low` and `high` now.
+    fn set_switches(&self, name: &str, low: f64, high: f64) {
+        let (sim, mres) = &self.sims[name];
+        let mut sim = sim.lock().unwrap();
+        *sim = std::mem::take(&mut *sim).with_limits(low / mres, high / mres);
+    }
+}
+
+impl Scene {
+    async fn start(&self) -> (Rig, Stops) {
+        let r = local(self.prog, &self.axes).await;
+        r.ready(0.0).await;
+        if std::ptr::eq(self.prog, &HR) {
+            r.put("M:HR1_Mode2MO", 1.0).await;
+            r.idle().await;
+        }
+        r.ready(1.0).await;
+        let stops = Stops::of(&r).await;
+        (r, stops)
+    }
+
+    fn first(&self, field: &str) -> String {
+        format!("{}.{field}", self.prog.motors[0])
+    }
+
+    /// The first motor's readback in degrees.
+    fn at(&self, r: &Rig) -> f64 {
+        r.f(&self.first("RBV")) / self.degree
+    }
+
+    /// The first motor is on its switch, as far in as it took to stop.
+    fn on_switch(&self, r: &Rig) -> bool {
+        r.f(&self.first("HLS")) == 1.0
+            && r.f(&self.first("DMOV")) == 1.0
+            && (self.at(r) - SWITCH).abs() < 0.3
+    }
+
+    /// A new energy, the one of the first angle at `degrees`.
+    async fn request(&self, r: &Rig, degrees: f64) {
+        let sin = |degrees: f64| (degrees / 57.29577951308232).sin();
+        let now = r.f(self.prog.e) * sin(r.f(self.prog.theta));
+        r.put(self.prog.e, now / sin(degrees)).await;
+    }
+
+    /// The first motor is moved by its own record.
+    async fn drive(&self, r: &Rig, degrees: f64) {
+        r.put(&self.first("VAL"), degrees * self.degree).await;
+    }
+
+    async fn hit_shown(&self, r: &Rig, hit: &[&str]) {
+        r.until("the limit's message", |r| {
+            hit.contains(&r.s(r.prog.msg1).as_str())
+        })
+        .await;
+    }
+
+    /// The operator reads that a switch ended the motion.
+    fn assert_ended_by_switch(&self, r: &Rig, hit: &[&str]) {
+        let shown = r.shown();
+        assert!(hit.contains(&r.s(r.prog.msg1).as_str()), "{shown}");
+        assert_eq!(r.s(r.prog.msg2), "Setting to Manual Mode", "{shown}");
+        assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
+        assert_eq!(r.f(r.prog.mode), 0.0, "{shown}");
+        assert_eq!(r.f(r.prog.moving), 0.0, "{shown}");
+    }
+
+    /// The first motor rests on its switch, where its own record drove it,
+    /// and the switch stays closed for the first half degree of the way back.
+    async fn on_the_switch(&self) -> (Rig, Stops) {
+        let (r, stops) = self.start().await;
+        self.drive(&r, 14.0).await;
+        r.until("the first motor on its switch", |r| self.on_switch(r))
+            .await;
+        r.idle().await;
+        r.set_switches(self.axes[0].name, -1e9, (SWITCH - 0.5) * self.degree);
+        (r, stops)
+    }
+
+    /// A new energy drives the first motor into its switch: all are stopped,
+    /// once, and what the operator reads stays.
+    async fn a_switch_met_stops_all_once(self) {
+        let (r, mut stops) = self.start().await;
+        self.request(&r, 14.0).await;
+        self.hit_shown(&r, &[self.hit]).await;
+        r.rests().await;
+        self.assert_ended_by_switch(&r, &[self.hit]);
+        assert_eq!(stops.so_far(), vec![1; r.prog.motors.len()]);
+        // No motor has the rest of the move before it.
+        for m in r.prog.motors {
+            let (val, rbv) = (r.f(&format!("{m}.VAL")), r.f(&format!("{m}.RBV")));
+            assert!((val - rbv).abs() < 0.3 * self.degree, "{}", r.shown());
+        }
+        assert!(self.on_switch(&r), "{}", r.shown());
+    }
+
+    /// The same by the motor's own record.
+    async fn a_switch_met_by_its_own_record_stops_all_once(self) {
+        let (r, mut stops) = self.start().await;
+        self.drive(&r, 14.0).await;
+        self.hit_shown(&r, &[self.hit]).await;
+        r.rests().await;
+        self.assert_ended_by_switch(&r, &[self.hit]);
+        assert_eq!(stops.so_far(), vec![1; r.prog.motors.len()]);
+    }
+
+    /// The motor leaves its switch by its own record, and nobody stops it.
+    async fn its_own_record_drives_it_off(self) {
+        let (r, mut stops) = self.on_the_switch().await;
+        let before = stops.so_far();
+        self.drive(&r, 9.0).await;
+        r.until("9 degrees", |r| (self.at(r) - 9.0).abs() < 1e-3)
+            .await;
+        r.rests().await;
+        r.until("the move told", |r| r.s(r.prog.msg1) == self.moved)
+            .await;
+        assert_eq!(stops.so_far(), before);
+    }
+
+    /// The motor leaves its switch by a new energy, and nobody stops it.
+    async fn a_new_energy_drives_it_off(self) {
+        let (r, mut stops) = self.on_the_switch().await;
+        r.ready(1.0).await;
+        let before = stops.so_far();
+        self.request(&r, 9.0).await;
+        r.until("9 degrees", |r| (self.at(r) - 9.0).abs() < 1e-3)
+            .await;
+        r.rests().await;
+        assert_eq!(stops.so_far(), before);
+        assert_eq!(r.f(r.prog.mode), 1.0, "{}", r.shown());
+        assert_eq!(r.f(r.prog.alert), 0.0, "{}", r.shown());
+    }
+
+    /// A new energy further into the closed switch ends as the first did.
+    async fn a_new_energy_further_in_ends_the_same_way(self) {
+        let (r, mut stops) = self.on_the_switch().await;
+        r.ready(1.0).await;
+        let before = stops.so_far();
+        self.request(&r, 14.0).await;
+        self.hit_shown(&r, &[self.hit]).await;
+        r.rests().await;
+        self.assert_ended_by_switch(&r, &[self.hit]);
+        let after: Vec<usize> = before.iter().map(|n| n + 1).collect();
+        assert_eq!(stops.so_far(), after, "{}", r.shown());
+    }
+
+    /// The switch opens and closes again while the others slow down.
+    async fn a_bouncing_switch_stops_all_once(self) {
+        let (r, mut stops) = self.start().await;
+        self.request(&r, 14.0).await;
+        self.hit_shown(&r, &[self.hit]).await;
+        let name = self.axes[0].name;
+        r.set_switches(name, -1e9, (SWITCH + 0.5) * self.degree);
+        r.until("the switch open", |r| r.f(&self.first("HLS")) == 0.0)
+            .await;
+        let state = |r: &Rig, s| seq_current_state(r.tid).is_some_and(|now| now.starts_with(s));
+        r.until("all stopped", |r| state(r, "stopped")).await;
+        r.until("the program watching again", |r| state(r, "updateRdbk"))
+            .await;
+        // How long it stays open: two of the program's readbacks.
+        task::sleep(Duration::from_millis(250)).await;
+        let slowing = r.prog.motors.last().unwrap();
+        assert_eq!(r.f(&format!("{slowing}.DMOV")), 0.0, "{}", r.shown());
+        r.set_switches(name, -1e9, SWITCH * self.degree);
+        r.until("the switch closed", |r| r.f(&self.first("HLS")) == 1.0)
+            .await;
+        r.rests().await;
+        self.assert_ended_by_switch(&r, &[self.hit]);
+        assert_eq!(stops.so_far(), vec![1; r.prog.motors.len()]);
+    }
+
+    /// The first and the last motor are on their switches and are both sent
+    /// further in: one stop, and the message C shows for the two.
+    async fn two_switches_stop_all_once(mut self, shown: &str, switch: f64, beyond: f64) {
+        let last = self.axes.len() - 1;
+        let up = beyond > switch;
+        if up {
+            self.axes[last].switches.1 = switch;
+        } else {
+            self.axes[last].switches.0 = switch;
+        }
+        self.axes[last].accl = 0.01;
+        let (r, mut stops) = self.on_the_switch().await;
+        let motor = format!("M:{}", self.axes[last].name);
+        r.put(&format!("{motor}.VAL"), beyond).await;
+        let closed = format!("{motor}.{}", if up { "HLS" } else { "LLS" });
+        r.until("the last motor on its switch", |r| {
+            r.f(&closed) == 1.0 && r.f(&format!("{motor}.DMOV")) == 1.0
+        })
+        .await;
+        r.ready(1.0).await;
+        let before = stops.so_far();
+        self.request(&r, 14.0).await;
+        self.hit_shown(&r, &[shown]).await;
+        r.rests().await;
+        self.assert_ended_by_switch(&r, &[shown]);
+        let after: Vec<usize> = before.iter().map(|n| n + 1).collect();
+        assert_eq!(stops.so_far(), after, "{}", r.shown());
+    }
+
+    /// Left and met again within one motion, the switch counts again.
+    async fn a_switch_left_and_met_again_counts(self) {
+        let (r, mut stops) = self.on_the_switch().await;
+        let before = stops.so_far();
+        self.drive(&r, 9.0).await;
+        r.until("the switch open", |r| r.f(&self.first("HLS")) == 0.0)
+            .await;
+        // Two of the program's readbacks.
+        task::sleep(Duration::from_millis(250)).await;
+        self.drive(&r, 14.0).await;
+        self.hit_shown(&r, &[self.hit]).await;
+        r.rests().await;
+        self.assert_ended_by_switch(&r, &[self.hit]);
+        let after: Vec<usize> = before.iter().map(|n| n + 1).collect();
+        assert_eq!(stops.so_far(), after, "{}", r.shown());
+    }
+}
+
+/// Each case in a process of its own: a program without option `r` runs once
+/// in a process.
+macro_rules! cases {
+    ($($name:ident: $case:expr;)*) => {$(
+        #[epics_base_rs::epics_test]
+        async fn $name() {
+            if own_process::rerun_with_env::<&str>(&[]) {
+                return;
+            }
+            $case.await;
+        }
+    )*};
+}
+
+fn kohzu() -> Scene {
+    scene(&KOHZU, kohzu_axes())
+}
+
+fn kohzu_soft() -> Scene {
+    scene(&SOFT, kohzu_axes())
+}
+
+fn ml_mono() -> Scene {
+    scene(&ML, ml_axes())
+}
+
+fn hr() -> Scene {
+    scene(&HR, hr_axes())
+}
+
+cases! {
+    kohzu_a_switch_met_stops_all_once: kohzu().a_switch_met_stops_all_once();
+    kohzu_a_switch_met_by_its_own_record: kohzu().a_switch_met_by_its_own_record_stops_all_once();
+    kohzu_its_own_record_leaves_the_switch: kohzu().its_own_record_drives_it_off();
+    kohzu_a_new_energy_leaves_the_switch: kohzu().a_new_energy_drives_it_off();
+    kohzu_a_new_energy_further_in: kohzu().a_new_energy_further_in_ends_the_same_way();
+    kohzu_a_bouncing_switch: kohzu().a_bouncing_switch_stops_all_once();
+    kohzu_two_switches: kohzu().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
+    kohzu_a_switch_left_and_met_again: kohzu().a_switch_left_and_met_again_counts();
+
+    kohzu_soft_a_switch_met_stops_all_once: kohzu_soft().a_switch_met_stops_all_once();
+    kohzu_soft_a_switch_met_by_its_own_record: kohzu_soft().a_switch_met_by_its_own_record_stops_all_once();
+    kohzu_soft_its_own_record_leaves_the_switch: kohzu_soft().its_own_record_drives_it_off();
+    kohzu_soft_a_new_energy_leaves_the_switch: kohzu_soft().a_new_energy_drives_it_off();
+    kohzu_soft_a_new_energy_further_in: kohzu_soft().a_new_energy_further_in_ends_the_same_way();
+    kohzu_soft_a_bouncing_switch: kohzu_soft().a_bouncing_switch_stops_all_once();
+    kohzu_soft_two_switches: kohzu_soft().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
+    kohzu_soft_a_switch_left_and_met_again: kohzu_soft().a_switch_left_and_met_again_counts();
+
+    ml_mono_a_switch_met_stops_all_once: ml_mono().a_switch_met_stops_all_once();
+    ml_mono_a_switch_met_by_its_own_record: ml_mono().a_switch_met_by_its_own_record_stops_all_once();
+    ml_mono_its_own_record_leaves_the_switch: ml_mono().its_own_record_drives_it_off();
+    ml_mono_a_new_energy_leaves_the_switch: ml_mono().a_new_energy_drives_it_off();
+    ml_mono_a_new_energy_further_in: ml_mono().a_new_energy_further_in_ends_the_same_way();
+    ml_mono_a_bouncing_switch: ml_mono().a_bouncing_switch_stops_all_once();
+    ml_mono_two_switches: ml_mono().two_switches_stop_all_once("Theta Motor hit a limit switch!", 95.0, 90.0);
+    ml_mono_a_switch_left_and_met_again: ml_mono().a_switch_left_and_met_again_counts();
+
+    hr_a_switch_met_stops_all_once: hr().a_switch_met_stops_all_once();
+    hr_a_switch_met_by_its_own_record: hr().a_switch_met_by_its_own_record_stops_all_once();
+    hr_its_own_record_leaves_the_switch: hr().its_own_record_drives_it_off();
+    hr_a_new_energy_leaves_the_switch: hr().a_new_energy_drives_it_off();
+    hr_a_new_energy_further_in: hr().a_new_energy_further_in_ends_the_same_way();
+    hr_a_bouncing_switch: hr().a_bouncing_switch_stops_all_once();
+    hr_two_switches: hr().two_switches_stop_all_once("Theta 2 motor hit a limit switch !", 210_000.0, 220_000.0);
+    hr_a_switch_left_and_met_again: hr().a_switch_left_and_met_again_counts();
+}

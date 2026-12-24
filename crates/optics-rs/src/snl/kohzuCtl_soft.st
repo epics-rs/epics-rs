@@ -525,6 +525,21 @@ double prev_yMotDesired;
 double prev_zMotDesired;
 int willViolateLimit;
 
+#include "monoMove.h"
+#define LS_THETA	1
+#define LS_Y	4
+#define LS_Z	16
+#define MOTORS_DONE	(thetaDmov && yDmov && zDmov)
+#define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
+	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
+#define LS_READ	pvGet(thetaHls); pvGet(thetaLls); \
+	pvGet(yHls); pvGet(yLls); \
+	pvGet(zHls); pvGet(zLls)
+#define LS_AHEAD	((useSetMode == 0) * \
+	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
+	| LS_BITS(LS_Y, yMotCmd > yMotRdbk, yMotCmd < yMotRdbk) \
+	| LS_BITS(LS_Z, zMotCmd > zMotRdbk, zMotCmd < zMotRdbk)))
+
 ss kohzuCtl_soft {
 state init {
 	when () {
@@ -608,6 +623,8 @@ state initSequence {
 	when (initSeq == 2) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:initSequence:initSeq=2\n");
 		initSeq = 3;
+		lsSeen = LS_CLOSED;
+		limitStop = NO_LIMIT;
 	} state updateRdbk
 
 	when ((initSeq == 3) && delay(1.)) {
@@ -757,8 +774,13 @@ state waitForCmnd {
 		pvPut(seqMsg2);
 	} state calcMovements
 
+	when (MOTORS_DONE && lsSeen != LS_CLOSED) {
+		lsSeen = LS_CLOSED;
+	} state waitForCmnd
+
 	when (opAck) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:opAck\n");
+		limitStop = NO_LIMIT;
 		opAlert = 0;
 		pvPut(opAlert);
 		sprintf(seqMsg1, " ");
@@ -1034,6 +1056,7 @@ state moveKohzu {
 			putVals = 0;
 			pvPut(putVals);
 			causedMove = 1;
+			LS_COMMANDED;
 		}
 	} state updateRdbk
 
@@ -1068,6 +1091,14 @@ state updateRdbk {
 		pvPut(opAlert);
 	} state waitForCmndEnter
 
+	when (LS_STARTED) {
+		LS_START;
+	} state updateRdbk
+
+	when (LS_ENDED) {
+		LS_END;
+	} state updateRdbk
+
 	/* when (thetaDmov && yDmov && zDmov) {  */  /* on linux, some motor readback monitors arrive after *Dmov */
 	when (thetaDmov && yDmov && zDmov && delay(0.01)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
@@ -1078,13 +1109,14 @@ state updateRdbk {
 		pvPut(lambdaRdbk);
 		pvPut(ERdbk);
 		kohzuDone = 1;
+		LS_REST;
 		efSet(thetaMotRdbkPseudo_mon);
 		efClear(thetaMotRdbk_mon);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk: done\n");
 	} state thetaMotStopped
 
 
-	when (thetaHls || thetaLls) {
+	when (LS_HIT(LS_THETA)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk: Th limit switch\n");
 		sprintf(seqMsg1, "Theta Motor hit a limit switch!");
 		pvPut(seqMsg1);
@@ -1097,7 +1129,7 @@ state updateRdbk {
 	} state stopKohzu
 
 	/* Ignore Y limit switches in "channel-cut" and "freeze-y" modes */
-	when ((ccMode != 1) && (ccMode != 3) && (yHls || yLls)) {
+	when ((ccMode != 1) && (ccMode != 3) && LS_HIT(LS_Y)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk: Y limit switch\n");
 		sprintf(seqMsg1, "Y Motor hit a limit switch!");
 		pvPut(seqMsg1);
@@ -1110,7 +1142,7 @@ state updateRdbk {
 	} state stopKohzu
 
 	/* Ignore Z limit switches in "channel-cut" and "freeze-z" modes */
-	when ((ccMode != 1) && (ccMode != 2) && (zHls || zLls)) {
+	when ((ccMode != 1) && (ccMode != 2) && LS_HIT(LS_Z)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk: Z limit switch\n");
 		sprintf(seqMsg1, "Z Motor hit a limit switch!");
 		pvPut(seqMsg1);
@@ -1124,6 +1156,7 @@ state updateRdbk {
 
 	when ((!thetaDmov || !yDmov || !zDmov) && delay(.1)) {
 		if (kohzuCtlDebug>1) %%printf("kohzuCtl:updateRdbk:moving\n");
+		LS_MOVING;
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = D * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1154,10 +1187,12 @@ state thetaMotStopped {
 		if (initSeqDone) {
 			opAlert = 1;
 			pvPut(opAlert);
-			sprintf(seqMsg1, "Only Theta Motor Moved");
-			pvPut(seqMsg1);
-			sprintf(seqMsg2, "Hit MOVE to Adjust Y & Z");
-			pvPut(seqMsg2);
+			if (limitStop == NO_LIMIT) {
+				sprintf(seqMsg1, "Only Theta Motor Moved");
+				pvPut(seqMsg1);
+				sprintf(seqMsg2, "Hit MOVE to Adjust Y & Z");
+				pvPut(seqMsg2);
+			}
 			autoMode = 0;
 			pvPut(autoMode);
 		}
@@ -1244,6 +1279,7 @@ state chkMotorLimitsExit {
 state stopKohzu {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:stopKohzu\n");
+		LS_STOP;
 		pvPut(thetaMotStop);
 		pvPut(yStop);
 		pvPut(zStop);

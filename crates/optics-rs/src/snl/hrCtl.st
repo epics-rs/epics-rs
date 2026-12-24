@@ -503,6 +503,16 @@ double D2R;
 double D2uR;
 double temp;
 
+#include "monoMove.h"
+#define LS_PHI1	1
+#define LS_PHI2	4
+#define MOTORS_DONE	(phi1Dmov && phi2Dmov)
+#define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
+#define LS_READ	pvGet(phi1Hls); pvGet(phi1Lls); \
+	pvGet(phi2Hls); pvGet(phi2Lls)
+#define LS_AHEAD	(LS_BITS(LS_PHI1, phi1MotCmd > phi1MotRdbk, phi1MotCmd < phi1MotRdbk) \
+	| (opMode != 0) * LS_BITS(LS_PHI2, phi2MotCmd > phi2MotRdbk, phi2MotCmd < phi2MotRdbk))
+
 ss hr_Ctl
 {
 	state init {
@@ -564,6 +574,8 @@ ss hr_Ctl
 
 		when (initSeq == 2) {
 			initSeq = 3;
+			lsSeen = LS_CLOSED;
+			limitStop = NO_LIMIT;
 		} state updateRdbk
 
 		when (initSeq == 3) {
@@ -815,7 +827,12 @@ ss hr_Ctl
 				worldTweakInc||worldTweakDec) {
 		} state tweak
 
+		when (MOTORS_DONE && lsSeen != LS_CLOSED) {
+			lsSeen = LS_CLOSED;
+		} state waitForCmnd
+
 		when (opAck) {
+			limitStop = NO_LIMIT;
 			opAlert = 0;
 			pvPut(opAlert);
 			sprintf(seqMsg1, " ");
@@ -1335,6 +1352,7 @@ ss hr_Ctl
 			putVals = 0;
 			pvPut(putVals);
 			causedMove = 1;
+			LS_COMMANDED;
 		} state updateRdbk
 
 		when (1) {
@@ -1349,12 +1367,20 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: entry\n");
 		}
-		when (phi1Hls || phi1Lls || phi2Hls || phi2Lls) {
-			if (phi1Hls || phi1Lls) {
+		when (LS_STARTED) {
+			LS_START;
+		} state updateRdbk
+
+		when (LS_ENDED) {
+			LS_END;
+		} state updateRdbk
+
+		when (LS_HIT(LS_PHI1) || LS_HIT(LS_PHI2)) {
+			if (LS_HIT(LS_PHI1)) {
 				sprintf(seqMsg1, "Theta 1 motor hit a limit switch !");
 				pvPut(seqMsg1);
 			} 
-			if ((opMode != 0) && (phi2Hls || phi2Lls)) {
+			if ((opMode != 0) && LS_HIT(LS_PHI2)) {
 				sprintf(seqMsg1, "Theta 2 motor hit a limit switch !");
 				pvPut(seqMsg1);
 			} 
@@ -1368,6 +1394,7 @@ ss hr_Ctl
 
 		when (!phi1Dmov || !phi2Dmov) {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: a motor is moving\n");
+			LS_MOVING;
 			hr_Moving = 1;
 			pvPut(hr_Moving);
             
@@ -1396,6 +1423,7 @@ ss hr_Ctl
 			pvPut(lambdaRdbk);
 			pvPut(ERdbk);
 			hr_Done = 1;
+			LS_REST;
 		} state motorsStopped
 	}
 
@@ -1419,8 +1447,10 @@ ss hr_Ctl
 			if (initSeqDone) {
 				opAlert = 1;
 				pvPut(opAlert);
-				sprintf(seqMsg1, "Somebody moved one of my motors.");
-				pvPut(seqMsg1);
+				if (limitStop == NO_LIMIT) {
+					sprintf(seqMsg1, "Somebody moved one of my motors.");
+					pvPut(seqMsg1);
+				}
 				autoMode = 0;
 				pvPut(autoMode);
 			}
@@ -1495,6 +1525,7 @@ ss hr_Ctl
 			if (hrCtlDebug) %%printf("hrCtl:stopHR: entry\n");
 		}
 		when () {
+			LS_STOP;
 			pvPut(phi1MotStop);
 			if (opMode != 0) pvPut(phi2MotStop);
 		} state stoppedHRWait

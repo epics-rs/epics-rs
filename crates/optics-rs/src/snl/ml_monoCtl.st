@@ -525,6 +525,21 @@ double hc;
 double radConv;
 double temp;
 
+#include "monoMove.h"
+#define LS_THETA	1
+#define LS_THETA2	4
+#define LS_Z	16
+#define MOTORS_DONE	(thetaDmov && theta2Dmov && zDmov)
+#define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
+	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
+#define LS_READ	pvGet(thetaHls); pvGet(thetaLls); \
+	pvGet(theta2Hls); pvGet(theta2Lls); \
+	pvGet(zHls); pvGet(zLls)
+#define LS_AHEAD	((useSetMode == 0) * \
+	(LS_BITS(LS_THETA, thetaMotCmd > thetaMotRdbk, thetaMotCmd < thetaMotRdbk) \
+	| LS_BITS(LS_THETA2, theta2MotCmd > theta2MotRdbk, theta2MotCmd < theta2MotRdbk) \
+	| LS_BITS(LS_Z, zMotCmd > zMotRdbk, zMotCmd < zMotRdbk)))
+
 ss ml_monoCtl {
 state init {
 	when () {
@@ -610,6 +625,8 @@ state initSequence {
 	when (initSeq == 2) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:initSequence:initSeq=2\n");
 		initSeq = 3;
+		lsSeen = LS_CLOSED;
+		limitStop = NO_LIMIT;
 	} state updateRdbk
 
 	when ((initSeq == 3) && delay(1.)) {
@@ -776,8 +793,13 @@ state waitForCmnd {
 		pvPut(seqMsg2);
 	} state calcMovements
 
+	when (MOTORS_DONE && lsSeen != LS_CLOSED) {
+		lsSeen = LS_CLOSED;
+	} state waitForCmnd
+
 	when (opAck) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:opAck\n");
+		limitStop = NO_LIMIT;
 		opAlert = 0;
 		pvPut(opAlert);
 		sprintf(seqMsg1, " ");
@@ -1047,6 +1069,7 @@ state move_ml_mono {
 		putVals = 0;
 		pvPut(putVals);
 		causedMove = 1;
+		LS_COMMANDED;
 	} state updateRdbk
 
 	when (1) {
@@ -1077,7 +1100,16 @@ state updateRdbk {
 		pvPut(opAlert);
 	} state waitForCmndEnter
 
-	when (thetaDmov && theta2Dmov && zDmov) {
+	when (LS_STARTED) {
+		LS_START;
+	} state updateRdbk
+
+	when (LS_ENDED) {
+		LS_END;
+	} state updateRdbk
+
+	/* Readback and switch monitors may arrive after *Dmov. */
+	when (MOTORS_DONE && delay(0.01)) {
 		if (ml_monoCtlDebug) {
 			%%printf("ml_monoCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n",
 			%%	ml_monoDone, ml_monoMoving);
@@ -1089,6 +1121,7 @@ state updateRdbk {
 		pvPut(lambdaRdbk);
 		pvPut(ERdbk);
 		ml_monoDone = 1;
+		LS_REST;
 		efSet(thetaMotRdbkPseudo_mon);
 		efClear(thetaMotRdbk_mon);
 		efSet(theta2MotRdbkPseudo_mon);
@@ -1097,7 +1130,7 @@ state updateRdbk {
 	} state thetaMotStopped
 
 
-	when (thetaHls || thetaLls || theta2Hls || theta2Lls) {
+	when (LS_HIT(LS_THETA) || LS_HIT(LS_THETA2)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:updateRdbk: Th limit switch\n");
 		sprintf(seqMsg1, "Theta Motor hit a limit switch!");
 		pvPut(seqMsg1);
@@ -1110,7 +1143,7 @@ state updateRdbk {
 	} state stop_ml_mono
 
 	/* Ignore Z limit switches in "channel-cut" mode */
-	when ((ccMode != MODE_FREEZE_Z) && (zHls || zLls)) {
+	when ((ccMode != MODE_FREEZE_Z) && LS_HIT(LS_Z)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:updateRdbk: Z limit switch\n");
 		sprintf(seqMsg1, "Z Motor hit a limit switch!");
 		pvPut(seqMsg1);
@@ -1124,6 +1157,7 @@ state updateRdbk {
 
 	when ((!thetaDmov || !theta2Dmov ||!zDmov) && delay(.1)) {
 		if (ml_monoCtlDebug>1) %%printf("ml_monoCtl:updateRdbk:moving\n");
+		LS_MOVING;
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = TwoD * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1163,10 +1197,12 @@ state thetaMotStopped {
 		if (initSeqDone) {
 			opAlert = 1;
 			pvPut(opAlert);
-			sprintf(seqMsg1, "Only Theta Motor Moved");
-			pvPut(seqMsg1);
-			sprintf(seqMsg2, "Hit MOVE to Adjust Z");
-			pvPut(seqMsg2);
+			if (limitStop == NO_LIMIT) {
+				sprintf(seqMsg1, "Only Theta Motor Moved");
+				pvPut(seqMsg1);
+				sprintf(seqMsg2, "Hit MOVE to Adjust Z");
+				pvPut(seqMsg2);
+			}
 			autoMode = 0;
 			pvPut(autoMode);
 		}
@@ -1258,6 +1294,7 @@ state chkMotorLimitsExit {
 state stop_ml_mono {
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:stop_ml_mono\n");
+		LS_STOP;
 		pvPut(thetaMotStop);
 		pvPut(theta2MotStop);
 		pvPut(zStop);

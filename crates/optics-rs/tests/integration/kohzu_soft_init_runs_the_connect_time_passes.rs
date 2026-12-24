@@ -446,12 +446,12 @@ async fn a_motor_set_put_drives_use_set_and_the_other_motors() {
     sets_reach(&ioc, [1.0; 4]).await;
 }
 
-/// Poll `pv` until it is within [`assert_near`]'s tolerance of `want`, then
-/// assert it.
+/// Poll `pv` until one read of it is within [`assert_near`]'s tolerance of
+/// `want`.
 async fn eventually_near(ioc: &PvDatabase, pv: &str, want: f64) {
     for _ in 0..100 {
         if (f64_of(ioc, pv).await - want).abs() <= 1e-4 * want.abs().max(1.0) {
-            break;
+            return;
         }
         task::sleep(Duration::from_millis(50)).await;
     }

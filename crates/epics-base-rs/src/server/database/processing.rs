@@ -1415,6 +1415,22 @@ impl AsyncDbHandle {
             && crate::runtime::task::request_cell(priority, cell).is_ok()
     }
 
+    /// C `iocshCmd(line)` called by device support, on the calling thread:
+    /// whether it returned 0. The thread holds no record and no runtime
+    /// runs on it. `false`, with nothing run, once the database is gone or
+    /// where it was made outside a runtime.
+    pub fn iocsh_cmd(&self, line: impl AsRef<[u8]>) -> bool {
+        use crate::server::iocsh::{IocShell, registry::CommandOutcome};
+        let Some(db) = self.db() else {
+            return false;
+        };
+        let Some(bridge) = db.inner.link_puts.network().cloned() else {
+            return false;
+        };
+        let outcome = IocShell::new(Arc::new(db), bridge).iocsh_cmd(line);
+        !matches!(outcome, Ok(CommandOutcome::Failed) | Err(_))
+    }
+
     /// Whether a `callbackRequest` made now would run.
     pub fn admits_callback_request(&self) -> bool {
         self.db()

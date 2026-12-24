@@ -105,3 +105,11 @@ sep_mix { Separator = "," ESC "A\002"; out "d%(w.VAL)d"; in "%(w.VAL)d"; }
 sep_nul { Separator = "," NUL; out "e%(w.VAL)d"; in "%(w.VAL)d"; }
 sep_any { Separator = ",\?"; out "f%(w.VAL)d"; in "%(w.VAL)d"; }
 sep_blank { Separator = ",\_"; out "g%(w.VAL)d"; in "%(w.VAL)d"; }
+
+# exec
+exec_only { exec "dbpf t %d"; }
+exec_between { out "a"; exec "dbpf t 7"; out "%(t.VAL)d"; }
+exec_own { exec "dbpf x.DESC own"; out "%(DESC)s"; }
+exec_unknown { exec "nosuchcommand 1"; out "after"; }
+exec_failing { exec "dbpf nosuchrecord 1"; out "after"; }
+exec_init { @init { exec "epicsEnvSet EXEC_INIT %d"; } out "after"; }

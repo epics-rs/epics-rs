@@ -58,7 +58,10 @@ fn play(core: &Core, line: &str) -> bool {
         "lockCallback" => core.lock_callback(status(arg)),
         "writeCallback" => core.write_callback(status(arg)),
         "timerCallback" => core.timer_callback(),
-        "execCallback" => core.exec_callback(status(arg)),
+        "execCallback" => {
+            let run = core.lock().run_id();
+            core.exec_callback(run, status(arg))
+        }
         "eventCallback" => core.event_callback(status(arg)),
         "connectCallback" => core.connect_callback(status(arg)),
         "disconnectCallback" => core.disconnect_callback(status(arg)),

@@ -67,7 +67,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{Condvar, Mutex};
 
 use crate::StreamBuffer;
-use crate::bus::{DriverCallback, DriverCallbackKind, Released};
+use crate::bus::{DriverCallback, DriverCallbackKind, Released, StreamIoStatus};
 use crate::core::{
     ABORTED, ACCEPT_INPUT, DriverGate, Entry, INIT_RUN, Parsed, ProtocolResult, RunId, SCAN_TRIED,
     StartMode, StreamCore, StreamCoreHooks, StreamCoreLock, ValueMatch,
@@ -513,6 +513,8 @@ struct Shared {
     reprocess: OnceLock<ProcessCallback>,
     /// The `timer`, made with the stream: a start restarts it.
     timer: Arc<CallbackCell<TimerExpiry>>,
+    /// The `commandCallback`.
+    command_callback: Arc<CallbackCell<CommandCallback>>,
     /// The `initDone` of the `@init` run a thread waits for: told the run's
     /// end ([`Self::signal_init_done`]), or dropped untold when another start
     /// takes the run's place ([`Self::make_way`]). Held only while that run
@@ -1130,6 +1132,36 @@ impl CallbackBody for TimerExpiry {
             && let Some(lock) = shared.lock.get().and_then(Weak::upgrade)
         {
             lock.timer_callback();
+        }
+    }
+}
+
+/// `executeCommand()` (StreamEpics.cc:1509-1513): the `exec` line, run by
+/// the shell holding neither the record nor the core.
+struct CommandCallback {
+    shared: Weak<Shared>,
+    /// The line, and the run its end belongs to.
+    command: Mutex<Option<(RunId, Vec<u8>)>>,
+}
+
+impl CallbackBody for CommandCallback {
+    fn run(&self) {
+        let Some((run, line)) = self.command.lock().take() else {
+            return;
+        };
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let done = shared.db.get().is_some_and(|db| db.iocsh_cmd(line));
+        if let Some(lock) = shared.lock.get().and_then(Weak::upgrade) {
+            lock.exec_callback(
+                run,
+                if done {
+                    StreamIoStatus::StreamIoSuccess
+                } else {
+                    StreamIoStatus::StreamIoFault
+                },
+            );
         }
     }
 }
@@ -1850,6 +1882,16 @@ impl StreamCoreHooks for StreamHooks {
         self.shared.keep(entry);
     }
 
+    fn execute(&self, core: &StreamCore<Self>) -> bool {
+        let shared = &self.shared;
+        let line = core.output_line.borrow().cstr().to_vec();
+        *shared.command_callback.body().command.lock() = Some((core.run_id(), line));
+        // an `@init` run of iocInit's comes before the bands are up
+        background_arm();
+        (shared.db.get())
+            .is_some_and(|db| db.request_callback(shared.band.priority(), &shared.command_callback))
+    }
+
     fn get_field_address(&self, _core: &StreamCore<Self>, fieldname: &[u8]) -> Option<DbAddr> {
         let db = self.shared.db.get()?;
         let own = self.shared.name.as_bytes();
@@ -2209,6 +2251,10 @@ impl Stream {
             process_callback: OnceLock::from(CallbackCell::new(RecordProcess(me.clone()))),
             reprocess: OnceLock::new(),
             timer: CallbackCell::new(TimerExpiry(me.clone())),
+            command_callback: CallbackCell::new(CommandCallback {
+                shared: me.clone(),
+                command: Mutex::new(None),
+            }),
             init_done: Mutex::new(None),
             init_pass: Mutex::new(()),
             process_requested: AtomicU64::new(0),

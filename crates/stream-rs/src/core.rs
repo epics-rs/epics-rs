@@ -564,9 +564,10 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         self.enter(Entry::Timer);
     }
 
-    /// `execCallback(status)`: the command started by `execute` is done.
-    pub fn exec_callback(&self, status: StreamIoStatus) {
-        self.enter(Entry::Exec(status));
+    /// `execCallback(status)`: the command `run` started by `execute` is
+    /// done.
+    pub fn exec_callback(&self, run: RunId, status: StreamIoStatus) {
+        self.enter_as(run, Entry::Exec(status));
     }
 
     /// The status of the put `run` was suspended at ([`ValueMatch::Put`]).

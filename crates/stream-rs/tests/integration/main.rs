@@ -37,6 +37,7 @@ mod dset;
 mod dummy;
 mod enum_converter;
 mod epics;
+mod exec;
 mod field_redirect_addr;
 mod field_redirect_debug_shows_the_field_buffer;
 mod field_redirect_dollar;

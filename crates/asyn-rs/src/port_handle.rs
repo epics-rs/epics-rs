@@ -2685,11 +2685,11 @@ mod tests {
         handle.queue_request(&cell, &AsynUser::new(0)).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("blocked"));
 
-        let other = handle.clone();
+        let other = handle
+            .try_submit(RequestOp::Int32Read, AsynUser::new(0))
+            .unwrap();
         std::thread::spawn(move || {
-            other
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap();
+            other.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
             tx.send("other").unwrap();
         });
         assert!(

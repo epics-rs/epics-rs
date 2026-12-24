@@ -825,6 +825,14 @@ impl Inner {
             let _ = port.call(&mut RequestOp::Flush, self.user_timed(Duration::ZERO));
         }
 
+        {
+            // discard any early events, and with them a mask whose wait timed
+            // out: it would take the event this output brings
+            let mut state = self.state.lock();
+            state.received_event = 0;
+            state.event_mask = 0;
+        }
+
         // has stream already added a terminator or should asyn do so?
         let write_timeout = Duration::from_millis(write_timeout_ms);
         let mut old_eos = None;

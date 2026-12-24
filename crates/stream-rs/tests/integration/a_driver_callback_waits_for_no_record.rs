@@ -35,12 +35,12 @@ pub(super) const PORT: &str = "DEV";
 
 /// A port that calls `HELLO` back inside an asynInt32 write of 1, by another
 /// thread inside the first of 2, and `4` by another thread inside each of 4;
-/// `GOOD` inside every octet write of `?` but the first; `HELLO;` inside the
-/// read of its reply to `A;`. In its write of `R` every callback thread is
-/// given `REC` to take, and the read after a write of `B` and an asynInt32
-/// write of 3 last until `go`, if there is one. A write of `P12|3` gives the
-/// next two reads `12` and `3`, which call back as asynOctetBase's do from
-/// there on, the first after `go`.
+/// `GOOD` inside every octet write of `?` but the first; event 4 inside each of
+/// `E` but the first; `HELLO;` inside the read of its reply to `A;`. In its
+/// write of `R` every callback thread is given `REC` to take, and the read
+/// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
+/// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
+/// back as asynOctetBase's do from there on, the first after `go`.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -65,6 +65,9 @@ impl PortDriver for Dev {
         writes.push(data.to_vec());
         if data == b"?\n" && writes.len() > 1 {
             self.base.interrupts.notify(octet("GOOD\n"));
+        }
+        if data == b"E\n" && writes.len() > 1 {
+            self.base.interrupts.notify(event(4));
         }
         if data.starts_with(b"R") {
             bands_take_rec(&self.db);
@@ -1461,5 +1464,63 @@ fn a_piece_left_by_a_timeout_does_not_hang_a_put_of_scan() {
             .expect("caput SCAN hangs");
         ioc.driver(|port| port.interrupts().notify(octet("A\n8\n")));
         ioc.until("REC", "8").await;
+    });
+}
+
+/// `writeHandler` forgets an event that came before the output.
+#[test]
+fn an_event_before_an_output() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = NUMBER.replace("field(SCAN, \"I/O Intr\")", "");
+        let ioc = ioc("p { out \"A\"; event(4) 300; }", &records, true, |_| {}).await;
+        ioc.driver(|port| port.interrupts().notify(event(4)));
+        ioc.put("REC", "PROC", "1");
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.SEVR"), INVALID, "the old event was taken");
+    });
+}
+
+/// Each run would end with the event of the one before it.
+#[test]
+fn an_early_event_puts_no_later_run_ahead() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = NUMBER.replace("field(SCAN, \"I/O Intr\")", "");
+        let ioc = ioc("p { out \"A\"; event(4) 20000; }", &records, true, |_| {}).await;
+        ioc.driver(|port| port.interrupts().notify(event(4)));
+        let mut ahead = Vec::new();
+        for n in 1..=3 {
+            ioc.put("REC", "PROC", "1");
+            // absence-window: a run that takes the event before it is done at once
+            std::thread::sleep(Duration::from_millis(300));
+            ahead.push(ioc.get("N") == n.to_string());
+            ioc.driver(|port| port.interrupts().notify(event(4)));
+            ioc.until("N", &n.to_string()).await;
+        }
+        assert_eq!(ahead, [false; 3], "runs done before their own event");
+    });
+}
+
+/// The event comes inside the output, after a run that got none: C gives it to
+/// the wait that has timed out.
+#[test]
+fn an_event_in_an_output_behind_a_timeout() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "OutTerminator = LF; p { out \"E\"; event(4) 50; }";
+        let records = NUMBER.replace("field(SCAN, \"I/O Intr\")", "");
+        let ioc = ioc(protocol, &records, true, |_| {}).await;
+        for (n, severity) in [("1", INVALID), ("2", NO_ALARM)] {
+            ioc.put("REC", "PROC", "1");
+            ioc.until("N", n).await;
+            assert_eq!(ioc.get("REC.SEVR"), severity, "run {n}");
+        }
     });
 }

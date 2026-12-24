@@ -10,6 +10,7 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{DbLinkType, DevSup, Dset};
 use epics_base_rs::types::EpicsValue;
+use fact_budget::FACT_BUDGET;
 use scaler_rs::MAX_SCALER_CHANNELS;
 use scaler_rs::device_support::soft_port::SoftScalerPorts;
 
@@ -174,7 +175,7 @@ async fn a_disarm_and_an_autocount_arm_zero_the_inputs() {
 
     put_field(&db, "IN2", "VAL", EpicsValue::Long(9)).await;
     put_field(&db, "SC", "CONT", EpicsValue::Short(1)).await;
-    let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(20));
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     while db.get_pv("IN2").unwrap() != EpicsValue::Long(0) {
         assert!(
             std::time::Instant::now() < deadline,

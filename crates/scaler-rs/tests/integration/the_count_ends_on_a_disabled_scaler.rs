@@ -9,6 +9,7 @@ use std::time::Duration;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{DbLinkType, DevSup, Dset};
 use epics_base_rs::types::EpicsValue;
+use fact_budget::FACT_BUDGET;
 use scaler_rs::device_support::scaler_asyn::ScalerAsynDeviceSupport;
 use scaler_rs::device_support::scaler_soft::SoftScalerDriver;
 
@@ -69,7 +70,7 @@ record(calc, "N") { field(CALC, "VAL+1") }"#,
             epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
         }
     };
-    epics_base_rs::runtime::task::timeout(Duration::from_secs(20), ended)
+    epics_base_rs::runtime::task::timeout(FACT_BUDGET, ended)
         .await
         .expect("the done interrupt ends the count");
 }

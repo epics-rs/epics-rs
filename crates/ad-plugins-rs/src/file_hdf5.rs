@@ -12,7 +12,7 @@ use ad_core_rs::finalize::Finalize;
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
-use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter};
+use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter, closing_file};
 use ad_core_rs::plugin::file_controller::{
     FileControl, FileEnd, FilePluginController, SettingsStore, WriterSettings,
 };
@@ -4507,6 +4507,7 @@ impl Hdf5Writer {
     /// failed (NDFileHDF5.cpp:1543-1552, :1603-1613): `lines`, then one more
     /// if the file did not close cleanly, and the capture dropped.
     fn close_failed(&mut self, mut lines: Vec<String>, failure: &ADError) -> ADError {
+        let _closing = self.current_path.as_deref().map(closing_file);
         if self.end_file(Ending::Aborted).is_err() {
             lines.push("NDFileHDF5::writeFile ERROR: File did not close cleanly.\n".into());
         }

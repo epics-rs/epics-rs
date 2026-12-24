@@ -1,6 +1,7 @@
 //! PortRuntime: promoted PortActor with event emission and graceful shutdown.
 
 use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
 
 use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, StackSpec, ThreadPriority};
 
@@ -74,7 +75,9 @@ impl PortRuntimeHandle {
     /// because a caller who asked to wait has a reason to; the process-exit
     /// path bounds its wait instead (see `stop_port_actor`).
     pub fn shutdown_and_wait(&self) {
-        stop_port_actor(&self.port_name, &self.stop, &self.completion_rx, None);
+        stop_port_actor(&self.stop, &self.completion_rx, |rx| {
+            let _ = rx.recv();
+        });
     }
 
     /// Port name.
@@ -119,15 +122,14 @@ impl StopRequest {
 /// Neither carries reachability: the actor stops on a `()` *sent* on the
 /// shutdown channel, never on it closing.
 ///
-/// `wait` bounds how long to wait for the actor thread. `None` blocks. The exit
-/// path passes a bound because the actor may be inside a driver call that
-/// answers no clock — a serial read with no timeout — and a process must be
-/// able to leave even when one of its ports will not.
+/// `wait` waits for the actor thread. The exit path's does not wait without
+/// end ([`PortEnd`](crate::port_actor::PortEnd)) because the actor may be
+/// inside a driver call that answers no clock — a serial read with no timeout —
+/// and a process must be able to leave even when one of its ports will not.
 fn stop_port_actor(
-    port_name: &str,
     stop: &StopRequest,
     completion_rx: &Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
-    wait: Option<std::time::Duration>,
+    wait: impl FnOnce(&std::sync::mpsc::Receiver<()>),
 ) {
     stop.send();
     let rx = completion_rx
@@ -138,23 +140,7 @@ fn stop_port_actor(
         // Someone already waited for this actor; its driver is long dropped.
         return;
     };
-    match wait {
-        None => {
-            let _ = rx.recv();
-        }
-        Some(limit) => {
-            if rx.recv_timeout(limit).is_err() {
-                // Loud, and on stderr: this is the one report that a driver's
-                // teardown did NOT run, and it happens on the way out of a
-                // process where a `tracing` subscriber may already be gone —
-                // on the embedded targets there was never one to begin with.
-                epics_libcom_rs::stderr_println!(
-                    "asyn: port '{port_name}' did not stop within {limit:?}; its driver's \
-                     teardown has not run"
-                );
-            }
-        }
-    }
+    wait(&rx);
 }
 
 /// The one way to wait for a port's connect — C `waitConnect`
@@ -329,6 +315,7 @@ pub fn create_port_runtime_boxed(
     let (tx, rx) = mpsc::unbounded_channel();
     let actor = PortActor::new(driver, rx);
     let actor_link = actor.link();
+    let exit_end = actor.end();
 
     let event_tx_clone = event_tx.clone();
     let name_clone = port_name.clone();
@@ -354,7 +341,7 @@ pub fn create_port_runtime_boxed(
                 let _ = event_tx_clone.send(RuntimeEvent::Started {
                     port_name: name_clone.clone(),
                 });
-                actor.run_with_shutdown(shutdown_rx);
+                let _closing = actor.run_with_shutdown(shutdown_rx);
                 let _ = event_tx_clone.send(RuntimeEvent::Stopped {
                     port_name: name_clone,
                 });
@@ -429,30 +416,20 @@ pub fn create_port_runtime_boxed(
     // only the port *name* and looks it up at exit time (asynManager.c:2028-2045).
     let exit_stop = handle.stop.clone();
     let exit_completion_rx = handle.completion_rx.clone();
-    let exit_port_name = handle.port_name.clone();
-    epics_libcom_rs::runtime::exit::at_exit(format!("asynPort {exit_port_name}"), move || {
-        stop_port_actor(
-            &exit_port_name,
-            &exit_stop,
-            &exit_completion_rx,
-            Some(PORT_EXIT_STOP_TIMEOUT),
-        );
+    // C does not wait at all — `shutdownPort` disables the port, fires the
+    // shutdown exception and returns (asynManager.c:2285-2309) — but its
+    // teardown is the exception handler, which has already run by then. Ours
+    // runs on the actor thread, so leaving without waiting would be leaving
+    // before the teardown this whole path exists to reach.
+    let at_exit = format!("asynPort {}", handle.port_name);
+    epics_libcom_rs::runtime::exit::at_exit(at_exit, move || {
+        stop_port_actor(&exit_stop, &exit_completion_rx, |rx| {
+            exit_end.wait(|| !matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        });
     });
 
     Ok((handle, join_handle))
 }
-
-/// How long process shutdown waits for one port actor to stop before reporting
-/// it and moving on to the next.
-///
-/// C does not wait at all — `shutdownPort` disables the port, fires the
-/// shutdown exception and returns (asynManager.c:2285-2309) — but C's teardown
-/// is the exception handler, which has already run by then. Ours is the
-/// driver's `Drop`, which runs on the actor thread, so leaving without waiting
-/// would be leaving before the teardown this whole path exists to reach. The
-/// bound is what keeps that wait from being unbounded: a driver parked in a
-/// read with no timeout would otherwise hold the process open forever.
-const PORT_EXIT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The error a port whose runtime thread the OS refused to create reports.
 ///

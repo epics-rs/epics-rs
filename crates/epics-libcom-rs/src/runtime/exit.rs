@@ -1,3 +1,6 @@
+// RTEMS-EXEC-MODEL-ALLOW(5): the tests of `EndWait::wait_async` and `run_main`
+// hand them a tokio runtime, which is what a `main` of either backend holds.
+// Checked: they run and pass in the exec-backend suite.
 //! `epicsExit` — the process's one shutdown owner.
 //!
 //! This is C `libCom/misc/epicsExit.c`: a process-wide list of callbacks, and
@@ -31,14 +34,26 @@
 //!   registers something that copes with that, as asyn's `destroyPortDriver`
 //!   does by looking the port up by name (`asynManager.c:2026-2043`).
 //!
+//! # What the end waits for
+//!
+//! C ends by a signal without running any of this, so nothing of C's can keep
+//! the process. Here a device call that does not return would. Every wait of
+//! the way out is therefore an [`EndWait`]: a call that was running when the
+//! end began has [`CALL_LIMIT`], once for all of them, and is then named and
+//! left as it is. What closes something, a driver's own shutdown, a data file
+//! or a save, says so with a [`Closer`], and from then on no time cuts it.
+//!
 //! C's per-thread half (`epicsAtThreadExit`, `epicsExitCallAtThreadExits`) has
 //! no caller here and is not ported: Rust's thread-local `Drop` already runs
 //! at thread exit, which is the service that half exists to provide.
 
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant};
 
 use crate::runtime::background::facility::run_isolated;
+use crate::runtime::time::deadline_after;
 
 /// The thread that ends the process.
 static EXITING: OnceLock<ThreadId> = OnceLock::new();
@@ -62,14 +77,81 @@ struct Exits {
     registered: Vec<ExitNode>,
     /// The threads that run callbacks they took from `registered`.
     running: Vec<ThreadId>,
+    closing: Vec<Closes>,
+    /// How many have begun to close.
+    begun: u64,
+    /// How many callbacks come after the one that runs.
+    left: usize,
+    way_out: WayOut,
+}
+
+/// What closes now.
+struct Closes {
+    closer: Arc<str>,
+    what: Arc<str>,
+    /// The thread it began on.
+    on: ThreadId,
+    /// [`Exits::begun`] when it began.
+    nr: u64,
+}
+
+/// How far the way out is, and when it began.
+#[derive(Clone, Copy)]
+enum WayOut {
+    Not,
+    Began(Instant),
+    /// The callbacks have run and `main` goes on: one registered now is
+    /// another IOC's.
+    Ran(Instant),
+    /// The thread ends the process once what closes now has closed.
+    Over {
+        began: Instant,
+        by: ThreadId,
+        /// [`Exits::begun`] at that time.
+        nr: u64,
+    },
+}
+
+impl Exits {
+    fn began(&self) -> Option<Instant> {
+        match self.way_out {
+            WayOut::Not => None,
+            WayOut::Began(at) | WayOut::Ran(at) | WayOut::Over { began: at, .. } => Some(at),
+        }
+    }
+
+    /// Whether something may begin to close on this thread. With the way out
+    /// over, only for what closes already, which may wait for it: a thread
+    /// that closes one file after the other does not hold up the end.
+    fn may_close(&self) -> bool {
+        let WayOut::Over { by, nr, .. } = self.way_out else {
+            return true;
+        };
+        let this = thread::current().id();
+        by == this || (self.closing.iter()).any(|c| c.on == this || c.nr < nr)
+    }
+
+    /// Whether one of the first `nr` to begin still closes on another thread.
+    fn closes_elsewhere(&self, nr: u64) -> bool {
+        let this = thread::current().id();
+        self.closing.iter().any(|c| c.on != this && c.nr < nr)
+    }
 }
 
 static EXITS: Mutex<Exits> = Mutex::new(Exits {
     registered: Vec::new(),
     running: Vec::new(),
+    closing: Vec::new(),
+    begun: 0,
+    left: 0,
+    way_out: WayOut::Not,
 });
 
-/// A thread left [`Exits::running`].
+/// Not [`WayOut::Not`]. Written under the lock only.
+static BEGUN: AtomicBool = AtomicBool::new(false);
+
+/// Something left [`Exits::running`] or [`Exits::closing`], or the way out is
+/// not [`WayOut::Over`] any more.
 static RAN: Condvar = Condvar::new();
 
 /// Poison-tolerant: a thread that panicked holding this lock must not be able
@@ -88,8 +170,291 @@ impl Drop for Running {
         if let Some(at) = exits.running.iter().rposition(|t| *t == this) {
             exits.running.remove(at);
         }
+        if let WayOut::Began(at) = exits.way_out
+            && exits.running.is_empty()
+            && !exiting()
+        {
+            exits.way_out = WayOut::Ran(at);
+        }
         RAN.notify_all();
     }
+}
+
+/// How long the way out waits for a call that was running when it began: a
+/// record held by a device call, a port thread in a read.
+pub const CALL_LIMIT: Duration = Duration::from_secs(10);
+
+/// What a wait has when those before it have used [`CALL_LIMIT`] up.
+const LEAST: Duration = Duration::from_secs(1);
+
+/// The way out begins, unless it has.
+pub fn begin() {
+    let this = thread::current().id();
+    let mut exits = exits();
+    match exits.way_out {
+        WayOut::Not => {}
+        // `main` is over, and what called it goes on.
+        WayOut::Over { by, .. } if by == this => {}
+        _ => return,
+    }
+    exits.way_out = WayOut::Began(Instant::now());
+    BEGUN.store(true, Ordering::Relaxed);
+    RAN.notify_all();
+}
+
+/// Whether the way out has begun.
+pub fn begun() -> bool {
+    BEGUN.load(Ordering::Relaxed)
+}
+
+/// Closes what must not be left half closed: a driver, data files, the files
+/// of saved values.
+#[derive(Clone, Debug)]
+pub struct Closer(Arc<str>);
+
+/// Something closes. Neither an [`EndWait`] for its [`Closer`] nor the end of
+/// the process cuts it.
+///
+/// The thread it began on does not wait for it, being all it may have to end
+/// on: true of a function, and of a task on a runtime of one thread.
+pub struct Closing(Arc<str>);
+
+impl Closer {
+    /// `what` as messages name it: "port 'SERIAL1'".
+    pub fn new(what: impl Into<Arc<str>>) -> Self {
+        Self(what.into())
+    }
+
+    /// It closes itself.
+    pub fn begin(&self) -> Closing {
+        self.begin_with(&*self.0)
+    }
+
+    /// It closes `what`, as messages name it: "file '/data/x.h5'". Does not
+    /// return where the end of the process would cut it.
+    pub fn begin_with(&self, what: impl Into<Arc<str>>) -> Closing {
+        let what = what.into();
+        let mut exits = RAN
+            .wait_while(exits(), |exits| !exits.may_close())
+            .unwrap_or_else(|e| e.into_inner());
+        let closes = Closes {
+            closer: self.0.clone(),
+            what: what.clone(),
+            on: thread::current().id(),
+            nr: exits.begun,
+        };
+        exits.begun += 1;
+        exits.closing.push(closes);
+        Closing(what)
+    }
+
+    /// Wait for it, however long that takes once it has begun to close.
+    pub fn end_wait(&self) -> EndWait {
+        EndWait {
+            closer: Some(self.clone()),
+            ..EndWait::new(self.0.clone())
+        }
+    }
+
+    pub fn under_way(&self) -> bool {
+        exits()
+            .closing
+            .iter()
+            .any(|c| Arc::ptr_eq(&c.closer, &self.0))
+    }
+
+    /// Name what it closes, for one who waits for that; false if nothing.
+    pub fn say(&self) -> bool {
+        say_closing(|c| Arc::ptr_eq(&c.closer, &self.0))
+    }
+}
+
+fn say_closing(which: impl Fn(&Closes) -> bool) -> bool {
+    let exits = exits();
+    let closing: Vec<_> = (exits.closing.iter().filter(|c| which(c)))
+        .map(|c| c.what.clone())
+        .collect();
+    drop(exits);
+    for what in &closing {
+        crate::stderr_println!("exit: still waiting for {what} to close");
+    }
+    !closing.is_empty()
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let mut exits = exits();
+        if let Some(at) = exits
+            .closing
+            .iter()
+            .position(|c| Arc::ptr_eq(&c.what, &self.0))
+        {
+            exits.closing.swap_remove(at);
+        }
+        RAN.notify_all();
+    }
+}
+
+/// One wait of the way out. Without [`Self::own_limit`] it has no limit while
+/// the way out has not begun.
+pub struct EndWait {
+    what: Arc<str>,
+    closer: Option<Closer>,
+    /// Its own [`CALL_LIMIT`] runs from here.
+    own: Option<Instant>,
+    /// Not passed by before this.
+    least: Instant,
+    say_at: Instant,
+}
+
+impl EndWait {
+    /// For what may be in a call since the way out began.
+    pub fn new(what: impl Into<Arc<str>>) -> Self {
+        let least = deadline_after(Instant::now(), LEAST);
+        Self {
+            what: what.into(),
+            closer: None,
+            own: None,
+            least,
+            say_at: least,
+        }
+    }
+
+    /// A [`CALL_LIMIT`] of its own, from now on, for what has been seen to
+    /// work since the way out began.
+    pub fn own_limit(self, own_limit: bool) -> Self {
+        Self {
+            own: own_limit.then(Instant::now),
+            ..self
+        }
+    }
+
+    /// How long to wait before the next look; `None` to pass it by.
+    fn rest(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        if self.closer.as_ref().is_some_and(Closer::under_way) {
+            // At least LEAST from its end, for this looks as often.
+            self.least = deadline_after(now, 2 * LEAST);
+        }
+        let (began, after) = {
+            let exits = exits();
+            (exits.began(), exits.left + exits.registered.len())
+        };
+        let until = (self.own.or(began)).map(|at| deadline_after(at, CALL_LIMIT).max(self.least));
+        let left = until.map(|until| until.saturating_duration_since(now));
+        if left == Some(Duration::ZERO) {
+            crate::stderr_println!("exit: {} has not ended, not waiting for it", self.what);
+            return None;
+        }
+        if now >= self.say_at {
+            self.say_at = deadline_after(now, CALL_LIMIT);
+            let closes = self.closer.as_ref().is_some_and(Closer::say);
+            if let (false, Some(left)) = (closes, left) {
+                let left = left.as_millis().div_ceil(1000);
+                let limit = CALL_LIMIT.as_secs();
+                let then = match after {
+                    0 => String::new(),
+                    n => format!(", then {limit} s at most for each of {n} exit callbacks"),
+                };
+                crate::stderr_println!("exit: waiting for {}, {left} s at most{then}", self.what);
+            }
+        }
+        let rest = (self.say_at - now).min(LEAST);
+        Some(left.map_or(rest, |left| left.min(rest)))
+    }
+
+    /// Whether `done` came true; if not, what was waited for has been named.
+    pub fn wait(mut self, mut done: impl FnMut() -> bool) -> bool {
+        let mut pause = Duration::from_micros(20);
+        loop {
+            if done() {
+                return true;
+            }
+            let Some(rest) = self.rest() else {
+                return false;
+            };
+            thread::sleep(pause.min(rest));
+            pause = (pause * 2).min(Duration::from_millis(5));
+        }
+    }
+
+    /// [`Self::wait`] for a task, on a timer no blocked runtime holds up.
+    pub async fn wait_async<T>(mut self, done: impl Future<Output = T>) -> Option<T> {
+        let mut done = std::pin::pin!(done);
+        loop {
+            let rest = async {
+                crate::runtime::task::sleep_background(self.rest()?).await;
+                Some(())
+            };
+            crate::runtime::select! {
+                biased;
+                done = &mut done => return Some(done),
+                rest = rest => rest?,
+            }
+        }
+    }
+}
+
+/// Wait for `held` to come false, naming what closes on other threads.
+fn wait_while(held: impl Fn(&Exits) -> bool) -> MutexGuard<'static, Exits> {
+    let this = thread::current().id();
+    loop {
+        let (exits, late) = RAN
+            .wait_timeout_while(exits(), CALL_LIMIT, |exits| held(exits))
+            .unwrap_or_else(|e| e.into_inner());
+        if !late.timed_out() {
+            return exits;
+        }
+        drop(exits);
+        say_closing(|c| c.on != this);
+    }
+}
+
+/// This thread ends the process next: what closes now closes to its end, and
+/// so do, `with_callbacks`, the exit callbacks other threads run.
+fn over(with_callbacks: bool) {
+    let mut exits = wait_while(|exits| with_callbacks && !exits.running.is_empty());
+    exits.way_out = WayOut::Over {
+        began: exits.began().unwrap_or_else(Instant::now),
+        by: thread::current().id(),
+        nr: exits.begun,
+    };
+    drop(exits);
+    drop(wait_while(|exits| exits.closes_elsewhere(u64::MAX)));
+}
+
+/// Run `main` on `runtime` as the last thing a program does, which is what
+/// `#[epics_main]` makes of its `main`: the calls on the runtime have
+/// [`CALL_LIMIT`] then, and what closes closes to its end.
+pub fn run_main<F: Future>(runtime: tokio::runtime::Runtime, main: F) -> F::Output {
+    struct Ends(Option<tokio::runtime::Runtime>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let Some(runtime) = self.0.take() else {
+                return;
+            };
+            begin();
+            let asked = Instant::now();
+            let since = exits().began().map_or(Duration::ZERO, |at| asked - at);
+            let limit = CALL_LIMIT.saturating_sub(since).max(LEAST);
+            runtime.shutdown_timeout(limit);
+            if asked.elapsed() >= limit {
+                crate::stderr_println!(
+                    "exit: a call on the runtime has not ended, not waiting for it"
+                );
+            }
+            over(true);
+            // The status is that of the thread that ends the process.
+            while EXITING
+                .get()
+                .is_some_and(|by| *by != thread::current().id())
+            {
+                thread::park();
+            }
+        }
+    }
+    let ends = Ends(Some(runtime));
+    ends.0.as_ref().expect("taken by the drop").block_on(main)
 }
 
 /// Register `func` to run at process shutdown — C `epicsAtExit3`
@@ -109,7 +474,14 @@ where
         name: name.into(),
         func: Box::new(func),
     };
-    exits().registered.push(node);
+    let mut exits = exits();
+    exits.registered.push(node);
+    let ended = matches!(exits.way_out, WayOut::Ran(_) | WayOut::Over { .. });
+    if ended && exits.running.is_empty() && !exiting() {
+        exits.way_out = WayOut::Not;
+        BEGUN.store(false, Ordering::Relaxed);
+        RAN.notify_all();
+    }
 }
 
 /// Run every registered callback, most recent first, and clear the list — C
@@ -121,21 +493,25 @@ where
 /// what makes it safe to put on more than one exit path.
 ///
 /// A callback that panics costs neither the others their run nor the process
-/// its end.
+/// its end. Returns once all that closes by then has closed.
 ///
 /// This is the IOC's shutdown, not the process's `exit()`: it returns, and the
 /// caller decides what happens next. [`exit`] is the pairing C's `main` uses.
 pub fn call_at_exits() {
+    begin();
     let nodes = {
         let mut exits = exits();
         exits.running.push(thread::current().id());
         std::mem::take(&mut exits.registered)
     };
     let _running = Running;
-    for node in nodes.into_iter().rev() {
+    for (left, node) in nodes.into_iter().enumerate().rev() {
+        exits().left = left;
         tracing::debug!(target: "epics_libcom_rs::exit", name = %node.name, "atExit");
         run_isolated(&format!("atExit {}", node.name), node.func);
     }
+    let begun = exits().begun;
+    drop(wait_while(|exits| exits.closes_elsewhere(begun)));
 }
 
 /// Run the exit callbacks and end the process — C `epicsExit`
@@ -148,7 +524,8 @@ pub fn call_at_exits() {
 pub fn exit(status: i32) -> ! {
     let _ = EXITING.set(thread::current().id());
     call_at_exits();
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    over(false);
+    thread::sleep(Duration::from_millis(100));
     std::process::exit(status)
 }
 
@@ -170,11 +547,8 @@ pub fn exit_by_signal(signo: i32) -> ! {
         thread::park();
     }
     call_at_exits();
-    drop(
-        RAN.wait_while(exits(), |exits| !exits.running.is_empty())
-            .unwrap_or_else(|e| e.into_inner()),
-    );
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    over(true);
+    thread::sleep(Duration::from_millis(100));
     // A process a signal ends runs no `atexit` list, where errlog drains.
     crate::runtime::log::errlog_exit_handler();
     // SAFETY: plain libc calls on a valid signal number and a local set.
@@ -345,6 +719,23 @@ mod tests {
         assert!(stdout.contains("callback done"), "{stdout}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn main_s_return_leaves_an_exit_its_status() {
+        if own_process::is_child() {
+            ended_twice(
+                || exit(3),
+                || {
+                    run_main(tokio::runtime::Runtime::new().unwrap(), async {});
+                    std::process::exit(0)
+                },
+            );
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.code(), Some(3), "{stdout}");
+        assert!(stdout.contains("callback done"), "{stdout}");
+    }
+
     /// An IOC that failed runs the callbacks before it returns to `main`.
     #[cfg(unix)]
     #[test]
@@ -375,6 +766,181 @@ mod tests {
         }
         let (status, stdout) = output_of_this_test();
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{stdout}");
+    }
+
+    /// All that ran when the way out began share one limit; what is asked
+    /// when that is spent still has a moment, or a limit of its own.
+    #[test]
+    fn a_call_that_never_returns_is_passed_by() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        begin();
+        let asked = Instant::now();
+        assert!(!EndWait::new("a first call").wait(|| false));
+        assert!(asked.elapsed() >= CALL_LIMIT);
+
+        let asked = Instant::now();
+        assert!(!EndWait::new("a second call").wait(|| false));
+        assert!((LEAST..CALL_LIMIT).contains(&asked.elapsed()));
+
+        let asked = Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let never = EndWait::new("a third call").wait_async(std::future::pending::<()>());
+        assert_eq!(runtime.block_on(never), None);
+        assert!((LEAST..CALL_LIMIT).contains(&asked.elapsed()));
+
+        let returns_at = deadline_after(Instant::now(), 3 * LEAST);
+        let own = EndWait::new("a call begun since").own_limit(true);
+        assert!(own.wait(|| Instant::now() >= returns_at));
+    }
+
+    /// Closing by the time this returns; true once closed.
+    fn closes_past_the_limit(closer: &Closer) -> Arc<AtomicBool> {
+        let closed = Arc::new(AtomicBool::new(false));
+        let (closer, end) = (closer.clone(), closed.clone());
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _closing = closer.begin();
+            begun.send(()).unwrap();
+            // absence-window: the end must not come in it
+            thread::sleep(CALL_LIMIT + 2 * LEAST);
+            end.store(true, Ordering::Relaxed);
+        });
+        has_begun.recv().unwrap();
+        closed
+    }
+
+    #[test]
+    fn a_closing_is_waited_for_past_the_limit() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        begin();
+        let closer = Closer::new("a file");
+        let closed = closes_past_the_limit(&closer);
+        assert!(closer.end_wait().wait(|| closed.load(Ordering::Relaxed)));
+    }
+
+    /// Neither the runtime's stuck call nor the end of `main` cuts it.
+    #[test]
+    fn main_leaves_a_stuck_call_and_no_closing_behind() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let begun = Instant::now();
+        let closed = run_main(runtime, async move {
+            let (stuck, is_stuck) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                stuck.send(()).unwrap();
+                loop {
+                    thread::park();
+                }
+            });
+            is_stuck.await.unwrap();
+            closes_past_the_limit(&Closer::new("a file"))
+        });
+        assert!(closed.load(Ordering::Relaxed));
+        assert!(begun.elapsed() < 2 * CALL_LIMIT);
+    }
+
+    #[test]
+    fn main_waits_for_a_call_that_returns_and_no_longer() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let returned = Arc::new(AtomicBool::new(false));
+        let end = returned.clone();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let begun = Instant::now();
+        run_main(runtime, async move {
+            tokio::task::spawn_blocking(move || {
+                // absence-window: the end must not come in it
+                thread::sleep(LEAST);
+                end.store(true, Ordering::Relaxed);
+            });
+        });
+        assert!(returned.load(Ordering::Relaxed));
+        assert!(begun.elapsed() < CALL_LIMIT);
+    }
+
+    /// The end of `main` holds back what would begin to close; a way out that
+    /// follows lets it.
+    #[test]
+    fn what_begins_to_close_after_main_closes_on_the_next_way_out() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        run_main(tokio::runtime::Runtime::new().unwrap(), async {});
+        let (closed, is_closed) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(Closer::new("a port").begin());
+            let _ = closed.send(());
+        });
+        // absence-window: it must not close in it
+        let early = is_closed.recv_timeout(Duration::from_millis(50));
+        assert!(early.is_err(), "the process could end now");
+        call_at_exits();
+        assert!(is_closed.recv_timeout(fact_budget::FACT_BUDGET).is_ok());
+    }
+
+    /// Threads that go on closing do not hold up the end, which cuts none.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_half_closed_when_the_process_ends() {
+        if own_process::is_child() {
+            for n in 0..4 {
+                thread::spawn(move || {
+                    let closer = Closer::new(format!("file {n}"));
+                    loop {
+                        let closing = closer.begin();
+                        println!("closes");
+                        // absence-window: the end must not come in it
+                        thread::sleep(Duration::from_millis(3));
+                        println!("closed");
+                        drop(closing);
+                    }
+                });
+            }
+            // not-a-wait: how long they go on closing
+            thread::sleep(Duration::from_millis(50));
+            exit(3);
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.code(), Some(3), "{stdout}");
+        let count = |what| stdout.lines().filter(|l| l.ends_with(what)).count();
+        assert!(count("closes") > 0, "{stdout}");
+        assert_eq!(count("closes"), count("closed"), "{stdout}");
+    }
+
+    /// What closes may wait for another thread to close something too.
+    #[test]
+    fn what_a_closing_needs_may_still_begin_to_close() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let end = closed.clone();
+        thread::spawn(move || {
+            let _port = Closer::new("a port").begin();
+            begun.send(()).unwrap();
+            while !matches!(exits().way_out, WayOut::Over { .. }) {
+                thread::yield_now();
+            }
+            let file = thread::spawn(|| drop(Closer::new("its file").begin()));
+            file.join().unwrap();
+            end.store(true, Ordering::Relaxed);
+        });
+        has_begun.recv().unwrap();
+        over(false);
+        assert!(closed.load(Ordering::Relaxed));
     }
 
     /// Nothing else would end the process then.

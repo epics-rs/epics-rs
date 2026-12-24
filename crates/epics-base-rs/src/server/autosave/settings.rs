@@ -2,12 +2,13 @@
 //! one set per IOC, written by the `save_restoreSet_*` commands at any time
 //! and read by the save task and the restores at each use.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::request::{concatenate, is_absolute};
+use crate::runtime::exit::{Closer, Closing};
 
 /// C `MIN_PERIOD` (save_restore.c:394).
 const MIN_PERIOD: i32 = 4;
@@ -55,6 +56,7 @@ pub struct SrSettings {
     pub task_priority: AtomicU32,
     save_file_path: Mutex<String>,
     status_prefix: Mutex<String>,
+    saver: Closer,
     /// C `openReqFile`'s static `recentlyFound`/`recentlyNotFound`.
     pub(super) recent_req_files: Mutex<RecentReqFiles>,
 }
@@ -131,6 +133,7 @@ impl Default for SrSettings {
             recent_req_files: Mutex::new(RecentReqFiles::default()),
             save_file_path: Mutex::default(),
             status_prefix: Mutex::default(),
+            saver: Closer::new("the save_restore task"),
         }
     }
 }
@@ -278,6 +281,16 @@ impl SrSettings {
 
     pub fn task_priority(&self) -> u32 {
         self.task_priority.load(Ordering::Relaxed)
+    }
+
+    /// Closes the files the sets write.
+    pub(super) fn saver(&self) -> &Closer {
+        &self.saver
+    }
+
+    pub(super) fn saving(&self, path: &Path) -> Closing {
+        let file = format!("save file '{}'", path.display());
+        self.saver.begin_with(file)
     }
 
     /// C `saveRestoreFilePath`, "" until one is set.

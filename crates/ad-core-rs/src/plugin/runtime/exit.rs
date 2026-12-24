@@ -11,21 +11,23 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
-use epics_libcom_rs::runtime::exit::at_exit;
-use epics_libcom_rs::runtime::time::deadline_from_now;
+use epics_libcom_rs::runtime::exit::{CALL_LIMIT, at_exit};
+use epics_libcom_rs::runtime::time::{deadline_after, deadline_from_now};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::watch;
 
 use super::PluginParamMsg;
 use crate::plugin::channel::{NDArraySender, WeakNDArraySender};
+use crate::plugin::file_base::FILES;
 use crate::plugin::wiring::WiringRegistry;
 
 /// How long the plugins may go on with the frames queued before the end.
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
-/// How long past [`DRAIN_LIMIT`] the exit waits for the files to close.
+/// How long past [`DRAIN_LIMIT`] the exit waits for a plugin that writes to
+/// its file. One that closes it is waited for to its end.
 const CLOSE_LIMIT: Duration = Duration::from_secs(20);
 /// How long past [`DRAIN_LIMIT`] a plugin that writes no file has to say what
-/// it drops.
+/// it drops, and a plugin whose file has closed to say that it is over.
 const DROP_LIMIT: Duration = Duration::from_secs(1);
 
 /// A running plugin. Every handle is weak, so the registry keeps none alive.
@@ -109,7 +111,8 @@ fn end_plugins(drain: Duration, close: Duration) {
     let begun = Instant::now();
     let drain_until = deadline_from_now(drain);
     let say_until = deadline_from_now(drain + DROP_LIMIT);
-    let close_until = deadline_from_now(drain + close);
+    let mut close_until = deadline_from_now(drain + close);
+    let mut say_at = drain_until;
     let plugins = std::mem::take(&mut *PLUGINS.lock());
     let plugins = that_reach_a_file(plugins);
     let mut stages = vec![Stage::Waiting; plugins.len()];
@@ -136,22 +139,37 @@ fn end_plugins(drain: Duration, close: Duration) {
             }
         }
         let waiting = stages.contains(&Stage::Waiting);
-        let mut at_work = (plugins.iter().zip(&stages))
+        let at_work: Vec<_> = (plugins.iter().zip(&stages))
             .filter(|&(_, &stage)| stage != Stage::Over)
             .map(|(plugin, _)| plugin)
-            .peekable();
-        let until = if waiting {
-            drain_until
-        } else if at_work.peek().is_none() {
+            .collect();
+        if at_work.is_empty() {
             return;
-        } else if at_work.any(|plugin| plugin.writes_files) {
-            close_until
-        } else {
-            say_until
-        };
-        match over.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        }
+        let writes_files = at_work.iter().any(|plugin| plugin.writes_files);
+        let now = Instant::now();
+        if FILES.under_way() {
+            close_until = close_until.max(deadline_after(now, 2 * DROP_LIMIT));
+        }
+        let last = if writes_files { close_until } else { say_until };
+        if now >= say_at {
+            say_at = deadline_after(now, CALL_LIMIT);
+            if !FILES.say() {
+                let ports: Vec<_> = at_work.iter().map(|plugin| &*plugin.port).collect();
+                epics_libcom_rs::stderr_println!(
+                    "exit: waiting for {}, {} s at most",
+                    ports.join(", "),
+                    last.saturating_duration_since(now)
+                        .as_millis()
+                        .div_ceil(1000)
+                );
+            }
+        }
+        let until = if waiting { drain_until } else { last };
+        let look = until.min(deadline_after(now, DROP_LIMIT));
+        match over.recv_timeout(look.saturating_duration_since(now)) {
             Ok(plugin) => stages[plugin] = Stage::Over,
-            Err(_) if waiting => {}
+            Err(_) if waiting || Instant::now() < until => {}
             Err(_) => break,
         }
     }

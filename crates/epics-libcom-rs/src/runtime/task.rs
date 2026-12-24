@@ -12,6 +12,7 @@ use tokio::runtime::RuntimeFlavor;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::runtime::background::{CallbackPriority, OnBand};
+use crate::runtime::exit::EndWait;
 use crate::runtime::sync::Sleeper;
 use crate::runtime::turn;
 
@@ -4233,12 +4234,22 @@ where
 /// Wait for `thread` to end; `None` when it is the calling thread, which is
 /// detached and ends once what it runs returns, as C `epicsThreadMustJoin`
 /// has it. For every join that a handler, a callback or a record can reach:
-/// one that drops its own server or exits the IOC is on such a thread. An
-/// owner that can be started again joins by its [`WorkerLine`].
+/// one that drops its own server or exits the IOC is on such a thread. `None`
+/// too for one the way out passes by, see [`EndWait`]. An owner that can be
+/// started again joins by its [`WorkerLine`].
 pub fn join_unless_current<T>(
     thread: std::thread::JoinHandle<T>,
 ) -> Option<std::thread::Result<T>> {
-    (!is_current(&thread)).then(|| thread.join())
+    if is_current(&thread) {
+        return None;
+    }
+    join_by_the_end(thread)
+}
+
+fn join_by_the_end<T>(thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
+    let what = format!("thread '{}'", thread.thread().name().unwrap_or("?"));
+    let ended = EndWait::new(what).wait(|| thread.is_finished());
+    ended.then(|| thread.join())
 }
 
 pub(crate) fn is_current<T>(thread: &std::thread::JoinHandle<T>) -> bool {
@@ -4274,9 +4285,13 @@ impl WorkerLine {
     }
 
     /// Wait for `thread`, a worker of this line, to end; `None`, with
-    /// `thread` detached, when a worker of this line asks.
+    /// `thread` detached, when a worker of this line asks or the way out
+    /// passes it by, see [`EndWait`].
     pub fn join<T>(&self, thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
-        (WORKS_IN.get() != self.0).then(|| thread.join())
+        if WORKS_IN.get() == self.0 {
+            return None;
+        }
+        join_by_the_end(thread)
     }
 }
 

@@ -12,10 +12,11 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Instant, SystemTime};
 
 use epics_libcom_rs::SharedArray;
+use epics_libcom_rs::runtime::exit::{self, Closer, Closing};
 use epics_libcom_rs::runtime::task::block_on_thread_loop;
 use tokio::sync::{mpsc, oneshot};
 
@@ -103,26 +104,36 @@ pub(crate) fn queue_request_gate(
 /// :830, :909, :1800), which the report's own thread try-locks (:1053). The
 /// actor is the only holder; a [`crate::port_handle::PortHandle`] only looks.
 #[derive(Clone, Default)]
-pub(crate) struct SyncLock(Arc<AtomicU32>);
+pub(crate) struct SyncLock(Arc<Holds>);
+
+#[derive(Default)]
+struct Holds {
+    count: AtomicU32,
+    /// The outermost hold began before the way out of the process did.
+    early: AtomicBool,
+}
 
 impl SyncLock {
     /// Whether C's `epicsMutexTryLock` would fail now.
     pub(crate) fn is_held(&self) -> bool {
-        self.0.load(AtomicOrdering::Acquire) != 0
+        self.0.count.load(AtomicOrdering::Acquire) != 0
     }
 
     fn hold(&self) -> SyncLockHeld {
-        self.0.fetch_add(1, AtomicOrdering::Release);
+        if self.0.count.load(AtomicOrdering::Relaxed) == 0 {
+            self.0.early.store(!exit::begun(), AtomicOrdering::Relaxed);
+        }
+        self.0.count.fetch_add(1, AtomicOrdering::Release);
         SyncLockHeld(Arc::clone(&self.0))
     }
 }
 
 /// One hold of [`SyncLock`], released on every exit from the span.
-struct SyncLockHeld(Arc<AtomicU32>);
+struct SyncLockHeld(Arc<Holds>);
 
 impl Drop for SyncLockHeld {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, AtomicOrdering::Release);
+        self.0.count.fetch_sub(1, AtomicOrdering::Release);
     }
 }
 
@@ -276,6 +287,23 @@ impl Drop for ActorScope {
 /// plain `std::thread`, a tokio worker).
 pub(crate) fn current_actor() -> Option<ActorId> {
     CURRENT_ACTOR.with(|cur| cur.get())
+}
+
+/// What the end of the process asks of a port, without keeping it reachable.
+pub(crate) struct PortEnd {
+    /// The driver's own shutdown and its drop.
+    closer: Closer,
+    sync_lock: SyncLock,
+}
+
+impl PortEnd {
+    /// Wait for the driver to be `gone`. Only a call that has run since the
+    /// way out began shares its time with the others that have.
+    pub(crate) fn wait(&self, gone: impl FnMut() -> bool) {
+        let early =
+            self.sync_lock.is_held() && self.sync_lock.0.early.load(AtomicOrdering::Relaxed);
+        self.closer.end_wait().own_limit(!early).wait(gone);
+    }
 }
 
 /// The port taken by a thread that is not its own, as C's callers take it:
@@ -1671,6 +1699,7 @@ pub(crate) struct PortActor {
     sync_lock: SyncLock,
     input_eos: InputEos,
     lend: Arc<Lend>,
+    closer: Closer,
 }
 
 /// A cell still queued when the actor goes runs its body as refused: a cell
@@ -1712,6 +1741,7 @@ impl PortActor {
         let cells = Arc::new(CellQueue::for_port(flags.can_block, flags.multi_device));
         let input_eos = InputEos::of(&*driver);
         let lend = Lend::new(Arc::clone(&driver.base().port_name));
+        let closer = Closer::new(format!("port '{}'", driver.base().port_name));
         let mut actor = Self {
             id: ActorId::new(),
             driver,
@@ -1726,11 +1756,19 @@ impl PortActor {
             sync_lock: SyncLock::default(),
             input_eos,
             lend,
+            closer,
         };
         // A step deferred while the driver was built, before it had an actor,
         // runs here: no request may see it pending.
         actor.run_deferred();
         actor
+    }
+
+    pub(crate) fn end(&self) -> PortEnd {
+        PortEnd {
+            closer: self.closer.clone(),
+            sync_lock: self.sync_lock.clone(),
+        }
     }
 
     /// This actor's [`ActorLink`]. Hand it to every [`PortHandle`] built
@@ -1857,7 +1895,8 @@ impl PortActor {
     }
 
     /// Run the actor loop with a dedicated shutdown channel.
-    /// Calls `shutdown()` on the driver before returning.
+    /// Calls `shutdown()` on the driver and drops it before returning. Say
+    /// that it is gone before dropping the [`Closing`].
     ///
     /// A port stops for exactly two reasons, and dropping a
     /// [`PortRuntimeHandle`](crate::runtime::port::PortRuntimeHandle) is
@@ -1881,7 +1920,7 @@ impl PortActor {
     /// `runtime::port::StopRequest`), so no request or connect the actor
     /// reaches after that gets past its gate; the `stop.sent()` checks below
     /// only make the actor leave promptly, whatever the traffic.
-    pub fn run_with_shutdown(self, shutdown_rx: mpsc::Receiver<()>) {
+    pub fn run_with_shutdown(self, shutdown_rx: mpsc::Receiver<()>) -> Closing {
         // Publish our identity for the whole life of the actor thread: every
         // `PortDriver` method we dispatch below runs on this thread, so a
         // driver that calls back into its own port through a `PortHandle` can
@@ -1895,6 +1934,7 @@ impl PortActor {
             .enable_time()
             .build()
             .unwrap();
+        let closer = self.closer.clone();
         let lend = Arc::clone(&self.lend);
         let mut actor = Box::new(self);
         let mut actor = block_on_thread_loop(&rt, async move {
@@ -1965,7 +2005,10 @@ impl PortActor {
             }
             actor
         });
+        let closing = closer.begin();
         let _ = actor.driver.shutdown();
+        drop(actor);
+        closing
     }
 
     /// C `portConnectTimerCallback` + `portConnectProcessCallback`

@@ -11,6 +11,7 @@ mod a_refused_output_queue_raises_its_status_alarm;
 mod a_special_applies_past_a_full_band;
 #[cfg(feature = "epics")]
 mod a_special_follows_a_prio_put;
+mod a_stuck_port_does_not_hold_the_exit;
 mod an_array_output_reads_nothing_at_init;
 mod an_array_output_takes_its_driver_callback_without_writing;
 mod an_output_on_io_intr_without_readback_is_not_processed;

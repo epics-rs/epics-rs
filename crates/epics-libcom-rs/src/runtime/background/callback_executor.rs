@@ -82,6 +82,7 @@ use super::callback_queue::{BandQueue, Crew, Parking, Push, ReadyCursor, Returns
 use super::delayed_timer::{CellTimer, TimerHandle};
 use super::facility::{run_facility_loop, run_isolated};
 use super::future_exec::OwnedTasks;
+use crate::runtime::exit::EndWait;
 use crate::runtime::sync::UnlistedPriorityInheritanceMutex;
 use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 
@@ -1476,14 +1477,13 @@ impl CallbackPool {
         }
         self.move_bands(band_state::RUN, band_state::STOPPING);
         let own = WORKER_OF.get();
-        for pq in &self.queues {
+        for (prio, pq) in CallbackPriority::ALL.iter().zip(&self.queues) {
             if Arc::as_ptr(pq) as usize == own {
                 pq.transition(band_state::STOPPING, band_state::STOPPED);
                 continue;
             }
-            while !pq.seal() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            let what = format!("the callbacks of '{}'", prio.name_prefix());
+            EndWait::new(what).wait(|| pq.seal());
         }
         self.state.store(pool_state::STOPPED, Ordering::Release);
     }
@@ -1667,7 +1667,7 @@ impl DedicatedExecutor {
             return;
         }
         for w in self.workers.drain(..) {
-            let _ = w.join();
+            let _ = crate::runtime::task::join_unless_current(w);
         }
     }
 

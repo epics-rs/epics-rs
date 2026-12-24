@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{CaError, CaResult};
+use crate::runtime::exit::{self, EndWait};
 use crate::runtime::net::cas_server_port;
 use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 
@@ -1445,6 +1446,7 @@ async fn told_to_stop(
     mut starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
 ) -> RunOutcome {
     let signal = signals.told().await;
+    exit::begin();
     tracing::debug!(target: "epics_base_rs::ioc_app", ?signal, "shutting down IOC");
     // From here on the runner has either started or never will.
     starting.close();
@@ -1453,7 +1455,7 @@ async fn told_to_stop(
     };
     let _ = stop.send(());
     if let Ok(gone) = gone.try_recv() {
-        let _ = gone.await;
+        EndWait::new("the IOC's servers").wait_async(gone).await;
     }
     RunOutcome::Served
 }
@@ -1538,7 +1540,8 @@ impl ProtocolServer {
         // A runner already joined is accounted for, and its handle spent.
         if std::mem::replace(&mut self.live, false) {
             self.handle.abort();
-            let _ = (&mut self.handle).await;
+            let ended = &mut self.handle;
+            EndWait::new("the IOC's servers").wait_async(ended).await;
         }
     }
 }

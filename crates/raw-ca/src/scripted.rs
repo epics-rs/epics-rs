@@ -19,7 +19,7 @@ use epics_ca_rs::DbFieldType;
 use epics_ca_rs::protocol::{
     CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
     CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_SERVER_DISCONN, CA_PROTO_VERSION,
-    CA_PROTO_WRITE_NOTIFY, CaHeader, ECA_GETFAIL, ECA_NORMAL,
+    CA_PROTO_WRITE_NOTIFY, CaHeader, ECA_GETFAIL, ECA_NORDACCESS, ECA_NORMAL,
 };
 use fact_budget::FACT_BUDGET;
 use named_port::HeldPort;
@@ -45,12 +45,14 @@ pub struct Circuit {
     channels: BTreeMap<u32, Channel>,
     /// Its IOC takes no request.
     stalled: bool,
+    /// The names its IOC denies READ.
+    denied: Vec<&'static str>,
 }
 
 /// A name server and its two IOCs, of DOUBLE scalars with names of one
 /// letter, the lower-case ones on the second IOC. It answers a channel's
-/// first monitor of a first connection with 0; any other event is the test's
-/// to send.
+/// first monitor of a first connection with 0, or with its denial; any other
+/// event is the test's to send.
 pub struct Server {
     circuits: [Mutex<Circuit>; 2],
     changed: Notify,
@@ -71,8 +73,17 @@ fn is_time(dbr_type: u16) -> bool {
     [DBR_TIME_FLOAT, DBR_TIME_DOUBLE].contains(&dbr_type)
 }
 
+/// RSRV's `no_read_access_event` to `request`, with `status`.
+fn refusal(request: &CaHeader, status: u32) -> Vec<u8> {
+    answer_with(request, status, 0.0)
+}
+
 /// `value` to `request`, an EVENT_ADD or a READ_NOTIFY of a DBR_TIME type.
 fn answer(request: &CaHeader, value: f64) -> Vec<u8> {
+    answer_with(request, ECA_NORMAL, value)
+}
+
+fn answer_with(request: &CaHeader, status: u32, value: f64) -> Vec<u8> {
     let mut body = vec![0; 12];
     if request.data_type == DBR_TIME_FLOAT {
         body.extend_from_slice(&(value as f32).to_be_bytes());
@@ -81,7 +92,7 @@ fn answer(request: &CaHeader, value: f64) -> Vec<u8> {
         body.extend_from_slice(&value.to_be_bytes());
     }
     let mut head = *request;
-    head.cid = ECA_NORMAL;
+    head.cid = status;
     head.count = 1;
     head.postsize = body.len() as u16;
     [&head.to_bytes()[..], &body].concat()
@@ -175,7 +186,7 @@ impl Server {
                     ch.end();
                     ch.creates += 1;
                     let again = ch.creates > 1;
-                    frames.extend(rights(req.cid, 3));
+                    frames.extend(rights(req.cid, if circuit.denies(req.cid) { 2 } else { 3 }));
                     reply.data_type = DbFieldType::Double as u16;
                     reply.count = 1;
                     reply.cid = req.cid;
@@ -194,7 +205,11 @@ impl Server {
                         self.changed.notify_one();
                         continue;
                     }
-                    frames.extend(answer(&req, 0.0));
+                    frames.extend(if circuit.denies(req.cid) {
+                        refusal(&req, ECA_NORDACCESS)
+                    } else {
+                        answer(&req, 0.0)
+                    });
                 }
                 _ => continue,
             }
@@ -256,6 +271,14 @@ impl Server {
         Stall { server: self, ioc }
     }
 
+    /// The IOC of `name` denies READ to each of its channels made from now on,
+    /// one made again after a disconnect too. Other [`Circuit::rights`] hold
+    /// for the channel they are sent to.
+    pub fn deny(&self, name: &'static str) {
+        let ioc = ioc_of(name.chars().next().expect("a name"));
+        self.circuits[ioc].lock().unwrap().denied.push(name);
+    }
+
     /// The circuit of `names` once `ready` holds for a channel of each.
     async fn once(
         &self,
@@ -312,6 +335,10 @@ impl Circuit {
         self.channels.get_mut(&sid).expect("a channel")
     }
 
+    fn denies(&self, sid: u32) -> bool {
+        self.denied.contains(&self.channels[&sid].name.as_str())
+    }
+
     fn named(&self, name: &str) -> impl Iterator<Item = &Channel> {
         self.channels.values().filter(move |ch| ch.name == name)
     }
@@ -334,9 +361,18 @@ impl Circuit {
 
     /// `value` to each monitor of `name`.
     pub fn event(&self, name: &str, value: f64) -> Vec<u8> {
+        self.to_monitors(name, |sub| answer(sub, value))
+    }
+
+    /// `status`, without a value, to each monitor of `name`.
+    pub fn refused_event(&self, name: &str, status: u32) -> Vec<u8> {
+        self.to_monitors(name, |sub| refusal(sub, status))
+    }
+
+    fn to_monitors(&self, name: &str, event: impl Fn(&CaHeader) -> Vec<u8>) -> Vec<u8> {
         let subs: Vec<_> = self.named(name).flat_map(|ch| &ch.subs).collect();
         assert!(!subs.is_empty(), "{name} is not monitored");
-        subs.iter().flat_map(|sub| answer(sub, value)).collect()
+        subs.into_iter().flat_map(event).collect()
     }
 
     /// `value` to the oldest read of `name`.

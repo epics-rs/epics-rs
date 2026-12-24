@@ -278,7 +278,9 @@ fn monitor_in_process(
 ) -> InProcessSubscription {
     ctx.create_in_process(record)
         .expect(record)
-        .subscribe(dbr_type, 1, MASK, move |s| value(s.value.to_f64().unwrap()))
+        .subscribe(dbr_type, 1, MASK, move |s| {
+            value(s.unwrap().value.to_f64().unwrap())
+        })
         .expect("subscribe")
 }
 

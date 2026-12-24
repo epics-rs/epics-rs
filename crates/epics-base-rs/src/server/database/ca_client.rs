@@ -20,8 +20,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::ca_link::StateNotify;
+use super::db_access::GetFailed;
 use super::{PvDatabase, PvDatabaseInner};
-use crate::error::eca::{ECA_EVDISALLOW, eca_message};
+use crate::error::eca::{ECA_EVDISALLOW, ECA_GETFAIL, eca_message};
 use crate::error::{CaError, CaResult};
 use crate::runtime::sync::oneshot;
 use crate::runtime::task::{
@@ -516,19 +517,15 @@ impl InProcessChannel {
 
     /// `dbChannelIO::subscribe` on its context's event context: the first
     /// event is queued, not delivered, and each reaches `callback` as
-    /// `count` elements of `dbr_type`.
+    /// `count` elements of `dbr_type`, or as `ECA_GETFAIL` when it cannot
+    /// be read as those.
     pub fn subscribe(
         &self,
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: impl Fn(Snapshot) + Send + Sync + 'static,
+        callback: impl Fn(CaResult<Snapshot>) + Send + Sync + 'static,
     ) -> Result<InProcessSubscription, String> {
-        let callback = move |event: CaResult<Snapshot>| {
-            if let Ok(snapshot) = event {
-                callback(snapshot)
-            }
-        };
         self.chan
             .subscribe(dbr_type, count, mask, Call::Events(Box::new(callback)))
     }
@@ -1130,7 +1127,6 @@ struct Route {
     record: RecordKey,
     notify: StateNotify,
     count: u32,
-    /// Called with no `Err` event.
     callback: Callback<Call>,
     /// A read failed since the last read's end.
     read_failed: AtomicBool,
@@ -1142,14 +1138,16 @@ impl Route {
             return;
         }
         let read = event.mask() == EventMask::READ;
-        // `callStateNotify`'s `ECA_GETFAIL` reaches no callback here.
         match self.notify.state_notify(event, self.count) {
-            Some(snapshot) if read => self.read(Ordered::Read(snapshot)),
-            Some(snapshot) => self.callback.call(|call| match call {
-                Call::Events(call) => call(Ok(snapshot)),
-                Call::Ordered(call) => call(Ordered::Event(Ok(snapshot))),
-            }),
-            None if read => self.read_failed.store(true, Ordering::Relaxed),
+            Some(Ok(snapshot)) if read => self.read(Ordered::Read(snapshot)),
+            _ if read => self.read_failed.store(true, Ordering::Relaxed),
+            Some(event) => {
+                let event = event.map_err(|GetFailed| CaError::ServerError(ECA_GETFAIL));
+                self.callback.call(|call| match call {
+                    Call::Events(call) => call(event),
+                    Call::Ordered(call) => call(Ordered::Event(event)),
+                })
+            }
             None => {}
         }
     }

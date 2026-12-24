@@ -42,8 +42,12 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Waker};
 
-use epics_base_rs::error::eca::{ECA_NORDACCESS, ECA_NOWTACCESS};
-use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::error::eca::{
+    CA_K_ERROR, CA_K_INFO, CA_K_SEVERE, CA_K_SUCCESS, CA_K_WARNING, ECA_BADCHID, ECA_BADCOUNT,
+    ECA_CHANDESTROY, ECA_DISCONN, ECA_GETFAIL, ECA_NORDACCESS, ECA_NORMAL, ECA_NOWTACCESS,
+    ECA_PUTFAIL, ECA_TIMEOUT, eca_message, eca_severity,
+};
+use epics_base_rs::error::{CaError, CaOp, CaResult};
 use epics_base_rs::runtime::general_time::{EPICS_EPOCH_UNIX_SECS, get_current};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
 use epics_base_rs::server::database::{
@@ -165,63 +169,46 @@ impl EventGate {
     }
 }
 
-/// The libca statuses this layer produces (`caerr.h`).
+/// A libca status (`caerr.h`): one this layer produces, or the one an event
+/// came with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Eca {
-    Normal,
-    GetFail,
-    PutFail,
-    BadCount,
-    Disconn,
-    NoRdAccess,
-    NoWtAccess,
-    BadChid,
-    Timeout,
-}
+struct Eca(u32);
 
 impl Eca {
+    const NORMAL: Eca = Eca(ECA_NORMAL);
+    const GETFAIL: Eca = Eca(ECA_GETFAIL);
+    const PUTFAIL: Eca = Eca(ECA_PUTFAIL);
+    const BADCOUNT: Eca = Eca(ECA_BADCOUNT);
+    const DISCONN: Eca = Eca(ECA_DISCONN);
+    const NORDACCESS: Eca = Eca(ECA_NORDACCESS);
+    const NOWTACCESS: Eca = Eca(ECA_NOWTACCESS);
+    const BADCHID: Eca = Eca(ECA_BADCHID);
+    const TIMEOUT: Eca = Eca(ECA_TIMEOUT);
+
     /// `ca_message`.
     fn text(self) -> &'static str {
-        match self {
-            Eca::Normal => "Normal successful completion",
-            Eca::GetFail => "Channel read request failed",
-            Eca::PutFail => "Channel write request failed",
-            Eca::BadCount => "Invalid element count requested",
-            Eca::Disconn => "Virtual circuit disconnect",
-            Eca::NoRdAccess => "Read access denied",
-            Eca::NoWtAccess => "Write access denied",
-            Eca::BadChid => "Invalid channel identifier",
-            Eca::Timeout => "User specified timeout on IO operation expired",
+        eca_message(self.0)
+    }
+
+    /// `ca_message` as the shared string `pvVarGetMess` hands out, so a
+    /// value does not allocate one.
+    fn message(self) -> Arc<str> {
+        static NORMAL: LazyLock<Arc<str>> = LazyLock::new(|| Eca::NORMAL.text().into());
+        if self == Eca::NORMAL {
+            NORMAL.clone()
+        } else {
+            self.text().into()
         }
     }
 
-    /// `ca_message` as the shared string `pvVarGetMess` hands out, so an
-    /// event does not allocate one.
-    fn message(self) -> Arc<str> {
-        static TEXTS: LazyLock<[Arc<str>; 9]> = LazyLock::new(|| {
-            [
-                Eca::Normal,
-                Eca::GetFail,
-                Eca::PutFail,
-                Eca::BadCount,
-                Eca::Disconn,
-                Eca::NoRdAccess,
-                Eca::NoWtAccess,
-                Eca::BadChid,
-                Eca::Timeout,
-            ]
-            .map(|e| Arc::from(e.text()))
-        });
-        TEXTS[self as usize].clone()
-    }
-
-    /// `sevrFromCA`: `ECA_NORMAL` is `CA_K_SUCCESS`, `ECA_BADCHID`
-    /// `CA_K_ERROR`, every other one here `CA_K_WARNING`.
+    /// `sevrFromCA`.
     fn severity(self) -> PvSevr {
-        match self {
-            Eca::Normal => PvSevr::None,
-            Eca::BadChid => PvSevr::Major,
-            _ => PvSevr::Minor,
+        match eca_severity(self.0) {
+            CA_K_INFO | CA_K_SUCCESS => PvSevr::None,
+            CA_K_WARNING => PvSevr::Minor,
+            CA_K_ERROR => PvSevr::Major,
+            CA_K_SEVERE => PvSevr::Invalid,
+            _ => PvSevr::Error,
         }
     }
 
@@ -236,8 +223,10 @@ impl Eca {
     /// The errlog severity `INVOKE` prints with, `sevrFromCA` again.
     fn errlog_severity(self) -> ErrlogSevEnum {
         match self.severity() {
+            PvSevr::None => ErrlogSevEnum::Info,
+            PvSevr::Minor => ErrlogSevEnum::Minor,
             PvSevr::Major => ErrlogSevEnum::Major,
-            _ => ErrlogSevEnum::Minor,
+            PvSevr::Invalid | PvSevr::Error => ErrlogSevEnum::Fatal,
         }
     }
 }
@@ -303,20 +292,29 @@ struct Monitor {
 
 impl Monitor {
     /// `pvCaMonitorHandler` for one event, while this is still the
-    /// channel's monitor.
-    fn deliver(&self, shared: &Shared, snapshot: &Snapshot) {
+    /// channel's monitor. An event whose status is not `ECA_NORMAL` comes
+    /// without a value.
+    fn deliver(&self, shared: &Shared, event: CaResult<Snapshot>) {
+        let (value, eca) = match &event {
+            Ok(snapshot) => (Some(snapshot), Eca::NORMAL),
+            Err(e) => match e.to_eca_status(CaOp::Read) {
+                // The two `oldSubscription::exception` keeps from the callback.
+                ECA_DISCONN | ECA_CHANDESTROY => return,
+                status => (None, Eca(status)),
+            },
+        };
         shared.callback(
-            Some(Eca::Normal),
+            Some(eca),
             |st| st.monitor == self.monid,
             || {
                 (self.event)(PvEvent {
                     evt: PvEventType::Monitor,
                     ty: self.ty,
-                    count: event_count(self.count, Some(snapshot)),
-                    value: Some(snapshot),
-                    status: PvStat::Ok,
-                    severity: PvSevr::None,
-                    message: Some(Eca::Normal.text()),
+                    count: event_count(self.count, value),
+                    value,
+                    status: eca.stat(),
+                    severity: eca.severity(),
+                    message: Some(eca.text()),
                 })
             },
         )
@@ -383,7 +381,7 @@ impl Shared {
         };
         lost.sort_by_key(|(id, _)| *id);
         for (_, p) in lost {
-            self.deliver(p, None, Eca::Disconn);
+            self.deliver(p, None, Eca::DISCONN);
         }
         self.callback(None, |_| true, || conn(connect));
     }
@@ -448,10 +446,10 @@ impl Shared {
         // The client fails its waiters before it reports the disconnect, so
         // the handler may not have heard of it yet.
         let (value, eca) = match result {
-            Ok(value) => (value, Eca::Normal),
-            Err(e) if !connected || libca_status(&e) == Some(Eca::Disconn) => (None, Eca::Disconn),
-            Err(_) if p.evt == PvEventType::Get => (None, Eca::GetFail),
-            Err(_) => (None, Eca::PutFail),
+            Ok(value) => (value, Eca::NORMAL),
+            Err(e) if !connected || libca_status(&e) == Some(Eca::DISCONN) => (None, Eca::DISCONN),
+            Err(_) if p.evt == PvEventType::Get => (None, Eca::GETFAIL),
+            Err(_) => (None, Eca::PUTFAIL),
         };
         self.deliver(p, value.as_ref(), eca);
     }
@@ -501,10 +499,10 @@ fn event_count(count: u32, value: Option<&Snapshot>) -> u32 {
 fn libca_status(e: &str) -> Option<Eca> {
     static NAMED: LazyLock<[(String, Eca); 4]> = LazyLock::new(|| {
         [
-            (CaError::Disconnected, Eca::Disconn),
-            (CaError::ServerError(ECA_NORDACCESS), Eca::NoRdAccess),
-            (CaError::WriteFailed(ECA_NOWTACCESS), Eca::NoWtAccess),
-            (CaError::BadCount, Eca::BadCount),
+            (CaError::Disconnected, Eca::DISCONN),
+            (CaError::ServerError(ECA_NORDACCESS), Eca::NORDACCESS),
+            (CaError::WriteFailed(ECA_NOWTACCESS), Eca::NOWTACCESS),
+            (CaError::BadCount, Eca::BADCOUNT),
         ]
         .map(|(e, eca)| (e.to_string(), eca))
     });
@@ -632,7 +630,7 @@ impl Network {
 
     /// The channel of a request [`PvVar::admit`] let through.
     fn admitted(&self) -> Result<&Arc<dyn ClientChannel>, Refusal> {
-        self.chan.as_ref().ok_or(Refusal::Named(Eca::Disconn))
+        self.chan.as_ref().ok_or(Refusal::Named(Eca::DISCONN))
     }
 
     /// `ca_create_subscription` for monitor `m`; one of a channel that
@@ -644,11 +642,7 @@ impl Network {
         let mask = (EventMask::VALUE | EventMask::ALARM).bits();
         let (monid, ty, count) = (m.monid, m.ty, m.count);
         let handler = shared.clone();
-        let callback = Box::new(move |event: CaResult<Snapshot>| {
-            if let Ok(snapshot) = event {
-                m.deliver(&handler, &snapshot)
-            }
-        });
+        let callback = Box::new(move |event| m.deliver(&handler, event));
         match self.request(chan.subscribe(type_to_ca(ty), count, mask, callback)) {
             Ok(sub) => self.monitor.keep(shared, monid, Box::new(sub)),
             Err(refusal) => return subscribe_refused(shared, monid, refusal.text()),
@@ -709,8 +703,8 @@ impl InProcess {
         let handler = shared.clone();
         let sub = self
             .chan
-            .subscribe(type_to_ca(ty), count, mask, move |snapshot| {
-                m.deliver(&handler, &snapshot)
+            .subscribe(type_to_ca(ty), count, mask, move |event| {
+                m.deliver(&handler, event)
             });
         match sub {
             Ok(sub) => self.monitor.keep(shared, monid, Box::new(sub)),
@@ -861,13 +855,13 @@ impl PvVar {
         let connected = {
             let st = self.shared.state.lock();
             if st.closed {
-                return Err(Eca::BadChid);
+                return Err(Eca::BADCHID);
             }
             st.connected
         };
         match &self.link {
-            _ if !connected => Err(Eca::Disconn),
-            Link::InProcess(l) if count > l.chan.element_count() => Err(Eca::BadCount),
+            _ if !connected => Err(Eca::DISCONN),
+            Link::InProcess(l) if count > l.chan.element_count() => Err(Eca::BADCOUNT),
             _ => Ok(()),
         }
     }
@@ -877,7 +871,7 @@ impl PvVar {
     fn accept(&self, evt: PvEventType, ty: PvType, count: u32, done: Done) -> Result<u64, Eca> {
         let mut st = self.shared.state.lock();
         if st.closed {
-            return Err(Eca::BadChid);
+            return Err(Eca::BADCHID);
         }
         let id = st.next_id;
         st.next_id += 1;
@@ -910,9 +904,9 @@ impl PvVar {
     /// callback tells it, and C's OK (`ECA_DISCONN` is a warning) hides that
     /// the value is lost.
     fn unsent_put(&self, refusal: &Refusal) -> PvStat {
-        let stat = (self.shared).refuse_for(refusal.eca(Eca::PutFail), PUT_EXPR, refusal.text());
+        let stat = (self.shared).refuse_for(refusal.eca(Eca::PUTFAIL), PUT_EXPR, refusal.text());
         match refusal {
-            Refusal::Named(Eca::Disconn) => PvStat::Disconn,
+            Refusal::Named(Eca::DISCONN) => PvStat::Disconn,
             Refusal::Named(_) => stat,
             Refusal::Failed(_) => PvStat::Error,
         }
@@ -941,7 +935,7 @@ impl PvVar {
             Link::InProcess(l) => self.shared.complete(id, l.chan.get(dbr, count).map(Some)),
             Link::Network(net) => {
                 if let Err(refusal) = net.get_callback(&self.shared, id, dbr, count) {
-                    return self.unsent(id, &refusal, Eca::GetFail, GET_CALLBACK_EXPR);
+                    return self.unsent(id, &refusal, Eca::GETFAIL, GET_CALLBACK_EXPR);
                 }
             }
         }
@@ -960,7 +954,7 @@ impl PvVar {
             // `ca_array_put` answers with ECA_PUTFAIL.
             Link::InProcess(l) => {
                 if l.chan.put(value).is_err() {
-                    return self.shared.refuse(Eca::PutFail, PUT_EXPR);
+                    return self.shared.refuse(Eca::PUTFAIL, PUT_EXPR);
                 }
             }
             Link::Network(net) => {
@@ -1000,15 +994,15 @@ impl PvVar {
                 Err(e) => {
                     drop(self.shared.state.lock().pending.remove(&id));
                     let eca = match e {
-                        CaError::Timeout => Eca::Timeout,
-                        _ => Eca::PutFail,
+                        CaError::Timeout => Eca::TIMEOUT,
+                        _ => Eca::PUTFAIL,
                     };
                     return self.shared.refuse_callback(eca, PUT_CALLBACK_EXPR);
                 }
             },
             Link::Network(net) => {
                 if let Err(refusal) = net.put_callback(&self.shared, id, value) {
-                    return self.unsent(id, &refusal, Eca::PutFail, PUT_CALLBACK_EXPR);
+                    return self.unsent(id, &refusal, Eca::PUTFAIL, PUT_CALLBACK_EXPR);
                 }
             }
         }
@@ -1028,7 +1022,7 @@ impl PvVar {
             let mut st = self.shared.state.lock();
             if st.closed {
                 drop(st);
-                return self.shared.refuse(Eca::BadChid, MONITOR_EXPR);
+                return self.shared.refuse(Eca::BADCHID, MONITOR_EXPR);
             }
             if st.monitor != 0 {
                 return PvStat::Ok;
@@ -1268,7 +1262,7 @@ mod tests {
         var.shared
             .connection_change(Some(1), &|_| ran.store(true, Ordering::SeqCst));
         var.shared.callback(
-            Some(Eca::Normal),
+            Some(Eca::NORMAL),
             |_| true,
             || ran.store(true, Ordering::SeqCst),
         );
@@ -1282,13 +1276,13 @@ mod tests {
         var.shared.state.lock().monitor = 7;
         let ran = AtomicBool::new(false);
         var.shared.callback(
-            Some(Eca::Normal),
+            Some(Eca::NORMAL),
             |st| st.monitor == 3,
             || ran.store(true, Ordering::SeqCst),
         );
         assert!(!ran.load(Ordering::SeqCst));
         var.shared.callback(
-            Some(Eca::Normal),
+            Some(Eca::NORMAL),
             |st| st.monitor == 7,
             || ran.store(true, Ordering::SeqCst),
         );
@@ -2053,7 +2047,7 @@ mod tests {
             chan.lose_circuit();
             assert_eq!(returned(vec![waits], var.clone()), [Some(PvStat::Disconn)]);
         });
-        let disconnect = Eca::Disconn.text();
+        let disconnect = Eca::DISCONN.text();
         assert_eq!(lines, [format!("sevr=minor {PUT_EXPR}: {disconnect}")]);
         assert!(chan.log.lock().is_empty());
     }
@@ -2075,12 +2069,12 @@ mod tests {
         let told = |stat, eca: Eca| (stat, Some(eca.text().to_string()));
 
         let lost = || CaError::Disconnected;
-        assert_eq!(refused(lost(), &put), told(PvStat::Disconn, Eca::Disconn));
-        assert_eq!(refused(lost(), &get), told(PvStat::Error, Eca::Disconn));
+        assert_eq!(refused(lost(), &put), told(PvStat::Disconn, Eca::DISCONN));
+        assert_eq!(refused(lost(), &get), told(PvStat::Error, Eca::DISCONN));
         let no_write = CaError::WriteFailed(ECA_NOWTACCESS);
-        assert_eq!(refused(no_write, &put), told(PvStat::Ok, Eca::NoWtAccess));
+        assert_eq!(refused(no_write, &put), told(PvStat::Ok, Eca::NOWTACCESS));
         let no_read = CaError::ServerError(ECA_NORDACCESS);
-        assert_eq!(refused(no_read, &get), told(PvStat::Error, Eca::NoRdAccess));
+        assert_eq!(refused(no_read, &get), told(PvStat::Error, Eca::NORDACCESS));
         assert!(chan.log.lock().is_empty());
     }
 
@@ -2110,6 +2104,67 @@ mod tests {
         let at = std::time::SystemTime::UNIX_EPOCH;
         monitor(Ok(Snapshot::new(EpicsValue::Double(1.0), 0, 0, at)));
         assert_eq!(*log.lock(), ["conn true", "on x", "conn false", "monitor"]);
+    }
+
+    /// `pvCaMonitorHandler` (`pv.c:76-98`) of each event libca calls back:
+    /// all but a disconnect and a destroy, which `oldSubscription::exception`
+    /// keeps to itself.
+    #[test]
+    fn a_failed_event_comes_without_a_value_and_with_its_status() {
+        use epics_base_rs::error::eca::{ECA_BADTYPE, ECA_INTERNAL};
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let chan = Scripted::new("x", &Log::default());
+        let var = over(&sys, &chan);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on = var.monitor_on(PvType::Double, 1, move |ev| {
+            assert_eq!((ev.evt, ev.count), (PvEventType::Monitor, 1));
+            let message = ev.message.unwrap().to_string();
+            tx.send((ev.value.is_some(), ev.status, ev.severity, message))
+                .unwrap();
+        });
+        assert_eq!(on, PvStat::Ok);
+        let monitor = chan.monitor.lock().clone().expect("a monitor");
+        for (status, stat, severity, message) in [
+            (
+                ECA_GETFAIL,
+                PvStat::Ok,
+                PvSevr::Minor,
+                "Channel read request failed",
+            ),
+            (
+                ECA_NORDACCESS,
+                PvStat::Ok,
+                PvSevr::Minor,
+                "Read access denied",
+            ),
+            (
+                ECA_BADTYPE,
+                PvStat::Error,
+                PvSevr::Major,
+                "The data type specified is invalid",
+            ),
+            (
+                ECA_INTERNAL,
+                PvStat::Error,
+                PvSevr::Error,
+                "Channel Access Internal Failure",
+            ),
+        ] {
+            monitor(Err(CaError::ServerError(status)));
+            let (value, got_stat, got_severity, text) = rx.try_recv().expect(message);
+            assert!(!value && text.starts_with(message), "{text}");
+            assert_eq!((got_stat, got_severity), (stat, severity), "{message}");
+            assert_eq!(var.message().as_deref(), Some(&*text));
+        }
+        monitor(Err(CaError::ServerError(ECA_DISCONN)));
+        monitor(Err(CaError::ServerError(ECA_CHANDESTROY)));
+        monitor(Err(CaError::Disconnected));
+        assert!(rx.try_recv().is_err());
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        monitor(Ok(Snapshot::new(EpicsValue::Double(1.0), 0, 0, at)));
+        let normal = "Normal successful completion".to_string();
+        assert_eq!(rx.try_recv(), Ok((true, PvStat::Ok, PvSevr::None, normal)));
     }
 
     /// The connection handler is given the element count of the connect
@@ -2264,7 +2319,7 @@ mod tests {
                 1,
                 record(&log, "late")
             ),
-            Err(Eca::BadChid)
+            Err(Eca::BADCHID)
         ));
         assert!(log.lock().is_empty());
     }

@@ -21,6 +21,7 @@ use crate::types::{NOEVFLAG, PrimType, SeqMask, nwords};
 use crate::var::{ChanCell, SeqVar, Zeroed};
 
 mod circuit;
+mod failed_event;
 
 #[derive(Clone)]
 pub(super) struct Vars {
@@ -1430,6 +1431,11 @@ fn served_db() -> &'static PvDatabase {
                     )
                     .await
                     .unwrap();
+                }
+                for name in ["rv:text", "rv:text2"] {
+                    let record =
+                        epics_base_rs::server::records::stringin::StringinRecord::new("abc");
+                    db.add_record(name, Box::new(record)).await.unwrap();
                 }
                 // A put of 1 completes only when another put sets it back to 0.
                 for name in ["rv:busy", "rv:busy2", "rv:busy3", "rv:busy4"] {

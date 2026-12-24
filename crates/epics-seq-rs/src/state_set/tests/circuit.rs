@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use epics_base_rs::runtime::log::ErrlogCapture;
 use epics_base_rs::runtime::task::{Reactor, ioc_runtime_builder};
 use epics_ca_rs::calink::install_calink_resolver;
-use epics_ca_rs::protocol::{ECA_NORMAL, ECA_PUTFAIL};
+use epics_ca_rs::protocol::{ECA_NORDACCESS, ECA_NORMAL, ECA_PUTFAIL};
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use fact_budget::FACT_BUDGET;
-use raw_ca::scripted::{Hold, Server};
+use raw_ca::scripted::{self, Hold, Server};
 
 use super::*;
 use crate::pvt::ProgInstance;
@@ -391,6 +391,64 @@ fn a_request_without_the_right_is_refused_as_denied() {
         let two = EpicsValue::DoubleArray(vec![1.0, 2.0].into());
         assert_eq!(p.put_no_block(PvType::Double, 2, two), PvStat::Ok);
         assert_eq!(p.message().as_deref(), Some("Write access denied"));
+    });
+}
+
+/// A server that denies READ answers each monitor with the denial alone: the
+/// program starts on it, the value comes with the right, and a right lost
+/// again leaves the value. Each time the right is missing one errlog line says
+/// so; a disconnect is no such event.
+#[test]
+fn a_monitor_denied_read_starts_the_program_and_gets_the_value_with_the_right() {
+    with_circuit(async |circuit| {
+        circuit.server.deny("D");
+        let table = table(VarModel::Reentrant, 0, 1);
+        let prog = program_over(table, circuit.prog.pv_sys.clone(), &circuit.prog.db);
+        let s = ss(&prog, 0);
+        s.pv_sync(W, EfId(1));
+        prog.chans[W.index()]
+            .monitored
+            .store(true, Ordering::Relaxed);
+        prog.dynamic.lock().init_dbch(W, "D".into(), true);
+        // The value and its status, and the denials logged, after `sent`.
+        let after = async |sent: &dyn Fn(&scripted::Circuit) -> Vec<Vec<u8>>| {
+            let errlog = ErrlogCapture::start();
+            {
+                let served = circuit.server.monitored("D").await;
+                served.segment(sent(&served));
+            }
+            circuit.called().await;
+            let mut lines = errlog.finish();
+            lines.retain(|line| line.contains("(pv 'D'): Read access denied\n"));
+            let flagged = s.ef_test_and_clear(EfId(1));
+            (s.var().w.get()[0], meta_of(&s, W), flagged, lines.len())
+        };
+
+        let errlog = ErrlogCapture::start();
+        assert_eq!(failed_event::started(&prog), PvStat::Ok);
+        let denial = "monitor event for variable 'w' (pv 'D'): Read access denied\n";
+        let lines = errlog.finish();
+        let told = lines.iter().filter(|line| line.ends_with(denial)).count();
+        assert_eq!(told, 1, "{lines:?}");
+        assert!(s.ef_test_and_clear(EfId(1)), "the first event's flag");
+        assert_eq!((s.var().w.get()[0], meta_of(&s, W)), (0.0, OK));
+
+        let denied = |served: &scripted::Circuit| {
+            vec![
+                served.rights("D", 2),
+                served.refused_event("D", ECA_NORDACCESS),
+            ]
+        };
+        let granted =
+            |served: &scripted::Circuit| vec![served.rights("D", 3), served.event("D", 5.0)];
+        assert_eq!(after(&denied).await, (0.0, OK, true, 0), "still denied");
+        assert_eq!(after(&granted).await, (5.0, OK, true, 0));
+        assert_eq!(after(&denied).await, (5.0, OK, true, 1), "denied again");
+        assert_eq!(after(&denied).await, (5.0, OK, true, 0), "and still");
+        assert_eq!(after(&granted).await, (5.0, OK, true, 0));
+        let lost = |served: &scripted::Circuit| vec![served.disconnect("D")];
+        assert_eq!(after(&lost).await.0, 5.0);
+        assert!(!s.pv_connected(W));
     });
 }
 

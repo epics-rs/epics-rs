@@ -114,8 +114,7 @@ pub struct EpidFastPvt {
     /// via `pPvt->pfloat64Output->read(...)` so the integral term is
     /// seeded bumplessly from the hardware's real output, not the
     /// last value the loop happened to command. When `None` (no
-    /// output-port reader wired), the bumpless edge falls back to the
-    /// last commanded `oval` — see `do_pid`.
+    /// output-port reader wired), `i` keeps its value there.
     pub output_reader: Option<Arc<Mutex<dyn FnMut() -> Option<f64> + Send>>>,
 }
 
@@ -236,18 +235,16 @@ impl EpidFastPvt {
                 //       pPvt->pfloat64OutputAsynUser, &pPvt->I);
                 // The integral term is seeded from the output port's
                 // *actual current value* (the real DAC output) so the
-                // loop turns on without a bump. When an `output_reader`
-                // is wired, read it; otherwise fall back to the last
-                // commanded `oval` (the closest available estimate).
-                i = match &self.output_reader {
-                    Some(reader) => reader
-                        .lock()
-                        .ok()
-                        .and_then(|mut r| r())
-                        .filter(|v| !v.is_nan())
-                        .unwrap_or(self.oval),
-                    None => self.oval,
-                };
+                // loop turns on without a bump. A read that fails leaves
+                // `I` alone: with feedback off `oval` is a P + I + D that
+                // was never sent, and P would be in the output twice.
+                let read = self
+                    .output_reader
+                    .as_ref()
+                    .and_then(|reader| reader.lock().ok().and_then(|mut r| r()));
+                if let Some(v) = read.filter(|v| !v.is_nan()) {
+                    i = v;
+                }
             } else if (oval > self.drvl && oval < self.drvh)
                 || (oval >= self.drvh && di < 0.0)
                 || (oval <= self.drvl && di > 0.0)
@@ -336,8 +333,7 @@ impl EpidFastDeviceSupport {
     /// C `devEpidFast.c:446-448` reads the actual current output value
     /// (`pfloat64Output->read`) on the feedback OFF->ON edge to seed
     /// the integral term. Supply a closure that returns the output
-    /// port's current value; without it the bumpless edge falls back
-    /// to the last commanded `OVAL`.
+    /// port's current value; without it `I` keeps its value there.
     pub fn set_output_reader(&self, reader: Arc<Mutex<dyn FnMut() -> Option<f64> + Send>>) {
         if let Ok(mut p) = self.pvt.lock() {
             p.output_reader = Some(reader);
@@ -361,8 +357,7 @@ impl EpidFastDeviceSupport {
     /// `sync_io` is the asyn Float64 output port handle and `reason`
     /// the parameter index (asyn `drvUser` "outputDataString" channel,
     /// devEpidFast.c:296-303). The reader calls `read_float64(reason)`
-    /// on it; a failed read yields `None`, so `do_pid` falls back to
-    /// the last commanded `OVAL` safety net.
+    /// on it; a failed read yields `None`, and `do_pid` keeps `I`.
     pub fn set_output_port(&self, sync_io: SyncIOHandle, reason: usize) {
         self.connect(
             OutputLink::Port {
@@ -386,8 +381,8 @@ impl EpidFastDeviceSupport {
     ///
     /// This bare-closure form leaves the bumpless-transfer `output_reader`
     /// untouched — wire it separately with [`set_output_reader`] or
-    /// [`set_output_port`], otherwise the OFF->ON edge falls back to the
-    /// last commanded `OVAL`. When the output is a real asyn Float64
+    /// [`set_output_port`], otherwise the OFF->ON edge leaves `I` as it
+    /// is. When the output is a real asyn Float64
     /// port, prefer [`start_callback_loop_with_port`], which installs
     /// both writer and reader from the same port handle (mirroring C
     /// `devEpidFast.c` `pPvt->pfloat64Output`).

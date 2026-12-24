@@ -1710,13 +1710,10 @@ impl Scene {
         r.put(self.prog.e, typed[0]).await;
         r.put(self.prog.put, 1.0).await;
         let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
-        for e in typed.iter().cycle() {
-            if r.f(self.prog.put) == 0.0 {
-                break;
-            }
+        let mut stream = typed.iter().cycle();
+        while r.f(self.prog.put) != 0.0 {
             assert!(task::Instant::now() < deadline, "{}", r.shown());
-            r.put(self.prog.e, *e).await;
-            // not-a-wait: the client's pace, under test.
+            r.put(self.prog.e, *stream.next().unwrap()).await;
             task::sleep(Duration::from_millis(20)).await;
         }
         r.put(self.prog.e, typed[1]).await;

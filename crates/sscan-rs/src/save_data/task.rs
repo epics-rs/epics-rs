@@ -2095,7 +2095,7 @@ impl Task {
 
     /// Take the settings `scan`'s record holds as its monitors would tell them.
     /// A link of the name it had is left: it was up, or no scan had started.
-    /// Without a name it is none, whatever status was told before.
+    /// Without a name it is none, whatever status is told or read.
     fn read_settings(&mut self, scan: usize) {
         let (c, s) = (&self.chans[scan], &self.scans[scan]);
         type Link<'a> = (
@@ -2165,8 +2165,11 @@ impl Task {
         }
         for (_, (status, name), i, msg) in links {
             if let (Some(nv), Some(pv)) = (next(), next()) {
-                let nv = nv.to_f64().unwrap_or(0.0) as i16;
                 let pv = bounded(value_string(&pv), PVNAME_STRINGSZ);
+                let nv = match pv.is_empty() {
+                    true => mda::XXNV_NOPV,
+                    false => nv.to_f64().unwrap_or(0.0) as i16,
+                };
                 if pv != *name || pv.is_empty() && nv != status {
                     told.push(msg(scan, i, nv));
                 }
@@ -5460,38 +5463,42 @@ mod tests {
     }
 
     /// A link whose name was cleared in a break is no link of the next run,
-    /// though its status told before the break is taken with the name of now.
+    /// though its status told before the break is taken with the name of now,
+    /// or is read just before the name is cleared.
     #[epics_base_rs::epics_test]
     async fn a_link_cleared_in_a_break_is_none() {
         on_task_thread(|t| {
             let served = |t: &Task, name| Some(t.ca.search(name).expect("served here"));
             let (status, name) = (served(t, "D"), served(t, "N"));
-            t.ca.put(status.as_ref(), EpicsValue::Double(mda::XXNV_NOPV.into()));
             t.ca.put(name.as_ref(), EpicsValue::String("".into()));
             let c = &mut t.chans[1];
             (c.pxnv[0], c.pxpv[0]) = (status.clone(), name.clone());
             (c.rxnv[0], c.rxpv[0]) = (status.clone(), name.clone());
             (c.dxnv[0], c.dxpv[0]) = (status.clone(), name.clone());
-            (c.txnv[0], c.txpv[0]) = (status, name);
-            c.stale = true;
-            let (scan, i, val) = (1, 0, XXNV_OK);
-            t.ahead.extend([
-                Msg::Pxnv { scan, i, val },
-                Msg::Rxnv { scan, i, val },
-                Msg::Dxnv { scan, i, val },
-                Msg::Txnv { scan, i, val },
-            ]);
-            let start = Data {
-                scan,
-                val: 0,
-                stamp: t.chans[1].run,
-                breaks: 0,
-            };
-            t.ahead.push_back(Msg::Steps(start, &[0]));
-            assert!(t.refresh(1));
-            let s = &t.scans[1];
-            let held = [s.pos[0].pxnv, s.pos[0].rxnv, s.det[0].dxnv, s.trg[0].txnv];
-            assert_eq!(held, [mda::XXNV_NOPV; 4]);
+            (c.txnv[0], c.txpv[0]) = (status.clone(), name);
+            for read in [mda::XXNV_NOPV, XXNV_OK] {
+                t.ca.put(status.as_ref(), EpicsValue::Double(read.into()));
+                t.chans[1].stale = true;
+                let (scan, i, val) = (1, 0, XXNV_OK);
+                t.ahead.extend([
+                    Msg::Pxnv { scan, i, val },
+                    Msg::Rxnv { scan, i, val },
+                    Msg::Dxnv { scan, i, val },
+                    Msg::Txnv { scan, i, val },
+                ]);
+                let start = Data {
+                    scan,
+                    val: 0,
+                    stamp: t.chans[1].run,
+                    breaks: 0,
+                };
+                t.ahead.push_back(Msg::Steps(start, &[0]));
+                assert!(t.refresh(1));
+                t.ahead.clear();
+                let s = &t.scans[1];
+                let held = [s.pos[0].pxnv, s.pos[0].rxnv, s.det[0].dxnv, s.trg[0].txnv];
+                assert_eq!(held, [mda::XXNV_NOPV; 4], "{read}");
+            }
         })
         .await;
     }

@@ -1862,6 +1862,8 @@ async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) 
         can_block: true,
         ..PortFlags::default()
     };
+    let debug = Debug::on();
+    stream_rs::error::set_stream_debug(2);
     let ioc = ioc_on(flags, &protocol, NUMBER, |port| {
         let off = RequestOp::SetAutoConnect { yes: false };
         port.submit_blocking(off, AsynUser::new(0).with_addr(0))
@@ -1874,13 +1876,11 @@ async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) 
     let port = ioc.port.clone();
     std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
     ioc.in_a_read();
-    let debug = Debug::on();
-    stream_rs::error::set_stream_debug(2);
-    const POLL: &str = "timerExpired REC: queueRequest(";
-    let queued = debug.count(POLL);
-    // one from before `debug` may be queued: the port refuses the next
+    // the port is in the write: the request it has not taken is behind it
     wait_until("a poll", || {
-        debug.count(POLL) > queued || debug.count("is already queued") > 0
+        let asked = debug.count("queueTimeout=-1 sec) = asynSuccess")
+            + debug.count("queueTimeout=-1) = asynSuccess");
+        asked > debug.count("handleRequest(REC) AsyncRead")
     });
     (ioc, go)
 }

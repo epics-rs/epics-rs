@@ -1046,6 +1046,15 @@ state moveKohzu {
 			}
 			sent = 0;
 			refused = 0;
+			if (!useSetMode) {
+				WITHIN(thetaMotDesired, thetaMotHiLim, thetaMotLoLim, "Theta will exceed soft limits");
+				if (ccMode == 0 || ccMode == 2) {
+					WITHIN(yMotDesired, yMotHiLim, yMotLoLim, "Y will exceed soft limits");
+				}
+				if (ccMode == 0 || ccMode == 3) {
+					WITHIN(zMotDesired, zMotHiLim, zMotLoLim, "Z will exceed soft limits");
+				}
+			}
 			DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas);
 			if (ccMode == 0 || ccMode == 2) {
 				DRIVE(LS_Y, yMotCmd, yMotDesired, yMotCmdMon, yMotWas);
@@ -1188,6 +1197,7 @@ state thetaMotStopped {
 			&& (LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas)
 			|| LOST(LS_Y, yMotCmd, yMotDesired, yMotWas)
 			|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))) {
+			REFUSE("A motor refused the move");
 			MOVE_REFUSED;
 		}
 		causedMove = 0;

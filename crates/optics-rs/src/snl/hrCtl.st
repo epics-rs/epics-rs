@@ -1327,6 +1327,10 @@ ss hr_Ctl
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			sent = 0;
 			refused = 0;
+			if (opMode != 0) {
+				WITHIN(phi2MotDesired, phi2MotHiLim, phi2MotLoLim, "Phi 2 will exceed soft limits");
+			}
+			WITHIN(phi1MotDesired, phi1MotHiLim, phi1MotLoLim, "Phi 1 will exceed soft limits");
 			if ((opMode == 1) || (opMode == 2)) {
 				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotCmdMon, phi2MotWas);
 			}
@@ -1428,6 +1432,7 @@ ss hr_Ctl
 			if (!refused && limitStop == NO_LIMIT
 				&& (LOST(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotWas)
 				|| LOST(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotWas))) {
+				REFUSE("A motor refused the move");
 				MOVE_REFUSED;
 			}
 			causedMove = 0;

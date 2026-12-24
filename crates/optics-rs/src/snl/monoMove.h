@@ -6,6 +6,9 @@
  * rests. C defect: kohzuCtl, kohzuCtl_soft and ml_monoCtl looked at *Dmov
  * alone, which still reads 1 until a motor in another IOC has answered.
  *
+ * A move is sent when every motor of it may go. C defect: a limit was looked at
+ * when the energy was typed, if at all, and Put drove the other motors.
+ *
  * A move that a motor refuses or never gets is reported so, and the others are
  * stopped. C defect: the status of the puts went unread, and such a move was
  * reported done like any other.
@@ -25,8 +28,17 @@
 /* The motors a move was sent to, by their low bit of LS_BITS. */
 int	sent;
 
-/* One of them did not take it; the ones after it are not sent. */
+/* One of them did not take it or may not; the ones after it are not sent. */
 int	refused;
+#define REFUSE(TEXT) \
+	refused = 1; \
+	sprintf(seqMsg1, TEXT)
+
+/* Equal limits are none, as in the motor record. */
+#define WITHIN(TARGET, HI, LO, TEXT) \
+	if (!refused && HI != LO && (TARGET > HI || TARGET < LO)) { \
+		REFUSE(TEXT); \
+	}
 
 /* A put of ours may still be under way, and a second one would be refused.
  * WAS is where the motor was sent before, by the monitor MON. */
@@ -38,7 +50,7 @@ int	refused;
 		if (pvPut(CMD, ASYNC) == pvStatOK) { \
 			sent = sent | (MOTOR); \
 		} else { \
-			refused = 1; \
+			REFUSE("A motor refused the move"); \
 		} \
 	}
 #define RECALL(MOTOR, STOP) \
@@ -53,7 +65,6 @@ int	refused;
 	((sent & (MOTOR)) && pvGet(CMD) == pvStatOK && CMD == WAS && CMD != TARGET)
 
 #define MOVE_REFUSED \
-	sprintf(seqMsg1, "A motor refused the move"); \
 	pvPut(seqMsg1); \
 	opAlert = 1; \
 	pvPut(opAlert); \

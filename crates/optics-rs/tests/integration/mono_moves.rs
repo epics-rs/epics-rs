@@ -792,18 +792,26 @@ impl Scene {
     }
 
     async fn sent(&self, r: &Rig) -> DbSubscription {
+        self.sent_to(r, 14.0).await
+    }
+
+    async fn sent_to(&self, r: &Rig, degrees: f64) -> DbSubscription {
         let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
             .await
             .unwrap();
-        self.request(r, 14.0).await;
+        self.request(r, degrees).await;
         while moving.recv_f64().await != Some(1.0) {}
         moving
     }
 
-    async fn there_when_done(&self, r: &Rig, mut moving: DbSubscription) {
+    async fn there_when_done(&self, r: &Rig, moving: DbSubscription) {
+        self.at_when_done(r, moving, 14.0).await;
+    }
+
+    async fn at_when_done(&self, r: &Rig, mut moving: DbSubscription, degrees: f64) {
         while moving.recv_f64().await != Some(0.0) {}
         let shown = r.shown();
-        assert!((self.at(r) - 14.0).abs() < 1e-3, "{shown}");
+        assert!((self.at(r) - degrees).abs() < 1e-3, "{shown}");
         for m in r.prog.motors {
             let f = |field| r.f(&format!("{m}.{field}"));
             assert_eq!(f("DMOV"), 1.0, "{shown}");
@@ -850,13 +858,15 @@ impl Scene {
 
     /// What a move that a motor did not take leaves for the operator.
     async fn refused(&self, r: &Rig) {
-        r.until("the refusal shown", |r| {
-            r.s(r.prog.msg1) == "A motor refused the move"
-        })
-        .await;
+        self.not_sent(r, "A motor refused the move").await;
+    }
+
+    async fn not_sent(&self, r: &Rig, why: &str) {
+        r.until("the refusal shown", |r| r.s(r.prog.msg1) == why)
+            .await;
         r.rests().await;
         let shown = r.shown();
-        assert_eq!(r.s(r.prog.msg1), "A motor refused the move", "{shown}");
+        assert_eq!(r.s(r.prog.msg1), why, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Set to Manual Mode", "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.mode), 0.0, "{shown}");
@@ -865,12 +875,113 @@ impl Scene {
 
     /// The energy still stands as requested, and Put moves there.
     async fn put_again(&self, r: &Rig) {
+        self.put_to(r, 14.0).await;
+    }
+
+    async fn put_to(&self, r: &Rig, degrees: f64) {
         let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
             .await
             .unwrap();
+        let waits = r.f(r.prog.moving) == 1.0;
         r.put(r.prog.put, 1.0).await;
-        while moving.recv_f64().await != Some(1.0) {}
-        self.there_when_done(r, moving).await;
+        while !waits && moving.recv_f64().await != Some(1.0) {}
+        self.at_when_done(r, moving, degrees).await;
+    }
+
+    /// A motor's limits leave its target out, and Put moves none of them.
+    async fn put_moves_none(&self, r: &Rig, why: &str) {
+        let motors = |r: &Rig| -> Vec<f64> {
+            let of = |m: &&str| ["VAL", "RBV", "VELO"].map(|f| r.f(&format!("{m}.{f}")));
+            r.prog.motors.iter().flat_map(of).collect()
+        };
+        r.idle().await;
+        let before = motors(r);
+        r.put(r.prog.put, 1.0).await;
+        self.not_sent(r, why).await;
+        assert_eq!(motors(r), before, "{}", r.shown());
+    }
+
+    /// The limit is drawn in between the new energy and Put.
+    async fn a_limit_drawn_in(self, limit: &str, at: f64, why: &str) {
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        r.ready(0.0).await;
+        self.request(&r, 14.0).await;
+        r.idle().await;
+        let (was, e) = (r.f(limit), r.f(self.prog.e));
+        r.put(limit, at).await;
+        self.put_moves_none(&r, why).await;
+        r.put(limit, was).await;
+        r.idle().await;
+        r.put(self.prog.e, e).await;
+        r.idle().await;
+        self.put_again(&r).await;
+    }
+
+    fn limits(mut self, motor: &str, lo: f64, hi: f64) -> Self {
+        let a = self.axes.iter_mut().find(|a| a.name == motor).unwrap();
+        (a.lo, a.hi) = (lo, hi);
+        self
+    }
+
+    /// Z's way to 7 degrees ends at 140.
+    async fn a_z_out_of_its_limits(self) {
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        self.request(&r, 7.0).await;
+        r.until("the limit's message", |r| {
+            r.s(r.prog.msg1) == "Z will exceed soft limits"
+        })
+        .await;
+        self.put_moves_none(&r, "Z will exceed soft limits").await;
+        r.put("M:z.HLM", 500.0).await;
+        self.put_to(&r, 7.0).await;
+    }
+
+    /// Channel cut leaves Z where it is, in or out.
+    async fn a_frozen_z_out_of_its_limits(self) {
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        r.put("M:ml_monoMode2", 1.0).await;
+        r.idle().await;
+        let z = r.f("M:z.VAL");
+        let moving = self.sent_to(&r, 7.0).await;
+        self.at_when_done(&r, moving, 7.0).await;
+        assert_eq!(r.f("M:z.VAL"), z, "{}", r.shown());
+    }
+
+    /// The angle is held to the limit both motors reach, and Put moves there.
+    async fn a_theta2_that_ends_at_8(self) {
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        let from = ["M:th.VAL", "M:th2.VAL", "M:z.VAL"].map(|m| r.f(m));
+        r.put(self.prog.theta, 7.0).await;
+        r.until("the limit's message", |r| r.f(r.prog.alert) == 1.0)
+            .await;
+        let shown = r.shown();
+        assert_eq!(r.s(r.prog.msg1), "Theta constrained to LIMIT", "{shown}");
+        r.idle().await;
+        let shown = r.shown();
+        assert_eq!(r.f(self.prog.mode), 0.0, "{shown}");
+        assert_eq!(
+            ["M:th.VAL", "M:th2.VAL", "M:z.VAL"].map(|m| r.f(m)),
+            from,
+            "{shown}"
+        );
+        self.put_to(&r, 8.0).await;
+    }
+
+    /// Equal limits are none.
+    async fn motors_without_limits(self) {
+        let r = local(self.prog, &self.axes, "").await;
+        self.auto(&r).await;
+        for limit in ["M:th2.DLLM", "M:th2.DHLM", "M:z.DLLM", "M:z.DHLM"] {
+            r.put(limit, 0.0).await;
+        }
+        r.ready(0.0).await;
+        self.request(&r, 7.0).await;
+        r.idle().await;
+        self.put_to(&r, 7.0).await;
     }
 
     /// `motor` takes no put, as a record an operator has disabled.
@@ -1037,6 +1148,18 @@ cases! {
     ml_mono_the_last_motor_refuses: ml_mono().free().a_disabled_motor("M:z");
     hr_the_first_motor_refuses: hr().free().a_disabled_motor("M:p2");
     hr_the_last_motor_refuses: hr().free().a_disabled_motor("M:p1");
+
+    kohzu_a_z_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
+    kohzu_a_y_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
+    kohzu_soft_a_z_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
+    kohzu_soft_a_y_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
+    ml_mono_a_z_limit_drawn_in: ml_mono().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
+    ml_mono_a_theta2_limit_drawn_in: ml_mono().free().a_limit_drawn_in("M:th2.HLM", 12.0, "Theta2 will exceed soft limits");
+    hr_a_limit_drawn_in: hr().free().a_limit_drawn_in("M:p2.HLM", 210_000.0, "Phi 2 will exceed soft limits");
+    ml_mono_a_z_out_of_its_limits: ml_mono().free().limits("z", -500.0, 110.0).a_z_out_of_its_limits();
+    ml_mono_a_frozen_z_out_of_its_limits: ml_mono().free().limits("z", -500.0, 110.0).a_frozen_z_out_of_its_limits();
+    ml_mono_a_theta2_that_ends_at_8: ml_mono().free().limits("th2", 8.0, 90.0).a_theta2_that_ends_at_8();
+    ml_mono_motors_without_limits: ml_mono().free().motors_without_limits();
 }
 
 #[cfg(tokio_backend)]

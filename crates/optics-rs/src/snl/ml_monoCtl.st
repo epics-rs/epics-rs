@@ -907,6 +907,12 @@ state thetaLimits {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:thetaLimits\n");
 		thetaHi = thetaMotHiLim;
 		thetaLo = thetaMotLoLim;
+		/* C defect: read theta's limits only, and drove theta where theta2
+		 * cannot follow. */
+		if (theta2MotHiLim != theta2MotLoLim) {
+			if (theta2MotHiLim < thetaHi) thetaHi = theta2MotHiLim;
+			if (theta2MotLoLim > thetaLo) thetaLo = theta2MotLoLim;
+		}
 		if (thetaHi > 89.0) {
 			thetaHi = 89.0;
 			sprintf(seqMsg2, "ThetaHiLim > 89 deg. (Using 89 deg.)");
@@ -1065,6 +1071,13 @@ state move_ml_mono {
 		}
 		sent = 0;
 		refused = 0;
+		if (!useSetMode) {
+			WITHIN(thetaMotDesired, thetaMotHiLim, thetaMotLoLim, "Theta will exceed soft limits");
+			WITHIN(theta2MotDesired, theta2MotHiLim, theta2MotLoLim, "Theta2 will exceed soft limits");
+			if (ccMode == MODE_NORMAL) {
+				WITHIN(zMotDesired, zMotHiLim, zMotLoLim, "Z will exceed soft limits");
+			}
+		}
 		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas);
 		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotCmdMon, theta2MotWas);
 		if (ccMode == MODE_NORMAL) {
@@ -1199,6 +1212,7 @@ state thetaMotStopped {
 			&& (LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas)
 			|| LOST(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotWas)
 			|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))) {
+			REFUSE("A motor refused the move");
 			MOVE_REFUSED;
 		}
 		causedMove = 0;

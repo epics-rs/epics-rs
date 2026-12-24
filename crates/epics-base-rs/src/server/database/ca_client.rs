@@ -667,16 +667,19 @@ impl NetworkQueue {
 #[derive(Default)]
 struct Deliverer {
     starting: parking_lot::Mutex<()>,
-    started: OnceLock<Started>,
-    stop: Arc<AtomicBool>,
+    /// The waker every take the thread delivers parks on: the event chain has
+    /// one `ppendsem`, so a take with any other waker would leave the thread
+    /// asleep on the next post.
+    waker: OnceLock<Waker>,
+    asked: Arc<Asked>,
 }
 
-/// The thread, and the waker every take it delivers parks on: the event
-/// chain has one `ppendsem`, so a take with any other waker would leave the
-/// thread asleep on the next post.
-struct Started {
-    thread: std::thread::Thread,
-    waker: Waker,
+/// What a [`Deliverer`]'s thread is asked for, apart from its park token: a
+/// callback that parks, as `block_on_sync` does, takes that.
+#[derive(Default)]
+struct Asked {
+    pass: AtomicBool,
+    stop: AtomicBool,
 }
 
 impl Deliverer {
@@ -689,45 +692,43 @@ impl Deliverer {
         pass: impl Fn() + Send + 'static,
     ) -> Result<(), String> {
         let _starting = self.starting.lock();
-        if self.started.get().is_some() {
+        if self.waker.get().is_some() {
             return Ok(());
         }
-        let stop = self.stop.clone();
+        let asked = self.asked.clone();
         let handle = spawn_dedicated_thread(
             name.into(),
             ThreadPriority::Custom(priority),
             stack,
             move || {
-                while !stop.load(Ordering::Acquire) {
+                loop {
+                    while !asked.pass.swap(false, Ordering::Acquire) {
+                        std::thread::park();
+                    }
+                    if asked.stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     pass();
-                    std::thread::park();
                 }
             },
         )
         .map_err(|e| format!("{name} thread could not be created: {e}"))?;
-        let thread = handle.thread().clone();
-        let waker = Waker::from(Arc::new(Unpark(thread.clone())));
-        let _ = self.started.set(Started {
-            thread: thread.clone(),
-            waker,
-        });
-        // Its first pass may have run before it had the waker to park on.
-        thread.unpark();
+        let _ = self.waker.set(Waker::from(Arc::new(Ask {
+            asked: self.asked.clone(),
+            thread: handle.thread().clone(),
+        })));
+        self.wake();
         Ok(())
     }
 
-    fn waker(&self) -> Option<&Waker> {
-        self.started.get().map(|started| &started.waker)
-    }
-
     fn wake(&self) {
-        if let Some(started) = self.started.get() {
-            started.thread.unpark();
+        if let Some(waker) = self.waker.get() {
+            waker.wake_by_ref();
         }
     }
 
     fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        self.asked.stop.store(true, Ordering::Release);
         self.wake();
     }
 }
@@ -737,11 +738,20 @@ fn own_priority() -> u32 {
     thread_by_id(current_thread_id()).map_or(ThreadPriority::Medium.value(), |t| t.epics_priority())
 }
 
-struct Unpark(std::thread::Thread);
+/// Asks a [`Deliverer`]'s thread for a pass.
+struct Ask {
+    asked: Arc<Asked>,
+    thread: std::thread::Thread,
+}
 
-impl Wake for Unpark {
+impl Wake for Ask {
     fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.asked.pass.store(true, Ordering::Release);
+        self.thread.unpark();
     }
 }
 
@@ -816,7 +826,7 @@ impl Events {
     }
 
     fn deliver(&self) {
-        let Some(waker) = self.cac_event.waker() else {
+        let Some(waker) = self.cac_event.waker.get() else {
             return;
         };
         // A thread in a run never waits for the turn: its holder may be
@@ -1884,5 +1894,32 @@ mod tests {
         let db = PvDatabase::new();
         assert!(!db.ca_link_init());
         assert!(CaClientContext::create().is_none());
+    }
+
+    /// A callback that parks takes its thread's park token, and with it no
+    /// pass and no stop the thread was asked for meanwhile.
+    #[test]
+    fn a_deliverer_hears_what_it_is_asked_while_a_callback_parks() {
+        let deliverer = Deliverer::default();
+        let (begin, begun) = mpsc::channel();
+        let asked = Arc::new(std::sync::Barrier::new(2));
+        let pass = {
+            let asked = asked.clone();
+            move || {
+                begin.send(()).unwrap();
+                asked.wait();
+                std::thread::park_timeout(Duration::ZERO);
+            }
+        };
+        let (priority, stack) = (own_priority(), StackSizeClass::Medium);
+        deliverer.start("test", priority, stack, pass).unwrap();
+        let next = || begun.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(next(), Ok(()));
+        deliverer.wake();
+        asked.wait();
+        assert_eq!(next(), Ok(()), "the wake");
+        deliverer.stop();
+        asked.wait();
+        assert_eq!(next(), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }

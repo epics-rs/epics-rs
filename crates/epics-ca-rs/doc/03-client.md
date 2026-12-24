@@ -258,7 +258,10 @@ The search engine combines several layered policies:
    penalised or blocking server so the channel can find another one.
 7. **Datagram sequence number** — outgoing VERSION header carries
    `data_type = 1` (sequenceNoIsValid) plus `cid = seq_no`, which the
-   server echoes. The echo times the round trip for the estimate above;
+   server echoes. The echo times the round trip for the estimate above
+   and tells a reply to the rung's last round (`count_reply`) from one to
+   an earlier; a server answering several datagrams at once echoes the
+   last one's number, so any number from the round's first on counts;
    resolution never depends on it, so every SEARCH response resolves,
    as libca `searchRespAction` does.
 

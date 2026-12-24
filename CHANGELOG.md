@@ -132,6 +132,7 @@ Command lines
 - CA client: requests that wait because the server reads too slowly go out in the order they were made, and a new one no longer passes them, so a start command cannot arrive before its setpoint. A request made in a callback does not wait and still passes them, as in C.
 - CA client: a program held up in the middle of a large put no longer reports the IOC as unresponsive while the put goes on.
 - CA client: a PV whose IOC was away for 8 to 16 s is back within 4 s of the IOC's return; it stayed away for up to 17 s. A name that nothing answers is searched at least every 4.1 s until 16.4 s after its loss, over a slow link too, and then as before. 10,000 names lost at once still send the most datagrams in their first second, 126.
+- CA client: when thousands of names come back at once, none waits 4 or 8 s longer because the IOC answered several search datagrams in one reply.
 - CA client: an IOC in `EPICS_CA_NAME_SERVERS` that restarts has its PVs back within seconds; they stayed away for 50 s. A lost name server is dialled again after 1, 2, 4 s, up to `EPICS_CA_CONN_TMO`, and from 1 s again once it has answered.
 - CA client: a name server that sends without end no longer grows the client without limit (up to 3.9 GB in 30 s).
 - CA client: `EPICS_CA_DISCOVERY=dnssd:<zone>` repeats a lookup that failed, with the host's DNS settings of that time. An IOC whose lookup failed, or every one if the host had no DNS server yet, was not searched until a restart.

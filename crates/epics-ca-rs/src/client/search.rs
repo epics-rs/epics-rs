@@ -1300,7 +1300,13 @@ impl SearchEngineState {
             return;
         };
         let r = &mut self.rungs[rung];
-        let Some(measured) = r.last.round_trip(of, now) else {
+        // A server answering several datagrams at once echoes the last one's
+        // number (C `cas_send_dg_msg`), which another rung may have sent since.
+        let round = SendRound {
+            seq_end: self.dgram_seq,
+            ..r.last
+        };
+        let Some(measured) = round.round_trip(of, now) else {
             return;
         };
         p.slot = Slot::EarlyResp {
@@ -4634,6 +4640,31 @@ mod tests {
             state.rtte.get()
         );
         assert!(rung_period(0, &state.rtte, state.tick) > Duration::from_millis(100));
+    }
+
+    /// A server with several datagrams to answer sends one reply numbered after
+    /// the last (C `cas_send_dg_msg`), here another rung's: each search in it
+    /// counts toward its own round, and the line behind goes out at once.
+    #[test]
+    fn a_reply_numbered_after_a_later_rungs_datagram_counts_toward_its_round() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        schedule(&mut state, 1, SearchReason::Initial, t0);
+        let sent_at = step_until(&mut state, 1, |state, _| {
+            matches!(state.pending[&1].slot, Slot::EarlyResp { rung: 7, .. })
+        });
+        state.pending.insert(2, pending_search(2));
+        state.climb_to(7, 2, sent_at);
+        schedule(&mut state, 3, SearchReason::Initial, sent_at);
+        let (seq, cids) = searches(&state.expire_due(sent_at)[0]);
+        assert_eq!(cids, [3]);
+
+        let replied_at = deadline_after(sent_at, Duration::from_millis(1));
+        for cid in [1, 3] {
+            state.take_found(cid, Answers::Datagram(seq), replied_at);
+        }
+        assert_eq!(state.next_due(), Some(replied_at));
+        assert_eq!(searches(&state.expire_due(replied_at)[0]).1, [2]);
     }
 
     /// A reply to a search of the ring times the round trip too

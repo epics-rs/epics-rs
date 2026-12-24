@@ -639,6 +639,7 @@ struct Io<'a> {
     save_status: &'a mut i16,
     status_ch: Option<&'a Chan>,
     message_ch: Option<&'a Chan>,
+    filename_ch: Option<&'a Chan>,
     extra: &'a [Arc<ExtraPv>],
 }
 
@@ -654,6 +655,12 @@ impl Env for Io<'_> {
 
     fn user_message(&mut self, msg: PvString) {
         self.ca.put(self.message_ch, EpicsValue::String(msg));
+    }
+
+    fn writing_to(&mut self, fname: &PvString) {
+        self.user_message(message("Writing to ", fname));
+        self.ca
+            .put(self.filename_ch, EpicsValue::String(fname.clone()));
     }
 
     fn extra_pvs(&self) -> &[Arc<ExtraPv>] {
@@ -892,6 +899,7 @@ impl Task {
                 save_status: &mut self.save_status,
                 status_ch: self.save_status_ch.as_ref(),
                 message_ch: self.message_ch.as_ref(),
+                filename_ch: self.filename_ch.as_ref(),
                 extra: &self.extra,
             },
         )
@@ -2476,24 +2484,11 @@ impl Task {
                 self.basename = bounded(&self.ioc_prefix, COMPONENT_STRING_SIZE);
             }
             let counter = self.scans[scan].counter;
-            let (base, dir) = (self.basename.as_bytes(), &self.server_pathname);
-            // An existing file gets '_nn' inserted.
-            let mut fname = [base, format!("{counter:04}.mda").as_bytes()].concat();
-            let mut duplicate = 0;
-            while file_status([dir, fname.as_slice()].concat()).is_ok() {
-                duplicate += 1;
-                let nn = format!("{counter:04}_{duplicate:02}.mda");
-                fname = [base, nn.as_bytes()].concat();
-            }
-            let ffname = [dir, fname.as_slice()].concat().into();
-            let fname = PvString::from(fname);
-            self.send_user_message(message("Writing to ", &fname));
-            self.ca
-                .put(self.filename_ch.as_ref(), EpicsValue::String(fname.clone()));
+            let stem = [self.basename.as_bytes(), format!("{counter:04}").as_bytes()].concat();
+            self.scans[scan].name_file(&self.server_pathname, &stem);
+            let (scans, _, mut io) = self.io();
+            io.writing_to(&scans[scan].fname);
             self.put_long(self.counter_ch.as_ref(), counter + 1);
-            let s = &mut self.scans[scan];
-            s.fname = fname;
-            s.ffname = ffname;
             self.get_extra_pvs();
         }
 
@@ -4457,9 +4452,25 @@ mod tests {
     /// `away` until step `back`: the outer start (0), the start and the end of
     /// each inner scan (1, 2; 3, 4; 5, 6), the outer end (7).
     fn scan_2d_with_an_outage(t: &mut Task, away: usize, back: usize) -> Vec<u8> {
+        let mut files = scan_2d_beside(&[], t, away, back);
+        assert_eq!(files.len(), 1, "{away}..{back}: {:?}", files.keys());
+        files.remove("t_0001.mda").unwrap()
+    }
+
+    /// The files after a [`scan_2d_with_an_outage`] in a directory that holds
+    /// those of the names `there_before`.
+    fn scan_2d_beside(
+        there_before: &[&str],
+        t: &mut Task,
+        away: usize,
+        back: usize,
+    ) -> std::collections::BTreeMap<String, Vec<u8>> {
         let dir = tempfile::tempdir().unwrap();
         let (here, there) = (dir.path().join("here"), dir.path().join("there"));
         std::fs::create_dir(&here).unwrap();
+        for name in there_before {
+            std::fs::write(here.join(name), "kept").unwrap();
+        }
         t.directory(&here);
         t.scans[0].counter = 1;
         t.scans[0].next_npts = 3;
@@ -4477,9 +4488,10 @@ mod tests {
                 _ => t.finish(1, step as f32),
             }
         }
-        let mut files = files(&here);
-        assert_eq!(files.len(), 1, "{away}..{back}: {:?}", files.keys());
-        files.remove("t_0001.mda").unwrap()
+        if back == 8 {
+            std::fs::rename(&there, &here).unwrap();
+        }
+        files(&here)
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -4769,6 +4781,41 @@ mod tests {
                 assert!((got[0], got[2]) == (first, third), "{away}..{back}");
                 assert_eq!(got[1].is_none(), away == 3);
             }
+        })
+        .await;
+    }
+
+    /// The directory is away as the scan starts, so a name in it looks free:
+    /// no file there is overwritten when the header is written after all, with
+    /// an inner scan or at the end, and the new name is told.
+    #[epics_base_rs::epics_test]
+    async fn a_header_written_late_overwrites_no_file() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            t.filename_ch = t.ca.search("N");
+            t.ca.pend(&[t.filename_ch.as_ref()], 5.0);
+            let taken = ["t_0001.mda", "t_0001_01.mda"];
+            for back in 1..=7 {
+                let alone = scan_2d_with_an_outage(t, 0, back);
+                let mut files = scan_2d_beside(&taken, t, 0, back);
+                for name in taken {
+                    let kept = files.remove(name).unwrap();
+                    assert_eq!(kept, b"kept", "back at {back}: {name}");
+                }
+                let new = files.remove("t_0001_02.mda").unwrap();
+                assert!(new == alone, "back at {back}");
+                assert!(files.is_empty(), "back at {back}: {:?}", files.keys());
+                let told =
+                    t.ca.get(t.filename_ch.as_ref().unwrap(), DBR_STRING, 1, 5.0);
+                assert_eq!(
+                    told.unwrap().value,
+                    EpicsValue::String("t_0001_02.mda".into())
+                );
+            }
+            // Away until the scan is over: given up.
+            let files = scan_2d_beside(&taken, t, 0, 8);
+            assert_eq!(files.len(), 2);
+            assert!(files.values().all(|v| v == b"kept"));
         })
         .await;
     }

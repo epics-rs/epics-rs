@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -171,6 +171,10 @@ pub struct Scan {
     pub scan_dim: i16,
     pub fname: PvString,
     pub ffname: PvString,
+    /// The `_nn` of the two names, 0 for none.
+    pub nn: u32,
+    /// The file is one this run made, and may write anew.
+    pub made: bool,
     pub header: Header,
     /// The scan this run is an inner one of; none for the outermost of a file.
     pub outer: Option<usize>,
@@ -219,6 +223,8 @@ impl Scan {
             scan_dim: 1,
             fname: PvString::new(),
             ffname: PvString::new(),
+            nn: 0,
+            made: false,
             header: Header::Unsaved,
             outer: None,
             slot: 0,
@@ -248,6 +254,30 @@ impl Scan {
             pos: Default::default(),
             det: vec![Detector::default(); SCAN_NBD],
             trg: Default::default(),
+        }
+    }
+
+    /// The file of a new run is `<stem>.mda` in `dir`, with `_nn` when that
+    /// name is taken.
+    pub(super) fn name_file(&mut self, dir: &[u8], stem: &[u8]) {
+        self.fname = [stem, b".mda"].concat().into();
+        self.ffname = [dir, self.fname.as_bytes()].concat().into();
+        while file_status(&self.ffname).is_ok() {
+            self.next_name();
+        }
+    }
+
+    fn next_name(&mut self) {
+        let ending = |nn| match nn {
+            0 => ".mda".to_string(),
+            nn => format!("_{nn:02}.mda"),
+        };
+        let (old, new) = (ending(self.nn), ending(self.nn + 1));
+        self.nn += 1;
+        for name in [&mut self.fname, &mut self.ffname] {
+            let name_of = name.as_bytes();
+            let stem = name_of.strip_suffix(old.as_bytes()).unwrap_or(name_of);
+            *name = [stem, new.as_bytes()].concat().into();
         }
     }
 }
@@ -286,6 +316,7 @@ pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
     scans[i].outer = outer;
     let s = &mut scans[i];
     s.inner_runs = 0;
+    (s.nn, s.made) = (0, false);
     s.npts = s.next_npts;
     s.pos.iter_mut().for_each(|p| p.saved = p.valid());
     s.det.iter_mut().for_each(|d| d.saved = d.dxnv == XXNV_OK);
@@ -297,8 +328,6 @@ pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
         scans[i].slot = scans[o].inner_runs;
         scans[o].inner_runs += 1;
         scans[i].scan_dim = scans[o].scan_dim - 1;
-        scans[i].fname = scans[o].fname.clone();
-        scans[i].ffname = scans[o].ffname.clone();
     } else {
         // scan_getDim and reset_old_npts
         let ranks = chain(scans, i);
@@ -393,6 +422,8 @@ pub trait Env {
     fn set_save_status(&mut self, status: i16);
     /// `sendUserMessage`.
     fn user_message(&mut self, msg: PvString);
+    /// Tell the name of a run's file: as a message and in the `[filename]` PV.
+    fn writing_to(&mut self, fname: &PvString);
     fn extra_pvs(&self) -> &[Arc<ExtraPv>];
 }
 
@@ -467,19 +498,43 @@ fn close(fd: MdaFile, who: &str, ffname: &PvString) -> bool {
     flushed.is_ok() && closed.is_ok()
 }
 
-fn open(ffname: &PvString, create: bool) -> std::io::Result<MdaFile> {
-    let ffname = path(ffname.as_bytes());
-    let file = if create {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(ffname)?
-    } else {
-        OpenOptions::new().read(true).write(true).open(ffname)?
+/// Open a file that is there.
+fn open(ffname: &PvString) -> std::io::Result<MdaFile> {
+    let mut options = OpenOptions::new();
+    let file = options.read(true).write(true).open(path(ffname.as_bytes()));
+    file.map(mda_file)
+}
+
+fn mda_file(file: File) -> MdaFile {
+    Xdr::new(BufWriter::new(file))
+}
+
+/// Open the file of `scan`'s run, empty. Its name was free when the run got
+/// it, but maybe only because the directory was away: a file there that this
+/// run did not make stays, and the run takes the next free name.
+fn make(scan: &mut Scan, env: &mut impl Env) -> std::io::Result<MdaFile> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if scan.made {
+        let mut own = options.clone();
+        match own.truncate(true).open(path(scan.ffname.as_bytes())) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            own => return own.map(mda_file),
+        }
+    }
+    options.create_new(true);
+    let told = scan.nn;
+    let new = loop {
+        match options.open(path(scan.ffname.as_bytes())) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => scan.next_name(),
+            new => break new,
+        }
     };
-    Ok(Xdr::new(BufWriter::new(file)))
+    if scan.nn != told {
+        env.writing_to(&scan.fname);
+    }
+    scan.made |= new.is_ok();
+    new.map(mda_file)
 }
 
 /// `saveExtraPV`: true when every write succeeded.
@@ -551,12 +606,20 @@ fn write_scan_rec_in_progress(
     env: &mut impl Env,
 ) -> bool {
     const WHO: &str = "writeScanRecInProgress";
+    let outer = scans[i].outer;
+    if let Some(o) = outer {
+        scans[i].fname = scans[o].fname.clone();
+        scans[i].ffname = scans[o].ffname.clone();
+    }
     debug!(
         3,
         "saveData:writeScanRecInProgress: Opening file '{}'\n", scans[i].ffname
     );
-    let outer = scans[i].outer;
-    let opened = match open(&scans[i].ffname, outer.is_none()) {
+    let file = match outer {
+        Some(_) => open(&scans[i].ffname),
+        None => make(&mut scans[i], env),
+    };
+    let opened = match file {
         Ok(fd) => match file_status(&scans[i].ffname) {
             Ok(()) => Some(fd),
             Err(e) => {
@@ -836,7 +899,7 @@ pub fn write_scan_rec_completed(
     fetch: impl FnOnce(&mut Scan) -> bool,
 ) -> bool {
     const WHO: &str = "writeScanRecCompleted";
-    let mut fd = match open(&scan.ffname, false) {
+    let mut fd = match open(&scan.ffname) {
         Ok(fd) if file_status(&scan.ffname).is_ok() => fd,
         _ => {
             epics_base_rs::stdout_println!(
@@ -1004,7 +1067,7 @@ fn write_completed_body(
 /// The file half of `proc_scan_cpt`: point `cpt` of every saved
 /// positioner (`rxcv`) and detector (`dxcv`).
 pub fn write_cpt(scan: &Scan, env: &mut impl Env) {
-    let mut fd = match open(&scan.ffname, false) {
+    let mut fd = match open(&scan.ffname) {
         Ok(fd) => fd,
         Err(_) => {
             epics_base_rs::stdout_println!(
@@ -1090,6 +1153,9 @@ mod tests {
         }
         fn user_message(&mut self, msg: PvString) {
             self.messages.push(msg);
+        }
+        fn writing_to(&mut self, fname: &PvString) {
+            self.user_message(message("Writing to ", fname));
         }
         fn extra_pvs(&self) -> &[Arc<ExtraPv>] {
             &self.extra
@@ -1413,6 +1479,127 @@ mod tests {
         assert_eq!(env.status, STATUS_ACTIVE_OK);
     }
 
+    /// A run whose directory is away as it gets its name, and back for its
+    /// `back`th try: the `taken` names keep their files, and the run has one
+    /// file, whatever fails after that. With a file in the directory's place
+    /// the error is another than "not found".
+    #[test]
+    fn a_name_that_was_free_for_want_of_its_directory_is_not_overwritten() {
+        let nn = |n: usize| match n {
+            0 => "t_0001.mda".to_string(),
+            n => format!("t_0001_{n:02}.mda"),
+        };
+        let run = || {
+            let mut scans = vec![new_scan("ioc:scan1", 4)];
+            scans[0].next_npts = 4;
+            begin(&mut scans, 0, true);
+            scans
+        };
+        let whole = tempfile::NamedTempFile::new().unwrap();
+        let mut scans = run();
+        scans[0].ffname = whole.path().to_str().unwrap().into();
+        scans[0].made = true;
+        assert!(write_headers(&mut scans, 0, false, &mut env()));
+        let whole = std::fs::read(whole.path()).unwrap();
+        for (taken, back, behind_a_file) in [
+            (0, 1, false),
+            (1, 0, false),
+            (1, 1, false),
+            (1, 1, true),
+            (1, 5, false),
+            (3, 2, false),
+            (100, 2, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (here, there) = (dir.path().join("here"), dir.path().join("there"));
+            let leaves = || {
+                std::fs::rename(&here, &there).unwrap();
+                if behind_a_file {
+                    std::fs::write(&here, "").unwrap();
+                }
+            };
+            let returns = || {
+                if behind_a_file {
+                    std::fs::remove_file(&here).unwrap();
+                }
+                std::fs::rename(&there, &here).unwrap();
+            };
+            std::fs::create_dir(&here).unwrap();
+            for n in 0..taken {
+                std::fs::write(here.join(nn(n)), "kept").unwrap();
+            }
+            let mut env = env();
+            let mut scans = run();
+            leaves();
+            let in_dir = format!("{}/", here.to_str().unwrap());
+            scans[0].name_file(in_dir.as_bytes(), b"t_0001");
+            assert_eq!(scans[0].fname, "t_0001.mda");
+
+            let mut tries = 0;
+            let mut header = |scans: &mut [Scan], env: &mut TestEnv| {
+                tries += 1;
+                write_headers(scans, 0, tries > 1, env)
+            };
+            for _ in 0..back {
+                assert!(!header(&mut scans, &mut env));
+            }
+            returns();
+            // The file is made, deleted, made again, then lost, then back with
+            // half a header.
+            let own = here.join(nn(taken));
+            for deleted in [true, false] {
+                fail_closes(1);
+                assert!(!header(&mut scans, &mut env));
+                assert!(own.exists(), "{taken} taken, back for try {back}");
+                if deleted {
+                    std::fs::remove_file(&own).unwrap();
+                }
+            }
+            leaves();
+            assert!(!header(&mut scans, &mut env));
+            returns();
+            assert!(header(&mut scans, &mut env));
+
+            let case = format!("{taken} taken, back for try {back}");
+            assert_eq!(scans[0].fname, nn(taken).as_str(), "{case}");
+            assert!(scans[0].ffname.as_bytes().ends_with(nn(taken).as_bytes()));
+            assert_eq!(std::fs::read_dir(&here).unwrap().count(), taken + 1);
+            for n in 0..taken {
+                let kept = std::fs::read(here.join(nn(n))).unwrap();
+                assert_eq!(kept, b"kept", "{case}: {}", nn(n));
+            }
+            assert!(std::fs::read(own).unwrap() == whole);
+            let told = env
+                .messages
+                .iter()
+                .filter(|m| m.as_bytes().starts_with(b"Writing to "));
+            let told: Vec<_> = told.cloned().collect();
+            let new = [message("Writing to ", &scans[0].fname)];
+            assert_eq!(told, new[..usize::from(taken > 0)], "{case}");
+        }
+    }
+
+    /// Two runs that got one name, neither file made yet, have a file each.
+    #[test]
+    fn two_runs_of_one_name_have_a_file_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = format!("{}/", dir.path().to_str().unwrap());
+        let mut env = env();
+        let mut scans = ["ioc:scan1", "ioc:scan2"].map(|name| new_scan(name, 4));
+        for i in 0..2 {
+            scans[i].next_npts = 4;
+            begin(&mut scans, i, true);
+            scans[i].name_file(in_dir.as_bytes(), b"t_0001");
+        }
+        for (i, fname) in ["t_0001.mda", "t_0001_01.mda"].into_iter().enumerate() {
+            assert!(write_headers(&mut scans, i, false, &mut env));
+            assert_eq!(scans[i].fname, fname);
+            let file = std::fs::read(dir.path().join(fname)).unwrap();
+            let name = scans[i].name.as_bytes();
+            assert!(file.windows(name.len()).any(|w| w == name), "{fname}");
+        }
+    }
+
     /// A missing file is C's "can't open": the error status and message.
     #[test]
     fn missing_file_sets_error_status() {
@@ -1421,9 +1608,9 @@ mod tests {
         let mut s = new_scan("ioc:scan1", 4);
         s.outer = Some(1);
         s.header = Header::Owed;
-        s.fname = "gone.mda".into();
-        s.ffname = dir.path().join("gone.mda").to_str().unwrap().into();
         let mut outer = new_scan("ioc:scan2", 4);
+        outer.fname = "gone.mda".into();
+        outer.ffname = dir.path().join("gone.mda").to_str().unwrap().into();
         outer.header = Header::Written;
         assert!(!write_headers(&mut [s, outer], 0, false, &mut env));
         assert_eq!(env.status, STATUS_ERROR);

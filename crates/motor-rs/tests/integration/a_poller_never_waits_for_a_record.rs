@@ -13,6 +13,7 @@ use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PollFailure};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::task::block_on_sync;
 use epics_base_rs::server::database::{PvDatabase, sync_driver_wait};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
@@ -21,18 +22,19 @@ use motor_rs::devices::{device_support_factory, devices, register_axis, register
 use motor_rs::poll_loop::{PollCommand, PollerThread};
 use motor_rs::trace::TraceUser;
 
-use crate::common::{startup_pass_ended, wait_until, wait_until_blocking};
+use crate::common::{medium_band_held, startup_pass_ended, wait_until, wait_until_blocking};
 
 /// Moved by hand: every poll finds it one step on, so every poll posts, until
-/// it is let go of.
+/// it is let go of. A move waits for the last field's lock.
 #[derive(Clone, Default)]
-struct Turning(Arc<AtomicI32>, Arc<AtomicBool>);
+struct Turning(Arc<AtomicI32>, Arc<AtomicBool>, Arc<Mutex<()>>);
 
 impl AsynMotor for Turning {
     fn poll_failure(&self) -> PollFailure {
         PollFailure::PROBLEM_AND_COMMS_ERROR
     }
     fn move_absolute(&mut self, _: &AsynUser, _: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
+        drop(self.2.lock());
         Ok(())
     }
     fn move_relative(&mut self, _: &AsynUser, _: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
@@ -257,22 +259,28 @@ async fn a_panic_in_a_motor_s_pass_ends_no_other_pass() {
     );
 }
 
-/// A poller has ended once its records had their last pass: a post that still
-/// waits for a held one is not told after it.
+/// A poller has ended once its records had their last pass: the move's end and
+/// the posts that still wait for a held one are not told after it.
 #[tokio::test]
 async fn a_poller_s_last_callbacks_run_before_it_ends() {
     let (_port, axes, poller, ends) = started("PWENDS").await;
-    let db = ioc(&["PWENDS"], |_| "}".into()).await;
+    // No retry: a move sent after the poller's end is never answered.
+    let db = ioc(&["PWENDS"], |_| r#"field(RTRY, "0") }"#.into()).await;
     let from = readback(&db, "PWENDS:m0");
     assert!(wait_until(|| readback(&db, "PWENDS:m0") > from + 5).await);
 
-    let (at, holder) = (axes[0].0.clone(), db.clone());
+    let _band = medium_band_held();
+    let (axis, holder) = (axes[0].clone(), db.clone());
     let (held, turned) = tokio::sync::oneshot::channel();
     let (release, released) = mpsc::channel::<()>();
     let hold = std::thread::spawn(move || {
+        let moving = axis.2.lock().unwrap();
+        let put = holder.put_record_field_from_ca("PWENDS:m0", "VAL", EpicsValue::Double(1000.0));
+        block_on_sync(put).unwrap().unwrap();
         let _held = holder.lock_record("PWENDS:m0");
-        let from = at.load(SeqCst);
-        let _ = held.send(wait_until_blocking(|| at.load(SeqCst) > from + 5));
+        let from = axis.0.load(SeqCst);
+        drop(moving);
+        let _ = held.send(wait_until_blocking(|| axis.0.load(SeqCst) > from + 5));
         let _ = released.recv();
     });
     assert!(turned.await.unwrap());

@@ -201,7 +201,14 @@ impl CallbackBody for Deliver {
 #[derive(Clone, Default)]
 pub(crate) struct CallbackThread(Arc<OnceLock<Weak<CallbackQueue>>>);
 
-type CallbackQueue = mpsc::Sender<Arc<CallbackCell<Deliver>>>;
+struct CallbackQueue(mpsc::Sender<Waiting>);
+
+/// A record on the queue, which it keeps open until its pass has run: that
+/// pass asks for the next.
+struct Waiting {
+    record: Arc<CallbackCell<Deliver>>,
+    _open: Arc<CallbackQueue>,
+}
 
 impl std::fmt::Debug for CallbackThread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -211,18 +218,18 @@ impl std::fmt::Debug for CallbackThread {
 
 impl CallbackThread {
     pub(crate) fn start(&self) -> std::io::Result<StartedCallbacks> {
-        let (queue, records) = mpsc::channel::<Arc<CallbackCell<Deliver>>>();
+        let (queue, records) = mpsc::channel::<Waiting>();
         let thread = spawn_dedicated_thread(
             "motorCallback".into(),
             ThreadPriority::Low,
             StackSizeClass::Medium,
             move || {
-                for record in records {
-                    let _ = contain(AssertUnwindSafe(|| record.body().run()));
+                for waiting in records {
+                    let _ = contain(AssertUnwindSafe(|| waiting.record.body().run()));
                 }
             },
         )?;
-        let queue = Arc::new(queue);
+        let queue = Arc::new(CallbackQueue(queue));
         let _ = self.0.set(Arc::downgrade(&queue));
         Ok(StartedCallbacks { queue, thread })
     }
@@ -232,7 +239,13 @@ impl CallbackThread {
         let Some(queue) = self.0.get().and_then(Weak::upgrade) else {
             return false;
         };
-        record.body().queued.swap(true, SeqCst) || queue.send(record.clone()).is_ok()
+        record.body().queued.swap(true, SeqCst)
+            || (queue.0)
+                .send(Waiting {
+                    record: record.clone(),
+                    _open: queue.clone(),
+                })
+                .is_ok()
     }
 }
 
@@ -536,7 +549,9 @@ pub(crate) fn async_callback(
 
 impl Callbacks {
     /// Of the posts that wait together the first and the last keep their
-    /// pass: C's poller waits with the one and polls the other next.
+    /// pass: C's poller waits with the one and polls the other next. A bit
+    /// that goes on and off again between the two is dropped, as C never
+    /// polled it.
     fn push(&mut self, event: Event) {
         let waiting = self.events.iter().rev();
         let posts = waiting.take_while(|e| matches!(e, Event::Status(_)));

@@ -26,6 +26,8 @@ use motor_rs::poll_loop::ToAxis;
 use motor_rs::trace::{MotorTrace, TraceUser};
 use tokio::sync::mpsc;
 
+use crate::common::medium_band_held;
+
 /// The retries a stale pass would spend: with some left it retries the
 /// move, with none it ends it.
 const RTRY: [i16; 2] = [10, 0];
@@ -249,15 +251,6 @@ fn assert_in_flight(rtry: i16, moves: &[MotorCommand], raw: f64, fields: &str) {
         fields.starts_with("DMOV=Short(0) MIP=UShort(32) RCNT=Short(0)"),
         "RTRY {rtry}: {fields}"
     );
-}
-
-/// The medium callback band, held until the sender sends or drops.
-fn medium_band_held() -> std::sync::mpsc::Sender<()> {
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    drop(spawn_background(CallbackPriority::Medium, async move {
-        let _ = held.recv();
-    }));
-    release
 }
 
 fn medium_band_drained() {

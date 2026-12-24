@@ -11,11 +11,12 @@ use epics_base_rs::runtime::task::{CallbackPriority, request_cell, test_block_on
 use fact_budget::FACT_BUDGET;
 use stream_rs::error::{set_stream_debug, set_stream_debug_file, set_stream_error};
 
+use super::a_bus_lock_has_one_owner::Debug;
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, event, input, polls};
 
 /// A report's sign that no run goes on.
-const ENDED: &str = "active command=none ";
+pub(super) const ENDED: &str = "active command=none ";
 
 /// `N` counts `REC`'s cycles, `AL` those with an INVALID alarm.
 const RECORDS: &str = r#"
@@ -27,7 +28,7 @@ record(longout, "SLOW") { field(DTYP, "asynInt32") field(OUT, "@asyn(DEV,0)X") f
 "#;
 
 /// A worker of the low band, busy from its turn on until dropped.
-struct LowBand {
+pub(super) struct LowBand {
     runs: Receiver<()>,
     _release: Sender<()>,
 }
@@ -73,7 +74,7 @@ impl LowBand {
         vec![stopped.wait()]
     }
     /// All `workers` of the band, each busy.
-    fn all(workers: usize) -> Vec<Self> {
+    pub(super) fn all(workers: usize) -> Vec<Self> {
         let queued: Vec<_> = (0..workers).map(|_| Self::queue()).collect();
         queued.into_iter().map(Self::wait).collect()
     }
@@ -161,16 +162,14 @@ fn before_the_run_of_a_new_scan() {
     });
 }
 
-/// The writes after a reload to `commands`, with a run begun after its abort
-/// that it has to abort too.
+/// The writes after a reload to `commands`, with a run begun before they are
+/// in, which it has to abort.
 async fn reload_over_a_run(commands: &str) -> Vec<Vec<u8>> {
     // an ai's set comes before the calcs' that REC is in, so a join of the
     // two waits for OTHER with REC free
     let records = format!("record(ai, \"OTHER\") {{}}{}", passive());
     let ioc = ioc("p { event(4); }", &records, true, |_| {}).await;
-    let waits = || ioc.report("REC", WAITS);
-    ioc.put("REC", "PROC", "1");
-    wait_until("the event's wait", waits);
+    let debug = Debug::on();
     let mut reload = None;
     std::thread::scope(|threads| {
         let (held, holds) = channel();
@@ -185,14 +184,16 @@ async fn reload_over_a_run(commands: &str) -> Vec<Vec<u8>> {
         holds.recv_timeout(FACT_BUDGET).unwrap();
         let protocol = format!("p {{ {commands} in \"%(OTHER.VAL)f\"; }}");
         reload = Some(ioc.reload("REC", &protocol, "REC"));
-        wait_until("the reload's abort", || ioc.get("REC.PACT") == "0");
+        wait_until("the reload", || {
+            debug.count("streamInitRecord(REC): stop running protocol") == 1
+        });
         ioc.put("REC", "PROC", "1");
-        wait_until("the event's wait", waits);
+        wait_until("the event's wait", || ioc.report("REC", WAITS));
         drop(release);
     });
     reload.unwrap().output();
     ioc.until("REC.PACT", "0").await;
-    assert_eq!(counts(&ioc), ("2".into(), "2".into()));
+    assert_eq!(counts(&ioc), ("1".into(), "1".into()));
     ioc.writes.lock().unwrap().clone()
 }
 

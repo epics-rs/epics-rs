@@ -226,7 +226,7 @@ impl Dev {
 pub(super) struct Ioc {
     /// The protocol file's, which `streamReload` reads again.
     dir: tempfile::TempDir,
-    db: Arc<PvDatabase>,
+    pub(super) db: Arc<PvDatabase>,
     pub(super) port: PortHandle,
     pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
     pub(super) reads: Arc<AtomicUsize>,

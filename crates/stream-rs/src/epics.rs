@@ -539,7 +539,9 @@ struct Shared {
     process_served: Mutex<u64>,
     process_signal: Condvar,
     /// The process callback's, one at a time: a request made while one runs
-    /// brings another callback thread.
+    /// brings another callback thread. A reload's from the stop of the old
+    /// protocol to the start of the new, for the record to stay active: a
+    /// process in between would start the old one, and be aborted.
     process_turn: Mutex<()>,
     /// The thread whose next [`Self::process`] is the process callback's.
     callback_pass: Mutex<Option<ThreadId>>,
@@ -1391,16 +1393,80 @@ impl CallbackBody for CommandCallback {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
-        let done = shared.db.get().is_some_and(|db| db.iocsh_cmd(line));
-        if let Some(lock) = shared.lock.get().and_then(Weak::upgrade) {
+        let exec = Arc::new(Exec {
+            shared,
+            run,
+            done: AtomicBool::new(false),
+        });
+        EXEC.set(Some(exec.clone()));
+        let done = (exec.shared.db.get()).is_some_and(|db| db.iocsh_cmd(line));
+        exec.done.store(done, Ordering::Release);
+        EXEC.set(None);
+    }
+}
+
+/// An `exec` whose command runs, or whose record's own reload that the
+/// command asked for: as in C, where the command makes the reload itself,
+/// `run` goes on after both, and not at all if the reload stopped it.
+struct Exec {
+    shared: Arc<Shared>,
+    run: RunId,
+    done: AtomicBool,
+}
+
+thread_local! {
+    /// The one whose command this thread runs.
+    static EXEC: RefCell<Option<Arc<Exec>>> = const { RefCell::new(None) };
+}
+
+impl Drop for Exec {
+    fn drop(&mut self) {
+        if let Some(lock) = self.shared.lock.get().and_then(Weak::upgrade) {
             lock.exec_callback(
-                run,
-                if done {
+                self.run,
+                if *self.done.get_mut() {
                     StreamIoStatus::StreamIoSuccess
                 } else {
                     StreamIoStatus::StreamIoFault
                 },
             );
+        }
+    }
+}
+
+/// Who asks for a reload.
+enum Asker {
+    /// The shell, or a sub record.
+    Other,
+    /// The `exec` of a record that is not reloaded, or of an `@init` run,
+    /// which ends first.
+    Exec,
+    /// The `exec` of a record that is.
+    Own(Arc<Exec>),
+}
+
+impl Asker {
+    /// On the thread that asks for the records `asked` matches.
+    fn here(asked: impl Fn(&str) -> bool) -> Self {
+        EXEC.with_borrow(|exec| {
+            let Some(exec) = exec else {
+                return Self::Other;
+            };
+            let init = (exec.shared.lock.get().and_then(Weak::upgrade))
+                .is_none_or(|lock| lock.lock().flags.get() & INIT_RUN != 0);
+            if init || !asked(&exec.shared.name) {
+                Self::Exec
+            } else {
+                Self::Own(exec.clone())
+            }
+        })
+    }
+
+    /// The run of `shared` that asks.
+    fn run(&self, shared: &Arc<Shared>) -> Option<RunId> {
+        match self {
+            Self::Own(exec) if Arc::ptr_eq(&exec.shared, shared) => Some(exec.run),
+            _ => None,
         }
     }
 }
@@ -1434,6 +1500,16 @@ impl StreamHooks {
     fn cycle_over(&self) {
         if self.cycle_due() {
             self.run.set(Run::Idle);
+        }
+    }
+
+    /// The cycle that is due shows it.
+    fn reload_failed(&self) {
+        if let Run::Finished { pact, status } = self.run.get()
+            && status == NO_ALARM as i64
+        {
+            let status = UDF_ALARM as i64;
+            self.run.set(Run::Finished { pact, status });
         }
     }
 
@@ -2920,15 +2996,33 @@ impl Stream {
         }
     }
 
-    /// `streamInitRecord`'s start for a record that has its stream.
-    fn stop_running_protocol(&self, held: &HeldInstance<'_>) {
+    /// `streamInitRecord`'s start for a record that has its stream. The run
+    /// that asks ends as after its last command. An I/O Intr one that another
+    /// record's `exec` stops shows no alarm, as in C on the callback thread
+    /// they share.
+    fn stop_running_protocol(&self, held: &HeldInstance<'_>, asker: &Asker) {
         // stop any running protocol
         debug!(format!(
             "streamInitRecord({}): stop running protocol\n",
             self.name()
         ));
         self.shared.slot.lend(held, || {
-            self.lock.lock().finish_protocol(ProtocolResult::Abort)
+            let core = self.lock.lock();
+            if asker.run(&self.shared) == Some(core.run_id()) {
+                core.finish_protocol(ProtocolResult::Success);
+            }
+            core.finish_protocol(ProtocolResult::Abort);
+            let run = &core.hooks.run;
+            if run.get() == Run::Aborted {
+                let status = match asker {
+                    Asker::Other => UDF_ALARM,
+                    Asker::Exec | Asker::Own(_) => NO_ALARM,
+                };
+                run.set(Run::Finished {
+                    pact: false,
+                    status: status as i64,
+                });
+            }
         });
     }
 
@@ -2936,16 +3030,15 @@ impl Stream {
     /// what the record type's `initRecord` changes in the record:
     /// `streamInitRecord` again.
     ///
-    /// C holds no record lock here, so the process callback of the protocol
-    /// it aborts runs while the record re-initializes: in practice before
-    /// `initRecord` resets the status, and the callback finishes the record
-    /// with the abort's alarm, leaving the restart to `initRecord`. Holding
-    /// the record, rs waits for that callback between the two halves: run
-    /// after `initRecord`, it would finish the record without the alarm.
-    fn reinit_record(&self, db: &AsyncDbHandle) -> Option<i64> {
+    /// C holds no record lock here. The shell's reload races the process
+    /// callback of the protocol it aborts, which in practice finishes the
+    /// record with the abort's alarm; one on the callback thread comes before
+    /// it.
+    fn reinit_record(&self, db: &AsyncDbHandle, asker: &Asker) -> Option<i64> {
         let name = self.name();
         let record_type = self.shared.record_type.get()?;
         let mut pass = self.init_pass();
+        let turn = self.shared.process_turn.lock();
         let status = db.with_init_hold(name, |hold| {
             let (args, staged) = hold.held(|held| {
                 let args = held.with(|_, common| {
@@ -2956,18 +3049,19 @@ impl Stream {
                     ));
                     args
                 });
-                self.stop_running_protocol(held);
+                self.stop_running_protocol(held, asker);
                 let staged = self.stage(held, &args, &mut pass.replaced);
+                if !matches!(staged, Ok((_, true))) {
+                    self.lock.lock().hooks.reload_failed();
+                }
                 (args, staged)
             });
-            // C races here: streamReload (StreamEpics.cc:193) runs init_record
-            // unlocked against recordProcessCallback's dbScanLock (:1052); rs
-            // fixes the order C showed in every run, callback first.
+            let installed = staged.map(|(parsed, compiled)| self.install(hold, parsed, compiled));
+            drop(turn);
             self.shared.wait_process_callbacks();
-            args.status(staged.map_or_else(
+            args.status(installed.map_or_else(
                 |status| status,
-                |(parsed, compiled)| {
-                    let started = self.install(hold, parsed, compiled);
+                |started| {
                     // the next reload is to end an @init run that has no end
                     // of its own
                     drop(pass);
@@ -3016,26 +3110,26 @@ static RELOADS: OffloadPool =
 /// lines go to the process's stdout.
 pub fn stream_reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
     if !on_callback_thread() {
-        return reload(recordname, out);
+        return reload(recordname, &Asker::Other, out);
     }
-    let recordname = recordname.map(str::to_owned);
-    queue_reload(move || reload_to_stdout(recordname.as_deref()))
+    queue_reload(recordname.map(str::to_owned), ())
 }
 
-fn queue_reload(job: impl FnOnce() + Send + 'static) -> i64 {
-    match RELOADS.spawn(job) {
+/// `done` is dropped once the reload is over, or never began.
+fn queue_reload(recordname: Option<String>, done: impl Send + 'static) -> i64 {
+    let asker = Asker::here(|name| asked(name, recordname.as_deref()));
+    match RELOADS.spawn(move || {
+        let _done = done;
+        let mut out = Vec::new();
+        reload(recordname.as_deref(), &asker, &mut out);
+        stdout_bytes(&out);
+    }) {
         Ok(()) => OK,
         Err(e) => {
             stream_error(format!("streamReload: Can't start thread: {e}\n").as_bytes());
             ERROR
         }
     }
-}
-
-fn reload_to_stdout(recordname: Option<&str>) {
-    let mut out = Vec::new();
-    reload(recordname, &mut out);
-    stdout_bytes(&out);
 }
 
 /// `streamReloadSub` under both its names (StreamEpics.cc:166-169,
@@ -3052,10 +3146,7 @@ pub(crate) fn subroutines() -> [(&'static str, ContextSubroutineFn); 2] {
     ["streamReload", "streamReloadSub"].map(|name| {
         let sub: ContextSubroutineFn = Box::new(|_, ctx| {
             if let Some(done) = ctx.pend().map(Done) {
-                queue_reload(move || {
-                    let _done = done;
-                    reload_to_stdout(None);
-                });
+                queue_reload(None, done);
             }
             Ok(OK)
         });
@@ -3063,7 +3154,12 @@ pub(crate) fn subroutines() -> [(&'static str, ContextSubroutineFn); 2] {
     })
 }
 
-fn reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
+/// Whether `streamReload(recordname)` reloads `name`.
+fn asked(name: &str, recordname: Option<&str>) -> bool {
+    recordname.is_none_or(|pattern| pattern.is_empty() || glob(name, pattern))
+}
+
+fn reload(recordname: Option<&str>, asker: &Asker, out: &mut dyn std::io::Write) -> i64 {
     let _errors = ErrorsOn::new();
     // what another reload or iocInit has read may be old by now
     protocol::free();
@@ -3073,21 +3169,19 @@ fn reload(recordname: Option<&str>, out: &mut dyn std::io::Write) -> i64 {
         "streamReload({})\n",
         recordname.unwrap_or("(null)")
     ));
-    for stream in all_streams() {
+    let mut streams = all_streams();
+    streams.retain(|stream| asked(stream.name(), recordname));
+    // the one that asks first: it may have locked the bus an `@init` needs
+    streams.sort_by_key(|stream| asker.run(&stream.shared).is_none());
+    for stream in streams {
         let name = stream.name();
-        if let Some(pattern) = recordname
-            && !pattern.is_empty()
-            && !glob(name, pattern)
-        {
-            continue;
-        }
         // This cancels any running protocol and reloads
         // the protocol file
         let status = stream
             .shared
             .db
             .get()
-            .and_then(|db| stream.reinit_record(db));
+            .and_then(|db| stream.reinit_record(db, asker));
         if matches!(status, Some(OK | DO_NOT_CONVERT)) {
             let _ = writeln!(out, "{name}: Protocol reloaded");
         } else {
@@ -3316,7 +3410,7 @@ impl DeviceSupport for StreamDevice {
                     "streamInitRecord({name}): create new Stream object\n"
                 ));
             } else {
-                stream.stop_running_protocol(held);
+                stream.stop_running_protocol(held, &Asker::Other);
             }
             let staged = stream.stage(held, &args, &mut pass.replaced);
             (args, staged)

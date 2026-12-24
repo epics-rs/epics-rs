@@ -75,9 +75,9 @@ impl PortRuntimeHandle {
     /// because a caller who asked to wait has a reason to; the process-exit
     /// path bounds its wait instead (see `stop_port_actor`).
     pub fn shutdown_and_wait(&self) {
-        stop_port_actor(&self.stop, &self.completion_rx, |rx| {
+        if let Some(rx) = stop_port_actor(&self.stop, &self.completion_rx) {
             let _ = rx.recv();
-        });
+        }
     }
 
     /// Port name.
@@ -111,9 +111,10 @@ impl StopRequest {
     }
 }
 
-/// Stop a port actor and wait for it to have dropped its driver — the one
-/// stop sequence, shared by [`PortRuntimeHandle::shutdown_and_wait`] and by the
-/// port's process-exit callback.
+/// Ask a port actor to stop, and take what says that it has dropped its driver
+/// — the one stop sequence, shared by [`PortRuntimeHandle::shutdown_and_wait`]
+/// and by the port's process-exit callback. `None` if someone else waits for
+/// this actor or has.
 ///
 /// It takes the stop request and the completion end rather than a
 /// `PortRuntimeHandle` on purpose. A `PortRuntimeHandle` carries a `PortHandle`,
@@ -122,25 +123,19 @@ impl StopRequest {
 /// Neither carries reachability: the actor stops on a `()` *sent* on the
 /// shutdown channel, never on it closing.
 ///
-/// `wait` waits for the actor thread. The exit path's does not wait without
-/// end ([`PortEnd`](crate::port_actor::PortEnd)) because the actor may be
-/// inside a driver call that answers no clock — a serial read with no timeout —
-/// and a process must be able to leave even when one of its ports will not.
+/// The exit path does not wait for that without end
+/// ([`PortEnd`](crate::port_actor::PortEnd)) because the actor may be inside a
+/// driver call that answers no clock — a serial read with no timeout — and a
+/// process must be able to leave even when one of its ports will not.
 fn stop_port_actor(
     stop: &StopRequest,
     completion_rx: &Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
-    wait: impl FnOnce(&std::sync::mpsc::Receiver<()>),
-) {
+) -> Option<std::sync::mpsc::Receiver<()>> {
     stop.send();
-    let rx = completion_rx
+    completion_rx
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let Some(rx) = rx else {
-        // Someone already waited for this actor; its driver is long dropped.
-        return;
-    };
-    wait(&rx);
+        .take()
 }
 
 /// The one way to wait for a port's connect — C `waitConnect`
@@ -422,10 +417,13 @@ pub fn create_port_runtime_boxed(
     // runs on the actor thread, so leaving without waiting would be leaving
     // before the teardown this whole path exists to reach.
     let at_exit = format!("asynPort {}", handle.port_name);
-    epics_libcom_rs::runtime::exit::at_exit(at_exit, move || {
-        stop_port_actor(&exit_stop, &exit_completion_rx, |rx| {
-            exit_end.wait(|| !matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        });
+    epics_libcom_rs::runtime::exit::at_exit_asks(at_exit, move || {
+        let ending = stop_port_actor(&exit_stop, &exit_completion_rx);
+        move || {
+            if let Some(rx) = ending {
+                exit_end.wait(|| !matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            }
+        }
     });
 
     Ok((handle, join_handle))

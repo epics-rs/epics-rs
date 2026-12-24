@@ -100,6 +100,9 @@ The rules that shape:
   `== 0`. Source parentheses and empty statements are dropped.
 - Literals. A string literal is a `&str`, or `&b"..."[..]` when it is
   not UTF-8.
+- Texts in braces. Where a brace list initializes a `string` or character
+  arrays with a foreign value, that value's Rust type tells whether it is
+  a text or one character: a [`c::CSrc`] or a number (`c::InitList`).
 - Calls. A run-time call is `seqg_env.<snake_case>(...)`, with every
   argument snc fills in written out. A foreign call passes each argument
   by C's decay rule, since snc-rs sees no prototype: an array or `&x`

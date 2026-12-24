@@ -16,6 +16,7 @@
 //! byte short of it and keeps the terminator.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long};
 use std::io;
 use std::slice;
@@ -297,12 +298,17 @@ pub fn strcpy(dst: impl CDst, src: impl CSrc) {
 
 /// What a string literal initializes: a character array or a `string`.
 pub trait InitText {
+    /// How many characters C's array has.
+    const LEN: usize;
+
     /// Every byte of `src` that fits, those after a NUL too, then zeros; a
     /// `string` keeps its terminator.
     fn init_text(src: &[u8]) -> Self;
 }
 
 impl InitText for SeqString {
+    const LEN: usize = MAX_STRING_SIZE;
+
     fn init_text(src: &[u8]) -> Self {
         let mut s = SeqString::new();
         let n = src.len().min(MAX_STRING_SIZE - 1);
@@ -312,6 +318,8 @@ impl InitText for SeqString {
 }
 
 impl<const N: usize> InitText for [u8; N] {
+    const LEN: usize = N;
+
     fn init_text(src: &[u8]) -> Self {
         let mut a = [0; N];
         let n = src.len().min(N);
@@ -321,6 +329,8 @@ impl<const N: usize> InitText for [u8; N] {
 }
 
 impl<const N: usize> InitText for [i8; N] {
+    const LEN: usize = N;
+
     fn init_text(src: &[u8]) -> Self {
         <[u8; N]>::init_text(src).map(|b| b as i8)
     }
@@ -330,6 +340,120 @@ impl<const N: usize> InitText for [i8; N] {
 pub fn init_text<T: InitText>(src: impl CSrc) -> T {
     src.with_c_buffer(T::init_text)
 }
+
+/// C's initializer list of one text or several, with a value whose C type
+/// snc-rs does not know: its Rust type tells a text from a character.
+#[derive(Default)]
+pub struct InitList {
+    items: VecDeque<Init>,
+    /// What follows the braces of each array [open](Self::open), `None` of
+    /// one without.
+    after: Vec<Option<VecDeque<Init>>>,
+}
+
+enum Init {
+    Text(Vec<u8>),
+    Char(u8),
+    Braces(InitList),
+}
+
+impl InitList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append `v`.
+    pub fn with(mut self, v: impl InitValue) -> Self {
+        v.push_to(&mut self);
+        self
+    }
+
+    /// The next array or `string`: a text, what is in its own braces, or as
+    /// many characters as it holds.
+    pub fn text<T: InitText>(&mut self) -> T {
+        let mut chars = Vec::new();
+        while chars.len() < T::LEN {
+            match self.items.pop_front() {
+                Some(Init::Char(c)) => chars.push(c),
+                Some(Init::Text(t)) if chars.is_empty() => return T::init_text(&t),
+                Some(Init::Braces(mut l)) if chars.is_empty() => return l.text(),
+                Some(Init::Braces(l)) => chars.push(l.char()),
+                Some(text) => {
+                    self.items.push_front(text);
+                    break;
+                }
+                None => break,
+            }
+        }
+        T::init_text(&chars)
+    }
+
+    /// A character's own braces, which C lets hold more than it takes.
+    fn char(mut self) -> u8 {
+        match self.items.pop_front() {
+            Some(Init::Char(c)) => c,
+            Some(Init::Braces(l)) => l.char(),
+            Some(Init::Text(_)) | None => 0,
+        }
+    }
+
+    /// Begin an array of texts, which takes what is in its own braces or,
+    /// without them, what it holds of this list.
+    pub fn open(&mut self) {
+        let after = match self.items.pop_front() {
+            Some(Init::Braces(l)) => Some(std::mem::replace(&mut self.items, l.items)),
+            Some(v) => {
+                self.items.push_front(v);
+                None
+            }
+            None => None,
+        };
+        self.after.push(after);
+    }
+
+    /// End the array [`Self::open`] began: C ignores what its braces have
+    /// left over.
+    pub fn close(&mut self) {
+        if let Some(Some(after)) = self.after.pop() {
+            self.items = after;
+        }
+    }
+}
+
+/// A value of an [`InitList`]: any [`CSrc`], a number, or the list in its
+/// braces.
+#[diagnostic::on_unimplemented(
+    message = "C initializes a character array or a `string` with a text or a number, not `{Self}`"
+)]
+pub trait InitValue {
+    #[doc(hidden)]
+    fn push_to(self, list: &mut InitList);
+}
+
+impl<T: CSrc> InitValue for T {
+    fn push_to(self, list: &mut InitList) {
+        list.items
+            .push_back(Init::Text(self.with_c_buffer(<[u8]>::to_vec)));
+    }
+}
+
+impl InitValue for InitList {
+    fn push_to(self, list: &mut InitList) {
+        list.items.push_back(Init::Braces(self));
+    }
+}
+
+macro_rules! init_char {
+    ($($t:ty)*) => {$(
+        impl InitValue for $t {
+            fn push_to(self, list: &mut InitList) {
+                list.items.push_back(Init::Char(self as i64 as u8));
+            }
+        }
+    )*};
+}
+
+init_char!(i8 u8 i16 u16 i32 u32 i64 u64 isize usize f32 f64 bool char);
 
 /// `strncpy`: at most `n` bytes, NUL-padded to `n`, unterminated when
 /// `src` has `n` or more.
@@ -789,6 +913,21 @@ mod tests {
         let long = [b'x'; MAX_STRING_SIZE + 1];
         let s: SeqString = init_text(std::str::from_utf8(&long).unwrap());
         assert_eq!(s.as_buffer()[MAX_STRING_SIZE - 2..], *b"x\0");
+    }
+
+    #[test]
+    fn init_list_gives_a_row_a_text_or_its_characters() {
+        let mut l = InitList::new().with(b'a').with(98).with('c').with("de");
+        assert_eq!(l.text::<[u8; 2]>(), *b"ab");
+        assert_eq!(l.text::<[i8; 2]>(), [b'c' as i8, 0]);
+        assert_eq!(l.text::<[u8; 2]>(), *b"de");
+        assert_eq!(l.text::<[u8; 2]>(), [0; 2]);
+        let mut l = InitList::new().with("abc").with(b'd');
+        assert_eq!(l.text::<[u8; 2]>(), *b"ab");
+        assert_eq!(l.text::<SeqString>().as_buffer()[..2], *b"d\0");
+        let mut l = (0..=MAX_STRING_SIZE).fold(InitList::new(), |l, _| l.with(b'x'));
+        assert_eq!(l.text::<SeqString>().as_bytes().len(), MAX_STRING_SIZE - 1);
+        assert_eq!(l.text::<[u8; 2]>(), *b"x\0");
     }
 
     #[test]

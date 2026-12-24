@@ -125,6 +125,23 @@ program!(hidden_names, "hiddenNames",
         2 * n
     }
 );
+program!(init_foreign, "initForeign",
+    r#"#define ONE "one""# => {},
+    r#"#define FOUR "four""# => {},
+    r#"#define LONG "0123456789012345678901234567890123456789""# => {},
+    r#"#define CH_A 'A'"# => {},
+    r#"#define CH_B 'B'"# => {},
+    r#"#define name(i) "name" #i"# => {};
+    use epics_seq_rs::c::strcmp;
+    const ONE: &str = "one";
+    const FOUR: &str = "four";
+    const LONG: &str = "0123456789012345678901234567890123456789";
+    const CH_A: i32 = b'A' as i32;
+    const CH_B: i32 = b'B' as i32;
+    fn name(i: i32) -> &'static str {
+        ["name0", "name1"][i as usize]
+    }
+);
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
 program!(null_name, "nullName");
 program!(own_answer, "ownAnswer");

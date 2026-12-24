@@ -421,6 +421,12 @@ own!(
     "hiddenNames",
     30
 );
+own!(
+    own_init_foreign,
+    init_foreign::initForeignTest,
+    "initForeign",
+    30
+);
 own!(own_init_text, init_text::initTextTest, "initText", 30);
 own!(own_null_name, null_name::nullNameTest, "nullName", 30);
 own!(own_rust_names, rust_names::r#fn, "rustNames", 30);

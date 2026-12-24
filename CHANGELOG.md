@@ -286,6 +286,8 @@ Command lines
 - Database: an array of texts written by a link or through QSRV to a menu or `DTYP` field selects the choice its first text names; it was refused, or taken for a state of the bo or mbbo. Texts beyond the end of an array field no longer refuse the put.
 - Database: an empty array put to a `$` name does what it does to the field: an aSub or waveform array of STRING becomes empty, and a plain string such as `DESC$` keeps its text and raises LINK/INVALID.
 - Database: a monitor with `{"sync":{"first":"red"}}` opened while the state is set gets its first update, as in C.
+- Database: a put-callback, of a client, a link or a program, is answered behind the I/O Intr passes that its write queued, as in C, so a read after the answer has their values; it could return the ones from before the put. A callback that holds up the queue of `PRIO` Low now holds up these answers, as in C.
+- CA and PVA servers: the answers to one client's put-callbacks to records leave in the order the puts ended; a later one could pass an earlier one.
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.

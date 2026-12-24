@@ -364,10 +364,11 @@ impl EndWait {
     }
 
     /// Whether `done` came true; if not, what was waited for has been named.
-    pub fn wait(mut self, mut done: impl FnMut() -> bool) -> bool {
+    /// `done` may name it anew at each look.
+    pub fn wait(mut self, mut done: impl FnMut(&mut Arc<str>) -> bool) -> bool {
         let mut pause = Duration::from_micros(20);
         loop {
-            if done() {
+            if done(&mut self.what) {
                 return true;
             }
             let Some(rest) = self.rest() else {
@@ -777,11 +778,11 @@ mod tests {
         }
         begin();
         let asked = Instant::now();
-        assert!(!EndWait::new("a first call").wait(|| false));
+        assert!(!EndWait::new("a first call").wait(|_| false));
         assert!(asked.elapsed() >= CALL_LIMIT);
 
         let asked = Instant::now();
-        assert!(!EndWait::new("a second call").wait(|| false));
+        assert!(!EndWait::new("a second call").wait(|_| false));
         assert!((LEAST..CALL_LIMIT).contains(&asked.elapsed()));
 
         let asked = Instant::now();
@@ -794,7 +795,7 @@ mod tests {
 
         let returns_at = deadline_after(Instant::now(), 3 * LEAST);
         let own = EndWait::new("a call begun since").own_limit(true);
-        assert!(own.wait(|| Instant::now() >= returns_at));
+        assert!(own.wait(|_| Instant::now() >= returns_at));
     }
 
     /// Closing by the time this returns; true once closed.
@@ -821,7 +822,7 @@ mod tests {
         begin();
         let closer = Closer::new("a file");
         let closed = closes_past_the_limit(&closer);
-        assert!(closer.end_wait().wait(|| closed.load(Ordering::Relaxed)));
+        assert!(closer.end_wait().wait(|_| closed.load(Ordering::Relaxed)));
     }
 
     /// Neither the runtime's stuck call nor the end of `main` cuts it.

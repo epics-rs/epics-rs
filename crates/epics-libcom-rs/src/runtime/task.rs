@@ -4248,7 +4248,7 @@ pub fn join_unless_current<T>(
 
 fn join_by_the_end<T>(thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
     let what = format!("thread '{}'", thread.thread().name().unwrap_or("?"));
-    let ended = EndWait::new(what).wait(|| thread.is_finished());
+    let ended = EndWait::new(what).wait(|_| thread.is_finished());
     ended.then(|| thread.join())
 }
 

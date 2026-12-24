@@ -1483,7 +1483,7 @@ impl CallbackPool {
                 continue;
             }
             let what = format!("the callbacks of '{}'", prio.name_prefix());
-            EndWait::new(what).wait(|| pq.seal());
+            EndWait::new(what).wait(|_| pq.seal());
         }
         self.state.store(pool_state::STOPPED, Ordering::Release);
     }

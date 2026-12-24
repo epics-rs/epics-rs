@@ -2942,6 +2942,10 @@ pub struct RecordCell {
     /// once per channel (`typeutils.cpp:79-88`); settled with
     /// [`Self::form_string`].
     nsec_mask: std::sync::atomic::AtomicU64,
+    /// Whether C `doCloseLinks` has something to close here, by whether the
+    /// build is isolated: it reads that with no lock (`iocInit.c:679-691`).
+    /// Written by [`Self::settle_closes`].
+    closes: [AtomicBool; 2],
 }
 
 const _: () = assert!(std::mem::offset_of!(RecordCell, data) == 0);
@@ -3697,12 +3701,29 @@ impl RecordCell {
     }
 
     /// Whether this thread is inside the record: it holds the record's set
-    /// and has the record borrowed, or lent to a dset call with its device
-    /// out. A driver callback for it cannot run until it is let go.
+    /// and has the record [`Self::in_use`]. A driver callback for it cannot
+    /// run until it is let go.
     pub(crate) fn busy_on_this_thread(&self) -> bool {
+        self.lock_record.held_by_this_thread() && self.in_use()
+    }
+
+    /// Whether the record is borrowed, or lent to a dset call with its device
+    /// out. Of another thread's record a hint: it can end at once.
+    pub(crate) fn in_use(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.lock_record.held_by_this_thread()
-            && (self.borrow.load(Ordering::Relaxed) != 0 || self.lent.load(Ordering::Relaxed) != 0)
+        self.borrow.load(Ordering::Relaxed) != 0 || self.lent.load(Ordering::Relaxed) != 0
+    }
+
+    pub(crate) fn closes(&self, isolated: bool) -> bool {
+        self.closes[usize::from(isolated)].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Settle [`Self::closes`] under the record's hold.
+    pub(crate) fn settle_closes(&self, closes: impl Fn(bool) -> bool) {
+        for isolated in [false, true] {
+            self.closes[usize::from(isolated)]
+                .store(closes(isolated), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// A dset call holds the record lent, its device out; paired with
@@ -3823,6 +3844,7 @@ impl RecordCell {
                 &instance,
             )),
             nsec_mask: std::sync::atomic::AtomicU64::new(instance.qtime_nsec_mask()),
+            closes: Default::default(),
             data: LockSetGuarded(std::cell::UnsafeCell::new(instance)),
         }
     }
@@ -4338,12 +4360,11 @@ impl RecordCell {
         }
     }
 
-    /// [`Self::write`] for a sweep over every record, which may run inside
-    /// a frame of one: `None` when this thread already borrows the record.
-    /// Holding the set proves no other thread does.
+    /// [`Self::write`] without waiting: `None` while another thread holds the
+    /// record's lock set, or while this thread borrows the record.
     pub(crate) fn try_write(&self) -> Option<RecordMut<'_>> {
         use std::sync::atomic::Ordering;
-        let set = self.lock_record.acquire();
+        let set = self.lock_record.try_acquire()?;
         if self.borrow.load(Ordering::Relaxed) != 0 {
             return None;
         }
@@ -10024,8 +10045,8 @@ impl RecordInstance {
     /// a `dsxt` leaves its scan list and its `del_record` runs, whose status C
     /// ignores here. True when it ran, so the caller takes PACT as C does.
     pub(crate) fn close_device(&mut self) -> bool {
-        use crate::server::device_support::{BoundDsxt, IoIntrCmd};
-        if self.common.dtyp.bound_dsxt() != BoundDsxt::Has {
+        use crate::server::device_support::IoIntrCmd;
+        if !self.closes_device() {
             return false;
         }
         // `scanDelete` (`dbScan.c:240-262`). Only an I/O Intr list's leave
@@ -11262,10 +11283,21 @@ impl RecordInstance {
         claimed
     }
 
+    /// Whether a dsxt with a `del_record` is bound, which C `doCloseLinks`
+    /// runs.
+    pub(crate) fn closes_device(&self) -> bool {
+        self.common.dtyp.bound_dsxt() == crate::server::device_support::BoundDsxt::Has
+    }
+
     /// Whether [`Self::claim_link_opens`] has been claimed and the links not
     /// closed since: a link a put sets is opened by the put.
     pub(crate) fn links_opened(&self) -> bool {
         self.link_phase == LinkPhase::Opened
+    }
+
+    /// This record's cell, once it has one.
+    pub(crate) fn cell(&self) -> Option<Arc<RecordCell>> {
+        self.cold.cell.upgrade()
     }
 
     /// Whether C `doCloseLinks` has closed this record's links.
@@ -13528,6 +13560,7 @@ mod record_cell_layout_tests {
             form_string,
             off_list_facts,
             nsec_mask,
+            closes,
         });
         packed_in_order(cell);
 

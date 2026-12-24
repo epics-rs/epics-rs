@@ -120,7 +120,7 @@ impl SaveTask {
     /// its own, so this may hold up the only one of a runtime.
     fn stop_blocking(&self) {
         let wait = self.leave();
-        run_blocking(|| wait.wait(|| self.over.has_changed().is_err()));
+        run_blocking(|| wait.wait(|_| self.over.has_changed().is_err()));
     }
 }
 

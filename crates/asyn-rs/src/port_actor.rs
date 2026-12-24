@@ -299,10 +299,10 @@ pub(crate) struct PortEnd {
 impl PortEnd {
     /// Wait for the driver to be `gone`. Only a call that has run since the
     /// way out began shares its time with the others that have.
-    pub(crate) fn wait(&self, gone: impl FnMut() -> bool) {
+    pub(crate) fn wait(&self, mut gone: impl FnMut() -> bool) {
         let early =
             self.sync_lock.is_held() && self.sync_lock.0.early.load(AtomicOrdering::Relaxed);
-        self.closer.end_wait().own_limit(!early).wait(gone);
+        self.closer.end_wait().own_limit(!early).wait(|_| gone());
     }
 }
 

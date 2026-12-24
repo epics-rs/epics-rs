@@ -108,6 +108,7 @@ mod a_server_init_failure_stops_ioc_init;
 mod a_skipped_ioc_init_never_reaches_the_protocol_runner;
 mod a_source_is_active_to_its_targets;
 mod a_string_put_to_a_local_enum_link_selects_the_state;
+mod a_stuck_call_does_not_hold_the_exit;
 mod a_subscription_takes_its_name_filters;
 mod a_swait_delay_ends_with_its_output_alone;
 mod a_syntax_error_is_located_by_its_token;

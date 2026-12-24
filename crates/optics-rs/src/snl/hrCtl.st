@@ -636,20 +636,18 @@ double  theta2LoMot;
 
 /* LIMITS, and what they draw in. An energy drawn in takes along the angle it is
  * made of, and crystal 2 if it was tuned to crystal 1; a detuned one stays where
- * it is shown. A request that waits computes its own. */
-short	drawnIn;
+ * it is shown. The motors' angles are made anew also when nothing is drawn in,
+ * for a new mode or geometry; in Set they would become new offsets. A request
+ * that waits computes its own. */
+short	drawnIn;	/* the energy */
 short	tuned;
 #define DRAW_IN	\
 	LIMITS; \
-	drawnIn = 0; \
-	if (OUTSIDE(theta1, theta1Lo, theta1Hi) || OUTSIDE(theta2, theta2Lo, theta2Hi)) { \
-		drawnIn = ASKED_THETA; \
-	} \
-	if (OUTSIDE(lambda, lambdaLo, lambdaHi)) drawnIn = ASKED_LAMBDA; \
+	drawnIn = OUTSIDE(lambda, lambdaLo, lambdaHi); \
 	tuned = (fabs(D1*sin(theta1*D2R) - D2*sin(theta2*D2R)) <= 1e-9*D1); \
 	REQUESTS; \
-	if (drawnIn && (!asked || asked == ASKED_WORLD)) { \
-		if (drawnIn == ASKED_LAMBDA) { \
+	if (!useSetMode && (!asked || asked == ASKED_WORLD)) { \
+		if (drawnIn) { \
 			if (opMode != 2) theta1 = asin(lambda/D1) * R2D; \
 			if (opMode == 2 || (opMode == 1 && tuned)) theta2 = asin(lambda/D2) * R2D; \
 			theta1 = CLAMPED(theta1, theta1Lo, theta1Hi); \

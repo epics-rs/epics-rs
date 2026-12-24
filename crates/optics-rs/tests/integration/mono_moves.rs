@@ -562,6 +562,13 @@ impl Stops {
 }
 
 impl Rig {
+    /// The energy and the angles shown.
+    fn setpoints(&self) -> Vec<f64> {
+        let two = std::ptr::eq(self.prog, &HR).then_some("M:HR1_Theta2AO");
+        let one = [self.prog.e, self.prog.theta];
+        one.into_iter().chain(two).map(|pv| self.f(pv)).collect()
+    }
+
     /// Every motor and the program are at rest.
     async fn rests(&self) {
         self.until("all at rest", |r| {
@@ -1150,19 +1157,18 @@ impl Scene {
     /// one is shown, no motor moves, and Put drives what is shown.
     async fn drawn_in(&self, r: &Rig, by: &[(&str, f64)]) {
         r.idle().await;
-        let setpoints = |r: &Rig| -> Vec<f64> {
-            let two = std::ptr::eq(r.prog, &HR).then_some("M:HR1_Theta2AO");
-            let one = [r.prog.e, r.prog.theta];
-            one.into_iter().chain(two).map(|pv| r.f(pv)).collect()
-        };
-        let (typed, before) = (setpoints(r), r.of_motors("VAL"));
+        let (typed, before) = (r.setpoints(), r.of_motors("VAL"));
         for &(pv, to) in by {
             r.put(pv, to).await;
             r.idle().await;
         }
-        let shown = setpoints(r);
-        assert_ne!(shown, typed, "{}", r.shown());
+        assert_ne!(r.setpoints(), typed, "{}", r.shown());
         assert_eq!(r.of_motors("VAL"), before, "{}", r.shown());
+        self.put_drives_what_is_shown(r).await;
+    }
+
+    async fn put_drives_what_is_shown(&self, r: &Rig) {
+        let shown = r.setpoints();
         let alert = r.f(r.prog.alert);
         let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
             .await
@@ -1171,11 +1177,13 @@ impl Scene {
         r.put(r.prog.put, 1.0).await;
         while !waits && moving.recv_f64().await != Some(1.0) {}
         while moving.recv_f64().await != Some(0.0) {}
-        assert_eq!(setpoints(r), shown, "{}", r.shown());
+        assert_eq!(r.setpoints(), shown, "{}", r.shown());
         assert_eq!(r.f(r.prog.alert), alert, "{}", r.shown());
         let mut at = vec![r.f(r.prog.e_rdbk)];
         if std::ptr::eq(r.prog, &HR) {
-            at.extend(self.crystals_at(r));
+            // The energy alone tells where a rocked crystal 2 belongs.
+            let told = [1, 2, 0][r.f("M:HR1_Mode2MO") as usize];
+            at.extend(&self.crystals_at(r)[..told]);
         }
         for (at, shown) in at.iter().zip(&shown) {
             assert!((at / shown - 1.0).abs() < 1e-4, "{at}: {}", r.shown());
@@ -2019,6 +2027,56 @@ impl Scene {
         }
     }
 
+    /// Crystal 1 alone was sent on to 12 degrees, on which crystal 2 rides.
+    async fn crystal_1_ahead(&self) -> Rig {
+        let r = self.typed_at_11("M:HR1_Mode2MO", 0.0).await;
+        r.idle().await;
+        self.request(&r, 12.0).await;
+        r.idle().await;
+        self.put_drives_what_is_shown(&r).await;
+        r.rests().await;
+        r
+    }
+
+    /// `by` moves nothing by itself, and Put drives both crystals to what is
+    /// shown.
+    async fn both_as_shown_after(&self, r: &Rig, by: &[(&str, f64)]) {
+        let before = r.of_motors("VAL");
+        for &(pv, to) in by {
+            r.put(pv, to).await;
+            r.idle().await;
+        }
+        self.stays(r).await;
+        assert_eq!(r.of_motors("VAL"), before, "{}", r.shown());
+        self.put_drives_what_is_shown(r).await;
+    }
+
+    async fn a_crystal_mode_with_both_again(self, mode: f64) {
+        let r = self.crystal_1_ahead().await;
+        self.both_as_shown_after(&r, &[("M:HR1_Mode2MO", mode)])
+            .await;
+        assert!((r.f("M:HR1_Theta2AO") - 11.0).abs() < 1e-6, "{}", r.shown());
+    }
+
+    async fn a_new_geometry_with_nothing_drawn_in(self) {
+        let r = self.typed_at_11("M:HR1_ModeBO", 0.0).await;
+        self.both_as_shown_after(&r, &[("M:HR1_GeomMO", 1.0)]).await;
+        self.both_as_shown_after(&r, &[("M:HR1_GeomMO", 0.0)]).await;
+    }
+
+    /// No angle was typed, so no offset changes but by the motors' steps.
+    async fn a_crystal_mode_in_set_mode(self) {
+        let r = self.crystal_1_ahead().await;
+        let offsets = |r: &Rig| ["M:HR1_phi1OffAO", "M:HR1_phi2OffAO"].map(|pv| r.f(pv));
+        let before = offsets(&r);
+        let set = |on| ("M:HR1_UseSetBO", on);
+        self.both_as_shown_after(&r, &[set(1.0), ("M:HR1_Mode2MO", 1.0), set(0.0)])
+            .await;
+        for (b, n) in before.into_iter().zip(offsets(&r)) {
+            assert!((b - n).abs() < 1e-3, "{b} {n}: {}", r.shown());
+        }
+    }
+
     /// The energies shown as reachable begin at `e`.
     async fn e_from(&self, r: &Rig, e: f64) {
         r.until(&format!("energies from {e} on"), |r| {
@@ -2291,6 +2349,10 @@ cases! {
     hr_a_pair_drawn_in_stays_tuned: hr().free().a_pair_drawn_in_stays_tuned();
     hr_a_new_geometry_draws_in: hr().free().a_new_geometry_draws_in();
     hr_a_new_crystal_mode_draws_in: hr().free().a_new_crystal_mode_draws_in();
+    hr_theta_1_and_2_after_theta_1_only: hr().free().a_crystal_mode_with_both_again(1.0);
+    hr_rock_theta_2_after_theta_1_only: hr().free().a_crystal_mode_with_both_again(2.0);
+    hr_theta_1_and_2_after_theta_1_only_in_set_mode: hr().free().a_crystal_mode_in_set_mode();
+    hr_a_new_geometry_with_nothing_drawn_in: hr().free().a_new_geometry_with_nothing_drawn_in();
 
     kohzu_a_z_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
     kohzu_a_y_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");

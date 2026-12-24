@@ -23,6 +23,7 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
+use epics_libcom_rs::runtime::time::deadline_from_now;
 use epics_seq_rs::{ProgramVars, SeqProgram, SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 
@@ -191,22 +192,22 @@ pub async fn put_hsc(rig: &Rig, pv: &str, value: &str) {
     put(&rig.db, &format!("T:hsc1:{pv}"), value).await;
 }
 
-/// Poll `probe` for up to ten seconds: the program runs on its own threads,
-/// so every check is of a value arriving.
+/// Poll `probe`: the program runs on its own threads, so every check is of a
+/// value arriving.
 pub async fn eventually(mut probe: impl FnMut() -> bool) -> bool {
-    for _ in 0..1000 {
-        if probe() {
-            return true;
+    let deadline = deadline_from_now(FACT_BUDGET);
+    while !probe() {
+        if Instant::now() >= deadline {
+            return false;
         }
-        task::sleep(Duration::from_millis(10)).await;
+        task::sleep(Duration::from_millis(1)).await;
     }
-    false
+    true
 }
 
-/// Wait until `new_H_RB` (`new_V_RB`) has loaded the axis's targets from
-/// init's readbacks. It loads the `gap` (width, height) last, in xia_slit
-/// only once the reply FIFO is empty, so the axis's blades must not both be
-/// at the origin.
+/// Wait until the axis's targets are loaded from init's readbacks, the
+/// `gap` (width, height) last. The axis's blades must not both be at the
+/// origin.
 pub async fn loaded(rig: &Rig, gap: &str) {
     let rb = format!("{gap}RB");
     let pair = || (v(rig, gap), v(rig, &rb));

@@ -56,8 +56,7 @@ async fn seen_n(rig: &Rig, n: usize) {
 }
 
 /// Wait for init to send its last command and to load H's targets, then give
-/// a command that should not follow the time to show. The program drops a
-/// target that is put in the 0.04 s after the load, as C does.
+/// a command that should not follow the time to show.
 async fn booted(rig: &Rig) {
     seen_n(rig, BOOT_SEEN.len()).await;
     loaded(rig, "width").await;
@@ -520,26 +519,46 @@ async fn a_busy_reply_with_a_trailing_word_sets_the_axis_busy() {
     locate_reply("%H-1 P BUSY; 7", 1.0, 2.0, 1.0).await;
 }
 
-/// An origin reply that does not scan counts as an error in init, so none
-/// of the H limits are written and they keep the template's values. The
-/// program keeps its default origin of 400, so the blades read
-/// (1200 - 400) / 400 and (1600 - 400) / 400.
+/// An axis whose origin does not scan keeps the template's limits. It shows
+/// no position and does not move, and leaves the other axis its moves. A
+/// locate reads the origin again.
 #[epics_base_rs::epics_test]
-async fn an_origin_reply_that_does_not_scan_keeps_the_template_limits() {
-    if rig::rerun() {
+async fn an_axis_without_its_origin_waits_for_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let rig = boot(|hsc| hsc.reply_to("!H-1 R 2", "%H-1 OK")).await;
-    assert_eq!(rig.hsc.seen(), BOOT_SEEN);
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to("!H-1 R 2", "%H-1 OK");
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    said(&rig, "origin or limits not read").await;
     for (pv, c) in [
         ("l.LOPR", -1.0),
         ("l.HOPR", 10.0),
         ("width.HOPR", 20.0),
         ("t.HOPR", 10.0),
+        ("error", 18.0),
+        ("lRB", 0.0),
+        ("rRB", 0.0),
     ] {
         assert_eq!(v(&rig, pv), c, "{pv}");
     }
-    h_axis(&rig, 2.0, 3.0).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "3").await;
+    said(&rig, "H origin or limits not read").await;
+    settled(&rig, &[("l", 0.0), ("hBusy", 0.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "t", "1").await;
+    settled(&rig, &[("tRB", 1.0), ("t", 1.0), ("vBusy", 0.0)]).await;
+    rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
+    put_hsc(&rig, "locate", "1").await;
+    h_axis(&rig, 1.0, 2.0).await;
+    settled(&rig, &[("l.LOPR", -2.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "l", "3").await;
+    h_axis(&rig, 3.0, 2.0).await;
+    assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
 }
 
 #[epics_base_rs::epics_test]
@@ -645,8 +664,7 @@ async fn locate_at(rig: &Rig, l: f64, r: f64) {
 }
 
 /// A locate's readbacks and targets are its own reading, though the
-/// previous locate's lRB echo lands inside it (C defect,
-/// xiahsc.st:795-799).
+/// previous locate's lRB echo lands inside it (C defect).
 #[epics_base_rs::epics_test]
 async fn a_late_readback_echo_leaves_the_locate_at_its_reading() {
     if rig::rerun() {
@@ -668,7 +686,7 @@ async fn a_late_readback_echo_leaves_the_locate_at_its_reading() {
 
 /// A client's lRB put landing inside a locate is dropped: the targets and
 /// the gap and center readbacks are the locate's reading, where C took the
-/// put (C defect, xiahsc.st:795-799). lRB keeps the put until the next
+/// put (C defect). lRB keeps the put until the next
 /// locate, as in C.
 #[epics_base_rs::epics_test]
 async fn a_readback_put_inside_a_locate_is_dropped() {
@@ -713,4 +731,30 @@ async fn a_readback_put_between_locates_is_put_back() {
     assert!(eventually(|| v(&rig, "lRB") == 1.0).await);
     quiet().await;
     h_axis(&rig, 1.0, 2.0).await;
+}
+
+/// The moves and kills sent after the first `from` commands.
+fn orders(rig: &Rig, from: usize) -> Vec<String> {
+    let seen = rig.hsc.seen();
+    let of_a_move = |c: &&String| c.contains(" M ") || c.ends_with(" K");
+    seen[from..].iter().filter(of_a_move).cloned().collect()
+}
+
+/// An axis that answers no position is given up after three locates, and
+/// its origin and limits are read again before it is used.
+#[epics_base_rs::epics_test]
+async fn an_axis_without_a_position_is_read_again() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    rig.hsc.reply_to("!H-1 P", "%H-1 P ERROR; 5");
+    said(&rig, "position not read").await;
+    settled(&rig, &[("error", 18.0), ("hBusy", 0.0)]).await;
+    rig.hsc.set("H-1", |m| (m.origin, m.outer) = (1000, 5000));
+    rig.hsc.reply_to("!H-1 P", "%H-1 P 1400 1600 DONE;");
+    h_axis(&rig, 1.0, 1.5).await;
+    settled(&rig, &[("error", 0.0), ("l.LOPR", -2.5)]).await;
 }

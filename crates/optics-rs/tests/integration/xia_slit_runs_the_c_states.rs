@@ -10,8 +10,7 @@
 //! - An `ERROR;` whose code does not scan keeps the previous `error` and
 //!   shows that error's message, or an unknown error when that code is
 //!   outside `hscErrors`. The hand port treated it as an unknown error.
-//! - A move's dry read (`start_H_move`, `while (!s_sevr)`,
-//!   xia_slit.st:983-992) is skipped when the last locate's timeout left
+//! - A move's dry read (`while (!s_sevr)` before its `M`) is skipped when the last locate's timeout left
 //!   SEVR set, so a queued `DONE` for the moving axis is processed. The
 //!   hand port always dropped it.
 //! - The reply FIFO (`INPUT_TO_FIFO`) overwrites on wrap, so
@@ -607,21 +606,23 @@ async fn an_origin_reply_scans_up_to_its_semicolon() {
     assert_eq!(s(&rig, "errMsg"), "no error");
 }
 
-/// An origin reply that does not scan counts as an error in init_limits, so
-/// none of the H limits are written. They keep the template's values, not
-/// the 20 an 8400 outer limit would give, and the program keeps its
-/// default origin of 400 without writing it. A target of 15 is clamped by
-/// the record's DRVH of 10.
+/// An axis whose origin does not scan keeps the template's limits, not the
+/// 20 an 8400 outer limit would give. It shows no position and does not
+/// move, and leaves the other axis its moves. A locate reads the origin
+/// again.
 #[epics_base_rs::epics_test]
-async fn an_origin_reply_that_does_not_scan_keeps_the_template_limits() {
-    if rig::rerun() {
+async fn an_axis_without_its_origin_waits_for_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let rig = boot(|hsc| {
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
         hsc.set("H-1", |m| m.outer = 8400);
         hsc.reply_to("!H-1 R 2", "%H-1 OK");
-    })
-    .await;
+    };
+    let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    booted(&rig).await;
+    said(&rig, "origin or limits not read").await;
     for (pv, c) in [
         ("hOriginLI", 0.0),
         ("hOuterLimitLI", 8400.0),
@@ -630,24 +631,34 @@ async fn an_origin_reply_that_does_not_scan_keeps_the_template_limits() {
         ("r.HOPR", 10.0),
         ("r.DRVH", 10.0),
         ("width.HOPR", 20.0),
-        ("error", 0.0),
-        ("lRB", 2.0),
-        ("rRB", 3.0),
+        ("error", 18.0),
+        ("lRB", 0.0),
+        ("rRB", 0.0),
     ] {
         assert_eq!(v(&rig, pv), c, "{pv}");
     }
-    assert_eq!(s(&rig, "errMsg"), "no error");
-    put_hsc(&rig, "r", "15").await;
-    settled(&rig, &[("r", 10.0), ("rRB", 10.0)]).await;
-    moved(&rig, "!H-1 M 1200 4400").await;
-    assert_eq!(v(&rig, "error"), 0.0);
+    put_hsc(&rig, "l", "3").await;
+    said(&rig, "H origin or limits not read").await;
+    settled(&rig, &[("l", 0.0), ("h_Busy", 0.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "t", "1").await;
+    v_at(&rig, 0.0, 1.0).await;
+    rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
+    put_hsc(&rig, "locate", "1").await;
+    h_at(&rig, 1.0, 2.0).await;
+    settled(&rig, &[("error", 0.0), ("l.LOPR", -2.0), ("l.HOPR", 19.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "l", "3").await;
+    h_at(&rig, 3.0, 2.0).await;
+    let n = BOOT_SEEN.len();
+    assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
 }
 
 /// `n` modules, H-1 first and V-1 last, so each `!ALL P` gets `n` replies.
 /// Init reads the `K` and `P` replies of every module in one go, `2n` of
-/// them, which wraps the FIFO and loses H-1's position. Both blades
-/// therefore read 0 after init. V-1's reply, at 2 and 3, is the last one
-/// processed. Then both axes move on the controller and a locate is read.
+/// them, which wraps the FIFO and loses H-1's position. V-1's reply, at 2
+/// and 3, is the last one processed. Then both axes move on the controller
+/// and a locate is read.
 async fn fifo(n: usize) -> Rig {
     let ids: Vec<String> = std::iter::once("H-1".to_string())
         .chain((1..n - 1).map(|k| format!("X{k:02}")))
@@ -661,12 +672,9 @@ async fn fifo(n: usize) -> Rig {
     let rig = rig::start(&xia_slit, "xia_slit.db", &ids, setup, IDS).await;
     booted(&rig).await;
     loaded(&rig, "height").await;
-    assert_eq!((v(&rig, "lRB"), v(&rig, "rRB")), (0.0, 0.0));
     rig.hsc.set("H-1", |m| (m.a, m.b) = (2000, 2400));
     rig.hsc.set("V-1", |m| (m.a, m.b) = (800, 1200));
     put_hsc(&rig, "locate", "1").await;
-    sent(&rig, "!ALL P").await;
-    quiet().await;
     rig
 }
 
@@ -684,18 +692,26 @@ async fn one_reply_short_of_the_fifo_size_is_read_in_full() {
 }
 
 /// The 40th reply moves the write index back onto the read index, so the
-/// FIFO looks empty and no reply is processed.
+/// FIFO looks empty and no reply is processed. Both axes are without a
+/// position then, which is an error.
 #[epics_base_rs::epics_test]
 async fn fifo_size_replies_are_all_lost() {
-    if rig::rerun() {
+    if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let rig = fifo(40).await;
-    for (pv, c) in [("lRB", 0.0), ("rRB", 0.0), ("tRB", 2.0), ("bRB", 3.0)] {
-        assert_eq!(v(&rig, pv), c, "{pv}");
-    }
-    assert_eq!(v(&rig, "error"), 0.0);
-    assert_eq!(s(&rig, "errMsg"), "no error");
+    said(&rig, "communications error").await;
+    settled(
+        &rig,
+        &[
+            ("error", 18.0),
+            ("lRB", 0.0),
+            ("rRB", 0.0),
+            ("tRB", 2.0),
+            ("bRB", 3.0),
+        ],
+    )
+    .await;
 }
 
 /// Put `locate` and wait until its `!ALL P` is sent.
@@ -763,7 +779,7 @@ async fn a_comm_error_releases_a_moving_axis() {
 }
 
 /// Every init_limits read times out, so init ends in error 18 after one
-/// locate. The limits keep the template's values.
+/// locate, which tries the limits again. They keep the template's values.
 ///
 /// C defect fixed: C counted the timeouts but kept "no error".
 #[epics_base_rs::epics_test]
@@ -783,7 +799,9 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
     )
     .await;
     booted(&rig).await;
-    assert_eq!(rig.hsc.seen(), BOOT_SEEN);
+    let (last, init) = BOOT_SEEN.split_last().unwrap();
+    let again = ["!H-1 R 1", "!H-1 R 2", "!V-1 R 1", "!V-1 R 2"];
+    assert_eq!(rig.hsc.seen(), [init, &again, &[*last]].concat());
     settled(
         &rig,
         &[
@@ -845,8 +863,8 @@ async fn h_read(rig: &Rig, l: f64, r: f64, l_rb: f64) {
 }
 
 /// A locate's readbacks and targets are its own reading, though the
-/// previous locate's lRB echo lands inside it (C defect,
-/// xia_slit.st:281-284).
+/// previous locate's lRB echo lands inside it (C
+/// defect).
 #[epics_base_rs::epics_test]
 async fn a_late_readback_echo_leaves_the_locate_at_its_reading() {
     if rig::rerun() {
@@ -865,7 +883,7 @@ async fn a_late_readback_echo_leaves_the_locate_at_its_reading() {
 
 /// A client's lRB put landing inside a locate is dropped: the targets and
 /// the gap and center readbacks are the locate's reading, where C took the
-/// put (C defect, xia_slit.st:281-284). lRB keeps the put until the next
+/// put (C defect). lRB keeps the put until the next
 /// locate, as in C.
 #[epics_base_rs::epics_test]
 async fn a_readback_put_inside_a_locate_is_dropped() {
@@ -906,4 +924,138 @@ async fn debug_lines_name_the_program() {
     let pre = [IDS[0], IDS[1], ("T:hsc1:debug", "10")];
     let rig = rig::start(&xia_slit, "xia_slit.db", HV, h1, &pre).await;
     booted(&rig).await;
+}
+
+/// The moves and kills sent after the first `from` commands.
+fn orders(rig: &Rig, from: usize) -> Vec<String> {
+    let seen = rig.hsc.seen();
+    let of_a_move = |c: &&String| c.contains(" M ") || c.ends_with(" K");
+    seen[from..].iter().filter(of_a_move).cloned().collect()
+}
+
+/// H comes to rest with its blades at `l` and `r`, and all four targets say
+/// so.
+async fn h_at(rig: &Rig, l: f64, r: f64) {
+    settled(
+        rig,
+        &[
+            ("l", l),
+            ("r", r),
+            ("h0", (r - l) / 2.0),
+            ("width", l + r),
+            ("lRB", l),
+            ("rRB", r),
+            ("hBusy", 0.0),
+            ("h_Busy", 0.0),
+        ],
+    )
+    .await;
+}
+
+/// [`h_at`] for V.
+async fn v_at(rig: &Rig, b: f64, t: f64) {
+    settled(
+        rig,
+        &[
+            ("b", b),
+            ("t", t),
+            ("v0", (t - b) / 2.0),
+            ("height", b + t),
+            ("bRB", b),
+            ("tRB", t),
+            ("vBusy", 0.0),
+            ("v_Busy", 0.0),
+        ],
+    )
+    .await;
+}
+
+/// A controller that is off at boot gives no origin and no limits. They are
+/// read once it answers, before its positions are shown and before a move.
+#[epics_base_rs::epics_test]
+async fn a_controller_off_at_boot_is_read_when_it_answers() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = rig::start(
+        &xia_slit,
+        "xia_slit.db",
+        HV,
+        |hsc| {
+            h1(hsc);
+            hsc.set_silent(true);
+        },
+        IDS,
+    )
+    .await;
+    rig.silence();
+    said(&rig, "communications error").await;
+    put_hsc(&rig, "l", "3").await;
+    said(&rig, "H origin or limits not read").await;
+    settled(&rig, &[("l", 0.0), ("h_Busy", 0.0)]).await;
+    rig.answer().await;
+    put_hsc(&rig, "locate", "1").await;
+    h_at(&rig, 1.0, 2.0).await;
+    v_at(&rig, 0.0, 0.0).await;
+    settled(&rig, &[("error", 0.0), ("l.LOPR", -2.0), ("l.HOPR", 10.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "l", "3").await;
+    h_at(&rig, 3.0, 2.0).await;
+    let n = BOOT_SEEN.len();
+    assert_eq!(orders(&rig, n), ["!H-1 M 2000 1600"]);
+}
+
+/// A new hID has an origin of its own.
+#[epics_base_rs::epics_test]
+async fn a_new_id_is_read_before_it_moves() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = rig::start(&xia_slit, "xia_slit.db", &["H-1", "H-2", "V-1"], h1, IDS).await;
+    booted(&rig).await;
+    h_at(&rig, 1.0, 2.0).await;
+    let n = rig.hsc.seen().len();
+    rig.hsc.set("H-2", |m| (m.a, m.b) = (600, 800));
+    put_hsc(&rig, "hID", "H-2").await;
+    h_at(&rig, 0.5, 1.0).await;
+    quiet().await;
+    put_hsc(&rig, "l", "1.5").await;
+    h_at(&rig, 1.5, 1.0).await;
+    assert_eq!(orders(&rig, n), ["!ALL K", "!H-2 M 1000 800"]);
+}
+
+/// A new hOrient changes which blade each motor is.
+#[epics_base_rs::epics_test]
+async fn a_new_orientation_swaps_the_targets() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    h_at(&rig, 1.0, 2.0).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "hOrient", "1").await;
+    h_at(&rig, 2.0, 1.0).await;
+    quiet().await;
+    put_hsc(&rig, "l", "2.5").await;
+    h_at(&rig, 2.5, 1.0).await;
+    assert_eq!(orders(&rig, n), ["!ALL K", "!H-1 M 1200 1800"]);
+}
+
+/// A module that is not on the chain leaves the other axis its moves.
+#[epics_base_rs::epics_test]
+async fn a_missing_axis_leaves_the_other_its_moves() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let rig = rig::start(&xia_slit, "xia_slit.db", &["H-1"], h1, IDS).await;
+    booted(&rig).await;
+    h_at(&rig, 1.0, 2.0).await;
+    quiet().await;
+    put_hsc(&rig, "t", "1").await;
+    said(&rig, "V origin or limits not read").await;
+    settled(&rig, &[("t", 0.0), ("v_Busy", 0.0), ("error", 18.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "l", "1.5").await;
+    h_at(&rig, 1.5, 2.0).await;
+    assert_eq!(orders(&rig, BOOT_SEEN.len()), ["!H-1 M 1400 1600"]);
 }

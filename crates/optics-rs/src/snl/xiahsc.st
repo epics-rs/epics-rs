@@ -173,14 +173,12 @@ int   pos_a;         int   pos_b;
 double pos_ag;        double pos_bg;
 string id;            short  hasID;
 string hscErrors[14];
-evflag start_H_move;  evflag start_V_move;
-evflag wait_H_input;  evflag wait_V_input;
-evflag new_H_RB;      evflag new_V_RB;
-evflag move_h;        evflag move_v;
-double t_old;         double l_old;
+double t_old;         double l_old;	/* as read back */
 double b_old;         double r_old;
 double width_old;     double height_old;
 double h0_old;        double v0_old;
+int    h_state;       int    v_state;	/* TARGET_... */
+int    h_silent;      int    v_silent;	/* locates in a row without a position or BUSY */
 int    init_delay;
 int    i;
 int    count;
@@ -232,6 +230,7 @@ int    v_valid;
 
 #define MOVING_POLL_INTERVAL         0.25
 #define IDLE_POLL_INTERVAL           5.0
+#define SILENT_LOCATES               3	/* in a row, then the axis is lost */
 #define MOVE_TIMEOUT               (5 * 60.0)
 #define MOVE_HESITATION              0.1
 #define ERROR_RECONNECT_INTERVAL   (10 * 60.0)
@@ -296,6 +295,7 @@ int    v_valid;
 #define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)  {				\
     efClear (s_ainp_mon); /* will wait for the record to process */	\
     hsc_timeout = 1;	  /* assume a timeout */			\
+    strcpy(hsc_response, "");	/* a command not written has no reply */ \
     WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);			\
     WAIT_HSC_RESPONSE(TIMEOUT_TICKS);					\
   }
@@ -311,6 +311,89 @@ int    v_valid;
 #define DIAL_TO_RAW(A, ORIGIN) ( (A) * STEPS_PER_mm + 0.5 + ORIGIN )
 
 #define LIMIT_TEST(LO,VAL,HI)	( (LO <= VAL) && (VAL <= HI) )
+
+/*
+ * What the targets of an axis are: l, r, h0 and width, or b, t, v0 and
+ * height.
+ */
+#define TARGET_LOST	0	/* origin or outer limit not read: no moves */
+#define TARGET_STALE	1	/* no position read since: puts wait */
+#define TARGET_READ	2	/* as read back */
+#define TARGET_ASKED	3	/* taken from a client, not sent */
+#define TARGET_SENT	4	/* sent, the end of the move not seen */
+
+#define ASKED(LOW, HIGH, CENTER, GAP)					\
+  (efTest (LOW##_mon) || efTest (HIGH##_mon)				\
+   || efTest (CENTER##_mon) || efTest (GAP##_mon))
+
+/* put what was read back into the target */
+#define SHOW(VAR) {							\
+  if (VAR != VAR##_old) PVPUT (VAR, VAR##_old);				\
+}
+
+/*
+ * The one place that changes the state of an axis' targets.
+ */
+#define ENTER(AXIS, STATE, LOW, HIGH, CENTER, GAP) {			\
+  AXIS##_state = STATE;							\
+  if (AXIS##_state == TARGET_READ) {					\
+    SHOW (LOW); SHOW (HIGH); SHOW (CENTER); SHOW (GAP);			\
+    epicsThreadSleep(.02);						\
+    efClear (LOW##_mon);     efClear (HIGH##_mon);			\
+    efClear (CENTER##_mon);  efClear (GAP##_mon);			\
+  }									\
+}
+
+/* a position was read: it is the target, unless one waits to be sent */
+#define TARGETS_READ(AXIS, LOW, HIGH, CENTER, GAP) {			\
+  if (AXIS##_state != TARGET_ASKED)					\
+    ENTER (AXIS, TARGET_READ, LOW, HIGH, CENTER, GAP);			\
+}
+
+/*
+ * Read the outer limit and the origin of an axis. Without them neither its
+ * position nor its limits are known.
+ */
+#define READ_LIMITS(AXIS, ID, OUTER, ORIGIN, LOW, HIGH, CENTER, GAP) {	\
+  count = 0;								\
+  WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);				\
+  if (sscanf (hsc_response, "%*s %*s %d", &OUTER) == 1) count++;	\
+  WRITE_READ_HSC(ID, HSC1_ORIGIN_POSITION);				\
+  if (sscanf (hsc_response, "%*s %*s %d", &ORIGIN) == 1) count++;	\
+  if (count == 2) {							\
+    pos_ag = RAW_TO_DIAL(0,     ORIGIN);				\
+    pos_bg = RAW_TO_DIAL(OUTER, ORIGIN);				\
+    PVPUT (LOW##_lo, pos_ag);   PVPUT (LOW##_hi, pos_bg);		\
+    PVPUT (HIGH##_lo, pos_ag);  PVPUT (HIGH##_hi, pos_bg);		\
+    /*									\
+     * The absolute limits of gap and center. The actual ones also	\
+     * depend on the blades, whose own limits trap these cases.		\
+     */									\
+    MAX(pos_ag, 0.0, dScratch);						\
+    PVPUT (GAP##_lo, dScratch);						\
+    PVPUT (GAP##_hi, pos_bg + pos_bg);					\
+    PVPUT (CENTER##_hi, (pos_bg - pos_ag)/2);				\
+    PVPUT (CENTER##_lo, (pos_ag - pos_bg)/2);				\
+    ENTER (AXIS, TARGET_STALE, LOW, HIGH, CENTER, GAP);			\
+  } else {								\
+    DEBUG_PRINT1(5, "Could not read outer limit and origin of %s", ID);	\
+  }									\
+}
+
+#define REPORT_COMM_ERROR(MSG) {					\
+  if (error != ERROR_COMM_ERROR) {					\
+    PVPUT (error, ERROR_COMM_ERROR);					\
+    PVPUTSTR (errMsg, MSG);						\
+  }									\
+}
+
+/* an axis gave no position in the last locates: its limits are read again */
+#define LOSE(AXIS, AXIS_BUSY, LOW, HIGH, CENTER, GAP) {			\
+  AXIS##_silent = 0;							\
+  ENTER (AXIS, TARGET_LOST, LOW, HIGH, CENTER, GAP);			\
+  if (AXIS_BUSY) PVPUT (AXIS_BUSY, MOTOR_IDLE);				\
+  REPORT_COMM_ERROR ("position not read");				\
+}
 
 
 /* 
@@ -371,10 +454,6 @@ ss xiahsc {
       l_old = l;	r_old = r;
       h0_old = h0;	width_old = width;
       v0_old = v0;	height_old = height;
-
-      /* controller default settings */
-      hOrigin = vOrigin = 400;  		/* origin position */
-      hOuterLimit = vOuterLimit = 4400;		/* outer limit (inner limit always 0) */
 
       PVPUT (enable,       1);
       /* PVPUT (s_tmot,    250); */
@@ -502,22 +581,18 @@ ss xiahsc {
 
       efClear (s_ainp_mon);	/* watch serial record process */
 
-      efClear (wait_H_input);   /* flag to watch for H axis input */
-      efClear (wait_V_input);   /* flag to watch for V axis input */
-
-      efClear (move_h);		/* flag H axis to be moved */
-      efClear (move_v);		/* flag V axis to be moved */
-      efClear (new_H_RB);	/* new readback data available */
-      efClear (new_V_RB);	/* new readback data available */
 
       PVPUT (stop, STOP_IDLE);	/* presume the motors are stopped */
       epicsThreadSleep(.02);	/* allow the command to process */
       efClear (stop_mon);
 
+      h_silent = v_silent = 0;
       efClear (t_mon);  efClear (l_mon);  
       efClear (b_mon);  efClear (r_mon);
       efClear (h0_mon); efClear (width_mon);
       efClear (v0_mon); efClear (height_mon);
+      ENTER (h, TARGET_LOST, l, r, h0, width);
+      ENTER (v, TARGET_LOST, b, t, v0, height);
       PVPUT (calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
 
       efClear (hID_mon);
@@ -532,81 +607,6 @@ ss xiahsc {
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
       epicsThreadSleep(.1);	/* wait for action to complete */
 
-      /* should check the response for (in order):
-         	timeout
-         	proper controller ID
-         	proper response length
-         What to do when each of these fails?
-       */
-
-      error = 0;
-      WRITE_READ_HSC(hID, HSC1_OUTER_MOTION_LIMIT);
-      if (sscanf (hsc_response, "%*s %*s %d", &hOuterLimit) != 1) {
- 	error++;
-	DEBUG_PRINT(5, "Could not read horizontal outer limit");
-      }
-      WRITE_READ_HSC(hID, HSC1_ORIGIN_POSITION);
-      if (sscanf (hsc_response, "%*s %*s %d", &hOrigin) != 1) {
- 	error++;
-	DEBUG_PRINT(5, "Could not read horizontal origin position");
-      }
-
-      if (!error) {
- 	pos_ag = RAW_TO_DIAL(0,           hOrigin);
- 	pos_bg = RAW_TO_DIAL(hOuterLimit, hOrigin);
- 	PVPUT (l_lo, pos_ag);  PVPUT (l_hi, pos_bg);
- 	PVPUT (r_lo, pos_ag);  PVPUT (r_hi, pos_bg);
-	  /*
-	   * Calculate the absolute limits of gap and center.
-	   * (Note the actual limits are also dependent on
-	   *  current values of l and r!  However, these
-	   *  situations will be trapped by the limits
-	   *  on the corresponding axes.)
-	   */
-	MAX(l_lo, r_lo, dScratch);
-	MAX(dScratch, 0.0, width_lo);  pvPut (width_lo);
-	PVPUT (width_hi, l_hi + r_hi);
-	/*
-	MIN( l_hi, -r_lo, h0_hi);   pvPut (h0_hi);
-	MAX( l_lo, -r_hi, h0_lo);   pvPut (h0_lo);
-	*/
-	PVPUT (h0_hi, (r_hi - l_lo)/2);
-	PVPUT (h0_lo, (r_lo - l_hi)/2);
-      }
-
-      error = 0;
-      WRITE_READ_HSC(vID, HSC1_OUTER_MOTION_LIMIT);
-      if (sscanf (hsc_response, "%*s %*s %d", &vOuterLimit)!= 1) {
-        error++;
-	DEBUG_PRINT(5, "Could not read vertical outer limit");
-      }
-      WRITE_READ_HSC(vID, HSC1_ORIGIN_POSITION);
-      if (sscanf (hsc_response, "%*s %*s %d", &vOrigin)!= 1) {
-        error++;
-	DEBUG_PRINT(5, "Could not read vertical origin position");
-      }
-      if (!error) {
-        pos_ag = RAW_TO_DIAL(0,           vOrigin);
-        pos_bg = RAW_TO_DIAL(vOuterLimit, vOrigin);
-        PVPUT (t_lo, pos_ag);    PVPUT (t_hi, pos_bg);
-        PVPUT (b_lo, pos_ag);    PVPUT (b_hi, pos_bg);
-	  /*
-	   * Calculate the absolute limits of gap and center.
-	   * (Note the actual limits are also dependent on 
-	   *  current values of t and b!  However, these
-	   *  situations will be trapped by the limits
-	   *  on the corresponding axes.)
-	   */
-	MAX(t_lo, b_lo, dScratch);
-	MAX(dScratch, 0.0, height_lo);  pvPut (height_lo);
-	PVPUT (height_hi, t_hi + b_hi);
-	/*
-	MIN( t_hi, -b_lo, v0_hi);   pvPut (v0_hi);
-	MAX( t_lo, -b_hi, v0_lo);   pvPut (v0_lo);
-	*/
-	PVPUT (v0_hi, (t_hi - b_lo)/2);
-	PVPUT (v0_lo, (t_lo - b_hi)/2);
-      }
       PVPUT(locate, 1);  /* update the positions from the controller */
 
     } state idle
@@ -642,19 +642,17 @@ ss xiahsc {
     /*
      * target value has changed
      */
-    when ( efTest (l_mon)     || efTest (r_mon) 
-      ||   efTest (t_mon)     || efTest (b_mon) 
-      ||   efTest (h0_mon)    || efTest (height_mon) 
-      ||   efTest (v0_mon)    || efTest (width_mon)   ) {
+    when ((ASKED (l, r, h0, width) && h_state != TARGET_STALE)
+      ||  (ASKED (b, t, v0, height) && v_state != TARGET_STALE)) {
     } state premove
 
     /*
      * send a MOVE command to HSC
      *  wait just a skosh before processing
      */
-    when ( (efTest (start_H_move) || efTest (start_V_move)) 
+    when ( (h_state == TARGET_ASKED || v_state == TARGET_ASKED)
     &&     delay (MOVE_HESITATION)) {
-      if (efTest (start_H_move)) { 
+      if (h_state == TARGET_ASKED) { 
         if (hBusy) { 		/* allow an active move to be interrupted */
           WRITE_HSC(TMOD_WRITE, hID, HSC1_KILL_MOVEMENT); /* stop this axis only */
           epicsThreadSleep(.1);	/* wait for it to happen */
@@ -667,15 +665,14 @@ ss xiahsc {
           pos_ag = r;  pos_bg = l;
         }
         strcpy (word1, hID);		/* horizontal axis */
-        efSet (wait_H_input);		/* could enable a timeout on the move */
-        efClear (start_H_move);		/* OK, we told it to move now */
+        ENTER (h, TARGET_SENT, l, r, h0, width);
 	/*
 	 * convert to raw (motor) coordinates
 	 */
         pos_a = DIAL_TO_RAW (pos_ag, hOrigin);
         pos_b = DIAL_TO_RAW (pos_bg, hOrigin);
       }
-      if (efTest (start_V_move)) { 
+      if (v_state == TARGET_ASKED) { 
         if (vBusy) {  		/* allow an active move to be interrupted */
           WRITE_HSC(TMOD_WRITE, vID, HSC1_KILL_MOVEMENT); /* stop this axis only */
           epicsThreadSleep(.1); /* wait for it to happen */
@@ -688,8 +685,7 @@ ss xiahsc {
           pos_ag = b;  pos_bg = t;
         }
         strcpy (word1, vID);		/* vertical axis */
-        efSet (wait_V_input);		/* could enable a timeout on the move */
-        efClear (start_V_move);
+        ENTER (v, TARGET_SENT, b, t, v0, height);
 	/*
 	 * convert to raw (motor) coordinates
 	 */
@@ -728,43 +724,8 @@ ss xiahsc {
       PVPUT(locate, 1);  /* update the positions from the controller */
     } state idle
 
-    when (efTest (new_H_RB)) { 
-      efClear (new_H_RB);  /* new H axis readback data is available */
-      /*
-       * update the target positions
-       * but only if we have not interrupted a move-in-progress
-       */
-      if (!hBusy) {
-        if (l     != l_old)     PVPUT (l, l_old);
-        if (r     != r_old)     PVPUT (r, r_old);
-        if (h0    != h0_old)    PVPUT (h0, h0_old);
-        if (width != width_old) PVPUT (width, width_old);
-        epicsThreadSleep(.02);
-        efClear (l_mon);    efClear (r_mon);
-        efClear (h0_mon);   efClear (width_mon);
-        efClear (wait_H_input);
-      }
-    } state idle
-
-    when (efTest (new_V_RB)) { 
-      efClear (new_V_RB);  /* new V axis readback data is available */
-      /*
-       * update the target positions
-       * but only if we have not interrupted a move-in-progress
-       */
-      if (!vBusy) {
-        if (t      != t_old)      PVPUT (t, t_old);
-        if (b      != b_old)      PVPUT (b, b_old);
-        if (v0     != v0_old)     PVPUT (v0, v0_old);
-        if (height != height_old) PVPUT (height, height_old);
-        epicsThreadSleep(.02);
-        efClear (t_mon);    efClear (b_mon);
-        efClear (v0_mon);   efClear (height_mon);
-        efClear (wait_V_input);
-      }
-    } state idle
-
-    when ((hBusy || vBusy) && delay (MOVING_POLL_INTERVAL)) { 
+    when ((hBusy || vBusy || h_state == TARGET_STALE || v_state == TARGET_STALE)
+    &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT (locate, 1);		/* signal for a position update */
     } state idle
     when (delay (IDLE_POLL_INTERVAL)) { 
@@ -777,22 +738,30 @@ ss xiahsc {
   state get_readback_positions {
     when (!enable) {} state disable
     when ( ) {
+      if (!hBusy && !vBusy) {	/* the reads may wait: not beside a move */
+        if (h_state == TARGET_LOST)
+          READ_LIMITS (h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+        if (v_state == TARGET_LOST)
+          READ_LIMITS (v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+      }
+      if (!error && (h_state == TARGET_LOST || v_state == TARGET_LOST))
+        REPORT_COMM_ERROR ("origin or limits not read");
 
       /*
        * horizontal axis
        */
-      WRITE_READ_HSC(hID, HSC1_POSITION_INQUIRY);
-      h_valid = validateResponse(hsc_command, hsc_response);
+      h_valid = 0;
+      if (h_state != TARGET_LOST) {
+        WRITE_READ_HSC(hID, HSC1_POSITION_INQUIRY);
+        h_valid = validateResponse(hsc_command, hsc_response);
+        h_silent++;
+      }
       DEBUG_PRINT1(2, "validateResponse (H): %i", h_valid);
       if (h_valid) {
       	if (sscanf (hsc_response, "%*s %*s %d %d", &pos_a, &pos_b) == 2) {
       	  pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
       	  pos_bg = RAW_TO_DIAL(pos_b, hOrigin);
-      	  /*
-      	   * keep track of last known good values
-      	   * to impose motor limits
-      	   */
-      	  /* C defect: took them, the gap and center readbacks and new_H_RB's
+      	  /* C defect: took them, the gap and center readbacks and the
       	   * targets from the readback monitors after the puts, so a late echo
       	   * of an earlier locate's put replaced this reading. A client's *_RB
       	   * write inside the locate, which C took too, is dropped. The monitors
@@ -808,16 +777,18 @@ ss xiahsc {
       	  }
       	  h0_old = (r_old-l_old)/2; width_old = l_old+r_old;
 	  if (hBusy) PVPUT (hBusy, MOTOR_IDLE);
+      	  h_silent = 0;
       	  /*
 	   * also, update width and center readbacks
 	   */
       	  PVPUT (width_RB, width_old);
       	  PVPUT (h0_RB, h0_old);
-      	  efSet (new_H_RB);	  /* new readback data available */
+      	  TARGETS_READ (h, l, r, h0, width);
       	} else
       	  if (sscanf (hsc_response, "%*s %*s %s", scratch) == 1) {
       	    DEBUG_PRINT3(5, "axis=%s, command=<%s>, response=%s", "H", hsc_command, hsc_response);
 	    if (!strcmp (scratch, "BUSY;")) {
+	      h_silent = 0;
 	      if (!hBusy) PVPUT (hBusy, MOTOR_BUSY);
 	    } else {
       	      DEBUG_PRINT1(20, "could not understand %s", hsc_response);
@@ -830,17 +801,17 @@ ss xiahsc {
       /*
        * vertical axis
        */
-      WRITE_READ_HSC(vID, HSC1_POSITION_INQUIRY);
-      v_valid = validateResponse(hsc_command, hsc_response);
+      v_valid = 0;
+      if (v_state != TARGET_LOST) {
+        WRITE_READ_HSC(vID, HSC1_POSITION_INQUIRY);
+        v_valid = validateResponse(hsc_command, hsc_response);
+        v_silent++;
+      }
       DEBUG_PRINT1(2, "validateResponse (V): %i", v_valid);
       if (v_valid) {      
       	if (sscanf (hsc_response, "%*s %*s %d %d", &pos_a, &pos_b) == 2) {
       	  pos_ag = RAW_TO_DIAL(pos_a, vOrigin);
       	  pos_bg = RAW_TO_DIAL(pos_b, vOrigin);
-      	  /*
-      	   * keep track of last known good values
-      	   * to impose motor limits
-      	   */
       	  /* C defect: as for H. */
       	  if (vOrient == ORIENT_TOP_BOTTOM) {
       	    t_old = pos_ag;   b_old = pos_bg;
@@ -853,16 +824,18 @@ ss xiahsc {
       	  }
       	  v0_old = (t_old-b_old)/2; height_old = t_old+b_old;
 	  if (vBusy) PVPUT (vBusy, MOTOR_IDLE);
+      	  v_silent = 0;
       	  /*
 	   * also, update height and center readbacks
 	   */
       	  PVPUT (height_RB, height_old);
       	  PVPUT (v0_RB, v0_old);
-      	  efSet (new_V_RB);	  /* new readback data available */
+      	  TARGETS_READ (v, b, t, v0, height);
       	} else
       	  if (sscanf (hsc_response, "%*s %*s %s", scratch) == 1) {
       	    DEBUG_PRINT3(5, "axis=%s, command=<%s>, response=%s", "V", hsc_command, hsc_response);
 	    if (!strcmp (scratch, "BUSY;")) {
+	      v_silent = 0;
 	      if (!vBusy) PVPUT (vBusy, MOTOR_BUSY);
 	    } else {
       	      DEBUG_PRINT1(20, "could not understand %s", hsc_response);
@@ -870,6 +843,14 @@ ss xiahsc {
 	  }
       } else {
           DEBUG_PRINT1(2, "incorrect response:  %s", hsc_response);
+      }
+
+      if (h_silent >= SILENT_LOCATES) LOSE (h, hBusy, l, r, h0, width);
+      if (v_silent >= SILENT_LOCATES) LOSE (v, vBusy, b, t, v0, height);
+      if (error == ERROR_COMM_ERROR
+      &&  h_state > TARGET_STALE && v_state > TARGET_STALE) {
+        PVPUT (error, NO_ERROR);
+        PVPUTSTR (errMsg, "no error");
       }
 
     } state idle
@@ -894,8 +875,7 @@ ss xiahsc {
       /*
        * horizontal axis
        */
-      if (efTest (l_mon) || efTest (r_mon) 
-      ||  efTest (h0_mon) || efTest (width_mon)) { 
+      if (ASKED (l, r, h0, width) && h_state != TARGET_STALE) { 
         /* find out which coordinate scheme changed, calc the other */
         if (efTest (l_mon) || efTest (r_mon)) {
           width = r + l;
@@ -911,18 +891,27 @@ ss xiahsc {
         if (!LIMIT_TEST (h0_lo, h0, h0_hi)) { h0 = h0_old; error++; }
         if (!LIMIT_TEST (width_lo, width, width_hi)) { 
            width = width_old; error++; }
+        if (h_state == TARGET_LOST) {
+          l = l_old;  r = r_old;  h0 = h0_old;  width = width_old;
+          error++;
+        }
         if (error) { 
           /* reset values if there was an error */
           if (efTest (l_mon))     pvPut (l);
           if (efTest (r_mon))     pvPut (r);
           if (efTest (h0_mon))    pvPut (h0);
           if (efTest (width_mon)) pvPut (width);
-          error = ERROR_SOFT_LIMITS;
-          PVPUTSTR (errMsg, "H soft limits exceeded");
+          if (h_state == TARGET_LOST) {
+            error = ERROR_COMM_ERROR;
+            PVPUTSTR (errMsg, "H origin or limits not read");
+          } else {
+            error = ERROR_SOFT_LIMITS;
+            PVPUTSTR (errMsg, "H soft limits exceeded");
+          }
         } else { 
           PVPUTSTR (errMsg, "no error");
           /* update the new coordinates */
-          efSet (start_H_move);
+          ENTER (h, TARGET_ASKED, l, r, h0, width);
           if (efTest (l_mon) || efTest (r_mon)) {
             pvPut (h0);  pvPut (width);
           } else {
@@ -937,8 +926,7 @@ ss xiahsc {
       /*
        * vertical axis
        */
-      if (efTest (t_mon) || efTest (b_mon) 
-      ||  efTest (v0_mon) || efTest (height_mon)) { 
+      if (ASKED (b, t, v0, height) && v_state != TARGET_STALE) { 
         /* find out which coordinate scheme changed, calc the other */
         if (efTest (t_mon) || efTest (b_mon)) {
           height = t + b;
@@ -954,17 +942,26 @@ ss xiahsc {
         if (!LIMIT_TEST (v0_lo, v0, v0_hi)) { v0 = v0_old; error++; }
         if (!LIMIT_TEST (height_lo, height, height_hi)) { 
            height = height_old; error++; }
+        if (v_state == TARGET_LOST) {
+          t = t_old;  b = b_old;  v0 = v0_old;  height = height_old;
+          error++;
+        }
         if (error) { 
           /* reset values if there was an error */
           if (efTest (t_mon))      pvPut (t);
           if (efTest (b_mon))      pvPut (b);
           if (efTest (v0_mon))     pvPut (v0);
           if (efTest (height_mon)) pvPut (height);
-          error = ERROR_SOFT_LIMITS;
-          PVPUTSTR (errMsg, "V soft limits exceeded");
+          if (v_state == TARGET_LOST) {
+            error = ERROR_COMM_ERROR;
+            PVPUTSTR (errMsg, "V origin or limits not read");
+          } else {
+            error = ERROR_SOFT_LIMITS;
+            PVPUTSTR (errMsg, "V soft limits exceeded");
+          }
         } else { 
           /* update the new coordinates */
-          efSet (start_V_move);
+          ENTER (v, TARGET_ASKED, b, t, v0, height);
           if (efTest (t_mon) || efTest (b_mon)) {
             pvPut (v0);  pvPut (height);
           } else {

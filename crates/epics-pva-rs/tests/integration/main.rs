@@ -46,6 +46,7 @@ mod a_pvalink_reads_an_integer_with_its_value;
 mod a_ready_put_reply_is_not_held_behind_a_slow_put;
 mod a_refused_direct_channel_is_asked_again;
 mod a_running_server_ends_when_asked;
+mod a_script_names_the_pva_server_settings;
 mod a_search_never_takes_another_groups_ttl;
 mod a_source_added_to_a_running_server_closes_its_channels;
 mod a_stopped_server_frees_its_ports;

@@ -861,6 +861,9 @@ impl ServerInitArgs {
     }
 }
 
+/// State for the runner, made as `iocInit` begins.
+type HandOver = Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>;
+
 /// What each listed server's [`DbServer::init`](crate::server::db_server::DbServer::init)
 /// produced at `dbInitServers`, and what [`IocApplication::hand_to_runner`]
 /// handed over, by name.
@@ -1572,7 +1575,7 @@ struct IocBuild {
     after_init_database_hooks: Vec<AfterInitDatabaseHook>,
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
     /// [`IocApplication::hand_to_runner`], joined to the inits' state.
-    handed: InitializedServers,
+    handed: Vec<(&'static str, HandOver)>,
     /// [`IocApplication::port`] and [`IocApplication::tcp_port`].
     port: Option<u16>,
     tcp_port: Option<u16>,
@@ -2437,6 +2440,10 @@ impl IocBuild {
             hooks.after_init_database.push(Box::new(move || hook(db)));
         }
 
+        let handed: Vec<_> = (handed.into_iter())
+            .map(|(name, state)| (name, state()))
+            .collect();
+
         // C `iocBuild_1`. `IocLifecycle::Armed` is only ever the IOC's first
         // build, so the refusal is unreachable here.
         let Some(mut build) = BuildSequence::begin(&out) else {
@@ -2469,7 +2476,7 @@ impl IocBuild {
         // PINI=YES runs in here, before the runner can accept a client, so
         // no `caget` in the IOC's first moments reads a PINI record's UDF.
         let mut servers = build.finish(&db, Some(server_args)).await?;
-        for (name, state) in handed.0 {
+        for (name, state) in handed {
             servers.push(name, state);
         }
 
@@ -2657,7 +2664,7 @@ pub struct IocApplication {
     /// own `iocInit` is the only build, or `run` builds when there is no script.
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
     /// [`Self::hand_to_runner`].
-    handed: InitializedServers,
+    handed: Vec<(&'static str, HandOver)>,
 }
 
 impl IocApplication {
@@ -2677,7 +2684,7 @@ impl IocApplication {
             after_init_hooks: Vec::new(),
             after_init_database_hooks: Vec::new(),
             ioc_init_gate: None,
-            handed: InitializedServers::default(),
+            handed: Vec::new(),
         }
     }
 
@@ -2830,8 +2837,27 @@ impl IocApplication {
     /// # Panics
     ///
     /// When `name` already holds state.
-    pub fn hand_to_runner<T: Send + 'static>(mut self, name: &'static str, state: T) -> Self {
-        self.handed.push(name, Box::new(state));
+    pub fn hand_to_runner<T: Send + 'static>(self, name: &'static str, state: T) -> Self {
+        self.hand_to_runner_at_init(name, move || state)
+    }
+
+    /// [`Self::hand_to_runner`] for state that depends on what the startup
+    /// script did: `state` runs as `iocInit` begins, ahead of
+    /// `initHookAtBeginning`, on the IOC's runtime.
+    ///
+    /// # Panics
+    ///
+    /// When `name` already holds state.
+    pub fn hand_to_runner_at_init<T: Send + 'static>(
+        mut self,
+        name: &'static str,
+        state: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
+        assert!(
+            self.handed.iter().all(|&(n, _)| n != name),
+            "'{name}' already holds state for the runner"
+        );
+        (self.handed).push((name, Box::new(move || Box::new(state()))));
         self
     }
 

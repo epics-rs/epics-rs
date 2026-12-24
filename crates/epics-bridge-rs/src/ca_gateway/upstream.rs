@@ -9522,6 +9522,10 @@ ASG(NewGroup) {
         let search = || mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0);
 
         assert!(search().await.is_err(), "upstream lacks the name");
+        let kept = match mgr.slots.map.lock().get(name.as_bytes()) {
+            Some(Slot::Missed { kept, .. }) => kept.channel.clone(),
+            _ => panic!("the missed name keeps its channel"),
+        };
         {
             let mut again = std::pin::pin!(search());
             let answer =
@@ -9543,6 +9547,13 @@ ASG(NewGroup) {
                 "the kept channel connects"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        match mgr.slots.map.lock().get(name.as_bytes()) {
+            Some(Slot::Live { sub, .. }) => assert!(
+                Arc::ptr_eq(sub.channel.as_ref().expect("an upstream's"), &kept),
+                "another channel answers"
+            ),
+            _ => panic!("the name is served"),
         }
         assert!(db.find_pv(name).is_some(), "the name exists again");
         assert_eq!(

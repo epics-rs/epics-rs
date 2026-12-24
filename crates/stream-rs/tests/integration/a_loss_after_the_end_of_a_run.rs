@@ -1,17 +1,21 @@
-//! Input lost between the end of an I/O Intr record's run and the record's
-//! cycle: the cycle shows the loss, and the record listens on.
+//! Input that comes between the end of an I/O Intr record's run and the
+//! record's cycle: 1 MiB of it is kept. When more is lost the cycle shows it,
+//! and the record listens on.
 
 use asyn_rs::port_handle::PortHandle;
-use epics_base_rs::runtime::background::DEFAULT_QUEUE_SIZE as KEPT;
 use epics_base_rs::runtime::task::test_block_on;
 
 use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
-use super::the_end_of_init_brings_io_intr_back::{driver, input, polls};
+use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, event, input, polls};
 
 const RECORDS: &str = r#"
 record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
-    field(SCAN, "I/O Intr") }
+    field(SCAN, "I/O Intr") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
 "#;
+const LINE: &str = "Terminator = LF; p { in \"%d\"; }";
+/// What is kept of a driver's input while the record is held.
+const KEPT: usize = 1 << 20;
 
 async fn takes(ioc: &Ioc, value: &str) {
     let line = format!("{value}\n");
@@ -24,50 +28,92 @@ async fn takes(ioc: &Ioc, value: &str) {
 /// kept while the record is held.
 fn listens_on(flood: impl FnOnce(&PortHandle) + Send + 'static) {
     test_block_on(async {
-        let ioc = ioc("Terminator = LF; p { in \"%d\"; }", RECORDS, false, |_| {}).await;
+        let ioc = ioc(LINE, RECORDS, false, |_| {}).await;
         wait_until("the I/O Intr run", || polls(&ioc));
         takes(&ioc, "7").await;
         ioc.while_held("REC", || driver(&ioc, flood));
         ioc.until("REC.SEVR", "3").await;
+        assert_eq!(ioc.get("REC"), "1");
         takes(&ioc, "8").await;
         takes(&ioc, "9").await;
     });
 }
 
+/// As C and its asyn, which keep each line until the record takes it.
 #[test]
-fn one_line_more_than_is_kept() {
+fn every_short_line_is_taken() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc(LINE, RECORDS, false, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                (1..=3000).for_each(|n| input(port, &format!("{n}\n")));
+            });
+        });
+        ioc.until("N", "3000").await;
+        assert_eq!(
+            (ioc.get("REC"), ioc.get("REC.SEVR")),
+            ("3000".into(), "0".into())
+        );
+    });
+}
+
+#[test]
+fn more_short_lines_than_are_kept() {
     if crate::common::ran_in_own_process() {
         return;
     }
     listens_on(|port| {
-        for _ in 0..=KEPT {
+        for _ in 0..KEPT / 32 {
             input(port, "1\n");
         }
     });
 }
 
+/// The gap goes on to the next input taken: neither the end of the line it
+/// cuts nor the lines behind it are values.
 #[test]
-fn a_flood_of_lines() {
-    if crate::common::ran_in_own_process() {
-        return;
-    }
-    listens_on(|port| {
-        for _ in 0..3 * KEPT {
-            input(port, "1\n");
-        }
-    });
-}
-
-#[test]
-fn a_line_and_the_pieces_of_the_next() {
+fn a_line_and_more_of_the_next_than_is_kept() {
     if crate::common::ran_in_own_process() {
         return;
     }
     listens_on(|port| {
         input(port, "1\n");
-        for _ in 0..KEPT {
-            input(port, "0");
+        for _ in 0..16 {
+            input(port, &"0".repeat(KEPT / 16));
         }
-        input(port, "\n");
+        for end in ["5\n", "6\n"] {
+            input(port, end);
+        }
+    });
+}
+
+/// The run whose end comes before the loss is the `@init` handler's.
+#[test]
+fn after_the_init_handler() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc(LINE, RECORDS, true, |_| {}).await;
+        takes(&ioc, "7").await;
+        let init = "Terminator = LF; p { @init { out \"I\"; event(4); } in \"%d\"; }";
+        let reload = ioc.reload("REC", init, WAITS);
+        ioc.while_held("REC", || {
+            driver(&ioc, |port| {
+                event(port);
+                for _ in 0..17 {
+                    input(port, &"0".repeat(KEPT / 16));
+                }
+                input(port, "\n");
+            });
+        });
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+        wait_until("the I/O Intr run", || polls(&ioc));
+        takes(&ioc, "8").await;
+        takes(&ioc, "9").await;
     });
 }

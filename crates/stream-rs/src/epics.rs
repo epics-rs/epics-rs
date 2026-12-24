@@ -38,7 +38,7 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::runtime::background::{CallbackBody, CallbackCell, DEFAULT_QUEUE_SIZE};
+use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::general_time::EPICS_EPOCH_UNIX_SECS;
 use epics_base_rs::runtime::offload::OffloadPool;
 use epics_base_rs::runtime::task::{
@@ -488,9 +488,9 @@ impl RecordSlot {
     }
 }
 
-/// The callbacks of a bus driver kept while the record is held, C's bound on
-/// the callbacks waiting for a thread (`callbackQueueSize`).
-const INBOX_SIZE: usize = DEFAULT_QUEUE_SIZE;
+/// What the input of a bus driver kept while the record is held may take, in
+/// bytes. The one that reaches it is kept whole.
+const INBOX_SIZE: usize = 1 << 20;
 
 /// The `status` and `convert` an `@init` run ended with.
 struct InitEnd {
@@ -560,9 +560,48 @@ struct Inbox {
     /// While it holds any, a landing is owed and the
     /// [`Shared::inbox_callback`] requested, or they are behind a
     /// suspension, whose [`Entry::LinkPut`] runs them.
-    waiting: VecDeque<DriverCallback>,
+    waiting: Waiting,
     /// One is running: those waiting come after it.
     running: bool,
+}
+
+/// The callbacks an [`Inbox`] keeps, and the bytes they take.
+#[derive(Default)]
+struct Waiting {
+    callbacks: VecDeque<DriverCallback>,
+    size: usize,
+}
+
+impl Waiting {
+    fn push_back(&mut self, callback: DriverCallback) {
+        self.size += callback.size;
+        self.callbacks.push_back(callback);
+    }
+
+    fn push_front(&mut self, callback: DriverCallback) {
+        self.size += callback.size;
+        self.callbacks.push_front(callback);
+    }
+
+    fn pop_front(&mut self) -> Option<DriverCallback> {
+        let callback = self.callbacks.pop_front()?;
+        self.size -= callback.size;
+        Some(callback)
+    }
+
+    /// Whether the last input kept is a gap: what comes next is lost with it,
+    /// as its start may be.
+    fn in_gap(&self) -> bool {
+        self.callbacks
+            .iter()
+            .rev()
+            .find_map(|kept| match kept.kind {
+                DriverCallbackKind::Gap => Some(true),
+                DriverCallbackKind::Input => Some(false),
+                DriverCallbackKind::Event | DriverCallbackKind::Connect => None,
+            })
+            .unwrap_or(false)
+    }
 }
 
 /// [`Inbox::running`], until dropped.
@@ -576,11 +615,11 @@ impl<'a> InboxRun<'a> {
     /// `None` inside another, or with nothing to run.
     fn open(inbox: &'a Mutex<Inbox>) -> Option<Self> {
         let mut state = inbox.lock();
-        if state.running || state.waiting.is_empty() {
+        if state.running || state.waiting.callbacks.is_empty() {
             return None;
         }
         state.running = true;
-        let waiting = state.waiting.len();
+        let waiting = state.waiting.callbacks.len();
         Some(Self { inbox, waiting })
     }
 }
@@ -604,7 +643,8 @@ impl DriverGate for Shared {
             db.land_or_owe(&self.name);
         }
         let prio = self.band.priority();
-        if !self.inbox.lock().waiting.is_empty() && !db.request_callback(prio, &self.inbox_callback)
+        if !self.inbox.lock().waiting.callbacks.is_empty()
+            && !db.request_callback(prio, &self.inbox_callback)
         {
             // an `@init` run of iocInit's may wait for it before the bands
             // are up
@@ -647,25 +687,27 @@ impl Shared {
         }
     }
 
-    /// `callback` put into the inbox, which stays within [`INBOX_SIZE`]: of
-    /// the input what fits is kept, in order, and the run it goes to ends
-    /// after it. Whether it is owed a landing: a run of the inbox takes what
-    /// waited as it began.
+    /// `callback` put into the inbox, of the input what comes before the
+    /// inbox is full ([`INBOX_SIZE`]); a gap behind it stands for the rest.
+    /// Whether it is owed a landing: a run of the inbox takes what waited as
+    /// it began.
     fn keep(&self, callback: DriverCallback) -> bool {
         let inbox = &mut *self.inbox.lock();
-        let owed = inbox.waiting.is_empty() || inbox.running;
+        let owed = inbox.waiting.callbacks.is_empty() || inbox.running;
         let waiting = &mut inbox.waiting;
         match callback.kind {
             // the `@init` run of one is after the last reconnect
             DriverCallbackKind::Connect
-                if waiting.iter().any(|kept| kept.kind == callback.kind) => {}
-            DriverCallbackKind::Input if waiting.len() >= INBOX_SIZE => {
-                let last = waiting
-                    .iter_mut()
-                    .rfind(|kept| kept.kind == DriverCallbackKind::Input);
-                let lock = self.lock.get().and_then(Weak::upgrade);
-                if let (Some(last), Some(lock)) = (last, lock) {
-                    *last = lock.overrun();
+                if waiting
+                    .callbacks
+                    .iter()
+                    .any(|kept| kept.kind == callback.kind) => {}
+            DriverCallbackKind::Input if waiting.in_gap() => {}
+            DriverCallbackKind::Input if waiting.size >= INBOX_SIZE => {
+                if let Some(lock) = self.lock.get().and_then(Weak::upgrade) {
+                    let mut gap = lock.overrun();
+                    gap.kind = DriverCallbackKind::Gap;
+                    waiting.push_back(gap);
                 }
             }
             _ => waiting.push_back(callback),
@@ -3230,7 +3272,7 @@ impl DeviceSupport for StreamDevice {
         _common: &mut CommonFields,
     ) -> Option<DevicePost> {
         let shared = &self.stream.as_ref()?.shared;
-        if !shared.inbox.lock().waiting.is_empty() {
+        if !shared.inbox.lock().waiting.callbacks.is_empty() {
             let landing = shared.clone();
             // owed until this call has returned: a run takes a hold of its own
             shared
@@ -3310,7 +3352,7 @@ mod tests {
             let connect = DriverCallback::connect(|| ());
             stream.shared.keep(connect);
         }
-        assert_eq!(stream.shared.inbox.lock().waiting.len(), 1);
+        assert_eq!(stream.shared.inbox.lock().waiting.callbacks.len(), 1);
     }
 
     /// The VAL an `init` longout's stream has posted once `hold`, which

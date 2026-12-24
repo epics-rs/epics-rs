@@ -131,11 +131,15 @@ impl std::fmt::Debug for Expiry {
 pub struct DriverCallback {
     step: Box<dyn FnMut() -> bool + Send>,
     pub(crate) kind: DriverCallbackKind,
+    /// The bytes it takes while it waits.
+    pub(crate) size: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverCallbackKind {
     Input,
+    /// Stands for input that was lost.
+    Gap,
     Event,
     Connect,
 }
@@ -144,10 +148,14 @@ impl DriverCallback {
     /// `step`, which calls [`Client::read_callback`] at most once and answers
     /// whether it is to be called again. Any number of them may come.
     pub fn input(step: impl FnMut() -> bool + Send + 'static) -> Self {
-        Self {
-            step: Box::new(step),
-            kind: DriverCallbackKind::Input,
-        }
+        Self::new(DriverCallbackKind::Input, step)
+    }
+
+    /// `self`, whose step keeps `bytes` outside itself: a client bounds what
+    /// waits by its size.
+    pub fn holding(mut self, bytes: usize) -> Self {
+        self.size += bytes;
+        self
     }
 
     /// `call`, of which one at most waits for each request of the client's:
@@ -163,12 +171,17 @@ impl DriverCallback {
     }
 
     fn once(kind: DriverCallbackKind, mut call: impl FnMut() + Send + 'static) -> Self {
+        Self::new(kind, move || {
+            call();
+            false
+        })
+    }
+
+    fn new(kind: DriverCallbackKind, step: impl FnMut() -> bool + Send + 'static) -> Self {
         Self {
-            step: Box::new(move || {
-                call();
-                false
-            }),
             kind,
+            size: size_of::<Self>() + size_of_val(&step),
+            step: Box::new(step),
         }
     }
 

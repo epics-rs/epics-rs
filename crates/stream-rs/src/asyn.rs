@@ -1703,9 +1703,10 @@ impl Inner {
                 input.end = true;
             }
         }
-        client.driver_callback(DriverCallback::input(
+        let input = DriverCallback::input(
             self.unless_released(move |me, client| me.asyn_read_handler(client, &mut input)),
-        ));
+        );
+        client.driver_callback(input.holding(data.len()));
     }
 
     /// `call` with the interface and its client, nothing once either is gone

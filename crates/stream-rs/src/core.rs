@@ -470,11 +470,13 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         };
         let entry: Entry<'static> = match entry {
             Entry::Read(status, input) => {
+                let size = input.bytes().len();
                 let input = input.to_owned();
                 return bus::DriverCallback::input(move || {
                     enter(Entry::Read(status, input.as_input()));
                     false
-                });
+                })
+                .holding(size);
             }
             Entry::BusTimer(expire) => {
                 let expire = expire.clone();

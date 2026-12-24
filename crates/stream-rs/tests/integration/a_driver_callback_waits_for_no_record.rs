@@ -568,14 +568,15 @@ const NO_ALARM: &str = "0";
 const INVALID: &str = "3";
 const UDF_ALARM: &str = "17";
 
-/// The callbacks kept for one run, C's `callbackQueueSize`.
-const KEPT: usize = epics_base_rs::runtime::background::DEFAULT_QUEUE_SIZE;
+/// Pieces of [`ZEROS`] kept for one run: with the last they take 1 MiB.
+const KEPT: usize = 16;
+const ZEROS: usize = 1 << 16;
 
 /// `last` after so many zeros that the driver calls back `pieces` times.
 fn number(pieces: usize, last: &'static str) -> impl FnOnce(&PortHandle) {
     move |port| {
         for _ in 1..pieces {
-            port.interrupts().notify(octet("0"));
+            port.interrupts().notify(octet(&"0".repeat(ZEROS)));
         }
         port.interrupts().notify(octet(last));
     }

@@ -93,15 +93,19 @@ fn search_datagram(pv: &str) -> Vec<u8> {
 async fn replies_to_one_search(port: u16) -> usize {
     tokio::task::spawn_blocking(move || {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        s.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
         s.send_to(&search_datagram("LOOP:A"), ("127.0.0.1", port))
             .unwrap();
+        let mut buf = [0u8; 2048];
+        if s.recv(&mut buf).is_err() {
+            return 0;
+        }
+        s.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
         let (mut n, until) = (
-            0,
+            1,
             epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_millis(1500)),
         );
-        let mut buf = [0u8; 2048];
         while Instant::now() < until {
             if s.recv(&mut buf).is_ok() {
                 n += 1;

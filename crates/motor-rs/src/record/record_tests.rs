@@ -9343,16 +9343,55 @@ fn a_restored_speed_that_is_not_finite_is_refused() {
 }
 
 /// What special() posts itself for `put` ("FIELD value"), in its order.
-fn special_posts(rec: &mut MotorRecord, field: &str, v: f64) -> Vec<(&'static str, f64)> {
-    rec.put_field(field, EpicsValue::Double(v)).unwrap();
-    assert!(rec.take_cycle_posted_fields().is_empty(), "{field} {v}");
+fn special_posts(rec: &mut MotorRecord, field: &str, v: EpicsValue) -> Vec<(&'static str, f64)> {
+    rec.put_field(field, v.clone()).unwrap();
+    assert!(rec.take_cycle_posted_fields().is_empty(), "{field} {v:?}");
     std::mem::take(&mut rec.internal.put_post_values)
         .into_iter()
         .map(|post| {
-            assert_eq!(post.mask, EventMask::VALUE | EventMask::LOG, "{field} {v}");
+            assert_eq!(
+                post.mask,
+                EventMask::VALUE | EventMask::LOG,
+                "{field} {v:?}"
+            );
             (post.field, post.value.to_f64().unwrap())
         })
         .collect()
+}
+
+/// special() posts SET, FOFF and URIP at every such put (2934-2984), moved or
+/// not and whatever was written.
+#[test]
+fn a_put_that_sets_another_switch_posts_it_as_the_oracle_does() {
+    let mut rec = settled_record();
+    for (put, value, posts) in [
+        ("SSET", 1, &[("SET", 1.0)][..]),
+        ("SSET", 1, &[("SET", 1.0)]),
+        ("SUSE", 1, &[("SET", 0.0)]),
+        ("SUSE", 0, &[("SET", 0.0)]),
+        ("SSET", 0, &[("SET", 1.0)]),
+        ("FOF", 1, &[("FOFF", 1.0)]),
+        ("FOF", 0, &[("FOFF", 1.0)]),
+        ("VOF", 1, &[("FOFF", 0.0)]),
+        ("VOF", 1, &[("FOFF", 0.0)]),
+        ("SET", 1, &[]),
+        ("SET", 0, &[]),
+        ("FOFF", 1, &[]),
+        ("FOFF", 0, &[]),
+    ] {
+        let got = special_posts(&mut rec, put, EpicsValue::Short(value));
+        assert_eq!(got, posts, "{put} {value}");
+    }
+    rec.stat.msta |= MstaFlags::ENCODER_PRESENT;
+    for (put, value, posts) in [
+        ("URIP", 1, &[][..]),
+        ("UEIP", 0, &[]),
+        ("UEIP", 1, &[("URIP", 0.0)]),
+        ("UEIP", 1, &[]),
+    ] {
+        let got = special_posts(&mut rec, put, EpicsValue::Short(value));
+        assert_eq!(got, posts, "{put} {value}");
+    }
 }
 
 /// The posts a camonitor on the motorSim record shows ahead of the put
@@ -9487,7 +9526,7 @@ fn a_speed_or_resolution_put_posts_what_it_derives_as_the_oracle_does() {
         let _ = rec.take_cycle_posted_fields();
         for &(put, oracle) in puts {
             let (field, v) = put.split_once(' ').unwrap();
-            let posts = special_posts(&mut rec, field, v.parse().unwrap());
+            let posts = special_posts(&mut rec, field, EpicsValue::Double(v.parse().unwrap()));
             let oracle: Vec<(&str, f64)> = oracle
                 .split(", ")
                 .filter_map(|post| post.split_once(' '))

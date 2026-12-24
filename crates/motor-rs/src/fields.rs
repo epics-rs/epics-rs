@@ -502,11 +502,12 @@ pub mod m {
 pub struct PositionLoad {
     /// What its SetPosition carries.
     pub position: f64,
-    /// Where the axis stands without it.
+    /// The last target without it.
     pub dval: f64,
     pub off: f64,
-    /// VAL as its pass found it, in a closed loop DOL's.
-    pub val: f64,
+    /// What DOL gave in a closed loop, until an OFF put makes that value ask
+    /// for another place.
+    pub dol: Option<f64>,
 }
 
 /// Internal bookkeeping fields (not directly exposed as PVs).
@@ -541,6 +542,10 @@ pub struct InternalFields {
     pub refusal_stands: bool,
     /// The `load_pos` sent and not yet answered, oldest first.
     pub loads: Vec<PositionLoad>,
+    /// The value DOL gave for a load the port refused: no new target as long as
+    /// DOL gives it, LVAL is the target the refusal went back to, and no put
+    /// asks for DOL's value.
+    pub dol_refused: Option<f64>,
     /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.
@@ -608,4 +613,14 @@ pub struct InternalFields {
     /// The UDF do_work's closed-loop DOL read leaves (1999-2005), which
     /// `check_alarms` hands to the framework.
     pub dol_udf: Option<bool>,
+}
+
+impl InternalFields {
+    /// LVAL's one writer: beside another target a refused DOL value is new.
+    pub(crate) fn set_lval(&mut self, lval: f64) {
+        if self.lval != lval {
+            self.dol_refused = None;
+        }
+        self.lval = lval;
+    }
 }

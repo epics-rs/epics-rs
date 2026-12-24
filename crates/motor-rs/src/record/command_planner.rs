@@ -78,11 +78,25 @@ impl MotorRecord {
                 && let Some(value) = value.to_f64()
                 && field_access::check_loadpos(self, "VAL").is_ok()
             {
-                self.pos.val = value;
+                self.collect_dol(value);
             }
             self.finish_do_work(&mut effects, reason);
         }
         self.opened = Some(effects);
+    }
+
+    /// A value the port refused is no target: VAL and LVAL are the last one's,
+    /// in the frame a DIR put may have left since.
+    fn collect_dol(&mut self, value: f64) {
+        let refused = self.internal.dol_refused.filter(|&v| v == value);
+        if refused.is_some() {
+            self.pos.val =
+                coordinate::dial_to_user(self.internal.ldvl, self.conv.dir, self.pos.off);
+            self.internal.set_lval(self.pos.val);
+        } else {
+            self.pos.val = value;
+        }
+        self.internal.dol_refused = refused;
     }
 
     /// C returns ERROR here (2004), with DMOV 0 for good where the pass was
@@ -1106,11 +1120,13 @@ impl MotorRecord {
             off
         };
         let last = self.internal.loads.last();
-        let dval = last.map_or(self.pos.drbv, |load| load.position * self.conv.mres);
+        let dval = last.map_or(self.internal.ldvl, |load| load.position * self.conv.mres);
         let off = self.pos.off;
-        let val = self.pos.val;
+        let dol = self
+            .closed_loop_dol_collection()
+            .then(|| self.internal.dol_refused.unwrap_or(self.pos.val));
         self.internal.ldvl = self.pos.dval;
-        self.internal.lval = self.pos.val;
+        self.internal.set_lval(self.pos.val);
         if self.conv.mres != 0.0 {
             let rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
             if self.pos.rval != rval {
@@ -1130,7 +1146,7 @@ impl MotorRecord {
             // offset.
             self.pos.val = coordinate::dial_to_user(self.pos.dval, self.conv.dir, self.pos.off);
             self.mark(m::VAL);
-            self.internal.lval = self.pos.val;
+            self.internal.set_lval(self.pos.val);
         }
         // C load_pos (motorRecord.cc:3771-3817) marks M_RVAL/M_VAL/M_OFF/
         // M_MIP/M_DMOV but never recomputes or MARKs RBV: the readback is
@@ -1147,7 +1163,7 @@ impl MotorRecord {
                 position,
                 dval,
                 off,
-                val,
+                dol,
             });
         }
         effects
@@ -1160,16 +1176,10 @@ impl MotorRecord {
     /// A put that turns the axis (`dir`) or gives its place another user value
     /// (`val`) does so for the place a refused load goes back to as well.
     pub(super) fn reframe_loads(&mut self, dir: MotorDir, val: Option<f64>) {
-        let closed_loop = self.closed_loop_dol_collection();
         for load in &mut self.internal.loads {
-            let dial = if closed_loop {
-                coordinate::user_to_dial(load.val, self.conv.dir, load.off)
-            } else {
-                load.dval
-            };
-            let user = coordinate::dial_to_user(dial, self.conv.dir, load.off);
-            load.off = val.unwrap_or(user) - dir.sign() * dial;
-            load.val = val.unwrap_or(load.val);
+            let user = coordinate::dial_to_user(load.dval, self.conv.dir, load.off);
+            load.off = val.unwrap_or(user) - dir.sign() * load.dval;
+            load.dol = val.or(load.dol);
         }
     }
 
@@ -1187,31 +1197,16 @@ impl MotorRecord {
             let Some(load) = self.internal.loads.pop_if(|l| l.position == *position) else {
                 break;
             };
-            newest.get_or_insert(load.val);
+            newest.get_or_insert(load.dol);
             oldest = Some(load);
         }
-        if let (Some(tried), Some(load)) = (newest, oldest) {
+        if let (Some(dol), Some(load)) = (newest, oldest) {
             if self.pos.off != load.off {
                 self.pos.off = load.off;
                 self.mark(m::OFF);
             }
-            let val = self.pos.val;
-            let closed_loop = self.closed_loop_dol_collection();
-            // The value DOL gave for one is no new target, one given since is.
-            let given_since = closed_loop && val != self.internal.lval;
-            if closed_loop {
-                self.pos.val = tried;
-                self.pos.dval = coordinate::user_to_dial(tried, self.conv.dir, load.off);
-            } else {
-                self.pos.val = coordinate::dial_to_user(load.dval, self.conv.dir, load.off);
-                self.pos.dval = load.dval;
-            }
-            self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
-            self.mark(m::DVAL | m::VAL | m::RVAL);
-            self.save_lasts();
-            if given_since {
-                self.pos.val = val;
-            }
+            self.set_last_target(load.dval);
+            self.internal.dol_refused = dol;
         }
         self.set_userlimits();
         self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
@@ -1382,7 +1377,7 @@ impl MotorRecord {
                 self.reframe_loads(self.conv.dir, Some(new_val));
                 self.set_userlimits();
                 self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
-                self.internal.lval = self.pos.val;
+                self.internal.set_lval(self.pos.val);
                 self.stat.mip = MipFlags::empty();
                 self.stat.dmov = 1;
                 // C 2206-2226, all unconditional.

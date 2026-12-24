@@ -250,17 +250,22 @@ pub(crate) fn motor_put_field(
                     if !v.is_finite() {
                         return Err(refused(name, "offset is not finite"));
                     }
-                    rec.pos.off = v;
                     for load in &mut rec.internal.loads {
-                        load.val += v - load.off;
                         load.off = v;
+                        if v != rec.pos.off {
+                            load.dol = None;
+                        }
                     }
+                    rec.pos.off = v;
                     // Recalculate user coords from dial
                     rec.pos.val = coordinate::dial_to_user(rec.pos.dval, rec.conv.dir, rec.pos.off);
                     rec.pos.rbv = coordinate::dial_to_user(rec.pos.drbv, rec.conv.dir, rec.pos.off);
                     // C: also update LVAL so offset change doesn't trigger false retarget
-                    rec.internal.lval =
-                        coordinate::dial_to_user(rec.internal.ldvl, rec.conv.dir, rec.pos.off);
+                    rec.internal.set_lval(coordinate::dial_to_user(
+                        rec.internal.ldvl,
+                        rec.conv.dir,
+                        rec.pos.off,
+                    ));
                     // C special OFF (2786-2793).
                     rec.mark(m::VAL | m::RBV);
                     rec.set_userlimits();
@@ -1311,7 +1316,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         },
         "LVAL" => match value {
             EpicsValue::Double(v) => {
-                rec.internal.lval = v;
+                rec.internal.set_lval(v);
                 Ok(())
             }
             _ => Err(CaError::TypeMismatch(name.into())),

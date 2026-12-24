@@ -1105,14 +1105,22 @@ impl Record for MotorRecord {
         if common.disa == common.disv || common.disp != 0 {
             return Ok(());
         }
-        if ["VAL", "DVAL", "RVAL", "RLV", "TWF", "TWR"]
-            .iter()
-            .any(|f| field.eq_ignore_ascii_case(f))
-            && self.stat.dmov != 0
+        let dval = field.eq_ignore_ascii_case("DVAL");
+        if dval
+            || ["VAL", "RVAL", "RLV", "TWF", "TWR"]
+                .iter()
+                .any(|f| field.eq_ignore_ascii_case(f))
         {
-            // C 2603-2606 posts the blink itself.
-            self.stat.dmov = 0;
-            self.internal.put_posted |= m::PUT_DMOV;
+            // In a closed loop the others ask for DOL's value, a refused one
+            // too.
+            if !dval {
+                self.internal.dol_refused = None;
+            }
+            if self.stat.dmov != 0 {
+                // C 2603-2606 posts the blink itself.
+                self.stat.dmov = 0;
+                self.internal.put_posted |= m::PUT_DMOV;
+            }
         }
         Ok(())
     }

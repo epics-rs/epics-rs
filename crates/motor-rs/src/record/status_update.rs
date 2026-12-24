@@ -405,7 +405,7 @@ impl MotorRecord {
 
     /// What the drive fields hold is no longer new to do_work.
     pub(crate) fn save_lasts(&mut self) {
-        self.internal.lval = self.pos.val;
+        self.internal.set_lval(self.pos.val);
         self.internal.ldvl = self.pos.dval;
         self.internal.lrvl = self.pos.rval;
     }

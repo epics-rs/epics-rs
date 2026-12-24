@@ -698,14 +698,14 @@ impl<K: Copy> RecDynLink<K> {
     /// When the start of the IOC was that brought the monitored value, `None`
     /// for a change of the input: its first value, from the `iocRun` that also
     /// let `out`'s search through. A record of this IOC has its value at the
-    /// start however late it arrives.
+    /// start, however late in [`OUTPUT_SEARCH`] it arrives.
     pub(crate) fn start_of_value(&self, out: &Self) -> Option<Instant> {
         let (p, out) = (self.pvt.as_ref()?, out.pvt.as_ref()?);
         let (local, added) = (p.first?, p.chan.added?);
         out.chan.added?;
         match out.chan.searched.get() {
             Some(searched) if *searched < added => None,
-            Some(searched) if !local => Some(*searched),
+            Some(searched) if !local || searched.elapsed() >= OUTPUT_SEARCH => Some(*searched),
             _ => Some(Instant::now()),
         }
     }

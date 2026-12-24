@@ -630,3 +630,41 @@ record(swait, "KE:W") { field(SCAN, "I/O Intr") field(INAN, "KE:IN") field(CALC,
         .unwrap();
     assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
 }
+
+/// The first value of a record of this IOC that comes long after the start is
+/// put, as in C, which has searched for the output by then.
+#[epics_macros_rs::epics_test]
+async fn a_kept_input_that_is_let_go_after_the_start_puts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("late.db");
+    std::fs::write(
+        &db_file,
+        r#"
+record(kept, "KL:IN") { }
+record(swait, "KL:W") {
+    field(SCAN, "I/O Intr") field(CALC, "A") field(INAN, "KL:IN") field(OUTN, "KL:N.A")
+}
+record(calc, "KL:N") { field(CALC, "VAL+1") }
+"#,
+    )
+    .unwrap();
+    IocApplication::new()
+        .port(56158)
+        .register_record_type("swait", || Box::new(SwaitRecord::default()))
+        .register_record_type("kept", || Box::new(Kept))
+        .startup_line(&format!("dbLoadRecords(\"{}\")", db_file.display()))
+        .run(|config| async move {
+            wait_for(&config.db, "KL:W.OUTV", 0.0).await;
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(1100)).await;
+            RELEASED.store(true, Ordering::Relaxed);
+            wait_for(&config.db, "KL:N", 1.0).await;
+            assert_eq!(num(&config.db, "KL:N.A"), 3.0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
+}

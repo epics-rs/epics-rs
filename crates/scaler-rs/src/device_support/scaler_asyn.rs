@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
-use epics_base_rs::server::database::{ProcessCallback, RecordBand};
+use epics_base_rs::server::database::{InitHold, ProcessCallback, RecordBand};
 use epics_base_rs::server::device_support::{DeviceInitOutcome, DeviceSupport};
 use epics_base_rs::server::record::Record;
+use epics_base_rs::types::RecordName;
 
 use crate::records::scaler::{MAX_SCALER_CHANNELS, ScalerRecord};
 
@@ -33,6 +34,22 @@ pub const SCALER_DONE_COMMAND: &str = "SCALER_DONE";
 pub trait ScalerDriver: Send + Sync + 'static {
     fn reset(&mut self) -> CaResult<()>;
     fn read(&mut self, counts: &mut [u32; MAX_SCALER_CHANNELS]) -> CaResult<()>;
+    /// [`Self::read`] as `scaler`'s own `process()` makes it, that record
+    /// borrowed by the calling thread: a driver reading database fields must
+    /// leave `scaler`'s alone.
+    fn read_from(
+        &mut self,
+        scaler: &RecordName,
+        counts: &mut [u32; MAX_SCALER_CHANNELS],
+    ) -> CaResult<()> {
+        let _ = scaler;
+        self.read(counts)
+    }
+    /// The records a driver reads its counts from: device support puts each
+    /// scaler on the driver in one lock set with them.
+    fn input_records(&self) -> Vec<RecordName> {
+        Vec::new()
+    }
     /// Program `preset` for `channel` and return the count the hardware
     /// will actually use.
     ///
@@ -287,6 +304,16 @@ impl DeviceSupport for ScalerAsynDeviceSupport {
         drop(driver);
         scaler.bind_dset(self.driver());
         Ok(DeviceInitOutcome::ok())
+    }
+
+    fn lends_held(&self) -> bool {
+        true
+    }
+
+    fn init_held(&mut self, hold: &mut InitHold<'_>) -> CaResult<DeviceInitOutcome> {
+        let inputs = self.driver.lock().unwrap().input_records();
+        hold.set_lock_partners(inputs);
+        hold.held(|held| held.with(|record, common| self.init_common(record, common)))
     }
 
     fn write(&mut self, _record: &mut dyn Record) -> CaResult<()> {

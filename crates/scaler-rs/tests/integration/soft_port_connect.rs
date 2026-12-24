@@ -67,7 +67,7 @@ async fn connect_waits_for_an_input_record_without_holding_the_input_state() {
             // Long enough for `connect` to reach the record.
             thread::sleep(Duration::from_millis(300));
             let mut counts = [0u32; MAX_SCALER_CHANNELS];
-            let _ = driver.lock().unwrap().read(&mut counts);
+            let _ = driver.lock().unwrap().read_from(cell.name(), &mut counts);
             drop(guard);
             done.send("process").unwrap();
         })

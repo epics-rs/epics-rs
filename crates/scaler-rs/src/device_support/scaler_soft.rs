@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use epics_base_rs::error::CaResult;
+use epics_base_rs::types::RecordName;
 
 use super::scaler_asyn::{DoneInterrupt, ScalerDriver};
 use crate::records::scaler::MAX_SCALER_CHANNELS;
@@ -10,19 +11,33 @@ use crate::records::scaler::MAX_SCALER_CHANNELS;
 /// ([`super::soft_port::PvCounts`]) or an in-process array standing in for
 /// them ([`SharedCounts`]).
 pub trait CountSource: Send + Sync + 'static {
-    /// C `dbGetField` of every input (`drvScalerSoft.c:421-423`).
-    fn sample(&mut self, counts: &mut [u32; MAX_SCALER_CHANNELS]) -> CaResult<()>;
+    /// C `dbGetField` of every input (`drvScalerSoft.c:421-423`). `counts`
+    /// holds the previous sample; `scaler` is the record that reads, when it
+    /// does so from its own `process()`.
+    fn sample(
+        &mut self,
+        counts: &mut [u32; MAX_SCALER_CHANNELS],
+        scaler: Option<&RecordName>,
+    ) -> CaResult<()>;
     /// C `dbPutField` of `0` to every input (`drvScalerSoft.c:319-322`).
     fn clear(&mut self) -> CaResult<()>;
     /// What `reset` does to the source; C touches no input (`:303-313`).
     fn reset(&mut self) {}
+    /// [`ScalerDriver::input_records`].
+    fn input_records(&self) -> Vec<RecordName> {
+        Vec::new()
+    }
 }
 
 /// An in-process count source, written directly by tests.
 pub struct SharedCounts(Arc<Mutex<[u32; MAX_SCALER_CHANNELS]>>);
 
 impl CountSource for SharedCounts {
-    fn sample(&mut self, counts: &mut [u32; MAX_SCALER_CHANNELS]) -> CaResult<()> {
+    fn sample(
+        &mut self,
+        counts: &mut [u32; MAX_SCALER_CHANNELS],
+        _scaler: Option<&RecordName>,
+    ) -> CaResult<()> {
         *counts = *self.0.lock().unwrap();
         Ok(())
     }
@@ -102,13 +117,19 @@ impl<S: CountSource> SoftScalerDriver<S> {
     /// `acquireDoneCallbacks` (`:588-631`), which makes the done callback
     /// only while `prevAcquiring` says the scaler was armed since the last
     /// one; the port makes it here.
-    fn sample(&mut self) -> CaResult<()> {
+    fn sample(
+        &mut self,
+        counts: &mut [u32; MAX_SCALER_CHANNELS],
+        scaler: Option<&RecordName>,
+    ) -> CaResult<()> {
         if self.check_presets() && std::mem::take(&mut self.prev_acquiring) {
             for user in &self.done_users {
                 user.callback(1);
             }
         }
-        self.source.sample(&mut self.counts)
+        self.source.sample(&mut self.counts, scaler)?;
+        *counts = self.counts;
+        Ok(())
     }
 }
 
@@ -127,9 +148,19 @@ impl<S: CountSource> ScalerDriver for SoftScalerDriver<S> {
     }
 
     fn read(&mut self, counts: &mut [u32; MAX_SCALER_CHANNELS]) -> CaResult<()> {
-        self.sample()?;
-        *counts = self.counts;
-        Ok(())
+        self.sample(counts, None)
+    }
+
+    fn read_from(
+        &mut self,
+        scaler: &RecordName,
+        counts: &mut [u32; MAX_SCALER_CHANNELS],
+    ) -> CaResult<()> {
+        self.sample(counts, Some(scaler))
+    }
+
+    fn input_records(&self) -> Vec<RecordName> {
+        self.source.input_records()
     }
 
     /// C `drvScalerSoft.c:331-336` — `scalerPresetCommand`: store the

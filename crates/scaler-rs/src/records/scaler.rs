@@ -128,6 +128,9 @@ pub struct ScalerRecord {
     /// a record in no database.
     #[state]
     device_callback: Option<ProcessCallback>,
+    /// C `precord->name`, once the record is in a database.
+    #[state]
+    name: Option<RecordName>,
     #[state]
     band: RecordBand,
 
@@ -263,6 +266,7 @@ impl Default for ScalerRecord {
             dset: None,
             done: Arc::default(),
             device_callback: None,
+            name: None,
             band: RecordBand::default(),
             reqstart_old_pr1: 0,
             special_actions: Vec::new(),
@@ -320,7 +324,11 @@ impl ScalerRecord {
             counts = [0; MAX_SCALER_CHANNELS];
         } else if let Some(dset) = dset {
             let mut read = [0u32; MAX_SCALER_CHANNELS];
-            if dset.read(&mut read).is_ok() {
+            let status = match &self.name {
+                Some(name) => dset.read_from(name, &mut read),
+                None => dset.read(&mut read),
+            };
+            if status.is_ok() {
                 counts = read;
             }
         }
@@ -1002,6 +1010,7 @@ impl Record for ScalerRecord {
 
     fn set_async_context(&mut self, name: RecordName, db: AsyncDbHandle) {
         self.device_callback = Some(db.process_callback(&name));
+        self.name = Some(name);
     }
 
     fn take_special_actions(&mut self) -> Vec<ProcessAction> {

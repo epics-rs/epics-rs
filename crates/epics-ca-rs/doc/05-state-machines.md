@@ -84,7 +84,7 @@ and an `Undialable` one wait on the disconnect governor
               │  early rung i        │◀──┐ next expiry
               │  expire → req, resp  │───┘ → climb_to(i + 1)
               └──────────┬───────────┘
-                         │ the top rung unanswered
+                         │ the last rung unanswered
                          ▼
               ┌──────────────────────┐
               │  buckets[slot]       │◀──┐ no response
@@ -106,12 +106,13 @@ Sources:
   `schedule_search_again` → `SearchRequest::Schedule { reason: Reconnect }`
 - Beacon anomaly: `CoordRequest::ForceRescanServer` →
   `SearchRequest::BeaconAnomaly`, one for the engine; the ring's
-  searches move to the tail of rung 8 in the order the ring would send
-  them (`SearchEngineState::beacon_anomaly`), but one an earlier anomaly
-  moved that nothing has sent since; that rung resends them at its
-  frames per try, or faster where `RequestLine::floor` must to send every
-  one within the ring's 15-tick window; every other search keeps its
-  place
+  searches move to the tail of the recall rung in the order the ring
+  would send them (`SearchEngineState::beacon_anomaly`); that rung
+  resends them at its frames per try, or faster where
+  `RequestLine::floor` must to send every one within the ring's 15-tick
+  window; every other search keeps its place, and one that would enter
+  the ring when its round ends unanswered goes to the recall rung,
+  there ahead of the ring's
 - Refused: the server's `CA_PROTO_CREATE_CH_FAIL` for one channel
   (`handle_create_ch_fail`), or a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
@@ -312,10 +313,10 @@ Client                                    Server
 ```
 
 Net effect: an IOC restart is detected within tens of milliseconds via
-the fast beacon ramp, and the ring's searches are re-sent from rung 8,
-whose next expiry is at most 8.192 s away at the round-trip floor; once
-the IOC answers, each answered round sends the next at once with twice
-the datagrams. A surviving TCP circuit is not closed by the anomaly
+the fast beacon ramp, and the ring's searches are re-sent from the recall
+rung, whose next expiry is at most 4.096 s away at the round-trip floor;
+once the IOC answers, each answered round sends the next at once with
+twice the datagrams. A surviving TCP circuit is not closed by the anomaly
 or by an echo timeout: an unanswered ECHO marks it Unresponsive, and
 only EOF or a socket error closes it.
 

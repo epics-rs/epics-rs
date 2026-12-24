@@ -118,9 +118,16 @@ pub struct TransactionIdCounter(Arc<AtomicU16>);
 
 impl TransactionIdCounter {
     /// Advance and return the next transaction ID (C `(transactionId + 1) &
-    /// 0xFFFF`, so the first request off a fresh counter carries 1).
+    /// 0xFFFF`, so the first request off a fresh counter carries 1). Never 0,
+    /// which C does send: the header has zeros of its own, so [`begins_reply`]
+    /// could not tell where such a reply begins.
     fn next(&self) -> u16 {
-        self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        loop {
+            let id = self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if id != 0 {
+                return id;
+            }
+        }
     }
 }
 
@@ -167,13 +174,18 @@ const MBAP_PDU_OFFSET: usize = MBAP_HEADER_SIZE + 1;
 /// the byte count, or the code of an exception.
 const MBAP_REPLY_HEAD: usize = MBAP_PDU_OFFSET + 2;
 
+/// A write's whole reply: function code, address, and the value or count.
+const MBAP_WRITE_REPLY: usize = MBAP_PDU_OFFSET + 5;
+
 /// On-wire length of the reply at the head of `buf`, or `None` while the bytes
 /// that tell it are still to come.
 ///
 /// The function code and the byte count tell it, not the header's
 /// `cmd_length`: C never reads that field (modbusInterpose.c:346-378), so a
 /// device that fills it in wrongly works there. `cmd_length` is the measure
-/// only for a function code whose reply is not known here.
+/// only for a function code whose reply is not known here, and for a write's
+/// reply that stops short of [`MBAP_WRITE_REPLY`]: C takes what one read gave
+/// (`:366-378`), so a device that leaves out the echo works there too.
 ///
 /// A header with a protocol identifier other than [`MODBUS_PROTOCOL_ID`] is
 /// not a Modbus header, so where the next frame starts is unknown.
@@ -203,7 +215,10 @@ fn mbap_frame_len(buf: &[u8]) -> ModbusResult<Option<usize>> {
                 Some(&byte_count) => 2 + usize::from(byte_count),
                 None => return Ok(None),
             },
-            Some(_) => 5,
+            Some(_) if buf.len() < MBAP_WRITE_REPLY && buf.len() == MBAP_HEADER_SIZE + len => {
+                return Ok(Some(buf.len()));
+            }
+            Some(_) => return Ok(Some(MBAP_WRITE_REPLY)),
             None if len < MBAP_MIN_CMD_LENGTH || MBAP_HEADER_SIZE + len > MAX_MODBUS_FRAME_SIZE => {
                 return Err(refused());
             }
@@ -211,6 +226,23 @@ fn mbap_frame_len(buf: &[u8]) -> ModbusResult<Option<usize>> {
         }
     };
     Ok(Some(MBAP_PDU_OFFSET + pdu_len))
+}
+
+/// Whether the reply to `request` begins `late` bytes into `buf`; `None` while
+/// too little has come to tell.
+///
+/// An echo may hold the request's transaction identifier, so the function code
+/// decides too, and so may an older reply one byte off, which its length tells.
+/// At the head the length does not count: a device may fill it in wrongly.
+fn begins_reply(request: &[u8; MBAP_PDU_OFFSET + 1], buf: &[u8], late: usize) -> Option<bool> {
+    let buf = buf.get(late..)?;
+    if !buf.iter().zip(&request[..4]).all(|(got, sent)| got == sent) {
+        return Some(false);
+    }
+    let function = buf.get(MBAP_PDU_OFFSET)? & !MODBUS_EXCEPTION_FCN;
+    let len = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
+    let fits = (MBAP_MIN_CMD_LENGTH..=MAX_MODBUS_FRAME_SIZE - MBAP_HEADER_SIZE).contains(&len);
+    Some((late == 0 || fits) && function == request[MBAP_PDU_OFFSET])
 }
 
 /// Reassembles MBAP frames from a byte stream.
@@ -243,6 +275,8 @@ fn mbap_frame_len(buf: &[u8]) -> ModbusResult<Option<usize>> {
 #[derive(Debug, Default)]
 pub struct MbapAccumulator {
     buf: Vec<u8>,
+    /// The current request, up to its function code.
+    request: Option<[u8; MBAP_PDU_OFFSET + 1]>,
 }
 
 impl MbapAccumulator {
@@ -266,6 +300,12 @@ impl MbapAccumulator {
         self.buf.clear();
     }
 
+    /// Name the request, as framed, whose reply is read next. Without it a
+    /// late echo stays in front of that reply.
+    pub fn begin(&mut self, request: &[u8]) {
+        self.request = request.first_chunk().copied();
+    }
+
     /// Remove and return the next complete frame, or `None` while the buffered
     /// bytes are still short of its end.
     ///
@@ -280,7 +320,24 @@ impl MbapAccumulator {
     }
 
     /// [`mbap_frame_len`] of the buffer, dropping it with the error.
+    ///
+    /// A write's reply taken at the end its header declares may have had its
+    /// echo still to come. Those bytes then stand in front of this reply, which
+    /// may be another Modbus port's on the same octet port.
     fn head_frame_len(&mut self) -> ModbusResult<Option<usize>> {
+        const ECHO: usize = MBAP_WRITE_REPLY - MBAP_PDU_OFFSET - 1;
+        if let Some(request) = &self.request {
+            for late in 0..=ECHO {
+                match begins_reply(request, &self.buf, late) {
+                    Some(false) => {}
+                    Some(true) => {
+                        self.buf.drain(..late);
+                        break;
+                    }
+                    None => return Ok(None),
+                }
+            }
+        }
         mbap_frame_len(&self.buf).inspect_err(|_| self.buf.clear())
     }
 
@@ -300,7 +357,7 @@ impl MbapAccumulator {
         let total = match self.head_frame_len()? {
             Some(need) => need,
             None if self.buf.is_empty() => expected.max(MBAP_REPLY_HEAD),
-            None => MBAP_REPLY_HEAD,
+            None => MBAP_REPLY_HEAD.max(self.buf.len() + 1),
         };
         Ok(total - self.buf.len())
     }
@@ -827,14 +884,20 @@ mod tests {
 
     /// A reply carrying `pdu` whose header declares `cmd_length`.
     fn declaring(cmd_length: u16, txid: u16, pdu: &[u8]) -> Vec<u8> {
+        by_unit(0x01, cmd_length, txid, pdu)
+    }
+
+    fn by_unit(unit: u8, cmd_length: u16, txid: u16, pdu: &[u8]) -> Vec<u8> {
         let mut frame = MbapHeader::new(txid, cmd_length).to_bytes().to_vec();
-        frame.push(0x01);
+        frame.push(unit);
         frame.extend_from_slice(pdu);
         frame
     }
 
     /// C never reads `cmd_length`, so a device that fills it in wrongly — zero,
-    /// a copy of the request's, bytes swapped — is served there.
+    /// a copy of the request's, bytes swapped — is served there. A write's reply
+    /// is taken at the end it declares when nothing more is there yet; what
+    /// follows is not the next reply's.
     #[test]
     fn a_wrong_mbap_length_moves_no_end_of_a_reply() {
         let framer = ModbusFramer::new(LinkType::Tcp);
@@ -849,20 +912,109 @@ mod tests {
                 let unwrapped = framer.unwrap_response(&own).unwrap();
                 assert_eq!(unwrapped.pdu, pdu, "declared {declared}");
                 assert_eq!(unwrapped.transaction_id, Some(7));
-                assert!(framer.unwrap_response(&own[..own.len() - 1]).is_err());
+                let taken = |came: usize| {
+                    let ends = came == MBAP_HEADER_SIZE + usize::from(declared);
+                    let short = pdu == echo && ends && (8..12).contains(&came);
+                    if short { came } else { own.len() }
+                };
+                let last = own.len() - 1;
+                let short = framer.unwrap_response(&own[..last]);
+                assert_eq!(short.is_ok(), taken(last) == last, "declared {declared}");
 
                 let stream = [&stale[..], &own].concat();
                 for split in 1..stream.len() {
                     let mut chunks = [&stream[..split], &stream[split..]].into_iter();
                     let mut acc = MbapAccumulator::new();
+                    acc.begin(&own);
                     let mut read = |need: usize| {
                         assert!(need > 0);
                         let chunk = chunks.next().ok_or(ModbusError::Timeout)?;
                         Ok(LinkRead::Open(chunk.to_vec()))
                     };
                     let case = format!("declared {declared}, split at {split}");
-                    assert_eq!(acc.read_frame(12, &mut read).unwrap(), stale, "{case}");
-                    assert_eq!(acc.read_frame(12, &mut read).unwrap(), own, "{case}");
+                    let first = &stale[..taken(split)];
+                    let second = &own[..taken(split.saturating_sub(stale.len()))];
+                    assert_eq!(acc.read_frame(12, &mut read).unwrap(), first, "{case}");
+                    assert_eq!(acc.read_frame(12, &mut read).unwrap(), second, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Behind the end of an echo that looks like the reply's own head, and
+    /// behind an older reply that does one byte off.
+    #[test]
+    fn a_reply_is_found_behind_an_echo_and_an_older_reply() {
+        let frames = |acc: &mut MbapAccumulator, stream: &[u8], split: usize| {
+            let mut chunks = [&stream[..split], &stream[split..]].into_iter();
+            let mut frames = Vec::new();
+            while let Ok(frame) = acc.read_frame(12, |need| {
+                assert!(need > 0);
+                let chunk = chunks.next().ok_or(ModbusError::Timeout)?;
+                Ok(LinkRead::Open(chunk.to_vec()))
+            }) {
+                frames.push(frame);
+            }
+            frames
+        };
+        for function in [0x01, 0x03, 0x06, 0x10, 0x83] {
+            let pdu = match function {
+                0x01 => &[function, 1, 0xFF][..],
+                0x03 => &[function, 4, 0, 0, 0, 0],
+                0x83 => &[function, 2],
+                _ => &[function, 0, 0, 0, 0],
+            };
+            for id in [1, 5, 0x0100, 0xFF00] {
+                let own = declaring(pdu.len() as u16 + 1, id, pdu);
+                let mut acc = MbapAccumulator::new();
+                acc.begin(&declaring(6, id, &[function & 0x7F, 0, 0, 0, 1]));
+                let [high, low] = id.to_be_bytes();
+                for late in 0..=4 {
+                    let stream = [&[high, low, 0, 0][4 - late..], &own].concat();
+                    for split in 1..stream.len() {
+                        let case = format!("{function:#x} {id:#x}, {late} late, split at {split}");
+                        assert_eq!(frames(&mut acc, &stream, split), [&own[..]], "{case}");
+                    }
+                }
+                let mut old = vec![0x03, 16];
+                old.resize(18, 0);
+                let old = declaring(19, id.wrapping_sub(1), &old);
+                let stream = [&old[..], &own].concat();
+                for split in 1..stream.len() {
+                    let case = format!("{function:#x} {id:#x} behind an old one, split at {split}");
+                    assert_eq!(frames(&mut acc, &stream, split), [&old[..], &own], "{case}");
+                }
+            }
+        }
+    }
+
+    /// The zeros of a header are not taken for the head of a reply, whichever
+    /// transaction identifier it holds, after 65535 requests too.
+    #[test]
+    fn a_wrong_mbap_length_hides_no_reply() {
+        let mut framer = ModbusFramer::new(LinkType::Tcp);
+        let mut ids = Vec::new();
+        for _ in 0..=u16::MAX {
+            ids.extend(framer.frame_request(&[0x01, 0x01]).unwrap().transaction_id);
+        }
+        assert_eq!((ids.len(), ids[65534], ids[65535]), (65536, u16::MAX, 1));
+        ids.retain(|id| id.to_be_bytes().contains(&0));
+        for pdu in [&[0x01, 1, 0xFF][..], &[0x81, 2], &[0x06, 0, 0, 0, 0]] {
+            let right = pdu.len() as u16 + 1;
+            for (unit, declared) in [(0, 0), (2, 0), (0, 1), (0, right << 8), (0, u16::MAX)] {
+                for &id in &ids {
+                    let own = by_unit(unit, declared, id, pdu);
+                    let mut acc = MbapAccumulator::new();
+                    acc.begin(&by_unit(unit, 6, id, &[pdu[0] & 0x7F, 0, 0, 0, 1]));
+                    let mut once = Some(own.clone());
+                    let got = acc.read_frame(12, |_| {
+                        once.take().map(LinkRead::Open).ok_or(ModbusError::Timeout)
+                    });
+                    assert_eq!(
+                        got.unwrap(),
+                        own,
+                        "unit {unit}, declared {declared}, {id:#x}"
+                    );
                 }
             }
         }

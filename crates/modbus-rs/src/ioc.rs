@@ -553,6 +553,9 @@ impl OctetTransport for SyncIoTransport {
             std::thread::sleep(self.write_delay);
         }
         self.failure = None;
+        if let Some(acc) = self.mbap.as_mut() {
+            acc.begin(data);
+        }
         self.start_timeout();
         let first = rescue(
             self.handle.write_read(0, data, expected),
@@ -3678,7 +3681,11 @@ mod tests {
                     message: "no more chunks".into(),
                 });
             }
-            let c = g.remove(0);
+            let mut c = g.remove(0);
+            if c.len() > buf.len() {
+                let rest = c.split_off(buf.len());
+                g.insert(0, rest);
+            }
             buf[..c.len()].copy_from_slice(&c);
             asyn_rs::interpose::OctetReadResult::ok(c.len(), asyn_rs::interpose::EomReason::empty())
         }
@@ -3744,6 +3751,129 @@ mod tests {
         );
         assert_eq!(driver.engine.data()[124], 124);
 
+        runtime.shutdown();
+    }
+
+    /// The octet port of one test, its reads scripted through the returned list.
+    fn scripted_octet_port(
+        name: &str,
+    ) -> (
+        asyn_rs::runtime::port::PortRuntimeHandle,
+        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) {
+        let chunks = Arc::<std::sync::Mutex<Vec<Vec<u8>>>>::default();
+        let base = PortDriverBase::new(
+            name,
+            1,
+            PortFlags::default(),
+            InterfaceMask::OCTET,
+            InterfaceMask::NONE,
+        );
+        let port = SplitReplyPort {
+            base,
+            chunks: Arc::clone(&chunks),
+        };
+        let (runtime, _jh) = create_port_runtime_unclaimed(port, RuntimeConfig::default())
+            .expect("port runtime must start");
+        (runtime, chunks)
+    }
+
+    fn transport_on(
+        runtime: &asyn_rs::runtime::port::PortRuntimeHandle,
+        link: LinkType,
+    ) -> SyncIoTransport {
+        let port = runtime.port_handle().clone();
+        let timeout = crate::driver::READ_TIMEOUT;
+        let handle = SyncIOHandle::from_handle(port, 0, timeout, InterfaceType::Octet).unwrap();
+        SyncIoTransport::new(handle, link)
+    }
+
+    /// The reply to a write of 2 at address 5, its header declaring `echo`
+    /// bytes behind the function code.
+    fn write_reply(function: ModbusFunctionCode, echo: u8) -> Vec<u8> {
+        let mut frame = vec![0, 1, 0, 0, 0, 2 + echo, 1, function.wire_code()];
+        frame.extend_from_slice(&[0, 5, 0, 2]);
+        frame
+    }
+
+    /// C takes what one read gave (modbusInterpose.c:366-378) and looks only at
+    /// the function code (drvModbusAsyn.cpp:2324-2345), so a device that leaves
+    /// out the address or the value is served there.
+    #[test]
+    fn a_write_reply_that_ends_before_its_echo_does_ends_the_write() {
+        let (runtime, chunks) = scripted_octet_port("MB_OCTET_CUT_ECHO");
+        for function in [
+            ModbusFunctionCode::WriteSingleRegister,
+            ModbusFunctionCode::WriteMultipleRegisters,
+        ] {
+            for link in [LinkType::Tcp, LinkType::Udp] {
+                for echo in 0..=4 {
+                    let case = format!("{function:?} {link:?}, {echo} bytes of echo");
+                    let mut reply = write_reply(function, echo);
+                    reply.truncate(8 + usize::from(echo));
+                    *chunks.lock().unwrap() = vec![reply];
+                    let mut engine =
+                        crate::driver::ModbusEngine::new(write_config(function, 8), link).unwrap();
+                    engine
+                        .write_absolute(&mut transport_on(&runtime, link), function, 5, &[2])
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!((engine.stats.write_ok, engine.stats.io_errors), (1, 0));
+                }
+            }
+        }
+        runtime.shutdown();
+    }
+
+    /// A header that declares less than the device sends ends the write at the
+    /// first segment; the rest may come after the flush of the next exchange,
+    /// here of another Modbus port on the same octet port.
+    #[test]
+    fn the_late_end_of_a_write_reply_does_not_reach_the_next_exchange() {
+        let (runtime, chunks) = scripted_octet_port("MB_OCTET_LATE_ECHO");
+        let link = LinkType::Tcp;
+        for function in [
+            ModbusFunctionCode::WriteSingleRegister,
+            ModbusFunctionCode::WriteMultipleRegisters,
+        ] {
+            for echo in 0..4 {
+                for flushed in 0..=4 - echo {
+                    let mut head = write_reply(function, echo);
+                    let late = head.split_off(8 + usize::from(echo + flushed));
+                    head.truncate(8 + usize::from(echo));
+                    let next = [late, holding_reply(2, 2)].concat();
+                    for split in 1..=next.len() {
+                        let case = format!(
+                            "{function:?}, {echo} bytes in time, {flushed} flushed, split {split}"
+                        );
+                        let counter = TransactionIdCounter::default();
+                        let engine = |config| {
+                            crate::driver::ModbusEngine::with_transaction_counter(
+                                config,
+                                link,
+                                counter.clone(),
+                            )
+                            .unwrap()
+                        };
+                        let mut writer = engine(write_config(function, 8));
+                        let mut reader = engine(test_config(0, 2));
+
+                        *chunks.lock().unwrap() = vec![head.clone()];
+                        writer
+                            .write_absolute(&mut transport_on(&runtime, link), function, 5, &[2])
+                            .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+                        let (one, two) = next.split_at(split);
+                        *chunks.lock().unwrap() = vec![one.to_vec(), two.to_vec()];
+                        chunks.lock().unwrap().retain(|chunk| !chunk.is_empty());
+                        reader
+                            .poll(&mut transport_on(&runtime, link))
+                            .unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!(reader.data(), [1000, 1001], "{case}");
+                        assert!(chunks.lock().unwrap().is_empty(), "{case}");
+                    }
+                }
+            }
+        }
         runtime.shutdown();
     }
 

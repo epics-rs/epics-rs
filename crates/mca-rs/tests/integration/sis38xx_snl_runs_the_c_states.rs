@@ -99,6 +99,8 @@ async fn a_hardware_stop_reads_every_array_and_clears_acquiring() {
     let db = &ioc.db;
     assert!(eventually(|| value(db, "SIS:SNL_Connected") == 1.0).await);
     assert!(eventually(|| reads(db) == [1.0, 1.0]).await);
+    // The last put of the program's first pass, which would undo the next one.
+    assert!(eventually(|| value(db, "SIS:Acquiring.UDF") == 0.0).await);
 
     put(db, "SIS:Acquiring", "VAL", 1).await;
     put(db, "SIS:HardwareAcquiring", "VAL", 1).await;

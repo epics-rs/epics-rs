@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -140,7 +141,8 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
     let mut mqttoptions =
         MqttOptions::new(&config.client_id, (&config.broker_host, config.broker_port));
     // MQTT carries the keep-alive in 16 bits (paho's `keepAliveInterval` too).
-    mqttoptions.set_keep_alive(u16::try_from(config.keep_alive_secs).unwrap_or(u16::MAX));
+    let keep_alive = KeepAlive::new(u16::try_from(config.keep_alive_secs).unwrap_or(u16::MAX));
+    keep_alive.end(&mut mqttoptions);
     // C connects with MQTT v5 connOpts (mqttClient.cpp:20-22): clean_start +
     // keepAlive, no will. rumqttc's v5 client uses `clean_start` (the v5
     // spelling) in place of v3.1.1's `clean_session`.
@@ -157,25 +159,19 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
     let abort = Arc::new(Notify::new());
     let handback = Handback::default();
     let lender = handback.clone();
-    let ping = PingWait::default();
-    let awaited = ping.clone();
+    let kept = keep_alive.clone();
     // The current attempt is past its TCP connect.
     let dialled = Arc::new(AtomicBool::new(false));
     let dialling = dialled.clone();
     mqttoptions.set_socket_connector(move |host, _| {
         let handback = lender.clone();
-        let ping = awaited.clone();
+        let keep_alive = kept.clone();
         let dialled = dialling.clone();
         async move {
             dialled.store(false, Ordering::Release);
             let stream = D::dial(host).await?;
             dialled.store(true, Ordering::Release);
-            ping.answered();
-            Ok(Link {
-                stream: Some(stream),
-                handback,
-                ping,
-            })
+            Ok(Link::new(stream, handback, keep_alive))
         }
     });
     // paho's `connectTimeout` in C's v5 connect options (MQTTAsync.h:1394).
@@ -318,6 +314,7 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
                 }
             }
             Ok(Event::Incoming(Incoming::ConnAck(connack))) => {
+                keep_alive.begin(&mut eventloop.options);
                 mark_connected(&port_handle, connected_param, &connected).await;
                 backoff.connected();
                 if session == Session::Spent {
@@ -380,12 +377,6 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
                     commands.session_up(None);
                 }
             }
-            Ok(Event::Outgoing(Outgoing::PingReq)) => {
-                ping.start(eventloop.options.keep_alive());
-                // Left waiting, rumqttc ends the session at its next ping,
-                // also while the PINGRESP is behind a packet still arriving.
-                let _ = eventloop.state.handle_incoming_packet(Incoming::PingResp);
-            }
             Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                 tracing::info!("MQTT DISCONNECT sent; event loop exiting");
                 break handback.take(eventloop);
@@ -394,6 +385,7 @@ async fn run<T: RetryTimer, P: QueueProbe, D: Dial>(
                 // rumqttc ends the connection on every error. paho fails what
                 // the session owed before `connectionLost` reports the loss,
                 // and keeps what it had not yet written.
+                keep_alive.end(&mut eventloop.options);
                 commands.session_down();
                 end_session(&acks).await;
                 // A shutdown with the session already down: C sends nothing at
@@ -1013,22 +1005,198 @@ fn disconnect_unanswered(stream: tokio::net::TcpStream) {
     }
 }
 
+const PINGREQ: &[u8] = &[0xC0, 0x00];
+
+/// How much a [`Link`] holds for rumqttc while a write waits.
+const AHEAD: usize = 16 << 20;
+
+/// How often a [`Link`] reads ahead before it lets others run.
+const READS: usize = 32;
+
+type PingTimer = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
 /// The socket rumqttc reads and writes. Dropped while its [`Handback`] wants
 /// it, it hands the socket over instead of closing it.
+///
+/// It keeps the session alive as paho's `MQTTProtocol_keepalive` does
+/// (MQTTProtocolClient.c:709-797), here because rumqttc reads nothing while it
+/// writes. A PINGREQ is due once nothing was read, or nothing written, for a
+/// keep-alive. It goes out in front of a packet or while there is none, never
+/// behind one, which may be the DISCONNECT. With nothing to read for 1.5
+/// keep-alives more the session is lost.
 struct Link {
     /// `None` only once `Drop` has handed it over.
     stream: Option<tokio::net::TcpStream>,
     handback: Handback,
-    ping: PingWait,
+    keep_alive: KeepAlive,
+    read_at: Instant,
+    written_at: Instant,
+    /// Written to since the last flush, which rumqttc does only behind a whole
+    /// packet.
+    in_packet: bool,
+    /// Read before rumqttc asked, as paho does: the broker may be alive all
+    /// the same, or take nothing before its own bytes are taken. Once it is
+    /// full, a broker that takes our bytes is alive.
+    ahead: VecDeque<u8>,
+    wait: Option<Wait>,
+    /// With the time it ends, which may be before [`Self::deadline`].
+    timer: Option<(Instant, PingTimer)>,
+}
+
+/// The wait for a sign of the broker, from when a PINGREQ is due until its
+/// answer.
+struct Wait {
+    /// The last sign, or when the PINGREQ got due or went out.
+    since: Instant,
+    /// What is still to be written of the PINGREQ.
+    ping: &'static [u8],
 }
 
 impl Link {
+    fn new(stream: tokio::net::TcpStream, handback: Handback, keep_alive: KeepAlive) -> Self {
+        let now = Instant::now();
+        Self {
+            stream: Some(stream),
+            handback,
+            keep_alive,
+            read_at: now,
+            written_at: now,
+            in_packet: false,
+            ahead: VecDeque::new(),
+            wait: None,
+            timer: None,
+        }
+    }
+
     fn stream(&mut self) -> Pin<&mut tokio::net::TcpStream> {
         Pin::new(
             self.stream
                 .as_mut()
                 .expect("the socket leaves a Link only in its Drop"),
         )
+    }
+
+    /// When the PINGREQ gets due, or the session is lost for want of an answer.
+    fn deadline(&self) -> Option<Instant> {
+        let keep_alive = self.keep_alive.get()?;
+        Some(match self.wait {
+            Some(Wait { since, .. }) => deadline_after(since, keep_alive * 3 / 2),
+            // No PINGREQ can go out within a packet, and a broker that takes
+            // the bytes of one is alive.
+            None if self.in_packet => deadline_after(self.written_at, keep_alive),
+            None => deadline_after(self.written_at.min(self.read_at), keep_alive),
+        })
+    }
+
+    /// Something was read. It answers the PINGREQ that is out; one still due
+    /// goes out all the same.
+    fn alive(&mut self) {
+        self.read_at = Instant::now();
+        match &mut self.wait {
+            Some(wait) if !wait.ping.is_empty() => wait.since = self.read_at,
+            wait => *wait = None,
+        }
+    }
+
+    /// Starts the wait that is due at `now`, or fails if one ends then and the
+    /// socket has nothing to read.
+    fn check(&mut self, cx: &mut Context<'_>, now: Instant) -> io::Result<()> {
+        let over = |link: &Self| link.deadline().is_some_and(|at| at <= now);
+        if !over(self) {
+            return Ok(());
+        }
+        if self.wait.is_none() {
+            self.wait = Some(Wait {
+                since: now,
+                ping: PINGREQ,
+            });
+            return Ok(());
+        }
+        self.read_ahead(cx)?;
+        if over(self) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
+    /// Takes what the socket has and wakes the task for it. Outside tokio's
+    /// budget, which once spent answers as an empty socket does. The end of the
+    /// stream is left for rumqttc to read behind what came before it.
+    fn read_ahead(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let mut chunk = [MaybeUninit::uninit(); 8 << 10];
+        for _ in 0..READS {
+            if self.ahead.len() >= AHEAD {
+                break;
+            }
+            let mut buf = ReadBuf::uninit(&mut chunk);
+            let read = std::future::poll_fn(|cx| self.stream().poll_read(cx, &mut buf));
+            let read = std::pin::pin!(tokio::task::unconstrained(read)).poll(cx)?;
+            if read.is_pending() || buf.filled().is_empty() {
+                break;
+            }
+            self.ahead.extend(buf.filled());
+            self.alive();
+            cx.waker().wake_by_ref();
+        }
+        Ok(())
+    }
+
+    fn poll_ping(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let (Some(stream), Some(wait), false) =
+            (&mut self.stream, &mut self.wait, self.in_packet)
+        {
+            while !wait.ping.is_empty() {
+                let n = ready!(Pin::new(&mut *stream).poll_write(cx, wait.ping))?;
+                wait.ping = &wait.ping[n..];
+                self.written_at = Instant::now();
+                wait.since = self.written_at;
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// The end of a poll that waits for the socket.
+    fn poll_wait<T>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+        loop {
+            let _ = self.poll_ping(cx)?;
+            let Some(deadline) = self.deadline() else {
+                return Poll::Pending;
+            };
+            self.timer.take_if(|(at, _)| *at > deadline);
+            let (_, timer) = self
+                .timer
+                .get_or_insert_with(|| (deadline, Box::pin(sleep_until(deadline))));
+            ready!(timer.as_mut().poll(cx));
+            self.timer = None;
+            self.check(cx, Instant::now())?;
+        }
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl FnOnce(Pin<&mut tokio::net::TcpStream>, &mut Context<'_>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        // A link that never waits is checked here, at the time of its last
+        // read or write.
+        self.check(cx, self.read_at.max(self.written_at))?;
+        let sent = match self.poll_ping(cx)? {
+            Poll::Ready(()) => write(self.stream(), cx),
+            Poll::Pending => Poll::Pending,
+        };
+        if sent.is_pending() {
+            self.read_ahead(cx)?;
+            return self.poll_wait(cx);
+        }
+        self.written_at = Instant::now();
+        self.in_packet = true;
+        // Taking the bytes in front of a PINGREQ is a sign too.
+        if let Some(wait) = &mut self.wait
+            && (!wait.ping.is_empty() || self.ahead.len() >= AHEAD)
+        {
+            wait.since = self.written_at;
+        }
+        sent
     }
 }
 
@@ -1050,13 +1218,29 @@ impl AsyncRead for Link {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let link = self.get_mut();
-        let read = link.stream().poll_read(cx, buf);
-        if read.is_ready() {
-            link.ping.answered();
-            return read;
+        if link.ahead.is_empty() {
+            if link.stream().poll_read(cx, buf)?.is_pending() {
+                return link.poll_wait(cx);
+            }
+            link.alive();
+        } else {
+            let (front, _) = link.ahead.as_slices();
+            let n = front.len().min(buf.remaining());
+            buf.put_slice(&front[..n]);
+            link.ahead.drain(..n);
+            if link.ahead.is_empty() {
+                link.ahead = VecDeque::new();
+            }
+            // The answer to a PINGREQ that is out lies behind all this.
+            if link.wait.is_some() {
+                let _ = link.read_ahead(cx);
+            }
         }
-        ready!(link.ping.poll_expired(cx));
-        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+        if link.wait.is_none() {
+            link.check(cx, Instant::now())?;
+        }
+        let _ = link.poll_ping(cx);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -1066,7 +1250,7 @@ impl AsyncWrite for Link {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.get_mut().stream().poll_write(cx, buf)
+        self.get_mut().poll_send(cx, |s, cx| s.poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -1074,7 +1258,8 @@ impl AsyncWrite for Link {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.get_mut().stream().poll_write_vectored(cx, bufs)
+        self.get_mut()
+            .poll_send(cx, |s, cx| s.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1082,7 +1267,10 @@ impl AsyncWrite for Link {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().stream().poll_flush(cx)
+        let link = self.get_mut();
+        ready!(link.stream().poll_flush(cx))?;
+        link.in_packet = false;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1090,42 +1278,40 @@ impl AsyncWrite for Link {
     }
 }
 
-/// The wait for an answer to a PINGREQ, 1.5 keep-alives as paho's
-/// (MQTTProtocolClient.c:727-735). Any byte is an answer: the PINGRESP comes
-/// only behind the packet that is arriving.
-#[derive(Clone, Default)]
-struct PingWait(Arc<std::sync::Mutex<Option<PingTimer>>>);
+/// The keep-alive in seconds, 0 for none. While a session is up it is taken
+/// out of rumqttc's options, whose own pings would be a second clock.
+#[derive(Clone)]
+struct KeepAlive {
+    /// What every CONNECT asks for.
+    configured: u16,
+    /// What [`Link`] keeps.
+    session: Arc<AtomicU16>,
+}
 
-type PingTimer = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-impl PingWait {
-    fn start(&self, keep_alive: Duration) {
-        self.lock().get_or_insert_with(|| {
-            Box::pin(sleep_until(deadline_after(
-                Instant::now(),
-                keep_alive * 3 / 2,
-            )))
-        });
+impl KeepAlive {
+    fn new(configured: u16) -> Self {
+        Self {
+            configured,
+            session: Arc::default(),
+        }
     }
 
-    fn answered(&self) {
-        *self.lock() = None;
+    /// With the CONNACK, which may have set the broker's Server Keep Alive.
+    fn begin(&self, options: &mut MqttOptions) {
+        let secs = options.keep_alive().as_secs() as u16;
+        self.session.store(secs, Ordering::Release);
+        options.set_keep_alive(0);
     }
 
-    fn poll_expired(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut timer = self.lock();
-        let Some(wait) = timer.as_mut() else {
-            return Poll::Pending;
-        };
-        ready!(wait.as_mut().poll(cx));
-        *timer = None;
-        Poll::Ready(())
+    /// No session: the next CONNECT asks for the configured one.
+    fn end(&self, options: &mut MqttOptions) {
+        self.session.store(0, Ordering::Release);
+        options.set_keep_alive(self.configured);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PingTimer>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn get(&self) -> Option<Duration> {
+        let secs = self.session.load(Ordering::Acquire);
+        (secs != 0).then(|| Duration::from_secs(secs.into()))
     }
 }
 
@@ -2221,7 +2407,7 @@ mod tests {
     /// one `N` per test.
     struct ReleasedTimer<const N: usize>;
 
-    static RELEASES: [Notify; 6] = [const { Notify::const_new() }; 6];
+    static RELEASES: [Notify; 8] = [const { Notify::const_new() }; 8];
 
     impl<const N: usize> ReleasedTimer<N> {
         fn release() {
@@ -3332,11 +3518,11 @@ mod tests {
             "MQSILENT",
             listener.local_addr().unwrap().port(),
         );
-        for begun in [&[][..], &[0x30, 0x7F, 0x00][..]] {
+        for begun in [&[][..], &[0x30, 0x7F, 0x00]] {
+            let up = std::time::Instant::now();
             let mut sock = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener))
                 .await
                 .expect("the loop did not connect");
-            let up = std::time::Instant::now();
             sock.write_all(&CONNACK_KEEP_ALIVE_1).await.unwrap();
             sock.write_all(begun).await.unwrap();
             tokio::time::timeout(FACT_BUDGET, async {
@@ -3346,7 +3532,7 @@ mod tests {
             })
             .await
             .expect("the session goes on");
-            // The first PINGREQ goes out a keep-alive after the CONNACK.
+            // The first PINGREQ goes out a keep-alive after the CONNECT.
             assert!(
                 up.elapsed() >= Duration::from_millis(2500),
                 "{:?}, {begun:?}",
@@ -3362,6 +3548,600 @@ mod tests {
             .await
             .expect("event loop did not exit")
             .unwrap();
+    }
+
+    fn put(payload: Vec<u8>, qos: crate::config::QoS) -> PublishRequest {
+        PublishRequest {
+            topic: "dev/put".into(),
+            payload,
+            qos,
+            retained: false,
+        }
+    }
+
+    /// Puts, more often than the keep-alive or less, are no sign of the
+    /// broker: one that takes them and sends nothing loses the session, and so
+    /// does one that falls silent after a few bytes behind the PINGREQ.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_broker_loses_the_session_whatever_is_put() {
+        use crate::config::QoS;
+        use tokio::io::AsyncWriteExt;
+
+        let mut cases = tokio::task::JoinSet::new();
+        for (port, qos, every_ms, last) in [
+            ("MQPUT0F", QoS::AtMostOnce, 200, &[][..]),
+            ("MQPUT0S", QoS::AtMostOnce, 1200, &[]),
+            ("MQPUT1F", QoS::AtLeastOnce, 200, &[]),
+            ("MQPUT1S", QoS::AtLeastOnce, 1200, &[]),
+            ("MQPUT0FL", QoS::AtMostOnce, 200, &[0x30, 0x7F, 0x00]),
+            ("MQPUT1SL", QoS::AtLeastOnce, 1200, &[0x30, 0x7F, 0x00]),
+        ] {
+            cases.spawn(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let up = std::time::Instant::now();
+                let (runtime, ev, publish) = start_loop::<RuntimeTimer, PahoDial>(
+                    port,
+                    listener.local_addr().unwrap().port(),
+                );
+                let mut sock = accept_connect(&listener).await;
+                sock.write_all(&CONNACK_KEEP_ALIVE_1).await.unwrap();
+                let puts = tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(every_ms));
+                    loop {
+                        tick.tick().await;
+                        let _ = publish.send(put(b"1".to_vec(), qos));
+                    }
+                });
+                let mut kinds = Vec::new();
+                tokio::time::timeout(FACT_BUDGET, async {
+                    while let Some(kind) = read_packet_type(&mut sock).await {
+                        if kind == 12 && !kinds.contains(&12) {
+                            sock.write_all(last).await.unwrap();
+                        }
+                        kinds.push(kind);
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{port}: the session goes on"));
+                puts.abort();
+                assert!(kinds.contains(&3), "{port}, PUBLISH: {kinds:?}");
+                let pings = kinds.iter().filter(|kind| **kind == 12).count();
+                let waits = 1 + usize::from(!last.is_empty());
+                assert_eq!(pings, waits, "{port}, PINGREQ: {kinds:?}");
+                assert!(
+                    up.elapsed() >= Duration::from_millis(1500 + 1000 * waits as u64),
+                    "{port}: {:?}",
+                    up.elapsed()
+                );
+                runtime.shutdown();
+                tokio::time::timeout(FACT_BUDGET, ev)
+                    .await
+                    .expect("event loop did not exit")
+                    .unwrap();
+            });
+        }
+        while let Some(case) = cases.join_next().await {
+            case.unwrap();
+        }
+    }
+
+    /// A broker that stops reading loses the session also while a write waits
+    /// for it, whether that write began before the PINGREQ or behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broker_that_stops_reading_loses_the_session() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (runtime, ev, publish) = start_loop::<ReleasedTimer<6>, PahoDial>(
+            "MQSTUCK",
+            listener.local_addr().unwrap().port(),
+        );
+        let mut up = std::time::Instant::now();
+        let mut sock = accept_connect(&listener).await;
+        for asked in [false, true] {
+            sock.write_all(&CONNACK_KEEP_ALIVE_1).await.unwrap();
+            if asked {
+                // What the lost session had not written comes first.
+                while read_packet_type(&mut sock).await.expect("no PINGREQ") != 12 {}
+            }
+            for _ in 0..32 {
+                let payload = vec![b'A'; 1 << 20];
+                publish
+                    .send(put(payload, crate::config::QoS::AtMostOnce))
+                    .unwrap();
+            }
+            ReleasedTimer::<6>::release();
+            let next = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener))
+                .await
+                .unwrap_or_else(|_| panic!("the session goes on, PINGREQ out: {asked}"));
+            assert!(
+                up.elapsed() >= Duration::from_millis(2500),
+                "{:?}, PINGREQ out: {asked}",
+                up.elapsed()
+            );
+            up = std::time::Instant::now();
+            sock = next;
+        }
+
+        runtime.shutdown();
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+    }
+
+    /// A broker that takes one long message for longer than the wait for an
+    /// answer keeps its session, and has the PINGREQ behind the message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broker_slow_to_take_a_message_keeps_the_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PART: usize = 2 << 20;
+        const PARTS: usize = 16;
+        const CONNACK_KEEP_ALIVE_2: [u8; 8] = [0x20, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, 0x02];
+        for asked in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (runtime, ev, publish) = start_loop::<RuntimeTimer, PahoDial>(
+                if asked { "MQTAKEA" } else { "MQTAKE" },
+                listener.local_addr().unwrap().port(),
+            );
+            let payload = vec![b'A'; PARTS * PART];
+            let mut sock = accept_connect(&listener).await;
+            sock.write_all(&CONNACK_KEEP_ALIVE_2).await.unwrap();
+            if asked {
+                assert_eq!(read_packet_type(&mut sock).await, Some(12), "PINGREQ");
+            }
+            publish
+                .send(put(payload, crate::config::QoS::AtMostOnce))
+                .unwrap();
+            let mut kind = sock.read_u8().await.unwrap() >> 4;
+            if kind == 12 {
+                assert_eq!(sock.read_u8().await.unwrap(), 0, "PINGREQ");
+                kind = sock.read_u8().await.unwrap() >> 4;
+            }
+            assert_eq!(kind, 3, "PUBLISH");
+            if asked {
+                sock.write_all(&[0xD0, 0x00]).await.unwrap();
+            }
+            // A remaining length of four bytes, the topic, no property.
+            let mut head = [0u8; 4 + 2 + "dev/put".len() + 1];
+            sock.read_exact(&mut head).await.unwrap();
+            let mut part = vec![0u8; PART];
+            let mut tick = tokio::time::interval(Duration::from_millis(400));
+            for n in 0..PARTS {
+                tick.tick().await;
+                let read = tokio::time::timeout(FACT_BUDGET, sock.read_exact(&mut part)).await;
+                read.unwrap_or_else(|_| panic!("part {n} did not come, asked: {asked}"))
+                    .unwrap_or_else(|e| panic!("part {n}, asked: {asked}: {e}"));
+                assert!(part.iter().all(|b| *b == b'A'), "part {n}");
+            }
+            assert_eq!(read_packet_type(&mut sock).await, Some(12), "PINGREQ");
+
+            runtime.shutdown();
+            read_disconnect_and_close(sock).await;
+            tokio::time::timeout(FACT_BUDGET, ev)
+                .await
+                .expect("event loop did not exit")
+                .unwrap();
+        }
+    }
+
+    /// A broker that takes nothing before its own bytes are taken gets rid of
+    /// them while a message waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broker_that_sends_before_it_takes_keeps_the_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const CONNACK: [u8; 5] = [0x20, 0x03, 0x00, 0x00, 0x00];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (runtime, ev, publish) =
+            start_loop::<RuntimeTimer, PahoDial>("MQBOTH", listener.local_addr().unwrap().port());
+        let mut sock = accept_connect(&listener).await;
+        sock.write_all(&CONNACK).await.unwrap();
+        let payload = vec![b'A'; 32 << 20];
+        publish
+            .send(put(payload.clone(), crate::config::QoS::AtMostOnce))
+            .unwrap();
+        assert_eq!(sock.read_u8().await.unwrap() >> 4, 3, "PUBLISH");
+        let message = publish_packet("dev/other", &[b'1'; 8 << 10], 0, false, 0);
+        tokio::time::timeout(FACT_BUDGET, sock.write_all(&message.repeat(1 << 10)))
+            .await
+            .expect("nobody takes what the broker sends")
+            .unwrap();
+        // A remaining length of four bytes, the topic, no property.
+        let mut packet = vec![0u8; 4 + 2 + "dev/put".len() + 1 + payload.len()];
+        sock.read_exact(&mut packet).await.unwrap();
+        assert!(packet.ends_with(&payload));
+
+        runtime.shutdown();
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+    }
+
+    /// A broker that sends all the time still gets its PINGREQ each
+    /// keep-alive, having had nothing else from the client (MQTT v5
+    /// §3.1.2.10), and what it sends counts as its answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broker_that_sends_all_the_time_is_still_pinged() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (runtime, ev, _tx) =
+            start_loop::<RuntimeTimer, PahoDial>("MQSTREAM", listener.local_addr().unwrap().port());
+        let mut sock = accept_connect(&listener).await;
+        sock.write_all(&CONNACK_KEEP_ALIVE_1).await.unwrap();
+        let (mut read, mut write) = sock.split();
+        let message = publish_packet("dev/other", b"1", 0, false, 0);
+        let stream = async {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                write.write_all(&message).await.unwrap();
+            }
+        };
+        let pings = async {
+            use tokio::io::AsyncReadExt;
+            for ping in 0..4 {
+                let mut packet = [0u8; 2];
+                read.read_exact(&mut packet).await.unwrap();
+                assert_eq!(packet, PINGREQ, "{ping}");
+            }
+        };
+        tokio::time::timeout(FACT_BUDGET, async {
+            tokio::select! {
+                () = pings => {}
+                () = stream => {}
+            }
+        })
+        .await
+        .expect("a PINGREQ is missing");
+
+        runtime.shutdown();
+        read_disconnect_and_close(sock).await;
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+    }
+
+    /// A [`Link`] in a session with a keep-alive of 1 s, and the broker's end.
+    async fn kept_link() -> (Link, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (stream, accepted) = tokio::join!(stream, listener.accept());
+        let keep_alive = KeepAlive::new(1);
+        keep_alive.session.store(1, Ordering::Release);
+        let link = Link::new(stream.unwrap(), Handback::default(), keep_alive);
+        (link, accepted.unwrap().0)
+    }
+
+    /// A link that never has to wait for its socket asks the broker all the
+    /// same, and finds it lost.
+    #[tokio::test]
+    async fn a_busy_link_is_kept_alive() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut link, mut sock) = kept_link().await;
+        sock.write_all(&[b'A'; 32 << 10]).await.unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        let reads = async {
+            loop {
+                tick.tick().await;
+                link.read_u8().await.unwrap();
+            }
+        };
+        let mut ping = [0u8; 2];
+        tokio::time::timeout(FACT_BUDGET, async {
+            tokio::select! {
+                () = reads => {}
+                read = sock.read_exact(&mut ping) => { read.unwrap(); }
+            }
+        })
+        .await
+        .expect("no PINGREQ between the reads");
+        assert_eq!(ping, PINGREQ);
+
+        let (mut link, mut sock) = kept_link().await;
+        let up = std::time::Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        let writes = async move {
+            loop {
+                tick.tick().await;
+                link.write_all(b"put").await?;
+                link.flush().await?;
+            }
+        };
+        let mut got = Vec::new();
+        let (lost, read): (io::Result<()>, _) = tokio::time::timeout(FACT_BUDGET, async {
+            tokio::join!(writes, sock.read_to_end(&mut got))
+        })
+        .await
+        .expect("the session goes on");
+        read.unwrap();
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(up.elapsed() >= Duration::from_millis(2500));
+        let ping = got.iter().position(|b| *b == PINGREQ[0]).expect("PINGREQ");
+        assert!(ping % 3 == 0 && got.len() % 3 == 2, "{ping}, {}", got.len());
+    }
+
+    /// What arrives while a write waits is a sign of the broker, and is read
+    /// behind the write in the order it came.
+    #[tokio::test]
+    async fn only_what_arrives_keeps_a_link_whose_write_waits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload = vec![b'A'; 32 << 20];
+        let (mut link, mut sock) = kept_link().await;
+        let (mut read, mut write) = sock.split();
+        let mut sent = Box::pin(async {
+            link.write_all(&payload).await?;
+            link.flush().await?;
+            let mut signs = [0u8; 21];
+            link.read_exact(&mut signs).await?;
+            io::Result::Ok(signs)
+        });
+        let signs = async {
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            for n in 0..20 {
+                tick.tick().await;
+                write.write_all(&[n]).await.unwrap();
+            }
+        };
+        tokio::select! {
+            biased;
+            () = signs => {}
+            sent = &mut sent => panic!("the write did not wait: {sent:?}"),
+        }
+        let mut got = vec![0u8; payload.len() + PINGREQ.len()];
+        let broker = async {
+            read.read_exact(&mut got).await.unwrap();
+            write.write_all(&[20]).await.unwrap();
+        };
+        let (sent, ()) = tokio::time::timeout(FACT_BUDGET, async { tokio::join!(sent, broker) })
+            .await
+            .expect("the message and the PINGREQ behind it did not come");
+        assert_eq!(sent.unwrap(), std::array::from_fn(|n| n as u8));
+        assert!(got.ends_with(PINGREQ) && got.starts_with(&payload));
+
+        let (mut link, _sock) = kept_link().await;
+        let up = std::time::Instant::now();
+        let lost = tokio::time::timeout(FACT_BUDGET, link.write_all(&payload))
+            .await
+            .expect("the session goes on");
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(up.elapsed() >= Duration::from_millis(2500));
+    }
+
+    /// No packet may follow the DISCONNECT (MQTT v5 §3.14.4). The PINGREQ that
+    /// gets due just before it stays unsent.
+    #[tokio::test]
+    async fn no_ping_follows_the_disconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut link, mut sock) = kept_link().await;
+        link.read_at -= Duration::from_millis(990);
+        let due = link.deadline().unwrap();
+        assert!(due > link.written_at);
+        while Instant::now() < due {
+            tokio::task::yield_now().await;
+        }
+        link.write_all(&[0xE0, 0x00]).await.unwrap();
+        link.flush().await.unwrap();
+        drop(link);
+        let mut got = Vec::new();
+        sock.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, [0xE0, 0x00]);
+    }
+
+    /// The PINGREQ went out `ms` before the last write.
+    fn unanswered(link: &mut Link, ms: u64) {
+        link.written_at = Instant::now();
+        link.wait = Some(Wait {
+            since: link.written_at - Duration::from_millis(ms),
+            ping: &[],
+        });
+    }
+
+    /// Tokio answers as an empty socket does once the task's budget is spent.
+    #[tokio::test]
+    async fn an_answer_is_seen_with_the_budget_spent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::task::coop::poll_proceed;
+
+        let (mut link, mut sock) = kept_link().await;
+        sock.write_all(&[0xD0, 0x00]).await.unwrap();
+        link.stream.as_ref().unwrap().readable().await.unwrap();
+        unanswered(&mut link, 1500);
+        let mut spent = false;
+        std::future::poll_fn(|cx| {
+            while !spent {
+                match poll_proceed(cx) {
+                    Poll::Ready(budget) => budget.made_progress(),
+                    Poll::Pending => spent = true,
+                }
+            }
+            Pin::new(&mut link).poll_write(cx, b"put")
+        })
+        .await
+        .expect("the answer was there");
+        let mut answer = [0u8; 2];
+        link.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer, [0xD0, 0x00]);
+    }
+
+    /// With no room to read ahead the answer stays in the socket.
+    #[tokio::test]
+    async fn a_broker_that_takes_is_alive_while_nothing_can_be_read_ahead() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut link, mut sock) = kept_link().await;
+        link.ahead = vec![b'A'; AHEAD].into();
+        sock.write_all(&[0xD0, 0x00]).await.unwrap();
+        unanswered(&mut link, 1400);
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut put = [0u8; 3];
+        for _ in 0..20 {
+            tick.tick().await;
+            link.write_all(b"put").await.expect("the broker takes");
+            link.flush().await.unwrap();
+            sock.read_exact(&mut put).await.unwrap();
+        }
+        let taken = std::time::Instant::now();
+        let payload = vec![b'B'; 32 << 20];
+        let lost = tokio::time::timeout(FACT_BUDGET, link.write_all(&payload))
+            .await
+            .expect("the session goes on");
+        assert_eq!(lost.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(taken.elapsed() >= Duration::from_millis(1400));
+        let mut got = vec![0u8; AHEAD + 2];
+        link.read_exact(&mut got).await.unwrap();
+        assert!(got.ends_with(&[b'A', 0xD0, 0x00]));
+    }
+
+    #[tokio::test]
+    async fn pings_go_out_and_are_answered_while_what_was_read_ahead_is_taken() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut link, mut sock) = kept_link().await;
+        link.ahead = vec![b'A'; 5].into();
+        for _ in 0..2 {
+            link.written_at -= Duration::from_secs(1);
+            assert_eq!(link.read_u8().await.unwrap(), b'A');
+            let mut ping = [0u8; 2];
+            tokio::time::timeout(FACT_BUDGET, sock.read_exact(&mut ping))
+                .await
+                .expect("no PINGREQ")
+                .unwrap();
+            assert_eq!(ping, PINGREQ);
+            sock.write_all(&[0xD0, 0x00]).await.unwrap();
+            link.stream.as_ref().unwrap().readable().await.unwrap();
+            assert_eq!(link.read_u8().await.unwrap(), b'A');
+        }
+        let mut rest = [0u8; 5];
+        link.read_exact(&mut rest).await.unwrap();
+        assert_eq!(rest, [b'A', 0xD0, 0x00, 0xD0, 0x00]);
+    }
+
+    /// An unsent PINGREQ whose time has passed, as after a halt of the process,
+    /// still asks the broker.
+    #[tokio::test]
+    async fn no_session_is_lost_for_an_unsent_ping() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut link, mut sock) = kept_link().await;
+        unanswered(&mut link, 1500);
+        link.wait.as_mut().unwrap().ping = PINGREQ;
+        let broker = async {
+            let mut ping = [0u8; 2];
+            sock.read_exact(&mut ping).await?;
+            assert_eq!(ping, PINGREQ);
+            sock.write_all(&[0xD0, 0x00]).await
+        };
+        let mut answer = [0u8; 2];
+        tokio::time::timeout(FACT_BUDGET, async {
+            tokio::try_join!(link.read_exact(&mut answer), broker)
+        })
+        .await
+        .expect("no PINGREQ")
+        .expect("the session is lost");
+        assert_eq!(answer, [0xD0, 0x00]);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_stream_comes_behind_what_was_read_ahead() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut link, mut sock) = kept_link().await;
+        sock.write_all(b"last").await.unwrap();
+        sock.shutdown().await.unwrap();
+        link.stream.as_ref().unwrap().readable().await.unwrap();
+        unanswered(&mut link, 1500);
+        link.write_all(b"put").await.expect("the broker takes");
+        let mut got = Vec::new();
+        link.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"last");
+    }
+
+    /// A broker's Server Keep Alive is for its session. Each CONNECT asks for
+    /// the configured keep-alive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_connect_asks_for_the_configured_keep_alive() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (runtime, ev, _tx) = start_loop::<ReleasedTimer<7>, PahoDial>(
+            "MQKACONF",
+            listener.local_addr().unwrap().port(),
+        );
+        let configured = MqttConfig::default().keep_alive_secs as u16;
+        for server in [0, 1, 7] {
+            let (kind, body, mut sock) = tokio::time::timeout(FACT_BUDGET, async {
+                loop {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    if let Some((kind, body)) = read_packet(&mut sock).await {
+                        break (kind, body, sock);
+                    }
+                }
+            })
+            .await
+            .expect("the loop did not connect");
+            assert_eq!(kind, 1, "CONNECT");
+            // Behind the protocol's name, its version and the flags.
+            assert_eq!(body[8..10], configured.to_be_bytes(), "before {server} s");
+            let connack = [0x20, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, server];
+            sock.write_all(&connack).await.unwrap();
+            ReleasedTimer::<7>::release();
+        }
+
+        runtime.shutdown();
+        tokio::time::timeout(FACT_BUDGET, ev)
+            .await
+            .expect("event loop did not exit")
+            .unwrap();
+    }
+
+    /// With a keep-alive of 0 nothing is asked and nothing lost: by the time a
+    /// session with one of 1 s is, this one's broker has got no packet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keep_alive_of_zero_asks_and_loses_nothing() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut loops = Vec::new();
+        for (port, connack) in [
+            ("MQKA0", [0x20, 0x06, 0x00, 0x00, 0x03, 0x13, 0x00, 0x00]),
+            ("MQKA1", CONNACK_KEEP_ALIVE_1),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (runtime, ev, publish) =
+                start_loop::<RuntimeTimer, PahoDial>(port, listener.local_addr().unwrap().port());
+            let mut sock = accept_connect(&listener).await;
+            sock.write_all(&connack).await.unwrap();
+            loops.push((runtime, ev, publish, sock));
+        }
+        let (runtime, ev, publish, mut sock) = loops.remove(0);
+        let clock = &mut loops[0].3;
+        tokio::time::timeout(FACT_BUDGET, async {
+            while read_packet_type(clock).await.is_some() {}
+        })
+        .await
+        .expect("the session with a keep-alive goes on");
+        publish
+            .send(put(b"1".to_vec(), crate::config::QoS::AtMostOnce))
+            .unwrap();
+        assert_eq!(read_packet_type(&mut sock).await, Some(3), "PUBLISH");
+
+        runtime.shutdown();
+        read_disconnect_and_close(sock).await;
+        loops[0].0.shutdown();
+        for ev in [ev, loops.remove(0).1] {
+            tokio::time::timeout(FACT_BUDGET, ev)
+                .await
+                .expect("event loop did not exit")
+                .unwrap();
+        }
     }
 
     /// paho queues every `onConnectCb` subscribe however many there are: 300

@@ -21,8 +21,8 @@ use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
     LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRead, LinkRef,
-    LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, PutAdmission, PvDatabase,
-    StagedValue, link_put_convert, report_put_not_issued,
+    LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, OpenPass, PutAdmission,
+    PvDatabase, StagedValue, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
@@ -202,6 +202,8 @@ pub struct CaLink {
     inputs: mpsc::Sender<LinkInput>,
     reactor: task::Reactor,
     pv_name: RecordName,
+    /// A CP or CPP link.
+    processes_holder: bool,
     /// The link's [`run_link`].
     _conn_task: AbortOnDrop,
     /// The link's one processor of CP/CPP holders ([`run_processor`]), on
@@ -719,6 +721,7 @@ impl CaLinkGet for CaLink {
                 self.channel.clone(),
                 self.inputs.clone(),
                 self.pv_name.clone(),
+                self.processes_holder,
             )))
         });
     }
@@ -731,6 +734,7 @@ impl CaLinkGet for CaLink {
                 self.inputs.clone(),
                 monitor,
                 self.pv_name.clone(),
+                self.processes_holder,
             )))
         })
     }
@@ -758,6 +762,8 @@ pub struct CaLinkResolver {
     opening: Arc<tokio::sync::Mutex<()>>,
     /// Open links by [`LinkSerial`], each with its PV name.
     links: Arc<RwLock<HashMap<LinkSerial, (RecordName, Arc<CaLink>)>>>,
+    /// The pass that opens the database's links, while it does.
+    pass: Arc<RwLock<std::sync::Weak<LinkPass>>>,
     /// Database handle the link's processor uses to process external
     /// CP/CPP holder records on each remote change
     /// ([`ExternalCpProcess::run_worker`]). `None` until
@@ -777,6 +783,21 @@ pub struct CaLinkResolver {
     context: Arc<std::sync::OnceLock<Result<Arc<crate::client::context::ContextThread>, String>>>,
 }
 
+/// One [`LinkSet::begin_open_pass`]. Its drop tells the client that the set
+/// of links it opened is complete.
+struct LinkPass {
+    id: u64,
+    client: Arc<tokio::sync::OnceCell<Arc<CaClient>>>,
+}
+
+impl Drop for LinkPass {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.get() {
+            client.end_link_pass(self.id);
+        }
+    }
+}
+
 impl CaLinkResolver {
     /// Build a resolver whose shared [`CaClient`] is created lazily on
     /// the first link open. Infallible — an IOC with no such link never constructs a
@@ -788,6 +809,7 @@ impl CaLinkResolver {
             client: Arc::new(tokio::sync::OnceCell::new()),
             opening: Arc::default(),
             links: Arc::new(RwLock::new(HashMap::new())),
+            pass: Arc::default(),
             db: Arc::new(RwLock::new(None)),
             reactor,
             #[cfg(exec_backend)]
@@ -810,6 +832,7 @@ impl CaLinkResolver {
             client: Arc::new(tokio::sync::OnceCell::new_with(Some(client))),
             opening: Arc::default(),
             links: Arc::new(RwLock::new(HashMap::new())),
+            pass: Arc::default(),
             db: Arc::new(RwLock::new(None)),
         }
     }
@@ -902,7 +925,12 @@ impl CaLinkResolver {
         // `run_link` is lost for good — no attributes are fetched and the write
         // right stays at its default `true` (C `connectionCallback` scheduling
         // `CA_GET_ATTRIBUTES` and reading `ca_write_access`).
-        let (channel, conn_rx) = client.create_link_channel(&pv_name, CA_PRIORITY_DB_LINKS);
+        let pass = self.pass.read().upgrade();
+        let (channel, conn_rx) = client.create_link_channel(
+            &pv_name,
+            CA_PRIORITY_DB_LINKS,
+            pass.as_ref().map(|pass| pass.id),
+        );
         let channel = Arc::new(channel);
         let events = Arc::new(LinkEvents::new());
         let connected = Arc::new(LinkConnState::new(self.db.clone(), link));
@@ -942,6 +970,7 @@ impl CaLinkResolver {
             inputs,
             reactor: reactor.clone(),
             pv_name,
+            processes_holder: link.processes_holder(),
             _conn_task: AbortOnDrop(conn_task),
             _process_task: process_task,
         });
@@ -1078,6 +1107,7 @@ async fn run_monitor(
     channel: Arc<CaChannel>,
     inputs: mpsc::Sender<LinkInput>,
     pv_name: RecordName,
+    processes_holder: bool,
 ) {
     // C `dbCa` opens the record-link monitor with `ca_add_array_event`
     // (`dbCa.c:1225-1229`), whose libca macro expands to
@@ -1088,7 +1118,15 @@ async fn run_monitor(
     // wake a scan) on archive/log-only posts. The default
     // `CaChannel::subscribe()` requests `DBE_VALUE | DBE_LOG |
     // DBE_ALARM`, so request the dbCa mask explicitly here.
-    let mut monitor = match channel.subscribe_with_mask(0.0, CALINK_EVENT_MASK).await {
+    let mut monitor = match channel
+        .subscribe_link(
+            CALINK_EVENT_MASK,
+            EnumReadback::Native,
+            None,
+            processes_holder,
+        )
+        .await
+    {
         Ok(monitor) => monitor,
         // `dbCaTask`'s `ca_add_array_event` failure (`dbCa.c:1230-1233`):
         // the link stays without a value.
@@ -1128,14 +1166,14 @@ async fn run_string_monitor(
     inputs: mpsc::Sender<LinkInput>,
     this: std::sync::Weak<StringMonitor>,
     pv_name: RecordName,
+    processes_holder: bool,
 ) {
     let mut monitor = match channel
-        .subscribe_with_mask_readback_count(
-            0.0,
+        .subscribe_link(
             CALINK_EVENT_MASK,
             EnumReadback::Label,
-            false,
             Some(1),
+            processes_holder,
         )
         .await
     {
@@ -1398,6 +1436,16 @@ impl LinkSet for CaLinkResolver {
         {
             link.connected.process.adopt_init(init);
         }
+    }
+
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pass = Arc::new(LinkPass {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            client: self.client.clone(),
+        });
+        *self.pass.write() = Arc::downgrade(&pass);
+        Some(pass)
     }
 
     /// A link not opened yet starts after this, from the `links` lock

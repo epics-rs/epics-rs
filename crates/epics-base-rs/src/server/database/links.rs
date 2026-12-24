@@ -6855,6 +6855,7 @@ impl PvDatabase {
     /// Returns the number of links this pass staged.
     pub async fn setup_external_link_opens(&self) -> usize {
         let mut staged = 0usize;
+        let mut passes = std::collections::HashMap::new();
         for (record_name, _) in self.iterate_records() {
             for (_field, _raw, parsed) in self.record_link_fields(&record_name) {
                 // A local `Db` link, a `Constant` and a hardware link have
@@ -6862,7 +6863,14 @@ impl PvDatabase {
                 // `dbCaAddLink`. A `lnkCalc` link's children are opened as
                 // their own links.
                 self.each_external_view(&parsed, &mut |external| {
-                    if self.stage_external_link_open(external) {
+                    let pass = passes
+                        .entry(external.lset.scheme())
+                        .or_insert_with_key(|scheme| {
+                            super::link_put_queue::find_lset(&self.inner, scheme, |s| {
+                                s.begin_open_pass()
+                            })
+                        });
+                    if self.stage_open_in_pass(external, pass.clone()) {
                         staged += 1;
                     }
                 });
@@ -9180,6 +9188,80 @@ record(fanout, "F") { field(LNK1, "T") }
             .await
             .unwrap();
         assert_eq!(db.get_pv("LATE").unwrap().to_f64(), Some(1.0));
+    }
+}
+
+#[cfg(test)]
+mod an_open_pass_ends_with_its_last_open {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::server::database::{CaLinkInit, LinkRef, LinkSet, OpenPass};
+    use crate::types::EpicsValue;
+
+    #[derive(Default)]
+    struct Passes(Arc<Mutex<Vec<String>>>);
+
+    struct Pass(Arc<Mutex<Vec<String>>>);
+
+    impl Drop for Pass {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("end".into());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for Passes {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+        fn begin_open_pass(&self) -> Option<OpenPass> {
+            self.0.lock().unwrap().push("begin".into());
+            Some(Arc::new(Pass(self.0.clone())))
+        }
+        async fn connect_link(&self, link: LinkRef<'_>, _: Option<CaLinkInit>) {
+            let name = String::from_utf8_lossy(link.name).into_owned();
+            self.0.lock().unwrap().push(name.clone());
+            crate::runtime::task::yield_now().await;
+            assert_ne!(name, "PANICS");
+        }
+    }
+
+    async fn log_of(last: &str) -> Vec<String> {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                &format!(
+                    r#"record(ai, "A") {{field(INP, "ONE CA")}}
+                       record(ai, "B") {{field(INP, "{last} CA")}}"#
+                ),
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.ca_link_init();
+        let passes = Passes::default();
+        let log = passes.0.clone();
+        db.register_link_set("ca", Arc::new(passes)).await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !log.lock().unwrap().iter().any(|entry| entry == "end") {
+            assert!(std::time::Instant::now() < deadline, "{log:?}");
+            crate::runtime::task::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        log.lock().unwrap().clone()
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_open_pass_ends_with_its_last_open() {
+        assert_eq!(log_of("TWO").await, ["begin", "ONE", "TWO", "end"]);
+        assert_eq!(log_of("PANICS").await, ["begin", "ONE", "PANICS", "end"]);
     }
 }
 

@@ -847,6 +847,8 @@ pub(crate) struct SubscriptionRecord {
     /// Where its updates are read: the circuit its EVENT_ADD went out on,
     /// until the channel leaves that circuit.
     pub installed: Option<Installation>,
+    /// A CP or CPP link's: its events process the record that holds the link.
+    pub processes_record: bool,
     pub needs_restore: bool,
 }
 
@@ -1155,6 +1157,9 @@ impl SubscriptionRegistry {
         // `tcpiiu.cpp:1573`), so a reconnect to a peer with a different
         // version re-resolves rather than replaying the old wire count.
         circuit: &Arc<CircuitIo>,
+        // The channel's link set still waits: what processes a record stays
+        // unsent until it is restored again.
+        held: bool,
         transport_tx: &mpsc::UnboundedSender<TransportCommand>,
     ) -> (u32, u32) {
         let peer_minor = circuit.server_minor();
@@ -1179,12 +1184,16 @@ impl SubscriptionRegistry {
                 continue;
             };
             if rec.needs_restore {
-                rec.needs_restore = false;
                 rec.server_addr = server_addr;
                 // A redefined record re-derives a derived pair, the `-#`
                 // cap re-clamped to the new native count; without a native
                 // type change it stays locked to its first-connect value.
                 let request = rec.kind.connect(native_type, element_count, native_changed);
+                if held && rec.processes_record {
+                    restored += 1;
+                    continue;
+                }
+                rec.needs_restore = false;
                 let (data_type, count) = match request.wire(element_count, peer_minor) {
                     Ok(wire) => wire,
                     Err(e) => {
@@ -1285,6 +1294,7 @@ mod tests {
             priority: 0,
             sink: OwnedSink::new(Consumer::Handle(tx), 0.0),
             installed: None,
+            processes_record: false,
             needs_restore: true,
         };
         (rec, rx)
@@ -1355,6 +1365,7 @@ mod tests {
             false,
             addr(),
             &circuit(13),
+            false,
             tx,
         )
     }
@@ -1454,6 +1465,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -1470,6 +1482,7 @@ mod tests {
             true,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -1512,6 +1525,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -1527,6 +1541,7 @@ mod tests {
             true,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!((restored, failed), (1, 0));
@@ -1563,6 +1578,7 @@ mod tests {
             false,
             addr(),
             &circuit(12),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1586,6 +1602,7 @@ mod tests {
             false,
             addr(),
             &circuit(13),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1611,6 +1628,7 @@ mod tests {
             false,
             addr(),
             &circuit(13),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1642,6 +1660,7 @@ mod tests {
             true,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1669,6 +1688,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1687,6 +1707,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx2,
         );
         assert_eq!(restored, 1);
@@ -1712,6 +1733,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1726,6 +1748,7 @@ mod tests {
             true,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1775,6 +1798,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -1806,6 +1830,7 @@ mod tests {
             priority: 0,
             sink: OwnedSink::new(consumer, deadband),
             installed: None,
+            processes_record: false,
             needs_restore: false,
         }
     }
@@ -2648,6 +2673,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);
@@ -2663,6 +2689,7 @@ mod tests {
             false,
             addr(),
             &circuit(crate::protocol::CA_MINOR_VERSION),
+            false,
             &tx,
         );
         assert_eq!(restored, 1);

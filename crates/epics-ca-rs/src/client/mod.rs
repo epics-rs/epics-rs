@@ -27,6 +27,7 @@ mod callbacks;
 mod circuit_breaker;
 #[cfg(exec_backend)]
 pub(crate) mod context;
+mod link_sets;
 mod search;
 mod search_dests;
 mod state;
@@ -229,6 +230,7 @@ pub fn subscription_readback_dbr(
         .unwrap_or_else(|| native.time_dbr_type())
 }
 
+use link_sets::LinkSets;
 use state::{ChannelInner, Link};
 
 use std::sync::Arc;
@@ -308,7 +310,7 @@ impl OneShotChannelCache {
 
         // Legacy one-shot API has no priority knob — default (0).
         let channel = client
-            .create_channel_expanded(pv_name.clone(), 0, SearchReason::Initial)
+            .create_channel_expanded(pv_name.clone(), 0, SearchReason::Initial, None)
             .0;
         self.channels.insert(pv_name.clone(), channel.clone());
         self.order.push_back(pv_name);
@@ -530,7 +532,13 @@ enum CoordRequest {
         priority: u8,
         /// Where its first search goes.
         search: SearchReason,
+        /// The pass that opens it with a database's other links.
+        pass: Option<u64>,
         conn_tx: state::ConnEvents,
+    },
+    /// `pass` opens no more links.
+    EndLinkPass {
+        pass: u64,
     },
     WaitConnected {
         cid: u32,
@@ -545,6 +553,8 @@ enum CoordRequest {
         /// type (so a subscribe issued before connect works), or fixed by
         /// the caller.
         kind: subscription::SubscribeType,
+        /// See [`subscription::SubscriptionRecord::processes_record`].
+        processes_record: bool,
         /// the coordinator owns the `subid` table, so it
         /// allocates the id (probing live subscriptions) and returns
         /// it here rather than accepting one minted at the call site.
@@ -1144,16 +1154,28 @@ impl CaClient {
             expand_pv_name(name.as_ref()),
             priority.min(99),
             SearchReason::Initial,
+            None,
         )
     }
 
-    /// [`Self::create_channel_with_events`] for one of a database's links.
+    /// [`Self::create_channel_with_events`] for one of a database's links,
+    /// opened by `pass`.
     pub(crate) fn create_link_channel(
         &self,
         name: impl AsRef<[u8]>,
         priority: u8,
+        pass: Option<u64>,
     ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
-        self.create_channel_expanded(expand_pv_name(name.as_ref()), priority, SearchReason::Link)
+        self.create_channel_expanded(
+            expand_pv_name(name.as_ref()),
+            priority,
+            SearchReason::Link,
+            pass,
+        )
+    }
+
+    pub(crate) fn end_link_pass(&self, pass: u64) {
+        let _ = self.coord_tx.send(CoordRequest::EndLinkPass { pass });
     }
 
     /// Create a persistent channel at a specific CA priority (`0..=99`,
@@ -1176,6 +1198,7 @@ impl CaClient {
         pv_name: PvString,
         priority: u8,
         search: SearchReason,
+        pass: Option<u64>,
     ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
         // reserve the cid against the live-set. Released by the
         // coordinator at `DropChannel` (the single channel-removal site).
@@ -1203,6 +1226,7 @@ impl CaClient {
             pv_name: pv_name.clone(),
             priority,
             search,
+            pass,
             conn_tx,
         });
 
@@ -4129,6 +4153,25 @@ impl CaChannel {
             deadband,
             mask,
             subscription::SubscribeType::derived(enum_readback, float_as_string, req_count),
+            false,
+        )
+        .await
+    }
+
+    /// The monitor of a database link. One that `processes_record` waits for
+    /// the links opened or lost with this one ([`link_sets`]).
+    pub(crate) async fn subscribe_link(
+        &self,
+        mask: u16,
+        enum_readback: EnumReadback,
+        req_count: Option<u32>,
+        processes_record: bool,
+    ) -> CaResult<MonitorHandle> {
+        self.subscribe_handle(
+            0.0,
+            mask,
+            subscription::SubscribeType::derived(enum_readback, false, req_count),
+            processes_record,
         )
         .await
     }
@@ -4138,10 +4181,12 @@ impl CaChannel {
         deadband: f64,
         mask: u16,
         kind: subscription::SubscribeType,
+        processes_record: bool,
     ) -> CaResult<MonitorHandle> {
         let (tx, queue) = subscription::MonitorQueue::on(&self.conn_tx, monitor_queue_size());
+        let consumer = subscription::Consumer::Handle(tx);
         let subid = self
-            .subscribe_consumer(deadband, mask, kind, subscription::Consumer::Handle(tx))
+            .subscribe_consumer(deadband, mask, kind, consumer, processes_record)
             .await?;
         Ok(MonitorHandle {
             subid,
@@ -4210,7 +4255,9 @@ impl CaChannel {
             &self.conn_tx,
             monitor_queue_size(),
         );
-        monitor.subid = self.subscribe_consumer(0.0, mask, kind, consumer).await?;
+        monitor.subid = self
+            .subscribe_consumer(0.0, mask, kind, consumer, false)
+            .await?;
         Ok(monitor)
     }
 
@@ -4250,6 +4297,7 @@ impl CaChannel {
             0.0,
             mask,
             subscription::SubscribeType::Fixed { dbr_type, count },
+            false,
         )
         .await
     }
@@ -4260,6 +4308,7 @@ impl CaChannel {
         mask: u16,
         kind: subscription::SubscribeType,
         consumer: subscription::Consumer,
+        processes_record: bool,
     ) -> CaResult<u32> {
         if self.refused {
             return Err(self.not_connected());
@@ -4274,6 +4323,7 @@ impl CaChannel {
             deadband,
             consumer,
             kind,
+            processes_record,
             reply: reply_tx,
         });
 
@@ -4617,13 +4667,22 @@ async fn run_coordinator(
     let lane = callback_thread.lane();
     let mut channels = Channels::new();
     let mut subscriptions = SubscriptionRegistry::new();
+    let mut link_sets = LinkSets::default();
+    // Channels whose set stopped holding them in the last turn.
+    let mut released = Vec::new();
 
     loop {
+        for cid in released.drain(..) {
+            subscribe_released(cid, &channels, &mut subscriptions, &transport_tx);
+        }
         tokio::select! {
+            _ = search::sleep_until_due(link_sets.deadline()) => {
+                released = link_sets.expire(std::time::Instant::now());
+            }
             req = coord_rx.recv() => {
                 let Some(req) = req else { return };
                 match req {
-                    CoordRequest::RegisterChannel { cid, pv_name, priority, search, conn_tx } => {
+                    CoordRequest::RegisterChannel { cid, pv_name, priority, search, pass, conn_tx } => {
                         // Searched for from here, after which its replies
                         // find it registered; one that finds no channel is
                         // of a channel dropped since.
@@ -4633,6 +4692,9 @@ async fn run_coordinator(
                                 pv_name: pv_name.clone(),
                                 reason: search,
                             });
+                            if search == SearchReason::Link {
+                                link_sets.opened(cid, pass);
+                            }
                             Link::Searching
                         } else {
                             Link::Refused
@@ -4651,6 +4713,11 @@ async fn run_coordinator(
                             last_connected_at: None,
                         });
                     }
+                    CoordRequest::EndLinkPass { pass } => {
+                        let (held, sought) = link_sets.end_pass(pass);
+                        released = held;
+                        seek(sought, &search_tx);
+                    }
                     CoordRequest::WaitConnected { cid, reply } => {
                         if let Some(ch) = channels.get(&cid) {
                             // Answered once its receivers hold the connect,
@@ -4659,7 +4726,7 @@ async fn run_coordinator(
                             ch.conn_tx.wait_connected(reply);
                         }
                     }
-                    CoordRequest::Subscribe { cid, mask, deadband, consumer, kind, reply } => {
+                    CoordRequest::Subscribe { cid, mask, deadband, consumer, kind, processes_record, reply } => {
                         if let Some(ch) = channels.get(&cid) {
                             let server_addr = ch.server_addr.unwrap_or_else(|| {
                                 SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -4676,6 +4743,8 @@ async fn run_coordinator(
                             let request = ch.link.circuit_and_type().map(|(native, circuit)| {
                                 (kind.connect(native, ch.element_count, false), circuit.clone())
                             });
+                            let request = request
+                                .filter(|_| !(processes_record && link_sets.holds(cid)));
                             // allocate the subid here, where the
                             // live subscription table lives, so the wrap
                             // probe sees every active subscription. The
@@ -4692,6 +4761,7 @@ async fn run_coordinator(
                                 priority,
                                 sink: subscription::OwnedSink::new(consumer, deadband),
                                 installed: None,
+                                processes_record,
                                 needs_restore: request.is_none(),
                             };
                             if let Some((_, circuit)) = &request {
@@ -4737,6 +4807,7 @@ async fn run_coordinator(
                             subid,
                             &mut subscriptions,
                             &channels,
+                            &link_sets,
                             &transport_tx,
                         );
                     }
@@ -4747,9 +4818,11 @@ async fn run_coordinator(
                                 subid,
                                 &mut subscriptions,
                                 &channels,
+                                &link_sets,
                                 &transport_tx,
                             );
                         }
+                        released = link_sets.dropped(cid);
 
                         // Clear channel on server + clean reverse index
                         if let Some(ch) = channels.get(&cid) {
@@ -4909,7 +4982,9 @@ async fn run_coordinator(
                         if let Some(ch) = channels.get_mut(&cid) {
                             create_found(ch, server_addr, set_up, &transport_tx);
                         }
+                        seek(link_sets.found(cid, std::time::Instant::now()), &search_tx);
                     }
+                    SearchResponse::Unanswered { cid } => released = link_sets.left(cid),
                     // deliver ECA_DBLCHNL via the registered
                     // exception handler so library users see the
                     // multiply-defined-PV condition the same way they
@@ -4945,6 +5020,7 @@ async fn run_coordinator(
                                 ch.link = Link::Connecting(circuit);
                             } else {
                                 requeue_create(ch, &search_tx, circuit.resume());
+                                released = link_sets.left(cid);
                             }
                         }
                     }
@@ -5042,6 +5118,7 @@ async fn run_coordinator(
                                 );
                             }
 
+                            released = link_sets.connected(cid);
                             // Restore subscriptions
                             let (restored, stale) = subscriptions.restore_for_channel(
                                 cid,
@@ -5051,6 +5128,7 @@ async fn run_coordinator(
                                 native_changed,
                                 server_addr,
                                 &circuit,
+                                link_sets.holds(cid),
                                 &transport_tx,
                             );
                             diag.connections.fetch_add(1, Ordering::Relaxed);
@@ -5133,10 +5211,11 @@ async fn run_coordinator(
                                 pv_name: ch.pv_name.clone(),
                                 reason: SearchReason::Refused,
                             });
+                            released = link_sets.left(cid);
                         }
                     }
                     TransportEvent::SubscriptionGone { subid } => {
-                        cancel_subscription(subid, &mut subscriptions, &channels, &transport_tx);
+                        cancel_subscription(subid, &mut subscriptions, &channels, &link_sets, &transport_tx);
                     }
                     TransportEvent::ServerException {
                         exception,
@@ -5166,15 +5245,18 @@ async fn run_coordinator(
                         let _ = search_tx.send(SearchRequest::DialFailed { server_addr });
                     }
                     TransportEvent::CreateChFail { cid, circuit } => {
-                        handle_create_ch_fail(&mut channels, &search_tx, cid, &circuit, &snapshots);
+                        if handle_create_ch_fail(&mut channels, &search_tx, cid, &circuit, &snapshots) {
+                            released = link_sets.left(cid);
+                        }
                     }
                     TransportEvent::TcpClosed { server_addr, priority, circuit: closed } => {
                         let circuit = (server_addr, priority);
                         metrics::counter!("ca_client_tcp_closed_total", "server" => server_addr.to_string()).increment(1);
-                        handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, closed.io(), &diag, &snapshots, &exception_slot);
+                        let lost = handle_disconnect(&mut channels, &mut subscriptions, &search_tx, circuit, closed.io(), &diag, &snapshots, &exception_slot);
+                        released = link_sets.lost(&lost);
                     }
                     TransportEvent::ServerDisconnect { cid, server_addr, circuit, applied } => {
-                        handle_server_disconnect(
+                        if handle_server_disconnect(
                             &mut channels,
                             &mut subscriptions,
                             &search_tx,
@@ -5183,7 +5265,9 @@ async fn run_coordinator(
                             &circuit,
                             &snapshots,
                             &exception_slot,
-                        );
+                        ) {
+                            released = link_sets.left(cid);
+                        }
                         applied.done();
                     }
                     TransportEvent::CircuitUnresponsive { server_addr, priority, circuit, applied } => {
@@ -5514,7 +5598,7 @@ fn handle_server_disconnect(
     circuit: &Arc<CircuitIo>,
     snapshots: &ChannelSnapshots,
     exception_slot: &types::CaExceptionSlot,
-) {
+) -> bool {
     let affected = disconnect_channels(
         channels,
         subscriptions,
@@ -5524,7 +5608,7 @@ fn handle_server_disconnect(
         |ch| ch.cid == cid && ch.link.installed_on(circuit),
     );
     let Some(ch) = affected.first().and_then(|cid| channels.get(cid)) else {
-        return;
+        return false;
     };
     let pv_name = ch.pv_name.clone();
     schedule_search_again(ch, search_tx, types::Resume::Search);
@@ -5548,6 +5632,7 @@ fn handle_server_disconnect(
             source: types::ExceptionSite::NullFile,
         },
     );
+    true
 }
 
 /// The search found `ch`'s server: its CREATE_CHAN goes to the transport,
@@ -5607,19 +5692,21 @@ fn handle_create_ch_fail(
     cid: u32,
     circuit: &Arc<CircuitIo>,
     snapshots: &ChannelSnapshots,
-) {
-    if let Some(ch) = channels
+) -> bool {
+    let Some(ch) = channels
         .get_mut(&cid)
         .filter(|ch| ch.link.awaits_reply_on(circuit))
-    {
-        ch.link = searching_again(ch);
-        ch.announce(snapshots, state::Announce::Disconnected);
-        let _ = search_tx.send(SearchRequest::Schedule {
-            cid,
-            pv_name: ch.pv_name.clone(),
-            reason: SearchReason::Refused,
-        });
-    }
+    else {
+        return false;
+    };
+    ch.link = searching_again(ch);
+    ch.announce(snapshots, state::Announce::Disconnected);
+    let _ = search_tx.send(SearchRequest::Schedule {
+        cid,
+        pv_name: ch.pv_name.clone(),
+        reason: SearchReason::Refused,
+    });
+    true
 }
 
 fn schedule_search_again(
@@ -5649,7 +5736,7 @@ fn handle_disconnect(
     diag: &CaDiagnostics,
     snapshots: &ChannelSnapshots,
     exception_slot: &types::CaExceptionSlot,
-) {
+) -> Vec<u32> {
     let (server_addr, priority) = circuit;
 
     // Only this circuit's channels are touched, as `destroyIIU` takes only
@@ -5690,12 +5777,16 @@ fn handle_disconnect(
         |ch| ch.link.circuit().is_some_and(|on| Arc::ptr_eq(on, io)),
     );
     let resume = io.resume();
+    let mut lost = Vec::with_capacity(carried);
     for ch in channels.values_mut() {
         if matches!(&ch.link, Link::Connecting(on) if Arc::ptr_eq(on, io)) {
             requeue_create(ch, search_tx, resume);
         } else if affected_cids.binary_search(&ch.cid).is_ok() {
             schedule_search_again(ch, search_tx, resume);
+        } else {
+            continue;
         }
+        lost.push(ch.cid);
     }
     if !affected_cids.is_empty() {
         diag.disconnections.fetch_add(1, Ordering::Relaxed);
@@ -5711,6 +5802,7 @@ fn handle_disconnect(
         metrics::counter!("ca_client_disconnections_total", "server" => server_addr.to_string())
             .increment(1);
     }
+    lost
 }
 
 /// Decide which operational circuits should receive a
@@ -5808,11 +5900,15 @@ fn cancel_subscription(
     subid: u32,
     subscriptions: &mut SubscriptionRegistry,
     channels: &Channels,
+    link_sets: &LinkSets,
     transport_tx: &mpsc::UnboundedSender<TransportCommand>,
 ) {
     let Some(rec) = subscriptions.remove(subid) else {
         return;
     };
+    if rec.processes_record && link_sets.holds(rec.cid) {
+        return;
+    }
     // Same predicate as the EVENT_ADD: the server holds the subscription
     // while the circuit is unresponsive.
     if let Some(ch) = channels.get(&rec.cid)
@@ -5830,6 +5926,36 @@ fn cancel_subscription(
             priority: ch.priority,
             circuit: circuit.clone(),
         });
+    }
+}
+
+/// The subscriptions of `cid` that its set held go out.
+fn subscribe_released(
+    cid: u32,
+    channels: &Channels,
+    subscriptions: &mut SubscriptionRegistry,
+    transport_tx: &mpsc::UnboundedSender<TransportCommand>,
+) {
+    if let Some(ch) = channels.get(&cid)
+        && let Some((native, circuit)) = ch.link.circuit_and_type()
+    {
+        subscriptions.restore_for_channel(
+            cid,
+            ch.sid,
+            native,
+            ch.element_count,
+            false,
+            ch.server_addr.unwrap(),
+            circuit,
+            false,
+            transport_tx,
+        );
+    }
+}
+
+fn seek(cids: Vec<u32>, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
+    if !cids.is_empty() {
+        let _ = search_tx.send(SearchRequest::Seek { cids });
     }
 }
 
@@ -7583,6 +7709,7 @@ mod receive_watchdog_delay_tests {
                 pv_name: "WD:PV".into(),
                 priority: 0,
                 search: SearchReason::Initial,
+                pass: None,
                 conn_tx,
             })
             .unwrap();
@@ -8011,6 +8138,7 @@ mod disconnect_transition_tests {
                 pv_name: "XR:PV".into(),
                 priority: 0,
                 search: SearchReason::Initial,
+                pass: None,
                 conn_tx,
             })
             .unwrap();
@@ -10712,6 +10840,7 @@ mod review_race_tests {
                 pv_name: "RACE:PV".into(),
                 priority: 0,
                 search: SearchReason::Initial,
+                pass: None,
                 conn_tx,
             })
             .unwrap();
@@ -10804,6 +10933,7 @@ mod review_race_tests {
                 pv_name: "RACE:PV".into(),
                 priority: 0,
                 search: SearchReason::Initial,
+                pass: None,
                 conn_tx,
             })
             .unwrap();
@@ -10862,6 +10992,7 @@ mod review_race_tests {
                 pv_name: "RACE:PV".into(),
                 priority: 0,
                 search: SearchReason::Initial,
+                pass: None,
                 conn_tx,
             })
             .unwrap();
@@ -11066,6 +11197,7 @@ mod review_race_tests {
                 pv_name: "RACE:PV".into(),
                 priority: 0,
                 search: SearchReason::Initial,
+                pass: None,
                 conn_tx,
             })
             .unwrap();
@@ -11302,12 +11434,18 @@ mod review_race_tests {
         let a = types::CircuitIo::new();
         r.event_tx.send(created(&a, 5)).unwrap();
         r.settle().await;
+        let (updates, subid) = subscribe(r, 1, false).await;
+        assert!(Arc::ptr_eq(&subscribed_on(r, subid).await, &a));
+        (updates, subid, a)
+    }
+
+    async fn subscribe(r: &Rig, cid: u32, processes_record: bool) -> (Updates, u32) {
         let updates = Updates::default();
         let sink = updates.clone();
         let (reply, subid) = oneshot::channel();
         r.coord_tx
             .send(CoordRequest::Subscribe {
-                cid: 1,
+                cid,
                 mask: DBE_VALUE,
                 deadband: 0.0,
                 consumer: subscription::Consumer::callback(
@@ -11327,12 +11465,11 @@ mod review_race_tests {
                     dbr_type: DbrType::new(epics_base_rs::types::DBR_DOUBLE).unwrap(),
                     count: 1,
                 },
+                processes_record,
                 reply,
             })
             .unwrap();
-        let subid = subid.await.unwrap().unwrap();
-        assert!(Arc::ptr_eq(&subscribed_on(r, subid).await, &a));
-        (updates, subid, a)
+        (updates, subid.await.unwrap().unwrap())
     }
 
     /// A subscription made on A, whose reader reads `status` and `value` for
@@ -11480,9 +11617,271 @@ mod review_race_tests {
                 pv_name: name.into(),
                 priority: 0,
                 search: SearchReason::Initial,
+                pass: None,
                 conn_tx,
             })
             .unwrap();
+    }
+
+    fn open_link(r: &Rig, cid: u32, pass: Option<u64>) {
+        let (conn_tx, conn_rx) = state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
+        std::mem::forget(conn_rx);
+        r.coord_tx
+            .send(CoordRequest::RegisterChannel {
+                cid,
+                pv_name: format!("SET:{cid}").as_str().into(),
+                priority: 0,
+                search: SearchReason::Link,
+                pass,
+                conn_tx,
+            })
+            .unwrap();
+    }
+
+    /// The links `cids`, opened in one pass.
+    async fn open_pass(r: &Rig, cids: std::ops::RangeInclusive<u32>) {
+        for cid in cids {
+            open_link(r, cid, Some(7));
+        }
+        r.coord_tx
+            .send(CoordRequest::EndLinkPass { pass: 7 })
+            .unwrap();
+        settle_requests(r).await;
+    }
+
+    async fn create(r: &mut Rig, cid: u32, io: &Arc<CircuitIo>) {
+        r.found_tx.send(found(cid)).unwrap();
+        r.settle().await;
+        r.event_tx
+            .send(channel_created(cid, io, 100 + cid))
+            .unwrap();
+        r.settle().await;
+    }
+
+    /// The channels whose EVENT_ADD the coordinator has sent by now.
+    async fn event_adds(r: &mut Rig) -> Vec<u32> {
+        settle_requests(r).await;
+        r.settle().await;
+        std::iter::from_fn(|| r.try_command())
+            .filter_map(|command| match command {
+                TransportCommand::Subscribe { sid, .. } => Some(sid - 100),
+                TransportCommand::Unsubscribe { .. } => panic!("an EVENT_CANCEL"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The names the coordinator has the search engine ask for at once.
+    fn sought(r: &mut Rig) -> Vec<u32> {
+        std::iter::from_fn(|| r.search_rx.try_recv().ok())
+            .filter_map(|request| match request {
+                SearchRequest::Seek { cids } => Some(cids),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_link_that_processes_its_record_waits_for_its_set() {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=4).await;
+        subscribe(&r, 1, true).await;
+        subscribe(&r, 2, false).await;
+        create(&mut r, 1, &io).await;
+        assert_eq!(sought(&mut r), [2, 3, 4]);
+        create(&mut r, 2, &io).await;
+        assert_eq!(event_adds(&mut r).await, [2], "a plain input waits");
+        // Subscribed once its channel is up, as a link's monitor is.
+        create(&mut r, 3, &io).await;
+        subscribe(&r, 3, true).await;
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        create(&mut r, 4, &io).await;
+        assert_eq!(event_adds(&mut r).await, [1, 3]);
+        assert_eq!(sought(&mut r), Vec::<u32>::new());
+    }
+
+    /// What goes out when link 2, the last that link 1's set waits for,
+    /// leaves by `leave`.
+    async fn released_as_2_leaves(leave: impl AsyncFnOnce(&mut Rig, &Arc<CircuitIo>)) -> Vec<u32> {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        subscribe(&r, 1, true).await;
+        create(&mut r, 1, &io).await;
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        leave(&mut r, &io).await;
+        event_adds(&mut r).await
+    }
+
+    async fn find_2(r: &mut Rig) {
+        r.found_tx.send(found(2)).unwrap();
+        r.settle().await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_link_that_leaves_its_set_counts_as_answered() {
+        assert_eq!(
+            released_as_2_leaves(async |r, _| {
+                r.found_tx
+                    .send(SearchResponse::Unanswered { cid: 2 })
+                    .unwrap();
+            })
+            .await,
+            [1],
+            "unanswered"
+        );
+        assert_eq!(
+            released_as_2_leaves(async |r, _| {
+                r.coord_tx
+                    .send(CoordRequest::DropChannel { cid: 2 })
+                    .unwrap();
+            })
+            .await,
+            [1],
+            "removed while searched"
+        );
+        assert_eq!(
+            released_as_2_leaves(async |r, _| {
+                find_2(r).await;
+                r.coord_tx
+                    .send(CoordRequest::DropChannel { cid: 2 })
+                    .unwrap();
+            })
+            .await,
+            [1],
+            "removed while created"
+        );
+        assert_eq!(
+            released_as_2_leaves(async |r, io| {
+                find_2(r).await;
+                r.event_tx
+                    .send(TransportEvent::CreateQueued {
+                        cid: 2,
+                        circuit: io.clone(),
+                    })
+                    .unwrap();
+                r.event_tx
+                    .send(TransportEvent::CreateChFail {
+                        cid: 2,
+                        circuit: io.clone(),
+                    })
+                    .unwrap();
+            })
+            .await,
+            [1],
+            "refused by the server"
+        );
+        assert_eq!(
+            released_as_2_leaves(async |r, io| {
+                find_2(r).await;
+                r.event_tx
+                    .send(TransportEvent::CreateQueued {
+                        cid: 2,
+                        circuit: io.clone(),
+                    })
+                    .unwrap();
+                r.event_tx
+                    .send(TransportEvent::ChannelRefused {
+                        cid: 2,
+                        sid: Some(102),
+                        data_type: 99,
+                        server_addr: addr(),
+                        priority: 0,
+                        circuit: io.clone(),
+                    })
+                    .unwrap();
+            })
+            .await,
+            [1],
+            "refused by the client"
+        );
+        assert_eq!(
+            released_as_2_leaves(async |r, _| {
+                let other = types::CircuitIo::new();
+                find_2(r).await;
+                r.event_tx
+                    .send(TransportEvent::CreateQueued {
+                        cid: 2,
+                        circuit: other.clone(),
+                    })
+                    .unwrap();
+                r.event_tx.send(closed(&other)).unwrap();
+            })
+            .await,
+            [1],
+            "its circuit lost"
+        );
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_set_holds_a_link_one_second_at_most() {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        let (_, subid) = subscribe(&r, 1, true).await;
+        create(&mut r, 1, &io).await;
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_set_takes_no_link_opened_after_it() {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        subscribe(&r, 1, true).await;
+        create(&mut r, 1, &io).await;
+        open_link(&r, 3, None);
+        settle_requests(&r).await;
+        create(&mut r, 2, &io).await;
+        assert_eq!(event_adds(&mut r).await, [1]);
+        subscribe(&r, 3, true).await;
+        create(&mut r, 3, &io).await;
+        assert_eq!(event_adds(&mut r).await, [3]);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn links_lost_with_one_circuit_wait_for_each_other() {
+        let mut r = rig();
+        let lost = types::CircuitIo::new();
+        let stays = types::CircuitIo::new();
+        open_pass(&r, 1..=3).await;
+        for cid in 1..=3 {
+            subscribe(&r, cid, true).await;
+        }
+        create(&mut r, 1, &lost).await;
+        create(&mut r, 2, &lost).await;
+        create(&mut r, 3, &stays).await;
+        assert_eq!(event_adds(&mut r).await, [3, 1, 2]);
+        assert_eq!(sought(&mut r), [2, 3]);
+
+        r.event_tx.send(closed(&lost)).unwrap();
+        r.settle().await;
+        subscribe(&r, 3, true).await;
+        assert_eq!(event_adds(&mut r).await, [3], "a circuit that stays up");
+        let next = types::CircuitIo::new();
+        create(&mut r, 1, &next).await;
+        assert_eq!(sought(&mut r), [2]);
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        create(&mut r, 2, &next).await;
+        assert_eq!(event_adds(&mut r).await, [2, 1]);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_held_subscription_that_is_cancelled_sends_nothing() {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        create(&mut r, 1, &io).await;
+        let (_, subid) = subscribe(&r, 1, true).await;
+        r.coord_tx
+            .send(CoordRequest::Unsubscribe { subid })
+            .unwrap();
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        create(&mut r, 2, &io).await;
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
     }
 
     fn found(cid: u32) -> SearchResponse {

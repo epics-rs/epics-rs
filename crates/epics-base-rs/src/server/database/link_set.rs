@@ -769,6 +769,9 @@ impl RemoteAlarm {
     }
 }
 
+/// See [`LinkSet::begin_open_pass`].
+pub type OpenPass = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
 /// Pluggable backend for one URL scheme's link operations.
 ///
 /// All methods take `&self` so the implementation must use interior
@@ -919,6 +922,12 @@ pub trait LinkSet: Send + Sync {
     fn open_link(&self, holder: LinkHolder<'_>, link: LinkRef<'_>) -> LinkOpen {
         let _ = (holder, link);
         LinkOpen::Lset
+    }
+
+    /// One pass opens a database's links from here until the last holder of
+    /// what this returns drops it; every open of the pass holds it.
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        None
     }
 
     /// C `lset->removeLink` (`dbLink.c:200-211`), from `dbPutFieldLink`'s

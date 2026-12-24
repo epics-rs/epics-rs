@@ -24,7 +24,7 @@ use super::dbr_delivery::{DeliveryStage, with_live_options};
 use super::filters::FilterChain;
 use super::link_set::{
     DynLinkSet, EnumString, LinkDbfType, LinkDiagnostics, LinkMetadata, LinkPutDone, LinkPutOp,
-    LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission, StagedValue,
+    LinkRef, LinkSerial, LinkSet, LinkShape, OpenPass, PutAdmission, StagedValue,
 };
 use super::{
     CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkRead, LinkStamp,
@@ -482,6 +482,10 @@ impl LinkSet for CaLinks {
                 None => drop(init),
             },
         }
+    }
+
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        self.network()?.begin_open_pass()
     }
 
     /// A link not routed yet starts after this, from the routes lock

@@ -49,8 +49,8 @@ pub(crate) use link_set::CountsIocBuilt;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRead,
-    LinkRef, LinkSerial, LinkSet, LinkSetRegistry, LinkShape, LinkWant, PutAdmission, PutForms,
-    RemoteAlarm, StagedValue, link_put_convert, report_put_not_issued,
+    LinkRef, LinkSerial, LinkSet, LinkSetRegistry, LinkShape, LinkWant, OpenPass, PutAdmission,
+    PutForms, RemoteAlarm, StagedValue, link_put_convert, report_put_not_issued,
 };
 #[cfg(test)]
 pub(crate) use links::ExternalDone;
@@ -2720,6 +2720,14 @@ impl PvDatabase {
         &self,
         link: crate::server::record::ExternalRef<'_>,
     ) -> bool {
+        self.stage_open_in_pass(link, None)
+    }
+
+    fn stage_open_in_pass(
+        &self,
+        link: crate::server::record::ExternalRef<'_>,
+        pass: Option<OpenPass>,
+    ) -> bool {
         if link.open.is_set() || link.open.is_removed() {
             return false;
         }
@@ -2758,6 +2766,7 @@ impl PvDatabase {
         }
         self.inner.link_puts.stage_open(
             link_put_queue::Channel::new(scheme, body, link.open),
+            pass,
             || local_ca.then(|| self.inner.ca_run.register()).flatten(),
         )
     }

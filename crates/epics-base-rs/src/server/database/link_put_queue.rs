@@ -444,6 +444,9 @@ enum OpenState {
     Done,
 }
 
+/// An open with what rides on it: iocInit's wait and its pass.
+type ReadyOpen = (Channel, Option<super::CaLinkInit>, Option<super::OpenPass>);
+
 #[derive(Default)]
 struct QueueInner {
     /// Each link's value not issued yet. Its key is in `ready`, a put task
@@ -470,7 +473,7 @@ struct QueueInner {
     /// (`dbCa.c:582-583`). Never pending for the `dbCaSync` barrier.
     unsent: std::collections::HashSet<Site>,
     opens: HashMap<Channel, OpenState>,
-    ready_opens: VecDeque<(Channel, Option<super::CaLinkInit>)>,
+    ready_opens: VecDeque<ReadyOpen>,
     /// Per-link count of staged values a later put on the same link
     /// overwrote — C's `pca->nNoWrite` (`dbCa.c:548`, `:582`), which lives on
     /// the `caLink` and is therefore per link, not per IOC. Keyed rather than
@@ -890,6 +893,7 @@ impl LinkPutQueue {
     pub(crate) fn stage_open(
         &self,
         key: Channel,
+        pass: Option<super::OpenPass>,
         init: impl FnOnce() -> Option<super::CaLinkInit>,
     ) -> bool {
         let staged = {
@@ -898,7 +902,7 @@ impl LinkPutQueue {
                 false
             } else {
                 inner.opens.insert(key.clone(), OpenState::Queued);
-                inner.ready_opens.push_back((key, init()));
+                inner.ready_opens.push_back((key, init(), pass));
                 true
             }
         };
@@ -909,14 +913,14 @@ impl LinkPutQueue {
     }
 
     /// Owner-only: take the next link to open, `Queued` → `InFlight`.
-    fn take_ready_open(&self) -> Option<(Channel, Option<super::CaLinkInit>)> {
+    fn take_ready_open(&self) -> Option<ReadyOpen> {
         let mut inner = self.inner.lock();
         loop {
-            let (key, init) = inner.ready_opens.pop_front()?;
+            let (key, init, pass) = inner.ready_opens.pop_front()?;
             match inner.opens.get_mut(&key) {
                 Some(state @ OpenState::Queued) => {
                     *state = OpenState::InFlight;
-                    return Some((key, init));
+                    return Some((key, init, pass));
                 }
                 // Only `Queued` is ever in the deque.
                 _ => continue,
@@ -996,7 +1000,7 @@ impl LinkPutQueue {
         inner
             .opens
             .retain(|c, state| c.link.serial() != link || *state == OpenState::InFlight);
-        inner.ready_opens.retain(|(c, _)| c.link.serial() != link);
+        inner.ready_opens.retain(|(c, ..)| c.link.serial() != link);
         inner
             .coalesced
             .retain(|(_, _, c), _| c.link.serial() != link);
@@ -1085,13 +1089,19 @@ impl LinkPutQueue {
     /// Owner-only: the links to open now, as [`Self::ready_puts`].
     fn ready_opens(
         self: &Arc<Self>,
-    ) -> impl Iterator<Item = (TakenOpen, Option<super::CaLinkInit>)> + '_ {
+    ) -> impl Iterator<
+        Item = (
+            TakenOpen,
+            Option<super::CaLinkInit>,
+            Option<super::OpenPass>,
+        ),
+    > + '_ {
         let ready = self.inner.lock().ready_opens.len();
         std::iter::from_fn(|| self.take_ready_open())
             .take(ready)
-            .map(|(key, init)| {
+            .map(|(key, init, pass)| {
                 let queue = self.clone();
-                (TakenOpen { queue, key }, init)
+                (TakenOpen { queue, key }, init, pass)
             })
     }
 
@@ -1205,7 +1215,7 @@ async fn owner_loop(
                     // is waiting on, and C services `CA_CONNECT` on the same
                     // task ahead of that link's other actions
                     // (`dbCa.c:1133-1160`).
-                    for (open, init) in q.ready_opens() {
+                    for (open, init, pass) in q.ready_opens() {
                         let key = &open.key;
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.scheme);
@@ -1239,6 +1249,7 @@ async fn owner_loop(
                                 }
                             })
                             .await;
+                            drop(pass);
                             drop(open);
                         });
                     }

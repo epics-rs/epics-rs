@@ -975,7 +975,7 @@ ss hr_Ctl
 		 * of it. */
 		when (movingNow > 0) {
 			hr_Done = 0;
-		} state eChanged
+		} state thChanged
 		when () {
 		} state waitForCmnd
 	}

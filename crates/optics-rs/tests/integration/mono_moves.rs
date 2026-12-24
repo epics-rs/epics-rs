@@ -1366,9 +1366,13 @@ impl Scene {
     }
 
     async fn put_e_callback(&self, r: &Rig, e: f64) -> PutCallback {
-        let record = self.prog.e.trim_end_matches(".VAL");
+        self.callback_of(r, self.prog.e, e).await
+    }
+
+    async fn callback_of(&self, r: &Rig, setpoint: &str, v: f64) -> PutCallback {
+        let record = setpoint.trim_end_matches(".VAL");
         r.ioc
-            .put_record_field_from_ca(record, "VAL", EpicsValue::Double(e))
+            .put_record_field_from_ca(record, "VAL", EpicsValue::Double(v))
             .await
             .unwrap()
             .into_handle()
@@ -1443,6 +1447,27 @@ impl Scene {
         self.completes(&r, put).await;
         assert!((r.f(self.prog.e) / e - 1.0).abs() < 1e-6, "{}", r.shown());
         assert!((self.at(&r) - at).abs() < 1e-3, "{}", r.shown());
+    }
+
+    /// The angle an operator gave crystal 2 alone stays when it is put again,
+    /// and in Set mode the offset it made.
+    async fn a_detuned_crystal_2_put_again(self, use_set: f64) {
+        let (r, _) = self.start().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        r.rests().await;
+        r.put("M:HR1_UseSetBO", use_set).await;
+        r.idle().await;
+        let mut left = Vec::new();
+        for _ in 0..2 {
+            let put = self.callback_of(&r, "M:HR1_Theta2AO", 11.3).await;
+            self.completes(&r, put).await;
+            r.rests().await;
+            left.push(["M:HR1_Theta2AO", "M:HR1_phi2OffAO", "M:p2.RBV"].map(|pv| r.f(pv)));
+        }
+        let same = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-6 * a.abs().max(1.0);
+        assert!(left[0].iter().zip(&left[1]).all(same), "{left:?}");
+        assert!((left[1][0] - 11.3).abs() < 1e-6, "{left:?}");
     }
 
     /// The limit's message stays, and the request with it.
@@ -1851,6 +1876,8 @@ cases! {
     hr_a_same_value_after_a_stop: hr().free().a_same_value_after_a_stop();
     hr_a_same_value_in_manual: hr().free().a_same_value_in_manual();
     hr_a_same_value_in_set_mode: hr().free().a_same_value_in_set_mode("M:HR1_UseSetBO");
+    hr_a_detuned_crystal_2_put_again: hr().free().a_detuned_crystal_2_put_again(0.0);
+    hr_a_detuned_crystal_2_put_again_in_set_mode: hr().free().a_detuned_crystal_2_put_again(1.0);
     hr_a_scan: hr().free().a_scan();
     hr_a_limit_under_phi1: hr().free().a_limit_under_the_motor_in_auto("M:p1.HLM");
     hr_a_limit_under_phi2: hr().free().a_limit_under_the_motor_in_auto("M:p2.HLM");

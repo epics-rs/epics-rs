@@ -21,6 +21,7 @@ use crate::pv::{PvEventType, PvVar, pv_time_get_current_double};
 use crate::pvt::{
     BufSrc, Chan, DbChan, ProgDyn, Program, PvMeta, PvReq, QueueElem, SeqQueue, Sscb,
 };
+use crate::sync_sem::SyncCall;
 use crate::types::{
     ChId, CharPtr, CompType, EfId, NOEVFLAG, PvSevr, PvStat, bit_clear, bit_set, bit_test,
 };
@@ -179,6 +180,11 @@ impl<V: ProgramVars> StateSet<V> {
             PvEventType::Put | PvEventType::Monitor => "put completion failure",
         };
         self.set_error(d, ch, PvStat::Timeout, message(text))
+    }
+
+    /// Held until a `comp` request call returns.
+    fn sync_call(&self, comp: CompType) -> Option<SyncCall<'_>> {
+        (comp == CompType::Sync).then(|| self.sscb().sync_sem.call())
     }
 
     /// `check_pending`: wait out (`SYNC`) or refuse (`ASYNC`) a request
@@ -617,6 +623,7 @@ impl<V: ProgramVars> StateSet<V> {
             CompType::Default => CompType::Sync,
             comp => comp,
         };
+        let _call = self.sync_call(comp);
         let status = self.check_pending(PvEventType::Get, ch, comp, tmo);
         if status != PvStat::Ok {
             return status;
@@ -716,6 +723,7 @@ impl<V: ProgramVars> StateSet<V> {
         if status != PvStat::Ok {
             return status;
         }
+        let _call = self.sync_call(comp);
         // +a was never honoured for a put: DEFAULT is fire and forget.
         let status = self.check_pending(PvEventType::Put, ch, comp, tmo);
         if status != PvStat::Ok {

@@ -24,11 +24,20 @@ pub(crate) enum Due {
     Never,
 }
 
+/// The `SYNC` calls of a pass over the conditions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    None,
+    Open,
+    Returned,
+}
+
 struct Pace {
     due: Due,
     /// Doubles with each pass that was due late, from [`PAUSE`] at the entry
-    /// of the state.
+    /// of the state and after a pass without a `SYNC` call.
     pause: Duration,
+    calls: Calls,
     /// The channels that this pass over the conditions put with `SYNC`, and
     /// the last one: an echo may come after the next pass has begun.
     puts: Vec<ChId>,
@@ -39,9 +48,10 @@ struct Pace {
 
 /// `syncSem`: something has come that a state set's conditions may read.
 ///
-/// No event is lost, but one that a condition's own `SYNC` request brought
-/// comes late, or the condition would ask again at once and without end.
-/// C's `wait_complete` takes most of those events away with its wait.
+/// No event is lost, but one that a condition's own `SYNC` request may have
+/// brought comes late, or the condition would ask again at once and without
+/// end: each that comes during the call, the echo of a put also after it. C's
+/// `wait_complete` takes those that come during the call away with its wait.
 pub struct SyncSem {
     pace: Mutex<Pace>,
     raised: SeqEvent,
@@ -53,6 +63,7 @@ impl Default for SyncSem {
             pace: Mutex::new(Pace {
                 due: Due::Never,
                 pause: PAUSE,
+                calls: Calls::None,
                 puts: Vec::new(),
                 last_puts: Vec::new(),
                 asleep: false,
@@ -62,7 +73,23 @@ impl Default for SyncSem {
     }
 }
 
+/// A `SYNC` call of the state set, from [`SyncSem::call`] until it returns.
+pub(crate) struct SyncCall<'a>(&'a SyncSem);
+
+impl Drop for SyncCall<'_> {
+    fn drop(&mut self) {
+        self.0.pace.lock().calls = Calls::Returned;
+    }
+}
+
 impl SyncSem {
+    /// What comes during a call outside the conditions is not late:
+    /// [`Self::enter`] follows.
+    pub(crate) fn call(&self) -> SyncCall<'_> {
+        self.pace.lock().calls = Calls::Open;
+        SyncCall(self)
+    }
+
     fn make_due(&self, due: impl FnOnce(&Pace) -> Due) {
         let mut pace = self.pace.lock();
         let due = due(&pace);
@@ -77,14 +104,18 @@ impl SyncSem {
 
     /// `epicsEventSignal`.
     pub fn signal(&self) {
-        self.make_due(|_| Due::Now);
+        self.make_due(|pace| match pace.calls {
+            Calls::Open => Due::Late,
+            Calls::None | Calls::Returned => Due::Now,
+        });
     }
 
-    /// A monitor event on `ch`: late when it may be the echo of a put that
-    /// the conditions made.
+    /// A monitor event on `ch`: late also when it may be the echo of a put
+    /// that the conditions made.
     pub fn signal_monitor(&self, ch: ChId) {
         self.make_due(|pace| {
-            if pace.puts.contains(&ch) || pace.last_puts.contains(&ch) {
+            if pace.calls == Calls::Open || pace.puts.contains(&ch) || pace.last_puts.contains(&ch)
+            {
                 Due::Late
             } else {
                 Due::Now
@@ -107,11 +138,11 @@ impl SyncSem {
     }
 
     /// The state set enters a state: its conditions are tested at once and
-    /// have put nothing yet.
+    /// have called nothing yet.
     pub fn enter(&self) {
         let mut pace = self.pace.lock();
         pace.due = Due::Now;
-        pace.pause = PAUSE;
+        pace.calls = Calls::None;
         pace.puts.clear();
         pace.last_puts.clear();
     }
@@ -147,6 +178,9 @@ impl SyncSem {
         timeout: Duration,
     ) -> Result<bool, Duration> {
         let pace = &mut *self.pace.lock();
+        if pace.calls == Calls::None {
+            pace.pause = PAUSE;
+        }
         let after = match pace.due {
             Due::Now => Duration::ZERO,
             Due::Poll => PAUSE,
@@ -164,6 +198,7 @@ impl SyncSem {
             pace.pause = (pace.pause * 2).min(LONGEST_PAUSE);
         }
         pace.due = Due::Never;
+        pace.calls = Calls::None;
         std::mem::swap(&mut pace.puts, &mut pace.last_puts);
         pace.puts.clear();
         Ok(due)
@@ -206,6 +241,32 @@ mod tests {
         }
     }
 
+    /// What comes during a `SYNC` call, and then outside it, or once the
+    /// state set has entered a state.
+    #[test]
+    fn an_event_during_a_call_is_late_until_a_state_is_entered() {
+        let events: [Wake; 2] = [NOW, |sem| sem.signal_monitor(X)];
+        for event in events {
+            let sem = SyncSem::default();
+            let call = sem.call();
+            event(&sem);
+            assert_eq!(sem.due(), Due::Late);
+            drop(call);
+            assert_eq!(sem.due(), Due::Late);
+            event(&sem);
+            assert_eq!(sem.due(), Due::Now);
+
+            let call = sem.call();
+            assert_eq!(sem.begin_pass(|| ms(0), EVER), Ok(true));
+            event(&sem);
+            drop(call);
+            sem.enter();
+            assert_eq!(sem.begin_pass(|| ms(0), EVER), Ok(true));
+            event(&sem);
+            assert_eq!(sem.due(), Due::Now);
+        }
+    }
+
     /// What is due, the time since the last pass, the timeout: a pass that
     /// is due, a timeout, or the sleep that is left.
     #[test]
@@ -237,23 +298,40 @@ mod tests {
         }
     }
 
+    /// The pause after a pass with a `SYNC` call.
     fn pause(sem: &SyncSem) -> Duration {
+        drop(sem.call());
         LATE(sem);
         sem.begin_pass(|| ms(0), EVER).unwrap_err()
     }
 
     /// A pass that something else brings does not begin the pauses again: a
-    /// condition that puts at each event would put twice for each.
+    /// condition that puts at each event would put twice for each. One
+    /// without a `SYNC` call does, as the entry of a state.
     #[test]
-    fn the_pause_doubles_up_to_the_longest_until_the_state_is_entered() {
+    fn the_pause_doubles_up_to_the_longest_while_the_conditions_call() {
         let sem = SyncSem::default();
-        for _ in 0..2 {
+        let without_a_call: Wake = |sem| {
+            NOW(sem);
+            assert_eq!(sem.begin_pass(|| ms(0), EVER), Ok(true));
+        };
+        let entered_after_an_action_s_call: Wake = |sem| {
+            drop(sem.call());
             sem.enter();
+        };
+        for anew in [
+            SyncSem::enter,
+            without_a_call,
+            entered_after_an_action_s_call,
+        ] {
+            anew(&sem);
+            NOW(&sem);
             assert_eq!(sem.begin_pass(|| ms(0), EVER), Ok(true));
             for want in [1, 2, 4, 8, 16, 32, 64, 100, 100] {
                 assert_eq!(pause(&sem), ms(want));
                 NOW(&sem);
                 assert_eq!(sem.begin_pass(|| ms(0), EVER), Ok(true));
+                drop(sem.call());
                 POLL(&sem);
                 assert_eq!(sem.begin_pass(|| ms(1), EVER), Ok(true));
                 assert_eq!(pause(&sem), ms(want));

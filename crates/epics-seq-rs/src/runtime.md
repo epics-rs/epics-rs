@@ -327,17 +327,18 @@ comes inside `pvVarMonitorOn`, so the connection handler holds
 
 An event wakes every state set that waits for it, as in C, and no wake
 is ever left out: a condition may read more than the channel the event
-is on. Two kinds come late, or a `SYNC` request in a condition would
-bring the event that makes it again, without end: the answer of the
-state set's own `SYNC` get or put, and a monitor event of a channel its
-conditions have just put with `SYNC`. They wake after a pause that
-doubles from 1 ms to 100 ms and starts again when a state is entered; a
-get that an in-process pv answered inside the call wakes 1 ms after the
-last pass over the conditions. An answer given inside the call wakes
-whether or not a condition names the variable. Any other event wakes at
-once. C asks without end in process, and over CA its `SYNC` wait takes
-these wakes away. Under `+s` a get wakes its own state set too; in C it
-wakes nobody.
+is on. What a `SYNC` get or put in a condition may itself have brought
+comes late, or the condition would ask again at once, without end: the
+request's answer, whatever else comes during the call, and after it a
+monitor event of the channel put. These wake after a pause that doubles
+from 1 ms to 100 ms and starts again when a state is entered or the
+conditions make no `SYNC` call; a get that an in-process pv answered
+inside the call wakes 1 ms after the last pass over the conditions. An
+answer given inside the call wakes whether or not a condition names the
+variable. Any other event wakes at once, also one that comes during a
+call in an action or an entry or exit block. C asks without end in
+process, and over CA its `SYNC` wait takes these wakes away. Under `+s`
+a get wakes its own state set too; in C it wakes nobody.
 
 # Modules
 

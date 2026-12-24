@@ -854,7 +854,7 @@ fn a_sync_get_stops_waiting_when_the_channel_disconnects() {
     done.join().unwrap();
     assert_eq!(meta_of(&s, N), err(PvStat::Disconn, Some("disconnected")));
     assert!(pending(&p, PvEventType::Get, 0, N).is_none());
-    assert!(woken(&p, 0));
+    assert_eq!(due(&p, 0), Due::Late);
 }
 
 /// Run `act` once state set 0 waits for its pending `ev` on `N`.
@@ -871,10 +871,10 @@ fn during_wait(
     })
 }
 
-/// What comes before or during a SYNC call's wait is still there for the
-/// conditions tested before it. The wait's own answer comes late, or a SYNC
-/// get in a condition would ask again at once and for ever; a put's tells
-/// the conditions nothing.
+/// What comes before a SYNC call or during its wait is still there for the
+/// conditions tested before it. What comes during it is late, or a condition
+/// that puts and reads what the put changes would put again at once and for
+/// ever; so is a get's own answer, and a put's tells the conditions nothing.
 #[test]
 fn a_sync_wait_takes_only_its_own_answer() {
     type Act = fn(&Arc<Program<Vars>>);
@@ -891,10 +891,10 @@ fn a_sync_wait_takes_only_its_own_answer() {
             "a monitor",
             nothing,
             |p| p.ss_wakeup(EfId(2).0),
-            Some(Due::Now),
+            Some(Due::Late),
         ),
-        ("a flag", nothing, |p| p.ef_set(EfId(2)), Some(Due::Now)),
-        ("a stop", nothing, |p| p.exit(), Some(Due::Now)),
+        ("a flag", nothing, |p| p.ef_set(EfId(2)), Some(Due::Late)),
+        ("a stop", nothing, |p| p.exit(), Some(Due::Late)),
     ];
     for safe in [false, true] {
         for ev in [PvEventType::Get, PvEventType::Put] {
@@ -913,12 +913,14 @@ fn a_sync_wait_takes_only_its_own_answer() {
                 let req = pend(&p, ev, 0, N);
                 before(&p);
                 woken(&p, 1);
+                let s = ss(&p, 0);
+                let _call = s.sync_call(CompType::Sync);
                 let done = during_wait(&p, ev, move |p, req| {
                     during(p);
                     woken(p, 1);
                     p.seq_req_handler(req, answer(ev));
                 });
-                assert_eq!(ss(&p, 0).wait_complete(&req, 5.0), PvStat::Ok, "{what}");
+                assert_eq!(s.wait_complete(&req, 5.0), PvStat::Ok, "{what}");
                 done.join().unwrap();
                 let answer = match ev {
                     PvEventType::Get => Due::Late,
@@ -934,6 +936,23 @@ fn a_sync_wait_takes_only_its_own_answer() {
                 );
             }
         }
+    }
+}
+
+/// A call that does not wait takes nothing away in C either.
+#[test]
+fn only_a_sync_call_makes_what_comes_during_it_late() {
+    for (comp, want) in [
+        (CompType::Default, Due::Now),
+        (CompType::Async, Due::Now),
+        (CompType::Sync, Due::Late),
+    ] {
+        let p = reentrant(1);
+        set_mask(&p, 0, &[2]);
+        let s = ss(&p, 0);
+        let _call = s.sync_call(comp);
+        p.ss_wakeup(2);
+        assert_eq!(due(&p, 0), want, "{comp:?}");
     }
 }
 

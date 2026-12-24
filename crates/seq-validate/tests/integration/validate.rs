@@ -602,4 +602,10 @@ mod ioc {
         "ownPauseSafe",
         30
     );
+    own_ioc!(
+        own_own_put_echo,
+        own_put_echo::ownPutEchoTest,
+        "ownPutEcho",
+        30
+    );
 }

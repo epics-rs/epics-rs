@@ -665,9 +665,7 @@ impl EpidFastDeviceSupport {
         // fires — otherwise DT would read 0 until the first callback.
         epid.dt = pvt.time_per_point_actual;
         epid.fbop = if pvt.fbop { 1 } else { 0 };
-        if pvt.held {
-            epid.hold(pvt.ct);
-        }
+        epid.calc_failed = pvt.held;
     }
 }
 

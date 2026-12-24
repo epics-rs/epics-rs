@@ -172,9 +172,9 @@ pub struct EpidRecord {
     /// Time of the last PID pass (CT); `None` until the first one.
     #[state]
     pub(crate) ct: Option<Instant>,
-    /// When ERR was computed; behind CT once a pass was held.
+    /// The first pass since CT that had no measurement.
     #[state]
-    pub(crate) err_at: Option<Instant>,
+    held_at: Option<Instant>,
     /// The last CVAL that was a number: what MaxMin compares the next with.
     #[state]
     pub pcval: f64,
@@ -242,10 +242,10 @@ pub struct EpidRecord {
     /// `before_outputs` raises it.
     #[state]
     pub(crate) link_failed: bool,
-    /// This pass had no number to compute with and left the loop as it was;
-    /// `before_outputs` raises the alarm.
+    /// The PID came to a NaN and left the loop as it was; `before_outputs`
+    /// raises CALC/INVALID.
     #[state]
-    held: bool,
+    pub(crate) calc_failed: bool,
     /// OUTL's value on the feedback-on edge, C's `i` / `oval` local
     /// (`devEpidSoft.c:155,181`); `None` if this pass read none, or a NaN.
     #[state]
@@ -362,7 +362,7 @@ impl Default for EpidRecord {
             alst: 0.0,
             mlst: 0.0,
             ct: None,
-            err_at: None,
+            held_at: None,
             pcval: 0.0,
             ctp: now,
             device_did_compute: false,
@@ -375,7 +375,7 @@ impl Default for EpidRecord {
             outl_write: false,
             course: None,
             link_failed: false,
-            held: false,
+            calc_failed: false,
             outl_seed: None,
             pid_now: None,
             udf_cleared: false,
@@ -470,23 +470,37 @@ impl EpidRecord {
     /// `do_pid`'s `dt` at `now`, or `None` for a pass inside MDT
     /// (`devEpidSoft.c:121-125`). The first pass has no interval: C's CT is
     /// then the EPICS epoch, so that pass is never inside MDT and its D is 0.
+    ///
+    /// After held passes it ends at the first of them, or MDT after CT if that
+    /// is later: the time without a measurement is never in it.
     pub(crate) fn dt_at(&self, now: Instant) -> Option<f64> {
         let Some(ct) = self.ct else {
             return Some(0.0);
         };
-        let dt = now.duration_since(ct).as_secs_f64();
-        if dt < self.mdt { None } else { Some(dt) }
+        let after_ct = |at: Instant| at.duration_since(ct).as_secs_f64();
+        if after_ct(now) < self.mdt {
+            return None;
+        }
+        Some(match self.held_at {
+            None => after_ct(now),
+            Some(at) => after_ct(at).max(self.mdt),
+        })
     }
 
-    /// Ends a pass at `now` that computed nothing. The next one integrates from
-    /// here, and feedback seen off is noted, so that turning it on again starts
-    /// from OUTL.
+    /// Ends a pass at `now` that had no measurement: the loop stays as it is.
+    /// Feedback seen off is noted, so that turning it on again starts from OUTL.
     pub(crate) fn hold(&mut self, now: Instant) {
-        self.held = true;
-        self.ct = Some(now);
+        self.held_at.get_or_insert(now);
         if self.fbon == 0 {
             self.fbop = 0;
         }
+    }
+
+    /// Ends a pass at `now` whose PID ran over `dt`.
+    pub(crate) fn computed(&mut self, now: Instant, dt: f64) {
+        self.held_at = None;
+        self.ct = Some(now);
+        self.dt = dt;
     }
 
     /// Owner setter for `EpidRecord::outl_write`. Only `do_pid` calls
@@ -692,7 +706,7 @@ impl Record for EpidRecord {
         if std::mem::take(&mut self.link_failed) {
             recgbl::rec_gbl_set_sevr(common, alarm_status::LINK_ALARM, AlarmSeverity::Invalid);
         }
-        if std::mem::take(&mut self.held) {
+        if std::mem::take(&mut self.calc_failed) {
             recgbl::rec_gbl_set_sevr(common, alarm_status::CALC_ALARM, AlarmSeverity::Invalid);
         }
     }

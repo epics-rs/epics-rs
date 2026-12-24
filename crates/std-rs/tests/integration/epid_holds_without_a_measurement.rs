@@ -1,5 +1,5 @@
-//! A pass that would make OVAL NaN leaves I, OVAL and OUTL as they are and
-//! raises CALC_ALARM; the next pass with numbers goes on from there.
+//! A pass whose INP read fails or gives a NaN leaves I, OVAL and OUTL as they
+//! are and raises an alarm; the next pass with a number goes on from there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::device_support::DeviceSupport;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::recgbl::alarm_status::CALC_ALARM;
+use epics_base_rs::server::recgbl::alarm_status::{CALC_ALARM, LINK_ALARM};
 use epics_base_rs::server::record::{CommonFields, Record};
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
@@ -57,43 +57,61 @@ fn get<const N: usize>(db: &Arc<PvDatabase>, pvs: [&str; N]) -> [f64; N] {
 const LOOP: [&str; 4] = ["PID.I", "PID.OVAL", "PID.ERR", "T"];
 const ALARM: [&str; 2] = ["PID.STAT", "PID.SEVR"];
 
+/// INP and CV while there is no measurement, and the alarm that raises.
+const GAPS: [(&str, f64, u16); 2] = [("GONE CA", 1.0, LINK_ALARM), ("CV", f64::NAN, CALC_ALARM)];
+
+async fn input(db: &Arc<PvDatabase>, inp: &str, cv: f64) {
+    db.put_record_field_from_ca("PID", "INP", EpicsValue::String(inp.into()))
+        .await
+        .unwrap();
+    put(db, "CV", cv).await;
+}
+
 #[epics_base_rs::epics_test]
-async fn a_nan_input_holds_the_loop_and_the_next_number_goes_on() {
+async fn a_pass_without_a_measurement_holds_the_loop_and_the_next_number_goes_on() {
     for dtyp in DSETS {
         for kd in ["0", "3"] {
-            let (db, _scan) = epid(dtyp, &format!(r#"field(KD, "{kd}")"#)).await;
-            process(&db).await;
-            let before = get(&db, LOOP);
-            assert_eq!(before, [7.0, 15.0, 4.0, 15.0], "{dtyp} KD {kd}");
+            for (inp, cv, stat) in GAPS {
+                let case = format!("{dtyp} KD {kd} INP {inp}");
+                let (db, _scan) = epid(dtyp, &format!(r#"field(KD, "{kd}")"#)).await;
+                process(&db).await;
+                assert_eq!(get(&db, LOOP), [7.0, 15.0, 4.0, 15.0], "{case}");
+                process(&db).await;
+                let before = get(&db, LOOP);
 
-            put(&db, "CV", f64::NAN).await;
-            process(&db).await;
-            assert_eq!(get(&db, LOOP), before, "{dtyp} KD {kd}");
-            assert_eq!(get(&db, ALARM), [CALC_ALARM as f64, 3.0], "{dtyp} KD {kd}");
+                input(&db, inp, cv).await;
+                for _ in 0..2 {
+                    process(&db).await;
+                    assert_eq!(get(&db, LOOP), before, "{case}");
+                    assert_eq!(get(&db, ALARM), [stat as f64, 3.0], "{case}");
+                }
 
-            put(&db, "CV", 1.0).await;
-            process(&db).await;
-            let [i, oval, err, out] = get(&db, LOOP);
-            assert!(i > 7.0 && i.is_finite(), "{dtyp} KD {kd}: I {i}");
-            assert_eq!([oval, err, out], [i + 8.0, 4.0, oval], "{dtyp} KD {kd}");
-            assert_eq!(get(&db, ALARM), [0.0, 0.0], "{dtyp} KD {kd}");
+                input(&db, "CV", 1.0).await;
+                process(&db).await;
+                let [i, oval, err, out] = get(&db, LOOP);
+                assert!(i > before[0] && i.is_finite(), "{case}: I {i}");
+                assert_eq!([oval, err, out], [i + 8.0, 4.0, oval], "{case}");
+                assert_eq!(get(&db, ALARM), [0.0, 0.0], "{case}");
+            }
         }
     }
 }
 
 #[epics_base_rs::epics_test]
-async fn feedback_turned_off_and_on_starts_from_outl_whatever_was_nan_between() {
+async fn feedback_turned_off_and_on_starts_from_outl_whatever_was_measured_between() {
     for dtyp in DSETS {
-        let (db, _scan) = epid(dtyp, "").await;
-        process(&db).await;
-        put(&db, "CV", f64::NAN).await;
-        put(&db, "PID.FBON", 0.0).await;
-        process(&db).await;
-        put(&db, "T", 20.0).await;
-        put(&db, "PID.FBON", 1.0).await;
-        put(&db, "CV", 1.0).await;
-        process(&db).await;
-        assert_eq!(get(&db, LOOP), [20.0, 28.0, 4.0, 28.0], "{dtyp}");
+        for (inp, cv, _) in GAPS {
+            let (db, _scan) = epid(dtyp, "").await;
+            process(&db).await;
+            input(&db, inp, cv).await;
+            put(&db, "PID.FBON", 0.0).await;
+            process(&db).await;
+            put(&db, "T", 20.0).await;
+            put(&db, "PID.FBON", 1.0).await;
+            input(&db, "CV", 1.0).await;
+            process(&db).await;
+            assert_eq!(get(&db, LOOP), [20.0, 28.0, 4.0, 28.0], "{dtyp} INP {inp}");
+        }
     }
 }
 

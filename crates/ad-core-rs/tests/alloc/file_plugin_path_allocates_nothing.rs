@@ -21,9 +21,9 @@ use ad_core_rs::plugin::channel::{ArrayPublisher, NDArrayOutput};
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{FileControl, FilePluginController};
 use ad_core_rs::plugin::runtime::{
-    ASYN_CANBLOCK, DEFAULT_PLUGIN_THREADS, NDPluginProcess, ParamPost, ParamUpdate,
-    PluginAttributes, PluginRuntimeHandle, PortPost, ProcessResult, WriteOutcome, WritePort,
-    WriteVerdict, create_plugin_runtime,
+    ASYN_CANBLOCK, DEFAULT_PLUGIN_THREADS, NDPluginProcess, OffPort, ParamPost, ParamUpdate,
+    PluginAttributes, PluginRuntimeHandle, PortPost, ProcessResult, SettledWrite, WriteOutcome,
+    WritePort, WriteVerdict, create_plugin_runtime,
 };
 use ad_core_rs::plugin::wiring::WiringRegistry;
 use alloc_count::named::{self, Name};
@@ -218,6 +218,23 @@ impl NDPluginProcess for FilePlugin {
         params: &mut WritePort<'_>,
     ) -> WriteOutcome<i32> {
         self.ctrl.lock().write_int32(reason, value, verdict, params)
+    }
+
+    fn off_port_writes(&self) -> Vec<usize> {
+        self.ctrl.lock().off_port_writes()
+    }
+
+    fn int32_off_port(
+        &self,
+        reason: usize,
+        _addr: i32,
+        value: i32,
+        verdict: WriteVerdict<i32>,
+        port: OffPort,
+    ) -> SettledWrite {
+        self.ctrl
+            .lock()
+            .int32_off_port(reason, value, verdict, port)
     }
 
     fn validate_octet(

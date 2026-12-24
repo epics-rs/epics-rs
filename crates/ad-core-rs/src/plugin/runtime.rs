@@ -1213,6 +1213,12 @@ fn set_side(base: &mut PortDriverBase, p: SideParam) -> AsynResult<()> {
 pub trait ParamPost {
     fn post(&mut self, updates: Vec<ParamUpdate>);
 
+    /// C `set*Param` in a section of the plugin's lock that is not the work's
+    /// last: a poster whose port others set params on meanwhile stores
+    /// `updates` now, dated as they say, and one that none comes between
+    /// leaves them to go with the outcome.
+    fn set(&mut self, _updates: &mut Vec<ParamUpdate>) {}
+
     /// C `endProcessCallbacks(array, true, true)` from inside the work
     /// (NDPluginFile.cpp:252, :301, :349): `array` is delivered downstream
     /// before this returns, or for a [`WritePort`], whose thread waits for no
@@ -1230,6 +1236,12 @@ pub trait ParamPost {
     /// read it.
     fn int32(&self, _reason: usize) -> Option<i32> {
         None
+    }
+
+    /// Whether a thread doing another port's work waits for the write: the
+    /// plugin below, say, inside the frame this port handed it.
+    fn port_waits(&self) -> bool {
+        false
     }
 }
 
@@ -1299,11 +1311,26 @@ struct QueuedPost {
     /// absolute, so a later hand-on's replace an earlier one's.
     set: Option<SortCounters>,
     view: Option<AttributeView>,
+    /// Collects what is handed on instead of delivering it, for a write from
+    /// a thread doing another port's work: the plugin below may wait for it.
+    later: Option<Frame<PublishedArray>>,
 }
 
 impl QueuedPost {
     /// Post `begin`, what the last hand-on set and `updates`.
     fn post(&mut self, begin: &[PendingParam], updates: Vec<ParamUpdate>) {
+        self.send(begin, updates, |port, sets| {
+            port.set_params_and_notify_blocking(0, sets)
+        });
+    }
+
+    /// Queue `begin`, what the last hand-on set and `updates` with `queue`.
+    fn send(
+        &mut self,
+        begin: &[PendingParam],
+        updates: Vec<ParamUpdate>,
+        queue: impl FnOnce(&PortHandle, Vec<ParamSetValue>) -> AsynResult<()>,
+    ) {
         let handed_on = self.handed_on();
         let Some(port) = &self.port else { return };
         let updates: Vec<ParamUpdate> = handed_on.into_iter().chain(updates).collect();
@@ -1321,7 +1348,7 @@ impl QueuedPost {
             .map(|(reason, addr, value)| ParamSetValue::new(reason, addr, value))
             .chain(ParamUpdate::param_sets(&updates))
             .collect();
-        if let Err(e) = port.set_params_and_notify_blocking(0, sets) {
+        if let Err(e) = queue(port, sets) {
             epics_libcom_rs::stderr_println!("plugin param post error: {e}");
         }
     }
@@ -1338,7 +1365,11 @@ impl QueuedPost {
         let Some(hand_on) = &self.hand_on else { return };
         let view = self.view.as_ref();
         let ready = hand_on.frame(array, view);
-        hand_on.delivery.deliver(ready, hand_on.answer.as_ref());
+        match &mut self.later {
+            Some(later) if hand_on.delivery.delivers() => later.extend(ready),
+            Some(_) => {}
+            None => hand_on.delivery.deliver(ready, hand_on.answer.as_ref()),
+        }
         self.set = Some(hand_on.counters(view));
     }
 }
@@ -1373,6 +1404,7 @@ impl PortPost {
                 hand_on: HAND_ON.with(|h| h.borrow().clone()),
                 set: None,
                 view: attributes.and_then(PluginAttributes::view),
+                later: None,
             },
             begun: false,
             _thread: std::marker::PhantomData,
@@ -1517,7 +1549,6 @@ pub struct OffPort {
 /// The write an [`OffPort`] is for.
 struct OffPortWrite {
     reason: usize,
-    written: i32,
     /// The base class's verdict on it.
     base: WriteVerdict<i32>,
     /// Where the param is stored, [`WriteEpilogue::stores`].
@@ -1527,18 +1558,21 @@ struct OffPortWrite {
 /// What [`OffPort::settle`] leaves for the port's thread to end the write
 /// with.
 #[must_use]
-pub struct SettledWrite(WriteOutcome<i32>);
+pub struct SettledWrite {
+    out: WriteOutcome<i32>,
+    handed_on: Frame<PublishedArray>,
+}
 
 impl OffPort {
-    /// End the work with `out`. The port stored the written value before the
-    /// work; what `out` sets is stored in the order of the calls, so a plugin
-    /// calls this in the section of its lock that decided `out`, and a later
-    /// frame's sets come after these. The port posts them, prints `out`'s
-    /// lines and answers the write once the work returned.
+    /// End the work with `out`. The value the write keeps, which another
+    /// port's write may have stored its own over since the work began, and
+    /// what `out` sets are stored in the order of the calls, so a plugin calls
+    /// this in the section of its lock that decided `out`, and a later frame's
+    /// sets come after these. The port posts them, prints `out`'s lines and
+    /// answers the write once the work returned.
     pub fn settle(mut self, mut out: WriteOutcome<i32>) -> SettledWrite {
         let OffPortWrite {
             reason,
-            written,
             base,
             at: (first, zero),
         } = self.write;
@@ -1547,11 +1581,7 @@ impl OffPort {
         let handed_on = self.queued.handed_on();
         let addrs = first.into_iter().chain(zero.then_some(0));
         let sets = ParamUpdate::param_sets(&handed_on)
-            .chain(
-                addrs
-                    .filter(|_| kept != written)
-                    .map(|addr| ParamSetValue::new(reason, addr, ParamValue::Int32(kept))),
-            )
+            .chain(addrs.map(|addr| ParamSetValue::new(reason, addr, ParamValue::Int32(kept))))
             .chain(out.side.drain(..).map(SideParam::into_set))
             .collect();
         if let Some(port) = &self.queued.port
@@ -1559,7 +1589,10 @@ impl OffPort {
         {
             epics_libcom_rs::stderr_println!("plugin param post error: {e}");
         }
-        SettledWrite(out)
+        SettledWrite {
+            out,
+            handed_on: self.queued.later.unwrap_or_default(),
+        }
     }
 }
 
@@ -1567,6 +1600,14 @@ impl ParamPost for OffPort {
     fn post(&mut self, updates: Vec<ParamUpdate>) {
         ParamUpdate::record_writes(&updates, None);
         self.queued.post(&[], updates);
+    }
+
+    fn set(&mut self, updates: &mut Vec<ParamUpdate>) {
+        ParamUpdate::record_writes(updates, None);
+        self.queued
+            .send(&[], std::mem::take(updates), |port, sets| {
+                port.set_params_blocking(0, sets)
+            });
     }
 
     fn hand_on(&mut self, array: &Arc<NDArray>) {
@@ -1581,6 +1622,10 @@ impl ParamPost for OffPort {
     fn int32(&self, reason: usize) -> Option<i32> {
         self.array_counter
             .and_then(|(counter, value)| (counter == reason).then_some(value))
+    }
+
+    fn port_waits(&self) -> bool {
+        self.queued.later.is_some()
     }
 }
 
@@ -4062,10 +4107,10 @@ impl PortDriver for PluginPortDriver {
                     hand_on,
                     set: None,
                     view,
+                    later: (SectionScope::current() != SectionScope::default()).then(Frame::new),
                 },
                 write: OffPortWrite {
                     reason,
-                    written: value,
                     base: base.verdict,
                     at,
                 },
@@ -4073,14 +4118,14 @@ impl PortDriver for PluginPortDriver {
             };
             let validator = Arc::clone(&self.validator);
             self.base.leave_port(move || {
-                let SettledWrite(out) =
+                let SettledWrite { out, handed_on } =
                     validator.int32_off_port(reason, addr, value, verdict, off_port);
                 Box::new(move |driver| {
                     let driver: &mut dyn std::any::Any = driver;
                     let Some(driver) = driver.downcast_mut::<Self>() else {
                         return Err(write_refused("the write's port is no plugin".into()));
                     };
-                    driver.end_int32(reason, addr, runs, out, Frame::new())
+                    driver.end_int32(reason, addr, runs, out, handed_on)
                 })
             });
             return Ok(());
@@ -7934,6 +7979,97 @@ mod tests {
         fn plugin_type(&self) -> &str {
             "ReadsUpstream"
         }
+    }
+
+    /// Its state is the value of the write whose work ran last; a write of 1
+    /// parks before its work.
+    struct KeepsLast {
+        stamp: usize,
+        state: Arc<parking_lot::Mutex<i32>>,
+        parks: Parks,
+        made: std::sync::mpsc::Sender<usize>,
+    }
+
+    impl NDPluginProcess for KeepsLast {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "KeepsLast"
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            self.stamp = base.create_param("STAMP", asyn_rs::param::ParamType::Int32)?;
+            let _ = self.made.send(self.stamp);
+            Ok(())
+        }
+        fn off_port_writes(&self) -> Vec<usize> {
+            vec![self.stamp]
+        }
+        fn int32_off_port(
+            &self,
+            _reason: usize,
+            _addr: i32,
+            value: i32,
+            verdict: WriteVerdict<i32>,
+            port: OffPort,
+        ) -> SettledWrite {
+            if value == 1 {
+                self.parks.wait();
+            }
+            let mut state = self.state.lock();
+            *state = value;
+            port.settle(verdict.into())
+        }
+    }
+
+    /// Another port's write comes between the start of a write and its work:
+    /// the param reads what the later work kept, as the plugin does.
+    #[test]
+    fn a_write_off_the_port_keeps_its_value_over_one_that_passed_it() {
+        let (parks, running, go) = Parks::new();
+        let (stamp_tx, stamp_rx) = std::sync::mpsc::channel();
+        let state = Arc::<parking_lot::Mutex<i32>>::default();
+        let keeps = KeepsLast {
+            stamp: 0,
+            state: Arc::clone(&state),
+            parks,
+            made: stamp_tx,
+        };
+        let (handle, _jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("KEEPSLAST").unwrap(),
+            keeps,
+            1_000_000,
+            4,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let other = runs_per_frame::<false>("KEEPSOTHER", 1, NDArrayOutput::new(), |_| {});
+        let port = handle.port_runtime().port_handle().clone();
+        let stamp = stamp_rx.recv().unwrap();
+        let first = thread::spawn({
+            let port = port.clone();
+            move || port.write_int32_blocking(stamp, 0, 1)
+        });
+        let ran = running.recv_timeout(fact_budget::FACT_BUDGET);
+        ran.expect("the first write's work");
+        let passing = {
+            let port = port.clone();
+            move || {
+                let _serving = other.port_runtime().port_handle().serve();
+                port.write_int32_blocking(stamp, 0, 2)
+            }
+        };
+        thread::spawn(passing).join().unwrap().unwrap();
+        assert_eq!(*state.lock(), 2);
+        go.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert_eq!(port.read_int32_blocking(stamp, 0).unwrap(), *state.lock());
+        assert_eq!(*state.lock(), 1);
     }
 
     /// Hands an array on inside a write of 7 to STAMP.

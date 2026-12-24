@@ -15,7 +15,7 @@
 //! between it and the checkout at `R3-14-173-g926bb4c8`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::attributes::{NDAttrValue, NDAttribute, NDAttributeList};
@@ -484,6 +484,11 @@ fn after_lines(mut lines: Vec<String>, e: ADError) -> ADError {
 pub trait FileIo {
     fn base(&mut self) -> &mut NDPluginFileBase;
     fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R;
+    /// `f` with the port lock released: a frame is handed on so, for the
+    /// plugin below may read this port.
+    fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        f()
+    }
 }
 
 /// A base and writer with no port lock between them.
@@ -643,6 +648,8 @@ pub struct NDPluginFileBase {
     /// stated.
     writer: Option<WriterShape>,
     is_open: bool,
+    /// Alive while a multi-array capture flush has its file open.
+    flushing: Weak<()>,
     mode: NDFileMode,
     full_file_name: Vec<u8>,
     /// `full_file_name` was made by an open and is not posted yet.
@@ -737,6 +744,7 @@ impl NDPluginFileBase {
             writes: Arc::default(),
             writer: None,
             is_open: false,
+            flushing: Weak::new(),
             mode: NDFileMode::Single,
             full_file_name: Vec::new(),
             name_unposted: false,
@@ -1139,7 +1147,7 @@ impl NDPluginFileBase {
                     }
                     Ok(None) => Err(invalid_frame(valid.err().unwrap_or_default())),
                     Ok(Some(written)) => {
-                        handed_on(&array);
+                        lock.unlocked(|| handed_on(&array));
                         written.map(|()| {
                             // An unreadable FilePluginClose fails C's
                             // writeFileBase (:514-516), so the written frame
@@ -1186,7 +1194,8 @@ impl NDPluginFileBase {
         let num_capture = base.num_capture;
         base.name_from_attributes(array);
         let (write_path, final_path) = base.write_path(array)?;
-        lock.io(|w| {
+        let mut ran = false;
+        let written = lock.io(|w| {
             write_one_file(
                 w,
                 num_capture,
@@ -1194,13 +1203,13 @@ impl NDPluginFileBase {
                 &write_path,
                 final_path.as_deref(),
                 std::slice::from_ref(array),
-                &mut |_, frame, _| {
-                    if let Some(frame) = frame {
-                        handed_on(frame);
-                    }
-                },
+                &mut |_, frame, _| ran = frame.is_some(),
             )
-        })
+        });
+        if ran {
+            lock.unlocked(|| handed_on(array));
+        }
+        written
     }
 
     /// Flush capture buffer: open file, write all buffered arrays, close.
@@ -1327,6 +1336,8 @@ impl NDPluginFileBase {
                 Err(e) => return (Err(e), false),
             };
             let mut frame_failed = false;
+            let flushing = Arc::new(());
+            lock.base().flushing = Arc::downgrade(&flushing);
             let written = lock.io(|w| {
                 write_one_file(
                     w,
@@ -1347,6 +1358,7 @@ impl NDPluginFileBase {
                     },
                 )
             });
+            drop(flushing);
             let ok = written.is_ok();
             return (
                 written.map_err(|e| if frame_failed { e.without_lines() } else { e }),
@@ -1382,7 +1394,8 @@ impl NDPluginFileBase {
                 Err(e) => FrameStatus::Failed(e),
                 Ok(()) => FrameStatus::Ok(closes.get_or_insert_with(|| writes.as_of())),
             };
-            count_down(posted, start.elapsed(), status, ran.then_some(arr));
+            let elapsed = start.elapsed();
+            lock.unlocked(|| count_down(posted, elapsed, status, ran.then_some(arr)));
             last = written;
         }
         let ok = last.is_ok();
@@ -1554,6 +1567,21 @@ impl NDPluginFileBase {
                 "NDPluginFile::{caller}: ERROR, a stream file is open\n"
             )],
             message: "ERROR, a stream file is open".into(),
+            cause: None,
+        })
+    }
+
+    /// A capture flush hands its frames on with its file open, so a plugin
+    /// below that puts on this port must not wait for that file.
+    pub(crate) fn refuse_beside_flush(&self, caller: &str) -> ADResult<()> {
+        if self.flushing.strong_count() == 0 {
+            return Ok(());
+        }
+        Err(ADError::Reported {
+            lines: vec![format!(
+                "NDPluginFile::{caller}: ERROR, a capture file is being written\n"
+            )],
+            message: "ERROR, a capture file is being written".into(),
             cause: None,
         })
     }

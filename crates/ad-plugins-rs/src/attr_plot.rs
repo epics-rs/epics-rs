@@ -54,6 +54,9 @@ pub const ATTRPLOT_NONE_LABEL: &str = "None";
 /// Processor that tracks attribute values over time in circular buffers.
 pub struct AttrPlotProcessor {
     state: PortState<AttrPlotState>,
+    /// How many updates a frame posts: two per block, one per attribute, the
+    /// point count and the state's mark.
+    frame_updates: usize,
 }
 
 /// Everything one frame mutates. A frame resets, rebuilds, pushes and posts in
@@ -108,6 +111,7 @@ impl AttrPlotProcessor {
     pub fn new(n_attributes: usize, cache_size: usize, n_data_blocks: usize) -> Self {
         Self {
             state: PortState::new(AttrPlotState::new(n_attributes, cache_size, n_data_blocks)),
+            frame_updates: 2 * n_data_blocks + n_attributes + 2,
         }
     }
 
@@ -372,8 +376,7 @@ impl AttrPlotState {
     /// The metadata + point-count updates — C++ `callback_attributes`,
     /// `callback_selected` and the `NDAttrPlotNPts` write in
     /// `processCallbacks`.
-    fn meta_updates(&self) -> Vec<ParamUpdate> {
-        let mut updates = Vec::new();
+    fn meta_updates(&self, updates: &mut Vec<ParamUpdate>) {
         if let Some(label) = self.params.data_label {
             for block in 0..self.n_data_blocks {
                 updates.push(ParamUpdate::octet_addr(
@@ -402,7 +405,6 @@ impl AttrPlotState {
         if let Some(npts) = self.params.npts {
             updates.push(ParamUpdate::int32(npts, self.uid_buffer.len() as i32));
         }
-        updates
     }
 
     /// C `callback_selected` (`NDPluginAttrPlot.cpp:227-244`): each block's
@@ -442,7 +444,7 @@ impl NDPluginProcess for AttrPlotProcessor {
         state.n_attributes.max(state.n_data_blocks)
     }
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
-        let mut updates = Vec::new();
+        let mut updates = Vec::with_capacity(self.frame_updates);
         let mut state = self.state.frame(&mut updates);
 
         // Re-acquisition: a UID at or below the last cached one resets.
@@ -458,7 +460,7 @@ impl NDPluginProcess for AttrPlotProcessor {
 
         // C++ `processCallbacks` posts NPts and the metadata; `AP_Data` comes
         // from the exposure tick and DataSelect writes only (ADP-53).
-        updates.extend(state.meta_updates());
+        state.meta_updates(&mut updates);
         ProcessResult::sink(updates)
     }
 
@@ -541,7 +543,7 @@ impl NDPluginProcess for AttrPlotProcessor {
                 // value test (NDPluginAttrPlot.cpp:290-292).
                 state.reset();
                 let mut updates = state.data_updates();
-                updates.extend(state.meta_updates());
+                state.meta_updates(&mut updates);
                 return WriteOutcome::from(verdict).set_updates(updates).settled();
             }
             verdict.into()

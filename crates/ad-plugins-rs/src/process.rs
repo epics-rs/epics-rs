@@ -1104,7 +1104,7 @@ impl NDPluginProcess for ProcessProcessor {
         // to post the readbacks. Drive `ProcessState`'s steps here rather than
         // calling `process`, so the frame-sized loops run with the lock down.
         let p = &self.params;
-        let mut updates = Vec::new();
+        let mut updates = Vec::with_capacity(8);
         let push = |updates: &mut Vec<ParamUpdate>, param: Option<usize>, value: i32| {
             updates.extend(param.map(|i| ParamUpdate::int32(i, value)));
         };

@@ -1496,6 +1496,40 @@ fn own_input_in_pieces_is_taken_once() {
     }
 }
 
+/// The port is read on for the rest, which was not there while `REC` was held.
+#[test]
+fn own_input_with_a_late_rest_is_taken_once() {
+    if !crate::common::ran_in_own_process() {
+        own_input_is_taken_once("in \"%d\";", b"P12|TIMEOUT|3\n", "123");
+    }
+}
+
+/// Once `REC` has all it wants, its read is made for the port's other records,
+/// for as long as C's.
+#[test]
+fn a_read_goes_on_behind_a_run_that_was_held() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"%d\";", b"P12\n|TIMEOUT|7\n").await;
+        let before = ioc.reads.load(Ordering::Relaxed);
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let (more, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.in_a_read();
+        });
+        ioc.until("N", "2").await;
+        more.send(()).unwrap();
+        wait_until("the other records' input", || {
+            ioc.reads.load(Ordering::Relaxed) - before >= 3
+        });
+    });
+}
+
 #[test]
 fn own_input_before_an_output_is_taken_once() {
     if !crate::common::ran_in_own_process() {
@@ -1601,7 +1635,8 @@ fn a_read_timeout_behind_a_piece_of_an_input() {
         return;
     }
     test_block_on(async {
-        let (ioc, go) = hearing("in \"%d\"; @readtimeout { out \"T\"; }", b"P12").await;
+        let commands = "ReadTimeout = 20; in \"%d\"; @readtimeout { out \"T\"; }";
+        let (ioc, go) = hearing(commands, b"P12").await;
         ioc.put("REC", "PROC", "1");
         ioc.in_a_read();
         ioc.while_held("REC", || {
@@ -2011,6 +2046,89 @@ async fn a_poll_queued_behind(write: i32, multi_device: bool, commands: &str) ->
     (ioc, go)
 }
 
+/// Its `ReadTimeout` ends a message begun by interrupt, not the poll that was
+/// queued before it.
+#[test]
+fn a_message_begun_beside_a_queued_poll() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = a_queued_poll(false, "Terminator = ''; in \"%d\";").await;
+        ioc.driver(|port| port.interrupts().notify(octet("34")));
+        go.send(()).unwrap();
+        ioc.until("REC", "34").await;
+    });
+}
+
+/// Calls `34` back at the line of the debug output, between the end of a poll
+/// and the start of the next one's clock.
+struct CalledBackAt(&'static str, PortHandle);
+
+impl Write for CalledBackAt {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains(self.0) {
+            // the input's own lines would wait for this one
+            stream_rs::error::set_stream_debug(0);
+            self.1.interrupts().notify(octet("34"));
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_message_begun_as_a_poll_ends() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = ''; PollPeriod = 100000; p { in \"%d\"; }";
+        let ioc = ioc_on(PortFlags::default(), protocol, NUMBER, |port| {
+            let writer = CalledBackAt("no async input", port.clone());
+            stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
+            stream_rs::error::set_stream_debug(2);
+        })
+        .await;
+        ioc.until("REC", "34").await;
+    });
+}
+
+/// The poll's own clock would end the line before its rest comes.
+#[test]
+fn a_line_begun_as_a_poll_is_refused() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; PollPeriod = 2; ReadTimeout = 100000;
+            p { in \"%d\"; } later { wait 50; }";
+        let records = r#"
+record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+record(bo, "LATER") { field(DTYP, "stream") field(OUT, "@p.proto later DEV 0")
+    field(FLNK, "DONE") }
+record(calc, "DONE") { field(CALC, "VAL+1") }
+"#;
+        let ioc = ioc_on(PortFlags::default(), protocol, records, |_| {}).await;
+        ioc.port
+            .submit_blocking(RequestOp::SetEnable { yes: false }, AsynUser::new(0))
+            .unwrap();
+        let writer = CalledBackAt("timerExpired", ioc.port.clone());
+        stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
+        stream_rs::error::set_stream_debug(2);
+        wait_until("the refused poll", || stream_rs::error::stream_debug() == 0);
+        ioc.put("LATER", "PROC", "1");
+        ioc.until("DONE", "1").await;
+        ioc.port.interrupts().notify(octet("5\n"));
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC"), "345");
+    });
+}
+
 struct Disconnects;
 
 impl CellBody for Disconnects {
@@ -2130,7 +2248,7 @@ fn an_output_later_than_a_reply() {
     }
     test_block_on(async {
         let commands = "in \"%d\"; wait 10; out \"A\";";
-        let (ioc, go) = hearing(commands, b"P12\n|SILENCE").await;
+        let (ioc, go) = hearing(commands, b"P12\n|SILENCE|SILENCE").await;
         ioc.put("REC", "PROC", "1");
         ioc.in_a_read();
         go.send(()).unwrap();

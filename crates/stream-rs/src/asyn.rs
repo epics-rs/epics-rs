@@ -153,8 +153,6 @@ struct State {
     reply_timeout_ms: u64,
     read_timeout_ms: u64,
     expected_length: isize,
-    /// The run hears of input without asking for it: polls are all it reads.
-    async_read: bool,
     /// `inputBuffer`: only its capacity is used, as the size of a read.
     input_buffer: StreamBuffer,
     event_mask: u64,
@@ -386,7 +384,6 @@ impl Inner {
                 reply_timeout_ms: 0,
                 read_timeout_ms: 0,
                 expected_length: 0,
-                async_read: false,
                 input_buffer: StreamBuffer::new(),
                 event_mask: 0,
                 received_event: 0,
@@ -1224,7 +1221,6 @@ impl Inner {
             state.read_timeout_ms = read_timeout_ms;
             state.reply_timeout_ms = reply_timeout_ms;
             state.expected_length = expected_length;
-            state.async_read = async_;
         });
         debug!(format!(
             "AsynDriverInterface::readRequest {}: queueRequest(..., priority={priority}, \
@@ -1276,7 +1272,7 @@ impl Inner {
                     state.reply_timeout_ms,
                     state.read_timeout_ms,
                     state.io_action == IoAction::AsyncRead,
-                    state.io_action == IoAction::AsyncReadMore && !state.async_read,
+                    state.io_action == IoAction::AsyncReadMore,
                 )
             })
         else {
@@ -1477,11 +1473,7 @@ impl Inner {
                             CFloat(secs(reply_timeout_ms)).g()
                         ));
                         // start next poll after timer expires
-                        if reply_timeout_ms != 0 {
-                            self.waiting(wait, |state| {
-                                self.start_timer(state, secs(reply_timeout_ms))
-                            });
-                        }
+                        self.waiting(wait, |state| self.poll_later(state));
                         // continues with:
                         //    timerExpired() -> queueRequest() ->
                         //                 handleRequest() -> readHandler()
@@ -1519,7 +1511,7 @@ impl Inner {
                     }
                     self.fail_read(
                         wait,
-                        |stands| stands != Wait::Closed,
+                        |stands| stands == Wait::Open,
                         StreamIoStatus::StreamIoTimeout,
                         buffer,
                     );
@@ -1948,7 +1940,7 @@ impl Inner {
 
     /// `timerExpired()`
     fn timer_expired(self: &Arc<Self>) {
-        let (io_action, connected, reply_timeout_ms) = {
+        let (io_action, connected) = {
             let mut state = self.state.lock();
             if state.wait != Wait::Timed {
                 // Timeout of async poll crossed with parasitic input
@@ -1963,7 +1955,7 @@ impl Inner {
                 IoAction::AsyncReadMore => state.wait = Wait::Closed,
                 _ => state.wait = Wait::Open,
             }
-            (io_action, state.connected, state.reply_timeout_ms)
+            (io_action, state.connected)
         };
         match io_action {
             IoAction::ReceiveEvent => {
@@ -1985,7 +1977,7 @@ impl Inner {
                 if autoconnect && !connected {
                     // has explicitely been disconnected: a poll would
                     // autoConnect which is not what we want; just retry later
-                    self.start_timer(&mut self.state.lock(), secs(reply_timeout_ms));
+                    self.poll_later(&mut self.state.lock());
                 } else {
                     // queue for read poll (no timeout)
                     let status = self.queue_request(QueuePriority::Low, Duration::ZERO);
@@ -2006,7 +1998,7 @@ impl Inner {
                             .unwrap_or_default()
                     ));
                     if status.is_err() {
-                        self.start_timer(&mut self.state.lock(), secs(reply_timeout_ms));
+                        self.poll_later(&mut self.state.lock());
                     }
                     // continues with:
                     //    handleRequest() -> readHandler() -> readCallback()
@@ -2039,10 +2031,16 @@ impl Inner {
             // ignore obsolete poll request
             return;
         }
-        // the request is the clock again, unless the timer was first
+        // the request is the clock again, unless the timer was first; the end
+        // of a line begun is always the timer's
         self.cancel_timer(|| {
-            self.waiting(wait, |state| state.wait = Wait::Open)
-                .is_some()
+            self.waiting(wait, |state| {
+                let clock = state.io_action != IoAction::AsyncReadMore;
+                if clock {
+                    state.wait = Wait::Open;
+                }
+                clock
+            }) == Some(true)
         });
         debug2!(format!(
             "AsynDriverInterface::handleRequest({}) {}\n",
@@ -2090,24 +2088,31 @@ impl Inner {
         }
     }
 
+    /// The next poll is the timer's, unless the wait has become another.
+    fn poll_later(&self, state: &mut State) {
+        if (state.wait, state.io_action) == (Wait::Open, IoAction::AsyncRead)
+            && state.reply_timeout_ms != 0
+        {
+            let reply_timeout = secs(state.reply_timeout_ms);
+            self.start_timer(state, reply_timeout);
+        }
+    }
+
     /// The port does not run the read the `wait`th wait asked for: an
     /// asynchronous one is left to the timer.
     fn no_read(self: &Arc<Self>, wait: u64) {
         let asked = self.waiting(wait, |state| {
-            if (state.wait, state.io_action) == (Wait::Open, IoAction::AsyncRead)
-                && state.reply_timeout_ms != 0
-            {
-                let reply_timeout = secs(state.reply_timeout_ms);
-                self.start_timer(state, reply_timeout);
-            }
+            self.poll_later(state);
             state.io_action
         });
-        let status = match asked {
-            Some(IoAction::Read) => StreamIoStatus::StreamIoFault,
-            Some(IoAction::AsyncReadMore) => StreamIoStatus::StreamIoTimeout,
-            _ => return,
-        };
-        self.fail_read(wait, |stands| stands == Wait::Open, status, Vec::new());
+        if asked == Some(IoAction::Read) {
+            self.fail_read(
+                wait,
+                |stands| stands == Wait::Open,
+                StreamIoStatus::StreamIoFault,
+                Vec::new(),
+            );
+        }
     }
 
     /// `handleTimeout()`: the `pasynUser`'s `timeoutUser`.

@@ -6,6 +6,7 @@ program initShapesTest
 %%#define NONE {}
 %%#define ONE 11
 %%#define TEXT "text"
+%%#define CHAR 'c'
 %%struct arr { int n; int a[3]; };
 %%#define ARR {4, {5, 6, 7}}
 
@@ -14,6 +15,7 @@ int longer[2][2] = {ROW3, 4, 5, 6};
 int inner[2][2] = {{3, ONE, 5}, {4, 7, 8}, ROW};
 char texts[2][3] = {TEXT, "ab", TEXT};
 char chars[2][2] = {'a', 'b', 'c', 'd', TEXT};
+char braced[3] = {{'a'}, CHAR};
 string strings[2] = {TEXT, "lit", TEXT};
 int none[2][2] = {};
 int gaps[4][2] = {{}, ROW, {}, 3};
@@ -26,7 +28,7 @@ struct arr table[2][2] = {{{1, {2, 3}}, ARR}, ARR};
 struct arr full[1][2] = {{{1, ROW3}, ARR, ARR}, ARR};
 
 entry {
-    seq_test_init(13);
+    seq_test_init(14);
 }
 
 ss init {
@@ -59,6 +61,8 @@ ss init {
                 && table[1][0].a[1]==6 && table[1][1].n==0, "rows of them");
             testOk(full[0][0].n==1 && full[0][0].a[2]==3 && full[0][1].a[0]==5,
                 "one of them too many");
+            testOk(braced[0]=='a' && braced[1]=='c' && braced[2]==0,
+                "a character in braces");
         } exit
     }
 }

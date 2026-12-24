@@ -440,9 +440,8 @@ impl InitList<Char> {
             list.items.pop_front();
             return;
         }
-        let mut chars = vec![0; T::LEN];
-        list.array(&mut chars, |l, c| *c = l.scalar().map_or(0, |Char(c)| c));
-        *dst = T::init_text(&chars);
+        let chars = (0..T::LEN).map(|_| list.scalar().map_or(0, |Char(c)| c));
+        *dst = T::init_text(&chars.collect::<Vec<_>>());
     }
 }
 
@@ -1043,6 +1042,8 @@ mod tests {
         assert_eq!(next_text::<[i8; 2]>(&mut l), [b'c' as i8, 0]);
         assert_eq!(next_text::<[u8; 2]>(&mut l), *b"de");
         assert_eq!(next_text::<[u8; 2]>(&mut l), [0; 2]);
+        let l = InitList::new().with(InitList::new().with(b'a')).with(b'b');
+        assert_eq!(init_text::<[u8; 3]>(l), *b"ab\0");
         let mut l = InitList::new().with("abc").with(b'd');
         assert_eq!(next_text::<[u8; 2]>(&mut l), *b"ab");
         assert_eq!(next_text::<SeqString>(&mut l).as_buffer()[..2], *b"d\0");

@@ -177,6 +177,7 @@ program!(init_shapes, "initShapes",
     r#"#define NONE {}"# => {},
     r#"#define ONE 11"# => {},
     r#"#define TEXT "text""# => {},
+    r#"#define CHAR 'c'"# => {},
     r#"struct arr { int n; int a[3]; };"# => {},
     r#"#define ARR {4, {5, 6, 7}}"# => {};
     use Arr as arr;
@@ -186,6 +187,7 @@ program!(init_shapes, "initShapes",
     const NONE: [i32; 0] = [];
     const ONE: i32 = 11;
     const TEXT: &str = "text";
+    const CHAR: u8 = b'c';
     #[derive(Clone)]
     pub struct Arr {
         pub n: i32,

@@ -17,9 +17,10 @@
 //! `=N` string length is returned from `drv_user_create` as the per-record
 //! octet cap (`DrvUserInfo::max_octet_len`), which the binding applies to its
 //! octet buffer length — the asyn-rs analogue of C `getStringLen` capping the
-//! asyn octet `maxLen`. The `=N` suffix is validated as C does: it is legal
-//! only for the eight string types and must be a non-negative integer, so an
-//! invalid `drvInfo` fails record init rather than being silently accepted.
+//! asyn octet `maxLen`; the driver counts a string's terminating zero into it.
+//! The `=N` suffix is validated as C does: it is legal only for the eight
+//! string types and must be a non-negative integer, so an invalid `drvInfo`
+//! fails record init rather than being silently accepted.
 //!
 //! # Absolute addressing
 //!

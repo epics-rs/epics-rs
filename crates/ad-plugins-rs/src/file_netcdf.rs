@@ -520,7 +520,7 @@ impl OpenFile {
         // The four text attributes C writes per NDAttribute (:208-310).
         for attr in attrs.iter() {
             let values = [
-                attr_data_type_string(&attr.value),
+                attr_data_type_string(&attr.typed_value()),
                 attr.description.as_str(),
                 // C writes `NDAttribute::getSource()` verbatim; never
                 // synthesize it.
@@ -588,12 +588,13 @@ impl OpenFile {
 
         let mut attr_vars = Vec::with_capacity(attrs.len());
         for attr in attrs.iter() {
-            let ds = create_attr_var(&file, &format!("Attr_{}", attr.name), &attr.value, multiple)?;
+            let defined = attr.typed_value().into_owned();
+            let ds = create_attr_var(&file, &format!("Attr_{}", attr.name), &defined, multiple)?;
             ds.attach_scale(0, &frame_scale).map_err(map_h5)?;
-            if let NDAttrValue::String(_) = attr.value {
+            if let NDAttrValue::String(_) = defined {
                 ds.attach_scale(1, &string_scale).map_err(map_h5)?;
             }
-            attr_vars.push((ds, attr.value.clone()));
+            attr_vars.push((ds, defined));
         }
 
         Ok(Self {

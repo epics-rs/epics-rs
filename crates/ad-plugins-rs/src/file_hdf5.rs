@@ -461,10 +461,11 @@ impl AttributeDataset {
         // `ndAttr->getDataType()` when the node was constructed
         // (NDFileHDF5.cpp:2797, :2830). Nothing re-runs it, so a concrete
         // value arriving in a later frame cannot change either. An attribute
-        // with no value takes the `default:` arm — `H5T_NATIVE_FLOAT` with an
+        // with no type takes the `default:` arm — `H5T_NATIVE_FLOAT` with an
         // `epicsNAN` fill (`:366-370`) — not the type of whichever value
         // happens to arrive first.
-        let undefined = matches!(attr.value, NDAttrValue::Undefined);
+        let value = attr.typed_value();
+        let undefined = matches!(*value, NDAttrValue::Undefined);
         Self {
             name: attr.name.clone(),
             description: attr.description.clone(),
@@ -473,7 +474,7 @@ impl AttributeDataset {
             data_type: if undefined {
                 NDAttrDataType::Float32
             } else {
-                attr.value.data_type()
+                value.data_type()
             },
             undefined,
             group,

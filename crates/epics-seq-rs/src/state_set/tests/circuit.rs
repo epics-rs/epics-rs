@@ -446,9 +446,19 @@ fn a_monitor_denied_read_starts_the_program_and_gets_the_value_with_the_right() 
         assert_eq!(after(&denied).await, (5.0, OK, true, 1), "denied again");
         assert_eq!(after(&denied).await, (5.0, OK, true, 0), "and still");
         assert_eq!(after(&granted).await, (5.0, OK, true, 0));
-        let lost = |served: &scripted::Circuit| vec![served.disconnect("D")];
-        assert_eq!(after(&lost).await.0, 5.0);
-        assert!(!s.pv_connected(W));
+        let errlog = ErrlogCapture::start();
+        let lines = {
+            // Held until the end: the channel does not come back meanwhile.
+            let served = circuit.server.monitored("D").await;
+            served.segment([served.disconnect("D")]);
+            until("the loss", || !s.pv_connected(W));
+            errlog.finish()
+        };
+        assert!(
+            !lines.iter().any(|line| line.contains("(pv 'D')")),
+            "{lines:?}"
+        );
+        assert_eq!(s.var().w.get()[0], 5.0);
     });
 }
 

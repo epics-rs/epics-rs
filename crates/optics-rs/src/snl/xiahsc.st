@@ -179,6 +179,12 @@ double width_old;     double height_old;
 double h0_old;        double v0_old;
 int    h_state;       int    v_state;	/* TARGET_... */
 int    h_silent;      int    v_silent;	/* locates in a row without a position or BUSY */
+double t_set;         double l_set;	/* the target in force */
+double b_set;         double r_set;
+double width_set;     double height_set;
+double h0_set;        double v0_set;
+double center;        double gap;
+int    refused;
 int    init_delay;
 int    i;
 int    count;
@@ -313,8 +319,11 @@ int    v_valid;
 #define LIMIT_TEST(LO,VAL,HI)	( (LO <= VAL) && (VAL <= HI) )
 
 /*
- * What the targets of an axis are: l, r, h0 and width, or b, t, v0 and
- * height.
+ * The targets of an axis: LOW and HIGH are its blades (l and r, b and t),
+ * CENTER and GAP the same two said otherwise (h0 and width, v0 and height).
+ *   x       what the record holds: the last put seen, or our own
+ *   x_set   the target in force; h_state or v_state says what it is.
+ *           Only this is ever sent.
  */
 #define TARGET_LOST	0	/* origin or outer limit not read: no moves */
 #define TARGET_STALE	1	/* no position read since: puts wait */
@@ -326,21 +335,36 @@ int    v_valid;
   (efTest (LOW##_mon) || efTest (HIGH##_mon)				\
    || efTest (CENTER##_mon) || efTest (GAP##_mon))
 
-/* put what was read back into the target */
+#define DROP_ALL(LOW, HIGH, CENTER, GAP) {				\
+  efClear (LOW##_mon);     efClear (HIGH##_mon);			\
+  efClear (CENTER##_mon);  efClear (GAP##_mon);				\
+}
+
+/* put the target in force into its record */
 #define SHOW(VAR) {							\
-  if (VAR != VAR##_old) PVPUT (VAR, VAR##_old);				\
+  if (VAR != VAR##_set) PVPUT (VAR, VAR##_set);				\
+}
+/* our own puts come back as monitors: they ask for nothing */
+#define SHOW_ALL(LOW, HIGH, CENTER, GAP) {				\
+  SHOW (LOW); SHOW (HIGH); SHOW (CENTER); SHOW (GAP);			\
+  epicsThreadSleep(.02);						\
+  DROP_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
 /*
- * The one place that changes the state of an axis' targets.
+ * The one place that changes the state of an axis' targets. READ takes them
+ * from what was read, ASKED from pos_ag, pos_bg, center and gap.
  */
 #define ENTER(AXIS, STATE, LOW, HIGH, CENTER, GAP) {			\
   AXIS##_state = STATE;							\
   if (AXIS##_state == TARGET_READ) {					\
-    SHOW (LOW); SHOW (HIGH); SHOW (CENTER); SHOW (GAP);			\
-    epicsThreadSleep(.02);						\
-    efClear (LOW##_mon);     efClear (HIGH##_mon);			\
-    efClear (CENTER##_mon);  efClear (GAP##_mon);			\
+    LOW##_set = LOW##_old;        HIGH##_set = HIGH##_old;		\
+    CENTER##_set = CENTER##_old;  GAP##_set = GAP##_old;		\
+    SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
+  }									\
+  if (AXIS##_state == TARGET_ASKED) {					\
+    LOW##_set = pos_ag;           HIGH##_set = pos_bg;			\
+    CENTER##_set = center;        GAP##_set = gap;			\
   }									\
 }
 
@@ -348,6 +372,34 @@ int    v_valid;
 #define TARGETS_READ(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_ASKED)					\
     ENTER (AXIS, TARGET_READ, LOW, HIGH, CENTER, GAP);			\
+}
+
+/* Take the puts of an axis: all four targets change, or none does. */
+#define TAKE_ORDER(AXIS, LOW, HIGH, CENTER, GAP, NAME) {		\
+  pos_ag = LOW;     pos_bg = HIGH;					\
+  center = CENTER;  gap = GAP;						\
+  if (efTest (LOW##_mon) || efTest (HIGH##_mon)) {			\
+    center = (pos_bg - pos_ag) / 2;					\
+    gap = pos_bg + pos_ag;						\
+  } else {								\
+    pos_ag = gap / 2 - center;						\
+    pos_bg = gap / 2 + center;						\
+  }									\
+  if (AXIS##_state == TARGET_LOST) {					\
+    refused = ERROR_COMM_ERROR;					\
+    PVPUTSTR (errMsg, NAME " origin or limits not read");		\
+  } else if (LIMIT_TEST (LOW##_lo, pos_ag, LOW##_hi)			\
+         &&  LIMIT_TEST (HIGH##_lo, pos_bg, HIGH##_hi)		\
+         &&  LIMIT_TEST (CENTER##_lo, center, CENTER##_hi)		\
+         &&  LIMIT_TEST (GAP##_lo, gap, GAP##_hi)) {			\
+    ENTER (AXIS, TARGET_ASKED, LOW, HIGH, CENTER, GAP);		\
+  } else {								\
+    refused = ERROR_SOFT_LIMITS;					\
+    PVPUTSTR (errMsg, NAME " soft limits exceeded");			\
+  }									\
+  PVPUT (error, refused);						\
+  if (!refused) PVPUTSTR (errMsg, "no error");				\
+  SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
 /*
@@ -450,10 +502,10 @@ ss xiahsc {
        * keep track of last known good value
        * to impose motor limits
        */
-      t_old = t;	b_old = b;
-      l_old = l;	r_old = r;
-      h0_old = h0;	width_old = width;
-      v0_old = v0;	height_old = height;
+      t_set = t_old = t;	b_set = b_old = b;
+      l_set = l_old = l;	r_set = r_old = r;
+      h0_set = h0_old = h0;	width_set = width_old = width;
+      v0_set = v0_old = v0;	height_set = height_old = height;
 
       PVPUT (enable,       1);
       /* PVPUT (s_tmot,    250); */
@@ -587,10 +639,8 @@ ss xiahsc {
       efClear (stop_mon);
 
       h_silent = v_silent = 0;
-      efClear (t_mon);  efClear (l_mon);  
-      efClear (b_mon);  efClear (r_mon);
-      efClear (h0_mon); efClear (width_mon);
-      efClear (v0_mon); efClear (height_mon);
+      DROP_ALL (l, r, h0, width);
+      DROP_ALL (b, t, v0, height);
       ENTER (h, TARGET_LOST, l, r, h0, width);
       ENTER (v, TARGET_LOST, b, t, v0, height);
       PVPUT (calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
@@ -660,9 +710,9 @@ ss xiahsc {
           PVPUT (hBusy, MOTOR_BUSY);	/* tell the world we are busy */
         }
         if (hOrient == ORIENT_LEFT_RIGHT) { 
-          pos_ag = l;  pos_bg = r;
+          pos_ag = l_set;  pos_bg = r_set;
         } else { 
-          pos_ag = r;  pos_bg = l;
+          pos_ag = r_set;  pos_bg = l_set;
         }
         strcpy (word1, hID);		/* horizontal axis */
         ENTER (h, TARGET_SENT, l, r, h0, width);
@@ -680,9 +730,9 @@ ss xiahsc {
           PVPUT (vBusy, MOTOR_BUSY);	/* tell the world we are busy */
         }
         if (vOrient == ORIENT_TOP_BOTTOM) { 
-          pos_ag = t;  pos_bg = b;
+          pos_ag = t_set;  pos_bg = b_set;
         } else { 
-          pos_ag = b;  pos_bg = t;
+          pos_ag = b_set;  pos_bg = t_set;
         }
         strcpy (word1, vID);		/* vertical axis */
         ENTER (v, TARGET_SENT, b, t, v0, height);
@@ -872,107 +922,11 @@ ss xiahsc {
     when (efTest (height_mon) && (height == height_old)) { 
        efClear (height_mon); } state idle
     when () { 
-      /*
-       * horizontal axis
-       */
-      if (ASKED (l, r, h0, width) && h_state != TARGET_STALE) { 
-        /* find out which coordinate scheme changed, calc the other */
-        if (efTest (l_mon) || efTest (r_mon)) {
-          width = r + l;
-          h0 = (r - l) / 2;
-        } else {
-          l = width / 2 - h0;
-          r = width / 2 + h0;
-        }
-        /* check the limits */
-        error = 0;
-        if (!LIMIT_TEST (l_lo, l, l_hi))    { l = l_old; error++; }
-        if (!LIMIT_TEST (r_lo, r, r_hi))    { r = r_old; error++; }
-        if (!LIMIT_TEST (h0_lo, h0, h0_hi)) { h0 = h0_old; error++; }
-        if (!LIMIT_TEST (width_lo, width, width_hi)) { 
-           width = width_old; error++; }
-        if (h_state == TARGET_LOST) {
-          l = l_old;  r = r_old;  h0 = h0_old;  width = width_old;
-          error++;
-        }
-        if (error) { 
-          /* reset values if there was an error */
-          if (efTest (l_mon))     pvPut (l);
-          if (efTest (r_mon))     pvPut (r);
-          if (efTest (h0_mon))    pvPut (h0);
-          if (efTest (width_mon)) pvPut (width);
-          if (h_state == TARGET_LOST) {
-            error = ERROR_COMM_ERROR;
-            PVPUTSTR (errMsg, "H origin or limits not read");
-          } else {
-            error = ERROR_SOFT_LIMITS;
-            PVPUTSTR (errMsg, "H soft limits exceeded");
-          }
-        } else { 
-          PVPUTSTR (errMsg, "no error");
-          /* update the new coordinates */
-          ENTER (h, TARGET_ASKED, l, r, h0, width);
-          if (efTest (l_mon) || efTest (r_mon)) {
-            pvPut (h0);  pvPut (width);
-          } else {
-            pvPut (l);  pvPut (r);
-          }
-        }
-        epicsThreadSleep(.02);
-        efClear(l_mon);   efClear(r_mon);
-        efClear(h0_mon);  efClear(width_mon);
-        pvPut (error);
-      }
-      /*
-       * vertical axis
-       */
-      if (ASKED (b, t, v0, height) && v_state != TARGET_STALE) { 
-        /* find out which coordinate scheme changed, calc the other */
-        if (efTest (t_mon) || efTest (b_mon)) {
-          height = t + b;
-          v0 = (t - b) / 2;
-        } else {
-          t = height / 2 + v0;
-          b = height / 2 - v0;
-        }
-        /* check the limits */
-        error = 0;
-        if (!LIMIT_TEST (t_lo, t, t_hi))    { t = t_old; error++; }
-        if (!LIMIT_TEST (b_lo, b, b_hi))    { b = b_old; error++; }
-        if (!LIMIT_TEST (v0_lo, v0, v0_hi)) { v0 = v0_old; error++; }
-        if (!LIMIT_TEST (height_lo, height, height_hi)) { 
-           height = height_old; error++; }
-        if (v_state == TARGET_LOST) {
-          t = t_old;  b = b_old;  v0 = v0_old;  height = height_old;
-          error++;
-        }
-        if (error) { 
-          /* reset values if there was an error */
-          if (efTest (t_mon))      pvPut (t);
-          if (efTest (b_mon))      pvPut (b);
-          if (efTest (v0_mon))     pvPut (v0);
-          if (efTest (height_mon)) pvPut (height);
-          if (v_state == TARGET_LOST) {
-            error = ERROR_COMM_ERROR;
-            PVPUTSTR (errMsg, "V origin or limits not read");
-          } else {
-            error = ERROR_SOFT_LIMITS;
-            PVPUTSTR (errMsg, "V soft limits exceeded");
-          }
-        } else { 
-          /* update the new coordinates */
-          ENTER (v, TARGET_ASKED, b, t, v0, height);
-          if (efTest (t_mon) || efTest (b_mon)) {
-            pvPut (v0);  pvPut (height);
-          } else {
-            pvPut (t);  pvPut (b);
-          }
-        }
-        epicsThreadSleep(.02);
-        efClear(t_mon);   efClear(b_mon);
-        efClear(v0_mon);  efClear(height_mon);
-        pvPut (error);
-      }
+      refused = NO_ERROR;
+      if (ASKED (l, r, h0, width) && h_state != TARGET_STALE)
+        TAKE_ORDER (h, l, r, h0, width, "H");
+      if (ASKED (b, t, v0, height) && v_state != TARGET_STALE)
+        TAKE_ORDER (v, b, t, v0, height, "V");
     } state idle
   }
 

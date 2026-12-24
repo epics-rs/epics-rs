@@ -1059,3 +1059,28 @@ async fn a_missing_axis_leaves_the_other_its_moves() {
     h_at(&rig, 1.5, 2.0).await;
     assert_eq!(orders(&rig, BOOT_SEEN.len()), ["!H-1 M 1400 1600"]);
 }
+
+/// A refused target puts all four of its axis back: the other blade of a
+/// refused center does not go along with the next move.
+#[epics_base_rs::epics_test]
+async fn a_refused_center_leaves_both_blades() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "h0", "4").await;
+    said(&rig, "H soft limits exceeded").await;
+    h_at(&rig, 1.0, 2.0).await;
+    quiet().await;
+    put_hsc(&rig, "v0", "4").await;
+    said(&rig, "V soft limits exceeded").await;
+    v_at(&rig, 0.0, 0.0).await;
+    quiet().await;
+    put_hsc(&rig, "l", "1.5").await;
+    h_at(&rig, 1.5, 2.0).await;
+    quiet().await;
+    put_hsc(&rig, "t", "1").await;
+    v_at(&rig, 0.0, 1.0).await;
+    let n = BOOT_SEEN.len();
+    assert_eq!(orders(&rig, n), ["!H-1 M 1400 1600", "!V-1 M 800 400"]);
+}

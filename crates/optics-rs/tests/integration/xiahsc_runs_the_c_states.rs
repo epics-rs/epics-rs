@@ -733,11 +733,54 @@ async fn a_readback_put_between_locates_is_put_back() {
     h_axis(&rig, 1.0, 2.0).await;
 }
 
+/// [`h_axis`] for V.
+async fn v_axis(rig: &Rig, b: f64, t: f64) {
+    settled(
+        rig,
+        &[
+            ("b", b),
+            ("t", t),
+            ("v0", (t - b) / 2.0),
+            ("height", b + t),
+            ("bRB", b),
+            ("tRB", t),
+            ("vBusy", 0.0),
+        ],
+    )
+    .await;
+}
+
 /// The moves and kills sent after the first `from` commands.
 fn orders(rig: &Rig, from: usize) -> Vec<String> {
     let seen = rig.hsc.seen();
     let of_a_move = |c: &&String| c.contains(" M ") || c.ends_with(" K");
     seen[from..].iter().filter(of_a_move).cloned().collect()
+}
+
+/// A refused target puts all four of its axis back: the other blade of a
+/// refused center does not go along with the next move.
+#[epics_base_rs::epics_test]
+async fn a_refused_center_leaves_both_blades() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "h0", "4").await;
+    said(&rig, "H soft limits exceeded").await;
+    settled(&rig, &[("l", 1.0), ("r", 2.0), ("h0", 0.5), ("width", 3.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "v0", "4").await;
+    said(&rig, "V soft limits exceeded").await;
+    v_axis(&rig, 0.0, 0.0).await;
+    quiet().await;
+    put_hsc(&rig, "l", "1.5").await;
+    h_axis(&rig, 1.5, 2.0).await;
+    quiet().await;
+    put_hsc(&rig, "t", "1").await;
+    v_axis(&rig, 0.0, 1.0).await;
+    said(&rig, "no error").await;
+    let n = BOOT_SEEN.len();
+    assert_eq!(orders(&rig, n), ["!H-1 M 1400 1600", "!V-1 M 800 400"]);
 }
 
 /// An axis that answers no position is given up after three locates, and

@@ -7825,6 +7825,59 @@ mod circuit_send_tests {
         );
         assert_eq!(io.queued_bytes(), 0);
     }
+
+    struct ResetWriter;
+
+    impl AsyncWrite for ResetWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The bytes of a failed write are lost, not sent: they make no room for
+    /// a request that waits, which its circuit's close then refuses.
+    #[epics_macros_rs::epics_test]
+    async fn a_failed_write_lets_no_waiting_request_go() {
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
+        write_tx.send_frame(vec![0; 1 << 20]).expect("queued");
+        let mut wait = std::pin::pin!(io.send_backlog_drained());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+        write_loop(
+            ResetWriter,
+            write_rx,
+            io.clone(),
+            CircuitSendWatch::new(
+                ("127.0.0.1:5064".parse().unwrap(), 0),
+                mpsc::unbounded_channel().0,
+                Arc::new(UnresponsiveGate::new(io.clone())),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
+            TEST_CONN_TMO,
+        )
+        .await;
+
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        io.close(crate::client::types::FencePoint::none());
+        assert!(matches!(
+            futures_util::poll!(wait),
+            Poll::Ready(Err(crate::client::types::Refused::Gone))
+        ));
+    }
 }
 
 // Host/tokio-only, and for one reason: these are **virtual-time** tests. They

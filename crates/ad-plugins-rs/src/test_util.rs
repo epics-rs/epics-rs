@@ -220,11 +220,9 @@ pub(crate) fn auto_save_to(
     assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
 }
 
-/// Wait until a file plugin has taken `n` frames and finished writing them.
-/// ArrayCounter is posted with WriteFile 1, before the write, as C's is
-/// (NDPluginFile.cpp:239-240), so the drained queue is what says the write
-/// ended.
-pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle, n: i32) {
+/// Wait until a file plugin has taken `n` frames. ArrayCounter is posted with
+/// WriteFile 1, before the write, as C's is (NDPluginFile.cpp:239-240).
+pub(crate) fn wait_taken(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle, n: i32) {
     let port = handle.port_runtime().port_handle();
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while port
@@ -232,9 +230,14 @@ pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHand
         .unwrap()
         < n
     {
-        assert!(std::time::Instant::now() < deadline, "frame {n} not saved");
+        assert!(std::time::Instant::now() < deadline, "frame {n} not taken");
         std::thread::yield_now();
     }
+}
+
+/// [`wait_taken`], and the writes ended: the drained queue says so.
+pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle, n: i32) {
+    wait_taken(handle, n);
     assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
 }
 

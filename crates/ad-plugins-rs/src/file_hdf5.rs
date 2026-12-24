@@ -8137,6 +8137,19 @@ mod tests {
         Arc::new(arr)
     }
 
+    /// Chunk `at` of the timestamps in the open standard file, `None` before it
+    /// is written; Windows lets only the writer's own handle read the file.
+    fn chunk_of_stamps(w: &Hdf5Writer, at: usize) -> Option<Vec<f64>> {
+        let mut sets = w.attr_datasets.iter();
+        let stamps = sets.find(|d| d.name == "NDArrayTimeStamp").unwrap();
+        let AttrSink::Rows { ds, .. } = &stamps.sink else {
+            panic!("not a standard file's rows");
+        };
+        let (bytes, _) = ds.read_chunk_raw_at(&[at as u64]).ok()?;
+        let values = bytes.as_chunks().0.iter();
+        Some(values.map(|&v| f64::from_le_bytes(v)).collect())
+    }
+
     /// Each whole chunk of attribute values and of performance rows is in a
     /// standard file while it is open, and none of a SWMR file's performance
     /// rows; the close adds the rest, and no frame of any count loses its row.
@@ -8170,12 +8183,11 @@ mod tests {
                     let seen = read("entry/instrument/performance/timestamp");
                     assert_eq!(seen, [0.0; 5], "{what}");
                 } else {
-                    let bytes = std::fs::read(&path).unwrap();
                     for (i, rows) in stamps.chunks(chunk).enumerate() {
-                        let rows: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        let rows = (i < whole / chunk).then_some(rows);
                         assert_eq!(
-                            bytes.windows(rows.len()).any(|b| b == rows),
-                            i < whole / chunk,
+                            chunk_of_stamps(&w, i),
+                            rows.map(<[f64]>::to_vec),
                             "{what} chunk {i}"
                         );
                     }
@@ -8338,9 +8350,7 @@ mod tests {
             limit_files_to(None);
             if frames > 2 {
                 w.write_file(&stamped_frame(3)).unwrap();
-                let bytes = std::fs::read(&path).unwrap();
-                let chunk = [1e6 + 1.0, 1e6 + 2.0].map(f64::to_le_bytes);
-                assert!(bytes.windows(16).any(|b| b == chunk.as_flattened()));
+                assert_eq!(chunk_of_stamps(&w, 0), Some(vec![1e6 + 1.0, 1e6 + 2.0]));
             }
             w.close_file().unwrap();
             let (rows, stamps) = rows_and_stamps(&path);

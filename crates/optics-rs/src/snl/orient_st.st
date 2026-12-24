@@ -102,6 +102,17 @@ option +r;	/* allow more than one copy of the program */
 		PUTALERT("Drive refused; motPut_Auto now Manual"); \
 	}}
 
+/* End every put that waits for us: Busy, and the busy record of each of the seven inputs. */
+#define PUTS_DONE  { \
+	if (Busy) PVPUT(Busy, 0); \
+	if (H_busy) PVPUT(H_busy, 0); \
+	if (K_busy) PVPUT(K_busy, 0); \
+	if (L_busy) PVPUT(L_busy, 0); \
+	if (TTH_busy) PVPUT(TTH_busy, 0); \
+	if (TH_busy) PVPUT(TH_busy, 0); \
+	if (CHI_busy) PVPUT(CHI_busy, 0); \
+	if (PHI_busy) PVPUT(PHI_busy, 0); }
+
 char tmpstr[100];
 char *cp;
 
@@ -382,6 +393,13 @@ ss orient {
 
 	/* If A0 or OMTX calculation failed, wait before retrying */ 
 	state init_wait {
+		entry {
+			/*
+			 * C defect: a put made before we go live stayed busy, for good with a
+			 * matrix that never gets good.  motPut stands until we are live.
+			 */
+			if (!motPut) PUTS_DONE;
+		}
 		when (delay(1)) {
 			if (A0_state == CALC_FAILED) PVPUT(A0_state, CALC_NEEDED);
 			if (OMTX_state == CALC_FAILED) PVPUT(OMTX_state, CALC_NEEDED);
@@ -902,14 +920,7 @@ ss orient {
 		when (Busy && waiting4Mot && (waiting4motTTH==0) && (waiting4motTH==0) &&
 				(waiting4motCHI==0) && (waiting4motPHI==0)) {
 			PVPUT(waiting4Mot, 0);
-			PVPUT(Busy, 0);
-			if (H_busy) PVPUT(H_busy, 0);
-			if (K_busy) PVPUT(K_busy, 0);
-			if (L_busy) PVPUT(L_busy, 0);
-			if (TTH_busy) PVPUT(TTH_busy, 0);
-			if (TH_busy) PVPUT(TH_busy, 0);
-			if (CHI_busy) PVPUT(CHI_busy, 0);
-			if (PHI_busy) PVPUT(PHI_busy, 0);
+			PUTS_DONE;
 			if (orientDebug) {printf("motors done\n");}
 		} state monitor_all
 
@@ -1006,31 +1017,30 @@ ss orient {
 	 * a vector write.
 	 */
 	state newHKL {
-		when ((A0_state != CALC_SUCCEEDED) || (OMTX_state != CALC_SUCCEEDED)) {
-			if (A0_state != CALC_SUCCEEDED) {
-				PUTALERT("We don't have a good A0 matrix");
-			} else {
-				PUTALERT("We don't have a good OMTX matrix");
-			}
-		} state monitor_all
 		when (delay(SYNC_WAIT_SECS)) {
 			if (efTest(H_mon)) {efClear(H_mon); if (orientDebug) printf("orient:newHKL: client also wrote H\n");}
 			if (efTest(K_mon)) {efClear(K_mon); if (orientDebug) printf("orient:newHKL: client also wrote K\n");}
 			if (efTest(L_mon)) {efClear(L_mon); if (orientDebug) printf("orient:newHKL: client also wrote L\n");}
-			/* calc angles */
-			%%pVar->hkl[H_INDEX] = pVar->H; pVar->hkl[K_INDEX] = pVar->K; pVar->hkl[L_INDEX] = pVar->L;
-			%%pVar->angles[TTH_INDEX] = pVar->TTH; pVar->angles[TH_INDEX] = pVar->TH;
-			%%pVar->angles[CHI_INDEX] = pVar->CHI; pVar->angles[PHI_INDEX] = pVar->PHI;
-			%%pVar->i = HKL_to_angles(pVar->hkl, pVar->A0, pVar->OMTX, pVar->angles, (int)pVar->Mode);
-			if (i == 0) {
-				%%pVar->TTH = pVar->angles[TTH_INDEX];
-				%%pVar->TH = pVar->angles[TH_INDEX];
-				%%pVar->CHI = pVar->angles[CHI_INDEX];
-				%%pVar->PHI = pVar->angles[PHI_INDEX];
-				PVPUT(newAngles, 1);
-				if (motPut_Auto) PVPUT(newMotors, 1);
-			} else if (i) {
-				PUTALERT("Bad HKL2angles calc.");
+			if (A0_state != CALC_SUCCEEDED) {
+				PUTALERT("We don't have a good A0 matrix");
+			} else if (OMTX_state != CALC_SUCCEEDED) {
+				PUTALERT("We don't have a good OMTX matrix");
+			} else {
+				/* calc angles */
+				%%pVar->hkl[H_INDEX] = pVar->H; pVar->hkl[K_INDEX] = pVar->K; pVar->hkl[L_INDEX] = pVar->L;
+				%%pVar->angles[TTH_INDEX] = pVar->TTH; pVar->angles[TH_INDEX] = pVar->TH;
+				%%pVar->angles[CHI_INDEX] = pVar->CHI; pVar->angles[PHI_INDEX] = pVar->PHI;
+				%%pVar->i = HKL_to_angles(pVar->hkl, pVar->A0, pVar->OMTX, pVar->angles, (int)pVar->Mode);
+				if (i == 0) {
+					%%pVar->TTH = pVar->angles[TTH_INDEX];
+					%%pVar->TH = pVar->angles[TH_INDEX];
+					%%pVar->CHI = pVar->angles[CHI_INDEX];
+					%%pVar->PHI = pVar->angles[PHI_INDEX];
+					PVPUT(newAngles, 1);
+					if (motPut_Auto) PVPUT(newMotors, 1);
+				} else if (i) {
+					PUTALERT("Bad HKL2angles calc.");
+				}
 			}
 		} state putAll
 	}
@@ -1041,26 +1051,25 @@ ss orient {
 	 * each element of what was intended to be a vector write.
 	 */
 	state newAngles {
-		when ((A0_state != CALC_SUCCEEDED) || (OMTX_state != CALC_SUCCEEDED)) {
-			if (A0_state != CALC_SUCCEEDED) {
-				PUTALERT("We don't have a good A0 matrix");
-			} else {
-				PUTALERT("We don't have a good OMTX matrix");
-			}
-		} state monitor_all
 		when (delay(SYNC_WAIT_SECS)) {
 			if (efTest(TTH_mon)) {efClear(TTH_mon); if (orientDebug) printf("orient:newAngles: client also wrote TTH\n");}
 			if (efTest(TH_mon)) {efClear(TH_mon); if (orientDebug) printf("orient:newAngles: client also wrote TH\n");}
 			if (efTest(CHI_mon)) {efClear(CHI_mon); if (orientDebug) printf("orient:newAngles: client also wrote CHI\n");}
 			if (efTest(PHI_mon)) {efClear(PHI_mon); if (orientDebug) printf("orient:newAngles: client also wrote PHI\n");}
-			/* calc HKL */
-			%%pVar->angles[TTH_INDEX] = pVar->TTH; pVar->angles[TH_INDEX] = pVar->TH;
-			%%pVar->angles[CHI_INDEX] = pVar->CHI; pVar->angles[PHI_INDEX] = pVar->PHI;
-			%%angles_to_HKL(pVar->angles, pVar->OMTX_i, pVar->A0_i, pVar->hkl);
-			%%pVar->H = pVar->hkl[H_INDEX]; pVar->K = pVar->hkl[K_INDEX]; pVar->L = pVar->hkl[L_INDEX];
-			PVPUT(newHKL, 1);
-			if (motPut_Auto) {
-				PVPUT(newMotors, 1);
+			if (A0_state != CALC_SUCCEEDED) {
+				PUTALERT("We don't have a good A0 matrix");
+			} else if (OMTX_state != CALC_SUCCEEDED) {
+				PUTALERT("We don't have a good OMTX matrix");
+			} else {
+				/* calc HKL */
+				%%pVar->angles[TTH_INDEX] = pVar->TTH; pVar->angles[TH_INDEX] = pVar->TH;
+				%%pVar->angles[CHI_INDEX] = pVar->CHI; pVar->angles[PHI_INDEX] = pVar->PHI;
+				%%angles_to_HKL(pVar->angles, pVar->OMTX_i, pVar->A0_i, pVar->hkl);
+				%%pVar->H = pVar->hkl[H_INDEX]; pVar->K = pVar->hkl[K_INDEX]; pVar->L = pVar->hkl[L_INDEX];
+				PVPUT(newHKL, 1);
+				if (motPut_Auto) {
+					PVPUT(newMotors, 1);
+				}
 			}
 		} state putAll
 	}
@@ -1070,14 +1079,7 @@ ss orient {
 		when (Busy && waiting4Mot && (waiting4motTTH==0) && (waiting4motTH==0) &&
 				(waiting4motCHI==0) && (waiting4motPHI==0)) {
 			PVPUT(waiting4Mot, 0);
-			PVPUT(Busy, 0);
-			if (H_busy) PVPUT(H_busy, 0);
-			if (K_busy) PVPUT(K_busy, 0);
-			if (L_busy) PVPUT(L_busy, 0);
-			if (TTH_busy) PVPUT(TTH_busy, 0);
-			if (TH_busy) PVPUT(TH_busy, 0);
-			if (CHI_busy) PVPUT(CHI_busy, 0);
-			if (PHI_busy) PVPUT(PHI_busy, 0);
+			PUTS_DONE;
 			if (orientDebug) {printf("motors done\n");}
 		} state newMotors
 		when () {
@@ -1168,14 +1170,7 @@ ss orient {
 			}
 
 			if (!waiting4Mot) {
-				if (Busy) PVPUT(Busy, 0);
-				if (H_busy) PVPUT(H_busy, 0);
-				if (K_busy) PVPUT(K_busy, 0);
-				if (L_busy) PVPUT(L_busy, 0);
-				if (TTH_busy) PVPUT(TTH_busy, 0);
-				if (TH_busy) PVPUT(TH_busy, 0);
-				if (CHI_busy) PVPUT(CHI_busy, 0);
-				if (PHI_busy) PVPUT(PHI_busy, 0);
+				PUTS_DONE;
 				if (orientDebug) {printf("orient:putAll: all complete (no motors)\n");}
 			}
 		} state monitor_all

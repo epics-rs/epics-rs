@@ -12,8 +12,8 @@ use tokio::sync::watch;
 use super::error::{AutosaveError, AutosaveResult};
 use super::save_set::{
     CaContext, Channel, ListStatus, ManualSource, NUM_STATUS_PV_SETS, RestoreResult, SAVENAMEPV,
-    SAVEPATHPV, SaveSet, SaveSetConfig, SaveSetStatus, SaveStrategy, SrStatus, do_manual_restore,
-    file_pv_value,
+    SAVEPATHPV, SaveFile, SaveSet, SaveSetConfig, SaveSetStatus, SaveStrategy, SrStatus,
+    do_manual_restore, file_pv_value,
 };
 use super::settings::SrSettings;
 use crate::server::database::db_access::{DbSubscription, SubscriptionActivation};
@@ -128,10 +128,12 @@ impl AutosaveBuilder {
             ops.open();
             ops
         });
+        if let Some(prefix) = &self.status_prefix {
+            self.settings.set_status_prefix(prefix);
+        }
         let manager = AutosaveManager {
             sets: Mutex::new(Vec::new()),
             adding: tokio::sync::Mutex::new(()),
-            status_prefix: self.status_prefix,
             shutdown: shutdown_tx,
             global_macros: self.global_macros,
             recent: Mutex::new(None),
@@ -167,7 +169,6 @@ pub struct AutosaveManager {
     /// Serialises [`Self::add_set`]: the lookup by request file and the
     /// push of a new set are one step, across the build's awaits.
     adding: tokio::sync::Mutex<()>,
-    status_prefix: Option<String>,
     shutdown: watch::Sender<bool>,
     global_macros: HashMap<String, String>,
     /// The manager's own latest SR_recentlyStr event; see [`SaveSet::recent`].
@@ -250,7 +251,6 @@ pub(super) enum TaskOp {
     /// calls `callback` (:1144-1159).
     Restore {
         filename: String,
-        path: PathBuf,
         from: ManualSource,
         macrostring: String,
         callback: OpCallback,
@@ -264,18 +264,15 @@ pub(super) enum TaskOp {
         config: SaveSetConfig,
         method: Option<SaveStrategy>,
     },
-    /// `op_SaveFile`: `filename` under `path`, or the list's own file
-    /// when empty.
+    /// `op_SaveFile`: `filename`, or the list's own file when empty.
     Save {
         request_file: String,
         filename: String,
-        path: PathBuf,
         callback: OpCallback,
     },
-    /// `op_asVerify`: `path` is `filename` under the save path when relative.
+    /// `op_asVerify`.
     AsVerify {
         filename: String,
-        path: PathBuf,
         verbose: i32,
         restore: Option<PathBuf>,
     },
@@ -292,11 +289,11 @@ impl TaskOp {
         match self {
             TaskOp::Restore {
                 filename,
-                path,
                 from,
                 macrostring,
                 callback,
             } => {
+                let path = settings.save_dir_file(&filename);
                 if debug != 0 {
                     crate::epics_println!(
                         "save_restore task: calling do_manual_restore('{filename}')"
@@ -352,18 +349,18 @@ impl TaskOp {
             TaskOp::Save {
                 request_file,
                 filename,
-                path,
                 callback,
             } => {
+                let path = settings.save_dir_file(&filename);
                 let status = mgr.save_file_op(db, &request_file, &filename, &path).await;
                 callback(status);
             }
             TaskOp::AsVerify {
                 filename,
-                path,
                 verbose,
                 restore,
             } => {
+                let path = settings.save_dir_file(&filename);
                 if debug != 0 {
                     crate::epics_println!("save_restore task: calling do_asVerify('{filename}')");
                 }
@@ -403,6 +400,8 @@ impl AutosaveManager {
 
     /// [`Self::add_set`] for a `create_*_set` command: a method that makes
     /// the list is held to C's `MIN_PERIOD` floor, one that joins it is not.
+    /// `cfg.save_path` is C's `plist->save_file`, a name under the settings'
+    /// save path.
     pub(super) async fn create_data_set(
         &self,
         cfg: SaveSetConfig,
@@ -444,7 +443,12 @@ impl AutosaveManager {
             method
         };
         let name = cfg.name.clone();
-        let set = match SaveSet::new_with_settings(cfg, self.settings.clone()).await {
+        let file = if from_iocsh {
+            SaveFile::Named(cfg.save_path.to_string_lossy().into_owned())
+        } else {
+            SaveFile::At(cfg.save_path.clone())
+        };
+        let set = match SaveSet::with_file(cfg, file, self.settings.clone()).await {
             Ok(set) => Arc::new(set),
             // `readReqFile` printed C's own line for this one.
             Err(e @ AutosaveError::ReqFileUnopened(_)) => return Err(e),
@@ -541,7 +545,7 @@ impl AutosaveManager {
         if self.settings.debug() > 1 {
             crate::epics_println!(
                 "save_restore:save_restore: entry; status_prefix='{}'",
-                self.status_prefix.as_deref().unwrap_or("")
+                self.settings.status_prefix()
             );
         }
         self.save_task(db).await;
@@ -569,34 +573,11 @@ impl AutosaveManager {
         // C `last_seq_check` and `lastPeriodicDatedBackup` (save_restore.c:798-799).
         let started = Instant::now();
         let mut clock = TaskClock::new(started);
-        // C connects the general status PVs once, at the task's start
-        // (save_restore.c:813).
-        let general = self
-            .status_prefix
-            .as_deref()
-            .filter(|_| self.settings.use_status_pvs());
-        if let Some(prefix) = general {
-            // save_restore.c:812-851: `ca_pend_io(0.5)` fails unless all
-            // nine connect.
-            let names = [
-                "SR_status",
-                "SR_heartbeat",
-                "SR_statusStr",
-                "SR_recentlyStr",
-                "SR_rebootStatus",
-                "SR_rebootStatusStr",
-                "SR_rebootTime",
-                "SR_disable",
-                "SR_disableMaxSecs",
-            ];
-            if names
-                .iter()
-                .any(|n| ca_get(db, format!("{prefix}{n}").as_bytes()).is_err())
-            {
-                crate::epics_println!("save_restore: Can't connect to all status PV(s)");
-            }
-            self.report_reboot(db, prefix).await;
-        }
+        // C connects the general status PVs at the task's start and keeps
+        // them (save_restore.c:813), so a prefix set after the first list
+        // comes too late there; here the first one set is kept.
+        let use_general = self.settings.use_status_pvs();
+        let mut general: Option<String> = None;
         // C reads `nfs_managed()` once, at the task's start (save_restore.c:792).
         let nfs_managed = self.with_nfs(|n| n.managed()).unwrap_or(false);
         if !self.settings.nfs_ok() && nfs_managed {
@@ -618,8 +599,14 @@ impl AutosaveManager {
                 );
             }
             let now = Instant::now();
+            if use_general && general.is_none() {
+                general = Some(self.settings.status_prefix()).filter(|p| !p.is_empty());
+                if let Some(prefix) = &general {
+                    self.connect_general(db, prefix).await;
+                }
+            }
             // save_restore.c:901: a disabled pass goes straight to the ops.
-            if let Some(prefix) = general
+            if let Some(prefix) = &general
                 && disable.holds(ca, db, prefix, now).await
             {
                 if !self.serve_ops(db, &mut ops, &mut shutdown_rx).await {
@@ -663,15 +650,8 @@ impl AutosaveManager {
             drop(list_lock);
             *self.sr_status.lock().unwrap() = worst.clone();
             heartbeat = (heartbeat + 1) % 2;
-            self.report_status(
-                db,
-                self.status_prefix.as_deref(),
-                general.is_some(),
-                &mut lists,
-                worst,
-                heartbeat,
-            )
-            .await;
+            self.report_status(db, general.as_deref(), &lists, worst, heartbeat)
+                .await;
             if !self.serve_ops(db, &mut ops, &mut shutdown_rx).await {
                 return;
             }
@@ -733,22 +713,43 @@ impl AutosaveManager {
         let _ = ca_put_str(ca, db, &format!("{prefix}SR_rebootTime"), &time).await;
     }
 
+    /// save_restore.c:812-851, then the reboot status.
+    async fn connect_general(&self, db: &PvDatabase, prefix: &str) {
+        let names = [
+            "SR_status",
+            "SR_heartbeat",
+            "SR_statusStr",
+            "SR_recentlyStr",
+            "SR_rebootStatus",
+            "SR_rebootStatusStr",
+            "SR_rebootTime",
+            "SR_disable",
+            "SR_disableMaxSecs",
+        ];
+        // `ca_pend_io(0.5)` fails unless all nine connect.
+        if names
+            .iter()
+            .any(|n| ca_get(db, format!("{prefix}{n}").as_bytes()).is_err())
+        {
+            crate::epics_println!("save_restore: Can't connect to all status PV(s)");
+        }
+        self.report_reboot(db, prefix).await;
+    }
+
     /// The tail of each pass (save_restore.c:1059-1121): SR_status is
-    /// `worst`, when `general`;
-    /// the lists' own PVs while `save_restoreUseStatusPVs` is set (:1067),
-    /// which have names only under a `prefix`.
+    /// `worst`, under the `general` prefix; the lists' own PVs while
+    /// `save_restoreUseStatusPVs` is set (:1067).
     async fn report_status(
         &self,
         db: &PvDatabase,
-        prefix: Option<&str>,
-        general: bool,
-        lists: &mut [ListState],
+        general: Option<&str>,
+        lists: &[ListState],
         worst: ListStatus,
         heartbeat: i16,
     ) {
         let ca = self.ca_context(db);
         let statuses: Vec<_> = lists.iter().map(|l| l.set.list_status()).collect();
-        if let Some(prefix) = prefix.filter(|_| general) {
+        if let Some(prefix) = general {
             let recently = lists
                 .iter()
                 .filter_map(|l| l.set.recent())
@@ -778,16 +779,11 @@ impl AutosaveManager {
             return;
         }
         let _list_lock = lock_list(&self.settings);
-        let Some(prefix) = prefix else {
-            return;
-        };
-        for (list, status) in lists.iter_mut().zip(statuses) {
-            if let Some(index) = list.set.status_pv_index() {
-                let pv = format!("{prefix}SR_{index}_");
+        for (list, status) in lists.iter().zip(statuses) {
+            if let Some(pv) = list.set.status_pvs() {
                 // The list's first time here (save_restore.c:1077-1104):
                 // `ca_pend_io(0.5)` fails unless all five connect.
-                if !list.status_pvs_searched {
-                    list.status_pvs_searched = true;
+                if list.set.keep_status_pvs(&pv) {
                     let names = ["Status", "Name", "State", "StatusStr", "Time"];
                     if names
                         .iter()
@@ -876,8 +872,7 @@ impl AutosaveManager {
                         .map(|()| path.to_path_buf())
                 } else {
                     // The PV's directory with `filename` (save_restore.c:2018-2030).
-                    let standard = path.parent().unwrap_or(std::path::Path::new(""));
-                    match set.file_dir(db, standard) {
+                    match set.file_dir(db) {
                         Some(dir) => {
                             let path = super::request::concatenate_paths(
                                 &dir.to_string_lossy(),
@@ -1096,12 +1091,11 @@ impl AutosaveManager {
             let status = set.list_status();
             let method = set.save_method();
             let (save_state, not_connected) = (set.task_view(), set.not_connected());
-            let status_pv = match (&self.status_prefix, set.status_pv_index()) {
-                (Some(prefix), Some(index)) if self.settings.use_status_pvs() => {
-                    format!("{prefix}SR_{index}_Status")
-                }
-                _ => String::new(),
-            };
+            let status_pv = set
+                .status_pvs()
+                .filter(|_| self.settings.use_status_pvs())
+                .map(|pv| format!("{pv}Status"))
+                .unwrap_or_default();
             let mut methods = String::from("[ ");
             for (bit, name) in [
                 (SaveStrategy::PERIODIC, "PERIODIC "),
@@ -1568,8 +1562,6 @@ struct ListState {
     /// `on_change_save` comes with the connection, so these raise no event
     /// until the channels can connect.
     unconnected_monitors: Vec<SubscriptionActivation>,
-    /// C's non-empty `status_PV`: the list's status PVs have been searched.
-    status_pvs_searched: bool,
     /// C `plist->reconnect_check_time`.
     reconnect_check_time: Instant,
     /// C `lastPeriodicDatedBackup`, one per list. C keeps one for the task
@@ -1595,7 +1587,6 @@ impl ListState {
             trigger: None,
             members: Vec::new(),
             unconnected_monitors: Vec::new(),
-            status_pvs_searched: false,
             reconnect_check_time: task_started,
             last_dated: task_started,
         }
@@ -1681,13 +1672,13 @@ impl ListState {
                 return false;
             }
             self.save_attempt_time = now;
+            // Events from here on wait for the next pass: C clears the ones
+            // its callbacks set while the file is written, and with them a
+            // change the file does not hold.
             let entries = self.set.get_channel_values(db);
             if self.set.not_connected() == 0 || settings.incomplete_sets_ok() {
                 let _ = self.set.write_entries(db, entries).await;
             }
-            // Monitor events delivered while the values were fetched are
-            // cleared with the rest, as C's preemptive callbacks are.
-            self.take_events(now);
         }
 
         // save_restore.c:1008-1012.

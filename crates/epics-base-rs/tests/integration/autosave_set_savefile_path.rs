@@ -3,6 +3,7 @@
 //! makes nothing; a save to a directory that is not there is `write_it`'s
 //! "unable to open file".
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use epics_base_rs::server::autosave::AutosaveStartupConfig;
@@ -35,8 +36,8 @@ fn the_save_path_is_not_created() {
     .join()
     .unwrap();
     assert_eq!(
-        holder.lock().unwrap().save_file_path,
-        Some(missing.join("sub"))
+        Path::new(&holder.lock().unwrap().settings.save_file_path()),
+        missing.join("sub")
     );
     assert!(!missing.exists());
 }

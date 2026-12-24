@@ -173,7 +173,6 @@ async fn autosave_process_mode_restores_a_link_field() {
             pv_name: "R5.INP".into(),
             value: "SRC5.VAL".into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         }],
     )
     .await

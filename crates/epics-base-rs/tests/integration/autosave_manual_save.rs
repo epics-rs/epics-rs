@@ -61,7 +61,8 @@ fn child_manual_save() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = Arc::new(PvDatabase::new());
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
-    holder.lock().unwrap().save_file_path = Some(dir.clone());
+    let settings = holder.lock().unwrap().settings.clone();
+    settings.set_save_file_path(dir.to_str().unwrap());
     let mgr = rt.block_on(async {
         db.add_record("A", Box::new(AoRecord::new(1.5)))
             .await

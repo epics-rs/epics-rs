@@ -74,7 +74,8 @@ fn child_show() {
     let holder = Arc::new(Mutex::new(AutosaveStartupConfig::new()));
     // The NFS case starts, as C does, with no save path.
     if std::env::var_os(NFS).is_none() {
-        holder.lock().unwrap().save_file_path = Some(dir.clone());
+        let settings = holder.lock().unwrap().settings.clone();
+        settings.set_save_file_path(dir.to_str().unwrap());
     }
     let mgr = std::env::var_os(SAVE_DIR).map(|save_dir| {
         rt.block_on(async {

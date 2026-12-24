@@ -281,14 +281,19 @@ pub async fn do_as_verify(
         return -1;
     };
 
-    let mut trial = restore_file.map(|r| {
-        let mut name = r.as_os_str().to_owned();
-        name.push("B");
-        std::path::PathBuf::from(name)
-    });
+    let mut trial = restore_file.map(|r| super::backup::derived_name(r, "B"));
     let mut fr = Vec::new();
     if let Some(path) = &trial {
-        if crate::runtime::fs::write(path, Vec::new()).await.is_err() {
+        // Not C's `fopen(…, "w")`: the last one stays until this is whole.
+        let opened = {
+            let path = path.clone();
+            crate::runtime::fs::blocking(move || {
+                let mut options = std::fs::OpenOptions::new();
+                options.append(true).create(true).open(path)
+            })
+            .await
+        };
+        if opened.is_err() {
             crate::stdout_println!(
                 "asVerify: Can't open restore_file '{}' for writing.",
                 path.display()
@@ -621,10 +626,23 @@ pub async fn do_as_verify(
 
     if let (Some(path), Some(restore)) = (&trial, restore_file) {
         fr.extend_from_slice(b"<END>\n");
-        let wrote = crate::runtime::fs::write(path, fr).await.is_ok();
-        if wrote && num_not_connected < num_pvs / 2 {
-            let _ = crate::runtime::fs::copy(path, restore).await;
+        let mut files = vec![path.clone()];
+        if num_not_connected < num_pvs / 2 {
+            files.push(restore.to_path_buf());
         }
+        let written = crate::runtime::fs::blocking(move || {
+            for file in files {
+                if let Err((_, e)) = super::backup::publish_over(&fr, &file) {
+                    crate::stdout_println!(
+                        "asVerify: Can't write restore_file '{}': {e}",
+                        file.display()
+                    );
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let _ = written.await;
     }
 
     if verbose >= 0 {

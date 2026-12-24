@@ -560,67 +560,75 @@ impl<N> Reader<'_, N> {
 /// would splice `1` and `2` into the single token `12`, turning text yajl
 /// rejects into a different valid document.
 fn strip_comments(src: &str) -> Result<String, Json5Error> {
-    let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'"' | b'\'') => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                // `i` can overshoot on a trailing backslash; clamp so the slice
-                // stays on a char boundary and the unterminated literal is
-                // handed to `serde_json` verbatim, which is what diagnoses it.
-                let end = i.min(bytes.len());
-                out.push_str(&src[start..end]);
-                i = end;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                let opened = i;
-                i += 2;
-                let closed = loop {
-                    if i + 1 >= bytes.len() {
-                        break false;
-                    }
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        break true;
-                    }
-                    i += 1;
-                };
-                if !closed {
-                    return Err(Json5Error::UnterminatedBlockComment { offset: opened });
-                }
-                out.push(' ');
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                out.push(' ');
-            }
-            _ => {
-                // Step by whole characters so multi-byte UTF-8 inside an
-                // unquoted region is copied intact.
-                let ch = src[i..].chars().next().expect("index is a char boundary");
-                out.push(ch);
-                i += ch.len_utf8();
+    let mut copied = 0;
+    for (comment, closed) in comments(src.as_bytes()) {
+        if !closed {
+            return Err(Json5Error::UnterminatedBlockComment {
+                offset: comment.start,
+            });
+        }
+        out.push_str(&src[copied..comment.start]);
+        out.push(' ');
+        copied = comment.end;
+    }
+    out.push_str(&src[copied..]);
+    Ok(out)
+}
+
+/// `bytes` as text for the JSON reader, or the offset of the first byte outside
+/// a comment that is not UTF-8. yajl reads over any byte of a comment
+/// (`yajl_lex.c:557-593`); one that is not UTF-8 becomes a control character
+/// there, which no token may hold.
+pub(crate) fn text_from_bytes(bytes: &[u8]) -> Result<String, usize> {
+    let mut text = String::with_capacity(bytes.len());
+    let mut copied = 0;
+    let end = std::iter::once((bytes.len()..bytes.len(), true));
+    for (comment, _) in comments(bytes).chain(end) {
+        let outside = std::str::from_utf8(&bytes[copied..comment.start])
+            .map_err(|e| copied + e.valid_up_to())?;
+        text.push_str(outside);
+        for chunk in bytes[comment.clone()].utf8_chunks() {
+            text.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                text.push('\u{1}');
             }
         }
+        copied = comment.end;
     }
-    Ok(out)
+    Ok(text)
+}
+
+/// The comments of a relaxed JSON text, and whether each is closed: a `/*`
+/// without its `*/` runs to the end.
+fn comments(src: &[u8]) -> impl Iterator<Item = (std::ops::Range<usize>, bool)> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < src.len() {
+            let start = i;
+            match src[i] {
+                quote @ (b'"' | b'\'') => {
+                    i += 1;
+                    while i < src.len() && src[i] != quote {
+                        i += if src[i] == b'\\' { 2 } else { 1 };
+                    }
+                    i += 1;
+                }
+                b'/' if src.get(i + 1) == Some(&b'*') => {
+                    let close = src[i + 2..].windows(2).position(|w| w == b"*/");
+                    i = close.map_or(src.len(), |n| i + 2 + n + 2);
+                    return Some((start..i, close.is_some()));
+                }
+                b'/' if src.get(i + 1) == Some(&b'/') => {
+                    let eol = src[i..].iter().position(|&b| b == b'\n');
+                    i = eol.map_or(src.len(), |n| i + n);
+                    return Some((start..i, true));
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    })
 }
 
 /// Walk comment-free relaxed JSON token by token, emitting the strict spelling
@@ -1073,6 +1081,29 @@ mod tests {
     fn markers_inside_string_literals_survive() {
         let src = r#"{"c":"A/*x*/B//y","i":"+literal"}"#;
         assert_eq!(strict(src), src);
+    }
+
+    /// yajl reads over any byte of a comment. The other bytes are a surrogate,
+    /// an overlong form and a code above U+10FFFF, which only yajl takes.
+    #[test]
+    fn a_byte_that_is_not_utf8_makes_no_text_outside_a_comment() {
+        for (bytes, text) in [
+            (&b"{} // \xb0C\n{}"[..], Ok("{} // \u{1}C\n{}")),
+            (b"{\"\xc2\xb0\":1} /* \xb0", Ok("{\"\u{b0}\":1} /* \u{1}")),
+            (b"{'a//\\'/*\xb0':1}", Err(9)),
+            (b"/**/ \xb0 /**/", Err(5)),
+            (b"/*\xb0*/ \"\xed\xa0\x80\"", Err(7)),
+            (b"\"\xc0\x80\"", Err(1)),
+            (b"\"\xf4\x90\x80\x80\"", Err(1)),
+        ] {
+            let text = text.map(String::from);
+            assert_eq!(
+                super::text_from_bytes(bytes),
+                text,
+                "{}",
+                bytes.escape_ascii()
+            );
+        }
     }
 
     /// BOUNDARY: unterminated `/*` is an error, not a silent strip to EOF.

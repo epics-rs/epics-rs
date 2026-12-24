@@ -2,9 +2,12 @@
 //! one set per IOC, written by the `save_restoreSet_*` commands at any time
 //! and read by the save task and the restores at each use.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use super::request::{concatenate, is_absolute};
 
 /// C `MIN_PERIOD` (save_restore.c:394).
 const MIN_PERIOD: i32 = 4;
@@ -50,6 +53,8 @@ pub struct SrSettings {
     io_recent: Mutex<Option<(Instant, String)>>,
     /// C `taskPriority`, the save_restore thread's priority.
     pub task_priority: AtomicU32,
+    save_file_path: Mutex<String>,
+    status_prefix: Mutex<String>,
     /// C `openReqFile`'s static `recentlyFound`/`recentlyNotFound`.
     pub(super) recent_req_files: Mutex<RecentReqFiles>,
 }
@@ -124,6 +129,8 @@ impl Default for SrSettings {
             // epicsThreadPriorityCAServerLow (save_restore.c:335).
             task_priority: AtomicU32::new(20),
             recent_req_files: Mutex::new(RecentReqFiles::default()),
+            save_file_path: Mutex::default(),
+            status_prefix: Mutex::default(),
         }
     }
 }
@@ -271,6 +278,37 @@ impl SrSettings {
 
     pub fn task_priority(&self) -> u32 {
         self.task_priority.load(Ordering::Relaxed)
+    }
+
+    /// C `saveRestoreFilePath`, "" until one is set.
+    pub fn save_file_path(&self) -> String {
+        self.save_file_path.lock().unwrap().clone()
+    }
+
+    pub fn set_save_file_path(&self, path: &str) {
+        *self.save_file_path.lock().unwrap() = path.to_string();
+    }
+
+    /// C `status_prefix`, "" until one is set.
+    pub fn status_prefix(&self) -> String {
+        self.status_prefix.lock().unwrap().clone()
+    }
+
+    pub fn set_status_prefix(&self, prefix: &str) {
+        *self.status_prefix.lock().unwrap() = prefix.to_string();
+    }
+
+    /// C `concatenate_paths(saveRestoreFilePath, name)`.
+    pub(super) fn under_save_path(&self, name: &str) -> PathBuf {
+        concatenate(&self.save_file_path(), name).into()
+    }
+
+    /// [`Self::under_save_path`] unless `filename` is absolute.
+    pub(super) fn save_dir_file(&self, filename: &str) -> PathBuf {
+        if is_absolute(filename) {
+            return filename.into();
+        }
+        self.under_save_path(filename)
     }
 
     // The setters (save_restore.c:453-491).

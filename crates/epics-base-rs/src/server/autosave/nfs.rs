@@ -2,7 +2,6 @@
 //! Linux build has it (`os/Linux/osdNfs.c`, `MANAGE_MOUNT 0`), where
 //! autosave never mounts anything itself.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,21 +92,14 @@ pub fn save_restore_set_nfs_host(
     }
     cfg.nfs.host_name = c_path(hostname);
     cfg.nfs.host_addr = c_path(address);
-    let save_path = cfg
-        .save_file_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let save_path = cfg.settings.save_file_path();
     match mntpoint.filter(|m| !m.is_empty()) {
         Some(mntpoint) => {
             cfg.nfs.mnt_point = c_path(mntpoint);
             // A file path already set must begin with the mount point.
             if !save_path.is_empty() && !save_path.starts_with(&cfg.nfs.mnt_point) {
-                cfg.save_file_path = Some(PathBuf::from(c_path(&concatenate_paths(
-                    &cfg.nfs.mnt_point,
-                    &save_path,
-                    &cfg.settings,
-                ))));
+                let path = concatenate_paths(&cfg.nfs.mnt_point, &save_path, &cfg.settings);
+                cfg.settings.set_save_file_path(&c_path(&path));
             }
         }
         None if !save_path.is_empty() => cfg.nfs.mnt_point = c_path(&save_path),

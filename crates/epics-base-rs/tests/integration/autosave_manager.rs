@@ -159,7 +159,6 @@ async fn test_restore_all() {
             pv_name: "TEMP".into(),
             value: "99.9".into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         }],
     )
     .await
@@ -210,7 +209,6 @@ async fn test_one_set_failure_no_impact() {
             pv_name: "TEMP".into(),
             value: "77.0".into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         }],
     )
     .await

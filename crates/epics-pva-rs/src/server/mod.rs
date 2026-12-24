@@ -11,7 +11,7 @@ pub mod iocsh;
 pub mod native_source;
 pub mod pva_server;
 
-pub use native_source::PvDatabaseSource;
+pub use native_source::{Openings, PvDatabaseSource};
 pub use pva_server::{PvaServer, PvaServerBuilder};
 
 use epics_base_rs::error::CaResult;

@@ -291,11 +291,10 @@ struct SeqState {
 
 /// A save set: a named group of PVs with save/restore logic.
 pub struct SaveSet {
-    /// As created; its `save_path` is moved into [`Self::save_path`].
+    /// As created; its `save_path` is moved into [`Self::file`].
     config: SaveSetConfig,
-    /// C's `plist->save_file` under the save path, which
-    /// `set_savefile_name` renames.
-    save_path: std::sync::Mutex<PathBuf>,
+    /// Renamed by `set_savefile_name`.
+    file: std::sync::Mutex<SaveFile>,
     entries: Vec<RequestEntry>,
     file_macros: FileMacros,
     status: RwLock<SaveSetStatus>,
@@ -320,6 +319,8 @@ pub struct SaveSet {
     /// C `statusPvIndex`, the `SR_<i>_` slot the manager gave the list;
     /// `NUM_STATUS_PV_SETS` when all were in use.
     status_pv_index: std::sync::atomic::AtomicUsize,
+    /// C's `status_PV` less its "Status", once searched.
+    status_pvs: std::sync::OnceLock<String>,
     list_status: std::sync::Mutex<ListStatus>,
     save_time: std::sync::Mutex<chrono::DateTime<chrono::Local>>,
     recent: std::sync::Mutex<Option<(std::time::Instant, String)>>,
@@ -331,6 +332,55 @@ pub struct SaveSet {
     /// The file being saved, for [`Self::unfinished`]; only
     /// [`Self::saving`] writes it.
     saving: std::sync::Mutex<Option<PathBuf>>,
+}
+
+/// The file a set writes when no path or name PV says otherwise.
+pub(super) enum SaveFile {
+    /// The whole path, as the API's caller gave it.
+    At(PathBuf),
+    /// C's `plist->save_file`: a name under the settings' save path, which
+    /// each use reads.
+    Named(String),
+}
+
+impl SaveFile {
+    fn path(&self, settings: &SrSettings) -> PathBuf {
+        match self {
+            Self::At(path) => path.clone(),
+            Self::Named(name) => settings.under_save_path(name),
+        }
+    }
+
+    /// C's `saveRestoreFilePath`.
+    fn dir(&self, settings: &SrSettings) -> String {
+        match self {
+            Self::At(path) => {
+                let dir = path.parent().unwrap_or(Path::new(""));
+                dir.to_string_lossy().into_owned()
+            }
+            Self::Named(_) => settings.save_file_path(),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::At(path) => {
+                let name = path.file_name().unwrap_or_default();
+                name.to_string_lossy().into_owned()
+            }
+            Self::Named(name) => name.clone(),
+        }
+    }
+
+    fn rename(&mut self, to: &str) {
+        match self {
+            Self::At(path) => {
+                let dir = path.parent().unwrap_or(Path::new("")).to_string_lossy();
+                *path = request::concatenate(&dir, to).into();
+            }
+            Self::Named(name) => *name = to.to_string(),
+        }
+    }
 }
 
 /// A file of a set being saved, until this is dropped.
@@ -356,13 +406,22 @@ impl SaveSet {
         config: SaveSetConfig,
         settings: Arc<SrSettings>,
     ) -> AutosaveResult<Self> {
+        let file = SaveFile::At(config.save_path.clone());
+        Self::with_file(config, file, settings).await
+    }
+
+    pub(super) async fn with_file(
+        config: SaveSetConfig,
+        file: SaveFile,
+        settings: Arc<SrSettings>,
+    ) -> AutosaveResult<Self> {
         // save_restore.c:2457, ahead of `readReqFile`.
-        request::concatenated(&config.save_path.to_string_lossy(), &settings);
+        request::concatenated(&file.path(&settings).to_string_lossy(), &settings);
         let (entries, list_status, file_macros) = Self::load_entries(&config, &settings).await?;
         let created_at = std::time::Instant::now();
         let channels = entries.iter().map(|_| Channel::default()).collect();
         Ok(Self {
-            save_path: std::sync::Mutex::new(config.save_path.clone()),
+            file: std::sync::Mutex::new(file),
             config,
             entries,
             file_macros,
@@ -378,6 +437,7 @@ impl SaveSet {
             fetched: std::sync::Mutex::new(Vec::new()),
             channels: std::sync::Mutex::new(channels),
             status_pv_index: std::sync::atomic::AtomicUsize::new(NUM_STATUS_PV_SETS),
+            status_pvs: std::sync::OnceLock::new(),
             list_status: std::sync::Mutex::new(list_status),
             save_time: std::sync::Mutex::new(chrono::Local::now()),
             recent: std::sync::Mutex::new(None),
@@ -464,7 +524,6 @@ impl SaveSet {
                     pv_name: pv.clone(),
                     value: PvString::new(),
                     connected: false,
-                    array_fprintfs: Vec::new(),
                 },
                 value: None,
             }
@@ -492,7 +551,6 @@ impl SaveSet {
                                     .into(),
                                 pv_name: pv.clone(),
                                 connected: true,
-                                array_fprintfs: Vec::new(),
                             },
                             value: None,
                         }
@@ -516,13 +574,12 @@ impl SaveSet {
                             val.count()
                         );
                     }
-                    let (value, array_fprintfs) = save_file::save_text(&val);
+                    let value = save_file::value_to_save_str(&val);
                     Fetched {
                         entry: SaveEntry {
                             value: value.into(),
                             pv_name: pv.clone(),
                             connected: true,
-                            array_fprintfs,
                         },
                         value: Some(val),
                     }
@@ -563,9 +620,7 @@ impl SaveSet {
         request::concatenated(&path.to_string_lossy(), &self.settings);
         let mut backup_file = PathBuf::new();
         if std::fs::File::open(path).is_ok() {
-            let mut name = path.as_os_str().to_os_string();
-            name.push(format!("_{}", backup::date_str()));
-            backup_file = PathBuf::from(name);
+            backup_file = backup::derived_name(path, &format!("_{}", backup::date_str()));
             let _ = publish_copy(path, &backup_file, &self.settings).await;
         }
         if self.settings.debug() > 2 {
@@ -639,12 +694,13 @@ impl SaveSet {
         self.config.backup.enable_savb && !self.file_macros.no_backups
     }
 
-    /// C `write_save_file`'s directory (save_restore.c:2018-2028):
-    /// `standard`, C's `saveRestoreFilePath`, or the `SAVEPATHPV`'s value,
-    /// under `standard` when relative. `None` for a PV holding "".
-    pub(super) fn file_dir(&self, db: &PvDatabase, standard: &Path) -> Option<PathBuf> {
+    /// C `write_save_file`'s directory (save_restore.c:2018-2028): the
+    /// standard one, or the `SAVEPATHPV`'s value, under the standard one when
+    /// relative. `None` for a PV holding "".
+    pub(super) fn file_dir(&self, db: &PvDatabase) -> Option<PathBuf> {
+        let standard = self.file.lock().unwrap().dir(&self.settings);
         let Some(pv) = self.file_pv(SAVEPATHPV) else {
-            return Some(standard.to_path_buf());
+            return Some(standard.into());
         };
         let dir = file_pv_value(db, pv);
         if dir.is_empty() {
@@ -653,7 +709,6 @@ impl SaveSet {
         if request::is_absolute(&dir) {
             return Some(dir.into());
         }
-        let standard = standard.to_string_lossy();
         Some(request::concatenate_paths(&standard, &dir, &self.settings).into())
     }
 
@@ -665,8 +720,7 @@ impl SaveSet {
         if self.file_pv(SAVEPATHPV).is_none() && name_pv.is_none() {
             return Some(self.save_path());
         }
-        let own = self.save_path();
-        let dir = self.file_dir(db, own.parent().unwrap_or(Path::new("")))?;
+        let dir = self.file_dir(db)?;
         let name = match name_pv {
             Some(pv) => file_pv_value(db, pv),
             None => self.save_file(),
@@ -782,10 +836,9 @@ impl SaveSet {
         if debug > 1 {
             crate::epics_println!("save_restore:doPeriodicDatedBackup: entry");
         }
-        request::concatenated(&self.save_path().to_string_lossy(), &self.settings);
-        let mut name = self.save_path().as_os_str().to_os_string();
-        name.push(format!("_b_{}", backup::date_str()));
-        let path = std::path::PathBuf::from(name);
+        let sav = self.save_path();
+        request::concatenated(&sav.to_string_lossy(), &self.settings);
+        let path = backup::derived_name(&sav, &format!("_b_{}", backup::date_str()));
         if debug > 1 {
             crate::epics_println!(
                 "save_restore:doPeriodicDatedBackup: filename is '{}'",
@@ -840,7 +893,7 @@ impl SaveSet {
                     ListStatus::new(SrStatus::SeqWarn, "Can't write sequence file");
             }
         }
-        let path = sav.with_extension(format!("sav{slot}"));
+        let path = backup::derived_name(sav, &slot.to_string());
         let name = format!("{}{slot}", self.save_file());
         if publish_copy(sav, &path, &self.settings).await.is_err() {
             crate::epics_println!(
@@ -909,7 +962,7 @@ impl SaveSet {
 
     /// The `.sav` file this set writes.
     pub fn save_path(&self) -> PathBuf {
-        self.save_path.lock().unwrap().clone()
+        self.file.lock().unwrap().path(&self.settings)
     }
 
     /// C `set_savefile_name`'s `strNcpy(plist->save_file, save_filename,
@@ -919,18 +972,12 @@ impl SaveSet {
         while !save_filename.is_char_boundary(end) {
             end -= 1;
         }
-        let mut path = self.save_path.lock().unwrap();
-        let dir = path.parent().unwrap_or(Path::new("")).to_string_lossy();
-        *path = request::concatenate(&dir, &save_filename[..end]).into();
+        self.file.lock().unwrap().rename(&save_filename[..end]);
     }
 
     /// C's `plist->save_file`, the name SR_recentlyStr and `SR_<i>_Name` use.
     pub fn save_file(&self) -> String {
-        self.save_path()
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        self.file.lock().unwrap().name()
     }
 
     /// C's `plist->save_time`: the last `.sav` written, or the set's creation
@@ -1024,6 +1071,23 @@ impl SaveSet {
 
     pub(super) fn set_status_pv_index(&self, i: usize) {
         self.status_pv_index.store(i, Ordering::Relaxed);
+    }
+
+    /// `<prefix>SR_<i>_`, under the prefix the list keeps or, before that,
+    /// the settings' one.
+    pub(super) fn status_pvs(&self) -> Option<String> {
+        if let Some(kept) = self.status_pvs.get() {
+            return Some(kept.clone());
+        }
+        let prefix = self.settings.status_prefix();
+        let index = self.status_pv_index()?;
+        (!prefix.is_empty()).then(|| format!("{prefix}SR_{index}_"))
+    }
+
+    /// The list keeps the names it is first reported under
+    /// (save_restore.c:1077); true that first time.
+    pub(super) fn keep_status_pvs(&self, names: &str) -> bool {
+        self.status_pvs.set(names.to_string()).is_ok()
     }
 
     /// C `plist->last_save_file`.
@@ -1599,9 +1663,7 @@ pub async fn do_manual_restore(
         return -1;
     }
     if from == ManualSource::SaveFile {
-        let mut bu = path.as_os_str().to_os_string();
-        bu.push(".bu");
-        let bu = std::path::PathBuf::from(bu);
+        let bu = backup::derived_name(path, ".bu");
         if publish_copy(path, &bu, settings).await.is_err() {
             crate::epics_println!(
                 "save_restore:do_manual_restore: myFileCopy() failed for '{}' -> '{}'",

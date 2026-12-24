@@ -354,8 +354,8 @@ pub struct RowMacro {
 /// modelled, because C never checks it: every `strcat` into `sub_locals`
 /// (`:220-255`, `:301-323`) writes unguarded, so overrunning it is a
 /// buffer overflow with no diagnostic to match. The substitution string is
-/// a `String` here and has no ceiling — a closed question rather than an
-/// open deviation: there is no C text to match, a `String` cannot overflow,
+/// a `Vec` here and has no ceiling — a closed question rather than an
+/// open deviation: there is no C text to match, a `Vec` cannot overflow,
 /// and no input can make the two disagree on anything observable.
 static DB_TEMPLATE_MAX_VARS: AtomicI32 = AtomicI32::new(100);
 

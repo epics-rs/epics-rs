@@ -29,7 +29,8 @@ fn holder(dir: &tempfile::TempDir) -> Arc<Mutex<AutosaveStartupConfig>> {
     std::fs::write(dir.path().join("other.req"), "IOC:trig\n").unwrap();
     let mut cfg = AutosaveStartupConfig::new();
     cfg.request_file_paths.push(dir.path().to_path_buf());
-    cfg.save_file_path = Some(dir.path().to_path_buf());
+    cfg.settings
+        .set_save_file_path(dir.path().to_str().unwrap());
     Arc::new(Mutex::new(cfg))
 }
 

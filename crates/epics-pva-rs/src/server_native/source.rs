@@ -982,13 +982,14 @@ impl ChannelControl {
         matches!(*monitors, ChannelMonitors::Answering)
     }
 
-    /// Whether the channel's DESTROY_CHANNEL is what ends its operations, so
-    /// that none of them is told of an error: a client takes an error as the
-    /// last word, and asks again after a destroyed channel.
-    pub(crate) fn ends_ops(&self) -> bool {
+    /// Whether an operation's error reaches the client, which takes it as the
+    /// last word, where it asks again after a destroyed channel. `ran`: the
+    /// error is of a PUT or RPC that ran, and would run again.
+    pub(crate) fn tells_error(&self, ran: bool) -> bool {
         match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
-            ChannelMonitors::Open(_) | ChannelMonitors::Answering => false,
-            ChannelMonitors::Closed => true,
+            ChannelMonitors::Open(_) => true,
+            ChannelMonitors::Answering => ran,
+            ChannelMonitors::Closed => false,
         }
     }
 }
@@ -1413,7 +1414,8 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// Re-check READ access for
     /// `(pv_name, ctx)` through the SOURCE-SPECIFIC ACL gate that
     /// served the original subscription. Returns `Some(token)` on
-    /// allow, `None` on deny.
+    /// allow, `None` on deny. A subscription that brings its own
+    /// [`SubscriptionSeed::judge`] is asked there instead.
     ///
     /// Invariant (closed by this method): every monitor event
     /// after an ACL version mismatch MUST re-check READ through
@@ -2092,9 +2094,10 @@ pub struct MonitorUpdate {
     /// When `true`, this event is the place in the stream at which the
     /// source's access rights changed, not a value: the server re-checks
     /// read access here, after what was posted before it and before what
-    /// is posted after it, and ends the monitor with `MONITOR FINISH` when
-    /// the check denies. `value`/`marked` are meaningless. Only a stream
-    /// whose seed declares [`RightsChanges::InStream`] carries one.
+    /// is posted after it, and ends the monitor with an error when the check
+    /// denies. `value`/`marked` are meaningless. A stream whose seed declares
+    /// [`RightsChanges::InStream`] carries one for every change; one that
+    /// declares [`RightsChanges::Polled`] may carry one as well.
     pub rights_changed: bool,
     /// Dot-separated field paths whose intermediate transitions were
     /// LOST before this event — the port's own loss accounting, NOT a
@@ -3294,6 +3297,13 @@ pub struct SubscriptionSeed<T> {
     /// How the subscription learns of a change to the source's access
     /// rights.
     pub rights: RightsChanges,
+    /// Who answers whether the client may still read this subscription. A
+    /// monitor is judged by what it was opened on, carried by the
+    /// subscription itself, not looked up by name: a source that can put
+    /// something else under a name while monitors of it are open returns a
+    /// [`ReadJudge`] here. `None`: the name says it, and the server asks
+    /// [`ChannelSource::revalidate_read`].
+    pub judge: Option<ReadJudge>,
 }
 
 impl<T> SubscriptionSeed<T> {
@@ -3326,6 +3336,7 @@ impl<T> SubscriptionSeed<T> {
             updates,
             on_start: None,
             rights: RightsChanges::Polled,
+            judge: None,
         }
     }
 }
@@ -3335,7 +3346,7 @@ impl<T> SubscriptionSeed<T> {
 pub type MonitorOpen<T> = Result<Option<SubscriptionSeed<T>>, OpError>;
 
 /// How a subscription learns that its source's access rights changed
-/// ([`AccessGate::bump_acl_version`]).
+/// ([`AccessGate::acl_version`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightsChanges {
     /// The server re-checks read access as it takes an update, once the
@@ -3387,6 +3398,41 @@ impl MonitorGate {
 impl std::fmt::Debug for MonitorGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MonitorGate").finish_non_exhaustive()
+    }
+}
+
+/// A subscription's own answer to whether its client may read it now, asked
+/// instead of [`ChannelSource::revalidate_read`]. See
+/// [`SubscriptionSeed::judge`].
+///
+/// A source that wraps another and refuses reads by a rule of its own that
+/// can change asks both in the judge it passes on.
+#[derive(Clone)]
+pub struct ReadJudge {
+    allows: Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+    >,
+}
+
+impl ReadJudge {
+    pub fn new<F, Fut>(allows: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        Self {
+            allows: Arc::new(move || Box::pin(allows())),
+        }
+    }
+
+    pub async fn allows(&self) -> bool {
+        (self.allows)().await
+    }
+}
+
+impl std::fmt::Debug for ReadJudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadJudge").finish_non_exhaustive()
     }
 }
 

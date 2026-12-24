@@ -30,7 +30,8 @@ fn create_monitor_set_after_ioc_init_starts_a_saving_set() {
 
     let mut cfg = AutosaveStartupConfig::new();
     cfg.request_file_paths.push(dir.path().to_path_buf());
-    cfg.save_file_path = Some(dir.path().to_path_buf());
+    cfg.settings
+        .set_save_file_path(dir.path().to_str().unwrap());
     let holder = Arc::new(Mutex::new(cfg));
     let cmds = AutosaveStartupConfig::register_startup_commands(holder.clone());
 

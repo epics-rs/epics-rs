@@ -197,7 +197,6 @@ async fn valid_sav(path: &Path) {
             pv_name: "T:SAVED".into(),
             value: "1".into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         }],
     )
     .await

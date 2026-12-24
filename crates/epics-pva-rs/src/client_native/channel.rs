@@ -828,16 +828,7 @@ impl ClientThread {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let unended = self.work.begin();
-        self.spawn_unawaited(reactor, async move {
-            let mut future = std::pin::pin!(future);
-            std::future::poll_fn(|cx| {
-                let polled = future.as_mut().poll(cx);
-                unended.0.callback_returned();
-                polled
-            })
-            .await
-        })
+        self.start(reactor, future, Some(self.work.begin()))
     }
 
     pub(crate) fn work(&self) -> Arc<ThreadWork> {
@@ -854,11 +845,54 @@ impl ClientThread {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let thread = Arc::clone(self);
-        reactor.spawn_on(self.exec(), async move {
-            let _thread = thread;
-            future.await
-        })
+        self.start(reactor, future, None)
+    }
+
+    fn start<F>(
+        self: &Arc<Self>,
+        reactor: &Reactor,
+        future: F,
+        unended: Option<UnendedTask>,
+    ) -> epics_base_rs::runtime::background::JoinFuture<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        reactor.spawn_on(
+            self.exec(),
+            ThreadTask {
+                future,
+                unended,
+                _thread: Arc::clone(self),
+            },
+        )
+    }
+}
+
+/// A task of a [`ClientThread`]: `future` alone, where an `async` block keeps
+/// it twice, as what it captured and as what it awaits. Dropped first, so the
+/// client's close waits for its drop too.
+struct ThreadTask<F> {
+    future: F,
+    unended: Option<UnendedTask>,
+    _thread: Arc<ClientThread>,
+}
+
+impl<F: std::future::Future> std::future::Future for ThreadTask<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        // SAFETY: `future` is structurally pinned: `ThreadTask` has no `Drop`,
+        // is not `Unpin` unless `F` is, and nothing moves the field out.
+        let this = unsafe { self.get_unchecked_mut() };
+        let polled = unsafe { std::pin::Pin::new_unchecked(&mut this.future) }.poll(cx);
+        if let Some(unended) = &this.unended {
+            unended.0.callback_returned();
+        }
+        polled
     }
 }
 
@@ -4777,6 +4811,34 @@ mod tests {
         k.run(|| ());
         assert_eq!(*seen.lock(), ["update", "down"]);
         assert!(k.trailing().is_none(), "a reached point is let go");
+    }
+
+    /// A task takes its own room on a client's thread and no copy's.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_thread_keeps_a_task_once() {
+        let ch = make_channel();
+        let thread = ch.callbacks().unwrap();
+        for awaited in [true, false] {
+            let task = async {
+                let held = [7u8; 1 << 14];
+                std::future::ready(()).await;
+                held.len()
+            };
+            let size = size_of_val(&task);
+            assert!(size >= 1 << 14);
+            let (ran, taken) = crate::test_alloc::peak_bytes(|| {
+                if awaited {
+                    thread.spawn(ch.reactor(), task)
+                } else {
+                    thread.spawn_unawaited(ch.reactor(), task)
+                }
+            });
+            assert_eq!(ran.await.unwrap(), 1 << 14);
+            assert!(
+                (size..size + 1024).contains(&taken),
+                "awaited({awaited}): {taken} bytes for a task of {size}"
+            );
+        }
     }
 
     /// Once a connect's channel is bound, nothing runs for the connect: the

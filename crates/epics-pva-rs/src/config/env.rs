@@ -78,9 +78,11 @@ pub fn expand_dollar_vars(input: impl AsRef<OsStr>) -> OsString {
 /// Semantics: for each `(name, value)` pair, sets `name=value` in the
 /// process environment when `name` isn't already set, OR replaces the
 /// existing value when `replace_existing` is true. Returns the number of
-/// variables that were actually written. Keys are written verbatim with
-/// no validation — caller is responsible for using real `EPICS_PVA[S]_*`
-/// names.
+/// variables that were actually written; one whose name the environment
+/// cannot hold is reported and skipped ([`env::set`]). Nothing checks that a
+/// name is a real `EPICS_PVA[S]_*` one.
+///
+/// Call it from startup, before a thread that reads the environment runs.
 pub fn seed_env_overrides(map: &HashMap<String, String>, replace_existing: bool) -> usize {
     let mut applied = 0usize;
     for (name, value) in map {
@@ -88,16 +90,8 @@ pub fn seed_env_overrides(map: &HashMap<String, String>, replace_existing: bool)
         if exists && !replace_existing {
             continue;
         }
-        // SAFETY: std::env::set_var is unsafe in the 2024 edition because
-        // POSIX `setenv` isn't thread-safe relative to `getenv` from
-        // other threads. PVA Config setup is called once at startup
-        // before background tasks read env, matching pvxs Config
-        // semantics — callers must uphold that single-threaded-setup
-        // lifecycle.
-        unsafe {
-            std::env::set_var(name, value);
-        }
-        applied += 1;
+        env::set(name, value);
+        applied += usize::from(std::env::var_os(name).is_some());
     }
     applied
 }
@@ -1931,6 +1925,18 @@ mod tests {
             std::env::var("EPICS_RS_AUDIT_DEFS_B").unwrap(),
             "would-replace"
         );
+    }
+
+    #[test]
+    fn seed_env_overrides_skips_a_name_the_environment_refuses() {
+        if own_process::rerun_with_env(&[("EPICS_RS_AUDIT_DEFS_A", None::<&str>)]) {
+            return;
+        }
+        let map = [("", "x"), ("C=D", "x"), ("EPICS_RS_AUDIT_DEFS_A", "a\0b")]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into();
+        assert_eq!(seed_env_overrides(&map, true), 1);
+        assert_eq!(std::env::var("EPICS_RS_AUDIT_DEFS_A").as_deref(), Ok("a"));
     }
 
     #[test]

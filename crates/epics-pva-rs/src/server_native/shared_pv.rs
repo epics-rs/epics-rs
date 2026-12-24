@@ -2142,6 +2142,7 @@ impl super::source::ChannelSource for SharedSource {
                     updates: MonitorStream::Ring(inbox),
                     on_start: None,
                     rights: super::source::RightsChanges::Polled,
+                    judge: None,
                 }))
         }
     }

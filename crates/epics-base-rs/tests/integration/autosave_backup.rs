@@ -7,7 +7,6 @@ fn make_entry(name: &str, val: &str) -> SaveEntry {
         pv_name: name.into(),
         value: val.into(),
         connected: true,
-        array_fprintfs: Vec::new(),
     }
 }
 

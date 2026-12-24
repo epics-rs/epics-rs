@@ -1,6 +1,6 @@
 // RTEMS-EXEC-MODEL-ALLOW(3): checked, not waived — sync tests that hand-build their own tokio runtime; all three passed under `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-base-rs --lib server::autosave::startup::`.
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -179,6 +179,18 @@ pub(super) fn trace_create(settings: &SrSettings, filename: &str, method: &SaveS
     );
 }
 
+/// C's `plist->save_file` for request file `filename`
+/// (save_restore.c:2451-2455).
+fn save_file_name(filename: &str) -> String {
+    // A name with no '.' runs C's search down to index 0 and truncates
+    // the whole name, leaving ".sav" (save_restore.c:2452-2454), a C
+    // defect: the name is kept. So is a name of FN_LEN (80) or more,
+    // which C cuts to 79 bytes (:2420, :2445) and whose ".sav" can
+    // overrun `save_file` (:2455).
+    let base = filename.rfind('.').map_or(filename, |i| &filename[..i]);
+    format!("{base}.sav")
+}
+
 /// The `reload_*_set`s' send (save_restore.c:2730-2805): the list of
 /// `filename` made again with `method`, `None` being a
 /// `create_triggered_set` refusal.
@@ -191,7 +203,7 @@ fn reload_set(
     let cfg = holder.lock().unwrap();
     cfg.send(TaskOp::Reload {
         filename: filename.to_string(),
-        config: cfg.set_config(filename, Some(macros)),
+        config: cfg.command_config(filename, Some(macros)),
         method,
     });
 }
@@ -228,8 +240,6 @@ pub(super) fn manual_restore_request_ok(
 #[derive(Debug, Default)]
 pub struct AutosaveStartupConfig {
     pub request_file_paths: Vec<PathBuf>,
-    pub save_file_path: Option<PathBuf>,
-    pub status_prefix: Option<String>,
     pub pass0_restores: Vec<RestoreDef>,
     pub pass1_restores: Vec<RestoreDef>,
     /// The manager the first `create_*_set` built, before or after
@@ -278,33 +288,26 @@ impl AutosaveStartupConfig {
     /// Resolve a save file path from a request filename: C cuts the name
     /// at its last '.' and appends ".sav" (save_restore.c:2451-2455).
     pub fn resolve_save_file(&self, filename: &str) -> PathBuf {
-        // A name with no '.' runs C's search down to index 0 and truncates
-        // the whole name, leaving ".sav" (save_restore.c:2452-2454), a C
-        // defect: the name is kept. So is a name of FN_LEN (80) or more,
-        // which C cuts to 79 bytes (:2420, :2445) and whose ".sav" can
-        // overrun `save_file` (:2455).
-        let base = filename.rfind('.').map_or(filename, |i| &filename[..i]);
-        let sav_name = format!("{base}.sav");
-        self.under_save_path(&sav_name)
+        self.settings.under_save_path(&save_file_name(filename))
     }
 
     /// C `concatenate_paths(saveRestoreFilePath, filename)` unless
     /// `filename` is absolute.
     pub fn save_dir_file(&self, filename: &str) -> PathBuf {
-        if super::request::is_absolute(filename) {
-            return PathBuf::from(filename);
-        }
-        self.under_save_path(filename)
-    }
-
-    /// C `concatenate_paths(saveRestoreFilePath, name)`.
-    fn under_save_path(&self, name: &str) -> PathBuf {
-        let dir = self.save_file_path.as_deref().unwrap_or(Path::new(""));
-        super::request::concatenate(&dir.to_string_lossy(), name).into()
+        self.settings.save_dir_file(filename)
     }
 
     /// The set a request file describes, named by the file as C's lists are.
     pub fn set_config(&self, filename: &str, macros: Option<&str>) -> SaveSetConfig {
+        SaveSetConfig {
+            save_path: self.resolve_save_file(filename),
+            ..self.command_config(filename, macros)
+        }
+    }
+
+    /// [`Self::set_config`] for [`AutosaveManager::create_data_set`], its
+    /// `save_path` being C's `plist->save_file`.
+    fn command_config(&self, filename: &str, macros: Option<&str>) -> SaveSetConfig {
         // The NAME, not a pre-resolved path.
         // `SaveSet::load_entries` hands it to
         // `load_request_file_with_search_paths`, which searches
@@ -317,7 +320,6 @@ impl AutosaveStartupConfig {
         // entries and overwrote a good `.sav` with a two-line file on
         // its first tick.
         let request_file = Some(PathBuf::from(filename));
-        let save_path = self.resolve_save_file(filename);
         let macro_string = macros.map(str::to_string);
         let macros = match macros {
             Some(macros) if !macros.is_empty() => MacroContext::parse_inline(macros),
@@ -325,7 +327,7 @@ impl AutosaveStartupConfig {
         };
         SaveSetConfig {
             name: filename.to_string(),
-            save_path,
+            save_path: save_file_name(filename).into(),
             request_file,
             request_pvs: Vec::new(),
             backup: BackupConfig::default(),
@@ -431,13 +433,7 @@ impl AutosaveStartupConfig {
             out(format_args!("    '{path}'"));
         }
         out(format_args!("  save file path:"));
-        out(format_args!(
-            "    '{}'",
-            self.save_file_path
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        ));
+        out(format_args!("    '{}'", settings.save_file_path()));
         match &self.manager {
             Some(manager) => manager.show_lists(db, out, verbose),
             None => out(format_args!(
@@ -478,7 +474,7 @@ impl AutosaveStartupConfig {
 
     /// The builder of the manager the first `create_*_set` starts.
     pub fn into_builder(&self) -> AutosaveBuilder {
-        let mut builder = AutosaveBuilder::new()
+        AutosaveBuilder::new()
             .op_queue(self.ops.clone())
             .settings(self.settings.clone())
             .reboot_statuses(
@@ -487,13 +483,7 @@ impl AutosaveStartupConfig {
                     .chain(&self.pass1_restores)
                     .map(|item| item.status.clone())
                     .collect(),
-            );
-
-        if let Some(ref prefix) = self.status_prefix {
-            builder = builder.status_prefix(prefix);
-        }
-
-        builder
+            )
     }
 
     /// The save task, for the IOC to stop and wait for when it ends.
@@ -539,7 +529,7 @@ impl AutosaveStartupConfig {
             let set = holder
                 .lock()
                 .unwrap()
-                .set_config(&filename, macros.as_deref());
+                .command_config(&filename, macros.as_deref());
             // Already reported; C's iocsh wrappers ignore the status.
             let _ = ctx.block_on(mgr.create_data_set(set, method));
         }
@@ -622,7 +612,7 @@ impl AutosaveStartupConfig {
                     if full_path.is_empty() {
                         return Ok(CommandOutcome::Continue);
                     }
-                    h.lock().unwrap().save_file_path = Some(PathBuf::from(full_path));
+                    settings.set_save_file_path(&full_path);
                     Ok(CommandOutcome::Continue)
                 },
             ));
@@ -854,7 +844,6 @@ impl AutosaveStartupConfig {
                     }
                     let cfg = h.lock().unwrap();
                     cfg.send(TaskOp::Restore {
-                        path: cfg.save_dir_file(&filename),
                         filename,
                         from: ManualSource::SaveFile,
                         macrostring: String::new(),
@@ -894,7 +883,6 @@ impl AutosaveStartupConfig {
                     let cfg = h.lock().unwrap();
                     // No callback from the shell: C's `defaultCallback`.
                     cfg.send(TaskOp::Restore {
-                        path: cfg.save_dir_file(&filename),
                         filename,
                         from: ManualSource::AsciiFile,
                         macrostring,
@@ -951,7 +939,6 @@ impl AutosaveStartupConfig {
                     // The restore file is not under the save path (:1239-1247).
                     let cfg = h.lock().unwrap();
                     cfg.send(TaskOp::AsVerify {
-                        path: cfg.save_dir_file(&filename),
                         filename,
                         verbose,
                         restore: (!restore.is_empty()).then(|| PathBuf::from(restore)),
@@ -985,7 +972,6 @@ impl AutosaveStartupConfig {
                     ops.send(TaskOp::Save {
                         request_file,
                         filename: String::new(),
-                        path: h.lock().unwrap().save_dir_file(""),
                         callback: default_callback(),
                     });
                     Ok(CommandOutcome::Continue)
@@ -1411,7 +1397,7 @@ impl AutosaveStartupConfig {
                         ArgValue::String(s) => s.to_str()?.to_owned(),
                         _ => return Err("prefix argument required".into()),
                     };
-                    h.lock().unwrap().status_prefix = Some(prefix);
+                    h.lock().unwrap().settings.set_status_prefix(&prefix);
                     Ok(CommandOutcome::Continue)
                 },
             ));
@@ -1439,7 +1425,8 @@ mod tests {
     fn with_request_file(cfg: &mut AutosaveStartupConfig, dir: &tempfile::TempDir) {
         std::fs::write(dir.path().join("settings.req"), "IOC:setpoint\n").unwrap();
         cfg.request_file_paths.push(dir.path().to_path_buf());
-        cfg.save_file_path = Some(dir.path().to_path_buf());
+        cfg.settings
+            .set_save_file_path(dir.path().to_str().unwrap());
     }
 
     /// The sets the commands made in the manager the first one started.
@@ -1455,8 +1442,8 @@ mod tests {
     /// (dbrestore.c:819-823), but not for a set's own file (:2457).
     #[test]
     fn save_files_join_the_save_path_with_cs_slash() {
-        let mut cfg = AutosaveStartupConfig::new();
-        cfg.save_file_path = Some(PathBuf::from("d"));
+        let cfg = AutosaveStartupConfig::new();
+        cfg.settings.set_save_file_path("d");
         assert_eq!(cfg.resolve_save_file("s.req").to_str(), Some("d/s.sav"));
         assert_eq!(
             cfg.resolve_save_file("/a/s.req").to_str(),
@@ -1573,7 +1560,8 @@ mod tests {
         std::fs::write(dir.path().join("s.req"), "IOC:setpoint\n").unwrap();
         let mut cfg = AutosaveStartupConfig::new();
         cfg.request_file_paths.push(dir.path().to_path_buf());
-        cfg.save_file_path = Some(dir.path().to_path_buf());
+        cfg.settings
+            .set_save_file_path(dir.path().to_str().unwrap());
         let holder = Arc::new(Mutex::new(cfg));
         let cmds = AutosaveStartupConfig::register_startup_commands(holder.clone());
         let rt = tokio::runtime::Runtime::new().unwrap();

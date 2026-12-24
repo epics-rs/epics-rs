@@ -14,12 +14,9 @@
 //! into `P=IOC:` and `S=a` — the bare `b` matched no `=` and was dropped
 //! with no message, so the included set silently saved the wrong PVs.
 //!
-//! The grammar now comes from `iocsh::macro_defn_pairs`, the crate's one
-//! `macParseDefns` port, so a quoted comma survives here for the same
-//! reason it survives in `dbLoadRecords`.
-//!
-//! No C reference for autosave itself: synApps `save_restore.c` is not on
-//! this machine. The macLib citations above are epics-base, which is.
+//! Before `macParseDefns` C's `readReqFile` turns the blanks between the
+//! definitions into commas and drops the double quotes round them
+//! (save_restore.c:3629-3645), so those end a definition here as well.
 
 use std::collections::HashMap;
 
@@ -97,4 +94,33 @@ async fn plain_inline_macros_still_resolve_through_the_parent() {
         members(&main, &[("P", "IOC:")]).await,
         vec!["IOC:m1".to_string()]
     );
+}
+
+/// synApps request files write the definitions with blanks, with one pair
+/// of quotes round all of them, or with one round each.
+#[epics_macros_rs::epics_test]
+async fn definitions_may_be_parted_by_blanks_and_quoted_whole() {
+    for defns in [
+        "P=$(P),R=$(R)",
+        "P=$(P) R=$(R)",
+        "P=$(P)\tR=$(R)",
+        "\"P=$(P),R=$(R)\"",
+        "\"P=$(P) R=$(R)\"",
+        "\"P=$(P)\",\"R=$(R)\"",
+        "$(BOTH)",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let main = write_set(dir.path(), defns, "$(P)$(R).VAL\n");
+        std::fs::write(&main, format!("file sub.req {defns}\n")).unwrap();
+
+        assert_eq!(
+            members(
+                &main,
+                &[("P", "ioc:"), ("R", "m1"), ("BOTH", "P=ioc:,R=m1")]
+            )
+            .await,
+            vec!["ioc:m1.VAL".to_string()],
+            "{defns}"
+        );
+    }
 }

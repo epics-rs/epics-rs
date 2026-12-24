@@ -6,6 +6,7 @@ use super::macros::MacroContext;
 use super::save_set::FileMacros;
 use super::settings::SrSettings;
 use super::startup::is_valid_first_pv_char;
+use crate::server::db_loader::MacroDefs;
 use crate::types::PvString;
 
 /// A single entry parsed from a .req file.
@@ -265,12 +266,50 @@ impl FgetsLines<'_> {
     }
 }
 
-impl Iterator for FgetsLines<'_> {
-    type Item = Vec<u8>;
+struct RequestLine {
+    text: Vec<u8>,
+    /// What the cut took from the one buffer C keeps of the line.
+    cut: Vec<u8>,
+}
 
-    fn next(&mut self) -> Option<Vec<u8>> {
+impl RequestLine {
+    /// Say that the line loses its name or some of an include's arguments,
+    /// a setting that is then not saved. C does so at `save_restoreDebug`
+    /// only.
+    fn print_loss(&self, path: &Path, line_no: usize) {
+        let cut = trim_c_space(&self.cut);
+        if cut.is_empty() {
+            return;
+        }
+        let whole = [&self.text[..], &self.cut].concat();
+        let lost = match first_word(&whole).unwrap_or_default() {
+            b"file" => true,
+            [b'#', ..] => false,
+            name => Some(name) != first_word(&self.text),
+        };
+        if !lost {
+            return;
+        }
+        let why = if whole.len() == BUF_SIZE - 1 {
+            format!("is longer than {} bytes", BUF_SIZE - 2)
+        } else {
+            "has no newline at its end".to_string()
+        };
+        crate::epics_println!(
+            "save_restore:readReqFile: '{}' line {line_no} {why}: '{}' is not read",
+            path.display(),
+            String::from_utf8_lossy(cut)
+        );
+    }
+}
+
+impl Iterator for FgetsLines<'_> {
+    type Item = RequestLine;
+
+    fn next(&mut self) -> Option<RequestLine> {
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let mut line = self.fgets()?;
+        let mut cut = Vec::new();
         if line.last() != Some(&b'\n') {
             let mut eline = line.clone();
             while !eline.is_empty() && eline.last() != Some(&b'\n') {
@@ -294,12 +333,12 @@ impl Iterator for FgetsLines<'_> {
             while c > 0 && line[c] != b',' && !matches!(line[c], b' ' | b'\t'..=b'\r') {
                 c -= 1;
             }
-            line.truncate(c);
+            cut = line.split_off(c);
             if self.debug != 0 {
                 crate::epics_println!("save_restore:readReqFile: line='{}'", text(&line));
             }
         }
-        Some(line)
+        Some(RequestLine { text: line, cut })
     }
 }
 
@@ -330,7 +369,7 @@ fn read_req_file(
         crate::epics_println!("save_restore:readReqFile: unable to open file {req_file}. Exiting.");
         return Ok(None);
     };
-    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     if walk.stack.contains(&canonical) {
         let mut chain: Vec<String> = walk.stack.iter().map(|p| p.display().to_string()).collect();
         chain.push(canonical.display().to_string());
@@ -351,8 +390,10 @@ fn read_req_file(
         rest: &content,
         debug,
     };
-    for (idx, raw_line) in lines.enumerate() {
+    for (idx, read) in lines.enumerate() {
         let line_no = idx + 1;
+        read.print_loss(&path, line_no);
+        let raw_line = read.text;
         let line = trim_c_space(&raw_line);
 
         // C expands only with definitions (`handle && pairs`).
@@ -372,10 +413,7 @@ fn read_req_file(
         // Once per line, the line as read, so macLib names it in a notice.
         let eline = macros.expand_bytes(&raw_line);
         if debug >= 2 {
-            let name = eline
-                .split(|&b| c_isspace(b as char))
-                .find(|t| !t.is_empty())
-                .unwrap_or_default();
+            let name = first_word(&eline).unwrap_or_default();
             crate::epics_println!(
                 "save_restore:readReqFile: line='{}', eline='{}', name='{}'",
                 String::from_utf8_lossy(&raw_line),
@@ -395,26 +433,12 @@ fn read_req_file(
             let eline = String::from_utf8_lossy(&eline);
             // C opens the name it splits from the expanded line.
             let (template_file, new_macro) = c_include_args(eline.trim_start());
-            let inline_macros = include_macro_text(&line);
-
-            // Merge inline macros in macLib's order: split the RAW text into
-            // definitions, THEN expand each value through the parent context
-            // (C `macParseDefns` keeps values verbatim, `macUtil.c:74-196`,
-            // and `macGetValue` expands them on lookup). Expanding the whole
-            // string first let a comma that arrived from INSIDE a value act
-            // as a separator: with a parent `SUB=a,b`, `file "sub.req",
-            // P=$(P), S=$(SUB)` became `P=IOC:,S=a,b` and then `S=a`, with
-            // the bare `b` dropped and no message.
             // The included file sees only its own line's definitions, as C
             // hands `readReqFile` the include's macro string and nothing
-            // else (save_restore.c:3640). Each value is expanded through
-            // this level after the split, so a comma from inside a value
-            // does not end a definition the way C's whole-line expansion
-            // lets it.
+            // else (save_restore.c:3640).
+            let raw = split_include(&line).1;
             let child_macros = MacroContext::from_defs(
-                MacroContext::defn_pairs(inline_macros)
-                    .map(|(name, raw)| (name, macros.expand_part(&raw)))
-                    .collect(),
+                include_defs(raw.strip_prefix('"').unwrap_or(raw), macros),
                 !new_macro.is_empty(),
             );
 
@@ -472,6 +496,12 @@ fn trim_c_space(line: &[u8]) -> &[u8] {
     &line[start..end]
 }
 
+/// C `sscanf(line, "%s", ...)`.
+fn first_word(line: &[u8]) -> Option<&[u8]> {
+    line.split(|&b| c_isspace(b as char))
+        .find(|t| !t.is_empty())
+}
+
 /// C `readReqFile`'s split of a `file` line (save_restore.c:3622-3634):
 /// past `file`, whitespace and an opening quote, the name runs to
 /// whitespace, a quote or `#`. A comma does not end it, so in
@@ -512,21 +542,114 @@ fn c_include_args(eline: &str) -> (String, String) {
     (name.to_string(), new_macro)
 }
 
-/// A `file` line's definitions before expansion: the text after
-/// [`split_include`]'s name, less a closing quote and one separating comma.
-fn include_macro_text(line: &str) -> &str {
-    let rest = split_include(line).1;
-    let rest = rest.strip_prefix('"').unwrap_or(rest).trim();
-    rest.strip_prefix(',').unwrap_or(rest).trim_start()
+/// One definition of a `file` line.
+#[derive(Default)]
+struct IncludeDefn {
+    text: String,
+    /// Where `text` has the `=` after its name.
+    eq: Option<usize>,
+    /// Whether a comma, and not only blanks, parts it from the one before.
+    after_comma: bool,
+}
+
+impl IncludeDefn {
+    fn awaits_value(&self) -> bool {
+        self.eq.is_some_and(|eq| eq + 1 == self.text.len())
+    }
+
+    /// Ends the definition; blanks round an `=` part nothing.
+    fn finish(self, defns: &mut Vec<Self>) {
+        match defns.last_mut() {
+            _ if self.text.is_empty() => {}
+            Some(name) if !self.after_comma && name.eq.is_none() && self.eq == Some(0) => {
+                name.eq = Some(name.text.len());
+                name.text.push_str(&self.text);
+            }
+            Some(named) if !self.after_comma && named.awaits_value() && self.eq.is_none() => {
+                named.text.push_str(&self.text);
+            }
+            _ => defns.push(self),
+        }
+    }
+}
+
+/// `text` split as C's `readReqFile` splits the expanded line
+/// (save_restore.c:3629-3645): at blanks and commas alike, without the
+/// double quotes put round definitions. A separator inside a `$(...)`, a
+/// quoted value or an escape belongs to the value.
+fn split_include_defns(text: &str) -> Vec<IncludeDefn> {
+    let mut defns: Vec<IncludeDefn> = Vec::new();
+    let mut defn = IncludeDefn::default();
+    let mut closers: Vec<char> = Vec::new();
+    let mut wrapped = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let within = closers.last().copied();
+        let of_value = !defn.text.is_empty()
+            || !defn.after_comma && defns.last().is_some_and(IncludeDefn::awaits_value);
+        match (c, chars.peek()) {
+            ('\\', Some(_)) => {
+                defn.text.push(c);
+                defn.text.extend(chars.next());
+            }
+            ('$', Some(&open @ ('(' | '{'))) if !matches!(within, Some('"' | '\'')) => {
+                defn.text.push(c);
+                defn.text.extend(chars.next());
+                closers.push(if open == '(' { ')' } else { '}' });
+            }
+            _ if within.is_some() => {
+                if within == Some(c) {
+                    closers.pop();
+                }
+                defn.text.push(c);
+            }
+            ('"', _) if wrapped || !of_value => wrapped = !wrapped,
+            _ if c == ',' || c_isspace(c) => {
+                if !defn.text.is_empty() {
+                    std::mem::take(&mut defn).finish(&mut defns);
+                }
+                defn.after_comma |= c == ',';
+            }
+            _ => {
+                if matches!(c, '"' | '\'') {
+                    closers.push(c);
+                }
+                if c == '=' && defn.eq.is_none() {
+                    defn.eq = Some(defn.text.len());
+                }
+                defn.text.push(c);
+            }
+        }
+    }
+    defn.finish(&mut defns);
+    defns
+}
+
+/// The definitions of a `file` line's `raw` text, each value expanded
+/// through `macros` after the split: a comma or blank that comes out of a
+/// macro ends no definition, where C expands the whole line first.
+fn include_defs(raw: &str, macros: &MacroContext) -> MacroDefs {
+    let mut defs = Vec::new();
+    for IncludeDefn { text, eq, .. } in split_include_defns(raw) {
+        if let Some(eq) = eq {
+            let expand = |part| macros.expand_part(part);
+            defs.push((expand(&text[..eq]), expand(&text[eq + 1..])));
+            continue;
+        }
+        // A macro that holds definitions.
+        for IncludeDefn { text, eq, .. } in split_include_defns(&macros.expand_part(&text)) {
+            defs.extend(eq.map(|eq| (text[..eq].to_string(), text[eq + 1..].to_string())));
+        }
+    }
+    defs.retain(|(name, _)| !name.is_empty());
+    defs.into()
 }
 
 /// C `readReqFile`'s channel name (save_restore.c:3605-3650): the expanded
 /// line's first token, kept only when it starts with a PV character or `$`,
 /// so a `#` token is a comment and anything after the name is ignored.
 fn request_pv_name(expanded: &[u8]) -> Option<&[u8]> {
-    let name = expanded
-        .split(|&b| c_isspace(b as char))
-        .find(|t| !t.is_empty())?;
+    let name = first_word(expanded)?;
     (is_valid_first_pv_char(name) || name.starts_with(b"$")).then_some(name)
 }
 
@@ -569,26 +692,70 @@ mod tests {
         assert_eq!(entries[0].expanded_from, Some("$(P)a 0.5".into()));
     }
 
-    /// The name ends where C's does; the definitions follow it.
+    /// The name ends where C's does.
     #[test]
     fn an_include_line_splits_as_c_reads_it() {
-        for (line, name, defs) in [
+        for (line, name) in [
             (
                 "file \"ADBase_settings.req\", P=$(P), R=$(R)",
                 "ADBase_settings.req",
-                "P=$(P), R=$(R)",
             ),
             (
                 "file NDFile_settings.req,  P=$(P), R=netCDF1:",
                 "NDFile_settings.req,",
-                "P=$(P), R=netCDF1:",
             ),
-            ("file \"foo.req\"", "foo.req", ""),
-            ("file foo.req P=X", "foo.req", "P=X"),
-            ("file foo.req#P=X", "foo.req", "#P=X"),
+            ("file \"foo.req\"", "foo.req"),
+            ("file foo.req P=X", "foo.req"),
+            ("file foo.req#P=X", "foo.req"),
         ] {
             assert_eq!(split_include(line).0, name, "{line}");
-            assert_eq!(include_macro_text(line), defs, "{line}");
+        }
+    }
+
+    #[test]
+    fn include_definitions_end_at_a_separator_no_value_holds() {
+        let macros = MacroContext::from_map(
+            [("P", "ioc:"), ("L", "a, b"), ("ALL", "P=x:,R=m2")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        );
+        for (raw, defs) in [
+            ("P=$(P),R=m1", "P=ioc: R=m1"),
+            ("P=$(P) R=m1", "P=ioc: R=m1"),
+            ("P=$(P)\tR=m1", "P=ioc: R=m1"),
+            (" , P=$(P) ,, R=m1 , ", "P=ioc: R=m1"),
+            ("\"P=$(P),R=m1\"", "P=ioc: R=m1"),
+            ("\"P=$(P) R=m1\"", "P=ioc: R=m1"),
+            ("\"P=$(P)\",\"R=m1\"", "P=ioc: R=m1"),
+            ("\"P=$(P)\" \"R=m1\"", "P=ioc: R=m1"),
+            ("P=$(P) # R=m1", "P=ioc: R=m1"),
+            ("$(ALL)", "P=x: R=m2"),
+            ("$(ALL) S=1", "P=x: R=m2 S=1"),
+            // The separator is the value's.
+            ("P=$(L) R=m1", "P=a, b R=m1"),
+            ("P=$(U=a b) R=m1", "P=a b R=m1"),
+            ("P=$(L,X=1) R=m1", "P=a, b R=m1"),
+            ("P=${U=$(V=a b)} R=m1", "P=a b R=m1"),
+            ("P='a, b' R=m1", "P='a, b' R=m1"),
+            ("P=\"a, b\" R=m1", "P=\"a, b\" R=m1"),
+            ("P=a\\, R=m1", "P=a\\, R=m1"),
+            // Blanks round the `=`, and an empty value.
+            ("P = $(P), SYS = m1", "P=ioc: SYS=m1"),
+            ("P = $(P) SYS = m1", "P=ioc: SYS=m1"),
+            ("P = \"a b\" SYS=m1", "P=\"a b\" SYS=m1"),
+            ("SYS= R=m1", "SYS= R=m1"),
+            ("SYS=, R=m1", "SYS= R=m1"),
+            ("P=$(P)=R", "P=ioc:=R"),
+            ("", ""),
+        ] {
+            let got: Vec<String> = include_defs(raw, &macros)
+                .iter()
+                .map(|(name, value)| {
+                    let text = String::from_utf8_lossy;
+                    format!("{}={}", text(name), text(value))
+                })
+                .collect();
+            assert_eq!(got.join(" "), defs, "{raw}");
         }
     }
 

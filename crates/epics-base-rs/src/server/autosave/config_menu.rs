@@ -32,7 +32,7 @@ pub struct ConfigFile {
 }
 
 /// C `findConfigFiles`: the `<config>_*.cfg` files in `dir`, in directory
-/// order, or `Err(-1)` when `dir` cannot be read.
+/// order, or `Err(-1)` when `dir` cannot be read, as on RTEMS.
 pub fn find_config_files(
     dir: Option<&Path>,
     config: &str,
@@ -124,7 +124,12 @@ pub fn find_config_files(
 /// which C traces, and they need not come first.
 #[cfg(unix)]
 fn dir_names(dir: &Path) -> Option<Vec<Vec<u8>>> {
+    use super::backup::lists_folders;
     use std::os::unix::ffi::OsStrExt;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !lists_folders(&SAID, "configMenu finds no config file") {
+        return None;
+    }
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: `path` is NUL-terminated, each entry's name is copied before
     // the next `readdir`, and the stream is closed once.
@@ -264,10 +269,8 @@ fn list_do(
     let config = text(rec, "A");
     let page = number(rec, "B") as i64;
     let find = number(rec, "C") != 0.0;
-    let (save_dir, settings) = {
-        let cfg = holder.lock().unwrap();
-        (cfg.save_file_path.clone(), cfg.settings.clone())
-    };
+    let settings = holder.lock().unwrap().settings.clone();
+    let save_dir = PathBuf::from(settings.save_file_path());
     if ctx.dpvt::<Vec<ConfigFile>>().is_none() {
         ctx.set_dpvt(Vec::<ConfigFile>::new());
     }
@@ -275,7 +278,7 @@ fn list_do(
 
     let mut status = 0;
     if find || list.first().is_none_or(|f| f.name.is_empty()) {
-        match find_config_files(save_dir.as_deref(), &config, &settings) {
+        match find_config_files(Some(&save_dir), &config, &settings) {
             Ok(found) => *list = found,
             Err(s) => {
                 list.clear();
@@ -386,10 +389,6 @@ fn set_macros(holder: &Mutex<AutosaveStartupConfig>, req_file: &str) -> String {
         .unwrap_or_default()
 }
 
-fn save_dir_path(holder: &Mutex<AutosaveStartupConfig>, filename: &str) -> PathBuf {
-    holder.lock().unwrap().save_dir_file(filename)
-}
-
 /// C `fdbrestoreX(filename, getMacroString(reqFile), ...)`: queue an
 /// ASCII restore, then `asVerify` the file; the completion gets the count
 /// of failed puts, or of differences when every put landed.
@@ -404,10 +403,8 @@ fn fdbrestore_x(
         return -1;
     }
     let macrostring = set_macros(holder, req_file);
-    let path = save_dir_path(holder, &filename);
     holder.lock().unwrap().send(TaskOp::Restore {
         filename,
-        path,
         from: ManualSource::AsciiFile,
         macrostring,
         callback: Box::new(move |status| done.finish(status)),
@@ -431,7 +428,6 @@ fn manual_save(
     };
     ops.send(TaskOp::Save {
         request_file: req_file.to_string(),
-        path: save_dir_path(holder, &filename),
         filename,
         callback: Box::new(move |status| done.finish(status)),
     });

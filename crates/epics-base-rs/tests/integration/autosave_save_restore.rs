@@ -16,25 +16,21 @@ async fn test_write_read_roundtrip() {
             pv_name: "TEMP".into(),
             value: value_to_save_str(&EpicsValue::Double(25.5)).into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         },
         SaveEntry {
             pv_name: "MSG".into(),
             value: value_to_save_str(&EpicsValue::String("hello world".into())).into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         },
         SaveEntry {
             pv_name: "COUNT".into(),
             value: value_to_save_str(&EpicsValue::Long(42)).into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         },
         SaveEntry {
             pv_name: "ENUM_PV".into(),
             value: value_to_save_str(&EpicsValue::Enum(3)).into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         },
     ];
 
@@ -63,7 +59,6 @@ async fn test_end_marker_validation() {
         pv_name: "PV1".into(),
         value: "1.0".into(),
         connected: true,
-        array_fprintfs: Vec::new(),
     }];
     write_save_file(&path, &entries).await.unwrap();
     assert!(validate_save_file(&path).await.unwrap());
@@ -117,7 +112,6 @@ async fn test_string_with_special_chars() {
         ))
         .into(),
         connected: true,
-        array_fprintfs: Vec::new(),
     }];
 
     write_save_file(&path, &entries).await.unwrap();
@@ -172,13 +166,11 @@ async fn test_disconnected_pv_roundtrip() {
             pv_name: "GOOD_PV".into(),
             value: "1.0".into(),
             connected: true,
-            array_fprintfs: Vec::new(),
         },
         SaveEntry {
             pv_name: "BAD_PV".into(),
             value: Default::default(),
             connected: false,
-            array_fprintfs: Vec::new(),
         },
     ];
 

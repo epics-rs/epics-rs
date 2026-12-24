@@ -1551,11 +1551,11 @@ fn reassemble<'a>(record: &'a [u8], field: &str) -> std::borrow::Cow<'a, [u8]> {
 pub(crate) enum DbLinkAnswer {
     /// A local record — C's `dbAddr`.
     Local(super::record_instance::ResolvedTarget),
-    /// A simple PV spelling the target `REC.FLD`, which shadows the field.
-    Shadowed {
+    /// A simple PV with the target's name.
+    SimplePv {
         pv: std::sync::Arc<crate::server::pv::ProcessVariable>,
-        /// The record field it shadows; `None` when no record has the name.
-        field: Option<ShadowedField>,
+        /// The record whose field a name `REC.FLD` shadows.
+        shadowed: Option<std::sync::Arc<super::record_instance::RecordCell>>,
         /// As [`ResolvedTarget::chain`](super::record_instance::ResolvedTarget::chain).
         chain: Option<std::sync::Arc<FilterChain>>,
     },
@@ -1572,14 +1572,6 @@ pub(crate) enum DbLinkAnswer {
 }
 
 type FilterChain = crate::server::database::filters::FilterChain;
-
-/// The record field a [`DbLinkAnswer::Shadowed`] PV shadows.
-pub(crate) struct ShadowedField {
-    pub(crate) rec: std::sync::Arc<super::record_instance::RecordCell>,
-    /// As [`ResolvedTarget::final_field_type`](super::record_instance::ResolvedTarget::final_field_type)
-    /// gives it.
-    pub(crate) final_field_type: Option<crate::types::DbFieldType>,
-}
 
 /// The settled [`DbLinkAnswer`] of a [`DbLink`], stamped with the name-map
 /// revision it was resolved under and re-resolved once that moves (records,
@@ -1648,12 +1640,9 @@ enum CachedAnswer {
         chain: Option<std::sync::Arc<FilterChain>>,
         route: Option<crate::server::database::char_view::LinkRoute>,
     },
-    Shadowed {
+    SimplePv {
         pv: std::sync::Arc<crate::server::pv::ProcessVariable>,
-        field: Option<(
-            std::sync::Weak<super::record_instance::RecordCell>,
-            Option<crate::types::DbFieldType>,
-        )>,
+        shadowed: Option<std::sync::Weak<super::record_instance::RecordCell>>,
         chain: Option<std::sync::Arc<FilterChain>>,
     },
     Absent {
@@ -1675,11 +1664,13 @@ impl CachedAnswer {
                 chain: target.chain.clone(),
                 route: target.route,
             },
-            DbLinkAnswer::Shadowed { pv, field, chain } => CachedAnswer::Shadowed {
+            DbLinkAnswer::SimplePv {
+                pv,
+                shadowed,
+                chain,
+            } => CachedAnswer::SimplePv {
                 pv: pv.clone(),
-                field: field
-                    .as_ref()
-                    .map(|f| (std::sync::Arc::downgrade(&f.rec), f.final_field_type)),
+                shadowed: shadowed.as_ref().map(std::sync::Arc::downgrade),
                 chain: chain.clone(),
             },
             DbLinkAnswer::Absent { chain } => CachedAnswer::Absent {
@@ -1711,13 +1702,14 @@ impl CachedAnswer {
                 chain: chain.clone(),
                 route: *route,
             }),
-            CachedAnswer::Shadowed { pv, field, chain } => DbLinkAnswer::Shadowed {
+            CachedAnswer::SimplePv {
+                pv,
+                shadowed,
+                chain,
+            } => DbLinkAnswer::SimplePv {
                 pv: pv.clone(),
-                field: match field {
-                    Some((rec, final_field_type)) => Some(ShadowedField {
-                        rec: rec.upgrade()?,
-                        final_field_type: *final_field_type,
-                    }),
+                shadowed: match shadowed {
+                    Some(rec) => Some(rec.upgrade()?),
                     None => None,
                 },
                 chain: chain.clone(),
@@ -1740,16 +1732,16 @@ impl CachedAnswer {
                 same(rec, &target.rec)
             }
             (
-                CachedAnswer::Shadowed { pv, field, .. },
-                DbLinkAnswer::Shadowed {
+                CachedAnswer::SimplePv { pv, shadowed, .. },
+                DbLinkAnswer::SimplePv {
                     pv: fresh_pv,
-                    field: fresh_field,
+                    shadowed: fresh_shadowed,
                     ..
                 },
             ) => {
                 std::sync::Arc::ptr_eq(pv, fresh_pv)
-                    && match (field, fresh_field) {
-                        (Some((rec, _)), Some(fresh)) => same(rec, &fresh.rec),
+                    && match (shadowed, fresh_shadowed) {
+                        (Some(rec), Some(fresh)) => same(rec, fresh),
                         (None, None) => true,
                         _ => false,
                     }

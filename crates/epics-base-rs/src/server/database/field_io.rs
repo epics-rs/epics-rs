@@ -1940,8 +1940,6 @@ impl<'a> PutSrc<'a> {
         }
     }
 
-    /// The characters of a [`PutSrc::LongStr`].
-    #[inline(always)]
     /// [`Self::of_output`] for a caller under the source record's guard,
     /// which a [`PutSrc::Field`] would take again: always an owned value.
     pub(crate) fn of_output_held(inst: &RecordInstance, soft: bool) -> Option<PutSrc<'static>> {
@@ -1953,10 +1951,25 @@ impl<'a> PutSrc<'a> {
         })
     }
 
-    pub(crate) fn long_string(&self) -> Option<&crate::types::SharedArray<u8>> {
+    /// C `dbPutLinkLS` (`dbLink.c:525-536`): only a `DBF_CHAR`/`DBF_UCHAR`
+    /// target takes a long string's characters; any other takes one
+    /// `DBR_STRING`, this, lent from the source's buffer up to its NUL.
+    /// `None` for a source that goes as it is.
+    #[inline(always)]
+    pub(crate) fn ls_string(&self, takes_chars: impl FnOnce() -> bool) -> Option<&[u8]> {
         match self {
-            PutSrc::LongStr(c) => Some(c),
+            PutSrc::LongStr(chars) if !takes_chars() => {
+                Some(super::char_view::long_string_field_bytes(chars))
+            }
             _ => None,
+        }
+    }
+
+    /// The value a target gets, by [`Self::ls_string`].
+    pub(crate) fn into_value_for(self, takes_chars: impl FnOnce() -> bool) -> EpicsValue {
+        match self.ls_string(takes_chars) {
+            Some(bytes) => EpicsValue::String(crate::types::PvString::from(bytes)),
+            None => self.into_value(),
         }
     }
 

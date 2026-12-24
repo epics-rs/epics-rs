@@ -1,7 +1,7 @@
 //! saveData_writeXDR.c includes `epicsStdio.h`, so `saveData_Init`'s lines
 //! go to the shell thread's stdout and `saveData_Init(...) > f` puts them in
 //! `f`. The expected files are the C oracle IOC's (`oracleSscanIoc`) for the
-//! same lines in the same order.
+//! same lines in the same order. The task's own lines go to the console.
 
 use std::sync::Arc;
 
@@ -19,10 +19,13 @@ async fn save_data_init_s_lines_go_to_the_line_s_file() {
     let dir = tempfile::tempdir().unwrap();
     // iocsh reads an unquoted `\` as an escape, as C `split()` does.
     let d = dir.path().display().to_string().replace('\\', "/");
+    let req = format!("{d}/no_such_file_of_more_than_39_characters.req");
+    #[cfg(unix)]
+    let (console, missing) = (own_process::FdCapture::new(1), req.clone());
     let files = std::thread::spawn(move || {
         epics_base_rs::runtime::task::set_thread_ok_to_block(true);
         let shell = IocShell::new(db, bridge);
-        let init = format!("saveData_Init(\"{d}/nosuch.req\", \"\")");
+        let init = format!("saveData_Init(\"{req}\", \"\")");
         [
             init.as_str(),
             &init,
@@ -40,6 +43,11 @@ async fn save_data_init_s_lines_go_to_the_line_s_file() {
     })
     .join()
     .unwrap();
+    #[cfg(unix)]
+    {
+        let (told, line) = (console.finish(), format!("Unable to open \"{missing}\""));
+        assert!(told.contains(&line), "{told}");
+    }
     assert_eq!(
         files,
         [

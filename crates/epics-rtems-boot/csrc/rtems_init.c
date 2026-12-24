@@ -115,7 +115,9 @@ extern int main(int argc, char **argv);
 #define EPICS_RTEMS_CMDLINE ""
 #endif
 
-static char boot_cmdline[1024] = EPICS_RTEMS_CMDLINE;
+static char boot_cmdline[EPICS_RTEMS_BOOT_CMDLINE_SIZE] = EPICS_RTEMS_CMDLINE;
+
+static struct epics_rtems_dhcp_cmdline dhcp_cmdline;
 
 static char *boot_argv[EPICS_RTEMS_MAX_BOOT_ARGS + 2];
 
@@ -174,16 +176,13 @@ static void report_stack_usage(int exit_code, void *arg)
  * server, bootfile, kernel command line) into globals (:742-811); five of those
  * feed a facility §1.1 drops. What remains is three things: the BOUND edge, the
  * hostname, and `rtems_cmdline` — which base takes as `new_rtems_cmdline`
- * (:762) into the same buffer its compile-time default lives in, and which is
- * how a site configures a board it cannot rebuild.
+ * (:762), and which is how a site configures a board it cannot rebuild.
  *
  * Base requires the keys to arrive in order and ignores everything before it
  * has seen `reason=` (:786-788); this loop instead notes the values and commits
  * them once, after the loop, when the reason really was BOUND. Same outcome,
  * no dependence on dhcpcd's emission order.
  */
-static volatile int dhcp_bound = 0;
-
 static void dhcpcd_hook_handler(rtems_dhcpcd_hook *hook, char *const *env)
 {
     const char *reason = NULL;
@@ -207,23 +206,8 @@ static void dhcpcd_hook_handler(rtems_dhcpcd_hook *hook, char *const *env)
         if (host != NULL && host[0] != '\0') {
             sethostname(host, strlen(host));
         }
-        /*
-         * Refuse rather than truncate (base :789-791): half an address list is
-         * a wrong address list, and it would be indistinguishable from one the
-         * site actually asked for.
-         */
-        if (cmdline != NULL) {
-            if (strlen(cmdline) >= sizeof(boot_cmdline)) {
-                printf("rtems-boot: ***** DHCP rtems_cmdline is %zu bytes, "
-                       "buffer is %zu; IGNORED. Expand boot_cmdline and "
-                       "rebuild. *****\n",
-                       strlen(cmdline), sizeof(boot_cmdline));
-            } else {
-                strcpy(boot_cmdline, cmdline);
-            }
-        }
         printf("rtems-boot: dhcp BOUND\n");
-        dhcp_bound = 1;
+        epics_rtems_dhcp_bound(&dhcp_cmdline, cmdline);
     }
 }
 
@@ -233,13 +217,17 @@ static rtems_dhcpcd_hook dhcpcd_hook = {.name = "epics-rs boot",
 /*
  * dhcpcd needs its config file to exist (base :838-875). Base's own guard is
  * `if (ENOENT == stat(...))`, which compares a status code against a return
- * value and is therefore never true; written correctly here. The file itself is
- * minimal because every option base requests (ntp-servers, tftp-server-name,
- * bootfile-name, rtems_cmdline) feeds a dropped facility.
+ * value and is therefore never true; written correctly here. Of the options
+ * base requests, ntp-servers, tftp-server-name and bootfile-name feed dropped
+ * facilities. `rtems_cmdline` reaches the hook only by its `define`. Base's
+ * `option rtems_cmdline` is not copied: libbsd's dhcpcd can ask a server only
+ * for the options of its built-in table, and refuses the line.
  */
 static void start_dhcpcd(void)
 {
-    static const char cfg[] = "nodhcp6\nipv4only\n";
+    static const char cfg[] = "nodhcp6\n"
+                              "ipv4only\n"
+                              "define 129 string rtems_cmdline\n";
     struct stat statbuf;
     rtems_status_code sc;
 
@@ -397,6 +385,7 @@ void *POSIX_Init(void *argument)
     struct timespec now;
     rtems_status_code sc;
     rtems_task_priority old_prio;
+    char *cmdline = boot_cmdline;
     int argc;
     int result;
     int waited;
@@ -494,11 +483,12 @@ void *POSIX_Init(void *argument)
         rtems_dhcpcd_add_hook(&dhcpcd_hook);
         start_dhcpcd();
         for (waited = 0;
-             !dhcp_bound && waited < EPICS_RTEMS_DHCP_TIMEOUT_SECONDS;
+             !epics_rtems_dhcp_is_bound(&dhcp_cmdline) &&
+             waited < EPICS_RTEMS_DHCP_TIMEOUT_SECONDS;
              ++waited) {
             rtems_task_wake_after(rtems_clock_get_ticks_per_second());
         }
-        if (!dhcp_bound) {
+        if (!epics_rtems_dhcp_close(&dhcp_cmdline, &cmdline)) {
             printf("rtems-boot: ***** DHCP did not bind in %d s; continuing "
                    "with no address. Server ports will bind but nothing "
                    "off-board can reach them. *****\n",
@@ -532,7 +522,7 @@ void *POSIX_Init(void *argument)
      *     silently took the default is the failure this closes.
      */
     argc = epics_rtems_build_boot_argv(
-        boot_cmdline, boot_argv, (int)(sizeof(boot_argv) / sizeof(boot_argv[0])));
+        cmdline, boot_argv, (int)(sizeof(boot_argv) / sizeof(boot_argv[0])));
     {
         int i;
         printf("rtems-boot: boot command line (%d argument(s)):", argc - 1);

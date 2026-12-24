@@ -2746,7 +2746,7 @@ impl CaChannel {
     /// `f` reads the entry in place, under its shard's read lock, and
     /// cannot await, so the coordinator's next write to the entry waits
     /// for one request's framing at most.
-    fn with_snapshot<R>(
+    pub(crate) fn with_snapshot<R>(
         &self,
         f: impl FnOnce(&ChannelSnapshotPublic) -> CaResult<R>,
     ) -> CaResult<R> {

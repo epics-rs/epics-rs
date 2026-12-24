@@ -1338,6 +1338,19 @@ impl<'a> InitHold<'a> {
     }
 }
 
+fn hold_for<R>(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    f: impl FnOnce(&HeldInstance<'_>) -> R,
+) -> R {
+    let gate = FrameGate::of_instance(db, rec);
+    let frame = gate.frame(rec);
+    let mut visited = ProcStack::new();
+    let r = f(&HeldInstance::entry(db, frame, &mut visited));
+    super::field_io::emit_cycle_posts(&mut frame.write());
+    r
+}
+
 impl AsyncDbHandle {
     /// Upgrade to a temporary owning [`PvDatabase`], or `None` if the
     /// database has been dropped.
@@ -1708,16 +1721,40 @@ impl AsyncDbHandle {
         super::CaClientContext::from_weak(self.inner.clone())
     }
 
+    /// [`PvDatabase::lacks_ca_client`]; a database that is gone lacks none.
+    pub(crate) fn lacks_ca_client(&self) -> bool {
+        self.db().is_some_and(|db| db.lacks_ca_client())
+    }
+
+    /// Changes whenever [`Self::lacks_ca_client`] may. `None` once the
+    /// database is gone.
+    pub(crate) fn ca_client_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.inner.upgrade()?.ca_links.network_changes())
+    }
+
     /// The database's `recDynLink` queues and their threads. `None` once
     /// the database is gone.
     pub(crate) fn rec_dyn_links(&self) -> Option<Arc<crate::server::rec_dyn_link::RecDynLinks>> {
         let inner = self.inner.upgrade()?;
         let links = inner.rec_dyn_links.get_or_init(|| {
             Arc::new(crate::server::rec_dyn_link::RecDynLinks::new(
-                self.ca_client(),
+                self.clone(),
+                inner.scan_ctl.dyn_links_gate(),
             ))
         });
         links.clone().downcast().ok()
+    }
+
+    /// [`RecDynLinks::starting`], where a record has asked for the queues.
+    ///
+    /// [`RecDynLinks::starting`]: crate::server::rec_dyn_link::RecDynLinks::starting
+    pub(super) fn rec_dyn_links_starting(
+        &self,
+    ) -> Option<Arc<crate::runtime::interrupt_accept::Outstanding>> {
+        let inner = self.inner.upgrade()?;
+        let links = inner.rec_dyn_links.get()?.clone();
+        let links = links.downcast::<crate::server::rec_dyn_link::RecDynLinks>();
+        Some(links.ok()?.starting().clone())
     }
 
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread
@@ -1814,28 +1851,38 @@ impl AsyncDbHandle {
         + Send
         + 'static,
     ) -> crate::server::device_support::IoIntrRun {
+        let db = self.db();
+        match db.as_ref().and_then(|db| db.get_record(name.as_ref())) {
+            Some(rec) => self.run_io_intr_callback_on(rec, f),
+            None => crate::server::device_support::IoIntrRun::Refused,
+        }
+    }
+
+    fn run_io_intr_callback_on(
+        &self,
+        rec: Arc<RecordCell>,
+        f: impl FnOnce(&HeldInstance<'_>) -> crate::server::device_support::IoIntrAction
+        + Send
+        + 'static,
+    ) -> crate::server::device_support::IoIntrRun {
         use crate::server::device_support::{IoIntrAction, IoIntrRun};
-        let name = name.as_ref();
         let Some(db) = self.db() else {
             return IoIntrRun::Refused;
         };
         if !db.scan_control().dev_sup_gate().is_open() {
             return IoIntrRun::Refused;
         }
-        if let Some(rec) = db.get_record(name)
-            && rec.busy_on_this_thread()
-        {
-            let handle = self.clone();
-            let name = name.to_vec();
+        if rec.busy_on_this_thread() {
+            let (handle, own) = (self.clone(), rec.clone());
             super::owe_callback(
                 &rec,
                 Box::new(move || {
-                    let _ = handle.run_io_intr_callback_with(name, f);
+                    let _ = handle.run_io_intr_callback_on(own, f);
                 }),
             );
             return IoIntrRun::Owed;
         }
-        let scan_once = self.with_held(name, |held| {
+        let scan_once = hold_for(&db, &rec, |held| {
             let action = f(held);
             {
                 let mut instance = held.rec.write();
@@ -1848,22 +1895,17 @@ impl AsyncDbHandle {
             }
             match action {
                 IoIntrAction::Process => {
-                    let _ = held.db_process(name);
+                    let _ = held.db_process(rec.name());
                     false
                 }
                 IoIntrAction::ScanOnce => true,
                 IoIntrAction::Skip => false,
             }
         });
-        match scan_once {
-            None => IoIntrRun::Refused,
-            Some(scan_once) => {
-                if scan_once {
-                    db.scan_once(name);
-                }
-                IoIntrRun::Ran
-            }
+        if scan_once {
+            db.scan_once(rec.name().as_ref());
         }
+        IoIntrRun::Ran
     }
 
     /// [`run_io_intr_callback_with`](Self::run_io_intr_callback_with) the
@@ -1887,11 +1929,24 @@ impl AsyncDbHandle {
     /// record's own dset call, once that returns. `false` if there is no such
     /// record.
     pub fn owe_landing(&self, name: impl AsRef<[u8]>) -> bool {
-        let Some(rec) = self.db().and_then(|db| db.get_record(name.as_ref())) else {
+        self.land(name.as_ref(), false)
+    }
+
+    /// [`Self::owe_landing`], the next hold being this thread's, before the
+    /// call returns, when no thread has the set.
+    pub fn land_or_owe(&self, name: impl AsRef<[u8]>) -> bool {
+        self.land(name.as_ref(), true)
+    }
+
+    fn land(&self, name: &[u8], if_free: bool) -> bool {
+        let Some(rec) = self.db().and_then(|db| db.get_record(name)) else {
             return false;
         };
         if !rec.lock_record().held_by_this_thread() {
             super::owe_fresh_hold(&rec);
+            if if_free {
+                drop(rec.lock_record().try_acquire());
+            }
         } else if rec.busy_on_this_thread() {
             let own = rec.clone();
             super::owe_callback(&rec, Box::new(move || own.land_callback()));
@@ -1914,12 +1969,7 @@ impl AsyncDbHandle {
     ) -> Option<R> {
         let db = self.db()?;
         let rec = db.get_record(name.as_ref())?;
-        let gate = FrameGate::of_instance(&db, &rec);
-        let frame = gate.frame(&rec);
-        let mut visited = ProcStack::new();
-        let r = f(&HeldInstance::entry(&db, frame, &mut visited));
-        super::field_io::emit_cycle_posts(&mut frame.write());
-        Some(r)
+        Some(hold_for(&db, &rec, f))
     }
 
     /// The rest of a link field's `dbPutField` an entry's hold handed back
@@ -5798,8 +5848,7 @@ impl PvDatabase {
 
     /// Run `f` with the frame gate of `rec`, for code outside any frame that
     /// needs a frame function: the set `rec` is in is taken (or recursed into)
-    /// for the call, as `RecordCell::write` always did, so a record not yet in
-    /// a lock set stays in the bootstrap set.
+    /// for the call, as `RecordCell::write` always did.
     #[inline]
     pub(crate) fn with_frame<R>(
         &self,
@@ -10677,6 +10726,20 @@ impl PvDatabase {
                     }
                     answers.push(more);
                 }
+                ProcessAction::DbPutFields(puts) => {
+                    for (addr, value) in puts {
+                        let held = HeldInstance::new(self, rec, visited);
+                        if let FieldPut::Done(Err(e)) = held.db_put_field(&addr, value) {
+                            crate::runtime::log::errlog_printf(&format!(
+                                "{}: dbPutField {}.{}: {e}\n",
+                                String::from_utf8_lossy(record_name),
+                                addr.record,
+                                addr.field_part(),
+                            ));
+                        }
+                    }
+                    answers.push(rec.write().db_put_fields_done_and_drain());
+                }
                 ProcessAction::DeviceCommand { command, ref args } => {
                     let mut instance = rec.write();
                     if let Some(mut dev) = instance.device.take() {
@@ -14431,6 +14494,7 @@ fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
             | crate::server::record::ProcessAction::WriteDbLinkOrReturn { .. }
             | crate::server::record::ProcessAction::WriteDbLinkNotify { .. }
             | crate::server::record::ProcessAction::WriteDbLinkCallback { .. }
+            | crate::server::record::ProcessAction::DbPutFields(_)
             | crate::server::record::ProcessAction::GetLink { .. }
             | crate::server::record::ProcessAction::ReadDbLink { .. }
             | crate::server::record::ProcessAction::PutInLinkStage { .. }

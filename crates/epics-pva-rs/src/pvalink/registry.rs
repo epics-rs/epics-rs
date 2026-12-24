@@ -157,12 +157,15 @@ pub struct PvaLinkRegistry {
 }
 
 /// pvxs `linkGlobal->channels` and `linkGlobal->running`, under one lock: a
-/// channel opened while its IOC builds is held, and
+/// channel opened while its database builds is held, and
 /// [`PvaLinkRegistry::ioc_built`] starts each held one
 /// (`pvxs/ioc/pvalink_lset.cpp:131`, `pvalink.cpp:66-77`).
 #[derive(Default)]
 struct Channels {
-    gate: Gate,
+    /// From [`PvaLinkRegistry::ioc_building`] to
+    /// [`PvaLinkRegistry::ioc_built`]: the channels held for it, in the order
+    /// their links opened.
+    held: Option<Vec<Weak<PvaLink>>>,
     by_key: HashMap<RegistryKey, Arc<PvaLink>>,
 }
 
@@ -170,27 +173,14 @@ impl Channels {
     /// Whether the channel is held for [`PvaLinkRegistry::ioc_built`].
     fn insert(&mut self, key: RegistryKey, link: &Arc<PvaLink>) -> bool {
         self.by_key.insert(key, link.clone());
-        match &mut self.gate {
-            Gate::Building(held) => {
+        match &mut self.held {
+            Some(held) => {
                 held.push(Arc::downgrade(link));
                 true
             }
-            Gate::NoIoc | Gate::Built => false,
+            None => false,
         }
     }
-}
-
-/// When a channel's monitor starts.
-#[derive(Default)]
-enum Gate {
-    /// The registry serves no IOC: at the channel's open.
-    #[default]
-    NoIoc,
-    /// Its IOC is building: at [`PvaLinkRegistry::ioc_built`]. The channels
-    /// held for it, in the order their links opened.
-    Building(Vec<Weak<PvaLink>>),
-    /// Its IOC is built: at the channel's open.
-    Built,
 }
 
 /// Build the `RegistryKey` for a config — the shared
@@ -315,9 +305,9 @@ impl PvaLinkRegistry {
     }
 
     /// Get an existing link or create a new one, its monitor started unless
-    /// its IOC is building ([`Self::serve_ioc`]); private so every open goes
-    /// through [`ChannelOpener::open`]'s `local` gate. Synchronous, as pvxs
-    /// `pvaOpenLink` creates the channel under `linkGlobal->lock`
+    /// its database is building ([`Self::ioc_building`]); private so every
+    /// open goes through [`ChannelOpener::open`]'s `local` gate. Synchronous,
+    /// as pvxs `pvaOpenLink` creates the channel under `linkGlobal->lock`
     /// (`pvxs/ioc/pvalink_lset.cpp:100-131`): two first callers create one.
     fn get_or_start(&self, config: PvaLinkConfig, reactor: &Reactor) -> Arc<PvaLink> {
         let key = key_of(&config);
@@ -335,6 +325,12 @@ impl PvaLinkRegistry {
         link
     }
 
+    /// The database of the registry's links is building: a channel opened
+    /// before [`Self::ioc_built`] holds its monitor.
+    pub(crate) fn ioc_building(&self) {
+        self.map.write().held.get_or_insert_default();
+    }
+
     /// pvxs `linkGlobal_t::init` at `initHookAfterIocBuilt`
     /// (`pvxs/ioc/pvalink.cpp:66-77`): every channel opened before starts its
     /// monitor on `reactor`, and every one opened after starts at its open.
@@ -342,8 +338,7 @@ impl PvaLinkRegistry {
     /// One task opens the held ones in their order, so a record's links are
     /// searched in the order the record opened them.
     pub(crate) fn ioc_built(&self, reactor: &Reactor) {
-        let was = std::mem::replace(&mut self.map.write().gate, Gate::Built);
-        let Gate::Building(held) = was else {
+        let Some(held) = self.map.write().held.take() else {
             return;
         };
         let on = reactor.clone();
@@ -355,16 +350,6 @@ impl PvaLinkRegistry {
                 }
             }
         });
-    }
-
-    /// The registry's links serve a database's IOC: until [`Self::ioc_built`]
-    /// a channel opened holds its monitor. One that serves none starts each
-    /// at its open.
-    pub(crate) fn serve_ioc(&self) {
-        let mut channels = self.map.write();
-        if matches!(channels.gate, Gate::NoIoc) {
-            channels.gate = Gate::Building(Vec::new());
-        }
     }
 
     /// [`Self::attach_link`] and the channel the link joins, opened as
@@ -662,10 +647,9 @@ mod tests {
 
     /// pvxs `pvaOpenLink`'s `doOpen &= linkGlobal->running`
     /// (`pvxs/ioc/pvalink_lset.cpp:131`) and `linkGlobal_t::init`
-    /// (`pvxs/ioc/pvalink.cpp:66-77`): a link attached before
-    /// [`PvaLinkRegistry::ioc_built`] holds its channel's monitor,
-    /// `ioc_built` starts every held one, and a link attached after starts
-    /// its channel's at once.
+    /// (`pvxs/ioc/pvalink.cpp:66-77`): a link attached during a build holds
+    /// its channel's monitor, `ioc_built` starts every held one, and a link
+    /// attached outside a build starts its channel's at once.
     #[epics_base_rs::epics_test]
     async fn a_channel_monitor_starts_once_the_ioc_is_built() {
         let reg = PvaLinkRegistry::new();
@@ -675,7 +659,8 @@ mod tests {
             let cfg = Arc::new(PvaLinkConfig::defaults_for(pv, LinkDirection::Inp));
             reg.attach_started(&cfg, &rec, "INP", LinkSerial::new(), &reactor)
         };
-        reg.serve_ioc();
+        assert!(attach("ZZ:BUILT:FREE").monitor_started());
+        reg.ioc_building();
         let held = [attach("ZZ:BUILT:A"), attach("ZZ:BUILT:B")];
         assert!(held.iter().all(|l| !l.monitor_started()));
         reg.ioc_built(&reactor);
@@ -683,8 +668,6 @@ mod tests {
         for link in &held {
             until_monitor_started(link).await;
         }
-        reg.serve_ioc();
-        assert!(attach("ZZ:BUILT:D").monitor_started());
     }
 
     /// The held channels are made in the order their links opened, which is
@@ -705,7 +688,7 @@ mod tests {
         let reg = PvaLinkRegistry::with_client(client);
         let reactor = crate::test_reactor();
         let rec = RecordName::from(b"REC".as_slice());
-        reg.serve_ioc();
+        reg.ioc_building();
         let attach = |pv: &str| {
             let cfg = Arc::new(PvaLinkConfig::defaults_for(pv, LinkDirection::Inp));
             let serial = LinkSerial::new();
@@ -777,7 +760,7 @@ mod tests {
         let reg = PvaLinkRegistry::with_client(client);
         let reactor = crate::test_reactor();
         let rec = RecordName::from(b"REC".as_slice());
-        reg.serve_ioc();
+        reg.ioc_building();
         let links: Vec<_> = names
             .iter()
             .map(|pv| {
@@ -807,7 +790,7 @@ mod tests {
             let reactor = crate::test_reactor();
             let rec = RecordName::from(b"REC".as_slice());
             if held {
-                reg.serve_ioc();
+                reg.ioc_building();
             }
             let cfg = Arc::new(PvaLinkConfig::defaults_for(&name, LinkDirection::Inp));
             let link = reg.attach_started(&cfg, &rec, "INP", LinkSerial::new(), &reactor);
@@ -818,20 +801,6 @@ mod tests {
             ch.disconnect();
             assert!(ch.is_searched(), "held for its IOC: {held}");
         }
-    }
-
-    /// A registry that serves no IOC starts a channel's monitor at its open.
-    #[epics_base_rs::epics_test]
-    async fn a_channel_of_no_ioc_starts_at_its_open() {
-        let reg = PvaLinkRegistry::new();
-        let cfg = Arc::new(PvaLinkConfig::defaults_for(
-            "ZZ:BUILT:FREE",
-            LinkDirection::Inp,
-        ));
-        let rec = RecordName::from(b"REC".as_slice());
-        let serial = LinkSerial::new();
-        let link = reg.attach_started(&cfg, &rec, "INP", serial, &crate::test_reactor());
-        assert!(link.monitor_started());
     }
 
     /// Two OUT links to the same remote PV that differ only in their

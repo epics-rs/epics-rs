@@ -98,6 +98,24 @@ pub trait ClientChannel: Send + Sync {
         handler: Box<dyn Fn(Connection) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
 
+    /// Until the channel connects, as `ca_pend_io` waits for a search: what
+    /// the connect found, `None` when the channel refuses the handler or
+    /// drops it unconnected. A channel that never connects is waited on for
+    /// good; the caller bounds it. This default is for a channel whose
+    /// handlers wait behind no other callback.
+    async fn connected(&self) -> Option<Connect> {
+        let (connects, mut connected) = tokio::sync::watch::channel(None);
+        let handler = self.subscribe_connection(Box::new(move |c| {
+            if let Connection::Connected(connect) = c {
+                connects.send_replace(Some(connect));
+            }
+        }));
+        let Ok(_handler) = handler else {
+            return None;
+        };
+        *connected.wait_for(Option::is_some).await.ok()?
+    }
+
     /// `ca_array_get_callback` of `count` elements of `dbr_type`, issued
     /// when this resolves: a channel with a send queue first waits, without
     /// blocking the calling thread, for the room libca's
@@ -240,23 +258,6 @@ impl dyn ClientChannel + '_ {
             IssuedGet::Ready(got) => got.take(),
             IssuedGet::Pending(reply) => reply.await,
         }
-    }
-
-    /// Until the channel connects, as `ca_pend_io` waits for a search: what
-    /// the connect found, `None` when the channel refuses the handler or
-    /// drops it unconnected. A channel that never connects is waited on for
-    /// good; the caller bounds it.
-    pub async fn connected(&self) -> Option<Connect> {
-        let (connects, mut connected) = tokio::sync::watch::channel(None);
-        let handler = self.subscribe_connection(Box::new(move |c| {
-            if let Connection::Connected(connect) = c {
-                connects.send_replace(Some(connect));
-            }
-        }));
-        let Ok(_handler) = handler else {
-            return None;
-        };
-        *connected.wait_for(Option::is_some).await.ok()?
     }
 }
 

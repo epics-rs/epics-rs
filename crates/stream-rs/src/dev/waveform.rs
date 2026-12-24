@@ -59,7 +59,7 @@ fn read_data(
                 if io.scanf_double(format, &mut dval) == ERROR {
                     return if wf.nord != 0 { OK } else { ERROR };
                 }
-                match &mut wf.val {
+                match wf.val_buffer() {
                     EpicsValue::DoubleArray(a) => a.make_mut()[nord] = dval,
                     EpicsValue::FloatArray(a) => a.make_mut()[nord] = dval as f32,
                     _ => {
@@ -80,7 +80,7 @@ fn read_data(
                 if io.scanf_long(format, &mut lval) == ERROR {
                     return if wf.nord != 0 { OK } else { ERROR };
                 }
-                match &mut wf.val {
+                match wf.val_buffer() {
                     EpicsValue::DoubleArray(a) => a.make_mut()[nord] = lval as f64,
                     EpicsValue::FloatArray(a) => a.make_mut()[nord] = lval as f32,
                     EpicsValue::Int64Array(a) => a.make_mut()[nord] = lval,
@@ -105,7 +105,7 @@ fn read_data(
                     }
                 }
             }
-            Dbf::String => match &mut wf.val {
+            Dbf::String => match wf.val_buffer() {
                 EpicsValue::StringArray(a) => {
                     let element = &mut a.make_mut()[nord];
                     let mut buffer = [0u8; MAX_STRING_SIZE];
@@ -119,15 +119,13 @@ fn read_data(
                     *element = PvString::from_bytes(&buffer[..len]);
                 }
                 EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => {
-                    let nelm = wf.nelm as usize;
-                    wf.nord = 0;
-                    let buffer = &mut a.make_mut()[..nelm];
+                    let buffer = a.make_mut();
                     let length = io.scanf_string(format, buffer);
                     if length == ERROR as isize {
                         return ERROR;
                     }
-                    if (length as usize) < nelm {
-                        buffer[length as usize] = 0;
+                    if let Some(end) = buffer.get_mut(length as usize) {
+                        *end = 0;
                     }
                     wf.nord = length as i32;
                     return OK;
@@ -170,8 +168,9 @@ fn write_data(
 ) -> i64 {
     let wf = waveform(record);
     let ftvl = wf.ftvl();
+    let nord = (wf.nord.max(0) as usize).min(wf.val.count() as usize);
 
-    for nowd in 0..wf.nord.max(0) as usize {
+    for nowd in 0..nord {
         match format.type_ {
             Dbf::Double => {
                 let dval = match &wf.val {
@@ -230,7 +229,7 @@ fn write_data(
                     return ERROR;
                 }
             }
-            Dbf::String => match &mut wf.val {
+            Dbf::String => match wf.val_buffer() {
                 EpicsValue::StringArray(a) => {
                     if io.printf_string(format, a.as_slice()[nowd].as_bytes()) != OK {
                         return ERROR;
@@ -238,14 +237,9 @@ fn write_data(
                 }
                 EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => {
                     // print waveform as a null-terminated string
-                    let nelm = wf.nelm as usize;
                     let buffer = a.make_mut();
-                    if (wf.nord as usize) < nelm {
-                        buffer[wf.nord as usize] = 0;
-                    } else {
-                        // as C: a full VAL loses its last byte to the terminator
-                        buffer[nelm - 1] = 0;
-                    }
+                    // as C: a full VAL loses its last byte to the terminator
+                    buffer[nord.min(buffer.len() - 1)] = 0;
                     if io.printf_string(format, buffer) != OK {
                         return ERROR;
                     }
@@ -283,7 +277,7 @@ fn write_data(
 struct Waveform;
 
 impl StreamRecordType for Waveform {
-    fn init_record(&self, _record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.inp().to_string(),
             read_data: Some(read_data),

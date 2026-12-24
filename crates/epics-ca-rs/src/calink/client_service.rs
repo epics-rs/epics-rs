@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::server::database::{
     AnswerCallback, CaClientService, ClientChannel, ClientSubscription, Connect, Connection,
     GetSlot, InProcessEvents, IssuedGet, NetworkCalls, Ordered, OrderedReads, OrderedSubscription,
@@ -199,6 +200,27 @@ impl ClientChannel for NetChannel {
         self.intake.add_handler(calls);
         let channel = self.channel.clone();
         Ok(ClientSubscription::new((subscription, channel)))
+    }
+
+    /// Until the channel takes requests, read from the client's own state: a
+    /// handler would wait its turn behind the context's network callbacks.
+    async fn connected(&self) -> Option<Connect> {
+        let mut changes = self.channel.connection_events();
+        loop {
+            let found = self.channel.with_snapshot(|found| {
+                Ok(Connect {
+                    native_type: found.native_type,
+                    element_count: found.element_count,
+                    access: (found.access_rights.read, found.access_rights.write),
+                })
+            });
+            if found.is_ok() {
+                return found.ok();
+            }
+            if let Err(broadcast::error::RecvError::Closed) = changes.recv().await {
+                return None;
+            }
+        }
     }
 
     async fn issue_get<'s>(

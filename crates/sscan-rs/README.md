@@ -20,9 +20,10 @@ place, each under a comment; `build.rs` compiles it with snc-rs and it
 runs on epics-seq-rs.
 
 `db/` and the `.dbd` files in `dbd/` are vendored from `sscanApp/Db` and
-`sscanApp/src` unchanged, so an `st.cmd` that loads
-`$(SSCAN)/db/standardScans.db` resolves when `SSCAN` is set to
-[`SSCAN_DIR`](src/lib.rs).
+`sscanApp/src`, so an `st.cmd` that loads `$(SSCAN)/db/standardScans.db`
+resolves when `SSCAN` is set to [`SSCAN_DIR`](src/lib.rs). They are
+unchanged but for `alignParms.db`, which starts the scan through a CA
+link, behind the settings it has just sent.
 
 ## Usage
 

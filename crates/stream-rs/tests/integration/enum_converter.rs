@@ -12,7 +12,7 @@ use stream_rs::error::{
     capture_stderr, set_get_thread_name_function, set_stream_debug, set_stream_debug_colored,
     set_stream_msg_time_stamped, take_captured,
 };
-use stream_rs::format::StreamFormat;
+use stream_rs::format::{ENUM_FORMAT, StreamFormat, UNSIGNED_FORMAT};
 use stream_rs::protocol::FormatType;
 
 fn hex(b: &[u8]) -> String {
@@ -97,6 +97,17 @@ fn unprefixed(line: &str) -> String {
     format!("{head} err={}", hex(text.as_bytes()))
 }
 
+/// The port's line for a case where C is wrong and the port is not.
+fn fixed(case: &str) -> Option<&'static str> {
+    // EnumConverter.cc:151-184 matches two skipped bytes behind the end of
+    // an empty input.
+    (case == "sl\t%{\\x01\\x01|b}\t.").then_some(
+        "parse=3 rest= infolen=29 \
+         info=0200000000000000000000000000000001010001000000000000006200 \
+         n=-1 val=23130 err=",
+    )
+}
+
 fn check(group: &str, debug: i32) {
     set_stream_debug_colored(false);
     set_stream_msg_time_stamped(0);
@@ -107,7 +118,11 @@ fn check(group: &str, debug: i32) {
     let expected = std::fs::read_to_string(format!("{dir}enum_{group}.out")).unwrap();
     let mut failed = Vec::new();
     for (case, want) in cases.lines().zip(expected.lines()) {
-        let (want, got) = (unprefixed(want), unprefixed(&run(case)));
+        let (mut want, got) = (unprefixed(want), unprefixed(&run(case)));
+        if let Some(port) = fixed(case).filter(|_| debug == 0) {
+            assert_ne!(want, port, "{case}: C no longer shows its defect");
+            want = port.to_string();
+        }
         if got != want {
             failed.push(format!(
                 "{}\n   C: {want}\n  rs: {got}",
@@ -128,6 +143,48 @@ fn enum_parse_and_print() {
 #[test]
 fn enum_scan() {
     check("scan", 0);
+}
+
+/// A choice matches only bytes the input has; the choices after one that
+/// goes on past its end are tried.
+#[test]
+fn enum_scan_ends_with_the_input() {
+    let c = &find(b'{').unwrap().converter;
+    for (choices, input, n, value) in [
+        (&b"{A\x1b\0|A}"[..], &b"A"[..], 1, 1),
+        (b"{A\x1b\0|A}", b"A\0", 2, 0),
+        (b"{A\x1b\0|A}", b"A\0B", 2, 0),
+        (b"{A\x01|A}", b"A", 1, 1),
+        (b"{A\x01|A}", b"AB", 2, 0),
+        (b"{\x1b\0}", b"", -1, 7),
+        (b"{\x01}", b"", -1, 7),
+    ] {
+        let source = [choices, b"\0"].concat();
+        let mut source = CPtr::new(&source);
+        source.advance(1);
+        let mut fmt = StreamFormat {
+            conv: b'{',
+            type_: UNSIGNED_FORMAT,
+            flags: 0,
+            prec: -1,
+            width: 0,
+            infolen: 0,
+            info: b"\0",
+        };
+        let mut info = StreamBuffer::new();
+        assert_eq!(
+            c.parse(&fmt, &mut info, &mut source, true),
+            ENUM_FORMAT,
+            "{choices:?}"
+        );
+        let mut info = info.bytes().to_vec();
+        info.push(0);
+        fmt.info = &info;
+        let mut val = 7;
+        let case = format!("{choices:?} {input:02x?}");
+        assert_eq!(c.scan_long(&fmt, CPtr::new(input), &mut val), n, "{case}");
+        assert_eq!(val, value, "{case}");
+    }
 }
 
 #[test]

@@ -42,6 +42,27 @@ fn a_refused_connected_pv_name_is_reported_once() {
     );
 }
 
+/// A broker URL no connection can come from is the command's error, as paho's
+/// exception is in C, and leaves the port's name free.
+#[test]
+fn a_broker_url_that_names_no_broker_is_refused() {
+    let out = run_ioc(
+        "configure_prints_nothing::a_broker_url_that_names_no_broker_is_refused",
+        "mqttDriverConfigure(\"MQ7\", \"ws://127.0.0.1:1\", \"mq7\", 0, \"MQ7:SCHEME\")\n\
+         mqttDriverConfigure(\"MQ7\", \"mqtt://127.0.0.1:x\", \"mq7\", 0, \"MQ7:PORT\")\n\
+         mqttDriverConfigure(\"MQ7\", \"mqtt://127.0.0.1:1/\", \"mq7\", 0, \"MQ7:TAKEN\")\n\
+         dbl\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let refused: Vec<&str> = stderr.lines().filter(|l| l.contains("C++ error")).collect();
+    assert_eq!(refused.len(), 2, "{stderr}");
+    assert!(refused[0].contains("ws://127.0.0.1:1"), "{stderr}");
+    assert!(refused[1].contains("mqtt://127.0.0.1:x"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let listed: Vec<&str> = stdout.lines().filter(|l| l.starts_with("MQ7:")).collect();
+    assert_eq!(listed, ["MQ7:TAKEN"], "{stdout}");
+}
+
 /// Re-exec this binary as the IOC running `script`, from inside `test`.
 fn run_ioc(test: &str, script: &str) -> std::process::Output {
     if own_process::is_child() {

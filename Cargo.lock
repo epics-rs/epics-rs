@@ -1340,6 +1340,7 @@ version = "0.38.2"
 dependencies = [
  "ctor",
  "epics-base-rs",
+ "epics-pva-rs",
  "own-process",
  "proc-macro-crate",
  "proc-macro2",
@@ -1502,6 +1503,7 @@ dependencies = [
  "epics-libcom-rs",
  "fact-budget",
  "libc",
+ "memchr",
  "own-process",
  "parking_lot",
  "record-seam-gate",
@@ -4278,14 +4280,17 @@ dependencies = [
 name = "sscan-rs"
 version = "0.38.2"
 dependencies = [
+ "async-trait",
  "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
+ "epics-pva-rs",
  "epics-seq-rs",
  "fact-budget",
  "futures-util",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
  "raw-ca",

@@ -39,6 +39,7 @@ put_link { out "H7"; in "%(lk.OUT)s"; }
 put_link_mm { out "H8"; in "%(lk.OUT)s"; @mismatch { out "MM"; } }
 put_link_on { out "H9"; in "%(lk.OUT)s %(t.VAL)d"; out "after"; }
 put_links { out "HB"; in "%(lk.OUT)s %(lk2.OUT)s"; out "after"; }
+put_link_two { out "HC"; wait 1; in "%(lk.OUT)s"; in "%(t.VAL)d"; in "%(u.VAL)d"; }
 intr_link { in "%(lk.OUT)s"; out "after"; }
 # names tb, whose lock set joins its record's
 names_tb { out "%(tb.VAL)d"; }
@@ -50,6 +51,18 @@ fail_sep { Separator = ","; out "F3"; in "%(ws.VAL)s"; }
 fail_ch { out "F4"; in "%(wc.VAL).1/(?=(abc))/"; }
 fail_lk { out "F5"; in "%(lk.OUT).1/(?=(@instio))/"; }
 
+# a separator that 0x00 or any byte matches, up to the end of the input
+end_nul { Separator = NUL; out "E1"; in "%d"; }
+end_any { Separator = "\?"; out "E2"; in "%d"; }
+end_two { Separator = "," NUL; out "E3"; in "%d"; }
+# a skipped format longer than the input
+end_skip { out "E4"; in "%d%*4r"; }
+end_skip_ignore { ExtraInput = Ignore; out "E5"; in "%*4r%4r"; }
+end_skip_last { ExtraInput = Ignore; out "E8"; in "%d%*2r"; }
+end_skip_literal { ExtraInput = Ignore; out "E9"; in "%d%*2rX"; }
+end_skip_default { out "E6"; in "%d%*?d"; }
+end_checksum { InTerminator = LF; Separator = ","; ExtraInput = Ignore; out "E7"; in "%1d%+<sum>"; }
+
 # two records redirecting into each other from their bus threads, each
 # entry long enough to overlap the other's
 cross_x { out "CX"; in "%(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s %(cy.DESC)s"; }
@@ -59,6 +72,31 @@ intr_feed { in "%d %(it.VAL)d"; }
 # matchValue's debug line: the field buffer, expanded
 put_double { out "Q7"; in "%(t4.VAL)f"; }
 
+# a raw or BCD array with the default flag, which ends with the input
+default_raw { out "R1"; in "%(w.VAL)?2r"; }
+default_float { out "R2"; in "%(w.VAL)?R"; }
+default_bcd { out "R3"; in "%(w.VAL)?2D"; }
+
+# a last field longer than the input: skipped, and as a value
+past_enum { ExtraInput = Ignore; out "S1"; in "%d%*{a\?|b}"; }
+past_enum_error { out "S2"; in "%d%*{a\?|b}"; }
+past_enum_value { ExtraInput = Ignore; out "S3"; in "%*d%{a\?|b}"; }
+past_bits { ExtraInput = Ignore; out "S4"; in "%d%*8B\x00\xff"; }
+past_bits_error { out "S5"; in "%d%*8B\x00\xff"; }
+past_bits_value { ExtraInput = Ignore; out "S6"; in "%*d%8B\x00\xff"; }
+past_regexp { ExtraInput = Ignore; out "S7"; in "%d%*2/../"; }
+past_regexp_error { out "S8"; in "%d%*2/../"; }
+past_regexp_value { ExtraInput = Ignore; out "S9"; in "%*d%2/../"; }
+
 # a `$` address: a string field read and written as its characters
 dollar_out { out "%(sd.DESC$)s"; }
 dollar_in { out "Q8"; in "%(sd2.DESC$)s"; }
+
+# an array's elements with a separator between them, written and read
+sep_stx { Separator = STX; out "a%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_one { Separator = "\x01"; out "b%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_esc { Separator = 27; out "c%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_mix { Separator = "," ESC "A\002"; out "d%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_nul { Separator = "," NUL; out "e%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_any { Separator = ",\?"; out "f%(w.VAL)d"; in "%(w.VAL)d"; }
+sep_blank { Separator = ",\_"; out "g%(w.VAL)d"; in "%(w.VAL)d"; }

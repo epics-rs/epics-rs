@@ -19,6 +19,9 @@ impl MotorRecord {
         let written = self.last_write.take();
         // C's mmap marks live one pass: a stop return drops the re-anchor.
         let res_reanchor = std::mem::take(&mut self.internal.res_reanchor);
+        if res_reanchor {
+            self.count_rval();
+        }
         if self.stop_or_mode_change(effects) {
             return;
         }
@@ -1290,11 +1293,21 @@ impl MotorRecord {
         }
     }
 
-    /// The lasts at the end of a motion. A closed loop serves no VAL or RVAL
-    /// put, so what one left there is not the target's.
+    /// The lasts at the end of a motion.
     pub(super) fn save_target(&mut self) {
-        self.derive_from_dval();
+        self.restate_target();
         self.save_lasts();
+    }
+
+    /// A closed loop serves no VAL or RVAL put, so what one left there is not
+    /// the target's. RVAL is what was sent for the last target: FRAC keeps a
+    /// last leg's short of DVAL (C 967, 1016).
+    pub(super) fn restate_target(&mut self) {
+        if self.pos.dval == self.internal.ldvl {
+            self.show_target(self.internal.lrvl);
+        } else {
+            self.derive_from_dval();
+        }
     }
 
     pub(super) fn move_admitted(&mut self) -> bool {
@@ -1828,16 +1841,36 @@ impl MotorRecord {
     /// VAL and RVAL are re-derived from it. What a client saw of a target that
     /// was replaced is marked too.
     fn derive_from_dval(&mut self) {
+        self.show_target(self.steps_of(self.pos.dval).unwrap_or(self.pos.rval));
+    }
+
+    fn steps_of(&self, dial: f64) -> Option<i32> {
+        let mres = self.conv.mres;
+        (mres != 0.0).then(|| coordinate::to_long((dial / mres).round()))
+    }
+
+    /// RVAL and LRVL in steps of the present MRES. An RVAL put no pass has
+    /// served counts in them already.
+    fn count_rval(&mut self) {
+        let (Some(rval), Some(lrvl)) = (
+            self.steps_of(self.pos.dval),
+            self.steps_of(self.internal.ldvl),
+        ) else {
+            return;
+        };
+        if self.internal.asked != Some(Drive::Rval) && self.pos.rval != rval {
+            self.pos.rval = rval;
+            self.mark(m::RVAL);
+        }
+        self.internal.lrvl = lrvl;
+    }
+
+    fn show_target(&mut self, rval: i32) {
         let val = coordinate::dial_to_user(self.pos.dval, self.conv.dir, self.pos.off);
         if val != self.pos.val || val != self.internal.lval {
             self.mark(m::VAL);
         }
         self.pos.val = val;
-        let rval = if self.conv.mres != 0.0 {
-            coordinate::to_long((self.pos.dval / self.conv.mres).round())
-        } else {
-            self.pos.rval
-        };
         if rval != self.pos.rval || rval != self.internal.lrvl {
             self.mark(m::RVAL);
         }

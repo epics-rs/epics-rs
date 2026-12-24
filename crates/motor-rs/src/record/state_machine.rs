@@ -133,8 +133,9 @@ impl MotorRecord {
         if !self.internal.sent.is_over() {
             self.retarget_motion();
         }
+        self.restate_target();
         let leg = self.start_next_leg(effects);
-        self.save_target();
+        self.save_lasts();
         self.stat.mip.remove(MipFlags::STOP);
         self.mark(m::MIP);
         leg
@@ -281,7 +282,7 @@ impl MotorRecord {
             && !self.loads_position()
             && self.too_close(false)
         {
-            self.save_lasts();
+            self.save_target();
             if std::mem::take(&mut self.retry.rcnt) != 0 {
                 self.mark(m::RCNT);
             }

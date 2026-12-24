@@ -5713,3 +5713,140 @@ fn a_redefinition_taken_back_before_its_pass_loads_nothing() {
         }
     }
 }
+
+/// The raw position a last leg was sent to stays in RVAL, which FRAC keeps
+/// short of the target (motorRecord.cc:967, 1016).
+#[test]
+fn a_last_leg_s_rval_stays_the_one_sent() {
+    let raw = |axis: &Axis| (axis.rec.pos.rval, axis.rec.internal.lrvl);
+    let on_its_last_leg = |rtry| {
+        let mut axis = Axis::new();
+        axis.write("BDST", 1.0);
+        axis.write("BVEL", 0.5);
+        axis.write("FRAC", 0.5);
+        axis.set("RTRY", rtry);
+        axis
+    };
+    for (rtry, rdbd) in [(0, 0.1), (1, 0.6)] {
+        let mut axis = on_its_last_leg(rtry);
+        axis.write("RDBD", rdbd);
+        axis.write("VAL", 4.0);
+        assert_eq!(axis.pass(), [Move(3.0)]);
+        assert_eq!(raw(&axis), (400, 400));
+        assert_eq!(axis.stopped(3.0), [Move(3.5)]);
+        assert_eq!(raw(&axis), (350, 350), "at its start, RTRY {rtry}");
+        assert_eq!(axis.stopped(3.5), []);
+        assert_eq!((axis.rec.stat.dmov, raw(&axis)), (1, (350, 350)));
+        // C 2440.
+        axis.write("VAL", 200.0);
+        assert_eq!(axis.pass(), []);
+        assert_eq!((axis.target(), raw(&axis)), ([4.0; 4], (350, 350)));
+        axis.write("VAL", 6.0);
+        assert_eq!(axis.pass(), [Move(5.0)]);
+        assert_eq!(raw(&axis), (600, 600));
+    }
+
+    // The last retry's, which misses.
+    let mut axis = on_its_last_leg(1);
+    axis.write("RDBD", 0.1);
+    axis.write("VAL", 4.0);
+    assert_eq!(axis.pass(), [Move(3.0)]);
+    assert_eq!(axis.stopped(3.0), [Move(3.5)]);
+    assert_eq!(axis.stopped(2.0), [Move(3.0)]);
+    assert_eq!(axis.stopped(3.0), [Move(3.5)]);
+    assert_eq!(axis.stopped(3.5), []);
+    assert_eq!((axis.rec.retry.miss, raw(&axis)), (1, (350, 350)));
+
+    // A jog's.
+    let mut axis = on_its_last_leg(0);
+    axis.set("JOGF", 1);
+    assert_eq!(axis.pass(), [Jog]);
+    axis.moving(5.0);
+    axis.set("JOGF", 0);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(6.0), [Move(5.0)]);
+    assert_eq!(axis.stopped(5.0), [Move(5.5)]);
+    assert_eq!(axis.stopped(5.5), []);
+    assert_eq!((axis.rec.stat.dmov, raw(&axis)), (1, (550, 550)));
+}
+
+/// In a closed loop no pass serves an RVAL put.
+#[test]
+fn an_rval_put_in_a_closed_loop_leaves_the_one_sent() {
+    let mut axis = Axis::new();
+    axis.write("BDST", 1.0);
+    axis.write("BVEL", 0.5);
+    axis.write("FRAC", 0.5);
+    axis.set("RTRY", 0);
+    axis.close_the_loop();
+    axis.source(4.0);
+    assert_eq!(axis.pass(), [Move(3.0)]);
+    axis.put("RVAL", EpicsValue::Long(700));
+    assert_eq!(axis.stopped(3.0), [Move(3.5)]);
+    axis.put("RVAL", EpicsValue::Long(800));
+    assert_eq!(axis.stopped(3.5), []);
+    assert_eq!(axis.rec.stat.dmov, 1);
+    assert_eq!((axis.rec.pos.rval, axis.rec.internal.lrvl), (350, 350));
+}
+
+/// LRVL counts motor steps, so a new MRES makes it another number.
+#[test]
+fn a_new_resolution_beside_set_or_a_stop_counts_rval_anew() {
+    for (beside, with) in [("SET", 1), ("STOP", 1), ("SPMG", PAUSE)] {
+        for closed in [false, true] {
+            let how = format!("{beside} closed {closed}");
+            let mut axis = Axis::new();
+            if closed {
+                axis.close_the_loop();
+                axis.source(5.0);
+            } else {
+                axis.write("VAL", 5.0);
+            }
+            assert_eq!(axis.pass(), [Move(5.0)], "{how}");
+            assert_eq!(axis.stopped(5.0), [], "{how}");
+            axis.set(beside, with);
+            axis.write("MRES", 0.02);
+            axis.pass();
+            let rval = (axis.rec.pos.rval, axis.rec.internal.lrvl);
+            assert_eq!(rval, (250, 250), "{how}");
+            axis.stopped(5.0);
+            let rval = (axis.rec.pos.rval, axis.rec.internal.lrvl);
+            assert_eq!(rval, (250, 250), "{how}");
+        }
+    }
+}
+
+#[test]
+fn an_rval_put_beside_a_new_resolution_counts_in_it() {
+    let mut axis = Axis::to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.set("SET", 1);
+    axis.write("MRES", 0.02);
+    axis.put("RVAL", EpicsValue::Long(300));
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.rec.pos.rval, axis.rec.internal.lrvl), (300, 250));
+}
+
+/// Within SPDB no motion of its own counts its RVAL.
+#[test]
+fn a_target_beside_the_end_of_a_backlash_move_counts_rval() {
+    for bdst in [0.0, 1.0] {
+        let mut axis = Axis::new();
+        axis.write("BDST", bdst);
+        axis.write("BVEL", 0.5);
+        axis.set("RTRY", 0);
+        axis.write("SPDB", 0.5);
+        axis.write("VAL", 5.0);
+        if bdst != 0.0 {
+            assert_eq!(axis.pass(), [Move(4.0)]);
+            assert_eq!(axis.stopped(4.0), [Move(5.0)]);
+        } else {
+            assert_eq!(axis.pass(), [Move(5.0)]);
+        }
+        axis.put("DVAL", EpicsValue::Double(5.2));
+        assert_eq!(axis.stopped(5.0), []);
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.2; 4], 1));
+        let rval = (axis.rec.pos.rval, axis.rec.internal.lrvl);
+        assert_eq!(rval, (520, 520), "BDST {bdst}");
+    }
+}

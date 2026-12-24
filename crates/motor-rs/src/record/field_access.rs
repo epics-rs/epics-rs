@@ -1,7 +1,5 @@
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::server::device_support::DevicePost;
 use epics_base_rs::server::recgbl::{rec_gbl_get_alarm_double, rec_gbl_get_graphic_double};
-use epics_base_rs::server::record::EventMask;
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
 use crate::coordinate;
@@ -867,11 +865,7 @@ pub(crate) fn motor_put_field(
                 // put before special() runs.
                 if v < 2 {
                     rec.timing.ntmf = 2;
-                    rec.internal.put_post_values.push_back(DevicePost {
-                        field: "NTMF",
-                        mask: EventMask::VALUE | EventMask::LOG,
-                        value: EpicsValue::UShort(2),
-                    });
+                    rec.queue_put_post("NTMF", EpicsValue::UShort(2));
                     return Err(refused(name, "less than 2"));
                 }
                 rec.timing.ntmf = v;
@@ -1750,25 +1744,27 @@ fn apply_mres_cascade(rec: &mut MotorRecord, rescale: Rescale) {
     rec.conv.mres = rescale.mres;
     rec.conv.urev = rescale.urev;
     rescale.speeds.commit(rec);
-    let (dhlm, dllm) = (rec.limits.dhlm, rec.limits.dllm);
+    // C 2877-2909: posted from special(), not marked. A negative MRES swaps
+    // the pair and posts the user limits once more.
+    let high = ("DHLM", rec.limits.dhlm, rescale.dhlm);
+    let low = ("DLLM", rec.limits.dllm, rescale.dllm);
     rec.limits.dhlm = rescale.dhlm;
     rec.limits.dllm = rescale.dllm;
-    if rescale.mres < 0.0 {
-        rec.internal.put_posted |= m::PUT_HLM_SWAP | m::PUT_LLM_SWAP;
-    }
-    // C 2877-2909: posted from special(), not marked.
-    if rec.limits.dhlm != dhlm {
-        rec.internal.put_posted |= m::PUT_DHLM;
-    }
-    if rec.limits.dllm != dllm {
-        rec.internal.put_posted |= m::PUT_DLLM;
-    }
-    rec.internal.put_posted |= m::PUT_HLM | m::PUT_LLM;
     rec.set_userlimits();
-    // C restores the RDBD >= |MRES| invariant at the next process pass
-    // (do_work 1973); enforcing here is the same invariant, one pass
-    // earlier.
-    rec.enforce_min_retry_deadband();
+    let (dial, user_posts) = if rescale.mres > 0.0 {
+        ([low, high], 1)
+    } else {
+        ([high, low], 2)
+    };
+    for (field, old, new) in dial {
+        if new != old {
+            rec.queue_put_post(field, EpicsValue::Double(new));
+        }
+    }
+    for _ in 0..user_posts {
+        rec.queue_put_post("HLM", EpicsValue::Double(rec.limits.hlm));
+        rec.queue_put_post("LLM", EpicsValue::Double(rec.limits.llm));
+    }
 }
 
 /// Reconcile the SREV/UREV/MRES resolution triple at IOC init — the head
@@ -1824,7 +1820,7 @@ pub(crate) fn motor_sync_resolution_at_init(rec: &mut MotorRecord) {
 /// check_speed_and_resolution call, resolution first).
 pub(crate) fn motor_sync_speed_at_init(rec: &mut MotorRecord) {
     if let Some(finite) = synced_speeds(rec) {
-        finite.commit(rec);
+        finite.load(rec);
         return;
     }
     // A loaded speed the sync cannot keep finite is left at its default, as
@@ -1846,7 +1842,7 @@ pub(crate) fn motor_sync_speed_at_init(rec: &mut MotorRecord) {
     }
     synced_speeds(rec)
         .expect("each step synced finite")
-        .commit(rec);
+        .load(rec);
     report_defaults(rec, &dropped, "would leave a speed NaN or infinite");
 }
 

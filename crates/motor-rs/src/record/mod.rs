@@ -103,13 +103,13 @@ enum DolRead {
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
 /// posts, then the literal `DBE_VAL_LOG` ones.
-static MONITOR_POSTS: [(FieldIx, CyclePostMask); 64] =
+static MONITOR_POSTS: [(FieldIx, CyclePostMask); 55] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::MOTOR_FIELDS,
         MONITOR_POSTS_NAMED,
     );
 
-const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
+const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 55] = {
     use CyclePostMask::{MonitorValueLog as M, ValueLog as L};
     [
         ("VAL", M),
@@ -158,17 +158,8 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
         ("RHLM", M),
         ("RLLM", M),
         ("DMOV", L),
-        ("VBAS", L),
-        ("SBAS", L),
-        ("VELO", L),
-        ("DLLM", L),
-        ("DHLM", L),
-        ("HLM", L),
-        ("LLM", L),
         ("STUP", L),
         ("CNEN", M),
-        ("HLM", L),
-        ("LLM", L),
         ("RMP", L),
         ("REP", L),
         ("RVEL", L),
@@ -425,6 +416,15 @@ impl MotorRecord {
             }
         }
         true
+    }
+
+    /// One of `special()`'s own `db_post_events(…, DBE_VAL_LOG)` calls.
+    pub(crate) fn queue_put_post(&mut self, field: &'static str, value: EpicsValue) {
+        self.internal.put_post_values.push_back(DevicePost {
+            field,
+            mask: EventMask::VALUE | EventMask::LOG,
+            value,
+        });
     }
 
     /// One of init_controller's writes, sent as [`Self::send_special`] sends

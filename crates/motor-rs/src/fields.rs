@@ -468,32 +468,21 @@ pub mod m {
     pub const UPPER: u64 = RBV | RRBV | DRBV | DIFF | RDIF | MSTA;
     // `special()`'s literal posts, drained by the put.
     pub const PUT_DMOV: u64 = 1 << 45;
-    pub const PUT_VBAS: u64 = 1 << 46;
-    pub const PUT_SBAS: u64 = 1 << 47;
-    pub const PUT_VELO: u64 = 1 << 48;
-    pub const PUT_DLLM: u64 = 1 << 49;
-    pub const PUT_DHLM: u64 = 1 << 50;
-    pub const PUT_HLM: u64 = 1 << 51;
-    pub const PUT_LLM: u64 = 1 << 52;
-    pub const PUT_STUP: u64 = 1 << 53;
+    pub const PUT_STUP: u64 = 1 << 46;
     /// `monitor()`'s own CNEN post (3541-3548), raised and drained inside the
     /// take that derives it.
-    pub const CNEN: u64 = 1 << 54;
-    /// velcheckB's MRES<0 branch posts both user limits (2903-2905) ahead of
-    /// the tail post every MRES put makes.
-    pub const PUT_HLM_SWAP: u64 = 1 << 55;
-    pub const PUT_LLM_SWAP: u64 = 1 << 56;
+    pub const CNEN: u64 = 1 << 47;
     // The literal posts made on the way to `monitor()`: devMotorAsyn's
     // update_values (devMotorAsyn.c:452-474), do_work's tweak and SYNC
     // releases (motorRecord.cc:2171-2180, 2544) and enforceMinRetryDeadband
     // (566).
-    pub const POST_RMP: u64 = 1 << 57;
-    pub const POST_REP: u64 = 1 << 58;
-    pub const POST_RVEL: u64 = 1 << 59;
-    pub const POST_TWF: u64 = 1 << 60;
-    pub const POST_TWR: u64 = 1 << 61;
-    pub const POST_SYNC: u64 = 1 << 62;
-    pub const POST_RDBD: u64 = 1 << 63;
+    pub const POST_RMP: u64 = 1 << 48;
+    pub const POST_REP: u64 = 1 << 49;
+    pub const POST_RVEL: u64 = 1 << 50;
+    pub const POST_TWF: u64 = 1 << 51;
+    pub const POST_TWR: u64 = 1 << 52;
+    pub const POST_SYNC: u64 = 1 << 53;
+    pub const POST_RDBD: u64 = 1 << 54;
 }
 
 /// A `load_pos` on its way to the controller, and what the record goes back to
@@ -571,9 +560,8 @@ pub struct InternalFields {
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.
     pub put_posted: u64,
-    /// The posts a put's `special()` made with the value C's call copied:
-    /// `motor_end_trans_com`'s DMOV, one per transaction, drained by the
-    /// put after its marks.
+    /// The posts a put's `special()` made, in its order and with the value
+    /// C's call copied, drained by the put after its marks.
     pub put_post_values: VecDeque<DevicePost>,
     pub lspg: SpmgMode,
     /// C `pmr->sync` — latched SYNC request. Set by a nonzero SYNC put,

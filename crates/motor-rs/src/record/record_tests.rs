@@ -1,5 +1,7 @@
+use super::MONITOR_POSTS_NAMED;
 use crate::MotorRecord;
 use crate::flags::*;
+use epics_base_rs::server::record::EventMask;
 use epics_base_rs::server::record::FieldDeclaration;
 use epics_base_rs::server::record::LinkRead;
 use epics_base_rs::server::record::LinkType;
@@ -4682,18 +4684,17 @@ fn test_bdst_put_enforces_min_retry_deadband() {
 }
 
 #[test]
-fn test_mres_change_enforces_min_retry_deadband() {
-    // A runtime MRES change restores RDBD >= |MRES| (C does it at the
-    // next do_work pass, 1973; the Rust cascade enforces immediately).
-    // Runtime semantics — during load the put lands raw and init owns
-    // the reconcile.
+fn the_pass_after_an_mres_put_raises_the_retry_deadband() {
+    // C 1973, so RDBD is posted past the put's own posts.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.001;
     rec.init_record(0).unwrap();
     rec.init_record(1).unwrap();
     rec.retry.rdbd = 0.0005; // below |mres| after the change below
     rec.put_field("MRES", EpicsValue::Double(0.002)).unwrap();
-    assert!(rec.retry.rdbd >= 0.002, "RDBD must be raised to |MRES|");
+    assert_eq!(rec.retry.rdbd, 0.0005);
+    rec.do_process();
+    assert_eq!(rec.retry.rdbd, 0.002);
 }
 
 #[test]
@@ -8995,7 +8996,7 @@ const VELOCITY_FIELDS: [&str; 14] = [
     "JAR", "SBAK",
 ];
 
-fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u64) {
+fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u64, usize) {
     let v = r.vel();
     (
         [
@@ -9004,6 +9005,7 @@ fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u64) {
         ],
         v.accu,
         r.internal.put_posted,
+        r.internal.put_post_values.len(),
     )
 }
 
@@ -9148,6 +9150,229 @@ fn a_restored_speed_that_is_not_finite_is_refused() {
     }
 }
 
+/// What special() posts itself for `put` ("FIELD value"), in its order.
+fn special_posts(rec: &mut MotorRecord, field: &str, v: f64) -> Vec<(&'static str, f64)> {
+    rec.put_field(field, EpicsValue::Double(v)).unwrap();
+    assert!(rec.take_cycle_posted_fields().is_empty(), "{field} {v}");
+    std::mem::take(&mut rec.internal.put_post_values)
+        .into_iter()
+        .map(|post| {
+            assert_eq!(post.mask, EventMask::VALUE | EventMask::LOG, "{field} {v}");
+            (post.field, post.value.to_f64().unwrap())
+        })
+        .collect()
+}
+
+/// The posts a camonitor on the motorSim record shows ahead of the put
+/// field's own, each table one run of puts.
+#[test]
+fn a_speed_or_resolution_put_posts_what_it_derives_as_the_oracle_does() {
+    type Puts = &'static [(&'static str, &'static str)];
+    let runs: [(i16, f64, Puts); 3] = [
+        (
+            0,
+            0.01,
+            &[
+                ("VELO 6", "ACCS 10, S 3"),
+                ("VELO 6", ""),
+                ("S 2", "VELO 4, ACCS 6"),
+                ("ACCL 1", "ACCS 3"),
+                ("ACCS 10", "ACCL 0.3"),
+                ("VBAS 2", "SBAS 1, ACCS 6.66667"),
+                ("SBAS 0.5", "VBAS 1, ACCS 10"),
+                ("VMAX 8", "SMAX 4"),
+                ("SMAX 5", "VMAX 10"),
+                ("BVEL 5", "SBAK 2.5"),
+                ("SBAK 1", "BVEL 2"),
+                ("JVEL 7", ""),
+                ("HVEL 2", ""),
+                ("BACC 0.2", ""),
+                ("JAR 5", ""),
+                ("VELO 20", "VELO 10, ACCS 30, S 5"),
+                ("S 0.1", "S 0.5, VELO 1, ACCS 3.33333"),
+                ("ACCL 0", "ACCL 0.1, ACCS 10"),
+                ("ACCS -2", "ACCS 10"),
+                ("BVEL 20", "BVEL 10, SBAK 5"),
+                ("SBAK 0.1", "SBAK 0.5, BVEL 1"),
+                ("JVEL 20", "JVEL 10"),
+                ("HVEL 0.1", "HVEL 1"),
+                ("BACC 0", "BACC 0.1"),
+                ("JAR 0", ""),
+                (
+                    "VBAS 7",
+                    "SBAS 3.5, VELO 7, S 3.5, BVEL 7, SBAK 3.5, HVEL 7",
+                ),
+                (
+                    "VBAS 12",
+                    "SBAS 6, ACCS 70, VMAX 12, SMAX 6, VELO 12, S 6, BVEL 12, SBAK 6, JVEL 12, HVEL 12",
+                ),
+                ("VBAS -1", "VBAS 0, SBAS 0, ACCS 120"),
+                ("SBAS 3.5", "VBAS 7, ACCS 50"),
+                (
+                    "SBAS 7",
+                    "VBAS 14, ACCS 120, VMAX 14, SMAX 7, VELO 14, S 7, BVEL 14, SBAK 7, JVEL 14, HVEL 14",
+                ),
+                ("SBAS -1", "SBAS 0, VBAS 0, ACCS 140"),
+                (
+                    "VMAX 3",
+                    "SMAX 1.5, VELO 3, S 1.5, BVEL 3, SBAK 1.5, JVEL 3, HVEL 3",
+                ),
+                ("VMAX -1", "VMAX 0, SMAX 0"),
+                (
+                    "SMAX 1",
+                    "VMAX 2, VELO 2, S 1, BVEL 2, SBAK 1, JVEL 2, HVEL 2",
+                ),
+                ("SMAX -1", "SMAX 0, VMAX 0"),
+            ],
+        ),
+        (
+            1,
+            0.01,
+            &[
+                ("VELO 6", "ACCL 0.625, S 3"),
+                ("S 2", "VELO 4, ACCL 0.375"),
+                ("VBAS 2", "SBAS 1, ACCL 0.25"),
+                ("SBAS 0.5", "VBAS 1, ACCL 0.375"),
+                ("ACCL 1", "ACCS 3"),
+                ("ACCS 10", "ACCL 0.3"),
+                ("VELO 20", "VELO 10, ACCL 0.9, S 5"),
+                (
+                    "VBAS 12",
+                    "SBAS 6, ACCL 1, VMAX 12, SMAX 6, VELO 12, S 6, BVEL 12, SBAK 6, JVEL 12, HVEL 12",
+                ),
+            ],
+        ),
+        (
+            0,
+            -0.01,
+            &[
+                ("UREV 4", "BVEL 8, VMAX 20, DLLM -200, HLM 100, LLM -200"),
+                ("MRES 0.02", "HLM 100, LLM -200"),
+                (
+                    "MRES 0.03",
+                    "BVEL 12, VMAX 30, DLLM -300, DHLM 150, HLM 150, LLM -300",
+                ),
+                (
+                    "MRES -0.03",
+                    "DHLM 300, DLLM -150, HLM 300, LLM -150, HLM 300, LLM -150",
+                ),
+                (
+                    "MRES -0.02",
+                    "BVEL 8, VMAX 20, DHLM 200, DLLM -100, HLM 200, LLM -100, HLM 200, LLM -100",
+                ),
+                ("UREV 2", "BVEL 4, VMAX 10, DHLM 50, HLM 50, LLM -100"),
+                ("VMAX 8", "SMAX 4"),
+                (
+                    "VMAX 0.5",
+                    "SMAX 0.25, VELO 0.5, S 0.25, BVEL 0.5, SBAK 0.25, JVEL 0.5, HVEL 0.5",
+                ),
+            ],
+        ),
+    ];
+    for (accu, mres, puts) in runs {
+        let mut rec = loaded_speeds(
+            accu,
+            &[
+                ("MRES", mres),
+                ("VELO", 5.0),
+                ("VMAX", 10.0),
+                ("VBAS", 1.0),
+                ("ACCL", 0.5),
+                ("BVEL", 4.0),
+                ("JVEL", 6.0),
+                ("HVEL", 3.0),
+                ("DHLM", 100.0),
+                ("DLLM", -50.0),
+            ],
+        );
+        for high in [true, false] {
+            rec.set_dial_limit(high);
+        }
+        assert!(
+            rec.internal.put_post_values.is_empty(),
+            "init's speeds are not posted by the first put"
+        );
+        let _ = rec.take_cycle_posted_fields();
+        for &(put, oracle) in puts {
+            let (field, v) = put.split_once(' ').unwrap();
+            let posts = special_posts(&mut rec, field, v.parse().unwrap());
+            let oracle: Vec<(&str, f64)> = oracle
+                .split(", ")
+                .filter_map(|post| post.split_once(' '))
+                .map(|(field, v)| (field, v.parse().unwrap()))
+                .collect();
+            let same = |a: &(&str, f64), b: &(&str, f64)| {
+                a.0 == b.0 && (a.1 - b.1).abs() <= 1e-5 * b.1.abs()
+            };
+            assert!(
+                posts.len() == oracle.len() && posts.iter().zip(&oracle).all(|(a, b)| same(a, b)),
+                "ACCU {accu} MRES {mres}: {put} posts {posts:?}, C {oracle:?}"
+            );
+        }
+    }
+}
+
+/// Whatever is put, a speed, limit or resolution that changed is posted by
+/// the put or marked for its pass, and nothing else is.
+#[test]
+fn every_field_a_speed_or_resolution_put_changes_is_posted_or_marked() {
+    const LIMITS: [&str; 6] = ["MRES", "UREV", "HLM", "LLM", "DHLM", "DLLM"];
+    let watched = || VELOCITY_FIELDS.into_iter().chain(LIMITS);
+    let values = [-2.0, -0.5, 0.0, 0.1, 0.5, 1.0, 2.0, 3.5, 7.0, 12.0, 20.0];
+    let mut seed = 1u64;
+    let mut pick = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..200 {
+        let loads = [
+            ("MRES", [0.01, -0.01][pick(2)]),
+            ("VELO", 5.0),
+            ("VMAX", [0.0, 10.0][pick(2)]),
+            ("VBAS", [0.0, 1.0][pick(2)]),
+            ("DHLM", 100.0),
+            ("DLLM", -50.0),
+        ];
+        let mut rec = loaded_speeds(pick(2) as i16, &loads);
+        for high in [true, false] {
+            rec.set_dial_limit(high);
+        }
+        for _ in 0..20 {
+            let (field, mut v) = (watched().nth(pick(16)).unwrap(), values[pick(11)]);
+            if field == "MRES" {
+                v *= 0.01;
+            }
+            let before: Vec<f64> = watched().map(|f| speed(&rec, f)).collect();
+            (rec.internal.mmap, rec.internal.nmap) = (0, 0);
+            if rec.put_field(field, EpicsValue::Double(v)).is_err() {
+                assert!(rec.internal.put_post_values.is_empty(), "{field} {v}");
+                continue;
+            }
+            let posted = std::mem::take(&mut rec.internal.put_post_values);
+            let marks = u64::from(rec.internal.mmap) | u64::from(rec.internal.nmap) << 32;
+            let marked = |f: &str| {
+                let row = MONITOR_POSTS_NAMED.iter().position(|(name, _)| *name == f);
+                row.is_some_and(|bit| marks & 1 << bit != 0)
+            };
+            for (f, old) in watched().zip(before) {
+                let last = posted.iter().rfind(|post| post.field == f);
+                let now = speed(&rec, f);
+                let case = format!("{loads:?}: {field} {v}: {f} {old} -> {now}");
+                if let Some(post) = last {
+                    assert_eq!(post.value, EpicsValue::Double(now), "{case}");
+                }
+                if now != old {
+                    assert!(last.is_some() || marked(f) || f == field, "{case}");
+                } else if f != field && !["HLM", "LLM"].contains(&f) {
+                    assert!(last.is_none(), "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// C's JAR is VELO/ACCL, 0/0 here. Its first VELO put then makes ACCS
 /// infinite at ACCU=Accl, and motorSim runs to -2147483648 steps.
 #[test]
@@ -9238,7 +9463,6 @@ fn test_accs_roundtrip_via_pv() {
 fn test_monitor_deadband_value_is_rbv_not_val() {
     // C monitor() (motorRecord.cc:3476-3506) deadbands the readback (RBV)
     // against MDEL/ADEL, not the VAL setpoint.
-    use epics_base_rs::server::record::EventMask;
     let mut rec = MotorRecord::new();
     rec.disp.mdel = 1.0;
     rec.pos.rbv = 42.0;

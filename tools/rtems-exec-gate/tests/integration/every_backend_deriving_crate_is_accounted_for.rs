@@ -327,6 +327,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_builder_reads_the_environment_at_build.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_c_repeater_finds_a_live_client_alive.rs",
     ),
     (

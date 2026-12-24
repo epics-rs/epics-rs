@@ -6,6 +6,7 @@
 mod a_driver_callback_takes_no_record_lock;
 mod a_failed_array_write_raises_read_alarm;
 mod a_plain_put_sees_a_failed_asyn_write_only_on_a_sync_port;
+mod a_put_beside_its_port;
 mod a_readback_past_the_table_raises_write_invalid;
 mod a_readback_shows_its_own_update_time;
 #[cfg(feature = "epics")]
@@ -44,6 +45,7 @@ mod blocking_write_completes_on_the_callback_band;
 mod boot_flush_fires_no_array;
 mod boot_flush_is_its_owner_gates_job;
 mod boot_sweep_runs_behind_the_queue;
+mod callbacks_beside_a_hold;
 mod cp_first_event_waits_for_the_ports_sweep;
 mod declared_variant_float_unsigned;
 mod devasyn_scan_move_reregisters;

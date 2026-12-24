@@ -47,7 +47,7 @@ pub struct IocBuilder {
     /// load.
     database: Option<Arc<PvDatabase>>,
     /// [`Self::server_args`].
-    server_args: ServerInitArgs,
+    server_args: Option<ServerInitArgs>,
     /// [`Self::build_mode`].
     build_mode: crate::server::ioc_app::BuildMode,
     /// [`Self::as_set_filename`], for the database's cell.
@@ -125,11 +125,7 @@ impl IocBuilder {
             registrations: Registrations::default(),
             autosave_config: None,
             database: None,
-            // The SERVER-side port, as `IocApplication::new` resolves it.
-            server_args: ServerInitArgs {
-                port: crate::runtime::net::cas_server_port(),
-                tcp_port: None,
-            },
+            server_args: None,
             build_mode: crate::server::ioc_app::BuildMode::Servers,
             as_filename: None,
             as_substitutions: None,
@@ -147,10 +143,10 @@ impl IocBuilder {
     /// The ports [`Self::build_ioc`] hands each listed server's
     /// [`DbServer::init`](super::db_server::DbServer::init) at C's
     /// `dbInitServers()` (`iocInit.c:222`); [`BareIoc::servers`] hands back
-    /// what each returned. Defaults to the CA server port, as
-    /// `IocApplication`'s.
+    /// what each returned. Defaults to the CA server port the environment
+    /// names at that point, as `IocApplication`'s.
     pub fn server_args(mut self, args: ServerInitArgs) -> Self {
-        self.server_args = args;
+        self.server_args = Some(args);
         self
     }
 
@@ -438,6 +434,7 @@ impl IocBuilder {
         if !crate::server::ioc_app::build_as_init(&db, &out, &err) {
             return Err(crate::server::ioc_app::as_init_failed());
         }
+        let server_args = server_args.unwrap_or_else(|| ServerInitArgs::at_init(None, None));
         let servers = build.finish(&db, held, Some(server_args)).await?;
         Ok(BareIoc {
             db,
@@ -1398,7 +1395,7 @@ record(ai, "AI:DYN") {
         let rec = db.get_record("AI:DYN").unwrap();
         let inst = rec.read();
         assert!(
-            inst.device.is_some(),
+            inst.device.here().is_some(),
             "dynamic factory must attach when static factories miss"
         );
     }
@@ -1484,7 +1481,7 @@ record(ai, "REC:B") { field(DTYP, "DTB") }
         for name in ["REC:A", "REC:B"] {
             let rec = db.get_record(name).unwrap();
             assert!(
-                rec.read().device.is_some(),
+                rec.read().device.here().is_some(),
                 "factory chaining failed for {name}"
             );
         }

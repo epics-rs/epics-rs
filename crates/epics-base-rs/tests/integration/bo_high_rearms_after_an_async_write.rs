@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::{DeviceDoneSource, PvDatabase};
-use epics_base_rs::server::device_support::{DeviceSupport, WriteStart};
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport, WriteStart};
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::bo::BoRecord;
 use epics_base_rs::server::records::busy::BusyRecord;
@@ -67,7 +67,7 @@ async fn on_port(
             .unwrap();
         inst.common.udf = 0;
         inst.common.dtyp = "Port".into();
-        inst.device = Some(Box::new(Port {
+        inst.device = DeviceSlot::Here(Box::new(Port {
             writes: Arc::clone(&writes),
             delay,
         }));

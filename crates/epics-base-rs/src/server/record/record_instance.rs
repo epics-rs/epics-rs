@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::error::{CaError, CaResult};
 use crate::runtime::sync::oneshot;
 use crate::server::database::LinkBacking;
+use crate::server::device_support::DeviceSlot;
 use crate::server::event_queue::{EventReader, EventUser, PostBurst};
 use crate::server::pv::{SubscribeRefused, Subscriber};
 use crate::server::recgbl::EventMask;
@@ -1623,6 +1624,9 @@ mod link_cache {
     /// prepared.
     pub(crate) struct PreparedDevice {
         pub(super) dtyp: crate::server::device_support::DtypName,
+        /// The bound device was out, so `dset` answers for none: the put is
+        /// refused while it is, and prepared again after.
+        pub(super) device_lent: bool,
         pub(super) dset: NewDset,
         /// The object the swap took off the record, dropped with the prepared
         /// link once the hold is down.
@@ -1720,23 +1724,31 @@ mod link_cache {
                 return;
             }
             let at = super::PutAddr::resolve_in(rec, self.field);
-            let (record_type, dtyp, bound_here, no_mod) = {
+            let (record_type, dtyp, device_lent, bound_here, no_mod) = {
                 let inst = rec.read();
                 if !inst.has_device_list() {
                     return;
                 }
                 let dtyp = inst.common.dtyp.shared_name();
-                let bound_here = inst.device.as_ref().is_some_and(|d| {
+                let device_lent = inst.device.lent().is_some();
+                let bound_here = inst.device.here().is_some_and(|d| {
                     d.dtyp() == super::super::served_choice(inst.record.record_type(), &dtyp)
                 });
                 let no_mod = inst.is_no_mod_at(self.field, &at);
-                (inst.record.record_type(), dtyp, bound_here, no_mod)
+                (
+                    inst.record.record_type(),
+                    dtyp,
+                    device_lent,
+                    bound_here,
+                    no_mod,
+                )
             };
             let mut dpvt = crate::server::device_support::Dpvt::Null;
             let row = super::super::dev_sup_of(record_type, &dtyp);
-            let dset = if no_mod {
+            let dset = if no_mod || device_lent {
                 // `dbPutSpecial(paddr, 0)` refuses it under the hold
-                // (`dbAccess.c:1176`), before `add_record` is reached.
+                // (`dbAccess.c:1176`), before `add_record` is reached; so is
+                // a put to a record whose device is out.
                 NewDset::Keep
             } else if row.is_some_and(|row| !row.has_dsxt()) {
                 // Refused under the hold before `add_record` is reached
@@ -1786,6 +1798,7 @@ mod link_cache {
             };
             self.device = Some(PreparedDevice {
                 dtyp,
+                device_lent,
                 dset,
                 retired: None,
                 dpvt,
@@ -1797,12 +1810,14 @@ mod link_cache {
             });
         }
 
-        /// The DTYP moved since [`Self::ask_add_record`] read it, so the
-        /// prepared dset is for another device.
-        pub(crate) fn device_dtyp_moved(&self, inst: &super::RecordInstance) -> bool {
-            self.device
-                .as_ref()
-                .is_some_and(|d| *d.dtyp != *inst.common.dtyp.as_str())
+        /// The DTYP moved since [`Self::ask_add_record`] read it, or the
+        /// device it found out is back, so the prepared dset is for another
+        /// device.
+        pub(crate) fn device_moved(&self, inst: &super::RecordInstance) -> bool {
+            self.device.as_ref().is_some_and(|d| {
+                *d.dtyp != *inst.common.dtyp.as_str()
+                    || (d.device_lent && inst.device.lent().is_none())
+            })
         }
     }
 
@@ -3635,6 +3650,11 @@ impl<'a> PactHold<'a> {
     pub(crate) fn hand_on(&mut self) -> bool {
         std::mem::replace(&mut self.was, true)
     }
+
+    /// Whether this hold is inside another.
+    pub(crate) fn nested(&self) -> bool {
+        self.was
+    }
 }
 
 impl Drop for PactHold<'_> {
@@ -4404,7 +4424,7 @@ impl RecordCell {
     pub(crate) fn land_callback(&self) {
         let mut guard = self.write();
         let instance = &mut *guard;
-        if let Some(dev) = instance.device.as_mut()
+        if let Some(dev) = instance.device.here_mut()
             && let Some(post) = dev.land_callback(&mut *instance.record, &mut instance.common)
         {
             instance.post_device_values(vec![post]);
@@ -5458,7 +5478,7 @@ pub struct RecordInstance {
     /// seq's DOL row.
     link_rows: (Option<LinkRow>, Option<LinkRow>),
     // Device support
-    pub device: Option<Box<dyn super::super::device_support::DeviceSupport>>,
+    pub device: DeviceSlot,
     /// The record's device-write completion.
     pub(crate) device_done: crate::server::database::DeviceDone,
     /// The lock-free copy of `PRIO`: [`Self::set_prio`] is the one store of
@@ -8170,7 +8190,7 @@ impl RecordInstance {
             // What the stamp does not own: the device slot is set by init,
             // and a continuation re-enters with PACT held.
             CyclePlan::ConstSoftIn | CyclePlan::DbSoftIn | CyclePlan::OwnedSoftIn
-                if is_continuation || self.device.is_some() =>
+                if is_continuation || !self.device.is_empty() =>
             {
                 CyclePlan::General
             }
@@ -8205,9 +8225,9 @@ impl RecordInstance {
             && self.siml_has_const_lset();
         let facts = CycleFacts {
             not_simulating,
-            device_posts: self.device.as_ref().is_some_and(|d| d.posts_from_device()),
-            device_held: self.device.as_ref().is_some_and(|d| d.lends_held()),
-            device_reads_own: self.device.as_ref().is_some_and(|d| d.reads_own()),
+            device_posts: self.device.here().is_some_and(|d| d.posts_from_device()),
+            device_held: self.device.here().is_some_and(|d| d.lends_held()),
+            device_reads_own: self.device.here().is_some_and(|d| d.reads_own()),
         };
         let plain = plan.is_plain_input()
             && not_simulating
@@ -8252,7 +8272,12 @@ impl RecordInstance {
         } else {
             CyclePlan::General
         };
-        self.cycle_plan = (self.plan_rev, arm, facts);
+        // The facts of a lent device are not known: the next pass asks again.
+        let rev = match self.device.lent() {
+            Some(_) => self.plan_rev.wrapping_sub(1),
+            None => self.plan_rev,
+        };
+        self.cycle_plan = (rev, arm, facts);
     }
 
     /// Whether the soft dset's `read_xxx` reaches INP this cycle: not for a
@@ -8920,7 +8945,7 @@ impl RecordInstance {
             dol_mode,
             selm,
             link_rows,
-            device: None,
+            device: DeviceSlot::Empty,
             dpvt: Default::default(),
             subroutine: None,
             dset_init: crate::server::device_support::DsetInit::Ok,
@@ -9051,7 +9076,7 @@ impl RecordInstance {
     /// * anything else needs a device the resolver produced. `None` after the
     ///   creation sink has run its bind is C's `pdevSup == NULL`.
     pub(crate) fn init_record_reaches_body(&self) -> bool {
-        self.device.is_some()
+        !self.device.is_empty()
             || self.common.dtyp.is_soft()
             || crate::server::recgbl::dev_sup_refusal(self.record.record_type()).is_none()
     }
@@ -9612,7 +9637,7 @@ impl RecordInstance {
     /// that did not.
     pub fn leave_pact(&mut self) -> PactExit {
         self.pact.release();
-        if let Some(dev) = self.device.as_mut() {
+        if let Some(dev) = self.device.here_mut() {
             dev.pact_released();
         }
         PactExit::new(self.notify_restart_pending())
@@ -10085,18 +10110,30 @@ impl RecordInstance {
         // reaches the device; a periodic or event list is not left here, and
         // PACT plus the scan stop that follows end its scans.
         if self.common.scan == ScanType::IoIntr
-            && let Some(dev) = self.device.as_mut()
+            && let Some(dev) = self.device.here_mut()
         {
             dev.get_ioint_info(&mut *self.record, &mut self.common, IoIntrCmd::Delete);
             let posts = dev.take_device_posts();
             self.post_device_values(posts);
             self.record.set_io_intr_scan(false);
         }
-        if let Some(dev) = self.device.as_mut() {
+        // One that is out is in a call further up this stack, which goes on
+        // with it.
+        if let Some(dev) = self.device.here_mut() {
             let _ = dev.del_record();
         }
         drop(self.del_record());
         true
+    }
+
+    /// Where the bound device object lives, for `dbpr`; the slot stands in
+    /// for one that is lent.
+    pub(crate) fn device_address(&self) -> Option<usize> {
+        match &self.device {
+            DeviceSlot::Empty => None,
+            DeviceSlot::Here(dev) => Some(std::ptr::from_ref(&**dev).cast::<u8>() as usize),
+            DeviceSlot::Lent(_) => Some(std::ptr::from_ref(&self.device).cast::<u8>() as usize),
+        }
     }
 
     /// C's `PN_LINK`: a SoftCallback `add_record` that allocated its devPvt
@@ -10640,7 +10677,7 @@ impl RecordInstance {
         let was_io_intr = old_scan == ScanType::IoIntr;
         let is_io_intr = new_scan == ScanType::IoIntr;
         if listed && was_io_intr && !is_io_intr {
-            if let Some(dev) = self.device.as_mut() {
+            if let Some(dev) = self.device.here_mut() {
                 dev.get_ioint_info(&mut *self.record, &mut self.common, IoIntrCmd::Delete);
                 let posts = dev.take_device_posts();
                 self.post_device_values(posts);
@@ -10720,6 +10757,7 @@ impl RecordInstance {
         use crate::server::device_support::IoIntrCmd;
         const NO_DSET: &str = "scanAdd: I/O Intr not valid (no DSET) ";
         const NO_HOOK: &str = "scanAdd: I/O Intr not valid (no get_ioint_info)";
+        const LENT: &str = "scanAdd: I/O Intr not valid (device support is in its own call)";
         let row = super::dev_sup_of(self.record.record_type(), self.common.dtyp.as_str());
         if row.is_some_and(|row| !row.has_get_ioint_info()) {
             return ScanAdd::Done(Err(Some(NO_HOOK)));
@@ -10728,8 +10766,10 @@ impl RecordInstance {
         // says nothing about C's `precord->dset`; its devSup row does. A row
         // with the hook but no object to answer it is `:290-293`'s NULL list,
         // unless the record keeps the list the hook returns.
-        let Some(dev) = self.device.as_mut() else {
+        let lent = self.device.lent().is_some();
+        let Some(dev) = self.device.here_mut() else {
             return ScanAdd::Done(match row {
+                _ if lent => Err(Some(LENT)),
                 None => Err(Some(NO_DSET)),
                 Some(_) if self.record.owns_io_intr_list() => Ok(()),
                 Some(_) => Err(Some(NO_LIST)),
@@ -10766,7 +10806,7 @@ impl RecordInstance {
         let pumped = |p: &Option<crate::server::ioc_app::IoIntrPump>| {
             p.as_ref().is_some_and(|p| !p.is_finished())
         };
-        let Some(dev) = self.device.as_mut() else {
+        let Some(dev) = self.device.here_mut() else {
             return pumped(&self.cold.io_intr_pump);
         };
         let Some(rx) = dev.io_intr_receiver() else {
@@ -10795,12 +10835,12 @@ impl RecordInstance {
     /// driver callback asks no `scanAdd`, so that pump is not `scanAdd`'s to
     /// refuse; any other device's follows from the join. Whether it runs.
     pub(crate) fn wire_bound_device(&mut self) -> bool {
-        if let (Some(dev), Some(db)) = (self.device.as_mut(), self.cold.db.upgrade()) {
+        if let (Some(dev), Some(db)) = (self.device.here_mut(), self.cold.db.upgrade()) {
             dev.bind_interrupt_gate(db.scan_control().interrupt_gate());
             dev.bind_dev_sup_gate(db.scan_control().dev_sup_gate());
         }
         self.device
-            .as_ref()
+            .here()
             .is_some_and(|d| d.io_intr_scan_independent())
             && self.wire_io_intr_pump()
     }
@@ -10851,6 +10891,34 @@ impl RecordInstance {
         }
         if let Some(simm) = self.record.simm_value() {
             self.common.oldsimm = simm;
+        }
+    }
+
+    /// Refuse a put to `field` that would move SCAN to `scan` across I/O Intr
+    /// while the device is out in a call and cannot be asked `get_ioint_info`.
+    fn gate_scan_move(&self, field: &str, scan: ScanType) -> CaResult<()> {
+        match self.device.lent() {
+            Some(to)
+                if self.scan_lists_built()
+                    && (self.common.scan == ScanType::IoIntr) != (scan == ScanType::IoIntr) =>
+            {
+                Err(CaError::SpecialRefused {
+                    field: field.into(),
+                    status: to.refusal(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::gate_scan_move`] of the swap [`Self::rec_gbl_check_simm`] may
+    /// make once SIMM has its new value.
+    pub(crate) fn gate_simm_put(&self) -> CaResult<()> {
+        match self.common.sscn.scan() {
+            Some(scan) if self.record.uses_recgbl_simm_helpers() => {
+                self.gate_scan_move("SIMM", scan)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -11081,7 +11149,7 @@ impl RecordInstance {
                     Err(e)
                 }
                 NewDset::Absent => {
-                    prepared.retired = self.device.take();
+                    prepared.retired = self.device.remove();
                     Ok(passed)
                 }
                 NewDset::Bound(mut dev) => {
@@ -11090,7 +11158,8 @@ impl RecordInstance {
                     crate::server::device_support::hand_device_its_record(self, &mut *dev);
                     match dev.add_record(&mut *self.record) {
                         Ok(()) => {
-                            prepared.retired = self.device.replace(dev);
+                            prepared.retired = self.device.remove();
+                            self.device = DeviceSlot::Here(dev);
                             Ok(passed)
                         }
                         Err(refusal) => {
@@ -11148,7 +11217,7 @@ impl RecordInstance {
     ///
     /// It is also where a put whose DTYP moved after its dset was prepared
     /// is refused, before anything moves: the put entry has already rebuilt
-    /// once ([`PreparedCommonLink::device_dtyp_moved`]). Past both, the bound
+    /// once ([`PreparedCommonLink::device_moved`]). Past both, the bound
     /// object's `del_record` may still keep the link
     /// ([`crate::server::device_support::DeviceSupport::del_record`]); C's `restoreScan` then leaves the
     /// record as it found it.
@@ -11158,7 +11227,7 @@ impl RecordInstance {
     /// (`dbAccess.c:1155-1158`); every exit of the put then reaches
     /// [`Self::finish_link_scan`].
     pub(crate) fn gate_device_link_put(&mut self, link: &mut PreparedCommonLink) -> CaResult<()> {
-        if link.device_dtyp_moved(self) {
+        if link.device_moved(self) {
             return Err(CaError::NoSupport);
         }
         // The new DTYP's dset and the bound one must both have a `dsxt`
@@ -11169,8 +11238,15 @@ impl RecordInstance {
         {
             return Err(CaError::NoSupport);
         }
+        // Bound now, the new device would be lost to the lent one's return.
+        if let Some(to) = self.device.lent() {
+            return Err(CaError::SpecialRefused {
+                field: link.field().to_string(),
+                status: to.refusal(),
+            });
+        }
         let Some(prepared) = link.device.as_mut() else {
-            return match self.device.as_mut() {
+            return match self.device.here_mut() {
                 Some(dev) => dev.del_record().map_err(CaError::BadLink),
                 None => Ok(()),
             };
@@ -11180,7 +11256,10 @@ impl RecordInstance {
             let _ = self.set_scan(ScanType::Passive);
             prepared.left_io_intr = true;
         }
-        let deleted = self.device.as_mut().map_or(Ok(()), |dev| dev.del_record());
+        let deleted = self
+            .device
+            .here_mut()
+            .map_or(Ok(()), |dev| dev.del_record());
         if let Err(refusal) = deleted {
             // `goto restoreScan`: the old dset goes back on the list.
             self.finish_link_scan(prepared, true);
@@ -11261,7 +11340,7 @@ impl RecordInstance {
         add_record_ran: bool,
     ) {
         if add_record_ran {
-            prepared.retired = self.device.take();
+            prepared.retired = self.device.remove();
         }
         self.common.dtyp.detach();
         self.enter_pact();
@@ -11526,6 +11605,7 @@ impl RecordInstance {
                     EpicsValue::Enum(v) => ScanType::from_u16(*v),
                     _ => return Ok(ScanMove::Done(CommonFieldPutResult::NoChange)),
                 };
+                self.gate_scan_move("SCAN", new_scan)?;
                 let moved = self.set_scan(new_scan);
                 if !matches!(moved, ScanMove::Done(CommonFieldPutResult::NoChange)) {
                     self.record.on_put(&name);
@@ -16736,7 +16816,7 @@ mod lent_metadata_tests {
             .await
             .unwrap();
         assert!(hihi(&db, "SL").is_nan(), "HHSV 0 gates HIHI off");
-        db.get_record("SL").unwrap().write().device = Some(Box::new(Dev));
+        db.get_record("SL").unwrap().write().device = DeviceSlot::Here(Box::new(Dev));
         let ran = db.async_handle().with_held("SL", |held| {
             held.with_device(|record, _, _| mut_as::<SelRecord>(record).hhsv = 2)
         });
@@ -16744,7 +16824,7 @@ mod lent_metadata_tests {
         assert_eq!(hihi(&db, "SL"), 90.0);
         // An ao's PREC is a slot.
         let db = db_with("AO", Box::new(AoRecord::new(0.0))).await;
-        db.get_record("AO").unwrap().write().device = Some(Box::new(Dev));
+        db.get_record("AO").unwrap().write().device = DeviceSlot::Here(Box::new(Dev));
         db.async_handle().with_held("AO", |held| {
             held.with_device(|record, _, _| mut_as::<AoRecord>(record).prec = 4)
         });

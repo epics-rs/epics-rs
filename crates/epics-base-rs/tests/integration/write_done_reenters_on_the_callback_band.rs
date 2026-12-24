@@ -11,7 +11,7 @@ use std::time::Duration;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::task::CallbackPriority;
 use epics_base_rs::server::database::{DeviceDone, DeviceDoneSource, PvDatabase};
-use epics_base_rs::server::device_support::{DeviceSupport, WriteStart};
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport, WriteStart};
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::ao::AoRecord;
 use epics_base_rs::types::EpicsValue;
@@ -75,14 +75,14 @@ async fn completes_on(prio: i16) -> Vec<String> {
         inst.set_prio(prio);
         inst.common.udf = 0;
         inst.common.dtyp = "Submits".into();
-        inst.device = Some(Box::new(Submits(Arc::clone(&pending))));
+        inst.device = DeviceSlot::Here(Box::new(Submits(Arc::clone(&pending))));
     }
     {
         let rec = db.get_record("SINK").unwrap();
         let mut inst = rec.write();
         inst.common.udf = 0;
         inst.common.dtyp = "Sink".into();
-        inst.device = Some(Box::new(Sink(Arc::clone(&passes))));
+        inst.device = DeviceSlot::Here(Box::new(Sink(Arc::clone(&passes))));
     }
 
     db.put_record_field_from_ca_no_notify("AO", "VAL", EpicsValue::Double(1.0))
@@ -150,7 +150,7 @@ async fn a_completion_after_the_scan_stopped_processes_nothing() {
         let mut inst = rec.write();
         inst.common.udf = 0;
         inst.common.dtyp = "Submits".into();
-        inst.device = Some(Box::new(Submits(Arc::clone(&pending))));
+        inst.device = DeviceSlot::Here(Box::new(Submits(Arc::clone(&pending))));
     }
     db.put_record_field_from_ca_no_notify("AO", "VAL", EpicsValue::Double(1.0))
         .await

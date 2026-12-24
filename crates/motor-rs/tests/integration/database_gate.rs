@@ -308,7 +308,7 @@ async fn retry_dispatched_on_callback_pass_reaches_the_driver() {
     if let Some(arc) = db.get_record("M1") {
         let mut inst = arc.write();
         inst.common.dtyp = "simMotor".into();
-        inst.device = Some(Box::new(dev));
+        inst.device = epics_base_rs::server::device_support::DeviceSlot::Here(Box::new(dev));
     }
 
     // init_record took the cached status (seq 1); the startup pass reads
@@ -491,7 +491,7 @@ async fn a_put_before_the_first_pulse_moves_at_once() {
     if let Some(arc) = db.get_record("M1") {
         let mut inst = arc.write();
         inst.common.dtyp = "simMotor".into();
-        inst.device = Some(Box::new(dev));
+        inst.device = epics_base_rs::server::device_support::DeviceSlot::Here(Box::new(dev));
     }
 
     db.put_record_field_from_ca_no_notify("M1", "VAL", EpicsValue::Double(1.0))

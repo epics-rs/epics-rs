@@ -231,6 +231,10 @@ impl DbStatus {
     pub const BAD_DBRTYPE: Self = Self::of((511 << 16) | 3);
     /// `S_db_noMod`: `dbPut` refusing a no-modify field.
     pub const NO_MOD: Self = Self::of((511 << 16) | 5);
+    /// `S_db_Blocked`: a record whose device is inside its own dset call.
+    pub const BLOCKED: Self = Self::of((511 << 16) | 39);
+    /// `S_db_notInit`: a record whose device support is in its init.
+    pub const NOT_INIT: Self = Self::of((511 << 16) | 67);
     /// `S_dev_missingSup`: a `process()` whose dset routine is absent.
     pub const MISSING_SUP: Self = Self::of((514 << 16) | 5);
     /// pcas `S_casApp_canceledAsyncIO` (`casdef.h:95`), which no `errSymTbl`

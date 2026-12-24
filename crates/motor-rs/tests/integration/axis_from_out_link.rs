@@ -798,6 +798,27 @@ record(motor, "H:m") { field(DTYP, "asynMotor") field(OUT, "@asyn(HOLE,1)") fiel
     assert_eq!(field(&db, "H:m.DRBV"), EpicsValue::Double(0.0));
 }
 
+/// asynPortDriver.cpp:1901-1907: a negative address names no device, which
+/// a controller port's `getAddress` turns into axis 0.
+#[tokio::test]
+async fn an_asyn_record_at_a_negative_address_reaches_axis_0() {
+    register_controller_port(&open_owner(), "NEGATIVE", 2, ()).unwrap();
+    axis(asyn("NEGATIVE", 0), 400.0);
+    axis(asyn("NEGATIVE", 1), 700.0);
+    let db = boot(
+        r##"
+record(motor, "N:none") { field(DTYP, "asynMotor") field(OUT, "@asyn(NEGATIVE,-1)") }
+record(motor, "N:below") { field(DTYP, "asynMotor") field(OUT, "@asyn(NEGATIVE,-3)") }
+record(motor, "N:one") { field(DTYP, "asynMotor") field(OUT, "@asyn(NEGATIVE,1)") }
+"##,
+    )
+    .await;
+    assert_eq!(field(&db, "N:none.RMP"), EpicsValue::Long(400));
+    assert_eq!(field(&db, "N:below.RMP"), EpicsValue::Long(400));
+    assert_eq!(field(&db, "N:one.RMP"), EpicsValue::Long(700));
+    assert_eq!(field(&db, "N:none.PACT"), EpicsValue::Char(0));
+}
+
 /// asynPortDriver.cpp:1908-1912 and devMotorAsyn.c:244-251: an address
 /// past `numAxes` fails `drvUserCreate`, so init_record takes `bad:`.
 #[tokio::test]

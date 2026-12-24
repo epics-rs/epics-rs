@@ -141,6 +141,7 @@ pub(crate) fn motor_get_field(rec: &MotorRecord, name: &str) -> Option<EpicsValu
         "RLNK" => Some(EpicsValue::String(rec.links.rlnk.clone())),
         "STOO" => Some(EpicsValue::String(rec.links.stoo.clone())),
         "DINP" => Some(EpicsValue::String(rec.links.dinp.clone())),
+        "LOCK" => Some(EpicsValue::Short(rec.links.lock)),
         "RINP" => Some(EpicsValue::String(rec.links.rinp.clone())),
         "INIT" => Some(EpicsValue::String(rec.links.init.clone())),
         "PREM" => Some(EpicsValue::String(rec.links.prem.clone())),
@@ -1205,6 +1206,7 @@ fn motor_store_field(rec: &mut MotorRecord, name: &str, value: EpicsValue) -> Ca
         "RLNK" => put_link_string(value, &mut rec.links.rlnk, name),
         "STOO" => put_link_string(value, &mut rec.links.stoo, name),
         "DINP" => put_link_string(value, &mut rec.links.dinp, name),
+        "LOCK" => as_i16(value, name).map(|v| rec.links.lock = v),
         "RINP" => put_link_string(value, &mut rec.links.rinp, name),
         // Read only by a model-1 device at init (motordevCom.cc:310).
         "INIT" => put_link_string(value, &mut rec.links.init, name),

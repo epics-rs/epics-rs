@@ -3,6 +3,9 @@
 //! it to `dbPutFieldLink` (`dbAccess.c:1261-1262`), which rewires the link,
 //! moves the lock sets and processes nothing, and a CP link it writes
 //! connects. `dbPut` refuses a link field (`dbAccess.c:1339-1346`).
+//!
+//! And one putting through a link of its own record, as motor's `devSoft.cc`
+//! does with `dbPutLink(&mr->stoo, ...)`.
 
 use crate::calink_ioc;
 
@@ -157,4 +160,86 @@ async fn a_held_db_put_field_rewires_a_link_and_db_put_refuses_it() {
         get(&db, "C") == "5"
     })
     .await;
+}
+
+/// Each [`Through`] put's status.
+static LINK_PUTS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+/// Puts 4 through its record's SIOL.
+struct Through;
+
+impl DeviceSupport for Through {
+    fn lends_held(&self) -> bool {
+        true
+    }
+    fn write_begin_held(
+        &mut self,
+        held: &HeldInstance<'_>,
+        _: &DeviceDoneSource<'_>,
+    ) -> CaResult<WriteStart> {
+        let put = held.put_link("SIOL", EpicsValue::Double(4.0));
+        LINK_PUTS.lock().unwrap().push(put.is_ok());
+        Ok(WriteStart::Completed)
+    }
+    fn read(&mut self, _: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
+        Ok(DeviceReadOutcome::computed(DeviceUdf::Untouched))
+    }
+    fn write(&mut self, _: &mut dyn Record) -> CaResult<()> {
+        unreachable!("write_begin completes")
+    }
+    fn dtyp(&self) -> &str {
+        "through"
+    }
+}
+
+static THROUGH: DevSup = DevSup {
+    name: "devThrough",
+    choice: "through",
+    link_type: DbLinkType::InstIo,
+    dset: Dset::new(5, &[2, 4], false),
+};
+
+const DB_THROUGH: &str = r#"
+record(ao, "SET") { field(DTYP, "through") field(OUT, "@x") field(SIOL, "T PP") }
+record(ao, "UNSET") { field(DTYP, "through") field(OUT, "@x") }
+record(ao, "REFUSED") { field(DTYP, "through") field(OUT, "@x") field(SIOL, "T.NAME") }
+record(ao, "T") { field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+"#;
+
+#[epics_macros_rs::epics_test]
+async fn a_held_dset_puts_through_a_link_of_its_own_record() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let ioc = IocBuilder::new()
+        .register_device_support("ao", &THROUGH, || Box::new(Through))
+        .db_string(DB_THROUGH, &HashMap::new())
+        .unwrap()
+        .build_ioc()
+        .await
+        .unwrap();
+    let db = ioc.database().clone();
+    assert!(ioc.run().await);
+    let mut ended = Vec::new();
+    for name in ["SET", "UNSET", "REFUSED"] {
+        db.put_record_field_from_ca_no_notify(name, "VAL", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let alarm = |field: &str| get(&db, &format!("{name}.{field}"));
+        let put = LINK_PUTS.lock().unwrap().pop();
+        ended.push((put, alarm("STAT"), alarm("SEVR")));
+    }
+    let end = |ok, stat: &str, sevr: &str| (Some(ok), stat.to_string(), sevr.to_string());
+    assert_eq!(
+        ended,
+        [
+            end(true, "0", "0"),
+            end(true, "0", "0"),
+            end(false, "14", "3"),
+        ],
+        "an unset link takes the value, a refused put raises LINK INVALID"
+    );
+    assert_eq!(get(&db, "T"), "4");
+    assert_eq!(get(&db, "N"), "1", "the PP target was processed, once");
 }

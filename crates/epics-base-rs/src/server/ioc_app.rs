@@ -711,12 +711,16 @@ pub type LinkSetInstaller = Box<
         + 'static,
 >;
 
+/// The context-free device support factories, by record type, then DTYP
+/// choice: a `device()` line serves its own record type only.
+pub(crate) type DeviceFactories = HashMap<String, HashMap<&'static str, DeviceSupportFactory>>;
+
 /// What the `register_*` calls of an [`IocApplication`] and of an
 /// [`IocBuilder`](crate::server::ioc_builder::IocBuilder) collect: the
 /// output of C's registrars, which have all run by the first
 /// `dbLoadRecords`.
 pub(crate) struct Registrations {
-    device_factories: HashMap<String, DeviceSupportFactory>,
+    device_factories: DeviceFactories,
     dynamic_device_factory: DynamicDeviceSupportFactory,
     record_factories: HashMap<String, super::RecordFactory>,
     subroutines: HashMap<String, Arc<Subroutine>>,
@@ -739,7 +743,7 @@ impl Default for Registrations {
             // (`Soft Timestamp`, `stdio`, `Db State`, `getenv`) needs the
             // record's INST_IO `INP`/`OUT`, which only the dynamic factory's
             // `DeviceSupportContext` carries.
-            device_factories: HashMap::new(),
+            device_factories: DeviceFactories::default(),
             // The base of the dynamic-factory chain, so a registered factory
             // is tried first and falls through to the builtins.
             dynamic_device_factory: Box::new(
@@ -754,8 +758,7 @@ impl Default for Registrations {
 }
 
 impl Registrations {
-    /// `factory` under `devsup.choice`, and `devsup` as a row of
-    /// `record_type`'s device menu.
+    /// `devsup` as a row of `record_type`'s device menu, served by `factory`.
     pub(crate) fn device_support<F>(
         &mut self,
         record_type: &str,
@@ -766,7 +769,9 @@ impl Registrations {
     {
         crate::server::record::register_device_object_row(record_type, devsup);
         self.device_factories
-            .insert(devsup.choice.to_string(), Box::new(factory));
+            .entry(record_type.to_string())
+            .or_default()
+            .insert(devsup.choice, Box::new(factory));
     }
 
     /// `factory` ahead of the dynamic factories registered before it, and
@@ -779,7 +784,7 @@ impl Registrations {
         F: Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync + 'static,
     {
         for (record_type, rows) in devices {
-            crate::server::record::register_device_menu(record_type, rows);
+            crate::server::record::register_device_object_menu(record_type, rows);
         }
         let existing = std::mem::replace(&mut self.dynamic_device_factory, Box::new(|_| None));
         self.dynamic_device_factory =
@@ -2689,8 +2694,8 @@ impl IocApplication {
         self
     }
 
-    /// Register a device support: its factory under `devsup.choice`, and
-    /// `devsup` as a row of `record_type`'s device menu.
+    /// Register a device support: `devsup` as a row of `record_type`'s device
+    /// menu, and the factory serving that record type's records on it.
     pub fn register_device_support<F>(
         mut self,
         record_type: &str,
@@ -2707,14 +2712,15 @@ impl IocApplication {
 
     /// Register a dynamic device support factory.
     ///
-    /// Called as a fallback when a record's DTYP doesn't match any
-    /// statically registered factory. The closure receives the DTYP name
+    /// Called as a fallback when no factory is statically registered for a
+    /// record's type and DTYP. The closure receives the DTYP name
     /// and returns `Some(device_support)` if it can handle that DTYP.
     ///
     /// Multiple calls are chained: new factory is tried first, then existing.
     ///
     /// `devices` are the `device()` lines the factory serves, added to the
-    /// device menus now: a `.db` may name only a menu choice.
+    /// device menus now: a `.db` may name only a menu choice. It serves them
+    /// whatever their choice is called, `"Soft Channel"` included.
     pub fn register_dynamic_device_support<F>(
         mut self,
         devices: &[(&str, &'static [crate::server::record::DevSup])],
@@ -3322,15 +3328,15 @@ impl IocApplication {
 pub type DeviceSupportResolver =
     Arc<dyn Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync>;
 
-/// Fold the two registration shapes a builder collects — the DTYP-keyed
-/// context-free factories and the single dynamic factory — into the one
-/// lookup [`PvDatabase`] holds. DTYP-keyed first, dynamic as the fallback:
+/// Fold the two registration shapes a builder collects — the
+/// [`DeviceFactories`] and the single dynamic factory — into the one
+/// lookup [`PvDatabase`] holds. The former first, dynamic as the fallback:
 /// the priority `attach_device_support` had. Both are asked for the choice
 /// that serves the record's DTYP, so the init bind and a device-link put
 /// pass the field as stored and an empty one finds row 0
 /// (`dbDTYPtoDevSup`, `dbAccess.c:1052-1054`).
 pub(crate) fn device_support_resolver(
-    factories: HashMap<String, DeviceSupportFactory>,
+    factories: DeviceFactories,
     dynamic_factory: Option<DynamicDeviceSupportFactory>,
 ) -> DeviceSupportResolver {
     Arc::new(move |ctx: &DeviceSupportContext| {
@@ -3338,7 +3344,10 @@ pub(crate) fn device_support_resolver(
             dtyp: crate::server::record::served_choice(ctx.record_type, ctx.dtyp),
             ..*ctx
         };
-        if let Some(factory) = factories.get(ctx.dtyp) {
+        if let Some(factory) = factories
+            .get(ctx.record_type)
+            .and_then(|of_type| of_type.get(ctx.dtyp))
+        {
             Some(factory())
         } else if let Some(dyn_factory) = dynamic_factory.as_ref() {
             dyn_factory(ctx)
@@ -5183,15 +5192,15 @@ mod tests {
 
         let seen = StdArc::new(StdMutex::new(HashMap::<String, String>::new()));
         let seen_factory = seen.clone();
-        let mut factories: HashMap<String, DeviceSupportFactory> = HashMap::new();
-        factories.insert(
-            "TestRecording".to_string(),
-            Box::new(move || {
-                Box::new(RecordingDev {
-                    seen: seen_factory.clone(),
-                })
-            }),
-        );
+        let factory: DeviceSupportFactory = Box::new(move || {
+            Box::new(RecordingDev {
+                seen: seen_factory.clone(),
+            })
+        });
+        let factories = DeviceFactories::from([(
+            "ai".to_string(),
+            HashMap::from([("TestRecording", factory)]),
+        )]);
 
         let db = Arc::new(PvDatabase::new());
         db.install_device_support_resolver(device_support_resolver(factories, None));

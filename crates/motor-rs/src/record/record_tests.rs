@@ -1759,8 +1759,7 @@ fn test_field_list_coverage() {
 ///
 /// What remains is the set `motorRecord.cc` never assigns at all:
 /// `HSV`/`LSV` (declared but read by nothing in `motorRecord.cc` — `alarm_sub`
-/// raises both limit alarms at `HLSV`, `:3379-3388`) and `LOCK` (soft-channel
-/// position lock, read at `devSoft.cc:237`).
+/// raises both limit alarms at `HLSV`, `:3379-3388`).
 ///
 /// Being on this list is not the same as being unreachable. A client asking
 /// this port for one of them gets an answer: `RecordInstance::resolve_field`
@@ -1773,7 +1772,7 @@ fn test_field_list_coverage() {
 /// `CARD` left this list when the OUT-link derivation landed
 /// (`motorRecord.cc:653-670`); `card_is_derived_from_the_out_link.rs` is what
 /// it turned into.
-const UNIMPLEMENTED: &[&str] = &["HSV", "LSV", "LOCK"];
+const UNIMPLEMENTED: &[&str] = &["HSV", "LSV"];
 
 #[test]
 fn test_dly_delays_finalization() {
@@ -14562,7 +14561,7 @@ fn review_probe_set_mode_in_position_settle_pass_loads_position() {
 fn an_out_of_range_menu_put_is_stored_raw_and_read_as_c_reads_it() {
     for field in [
         "DIR", "FOFF", "SET", "OMSL", "URIP", "CNEN", "NTM", "ACCU", "UEIP", "RMOD", "RSTM",
-        "SPMG", "HHSV", "LLSV",
+        "SPMG", "HHSV", "LLSV", "LOCK",
     ] {
         let mut rec = MotorRecord::new();
         rec.init_record(1).unwrap();

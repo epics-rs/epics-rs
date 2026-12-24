@@ -1,7 +1,6 @@
-//! The compiled `flexCombinedMotion.st` on the records it uses from
-//! `flexCombinedMotion.db`, with both axes on simulated motors and the cap
-//! sensor an `ao` the test sets while the coarse axis moves. One case per
-//! boundary of the state machine.
+//! The compiled `flexCombinedMotion.st` on `flexCombinedMotion.db`, with both
+//! axes on simulated motors and the cap sensor an `ao` the test sets while the
+//! coarse axis moves. One case per boundary of the state machine.
 //!
 //! Where the hand port these replace differed, the case holds C's
 //! behaviour: C leaves busy alone at start and never sets it (the
@@ -40,17 +39,6 @@ record(motor, "X:fm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)fm,0)"
 record(motor, "X:cm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)cm,0)") field(MRES, "0.001") field(VELO, "20") field(ACCL, "1") }
 record(ao, "X:cap:pos") { }
 "#;
-
-/// The template from its program records on: the combined soft motor ahead
-/// of them needs devMotorSoft, which motor-rs does not have, and the
-/// program does not use it.
-fn program_records() -> String {
-    let db = std::fs::read_to_string(FLEX_DB).unwrap();
-    let (_, records) = db
-        .split_once("### Records that are used by the sequence program")
-        .unwrap();
-    records.to_string()
-}
 
 fn sim_axes() -> String {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
@@ -96,6 +84,7 @@ async fn boot(presets: &[(&str, f64)]) -> Flex {
         ("HLM", "10"),
         ("LLM", "-10"),
         ("HOME", "0"),
+        ("DESC", "combined"),
         ("PORT", &port),
     ]
     .into_iter()
@@ -114,7 +103,7 @@ async fn boot(presets: &[(&str, f64)]) -> Flex {
         })
         .db_string(AXES, &macros)
         .unwrap()
-        .db_string(&program_records(), &macros)
+        .db_file(FLEX_DB, &macros)
         .unwrap()
         .build_served()
         .await

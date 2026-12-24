@@ -138,9 +138,14 @@ ss femto
                 DEBUG_PRINT(4,"resetting gain to 1e11");
             }
 
-            curgain = newidx;
-            gainidx = newidx;
-            PVPUT(gainidx,gainidx);
+            /* C defect: the echo of our own bit puts wrote the index back over
+               a gainidx request that idle had yet to take. */
+            if( newidx != curgain )
+            {
+                curgain = newidx;
+                gainidx = newidx;
+                PVPUT(gainidx,gainidx);
+            }
             PVPUT(gain,pow(10,powers[newidx]));
             sprintf(msg,"gainidx = %d",newidx);
             DEBUG_PRINT(2,msg);
@@ -327,11 +332,9 @@ ss femto
             curgain = req;
             PVPUT(gain,pow(10,powers[req]));
 
-            efClear(t0_mon);
-            efClear(t1_mon);
-            efClear(t2_mon);
-            efClear(tx_mon);
-            efClear(gainidx_mon);
+            /* C defect: clearing the monitors here dropped a request made, or a
+               bit changed from outside, while the bits were written.  idle
+               clears each one as it takes it. */
 
         } state idle
 
@@ -345,18 +348,19 @@ ss femto
             DEBUG_PRINT(1,msg);
         } state idle
 
+        /* C tested the bits first, and updateGain then wrote over the request. */
+        when( efTestAndClear(gainidx_mon) )
+        {
+            req = gainidx;
+            DEBUG_PRINT(2,"gain change");
+        } state changeGain
+
         when( efTestAndClear(tx_mon) || efTestAndClear(t2_mon) ||
               efTestAndClear(t1_mon) || efTestAndClear(t0_mon)
             )
         {
             DEBUG_PRINT(2,"bits changed, updating");
         } state updateGain
-
-        when( efTestAndClear(gainidx_mon) )
-        {
-            req = gainidx;
-            DEBUG_PRINT(2,"gain change");
-        } state changeGain
 
         when( delay(.1) ) {} state idle
     }

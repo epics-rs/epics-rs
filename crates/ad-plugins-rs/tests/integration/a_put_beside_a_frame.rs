@@ -1022,20 +1022,75 @@ fn posted_out_of_order<P: NDPluginProcess>(
     assert!(got == want, "\n{}", differing(&got, &want));
 }
 
+/// The second frame has fewer dimensions, or no ROI in use.
 #[test]
 fn roi_stat_of_two_threads() {
     let roi = ROIStatROI {
         enabled: true,
-        size: [6, 1],
+        size: [6, 6],
         ..ROIStatROI::default()
     };
-    posted_out_of_order(
-        || ROIStatProcessor::new(vec![roi.clone()], 4),
-        |port| port.put(&("ROISTAT_TS_CONTROL", 0, Int(ERASE_START))),
-        [&frame(1, &[8], 1.0), &frame(2, &[4], 1.0)],
-        &[],
-        &["ROISTAT_TS_CURRENT_POINT", "ROISTAT_DIM0_SIZE"],
-    );
+    let unused = [("ROISTAT_USE", 0, Int(0))];
+    for (second, between) in [(&[4, 4][..], &[][..]), (&[4], &[]), (&[4, 4], &unused)] {
+        posted_out_of_order(
+            || ROIStatProcessor::new(vec![roi.clone()], 4),
+            |port| port.put(&("ROISTAT_TS_CONTROL", 0, Int(ERASE_START))),
+            [&frame(1, &[8, 8], 1.0), &frame(2, second, 3.0)],
+            between,
+            &[
+                "ROISTAT_TS_CURRENT_POINT",
+                "ARRAY_SIZE_X",
+                "ARRAY_SIZE_Y",
+                "ROISTAT_MIN_VALUE",
+                "ROISTAT_MAX_VALUE",
+                "ROISTAT_MEAN_VALUE",
+                "ROISTAT_TOTAL",
+                "ROISTAT_NET",
+                "ROISTAT_DIM0_MIN",
+                "ROISTAT_DIM0_SIZE",
+                "ROISTAT_DIM0_MAX_SIZE",
+                "ROISTAT_DIM1_MIN",
+                "ROISTAT_DIM1_SIZE",
+                "ROISTAT_DIM1_MAX_SIZE",
+            ],
+        );
+    }
+}
+
+/// With the port behind by three frames, each one's spectrum goes out.
+#[test]
+fn fft_ahead_of_its_port() {
+    for threads in [1, 2] {
+        let port = Port::new(FFTProcessor::new(), 0);
+        port.put(&("NUM_THREADS", 0, Int(threads)));
+        port.put(&("FFT_NUM_AVERAGE", 0, Int(1)));
+        let handle = port.handle.port_runtime().port_handle();
+        let user = DrvUserRequest::new("FFT_ABS_VALUE", 0);
+        let spectra = InterruptFilter {
+            reason: Some(handle.drv_user_create_blocking(&user).unwrap().reason),
+            ..Default::default()
+        };
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let all = got.clone();
+        let _spectra = handle
+            .interrupts()
+            .register_sync_callback(spectra, move |post| {
+                if let ParamValue::Float64Array(array) = &post.value {
+                    all.lock().unwrap().push(array[0]);
+                }
+            })
+            .unwrap();
+        let held = handle.hold_driver_blocking::<PluginPortDriver>().unwrap();
+        for id in 1..=3 {
+            port.publish(&frame(id, &[8], f64::from(id)));
+            port.stage.wait(|f| f.done == id as usize);
+        }
+        drop(held);
+        port.settle();
+        port.posted();
+        let got = got.lock().unwrap().clone();
+        assert_eq!(got.len(), 3, "{threads} threads: {got:?}");
+    }
 }
 
 #[test]

@@ -731,7 +731,7 @@ impl NDPluginProcess for TimeSeriesProcessor {
 
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
         let mut updates: Vec<ParamUpdate> = Vec::new();
-        let (mut state, _) = self.state.frame(&mut updates);
+        let mut state = self.state.frame(&mut updates);
         state.epics_ts = array.timestamp;
 
         // C processCallbacks: this plugin only handles 1-D or 2-D arrays.

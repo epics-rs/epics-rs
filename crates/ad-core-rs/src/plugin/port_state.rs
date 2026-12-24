@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use asyn_rs::request::{AsOf, ParamWrites};
+use asyn_rs::request::ParamWrites;
 use parking_lot::{Mutex, MutexGuard};
 
 use super::runtime::{ParamUpdate, SideParam, WriteOutcome};
@@ -38,14 +38,12 @@ impl<S> PortState<S> {
     }
 
     /// A frame's section: what it pushes to `updates` from here to its next
-    /// section stands until a write sets that param. Frames on several threads
-    /// may post out of their sections' order: one records with the date the
-    /// params that show the state it leaves.
-    pub fn frame(&self, updates: &mut Vec<ParamUpdate>) -> (MutexGuard<'_, S>, AsOf) {
+    /// section stands until a write sets that param, or a frame on another
+    /// thread that posts first from a later section.
+    pub fn frame(&self, updates: &mut Vec<ParamUpdate>) -> MutexGuard<'_, S> {
         let state = self.state.lock();
-        let at = self.writes.as_of();
-        updates.push(ParamUpdate::AsOf(at.clone()));
-        (state, at)
+        updates.push(ParamUpdate::AsOf(self.writes.as_of()));
+        state
     }
 
     /// A port write's section: `change` the state and set the written param

@@ -932,6 +932,11 @@ pub struct AsOf {
 }
 
 impl AsOf {
+    /// Which of its [`ParamWrites`]' sections it is, counted up from 1.
+    pub fn section(&self) -> u64 {
+        self.at
+    }
+
     /// A write set `params`, `(reason, addr)` each, in this section.
     pub fn record_write(&self, params: impl IntoIterator<Item = (usize, i32)>) {
         let ParamWrites { writes, latest } = &*self.writes;

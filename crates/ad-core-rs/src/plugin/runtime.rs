@@ -2235,6 +2235,73 @@ struct SharedProcessorInner {
     /// Emptied `ProcessResult::param_updates`, one for each frame a callback
     /// thread or the data loop can hold, handed to the next frames.
     spare_updates: Vec<Vec<ParamUpdate>>,
+    posted: PostedAhead,
+}
+
+/// What the data loop posted while frames were out with callback threads.
+/// Such a frame may have been through the plugin's state first, and C, whose
+/// frame posts in the hold it changes the state in, posted it first too: it
+/// leaves alone what is here from a later section.
+#[derive(Default)]
+struct PostedAhead {
+    /// A frame that was out then may still be.
+    open: bool,
+    /// Each param and the section that set it, in the order the plugin posts.
+    params: Vec<((usize, i32), u64)>,
+    /// Behind the param last looked up.
+    next: usize,
+}
+
+impl PostedAhead {
+    /// Add to `sets` what `updates` still have to set, `out` telling whether
+    /// frames are out.
+    fn post(
+        &mut self,
+        sets: &mut Vec<asyn_rs::request::ParamSetValue>,
+        updates: &[ParamUpdate],
+        out: bool,
+    ) {
+        use asyn_rs::request::ParamSetValue as P;
+        let posts = ParamUpdate::param_sets(updates);
+        sets.reserve(updates.len());
+        if out || self.open {
+            sets.extend(posts.filter(|set| match set {
+                P::ValueAsOf {
+                    reason,
+                    addr,
+                    as_of,
+                    ..
+                }
+                | P::ArrayAsOf {
+                    reason,
+                    addr,
+                    as_of,
+                    ..
+                } => self.set((*reason, *addr), as_of.section()),
+                _ => true,
+            }));
+        } else {
+            sets.extend(posts);
+        }
+        self.open = out;
+    }
+
+    /// Set `param` in the section `at`, unless a later one has.
+    fn set(&mut self, param: (usize, i32), at: u64) -> bool {
+        let is = |(p, _): &((usize, i32), u64)| *p == param;
+        let (before, from) = self.params.split_at(self.next);
+        let found = from.iter().position(is).map(|i| self.next + i);
+        let Some(i) = found.or_else(|| before.iter().position(is)) else {
+            self.params.push((param, at));
+            self.next = self.params.len();
+            return true;
+        };
+        self.next = i + 1;
+        let last = &mut self.params[i].1;
+        let stands = *last <= at;
+        *last = at.max(*last);
+        stands
+    }
 }
 
 impl SharedProcessorInner {
@@ -2244,6 +2311,7 @@ impl SharedProcessorInner {
         &mut self,
         gate: &FrameGate,
         result: ParamChangeResult,
+        out: bool,
     ) -> Option<ProcessOutput> {
         if result.output_arrays.is_empty()
             && result.param_updates.is_empty()
@@ -2260,11 +2328,12 @@ impl SharedProcessorInner {
         let mut output = self.build_publish_batch(
             ParamBatch::new(gate),
             Routed::ready(arrays),
-            &result.param_updates,
             None,
             None,
             deliver,
         );
+        let sets = &mut output.batch.sets;
+        self.posted.post(sets, &result.param_updates, out);
         output.addressed = self.delivery.publishable_addressed(result.addressed);
         Some(output)
     }
@@ -2338,7 +2407,6 @@ impl SharedProcessorInner {
         let mut output = self.build_publish_batch(
             batch,
             routed,
-            &[],
             begin
                 .as_ref()
                 .map(|(array, sets)| (&**array, sets.as_slice())),
@@ -2467,14 +2535,14 @@ impl SharedProcessorInner {
             updates,
             &self.dropped_arrays,
         );
-        self.post_process(batch, array, result, &begin, started)
+        self.post_process(batch, array, result, &begin, started, false)
     }
 
     /// A frame [`NDPluginProcess::processing_required`] refused: only the
     /// ExecutionTime C sets after `processCallbacks` (NDPluginDriver.cpp:
     /// 438, :537).
     fn unprocessed(&mut self, batch: ParamBatch, started: std::time::Instant) -> ProcessOutput {
-        self.build_publish_batch(batch, Routed::default(), &[], None, Some(started), false)
+        self.build_publish_batch(batch, Routed::default(), None, Some(started), false)
     }
 
     /// The completion half: route the produced arrays and build the param
@@ -2488,6 +2556,7 @@ impl SharedProcessorInner {
         result: ProcessResult,
         begin: &[PendingParam],
         started: std::time::Instant,
+        out: bool,
     ) -> ProcessOutput {
         let port = &self.port_handle;
         for (mask, line) in &result.trace {
@@ -2528,11 +2597,12 @@ impl SharedProcessorInner {
         let mut output = self.build_publish_batch(
             batch,
             routed,
-            &result.param_updates,
             Some((array, begin)),
             Some(started),
             self.array_callbacks.get(),
         );
+        let sets = &mut output.batch.sets;
+        self.posted.post(sets, &result.param_updates, out);
         output.scatter = result.scatter;
         self.push_status_params(&mut output.batch.sets);
         output.addressed = self.delivery.publishable_addressed(result.addressed);
@@ -2579,7 +2649,6 @@ impl SharedProcessorInner {
             let output = self.build_publish_batch(
                 batch,
                 Routed::ready(Frame::from_vec(arrays)),
-                &[],
                 None,
                 None,
                 true,
@@ -2682,7 +2751,6 @@ impl SharedProcessorInner {
         &mut self,
         mut batch: ParamBatch,
         mut routed: Routed,
-        param_updates: &[ParamUpdate],
         begin: Option<(&NDArray, &[PendingParam])>,
         started: Option<std::time::Instant>,
         deliver: bool,
@@ -2727,9 +2795,6 @@ impl SharedProcessorInner {
 
         // ArrayRate_RBV is computed by a calc record in the DB template
         // (SCAN "1 second", reading ArrayCounter_RBV delta), not in Rust.
-
-        sets.reserve(param_updates.len());
-        sets.extend(ParamUpdate::param_sets(param_updates));
 
         ProcessOutput {
             // NDArrayCallbacks==0 suppresses downstream delivery (C++
@@ -4652,6 +4717,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         num_threads: PLUGIN_NUM_THREADS,
         threads,
         spare_updates: Vec::new(),
+        posted: PostedAhead::default(),
     }));
     let _ = hand_on_cell.set(shared.lock().hand_on(None));
 
@@ -4971,7 +5037,8 @@ async fn complete_frames_out(
 ) {
     while pool.out > 0 {
         if let Some(item) = pool.back().await {
-            complete_frame(shared, delivery, item, callbacks_gate, scatter_cursor).await;
+            let out = pool.out > 0;
+            complete_frame(shared, delivery, item, callbacks_gate, scatter_cursor, out).await;
         }
     }
 }
@@ -4990,6 +5057,7 @@ async fn complete_frame(
     item: DoneItem,
     callbacks_gate: &mut FrameGate,
     scatter_cursor: &mut usize,
+    out: bool,
 ) {
     let DoneItem {
         msg,
@@ -5000,7 +5068,9 @@ async fn complete_frame(
     let output = {
         let mut guard = shared.lock();
         match processed {
-            Some((result, begin)) => guard.post_process(batch, &msg.array, result, &begin, started),
+            Some((result, begin)) => {
+                guard.post_process(batch, &msg.array, result, &begin, started, out)
+            }
             None => guard.unprocessed(batch, started),
         }
     };
@@ -5350,6 +5420,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                                         item,
                                                         &mut callbacks_gate,
                                                         &mut scatter_cursor,
+                                                        pool.out > 0,
                                                     )
                                                     .await;
                                                 }
@@ -5576,7 +5647,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             let process_output = {
                                 let mut guard = shared.lock();
                                 let result = processor.on_param_change(reason, &snapshot);
-                                guard.change_output(&callbacks_gate, result)
+                                guard.change_output(&callbacks_gate, result, pool.out > 0)
                             };
                             if let Some(po) = process_output {
                                 po.complete(
@@ -5670,7 +5741,8 @@ fn plugin_data_loop<P: NDPluginProcess>(
                 }
                 done = pool.back(), if pool.out > 0 => {
                     if let Some(item) = done {
-                        complete_frame(&shared, &delivery, item, &mut callbacks_gate, &mut scatter_cursor)
+                        let out = pool.out > 0;
+                        complete_frame(&shared, &delivery, item, &mut callbacks_gate, &mut scatter_cursor, out)
                             .await;
                     }
                 }
@@ -5711,7 +5783,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                 _ = async { tick.as_mut().unwrap().1.as_mut().await }, if tick.is_some() => {
                     let output = {
                         let mut guard = shared.lock();
-                        guard.change_output(&callbacks_gate, processor.on_tick())
+                        guard.change_output(&callbacks_gate, processor.on_tick(), pool.out > 0)
                     };
                     if let Some(output) = output {
                         output
@@ -5802,6 +5874,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                 guard.change_output(
                     &callbacks_gate,
                     ParamChangeResult::updates(closed.param_updates),
+                    pool.out > 0,
                 )
             };
             if let Some(output) = output {
@@ -5877,6 +5950,51 @@ mod tests {
         assert_eq!(
             sort_flush_period(0.25).get(),
             std::time::Duration::from_millis(250)
+        );
+    }
+
+    /// Sections 1 to 4 of a plugin's state, each with its params and a post.
+    #[test]
+    fn a_frame_leaves_the_params_a_later_section_posted_first() {
+        use asyn_rs::request::ParamSetValue as P;
+        let writes = Arc::new(asyn_rs::request::ParamWrites::default());
+        let sections = [&[1, 2, 3, 4][..], &[3, 1], &[1, 2], &[2, 5]].map(|params| {
+            let mut updates = vec![ParamUpdate::AsOf(writes.as_of())];
+            updates.extend(params.iter().map(|&p| ParamUpdate::int32(p, 0)));
+            updates.push(ParamUpdate::callbacks(0));
+            updates
+        });
+        const POST: usize = 0;
+        let posted = |order: [usize; 4], out: [bool; 4]| {
+            let mut posted = PostedAhead::default();
+            std::iter::zip(order, out)
+                .map(|(n, out)| {
+                    let mut sets = Vec::new();
+                    posted.post(&mut sets, &sections[n - 1], out);
+                    let params = sets.iter().map(|set| match set {
+                        P::ValueAsOf { reason, .. } => *reason,
+                        P::Callbacks { .. } => POST,
+                        other => panic!("{other:?}"),
+                    });
+                    params.collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let whole = [
+            &[1, 2, 3, 4, POST][..],
+            &[3, 1, POST],
+            &[1, 2, POST],
+            &[2, 5, POST],
+        ];
+        assert_eq!(posted([1, 2, 3, 4], [false; 4]), whole);
+        assert_eq!(posted([1, 2, 3, 4], [true, true, true, false]), whole);
+        assert_eq!(
+            posted([3, 1, 2, 4], [true, true, false, false]),
+            [&[1, 2, POST][..], &[3, 4, POST], &[3, POST], &[2, 5, POST]]
+        );
+        assert_eq!(
+            posted([4, 3, 2, 1], [true, true, true, false]),
+            [&[2, 5, POST][..], &[1, POST], &[3, POST], &[4, POST]]
         );
     }
 

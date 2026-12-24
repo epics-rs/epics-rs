@@ -617,7 +617,7 @@ impl NDPluginProcess for PosPluginProcessor {
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         let attributes = self.attributes.as_ref().filter(|a| !a.is_empty());
         let mut updates = Vec::new();
-        let (mut state, _) = self.state.frame(&mut updates);
+        let mut state = self.state.frame(&mut updates);
         let s = &mut *state;
         if !s.running {
             // C only reaches callParamCallbacks and endProcessCallbacks

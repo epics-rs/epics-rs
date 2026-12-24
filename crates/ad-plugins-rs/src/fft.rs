@@ -1068,13 +1068,9 @@ impl NDPluginProcess for FFTProcessor {
         // while the transform runs instead of queueing behind it.
         let mut updates = Vec::new();
         let (frame, post_axes) = {
-            let (mut state, at) = self.state.frame(&mut updates);
+            let mut state = self.state.frame(&mut updates);
             state.check_dims_changed(&array.dims);
             let post_axes = state.axes_changed(&array.dims);
-            if post_axes {
-                let axes = [self.params.time_axis, self.params.freq_axis];
-                at.record_write(axes.into_iter().flatten().map(|i| (i, 0)));
-            }
             (
                 FFTFrame {
                     config: state.config,
@@ -1108,13 +1104,7 @@ impl NDPluginProcess for FFTProcessor {
             };
             let mut average = self.average.lock();
             let (n, num_averaged, reset) = {
-                let (mut state, at) = self.state.frame(&mut updates);
-                let p = &self.params;
-                let waveforms = [p.time_series, p.real, p.imaginary, p.abs_value];
-                let waveforms = dims.is_some().then_some(waveforms);
-                let shown = [p.num_averaged].into_iter();
-                let shown = shown.chain(waveforms.into_iter().flatten()).flatten();
-                at.record_write(shown.map(|i| (i, 0)));
+                let mut state = self.state.frame(&mut updates);
                 state.count_average()
             };
             blend(&mut average, values, n, num_averaged);

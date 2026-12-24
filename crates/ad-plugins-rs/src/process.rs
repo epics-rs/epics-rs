@@ -1109,14 +1109,8 @@ impl NDPluginProcess for ProcessProcessor {
             updates.extend(param.map(|i| ParamUpdate::int32(i, value)));
         };
         let frame = {
-            let (mut state, at) = self.state.frame(&mut updates);
-            let valid = |c: &ProcessConfig| (c.valid_background, c.valid_flat_field);
-            let before = valid(&state.config);
+            let mut state = self.state.frame(&mut updates);
             let frame = state.begin_frame(array.data().len());
-            if valid(&frame.config) != before {
-                let shown = [p.valid_background, p.valid_flat_field];
-                at.record_write(shown.into_iter().flatten().map(|i| (i, 0)));
-            }
             // C clears ResetFilter inside processCallbacks (:91-93), not on
             // the parameter write; Save* are cleared by theirs (:288, :300).
             push(&mut updates, p.reset_filter, 0);
@@ -1146,10 +1140,7 @@ impl NDPluginProcess for ProcessProcessor {
             if frame.config.enable_filter {
                 let _turn = self.filtering.lock();
                 let step = {
-                    let (mut state, at) = self.state.frame(&mut updates);
-                    if let Some(idx) = p.num_filtered {
-                        at.record_write([(idx, 0)]);
-                    }
+                    let mut state = self.state.frame(&mut updates);
                     state.filter_step(&frame, values.len())
                 };
                 if let Some(step) = step {
@@ -1174,12 +1165,11 @@ impl NDPluginProcess for ProcessProcessor {
         };
 
         let range = (frame.auto_offset_scale_now && out.is_some()).then(|| min_max(array));
-        let (mut state, at) = self.state.frame(&mut updates);
+        let mut state = self.state.frame(&mut updates);
         let armed = out.as_ref().and_then(|arr| state.end_frame(range, arr));
         push(&mut updates, p.num_filtered, state.num_filtered as i32);
         // NDPluginProcess.cpp:243-249: the params auto offset/scale armed.
         if let Some(a) = armed {
-            let set = updates.len();
             for (idx, value) in [
                 (p.scale, a.scale),
                 (p.offset, a.offset),
@@ -1191,7 +1181,6 @@ impl NDPluginProcess for ProcessProcessor {
             for idx in [p.enable_offset_scale, p.enable_low_clip, p.enable_high_clip] {
                 push(&mut updates, idx, 1);
             }
-            at.record_write(updates[set..].iter().filter_map(ParamUpdate::param));
         }
         if state.finish_auto_offset_scale(&frame) {
             push(&mut updates, p.auto_offset_scale, 0);

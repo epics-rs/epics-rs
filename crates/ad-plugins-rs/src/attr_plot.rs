@@ -443,7 +443,7 @@ impl NDPluginProcess for AttrPlotProcessor {
     }
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
         let mut updates = Vec::new();
-        let (mut state, _) = self.state.frame(&mut updates);
+        let mut state = self.state.frame(&mut updates);
 
         // Re-acquisition: a UID at or below the last cached one resets.
         if !state.uid_buffer.is_empty() && array.unique_id <= state.last_uid {
@@ -472,7 +472,7 @@ impl NDPluginProcess for AttrPlotProcessor {
 
     fn on_tick(&self) -> ParamChangeResult {
         let mut updates = Vec::new();
-        let (state, _) = self.state.frame(&mut updates);
+        let state = self.state.frame(&mut updates);
         updates.extend(state.data_updates());
         ParamChangeResult::updates(updates)
     }

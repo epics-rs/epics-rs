@@ -809,7 +809,7 @@ impl NDPluginProcess for CircularBuffProcessor {
         let running = self.state.lock().buffer.is_running();
         let copied = running.then(|| copy(array));
         let mut updates = Vec::new();
-        let (mut state, _) = self.state.frame(&mut updates);
+        let mut state = self.state.frame(&mut updates);
         let owed = std::mem::take(&mut state.owed);
         let push_result = state
             .buffer

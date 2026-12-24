@@ -532,7 +532,7 @@ impl NDPluginProcess for ROIProcessor {
         let mut updates = Vec::new();
         // C reads the ROI geometry under the port lock and releases it before
         // extracting (NDPluginROI.cpp:140), so the extraction runs on a clone.
-        let (mut guard, at) = self.config.frame(&mut updates);
+        let mut guard = self.config.frame(&mut updates);
         let geometry = RoiGeometry::new(array, &guard);
         // NDPluginROI.cpp:105-131: MaxSize is the size of the dimension the
         // axis controls, 0 past the frame's rank; an enabled axis posts its
@@ -543,10 +543,7 @@ impl NDPluginProcess for ROIProcessor {
             let (dim_size, (offset, size, bin)) = geometry.axes[k];
             updates.push(ParamUpdate::int32(dim_params.max_size, dim_size as i32));
             if geometry.slots[k].is_some() && guard.dims[k].enable {
-                if guard.dims[k].bin != bin {
-                    guard.dims[k].bin = bin;
-                    at.record_write([(dim_params.bin, 0)]);
-                }
+                guard.dims[k].bin = bin;
                 updates.push(ParamUpdate::int32(dim_params.min, offset as i32));
                 updates.push(ParamUpdate::int32(dim_params.size, size as i32));
                 updates.push(ParamUpdate::int32(dim_params.bin, bin as i32));

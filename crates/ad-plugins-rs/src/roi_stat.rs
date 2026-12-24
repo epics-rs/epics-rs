@@ -550,23 +550,18 @@ impl NDPluginProcess for ROIStatProcessor {
         let p = &self.params;
         let mut updates = Vec::new();
         let (rois, clamped): (Vec<ROIStatROI>, Vec<Option<([usize; 2], [usize; 2])>>) = {
-            let (mut state, at) = self.state.frame(&mut updates);
+            let mut state = self.state.frame(&mut updates);
             state
                 .rois
                 .iter_mut()
-                .zip(0..)
-                .map(|(roi, addr)| {
+                .map(|roi| {
                     let clamp = if roi.enabled && supported {
                         Self::clamp_roi_geometry(roi, ndims, dims)
                     } else {
                         None
                     };
-                    if let Some((offset, size)) = clamp
-                        && (roi.offset, roi.size) != (offset, size)
-                    {
+                    if let Some((offset, size)) = clamp {
                         (roi.offset, roi.size) = (offset, size);
-                        let shown = [p.dim0_min, p.dim0_size, p.dim1_min, p.dim1_size];
-                        at.record_write(shown[..2 * ndims].iter().map(|&i| (i, addr)));
                     }
                     (roi.clone(), clamp)
                 })
@@ -632,7 +627,7 @@ impl NDPluginProcess for ROIStatProcessor {
         #[cfg(not(feature = "parallel"))]
         let new_results: Vec<ROIStatResult> = serial_results();
 
-        let (mut guard, at) = self.state.frame(&mut updates);
+        let mut guard = self.state.frame(&mut updates);
         let state = &mut *guard;
         state.results = new_results;
 
@@ -713,7 +708,6 @@ impl NDPluginProcess for ROIStatProcessor {
                 }
             }
             state.ts_current += 1;
-            at.record_write([(p.ts_current_point, 0)]);
             updates.push(ParamUpdate::int32(
                 p.ts_current_point,
                 state.ts_current as i32,

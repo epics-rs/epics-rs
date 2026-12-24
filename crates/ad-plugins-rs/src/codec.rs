@@ -6,7 +6,6 @@
 // CA server, and the reactor these obtain comes from `#[tokio::test]`
 // itself, which the backend does not remove.
 use asyn_rs::port::InterfaceMask;
-use asyn_rs::request::AsOf;
 use std::borrow::Cow;
 use std::io::Read;
 use std::sync::Arc;
@@ -1992,25 +1991,18 @@ impl CodecProcessor {
     fn post_input_codec(
         &self,
         state: &mut CodecState,
-        at: &AsOf,
         array: &NDArray,
         updates: &mut Vec<ParamUpdate>,
     ) {
         let name = input_codec(array);
         if let (Some(idx), Some(value)) = (self.params.compressor, name.ordinal()) {
-            if state.compressor != name {
-                at.record_write([(idx, 0)]);
-            }
             updates.push(ParamUpdate::int32(idx, value));
         }
         if name == CodecName::LZ4HDF5
             && let Some(block) = lz4hdf5_header_block_size(array)
             && let Some(idx) = self.params.lz4hdf5_block_size
         {
-            if state.lz4hdf5_block_size != block {
-                at.record_write([(idx, 0)]);
-                state.lz4hdf5_block_size = block;
-            }
+            state.lz4hdf5_block_size = block;
             updates.push(ParamUpdate::int32(idx, block as i32));
         }
         if name.ordinal().is_some() {
@@ -2112,9 +2104,9 @@ impl NDPluginProcess for CodecProcessor {
             zstd_clevel,
             lz4hdf5_block_size,
         ) = {
-            let (mut state, at) = self.state.frame(&mut updates);
+            let mut state = self.state.frame(&mut updates);
             if state.direction == Direction::Decompress {
-                self.post_input_codec(&mut state, &at, array, &mut updates);
+                self.post_input_codec(&mut state, array, &mut updates);
             }
             (
                 state.direction,

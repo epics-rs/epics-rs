@@ -114,6 +114,15 @@ program!(assign_monitor, "assignMonitor");
 program!(assign_req, "assignReq");
 program!(flush_queue, "flushQueue");
 program!(for_scope, "forScope");
+program!(hidden_names, "hiddenNames",
+    r#"static int count = 5;"# => {},
+    r#"static int twice(int n) { return 2 * n; }"# => {};
+    #[allow(non_upper_case_globals)]
+    static count: i32 = 5;
+    fn twice(n: i32) -> i32 {
+        2 * n
+    }
+);
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
 program!(null_name, "nullName");
 program!(rust_names, "rustNames",

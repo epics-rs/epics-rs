@@ -16,8 +16,8 @@ use crate::snc::builtin::{
 };
 use crate::snc::driver::{Exit, Snc};
 use crate::snc::gen_code::{
-    CClass, c_bracket_balance, c_classes, escaped_key, escaped_lit, gen_var_decl, line_comment,
-    rt_typename, value_type, var_ident, vars,
+    CClass, c_bracket_balance, c_classes, escaped_key, escaped_lit, gen_var_decl, is_storage,
+    line_comment, rt_typename, value_type, var_ident, vars,
 };
 use crate::snc::gen_tables::var_place;
 use crate::snc::rust_out::{Arg, Arm, Expr, Fn, Item, Param, Stmt, c_unescape, ident};
@@ -576,9 +576,10 @@ enum PlaceTy {
 /// How C's `.` reaches a member of a struct or union.
 #[derive(Clone, Copy, PartialEq)]
 enum Members {
-    /// by a reference into the struct, `field(|v| &mut v.a)`
+    /// by a reference into the struct, `field(|seqg_v| &mut seqg_v.a)`
     Struct,
-    /// by the companion's accessors, `view(|v| v.a(), |v, x| v.set_a(x))`,
+    /// by the companion's accessors,
+    /// `view(|seqg_v| seqg_v.a(), |seqg_v, seqg_x| seqg_v.set_a(seqg_x))`,
     /// as a union's members share its bytes
     Union,
 }
@@ -1876,7 +1877,7 @@ impl<'a> Gen<'a> {
         match node.tag {
             NodeTag::EFunc | NodeTag::TText => true,
             NodeTag::EVar => {
-                matches!(node.extra, Extra::Var(vp) if self.is_storage(vp) || self.is_global(vp))
+                matches!(node.extra, Extra::Var(vp) if is_storage(self.ast, vp) || self.is_global(vp))
             }
             _ => node.children.iter().flatten().any(|&c| self.takes_locks(c)),
         }
@@ -2642,13 +2643,6 @@ impl<'a> Gen<'a> {
                 .is_some_and(|n| self.globals.contains(n))
     }
 
-    fn is_storage(&self, vp: VarId) -> bool {
-        !matches!(
-            self.ast[self.ast[vp].type_].kind,
-            TypeKind::None | TypeKind::EvFlag | TypeKind::Function { .. }
-        )
-    }
-
     /// The place `vp` is: a field of `seqg_var` for a variable with
     /// program lifetime, a local `let` otherwise.
     fn var_place(&mut self, vp: VarId) -> Place {
@@ -2676,7 +2670,7 @@ impl<'a> Gen<'a> {
         let node = &self.ast[ep];
         match node.tag {
             NodeTag::EVar => match node.extra {
-                Extra::Var(vp) if self.is_storage(vp) => {
+                Extra::Var(vp) if is_storage(self.ast, vp) => {
                     let var = &self.ast[vp];
                     Some((PlaceTy::Snl(var.type_), var.assign == Multiplicity::Multi))
                 }
@@ -2943,22 +2937,25 @@ impl<'a> Gen<'a> {
 
 /// Member `name` of what `base`, a place, holds.
 fn member(base: Expr, name: &str, kind: Members) -> Expr {
-    let v = || Expr::atom("v");
+    let v = || Expr::atom("seqg_v");
     match kind {
         Members::Struct => base.method(
             "field",
             vec![Expr::Closure(
-                "v".into(),
+                "seqg_v".into(),
                 Box::new(Expr::unary("&mut ", v().field(ident(name)))),
             )],
         ),
         Members::Union => base.method(
             "view",
             vec![
-                Expr::Closure("v".into(), Box::new(v().method(ident(name), Vec::new()))),
                 Expr::Closure(
-                    "v, x".into(),
-                    Box::new(v().method(format!("set_{name}"), vec![Expr::atom("x")])),
+                    "seqg_v".into(),
+                    Box::new(v().method(ident(name), Vec::new())),
+                ),
+                Expr::Closure(
+                    "seqg_v, seqg_x".into(),
+                    Box::new(v().method(format!("set_{name}"), vec![Expr::atom("seqg_x")])),
                 ),
             ],
         ),
@@ -3007,17 +3004,20 @@ fn offset(op: Tok, n: Val) -> Expr {
 }
 
 fn modify(place: Expr, body: Expr) -> Expr {
-    place.method("modify", vec![Expr::Closure("v".into(), Box::new(body))])
+    place.method(
+        "modify",
+        vec![Expr::Closure("seqg_v".into(), Box::new(body))],
+    )
 }
 
 fn deref_v() -> Expr {
-    Expr::unary("*", Expr::atom("v"))
+    Expr::unary("*", Expr::atom("seqg_v"))
 }
 
 /// `*v` as a value of type `ty`, which a `Ptr` is only by a clone.
 fn current(ty: &Ty) -> Expr {
     match ty {
-        Ty::Ptr(_) => Expr::atom("v").method("clone", Vec::new()),
+        Ty::Ptr(_) => Expr::atom("seqg_v").method("clone", Vec::new()),
         _ => deref_v(),
     }
 }
@@ -3048,7 +3048,11 @@ fn compound(op: Tok, ty: &Ty, v: Val) -> Expr {
         Ty::Num(_) => {}
         Ty::Ptr(_) => {
             let step = offset(compound_binop(op), v);
-            return Expr::assign(deref_v(), "=", Expr::atom("v").method("offset", vec![step]));
+            return Expr::assign(
+                deref_v(),
+                "=",
+                Expr::atom("seqg_v").method("offset", vec![step]),
+            );
         }
         // converted back to the place's type, which only rustc knows
         Ty::Foreign if !matches!(op, Tok::Lsheq | Tok::Rsheq) => {
@@ -3915,10 +3919,10 @@ mod tests {
         );
         for e in [
             "seqg_var.p.get().set(0);",
-            "seqg_var.p.modify(|v| *v = v.offset(1));",
-            "seqg_var.p.modify(|v| *v = v.offset(-(seqg_rhs as isize)));",
+            "seqg_var.p.modify(|seqg_v| *seqg_v = seqg_v.offset(1));",
+            "seqg_var.p.modify(|seqg_v| *seqg_v = seqg_v.offset(-(seqg_rhs as isize)));",
             "seqg_var.p.get().diff(&seqg_rt::Ptr::from(&seqg_var.s)) as i32",
-            "let seqg_old = v.clone();",
+            "let seqg_old = seqg_v.clone();",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -4068,16 +4072,16 @@ mod tests {
     #[test]
     fn unsigned_arithmetic_and_narrowing_stores_wrap_as_c() {
         // reviewer4's uwrap.st: each of these panics in a dev build when
-        // emitted as `*v -= 1`
+        // emitted as `*seqg_v -= 1`
         let (code, diag) = translate(
             "program uwrap\nunsigned int u;\nshort h = 32767;\nunsigned char c;\n\
              ss a {\nstate s {\nwhen () {\nu--;\nh += 1;\nc -= 1;\nu = u * 2 + 1;\n} state s\n}\n}\n",
         );
         assert_eq!(diag, "");
         for want in [
-            "seqg_var.u.modify(|v| *v = u32::wrapping_sub(*v, 1));",
-            "seqg_var.h.modify(|v| *v = (*v as i32 + 1) as i16);",
-            "seqg_var.c.modify(|v| *v = (*v as i32 - 1) as u8);",
+            "seqg_var.u.modify(|seqg_v| *seqg_v = u32::wrapping_sub(*seqg_v, 1));",
+            "seqg_var.h.modify(|seqg_v| *seqg_v = (*seqg_v as i32 + 1) as i16);",
+            "seqg_var.c.modify(|seqg_v| *seqg_v = (*seqg_v as i32 - 1) as u8);",
             "seqg_var.u.set(u32::wrapping_add(u32::wrapping_mul(seqg_var.u.get(), 2), 1));",
         ] {
             assert!(code.contains(want), "{want}\n{code}");
@@ -4160,8 +4164,8 @@ mod tests {
             "epicsMutexMustLock(mutex.get());",
             "shared.set(seqg_var.y.get());",
             "seqg_var.y.set(shared.get());",
-            "seqg_var.y.set( cnt.modify( |v| { let seqg_old = *v; *v = *v + 1; seqg_old }, ), );",
-            "shared.modify(|v| *v = *v + 2);",
+            "seqg_var.y.set( cnt.modify( |seqg_v| { let seqg_old = *seqg_v; *seqg_v = *seqg_v + 1; seqg_old }, ), );",
+            "shared.modify(|seqg_v| *seqg_v = *seqg_v + 2);",
             "mutex.set(seqg_var.y.get() as _);",
             // never assigned, so a constant
             "seqg_var.y.set(limit);",
@@ -4190,21 +4194,21 @@ mod tests {
         for e in [
             "seqg_var.s.set(struct_t::from((1, (0.1,))));",
             "seqg_var.u.set(union_t::from((13,)));",
-            "seqg_rt::arith::eq(seqg_var.s.field(|v| &mut v.i).get(), 1)",
-            "seqg_var.s.field(|v| &mut v.i).modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);",
-            "seqg_var.s.field(|v| &mut v.s).field(|v| &mut v.d).modify(|v| *v = (*v as f64 / 3.0) as _);",
-            "seqg_var.seqg_vars_a.ps.get().field(|v| &mut v.i).modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);",
-            "seqg_var.seqg_vars_a.pu.get().view(|v| v.p(), |v, x| v.set_p(x)).set(seqg_var.seqg_vars_a.ps.get());",
-            "seqg_var.seqg_vars_a.pu.get().view(|v| v.p(), |v, x| v.set_p(x)).get().field(|v| &mut v.s)\
-             .field(|v| &mut v.d).modify(|v| *v = seqg_rt::arith::mul(*v, 3) as _);",
-            "seqg_var.u.view(|v| v.i(), |v, x| v.set_i(x)).set(seqg_var.seqg_vars_a.pu.get()\
-             .view(|v| v.i(), |v, x| v.set_i(x)).get());",
-            "seqg_var.seqg_vars_a.q.set(seqg_var.s.field(|v| &mut v.i).ptr());",
+            "seqg_rt::arith::eq(seqg_var.s.field(|seqg_v| &mut seqg_v.i).get(), 1)",
+            "seqg_var.s.field(|seqg_v| &mut seqg_v.i).modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);",
+            "seqg_var.s.field(|seqg_v| &mut seqg_v.s).field(|seqg_v| &mut seqg_v.d).modify(|seqg_v| *seqg_v = (*seqg_v as f64 / 3.0) as _);",
+            "seqg_var.seqg_vars_a.ps.get().field(|seqg_v| &mut seqg_v.i).modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);",
+            "seqg_var.seqg_vars_a.pu.get().view(|seqg_v| seqg_v.p(), |seqg_v, seqg_x| seqg_v.set_p(seqg_x)).set(seqg_var.seqg_vars_a.ps.get());",
+            "seqg_var.seqg_vars_a.pu.get().view(|seqg_v| seqg_v.p(), |seqg_v, seqg_x| seqg_v.set_p(seqg_x)).get().field(|seqg_v| &mut seqg_v.s)\
+             .field(|seqg_v| &mut seqg_v.d).modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, 3) as _);",
+            "seqg_var.u.view(|seqg_v| seqg_v.i(), |seqg_v, seqg_x| seqg_v.set_i(seqg_x)).set(seqg_var.seqg_vars_a.pu.get()\
+             .view(|seqg_v| seqg_v.i(), |seqg_v, seqg_x| seqg_v.set_i(seqg_x)).get());",
+            "seqg_var.seqg_vars_a.q.set(seqg_var.s.field(|seqg_v| &mut seqg_v.i).ptr());",
         ] {
             assert!(code.contains(&words(e)), "{e}\n{code}");
         }
         // `p->a` and `(*p).a` are one place
-        let set = "seqg_var.seqg_vars_a.ps.get().field(|v| &mut v.i).set(2);";
+        let set = "seqg_var.seqg_vars_a.ps.get().field(|seqg_v| &mut seqg_v.i).set(2);";
         assert_eq!(code.matches(set).count(), 2, "{code}");
     }
 
@@ -4219,12 +4223,12 @@ mod tests {
         );
         assert_eq!(diag, "");
         let code = words(&code);
-        let d = "seqg_var.s.field(|v| &mut v.s).field(|v| &mut v.d)";
+        let d = "seqg_var.s.field(|seqg_v| &mut seqg_v.s).field(|seqg_v| &mut seqg_v.d)";
         for e in [
             format!("seqg_var.x.set(seqg_rt::arith::mul({d}.get(), seqg_var.l.get()) as _);"),
             format!("seqg_rt::arith::lt({d}.get(), seqg_var.l.get())"),
-            format!("{d}.modify(|v| *v = seqg_rt::arith::mul(*v, 3) as _);"),
-            "seqg_var.s.field(|v| &mut v.i).modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);"
+            format!("{d}.modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, 3) as _);"),
+            "seqg_var.s.field(|seqg_v| &mut seqg_v.i).modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);"
                 .into(),
             format!(
                 "seqg_rt::arith::select(seqg_var.i.get() != 0, || {d}.get(), || seqg_var.l.get())"
@@ -4248,9 +4252,13 @@ mod tests {
         );
         assert_eq!(diag, "");
         let code = words(&code);
-        let p = |u| format!("seqg_var.{u}.view(|v| v.p(), |v, x| v.set_p(x)).get()");
-        let i = "seqg_var.s.field(|v| &mut v.i)";
-        let d = "seqg_var.s.field(|v| &mut v.s).field(|v| &mut v.d)";
+        let p = |u| {
+            format!(
+                "seqg_var.{u}.view(|seqg_v| seqg_v.p(), |seqg_v, seqg_x| seqg_v.set_p(seqg_x)).get()"
+            )
+        };
+        let i = "seqg_var.s.field(|seqg_v| &mut seqg_v.i)";
+        let d = "seqg_var.s.field(|seqg_v| &mut seqg_v.s).field(|seqg_v| &mut seqg_v.d)";
         for e in [
             "seqg_var.s3.set(seqg_rt::arith::select(seqg_var.c.get() != 0, \
              || seqg_var.s.get(), || seqg_var.s2.get()));"
@@ -4260,11 +4268,11 @@ mod tests {
                 p("u"),
                 p("u2")
             ),
-            format!("{i}.modify(|v| *v = seqg_rt::arith::mul(*v, 3) as _);"),
+            format!("{i}.modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, 3) as _);"),
             format!("seqg_var.x.set(seqg_rt::arith::mul({d}.get(), {i}.get()) as _);"),
             format!(
                 "let seqg_rhs = {i}.get(); \
-                 {d}.modify(|v| *v = seqg_rt::arith::mul(*v, seqg_rhs) as _);"
+                 {d}.modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, seqg_rhs) as _);"
             ),
             format!("seqg_var.c.set(seqg_rt::arith::gt({d}.get(), {i}.get()) as i32);"),
             format!(
@@ -4288,7 +4296,7 @@ mod tests {
         );
         assert_eq!(diag, "");
         let code = words(&code);
-        let uc = "seqg_var.s.field(|v| &mut v.uc).get()";
+        let uc = "seqg_var.s.field(|seqg_v| &mut seqg_v.uc).get()";
         let sel =
             |b: &str| format!("seqg_rt::arith::select(seqg_var.c.get() != 0, || {uc}, || {b})");
         let u = sel("seqg_var.u.get()");
@@ -4305,7 +4313,7 @@ mod tests {
             format!("seqg_var.x.set(seqg_rt::arith::promote({uc}) as _);"),
             format!(
                 "seqg_var.x.set((seqg_rt::arith::promote({uc}) \
-                 << seqg_var.s.field(|v| &mut v.sh).get()) as _);"
+                 << seqg_var.s.field(|seqg_v| &mut seqg_v.sh).get()) as _);"
             ),
         ] {
             assert!(code.contains(&words(&e)), "{e}\n{code}");
@@ -4330,8 +4338,8 @@ mod tests {
         assert_eq!(diag, "");
         let code = words(&code);
         for e in [
-            "g.modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);",
-            "seqg_var.y.set( g.modify( |v| { *v = seqg_rt::arith::sub(*v, 1) as _; *v }, ) as _, );",
+            "g.modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);",
+            "seqg_var.y.set( g.modify( |seqg_v| { *seqg_v = seqg_rt::arith::sub(*seqg_v, 1) as _; *seqg_v }, ) as _, );",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -4782,13 +4790,13 @@ mod tests {
         assert_eq!(diag, "");
         let code = words(&code);
         for e in [
-            "i.set(0); let mut seqg_next = false; while { \
-             if std::mem::replace(&mut seqg_next, true) { i.modify(|v| *v = *v + 1); } \
-             i.get() < 3 } { // t.st:7 let i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
-            "if i.get() != 0 { continue; }",
+            "seqg_local_i.set(0); let mut seqg_next = false; while { \
+             if std::mem::replace(&mut seqg_next, true) { seqg_local_i.modify(|seqg_v| *seqg_v = *seqg_v + 1); } \
+             seqg_local_i.get() < 3 } { // t.st:7 let seqg_local_i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
+            "if seqg_local_i.get() != 0 { continue; }",
             "let mut seqg_next = false; loop { \
-             if std::mem::replace(&mut seqg_next, true) { i.modify(|v| *v = *v + 1); } \
-             // t.st:12 let i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
+             if std::mem::replace(&mut seqg_next, true) { seqg_local_i.modify(|seqg_v| *seqg_v = *seqg_v + 1); } \
+             // t.st:12 let seqg_local_i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -4806,10 +4814,11 @@ mod tests {
         assert_eq!(diag, "");
         let code = words(&code);
         for e in [
-            "c.set(seqg_rt::c::init_text(\"ab\"));",
-            "d.set(seqg_rt::c::init_text(\"ab\"));",
-            "seqg_rt::c::strcpy(&e, &seqg_var.s);",
-            "m.at(0).at(0).set(1); m.at(0).at(1).set(2); m.at(1).at(0).set(3);",
+            "seqg_local_c.set(seqg_rt::c::init_text(\"ab\"));",
+            "seqg_local_d.set(seqg_rt::c::init_text(\"ab\"));",
+            "seqg_rt::c::strcpy(&seqg_local_e, &seqg_var.s);",
+            "seqg_local_m.at(0).at(0).set(1); seqg_local_m.at(0).at(1).set(2); \
+             seqg_local_m.at(1).at(0).set(3);",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }

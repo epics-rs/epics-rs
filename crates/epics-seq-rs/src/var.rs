@@ -502,8 +502,8 @@ impl<P: Place<U> + ?Sized, U, F> Place<F> for View<'_, P, U, F> {
 
 /// C's `.` on the places that can hold a struct or a union: `field` for a
 /// struct member, `view` for a union member, each given as a closure
-/// generated code writes (`|v| &mut v.a`, or `|v| v.a()` and
-/// `|v, x| v.set_a(x)`).
+/// generated code writes (`|seqg_v| &mut seqg_v.a`, or
+/// `|seqg_v| seqg_v.a()` and `|seqg_v, seqg_x| seqg_v.set_a(seqg_x)`).
 macro_rules! members {
     ($([$($g:tt)*] $place:ty => $s:ty;)*) => {$(
         impl<$($g)*> $place {

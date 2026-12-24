@@ -413,6 +413,12 @@ own!(
     30
 );
 own!(own_for_scope, for_scope::forScopeTest, "forScope", 30);
+own!(
+    own_hidden_names,
+    hidden_names::seqg_id_None,
+    "hiddenNames",
+    30
+);
 own!(own_init_text, init_text::initTextTest, "initText", 30);
 own!(own_null_name, null_name::nullNameTest, "nullName", 30);
 own!(own_rust_names, rust_names::r#fn, "rustNames", 30);

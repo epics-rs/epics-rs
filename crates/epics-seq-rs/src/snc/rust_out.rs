@@ -23,6 +23,15 @@ pub fn ident(name: &str) -> String {
     }
 }
 
+/// [`ident`] for a name that is an item of the generated module, where it
+/// would hide the prelude's.
+pub fn item_ident(name: &str) -> String {
+    match name {
+        "None" | "Some" | "Ok" | "Err" => format!("seqg_id_{name}"),
+        _ => ident(name),
+    }
+}
+
 /// A module-level item, or a line between items.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {

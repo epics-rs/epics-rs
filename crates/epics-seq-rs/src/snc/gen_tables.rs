@@ -6,7 +6,7 @@ use crate::snc::analysis::{AstCx, traverse_syntax_tree};
 use crate::snc::driver::Snc;
 use crate::snc::gen_code::var_ident;
 use crate::snc::node::strtoui;
-use crate::snc::rust_out::{Arg, Const, Expr, Item, c_unescape, ident};
+use crate::snc::rust_out::{Arg, Const, Expr, Item, c_unescape, item_ident};
 use crate::snc::seq_prim_types::PrimType;
 use crate::snc::types::{
     Ast, ChanId, Extra, Multiplicity, NodeId, NodeTag, Options, Program, StateOptions, VarChan,
@@ -162,10 +162,14 @@ fn gen_channel(ast: &Ast, cp: ChanId, num_event_flags: u32) -> Expr {
     let name = var.name.as_deref().unwrap_or_default();
     let (place, elem) = match var.assign {
         Multiplicity::Multi => (
-            var_place(ast, chan.var, Expr::atom("v")).index(Expr::Atom(chan.index.to_string())),
+            var_place(ast, chan.var, Expr::atom("seqg_v"))
+                .index(Expr::Atom(chan.index.to_string())),
             format!("[{}]", chan.index),
         ),
-        _ => (var_place(ast, chan.var, Expr::atom("v")), String::new()),
+        _ => (
+            var_place(ast, chan.var, Expr::atom("seqg_v")),
+            String::new(),
+        ),
     };
     // the flag's constant, which a flag only sync'd uses nowhere else
     let ef_id = match chan.sync {
@@ -193,7 +197,7 @@ fn gen_channel(ast: &Ast, cp: ChanId, num_event_flags: u32) -> Expr {
         ),
         (
             "var",
-            Expr::Closure("v".into(), Box::new(Expr::unary("&", place))),
+            Expr::Closure("seqg_v".into(), Box::new(Expr::unary("&", place))),
         ),
         ("var_name", Expr::str_lit(&format!("{name}{elem}"))),
         (
@@ -383,7 +387,7 @@ fn gen_prog_table(out: &mut Vec<Item>, ast: &Ast, p: &Program) {
     out.push(Item::Const(Const {
         public: true,
         is_static: true,
-        name: ident(name),
+        name: item_ident(name),
         ty: format!("seqg_rt::SeqProgram<{NM_VARS}>"),
         expr: Expr::Struct(
             "seqg_rt::SeqProgram".into(),

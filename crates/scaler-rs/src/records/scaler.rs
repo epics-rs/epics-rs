@@ -326,13 +326,16 @@ impl ScalerRecord {
             } else {
                 self.rat1
             };
-            if rate > 0.1 {
-                return Some(epics_base_rs::runtime::time::duration_from_secs(
-                    1.0 / rate as f64,
-                ));
-            }
+            return Self::refresh_delay(rate);
         }
         None
+    }
+
+    /// C `if (rate > .1) callbackRequestDelayed(pupdateCallback, 1.0/rate)`:
+    /// the comparison is in `double`, which the `f32` nearest 0.1 passes.
+    fn refresh_delay(rate: f32) -> Option<std::time::Duration> {
+        let rate = f64::from(rate);
+        (rate > 0.1).then(|| epics_base_rs::runtime::time::duration_from_secs(1.0 / rate))
     }
 
     /// C `updateCallbackFunc`: `updateCounts` outside `process()`, which
@@ -541,11 +544,8 @@ impl ScalerRecord {
         // 1.0/rat1)` when `rat1 > .1`. `update_counts()` has already run
         // earlier this process cycle (scalerRecord.c:453) and saw `ss !=
         // COUNTING`, so it could not queue this — emit it here directly.
-        if self.rat1 > 0.1 {
-            actions.push(ProcessAction::DelayedCallbackAfter(
-                epics_base_rs::runtime::time::duration_from_secs(1.0 / self.rat1 as f64),
-                UPDATE_CALLBACK,
-            ));
+        if let Some(delay) = Self::refresh_delay(self.rat1) {
+            actions.push(ProcessAction::DelayedCallbackAfter(delay, UPDATE_CALLBACK));
         }
         actions
     }

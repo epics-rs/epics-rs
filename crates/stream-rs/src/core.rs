@@ -2549,18 +2549,23 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                 return Matching::Done(false);
                             }
                         };
-                        if consumed < 0 {
-                            if fmt.flags & DEFAULT_FLAG != 0 {
-                                consumed = 0;
-                            } else {
-                                if self.report_mismatch() {
-                                    self.input_mismatch(formatstring.bytes(), None);
-                                }
-                                return Matching::Done(false);
-                            }
+                        if consumed < 0 && fmt.flags & DEFAULT_FLAG != 0 {
+                            consumed = 0;
                         }
-                        self.consumed_input
-                            .set(self.consumed_input.get() + consumed as usize);
+                        let from = self.consumed_input.get();
+                        // a raw format counts its width, there or not; a
+                        // checksum has looked at the original input's end
+                        let rest = match fmt.type_ {
+                            NEEDS_ORIGINAL_FORMAT => usize::MAX,
+                            _ => self.input_line.borrow().length().saturating_sub(from),
+                        };
+                        if consumed < 0 || consumed as usize > rest {
+                            if self.report_mismatch() {
+                                self.input_mismatch(formatstring.bytes(), None);
+                            }
+                            return Matching::Done(false);
+                        }
+                        self.consumed_input.set(from + consumed as usize);
                         continue;
                     }
                     if fmt.flags & COMPARE_FLAG != 0 {
@@ -2873,8 +2878,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let mut j = self.consumed_input.get();
         let mut i = 0;
         while i < separator.length() {
+            // behind its end the line reads as 0x00, which is no input
+            let input = line.bytes().get(j).copied();
             match separator.get(i as isize) {
-                codes::SKIP => {
+                codes::SKIP if input.is_some() => {
                     j += 1;
                 }
                 codes::WHITESPACE => {
@@ -2889,7 +2896,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     } else {
                         s
                     };
-                    if s != line.get(j as isize) {
+                    if input != Some(s) {
                         // no match
                         // don't complain here, just return false
                         debug!(

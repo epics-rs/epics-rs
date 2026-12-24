@@ -388,6 +388,11 @@ impl Circuit {
         answer(&self.oldest(name, |ch| &mut ch.reads), value)
     }
 
+    /// `status`, without a value, to the oldest read of `name`.
+    pub fn refused(&mut self, name: &str, status: u32) -> Vec<u8> {
+        refusal(&self.oldest(name, |ch| &mut ch.reads), status)
+    }
+
     /// `status` to the oldest put with a callback to `name`.
     pub fn written(&mut self, name: &str, status: u32) -> Vec<u8> {
         let mut frame = self.oldest(name, |ch| &mut ch.writes);

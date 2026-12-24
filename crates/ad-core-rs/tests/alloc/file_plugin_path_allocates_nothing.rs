@@ -21,9 +21,9 @@ use ad_core_rs::plugin::channel::{ArrayPublisher, NDArrayOutput};
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{FileControl, FilePluginController};
 use ad_core_rs::plugin::runtime::{
-    ASYN_CANBLOCK, DEFAULT_PLUGIN_THREADS, NDPluginProcess, ParamPost, ParamUpdate,
-    PluginAttributes, PluginRuntimeHandle, PortPost, ProcessResult, WriteOutcome, WritePort,
-    WriteVerdict, create_plugin_runtime,
+    ASYN_CANBLOCK, DEFAULT_PLUGIN_THREADS, NDPluginProcess, OffPort, ParamPost, ParamUpdate,
+    PluginAttributes, PluginRuntimeHandle, PortPost, ProcessResult, SettledWrite, WriteOutcome,
+    WritePort, WriteVerdict, create_plugin_runtime,
 };
 use ad_core_rs::plugin::wiring::WiringRegistry;
 use alloc_count::named::{self, Name};
@@ -35,16 +35,7 @@ use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::test_block_on;
 use parking_lot::Mutex;
 
-/// The threads a plugin on `port` runs a frame on: its port's, its pool's
-/// `{port}_Plugin_N` and its data loop's `plugin-data-{port}`. No port of
-/// this binary begins with another's name.
-fn threads_of(port: &str) -> [Name; 2] {
-    let leak = |name: String| -> &'static str { Box::leak(name.into_boxed_str()) };
-    [
-        Name::Prefix(leak(port.to_owned())),
-        Name::Prefix(leak(format!("plugin-data-{port}"))),
-    ]
-}
+use crate::threads_of;
 
 /// Reads its frame's ArrayCounter through a [`PortPost`], as a capture
 /// flush starts by reading it (NDPluginFile.cpp:283-287).
@@ -229,6 +220,23 @@ impl NDPluginProcess for FilePlugin {
         self.ctrl.lock().write_int32(reason, value, verdict, params)
     }
 
+    fn off_port_writes(&self) -> Vec<usize> {
+        self.ctrl.lock().off_port_writes()
+    }
+
+    fn int32_off_port(
+        &self,
+        reason: usize,
+        _addr: i32,
+        value: i32,
+        verdict: WriteVerdict<i32>,
+        port: OffPort,
+    ) -> SettledWrite {
+        self.ctrl
+            .lock()
+            .int32_off_port(reason, value, verdict, port)
+    }
+
     fn validate_octet(
         &self,
         reason: usize,
@@ -291,7 +299,6 @@ fn plugin<P: NDPluginProcess>(port: &str, processor: P) -> PluginRuntimeHandle {
     // The boot flush is the gate's job, which iocInit's dbCaRun step waits
     // for too; left running, its thread starts inside the count.
     test_block_on(gate.jobs_settled());
-    crate::count_updater_started(port);
     write_i32(&plugin, plugin.plugin_params.enable_callbacks, 1);
     plugin
 }

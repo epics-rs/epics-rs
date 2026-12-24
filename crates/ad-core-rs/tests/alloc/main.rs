@@ -6,20 +6,34 @@
 #[global_allocator]
 static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
+use alloc_count::named::Name;
+
 mod driver_thread_burst_allocates_nothing;
 mod file_plugin_path_allocates_nothing;
 mod plugin_path_allocates_nothing;
 
-/// Waits until the queued-count updater of `port` is listed, the last step of
-/// a thread's start. The updater carries the port's name, so a count by name
-/// that opens earlier takes in that start.
-fn count_updater_started(port: &str) {
-    let name = format!("{port}_updateQueuedArrayCount");
+/// The threads a plugin on `port` runs a frame on: its port's, its pool's
+/// `{port}_Plugin_N` and its data loop's `plugin-data-{port}`. No port of
+/// this binary begins with another's name.
+///
+/// `{port}_updateQueuedArrayCount` goes by the port's name too, and no warm-up
+/// frame waits for it: its start allocates, so it is waited for here.
+fn threads_of(port: &str) -> [Name; 2] {
+    let updater = format!("{port}_updateQueuedArrayCount");
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while epics_libcom_rs::runtime::task::thread_by_name(&name).is_none() {
-        assert!(std::time::Instant::now() < deadline, "{name} never started");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    // A thread lists itself last in its start.
+    while epics_libcom_rs::runtime::task::thread_by_name(&updater).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{updater} never started"
+        );
+        std::thread::yield_now();
     }
+    let leak = |name: String| -> &'static str { Box::leak(name.into_boxed_str()) };
+    [
+        Name::Prefix(leak(port.to_owned())),
+        Name::Prefix(leak(format!("plugin-data-{port}"))),
+    ]
 }
 
 #[cfg(test)]

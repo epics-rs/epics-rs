@@ -852,6 +852,21 @@ pub struct ServerInitArgs {
     pub tcp_port: Option<u16>,
 }
 
+impl ServerInitArgs {
+    /// The port given in code, else the environment's as C `rsrv_init` reads
+    /// it (`caservertask.c:491-499`). For `dbInitServers()` alone: any sooner
+    /// is ahead of the `st.cmd` that may set the variable.
+    pub(crate) fn at_init(port: Option<u16>, tcp_port: Option<u16>) -> Self {
+        Self {
+            port: port.unwrap_or_else(cas_server_port),
+            tcp_port,
+        }
+    }
+}
+
+/// State for the runner, made as `iocInit` begins.
+type HandOver = Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>;
+
 /// What each listed server's [`DbServer::init`](crate::server::db_server::DbServer::init)
 /// produced at `dbInitServers`, and what [`IocApplication::hand_to_runner`]
 /// handed over, by name.
@@ -1402,8 +1417,6 @@ struct ProtocolStart {
     /// not a runtime thread, so the reactor has to be carried rather than
     /// looked up.
     bridge: crate::runtime::task::BlockingBridge,
-    port: u16,
-    tcp_port: Option<u16>,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     runner: ProtocolRunner,
     /// For [`told_to_stop`].
@@ -1565,7 +1578,10 @@ struct IocBuild {
     after_init_database_hooks: Vec<AfterInitDatabaseHook>,
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
     /// [`IocApplication::hand_to_runner`], joined to the inits' state.
-    handed: InitializedServers,
+    handed: Vec<(&'static str, HandOver)>,
+    /// [`IocApplication::port`] and [`IocApplication::tcp_port`].
+    port: Option<u16>,
+    tcp_port: Option<u16>,
     protocol: ProtocolStart,
 }
 
@@ -1583,6 +1599,8 @@ struct BuiltIoc {
     /// [`IocBuild::perform_build`] ran, and only *started* by `dbRunServers()`
     /// in `iocRun` (`:265-267`), which is the runner's.
     servers: InitializedServers,
+    /// What those `init`s were given.
+    server_args: ServerInitArgs,
     /// Carried, not used: everything the runner needs to start.
     protocol: ProtocolStart,
 }
@@ -2371,6 +2389,8 @@ impl IocBuild {
             after_init_database_hooks,
             after_init_hooks,
             handed,
+            port,
+            tcp_port,
             protocol,
         } = self;
 
@@ -2424,6 +2444,10 @@ impl IocBuild {
             hooks.after_init_database.push(Box::new(move || hook(db)));
         }
 
+        let handed: Vec<_> = (handed.into_iter())
+            .map(|(name, state)| (name, state()))
+            .collect();
+
         // C `iocBuild_1`. `IocLifecycle::Armed` is only ever the IOC's first
         // build, so the refusal is unreachable here.
         let Some(mut build) = BuildSequence::begin(&out) else {
@@ -2452,14 +2476,11 @@ impl IocBuild {
         // C `dbInitServers()` (`iocInit.c:222`): each server binds there, so
         // a port it cannot have fails this build and no later `st.cmd` line
         // runs. Started by the runner at `iocRun`.
-        let args = ServerInitArgs {
-            port: protocol.port,
-            tcp_port: protocol.tcp_port,
-        };
+        let server_args = ServerInitArgs::at_init(port, tcp_port);
         // PINI=YES runs in here, before the runner can accept a client, so
         // no `caget` in the IOC's first moments reads a PINI record's UDF.
-        let mut servers = build.finish(&db, held, Some(args)).await?;
-        for (name, state) in handed.0 {
+        let mut servers = build.finish(&db, held, Some(server_args)).await?;
+        for (name, state) in handed {
             servers.push(name, state);
         }
 
@@ -2475,6 +2496,7 @@ impl IocBuild {
             autosave_startup,
             after_init_hooks,
             servers,
+            server_args,
             protocol,
         })))
     }
@@ -2494,6 +2516,7 @@ impl BuiltIoc {
             autosave_startup,
             after_init_hooks,
             servers,
+            server_args,
             protocol,
         } = self;
 
@@ -2531,16 +2554,14 @@ impl BuiltIoc {
         // a detached task.
         let ProtocolStart {
             bridge,
-            port,
-            tcp_port,
             autosave_config,
             runner,
             starting,
         } = protocol;
         let config = IocRunConfig {
             db,
-            port,
-            tcp_port,
+            port: server_args.port,
+            tcp_port: server_args.tcp_port,
             autosave_config,
             autosave_manager,
             // Retained for the runners that build an `IocRunConfig` by hand
@@ -2610,7 +2631,8 @@ impl BuiltIoc {
 
 /// IOC Application with st.cmd-style startup support.
 pub struct IocApplication {
-    port: u16,
+    /// `None` leaves it to the environment, at `iocInit`.
+    port: Option<u16>,
     /// Optional TCP listen port override. `None` means "share with UDP
     /// discovery port". Set via [`Self::tcp_port`] or the
     /// `EPICS_CAS_SERVER_PORT` env var (resolved at run time).
@@ -2646,15 +2668,13 @@ pub struct IocApplication {
     /// own `iocInit` is the only build, or `run` builds when there is no script.
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
     /// [`Self::hand_to_runner`].
-    handed: InitializedServers,
+    handed: Vec<(&'static str, HandOver)>,
 }
 
 impl IocApplication {
     pub fn new() -> Self {
         Self {
-            // SERVER-side port: caservertask.c:492-499 honours
-            // EPICS_CAS_SERVER_PORT > EPICS_CA_SERVER_PORT > 5064.
-            port: cas_server_port(),
+            port: None,
             tcp_port: None,
             registrations: Registrations::default(),
             acf: None,
@@ -2668,13 +2688,15 @@ impl IocApplication {
             after_init_hooks: Vec::new(),
             after_init_database_hooks: Vec::new(),
             ioc_init_gate: None,
-            handed: InitializedServers::default(),
+            handed: Vec::new(),
         }
     }
 
-    /// Set the UDP discovery port (default: 5064).
+    /// Set the UDP discovery port. When unset it is what
+    /// `EPICS_CAS_SERVER_PORT`, else `EPICS_CA_SERVER_PORT`, says at
+    /// `iocInit`, so a startup script may set either; default 5064.
     pub fn port(mut self, port: u16) -> Self {
-        self.port = port;
+        self.port = Some(port);
         self
     }
 
@@ -2819,8 +2841,27 @@ impl IocApplication {
     /// # Panics
     ///
     /// When `name` already holds state.
-    pub fn hand_to_runner<T: Send + 'static>(mut self, name: &'static str, state: T) -> Self {
-        self.handed.push(name, Box::new(state));
+    pub fn hand_to_runner<T: Send + 'static>(self, name: &'static str, state: T) -> Self {
+        self.hand_to_runner_at_init(name, move || state)
+    }
+
+    /// [`Self::hand_to_runner`] for state that depends on what the startup
+    /// script did: `state` runs as `iocInit` begins, ahead of
+    /// `initHookAtBeginning`, on the IOC's runtime.
+    ///
+    /// # Panics
+    ///
+    /// When `name` already holds state.
+    pub fn hand_to_runner_at_init<T: Send + 'static>(
+        mut self,
+        name: &'static str,
+        state: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
+        assert!(
+            self.handed.iter().all(|&(n, _)| n != name),
+            "'{name}' already holds state for the runner"
+        );
+        (self.handed).push((name, Box::new(move || Box::new(state()))));
         self
     }
 
@@ -3198,18 +3239,10 @@ impl IocApplication {
                 after_init_database_hooks,
                 after_init_hooks,
                 handed,
-                // C parity (`caservertask.c:492-500`): the server-side env var
-                // EPICS_CAS_SERVER_PORT sets `ca_server_port`, and `ca_udp_port =
-                // ca_server_port` — so UDP and TCP bind the same value unless the
-                // Rust-extension `.tcp_port(...)` explicitly splits them. The
-                // `port` field already incorporates the CAS / CA / default
-                // precedence via `cas_server_port()` (see `IocApplication::new`);
-                // `tcp_port` stays `Some(...)` only when the caller explicitly
-                // invoked `.tcp_port(...)`.
+                port,
+                tcp_port,
                 protocol: ProtocolStart {
                     bridge: bridge.clone(),
-                    port,
-                    tcp_port,
                     autosave_config,
                     runner: Box::new(move |config| Box::pin(protocol_runner(config))),
                     starting,

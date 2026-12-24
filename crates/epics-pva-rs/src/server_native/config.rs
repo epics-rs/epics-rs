@@ -645,6 +645,66 @@ impl PvaServerConfig {
         }
         Ok(self)
     }
+
+    /// Whether `other` makes the same server, as far as [`Self::with_env`] can
+    /// tell two apart: `guid`, the gate and the hook are not its to set, and a
+    /// loaded TLS identity cannot be compared, only what it was loaded from
+    /// ([`ServerTlsEnv`](crate::config::env::ServerTlsEnv)).
+    pub(crate) fn same_but_for_tls_identity(&self, other: &Self) -> bool {
+        let Self {
+            tcp_port,
+            udp_port,
+            tls_port,
+            guid: _,
+            op_timeout,
+            bind_ip,
+            max_connections,
+            idle_timeout,
+            monitor_queue_depth,
+            disable_plaintext,
+            tls: _,
+            shared_tls: _,
+            access_gate_override: _,
+            wire_byte_order,
+            beacon_period,
+            beacon_period_long,
+            beacon_burst_count,
+            beacon_destinations,
+            auto_beacon,
+            interfaces,
+            emit_type_cache,
+            write_queue_depth,
+            send_timeout,
+            tls_handshake_timeout,
+            max_message_size,
+            ignore_addrs,
+            monitor_low_watermark,
+            auth_complete: _,
+        } = self;
+        *tcp_port == other.tcp_port
+            && *udp_port == other.udp_port
+            && *tls_port == other.tls_port
+            && *op_timeout == other.op_timeout
+            && *bind_ip == other.bind_ip
+            && *max_connections == other.max_connections
+            && *idle_timeout == other.idle_timeout
+            && *monitor_queue_depth == other.monitor_queue_depth
+            && *disable_plaintext == other.disable_plaintext
+            && *wire_byte_order == other.wire_byte_order
+            && *beacon_period == other.beacon_period
+            && *beacon_period_long == other.beacon_period_long
+            && *beacon_burst_count == other.beacon_burst_count
+            && *beacon_destinations == other.beacon_destinations
+            && *auto_beacon == other.auto_beacon
+            && *interfaces == other.interfaces
+            && *emit_type_cache == other.emit_type_cache
+            && *write_queue_depth == other.write_queue_depth
+            && *send_timeout == other.send_timeout
+            && *tls_handshake_timeout == other.tls_handshake_timeout
+            && *max_message_size == other.max_message_size
+            && *ignore_addrs == other.ignore_addrs
+            && *monitor_low_watermark == other.monitor_low_watermark
+    }
 }
 
 fn tls_error(what: impl std::fmt::Display) -> std::io::Error {

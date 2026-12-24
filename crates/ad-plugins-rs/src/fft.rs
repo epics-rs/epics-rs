@@ -6,7 +6,11 @@ use ad_core_rs::error::ADResult;
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataViewMut, NDDimension};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::pixel_cast::PixelCast;
-use ad_core_rs::plugin::runtime::{ArrayCallbacks, NDPluginProcess, ParamUpdate, ProcessResult};
+use ad_core_rs::plugin::port_state::PortState;
+use ad_core_rs::plugin::runtime::{
+    ArrayCallbacks, NDPluginProcess, ParamUpdate, ProcessResult, WriteOutcome, WritePort,
+    WriteVerdict,
+};
 use parking_lot::Mutex;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
@@ -785,8 +789,6 @@ struct FFTParamIndices {
 /// by releasing at NDPluginFFT.cpp:334.
 struct FFTState {
     config: FFTConfig,
-    /// C `FFTAbsValue_`: the running average of the output.
-    average: Vec<f64>,
     /// C `numAveraged`: the weight, `1/num_averaged`, the next frame enters
     /// the average at.
     num_averaged: usize,
@@ -805,7 +807,10 @@ struct FFTState {
 }
 
 pub struct FFTProcessor {
-    state: Mutex<FFTState>,
+    state: PortState<FFTState>,
+    /// C `FFTAbsValue_`: the running average of the output. Frames take turns
+    /// on it, before the state, which stays free for a put meanwhile.
+    average: Mutex<Vec<f64>>,
     /// C `uniqueId_` (NDPluginFFT.h:83, zeroed at NDPluginFFT.cpp:54): the
     /// plugin's own output numbering, post-incremented once per emitted array
     /// (`:219`), so the first output is 0 regardless of the input's id.
@@ -833,9 +838,8 @@ impl FFTProcessor {
 
     pub fn with_config(config: FFTConfig) -> Self {
         Self {
-            state: Mutex::new(FFTState {
+            state: PortState::new(FFTState {
                 config,
-                average: Vec::new(),
                 num_averaged: 1,
                 averaged_for: 0,
                 reset_average: false,
@@ -843,6 +847,7 @@ impl FFTProcessor {
                 time_per_point: 1.0,
                 axes_for: None,
             }),
+            average: Mutex::default(),
             unique_id: AtomicI32::new(0),
             array_callbacks: ArrayCallbacks::new(true),
             planner: Mutex::new(FftPlanner::new()),
@@ -892,11 +897,11 @@ impl FFTState {
         }
     }
 
-    /// C `doArrayCallbacks`' average (NDPluginFFT.cpp:188-208): a reset or a
-    /// new NumAverage restarts it, `values` enter at weight `1/numAveraged`
-    /// and become the average, and the count C then posts as NumAveraged
-    /// returns with whether a reset was consumed.
-    fn average(&mut self, values: &mut [f64]) -> (usize, bool) {
+    /// Count one more frame into the average, as C `doArrayCallbacks`
+    /// (NDPluginFFT.cpp:188-208): a reset or a new NumAverage restarts it.
+    /// Returns `n` of the weight `1/n` the frame enters at, the count C then
+    /// posts as NumAveraged, and whether a reset was consumed.
+    fn count_average(&mut self) -> (usize, usize, bool) {
         let reset = std::mem::take(&mut self.reset_average);
         if reset || self.config.num_average != self.averaged_for {
             self.averaged_for = self.config.num_average;
@@ -906,19 +911,23 @@ impl FFTState {
         if n < self.config.num_average {
             self.num_averaged += 1;
         }
-        if n > 1 {
-            let new_fraction = 1.0 / n as f64;
-            let old_fraction = 1.0 - new_fraction;
-            for (a, v) in self.average.iter_mut().zip(values) {
-                *a = *a * old_fraction + *v * new_fraction;
-                *v = *a;
-            }
-        } else if self.num_averaged > 1 {
-            // Only a frame weighted below 1 reads the average.
-            self.average.clear();
-            self.average.extend_from_slice(values);
+        (n, self.num_averaged, reset)
+    }
+}
+
+/// `values` enter the average at weight `1/n` and become it.
+fn blend(average: &mut Vec<f64>, values: &mut [f64], n: usize, num_averaged: usize) {
+    if n > 1 {
+        let new_fraction = 1.0 / n as f64;
+        let old_fraction = 1.0 - new_fraction;
+        for (a, v) in average.iter_mut().zip(values) {
+            *a = *a * old_fraction + *v * new_fraction;
+            *v = *a;
         }
-        (self.num_averaged, reset)
+    } else if num_averaged > 1 {
+        // Only a frame weighted below 1 reads the average.
+        average.clear();
+        average.extend_from_slice(values);
     }
 }
 
@@ -1004,6 +1013,44 @@ impl NDPluginProcess for FFTProcessor {
         .or(InterfaceMask::FLOAT64_ARRAY)
         .or(InterfaceMask::GENERIC_POINTER);
     const INTERRUPT_MASK: InterfaceMask = Self::INTERFACE_MASK;
+
+    fn validate_int32(
+        &self,
+        reason: usize,
+        _addr: i32,
+        _value: i32,
+        verdict: WriteVerdict<i32>,
+        _params: &mut WritePort<'_>,
+    ) -> WriteOutcome<i32> {
+        self.state.write(reason, 0, |state| {
+            let value = verdict.kept();
+            if Some(reason) == self.params.suppress_dc {
+                state.config.suppress_dc = value != 0;
+            } else if Some(reason) == self.params.num_average {
+                state.config.num_average = value.max(0) as usize;
+            } else if Some(reason) == self.params.reset_average {
+                state.reset_average = value != 0;
+            }
+            verdict.into()
+        })
+    }
+
+    fn validate_float64(
+        &self,
+        reason: usize,
+        _addr: i32,
+        _value: f64,
+        verdict: WriteVerdict<f64>,
+        _params: &asyn_rs::port::PortDriverBase,
+    ) -> WriteOutcome<f64> {
+        if Some(reason) == self.params.time_per_point {
+            // Scales the FFTTimeAxis / FFTFreqAxis waveforms, whatever its
+            // sign (:327-331).
+            self.state.lock().time_per_point = verdict.kept();
+        }
+        verdict.into()
+    }
+
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
         // C processes only 1-D and 2-D inputs (NDPluginFFT.cpp:298-315); any
         // other rank prints an error and returns before allocating, computing,
@@ -1019,8 +1066,9 @@ impl NDPluginProcess for FFTProcessor {
         // drop the state lock: everything from `compute_fft` to the axis
         // waveforms below reads only the snapshot, so a param write lands
         // while the transform runs instead of queueing behind it.
+        let mut updates = Vec::new();
         let (frame, post_axes) = {
-            let mut state = self.state.lock();
+            let mut state = self.state.frame(&mut updates);
             state.check_dims_changed(&array.dims);
             let post_axes = state.axes_changed(&array.dims);
             (
@@ -1039,13 +1087,29 @@ impl NDPluginProcess for FFTProcessor {
         let jobs = frame_jobs(&array.dims);
         load_f64(array.data(), jobs, &mut scratch.vals);
         let dims = frame.compute_fft(array, &scratch.vals, jobs, &mut scratch.bufs);
-        let mut updates = Vec::new();
         // C `createAxisArrays` posts with the change itself, whatever the frame
         // then computes (NDPluginFFT.cpp:118, :328-331).
         if post_axes {
             updates.extend(self.axis_posts(&frame, array.dims[0].size));
         }
 
+        // C re-takes the lock for the average (NDPluginFFT.cpp:373) and reads
+        // NumAverage and ResetAverage there (:188-190), not before the
+        // transform. It advances once per frame, so the FFTAbsValue waveform
+        // and the output array below share the one pass.
+        let (num_averaged, reset) = {
+            let values = match dims {
+                Some(_) => scratch.bufs.out.as_mut_slice(),
+                None => &mut [],
+            };
+            let mut average = self.average.lock();
+            let (n, num_averaged, reset) = {
+                let mut state = self.state.frame(&mut updates);
+                state.count_average()
+            };
+            blend(&mut average, values, n, num_averaged);
+            (num_averaged, reset)
+        };
         // Emit the C++ NDPluginFFT waveform records: the time series and
         // the real/imaginary/abs spectrum (C++ doFFTCallbacks).
         if let Some(dims) = &dims {
@@ -1065,19 +1129,6 @@ impl NDPluginProcess for FFTProcessor {
                 updates.push(ParamUpdate::float64_array(idx, imag));
             }
         }
-
-        // The average is the one part of the frame that cannot run released:
-        // C re-takes the lock for it (NDPluginFFT.cpp:373) and reads
-        // NumAverage and ResetAverage there (:188-190), not before the
-        // transform. It advances once per frame, so the FFTAbsValue waveform
-        // and the output array below share the one pass.
-        let (num_averaged, reset) = {
-            let values = match dims {
-                Some(_) => scratch.bufs.out.as_mut_slice(),
-                None => &mut [],
-            };
-            self.state.lock().average(values)
-        };
         if let Some(idx) = self.params.num_averaged {
             updates.push(ParamUpdate::int32(idx, num_averaged as i32));
         }
@@ -1169,26 +1220,6 @@ impl NDPluginProcess for FFTProcessor {
             base.set_state_array_rule(axis, Arc::new(|| true));
         }
         Ok(())
-    }
-
-    fn on_param_change(
-        &self,
-        reason: usize,
-        params: &ad_core_rs::plugin::runtime::PluginParamSnapshot,
-    ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
-        let mut state = self.state.lock();
-        if Some(reason) == self.params.suppress_dc {
-            state.config.suppress_dc = params.value.as_i32() != 0;
-        } else if Some(reason) == self.params.num_average {
-            state.config.num_average = params.value.as_i32().max(0) as usize;
-        } else if Some(reason) == self.params.reset_average {
-            state.reset_average = params.value.as_i32() != 0;
-        } else if Some(reason) == self.params.time_per_point {
-            // Scales the FFTTimeAxis / FFTFreqAxis waveforms, whatever its
-            // sign (:327-331).
-            state.time_per_point = params.value.as_f64();
-        }
-        ad_core_rs::plugin::runtime::ParamChangeResult::updates(vec![])
     }
 }
 
@@ -2462,16 +2493,7 @@ mod tests {
         let pool = NDArrayPool::new(0);
 
         // Set timePerPoint = 0.5 s.
-        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
-        proc.on_param_change(
-            tpp_reason,
-            &PluginParamSnapshot {
-                enable_callbacks: true,
-                reason: tpp_reason,
-                addr: 0,
-                value: ParamChangeValue::Float64(0.5),
-            },
-        );
+        crate::test_util::write_float64(&proc, tpp_reason, 0.5);
 
         let n = 8;
         let mut arr = NDArray::new(vec![NDDimension::new(n)], NDDataType::Float64);
@@ -2500,7 +2522,6 @@ mod tests {
     /// divides by that 0 (:249); rs posts zeros.
     #[test]
     fn every_time_per_point_scales_the_axes() {
-        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
         let proc = fft_proc_with_params(FFTConfig::default());
         let p = &proc.params;
         let (time_axis, freq_axis, tpp) = (
@@ -2510,15 +2531,7 @@ mod tests {
         );
         let pool = NDArrayPool::new(0);
         let axes = |v: f64| {
-            proc.on_param_change(
-                tpp,
-                &PluginParamSnapshot {
-                    enable_callbacks: true,
-                    reason: tpp,
-                    addr: 0,
-                    value: ParamChangeValue::Float64(v),
-                },
-            );
+            crate::test_util::write_float64(&proc, tpp, v);
             let u = proc.process_array(&ones(8), &pool).param_updates;
             (
                 find_array_update(&u, time_axis).map(<[f64]>::to_vec),
@@ -2538,7 +2551,7 @@ mod tests {
     /// input size or TimePerPoint changed.
     #[test]
     fn the_axes_post_first_and_only_when_the_size_or_time_per_point_changes() {
-        use ad_core_rs::plugin::runtime::{ParamChangeValue, ParamUpdate, PluginParamSnapshot};
+        use ad_core_rs::plugin::runtime::ParamUpdate;
         let proc = fft_proc_with_params(FFTConfig::default());
         let p = &proc.params;
         let (time_axis, freq_axis) = (p.time_axis.unwrap(), p.freq_axis.unwrap());
@@ -2564,15 +2577,7 @@ mod tests {
         assert_eq!(posted(8), with_axes, "first frame");
         assert_eq!(posted(8), spectrum, "nothing changed");
         let tpp = p.time_per_point.unwrap();
-        proc.on_param_change(
-            tpp,
-            &PluginParamSnapshot {
-                enable_callbacks: true,
-                reason: tpp,
-                addr: 0,
-                value: ParamChangeValue::Float64(0.5),
-            },
-        );
+        crate::test_util::write_float64(&proc, tpp, 0.5);
         assert_eq!(posted(8), with_axes, "TimePerPoint changed");
         assert_eq!(posted(16), with_axes, "size changed");
         assert_eq!(posted(16), spectrum, "nothing changed again");
@@ -2582,7 +2587,6 @@ mod tests {
     /// write of 1 leaves the forward spectrum and its waveforms.
     #[test]
     fn direction_1_still_gives_the_forward_spectrum() {
-        use ad_core_rs::plugin::runtime::{ParamChangeValue, PluginParamSnapshot};
         let mut proc = FFTProcessor::new();
         let mut base = asyn_rs::port::PortDriverBase::new(
             "FFT_DIR",
@@ -2593,15 +2597,7 @@ mod tests {
         );
         proc.register_params(&mut base).unwrap();
         let direction = base.find_param("FFT_DIRECTION").unwrap();
-        proc.on_param_change(
-            direction,
-            &PluginParamSnapshot {
-                enable_callbacks: true,
-                reason: direction,
-                addr: 0,
-                value: ParamChangeValue::Int32(1),
-            },
-        );
+        crate::test_util::write_int32(&proc, direction, 1);
         let r = proc.process_array(&ones(1000), &NDArrayPool::new(0));
         let dims: Vec<usize> = r.output_arrays[0].dims.iter().map(|d| d.size).collect();
         assert_eq!(dims, [512]);

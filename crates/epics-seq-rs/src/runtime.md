@@ -281,8 +281,8 @@ buffer and its meta data. It takes `varLock` under `sp->lock` (the
    state set's copy) are held together only under its `var_lock`.
 
 These are leaves, under which nothing is taken: an `Sscb`'s `mask`,
-`get_req`, `put_req`, `meta`, `time_entered` and `wakeup_time`, a
-`SeqQueue`, a [`pvt::SeqEvent`], and the pv layer's own locks.
+`get_req`, `put_req`, `told`, `meta`, `time_entered` and `wakeup_time`,
+a `SeqQueue`, a [`pvt::SeqEvent`], and the pv layer's own locks.
 
 Where C relocks `sp->lock`, the callee takes the caller's hold instead:
 `ss_wakeup` takes only the masks, `ef_set_locked` and

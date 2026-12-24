@@ -451,6 +451,19 @@ impl CaClientContext {
         service.create_channel(name.as_bytes(), &self.events).await
     }
 
+    /// Until the program's CA client is installed, which
+    /// [`Self::create_network`] makes no channel without, or can no longer
+    /// come: the database is isolated or gone.
+    pub async fn client_installed(&self) {
+        let changes = self.db().map(|db| db.inner.ca_links.network_changes());
+        let Some(mut changes) = changes else { return };
+        while self.db().is_some_and(|db| db.lacks_ca_client()) {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Run `future` on the reactor the database's CA links run on. `None`
     /// when the database is gone or captured no reactor.
     pub fn spawn<F>(&self, future: F) -> Option<TaskHandle<F::Output>>
@@ -2036,5 +2049,69 @@ mod tests {
         let db = PvDatabase::new();
         assert!(!db.ca_link_init());
         assert!(CaClientContext::create().is_none());
+    }
+
+    /// The wait for a client ends when one is installed, and when none can
+    /// come: the database was isolated or is gone.
+    #[epics_macros_rs::epics_test]
+    async fn the_wait_for_a_client_ends_with_it_or_the_chance_of_it() {
+        use crate::server::database::{LinkRef, LinkSet};
+
+        /// Whether the link set has a client.
+        #[derive(Clone)]
+        struct Client(bool);
+
+        #[async_trait::async_trait]
+        impl LinkSet for Client {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+
+            fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+                self.0.then(|| Arc::new(self.clone()) as _)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl CaClientService for Client {
+            async fn create_channel(
+                &self,
+                _: &[u8],
+                _: &InProcessEvents,
+            ) -> Option<Arc<dyn ClientChannel>> {
+                None
+            }
+        }
+
+        fn ended(wait: std::pin::Pin<&mut impl Future>) -> bool {
+            let mut cx = Context::from_waker(Waker::noop());
+            wait.poll(&mut cx).is_ready()
+        }
+
+        let [installed, isolated, gone] = [(); 3].map(|()| PvDatabase::new());
+        let contexts = [&installed, &isolated, &gone].map(PvDatabase::ca_client);
+        let mut waits = contexts.each_ref().map(|c| Box::pin(c.client_installed()));
+        for wait in &mut waits {
+            assert!(!ended(wait.as_mut()));
+        }
+        installed
+            .register_link_set("ca", Arc::new(Client(false)))
+            .await;
+        assert!(!ended(waits[0].as_mut()), "a link set without a client");
+        installed
+            .register_link_set("ca", Arc::new(Client(true)))
+            .await;
+        isolated.ca_link_isolate();
+        drop(gone);
+        for (wait, end) in waits.iter_mut().zip(["installed", "isolated", "gone"]) {
+            assert!(ended(wait.as_mut()), "{end}");
+        }
+        for ctx in &contexts {
+            assert!(ended(std::pin::pin!(ctx.client_installed())));
+        }
     }
 }

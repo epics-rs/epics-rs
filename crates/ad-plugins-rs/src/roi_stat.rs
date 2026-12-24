@@ -10,9 +10,9 @@ use ad_core_rs::error::ADResult;
 use ad_core_rs::memory::{try_copy, try_zeroed};
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer};
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::plugin::port_state::PortState;
 use ad_core_rs::plugin::runtime::{
-    ArraySource, NDPluginProcess, ParamUpdate, PluginParamSnapshot, PluginRuntimeHandle,
-    ProcessResult,
+    ArraySource, NDPluginProcess, ParamUpdate, PluginRuntimeHandle, ProcessResult,
 };
 use ad_core_rs::plugin::wiring::WiringRegistry;
 use asyn_rs::param::ParamType;
@@ -176,7 +176,7 @@ impl ROIStatState {
 }
 
 pub struct ROIStatProcessor {
-    state: Mutex<ROIStatState>,
+    state: PortState<ROIStatState>,
     /// Registered asyn param indices.
     params: ROIStatParams,
     /// Shared cell to export params after register_params is called.
@@ -195,7 +195,7 @@ impl ROIStatProcessor {
         let results = vec![ROIStatResult::default(); n];
         let ts_buffers = vec![vec![vec![0.0; ts_num_points]; TS_TYPES]; n];
         Self {
-            state: Mutex::new(ROIStatState {
+            state: PortState::new(ROIStatState {
                 rois,
                 results,
                 ts_mode: TSMode::Idle,
@@ -434,82 +434,98 @@ impl NDPluginProcess for ROIStatProcessor {
             accepted => accepted,
         };
         let p = &self.params;
-        if ![p.ts_control, p.ts_num_points, p.reset, p.reset_all].contains(&reason) {
-            return verdict.into();
-        }
         let value = verdict.kept();
-        let mut state = self.state.lock();
-        let mut updates = Vec::new();
-        let mut done = Ok(());
-        if reason == p.reset || reason == p.reset_all {
-            // NDPluginROIStat.cpp:351-356 calls clear (:420-426) per ROI,
-            // inside the write.
-            let rois = if reason == p.reset {
-                addr as usize..addr as usize + 1
-            } else {
-                0..state.rois.len()
-            };
-            for roi in rois {
-                if let Some(r) = state.results.get_mut(roi) {
-                    *r = ROIStatResult::default();
+        self.state.write(reason, addr, |state| {
+            let mut updates = Vec::new();
+            let mut done = Ok(());
+            // C copies Min, Size and BgdWidth into size_t (NDPluginROIStat.cpp:
+            // 235-239, NDROI_t), so a negative one wraps: the last pixel, the rest
+            // of the frame, or an all-background ROI (:46-47). They clamp to 0
+            // here (C bug not copied).
+            let extent = value.max(0) as usize;
+            if let Some(roi) = state.rois.get_mut(addr as usize) {
+                if reason == p.use_ {
+                    roi.enabled = value != 0;
+                } else if reason == p.dim0_min {
+                    roi.offset[0] = extent;
+                } else if reason == p.dim1_min {
+                    roi.offset[1] = extent;
+                } else if reason == p.dim0_size {
+                    roi.size[0] = extent;
+                } else if reason == p.dim1_size {
+                    roi.size[1] = extent;
+                } else if reason == p.bgd_width {
+                    roi.bgd_width = extent;
                 }
-                let addr = roi as i32;
-                for stat in [p.min_value, p.max_value, p.mean_value, p.total, p.net] {
-                    updates.push(ParamUpdate::float64_addr(stat, addr, 0.0));
-                }
-                updates.push(ParamUpdate::callbacks(addr));
             }
-        } else if reason == p.ts_num_points {
-            // C reallocates the series zeroed and keeps currentTSPoint_.
-            state.ts_num_points = value.max(0) as usize;
-            done = state.size_time_series();
-        } else {
-            // NDPluginROIStat.cpp:361-382, inside the write.
-            let callbacks = match value {
-                // EraseStart
-                0 => {
-                    state.clear_time_series();
-                    updates.push(ParamUpdate::int32(p.ts_current_point, 0));
-                    done = state.start_time_series(p, &mut updates);
-                    false
-                }
-                // Start
-                1 => {
-                    if state.ts_current < state.ts_num_points {
-                        done = state.start_time_series(p, &mut updates);
+            if reason == p.reset || reason == p.reset_all {
+                // NDPluginROIStat.cpp:351-356 calls clear (:420-426) per ROI,
+                // inside the write.
+                let rois = if reason == p.reset {
+                    addr as usize..addr as usize + 1
+                } else {
+                    0..state.rois.len()
+                };
+                for roi in rois {
+                    if let Some(r) = state.results.get_mut(roi) {
+                        *r = ROIStatResult::default();
                     }
-                    false
+                    let addr = roi as i32;
+                    for stat in [p.min_value, p.max_value, p.mean_value, p.total, p.net] {
+                        updates.push(ParamUpdate::float64_addr(stat, addr, 0.0));
+                    }
+                    updates.push(ParamUpdate::callbacks(addr));
                 }
-                // Stop
-                2 => {
-                    state.ts_mode = TSMode::Idle;
-                    updates.push(ParamUpdate::int32(p.ts_acquiring, 0));
-                    true
+            } else if reason == p.ts_num_points {
+                // C reallocates the series zeroed and keeps currentTSPoint_.
+                state.ts_num_points = extent;
+                done = state.size_time_series();
+            } else if reason == p.ts_control {
+                // NDPluginROIStat.cpp:361-382, inside the write.
+                let callbacks = match value {
+                    // EraseStart
+                    0 => {
+                        state.clear_time_series();
+                        updates.push(ParamUpdate::int32(p.ts_current_point, 0));
+                        done = state.start_time_series(p, &mut updates);
+                        false
+                    }
+                    // Start
+                    1 => {
+                        if state.ts_current < state.ts_num_points {
+                            done = state.start_time_series(p, &mut updates);
+                        }
+                        false
+                    }
+                    // Stop
+                    2 => {
+                        state.ts_mode = TSMode::Idle;
+                        updates.push(ParamUpdate::int32(p.ts_acquiring, 0));
+                        true
+                    }
+                    // Read
+                    3 => true,
+                    // Erase
+                    4 => {
+                        state.clear_time_series();
+                        updates.push(ParamUpdate::int32(p.ts_current_point, 0));
+                        true
+                    }
+                    _ => false,
+                };
+                if callbacks {
+                    done = state.time_series_callbacks(p, &mut updates);
                 }
-                // Read
-                3 => true,
-                // Erase
-                4 => {
-                    state.clear_time_series();
-                    updates.push(ParamUpdate::int32(p.ts_current_point, 0));
-                    true
-                }
-                _ => false,
-            };
-            if callbacks {
-                done = state.time_series_callbacks(p, &mut updates);
             }
-        }
-        let verdict = match done {
-            Ok(()) => verdict,
-            Err(e) => ad_core_rs::plugin::runtime::WriteVerdict::Refuse {
-                keep: value,
-                message: format!("NDPluginROIStat::writeInt32: {e}"),
-            },
-        };
-        ad_core_rs::plugin::runtime::WriteOutcome::from(verdict)
-            .set_updates(updates)
-            .settled()
+            let verdict = match done {
+                Ok(()) => verdict,
+                Err(e) => ad_core_rs::plugin::runtime::WriteVerdict::Refuse {
+                    keep: value,
+                    message: format!("NDPluginROIStat::writeInt32: {e}"),
+                },
+            };
+            ad_core_rs::plugin::runtime::WriteOutcome::from(verdict).set_updates(updates)
+        })
     }
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
         // NDPluginROIStat operates on the raw array dimensions like the C
@@ -531,8 +547,10 @@ impl NDPluginProcess for ROIStatProcessor {
         // statistics then run without the lock, on this frame's copy.
         // `None` for disabled ROIs or unsupported ranks: those keep zero
         // stats and skip the geometry write-back.
+        let p = &self.params;
+        let mut updates = Vec::new();
         let (rois, clamped): (Vec<ROIStatROI>, Vec<Option<([usize; 2], [usize; 2])>>) = {
-            let mut state = self.state.lock();
+            let mut state = self.state.frame(&mut updates);
             state
                 .rois
                 .iter_mut()
@@ -609,13 +627,11 @@ impl NDPluginProcess for ROIStatProcessor {
         #[cfg(not(feature = "parallel"))]
         let new_results: Vec<ROIStatResult> = serial_results();
 
-        let mut guard = self.state.lock();
+        let mut guard = self.state.frame(&mut updates);
         let state = &mut *guard;
         state.results = new_results;
 
         // Build per-ROI param updates (only for enabled ROIs)
-        let p = &self.params;
-        let mut updates = Vec::new();
         // NDPluginROIStat.cpp:222-224: an axis the input lacks keeps its
         // previous value.
         for (reason, dim) in p.array_size.into_iter().zip(&array.dims).take(2) {
@@ -667,7 +683,6 @@ impl NDPluginProcess for ROIStatProcessor {
         // (:230, the same copy the posts above read) stores this frame's
         // point; a full series stops and posts.
         let mut posted = Ok(());
-        let state = &mut *state;
         if state.ts_mode == TSMode::Acquiring
             && let Some(ts_buffers) = &mut state.ts_buffers
         {
@@ -799,36 +814,6 @@ impl NDPluginProcess for ROIStatProcessor {
         *self.params_out.lock() = self.params;
 
         Ok(())
-    }
-
-    fn on_param_change(
-        &self,
-        reason: usize,
-        snapshot: &PluginParamSnapshot,
-    ) -> ad_core_rs::plugin::runtime::ParamChangeResult {
-        let addr = snapshot.addr as usize;
-        let p = &self.params;
-        let mut guard = self.state.lock();
-        let state = &mut *guard;
-
-        // C copies Min, Size and BgdWidth into size_t (NDPluginROIStat.cpp:
-        // 235-239, NDROI_t), so a negative one wraps: the last pixel, the rest
-        // of the frame, or an all-background ROI (:46-47). They clamp to 0
-        // here (C bug not copied).
-        if reason == p.use_ && addr < state.rois.len() {
-            state.rois[addr].enabled = snapshot.value.as_i32() != 0;
-        } else if reason == p.dim0_min && addr < state.rois.len() {
-            state.rois[addr].offset[0] = snapshot.value.as_i32().max(0) as usize;
-        } else if reason == p.dim1_min && addr < state.rois.len() {
-            state.rois[addr].offset[1] = snapshot.value.as_i32().max(0) as usize;
-        } else if reason == p.dim0_size && addr < state.rois.len() {
-            state.rois[addr].size[0] = snapshot.value.as_i32().max(0) as usize;
-        } else if reason == p.dim1_size && addr < state.rois.len() {
-            state.rois[addr].size[1] = snapshot.value.as_i32().max(0) as usize;
-        } else if reason == p.bgd_width && addr < state.rois.len() {
-            state.rois[addr].bgd_width = snapshot.value.as_i32().max(0) as usize;
-        }
-        ad_core_rs::plugin::runtime::ParamChangeResult::empty()
     }
 }
 
@@ -1608,13 +1593,13 @@ mod tests {
         let mut seq: Vec<(&str, i32)> = r
             .param_updates
             .iter()
-            .map(|u| match u {
+            .filter_map(|u| match u {
                 ParamUpdate::Int32 { addr, .. }
                 | ParamUpdate::Float64 { addr, .. }
-                | ParamUpdate::Octet { addr, .. } => ("set", *addr),
-                ParamUpdate::Float64Array { addr, .. } => ("array", *addr),
-                ParamUpdate::Callbacks { addr } => ("flush", *addr),
-                ParamUpdate::AsOf(_) => unreachable!("no dated sets here"),
+                | ParamUpdate::Octet { addr, .. } => Some(("set", *addr)),
+                ParamUpdate::Float64Array { addr, .. } => Some(("array", *addr)),
+                ParamUpdate::Callbacks { addr } => Some(("flush", *addr)),
+                ParamUpdate::AsOf(_) => None,
             })
             .collect();
         seq.dedup();

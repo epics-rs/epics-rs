@@ -45,6 +45,7 @@ fn an_abort_after_the_end_of_a_run() {
                 ioc.while_held("REC", || {
                     driver(&ioc, event);
                     reload = Some(ioc.reload("REC", OUTPUT, ""));
+                    // not-a-wait: pacing, so the reload is at the record's lock.
                     std::thread::sleep(Duration::from_millis(2));
                 });
                 reload.unwrap()
@@ -86,6 +87,7 @@ fn an_abort_as_a_run_ends() {
         for round in 1..=60 {
             let severity = one_cycle(&ioc, round, || {
                 let reload = ioc.reload("REC", OUTPUT, "");
+                // not-a-wait: pacing, the event earlier or later in the abort.
                 std::thread::sleep(Duration::from_micros(10 * u64::from(round)));
                 driver(&ioc, event);
                 reload

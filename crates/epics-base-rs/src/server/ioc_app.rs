@@ -3749,7 +3749,7 @@ impl std::task::Wake for IoIntrWake {
 
 struct IoIntrSources {
     wakes: Arc<crate::server::scan::IoIntrWakes>,
-    turns: crate::runtime::sync::mpsc::UnboundedReceiver<crate::runtime::sync::oneshot::Sender<()>>,
+    turns: crate::runtime::answered::Receiver<crate::runtime::sync::oneshot::Sender<()>>,
     /// The turn taken from `turns`, and how many of the interrupts queued by
     /// then are still to be processed before it is answered.
     turn: Option<(usize, crate::runtime::sync::oneshot::Sender<()>)>,

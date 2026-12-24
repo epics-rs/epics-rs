@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::runtime::answered;
 use crate::runtime::interrupt_accept::Outstanding;
 use crate::runtime::sync::{mpsc, oneshot};
 use crate::server::record::{RecordCell, ScanType};
@@ -36,8 +37,8 @@ pub(crate) struct IoIntrTurns {
 
 impl IoIntrTurns {
     /// `record`'s pump's turn requests.
-    pub(crate) fn register(&self, record: &Arc<RecordCell>) -> mpsc::UnboundedReceiver<Turn> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub(crate) fn register(&self, record: &Arc<RecordCell>) -> answered::Receiver<Turn> {
+        let (tx, rx) = answered::channel();
         self.pumps.lock().insert(Arc::as_ptr(record) as usize, tx);
         rx
     }
@@ -58,12 +59,14 @@ impl IoIntrTurns {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::task::Poll;
     use std::time::Duration;
 
+    use super::Turn;
     use crate::error::CaResult;
     use crate::runtime::sync::mpsc;
+    use crate::server::database::PvDatabase;
     use crate::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{DbLinkType, DevSup, Dset, Record};
@@ -104,18 +107,8 @@ mod tests {
         }
     }
 
-    /// The turn is answered only after the pump has processed the interrupt
-    /// that was queued behind the read in flight when the turn was asked.
-    #[epics_macros_rs::epics_test]
-    async fn a_turn_waits_for_the_interrupt_queued_before_it() {
-        let (pulse, intr) = mpsc::channel(4);
-        let (started_tx, started) = std::sync::mpsc::channel();
-        let (release, release_rx) = std::sync::mpsc::channel();
-        let device = Mutex::new(Some(Held {
-            intr: Some(intr),
-            started: started_tx,
-            release: Mutex::new(release_rx),
-        }));
+    async fn held_source(held: Held) -> Arc<PvDatabase> {
+        let device = Mutex::new(Some(held));
         let (db, _) = IocBuilder::new()
             .register_device_support("ai", &HELD, move || {
                 Box::new(device.lock().unwrap().take().expect("one Held record"))
@@ -128,6 +121,62 @@ mod tests {
             .build()
             .await
             .unwrap();
+        db
+    }
+
+    /// The device ends its interrupts while a request is counted into the
+    /// pump's queue and not stored: its sender is stalled in the allocation of
+    /// the queue's second block.
+    #[epics_macros_rs::epics_test]
+    async fn a_turn_asked_for_as_the_pump_ends_is_answered() {
+        const BLOCK: usize = 32;
+
+        let (pulse, intr) = mpsc::channel(4);
+        let db = held_source(Held {
+            intr: Some(intr),
+            started: std::sync::mpsc::channel().0,
+            release: Mutex::new(std::sync::mpsc::channel().1),
+        })
+        .await;
+        db.scan_control().run();
+        let src = db.get_record("SRC").unwrap();
+        let requests = {
+            let pumps = db.inner.io_intr_turns.pumps.lock();
+            pumps[&(Arc::as_ptr(&src) as usize)].clone()
+        };
+
+        let gate = alloc_count::stall::Gate::leaked();
+        let asker = std::thread::spawn(move || {
+            let mut turns = Vec::with_capacity(BLOCK + 1);
+            gate.arm_this_thread(BLOCK * size_of::<Turn>());
+            for _ in 0..=BLOCK {
+                turns.push(db.ask_io_intr_turn(&src).expect("SRC has a pump"));
+            }
+            turns
+        });
+        gate.wait_stalled("no request grew the queue");
+        drop(pulse);
+        alloc_count::stall::wait_for(|| requests.is_closed(), "the pump never ended");
+        gate.release();
+        for (n, turn) in asker.join().unwrap().into_iter().enumerate() {
+            let answer = crate::runtime::task::timeout(fact_budget::FACT_BUDGET, turn).await;
+            assert!(answer.is_ok(), "turn {n} was never answered");
+        }
+    }
+
+    /// The turn is answered only after the pump has processed the interrupt
+    /// that was queued behind the read in flight when the turn was asked.
+    #[epics_macros_rs::epics_test]
+    async fn a_turn_waits_for_the_interrupt_queued_before_it() {
+        let (pulse, intr) = mpsc::channel(4);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let db = held_source(Held {
+            intr: Some(intr),
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        })
+        .await;
         let src = db.get_record("SRC").unwrap();
         db.scan_control().run();
         let started = || {

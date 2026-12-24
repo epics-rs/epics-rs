@@ -6762,8 +6762,7 @@ impl PvDatabase {
     pub(crate) fn register_io_intr_pump(
         &self,
         record: &std::sync::Arc<crate::server::record::RecordCell>,
-    ) -> crate::runtime::sync::mpsc::UnboundedReceiver<crate::runtime::sync::oneshot::Sender<()>>
-    {
+    ) -> crate::runtime::answered::Receiver<super::io_intr_turn::Turn> {
         self.inner.io_intr_turns.register(record)
     }
 

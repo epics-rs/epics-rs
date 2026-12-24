@@ -143,8 +143,48 @@ program!(init_foreign, "initForeign",
     }
 );
 program!(init_text, "initText"; use epics_seq_rs::c::strcmp;);
+program!(null_const, "nullConst",
+    r#"#include <string.h>"# => {},
+    r#"#include <epicsString.h>"# => {},
+    r#"struct Held { char *p; double *d; long n; }; static char *kept = "kept"; static int is_null(const char *p) { return !p; } static char *same(char *p) { return p; } static long number(long n) { return n; }"# => {};
+    use epics_seq_rs::c::{epicsStrtok_r, strcmp, strlen};
+    use epics_seq_rs::{CharPtr, Ptr, SeqVar, Zeroed, c::CSrc};
+    use {KEPT as kept, std::sync::LazyLock};
+    #[derive(Clone)]
+    pub struct Held {
+        pub p: CharPtr,
+        pub d: Ptr<f64>,
+        pub n: i64,
+    }
+    impl Zeroed for Held {
+        fn zeroed() -> Self {
+            Held { p: CharPtr::default(), d: Ptr::default(), n: 0 }
+        }
+    }
+    static KEPT: LazyLock<SeqVar<CharPtr>> = LazyLock::new(|| SeqVar::new(CharPtr::from("kept")));
+    fn is_null(p: impl CSrc) -> i32 {
+        p.is_null() as i32
+    }
+    fn same(p: impl Into<CharPtr>) -> CharPtr {
+        p.into()
+    }
+    fn number(n: i64) -> i64 {
+        n
+    }
+);
 program!(null_name, "nullName");
 program!(own_answer, "ownAnswer");
+program!(ptr_foreign, "ptrForeign",
+    r#"#define ONE "one""# => {},
+    r#"#define TWO "two""# => {},
+    r#"#define name(i) "name" #i"# => {};
+    use epics_seq_rs::c::{malloc, strcmp, strlen};
+    const ONE: &str = "one";
+    const TWO: &str = "two";
+    fn name(i: i32) -> &'static str {
+        ["name0", "name1"][i as usize]
+    }
+);
 program!(rust_names, "rustNames",
     r#"struct impl { int match; double self; };"# => {},
     r#"static int loop[2] = {5, 6};"# => {};

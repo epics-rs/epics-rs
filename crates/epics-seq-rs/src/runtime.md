@@ -72,24 +72,27 @@ The rules that shape:
   `x.modify(|seqg_v| *seqg_v += e)`. Every operand is evaluated before a
   lock is taken, so `x = x + 1` is a `get` followed by a `set`, and
   `x += y` reads `y` first. No code holds two variable locks at once.
-- Pointers. A [`Ptr`] points into a variable's cell, as C's points into
-  its memory, so it sees later writes and keeps the cell alive. Where C
-  converts a value to a pointer type (an assignment, an initializer, a
-  `return`, an SNL function's argument), `&x` is `x.ptr()`
-  (`a.at(i).ptr()`) and an array or a `string` decays with
+- Pointers. A [`Ptr`] points into a variable's cell, as C's points
+  into its memory, so it sees later writes and keeps the cell alive.
+  Where C converts a value to a pointer type (an assignment, an
+  initializer, a `return`, an SNL function's argument), `&x` is
+  `x.ptr()` (`a.at(i).ptr()`) and an array or a `string` decays with
   `Ptr::from(&a)`; a call without a prototype passes them as places
-  (see Calls). `*p` and `p[i]` are places: `p.get()`, `p.set(e)`,
+  (see Calls). A foreign value there is converted by `Ptr::from` too:
+  its Rust type tells whether it is a text, a pointer or [`Null`]. Two
+  conversions of one `&str` are two texts, so their pointers differ.
+  `*p` and `p[i]` are places: `p.get()`, `p.set(e)`,
   `p.offset(i).get()`. `p + n` is `p.offset(n)`, `p - q` is
-  `p.diff(&q)`, and `==` compares addresses, an array's or a `string`'s
-  too, as C's decay makes it. Two different texts or pointers of a
-  `?:` are made the pointer that C gives it, `Ptr::from` of each; two
-  references or literals of one Rust type stay as they are. A read or
-  write through null, outside the variable, or into a literal panics
-  where C's is undefined. A `void *` is a `Ptr<c_void>`: C's
-  conversion to it is `p.erase()` and from it `v.cast::<T>()`, which
-  panics unless `T` is the type it was made from. snc-rs refuses `*v`
-  and arithmetic on it, as ISO C does, and a cast of an integer to a
-  pointer, which has no cell to point to.
+  `p.diff(&q)`, and `==` compares addresses, an array's or a
+  `string`'s too, as C's decay makes it. Two different texts or
+  pointers of a `?:` are made the pointer that C gives it, `Ptr::from`
+  of each; two references or literals of one Rust type stay as they
+  are. A read or write through null, outside the variable, or into a
+  literal panics where C's is undefined. A `void *` is a
+  `Ptr<c_void>`: C's conversion to it is `p.erase()` and from it
+  `v.cast::<T>()`, which panics unless `T` is the type it was made
+  from. snc-rs refuses `*v` and arithmetic on it, as ISO C does, and a
+  cast of an integer to a pointer, which has no cell to point to.
 - C semantics. A value assigned to, or passed as, a numeric of another
   type is emitted `as _`. An operator on a foreign value or member,
   whose C type snc-rs does not know, is an [`arith`] call
@@ -98,6 +101,10 @@ The rules that shape:
   take two of one type as they are, structs and pointers too. With a
   `double` the foreign operand is cast `as f64`. A C truth value is spelled out as `!= 0` or
   `== 0`. Source parentheses and empty statements are dropped.
+- `NULL`. The companion's item of that name, or [`Null`] if it has none:
+  null as a pointer, 0 as an integer. A companion function called with it
+  takes a [`Null`], or an `impl Into<Ptr<T>>`, a [`c::CSrc`] or a
+  [`c::CDst`] where other callers pass a pointer.
 - Literals. A string literal is a `&str`, or `&b"..."[..]` when it is
   not UTF-8.
 - Texts in braces. Where a brace list initializes a `string` or character
@@ -112,8 +119,8 @@ The rules that shape:
   [`c::CSrc`] and takes its argument by the same rule. A destination is
   a [`c::CDst`]. A [`c`] function's `char *` parameter that it returns
   or keeps a pointer into (`strchr`, `strstr`, `epicsStrtok_r`) is
-  passed a [`CharPtr`] value by the Pointers rule, so C's null constant
-  is `CharPtr::default()`. A foreign call's
+  passed a [`CharPtr`] value by the Pointers rule, so a constant 0 is
+  `CharPtr::default()`. A foreign call's
   result is cast `as _` where it is used (an assignment or `pvPut`
   target, an initializer, a typed `seqg_env` parameter), which makes
   C's implicit conversion explicit, so a companion function returns its

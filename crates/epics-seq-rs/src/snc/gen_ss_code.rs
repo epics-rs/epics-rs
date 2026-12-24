@@ -700,6 +700,21 @@ fn escaped_fn_uses(ast: &Ast, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
     uses
 }
 
+/// Whether the program's escaped C has a `#define` or `#undef` of `name`.
+fn escaped_defines(ast: &Ast, name: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut texts = ast.nodes.iter().filter(|n| n.tag == NodeTag::TText);
+    texts.any(|n| {
+        c_code(n.token.text()).split(|&b| b == b'\n').any(|line| {
+            let line = line.trim_ascii_start();
+            let mut words = line.split(|&b| !is_ident(b)).filter(|w| !w.is_empty());
+            line.starts_with(b"#")
+                && matches!(words.next(), Some(b"define" | b"undef"))
+                && words.next() == Some(name.as_bytes())
+        })
+    })
+}
+
 /// A function's declaration in the program's escaped C, in the Rust types
 /// its keywords spell, each `None` where they spell none: the types the
 /// companion's function takes and returns.
@@ -1108,6 +1123,8 @@ impl<'a> Gen<'a> {
                     NodeTag::EInit => self.init_list(e),
                     _ => self.arg_value(e),
                 };
+                // a character here, never a text
+                let v = if is_null_name(&v) { v.cast("i32") } else { v };
                 l.method("with", vec![v])
             })
     }
@@ -2233,6 +2250,12 @@ impl<'a> Gen<'a> {
                     // seqCom.h:132-133 `#define ssId seqg_env`, `pVar seqg_var`
                     TypeKind::None if name == "ssId" => return self.implicit("seqg_env"),
                     TypeKind::None if name == "pVar" => return self.implicit("seqg_var"),
+                    TypeKind::None if name == "NULL" && !escaped_defines(ast, name) => {
+                        return Val {
+                            e: Expr::Macro(SEQG_NULL.into(), Vec::new()),
+                            ty: Ty::Foreign,
+                        };
+                    }
                     _ => escaped_value_ty(ast, ep, 0),
                 };
                 Val {
@@ -3600,6 +3623,13 @@ fn is_null(v: &Val) -> bool {
     is_integer(&v.ty) && int_value(&v.e) == Some(0)
 }
 
+/// C's `NULL`, of the companion or of the run time.
+const SEQG_NULL: &str = "seqg_rt::seqg_null";
+
+fn is_null_name(e: &Expr) -> bool {
+    matches!(e, Expr::Macro(name, _) if name == SEQG_NULL)
+}
+
 /// Whether integer type `t` holds `v`; `c_char` only where its sign does
 /// not matter.
 fn int_fits(v: i128, t: &str) -> bool {
@@ -3649,6 +3679,8 @@ fn conv(v: Val, target: &Ty) -> Expr {
                 }
             }
             _ if is_null(&v) => null_ptr(t),
+            // its Rust type tells what it is: `Null`, a text or a pointer
+            Ty::Foreign => Expr::call(format!("{}::from", ptr_path(target)), vec![v.e]),
             // C converts any pointer to and from `void *`
             Ty::Ptr(s) if s != *t && t == C_VOID => v.e.method("erase", Vec::new()),
             Ty::Ptr(s) if s == C_VOID && t != C_VOID => {
@@ -3661,6 +3693,7 @@ fn conv(v: Val, target: &Ty) -> Expr {
         Ty::Foreign => match v.ty {
             Ty::Num(_) | Ty::Float => v.e.cast("_"),
             Ty::Bool => v.e.cast("i32").cast("_"),
+            _ if is_null_name(&v.e) => v.e.method("into", Vec::new()),
             _ => v.e,
         },
         _ => v.e,
@@ -3870,7 +3903,7 @@ fn other_arg(pp: &BuiltinParam, v: Val, func: &str, after_pv_array: bool) -> Exp
         Some("DEFAULT_TIMEOUT") => conv(v, &num("f64")),
         // the completion flags: an array variable, or NULL
         Some("NULL") => match v.ty {
-            _ if is_null(&v) => Expr::atom("None"),
+            _ if is_null(&v) || is_null_name(&v.e) => Expr::atom("None"),
             Ty::Ref => Expr::call("Some", vec![v.e]),
             _ => Expr::call("Some", vec![Expr::unary("&", v.e)]),
         },
@@ -5281,6 +5314,80 @@ mod tests {
             "seqg_var.d.set(b * 2.0)",
             "seqg_var.d.set(pow(10.0, powers[seqg_var.y.get() as usize] as f64))",
             "seqg_var.y.set(m[1][seqg_var.y.get() as usize] as i32 + 1)",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    /// C's `NULL` comes with the headers of the generated code.
+    #[test]
+    fn null_is_the_run_time_s_unless_the_program_has_its_own() {
+        let (code, diag) = translate(
+            "program p\n%%static int f(char *a, long b);\nchar *q = NULL;\nint x[2];\nassign x to {};\n\
+             char *g(char *a);\nss a {\nstate s {\nwhen () {\nint i = NULL;\nchar c[3] = {'a', NULL, 'b'};\n\
+             if (q != NULL && NULL == g(NULL) && !NULL) q = i ? q : NULL;\n\
+             f(NULL, NULL);\nprintf(\"%p\", NULL);\nother = NULL;\npvAssign(x[0], NULL);\n\
+             pvArrayGetComplete(x, 2, FALSE, NULL);\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_var.q.set(seqg_rt::CharPtr::from(seqg_rt::seqg_null!()));",
+            "seqg_rt::SeqVar::new(seqg_rt::seqg_null!() as _);",
+            "seqg_var.q.get() != seqg_rt::seqg_null!() && seqg_rt::seqg_null!() == \
+             g(seqg_env, seqg_rt::CharPtr::from(seqg_rt::seqg_null!())) && \
+             !seqg_rt::c::truth(seqg_rt::seqg_null!())",
+            "f(seqg_rt::seqg_null!(), seqg_rt::seqg_null!() as _);",
+            "&[seqg_rt::c::CArg::from(seqg_rt::seqg_null!())]",
+            "other.set(seqg_rt::seqg_null!().into());",
+            "2, false, None, );",
+            ".with(97).with(seqg_rt::seqg_null!() as i32).with(98);",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+
+        let (code, diag) = translate(
+            "program p\nint x;\nss a {\nstate s {\nwhen () {\nint NULL = 3;\nx = NULL;\n\
+             } state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        assert!(
+            code.contains("seqg_var.x.set(seqg_local_NULL.get());"),
+            "{code}"
+        );
+        for own in [
+            "%%#define NULL 7",
+            "%{\n # undef NULL\nenum { NULL = 7 };\n}%",
+        ] {
+            let (code, diag) = translate(&format!(
+                "program p\n{own}\nint x;\nss a {{\nstate s {{\nwhen () {{\nx = NULL;\n\
+                 }} state s\n}}\n}}\n"
+            ));
+            assert_eq!(diag, "");
+            assert!(code.contains("seqg_var.x.set(NULL as _);"), "{code}");
+        }
+    }
+
+    /// A foreign value's Rust type tells which pointer it is.
+    #[test]
+    fn a_foreign_value_becomes_a_pointer_where_c_wants_one() {
+        let (code, diag) = translate(
+            "program p\nchar *q = ONE;\nchar *list[2] = {ONE, \"lit\"};\ndouble *d;\nint i;\n\
+             char *g(char *a);\nss a {\nstate s {\nwhen () {\nchar *local = ONE;\nlocal = TWO;\n\
+             q = i ? ONE : TWO;\nd = malloc(8);\ng(ONE);\nf(ONE);\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_var.q.set(seqg_rt::CharPtr::from(ONE));",
+            "seqg_var.list.at(0).set(seqg_rt::CharPtr::from(ONE));",
+            "seqg_rt::SeqVar::new(seqg_rt::CharPtr::from(ONE));",
+            "seqg_local_local.set(seqg_rt::CharPtr::from(TWO));",
+            "seqg_var.q.set(seqg_rt::CharPtr::from(seqg_rt::arith::select(seqg_var.i.get() != 0, \
+             || ONE, || TWO)));",
+            "seqg_var.d.set(seqg_rt::Ptr::<f64>::from(malloc(8)));",
+            "g(seqg_env, seqg_rt::CharPtr::from(ONE));",
+            " f(ONE);",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }

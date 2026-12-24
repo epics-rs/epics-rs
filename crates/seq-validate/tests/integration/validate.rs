@@ -428,7 +428,14 @@ own!(
     30
 );
 own!(own_init_text, init_text::initTextTest, "initText", 30);
+own!(own_null_const, null_const::nullConstTest, "nullConst", 30);
 own!(own_null_name, null_name::nullNameTest, "nullName", 30);
+own!(
+    own_ptr_foreign,
+    ptr_foreign::ptrForeignTest,
+    "ptrForeign",
+    30
+);
 own!(own_rust_names, rust_names::r#fn, "rustNames", 30);
 own!(own_show_keeps, show_keeps::showKeepsTest, "showKeeps", 30);
 own!(own_sync_wait, sync_wait::syncWaitTest, "syncWait", 30);

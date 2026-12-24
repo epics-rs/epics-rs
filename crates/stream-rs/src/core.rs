@@ -365,17 +365,31 @@ enum InitLoss {
     GoesOn,
 }
 
+/// A start that waits for its turn.
+#[derive(Clone, Copy)]
+struct Start {
+    mode: StartMode,
+    /// The command it begins at.
+    index: usize,
+}
+
+impl From<StartMode> for Start {
+    fn from(mode: StartMode) -> Self {
+        Self { mode, index: 0 }
+    }
+}
+
 /// Whether the run is the `@init` of a new connection.
 #[derive(Clone, Copy)]
 enum Reinit {
     No,
     /// It is, and `then` starts at its end.
     Runs {
-        then: Option<StartMode>,
+        then: Option<Start>,
     },
     /// It ends with its connection.
     Lost {
-        then: Option<StartMode>,
+        then: Option<Start>,
     },
 }
 
@@ -895,6 +909,8 @@ pub struct StreamCore<H: StreamCoreHooks> {
     /// held, so a reload cannot pull it from under a running protocol.
     code: RefCell<Arc<Code<H::FieldAddress>>>,
     command_index: Cell<usize>,
+    /// Where the active command stands.
+    active_index: Cell<usize>,
     running_handler: Cell<ProtocolResult>,
     previous_result: Cell<ProtocolResult>,
     number_of_errors: Cell<u32>,
@@ -984,6 +1000,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             active_command: Cell::new(END),
             code: RefCell::new(Arc::default()),
             command_index: Cell::new(0),
+            active_index: Cell::new(0),
             running_handler: Cell::new(ProtocolResult::Success),
             previous_result: Cell::new(ProtocolResult::Success),
             number_of_errors: Cell::new(0),
@@ -1487,10 +1504,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             .unwrap_or(END)
     }
 
-    /// `commandIndex = list()`
-    fn run_list(&self, list: &CommandList<H::FieldAddress>) {
+    /// `commandIndex = list()`, at its command `index`
+    fn run_list(&self, list: &CommandList<H::FieldAddress>, index: usize) {
         *self.code.borrow_mut() = list.borrow().clone();
-        self.command_index.set(0);
+        self.command_index.set(index);
     }
 
     /// `startProtocol(startMode)`, the lock held.
@@ -1501,10 +1518,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             // one that waits for the bus for good starts over, with a limit
             let limit = start_mode == StartMode::StartNormal && self.has(LOCK_PENDING);
             if can_start && reinit && !limit {
-                let then = Some(start_mode);
+                let then = Some(start_mode.into());
                 self.reinit.set(Reinit::Runs { then });
             } else if can_start {
-                self.pay_init(Some(start_mode));
+                self.pay_init(Some(start_mode.into()));
             }
             can_start
         } else {
@@ -1514,7 +1531,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             } else if reinit {
                 self.init_owed.set(InitOwed::Now);
             }
-            self.start(start_mode)
+            self.start(start_mode.into())
         };
         self.start_next();
         started
@@ -1542,10 +1559,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// The `@init` a new connection is owed starts, `then` behind it.
-    fn pay_init(&self, then: Option<StartMode>) {
+    fn pay_init(&self, then: Option<Start>) {
         self.init_owed.set(InitOwed::No);
         self.reinit.set(Reinit::Runs { then });
-        self.start(StartMode::StartInit);
+        self.start(StartMode::StartInit.into());
     }
 
     /// The one place where a run starts behind another: with none under way,
@@ -1563,11 +1580,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 Reinit::No => None,
             };
             // the process pass to come starts it
-            let then = then.filter(|t| *t != StartMode::StartAsync || self.hooks.idle(self));
+            let then = then.filter(|t| t.mode != StartMode::StartAsync || self.hooks.idle(self));
             if self.owes_init() && (then.is_some() || self.hooks.idle(self)) {
                 self.pay_init(then);
-            } else if let Some(start_mode) = then {
-                self.start(start_mode);
+            } else if let Some(start) = then {
+                self.start(start);
             } else {
                 return;
             }
@@ -1576,8 +1593,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// How the run under way starts over, if it can: one that has heard nothing
     /// yet and, but for an I/O Intr run, has not had the bus either. A value the
-    /// `@init` reads over stays ahead of it.
-    fn starts_over(&self) -> Option<StartMode> {
+    /// `@init` reads over stays ahead of it. A run that has not had the bus goes
+    /// on at the command it waits in: an `exec` before that has run.
+    fn starts_over(&self) -> Option<Start> {
         if !self.running() || self.heard.get() || self.has(INIT_RUN) {
             return None;
         }
@@ -1586,14 +1604,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             EVENT => true,
             _ => self.has(LOCK_PENDING),
         };
+        let unsent = !self.begun.get() && self.running_handler.get() == ProtocolResult::Success;
         let (mode, whole) = if self.has(ASYNC_MODE) {
             (StartMode::StartAsync, true)
         } else {
             let mode = StartMode::StartNormal;
-            let first = !self.begun.get() && self.running_handler.get() == ProtocolResult::Success;
-            (mode, first && self.init_goes_first(mode))
+            (mode, unsent && self.init_goes_first(mode))
         };
-        (waits && whole).then_some(mode)
+        let index = if unsent { self.active_index.get() } else { 0 };
+        (waits && whole).then_some(Start { mode, index })
     }
 
     /// Whether the run under way is the `@init` of a new connection.
@@ -1613,7 +1632,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `@init` waits for the bus no longer than the process would.
     pub(crate) fn process_waits(&self) -> bool {
         match self.reinit.get() {
-            Reinit::Runs { then } | Reinit::Lost { then } => then == Some(StartMode::StartNormal),
+            Reinit::Runs { then } | Reinit::Lost { then } => {
+                then.is_some_and(|t| t.mode == StartMode::StartNormal)
+            }
             Reinit::No => false,
         }
     }
@@ -1669,7 +1690,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
-    fn start(&self, start_mode: StartMode) -> bool {
+    fn start(&self, start: Start) -> bool {
+        let start_mode = start.mode;
         debug!(format!(
             "StreamCore::startProtocol({}, startMode={})\n",
             self.name(),
@@ -1686,13 +1708,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         match start_mode {
             StartMode::StartInit => {
                 self.set_flags(INIT_RUN);
-                self.run_list(&self.on_init);
+                self.run_list(&self.on_init, start.index);
             }
             StartMode::StartAsync => {
                 self.set_flags(ASYNC_MODE);
-                self.run_list(&self.commands);
+                self.run_list(&self.commands, start.index);
             }
-            StartMode::StartNormal => self.run_list(&self.commands),
+            StartMode::StartNormal => self.run_list(&self.commands, start.index),
         }
         self.owner.set(self.next_run());
         self.hooks.protocol_start_hook(self);
@@ -1859,7 +1881,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             if let Some(handler) = handler {
                 debug!(b"starting exception handler\n");
                 // execute handler
-                self.run_list(handler);
+                self.run_list(handler, 0);
                 self.eval_command();
                 return;
             }
@@ -1934,6 +1956,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.name(),
             commands::to_str(command)
         ));
+        self.active_index.set(self.command_index.get());
         self.command_index.set(self.command_index.get() + 1);
         match command {
             OUT => self.eval_out(),

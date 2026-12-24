@@ -5,12 +5,15 @@
 //! `F` has its event at once the first time only, so an `@init` with it lets
 //! iocInit through, and after a reconnect it waits for [`go_on`].
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{CallbackPriority, spawn_background, test_block_on};
+use epics_base_rs::server::iocsh::register_command;
+use epics_base_rs::server::iocsh::registry::*;
 
 use super::a_bus_lock_has_one_owner::Debug;
 use super::a_driver_callback_waits_for_no_record::{
@@ -1374,13 +1377,18 @@ fn an_output_of_another_record_that_reconnects() {
 /// behind an `@init` that could wipe it, one the `@init` reads over ahead.
 /// `value` is what the device has at the end.
 fn a_new_connection_before_the_first_output(reply: &str, init: &str, order: &str, value: &str) {
+    let sends = format!("out \"Q%d\"; {reply}");
+    a_new_connection_before_the_first_output_of(&sends, init, order, value);
+}
+
+fn a_new_connection_before_the_first_output_of(sends: &str, init: &str, order: &str, value: &str) {
     let records = format!(
         "{OUTPUT} record(stringin, \"H\") {{ field(DTYP, \"stream\")
             field(INP, \"@p.proto h DEV 0\") }}"
     );
     let protocol = format!(
         "h {{ out \"H\"; event(5) 100000; }}
-         p {{ LockTimeout = 100000; out \"Q%d\"; {reply} @init {{ out \"Q7\"; {init} }} }}"
+         p {{ LockTimeout = 100000; {sends} @init {{ out \"Q7\"; {init} }} }}"
     );
     with_ioc(&records, &protocol, async |ioc| {
         no_auto_connect(ioc);
@@ -1428,6 +1436,92 @@ fn a_new_connection_before_the_first_output_with_a_reply_that_is_read_over() {
         return;
     }
     a_new_connection_before_the_first_output("in \"%*d\";", "in \"%d\";", "Q4 Q7", "7");
+}
+
+/// The shell commands `count` run so far, by a protocol's `exec`.
+fn counted() -> impl Fn() -> usize {
+    let runs = Arc::new(AtomicUsize::new(0));
+    register_command(CommandDef::new("count", vec![], "count", {
+        let runs = runs.clone();
+        move |_: &[ArgValue], _: &CommandContext| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(CommandOutcome::Continue)
+        }
+    }));
+    move || runs.load(Ordering::Relaxed)
+}
+
+/// The run goes on behind the `@init` where it waited: a command before that
+/// runs once.
+#[test]
+fn a_new_connection_before_the_first_output_behind_an_exec() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let count = counted();
+    a_new_connection_before_the_first_output_of("exec \"count\"; out \"Q%d\";", "", "Q7 Q4", "4");
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn a_new_connection_before_the_first_input_behind_an_exec() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let count = counted();
+    let protocol = "p { exec \"count\"; in \"%s\"; @init { out \"I\"; } }";
+    with_h(protocol, async |ioc| {
+        ioc.put("H", "PROC", "1");
+        sent(ioc, "I H");
+        ioc.put("REC", "PROC", "1");
+        wait_until("the input", || ioc.report("REC", "active command=in "));
+        ioc.driver(reconnect);
+        release(ioc);
+        sent(ioc, "I H I");
+        ioc.until("N", "1").await;
+        assert_eq!(count(), 1);
+    });
+}
+
+#[test]
+fn a_new_connection_before_the_first_event_behind_an_exec() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let count = counted();
+    let protocol = "p { exec \"count\"; event(5) 100000; @init { out \"I\"; } }";
+    with_ioc(PASSIVE, protocol, async |ioc| {
+        sent(ioc, "I");
+        ioc.put("REC", "PROC", "1");
+        wait_until("the event", || ioc.report("REC", "AcceptEvent"));
+        ioc.driver(reconnect);
+        sent(ioc, "I I");
+        wait_until("the event again", || ioc.report("REC", "AcceptEvent"));
+        release(ioc);
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.SEVR"), "0");
+        assert_eq!(count(), 1);
+    });
+}
+
+#[test]
+fn a_new_connection_before_an_io_intr_input_behind_an_exec() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let count = counted();
+    let protocol = "p { exec \"count\"; in \"%s\"; @init { out \"I\"; } }";
+    with_ioc(IO_INTR, protocol, async |ioc| {
+        sent(ioc, "I");
+        polls(ioc);
+        ioc.driver(reconnect);
+        sent(ioc, "I I");
+        polls(ioc);
+        assert_eq!(count(), 1);
+        piece(ioc, "5\n");
+        ioc.until("REC", "5").await;
+        ioc.until("N", "1").await;
+    });
 }
 
 /// A value sent on the old connection is not good, though the device answers on

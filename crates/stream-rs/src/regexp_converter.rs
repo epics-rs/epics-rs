@@ -97,7 +97,7 @@ fn code(info: &[u8]) -> pcre::Code {
 }
 
 /// The input to match, at most `length` bytes. C bug not copied: C matches a
-/// width longer than the input against the 0x00 bytes behind it.
+/// value's width longer than the input against the 0x00 bytes behind it.
 fn subject(input: CPtr<'_>, length: usize) -> &[u8] {
     let data = input.rest();
     &data[..length.min(data.len())]
@@ -239,21 +239,30 @@ impl StreamFormatConverter for RegexpConverter {
         debug!(b"input = \"", input.cstr(), b"\"\n");
         debug!(format!("length={length}\n"));
 
+        let exec = |subject: &[u8]| {
+            let found = pcre::exec(code, subject);
+            let rc = found.rc;
+            debug!(
+                b"pcre_exec match \"",
+                CPtr::new(subject).cstr(),
+                format!("\" result = {rc}\n")
+            );
+            // else error or no match or not enough sub-expressions
+            (rc >= 0 && (subexpr == 0 || rc > subexpr as i32)).then_some(found)
+        };
         let subject = subject(input, length);
-        let found = pcre::exec(code, subject);
-        let rc = found.rc;
-        debug!(
-            b"pcre_exec match \"",
-            CPtr::new(subject).cstr(),
-            format!("\" result = {rc}\n")
-        );
-        if rc < 0 || (subexpr != 0 && rc <= subexpr as i32) {
-            // error or no match or not enough sub-expressions
-            return -1;
-        }
+        let mut found = exec(subject);
         if fmt.flags & SKIP_FLAG != 0 {
-            return found.end(subexpr);
+            if found.is_none() && subject.len() < length {
+                let mut padded = subject.to_vec();
+                padded.resize(length, 0);
+                found = exec(&padded);
+            }
+            return found.map_or(-1, |found| found.end(subexpr));
         }
+        let Some(found) = found else {
+            return -1;
+        };
 
         let consumed = found.end(0);
         let group = match found.range(subexpr) {

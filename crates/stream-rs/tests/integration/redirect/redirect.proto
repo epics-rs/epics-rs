@@ -77,6 +77,17 @@ default_raw { out "R1"; in "%(w.VAL)?2r"; }
 default_float { out "R2"; in "%(w.VAL)?R"; }
 default_bcd { out "R3"; in "%(w.VAL)?2D"; }
 
+# a last field longer than the input: skipped, and as a value
+past_enum { ExtraInput = Ignore; out "S1"; in "%d%*{a\?|b}"; }
+past_enum_error { out "S2"; in "%d%*{a\?|b}"; }
+past_enum_value { ExtraInput = Ignore; out "S3"; in "%*d%{a\?|b}"; }
+past_bits { ExtraInput = Ignore; out "S4"; in "%d%*8B\x00\xff"; }
+past_bits_error { out "S5"; in "%d%*8B\x00\xff"; }
+past_bits_value { ExtraInput = Ignore; out "S6"; in "%*d%8B\x00\xff"; }
+past_regexp { ExtraInput = Ignore; out "S7"; in "%d%*2/../"; }
+past_regexp_error { out "S8"; in "%d%*2/../"; }
+past_regexp_value { ExtraInput = Ignore; out "S9"; in "%*d%2/../"; }
+
 # a `$` address: a string field read and written as its characters
 dollar_out { out "%(sd.DESC$)s"; }
 dollar_in { out "Q8"; in "%(sd2.DESC$)s"; }

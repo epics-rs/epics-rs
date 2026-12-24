@@ -146,6 +146,11 @@ impl StreamFormatConverter for BinaryConverter {
             _ => None,
         };
         if digit(consumed).is_none() {
+            // Behind the end a skipped width finds 0x00, as in C.
+            let nul_digit = zero == 0 || one == 0;
+            if fmt.flags & SKIP_FLAG != 0 && nul_digit && consumed >= data.len() && fmt.width > 0 {
+                return isize::try_from(fmt.width.saturating_add(consumed as u64)).unwrap_or(-1);
+            }
             return -1;
         }
         if fmt.flags & ALT_FLAG != 0 {

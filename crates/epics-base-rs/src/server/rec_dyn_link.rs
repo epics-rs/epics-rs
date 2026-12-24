@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::interrupt_accept::{
     EdgeDone, InterruptGate, Outstanding, OutstandingClaim,
@@ -449,16 +450,24 @@ struct LinkChan {
     route: OnceLock<Route>,
     /// Its place among [`RecDynLinks::starting`].
     starting: Mutex<Option<OutstandingClaim>>,
+    /// When, if the gate was closed.
+    added: Option<Instant>,
+    searched: OnceLock<Instant>,
 }
+
+/// Up to so long after `iocRun` C's `recDynOut` searches for the outputs
+/// added before it (`recDynLink.c:929`).
+const OUTPUT_START: Duration = Duration::from_secs(1);
 
 impl LinkChan {
     fn is_starting(&self) -> bool {
         self.starting.lock().unwrap().is_some()
     }
 
-    fn started(&self) {
+    /// Whether it was not already.
+    fn started(&self) -> bool {
         let claim = self.starting.lock().unwrap().take();
-        drop(claim);
+        claim.is_some()
     }
 }
 
@@ -536,6 +545,9 @@ struct Pvt<K> {
     connected: bool,
     /// An input added while the gate was closed that has had no value.
     first_due: bool,
+    /// `buffer` holds that input's first value, and whether `iocRun` waited
+    /// for it.
+    first: Option<bool>,
     nelem: u32,
     access: (bool, bool),
     buffer: Vec<f64>,
@@ -623,6 +635,8 @@ impl<K: Copy> RecDynLink<K> {
             scalar: spec.scalar,
             deliver: Arc::new(move |event| deliver(generation, event)),
             route: OnceLock::new(),
+            added: starting.is_some().then(Instant::now),
+            searched: OnceLock::new(),
             starting: Mutex::new(starting),
         });
         let search = Entry::Cmd(chan.clone(), Cmd::Search);
@@ -641,6 +655,7 @@ impl<K: Copy> RecDynLink<K> {
             state: State::Starting,
             connected: false,
             first_due,
+            first: None,
             nelem: 0,
             access: (false, false),
             buffer: Vec::new(),
@@ -679,6 +694,22 @@ impl<K: Copy> RecDynLink<K> {
         if !p.links.queue(p.io).clear(p.chan) {
             tracing::error!("recDynLinkClear: epicsMessageQueueTrySend error");
         }
+    }
+
+    /// The monitored value is the one the start of the IOC brought, no change
+    /// of the input: its first, from the `iocRun` that also let `out`'s
+    /// search through, before C would have searched for `out`.
+    pub(crate) fn is_start_value(&self, out: &Self) -> bool {
+        let (Some(p), Some(out)) = (&self.pvt, &out.pvt) else {
+            return false;
+        };
+        let (Some(awaited), Some(added)) = (p.first, p.chan.added) else {
+            return false;
+        };
+        out.chan.added.is_some()
+            && out.chan.searched.get().is_none_or(|searched| {
+                *searched >= added && (awaited || searched.elapsed() < OUTPUT_START)
+            })
     }
 
     pub fn is_added(&self) -> bool {
@@ -855,9 +886,7 @@ impl<K: Copy> RecDynLink<K> {
             }
             LinkEvent::Monitor(values) => {
                 p.store(values);
-                if std::mem::take(&mut p.first_due) {
-                    p.chan.started();
-                }
+                p.first = std::mem::take(&mut p.first_due).then(|| p.chan.started());
                 p.monitor_callback
             }
             LinkEvent::Read(values) => {
@@ -995,6 +1024,7 @@ impl Dispatcher {
     /// `ca_add_array_event` all run here, in that order, and the first
     /// monitor event is queued behind whatever the context already holds.
     fn search(&self, link: &Arc<LinkChan>) {
+        let _ = link.searched.set(Instant::now());
         let searched = Searched {
             link,
             handed: Arc::default(),

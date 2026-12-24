@@ -42,9 +42,7 @@ async fn wait_for(db: &PvDatabase, pv: &str, value: f64) {
 /// Two swaits of one start, held after iocInit's device init for as long as
 /// links that do not wait would need. `RS:W` (I/O Intr) starts from the
 /// value restored then, not from the db file's; `PI:W` (PINI) finds no
-/// output link in its PINI pass, and that put is not made up later. If the
-/// first process of `RS:W` puts depends, as in C, on its output's search
-/// having connected by then.
+/// output link in its PINI pass, and that put is not made up later.
 #[epics_macros_rs::epics_test]
 async fn no_swait_link_is_open_before_the_run() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -88,8 +86,7 @@ record(ao, "PI:T") { field(VAL, "100") }
                 "RS:W, RS:T and PI:W.OUTV before the restore"
             );
             wait_for(db, "RS:W", 7.0).await;
-            assert_ne!(num(db, "RS:T"), 1.0, "the db file's value was put");
-            wait_for(db, "RS:W.OUTV", 0.0).await;
+            assert_eq!(num(db, "RS:T"), 100.0, "the start put a value");
             db.put_pv_and_post("RS:IN", EpicsValue::Double(8.0))
                 .await
                 .unwrap();
@@ -210,6 +207,208 @@ record(swait, "NV:R") { field(SCAN, "I/O Intr") field(INAN, "NV:REMOTE") field(C
             .unwrap();
         wait_for(&db, "NV:W", 4.0).await;
         assert_eq!(num(&db, "NV:R.INAV"), 1.0);
+    })
+    .await;
+}
+
+/// Put `value` to `input`, whose monitors see it.
+async fn change(db: &PvDatabase, input: &str, value: f64) {
+    db.put_pv_and_post(input, EpicsValue::Double(value))
+        .await
+        .unwrap();
+}
+
+/// `N` counts the puts of `W` and holds the last, `F` counts its passes: each
+/// input's first value is one, and `F` follows the put of the pass it counts.
+const COUNTED: &str = r#"
+record(ao, "ST:A") { field(VAL, "1") }
+record(ao, "ST:B") { field(VAL, "2") }
+record(ao, "ST:C") { field(VAL, "3") }
+record(ao, "ST:LATE") { field(VAL, "30") }
+record(swait, "ST:W") {
+    field(SCAN, "I/O Intr") field(CALC, "A+B+C") field(OEVT, "7")
+    field(INAN, "ST:A") field(INBN, "ST:B") field(INCN, "ST:C")
+    field(OUTN, "ST:N.A") field(FLNK, "ST:F")
+}
+record(calc, "ST:N") { field(CALC, "VAL+1") }
+record(calc, "ST:F") { field(CALC, "VAL+1") }
+"#;
+
+/// C's start of an I/O Intr swait: its inputs' first values process it, and
+/// it puts nothing (0 of 17 starts of oracleSwaitIoc). A change of an input
+/// puts, also right after the start, and so does the first value of an input
+/// whose name was put since.
+#[epics_macros_rs::epics_test]
+async fn the_first_values_of_a_start_are_not_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    started(56146, COUNTED, |db| async move {
+        wait_for(&db, "ST:F", 3.0).await;
+        assert_eq!(num(&db, "ST:W"), 6.0);
+        assert_eq!(num(&db, "ST:N"), 0.0, "puts of the start");
+
+        change(&db, "ST:A", 10.0).await;
+        wait_for(&db, "ST:F", 4.0).await;
+        assert_eq!([num(&db, "ST:N"), num(&db, "ST:N.A")], [1.0, 15.0]);
+
+        db.put_pv("ST:W.INCN", EpicsValue::String("ST:LATE".into()))
+            .await
+            .unwrap();
+        wait_for(&db, "ST:N", 2.0).await;
+        assert_eq!(num(&db, "ST:N.A"), 42.0);
+    })
+    .await;
+}
+
+/// A process somebody asks for is put, as the first thing after `iocInit`
+/// too, and once.
+#[epics_macros_rs::epics_test]
+async fn a_process_asked_for_at_the_start_is_put() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    started(56147, COUNTED, |db| async move {
+        process(&db, "ST:W").await;
+        wait_for(&db, "ST:F", 4.0).await;
+        assert_eq!([num(&db, "ST:N"), num(&db, "ST:N.A")], [1.0, 6.0]);
+    })
+    .await;
+}
+
+/// The first values that found the record disabled are not taken for the
+/// reason of the next process.
+#[epics_macros_rs::epics_test]
+async fn a_record_enabled_after_the_start_puts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = r#"
+record(ao, "DS:A") { field(VAL, "1") }
+record(swait, "DS:W") {
+    field(SCAN, "I/O Intr") field(CALC, "A") field(DISA, "1")
+    field(INAN, "DS:A") field(OUTN, "DS:N.A")
+}
+record(calc, "DS:N") { field(CALC, "VAL+1") }
+"#;
+    started(56148, db, |db| async move {
+        db.put_pv("DS:W.DISA", EpicsValue::Double(0.0))
+            .await
+            .unwrap();
+        process(&db, "DS:W").await;
+        wait_for(&db, "DS:N", 1.0).await;
+        assert_eq!(num(&db, "DS:N.A"), 1.0);
+    })
+    .await;
+}
+
+/// ODLY delays no put at the start, where there is none, and the ones after.
+#[epics_macros_rs::epics_test]
+async fn a_start_owes_no_put_to_odly() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = COUNTED.replace("field(OEVT", "field(ODLY, \"0.01\") field(OEVT");
+    started(56149, &db, |db| async move {
+        wait_for(&db, "ST:F", 3.0).await;
+        assert_eq!(num(&db, "ST:N"), 0.0, "puts of the start");
+        process(&db, "ST:W").await;
+        wait_for(&db, "ST:F", 4.0).await;
+        assert_eq!([num(&db, "ST:N"), num(&db, "ST:N.A")], [1.0, 6.0]);
+    })
+    .await;
+}
+
+/// A pause is no start for a link it finds connected: an input changed, or
+/// renamed, in it is put after `iocRun`. Input and output renamed in it start
+/// with that `iocRun`.
+#[epics_macros_rs::epics_test]
+async fn a_pause_starts_only_the_links_named_in_it() {
+    use epics_base_rs::server::ioc_app::{ioc_pause, ioc_run};
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    started(56151, COUNTED, |db| async move {
+        let rename = async |field: &str, name: &str| {
+            db.put_pv(field, EpicsValue::String(name.into()))
+                .await
+                .unwrap();
+        };
+        wait_for(&db, "ST:F", 3.0).await;
+
+        assert_eq!(ioc_pause(), 0);
+        change(&db, "ST:A", 10.0).await;
+        assert_eq!(ioc_run(), 0);
+        wait_for(&db, "ST:N", 1.0).await;
+        assert_eq!(num(&db, "ST:N.A"), 15.0);
+
+        assert_eq!(ioc_pause(), 0);
+        rename("ST:W.INCN", "ST:LATE").await;
+        assert_eq!(ioc_run(), 0);
+        wait_for(&db, "ST:N", 2.0).await;
+        assert_eq!(num(&db, "ST:N.A"), 42.0);
+
+        assert_eq!(ioc_pause(), 0);
+        rename("ST:W.INCN", "ST:C").await;
+        rename("ST:W.OUTN", "ST:N.A").await;
+        assert_eq!(ioc_run(), 0);
+        wait_for(&db, "ST:W", 15.0).await;
+        wait_for(&db, "ST:W.OUTV", 0.0).await;
+        assert_eq!(num(&db, "ST:N"), 2.0, "puts of the second start");
+        change(&db, "ST:A", 11.0).await;
+        wait_for(&db, "ST:N", 3.0).await;
+        assert_eq!(num(&db, "ST:N.A"), 16.0);
+    })
+    .await;
+}
+
+/// Boundary of C's window for the output's search, 1 s from `iocRun`: the
+/// first value of an input that comes up within it is not put, one after it
+/// is. A calcout's ODLY is the second.
+#[epics_macros_rs::epics_test]
+async fn an_input_that_comes_up_a_second_after_the_start_puts() {
+    use epics_base_rs::server::database::filters::db_state_registry;
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let swait = |up: &str| {
+        db_state_registry().set(up, false);
+        format!(
+            r#"
+record(swait, "{up}:W") {{
+    field(SCAN, "I/O Intr") field(CALC, "A") field(INAN, "UP:IN.{{sync:{{while:'{up}'}}}}")
+    field(OUTN, "{up}:N.A") field(FLNK, "{up}:F")
+}}
+record(calc, "{up}:N") {{ field(CALC, "VAL+1") }}
+record(calc, "{up}:F") {{ field(CALC, "VAL+1") }}
+"#
+        )
+    };
+    let db = [
+        r#"
+record(ao, "UP:IN") { field(VAL, "3") }
+record(calcout, "UP:S") { field(CALC, "1") field(ODLY, "1") field(OUT, "UP:PAST PP") }
+record(ao, "UP:PAST") { }
+"#,
+        &swait("SOON"),
+        &swait("LATE"),
+    ]
+    .concat();
+    let begun = Instant::now();
+    started(56152, &db, move |db| async move {
+        db_state_registry().set("SOON", true);
+        change(&db, "UP:IN", 4.0).await;
+        wait_for(&db, "SOON:F", 1.0).await;
+        let puts = num(&db, "SOON:N");
+        assert!(puts == 0.0 || begun.elapsed() >= Duration::from_secs(1));
+
+        process(&db, "UP:S").await;
+        wait_for(&db, "UP:PAST", 1.0).await;
+        db_state_registry().set("LATE", true);
+        change(&db, "UP:IN", 5.0).await;
+        wait_for(&db, "LATE:N", 1.0).await;
+        assert_eq!(num(&db, "LATE:N.A"), 5.0);
+        wait_for(&db, "SOON:N", puts + 1.0).await;
     })
     .await;
 }

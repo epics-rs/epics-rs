@@ -8534,9 +8534,9 @@ mod tests {
     }
 
     /// A put and a frame meet while one of them is in the new file's open,
-    /// held there by a FIFO layout. The port applies the frame's result after
-    /// the put, and SWMRRunning must then say what the writer does.
-    #[cfg(unix)]
+    /// held there in the read of its layout. The port applies the frame's
+    /// result after the put, and SWMRRunning must then say what the writer
+    /// does.
     #[test]
     fn a_frame_beside_a_put_leaves_swmr_running_to_it() {
         let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
@@ -8557,17 +8557,7 @@ mod tests {
             };
             let frame = |id| proc.process_array(&Arc::new(attr_frame(id)), &NDArrayPool::new(0));
             let spec = dir.path().join("layout.xml");
-            let (plain, fifo) = (dir.path().join("plain.xml"), dir.path().join("fifo.xml"));
-            std::fs::write(&plain, xml).unwrap();
-            let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: a NUL-terminated path in a directory this test owns.
-            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-            let point_at = |layout: &Path| {
-                let next = dir.path().join("layout.next");
-                std::os::unix::fs::symlink(layout, &next).unwrap();
-                std::fs::rename(&next, &spec).unwrap();
-            };
-            point_at(&plain);
+            std::fs::write(&spec, xml).unwrap();
             {
                 let mut c = proc.ctrl.lock();
                 c.file_base.file_path = format!("{}/", dir.path().display()).into();
@@ -8584,10 +8574,10 @@ mod tests {
             put(&mut base, "WRITE_MODE", 2);
             put(&mut base, "NUM_CAPTURE", 0);
             put(&mut base, "CAPTURE", 1);
-            point_at(&fifo);
 
             let beside = std::sync::Barrier::new(2);
             let (put, frame) = std::thread::scope(|scope| {
+                let (held, release) = crate::test_util::hold_open(&spec);
                 let puts = scope.spawn(|| {
                     if !restart {
                         beside.wait();
@@ -8600,9 +8590,7 @@ mod tests {
                     }
                     frame(1)
                 });
-                // Opening a FIFO to write waits for its reader.
-                let mut held = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-                point_at(&plain);
+                held.recv().unwrap();
                 beside.wait();
                 // The other one takes the port lock and waits for the writer.
                 let deadline =
@@ -8611,8 +8599,7 @@ mod tests {
                     assert!(std::time::Instant::now() < deadline, "restart {restart}");
                     std::thread::yield_now();
                 }
-                std::io::Write::write_all(&mut held, xml.as_bytes()).unwrap();
-                drop(held);
+                drop(release);
                 (puts.join().unwrap(), frames.join().unwrap())
             });
             let puts = put.side.iter().rev().find_map(|p| match p {
@@ -8811,38 +8798,30 @@ mod tests {
         ));
     }
 
-    /// A FIFO holds a frame in the check of the layout file it opens with; the
-    /// name put meanwhile decides LayoutValid (:2104).
-    #[cfg(unix)]
+    /// A frame is held in the check of the layout file it opens with; the name
+    /// put meanwhile decides LayoutValid (:2104).
     #[test]
     fn a_layout_put_beside_an_open_has_the_last_verdict() {
         let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
         let mut port = FilePort::new(&[("AUTO_SAVE", 1)]);
         let valid = idx(&port.base, "HDF5_layoutValid");
-        let [spec, plain] = ["layout.xml", "plain.xml"].map(|name| port._dir.path().join(name));
+        let spec = port._dir.path().join("layout.xml");
         std::fs::write(&spec, xml).unwrap();
         port.put_text("HDF5_layoutFilename", spec.to_str().unwrap());
         let frame = port.frame(&attr_frame(1));
         assert_eq!(int_stored(&frame, valid), Some(1), "with no put beside it");
 
-        std::fs::rename(&spec, &plain).unwrap();
-        let c = std::ffi::CString::new(spec.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: a NUL-terminated path in a directory this test owns.
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let FilePort { proc, base, .. } = &port;
         let frame = std::thread::scope(|scope| {
+            let (held, release) = crate::test_util::hold_open(&spec);
             let frame =
                 scope.spawn(|| proc.process_array(&Arc::new(attr_frame(2)), &NDArrayPool::new(0)));
-            // Opening a FIFO to write waits for its reader.
-            let mut held = std::fs::OpenOptions::new().write(true).open(&spec).unwrap();
-            // For the reads after the held one.
-            std::fs::rename(&plain, &spec).unwrap();
+            held.recv().unwrap();
             let missing = b"/no/such/layout.xml";
             let verdict = WriteVerdict::Accept(missing.to_vec());
             let reason = idx(base, "HDF5_layoutFilename");
             proc.validate_octet(reason, 0, missing, verdict, base);
-            std::io::Write::write_all(&mut held, xml.as_bytes()).unwrap();
-            drop(held);
+            drop(release);
             frame.join().unwrap()
         });
         assert_eq!(int_stored(&frame.param_updates, valid), None);
@@ -9493,37 +9472,15 @@ mod tests {
 
     /// A setting written while an open runs does not reach that file: C
     /// reads the chunk and compression groups once each (NDFileHDF5.cpp:
-    /// 3246-3283, :3316-3346). The layout file is a FIFO, so the write lands
-    /// inside `load_layout`, ahead of the NBIT readback in
-    /// `configure_compression`; read there, nFramesChunks 0 made a 0 chunk
-    /// rust-hdf5 refuses, and the open failed.
-    #[cfg(unix)]
+    /// 3246-3283, :3316-3346). The write lands inside `load_layout`, ahead of
+    /// the NBIT readback in `configure_compression`; read there, nFramesChunks
+    /// 0 made a 0 chunk rust-hdf5 refuses, and the open failed.
     #[test]
     fn a_setting_written_during_the_open_does_not_reach_its_file() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::AtomicUsize;
-        // verify_layout reads the file twice, load_layout once.
-        const READS: usize = 3;
         let dir = tempfile::tempdir().unwrap();
-        // One FIFO per read, so a read's writer never meets an earlier read's
-        // reader; the layout name is a symlink moved on to the next FIFO once
-        // a reader has opened the current one.
-        let fifos: Vec<PathBuf> = (0..READS)
-            .map(|i| {
-                let fifo = dir.path().join(format!("layout{i}.xml"));
-                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-                // SAFETY: a NUL-terminated path in a directory this test owns.
-                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-                fifo
-            })
-            .collect();
         let spec = dir.path().join("layout.xml");
-        let point_at = |fifo: &Path| {
-            let next = dir.path().join("layout.next");
-            std::os::unix::fs::symlink(fifo, &next).unwrap();
-            std::fs::rename(&next, &spec).unwrap();
-        };
-        point_at(&fifos[0]);
+        let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        std::fs::write(&spec, xml).unwrap();
         let mut w = Hdf5Writer::new();
         w.set_layout_filename(spec.to_str().unwrap());
         w.set_compression_type(COMPRESS_NBIT);
@@ -9531,37 +9488,15 @@ mod tests {
         w.set_n_frames_chunks(2);
         w.set_num_capture(4);
         let store = w.settings();
-        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
-        let fed = AtomicUsize::new(0);
+        // verify_layout reads the file twice, load_layout once.
+        crate::test_util::at_open(&spec, 2, move || store.update(|s| s.set_n_frames_chunks(0)));
         let path = dir.path().join("mid_open.h5");
-        let opened = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for (read, fifo) in fifos.iter().enumerate() {
-                    // Opening a FIFO to write waits for its reader.
-                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
-                    fed.fetch_add(1, Ordering::SeqCst);
-                    match fifos.get(read + 1) {
-                        Some(next) => point_at(next),
-                        None => store.update(|s| s.set_n_frames_chunks(0)),
-                    }
-                    f.write_all(xml).unwrap();
-                    drop(f);
-                }
-            });
-            let opened = w.open_file(
-                &path,
-                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                &attr_frame(0),
-            );
-            // An open that read fewer times leaves the feeder waiting.
-            while fed.load(Ordering::SeqCst) < READS {
-                std::fs::File::open(&spec)
-                    .unwrap()
-                    .read_to_end(&mut Vec::new())
-                    .unwrap();
-            }
-            opened
-        });
+        let opened = w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        );
+        assert_eq!(w.settings().get(|s| s.chunk.n_frames_chunks), 0);
         opened.unwrap();
         w.write_file(&Arc::new(attr_frame(0))).unwrap();
         w.close_file().unwrap();
@@ -9573,67 +9508,28 @@ mod tests {
     /// C's configureDims reads flushNthFrame and raises it to nFramesChunks
     /// under the port lock (NDFileHDF5.cpp:3278-3284), so a FlushNthFrame
     /// written during the open stands. The write lands after the claim's
-    /// copy, in verify_layout's second read of a FIFO layout.
-    #[cfg(unix)]
+    /// copy, in verify_layout's second read of the layout.
     #[test]
     fn flush_nth_frame_written_during_the_open_is_kept() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        const READS: usize = 3;
         let dir = tempfile::tempdir().unwrap();
-        let fifos: Vec<PathBuf> = (0..READS)
-            .map(|i| {
-                let fifo = dir.path().join(format!("layout{i}.xml"));
-                let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-                // SAFETY: `c` is a NUL-terminated path live across the call.
-                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-                fifo
-            })
-            .collect();
         let spec = dir.path().join("layout.xml");
-        let point_at = |fifo: &Path| {
-            let next = dir.path().join("layout.next");
-            std::os::unix::fs::symlink(fifo, &next).unwrap();
-            std::fs::rename(&next, &spec).unwrap();
-        };
-        point_at(&fifos[0]);
+        let xml = r#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
+        std::fs::write(&spec, xml).unwrap();
         let mut w = Hdf5Writer::new();
         w.set_layout_filename(spec.to_str().unwrap());
         w.set_n_frames_chunks(2);
         w.set_flush_nth_frame(0);
         w.set_num_capture(4);
         let store = w.settings();
-        let xml = br#"<hdf5_layout><group name="entry"><dataset name="data" source="detector" det_default="true"/></group></hdf5_layout>"#;
-        let fed = AtomicUsize::new(0);
-        let path = dir.path().join("flush_mid_open.h5");
-        let opened = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for (read, fifo) in fifos.iter().enumerate() {
-                    let mut f = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
-                    fed.fetch_add(1, Ordering::SeqCst);
-                    if read == 1 {
-                        store.update(|s| s.set_flush_nth_frame(10));
-                    }
-                    if let Some(next) = fifos.get(read + 1) {
-                        point_at(next);
-                    }
-                    f.write_all(xml).unwrap();
-                    drop(f);
-                }
-            });
-            let opened = w.open_file(
-                &path,
-                NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
-                &attr_frame(0),
-            );
-            while fed.load(Ordering::SeqCst) < READS {
-                std::fs::File::open(&spec)
-                    .unwrap()
-                    .read_to_end(&mut Vec::new())
-                    .unwrap();
-            }
-            opened
+        crate::test_util::at_open(&spec, 1, move || {
+            store.update(|s| s.set_flush_nth_frame(10))
         });
+        let path = dir.path().join("flush_mid_open.h5");
+        let opened = w.open_file(
+            &path,
+            NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE,
+            &attr_frame(0),
+        );
         opened.unwrap();
         assert_eq!(w.settings().get(|s| s.flush_nth_frame), 10);
         assert!(

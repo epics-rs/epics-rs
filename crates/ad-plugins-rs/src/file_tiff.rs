@@ -1,6 +1,6 @@
 use asyn_rs::port::InterfaceMask;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -566,7 +566,7 @@ impl NDFileWriter for TiffWriter {
             ));
         }
         if mode.contains(NDFileOpenMode::READ) {
-            let bytes = std::fs::read(path).map_err(|e| open_failed(path, e))?;
+            let bytes = read_tiff(path).map_err(|e| open_failed(path, e))?;
             let directory = TiffDirectory::parse(&bytes).map_err(|e| open_failed(path, e))?;
             self.open = Some(OpenTiff::Read { bytes, directory });
             return Ok(());
@@ -666,6 +666,55 @@ fn tiff_error(m: &str) -> ADError {
     ADError::UnsupportedConversion(format!("TIFF decode error: {m}"))
 }
 
+/// The file's bytes, the rest of them only behind a TIFF header, which is all
+/// TIFFOpen reads of another file.
+fn read_tiff(path: &Path) -> ADResult<Vec<u8>> {
+    let mut file = crate::named_file::open(path)?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file).take(8).read_to_end(&mut bytes)?;
+    tiff_format(&bytes)?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn u16_at(bytes: &[u8], big_endian: bool, off: usize) -> ADResult<u16> {
+    bytes
+        .get(off..)
+        .and_then(|b| b.first_chunk())
+        .map(|&b| {
+            if big_endian {
+                u16::from_be_bytes(b)
+            } else {
+                u16::from_le_bytes(b)
+            }
+        })
+        .ok_or_else(|| tiff_error("truncated"))
+}
+
+/// Whether the file with these first 8 bytes is big-endian, and a BigTIFF.
+fn tiff_format(bytes: &[u8]) -> ADResult<(bool, bool)> {
+    // libtiff reads either byte order: the header and IFD in the file's,
+    // the samples swabbed to the host's (tif_postdecode).
+    let big_endian = match bytes.get(0..2) {
+        Some(b"II") => false,
+        Some(b"MM") => true,
+        _ => return Err(tiff_error("not a TIFF")),
+    };
+    let word = |off| u16_at(bytes, big_endian, off);
+    // A BigTIFF widens the IFD offset, the entry count, and each entry's
+    // count and value field to 8 bytes.
+    let big = match word(2)? {
+        42 => false,
+        43 if word(4)? == 8 && word(6)? == 0 => true,
+        _ => {
+            return Err(tiff_error(
+                "not a TIFF version 42, or 43 with 8-byte offsets",
+            ));
+        }
+    };
+    Ok((big_endian, big))
+}
+
 /// TIFFFetchStripThing cuts or zero-fills a table to the strip count; a
 /// strip past the file's entries reads 0 here without that table, which C
 /// allocates whole and crashes on for a 2^32-strip header.
@@ -709,27 +758,9 @@ impl TiffDirectory {
     fn parse(bytes: &[u8]) -> ADResult<Self> {
         let err = tiff_error;
 
-        // libtiff reads either byte order: the header and IFD in the file's,
-        // the samples swabbed to the host's (tif_postdecode).
-        let big_endian = match bytes.get(0..2) {
-            Some(b"II") => false,
-            Some(b"MM") => true,
-            _ => return Err(err("not a TIFF")),
-        };
+        let (big_endian, big) = tiff_format(bytes)?;
         // An offset read from a BigTIFF can be anywhere up to u64::MAX.
-        let read_u16 = |off: usize| -> ADResult<u16> {
-            bytes
-                .get(off..)
-                .and_then(|b| b.first_chunk())
-                .map(|&b| {
-                    if big_endian {
-                        u16::from_be_bytes(b)
-                    } else {
-                        u16::from_le_bytes(b)
-                    }
-                })
-                .ok_or_else(|| err("truncated"))
-        };
+        let read_u16 = |off: usize| u16_at(bytes, big_endian, off);
         let read_u32 = |off: usize| -> ADResult<u32> {
             bytes
                 .get(off..)
@@ -757,13 +788,6 @@ impl TiffDirectory {
                 .ok_or_else(|| err("truncated"))
         };
 
-        // A BigTIFF widens the IFD offset, the entry count, and each entry's
-        // count and value field to 8 bytes.
-        let big = match read_u16(2)? {
-            42 => false,
-            43 if read_u16(4)? == 8 && read_u16(6)? == 0 => true,
-            _ => return Err(err("not a TIFF version 42, or 43 with 8-byte offsets")),
-        };
         let field = if big { 8 } else { 4 };
         let word = |off: usize| -> ADResult<usize> {
             let v = if big {
@@ -1650,6 +1674,39 @@ mod tests {
             assert_eq!(out.trace, lines);
         }
         std::fs::remove_file(&foreign).ok();
+    }
+
+    #[cfg(unix)]
+    fn read_open_error(path: &Path) -> String {
+        let array = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt8);
+        let error = TiffWriter::new()
+            .open_file(path, NDFileOpenMode::READ, &array)
+            .unwrap_err();
+        error.to_string()
+    }
+
+    /// 4 TiB of a file with another header are not read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_open_reads_a_tiff_header_first() {
+        let mut other = tempfile::NamedTempFile::new().unwrap();
+        for header in [&b"\x89HDF\r\n\x1a\n"[..], b"II+\0\x04\0\0\0", b""] {
+            other.as_file().set_len(0).unwrap();
+            std::io::Seek::rewind(&mut other).unwrap();
+            other.write_all(header).unwrap();
+            other.as_file().set_len(4 << 40).unwrap();
+            let error = read_open_error(other.path());
+            assert!(error.contains("not a TIFF"), "{header:?}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_opens_regular_files_alone() {
+        crate::test_util::with_irregular_files(b"II", |path| {
+            let error = read_open_error(path);
+            assert!(error.contains("not a regular file"), "{path:?}: {error}");
+        });
     }
 
     /// C's FilePath and FileName are byte strings from the octet write to

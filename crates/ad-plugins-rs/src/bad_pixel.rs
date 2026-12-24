@@ -19,6 +19,7 @@
 
 use asyn_rs::port::InterfaceMask;
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use ad_core_rs::convert::CCastF64;
@@ -29,6 +30,8 @@ use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
+
+use crate::named_file;
 
 /// The correction mode for a bad pixel.
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +224,14 @@ impl BadPixelProcessor {
             .collect())
     }
 
+    fn load_file(path: &Path) -> Result<Vec<BadPixel>, String> {
+        let json = named_file::open(path)
+            .and_then(named_file::read)
+            .map_err(|e| e.to_string())?;
+        let json = std::str::from_utf8(&json).map_err(|e| e.to_string())?;
+        Self::load_from_json(json).map_err(|e| e.to_string())
+    }
+
     /// Replace the bad pixel list.
     pub fn set_pixels(&self, pixels: Vec<BadPixel>) {
         *self.list.lock() = Arc::new(BadPixelList::new(pixels));
@@ -381,9 +392,7 @@ impl NDPluginProcess for BadPixelProcessor {
         if Some(reason) != self.file_name_idx || value.is_empty() {
             return verdict.into();
         }
-        let loaded = std::fs::read_to_string(value)
-            .map_err(|e| e.to_string())
-            .and_then(|text| Self::load_from_json(&text).map_err(|e| e.to_string()));
+        let loaded = Self::load_file(Path::new(value));
         match loaded {
             Ok(pixels) => {
                 self.set_pixels(pixels);
@@ -522,6 +531,17 @@ mod tests {
         assert_eq!(out.trace.len(), 1);
         assert_eq!(proc.pixels().len(), 1);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_pixel_file_is_a_regular_file() {
+        let json = br#"{"Bad pixels": [{"Pixel": [1, 2]}]}"#;
+        crate::test_util::with_irregular_files(json, |path| {
+            let loaded = BadPixelProcessor::load_file(path);
+            assert_eq!(loaded, Err("not a regular file".into()), "{path:?}");
+        });
+    }
+
     use ad_core_rs::ndarray::{NDDataType, NDDataView, NDDataViewMut, NDDimension};
 
     fn make_2d_array(x: usize, y: usize, fill: impl Fn(usize, usize) -> f64) -> NDArray {

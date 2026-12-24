@@ -6994,16 +6994,24 @@ mod tests {
     #[test]
     fn a_held_answer_outlasts_the_queue_timeout() {
         let (handle, left) = leaves_work(true);
-        // not-a-wait: the queue timeout under test.
-        let user = AsynUser::new(0).with_queue_timeout(Duration::from_millis(1));
         let released = Arc::default();
-        let writer = handle.clone();
-        let answer = answered_after(&released, move || {
-            writer
-                .submit_blocking(RequestOp::Int32Write { value: 7 }, user)
-                .map(drop)
-        });
-        work_left(&left);
+        let answer = loop {
+            // not-a-wait: the queue timeout under test.
+            let user = AsynUser::new(0).with_queue_timeout(Duration::from_millis(1));
+            let writer = handle.clone();
+            let answer = answered_after(&released, move || {
+                writer
+                    .submit_blocking(RequestOp::Int32Write { value: 7 }, user)
+                    .map(drop)
+            });
+            // Answered already: it timed out in the queue and never ran.
+            while left.lock().is_none() && answer.try_recv().is_err() {
+                std::thread::yield_now();
+            }
+            if left.lock().is_some() {
+                break answer;
+            }
+        };
         // not-a-wait: a deadline of the same length, armed after the writer's.
         let after = deadline_from_now(Duration::from_millis(1));
         assert!(block_on_reply_until(std::future::pending::<()>(), after).is_none());

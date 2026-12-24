@@ -16217,12 +16217,16 @@ Total 3 records, 2 aliases
         let (_, failed) = run_cmd_outcome(&ctx, "iocInit", &[]);
         assert!(!failed, "a void IOC builds and runs");
 
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        let per = db.get_record("PER").unwrap().read().record.get_field("VAL");
-        assert!(
-            matches!(per, Some(EpicsValue::Double(v)) if v >= 5.0),
-            "a running IOC ticks .1 second: {per:?}"
-        );
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut per = None;
+        while !matches!(per, Some(EpicsValue::Double(v)) if v >= 5.0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a running IOC ticks .1 second: {per:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            per = db.get_record("PER").unwrap().read().record.get_field("VAL");
+        }
         assert_eq!(crate::server::ioc_app::ioc_shutdown(), 0);
     }
 

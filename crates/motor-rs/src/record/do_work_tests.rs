@@ -2655,6 +2655,27 @@ fn a_dol_value_refused_before_a_stop_leaves_the_last_target() {
 }
 
 #[test]
+fn a_target_refused_beside_a_load_that_val_ended_leaves_no_motion() {
+    let mut axis = Axis::new();
+    axis.write("DLY", 1.0);
+    axis.set("SET", 1);
+    axis.write("DVAL", 5.0);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+    axis.write("VAL", 4.0);
+    assert_eq!(axis.pass(), []);
+    axis.set("SET", 0);
+    axis.close_the_loop();
+    axis.source(500.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.rec.limits.lvio, 1);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!((axis.val(), axis.rec.stat.dmov), (4.0, 1));
+    axis.set("OMSL", 0);
+    axis.set("JOGF", 1);
+    assert_eq!(axis.pass(), [Jog]);
+}
+
+#[test]
 fn a_refused_dol_value_read_behind_a_stop_is_no_last_target() {
     for (by, value) in [("STOP", 1), ("SPMG", STOP)] {
         for delay in [0.0, 1.0] {

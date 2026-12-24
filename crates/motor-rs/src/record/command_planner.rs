@@ -1396,8 +1396,8 @@ impl MotorRecord {
         if self.internal.sent.phase == Phase::Running {
             // SPMG Move took MIP from a motion no stop was sent to, and C ends
             // that one here, and a retry: neither gets a last leg past a limit
-            // set since.
-            if mip.is_empty() {
+            // set since. With DMOV 1 a SET-mode VAL ended what is under way.
+            if mip.is_empty() && self.stat.dmov == 0 {
                 self.stat.mip = MipFlags::MOVE;
                 self.mark(m::MIP);
             }

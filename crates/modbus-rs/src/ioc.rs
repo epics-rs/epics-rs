@@ -55,6 +55,7 @@ use asyn_rs::runtime::port::create_port_runtime;
 use asyn_rs::sync_io::SyncIOHandle;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::iocsh::registry::*;
 use epics_base_rs::types::c_parse;
 
@@ -357,7 +358,7 @@ impl SyncIoTransport {
     }
 
     fn start_timeout(&mut self) {
-        self.deadline = self.handle.timeout().map(|t| Instant::now() + t);
+        self.deadline = self.handle.timeout().map(deadline_from_now);
     }
 
     /// The single reader: every byte this transport takes off the port passes

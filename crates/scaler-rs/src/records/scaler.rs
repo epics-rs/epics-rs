@@ -4,16 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::dbd_generated;
-use crate::device_support::scaler_asyn::ScalerDriver;
+use crate::device_support::scaler_asyn::{AcceptSlot, DoneInterrupt, ScalerDriver};
 use epics_base_rs::error::{CaError, CaResult};
-use epics_base_rs::server::database::sync_driver_wait;
+use epics_base_rs::server::database::{
+    AsyncDbHandle, ProcessCallback, RecordBand, sync_driver_wait,
+};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
     CycleHooks, CycleMarks, CyclePostMask, DelayedCallback, DelayedCallbackOutcome, FieldDesc,
     FieldIx, FieldMetadataOverride, PostTable, ProcessAction, ProcessActions, ProcessOutcome,
     Record, declared_post_table, declared_set,
 };
-use epics_base_rs::types::{EpicsValue, PvString};
+use epics_base_rs::types::{EpicsValue, PvString, RecordName};
 
 /// Maximum number of scaler channels.
 pub const MAX_SCALER_CHANNELS: usize = 64;
@@ -121,6 +123,14 @@ pub struct ScalerRecord {
     #[state]
     done: Arc<AtomicBool>,
 
+    /// C `pdeviceCallback`, whose `deviceCallbackFunc` (`scalerRecord.c:191-200`)
+    /// calls `process()` itself, past `dbProcess`'s disable test. `None` for
+    /// a record in no database.
+    #[state]
+    device_callback: Option<ProcessCallback>,
+    #[state]
+    band: RecordBand,
+
     /// Channel-1 preset captured by `process()` at the start of a
     /// REQSTART count, BEFORE the `pr[0] = NINT(tp*freq)`
     /// self-consistency guard runs. C `scalerRecord.c:406` captures
@@ -189,9 +199,15 @@ impl ScalerRecord {
         self.done.store(true, Ordering::Release);
     }
 
-    /// The `done` latch a done interrupt user raises.
-    pub(crate) fn done_latch(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.done)
+    /// The record's done interrupt user, C `registerInterruptUser` with the
+    /// `pdeviceCallback` its `init_record` handed to the dset.
+    pub(crate) fn done_interrupt(&self, accept: Arc<AcceptSlot>) -> DoneInterrupt {
+        DoneInterrupt::new(
+            Arc::clone(&self.done),
+            self.device_callback.clone(),
+            self.band.clone(),
+            accept,
+        )
     }
 
     /// Bind the dset `process()` calls (C `pscal->dset`).
@@ -246,6 +262,8 @@ impl Default for ScalerRecord {
             nm: std::array::from_fn(|_| PvString::new()),
             dset: None,
             done: Arc::default(),
+            device_callback: None,
+            band: RecordBand::default(),
             reqstart_old_pr1: 0,
             special_actions: Vec::new(),
             side_effect_posts: &[],
@@ -978,6 +996,14 @@ impl Record for ScalerRecord {
     /// CNT-triggered process cycle. The queue is filled by `special()` and
     /// emptied here — the framework drains it on every put, so a put that queues
     /// nothing hands back nothing.
+    fn set_record_band(&mut self, band: RecordBand) {
+        self.band = band;
+    }
+
+    fn set_async_context(&mut self, name: RecordName, db: AsyncDbHandle) {
+        self.device_callback = Some(db.process_callback(&name));
+    }
+
     fn take_special_actions(&mut self) -> Vec<ProcessAction> {
         std::mem::take(&mut self.special_actions)
     }

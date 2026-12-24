@@ -33,6 +33,7 @@ mod soft_port_inputs;
 mod special_posts_on_a_link_put;
 mod special_scan_once;
 mod special_side_effect_posts;
+mod the_count_ends_on_a_disabled_scaler;
 mod the_count_ends_on_a_scaler_loaded_on_io_intr;
 
 #[cfg(test)]

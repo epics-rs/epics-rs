@@ -390,7 +390,7 @@ record(sscan, "S") {{
 
     /// The scan `client` asked for is refused, and ends with an abort.
     async fn refused(&mut self, client: ProcessCompletion) {
-        self.reached("ALRT", 1.0).await;
+        self.reached("XSC", 0.0).await;
         self.act(&[Process]).await;
         assert_eq!(
             (self.number("BUSY"), self.number("DSTATE")),

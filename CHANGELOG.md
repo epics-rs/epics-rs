@@ -240,6 +240,7 @@ Command lines
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
+- Database: `iocInit` no longer hangs for good when a driver or a callback processes a record with links while it runs.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
@@ -296,6 +297,8 @@ Command lines
 - An IOC adding a record while it runs no longer hangs.
 - A record disabled while its delay (`ODLY`, `SDLY`, sseq's `DLYn`) or its asynchronous read runs sends its outputs and can be processed again; it stayed active until a restart.
 - A swait with an output whose `FLNK` names itself processes once; it ran without end.
+- swait: an "I/O Intr" record no longer writes its output for the first values its inputs get at the start of the IOC, as in C; it wrote a value made of the database file's, before autosave had restored them. With `OOPT` "On Change" the first write then comes when `VAL` changes.
+- swait and sscan: their links are connected once the IOC runs, as in C, no longer during `iocInit` or a pause. `iocInit` and `iocRun` return with the links to records of the same IOC connected, after 1 s at the latest.
 - swait and sscan: a link to a PV of another IOC connects also when the program installs its CA client after it built the database; it stayed dead until a restart.
 - transform, dfanout, aSub, seq, scaler and scanparm take each output link and its value when that output is put, so an output changed by the one before it goes where C sends it.
 - scalcout, acalcout, busy and fanout set TIME after their outputs, and swait's output delay no longer clears its alarm; the inputs of a cycle are read once, before its delay, so what is sent after `ODLY` is of the values before it.

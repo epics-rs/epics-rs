@@ -1271,6 +1271,8 @@ pub(crate) fn write_octet_rules(
 /// is set and arrays are still queued; it reads the live count, because the
 /// `NDNumQueuedArrays` parameter lags it (:633-635). The parameter is
 /// stored by the port's updater thread, which the drain branch waits on.
+/// The callbacks of a blocking plugin, which C's driver runs before it can
+/// stop, may still be to come here, so both branches wait for them too.
 pub(crate) fn acquire_busy_rules(
     port_base: &mut PortDriverBase,
     params: &NDArrayDriverParams,
@@ -1278,13 +1280,15 @@ pub(crate) fn acquire_busy_rules(
 ) {
     queued_count_updater(port_base, params.num_queued_arrays, queued);
     let (acquire, busy, wait) = (params.acquire, params.acquire_busy, params.wait_for_plugins);
-    let queued = Arc::clone(queued);
+    let (queued, drained) = (Arc::clone(queued), Arc::clone(queued));
     port_base.set_int32_rule(
         acquire,
         Arc::new(move |base: &mut PortDriverBase, list, value| {
             if value != 0 {
                 base.set_int32_param(busy, list, 1)
-            } else if base.get_int32_param(wait, list).unwrap_or(0) == 0 || queued.get() == 0 {
+            } else if base.get_int32_param(wait, list).unwrap_or(0) == 0
+                || (queued.get() == 0 && queued.callbacks_done())
+            {
                 base.set_int32_param(busy, list, 0)
             } else {
                 Ok(())
@@ -1294,7 +1298,10 @@ pub(crate) fn acquire_busy_rules(
     port_base.set_int32_rule(
         params.num_queued_arrays,
         Arc::new(move |base: &mut PortDriverBase, list, value| {
-            if value == 0 && base.get_int32_param(acquire, list).unwrap_or(0) == 0 {
+            if value == 0
+                && base.get_int32_param(acquire, list).unwrap_or(0) == 0
+                && drained.callbacks_done()
+            {
                 base.set_int32_param(busy, list, 0)
             } else {
                 Ok(())
@@ -2534,6 +2541,32 @@ pub(crate) mod tests {
 
         queued.decrement();
         assert_eq!(settle(p.num_queued_arrays, 0), 0);
+        assert_eq!(read(p.acquire_busy), 0);
+
+        // The callbacks of a blocking plugin keep it as a queued array does,
+        // whichever ends last.
+        store(p.acquire, 1);
+        queued.hand_on();
+        store(p.acquire, 0);
+        assert_eq!(read(p.acquire_busy), 1);
+        queued.callbacks_fired();
+        assert_eq!(settle(p.acquire_busy, 0), 0);
+
+        store(p.acquire, 1);
+        queued.hand_on();
+        queued.increment();
+        assert_eq!(settle(p.num_queued_arrays, 1), 1);
+        store(p.acquire, 0);
+        queued.decrement();
+        assert_eq!(settle(p.num_queued_arrays, 0), 0);
+        assert_eq!(read(p.acquire_busy), 1);
+        queued.callbacks_fired();
+        assert_eq!(settle(p.acquire_busy, 0), 0);
+
+        store(p.wait_for_plugins, 0);
+        store(p.acquire, 1);
+        queued.hand_on();
+        store(p.acquire, 0);
         assert_eq!(read(p.acquire_busy), 0);
     }
 

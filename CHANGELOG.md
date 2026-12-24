@@ -18,6 +18,7 @@ Discovery and network
 
 - mDNS is gone: `EPICS_CA_DISCOVERY=mdns` is ignored with a warning, and IOCs no longer announce themselves. Use `EPICS_CA_ADDR_LIST`, `EPICS_CA_NAME_SERVERS` or `EPICS_CA_DISCOVERY=dnssd:<zone>`, and take `--mdns` and `--mdns-txt` out of softioc-rs command lines, where they are now an error.
 - softioc-rs DNS registration: a `--dns-update-*` option without server, zone and instance, an unusable host name (`localhost`, an address, empty), an over-long instance or a bad TTL stops the start. Complete the options or remove them all; a host name without a dot at its end gets the zone added.
+- IOCs: server settings that `st.cmd` makes with `epicsEnvSet` before `iocInit` now count, as in C: `EPICS_CAS_SERVER_PORT`, `EPICS_CA_SERVER_PORT`, the `EPICS_PVAS_*` and `EPICS_PVA_*` settings of the PVA server, `PVXS_LOG` and `EPICS_IOC_IGNORE_SERVERS` had no effect there. Look for such lines in your scripts: the IOC moves to the port they name, or a server they name stays off. `qsrv2` there takes only its `dbsr` entry away: QSRV's shell commands follow the environment the IOC was started with. `$(PVXS_SERVER_PORT)` in a line before `iocInit` still gives the port from before the change.
 - mshim-rs: the default port is `EPICS_PVAS_BROADCAST_PORT`, then `EPICS_PVA_BROADCAST_PORT`; only the second was read. Unset the first if it names another port. `-L` forwards only what was sent to the address it names.
 
 Access rights
@@ -56,6 +57,7 @@ Start and stop
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
 - mqtt: `mqttDriverConfigure` refuses a broker URL whose scheme is not `mqtt://` or `tcp://`, or whose port is no number from 1 to 65535, with an error line, and creates no port; it kept trying an address nobody wrote. A path after the port is ignored; it turned the port into 1883. Look at the URLs in `st.cmd`.
+- optics `filterDrive`: an IOC start leaves the blades where they are; C drives them to the saved `FilterMaskSetpoint`. To have that, put the setpoint after `iocInit`, once `Message` reads `OK`: one put before the program runs counts as saved.
 
 Autosave
 
@@ -75,6 +77,7 @@ Puts
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
 - stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
+- seq: a `pvGet` or `pvPut` the server refused, or that was lost with its circuit, gives pvStatERROR or pvStatDISCONN at every complete call until the next request on the variable; it counted as done, as in C. A program that leaves a state only on `pvPutComplete(x) && pvStatus(x) == pvStatOK` waits there until a put succeeds: put again, also after a reconnect.
 
 QSRV groups
 
@@ -85,6 +88,8 @@ areaDetector
 
 - HDF5 plugin: `RunTime` is the time from a file's open to its close, and `IOSpeed` the Mbit/s over that time, set at the close of every file, as in C. They were the sum of the write times and MB/s, with `StorePerform` only. The speed columns of the file's `timestamp` table are Mbit/s as well, where they were bytes/s. Change scripts that read them.
 - A file that a PV names (HDF5 layout, NeXus template, positions, bad pixels, a TIFF to read) must be a regular file, of 1 GiB at most unless it is a TIFF. Where a named pipe delivered it, write it to a file first.
+- An IOC that loads its own copy of `NDArrayBase.template`, or C's, must take `ClearAcquireBusy` from the new one: with the old record a put to Acquire with callback can still end before its exposure, or never.
+- A put that a callback of another port makes to a file plugin is refused with an error while a captured series is written, where it waited. A client's put waits its turn.
 
 Command lines
 
@@ -101,6 +106,7 @@ Command lines
 - CA server: `MdnsAnnouncer`, `CaServerBuilder::announce_mdns` and `announce_txt` are removed. `IntrospectionState` holds `stats: Arc<ServerStats>` in place of `clients_active`, `channels_active` and `peers`. `ServerStats` has a private field: start from `ServerStats::default()`.
 - Database: `ProcessVariable::set`, `set_with_origin`, `set_snapshot`, `set_snapshot_as`, `post_snapshot` and `post_property` return a `DbResult`, and its `value` is private; `PvDatabase::reopen_simple_pv` changes the type. `CommonFields::asl` is gone: use `FieldDesc::asl`. `FilteredMonitorEvent` gains `carried`.
 - Database: `ReadHook`, `ProcessVariable::read_snapshot` and `channel_io::get_read_snapshot` take the DBR type the client asked for.
+- Database: `RecordInstance::device` is a `DeviceSlot`, no longer an `Option<Box<dyn DeviceSupport>>`: write `here()` and `here_mut()` for `as_ref()` and `as_mut()`, `DeviceSlot::Here(dev)` for `Some(dev)`.
 - Database: `CommonText`'s `flnk`, `inp`, `out`, `tsel` and `sdis` are methods and only read, and `RecordInstance::install_link_cache` is removed: change a link with a put to its field. `DbLink::new` takes the field's `LinkFieldType`.
 - Database: `decode_json_string` and `decode_json_string_token` return bytes, and `json5::Value::String` and `LsLoad::Text` hold a `PvString`.
 - Database: `IocBuilder::build` opens every link, as `iocInit` does. A link set registered after it no longer serves a link the build refused: give it to `register_link_type`. `PvDatabase::initialize_link_locality` opens only links no build opened.
@@ -137,7 +143,8 @@ Command lines
 - saveData: `mda::Scan`, `Positioner`, `Detector` and `Trigger` gain fields. `Scan::first_scan`, `truncate_message` and `write_scan_rec_in_progress` are removed: call `mda::begin` and `mda::write_headers` in place of the last.
 - autosave: `AutosaveStartupConfig::save_file_path` and `status_prefix` are removed: use `set_save_file_path` and `set_status_prefix` of its `settings`. `SaveEntry::array_fprintfs` is removed: leave the field out. `save_file::save_text` is removed: `value_to_save_str` returns its text.
 - asyn: `AsynRecord::aout`, `ainp`, `ieos` and `oeos` are a `PvString`, not a `String`.
-- asyn: `ParamSetValue` gains `ValueAsOf`, a value with the moment it was decided.
+- asyn: `ParamSetValue` gains `ValueAsOf` and `ArrayAsOf`, a value and an array with the moment they were decided.
+- asyn: `AsynUser` gains the public field `leave_pass`: set it to `None` in one built field by field. `request::SectionCallbacks` is a struct with private fields, no longer an enum, and `Sections` has no `Default`: a section comes from `PortHandle::callbacks_gate`.
 - modbus: `UnwrappedResponse` gains `slave`.
 - std: `EpidFastPvt` gains `held` and `held_for`.
 - scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
@@ -233,9 +240,20 @@ Command lines
 - mqtt: a session that ends on a DISCONNECT of the broker or an error of the protocol prints its cause before `Connection lost`. An IPv6 address without a port, such as `mqtt://[::1]`, is taken whole.
 - seq: `seqChanShow` prints unsigned and long variables; it left the value out.
 - seq: `pvPut` and `pvGet` with SYNC or ASYNC return an error at once when the request is refused, for want of access or for too many elements; the program waited for an answer that never came.
+- seq: a `pvGet` or `pvPut` that the server refuses returns pvStatERROR with SYNC, where it returned pvStatOK, and `pvStatus`, `pvSeverity` and `pvMessage` tell why; with ASYNC every `pvGetComplete` or `pvPutComplete` that returns TRUE sets them. One lost with its circuit gives pvStatDISCONN, also when the circuit is back by then.
+- seq: such a failure is told to the state set that made the request, until its next request on the variable, a cancel or `pvAssign`. An event of the PV sets `pvStatus` as before, and the next complete call tells the failure again.
+- seq: a `pvGet` or `pvPut` made right after a circuit came back could end as lost, with the server's answer dropped, when the disconnect was handled late. A request now ends by its own answer or by the loss of its own circuit.
+- seq: a program started before `iocInit`, or before the program around it installs its CA client, connects to other IOCs' PVs once the client is there; it never did.
 - seq: a slow or stuck CA server no longer holds up a program's requests to other servers, and what waits for it is bounded: `pvPut` waits, as in C, until the circuit drains or is given up.
 - seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
+- optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
+- optics `filterDrive`: a `FilterMaskSetpoint` put while the program runs is carried out, also in its first seconds or while another PV was away; it was dropped.
+- optics `orient`: a `caput -c` to `H`, `K`, `L` or an angle returns also when the matrix is bad; it hung, as in C, and the busy records stayed on.
+- optics `orient`: a good A0 typed after a failed one is taken; only writing the lattice again helped. A failed A0 shows nine zeros, where C shows the identity. When it comes good in Auto the mode goes to Manual, so no motor moves before you set Auto again.
+- optics `orient`: a good orientation matrix is no longer refused because a rounding made `errAngle` NaN.
+- std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
+- std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
 - optics: a table record whose motors are on another IOC checks their limits also at the first move after a start or an outage; it moved past them.
 - optics: a table takes commands again after a motor refused to take its own speed back; it ignored every one until a restart, and a put-callback never ended. The alarm stays, a message names the links, and the next move that can puts the speed back.
@@ -261,6 +279,7 @@ Command lines
 - PVA server: when an address of the host moves, replies leave from the new one within 15 s, where they failed until a restart; group and link-local addresses use the interface they name, and a search is answered only from an address the server listens on.
 - PVA client: a repeated `pvget` of a server that answers with changes only, as pvDatabase does, no longer reads 0 or empty for the rest. The typed readers read arrays and enums, which failed against every server, and report a member of another type instead of reading 0 (an alarm severity became NO_ALARM). An untyped array of mixed numbers is sent as a type that holds them all: `[1, 2.5]` went out as `1, 2`. A server that refused the first connection is asked again after 2 s.
 - PVA client with TLS required: pvxs servers are found by UDP search.
+- PVA and CA clients, gateways: a program with a few async layers around a `PvaClient`, a `CaClient` or `GatewayServer::run`, or with its own layers on a `PvaGateway`'s source, no longer gets the warning `recursion_depth_exceeding_limit` from rustc 1.102, which is to become an error.
 - PVA TLS: a renewed certificate may follow the expired one in a PEM keychain. It takes the place of an expired one if it is valid now, is made for the same use, and comes from a root CA in the file or from the same issuer; the server fell back to plaintext.
 - QSRV: a put of an enum index above 65535 is refused, not cut to another state. A put of the alarm alone processes the record and leaves VAL as it is.
 - QSRV: a put of a `long[]` keeps its 64-bit integers; 9007199254740993 was stored as 9007199254740992. The same holds for texts put to an INT64 array and for a JSON array of integers and decimals.
@@ -305,6 +324,8 @@ Command lines
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
 - Database: `iocInit` no longer hangs for good when a driver or a callback processes a record with links while it runs.
+- iocsh: `dbpf`, `dbgf`, `dbtr`, `dbtgf` and `dbtpf` work while `iocInit` initializes the records, as in C: a StreamDevice `@init` with `exec "dbpf t 5"` failed its record. `dbLoadRecords` is refused from then on, as in C; the links it loaded were not locked together.
+- A record processed while its device support is initialized no longer stays active (`PACT` 1) until a restart. The process is refused with an error, a value put stays in the field, and the next process reaches the device.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
 - IOC with `callbackParallelThreads` of 3 or more, on RTEMS too: a record's processing, or another callback, requested as one thread of its priority woke for an earlier one, could wait without end beside an idle thread while the others were held up. With one thread per priority, the default, or with two it does not happen; 0.38.2 has the fault.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
@@ -329,6 +350,13 @@ Command lines
 - areaDetector file plugins: Capture=1 during a Stream capture closes the running file first; the next frames went on into it. A WriteMode put whose close fails takes effect; it read back as Single and no frame was saved.
 - areaDetector file plugins: a put with callback to Capture or `FlushNow` that the plugin refuses ends, and the record shows the value that stands; it stayed at 1 and the client waited for ever.
 - areaDetector drivers: a start or stop that arrives as a run ends takes effect; it was lost, so Acquire stood at 0 with images still coming, or at 1 with the detector at rest.
+- areaDetector: a put to Acquire with callback ends after its exposure and, with `WaitForPlugins`, after the plugins have posted the values of its frames; it ended early, or never, when the next acquisition started close behind the last.
+- areaDetector plugins: a put with callback whose work the plugin does itself (`ProcessPlugin`, a reset, `ReadFile`, `QueueSize`, `NumThreads`, a circular buffer's soft trigger, a file write) ends when that work is done and posted, also by the blocking plugins below, as in C; a client that waited for it read the old values.
+- areaDetector file plugins: a slow file that a put writes no longer holds up the frames of the source, and a callback may read or write the plugin's port meanwhile; both ports hung.
+- areaDetector: a callback of a blocking plugin that reads the plugin's source during a frame gets its value; both ports hung.
+- areaDetector: a restart or another put to ROI, ROIStat, Process, Codec, CircularBuff, FFT, TimeSeries, Pos or AttrPlot keeps its value when a frame is processed at that moment; the frame set the older one again, so a restarted acquisition read 0 while it ran.
+- areaDetector plugins with several threads: the values that stay are those of the frame that came last, as in C; an older frame that ended later left its `UniqueId`, dimensions, time stamps or statistics.
+- areaDetector Pos plugin with an attributes file: a put to one of its parameters during a frame no longer stops the plugin for good.
 - areaDetector: the JPEG decompression of the Codec plugin and ColorConvert keep each dimension's offset, binning and reverse, as in C; BadPixel behind them corrected the wrong pixels of a cut or binned frame, and files and NTNDArray gave offset 0 and binning 1.
 - areaDetector: a size from a PV, a file or a frame that the system has no memory for is an error of that put or frame; it ended the IOC, or the plugin's thread for good.
 - areaDetector: an attribute of an EPICS PV that is disconnected as a file opens keeps its type; HDF5 stored all later values as 32-bit floats, and netCDF refused every frame whose value did not fit a byte.
@@ -350,14 +378,19 @@ Command lines
 - PVA server: `PvaServerConfig::tcp_listeners`, `ChannelSource::notify_channel_operation` and `ChannelControl::close_when_answered`.
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
+- CA: `CaClientContext::client_installed`, which waits until the program's CA client is installed.
+- seq: `PvEvent::status` of a get or put says how it ended: `Ok`, `Disconn` or `Error`.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
+- asyn: `PortDriverBase::leave_port`, with which a driver does the slow work of a write beside its port, `hold_answer`, with which the write is answered when work it left to another thread is done, and `PortHandle::serve`, which marks a thread that works for a port.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
+- ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
 - iocsh: `pvxsi`.
+- Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
@@ -373,6 +406,7 @@ Command lines
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
 - scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
+- asyn: a put to a port or a set of its parameters takes 1.4 to 2.9 % more instructions, and an areaDetector frame about 2 % more. A put to `ProcessPlugin` without `BlockingCallbacks` takes 13 % more, as it waits for its frame.
 
 ### Records
 

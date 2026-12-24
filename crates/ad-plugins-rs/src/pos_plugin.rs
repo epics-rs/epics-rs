@@ -6,12 +6,12 @@ use std::sync::Arc;
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute};
 use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
+use ad_core_rs::plugin::port_state::PortState;
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ParamUpdate, ProcessResult};
 use ad_core_rs::xml::{self, Front, Token};
 use asyn_rs::trace::TraceMask;
 use epics_base_rs::types::c_cast;
 use epics_libcom_rs::cfmt::CFloat;
-use parking_lot::Mutex;
 use serde::Deserialize;
 
 /// Position mode: Discard consumes positions, Keep cycles through them.
@@ -53,7 +53,7 @@ struct PosParamIndices {
 
 /// NDPosPlugin processor: attaches position metadata to arrays from a position list.
 pub struct PosPluginProcessor {
-    state: Mutex<PosPluginState>,
+    state: PortState<PosPluginState>,
     attributes: Option<ad_core_rs::plugin::runtime::PluginAttributes>,
 }
 
@@ -82,7 +82,7 @@ struct PosPluginState {
 impl PosPluginProcessor {
     pub fn new(mode: PosMode) -> Self {
         Self {
-            state: Mutex::new(PosPluginState::new(mode)),
+            state: PortState::new(PosPluginState::new(mode)),
             attributes: None,
         }
     }
@@ -318,6 +318,27 @@ impl PosPluginState {
             PosMode::Keep => push_int(updates, self.params.current_index, self.index as i32),
         }
     }
+
+    /// The parameters this state shows, for a frame that evaluates its
+    /// attributes once the state is unlocked: a put may have moved on by then.
+    /// Mode is not among them, whose number as written is only the port's.
+    fn shown(&self) -> Vec<ParamUpdate> {
+        let p = &self.params;
+        let mut shown = Vec::new();
+        self.push_cursor(&mut shown);
+        for (param, value) in [
+            (p.running, i32::from(self.running)),
+            (p.expected_id, self.expected_id),
+            (p.missing_frames, self.missing_frames),
+            (p.duplicate_frames, self.duplicate_frames),
+            (p.id_start, self.id_start),
+            (p.id_difference, self.id_difference),
+        ] {
+            push_int(&mut shown, param, value);
+        }
+        push_str(&mut shown, p.id_name, self.id_name.clone());
+        shown
+    }
 }
 
 /// Push an `Int32` param update only when the param index is resolved.
@@ -476,59 +497,59 @@ impl NDPluginProcess for PosPluginProcessor {
             },
             accepted => accepted,
         });
-        let mut state = self.state.lock();
-        let s = &mut *state;
-        let p = s.params;
-        let is = |i: Option<usize>| i == Some(reason);
-        let int = |out: WriteOutcome<i32>, i: Option<usize>, v: i32| match i {
-            Some(i) => out.set_int32(i, 0, v),
-            None => out,
-        };
-        let empty = |out: WriteOutcome<i32>, i: Option<usize>| match i {
-            Some(i) => out.set_octet(i, 0, ""),
-            None => out,
-        };
-        let out = if is(p.running) {
-            // :54 `running == NDPOS_RUNNING`; ExpectedID resets on any write.
-            s.running = value == 1;
-            s.expected_id = s.id_start;
-            int(out, p.expected_id, s.id_start)
-        } else if is(p.mode) {
-            s.mode = match value {
-                1 => PosMode::Keep,
-                _ => PosMode::Discard,
+        self.state.write(reason, 0, |s| {
+            let p = s.params;
+            let is = |i: Option<usize>| i == Some(reason);
+            let int = |out: WriteOutcome<i32>, i: Option<usize>, v: i32| match i {
+                Some(i) => out.set_int32(i, 0, v),
+                None => out,
             };
-            s.index = 0;
-            int(out, p.current_index, 0)
-        } else if is(p.restart) {
-            s.index = 0;
-            empty(int(out, p.current_index, 0), p.current_pos)
-        } else if is(p.delete) {
-            s.clear();
-            int(
-                empty(int(out, p.current_index, 0), p.current_pos),
-                p.current_qty,
-                0,
-            )
-        } else if is(p.id_start) {
-            s.id_start = value;
-            out
-        } else if is(p.id_difference) {
-            s.id_difference = value;
-            out
-        } else if is(p.expected_id) {
-            s.expected_id = value;
-            out
-        } else if is(p.missing_frames) {
-            s.missing_frames = value;
-            out
-        } else if is(p.duplicate_frames) {
-            s.duplicate_frames = value;
-            out
-        } else {
-            return out;
-        };
-        out.settled()
+            let empty = |out: WriteOutcome<i32>, i: Option<usize>| match i {
+                Some(i) => out.set_octet(i, 0, ""),
+                None => out,
+            };
+            let out = if is(p.running) {
+                // :54 `running == NDPOS_RUNNING`; ExpectedID resets on any write.
+                s.running = value == 1;
+                s.expected_id = s.id_start;
+                int(out, p.expected_id, s.id_start)
+            } else if is(p.mode) {
+                s.mode = match value {
+                    1 => PosMode::Keep,
+                    _ => PosMode::Discard,
+                };
+                s.index = 0;
+                int(out, p.current_index, 0)
+            } else if is(p.restart) {
+                s.index = 0;
+                empty(int(out, p.current_index, 0), p.current_pos)
+            } else if is(p.delete) {
+                s.clear();
+                int(
+                    empty(int(out, p.current_index, 0), p.current_pos),
+                    p.current_qty,
+                    0,
+                )
+            } else if is(p.id_start) {
+                s.id_start = value;
+                out
+            } else if is(p.id_difference) {
+                s.id_difference = value;
+                out
+            } else if is(p.expected_id) {
+                s.expected_id = value;
+                out
+            } else if is(p.missing_frames) {
+                s.missing_frames = value;
+                out
+            } else if is(p.duplicate_frames) {
+                s.duplicate_frames = value;
+                out
+            } else {
+                return out;
+            };
+            out.settled()
+        })
     }
 
     /// C `NDPosPlugin::writeOctet(NDPos_Filename)` loads the positions inside
@@ -547,52 +568,55 @@ impl NDPluginProcess for PosPluginProcessor {
         use ad_core_rs::plugin::runtime::{WriteOutcome, WriteVerdict};
         let refused =
             || format!("NDPosPlugin:writeOctet: status=3, function={reason}, value={value}");
-        let mut state = self.state.lock();
-        if Some(reason) == state.params.id_name {
-            state.id_name = String::from_utf8_lossy(&verdict.kept()).into_owned();
-        }
-        if Some(reason) != state.params.filename {
-            return match verdict {
-                WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
-                    keep,
-                    message: refused(),
-                },
-                accepted => accepted,
+        self.state.write(reason, 0, |state| {
+            if Some(reason) == state.params.id_name {
+                state.id_name = String::from_utf8_lossy(&verdict.kept()).into_owned();
             }
-            .into();
-        }
-        let set = |out: WriteOutcome<Vec<u8>>, i: Option<usize>, v: i32| match i {
-            Some(i) => out.set_int32(i, 0, v),
-            None => out,
-        };
-        let (valid, qty) = (state.params.file_valid, state.params.current_qty);
-        match state.load_filename(value) {
-            Ok(_) => {
-                let n = state.remaining_positions() as i32;
-                set(
-                    set(WriteVerdict::Accept(raw.to_vec()).into(), valid, 1),
-                    qty,
-                    n,
-                )
-            }
-            Err(_) => set(
-                WriteVerdict::Refuse {
-                    keep: raw.to_vec(),
-                    message: refused(),
+            if Some(reason) != state.params.filename {
+                return match verdict {
+                    WriteVerdict::Refuse { keep, .. } => WriteVerdict::Refuse {
+                        keep,
+                        message: refused(),
+                    },
+                    accepted => accepted,
                 }
-                .into(),
-                valid,
-                0,
-            ),
-        }
-        .settled()
+                .into();
+            }
+            let set = |out: WriteOutcome<Vec<u8>>, i: Option<usize>, v: i32| match i {
+                Some(i) => out.set_int32(i, 0, v),
+                None => out,
+            };
+            let (valid, qty) = (state.params.file_valid, state.params.current_qty);
+            match state.load_filename(value) {
+                Ok(_) => {
+                    let n = state.remaining_positions() as i32;
+                    set(
+                        set(WriteVerdict::Accept(raw.to_vec()).into(), valid, 1),
+                        qty,
+                        n,
+                    )
+                }
+                Err(_) => set(
+                    WriteVerdict::Refuse {
+                        keep: raw.to_vec(),
+                        message: refused(),
+                    }
+                    .into(),
+                    valid,
+                    0,
+                ),
+            }
+            .settled()
+        })
     }
 
     /// C `NDPosPlugin::processCallbacks` (NDPosPlugin.cpp:30-206) in its
     /// order: every set C makes on a path is posted, and the frame goes on
     /// only when it got a position.
     fn process_array(&self, array: &Arc<NDArray>, pool: &NDArrayPool) -> ProcessResult {
-        let mut state = self.state.lock();
+        let attributes = self.attributes.as_ref().filter(|a| !a.is_empty());
+        let mut updates = Vec::with_capacity(8);
+        let mut state = self.state.frame(&mut updates);
         let s = &mut *state;
         if !s.running {
             // C only reaches callParamCallbacks and endProcessCallbacks
@@ -600,7 +624,6 @@ impl NDPluginProcess for PosPluginProcessor {
             return ProcessResult::empty();
         }
         let p = s.params;
-        let mut updates = Vec::new();
         let mut trace = Vec::new();
         let mut out = None;
         if !s.has_position() {
@@ -653,15 +676,9 @@ impl NDPluginProcess for PosPluginProcessor {
             if !skip && s.running {
                 let position = s.current_position().cloned().unwrap_or_default();
                 match pool.alloc_copy(array) {
-                    Ok(mut copy) => {
-                        // C `getAttributes` on the copy (:143), with what
-                        // this frame has set so far, before the positions.
-                        if let Some(attributes) = &self.attributes {
-                            attributes.get_attributes(&mut copy.attributes, &updates);
-                        }
-                        let current_pos = attach_position(&mut copy, &position);
-                        push_str(&mut updates, p.current_pos, current_pos);
-                        out = Some(copy);
+                    Ok(copy) => {
+                        let shown = attributes.map(|a| (a, s.shown()));
+                        out = Some((copy, shown, position, updates.len()));
                     }
                     // :168-179; C dereferences the NULL copy at :143 before
                     // this check, not copied. The frame still takes its
@@ -685,8 +702,21 @@ impl NDPluginProcess for PosPluginProcessor {
         if s.positions.is_empty() {
             s.set_idle(&mut updates);
         }
+        drop(state);
+        let out = out.map(|(mut copy, shown, position, at)| {
+            // C `getAttributes` on the copy (:143), before the positions. It
+            // waits for the port, where a put may be waiting for the state.
+            if let Some((attributes, shown)) = shown {
+                attributes.get_attributes(&mut copy.attributes, &shown);
+            }
+            let current_pos = attach_position(&mut copy, &position);
+            if let Some(param) = p.current_pos {
+                updates.insert(at, ParamUpdate::octet(param, current_pos));
+            }
+            Arc::new(copy)
+        });
         let mut result = ProcessResult::sink(updates);
-        result.output_arrays.extend(out.map(Arc::new));
+        result.output_arrays.extend(out);
         result.trace = trace;
         result
     }

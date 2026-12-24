@@ -13,7 +13,7 @@ use epics_base_rs::types::EpicsValue;
 
 use crate::program::{ProgOptions, StateOptions};
 use crate::pv::pv_time_get_current_double;
-use crate::pvt::{ProgDyn, Program, PvMeta, seq_add_prog, seq_del_prog, seq_find_prog};
+use crate::pvt::{ProgDyn, Program, PvMeta, Told, seq_add_prog, seq_del_prog, seq_find_prog};
 use crate::seq::SeqThreadId;
 use crate::state_set::StateSet;
 use crate::types::{ChId, EfId, NOEVFLAG, PvStat, bit_test};
@@ -259,6 +259,25 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
+    /// `metaPtr(ch, ss)`, the state set's copy in safe mode, else the shared
+    /// buffer's, under the failure told state set `ss` since.
+    pub fn meta(&self, ss: usize, ch: ChId) -> PvMeta {
+        let sscb = &self.ss[ss];
+        let mut meta = if self.table.vars.safe() {
+            sscb.meta[ch.index()].lock().clone()
+        } else {
+            self.chans[ch.index()].var_lock.lock().clone()
+        };
+        if let Some(Told { failure, values }) = &*sscb.told[ch.index()].lock()
+            && *values >= meta.values
+        {
+            meta.status = failure.status;
+            meta.severity = failure.severity;
+            meta.message = failure.message.clone();
+        }
+        meta
+    }
+
     /// `ss_read_buffer`: copy channel `ch`'s shared value and meta into
     /// state set `ss`'s, unless `dirty_only` and it is clean. Takes
     /// `var_lock`.
@@ -315,7 +334,10 @@ impl<V: ProgramVars> Program<V> {
         // Only `seq_ca.c` passes meta, for an assigned channel, where C's
         // `ch->dbch && meta` holds.
         if let Some(meta) = meta {
-            *shared_meta = meta;
+            *shared_meta = PvMeta {
+                values: shared_meta.values + 1,
+                ..meta
+            };
         }
         if dirtify && self.table.vars.safe() {
             for ss in self.ss.iter() {
@@ -378,6 +400,7 @@ mod tests {
             status: PvStat::Hihi,
             severity: PvSevr::Major,
             message: crate::types::CharPtr::default(),
+            ..PvMeta::zeroed()
         }
     }
 

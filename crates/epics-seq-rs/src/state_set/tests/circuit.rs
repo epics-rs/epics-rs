@@ -17,15 +17,16 @@ use fact_budget::FACT_BUDGET;
 use raw_ca::scripted::{self, Hold, Server};
 
 use super::*;
+use crate::pv::PvEvent;
 use crate::pvt::ProgInstance;
-use crate::types::PvType;
+use crate::types::{PvSevr, PvType};
 
 /// A program whose `w` is assigned to `P` and monitored, on a server the test
 /// writes the segments of.
-struct Circuit {
-    server: Arc<Server>,
+pub(super) struct Circuit {
+    pub(super) server: Arc<Server>,
     hold: Hold,
-    prog: Arc<Program<Vars>>,
+    pub(super) prog: Arc<Program<Vars>>,
 }
 
 impl Circuit {
@@ -44,14 +45,14 @@ impl Circuit {
     }
 
     /// Waits until the program was called with all its circuit was sent.
-    async fn called(&self) {
+    pub(super) async fn called(&self) {
         self.hold.during(async || ()).await;
     }
 }
 
 /// Runs `body` with the program, in a process of its own: `None` in the
 /// parent.
-fn with_circuit<R>(body: impl AsyncFnOnce(&Circuit) -> R) -> Option<R> {
+pub(super) fn with_circuit<R>(body: impl AsyncFnOnce(&Circuit) -> R) -> Option<R> {
     with_circuit_env(&[], body)
 }
 
@@ -106,12 +107,15 @@ fn a_plain_gets_value_keeps_its_place_among_the_events() {
 #[test]
 fn a_put_completes_behind_the_events_before_it() {
     with_circuit(async |circuit| {
-        for (event, status) in [(2.0, ECA_NORMAL), (3.0, ECA_PUTFAIL)] {
+        for (event, status, ended) in [
+            (2.0, ECA_NORMAL, PvStat::Ok),
+            (3.0, ECA_PUTFAIL, PvStat::Error),
+        ] {
             let prog = circuit.prog.clone();
             let done = spawn(move || {
                 let s = ss(&prog, 0);
-                let done = s.pv_put(W, CompType::Sync);
-                (done, s.var().w.get()[0])
+                s.pv_put(W, CompType::Sync);
+                (s.pv_status(W), s.var().w.get()[0])
             });
             let deliver = async || {
                 let mut served = circuit.server.written("P").await;
@@ -119,7 +123,7 @@ fn a_put_completes_behind_the_events_before_it() {
                 served.segment([served.event("P", event), put]);
             };
             circuit.hold.during(deliver).await;
-            assert_eq!(done.join().unwrap(), (PvStat::Ok, event));
+            assert_eq!(done.join().unwrap(), (ended, event));
         }
     });
 }
@@ -175,7 +179,9 @@ fn a_disconnect_ends_the_gets_and_puts_behind_what_was_delivered() {
         circuit.called().await;
         assert_eq!(circuit.w(), 3.0);
         assert!(s.pv_get_complete(W));
+        assert_eq!(meta_of(&s, W), OK);
         assert!(s.pv_put_complete(W, 1, false, None));
+        assert_eq!(meta_of(&s, W), err(PvStat::Disconn, Some("disconnected")));
     });
 }
 
@@ -605,5 +611,64 @@ fn an_exit_blocks_put_waits_for_its_circuit() {
         });
         let before = PUTS.waiting();
         assert_eq!(PUTS.last(before, &done, || drop(stall)), PvStat::Ok);
+    });
+}
+
+/// A put on the circuit made after a loss is answered by that one, the loss
+/// told only after it was made.
+#[test]
+fn a_put_on_the_next_circuit_is_not_lost_with_the_one_before() {
+    with_circuit(async |circuit| {
+        let (q, connections) = connected(&circuit.prog.pv_sys, "q");
+        assert_eq!(q.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
+        let (tx, answered) = channel();
+        let put = async || {
+            circuit.server.monitored("q").await.close();
+            drop(circuit.server.reconnected("q").await);
+            let one = EpicsValue::Double(1.0);
+            let answer = move |event: PvEvent<'_>| tx.send(event.severity).unwrap();
+            q.put_callback(PvType::Double, 1, one, answer)
+        };
+        assert_eq!(circuit.hold.during(put).await, PvStat::Ok);
+        for connect in [false, true] {
+            assert_eq!(connections.recv_timeout(FACT_BUDGET), Ok(connect));
+        }
+        {
+            let mut served = circuit.server.written("q").await;
+            let answer = served.written("q", ECA_NORMAL);
+            served.segment([answer]);
+        }
+        assert_eq!(answered.recv_timeout(FACT_BUDGET), Ok(PvSevr::None));
+    });
+}
+
+/// A state set's get and put on the next circuit outlast the loss of the one
+/// before, as `seq_conn_handler` tells of it late.
+#[test]
+fn a_loss_ends_no_request_of_the_next_circuit() {
+    with_circuit(async |circuit| {
+        let s = ss(&circuit.prog, 0);
+        assert_eq!(s.pv_assign(W, "q"), PvStat::Ok);
+        drop(circuit.server.monitored("q").await);
+        let ask = async || {
+            circuit.server.monitored("q").await.close();
+            drop(circuit.server.reconnected("q").await);
+            let [get, put] = [s.pv_get(W, CompType::Async), s.pv_put(W, CompType::Async)];
+            assert_eq!([get, put], [PvStat::Ok; 2]);
+        };
+        circuit.hold.during(ask).await;
+        circuit.called().await;
+        assert!(s.pv_connected(W), "back, as the loss before it was told");
+        assert!(!s.pv_get_complete(W));
+        assert!(!s.pv_put_complete(W, 1, false, None));
+        {
+            let mut served = circuit.server.written("q").await;
+            let answers = [served.read("q", 3.0), served.written("q", ECA_NORMAL)];
+            served.segment(answers);
+        }
+        until("the answers", || s.pv_put_complete(W, 1, false, None));
+        assert_eq!(meta_of(&s, W), OK);
+        assert!(s.pv_get_complete(W));
+        assert_eq!((meta_of(&s, W), circuit.w()), (OK, 3.0));
     });
 }

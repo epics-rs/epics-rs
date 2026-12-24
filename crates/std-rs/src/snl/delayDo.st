@@ -47,6 +47,9 @@ ss delayDoMain
     {
       /* Clear active monitors. Only events that occur after reenabling should result in action */
       efClear(active_mon);
+      /* C defect: cleared on the way from standby only, so a wait cut short by disable ran doSeq
+         after a later standby with no activity in it. */
+      resumeWaiting = 0;
       DEBUG_PRINT(3, "disable -> maybeStandby\n");
       /* Don't put the maybeStandby string to the state PV; the state doesn't last long enough */
       /*PVPUTSTR(seqState, "maybeStandby");*/
@@ -101,7 +104,6 @@ ss delayDoMain
   {
     when ( (efTestAndClear(enable_mon) && !enable) )
     {
-      resumeWaiting = 0;
       DEBUG_PRINT(3, "standby -> disable\n");
       PVPUTSTR(seqState, "disable");
     } state disable

@@ -128,6 +128,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::runtime::background::facility::run_isolated;
+use crate::server::device_support::{DeviceSlot, LentTo};
 use crate::server::record::record_instance::{
     ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, PactWait, ScanAdd, ScanMove,
 };
@@ -1219,8 +1220,8 @@ impl<'a> HeldInstance<'a> {
     ) -> Option<R> {
         let mut instance = self.rec.write();
         let instance = &mut *instance;
-        let dev = instance.device.as_mut()?;
-        Some(f(&mut *instance.record, &mut instance.common, &mut **dev))
+        let dev = instance.device.here_mut()?;
+        Some(f(&mut *instance.record, &mut instance.common, dev))
     }
 
     /// C `recGblGetTimeStamp` from a dset call: the time of the record's TSEL,
@@ -1888,7 +1889,7 @@ impl AsyncDbHandle {
                 let mut instance = held.rec.write();
                 let posts = instance
                     .device
-                    .as_mut()
+                    .here_mut()
                     .map(|dev| dev.take_device_posts())
                     .unwrap_or_default();
                 instance.post_device_values(posts);
@@ -4255,12 +4256,55 @@ impl PvDatabase {
         self.run_process_frame(ProcessTarget::Name(name), visited, true, false, true)
     }
 
+    /// A cycle that comes while the record's device is lent. C's dset would
+    /// run here; ours is on the stack of the call that has it. The request
+    /// fails and leaves nothing behind, PACT least of all: the record is
+    /// whole again once the device is back. What a cycle under way holds is
+    /// that cycle's: a request from inside it touches none of it, and a pass
+    /// that resumes it ends it as C's callback does.
+    #[cold]
+    fn refuse_lent(
+        &self,
+        name: &[u8],
+        to: LentTo,
+        resumed: bool,
+        cycle_end: &mut CycleEndGuard<'_>,
+        guard: &mut DataGuard<'_>,
+        visited: &mut ProcStack,
+    ) -> CaResult<()> {
+        guard.release();
+        crate::server::recgbl::rec_gbl_record_error(
+            &to.refusal().to_string(),
+            &String::from_utf8_lossy(name),
+            match to {
+                LentTo::Init => "dbProcess: device support is in its init",
+                LentTo::Call => "dbProcess: device support is in its own call",
+            },
+        );
+        if cycle_end.in_process.nested() {
+            cycle_end.owes = Owes::Nothing;
+        } else if resumed {
+            let rest = self.run_forward_link_tail(name, guard.rec, visited);
+            let exit = cycle_end.take_in(guard);
+            self.end_process_cycle(name, guard, exit, rest);
+        } else {
+            cycle_end.owes = Owes::Nothing;
+            let instance = guard.hold();
+            instance.common.rpro = 0;
+            instance.common.putf = false;
+            let exit = instance.leave_notify();
+            guard.release();
+            self.apply_pact_exit(name, exit);
+        }
+        Err(CaError::ProcessStatus(to.refusal()))
+    }
+
     /// An output's callback-readback read, in its OUT stage: the device sets
     /// VAL (and states UDF) from the callback; whether the read failed. The
     /// record stamped before it, so a `TIME` that `tsel`'s stamp left to the
     /// device is taken here, with the value it belongs to.
     fn read_callback_value(instance: &mut RecordInstance, tsel: super::TselStamp) -> bool {
-        let Some(mut dev) = instance.device.take() else {
+        let Some(mut dev) = instance.device.lend(LentTo::Call) else {
             return false;
         };
         let failed = match dev.read_common(&mut *instance.record, &mut instance.common) {
@@ -4275,7 +4319,7 @@ impl PvDatabase {
             }
             Err(_) => true,
         };
-        instance.device = Some(dev);
+        instance.device.give_back(dev);
         if tsel.left_time_to_device(&instance.common) {
             Self::take_device_time(instance);
         }
@@ -4287,7 +4331,7 @@ impl PvDatabase {
     /// read in one borrow, so the pair is of one value.
     #[inline(always)]
     fn take_device_time(instance: &mut RecordInstance) {
-        let Some(dev) = &instance.device else {
+        let Some(dev) = instance.device.here() else {
             return;
         };
         let (time, utag) = (dev.last_timestamp(), dev.last_utag());
@@ -4304,7 +4348,7 @@ impl PvDatabase {
     #[cold]
     fn arm_readback_callback(rec: InFrame<'_>) {
         let mut instance = rec.write();
-        let Some(dev) = instance.device.as_mut() else {
+        let Some(dev) = instance.device.here_mut() else {
             return;
         };
         use crate::server::device_support::DeviceUdf;
@@ -4320,7 +4364,7 @@ impl PvDatabase {
     /// [`crate::server::device_support::DeviceSupport::reconcile_readback_callback`].
     #[cold]
     fn reconcile_readback_callback(rec: InFrame<'_>) {
-        if let Some(dev) = rec.write().device.as_mut() {
+        if let Some(dev) = rec.write().device.here_mut() {
             dev.reconcile_readback_callback();
         }
     }
@@ -4480,7 +4524,7 @@ impl PvDatabase {
                         .frame(rec)
                         .read()
                         .device
-                        .as_ref()
+                        .here()
                         .is_some_and(|d| d.output_callback_readback());
                 if table.before_process(self, name, callback)
                     == crate::server::database::breakpoint::Before::Skip
@@ -7525,16 +7569,25 @@ impl PvDatabase {
         // <undefined>` where this port left it `PACT 0`, `STAT NO_ALARM` and
         // stamped.
         //
-        // The gate is `dev_sup_process_refusal`, which is `None` for every
+        // With no device the gate is `dev_sup_process_refusal`, `None` for every
         // record type whose C `process()` has no dset test — `calc`, `sub`,
         // `fanout`, and `calcout`, which refuses only at init.
-        if plan.dset_can_refuse && !PLAIN {
+        if !PLAIN {
             let refusal = {
                 let instance = guard.hold();
-                if instance.common.dtyp.is_soft() || instance.device.is_some() {
-                    None
-                } else {
-                    crate::server::recgbl::dev_sup_process_refusal(instance.record.record_type())
+                match instance.device {
+                    DeviceSlot::Here(_) => None,
+                    DeviceSlot::Lent(to) => {
+                        return self.refuse_lent(name, to, resumed, cycle_end, guard, visited);
+                    }
+                    DeviceSlot::Empty
+                        if !plan.dset_can_refuse || instance.common.dtyp.is_soft() =>
+                    {
+                        None
+                    }
+                    DeviceSlot::Empty => crate::server::recgbl::dev_sup_process_refusal(
+                        instance.record.record_type(),
+                    ),
                 }
             };
             if let Some(message) = refusal {
@@ -8041,10 +8094,10 @@ impl PvDatabase {
                 let callback_readback = device_callback
                     && instance
                         .device
-                        .as_ref()
+                        .here()
                         .is_some_and(|d| d.output_callback_readback());
                 if !is_soft && (!is_output || (device_callback && !callback_readback)) {
-                    if let Some(mut dev) = instance.device.take() {
+                    if let Some(mut dev) = instance.device.lend(LentTo::Call) {
                         // Push framework-owned common state (PHAS/TSE/TSEL/
                         // UDF) so device support's read() can see it — C
                         // device support reads `dbCommon` directly
@@ -8089,7 +8142,7 @@ impl PvDatabase {
                             let sim_read = match begun {
                                 Ok(crate::server::device_support::ReadStart::Reentered) => {
                                     instance.enter_pact();
-                                    instance.device = Some(dev);
+                                    instance.device.give_back(dev);
                                     guard.release();
                                     if rec.callbacks_owed() {
                                         guard.run_owed_callbacks();
@@ -8098,7 +8151,7 @@ impl PvDatabase {
                                     None
                                 }
                                 Ok(crate::server::device_support::ReadStart::ReadValue) => {
-                                    instance.device = Some(dev);
+                                    instance.device.give_back(dev);
                                     guard.release();
                                     if rec.callbacks_owed() {
                                         guard.run_owed_callbacks();
@@ -8110,7 +8163,7 @@ impl PvDatabase {
                             instance = guard.hold();
                             dev = instance
                                 .device
-                                .take()
+                                .lend(LentTo::Call)
                                 .expect("the nested pass puts the device back");
                             let pact = instance.holds_pact();
                             begun = if facts.device_held {
@@ -8137,7 +8190,7 @@ impl PvDatabase {
                         }
                         if let Ok(crate::server::device_support::ReadStart::Pending) = begun {
                             cycle_end.hold_pact(instance);
-                            instance.device = Some(dev);
+                            instance.device.give_back(dev);
                             if rec.callbacks_owed() {
                                 guard.run_owed_callbacks();
                                 instance = guard.hold();
@@ -8200,7 +8253,7 @@ impl PvDatabase {
                         if !read_outcome.actions.is_empty() {
                             device_actions = Some(read_outcome.actions);
                         }
-                        instance.device = Some(dev);
+                        instance.device.give_back(dev);
                         if rec.callbacks_owed() {
                             guard.run_owed_callbacks();
                             instance = guard.hold();
@@ -9123,7 +9176,7 @@ impl PvDatabase {
                         } else if device_callback
                             && instance
                                 .device
-                                .as_ref()
+                                .here()
                                 .is_some_and(|d| d.output_callback_readback())
                         {
                             // Driver-callback (`asyn:READBACK`) cycle on a hardware output
@@ -9148,7 +9201,7 @@ impl PvDatabase {
                             apply_device_alarm(instance, false);
                             None
                         } else {
-                            if let Some(mut dev) = instance.device.take() {
+                            if let Some(mut dev) = instance.device.lend(LentTo::Call) {
                                 // C device support reads `dbCommon` on a write
                                 // too (StreamEpics.cc `Stream::process`).
                                 dev.set_process_context(&instance.common.process_context());
@@ -9180,7 +9233,7 @@ impl PvDatabase {
                                         // on a callback band when the write lands, and
                                         // `complete_async_write` ends the cycle there.
                                         instance.enter_pact_for_output();
-                                        instance.device = Some(dev);
+                                        instance.device.give_back(dev);
                                         if rec.callbacks_owed() {
                                             guard.run_owed_callbacks();
                                         }
@@ -9212,7 +9265,7 @@ impl PvDatabase {
                                 if write_failed {
                                     cycle_status.io(Err(DbStatus::FAILED));
                                 }
-                                instance.device = Some(dev);
+                                instance.device.give_back(dev);
                                 if rec.callbacks_owed() {
                                     guard.run_owed_callbacks();
                                     instance = guard.hold();
@@ -10740,8 +10793,9 @@ impl PvDatabase {
                     answers.push(rec.write().db_put_fields_done_and_drain());
                 }
                 ProcessAction::DeviceCommand { command, ref args } => {
+                    let _loan = LoanEnd::new(rec.unframed(), LentTo::Call);
                     let mut instance = rec.write();
-                    if let Some(mut dev) = instance.device.take() {
+                    if let Some(mut dev) = instance.device.lend(LentTo::Call) {
                         // `handle_command` runs after the process snapshot
                         // was already built/notified, so any record field
                         // it mutated needs an explicit monitor post. The
@@ -10751,7 +10805,7 @@ impl PvDatabase {
                         let changed = dev
                             .handle_command(&mut *instance.record, command, args)
                             .unwrap_or_default();
-                        instance.device = Some(dev);
+                        instance.device.give_back(dev);
                         for field in changed {
                             instance.notify_field(field, crate::server::recgbl::EventMask::VALUE);
                         }
@@ -11119,7 +11173,7 @@ impl PvDatabase {
                 let device_writes = !skip_out && matches!(sim_switch, SimSwitch::No);
                 if device_writes {
                     let inst = &mut *instance;
-                    if let Some(dev) = inst.device.as_mut() {
+                    if let Some(dev) = inst.device.here_mut() {
                         dev.async_write_completed_common(&mut *inst.record, &mut inst.common);
                     }
                     apply_device_alarm(&mut instance, is_soft);
@@ -12140,14 +12194,15 @@ impl PvDatabase {
     /// record is lent for the call, as the cycle lends it to `read_begin`.
     /// Whether the dset accepted.
     pub(crate) fn lend_scan_add(&self, rec: InFrame<'_>, visited: &mut ProcStack) -> bool {
-        let Some(mut dev) = rec.write().device.take() else {
+        let _loan = LoanEnd::new(rec.unframed(), LentTo::Call);
+        let Some(mut dev) = rec.write().device.lend(LentTo::Call) else {
             return false;
         };
         let added = dev.get_ioint_info_add_held(&HeldInstance::new(self, rec, visited));
         let mut instance = rec.write();
         let posts = dev.take_device_posts();
         instance.post_device_values(posts);
-        instance.device = Some(dev);
+        instance.device.give_back(dev);
         super::field_io::emit_cycle_posts(&mut instance);
         added
     }
@@ -13410,7 +13465,7 @@ fn apply_device_alarm(instance: &mut RecordInstance, is_soft: bool) {
 /// [`apply_device_alarm`] for a device that is not soft, out of line so a
 /// soft record pays a branch and not this frame.
 fn apply_hard_device_alarm(instance: &mut RecordInstance) {
-    let Some(alarm) = instance.device.as_ref().and_then(|d| d.last_alarm()) else {
+    let Some(alarm) = instance.device.here().and_then(|d| d.last_alarm()) else {
         return;
     };
     crate::server::recgbl::rec_gbl_set_sevr_msg(
@@ -13427,7 +13482,7 @@ fn apply_hard_device_alarm(instance: &mut RecordInstance) {
 fn apply_refused_read_alarm(instance: &mut RecordInstance) {
     use crate::server::recgbl::alarm_status::{NO_ALARM, READ_ALARM};
     use crate::server::record::AlarmSeverity;
-    let alarm = instance.device.as_ref().and_then(|d| d.last_alarm());
+    let alarm = instance.device.here().and_then(|d| d.last_alarm());
     let (stat, sevr, msg) = alarm.map_or((NO_ALARM, 0, ""), |a| (a.stat, a.sevr, a.msg));
     let stat = if stat == NO_ALARM { READ_ALARM } else { stat };
     let sevr = match AlarmSeverity::from_u16(sevr) {
@@ -13684,6 +13739,16 @@ impl<'a> CycleEndGuard<'a> {
 }
 
 impl CycleEndGuard<'_> {
+    /// A call this cycle lent the device to unwound. A cycle inside another
+    /// leaves that to the other, whose loan it may be.
+    #[cold]
+    #[inline(never)]
+    fn end_loan(&self) {
+        if !self.in_process.nested() {
+            LoanEnd::new(self.rec.unframed(), LentTo::Call).unwound();
+        }
+    }
+
     /// The unwind of a cycle that left with its token still armed — every
     /// normal exit disarms it first.
     #[cold]
@@ -13696,9 +13761,42 @@ impl CycleEndGuard<'_> {
     }
 }
 
+/// Ends what a [`DeviceSlot`] lent to a call that unwinds, with every borrow
+/// of the record down: the slot would answer for a device that is freed.
+pub(super) struct LoanEnd<'a> {
+    rec: &'a RecordCell,
+    to: LentTo,
+}
+
+impl<'a> LoanEnd<'a> {
+    pub(super) fn new(rec: &'a RecordCell, to: LentTo) -> Self {
+        Self { rec, to }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwound(&self) {
+        if let Some(mut instance) = self.rec.try_write() {
+            instance.device.lose(self.to);
+        }
+    }
+}
+
+impl Drop for LoanEnd<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.unwound();
+        }
+    }
+}
+
 impl Drop for CycleEndGuard<'_> {
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.end_loan();
+        }
         if !matches!(self.owes, Owes::Nothing) {
             self.end_armed();
         }

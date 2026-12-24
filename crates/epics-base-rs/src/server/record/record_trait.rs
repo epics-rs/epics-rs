@@ -618,7 +618,9 @@ pub struct FieldDesc {
     /// `mbbo.VAL` from `SDEF` — so the `.dbd` declaration is a placeholder
     /// carrying only the selector's default. [`Self::dbf_type`] is therefore
     /// NOT what such a field is served as; the record's stored variant is this
-    /// port's `cvt_dbaddr` answer, and it wins.
+    /// port's `cvt_dbaddr` answer, and it wins. The variant follows a load of
+    /// the selector at once: the lock sets, built ahead of `init_record`, ask
+    /// it whether a `$` link is a database link.
     ///
     /// A `special(SPC_DBADDR)` field whose type is nevertheless FIXED
     /// (`compress.VAL` is always a double array, `histogram.VAL` always

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::{DeviceDoneSource, PvDatabase};
-use epics_base_rs::server::device_support::{DeviceSupport, WriteStart};
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport, WriteStart};
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::record::{AlarmSeverity, Record};
 use epics_base_rs::server::records::ao::AoRecord;
@@ -48,7 +48,7 @@ async fn a_write_completed_in_write_begin_is_not_written_again() {
         let mut inst = rec.write();
         inst.common.dtyp = "CompletesInBegin".into();
         inst.common.udf = 0;
-        inst.device = Some(Box::new(CompletesInBegin {
+        inst.device = DeviceSlot::Here(Box::new(CompletesInBegin {
             writes: writes.clone(),
         }));
     }

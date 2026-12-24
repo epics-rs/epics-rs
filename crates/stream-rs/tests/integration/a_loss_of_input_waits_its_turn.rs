@@ -368,6 +368,54 @@ fn in_an_init() {
     });
 }
 
+/// What is lost is no reply to the run behind the `@init`, which reads the
+/// late one to the `@init`.
+#[test]
+fn in_an_init_before_a_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    an_init_before_a_run("B", "", "10 20");
+}
+
+/// The run takes no input yet where the lost line ends: neither what comes of
+/// the late reply nor its own is skipped with that.
+#[test]
+fn in_an_init_before_a_run_that_does_not_listen_yet() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    an_init_before_a_run("QHELLO|", "out \"X\";", "10 10");
+}
+
+fn an_init_before_a_run(asks: &str, first: &str, cycles: &str) {
+    let protocol = format!(
+        "ReplyTimeout = 100000; ReadTimeout = 100000;
+        p {{ @init {{ out \"{asks}\"; in \"HELLO\"; }}
+            {first} out \"P7\"; in \"%{{4|7|HELLO}}\"; event(4); }}"
+    );
+    with_ioc(&protocol, async |ioc| {
+        waits_in(ioc, "AcceptEvent");
+        // it still hears a piece that no read of its own has asked for
+        ioc.db_put("REC", "SCAN", "Passive");
+        go_on(ioc);
+        shows(ioc, "10");
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        ioc.driver(|port| {
+            port.submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
+                .unwrap();
+        });
+        ioc.in_a_read();
+        ioc.put("REC", "PROC", "1");
+        held(ioc, |port| too_much(port, "HELL", "4\n"));
+        waits_in(ioc, "LockPending");
+        go.send(()).unwrap();
+        go_on(ioc);
+        shows(ioc, cycles);
+    });
+}
+
 /// The line that comes by a new connection is whole.
 #[test]
 fn before_a_reconnect() {

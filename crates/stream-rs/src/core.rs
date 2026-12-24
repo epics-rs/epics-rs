@@ -597,15 +597,16 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     }
 
     /// `last` of the input lost: its end tells whether what comes next begins
-    /// a line.
+    /// a line; one step with the skip, or a run that starts then would take it.
     pub(crate) fn gap_end(&self, mut last: bus::DriverCallback) -> bus::DriverCallback {
         let me = self.me.clone();
         let size = last.size;
-        let mut skips = false;
+        let mut begins = true;
         bus::DriverCallback::new(bus::DriverCallbackKind::GapEnd, move || {
-            if !skips {
-                skips = me.upgrade().is_some_and(|me| me.lock().skip_cut_line());
-                return skips;
+            if std::mem::take(&mut begins)
+                && !me.upgrade().is_some_and(|me| me.lock().skip_cut_line())
+            {
+                return false;
             }
             last.run()
         })
@@ -2445,7 +2446,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// Whether what comes next is skipped up to the end of its line.
     fn skip_cut_line(&self) -> bool {
-        let skips = self.has(ACCEPT_INPUT) && self.in_terminator.borrow().is_set();
+        let skips = (self.has(ACCEPT_INPUT) || self.cut_line.borrow().is_some())
+            && self.in_terminator.borrow().is_set();
         if skips {
             self.cut_line.replace(Some(StreamBuffer::new()));
         }

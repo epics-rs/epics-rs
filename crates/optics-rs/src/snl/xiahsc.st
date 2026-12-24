@@ -198,6 +198,7 @@ double b_at;          double r_at;
 double width_at;      double height_at;
 double h0_at;         double v0_at;
 double first;
+double voided;
 double center;        double gap;
 int    refused;       int    echo;
 int    init_delay;
@@ -442,10 +443,17 @@ int    v_valid;
     ENTER (AXIS, TARGET_READ, LOW, HIGH, CENTER, GAP);			\
 }
 
-/* killed or calibrated: what was read, asked or sent before is void */
+/*
+ * Killed or calibrated at the time "voided": what was read or sent, and what
+ * was asked until then, is void. A later put waits for the next position.
+ */
+#define VOID(VAR) {							\
+  TAKE (VAR);								\
+  if (VAR##_at <= voided) VAR##_at = 0;					\
+}
 #define VOID_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_LOST) {					\
-    DROP_ALL (LOW, HIGH, CENTER, GAP);					\
+    VOID (LOW); VOID (HIGH); VOID (CENTER); VOID (GAP);			\
     ENTER (AXIS, TARGET_STALE, LOW, HIGH, CENTER, GAP);			\
   }									\
 }
@@ -790,7 +798,12 @@ ss xiahsc {
        * user can stop the motors
        */
       count = 0;
-      while (pvGetQ (stop)) if (stop) ++count;
+      while (pvGetQ (stop)) {
+        if (stop) {
+          ++count;
+          voided = putTime (pvTimeStamp (stop));
+        }
+      }
       if (count) {
         /* back at once: only a change of stop is seen, and each counts */
         PVPUT (stop, STOP_IDLE);
@@ -803,6 +816,22 @@ ss xiahsc {
         epicsThreadSleep(.1); /* wait for it to happen */
         PVPUT(locate, 1);  /* update the positions from the controller */
       }
+    } state idle
+
+    when ( calibrate ) {
+      /*
+       * user requested a device calibration
+       * ASSUME the user has closed the slits down
+       * all the way.
+       */
+      /* what was asked before is in the old coordinates */
+      voided = putTime (pvTimeStamp (calibrate));
+      VOID_ORDERS (h, l, r, h0, width);
+      VOID_ORDERS (v, b, t, v0, height);
+      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
+      epicsThreadSleep(.1);  /* wait for it to happen */
+      PVPUT (calibrate, CALIBRATE_DONE);	/* OK, we're done here */
+      PVPUT(locate, 1);  /* update the positions from the controller */
     } state idle
 
     /*
@@ -862,21 +891,6 @@ ss xiahsc {
       pvPut (port);
       PVPUT (locate, 0);
     } state get_readback_positions
-
-    when ( calibrate ) {
-      /*
-       * user requested a device calibration
-       * ASSUME the user has closed the slits down
-       * all the way.
-       */
-      /* what was asked before is in the old coordinates */
-      VOID_ORDERS (h, l, r, h0, width);
-      VOID_ORDERS (v, b, t, v0, height);
-      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
-      epicsThreadSleep(.1);  /* wait for it to happen */
-      PVPUT (calibrate, CALIBRATE_DONE);	/* OK, we're done here */
-      PVPUT(locate, 1);  /* update the positions from the controller */
-    } state idle
 
     when ((hBusy || vBusy || h_state == TARGET_STALE || v_state == TARGET_STALE)
     &&    delay (MOVING_POLL_INTERVAL)) { 

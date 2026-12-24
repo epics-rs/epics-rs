@@ -393,6 +393,7 @@ double  center;
 double  gap;
 double  held;
 double  first;
+double  voided;
 /*
 long    l_raw;
 long    r_raw;
@@ -692,7 +693,7 @@ string  hsc_response;
 ** another target. */
 #define TAKE_ALL(LOW,HIGH,CENTER,GAP)                                         \
 {                                                                             \
-    while (PUT_SEEN(LOW,HIGH,CENTER,GAP) && !STOP_SEEN)                      \
+    while (PUT_SEEN(LOW,HIGH,CENTER,GAP) && !STOP_SEEN)                       \
     {                                                                         \
         TAKE(LOW);                                                            \
         TAKE(HIGH);                                                           \
@@ -794,12 +795,21 @@ string  hsc_response;
     REPORT_COMM_ERROR("communications error");          \
     ENTER(AXIS,TARGET_LOST,LOW,HIGH,CENTER,GAP);        \
 }
-/* killed or calibrated: what was read, asked or sent before is void */
+/* Killed or calibrated at the time "voided": what was read or sent, and what
+** was asked until then, is void. A later put waits for the next position. */
+#define VOID(VAR)                                   \
+{                                                   \
+    TAKE(VAR);                                      \
+    if (VAR##_at <= voided) VAR##_at = 0;           \
+}
 #define VOID_ORDERS(AXIS,LOW,HIGH,CENTER,GAP)       \
 {                                                   \
     if (AXIS##_state != TARGET_LOST)                \
     {                                               \
-        DROP_ALL(LOW,HIGH,CENTER,GAP);              \
+        VOID(LOW);                                  \
+        VOID(HIGH);                                 \
+        VOID(CENTER);                               \
+        VOID(GAP);                                  \
         ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);\
     }                                               \
 }
@@ -837,7 +847,7 @@ string  hsc_response;
     pos_bg = HIGH##_set;                                                    \
     center = CENTER##_set;                                                  \
     gap = GAP##_set;                                                        \
-    if (!STOP_SEEN)                                                        \
+    if (!STOP_SEEN)                                                         \
     {                                                                       \
         while (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)            \
         {                                                                   \
@@ -879,7 +889,7 @@ string  hsc_response;
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
 #define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)   \
 {                                                       \
-    if (!STOP_SEEN)                                    \
+    if (!STOP_SEEN)                                     \
     {                                                   \
         pos_a = DIAL_TO_RAW(pos_ag, ORIGIN);            \
         pos_b = DIAL_TO_RAW(pos_bg, ORIGIN);            \
@@ -1167,7 +1177,12 @@ ss xiahsc {
      */
     when (STOP_SEEN) { 
       count = 0;
-      while (pvGetQ(stop)) if (stop) ++count;
+      while (pvGetQ(stop)) {
+        if (stop) {
+          ++count;
+          voided = putTime(pvTimeStamp(stop));
+        }
+      }
       if (count) {
         /* back at once: only a change of stop is seen, and each counts */
         PVPUT(stop, STOP_IDLE);
@@ -1179,6 +1194,23 @@ ss xiahsc {
         ainp_fifo_read = ainp_fifo_write = 0;	/* positions before the stop */
         PVPUT(locate, 1);
       }
+    } state idle
+
+    when (calibrate) {
+      /*
+       * user requested a device calibration
+       * ASSUME the user has closed the slits down
+       * all the way.
+       */
+      /* what was asked before is in the old coordinates */
+      voided = putTime(pvTimeStamp(calibrate));
+      VOID_ORDERS(h, l, r, h0, width);
+      VOID_ORDERS(v, b, t, v0, height);
+      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
+      epicsThreadSleep(.1);		/* wait for record to process */
+      ainp_fifo_read = ainp_fifo_write = 0;
+      PVPUT(calibrate, CALIBRATE_DONE);	/* OK, we're done here */
+      PVPUT(locate, 1);	/* update with new controller positions */
     } state idle
 
     /*
@@ -1273,23 +1305,6 @@ ss xiahsc {
       }
       DEBUG_PRINT(10,"locate: s_sevr = TRUE");
     } state idle
-
-    when (calibrate) {
-      /*
-       * user requested a device calibration
-       * ASSUME the user has closed the slits down
-       * all the way.
-       */
-      /* what was asked before is in the old coordinates */
-      VOID_ORDERS(h, l, r, h0, width);
-      VOID_ORDERS(v, b, t, v0, height);
-      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
-      epicsThreadSleep(.1);		/* wait for record to process */
-      ainp_fifo_read = ainp_fifo_write = 0;
-      PVPUT(calibrate, CALIBRATE_DONE);	/* OK, we're done here */
-      PVPUT(locate, 1);	/* update with new controller positions */
-    } state idle
-
 
     /*
      * process the input data

@@ -1007,6 +1007,31 @@ async fn a_stop_released_at_once_is_taken() {
     assert!(eventually(killed).await);
 }
 
+/// What a client asks after a stop or a calibration is sent after it, however
+/// soon it comes. What was asked before is not.
+#[epics_base_rs::epics_test]
+async fn a_put_right_after_a_stop_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (stop, l) in [("stop", 1.0), ("calib", 0.0)] {
+        for (n, gap) in [0, 1, 5, 25, 100, 250].into_iter().enumerate() {
+            let r = [2.5, 2.0][n % 2];
+            let from = rig.hsc.seen().len();
+            in_a_pass(&rig).await;
+            put_hsc(&rig, "l", "1.5").await;
+            put_hsc(&rig, stop, "1").await;
+            ms(gap).await;
+            put_hsc(&rig, "r", &r.to_string()).await;
+            epics_base_rs::stderr_println!("{stop} {gap} ms");
+            h_axis(&rig, l, r).await;
+            let (a, b) = (800.0 + 400.0 * l, 800.0 + 400.0 * r);
+            assert!(orders(&rig, from).contains(&format!("!H-1 M {a} {b}")));
+        }
+    }
+}
+
 /// The start of a move is a target like any other while the move runs.
 #[epics_base_rs::epics_test]
 async fn a_put_back_to_the_start_turns_a_move_back() {

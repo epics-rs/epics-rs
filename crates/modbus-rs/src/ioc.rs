@@ -911,6 +911,18 @@ impl ModbusPortDriver {
         })
     }
 
+    /// The type a record's own read or write converts by: on a coil function
+    /// one word a coil, whatever the client's type (drvModbusAsyn.cpp:684-688,
+    /// :754-759). The poller's callbacks convert by the client's (:1735).
+    fn accessor_type(&self, user: &AsynUser) -> Option<ModbusDataType> {
+        let data_type = self.datatype_of(user.reason, user.drv_user.as_ref())?;
+        Some(if self.engine.config().function.is_bit() {
+            ModbusDataType::UInt16
+        } else {
+            data_type
+        })
+    }
+
     /// C's `"%s::%s port %s <what>"` accessor refusal at `ASYN_TRACE_ERROR`,
     /// and the `asynError` it returns.
     fn refuse(&self, accessor: Accessor, what: std::fmt::Arguments<'_>) -> AsynError {
@@ -955,13 +967,12 @@ impl ModbusPortDriver {
         accessor: Accessor,
         user: &AsynUser,
     ) -> AsynResult<ModbusDataType> {
-        self.datatype_of(user.reason, user.drv_user.as_ref())
-            .ok_or_else(|| {
-                self.refuse(
-                    accessor,
-                    format_args!("invalid pasynUser->reason {}", user.reason),
-                )
-            })
+        self.accessor_type(user).ok_or_else(|| {
+            self.refuse(
+                accessor,
+                format_args!("invalid pasynUser->reason {}", user.reason),
+            )
+        })
     }
 
     /// Modbus address for `offset`, relative to the configured start address.
@@ -1771,7 +1782,7 @@ impl PortDriver for ModbusPortDriver {
         // `P_Data` reason runs the Modbus decode path; every other reason
         // (statistics/control params) delegates to `asynPortDriver::readInt32`,
         // whose `getAddress` reads list 0 at any asyn address.
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.read_int32_param(user);
         };
         self.accessor_offset(Accessor::ReadInt32, user.addr)?;
@@ -1786,7 +1797,7 @@ impl PortDriver for ModbusPortDriver {
 
     fn read_int64(&mut self, user: &AsynUser) -> AsynResult<i64> {
         // Non-data reason → cached parameter value (see `read_int32`).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.read_int64_param(user);
         };
         self.accessor_offset(Accessor::ReadInt64, user.addr)?;
@@ -1798,7 +1809,7 @@ impl PortDriver for ModbusPortDriver {
 
     fn read_float64(&mut self, user: &AsynUser) -> AsynResult<f64> {
         // Non-data reason → cached parameter value (see `read_int32`).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.read_float64_param(user);
         };
         self.accessor_offset(Accessor::ReadFloat64, user.addr)?;
@@ -1811,10 +1822,7 @@ impl PortDriver for ModbusPortDriver {
     fn read_uint32_digital(&mut self, user: &AsynUser, mask: u32) -> AsynResult<u32> {
         // Non-data reason (e.g. ENABLE_HISTOGRAM) → cached parameter value;
         // see `read_int32` for the C parity reference.
-        if self
-            .datatype_of(user.reason, user.drv_user.as_ref())
-            .is_none()
-        {
+        if self.accessor_type(user).is_none() {
             return self.base.read_uint32_digital_param(user, mask);
         }
         self.accessor_offset(Accessor::ReadUInt32Digital, user.addr)?;
@@ -2008,7 +2016,7 @@ impl PortDriver for ModbusPortDriver {
         }
         // Any other non-data reason is C's `asynPortDriver::writeInt32`
         // (drvModbusAsyn.cpp:805), whose callbacks also post the statistics.
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.write_int32_param(user, value);
         };
         self.accessor_offset(Accessor::WriteInt32, user.addr)?;
@@ -2020,7 +2028,7 @@ impl PortDriver for ModbusPortDriver {
     fn write_int64(&mut self, user: &mut AsynUser, value: i64) -> AsynResult<()> {
         // C `writeInt64` hands a non-data reason to `asynPortDriver::writeInt64`
         // (drvModbusAsyn.cpp:951).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return self.base.write_int64_param(user, value);
         };
         self.accessor_offset(Accessor::WriteInt64, user.addr)?;
@@ -2048,7 +2056,7 @@ impl PortDriver for ModbusPortDriver {
         }
         // C `writeFloat64` ignores any other non-data reason and returns
         // asynSuccess (drvModbusAsyn.cpp:1094-1101).
-        let Some(dt) = self.datatype_of(user.reason, user.drv_user.as_ref()) else {
+        let Some(dt) = self.accessor_type(user) else {
             return Ok(());
         };
         self.accessor_offset(Accessor::WriteFloat64, user.addr)?;
@@ -2078,10 +2086,7 @@ impl PortDriver for ModbusPortDriver {
         }
         // Any other non-data reason is C's `asynPortDriver::writeUInt32Digital`
         // (drvModbusAsyn.cpp:643).
-        if self
-            .datatype_of(user.reason, user.drv_user.as_ref())
-            .is_none()
-        {
+        if self.accessor_type(user).is_none() {
             return self.base.write_uint32_digital_param(user, value, mask);
         }
         self.accessor_offset(Accessor::WriteUInt32Digital, user.addr)?;
@@ -6250,6 +6255,148 @@ mod tests {
             &frames[0][6..12],
             &[0x01, 0x05, 0x00, 0x05, 0xFF, 0x00],
             "single FC05 coil write set ON"
+        );
+    }
+
+    const WIDE_AND_NOT: [ModbusDataType; 7] = [
+        ModbusDataType::UInt16,
+        ModbusDataType::Int32Be,
+        ModbusDataType::Int32Le,
+        ModbusDataType::Float32Be,
+        ModbusDataType::Float32Le,
+        ModbusDataType::Float64Be,
+        ModbusDataType::StringHigh,
+    ];
+
+    /// A port of eight coils of `function` whose first reply sets 1 and 7.
+    fn coil_port(
+        function: ModbusFunctionCode,
+        data_type: ModbusDataType,
+        echoes: &[&[u8]],
+    ) -> (ModbusPortDriver, WriteLog) {
+        let mut replies = vec![Ok(tcp_response(1, &[0x01, 0x01, 0x01, 0b1000_0010]))];
+        replies.extend(
+            (2..)
+                .zip(echoes)
+                .map(|(txid, pdu)| Ok(tcp_response(txid, pdu))),
+        );
+        let transport = ReplayTransport::new(replies);
+        let written = transport.written_handle();
+        let config = ModbusConfig {
+            function,
+            data_type,
+            ..test_config(0, 8)
+        };
+        let name = format!("MB_COIL_{function:?}_{data_type:?}_{}", echoes.len());
+        let mut driver = test_driver(&name, config, LinkType::Tcp, Box::new(transport)).unwrap();
+        if function.is_read() {
+            driver.poll_cycle().unwrap();
+        }
+        written.lock().unwrap().clear();
+        (driver, written)
+    }
+
+    /// Up to the port's last coil: one of a wider type would need the coils
+    /// after it.
+    #[test]
+    fn a_coil_reads_as_one_word_whatever_the_type() {
+        for function in [
+            ModbusFunctionCode::ReadCoils,
+            ModbusFunctionCode::WriteSingleCoil,
+            ModbusFunctionCode::WriteMultipleCoils,
+        ] {
+            for dt in WIDE_AND_NOT {
+                let (mut driver, _) = coil_port(function, dt, &[]);
+                for (addr, coil) in [(0, 0), (1, 1), (6, 0), (7, 1)] {
+                    let user = AsynUser::new(driver.data_reason).with_addr(addr);
+                    let what = format!("{function:?} {dt:?} coil {addr}");
+                    assert_eq!(driver.read_int32(&user).unwrap(), coil, "{what}");
+                    assert_eq!(driver.read_int64(&user).unwrap(), i64::from(coil), "{what}");
+                    assert_eq!(
+                        driver.read_float64(&user).unwrap(),
+                        f64::from(coil),
+                        "{what}"
+                    );
+                }
+                let user = AsynUser::new(driver.data_reason).with_addr(1);
+                let (mut ints, mut floats) = ([9; 8], [9.0; 8]);
+                let n = driver.read_int32_array(&user, &mut ints).unwrap();
+                assert_eq!(ints[..n], [1, 0, 0, 0, 0, 0, 1], "{function:?} {dt:?}");
+                let n = driver.read_float64_array(&user, &mut floats).unwrap();
+                assert_eq!(
+                    floats[..n],
+                    ints[..7].iter().map(|&v| v.into()).collect::<Vec<f64>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_coil_is_written_from_one_word_whatever_the_type() {
+        let on = [0x01, 0x05, 0x00, 0x07, 0xFF, 0x00];
+        let off = [0x01, 0x05, 0x00, 0x07, 0x00, 0x00];
+        let three = [0x01, 0x0F, 0x00, 0x05, 0x00, 0x03];
+        for dt in WIDE_AND_NOT {
+            let (mut driver, written) = coil_port(
+                ModbusFunctionCode::WriteSingleCoil,
+                dt,
+                &[&on, &off, &on, &off, &on, &off],
+            );
+            let mut user = AsynUser::new(driver.data_reason).with_addr(7);
+            driver.write_int32(&mut user, 1).unwrap();
+            driver.write_int32(&mut user, 0).unwrap();
+            driver.write_int64(&mut user, 1).unwrap();
+            driver.write_int64(&mut user, 0).unwrap();
+            driver.write_float64(&mut user, 1.0).unwrap();
+            driver.write_float64(&mut user, 0.0).unwrap();
+            let sent: Vec<_> = written
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|f| f[6..].to_vec())
+                .collect();
+            assert_eq!(sent, [on, off, on, off, on, off], "{dt:?}");
+
+            // Five values for the three coils that are left from coil 5 on.
+            let (mut driver, written) = coil_port(
+                ModbusFunctionCode::WriteMultipleCoils,
+                dt,
+                &[&three, &three],
+            );
+            let user = AsynUser::new(driver.data_reason).with_addr(5);
+            driver.write_int32_array(&user, &[1, 0, 1, 1, 1]).unwrap();
+            driver
+                .write_float64_array(&user, &[1.0, 0.0, 1.0, 1.0, 1.0])
+                .unwrap();
+            for frame in written.lock().unwrap().iter() {
+                assert_eq!(frame[6..], [&three[..], &[0x01, 0b101]].concat(), "{dt:?}");
+            }
+            assert_eq!(written.lock().unwrap().len(), 2);
+        }
+    }
+
+    /// C's poller converts a coil by the client's own type.
+    #[test]
+    fn a_callback_converts_a_coil_by_its_client_s_type() {
+        let (mut driver, _) =
+            coil_port(ModbusFunctionCode::ReadCoils, ModbusDataType::Int32Be, &[]);
+        let mut log = FireLog::default();
+        let _client = log.client(
+            &driver.base.interrupts,
+            asyn_rs::interrupt::InterruptFilter {
+                reason: Some(driver.data_reason),
+                addr: Some(0),
+                user_addr: Some(1),
+                iface: Some(InterfaceType::Int32),
+                ..Default::default()
+            },
+        );
+        driver.run_poll_cycle();
+        let fired = log.try_recv().unwrap();
+        assert!(
+            matches!(fired.value, ParamValue::Int32(0x1_0000)),
+            "{:?}",
+            fired.value
         );
     }
 

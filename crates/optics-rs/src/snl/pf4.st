@@ -47,7 +47,7 @@ PV(int,displayBit1,"{P}{H}displayBit1{B}",NoMon);		/* filter display bit0 */
 PV(int,displayBit2,"{P}{H}displayBit2{B}",NoMon);		/* filter display bit1 */
 PV(int,displayBit3,"{P}{H}displayBit3{B}",NoMon);		/* filter display bit2 */
 PV(int,displayBit4,"{P}{H}displayBit4{B}",NoMon);		/* filter display bit3 */
-PV(double,displayEnergy,"{P}{H}displayEnergy",NoMon);	/* monochromator energy */
+PV(double,displayEnergy,"{P}{H}displayEnergy",Monitor);	/* monochromator energy */
 
 
 /*****************************************************************************
@@ -134,6 +134,16 @@ short pos;
 #define LEGAL_POS(p) ((p) >= 0 && (p) < 16)
 double energytimeout;
 
+/* C defect fixed: C clears localenergy_mon a moment after its own put to
+** E:local, and an echo that comes later was taken for an operator's change,
+** which switches useMono off. The two banks' programs also share E:local, so
+** a put of the other one comes at any time. Both put the monochromator energy
+** to displayEnergy first: an E:local equal to it, NaN included, is not an
+** operator's. */
+#define FOLLOW_MONO {PVPUT(displayEnergy,monoenergy); PVPUT(localenergy,displayEnergy);}
+#define LOCAL_IS_MONO (localenergy == displayEnergy || \
+	(localenergy != localenergy && displayEnergy != displayEnergy))
+
 %{
 static double TiAbsorptionLength(double);
 static double GlassAbsorptionLength(double);
@@ -164,7 +174,7 @@ ss pf4
             pvGet(b4,SYNC); PVPUT(displayBit4, b4);
             pvGet(filpos,SYNC);
             pvGet(bankctl,SYNC);
-            pvGet(monoenergy,SYNC); PVPUT(displayEnergy, monoenergy);
+            pvGet(monoenergy,SYNC);
             pvGet(debug_flag,SYNC);
 
             pvGet(f1,SYNC);
@@ -177,7 +187,7 @@ ss pf4
             pvGet(z3,SYNC);
             pvGet(z4,SYNC);
 
-            PVPUT(localenergy, monoenergy);
+            FOLLOW_MONO
 
             efClear(b1_mon);
             efClear(b2_mon);
@@ -372,6 +382,13 @@ ss pf4
             DEBUG_PRINT(1,msg);
         } state idle
 
+        /* E:local follows the monochromator */
+        when( efTest(localenergy_mon) && selectenergy && LOCAL_IS_MONO )
+        {
+            efClear(localenergy_mon);
+            energytimeout = ENERGY_WAIT;
+        } state idle
+
         /* Local energy change */
         when( efTestAndClear(localenergy_mon) )
         {
@@ -388,9 +405,7 @@ ss pf4
         {
             if( selectenergy )
             {
-                PVPUT(localenergy, monoenergy);
-                epicsThreadSleep(PVPUT_WAIT);
-                efClear(localenergy_mon);
+                FOLLOW_MONO
 
                 bankctl = (bankctl) ? 3 : 0;
                 pvPut(bankctl,SYNC);
@@ -402,14 +417,13 @@ ss pf4
 
         /* Monochromator energy change */
         when (efTestAndClear(monoenergy_mon)) {
-            PVPUT(displayEnergy,monoenergy);
             if (selectenergy) {
-				PVPUT(localenergy,monoenergy);
-            	epicsThreadSleep(PVPUT_WAIT);
-            	efClear(localenergy_mon);
+				FOLLOW_MONO
 	            energytimeout = ENERGY_WAIT;
 	            sprintf(msg,"monochromator energy changed to %f",monoenergy);
 	            DEBUG_PRINT(2,msg);
+			} else {
+				PVPUT(displayEnergy,monoenergy);
 			}
 		} state idle
 

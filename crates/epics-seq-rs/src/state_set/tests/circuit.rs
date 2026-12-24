@@ -3,7 +3,7 @@
 //! on the circuit's thread as it reads).
 
 use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread::spawn;
 use std::time::{Duration, Instant};
 
@@ -189,6 +189,10 @@ impl Puts {
     /// More than any circuit takes: some 100 MB.
     const MOST: usize = 4_000_000;
 
+    /// Fewer than follow one whose circuit drained: some 4096 of 24 bytes,
+    /// from C's 16 buffers of 16 KiB queued to its 22.
+    const DRAINED: usize = 4000;
+
     fn make(&self, put: impl Fn() -> PvStat) -> PvStat {
         loop {
             let status = put();
@@ -227,12 +231,22 @@ impl Puts {
         before
     }
 
-    /// Has the one that waited with `before` made ahead of it wait to this
-    /// `end`, and be the last.
+    /// The one that waited with `before` made ahead of it does still, or went
+    /// on with the room its circuit made and another waits: a kernel may
+    /// enlarge its buffers at any time, for a peer that reads nothing too. A
+    /// wait that anything else ends lets one put go.
+    fn still_waiting(&self, before: usize) {
+        let more = self.waiting() - before;
+        assert!(more == 0 || more > Self::DRAINED, "{more} waited no longer");
+    }
+
+    /// Has the puts wait from `before` on to this `end`, and no longer: how
+    /// the last one ended.
     fn last(&self, before: usize, done: &Receiver<PvStat>, end: impl FnOnce()) -> PvStat {
-        assert_eq!(self.waiting(), before, "it waited no longer");
-        self.ends.store(true, Ordering::SeqCst);
+        self.still_waiting(before);
+        assert_eq!(done.try_recv(), Err(TryRecvError::Empty), "it ended before");
         end();
+        self.ends.store(true, Ordering::SeqCst);
         done.recv_timeout(FACT_BUDGET).expect("the put still waits")
     }
 }
@@ -478,7 +492,7 @@ fn an_ioc_exit_waits_for_no_put() {
             tx.send(()).unwrap();
         });
         assert_eq!(hooks.recv_timeout(FACT_BUDGET), Ok(()));
-        assert_eq!(puts.waiting(), before, "it waited no longer");
+        puts.still_waiting(before);
         done
     }) else {
         return;

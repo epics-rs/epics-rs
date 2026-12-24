@@ -324,6 +324,7 @@ Command lines
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
+- Device support: `AsyncDbHandle::db_get_value`, C's `dbGet` without options. It takes the value alone, so it may read a field whose link leads back to the calling record.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
@@ -343,7 +344,7 @@ Command lines
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
-- scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
+- scaler on a soft port: a pass of a counting record takes about 2,500 instructions more for each input it reads, 3 % with one input and 25 % with eight. A put to an input takes 38 % fewer.
 
 ### Records
 

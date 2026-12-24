@@ -1492,6 +1492,40 @@ impl AsyncDbHandle {
         Some(snap)
     }
 
+    /// C `dbGet(&addr, dbr_type, buf, NULL, &count, NULL)`: the value of
+    /// [`Self::db_get`] alone. It reads `name`'s record and no other: a field
+    /// like `calc`'s `A` has its metadata from its link's target, which the
+    /// caller may hold. Only a `DBR_STRING`, rendered by that metadata, needs
+    /// it here too.
+    pub fn db_get_value(
+        &self,
+        name: impl AsRef<[u8]>,
+        dbr_type: crate::types::DbFieldType,
+        count: usize,
+        own: Option<OwnRecord<'_>>,
+    ) -> Option<EpicsValue> {
+        if dbr_type == DbFieldType::String {
+            return Some(self.db_get(name, dbr_type, count, own)?.value);
+        }
+        let request = CharGet {
+            dbr: dbr_type,
+            count,
+        };
+        let mut value = self
+            .db()?
+            .db_get_owed(
+                name.as_ref(),
+                request,
+                own,
+                |pv| Some(pv.get()),
+                field_value_at,
+            )?
+            .get_convert(dbr_type)
+            .ok()?;
+        value.truncate(count);
+        Some(value)
+    }
+
     /// C `dbNameToAddr(name, &addr)` on a record field, the `DBADDR` a
     /// device keeps to reach it later. A `DBF_NOACCESS` name (`TIME`)
     /// resolves, as in C. Takes no lock: `own` is the calling record as for
@@ -14851,6 +14885,25 @@ fn snapshot_at(
         snap.value = chars;
     }
     Some(snap)
+}
+
+/// The field's value alone: C `dbGet` with `options` NULL.
+fn field_value_at(
+    _db: &PvDatabase,
+    cell: &Arc<RecordCell>,
+    field: &str,
+    char_view: Option<CharGet>,
+    policy: ReadPolicy<'_>,
+) -> Option<EpicsValue> {
+    if let Some(get) = char_view {
+        return char_get_at(cell, field, get, policy);
+    }
+    if let Some(own) = policy.own(cell) {
+        return crate::server::record::record_instance::own_field_value(own, field);
+    }
+    policy
+        .read(cell, |inst| inst.channel_field_value(field, false))
+        .flatten()
 }
 
 /// The field as C `dbGet(DBR_STRING)` renders it at its source, uncut.

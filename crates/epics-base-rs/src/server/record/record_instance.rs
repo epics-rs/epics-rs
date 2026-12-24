@@ -7225,6 +7225,23 @@ impl FieldMetaSource for OwnView<'_> {
     }
 }
 
+/// [`RecordInstance::channel_field_value`] of the record `own`.
+pub(crate) fn own_field_value(
+    own: crate::server::record::OwnRecord<'_>,
+    field: &str,
+) -> Option<EpicsValue> {
+    let record = own.record();
+    let value = own.resolve_field(field)?;
+    Some(
+        match declared_projection_of(declared_field_type_of(record, field), &value, || {
+            record.field_is_long_string(field)
+        }) {
+            Some(declared) => value.into_type(declared),
+            None => value,
+        },
+    )
+}
+
 /// C `dbGet` of `field` (canonical) of the record `own`, from inside that
 /// record's own processing: the value and the field's metadata from its code
 /// and what its holder lent it, which need no lock. The info tags, behind the
@@ -7241,17 +7258,10 @@ fn own_field_snapshot(
     backing: LinkBacking<'_>,
 ) -> Option<super::super::snapshot::Snapshot> {
     let view = OwnView { own, meta };
-    let record = own.record();
     let value = if string_view {
         crate::server::database::char_view::string_view_value(&own, field)?
     } else {
-        let value = own.resolve_field(field)?;
-        match declared_projection_of(declared_field_type_of(record, field), &value, || {
-            record.field_is_long_string(field)
-        }) {
-            Some(declared) => value.into_type(declared),
-            None => value,
-        }
+        own_field_value(own, field)?
     };
     let mut snap = common_snapshot(own.common(), value);
     view.finish_metadata(field, backing, &mut snap);

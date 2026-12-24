@@ -131,7 +131,7 @@ impl CountSource for PvCounts {
             if scaler == Some(&addr.record) {
                 continue;
             }
-            match db.db_get(name, DbFieldType::Long, 1, None).map(|s| s.value) {
+            match db.db_get_value(name, DbFieldType::Long, 1, None) {
                 Some(EpicsValue::Long(v)) => *count = v as u32,
                 Some(EpicsValue::LongArray(a)) if !a.is_empty() => *count = a[0] as u32,
                 _ => {}

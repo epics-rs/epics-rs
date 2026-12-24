@@ -48,7 +48,7 @@ async fn put(db: &PvDatabase, record: &str, value: EpicsValue) {
         .unwrap();
 }
 
-// RTEMS-EXEC-MODEL-ALLOW(10): checked, not waived — ran and passed on the exec
+// RTEMS-EXEC-MODEL-ALLOW(11): checked, not waived — ran and passed on the exec
 // backend (`EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p scaler-rs
 // --test integration soft_port_inputs::`). No CA server is built; the reactor
 // comes from `#[tokio::test]`, which the backend does not remove.
@@ -107,6 +107,8 @@ async fn scaler(template: &str, chans: usize) -> Arc<PvDatabase> {
             r#"
 record(longout, "IN1") { }
 record(longout, "IN2") { field(VAL, "5") }
+record(calc, "BACK1") { field(INPA, "SC.S1") field(CALC, "A") }
+record(calc, "BACK2") { field(INPA, "SC.S2 PP") field(CALC, "A") }
 record(scaler, "SC") {
     field(DTYP, "Asyn Scaler")
     field(OUT,  "@asyn(P 0 0)")
@@ -207,4 +209,47 @@ async fn a_scaler_that_counts_itself_processes() {
     put_field(&db, "SC", "PROC", EpicsValue::Char(1)).await;
     assert_eq!(db.get_pv("SC.S1").unwrap(), EpicsValue::ULong(0));
     assert_eq!(db.get_pv("SC.CNT").unwrap(), EpicsValue::Short(1));
+}
+
+/// An input whose link leads back to the scaler is read as any other, by
+/// `process()`, the display refresh and the autocount: C's `dbGet` takes the
+/// value alone, and never asks the link's target for its metadata.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_linked_to_the_scaler_is_counted() {
+    let db = scaler("BACK%d.A", 2).await;
+    let shown = || ["SC.S1", "SC.S2"].map(|name| db.get_pv(name).unwrap());
+    // A `dbPut` leaves the calc unprocessed, so its link keeps the value.
+    let count = async |counts: [u32; 2]| {
+        for (name, n) in ["BACK1.A", "BACK2.A"].into_iter().zip(counts) {
+            db.put_pv(name, EpicsValue::Double(n.into())).await.unwrap();
+        }
+    };
+    let refreshed = async |counts: [u32; 2]| {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        while shown() != counts.map(EpicsValue::ULong) {
+            let now = std::time::Instant::now();
+            assert!(now < deadline, "{:?}, not {counts:?}", shown());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // No count here reaches its preset.
+    put_field(&db, "SC", "TP", EpicsValue::Double(1000.0)).await;
+    put_field(&db, "SC", "TP1", EpicsValue::Double(1000.0)).await;
+    put_field(&db, "SC", "RATE", EpicsValue::Float(0.0)).await;
+    put_field(&db, "SC", "CNT", EpicsValue::Short(1)).await;
+    count([7, 3]).await;
+    put_field(&db, "SC", "PROC", EpicsValue::Char(1)).await;
+    assert_eq!(shown(), [7, 3].map(EpicsValue::ULong));
+
+    put_field(&db, "SC", "RATE", EpicsValue::Float(60.0)).await;
+    put_field(&db, "SC", "PROC", EpicsValue::Char(1)).await;
+    count([8, 4]).await;
+    refreshed([8, 4]).await;
+
+    put_field(&db, "SC", "CNT", EpicsValue::Short(0)).await;
+    put_field(&db, "SC", "RAT1", EpicsValue::Float(60.0)).await;
+    put_field(&db, "SC", "CONT", EpicsValue::Short(1)).await;
+    count([9, 5]).await;
+    refreshed([9, 5]).await;
+    assert_eq!(db.get_pv("SC.CNT").unwrap(), EpicsValue::Short(0));
 }

@@ -4116,19 +4116,16 @@ mod tests {
         );
     }
 
-    /// Ask for the smallest socket buffer the kernel will give, and stop it
-    /// growing again.
-    ///
-    /// The size is a request, not a setting — every kernel clamps it to its own
-    /// minimum. What the call is really for is the side effect both `SO_SNDBUF`
-    /// and `SO_RCVBUF` share: an explicit size turns auto-tuning off, so the
-    /// window a [`fill_until_refused`](crate::drivers::ip_port::fill_until_refused)
-    /// measured stays the window.
+    /// Ask for a socket buffer of `size` and stop it growing again: an explicit
+    /// size turns auto-tuning off, so the window a
+    /// [`fill_until_refused`](crate::drivers::ip_port::fill_until_refused)
+    /// measured stays the window. Linux raises the size to its minimum, Darwin
+    /// takes it as it is, and with a send buffer below two segments each part of
+    /// a message waits there for the client's delayed ACK.
     #[cfg(unix)]
-    fn pin_buffer(fd: std::os::fd::RawFd, opt: libc::c_int) {
-        let size: libc::c_int = 1;
+    fn pin_buffer(fd: std::os::fd::RawFd, opt: libc::c_int, size: libc::c_int) {
         // SAFETY: `opt` is a `SOL_SOCKET` size option taking the `c_int` passed
-        // here; the kernel clamps upward to its own minimum.
+        // here.
         unsafe {
             libc::setsockopt(
                 fd,
@@ -4171,9 +4168,9 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        pin_buffer(client.as_raw_fd(), libc::SO_RCVBUF);
+        pin_buffer(client.as_raw_fd(), libc::SO_RCVBUF, 1);
         let (server_side, peer) = listener.accept().unwrap();
-        pin_buffer(server_side.as_raw_fd(), libc::SO_SNDBUF);
+        pin_buffer(server_side.as_raw_fd(), libc::SO_SNDBUF, 1);
 
         // `client` is never read from, so nothing reopens the window inside
         // the deadline and the payload only has to be non-empty.
@@ -4281,9 +4278,9 @@ mod tests {
         let mut clients = Vec::with_capacity(SLOTS);
         for slot in &srv.slots {
             let client = TcpStream::connect(addr).unwrap();
-            pin_buffer(client.as_raw_fd(), libc::SO_RCVBUF);
+            pin_buffer(client.as_raw_fd(), libc::SO_RCVBUF, 1);
             let (server_side, peer) = listener.accept().unwrap();
-            pin_buffer(server_side.as_raw_fd(), libc::SO_SNDBUF);
+            pin_buffer(server_side.as_raw_fd(), libc::SO_SNDBUF, 1);
             crate::drivers::ip_port::fill_until_refused(&server_side);
             slot.assign(server_side, peer, "test").unwrap();
             clients.push(client);
@@ -4521,18 +4518,22 @@ mod tests {
         assert!(!slot.is_occupied());
     }
 
-    /// `len` bytes the kernel cannot hold: whoever writes them waits for the
-    /// client to read.
+    /// More bytes than the kernel can hold: whoever writes them to `slot` waits
+    /// for `client` to read.
     #[cfg(unix)]
-    fn long_message(slot: &ClientSlot) -> Vec<u8> {
+    fn long_message(slot: &ClientSlot, client: &TcpStream) -> Vec<u8> {
         use std::os::fd::AsRawFd;
 
-        pin_buffer(slot.client().unwrap().stream.as_raw_fd(), libc::SO_SNDBUF);
+        const BUFFER: libc::c_int = 64 << 10;
+        let writes = slot.client().unwrap().stream.as_raw_fd();
+        pin_buffer(writes, libc::SO_SNDBUF, BUFFER);
+        pin_buffer(client.as_raw_fd(), libc::SO_RCVBUF, BUFFER);
         (0..=u8::MAX).cycle().take(1 << 20).collect()
     }
 
     /// A write of `data` on the child port of slot 0, returned once the client
     /// can see its first bytes.
+    #[cfg(unix)]
     fn write_long_on_child(
         srv: &DrvAsynIPServerPort,
         client: &TcpStream,
@@ -4552,7 +4553,7 @@ mod tests {
     fn a_broadcast_serves_a_client_while_another_one_stalls() {
         let (mut srv, [stalled, mut reads]) = server_with_clients::<2>("srv_bcast_long");
         crate::drivers::ip_port::fill_until_refused(&srv.slots[0].client().unwrap().stream);
-        let long = long_message(&srv.slots[1]);
+        let long = long_message(&srv.slots[1], &reads);
 
         let sent = long.clone();
         let writer = std::thread::spawn(move || broadcast_all(&mut srv, &sent, FACT_BUDGET));
@@ -4570,7 +4571,7 @@ mod tests {
     #[test]
     fn a_broadcast_ends_with_its_timeout_while_a_client_still_takes_bytes() {
         let (mut srv, [mut client]) = server_with_clients::<1>("srv_trickle");
-        let long = long_message(&srv.slots[0]).repeat(8);
+        let long = long_message(&srv.slots[0], &client).repeat(8);
         let reader = std::thread::spawn(move || {
             while client.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {
                 std::thread::sleep(Duration::from_millis(1));
@@ -4586,12 +4587,13 @@ mod tests {
         reader.join().unwrap();
     }
 
-    #[cfg(unix)]
+    /// The turn stands for the first write, whose last bytes might leave the
+    /// second one no room within its timeout.
     #[test]
     fn a_write_waits_for_the_one_before_it_whatever_its_own_timeout() {
         let (mut srv, [mut client]) = server_with_clients::<1>("srv_turns");
-        let long = long_message(&srv.slots[0]);
-        let first = write_long_on_child(&srv, &client, long.clone());
+        let slot = Arc::clone(&srv.slots[0]);
+        let first = slot.wait_turn();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -4604,12 +4606,9 @@ mod tests {
         let early = done_rx.recv_timeout(Duration::from_millis(100));
         assert!(early.is_err(), "{early:?}");
 
-        let mut got = vec![0; long.len()];
-        client.read_exact(&mut got).unwrap();
-        assert!(got == long);
-        assert_got_hello(&mut client);
-        assert_eq!(first.join().unwrap().unwrap(), long.len());
+        drop(first);
         assert_eq!(done_rx.recv_timeout(FACT_BUDGET).unwrap().unwrap(), 5);
+        assert_got_hello(&mut client);
     }
 
     /// A write without a timeout on the child port of slot 0 to a client that does
@@ -4619,7 +4618,7 @@ mod tests {
         srv: &DrvAsynIPServerPort,
         client: &TcpStream,
     ) -> JoinHandle<AsynResult<usize>> {
-        let long = long_message(&srv.slots[0]).repeat(16);
+        let long = long_message(&srv.slots[0], client).repeat(16);
         let mut child = srv.make_subport(0).unwrap();
         let writer = std::thread::spawn(move || {
             let mut user = AsynUser {
@@ -4684,7 +4683,7 @@ mod tests {
     fn a_read_closes_no_client_in_the_middle_of_a_write() {
         for end_of_input in [true, false] {
             let (mut srv, [mut client]) = server_with_clients::<1>("srv_half_closed");
-            let long = long_message(&srv.slots[0]);
+            let long = long_message(&srv.slots[0], &client);
             let writer = write_long_on_child(&srv, &client, long.clone());
             if end_of_input {
                 client.shutdown(Shutdown::Write).unwrap();
@@ -4753,7 +4752,7 @@ mod tests {
     #[test]
     fn a_client_closed_during_a_broadcast_sees_it_once_it_has_the_data() {
         let (mut srv, [mut done, stalled]) = server_with_clients::<2>("srv_bcast_close");
-        let long = long_message(&srv.slots[1]);
+        let long = long_message(&srv.slots[1], &stalled);
         let slots = srv.slots.clone();
         let mut child = srv.make_subport(0).unwrap();
         let sent = long.clone();

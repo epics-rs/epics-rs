@@ -6013,6 +6013,45 @@ fn a_last_leg_s_rval_stays_the_one_sent() {
     assert_eq!((axis.rec.stat.dmov, raw(&axis)), (1, (550, 550)));
 }
 
+/// C 2195 compares with LRVL, the count of a last leg.
+#[test]
+fn an_rval_written_back_as_read_is_no_new_target() {
+    for (frac, sent) in [(0.5, 350), (1.0, 400), (1.25, 425)] {
+        let at = f64::from(sent) / 100.0;
+        let at_four = || {
+            let mut axis = Axis::new();
+            axis.write("BDST", 1.0);
+            axis.write("BVEL", 0.5);
+            axis.write("FRAC", frac);
+            axis.set("RTRY", 0);
+            axis.write("VAL", 4.0);
+            assert_eq!(axis.pass().len(), 1);
+            assert_eq!(axis.stopped(3.0), [Move(at)]);
+            assert_eq!(axis.stopped(at), []);
+            assert_eq!(axis.rec.pos.rval, sent);
+            axis
+        };
+        // FRAC leaves the axis short of 4, so any put of it moves again.
+        let mut axis = at_four();
+        axis.put("VAL", EpicsValue::Double(4.0));
+        let again = axis.pass();
+        for rval in [sent, 400] {
+            let mut axis = at_four();
+            axis.put("RVAL", EpicsValue::Long(rval));
+            assert_eq!(axis.pass(), again, "FRAC {frac}, RVAL {rval}");
+            assert_eq!(axis.target(), [4.0; 4], "FRAC {frac}, RVAL {rval}");
+        }
+        for (first, rval) in [(6.0, sent), (4.0, 600)] {
+            let mut axis = at_four();
+            axis.put("DVAL", EpicsValue::Double(first));
+            axis.put("RVAL", EpicsValue::Long(rval));
+            axis.pass();
+            let to = f64::from(rval) / 100.0;
+            assert_eq!(axis.target(), [to; 4], "FRAC {frac}, RVAL {rval}");
+        }
+    }
+}
+
 /// In a closed loop no pass serves an RVAL put.
 #[test]
 fn an_rval_put_in_a_closed_loop_leaves_the_one_sent() {

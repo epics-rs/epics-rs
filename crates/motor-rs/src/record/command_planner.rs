@@ -1311,10 +1311,14 @@ impl MotorRecord {
     /// the target's. RVAL is what was sent for the last target: FRAC keeps a
     /// last leg's short of DVAL (C 967, 1016).
     pub(super) fn restate_target(&mut self) {
+        self.show_target(self.target_rval());
+    }
+
+    fn target_rval(&self) -> i32 {
         if self.pos.dval == self.internal.ldvl {
-            self.show_target(self.internal.lrvl);
+            self.internal.lrvl
         } else {
-            self.derive_from_dval();
+            self.steps_of(self.pos.dval).unwrap_or(self.pos.rval)
         }
     }
 
@@ -1852,9 +1856,7 @@ impl MotorRecord {
             {
                 coordinate::user_to_dial(self.pos.val, dir, off)
             }
-            Some(Drive::Rval)
-                if self.pos.rval != coordinate::to_long((self.pos.dval / mres).round()) =>
-            {
+            Some(Drive::Rval) if self.pos.rval != self.target_rval() => {
                 coordinate::raw_to_dial(self.pos.rval, mres)
             }
             Some(_) => self.pos.dval,
@@ -1871,7 +1873,7 @@ impl MotorRecord {
             }
         }
         if back {
-            self.derive_from_dval();
+            self.restate_target();
             // RETRY alone is a retry no pass has sent, and a stopped axis does
             // not get there.
             let mip = self.stat.mip;

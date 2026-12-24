@@ -283,7 +283,7 @@ Command lines
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
-- IOC with `callbackParallelThreads` above 1, on RTEMS too: a record's processing, or another callback, requested as one thread of its priority woke for an earlier one, could wait without end beside an idle thread while the others were held up. One thread per priority, the default, does not have this fault; 0.38.2 has it.
+- IOC with `callbackParallelThreads` of 3 or more, on RTEMS too: a record's processing, or another callback, requested as one thread of its priority woke for an earlier one, could wait without end beside an idle thread while the others were held up. With one thread per priority, the default, or with two it does not happen; 0.38.2 has the fault.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.

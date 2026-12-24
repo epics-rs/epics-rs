@@ -172,6 +172,7 @@ mod network_subscription_count_matches_rsrv;
 mod plain_write_fails_on_the_process_status;
 mod property_tests;
 mod protocol_tests;
+mod put_callbacks_are_answered_in_the_order_they_ended;
 mod put_failure_status_is_the_layer_not_the_error;
 mod put_native_type_conversion;
 mod put_notify_cancel_on_client_teardown;

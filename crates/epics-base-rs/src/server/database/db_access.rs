@@ -1139,14 +1139,8 @@ impl PvDatabase {
     /// it before replying lets its client see the updates the put posted
     /// first, which a drain thread racing the reply does not.
     pub fn events_delivered(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let users: Vec<_> = self
-            .inner
-            .event_drains
-            .lock()
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .collect();
-        let owed: Vec<_> = users
+        let owed: Vec<_> = self
+            .event_drains()
             .iter()
             .map(|user| {
                 let (tx, rx) = crate::runtime::sync::oneshot::channel::<()>();
@@ -1160,6 +1154,32 @@ impl PvDatabase {
                 let _ = rx.await;
             }
         }
+    }
+
+    /// [`Self::events_delivered`] for a caller with no task to await it on:
+    /// `delivered` is dropped where that would resolve, at once with no drain
+    /// attached.
+    pub fn hold_until_events_delivered(
+        &self,
+        delivered: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        for user in self.event_drains() {
+            user.post_reply(Vec::new(), Some(Box::new(delivered.clone())));
+        }
+    }
+
+    /// Whether [`Self::events_delivered`] has a drain to wait for.
+    pub fn has_event_drains(&self) -> bool {
+        self.inner
+            .event_drains
+            .lock()
+            .iter()
+            .any(|user| user.strong_count() > 0)
+    }
+
+    fn event_drains(&self) -> Vec<std::sync::Arc<crate::server::event_queue::EventUser>> {
+        let drains = self.inner.event_drains.lock();
+        drains.iter().filter_map(std::sync::Weak::upgrade).collect()
     }
 
     fn register_event_drain(&self, user: &std::sync::Arc<crate::server::event_queue::EventUser>) {
@@ -1749,6 +1769,44 @@ mod tests {
         crate::runtime::task::timeout(fact_budget::FACT_BUDGET, delivered)
             .await
             .expect("an ended drain releases the barrier it owed");
+    }
+
+    /// `hold_until_events_delivered` drops what it was given where
+    /// `events_delivered` resolves.
+    #[epics_macros_rs::epics_test]
+    async fn a_hold_ends_behind_the_entries_queued_before_it() {
+        let (db, _source, tally, _subs) = held_drain_with_one_queued().await;
+        assert!(db.has_event_drains());
+        let (ended, end) = std::sync::mpsc::channel();
+        let delivered = tally.delivered.clone();
+        db.hold_until_events_delivered(Arc::new(OnDrop(move || {
+            ended.send(delivered.load(Ordering::Acquire)).unwrap();
+        })));
+        open(&tally);
+        assert_eq!(end.recv_timeout(fact_budget::FACT_BUDGET), Ok(2));
+    }
+
+    struct OnDrop<F: Fn()>(F);
+
+    impl<F: Fn()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_hold_ends_with_its_drain_or_at_once_without_one() {
+        let (db, source, tally, subs) = held_drain_with_one_queued().await;
+        let held = Arc::new(());
+        db.hold_until_events_delivered(held.clone());
+        let dropped = std::thread::spawn(move || drop(subs));
+        open(&tally);
+        dropped.join().unwrap();
+        wait_until("the drain to end", || source.live_drains() == 0);
+        wait_until("the hold to end", || Arc::strong_count(&held) == 1);
+        assert!(!db.has_event_drains());
+        db.hold_until_events_delivered(held.clone());
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     /// Lost-wake probe: three producers post into one source while a

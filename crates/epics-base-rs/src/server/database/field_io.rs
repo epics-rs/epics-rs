@@ -1663,20 +1663,35 @@ impl ClientPutStarted<'_> {
     /// The put's answer once its processing settled. A refusal that still
     /// processed is answered when that settles, as pvxs `doneCallback`
     /// answers `notifyError`.
-    pub async fn settled(self) -> CaResult<()> {
-        let settled = match self.settling {
+    pub async fn settled(mut self) -> CaResult<()> {
+        std::future::poll_fn(|cx| self.poll_settled(cx)).await
+    }
+
+    /// [`Self::settled`], polled; not again once it is ready.
+    pub fn poll_settled(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<CaResult<()>> {
+        use std::future::Future;
+        let settled = match &mut self.settling {
             Settling::Nothing => Ok(()),
             // `ppn->status = notifyError` is the put's error, as pvxs
             // `doneCallback` answers it (`singlesource.cpp:262`).
-            Settling::Processing(callback) => callback
-                .await
-                .map_err(|_| CaError::ProcessStatus(crate::error::DbStatus::FAILED)),
+            Settling::Processing(callback) => {
+                std::task::ready!(std::pin::Pin::new(callback).poll(cx))
+                    .map_err(|_| CaError::ProcessStatus(crate::error::DbStatus::FAILED))
+            }
             Settling::Waiting(callback) => {
-                let _ = callback.await;
+                let _ = std::task::ready!(std::pin::Pin::new(callback).poll(cx));
                 Ok(())
             }
         };
-        self.status.and(settled)
+        std::task::Poll::Ready(std::mem::replace(&mut self.status, Ok(())).and(settled))
+    }
+
+    /// The put apart from the borrow it was started under.
+    pub fn into_owned(self) -> ClientPutStarted<'static> {
+        ClientPutStarted::settling(self.settling, self.status)
     }
 }
 

@@ -16,7 +16,7 @@ use crate::pvdata::convert::enum_index;
 use crate::pvdata::flat::{FlatType, FlatValue};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
 use crate::server_native::search_work::poll_now;
-use crate::server_native::source::{FlatRead, PutOptions, RecordPutKind, SourceRead};
+use crate::server_native::source::{FlatRead, PutOptions, PutStarted, RecordPutKind, SourceRead};
 use crate::server_native::{
     ChannelControl, ChannelSource, OpError, SEARCH_WORK_LIMIT, SearchContext, SearchWork,
 };
@@ -2088,7 +2088,7 @@ impl ChannelSource for PvDatabaseSource {
             // `process=false` still processed, `process=true` never forced,
             // and `block=true` replied before processing finished.
             let opts = put_options_from_ctx(&ctx);
-            put_record(
+            start_record_put(
                 &db,
                 &checked,
                 &ctx,
@@ -2097,6 +2097,8 @@ impl ChannelSource for PvDatabaseSource {
                 RecordPut::Write(&value),
                 &opts,
             )
+            .await
+            .settled()
             .await
         }
     }
@@ -2107,30 +2109,51 @@ impl ChannelSource for PvDatabaseSource {
     ///
     /// A mailbox PV takes the marked fields alone, as `SharedPV::post`
     /// assigns them (`sharedpv.cpp:417-431`).
-    fn put_delta_checked(
+    async fn put_delta_checked(
         &self,
         checked: epics_base_rs::server::access_security::AccessChecked,
         desc: Arc<FieldDesc>,
         changed: crate::proto::BitSet,
         delta: &PvField,
         ctx: crate::server_native::ChannelContext,
-    ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
+    ) -> Result<(), OpError> {
+        self.start_put_delta_checked(checked, desc, changed, delta, ctx)
+            .await
+            .settled()
+            .await
+    }
+
+    fn start_put_delta_checked(
+        &self,
+        checked: epics_base_rs::server::access_security::AccessChecked,
+        desc: Arc<FieldDesc>,
+        changed: crate::proto::BitSet,
+        delta: &PvField,
+        ctx: crate::server_native::ChannelContext,
+    ) -> impl std::future::Future<Output = PutStarted> + Send {
         use crate::pvdata::encode::prune_to_marked;
         let db = self.db.clone();
         async move {
             if !checked.allows_write() {
-                return Err(crate::server_native::source::put_denied(&checked, &ctx));
+                return PutStarted::Ended(Err(crate::server_native::source::put_denied(
+                    &checked, &ctx,
+                )));
             }
             let name = checked.pv_name();
-            let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
             let channel = resolve_channel_for(&db, name, Some(ctx.peer)).await;
-            let (entry, cn, filters) = channel.ok_or_else(no_such_pv)?;
+            let Some((entry, cn, filters)) = channel else {
+                return PutStarted::Ended(Err(OpError::failed(format!(
+                    "PUT: no such PV '{name}'"
+                ))));
+            };
             let rec = match entry {
                 PvEntry::Record(rec) => rec,
                 PvEntry::Simple(pv) => {
                     let marked = prune_to_marked(&desc, &changed, 0, delta)
                         .unwrap_or_else(|| PvField::Structure(PvStructure::new("")));
-                    return pv.update_snapshot(|held| put_mailbox(held, &marked));
+                    return PutStarted::Ended(
+                        pv.update_snapshot(|held| put_mailbox(held, &marked)),
+                    );
                 }
             };
             let opts = put_options_from_ctx(&ctx);
@@ -2144,7 +2167,7 @@ impl ChannelSource for PvDatabaseSource {
                 RecordPutKind::PostProcess => RecordPut::PostProcess,
                 RecordPutKind::Write => RecordPut::Write(delta),
             };
-            put_record(&db, &checked, &ctx, (&cn, &filters), &rec, put, &opts).await
+            start_record_put(&db, &checked, &ctx, (&cn, &filters), &rec, put, &opts).await
         }
     }
 
@@ -2881,7 +2904,7 @@ async fn trapped_put<'a, F, Fut>(
     rec: &epics_base_rs::server::record::RecordCell,
     epics: EpicsValue,
     start: F,
-) -> Result<(), OpError>
+) -> ClientPutStarted<'a>
 where
     F: FnOnce(EpicsValue) -> Fut,
     Fut: std::future::Future<Output = ClientPutStarted<'a>>,
@@ -2916,11 +2939,7 @@ where
         dbr_type,
         channel: &channel,
     };
-    acs::start_with_trap(checked.rule_was_trap(), meta, epics, start)
-        .await
-        .settled()
-        .await
-        .map_err(|e| OpError::failed(e.db_put_message()))
+    acs::start_with_trap(checked.rule_was_trap(), meta, epics, start).await
 }
 
 /// What a record channel's PUT does to the record.
@@ -2937,7 +2956,7 @@ enum RecordPut<'a> {
 /// The record arm of every PUT, inside the put-log bracket. A put that
 /// writes nothing logs the field as it stands, which is what the record
 /// holds afterwards; `doPreProcessing`'s DISP gate still runs.
-async fn put_record(
+async fn start_record_put(
     db: &PvDatabase,
     checked: &epics_base_rs::server::access_security::AccessChecked,
     ctx: &crate::server_native::ChannelContext,
@@ -2945,15 +2964,18 @@ async fn put_record(
     rec: &epics_base_rs::server::record::RecordCell,
     put: RecordPut<'_>,
     opts: &PutOptions,
-) -> Result<(), OpError> {
+) -> PutStarted {
     let current = || {
         let value = rec.read().client_field_value(&cn.field);
         value.unwrap_or(EpicsValue::Long(0))
     };
     let put = async move {
-        match put {
+        let put = match put {
             RecordPut::Write(value) => {
-                let (epics, char_address) = record_put_value(db, rec, cn, value, filters)?;
+                let (epics, char_address) = match record_put_value(db, rec, cn, value, filters) {
+                    Ok(value) => value,
+                    Err(refused) => return PutStarted::Ended(Err(refused)),
+                };
                 trapped_put(db, checked, ctx, cn, rec, epics, |v| {
                     start_record_field(db, cn, (v, char_address), opts)
                 })
@@ -2974,17 +2996,16 @@ async fn put_record(
                 })
                 .await
             }
-        }
+        };
+        PutStarted::of_record(put, db, |e| OpError::failed(e.db_put_message()))
     };
     // pvxs's `CurrentOp` spans a put that does not wait
     // (`singlesource.cpp:371`); a blocking one went to `dbProcessNotify`.
-    let result = if opts.block {
+    if opts.block {
         put.await
     } else {
         super::current_op::attached(ctx, put).await
-    };
-    db.events_delivered().await;
-    result
+    }
 }
 
 /// The record-arm backing write of a PVA PUT, shared by the ctx-less

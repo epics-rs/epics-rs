@@ -28,6 +28,7 @@
 
 use std::fmt;
 
+use crate::runtime::json_string::decode_json_string;
 use crate::types::{DbFieldType, EpicsValue, PvString, Scalar};
 
 /// `dbValueSize(DBR_STRING) - 1` (`dbConvertJSON.c:85-86`) — the yajl string
@@ -698,112 +699,6 @@ fn parse_double(buf: &[u8]) -> Result<f64, ()> {
     Ok(value)
 }
 
-/// C `yajl_string_decode` (`yajl_encode.c:137-217`) — resolve the escapes in a
-/// `yajl_tok_string_with_escapes` payload.
-fn string_decode(src: &[u8]) -> Vec<u8> {
-    /// C `hexToDigit` (`yajl_encode.c:98-109`).
-    fn hex_to_digit(src: &[u8], at: usize, len: usize) -> u32 {
-        let mut val = 0u32;
-        for i in 0..len {
-            let mut c = src.get(at + i).copied().unwrap_or(b'0');
-            if c >= b'A' {
-                c = (c & !0x20) - 7;
-            }
-            val = (val << 4) | u32::from(c - b'0');
-        }
-        val
-    }
-    /// C `Utf32toUtf8` (`yajl_encode.c:111-135`).
-    fn utf32_to_utf8(cp: u32, out: &mut Vec<u8>) {
-        match cp {
-            0..=0x7f => out.push(cp as u8),
-            0x80..=0x7ff => {
-                out.push((cp >> 6) as u8 | 0xc0);
-                out.push((cp & 0x3f) as u8 | 0x80);
-            }
-            0x800..=0xffff => {
-                out.push((cp >> 12) as u8 | 0xe0);
-                out.push(((cp >> 6) & 0x3f) as u8 | 0x80);
-                out.push((cp & 0x3f) as u8 | 0x80);
-            }
-            0x10000..=0x1f_ffff => {
-                out.push((cp >> 18) as u8 | 0xf0);
-                out.push(((cp >> 12) & 0x3f) as u8 | 0x80);
-                out.push(((cp >> 6) & 0x3f) as u8 | 0x80);
-                out.push((cp & 0x3f) as u8 | 0x80);
-            }
-            _ => out.push(b'?'),
-        }
-    }
-
-    let mut out = Vec::with_capacity(src.len());
-    let mut beg = 0usize;
-    let mut end = 0usize;
-    while end < src.len() {
-        if src[end] != b'\\' {
-            end += 1;
-            continue;
-        }
-        out.extend_from_slice(&src[beg..end]);
-        end += 1;
-        match src.get(end).copied().unwrap_or(0) {
-            b'r' => out.push(b'\r'),
-            b'n' => out.push(b'\n'),
-            b'\\' => out.push(b'\\'),
-            b'f' => out.push(0x0c),
-            b'b' => out.push(0x08),
-            b't' => out.push(b'\t'),
-            b'v' => out.push(0x0b),
-            b'u' => {
-                end += 1;
-                let mut cp = hex_to_digit(src, end, 4);
-                end += 3;
-                if cp & 0xfc00 == 0xd800 {
-                    if src.get(end + 1) == Some(&b'\\') && src.get(end + 2) == Some(&b'u') {
-                        end += 1;
-                        let surrogate = hex_to_digit(src, end + 2, 4);
-                        cp = ((cp & 0x3f) << 10)
-                            | (((((cp >> 6) & 0xf) + 1) << 16) | (surrogate & 0x3ff));
-                        end += 5;
-                    } else {
-                        out.push(b'?');
-                        end += 1;
-                        beg = end;
-                        continue;
-                    }
-                }
-                utf32_to_utf8(cp, &mut out);
-            }
-            // The JSON5-only escapes (`yajl_encode.c:185-207`).
-            b'\n' => {
-                end += 1;
-                beg = end;
-                continue;
-            }
-            b'\r' => {
-                end += 1;
-                if src.get(end) == Some(&b'\n') {
-                    end += 1;
-                }
-                beg = end;
-                continue;
-            }
-            b'0' => out.push(0),
-            b'x' => {
-                end += 1;
-                out.push(hex_to_digit(src, end, 2) as u8);
-                end += 1;
-            }
-            // "the character itself", which is what makes `\'` and `\/` work.
-            other => out.push(other),
-        }
-        end += 1;
-        beg = end;
-    }
-    out.extend_from_slice(&src[beg.min(src.len())..]);
-    out
-}
-
 /// `yajl_state`, less `got_value` (which needs `yajl_allow_multiple_values`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -1054,7 +949,7 @@ impl<C: Callbacks> Parser<C> {
                         }
                         Tok::Str => self.ctx.string(&buf),
                         Tok::StrWithEscapes => {
-                            let decoded = string_decode(&buf);
+                            let decoded = decode_json_string(&buf);
                             self.ctx.string(&decoded)
                         }
                         Tok::Bool => self.ctx.boolean(buf.first() == Some(&b't')),
@@ -1128,7 +1023,7 @@ impl<C: Callbacks> Parser<C> {
                         Tok::Error => self.set(State::LexicalError),
                         Tok::Str | Tok::StrWithEscapes => {
                             let key = if tok == Tok::StrWithEscapes {
-                                string_decode(&key)
+                                decode_json_string(&key)
                             } else {
                                 key
                             };

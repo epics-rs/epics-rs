@@ -667,27 +667,30 @@ enum Handoff {
 }
 
 /// A claimed request on its way to a helper thread, which runs and answers it
-/// as the port thread would. Dropped before it ran, it refuses the request
+/// as the port thread would. Dropped before it ran, it abandons the request
 /// and sends the actor home.
 struct Errand {
     lend: Arc<Lend>,
     actor: ActorId,
-    msg: Option<ActorMessage>,
+    request: Option<Taken>,
     _helper: SetLease,
 }
 
 impl Errand {
     fn run(mut self) {
-        let Some(msg) = self.msg.take() else { return };
+        let Some(request) = self.request.take() else {
+            return;
+        };
         self.lend.take();
         let _holding = Holding::enter(&self.lend, self.actor);
+        let Taken(msg) = &request;
         let _serving = Serving::of(msg.serves.unwrap_or(self.actor), msg.scope);
         let cell = match &msg.op {
             RequestOp::Cell(cell) => Some(Arc::clone(cell)),
             _ => None,
         };
         let port = Arc::clone(&self.lend.port);
-        let run = || run_and_answer(&mut Access::Lent(&self.lend), msg);
+        let run = || run_and_answer(&mut Access::Lent(&self.lend), request);
         if contain(AssertUnwindSafe(run)).is_err()
             && let Some(cell) = cell
         {
@@ -698,9 +701,9 @@ impl Errand {
 
 impl Drop for Errand {
     fn drop(&mut self) {
-        if let Some(msg) = self.msg.take() {
+        if let Some(request) = self.request.take() {
             self.lend.decline();
-            msg.refuse(AsynError::Status {
+            request.abandon(AsynError::QueueRefused {
                 status: AsynStatus::Error,
                 message: format!("port {}: no thread ran the request", self.lend.port),
             });
@@ -896,15 +899,15 @@ fn run_left(access: &mut Access<'_>, work: LeftWork) -> AsynResult<()> {
 }
 
 /// Run a request taken off the queue and answer it.
-fn run_and_answer(access: &mut Access<'_>, msg: ActorMessage) {
-    let ActorMessage {
+fn run_and_answer(access: &mut Access<'_>, request: Taken) {
+    let Taken(ActorMessage {
         op,
         user,
         cancel,
         reply,
         scope,
         ..
-    } = msg;
+    }) = request;
     // From here the request is running (C `callbackActive`): a concurrent
     // cancel can no longer win, and `finish` marks it `Done` on every exit
     // path so a late cancel stays a no-op and a multi-phase plan can
@@ -1119,16 +1122,6 @@ impl ActorMessage {
         }
     }
 
-    /// A request [`Self::claim`] took that never ran: the port stopped
-    /// between the two.
-    fn abandon(self, e: AsynError) {
-        match (self.op, self.cancel) {
-            (RequestOp::Cell(cell), _) => cell.abandon(e),
-            (_, Some(cancel)) => cancel.finish(),
-            (_, None) => {}
-        }
-    }
-
     /// The dequeue (asynManager.c:894-895).
     fn claim(&self) -> Claim {
         match &self.op {
@@ -1158,6 +1151,26 @@ impl ActorMessage {
 
     fn is_timed_out(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelToken::is_timed_out)
+    }
+}
+
+/// A request [`ActorMessage::claim`] took off the queue: it runs, or is
+/// abandoned. [`ActorMessage::refuse`] is for one still queued; a claimed
+/// cell would never hear of it.
+#[must_use]
+struct Taken(ActorMessage);
+
+impl Taken {
+    /// It does not run after all.
+    fn abandon(self, e: AsynError) {
+        let Self(msg) = self;
+        let _finish = FinishGuard(msg.cancel);
+        match (msg.op, msg.reply) {
+            (RequestOp::Cell(cell), _) => cell.abandon(e),
+            (_, Reply::Result(reply)) => drop(reply.send(Err(e))),
+            (_, Reply::Lend(reply)) => drop(reply.send(Err(e))),
+            (_, Reply::Cell | Reply::Nobody) => {}
+        }
     }
 }
 
@@ -1616,7 +1629,7 @@ impl Blocks {
 mod queue {
     use std::collections::BinaryHeap;
 
-    use super::ActorMessage;
+    use super::{ActorMessage, Taken};
     use crate::request::SectionScope;
 
     /// C's port queue (asynManager.c:1615), split by why a queued request is
@@ -1653,7 +1666,7 @@ mod queue {
         /// The request taken off the queue at a lend's give back, claimed and
         /// run next ([`super::PortActor::dequeue_at_release`]). C's port
         /// thread holds it at `synchronousLock`, no longer queued.
-        claimed: Option<ActorMessage>,
+        claimed: Option<Taken>,
     }
 
     impl Queue {
@@ -1787,13 +1800,13 @@ mod queue {
         }
 
         /// Hold the request a release took, to run next.
-        pub(super) fn hold_claimed(&mut self, msg: ActorMessage) {
+        pub(super) fn hold_claimed(&mut self, request: Taken) {
             debug_assert!(self.claimed.is_none());
-            self.claimed = Some(msg);
+            self.claimed = Some(request);
         }
 
         #[inline]
-        pub(super) fn take_claimed(&mut self) -> Option<ActorMessage> {
+        pub(super) fn take_claimed(&mut self) -> Option<Taken> {
             self.claimed.take()
         }
 
@@ -1809,9 +1822,7 @@ mod queue {
         }
 
         /// Empty the queue: the claimed request, then every queued one.
-        pub(super) fn close(
-            &mut self,
-        ) -> (Option<ActorMessage>, impl Iterator<Item = ActorMessage>) {
+        pub(super) fn close(&mut self) -> (Option<Taken>, impl Iterator<Item = ActorMessage>) {
             let queued = std::mem::take(&mut self.heap)
                 .into_iter()
                 .chain(std::mem::take(&mut self.parked))
@@ -3078,7 +3089,7 @@ impl PortActor {
     /// the scan's connect attempts, then its verdict. `Some` is the claimed
     /// request; `None`, one the scan left queued or that left the queue
     /// another way.
-    fn take(&mut self, msg: ActorMessage) -> Option<ActorMessage> {
+    fn take(&mut self, msg: ActorMessage) -> Option<Taken> {
         loop {
             match self.scan(&msg) {
                 // Each attempt restarts its throttle window (:720, :737), so
@@ -3196,7 +3207,7 @@ impl PortActor {
     }
 
     /// What [`Self::scan`] decided, done: `Some` is the claimed request.
-    fn settle(&mut self, msg: ActorMessage, settle: Settle) -> Option<ActorMessage> {
+    fn settle(&mut self, msg: ActorMessage, settle: Settle) -> Option<Taken> {
         match settle {
             Settle::Take => {}
             Settle::Gone => return None,
@@ -3233,7 +3244,7 @@ impl PortActor {
         // async path arms its own timer, `PortHandle::submit_cancellable`) — in
         // which case it must be dropped, reporting the outcome that won.
         match msg.claim() {
-            Claim::Run => Some(msg),
+            Claim::Run => Some(Taken(msg)),
             Claim::Gone => None,
             Claim::Left => {
                 let e = if msg.is_timed_out() {
@@ -3264,8 +3275,8 @@ impl PortActor {
         // already in sync (its own `set_connected` published the edge), so this
         // is a no-op for them.
         self.driver.base_mut().sync_connection_edge();
-        let mut msg = match self.queue.take_claimed() {
-            Some(taken) => taken,
+        let mut request = match self.queue.take_claimed() {
+            Some(request) => request,
             None => {
                 let next = self.queue.pop()?;
                 self.take(next)?
@@ -3281,6 +3292,7 @@ impl PortActor {
         // (asynManager.c:904) — a `queueLockPort` callback too, before it waits
         // there for its caller. A direct manager call never reaches it, and a
         // port without ASYN_CANBLOCK has no thread: its line is the gate's.
+        let Taken(msg) = &mut request;
         if Self::c_dispatch(&msg.op) != CDispatch::Direct && self.driver.base().flags.can_block {
             self.link_user(&mut msg.user);
             msg.user.print(
@@ -3293,21 +3305,21 @@ impl PortActor {
                 ),
             );
         }
-        if let Reply::Lend(reply) = msg.reply {
-            let _finish = FinishGuard(msg.cancel);
+        if let Reply::Lend(reply) = request.0.reply {
+            let _finish = FinishGuard(request.0.cancel);
             return Some(Handoff::Caller {
                 claimed: Claimed {
-                    op: msg.op,
-                    user: msg.user,
-                    priority: msg.priority,
+                    op: request.0.op,
+                    user: request.0.user,
+                    priority: request.0.priority,
                 },
                 reply,
             });
         }
-        if self.driver.base().runs_off_port(msg.user.reason) {
-            return self.send_to_helper(msg);
+        if self.driver.base().runs_off_port(request.0.user.reason) {
+            return self.send_to_helper(request);
         }
-        run_and_answer(&mut Access::Owned(self), msg);
+        run_and_answer(&mut Access::Owned(self), request);
 
         // The port-level auto-connect C's `portThread` runs after this
         // (asynManager.c:858-863) is not this function's — it is the actor
@@ -3319,9 +3331,9 @@ impl PortActor {
         None
     }
 
-    /// `msg` for one of the port's helpers, or refused for want of a thread:
-    /// run here, what it leaves could not reach the port.
-    fn send_to_helper(&mut self, msg: ActorMessage) -> Option<Handoff> {
+    /// `request` for one of the port's helpers, or abandoned for want of a
+    /// thread: run here, what it leaves could not reach the port.
+    fn send_to_helper(&mut self, request: Taken) -> Option<Handoff> {
         let priority = self.priority;
         let helpers = self.helpers.get_or_insert_with(|| {
             let role = WorkerRole {
@@ -3336,13 +3348,13 @@ impl PortActor {
                 let errand = Errand {
                     lend: Arc::clone(&self.lend),
                     actor: self.id,
-                    msg: Some(msg),
+                    request: Some(request),
                     _helper: lease,
                 };
                 Some(Handoff::Helper(worker, errand))
             }
             Err(e) => {
-                msg.refuse(AsynError::Status {
+                request.abandon(AsynError::QueueRefused {
                     status: AsynStatus::Error,
                     message: format!("port {}: {e}", self.driver.base().port_name),
                 });
@@ -4550,29 +4562,6 @@ mod tests {
         reply_rx.blocking_recv().expect("actor dropped reply")
     }
 
-    /// No thread ran it: its request is refused and the port is home.
-    #[test]
-    fn an_errand_that_never_ran_refuses_its_request_and_gives_the_port_back() {
-        let (_tx, rx) = mpsc::unbounded_channel();
-        let mut actor = Box::new(PortActor::new(Box::new(TestDriver::new()), rx));
-        let lend = Arc::clone(&actor.lend);
-        let (reply, answer) = oneshot::channel();
-        let msg = ActorMessage::new(
-            RequestOp::Int32Write { value: 1 },
-            AsynUser::new(0),
-            CancelToken::new(),
-            reply,
-            SectionScope::current(),
-        );
-        let Some(Handoff::Helper(_worker, errand)) = actor.send_to_helper(msg) else {
-            panic!("no helper");
-        };
-        *lend.slot() = LendSlot::Offered(actor);
-        drop(errand);
-        assert!(matches!(*lend.slot(), LendSlot::Back(_)));
-        assert!(answer.blocking_recv().unwrap().is_err());
-    }
-
     /// A step a write rule defers runs on the whole driver, through its own
     /// override, before the write's reply: on the rule's success exit, on its
     /// failure exit, and for a step the deferred step defers in turn.
@@ -4784,6 +4773,60 @@ mod tests {
         cell.queue(user).unwrap();
         let _ = lend.give_back();
         (lend, cell, seen)
+    }
+
+    /// A put that runs beside its port and gets no thread to run on, with
+    /// none to be had and with one that goes before it runs: the error and
+    /// the end reach its cell or its waiter, and the port is home.
+    #[test]
+    fn a_put_no_thread_runs_ends_with_an_error() {
+        for limit in [0, 1] {
+            for waits in [false, true] {
+                let what = format!("{limit} threads, waits {waits}");
+                let (tx, rx) = mpsc::unbounded_channel();
+                let mut driver = TestDriver::new();
+                driver.base.flags.can_block = true;
+                driver.base.run_off_port(&[0]);
+                let mut actor = Box::new(PortActor::new(Box::new(driver), rx));
+                let role = WorkerRole {
+                    suffix: "put",
+                    stack: StackSizeClass::Big,
+                    priority: actor.priority,
+                };
+                actor.helpers = Some(WorkerPool::new("asyn", [role], limit));
+                actor.register();
+                let seen = Log::default();
+                let cell = actor.cells.new_cell(Arc::new(Outcomes(Arc::clone(&seen))));
+                let (reply, answer) = oneshot::channel();
+                if waits {
+                    let put = RequestOp::Int32Write { value: 1 };
+                    let scope = SectionScope::current();
+                    let token = CancelToken::new();
+                    let msg = ActorMessage::new(put, AsynUser::new(0), token, reply, scope);
+                    assert!(tx.send(msg).is_ok());
+                } else {
+                    cell.queue(&AsynUser::new(0)).unwrap();
+                }
+                actor.dequeue_at_release();
+                let handoff = actor.process_one();
+                let lend = Arc::clone(&actor.lend);
+                if limit == 0 {
+                    assert!(handoff.is_none(), "{what}");
+                } else {
+                    *lend.slot() = LendSlot::Offered(actor);
+                    drop(handoff);
+                    assert_eq!(lend.state(), "back", "{what}");
+                }
+                if waits {
+                    let answer = answer.blocking_recv().expect("the waiter is told");
+                    assert!(answer.is_err_and(|e| e.never_ran()), "{what}");
+                } else {
+                    assert_eq!(*seen.lock(), ["refused", "done"], "{what}");
+                    cell.queue(&AsynUser::new(0))
+                        .expect("the cell is free again");
+                }
+            }
+        }
     }
 
     /// The actor's own pass once the holder gave it back.

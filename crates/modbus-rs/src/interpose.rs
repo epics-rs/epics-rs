@@ -150,6 +150,9 @@ pub struct FramedRequest {
 /// links, the transaction ID echoed by the slave.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnwrappedResponse {
+    /// The address of the slave that sent it, on a serial line. `None` for
+    /// MBAP links: a gateway may answer under another unit identifier.
+    pub slave: Option<u8>,
     /// Response PDU starting with the function code.
     pub pdu: Vec<u8>,
     /// Transaction ID from the MBAP header (`None` for RTU/ASCII).
@@ -459,6 +462,7 @@ impl ModbusFramer {
                 }
                 let header = MbapHeader::from_bytes(&frame[..MBAP_HEADER_SIZE])?;
                 Ok(UnwrappedResponse {
+                    slave: None,
                     pdu: frame[MBAP_PDU_OFFSET..need].to_vec(),
                     transaction_id: Some(header.transaction_id),
                 })
@@ -478,6 +482,7 @@ impl ModbusFramer {
                 // Strip slave byte (front) and CRC (last 2).
                 let pdu = frame[1..frame.len() - 2].to_vec();
                 Ok(UnwrappedResponse {
+                    slave: Some(frame[0]),
                     pdu,
                     transaction_id: None,
                 })
@@ -524,6 +529,7 @@ impl ModbusFramer {
                 }
                 // Strip the slave byte.
                 Ok(UnwrappedResponse {
+                    slave: Some(body[0]),
                     pdu: body[1..].to_vec(),
                     transaction_id: None,
                 })

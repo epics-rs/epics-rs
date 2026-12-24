@@ -37,7 +37,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -328,6 +328,8 @@ pub struct SyncIoTransport {
     mbap: Option<MbapAccumulator>,
     /// What failed in the exchange the last `write_read` began.
     failure: Option<TransportFailure>,
+    /// When the last read gives up; `None` when it waits forever.
+    deadline: Option<Instant>,
 }
 
 impl SyncIoTransport {
@@ -349,7 +351,12 @@ impl SyncIoTransport {
             write_delay,
             mbap: matches!(link, LinkType::Tcp).then(MbapAccumulator::new),
             failure: None,
+            deadline: None,
         }
+    }
+
+    fn start_timeout(&mut self) {
+        self.deadline = self.handle.timeout().map(|t| Instant::now() + t);
     }
 
     /// The single reader: every byte this transport takes off the port passes
@@ -371,8 +378,12 @@ impl SyncIoTransport {
         &mut self,
         expected: usize,
         first: Option<LinkRead>,
+        rest: Option<Duration>,
     ) -> crate::error::ModbusResult<Vec<u8>> {
-        let handle = &self.handle;
+        let handle = match rest {
+            Some(rest) => &self.handle.with_timeout(rest),
+            None => &self.handle,
+        };
         let failure = &mut self.failure;
         let mut first = first;
         let mut read_chunk = move |need: usize| match first.take() {
@@ -497,7 +508,15 @@ impl OctetTransport for SyncIoTransport {
         expected: usize,
         _timeout: Duration,
     ) -> crate::error::ModbusResult<Vec<u8>> {
-        self.frame_from(expected, None)
+        self.start_timeout();
+        self.frame_from(expected, None, None)
+    }
+
+    fn read_on(&mut self, expected: usize) -> crate::error::ModbusResult<Vec<u8>> {
+        let rest = self
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        self.frame_from(expected, None, rest)
     }
 
     fn hold(&mut self) -> crate::error::ModbusResult<Box<dyn std::any::Any>> {
@@ -532,12 +551,13 @@ impl OctetTransport for SyncIoTransport {
             std::thread::sleep(self.write_delay);
         }
         self.failure = None;
+        self.start_timeout();
         let first = rescue(
             self.handle.write_read(0, data, expected),
             false,
             &mut self.failure,
         )?;
-        self.frame_from(expected, Some(first))
+        self.frame_from(expected, Some(first), None)
     }
 }
 
@@ -3139,7 +3159,7 @@ mod tests {
 
         struct Paced {
             base: PortDriverBase,
-            replied: Option<std::time::Instant>,
+            replied: Option<Instant>,
             gaps: Arc<std::sync::Mutex<Vec<Duration>>>,
             slave: u8,
         }
@@ -3159,7 +3179,7 @@ mod tests {
             }
             fn io_read_octet(&mut self, _user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
                 buf[0] = self.slave;
-                self.replied = Some(std::time::Instant::now());
+                self.replied = Some(Instant::now());
                 OctetReadResult::ok(1, EomReason::empty())
             }
         }
@@ -3399,6 +3419,106 @@ mod tests {
         frame.push((crc & 0xFF) as u8);
         frame.push((crc >> 8) as u8);
         frame
+    }
+
+    /// A slave that keeps answering late must not keep the request of another
+    /// one alive: what is read past its reply is read in the time that is
+    /// left. An old transaction ID starts the time again, as C's re-read does
+    /// (modbusInterpose.c:348-366).
+    #[test]
+    fn a_skipped_serial_reply_does_not_renew_the_timeout() {
+        const REPLY_TIME: Duration = Duration::from_millis(5);
+
+        struct SlowReplies {
+            base: PortDriverBase,
+            replies: std::vec::IntoIter<Vec<u8>>,
+            waits: Arc<Mutex<Vec<Duration>>>,
+        }
+        impl PortDriver for SlowReplies {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+            fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+                Ok(data.len())
+            }
+            fn io_read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+                self.waits.lock().unwrap().push(user.timeout.unwrap());
+                std::thread::sleep(REPLY_TIME);
+                let reply = self.replies.next().expect("a read past the own reply");
+                buf[..reply.len()].copy_from_slice(&reply);
+                OctetReadResult::ok(reply.len(), EomReason::empty())
+            }
+        }
+
+        let late = rtu_response(&[0x02, 0x03, 0x02, 0x22, 0x22]);
+        let own = [0x01, 0x03, 0x02, 0x11, 0x11];
+        let cases = [
+            (
+                "MB_LATE_RTU",
+                LinkType::Rtu,
+                vec![late.clone(), late, rtu_response(&own)],
+            ),
+            (
+                "MB_LATE_TCP",
+                LinkType::Tcp,
+                vec![
+                    tcp_response(9, &own),
+                    tcp_response(9, &own),
+                    tcp_response(1, &own),
+                ],
+            ),
+        ];
+        for (name, link, replies) in cases {
+            let waits = Arc::<Mutex<Vec<Duration>>>::default();
+            let (runtime, _jh) = create_port_runtime_unclaimed(
+                SlowReplies {
+                    base: PortDriverBase::new(
+                        name,
+                        1,
+                        PortFlags {
+                            can_block: true,
+                            ..PortFlags::default()
+                        },
+                        InterfaceMask::OCTET,
+                        InterfaceMask::NONE,
+                    ),
+                    replies: replies.into_iter(),
+                    waits: Arc::clone(&waits),
+                },
+                RuntimeConfig::default(),
+            )
+            .expect("port runtime must start");
+            let handle = SyncIOHandle::from_handle(
+                runtime.port_handle().clone(),
+                0,
+                crate::driver::READ_TIMEOUT,
+                InterfaceType::Octet,
+            )
+            .unwrap();
+            let mut engine = crate::driver::ModbusEngine::new(test_config(0, 1), link).unwrap();
+            engine
+                .poll(&mut SyncIoTransport::new(handle, link))
+                .unwrap();
+            assert_eq!(engine.data(), [0x1111], "{name}");
+            runtime.shutdown();
+
+            let waits = waits.lock().unwrap();
+            let used = |n: u32| match link {
+                LinkType::Rtu => REPLY_TIME * n,
+                _ => Duration::ZERO,
+            };
+            assert_eq!(waits.len(), 3, "{name}");
+            for (n, wait) in (0..).zip(waits.iter()) {
+                assert!(
+                    *wait <= crate::driver::READ_TIMEOUT - used(n),
+                    "{name}: {waits:?}"
+                );
+                assert_eq!(*wait == crate::driver::READ_TIMEOUT, used(n).is_zero());
+            }
+        }
     }
 
     /// Finding 1: C runs every Modbus transaction through
@@ -4856,7 +4976,7 @@ mod tests {
         let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
         while written.lock().unwrap().is_empty() {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "the signalled poller never issued its cycle"
             );
             tokio::task::yield_now().await;
@@ -5170,7 +5290,7 @@ mod tests {
         let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
         while requests.lock().unwrap().is_empty() {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "writing POLL_DELAY never started the port: no poller was spawned"
             );
             tokio::task::yield_now().await;
@@ -8769,7 +8889,7 @@ mod tests {
                 break;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "the poller must keep polling after the I/O errors and recover — READ_OK={read_ok}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -8833,10 +8953,7 @@ mod tests {
 
         let deadline = epics_base_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
         while written.lock().unwrap().is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the poller never polled"
-            );
+            assert!(Instant::now() < deadline, "the poller never polled");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         // Many poll delays for a poll the gate should hold.

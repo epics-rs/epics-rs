@@ -4,15 +4,22 @@
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
+use asyn_rs::interpose::EomReason;
+use asyn_rs::interrupt::InterruptValue;
+use asyn_rs::request::RequestOp;
+use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::background::callback_executor::set_parallel_threads;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
-use epics_base_rs::runtime::task::{CallbackPriority, request_cell, test_block_on};
+use epics_base_rs::runtime::task::{
+    CallbackPriority, request_cell, start_cell_background, test_block_on,
+};
 use fact_budget::FACT_BUDGET;
 use stream_rs::error::{set_stream_debug, set_stream_debug_file, set_stream_error};
 
 use super::a_bus_lock_has_one_owner::Debug;
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
+use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, octet, wait_until};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, driver, event, input, polls};
 
 /// A report's sign that no run goes on.
@@ -31,6 +38,14 @@ record(longout, "SLOW") { field(DTYP, "asynInt32") field(OUT, "@asyn(DEV,0)X") f
 pub(super) struct LowBand {
     runs: Receiver<()>,
     _release: Sender<()>,
+}
+
+/// Returns after every timer of the low band that is due before `delay`.
+fn timers_due(delay: Duration) {
+    let (runs, running) = channel();
+    let holder = CallbackCell::new(Holder(Mutex::new(Some((runs, channel().1)))));
+    start_cell_background(CallbackPriority::Low, delay, &holder);
+    running.recv_timeout(FACT_BUDGET).unwrap();
 }
 
 struct Holder(Mutex<Option<(Sender<()>, Receiver<()>)>>);
@@ -135,6 +150,106 @@ fn a_loss_in_the_records_own_chain() {
         ioc.until("N", "3").await;
         assert_eq!(counts(&ioc), ("3".into(), "1".into()));
     });
+}
+
+/// C asks for a poll there, and the line goes on with the next one.
+#[test]
+fn before_the_end_of_a_line_that_only_a_timeout_ends() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = ''; PollPeriod = 100000; p { in \"%d\"; }";
+        let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        let whole = |text| InterruptValue {
+            eom_reason: EomReason::END,
+            ..octet(text)
+        };
+        let band = LowBand::queue().wait();
+        driver(&ioc, move |port| {
+            port.interrupts().notify(whole("12"));
+            input(port, "34");
+        });
+        drop(band);
+        ioc.until("REC", "34").await;
+        ioc.until("N", "2").await;
+        driver(&ioc, move |port| port.interrupts().notify(whole("56")));
+        ioc.until("REC", "56").await;
+        ioc.until("N", "3").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+#[test]
+fn before_the_end_of_a_line_the_port_has_no_read_for() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = ''; PollPeriod = 100000; p { in \"%d\"; }";
+        let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        driver(&ioc, Ioc::port_idle);
+        let band = LowBand::queue().wait();
+        driver(&ioc, |port| {
+            port.interrupts().notify(InterruptValue {
+                eom_reason: EomReason::END,
+                ..octet("12")
+            });
+            input(port, "34");
+        });
+        for op in [
+            RequestOp::SetAutoConnect { yes: false },
+            RequestOp::Disconnect,
+        ] {
+            let user = AsynUser::new(0).with_addr(0);
+            ioc.port.submit_blocking(op, user).unwrap();
+        }
+        drop(band);
+        ioc.until("REC", "34").await;
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// `REC` begins the line of its next cycle, whose rest is `read` by the port
+/// or comes by itself after the port's read ended at once.
+async fn before_a_line_begun(read: bool) {
+    let protocol = "Terminator = LF; PollPeriod = 100000; ReadTimeout = 100000; p { in \"%d\"; }";
+    let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+    wait_until("the I/O Intr run", || polls(&ioc));
+    driver(&ioc, Ioc::port_idle);
+    if read {
+        let data = b"P3\n".to_vec();
+        let write = RequestOp::OctetWrite { data };
+        ioc.port.submit_blocking(write, AsynUser::new(0)).unwrap();
+    }
+    driver(&ioc, |port| input(port, "1\n2"));
+    if !read {
+        ioc.until("N", "1").await;
+        wait_until("the next run", || polls(&ioc));
+        driver(&ioc, Ioc::port_idle);
+        timers_due(Duration::from_millis(100));
+        driver(&ioc, |port| input(port, "3\n"));
+    }
+    ioc.until("REC", "23").await;
+    ioc.until("N", "2").await;
+    assert_eq!(ioc.get("AL"), "0");
+}
+
+#[test]
+fn before_the_rest_of_a_line_comes_by_itself() {
+    if !crate::common::ran_in_own_process() {
+        test_block_on(before_a_line_begun(false));
+    }
+}
+
+#[test]
+fn before_the_rest_of_a_line_is_read() {
+    if !crate::common::ran_in_own_process() {
+        test_block_on(before_a_line_begun(true));
+    }
 }
 
 #[test]

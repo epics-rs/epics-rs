@@ -2620,6 +2620,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn eval_in(&self) -> Result<(), ProtocolResult> {
         self.set_flags(ACCEPT_INPUT);
         let mut expected_input = self.max_input.get() as isize;
+        let mut begun = false;
         while let Some(status) = self.unparsed_input.get() {
             // handle early input
             debug!(
@@ -2632,6 +2633,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 Taken::More(size) => {
                     // -1: don't know how much
                     expected_input = size.max(0);
+                    begun = true;
                     break;
                 }
                 Taken::Restart => {}
@@ -2650,12 +2652,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 ));
                 self.unlock_bus();
             }
-            return accepted(self.bus().bus_read_request(
-                self.poll_period.get(),
-                self.read_timeout.get(),
-                expected_input,
-                true,
-            ));
+            let (bus, poll_period) = (self.bus(), self.poll_period.get());
+            let read_timeout = self.read_timeout.get();
+            return accepted(if begun {
+                bus.bus_read_more_request(poll_period, read_timeout, expected_input)
+            } else {
+                bus.bus_read_request(poll_period, read_timeout, expected_input, true)
+            });
         }
         // continue with readCallback() in another thread
         accepted(self.bus().bus_read_request(

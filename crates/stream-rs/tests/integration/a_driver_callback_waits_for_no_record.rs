@@ -1427,7 +1427,7 @@ async fn hearing_with(records: &str, commands: &str, pieces: &[u8]) -> (Ioc, Sen
 
 impl Ioc {
     /// The port's queue is empty.
-    fn port_idle(port: &PortHandle) {
+    pub(super) fn port_idle(port: &PortHandle) {
         let last = AsynUser::new(0).with_priority(QueuePriority::Low);
         port.submit_blocking(RequestOp::GetInputEos, last).unwrap();
     }

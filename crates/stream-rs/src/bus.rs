@@ -299,6 +299,16 @@ pub trait StreamBusInterface: Send + Sync {
     ) -> bool {
         false
     }
+    /// An asynchronous [`Self::read_request`] for the rest of input that has
+    /// begun, so no more may come: it ends `readtimeout_ms` from now.
+    fn read_more_request(
+        &self,
+        replytimeout_ms: u64,
+        readtimeout_ms: u64,
+        expected_length: isize,
+    ) -> bool {
+        self.read_request(replytimeout_ms, readtimeout_ms, expected_length, true)
+    }
     fn supports_event(&self) -> bool {
         false
     }
@@ -449,6 +459,14 @@ pub trait ClientBus {
         expected_length: isize,
         async_: bool,
     ) -> bool;
+    fn bus_read_more_request(
+        &self,
+        replytimeout_ms: u64,
+        readtimeout_ms: u64,
+        expected_length: isize,
+    ) -> bool {
+        self.bus_read_request(replytimeout_ms, readtimeout_ms, expected_length, true)
+    }
     fn bus_finish(&self);
     fn bus_connect_request(&self, timeout_ms: u64) -> bool;
     fn bus_disconnect(&self) -> bool;
@@ -495,6 +513,17 @@ impl ClientBus for Option<Arc<BusInterface>> {
         self.as_ref().is_some_and(|b| {
             b.bus
                 .read_request(replytimeout_ms, readtimeout_ms, expected_length, async_)
+        })
+    }
+    fn bus_read_more_request(
+        &self,
+        replytimeout_ms: u64,
+        readtimeout_ms: u64,
+        expected_length: isize,
+    ) -> bool {
+        self.as_ref().is_some_and(|b| {
+            b.bus
+                .read_more_request(replytimeout_ms, readtimeout_ms, expected_length)
         })
     }
     fn bus_finish(&self) {

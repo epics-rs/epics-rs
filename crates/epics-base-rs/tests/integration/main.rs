@@ -73,6 +73,7 @@ mod a_link_read_is_one_update;
 mod a_link_relinked_before_ca_run_opens_at_ca_run;
 mod a_link_render_reads_the_reader_its_source_links_back_to;
 mod a_lnkcalc_string_arg_is_refused_at_load;
+mod a_load_during_record_init_is_refused;
 mod a_local_ca_link_put_keeps_what_its_target_holds;
 mod a_local_ca_link_reads_an_enum_as_the_servers_string;
 mod a_local_put_behind_a_put_callback_in_flight_is_queued;

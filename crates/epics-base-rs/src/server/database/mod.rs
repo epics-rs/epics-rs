@@ -3080,13 +3080,15 @@ impl PvDatabase {
     /// the phase, because an `st.cmd` issues several loads and they are all one
     /// `iocInit` (R18-92).
     ///
-    /// # Refused once the IOC is running (R19-63)
+    /// # Refused once the records have their lock sets (R19-63)
     ///
     /// C admits no record creation after `iocInit`: `dbReadCOM`
     /// (`dbLexRoutines.c:236`) fails every `.db`/`.dbd` read with `-2` once
     /// `getIocState() != iocVoid`, and `dbCreateRecordCallFunc`
     /// (`dbStaticIocRegister.c:288-291` at `f4ccf7bc8`, a command no release
-    /// tag carries) fails with `S_dbLib_postInitRecRegister`.
+    /// tag carries) fails with `S_dbLib_postInitRecRegister`. Here a load is
+    /// taken until `iocInit` builds the lock sets, which is after its first
+    /// init hooks and ahead of the first `init_record`.
     /// Asking to create records IS asking to enter the load phase, so the answer
     /// lives here and is a `Result` the caller cannot ignore — a creator that
     /// never asked cannot be written by accident, and one that asked cannot
@@ -3100,6 +3102,11 @@ impl PvDatabase {
     #[must_use = "C refuses a load after iocInit (dbReadCOM, dbLexRoutines.c:236); \
                   the refusal must be reported and no record created"]
     pub fn begin_load(&self) -> Result<(), IocAlreadyInitialized> {
+        // The links a load brings now would join no sets: the build that reads
+        // them is past.
+        if self.lock_sets_built() {
+            return Err(IocAlreadyInitialized);
+        }
         let mut phase = self.inner.init_phase.lock().unwrap();
         match *phase {
             // The only producer of `Loading`.

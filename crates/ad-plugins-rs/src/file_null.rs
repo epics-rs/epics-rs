@@ -8,7 +8,7 @@ use ad_core_rs::error::{ADError, ADResult};
 use ad_core_rs::ndarray::NDArray;
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
-use ad_core_rs::plugin::file_controller::{FileControl, FilePluginController};
+use ad_core_rs::plugin::file_controller::{FileControl, FileEnd, FilePluginController};
 use ad_core_rs::plugin::runtime::{NDPluginProcess, ProcessResult};
 use asyn_rs::port::InterfaceMask;
 use parking_lot::Mutex;
@@ -108,6 +108,10 @@ impl NDPluginProcess for NullFileProcessor {
         // which takes that lock in its writes.
         let mut post = ad_core_rs::plugin::runtime::PortPost::of(self.attributes.as_ref());
         self.ctrl.lock().process_array(array, &mut post)
+    }
+
+    fn file_end(&self) -> Option<&dyn FileEnd> {
+        Some(&self.ctrl)
     }
 
     fn bind_attributes(&mut self, attributes: ad_core_rs::plugin::runtime::PluginAttributes) {

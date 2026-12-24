@@ -3,6 +3,7 @@
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
 mod a_pool_panic_is_announced_on_its_caller;
+mod an_exit_in_the_middle_loses_no_frame;
 mod an_ndpvxs_pv_is_listed_under_builtin;
 mod array_posts_at_the_edge;
 mod circular_buff_configure_max_buffers;

@@ -32,6 +32,7 @@ use asyn_rs::interfaces::InterfaceType;
 use asyn_rs::interrupt::{InterruptFilter, SyncCallbackSubscription};
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::{DrvUserRequest, InterfaceMask, PortDriver, PortDriverBase, PortFlags};
+use asyn_rs::port_handle::AsyncCompletionHandle;
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
 use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
@@ -331,6 +332,26 @@ impl Port {
 
     fn put(&self, put: &Put) {
         self.store(put);
+        self.settle();
+    }
+
+    /// `puts` stored, their answers to come: one may wait for a frame.
+    fn submit(&self, puts: &[Put]) -> Vec<AsyncCompletionHandle> {
+        let port = self.handle.port_runtime().port_handle();
+        let puts = puts
+            .iter()
+            .map(|put| self.request(put))
+            .map(|(op, user)| port.try_submit(op, user).unwrap())
+            .collect();
+        port.with_driver_blocking(|_: &mut PluginPortDriver| ())
+            .unwrap();
+        puts
+    }
+
+    fn answered(&self, puts: Vec<AsyncCompletionHandle>) {
+        for put in puts {
+            put.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+        }
         self.settle();
     }
 
@@ -1059,6 +1080,96 @@ fn process_of_two_threads() {
         &[("AUTO_OFFSET_SCALE", 0, Int(1))],
         &["NUM_FILTERED", "SCALE", "OFFSET", "VALID_BACKGROUND"],
     );
+}
+
+/// `state` after `last` and then `puts`, the frame still out of its plugin
+/// when the port runs them, is `state` with the frame settled first.
+fn after_the_frame_out<P: NDPluginProcess>(
+    wrong: &mut String,
+    processor: impl Fn() -> P,
+    setup: impl Fn(&Port),
+    last: &NDArray,
+    puts: &[Put],
+) {
+    let id = last.unique_id;
+    let run = |kept: Option<i32>| {
+        let port = Port::new(processor(), 0);
+        setup(&port);
+        port.stage.set(|f| f.kept = kept);
+        port.publish(last);
+        port.stage.wait(|f| f.through == Some(id));
+        if kept.is_none() {
+            port.settle();
+        }
+        let puts = port.submit(puts);
+        port.stage.set(|f| f.kept = None);
+        port.answered(puts);
+        let mut params = port.params();
+        // Posted by the tick, at its own time.
+        params.retain(|(name, _), _| *name != "AP_Data");
+        params
+    };
+    let (got, want) = (run(Some(id)), run(None));
+    if got != want {
+        let plugin = processor().plugin_type().to_owned();
+        writeln!(wrong, "{plugin} {puts:?}:\n{}", differing(&got, &want)).unwrap();
+    }
+}
+
+/// ProcessPlugin with BlockingCallbacks runs its frame in the data loop.
+#[test]
+fn process_plugin_past_a_frame_out() {
+    let mut wrong = String::new();
+    let again = [
+        ("BLOCKING_CALLBACKS", 0, Int(1)),
+        ("PROCESS_PLUGIN", 0, Int(1)),
+    ];
+    after_the_frame_out(
+        &mut wrong,
+        || CircularBuffProcessor::new(1, 2, TriggerCondition::default(), 10),
+        |port| {
+            port.put(&("CIRC_BUFF_PRE_TRIGGER", 0, Int(1)));
+            port.put(&("CIRC_BUFF_POST_TRIGGER", 0, Int(2)));
+            port.put(&("CIRC_BUFF_PRESET_TRIGGER_COUNT", 0, Int(1)));
+            port.put(&("CIRC_BUFF_CONTROL", 0, Int(START)));
+            port.frame(&frame(1, &[4], 1.0));
+            port.put(&("CIRC_BUFF_SOFT_TRIGGER", 0, Int(1)));
+        },
+        &frame(2, &[4], 2.0),
+        &again,
+    );
+    after_the_frame_out(
+        &mut wrong,
+        || TimeSeriesProcessor::new(1),
+        |port| {
+            port.put(&("TS_NUM_POINTS", 0, Int(3)));
+            port.put(&("TS_ACQUIRE", 0, Int(1)));
+            port.frame(&frame(1, &[1], 1.0));
+        },
+        &frame(2, &[1], 2.0),
+        &again,
+    );
+    after_the_frame_out(
+        &mut wrong,
+        || AttrPlotProcessor::new(2, 10, 1),
+        |port| port.frame(&frame(1, &[4], 1.0)),
+        &frame(2, &[4], 2.0),
+        &again,
+    );
+    after_the_frame_out(
+        &mut wrong,
+        || PosPluginProcessor::new(PosMode::Keep),
+        |port| {
+            port.put(&("NDPos_IDName", 0, Text("ID")));
+            port.put(&("NDPos_IDStart", 0, Int(1)));
+            port.put(&("NDPos_IDDifference", 0, Int(0)));
+            port.put(&("NDPos_Filename", 0, Text(POSITIONS)));
+            port.put(&("NDPos_Running", 0, Int(1)));
+        },
+        &frame(1, &[4], 1.0),
+        &again,
+    );
+    assert!(wrong.is_empty(), "\n{wrong}");
 }
 
 /// The port evaluates them, behind the put it is on.

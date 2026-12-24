@@ -4813,6 +4813,10 @@ struct WorkerPool {
     queue: Arc<WorkQueue>,
     threads: Vec<thread::JoinHandle<()>>,
     size: usize,
+    /// Frames dispatched and not [`Self::back`] yet.
+    out: usize,
+    /// What each [`GiveBack`] sent.
+    reports: tokio::sync::mpsc::UnboundedReceiver<Option<DoneItem>>,
 }
 
 impl WorkerPool {
@@ -4822,17 +4826,32 @@ impl WorkerPool {
         self.size
     }
 
-    fn dispatch(&self, msg: ArrayMessage) {
+    fn dispatch(&mut self, msg: ArrayMessage) {
         self.queue.push(WorkItem { msg });
+        self.out += 1;
+    }
+
+    /// The next frame to come back, `None` when it was lost.
+    async fn back(&mut self) -> Option<DoneItem> {
+        match self.reports.recv().await {
+            Some(report) => {
+                self.out -= 1;
+                report
+            }
+            // Every thread is gone, and what is still queued with them.
+            None => {
+                self.out = 0;
+                None
+            }
+        }
     }
 
     /// Close the queue and join every worker, C's `deleteCallbackThreads`
     /// (NDPluginDriver.cpp:1015-1074).
     ///
-    /// A worker never waits on the data loop — it pushes its `DoneItem` into
-    /// an unbounded channel and returns — so joining from the loop cannot
-    /// deadlock. Frames finished during the join stay in the done channel for
-    /// the caller to drain before it swaps in the new pool.
+    /// A worker never waits on the data loop — it pushes its report into an
+    /// unbounded channel and returns — so joining from the loop cannot
+    /// deadlock. Frames finished during the join are still [`Self::back`]'s.
     ///
     /// Idempotent, because `Drop` runs it again on a pool that was respawned
     /// out of the way.
@@ -4858,12 +4877,9 @@ fn spawn_worker_pool<P: NDPluginProcess>(
     shared: Arc<parking_lot::Mutex<SharedProcessorInner>>,
     processor: Arc<P>,
     num_threads: usize,
-) -> (
-    WorkerPool,
-    tokio::sync::mpsc::UnboundedReceiver<Option<DoneItem>>,
-) {
+) -> WorkerPool {
     let queue = Arc::new(WorkQueue::new());
-    let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, reports) = tokio::sync::mpsc::unbounded_channel();
     let size = num_threads.max(1);
     let (plugin_threads, port) = {
         let shared = shared.lock();
@@ -4934,14 +4950,30 @@ fn spawn_worker_pool<P: NDPluginProcess>(
         });
         threads.push(jh);
     }
-    (
-        WorkerPool {
-            queue,
-            threads,
-            size,
-        },
-        done_rx,
-    )
+    WorkerPool {
+        queue,
+        threads,
+        size,
+        out: 0,
+        reports,
+    }
+}
+
+/// Wait for the frames out with `pool` and finish them. None of them waits
+/// for the data loop: a callback thread's report never blocks, and a put made
+/// on it is not held.
+async fn complete_frames_out(
+    pool: &mut WorkerPool,
+    shared: &Arc<parking_lot::Mutex<SharedProcessorInner>>,
+    delivery: &Delivery,
+    callbacks_gate: &mut FrameGate,
+    scatter_cursor: &mut usize,
+) {
+    while pool.out > 0 {
+        if let Some(item) = pool.back().await {
+            complete_frame(shared, delivery, item, callbacks_gate, scatter_cursor).await;
+        }
+    }
 }
 
 /// Finish a frame a callback thread has processed: fold the result into the
@@ -4955,18 +4987,15 @@ fn spawn_worker_pool<P: NDPluginProcess>(
 async fn complete_frame(
     shared: &Arc<parking_lot::Mutex<SharedProcessorInner>>,
     delivery: &Delivery,
-    item: Option<DoneItem>,
+    item: DoneItem,
     callbacks_gate: &mut FrameGate,
     scatter_cursor: &mut usize,
 ) {
-    let Some(DoneItem {
+    let DoneItem {
         msg,
         processed,
         started,
-    }) = item
-    else {
-        return;
-    };
+    } = item;
     let batch = ParamBatch::new(callbacks_gate);
     let output = {
         let mut guard = shared.lock();
@@ -5120,17 +5149,15 @@ fn plugin_data_loop<P: NDPluginProcess>(
         let mut held_barriers: Vec<std::sync::mpsc::SyncSender<()>> = Vec::new();
         // The callback threads (C++ `createCallbackThreads`,
         // NDPluginDriver.cpp:996-1001) and the frames currently out with them.
-        // `in_flight` is the dispatch bound: an array is left in `array_rx`
-        // until a worker is free, so `QueueFree` keeps counting the same thing
-        // C counts.
+        // An array is left in `array_rx` until a worker is free, so
+        // `QueueFree` keeps counting the same thing C counts.
         let initial_threads = shared.lock().num_threads.max(1) as usize;
-        let (mut pool, mut done_rx) = spawn_worker_pool(
+        let mut pool = spawn_worker_pool(
             &sender_port_name,
             Arc::clone(&shared),
             Arc::clone(&processor),
             initial_threads,
         );
-        let mut in_flight: usize = 0;
         // The sequence number of the last param change applied, and the
         // arrays taken from the queue that wait for later ones, oldest first.
         let mut applied: u64 = 0;
@@ -5164,13 +5191,13 @@ fn plugin_data_loop<P: NDPluginProcess>(
             if !held_barriers.is_empty()
                 && array_rx.pending() == 0
                 && held.is_empty()
-                && in_flight == 0
+                && pool.out == 0
             {
                 for ack in held_barriers.drain(..) {
                     let _ = ack.try_send(());
                 }
             }
-            if input_over && in_flight == 0 {
+            if input_over && pool.out == 0 {
                 break true;
             }
             tokio::select! {
@@ -5292,7 +5319,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                 // gate nor the enable flag is consulted again.
                                 if let Some(mut old) = old_rx {
                                     let mut open = true;
-                                    while open || in_flight > 0 {
+                                    while open || pool.out > 0 {
                                         tokio::select! {
                                             biased;
                                             // `End` waits in `param_rx`: the
@@ -5304,21 +5331,19 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                                 }
                                                 open = false;
                                             }
-                                            msg = old.recv_msg(), if open && in_flight < pool.size() => match msg {
+                                            msg = old.recv_msg(), if open && pool.out < pool.size() => match msg {
                                                 // One stamped past the
                                                 // changes applied so far
                                                 // waits, with every array
                                                 // behind it, for the loop.
                                                 Some(msg) if held.is_empty() && msg.params <= applied => {
                                                     pool.dispatch(msg);
-                                                    in_flight += 1;
                                                 }
                                                 Some(msg) => held.push_back(msg),
                                                 None => open = false,
                                             },
-                                            item = done_rx.recv(), if in_flight > 0 => match item {
-                                                Some(item) => {
-                                                    in_flight -= 1;
+                                            item = pool.back(), if pool.out > 0 => {
+                                                if let Some(item) = item {
                                                     complete_frame(
                                                         &shared,
                                                         &delivery,
@@ -5328,8 +5353,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                                     )
                                                     .await;
                                                 }
-                                                None => in_flight = 0,
-                                            },
+                                            }
                                         }
                                     }
                                 }
@@ -5340,7 +5364,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                             if reason == num_threads_reason || reason == queue_size_reason {
                                 let want = shared.lock().num_threads.max(1) as usize;
                                 if reason == queue_size_reason || want != pool.size() {
-                                    let (new_pool, new_done) = spawn_worker_pool(
+                                    let new_pool = spawn_worker_pool(
                                         &sender_port_name,
                                         Arc::clone(&shared),
                                         Arc::clone(&processor),
@@ -5348,27 +5372,31 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     );
                                     let mut old_pool =
                                         std::mem::replace(&mut pool, new_pool);
-                                    let mut old_done =
-                                        std::mem::replace(&mut done_rx, new_done);
                                     old_pool.shutdown();
-                                    // Every worker has exited, so `recv` runs
-                                    // out exactly when the last frame the old
-                                    // pool finished has been published.
-                                    while let Some(item) = old_done.recv().await {
-                                        complete_frame(
-                                            &shared,
-                                            &delivery,
-                                            item,
-                                            &mut callbacks_gate,
-                                            &mut scatter_cursor,
-                                        )
-                                        .await;
-                                    }
-                                    in_flight = 0;
+                                    complete_frames_out(
+                                        &mut old_pool,
+                                        &shared,
+                                        &delivery,
+                                        &mut callbacks_gate,
+                                        &mut scatter_cursor,
+                                    )
+                                    .await;
                                     // C republishes QueueFree after
                                     // createCallbackThreads (`:1006`).
                                     last_queue_free = None;
                                 }
+                            }
+                            // A frame run in this loop comes after those
+                            // already with the callback threads.
+                            if reason == process_plugin_reason && blocking {
+                                complete_frames_out(
+                                    &mut pool,
+                                    &shared,
+                                    &delivery,
+                                    &mut callbacks_gate,
+                                    &mut scatter_cursor,
+                                )
+                                .await;
                             }
                             // G5: ProcessPlugin re-injects the cached input
                             // array (C++ writeInt32 NDPluginDriver.cpp:739-746)
@@ -5567,7 +5595,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                 // then stays queued, which is what C's blocking
                 // `pToThreadMsgQ_->receive()` does on each of its N threads.
                 msg = next_frame(&mut held, &mut array_rx, applied),
-                    if !input_over && in_flight < pool.size() => {
+                    if !input_over && pool.out < pool.size() => {
                     match msg {
                         Some(msg) => {
                             // Note there is no `enabled` check here. In C
@@ -5628,7 +5656,6 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     .await;
                             } else {
                                 pool.dispatch(msg);
-                                in_flight += 1;
                                 if let Some(qb) = queue_batch {
                                     qb.flush(&mut callbacks_gate);
                                 }
@@ -5637,16 +5664,10 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         None => input_over = true,
                     }
                 }
-                done = done_rx.recv(), if in_flight > 0 => {
-                    match done {
-                        Some(item) => {
-                            in_flight -= 1;
-                            complete_frame(&shared, &delivery, item, &mut callbacks_gate, &mut scatter_cursor)
-                                .await;
-                        }
-                        // Every worker is gone without a reply: nothing can
-                        // come back, so stop waiting on frames that are lost.
-                        None => in_flight = 0,
+                done = pool.back(), if pool.out > 0 => {
+                    if let Some(item) = done {
+                        complete_frame(&shared, &delivery, item, &mut callbacks_gate, &mut scatter_cursor)
+                            .await;
                     }
                 }
                 // A drop the producer counted. C publishes DroppedArrays from
@@ -5668,7 +5689,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                 // move; the recv arm above then publishes. Only a backlog
                 // behind busy threads, or behind a held array, shows here.
                 _ = admission.depth_moved() => {
-                    if !held.is_empty() || in_flight >= pool.size() {
+                    if !held.is_empty() || pool.out >= pool.size() {
                         let max_cap = array_rx.max_capacity();
                         let free = max_cap.saturating_sub(array_rx.pending()) as i32;
                         if last_queue_free != Some(free) {
@@ -5731,7 +5752,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
                     }
                     let finish = processor.file_end().is_some();
                     if !finish {
-                        dropped += in_flight;
+                        dropped += pool.out;
                     }
                     if dropped > 0 {
                         epics_libcom_rs::stderr_println!(
@@ -5756,16 +5777,14 @@ fn plugin_data_loop<P: NDPluginProcess>(
             // The frames the callback threads still have are counted before
             // their file is closed.
             pool.shutdown();
-            while let Some(item) = done_rx.recv().await {
-                complete_frame(
-                    &shared,
-                    &delivery,
-                    item,
-                    &mut callbacks_gate,
-                    &mut scatter_cursor,
-                )
-                .await;
-            }
+            complete_frames_out(
+                &mut pool,
+                &shared,
+                &delivery,
+                &mut callbacks_gate,
+                &mut scatter_cursor,
+            )
+            .await;
         }
         if let Some(files) = processor.file_end() {
             let attributes = shared.lock().attributes.clone();
@@ -7571,7 +7590,7 @@ mod tests {
             output,
             "",
             test_wiring(),
-            DEFAULT_PLUGIN_THREADS,
+            DEFAULT_PLUGIN_THREADS.with_max_threads(2),
         );
         claim
             .publish(
@@ -7757,6 +7776,23 @@ mod tests {
     fn a_put_whose_frame_panics_is_answered() {
         a_process_plugin_put_is_answered_past_a_panic::<false>("PPPANIC");
         a_process_plugin_put_is_answered_past_a_panic::<true>("PPPANICL");
+    }
+
+    #[test]
+    fn puts_past_a_frame_lost_beside_another_thread_are_answered() {
+        let handle = runs_per_frame::<false>("LOSTTWO", 1, NDArrayOutput::new(), |run| {
+            assert_ne!(run, 1, "the first run")
+        });
+        let port = handle.port_runtime().port_handle();
+        let put = |reason, value| Put::start(port, reason, value).answered();
+        let of = &handle.plugin_params;
+        put(of.num_threads, 2);
+        send_array(handle.array_sender(), make_test_array(1));
+        put(of.process_plugin, 1);
+        put(of.queue_size, 5);
+        put(of.num_threads, 1);
+        send_array(handle.array_sender(), make_test_array(2));
+        assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
     }
 
     /// Two puts while the first one's frame runs, the port stopped meanwhile

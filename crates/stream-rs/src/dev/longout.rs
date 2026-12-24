@@ -100,7 +100,7 @@ fn write_data(
 struct Longout;
 
 impl StreamRecordType for Longout {
-    fn init_record(&self, _record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.out().to_string(),
             read_data: Some(read_data),

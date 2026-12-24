@@ -546,6 +546,14 @@ impl WaveformRecord {
         self.nord = 0;
     }
 
+    /// VAL at every element the record allocated, C's `bptr`: a put may have
+    /// left the buffer as short as itself (`land_val_in_buffer`), so whoever
+    /// writes elements by index takes VAL from here, not from the field.
+    pub fn val_buffer(&mut self) -> &mut EpicsValue {
+        self.resize_val_preserving();
+        &mut self.val
+    }
+
     /// C `init_record`'s `callocMustSucceed(capacity, dbValueSize(prec->ftvl))`,
     /// keeping a builder's elements when they are already of FTVL's type.
     fn size_val(&mut self) {
@@ -2645,6 +2653,41 @@ mod array_kind_tests {
                 .unwrap();
             assert_eq!(wf.val, EpicsValue::LongArray(vec![1, 2].into()));
             assert_eq!(wf.nord, 2);
+        }
+    }
+
+    /// `val_buffer` gives the elements the record allocated whatever the last
+    /// put left, with what that put stored at their head and NORD as it was.
+    #[test]
+    fn val_buffer_is_the_allocated_elements_after_any_put() {
+        for ftvl in Ftype::ALL {
+            for nelm in [1, 4] {
+                for n in [0, 1, nelm - 1, nelm] {
+                    for held in [false, true] {
+                        let mut wf = WaveformRecord::new(nelm as i32, DbFieldType::Double);
+                        wf.kind = ArrayKind::Waveform;
+                        wf.ftvl = ftvl;
+                        wf.val = ftvl.zeroed(nelm);
+                        let before = held.then(|| wf.val.clone());
+                        let sent = EpicsValue::StringArray(vec![PvString::from("7"); n].into());
+                        wf.put_field("VAL", sent).unwrap();
+                        let stored = wf.val.head(n);
+                        let case = format!("{ftvl:?} {nelm} {n} {held}");
+                        let buffer = wf.val_buffer();
+                        assert_eq!(buffer.count() as usize, nelm, "{case}");
+                        assert_eq!(buffer.head(n), stored, "{case}");
+                        assert_eq!(
+                            std::mem::discriminant(buffer),
+                            std::mem::discriminant(&ftvl.zeroed(0)),
+                            "{case}"
+                        );
+                        assert_eq!(wf.nord as usize, n, "{case}");
+                        if let Some(before) = before {
+                            assert_eq!(before, ftvl.zeroed(nelm), "{case}");
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -176,11 +176,14 @@ fn write_data(
 struct Mbbo;
 
 impl StreamRecordType for Mbbo {
-    fn init_record(&self, record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
+    fn init_record(&self, record: &mut dyn Record, _common: &mut CommonFields) {
         let m = mbbo(record);
         // C's `mbbo->mask <<= mbbo->shft` is undefined for a SHFT of 32 or
         // more; 0 is the fully shifted-out mask, as MbboRecord's RVAL shift.
         m.mask = m.mask.checked_shl(m.shft as u32).unwrap_or(0);
+    }
+
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.out().to_string(),
             read_data: Some(read_data),

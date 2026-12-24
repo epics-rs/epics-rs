@@ -25,6 +25,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::RwLock;
 
 use crate::buffer::StreamBuffer;
+use crate::core::Entry;
 
 /// `ENUM (StreamIoStatus, ...)`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,8 +124,73 @@ impl std::fmt::Debug for Expiry {
     }
 }
 
+/// What a bus does for its driver's callback, made on the driver's thread,
+/// which may hold the port: taken in there, and run by the [`Client`] where
+/// it waits for nothing the driver may be waited for with
+/// ([`Client::driver_callback`]).
+pub struct DriverCallback {
+    step: Box<dyn FnMut() -> bool + Send>,
+    pub(crate) kind: DriverCallbackKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriverCallbackKind {
+    Input,
+    Event,
+    Connect,
+}
+
+impl DriverCallback {
+    /// `step`, which calls [`Client::read_callback`] at most once and answers
+    /// whether it is to be called again. Any number of them may come.
+    pub fn input(step: impl FnMut() -> bool + Send + 'static) -> Self {
+        Self {
+            step: Box::new(step),
+            kind: DriverCallbackKind::Input,
+        }
+    }
+
+    /// `call`, of which one at most waits for each request of the client's:
+    /// [`Client::event_callback`] for [`StreamBusInterface::accept_event`].
+    pub fn event(call: impl FnMut() + Send + 'static) -> Self {
+        Self::once(DriverCallbackKind::Event, call)
+    }
+
+    /// `call`, of [`Client::async_connect_callback`]: one that waits stands
+    /// for those that come after it.
+    pub fn connect(call: impl FnMut() + Send + 'static) -> Self {
+        Self::once(DriverCallbackKind::Connect, call)
+    }
+
+    fn once(kind: DriverCallbackKind, mut call: impl FnMut() + Send + 'static) -> Self {
+        Self {
+            step: Box::new(move || {
+                call();
+                false
+            }),
+            kind,
+        }
+    }
+
+    /// One step: whether another is left.
+    pub fn run(&mut self) -> bool {
+        (self.step)()
+    }
+}
+
 /// `StreamBusInterface::Client`
 pub trait Client: Send + Sync {
+    /// The bus's driver called it back: `callback`, to run as an entry once
+    /// the driver's thread need not wait for it. The default runs it at
+    /// once.
+    fn driver_callback(&self, mut callback: DriverCallback) {
+        while callback.run() {}
+    }
+    /// Whether [`Self::driver_callback`] runs one at once: the default, or
+    /// this thread is in an entry already.
+    fn in_entry(&self) -> bool {
+        true
+    }
     /// The bus's timer expired: `expire`, run behind the gate the other
     /// callbacks pass, holding what [`Self::hold`] holds. The default runs
     /// it at once.
@@ -152,14 +218,38 @@ pub trait Client: Send + Sync {
         self.connect_callback(status)
     }
     fn disconnect_callback(&self, _status: StreamIoStatus) {}
+    /// The bus's answer to a request, as the callback for it: nothing once
+    /// `current` says that the run which made the request has ended
+    /// ([`StreamBusInterface::finish`]).
+    fn answer(&self, entry: Entry<'_>, current: &dyn Fn() -> bool) -> isize {
+        if !current() {
+            return 0;
+        }
+        match entry {
+            Entry::Lock(status) => self.lock_callback(status),
+            Entry::Write(status) => self.write_callback(status),
+            Entry::Read(status, input) => return self.read_callback(status, input),
+            Entry::Event(status) => self.event_callback(status),
+            Entry::Connect(status) => self.connect_callback(status),
+            Entry::Disconnect(status) => self.disconnect_callback(status),
+            Entry::Timer | Entry::Exec(_) | Entry::LinkPut(_) | Entry::BusTimer(_) => {}
+        }
+        0
+    }
     fn priority(&self) -> i64 {
         0
     }
     /// The IOC's `interruptAccept`, before which asynchronous input is
-    /// dropped (AsynDriverInterface.cc:1110).
+    /// dropped (AsynDriverInterface.cc:1110). Asked on the driver's thread:
+    /// it must not wait for the client's lock.
     fn interrupt_accept(&self) -> bool;
     /// `getInTerminator`: `None` when no terminator is defined.
     fn get_in_terminator(&self) -> Option<Vec<u8>>;
+    /// Whether [`Self::get_in_terminator`] has one. Asked on the driver's
+    /// thread, as [`Self::interrupt_accept`] is.
+    fn in_terminator_defined(&self) -> bool {
+        self.get_in_terminator().is_some()
+    }
     /// `getOutTerminator`: `None` when no terminator is defined.
     fn get_out_terminator(&self) -> Option<Vec<u8>>;
     fn name(&self) -> String;

@@ -455,9 +455,11 @@ struct LinkChan {
     searched: OnceLock<Instant>,
 }
 
-/// Up to so long after `iocRun` C's `recDynOut` searches for the outputs
-/// added before it (`recDynLink.c:929`).
-const OUTPUT_START: Duration = Duration::from_secs(1);
+/// Up to so long after `iocRun` a swait's put for its inputs' first values
+/// is withheld. C's own is lost for 0.3 to 0.5 s, until `recDynOut` searches
+/// for the outputs added before it (`recDynLink.c:929`), 1 s less what
+/// `iocInit` took, and an ODLY that outlasts it puts there.
+pub(crate) const OUTPUT_START: Duration = Duration::from_millis(500);
 
 impl LinkChan {
     fn is_starting(&self) -> bool {
@@ -545,8 +547,8 @@ struct Pvt<K> {
     connected: bool,
     /// An input added while the gate was closed that has had no value.
     first_due: bool,
-    /// `buffer` holds that input's first value, and whether `iocRun` waited
-    /// for it.
+    /// `buffer` holds that input's first value, and whether it is one of a
+    /// record of this IOC.
     first: Option<bool>,
     nelem: u32,
     access: (bool, bool),
@@ -696,20 +698,19 @@ impl<K: Copy> RecDynLink<K> {
         }
     }
 
-    /// The monitored value is the one the start of the IOC brought, no change
-    /// of the input: its first, from the `iocRun` that also let `out`'s
-    /// search through, before C would have searched for `out`.
-    pub(crate) fn is_start_value(&self, out: &Self) -> bool {
-        let (Some(p), Some(out)) = (&self.pvt, &out.pvt) else {
-            return false;
-        };
-        let (Some(awaited), Some(added)) = (p.first, p.chan.added) else {
-            return false;
-        };
-        out.chan.added.is_some()
-            && out.chan.searched.get().is_none_or(|searched| {
-                *searched >= added && (awaited || searched.elapsed() < OUTPUT_START)
-            })
+    /// When the start of the IOC was that brought the monitored value, `None`
+    /// for a change of the input: its first value, from the `iocRun` that also
+    /// let `out`'s search through. A record of this IOC has its value at the
+    /// start however late it arrives.
+    pub(crate) fn start_of_value(&self, out: &Self) -> Option<Instant> {
+        let (p, out) = (self.pvt.as_ref()?, out.pvt.as_ref()?);
+        let (local, added) = (p.first?, p.chan.added?);
+        out.chan.added?;
+        match out.chan.searched.get() {
+            Some(searched) if *searched < added => None,
+            Some(searched) if !local => Some(*searched),
+            _ => Some(Instant::now()),
+        }
     }
 
     pub fn is_added(&self) -> bool {

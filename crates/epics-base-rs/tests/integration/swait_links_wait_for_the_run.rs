@@ -129,8 +129,9 @@ where
     assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
 }
 
+/// As `dbpf` asks it: of a record in its ODLY wait it is a restart (RPRO).
 async fn process(db: &PvDatabase, record: &str) {
-    db.put_record_field_from_ca(record, "PROC", EpicsValue::Double(1.0))
+    db.put_record_field_from_ca_no_notify(record, "PROC", EpicsValue::Double(1.0))
         .await
         .unwrap();
 }
@@ -302,19 +303,52 @@ record(calc, "DS:N") { field(CALC, "VAL+1") }
     .await;
 }
 
-/// ODLY delays no put at the start, where there is none, and the ones after.
+/// An ODLY that ends in the window puts nothing at the start; the process
+/// asked for beside it is put, once, also when it finds the wait under way.
 #[epics_macros_rs::epics_test]
-async fn a_start_owes_no_put_to_odly() {
+async fn a_process_asked_for_in_a_starts_odly_is_put() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let db = COUNTED.replace("field(OEVT", "field(ODLY, \"0.01\") field(OEVT");
-    started(56149, &db, |db| async move {
-        wait_for(&db, "ST:F", 3.0).await;
-        assert_eq!(num(&db, "ST:N"), 0.0, "puts of the start");
-        process(&db, "ST:W").await;
-        wait_for(&db, "ST:F", 4.0).await;
-        assert_eq!([num(&db, "ST:N"), num(&db, "ST:N.A")], [1.0, 6.0]);
+    let swait = |name: &str| {
+        format!(
+            r#"
+record(swait, "{name}:W") {{
+    field(SCAN, "I/O Intr") field(CALC, "A") field(ODLY, "0.1")
+    field(INAN, "AW:IN") field(OUTN, "{name}:N.A") field(FLNK, "{name}:F")
+}}
+record(calc, "{name}:N") {{ field(CALC, "VAL+1") }}
+record(calc, "{name}:F") {{ field(CALC, "VAL+1") }}
+"#
+        )
+    };
+    let db = [
+        r#"
+record(ao, "AW:IN") { field(VAL, "7") }
+record(ao, "AW:BY") { field(OUT, "BY:W.PROC") }
+"#,
+        &swait("NO"),
+        &swait("PROC"),
+        &swait("BY"),
+    ]
+    .concat();
+    let begun = Instant::now();
+    started(56149, &db, move |db| async move {
+        process(&db, "PROC:W").await;
+        // Not of a put, so its process of the waiting record leaves no RPRO.
+        db.process_record("AW:BY").await.unwrap();
+        for name in ["PROC", "BY"] {
+            wait_for(&db, &format!("{name}:N.A"), 7.0).await;
+        }
+        wait_for(&db, "NO:F", 1.0).await;
+        // A machine that slow ends the 0.1 s past the window.
+        let late = begun.elapsed() >= Duration::from_millis(500);
+        process(&db, "NO:W").await;
+        wait_for(&db, "NO:F", 2.0).await;
+        for name in ["NO", "PROC", "BY"] {
+            let puts = num(&db, &format!("{name}:N"));
+            assert!(late || puts == 1.0, "{puts} puts of {name}:W");
+        }
     })
     .await;
 }
@@ -362,11 +396,11 @@ async fn a_pause_starts_only_the_links_named_in_it() {
     .await;
 }
 
-/// Boundary of C's window for the output's search, 1 s from `iocRun`: the
-/// first value of an input that comes up within it is not put, one after it
-/// is. A calcout's ODLY is the second.
+/// Boundary of the window, half a second from `iocRun`: the first value of an
+/// input that comes up within it is not put, one after it is. A calcout's
+/// ODLY is the half second.
 #[epics_macros_rs::epics_test]
-async fn an_input_that_comes_up_a_second_after_the_start_puts() {
+async fn an_input_that_comes_up_after_the_window_puts() {
     use epics_base_rs::server::database::filters::db_state_registry;
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
@@ -387,7 +421,7 @@ record(calc, "{up}:F") {{ field(CALC, "VAL+1") }}
     let db = [
         r#"
 record(ao, "UP:IN") { field(VAL, "3") }
-record(calcout, "UP:S") { field(CALC, "1") field(ODLY, "1") field(OUT, "UP:PAST PP") }
+record(calcout, "UP:S") { field(CALC, "1") field(ODLY, "0.5") field(OUT, "UP:PAST PP") }
 record(ao, "UP:PAST") { }
 "#,
         &swait("SOON"),
@@ -400,7 +434,7 @@ record(ao, "UP:PAST") { }
         change(&db, "UP:IN", 4.0).await;
         wait_for(&db, "SOON:F", 1.0).await;
         let puts = num(&db, "SOON:N");
-        assert!(puts == 0.0 || begun.elapsed() >= Duration::from_secs(1));
+        assert!(puts == 0.0 || begun.elapsed() >= Duration::from_millis(500));
 
         process(&db, "UP:S").await;
         wait_for(&db, "UP:PAST", 1.0).await;
@@ -409,6 +443,73 @@ record(ao, "UP:PAST") { }
         wait_for(&db, "LATE:N", 1.0).await;
         assert_eq!(num(&db, "LATE:N.A"), 5.0);
         wait_for(&db, "SOON:N", puts + 1.0).await;
+    })
+    .await;
+}
+
+/// The start's put is judged when ODLY ends, as C finds OUT searched for by
+/// then: one that outlasts the window puts, whatever started it.
+#[epics_macros_rs::epics_test]
+async fn a_start_puts_what_odly_delays_past_the_window() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let delayed = [
+        ("OD1", "field(ODLY, \"0.6\")", 1.0),
+        ("OD2", "field(ODLY, \"2\")", 1.0),
+        ("ODC", "field(ODLY, \"2\") field(OOPT, \"On Change\")", 1.0),
+        // The PINI pass finds no input yet and puts 0.
+        ("ODP", "field(ODLY, \"2\") field(PINI, \"YES\")", 2.0),
+    ];
+    let mut db = String::from("record(ao, \"OD:IN\") { field(VAL, \"7\") }\n");
+    for (name, fields, _) in [("OD0", "", 0.0)].iter().chain(&delayed) {
+        db += &format!(
+            r#"
+record(swait, "{name}:W") {{
+    field(SCAN, "I/O Intr") field(CALC, "A") field(INAN, "OD:IN") field(OUTN, "{name}:N.A")
+    {fields}
+}}
+record(calc, "{name}:N") {{ field(CALC, "VAL+1") }}
+"#
+        );
+    }
+    started(56153, &db, move |db| async move {
+        wait_for(&db, "OD0:W", 7.0).await;
+        for (name, _, puts) in delayed {
+            wait_for(&db, &format!("{name}:N.A"), 7.0).await;
+            wait_for(&db, &format!("{name}:N"), puts).await;
+        }
+        assert_eq!(num(&db, "OD0:N"), 0.0, "puts without ODLY");
+    })
+    .await;
+}
+
+/// An input's first value that comes in an ODLY wait is not the reason of the
+/// process asked for in the same wait.
+#[epics_macros_rs::epics_test]
+async fn a_process_asked_for_beside_a_first_value_is_put() {
+    use epics_base_rs::server::database::filters::db_state_registry;
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    db_state_registry().set("OW:S", false);
+    let db = r#"
+record(ao, "OW:A") { field(VAL, "1") }
+record(ao, "OW:B") { }
+record(swait, "OW:W") {
+    field(SCAN, "I/O Intr") field(CALC, "A+B") field(ODLY, "0.1") field(OUTN, "OW:T")
+    field(INAN, "OW:B.{sync:{while:'OW:S'}}") field(INBN, "OW:A") field(FLNK, "OW:F")
+}
+record(ao, "OW:T") { }
+record(calc, "OW:F") { field(CALC, "VAL+1") }
+"#;
+    started(56154, db, |db| async move {
+        wait_for(&db, "OW:F", 1.0).await;
+        process(&db, "OW:W").await;
+        db_state_registry().set("OW:S", true);
+        change(&db, "OW:B", 4.0).await;
+        process(&db, "OW:W").await;
+        wait_for(&db, "OW:T", 5.0).await;
     })
     .await;
 }

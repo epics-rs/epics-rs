@@ -459,6 +459,7 @@ impl Place {
         commands: Option<mpsc::UnboundedReceiver<ToAxis>>,
         records: AxisSubscribers,
     ) -> Self {
+        records.call_back_on(&controller.callbacks);
         Self(Arc::new(PlaceState {
             requests: controller.requests.clone(),
             inlet: Mutex::new(Inlet {
@@ -649,6 +650,7 @@ pub(crate) struct SharedControllerPoll {
     /// [`MotorPollLoop::start`] has given the poller its thread, which runs
     /// what is queued with no harness to drive it.
     serving: Arc<std::sync::atomic::AtomicBool>,
+    callbacks: CallbackThread,
 }
 
 /// A controller's [`FirstPollPending`]s, each one listed in the process's.
@@ -1271,7 +1273,8 @@ enum Speeds {
 }
 
 /// A `motorPoller` thread [`MotorPollLoop::start`] started; awaiting it
-/// waits for the thread to end. Dropping it leaves the thread running.
+/// waits for the thread to end, and with it the last callback it made.
+/// Dropping it leaves the thread running.
 pub struct PollerThread(Option<oneshot::Receiver<()>>);
 
 impl std::future::Future for PollerThread {
@@ -2395,7 +2398,14 @@ impl MotorPollLoop {
                 let _ = io_intr.try_send(());
             }
         }
+        self.run_callbacks();
         self.next_pass(moving);
+    }
+
+    fn run_callbacks(&self) {
+        for place in self.axes.iter().flat_map(|axis| &axis.places) {
+            place.0.records.run_callbacks();
+        }
     }
 
     /// Run the requests queued so far on the calling thread: for a harness
@@ -2416,6 +2426,7 @@ impl MotorPollLoop {
             for io_intr in self.axes.iter_mut().flat_map(|axis| axis.pulses.drain(..)) {
                 let _ = io_intr.try_send(());
             }
+            self.run_callbacks();
             if ended {
                 return;
             }
@@ -2609,6 +2620,8 @@ impl MotorPollLoop {
         let startup = (!self.is_motor_task()).then(|| self.controller_poll.first_poll_pending());
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let serving = self.controller_poll.serving.clone();
+        let callbacks = self.controller_poll.callbacks.start();
+        let callbacks = callbacks.inspect_err(thread_create_refused).ok();
         // C startPoller (asynMotorController.cpp:572-575).
         let spawned = spawn_dedicated_thread(
             "motorPoller".into(),
@@ -2616,6 +2629,9 @@ impl MotorPollLoop {
             StackSizeClass::Medium,
             move || {
                 let _ = block_on_sync(self.serve(startup));
+                if let Some(callbacks) = callbacks {
+                    callbacks.end();
+                }
                 drop(done_tx);
             },
         );

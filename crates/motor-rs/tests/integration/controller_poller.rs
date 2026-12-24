@@ -265,8 +265,11 @@ impl AsynMotor for Watching {
         PollFailure::PROBLEM_AND_COMMS_ERROR
     }
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
-        self.processes += self.reads.take().len() as u32;
         let polls = self.polls.load(std::sync::atomic::Ordering::SeqCst);
+        crate::common::wait_until_blocking(|| {
+            self.processes += self.reads.take().len() as u32;
+            self.processes >= polls
+        });
         self.seen.lock().unwrap().push((polls, self.processes));
         *status = MotorStatus::default();
         Ok(())

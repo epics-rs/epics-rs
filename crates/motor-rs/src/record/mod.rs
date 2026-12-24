@@ -464,30 +464,23 @@ impl MotorRecord {
     }
 
     /// C `set_dial_highlimit`/`set_dial_lowlimit` (4236-4328): send the
-    /// dial limit, then, built or not, set the raw limit to what was sent
-    /// and the one user limit it maps to (HLM for a high dial limit under
-    /// DIR=Pos, LLM under DIR=Neg) from the dial limit as a refusing device
-    /// may have reset it.
+    /// dial limit, then, built or not, set the raw limit and the one user
+    /// limit it maps to (HLM for a high dial limit under DIR=Pos, LLM under
+    /// DIR=Neg) from the dial limit as a refusing device may have reset it.
+    /// C keeps the raw limit it sent, so its next MRES put undoes the reset.
     pub(crate) fn set_dial_limit(&mut self, high: bool) {
         let dial = if high {
             self.limits.dhlm
         } else {
             self.limits.dllm
         };
-        let raw = dial / self.conv.mres;
         let command = self.dial_limit_command(high, dial);
-        let raw_high = matches!(command, MotorCommand::SetHighLimit { .. });
         self.send_special(vec![command]);
-        if raw_high {
-            self.limits.rhlm = raw;
-            self.mark(m::RHLM);
-        } else {
-            self.limits.rllm = raw;
-            self.mark(m::RLLM);
-        }
         let dial = if high {
+            field_access::update_raw_from_dial_high(self, self.limits.dhlm);
             self.limits.dhlm
         } else {
+            field_access::update_raw_from_dial_low(self, self.limits.dllm);
             self.limits.dllm
         };
         let user = coordinate::dial_to_user(dial, self.conv.dir, self.pos.off);
@@ -530,8 +523,14 @@ impl MotorRecord {
             }
             if let LimitBuild::Refused(reset) = port.build_limit(&command, self.conv.mres) {
                 match reset {
-                    Some(DialLimitReset::Dhlm(dial)) => self.limits.dhlm = dial,
-                    Some(DialLimitReset::Dllm(dial)) => self.limits.dllm = dial,
+                    Some(DialLimitReset::Dhlm(dial)) => {
+                        self.limits.dhlm = dial;
+                        field_access::update_raw_from_dial_high(self, dial);
+                    }
+                    Some(DialLimitReset::Dllm(dial)) => {
+                        self.limits.dllm = dial;
+                        field_access::update_raw_from_dial_low(self, dial);
+                    }
                     None => {}
                 }
                 return Err(BuildError::Limit);

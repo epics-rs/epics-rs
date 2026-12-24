@@ -1671,8 +1671,8 @@ async fn init_commands_reach_the_device_build_trans() {
 }
 
 /// C set_dial_highlimit/lowlimit (4236-4325), run by init_record (717-718),
-/// re-derive HLM/LLM and set RHLM/RLLM to the raw limit they sent whether
-/// or not the device built it.
+/// re-derive HLM/LLM and set RHLM/RLLM whether or not the device built the
+/// limit, here from the dial limit the device left.
 #[tokio::test]
 async fn init_dial_limits_always_set_user_and_raw_limits() {
     use motor_rs::device_support::{BuildTrans, DialLimitReset, LimitBuild};
@@ -1706,7 +1706,7 @@ async fn init_dial_limits_always_set_user_and_raw_limits() {
         );
         assert_eq!(
             (rec.limits().rhlm, rec.limits().rllm),
-            (100.0 / 0.001, -100.0 / 0.001),
+            (hlm / 0.001, -100.0 / 0.001),
             "{refuse}"
         );
     }

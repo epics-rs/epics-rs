@@ -2003,7 +2003,7 @@ fn queue_pid_gain_forward(rec: &mut MotorRecord, kind: PidGainKind, gain: f64) {
 /// the raw image of a dial HIGH limit is `dhlm / mres` with the SIGNED
 /// resolution; under MRES < 0 it addresses the LOW raw register
 /// (SET_LOW_LIMIT -> RLLM).
-fn update_raw_from_dial_high(rec: &mut MotorRecord, dial: f64) {
+pub(super) fn update_raw_from_dial_high(rec: &mut MotorRecord, dial: f64) {
     if rec.conv.mres == 0.0 {
         return;
     }
@@ -2019,7 +2019,7 @@ fn update_raw_from_dial_high(rec: &mut MotorRecord, dial: f64) {
 
 /// C set_dial_lowlimit (motorRecord.cc:4294-4326): mirror — under
 /// MRES < 0 the dial LOW limit addresses the HIGH raw register.
-fn update_raw_from_dial_low(rec: &mut MotorRecord, dial: f64) {
+pub(super) fn update_raw_from_dial_low(rec: &mut MotorRecord, dial: f64) {
     if rec.conv.mres == 0.0 {
         return;
     }

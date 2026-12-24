@@ -11409,6 +11409,36 @@ fn test_refused_user_limit_restores_hlm() {
     assert_eq!((rec.limits.llm, rec.limits.dhlm), (-100.0, 100.0));
 }
 
+/// A limit the device reset is scaled from there, as every other one.
+#[test]
+fn a_resolution_put_scales_the_dial_limit_a_device_reset() {
+    for sent in [90.0, f64::INFINITY] {
+        for (put, dir) in [
+            ("DHLM", MotorDir::POS),
+            ("HLM", MotorDir::POS),
+            ("LLM", MotorDir::NEG),
+        ] {
+            for (field, v) in [("MRES", 2.0), ("MRES", -2.0), ("UREV", 400.0)] {
+                let at = format!("{put} {sent}, {field} {v}");
+                let (mut rec, _) = limit_device_record(Some(80.0));
+                rec.conv.dir = dir;
+                let sent = if put == "LLM" { -sent } else { sent };
+                rec.put_field(put, EpicsValue::Double(sent)).unwrap();
+                assert_eq!((rec.limits.dhlm, rec.limits.rhlm), (80.0, 80.0), "{at}");
+                rec.put_field(field, EpicsValue::Double(v)).unwrap();
+                assert_eq!(rec.conv.mres, v.signum() * 2.0, "{at}");
+                let dial = (rec.limits.dhlm, rec.limits.dllm);
+                let expected = if v < 0.0 {
+                    (200.0, -160.0)
+                } else {
+                    (160.0, -200.0)
+                };
+                assert_eq!(dial, expected, "{at}");
+            }
+        }
+    }
+}
+
 /// devEMC18011 tests the selected motor (:233) before its limit refusal
 /// (:394-398): a limit put while another motor is selected is OK with
 /// nothing built, so HLM keeps the put.
@@ -11482,7 +11512,7 @@ fn test_clamped_user_limit_follows_the_device_reset() {
     assert_eq!(sent(&mut rx), []);
     assert_eq!(
         (rec.limits.hlm, rec.limits.dhlm, rec.limits.rhlm),
-        (80.0, 80.0, 100.0)
+        (80.0, 80.0, 80.0)
     );
 
     rec.put_field("HLM", EpicsValue::Double(70.0)).unwrap();
@@ -11497,7 +11527,7 @@ fn test_clamped_user_limit_follows_the_device_reset() {
 }
 
 /// C set_dial_highlimit (4236-4277): a refusal only skips the send; HLM
-/// follows DHLM as the device left it, and the raw limit is the write's.
+/// and RHLM follow DHLM as the device left it (C's RHLM is the write's).
 #[test]
 fn test_clamped_dial_limit_follows_the_device_reset() {
     let (mut rec, mut rx) = limit_device_record(Some(80.0));
@@ -11505,7 +11535,7 @@ fn test_clamped_dial_limit_follows_the_device_reset() {
     assert_eq!(sent(&mut rx), []);
     assert_eq!(
         (rec.limits.hlm, rec.limits.dhlm, rec.limits.rhlm),
-        (80.0, 80.0, 90.0)
+        (80.0, 80.0, 80.0)
     );
 
     let (mut rec, mut rx) = limit_device_record(None);

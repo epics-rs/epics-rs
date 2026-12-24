@@ -330,8 +330,9 @@ fn adopt_scan_owner(owner: crate::server::scan::ScanOwner) {
 /// The port's `iocRun` covers C's `scanRun` and `dbRunServers` halves.
 /// `dbCaRun` has no analogue here: the link sets ([`crate::server::database::LinkSet`])
 /// carry no run or pause method, so external links keep running across a
-/// pause — see [`ioc_pause`]. The first run's connect-time CP pass sits
-/// between the two halves, in `run_built`.
+/// pause — see [`ioc_pause`]. The connect-time CP pass, and the wait for the
+/// `recDynLink`s named while the IOC was not running, sit between the two
+/// halves in `run_built`, which `iocInit` and the shell's `iocRun` go through.
 pub fn ioc_run() -> i32 {
     match ioc_run_begin() {
         Some(running) => {
@@ -2250,7 +2251,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
 ///
 /// Out of `iocBuilt` with this `run`'s build to consume, that build runs.
 /// Otherwise — out of `iocPaused`, or in a `CaServerBuilder` binary's shell,
-/// which has no [`IocApplication`] build — the plain [`ioc_run`] does.
+/// which has no [`IocApplication`] build — [`run_built`] alone does.
 pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContext) -> bool {
     match take_lifecycle() {
         Some(IocLifecycle::Built(built)) => {
@@ -2260,7 +2261,7 @@ pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContex
         Some(other) => put_lifecycle(other),
         None => {}
     }
-    if ioc_run() != 0 {
+    if !ctx.bridge().block_on(run_built(ctx.db())) {
         return false;
     }
     run_after_ioc_running(ctx.db(), ctx.bridge(), IocInitBy::Line(ctx));

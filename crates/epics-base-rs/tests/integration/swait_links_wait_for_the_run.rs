@@ -513,3 +513,52 @@ record(calc, "OW:F") { field(CALC, "VAL+1") }
     })
     .await;
 }
+
+/// The shell's `iocRun` after a pause returns with the links named in it
+/// open, as `iocInit` does with a start's.
+#[epics_macros_rs::epics_test]
+async fn a_process_right_after_a_pause_reaches_the_output() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db_file = dir.path().join("paused.db");
+    std::fs::write(
+        &db_file,
+        r#"
+record(slow, "PA:IN") { }
+record(swait, "PA:W") { field(CALC, "A") }
+record(calc, "PA:N") { field(CALC, "VAL+1") }
+"#,
+    )
+    .unwrap();
+    let load = format!("dbLoadRecords(\"{}\")", db_file.display());
+    let db = Arc::new(OnceLock::new());
+    let runner = db.clone();
+    [
+        &load,
+        "iocInit",
+        "iocPause",
+        "dbpf PA:W.INAN PA:IN",
+        "dbpf PA:W.OUTN PA:N.A",
+        "iocRun",
+        "dbpf PA:W.PROC 1",
+    ]
+    .iter()
+    .fold(IocApplication::new().port(56155), |app, line| {
+        app.startup_line(line)
+    })
+    .register_record_type("swait", || Box::new(SwaitRecord::default()))
+    .register_record_type("slow", || Box::new(Slow))
+    .run(move |config| async move {
+        // The lines after `iocInit` run once this returns.
+        let _ = runner.set(config.db);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let db = db.get().unwrap();
+    wait_for(db, "PA:N", 1.0).await;
+    assert_eq!(num(db, "PA:N.A"), 3.0);
+    assert_eq!(epics_base_rs::server::ioc_app::ioc_shutdown(), 0);
+}

@@ -1491,7 +1491,6 @@ impl Inner {
                     ));
                     self.state.lock().connected = false;
                     self.offline(&*client, run);
-                    return;
                 }
                 AsynStatus::Disabled => {
                     stream_error(&cmsg!(
@@ -1506,7 +1505,6 @@ impl Inner {
                         StreamIoStatus::StreamIoFault,
                         Vec::new(),
                     );
-                    return;
                 }
             }
             if read_more == 0 {
@@ -1529,7 +1527,8 @@ impl Inner {
         // restore original EOS. C restores only when the old terminator
         // differs from the one set in length and in bytes
         // (AsynDriverInterface.cc:1088-1089), so an old terminator of the
-        // same length stays replaced; here any different one is restored.
+        // same length stays replaced, and not at all once the port is gone
+        // or disabled (:1056-1072); here any different one is restored.
         if let Some(oldeos) = oldeos
             && deveos != oldeos.as_slice()
         {

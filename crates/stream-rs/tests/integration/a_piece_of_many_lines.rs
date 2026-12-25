@@ -19,7 +19,7 @@ use super::the_end_of_init_brings_io_intr_back::{WAITS, event, input, polls};
 use Comes::{ConnectionLost, Open, Whole};
 
 /// `SEEN` has `REC`'s values in order, two digits each, `AL` its alarms.
-const RECORDS: &str = r#"
+pub(super) const RECORDS: &str = r#"
 record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "JOIN") }
 record(calc, "JOIN") { field(INPA, "REC") field(CALC, "VAL*100+A") field(FLNK, "SEEN") }
@@ -36,7 +36,7 @@ record(calc, "XAL") { field(INPA, "X.SEVR") field(CALC, "VAL+(A>0)") }
 "#;
 
 /// The same of `S`, a stringin that reads by protocol `s`.
-const S: &str = r#"
+pub(super) const S: &str = r#"
 record(stringin, "S") { field(DTYP, "stream") field(INP, "@p.proto s DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "SJOIN") }
 record(calc, "SJOIN") { field(INPA, "S") field(CALC, "VAL*100+A") field(FLNK, "SSEEN") }
@@ -44,7 +44,7 @@ record(int64in, "SSEEN") { field(INP, "SJOIN") }
 "#;
 
 /// The port's lines end with LF.
-fn with_ioc(protocol: &str, records: &str, go: impl AsyncFnOnce(&Ioc)) {
+pub(super) fn with_ioc(protocol: &str, records: &str, go: impl AsyncFnOnce(&Ioc)) {
     test_block_on(async {
         let protocol = format!("ReadTimeout = 100000; PollPeriod = 100000; {protocol}");
         let ioc = ioc(&protocol, &format!("{RECORDS}{records}"), true, |_| {}).await;
@@ -56,7 +56,7 @@ fn with_ioc(protocol: &str, records: &str, go: impl AsyncFnOnce(&Ioc)) {
     });
 }
 
-fn piece(ioc: &Ioc, text: &'static str) {
+pub(super) fn piece(ioc: &Ioc, text: &'static str) {
     ioc.driver(move |port| input(port, text));
 }
 

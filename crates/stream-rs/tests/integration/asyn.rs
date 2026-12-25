@@ -966,7 +966,7 @@ fn device_greeting(
 }
 
 /// `drvAsynIPPortConfigure name host 0 0 0`; it connects on its own.
-fn ip_port(name: &str, host: &str) -> asyn_rs::port_handle::PortHandle {
+pub(super) fn ip_port(name: &str, host: &str) -> asyn_rs::port_handle::PortHandle {
     let driver =
         asyn_rs::drivers::ip_port::DrvAsynIPPort::new_configured(name, host, false, false).unwrap();
     let manager = PortManager::new();
@@ -2778,6 +2778,32 @@ fn input_ends_the_polling() {
     let polls = book.lock().unwrap().read_sizes.len();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(book.lock().unwrap().read_sizes.len(), polls);
+}
+
+/// Only what an asynchronous read's first look at the port reads was there
+/// before the read.
+#[test]
+fn input_of_the_first_look_was_there_at_once() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let one = (Success, OwnedReadInput::Bytes(b"1\r".to_vec()), 0);
+
+    let (_handle, book, bus, calls, _client) = intr_rec("IF", Some(b"\r"));
+    let there = Ok((&b"1\r"[..], EomReason::empty()));
+    book.lock().unwrap().reads.push_back(there);
+    assert!(bus.bus().read_request(3_600_000, 100, 0, true));
+    assert_eq!(calls.reads.recv_timeout(WAIT).as_ref(), Ok(&one));
+    assert!(bus.bus().found_at_once());
+
+    let (handle, book, bus, calls, _client) = intr_rec("IG", Some(b"\r"));
+    let before = book.lock().unwrap().read_sizes.len();
+    assert!(bus.bus().read_request(3_600_000, 100, 0, true));
+    until("no look", || book.lock().unwrap().read_sizes.len() > before);
+    input(&handle, &book, b"1\r", EomReason::empty());
+    assert!(!bus.bus().found_at_once());
+    assert_eq!(reads_now(&calls), [one]);
 }
 
 /// Dropping the interface cancels its interrupt user (:299-307).

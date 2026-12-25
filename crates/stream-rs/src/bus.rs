@@ -327,6 +327,11 @@ pub trait StreamBusInterface: Send + Sync {
     fn input_terminator(&self) -> Arc<[u8]> {
         Arc::default()
     }
+    /// The input that comes for an asynchronous read was there before it was
+    /// asked for: the first look at the port finds it.
+    fn found_at_once(&self) -> bool {
+        false
+    }
     /// Implement when `supports_event` returns true.
     fn accept_event(&self, _mask: u64, _replytimeout_ms: u64) -> bool {
         false
@@ -461,6 +466,9 @@ pub trait ClientBus {
     fn bus_input_terminator(&self) -> Arc<[u8]> {
         Arc::default()
     }
+    fn bus_found_at_once(&self) -> bool {
+        false
+    }
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool;
     /// `busRelease`: release the bus, handing it back to drop.
     fn bus_release(&mut self) -> Released;
@@ -499,6 +507,9 @@ impl ClientBus for Option<Arc<BusInterface>> {
     fn bus_input_terminator(&self) -> Arc<[u8]> {
         self.as_ref()
             .map_or_else(Arc::default, |b| b.bus.input_terminator())
+    }
+    fn bus_found_at_once(&self) -> bool {
+        self.as_ref().is_some_and(|b| b.bus.found_at_once())
     }
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool {
         self.as_ref()

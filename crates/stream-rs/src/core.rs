@@ -38,7 +38,7 @@ use std::io::Write;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
@@ -293,7 +293,7 @@ pub enum Entry<'a> {
 }
 
 /// Input that waits for an `in`: `input_buffer`, `unparsed_input`,
-/// `ended_input` and `rest` of [`StreamCore`].
+/// `ended_input`, `rest` and `waits_since` of [`StreamCore`].
 #[derive(Default)]
 struct KeptInput {
     /// Input was lost before it.
@@ -302,11 +302,19 @@ struct KeptInput {
     status: Option<StreamIoStatus>,
     ended: usize,
     rest: bool,
+    waits_since: Option<Instant>,
 }
 
 impl KeptInput {
     fn size(&self) -> usize {
         size_of::<Self>() + self.buffer.capacity()
+    }
+
+    /// It needs no timeout to end, nor has it a new connection, nor was any
+    /// lost before it.
+    fn is_whole(&self) -> bool {
+        use StreamIoStatus::{StreamIoEnd, StreamIoTimeout};
+        !self.lost && self.ended == 0 && matches!(self.status, Some(StreamIoEnd | StreamIoTimeout))
     }
 }
 
@@ -320,6 +328,11 @@ struct InputBehind {
 }
 
 impl InputBehind {
+    fn push_front(&mut self, input: KeptInput) {
+        self.size += input.size();
+        self.inputs.push_front(input);
+    }
+
     fn push_back(&mut self, input: KeptInput) {
         self.size += input.size();
         self.inputs.push_back(input);
@@ -358,6 +371,10 @@ impl InputBehind {
 /// What the input kept for a record may take, in bytes. The line that reaches
 /// it is kept whole.
 pub(crate) const INPUT_SIZE: usize = 1 << 20;
+
+/// How long input waits for its turn before an I/O Intr record goes on at the
+/// newest.
+const MAX_LAG: Duration = Duration::from_secs(1);
 
 /// A line whose rest is skipped up to its end.
 struct CutLine {
@@ -1102,6 +1119,12 @@ pub struct StreamCore<H: StreamCoreHooks> {
     /// `input_buffer` is what is left of a piece behind lines that were an
     /// input.
     rest: Cell<bool>,
+    /// Since when `input_buffer`, complete as it is, has waited for an `in`.
+    waits_since: Cell<Option<Instant>>,
+    /// The record has left out input, and has not waited for its device since.
+    late: Cell<bool>,
+    /// The run has taken an input or dropped what was kept for an output.
+    read: Cell<bool>,
     pub consumed_input: Cell<usize>,
     /// The protocol starts so far.
     runs: Cell<u64>,
@@ -1188,6 +1211,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             input_line: RefCell::new(StreamBuffer::new()),
             one: Cell::default(),
             rest: Cell::default(),
+            waits_since: Cell::default(),
+            late: Cell::default(),
+            read: Cell::default(),
             consumed_input: Cell::new(0),
             runs: Cell::new(0),
             owner,
@@ -1923,6 +1949,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.clear_flags(CLEAR_ON_START);
         self.running_handler.set(ProtocolResult::Success);
         self.heard.set(false);
+        self.read.set(false);
         self.begun.set(false);
         self.cut.set(false);
     }
@@ -2187,6 +2214,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn eval_out(&self) -> Result<(), ProtocolResult> {
         // flush all unread input
         self.drop_input();
+        self.read.set(true);
         self.cut_line.take();
         self.input_line.borrow_mut().clear();
         if !self.format_output() {
@@ -2583,6 +2611,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn keep_input(&self, status: StreamIoStatus) {
         let kept = self.input_buffer.borrow().is_set();
         self.unparsed_input.set(kept.then_some(status));
+        let since = self.waits_since.get();
+        self.waits_since
+            .set(kept.then(|| since.unwrap_or_else(Instant::now)));
     }
 
     /// Only a timeout ends the input: there is no terminator and the number
@@ -2817,6 +2848,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         kept.status = self.unparsed_input.replace(kept.status);
         kept.ended = self.ended_input.replace(kept.ended);
         kept.rest = self.rest.replace(kept.rest);
+        kept.waits_since = self.waits_since.replace(kept.waits_since);
     }
 
     /// What of `input` is behind the line a loss has cut; `None` when that
@@ -2906,6 +2938,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// No `in` gets what is in the input buffer.
     fn drop_input(&self) {
         self.behind.take();
+        self.late.set(false);
         self.clear_input();
     }
 
@@ -2914,6 +2947,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.unparsed_input.set(None);
         self.ended_input.set(0);
         self.rest.set(false);
+        self.waits_since.set(None);
     }
 
     /// `evalIn`
@@ -2980,6 +3014,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// bytes to read additionally, -1 when not known. C's check for an
     /// illegal status has no counterpart; the enum holds none.
     fn read_callback(&self, status: StreamIoStatus, input: ReadInput<'_>) -> isize {
+        if self.late.get() && self.has_waited() {
+            self.late.set(false);
+        }
         let input = if self.has(ACCEPT_INPUT) {
             self.behind_cut_line(status, input)
         } else {
@@ -3259,8 +3296,16 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
+    /// The input that comes is for a run that had none and waited for it.
+    fn has_waited(&self) -> bool {
+        self.active_command.get() == IN
+            && self.whole_lines(&self.input_buffer.borrow()) == 0
+            && !self.bus().bus_found_at_once()
+    }
+
     /// `whole` is the next input, or what of it is; false when none is.
     fn set_one_input(&self, whole: Line) -> bool {
+        let whole = self.skip_old_input().unwrap_or(whole);
         if let Some(terminator) = self.bus_terminator()
             && (self.rest.get() || self.first_line(&terminator, whole.text).is_some())
         {
@@ -3345,6 +3390,105 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
         self.set_input(whole);
         true
+    }
+
+    /// A run whose next input has waited for [`MAX_LAG`] begins with the newest
+    /// one for its `in`, and so does every run after it until the record has
+    /// waited for its device: what came before is dropped.
+    fn skip_old_input(&self) -> Option<Line> {
+        let old = |since: Instant| since.elapsed() >= MAX_LAG;
+        if self.read.get()
+            || !self.unasked()
+            || !self.timeout_ends_input()
+            || !self.late.get() && !self.waits_since.get().is_some_and(old)
+        {
+            return None;
+        }
+        let terminator = self.bus_terminator().unwrap_or_default();
+        let mut behind = self.behind.take();
+        let mut piece = KeptInput::default();
+        self.swap_input(&mut piece);
+        behind.push_front(piece);
+        let waiting = behind.inputs.iter().skip(1);
+        let last = waiting.take_while(|next| next.is_whole()).count();
+        let (piece, from) = (0..=last)
+            .rev()
+            .find_map(|piece| {
+                self.swap_input(&mut behind.inputs[piece]);
+                let from = self.newest_input(&terminator);
+                self.swap_input(&mut behind.inputs[piece]);
+                Some((piece, from?))
+            })
+            .unwrap_or((last, 0));
+        for _ in 0..=piece {
+            self.swap_input(&mut behind.pop_front().unwrap_or_default());
+        }
+        self.behind.replace(behind);
+        if piece > 0 || from > 0 {
+            self.late.set(true);
+        }
+        if from > 0 {
+            self.input_buffer.borrow_mut().remove_front(from);
+            self.rest.set(true);
+        }
+        let length = self.input_buffer.borrow().length();
+        Some(Line {
+            text: length,
+            line: length,
+        })
+    }
+
+    /// Where in the piece its newest input begins, as [`Self::choose_input`]
+    /// finds one; `None` when it holds none.
+    fn newest_input(&self, terminator: &[u8]) -> Option<usize> {
+        let length = self.input_buffer.borrow().length();
+        let whole = Line {
+            text: length,
+            line: length,
+        };
+        if terminator.is_empty() {
+            return self.is_input(terminator, whole).then_some(0);
+        }
+        let spelt = self.lines_spelt(terminator);
+        let mut starts = Vec::new();
+        let mut next = 0;
+        while next < length {
+            starts.push(next);
+            next = usize::try_from(self.input_buffer.borrow().find(terminator, next as isize))
+                .map_or(length, |end| end + terminator.len());
+        }
+        if !self.rest.get()
+            && let Fit::All { unsure } = self.fit(terminator, whole)
+            && (!unsure || starts.len() <= spelt.map_or(1, |(lines, _)| lines))
+        {
+            return Some(0);
+        }
+        let piece = self.input_buffer.take();
+        let holds = |from: usize, end: usize| {
+            self.input_buffer
+                .borrow_mut()
+                .set(&piece.bytes()[from..end]);
+            let left = Line {
+                text: end - from,
+                line: end - from,
+            };
+            self.is_input(
+                terminator,
+                match spelt {
+                    Some((lines, ended)) => self.first_lines(terminator, lines, ended, left),
+                    None => left,
+                },
+            )
+        };
+        let found = match spelt {
+            Some((lines, _)) => (0..starts.len()).rev().find(|&start| {
+                let end = starts.get(start + lines).copied().unwrap_or(length);
+                holds(starts[start], end)
+            }),
+            None => (0..starts.len()).find(|&start| holds(starts[start], length)),
+        };
+        self.input_buffer.replace(piece);
+        found.map(|start| starts[start])
     }
 
     /// How many lines the `in` at `command_index` reads by the `terminator`s
@@ -3445,6 +3589,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             return Fit::All { unsure };
         }
         let ignore = self.has(IGNORE_EXTRA_INPUT);
+        if terminator.is_empty() {
+            return if ignore { Fit::All { unsure } } else { Fit::No };
+        }
         let lines = if read.ends_with(terminator) {
             Some(Line {
                 text: consumed,
@@ -3476,6 +3623,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             let mut buffer = self.input_buffer.borrow_mut();
             let len = buffer.length();
             if size > 0 {
+                self.waits_since.set(None);
                 let ended = self.ended_input.take();
                 if ended > 0 {
                     buffer.truncate(len.saturating_sub(ended) as isize);
@@ -3557,6 +3705,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         //// flags &= ~(AsyncMode|AcceptInput);
         // -- should we tell someone that input has finished? --
         self.heard.set(true);
+        self.read.set(true);
         self.eval_command();
         Taken::Done
     }

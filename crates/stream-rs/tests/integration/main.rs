@@ -20,6 +20,7 @@ mod a_lost_connection_ends_an_input;
 mod a_piece_of_many_lines;
 mod a_poll_ends_no_line;
 mod a_reconnect_owes_an_init;
+mod a_record_behind_its_device;
 mod a_refused_request_ends_the_run;
 mod a_reload_ends_the_one_that_waits;
 mod a_run_ends_once;

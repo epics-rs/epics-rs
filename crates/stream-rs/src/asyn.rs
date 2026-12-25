@@ -142,6 +142,16 @@ enum Wait {
     Unread(Instant),
 }
 
+/// What a wait's asynchronous read has seen of the port.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// It is in the queue yet.
+    No,
+    First,
+    /// The first one found nothing.
+    Empty,
+}
+
 /// Whether [`Inner::write_output`] is at the port. The connection it makes is
 /// the run's own, and so is the loss it makes up for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +192,7 @@ struct State {
     /// The waits so far, of every run, and how the last one stands.
     waits: u64,
     wait: Wait,
+    look: Look,
     /// Shared by every [`Input`] the record is not done with, which C's
     /// driver's thread waits for.
     landing: Arc<()>,
@@ -238,6 +249,7 @@ impl State {
     fn open(&mut self, action: IoAction) -> u64 {
         self.io_action = action;
         self.wait = Wait::Open(None);
+        self.look = Look::No;
         self.waits += 1;
         self.waits
     }
@@ -417,6 +429,7 @@ impl Inner {
                 received_event: 0,
                 waits: 0,
                 wait: Wait::Closed,
+                look: Look::No,
                 landing: Arc::default(),
                 run: 0,
                 closed_by: None,
@@ -1301,6 +1314,9 @@ impl Inner {
         };
         let Some((mut bytes_to_read, buffersize, reply_timeout_ms, read_timeout_ms, stands, poll)) =
             self.waiting(wait, |state| {
+                if state.look == Look::No {
+                    state.look = Look::First;
+                }
                 let mut bytes_to_read = state.peeksize;
                 let buffersize = if state.expected_length > 0 {
                     if state.peeksize > 1 {
@@ -1524,7 +1540,10 @@ impl Inner {
                         CFloat(secs(reply_timeout_ms)).g()
                     ));
                     // start next poll after timer expires
-                    self.waiting(wait, |state| self.poll_later(state));
+                    self.waiting(wait, |state| {
+                        state.look = Look::Empty;
+                        self.poll_later(state);
+                    });
                     // continues with:
                     //    timerExpired() -> queueRequest() ->
                     //                 handleRequest() -> readHandler()
@@ -2459,6 +2478,9 @@ impl StreamBusInterface for AsynDriverInterface {
     }
     fn input_terminator(&self) -> Arc<[u8]> {
         self.0.state.lock().port_eos.clone()
+    }
+    fn found_at_once(&self) -> bool {
+        self.0.state.lock().look == Look::First
     }
     fn accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool {
         self.0.accept_event(mask, replytimeout_ms)

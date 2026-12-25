@@ -1146,6 +1146,50 @@ async fn a_put_between_two_stops_is_not_sent() {
     }
 }
 
+/// A put soon after a stop or a calibration moves the slit, also one of the value
+/// that this has just ended: that one changes nothing in the record.
+#[epics_base_rs::epics_test]
+async fn a_put_soon_after_a_stop_is_taken() {
+    let Some(&(stop, on_the_way, [l, r])) = rig::case_of(&[
+        ("stop", false, [1.0, 2.0]),
+        ("stop", true, [1.3, 2.0]),
+        ("calib", false, [0.0, 0.0]),
+    ]) else {
+        return;
+    };
+    let rig = boot(|_| {}).await;
+    let puts = ["1.5", "1.25"].map(|again| [0, 50, 150].map(|wait| (Some(again), wait)));
+    for (again, wait) in puts.into_iter().flatten().chain([(None, 0)]) {
+        epics_base_rs::stderr_println!("{again:?} after {wait} ms");
+        put_hsc(&rig, "l", "1").await;
+        put_hsc(&rig, "r", "2").await;
+        h_axis(&rig, 1.0, 2.0).await;
+        let from = rig.hsc.seen().len();
+        if on_the_way {
+            rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+            put_hsc(&rig, "l", "1.5").await;
+            assert!(eventually(|| rig.hsc.module("H-1").a == 1400).await);
+            rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+        } else {
+            in_a_pass(&rig).await;
+            put_hsc(&rig, "l", "1.5").await;
+        }
+        put_hsc(&rig, stop, "1").await;
+        let stops = |c: &String| c.starts_with("!ALL ") && c != "!ALL P";
+        assert!(eventually(|| rig.hsc.seen()[from..].iter().any(stops)).await);
+        ms(wait).await;
+        if let Some(again) = again {
+            put_hsc(&rig, "l", again).await;
+            h_axis(&rig, again.parse().unwrap(), r).await;
+        } else {
+            let from = rig.hsc.seen().len();
+            quiet().await;
+            h_axis(&rig, l, r).await;
+            assert_eq!(orders(&rig, from), [""; 0]);
+        }
+    }
+}
+
 /// A put that a second stop voids is asked again by the same put after it,
 /// though the record's value does not change.
 #[epics_base_rs::epics_test]

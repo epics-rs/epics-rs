@@ -441,10 +441,12 @@ int    v_valid;
  *           puts until then
  */
 #define TARGET_LOST	0	/* origin or outer limit not read: no moves */
-#define TARGET_STALE	1	/* killed or calibrated and not read since: puts wait */
-#define TARGET_READ	2	/* as read back */
-#define TARGET_ASKED	3	/* taken from a client, not sent */
-#define TARGET_SENT	4	/* sent, the end of the move not seen */
+#define TARGET_STALE	1	/* the limits are read, no position yet: puts wait */
+#define TARGET_VOID	2	/* killed or calibrated, no position since: same */
+#define TARGET_READ	3	/* as read back */
+#define TARGET_ASKED	4	/* taken from a client, not sent */
+#define TARGET_SENT	5	/* sent, the end of the move not seen */
+#define PUTS_WAIT(AXIS) (AXIS##_state == TARGET_STALE || AXIS##_state == TARGET_VOID)
 
 #define PUT_SEEN(LOW, HIGH, CENTER, GAP)				\
   (efTest (LOW##_mon) || efTest (HIGH##_mon)				\
@@ -540,13 +542,21 @@ int    v_valid;
  * record held: a client's put just before our write, and the monitor is that
  * put's, or just after it. A mere processing (SCAN, FLNK) looks the same, and
  * counts as one too.
+ * After a stop (TARGET_VOID) a put of the value that the record holds asks for
+ * something too, and is no news: the record's time says if there was one.
  */
-#define SHOW(VAR) {							\
+#define SHOW(AXIS, VAR) {						\
   if (!VAR##_at) PUTS (VAR);						\
   if (!VAR##_at && VAR != VAR##_set) {					\
     CUT (VAR, VAR##_set);						\
-    if (VAR != cut) {							\
-      shown = VAR;							\
+    shown = VAR;							\
+    if (VAR != cut && AXIS##_state == TARGET_VOID) {			\
+      pvGet (VAR);							\
+      made = putTime (pvTimeStamp (VAR));				\
+      if (VAR == shown && made != VAR##_own_at && !IS_VOID (made)) KEEP (VAR); \
+      VAR = shown;							\
+    }									\
+    if (VAR != cut && !VAR##_at) {					\
       PVPUT (VAR, cut);							\
       wrote = timeNow ();						\
       pvGet (VAR);							\
@@ -572,8 +582,9 @@ int    v_valid;
     }									\
   }									\
 }
-#define SHOW_ALL(LOW, HIGH, CENTER, GAP) {				\
-  SHOW (LOW); SHOW (HIGH); SHOW (CENTER); SHOW (GAP);			\
+#define SHOW_ALL(AXIS, LOW, HIGH, CENTER, GAP) {			\
+  SHOW (AXIS, LOW); SHOW (AXIS, HIGH);					\
+  SHOW (AXIS, CENTER); SHOW (AXIS, GAP);				\
 }
 
 /*
@@ -584,16 +595,11 @@ int    v_valid;
   if (VAR##_set != PLACE) { CUT (VAR, PLACE); VAR##_set = cut; }	\
 }
 /*
- * The one place that changes the state of an axis' targets. READ takes them
- * from what was read, ASKED from pos_ag, pos_bg, center and gap.
+ * The one place that changes the state of an axis' targets. ASKED takes them
+ * from pos_ag, pos_bg, center and gap.
  */
 #define ENTER(AXIS, STATE, LOW, HIGH, CENTER, GAP) {			\
   AXIS##_state = STATE;							\
-  if (AXIS##_state == TARGET_READ) {					\
-    LOW##_set = LOW##_old;        HIGH##_set = HIGH##_old;		\
-    CENTER##_set = CENTER##_old;  GAP##_set = GAP##_old;		\
-    SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
-  }									\
   if (AXIS##_state == TARGET_ASKED) {					\
     ORDER (LOW, pos_ag);          ORDER (HIGH, pos_bg);			\
     ORDER (CENTER, center);       ORDER (GAP, gap);			\
@@ -602,8 +608,12 @@ int    v_valid;
 
 /* a position was read: it is the target, unless one waits to be sent */
 #define TARGETS_READ(AXIS, LOW, HIGH, CENTER, GAP) {			\
-  if (AXIS##_state != TARGET_ASKED)					\
+  if (AXIS##_state != TARGET_ASKED) {					\
+    LOW##_set = LOW##_old;        HIGH##_set = HIGH##_old;		\
+    CENTER##_set = CENTER##_old;  GAP##_set = GAP##_old;		\
+    SHOW_ALL (AXIS, LOW, HIGH, CENTER, GAP);				\
     ENTER (AXIS, TARGET_READ, LOW, HIGH, CENTER, GAP);			\
+  }									\
 }
 
 /*
@@ -619,7 +629,7 @@ int    v_valid;
 #define VOID_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_LOST) {					\
     VOID (LOW); VOID (HIGH); VOID (CENTER); VOID (GAP);			\
-    ENTER (AXIS, TARGET_STALE, LOW, HIGH, CENTER, GAP);			\
+    ENTER (AXIS, TARGET_VOID, LOW, HIGH, CENTER, GAP);			\
   }									\
 }
 
@@ -671,7 +681,7 @@ int    v_valid;
     PVPUT (error, refused);						\
     if (!refused) PVPUTSTR (errMsg, "no error");			\
   }									\
-  SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
+  SHOW_ALL (AXIS, LOW, HIGH, CENTER, GAP);				\
 }
 
 /*
@@ -1069,8 +1079,8 @@ ss xiahsc {
     /*
      * target value has changed
      */
-    when ((ASKED (l, r, h0, width) && h_state != TARGET_STALE)
-      ||  (ASKED (b, t, v0, height) && v_state != TARGET_STALE)) {
+    when ((ASKED (l, r, h0, width) && !PUTS_WAIT (h))
+      ||  (ASKED (b, t, v0, height) && !PUTS_WAIT (v))) {
     } state premove
 
     /*
@@ -1125,7 +1135,7 @@ ss xiahsc {
       PVPUT (locate, 0);
     } state get_readback_positions
 
-    when ((hBusy || vBusy || h_state == TARGET_STALE || v_state == TARGET_STALE)
+    when ((hBusy || vBusy || PUTS_WAIT (h) || PUTS_WAIT (v))
     &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT (locate, 1);		/* signal for a position update */
     } state idle
@@ -1257,7 +1267,7 @@ ss xiahsc {
       if (h_silent >= SILENT_LOCATES) LOSE (h, hBusy, l, r, h0, width);
       if (v_silent >= SILENT_LOCATES) LOSE (v, vBusy, b, t, v0, height);
       if (error == ERROR_COMM_ERROR && !failed
-      &&  h_state > TARGET_STALE && v_state > TARGET_STALE) {
+      &&  h_state > TARGET_VOID && v_state > TARGET_VOID) {
         PVPUT (error, NO_ERROR);
         PVPUTSTR (errMsg, "no error");
       }
@@ -1269,9 +1279,9 @@ ss xiahsc {
   state premove { 
     when () { 
       refused = NO_ERROR;
-      if (ASKED (l, r, h0, width) && h_state != TARGET_STALE)
+      if (ASKED (l, r, h0, width) && !PUTS_WAIT (h))
         TAKE_ORDER (h, l, r, h0, width, "H");
-      if (ASKED (b, t, v0, height) && v_state != TARGET_STALE)
+      if (ASKED (b, t, v0, height) && !PUTS_WAIT (v))
         TAKE_ORDER (v, b, t, v0, height, "V");
     } state idle
   }

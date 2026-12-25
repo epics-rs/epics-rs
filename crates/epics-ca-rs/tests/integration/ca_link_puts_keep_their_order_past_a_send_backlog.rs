@@ -473,6 +473,8 @@ fn completion_puts_through_one_link_are_read_in_the_order_made() {
                 sleep(Duration::from_millis(5)).await;
                 made.retain_mut(|(_, done)| matches!(done.try_recv(), Err(TryRecvError::Empty)));
             }
+            let unread = made.iter_mut().all(|(_, done)| done.try_recv().is_err());
+            assert!(unread, "a put completes unread");
             made
         };
         let made = server.past_the_bound(&db, puts).await;

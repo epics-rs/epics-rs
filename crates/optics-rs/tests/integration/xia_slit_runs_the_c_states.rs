@@ -1179,6 +1179,48 @@ async fn a_late_error_leaves_an_axis_its_limits() {
     settled(&rig, &limits).await;
 }
 
+/// A client that starts the program again, or gives an axis its right ID, does
+/// not wait for the next try: the axis that was not read is asked at once.
+#[epics_base_rs::epics_test]
+async fn an_axis_that_was_not_read_is_asked_at_once_by_init() {
+    let Some(&(pv, value)) = rig::case_of(&[("init", "1"), ("hID", "H-1")]) else {
+        return;
+    };
+    let ids = [IDS[0], IDS[1]];
+    let ids = if pv == "init" {
+        ids
+    } else {
+        [("T:hsc1:hID", "H-7"), IDS[1]]
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to("!H-1 R 1", "");
+        hsc.reply_to("!H-1 R 5", "");
+    };
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, &ids).await;
+    rig.expect_missed_reply();
+    assert!(eventually(|| v(&rig, "error") == 18.0).await);
+    let missed = Instant::now();
+    assert!(eventually(|| rig.state() == Some("idle")).await);
+    rig.hsc.reply_to("!H-1 R 1", "%H-1 OK 4800");
+    rig.hsc.reply_to("!H-1 R 5", "%H-1 OK 0");
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, pv, value).await;
+    let asked = || {
+        let seen = rig.hsc.seen().split_off(from);
+        let started = seen.rsplit(|c| c == "!ALL K").next()?;
+        let of_h = started.iter().any(|c| c.starts_with("!H-1 R"));
+        // The second one is the locate behind an init that asked nothing.
+        let locates = started.iter().filter(|c| *c == "!ALL P").count();
+        (of_h || locates > 1).then_some(of_h)
+    };
+    assert!(eventually(|| asked().is_some()).await);
+    rig::run_again_if(missed.elapsed() > Duration::from_millis(4500));
+    assert_eq!(asked(), Some(true), "{:?}", rig.hsc.seen());
+    locate_until(&rig, || v(&rig, "error") == 0.0 && v(&rig, "rRB") == 2.0).await;
+    h_at(&rig, 1.0, 2.0).await;
+}
+
 /// One reply after the error clears it through the reply's `if (error)`.
 #[epics_base_rs::epics_test]
 async fn one_reply_clears_a_comm_error() {

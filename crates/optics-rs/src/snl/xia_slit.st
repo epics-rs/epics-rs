@@ -1058,7 +1058,7 @@ string  hsc_response;
 }
 /* not all questions to the axis were answered */
 #define UNREAD(AXIS)    (AXIS##_state == TARGET_LOST || AXIS##_missed)
-/* and the answer to the last one is not to come any more */
+/* and it is time to ask again: a client's init or a new ID does so at once */
 #define RETRY_DUE(AXIS)                                     \
     (UNREAD(AXIS)                                           \
      && (AXIS##_missed + LATE_ANSWER < timeNow()            \
@@ -1312,7 +1312,7 @@ ss xiahsc {
       hsc_silent_reads = 0;
       /* The program works without the parameters it only shows: they are read
       ** after the limits, and one without an answer is no error. */
-      if (RETRY_DUE(h)) {
+      if (UNREAD(h)) {
         asking = 1;
         EMPTY_LINE(h, hID);
         if (h_state == TARGET_LOST) {
@@ -1323,7 +1323,7 @@ ss xiahsc {
         READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
         h_missed = (asking && h_state != TARGET_LOST) ? 0 : timeNow();
       }
-      if (RETRY_DUE(v)) {
+      if (UNREAD(v)) {
         asking = 1;
         EMPTY_LINE(v, vID);
         if (v_state == TARGET_LOST) {

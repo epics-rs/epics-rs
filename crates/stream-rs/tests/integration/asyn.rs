@@ -1914,10 +1914,10 @@ fn an_async_read_polls_until_the_interface_goes() {
     assert_eq!(book.lock().unwrap().read_sizes.len(), polls);
 }
 
-/// What an async poll reads is not handed on, asynReadHandler has had it;
-/// it reads on until the read timeout, which alone is reported
-/// (:925-938, :1010-1014). A poll's timeout with bytes is a success
-/// (:908-917).
+/// What an async poll reads is not handed on, asynReadHandler has had it
+/// (:925-938); it reads on until the read timeout, which ends no line, C
+/// reports one (:1010-1014), and polls again. A poll's timeout with bytes is a
+/// success (:908-917).
 #[test]
 fn an_async_poll_ignores_its_data() {
     if crate::common::ran_in_own_process() {
@@ -1931,12 +1931,12 @@ fn an_async_poll_ignores_its_data() {
     ];
     book.lock().unwrap().reads.extend(script_reads);
     let (bus, calls, _client) = locked("RP", None);
+    let before = book.lock().unwrap().read_sizes.len();
     let ((), lines) = all_threads(|| {
-        assert!(bus.bus().read_request(1000, 100, 0, true));
-        assert_eq!(
-            calls.reads.recv_timeout(WAIT).map(|(s, i, _)| (s, i)),
-            Ok(read(IoTimeout, b""))
-        );
+        assert!(bus.bus().read_request(20, 100, 0, true));
+        until("the next poll", || {
+            book.lock().unwrap().read_sizes.len() >= before + 4
+        });
     });
     assert!(calls.reads.try_recv().is_err());
     assert_eq!(
@@ -1957,8 +1957,6 @@ fn an_async_poll_ignores_its_data() {
             "AsynDriverInterface::readHandler(rec): ioAction=AsyncRead read(63 bytes, \
              timeout=0.1 sec) returned status asynTimeout: received=0 bytes, eomReason=NONE, \
              buffer=\"\"",
-            "AsynDriverInterface::readHandler(rec): ioAction=AsyncRead, timeout [0.1 sec] \
-             after 0 of 63 bytes \"\"",
         ]
     );
 }

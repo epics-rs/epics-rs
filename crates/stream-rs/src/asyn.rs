@@ -1506,33 +1506,34 @@ impl Inner {
                     ignored = true;
                 }
                 AsynStatus::Timeout if superseded => {}
+                AsynStatus::Timeout if poll => {
+                    // Not the end of a line: what the poll read and ignored
+                    // the record has had, and a line begun is the timer's.
+                    debug2!(format!(
+                        "AsynDriverInterface::readHandler({}): \
+                         no async input, retry in in {} seconds\n",
+                        self.client_name,
+                        CFloat(secs(reply_timeout_ms)).g()
+                    ));
+                    // start next poll after timer expires
+                    self.waiting(wait, |state| self.poll_later(state));
+                    // continues with:
+                    //    timerExpired() -> queueRequest() ->
+                    //                 handleRequest() -> readHandler()
+                    // or intrCallbackOctet() -> asynReadHandler()
+                }
                 AsynStatus::Timeout if buffer.is_empty() && wait_for_reply => {
                     // reply timeout
-                    if poll {
-                        debug2!(format!(
-                            "AsynDriverInterface::readHandler({}): \
-                             no async input, retry in in {} seconds\n",
-                            self.client_name,
-                            CFloat(secs(reply_timeout_ms)).g()
-                        ));
-                        // start next poll after timer expires
-                        self.waiting(wait, |state| self.poll_later(state));
-                        // continues with:
-                        //    timerExpired() -> queueRequest() ->
-                        //                 handleRequest() -> readHandler()
-                        // or intrCallbackOctet() -> asynReadHandler()
-                    } else {
-                        debug!(format!(
-                            "AsynDriverInterface::readHandler({}): no reply\n",
-                            self.client_name
-                        ));
-                        self.fail_read(
-                            wait,
-                            |stands| matches!(stands, Wait::Open(_)),
-                            StreamIoStatus::StreamIoNoReply,
-                            buffer,
-                        );
-                    }
+                    debug!(format!(
+                        "AsynDriverInterface::readHandler({}): no reply\n",
+                        self.client_name
+                    ));
+                    self.fail_read(
+                        wait,
+                        |stands| matches!(stands, Wait::Open(_)),
+                        StreamIoStatus::StreamIoNoReply,
+                        buffer,
+                    );
                 }
                 AsynStatus::Timeout => {
                     // read timeout
@@ -1548,7 +1549,7 @@ impl Inner {
                         StreamBuffer::from_bytes(&buffer).expand(),
                         "\"\n"
                     );
-                    if heard || io_action != IoAction::Read {
+                    if heard {
                         // we already got the data from asynReadHandler()
                         buffer.clear();
                     }
@@ -1663,8 +1664,7 @@ impl Inner {
             } else {
                 secs(read_timeout_ms) - silent
             };
-            // a poll that finds the connection gone has no input yet
-            wait_for_reply &= poll && received == 0;
+            wait_for_reply = false;
         }
 
         // restore original EOS. C restores only when the old terminator

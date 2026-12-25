@@ -567,7 +567,10 @@ int	atRdbk;
 	ASK_OF(ASKED_E, E, E_mon, 0, 0, IS_RDBK(E, ERdbk, EStep), atRdbk)
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define TWEAKED	0
-#define TYPED	(LATTICE_TYPED + efTest(yOffset_mon))
+#define TYPED_AFTER(PASS) \
+	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
+	FIRST(FOR_SETPOINT, asked, PASS, \
+	FIRST(FOR_OFFSET, efTest(yOffset_mon), PASS, PUT_NOW)))
 /* C defect: a refused value stayed shown. A motor record in motion, with a new
  * target waiting, drops a put of the one it was sent to last. */
 #define BACK_TO(PREV)	(PREV*(1 + 2.3e-16))
@@ -1074,8 +1077,8 @@ state calcSpeeds {
 
 state moveKohzu {
 	entry {
-		LOOK_FOR_PUT;
 		if (!willViolateLimit) {
+			LOOK_FOR_PUT;
 			KEEP_SETPOINTS;
 		}
 	}
@@ -1084,16 +1087,17 @@ state moveKohzu {
 	} state waitForCmndEnter
 
 	/* What was typed before Put goes first. */
-	when (PUT_LATER && LATTICE_TYPED && !willViolateLimit) {
+	when (putPass == FOR_LATTICE && !willViolateLimit) {
 	} state waitForCmndReady
 
-	when (PUT_LATER && asked && !willViolateLimit) {
+	when (putPass == FOR_SETPOINT && !willViolateLimit) {
 	} state request
 
-	when (PUT_LATER && !willViolateLimit && efTestAndClear(yOffset_mon)) {
+	when (putPass == FOR_OFFSET && !willViolateLimit) {
+		efClear(yOffset_mon);
 	} state offsetChanged
 
-	when ((STARTED) && (autoMode || putPass != NO_PUT || useSetMode)) {
+	when ((STARTED) && (autoMode || (willViolateLimit ? putVals : putPass == PUT_NOW) || useSetMode)) {
 		if (willViolateLimit) {
 			COMMAND_IGNORED;
 			kohzuDone = 1;

@@ -609,10 +609,37 @@ double  theta2LoMot;
 #define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+th1TweakInc+ \
 	th1TweakDec+th2TweakInc+th2TweakDec+ \
 	worldTweakInc+worldTweakDec)
-#define SETTINGS_TYPED	(PHI_LIMITS_TYPED + efTest(thetaLim_mon) + LATTICE_TYPED + \
-	efTest(phi1Off_mon) + efTest(phi2Off_mon) + efTest(useSetMode_mon) + \
-	efTest(opMode_mon) + efTest(Geom_mon))
-#define TYPED	(SETTINGS_TYPED + TWEAKED)
+#define FOR_PHI_LIMITS	1
+#define FOR_THETA_LIM	2
+#define FOR_PHI_OFF	4
+#define FOR_USE_SET	5
+#define FOR_OP_MODE	6
+#define FOR_GEOM	7
+#define TH2_INC	17
+#define TH2_DEC	18
+#define WORLD_INC	19
+#define WORLD_DEC	20
+#define TWEAKS_AFTER(PASS, ELSE) \
+	E_TWEAKS_AFTER(PASS, \
+	FIRST(TH_INC, th1TweakInc, PASS, \
+	FIRST(TH_DEC, th1TweakDec, PASS, \
+	FIRST(TH2_INC, th2TweakInc, PASS, \
+	FIRST(TH2_DEC, th2TweakDec, PASS, \
+	FIRST(WORLD_INC, worldTweakInc, PASS, \
+	FIRST(WORLD_DEC, worldTweakDec, PASS, ELSE)))))))
+#define PHI_OFF_TYPED	(efTest(phi1Off_mon) || efTest(phi2Off_mon))
+#define TYPED_AFTER(PASS) \
+	FIRST(FOR_PHI_LIMITS, PHI_LIMITS_TYPED, PASS, \
+	FIRST(FOR_THETA_LIM, efTest(thetaLim_mon), PASS, \
+	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
+	FIRST(FOR_PHI_OFF, PHI_OFF_TYPED, PASS, \
+	FIRST(FOR_USE_SET, efTest(useSetMode_mon), PASS, \
+	FIRST(FOR_OP_MODE, efTest(opMode_mon), PASS, \
+	FIRST(FOR_GEOM, efTest(Geom_mon), PASS, \
+	FIRST(FOR_SETPOINT, asked, PASS, \
+	TWEAKS_AFTER(PASS, PUT_NOW)))))))))
+/* While Put waits for one kind, waitForCmnd serves no other. */
+#define TURN(KIND)	(!putVals || putPass == NO_PUT || putPass == KIND)
 /* The motors' angles and the energy that belong to theta 1 and theta 2. */
 double	lambdaMade;
 #define ANGLES	\
@@ -885,7 +912,7 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: entry\n");
 		}
-		when (PHI_LIMITS_TYPED) {
+		when (TURN(FOR_PHI_LIMITS) && PHI_LIMITS_TYPED) {
 			efClear(phi1MotHiLim_mon);
 			efClear(phi1MotLoLim_mon);
 			efClear(phi2MotHiLim_mon);
@@ -896,10 +923,10 @@ ss hr_Ctl
 			pvPut(seqMsg2);
 		} state phiLimits
 
-		when (efTestAndClear(thetaLim_mon)) {
+		when (TURN(FOR_THETA_LIM) && efTestAndClear(thetaLim_mon)) {
 		} state phiLimits
 
-		when (LATTICE_TYPED) {
+		when (TURN(FOR_LATTICE) && LATTICE_TYPED) {
 			efClear(H1_mon);
 			efClear(K1_mon);
 			efClear(L1_mon);
@@ -924,12 +951,12 @@ ss hr_Ctl
 			efSet(phi2MotRdbkPseudo_mon);
 		} state updateRdbk
 
-		when (asked || efTest(E_mon) || efTest(lambda_mon) || efTest(theta1_mon) ||
-				efTest(theta2_mon) || efTest(worldOff_mon)) {
+		when (TURN(FOR_SETPOINT) && (asked || efTest(E_mon) || efTest(lambda_mon) ||
+				efTest(theta1_mon) || efTest(theta2_mon) || efTest(worldOff_mon))) {
 			REQUESTS;
 		} state request
 
-		when (efTest(phi1Off_mon) || efTest(phi2Off_mon)) {
+		when (TURN(FOR_PHI_OFF) && PHI_OFF_TYPED) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: phi*Off_mon\n");
 			efClear(phi1Off_mon);
 			efClear(phi2Off_mon);
@@ -949,18 +976,18 @@ ss hr_Ctl
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd:putVals\n");
 		} state calcMovements
 
-		when (efTest(useSetMode_mon) && useSetMode) {
+		when (TURN(FOR_USE_SET) && efTest(useSetMode_mon) && useSetMode) {
 			efClear(useSetMode_mon);
 			LIMITS;
 			/* As the ao clamped it when only one of its limits was 0. */
 			pvGet(E);
 		} state eChanged
 
-		when (efTest(useSetMode_mon) && !useSetMode) {
+		when (TURN(FOR_USE_SET) && efTest(useSetMode_mon) && !useSetMode) {
 			efClear(useSetMode_mon);
 		} state phiLimits
 
-		when (efTestAndClear(opMode_mon)) {
+		when (TURN(FOR_OP_MODE) && efTestAndClear(opMode_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: opMode event.\n");
 			DRAW_IN;
 			autoMode = 0;
@@ -969,7 +996,7 @@ ss hr_Ctl
 			pvPut(seqMsg2);
 		} state calcMovements
 
-		when (efTestAndClear(Geom_mon)) {
+		when (TURN(FOR_GEOM) && efTestAndClear(Geom_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: Geom event.\n");
 			DRAW_IN;
 			autoMode = 0;
@@ -982,7 +1009,8 @@ ss hr_Ctl
 			pvPut(opAlert);
 		} state calcMovements
 
-		when (TWEAKED) {
+		when (TURN(E_INC) && TWEAKED) {
+			button = TWEAKS_AFTER(NO_PUT, 0);
 		} state tweak
 
 		when (MOTORS_DONE && lsSeen != LS_CLOSED) {
@@ -1124,9 +1152,9 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:tweak: entry\n");
 		}
-		when (ETweakInc || ETweakDec) {
+		when (button == E_INC || button == E_DEC) {
 			/* Note ETweakVal is in meV (E is in keV) */
-			if (ETweakInc) {
+			if (button == E_INC) {
 				temp = E + ETweakVal/1000000;
 			} else {
 				temp = E - ETweakVal/1000000;
@@ -1143,16 +1171,16 @@ ss hr_Ctl
 				opAlert = 1;
 				pvPut(opAlert);
 			}
-			if (ETweakInc) {
+			if (button == E_INC) {
 				ETweakInc = 0; pvPut(ETweakInc);
 			} else {
 				ETweakDec = 0; pvPut(ETweakDec);
 			}
 		} state eChanged
 
-        when (LTweakInc || LTweakDec) {
+        when (button == L_INC || button == L_DEC) {
 			/* Note LTweakVal is in fm (L is in Angstroms) */
-			if (LTweakInc) {
+			if (button == L_INC) {
 				temp = lambda + LTweakVal/100000;
 			} else {
 				temp = lambda - LTweakVal/100000;
@@ -1169,15 +1197,15 @@ ss hr_Ctl
 				opAlert = 1;
 				pvPut(opAlert);
 			}
-			if (LTweakInc) {
+			if (button == L_INC) {
 				LTweakInc = 0; pvPut(LTweakInc);
 			} else {
 				LTweakDec = 0; pvPut(LTweakDec);
 			}
 		} state lChanged
 
-		when (th1TweakInc || th1TweakDec) {
-			if (th1TweakInc) {
+		when (button == TH_INC || button == TH_DEC) {
+			if (button == TH_INC) {
 				temp = theta1 + th1TweakVal;
 			} else {
 				temp = theta1 - th1TweakVal;
@@ -1194,15 +1222,15 @@ ss hr_Ctl
 				opAlert = 1;
 				pvPut(opAlert);
 			}
-			if (th1TweakInc) {
+			if (button == TH_INC) {
 				th1TweakInc = 0; pvPut(th1TweakInc);
 			} else {
 				th1TweakDec = 0; pvPut(th1TweakDec);
 			}
 		} state thChanged
 
-		when (th2TweakInc || th2TweakDec) {
-			if (th2TweakInc) {
+		when (button == TH2_INC || button == TH2_DEC) {
+			if (button == TH2_INC) {
 				temp = theta2 + th2TweakVal;
 			} else {
 				temp = theta2 - th2TweakVal;
@@ -1219,25 +1247,28 @@ ss hr_Ctl
 				opAlert = 1;
 				pvPut(opAlert);
 			}
-			if (th2TweakInc) {
+			if (button == TH2_INC) {
 				th2TweakInc = 0; pvPut(th2TweakInc);
 			} else {
 				th2TweakDec = 0; pvPut(th2TweakDec);
 			}
 		} state thChanged
 
-        when (worldTweakInc || worldTweakDec) {
+        when (button == WORLD_INC || button == WORLD_DEC) {
 			REQUESTS;
-			GIVE(ASKED_WORLD, worldOff, worldOff + worldTweakVal * (worldTweakInc?1:-1));
+			GIVE(ASKED_WORLD, worldOff, worldOff + worldTweakVal * (button == WORLD_INC ? 1 : -1));
 			DRAW_IN;
 			sprintf(seqMsg1, "Tweaked world");
 			pvPut(seqMsg1);
-			if (worldTweakInc) {
+			if (button == WORLD_INC) {
 				worldTweakInc = 0; pvPut(worldTweakInc);
 			} else {
 				worldTweakDec = 0; pvPut(worldTweakDec);
 			}
 		} state calcMovements
+
+		when () {
+		} state waitForCmnd
 
     }
 
@@ -1352,7 +1383,7 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:calcMovements: entry\n");
 		}
-		when (asked) {
+		when (asked && putPass == NO_PUT) {
 		} state request
 
 		when (useSetMode == 0) {
@@ -1424,13 +1455,14 @@ ss hr_Ctl
 		} state waitForCmndEnter
 
 		/* What was typed before Put goes first. */
-		when (PUT_LATER && SETTINGS_TYPED) {
+		when (putPass != NO_PUT && putPass < FOR_SETPOINT) {
 		} state waitForCmndReady
 
-		when (PUT_LATER && asked) {
+		when (putPass == FOR_SETPOINT) {
 		} state request
 
-		when (PUT_LATER && TWEAKED) {
+		when (FOR_TWEAK) {
+			button = putPass;
 		} state tweak
 
 		when (autoMode || putPass == PUT_NOW) {

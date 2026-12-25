@@ -550,7 +550,15 @@ double temp;
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
 #define LATTICE_TYPED	(efTest(Order_mon) || efTest(D_mon))
 #define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+thTweakInc+thTweakDec)
-#define TYPED	(LATTICE_TYPED + TWEAKED + efTest(yOffset_mon))
+#define TWEAKS_AFTER(PASS, ELSE) \
+	E_TWEAKS_AFTER(PASS, \
+	FIRST(TH_INC, thTweakInc, PASS, \
+	FIRST(TH_DEC, thTweakDec, PASS, ELSE)))
+#define TYPED_AFTER(PASS) \
+	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
+	FIRST(FOR_SETPOINT, asked, PASS, \
+	TWEAKS_AFTER(PASS, \
+	FIRST(FOR_OFFSET, efTest(yOffset_mon), PASS, PUT_NOW))))
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
 	SHOW(ASKED_LAMBDA, lambda, TwoD*sin(theta/radConv)); \
@@ -815,6 +823,7 @@ state waitForCmnd {
 
 	when (TWEAKED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:Tweak\n");
+		button = TWEAKS_AFTER(NO_PUT, 0);
 	} state tweak
 
 	when (efTestAndClear(yOffset_mon) && initSeqDone) {
@@ -875,9 +884,9 @@ state request {
 }
 
 state tweak {
-	when (ETweakInc || ETweakDec) {
+	when (button == E_INC || button == E_DEC) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:E+\n");
-		temp = E + ETweakVal * (ETweakInc?1:-1);
+		temp = E + ETweakVal * (button == E_INC ? 1 : -1);
 		REQUESTS;
 		if ((temp>=ELo) && (temp<=EHi)) {
 			GIVE(ASKED_E, E, temp);
@@ -888,7 +897,7 @@ state tweak {
 			opAlert = 1;
 			pvPut(opAlert);
 		}
-		if (ETweakInc) {
+		if (button == E_INC) {
 			ETweakInc = 0;
 			pvPut(ETweakInc);
 		} else {
@@ -897,9 +906,9 @@ state tweak {
 		}
 	} state eChanged
 
-	when (LTweakInc || LTweakDec) {
+	when (button == L_INC || button == L_DEC) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:L\n");
-		temp = lambda + LTweakVal * (LTweakInc?1:-1);
+		temp = lambda + LTweakVal * (button == L_INC ? 1 : -1);
 		REQUESTS;
 		if ((temp>=lambdaLo) && (temp<=lambdaHi)) {
 			GIVE(ASKED_LAMBDA, lambda, temp);
@@ -910,7 +919,7 @@ state tweak {
 			opAlert = 1;
 			pvPut(opAlert);
 		}
-		if (LTweakInc) {
+		if (button == L_INC) {
 			LTweakInc = 0;
 			pvPut(LTweakInc);
 		} else {
@@ -919,9 +928,9 @@ state tweak {
 		}
 	} state lChanged
 
-	when (thTweakInc || thTweakDec) {
+	when (button == TH_INC || button == TH_DEC) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:th\n");
-		temp = theta + thTweakVal * (thTweakInc?1:-1);
+		temp = theta + thTweakVal * (button == TH_INC ? 1 : -1);
 		REQUESTS;
 		if ((temp>=thetaLo) && (temp<=thetaHi)) {
 			GIVE(ASKED_THETA, theta, temp);
@@ -932,7 +941,7 @@ state tweak {
 			opAlert = 1;
 			pvPut(opAlert);
 		}
-		if (thTweakInc) {
+		if (button == TH_INC) {
 			thTweakInc = 0;
 			pvPut(thTweakInc);
 		} else {
@@ -940,6 +949,9 @@ state tweak {
 			pvPut(thTweakDec);
 		}
 	} state thChanged
+
+	when () {
+	} state waitForCmnd
 }
 
 state dInputChanged {
@@ -1130,16 +1142,18 @@ state move_ml_mono {
 	} state waitForCmndEnter
 
 	/* What was typed before Put goes first. */
-	when (PUT_LATER && LATTICE_TYPED) {
+	when (putPass == FOR_LATTICE) {
 	} state waitForCmndReady
 
-	when (PUT_LATER && asked) {
+	when (putPass == FOR_SETPOINT) {
 	} state request
 
-	when (PUT_LATER && TWEAKED) {
+	when (FOR_TWEAK) {
+		button = putPass;
 	} state tweak
 
-	when (PUT_LATER && efTestAndClear(yOffset_mon)) {
+	when (putPass == FOR_OFFSET) {
+		efClear(yOffset_mon);
 	} state offsetChanged
 
 	when (autoMode || putPass == PUT_NOW || useSetMode) {

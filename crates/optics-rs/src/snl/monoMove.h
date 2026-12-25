@@ -48,7 +48,7 @@
  *	STARTED	theta is its motor's, and the limits it is held to are read
  *	REQUESTS	ASK of every setpoint, the one that wins last
  *	TWEAKED	tweaks that were pressed and still wait
- *	TYPED	what else is typed for Put and not looked at yet, with these
+ *	TYPED_AFTER(PASS)	the first kind behind PASS that is typed, or PUT_NOW
  *	MOTORS_DONE	AT_REST of every motor
  *	MOTORS_LOST	LOST of any motor
  *	STOPS_LOST	STOP_LOST of every motor
@@ -216,14 +216,30 @@ int	echo;
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
 
-/* What Put means to the drive: PUT_NOW, and one more for each thing typed before
- * it, which passes first. They are counted once, or a client that goes on typing
- * would keep Put waiting. Before the program has STARTED, Put would drive the
- * theta the IOC came up with. */
+/* What Put means to the drive: the kind of what was typed before it that passes
+ * first, in waitForCmnd's order, and PUT_NOW behind them all. Each kind passes
+ * once, or a client that goes on typing would keep Put waiting. Before the
+ * program has STARTED, Put would drive the theta the IOC came up with. */
 #define NO_PUT	0
-#define PUT_NOW	1
-#define PUT_LATER	(putPass > PUT_NOW)
+#define FOR_LATTICE	3
+#define FOR_SETPOINT	9
+#define E_INC	11
+#define E_DEC	12
+#define L_INC	13
+#define L_DEC	14
+#define TH_INC	15
+#define TH_DEC	16
+#define FOR_OFFSET	30
+#define PUT_NOW	99
+#define FOR_TWEAK	(putPass >= E_INC && putPass < FOR_OFFSET)
 int	putPass;
+int	button;	/* the tweak that is served */
+#define FIRST(KIND, IS_TYPED, PASS, ELSE)	(PASS < KIND && IS_TYPED ? KIND : ELSE)
+#define E_TWEAKS_AFTER(PASS, ELSE) \
+	FIRST(E_INC, ETweakInc, PASS, \
+	FIRST(E_DEC, ETweakDec, PASS, \
+	FIRST(L_INC, LTweakInc, PASS, \
+	FIRST(L_DEC, LTweakDec, PASS, ELSE))))
 #define LOOK_FOR_PUT \
 	if (!putVals || !(STARTED)) { \
 		putPass = NO_PUT; \
@@ -231,13 +247,7 @@ int	putPass;
 		putPass = PUT_NOW; \
 	} else { \
 		REQUESTS; \
-		if (!asked && !(TYPED)) { \
-			putPass = PUT_NOW; \
-		} else if (putPass == NO_PUT) { \
-			putPass = PUT_NOW + (TYPED) + (asked != 0); \
-		} else if (PUT_LATER) { \
-			putPass = putPass - 1; \
-		} \
+		putPass = TYPED_AFTER(putPass); \
 	}
 
 /* Put is for what is shown when the drive begins: what is typed after that

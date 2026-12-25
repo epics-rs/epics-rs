@@ -68,7 +68,10 @@ async fn init_sent(rig: &Rig, n: usize) {
     quiet().await;
     // What is still in the line would be read as the reply to the test's own
     // first command.
-    rig::run_again_if(!rig.hsc.all_read());
+    assert!(
+        eventually(|| rig.hsc.all_read()).await,
+        "a reply was not read"
+    );
 }
 
 /// The program on H-1 / V-1 ([`h1`], then `setup`) after init has loaded

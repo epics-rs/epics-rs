@@ -359,7 +359,7 @@ mod tests {
     use crate::interrupt::InterruptManager;
 
     fn dummy_handle(name: &str) -> PortHandle {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = epics_libcom_rs::runtime::answered::channel();
         // No actor loop runs for this handle, so its `ActorId` is never
         // published on any thread — no caller can be this port's actor,
         // which is the truth these registry tests need.

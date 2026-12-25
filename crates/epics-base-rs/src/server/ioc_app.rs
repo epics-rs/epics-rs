@@ -3513,7 +3513,7 @@ pub(crate) fn wire_subroutine(
             // `subRecord.c:116`, `aSubRecord.c:143`: the status is dropped
             // and nothing is printed, whatever the routine returned.
             let init_fn = init_fn.clone();
-            let _ = instance.call_subroutine(&init_fn);
+            let _ = instance.call_subroutine(&init_fn, None);
         }
     }
     // C resolves SNAM at init only for a record that will USE the resolution:
@@ -3785,7 +3785,7 @@ impl std::task::Wake for IoIntrWake {
 
 struct IoIntrSources {
     wakes: Arc<crate::server::scan::IoIntrWakes>,
-    turns: crate::runtime::sync::mpsc::UnboundedReceiver<crate::runtime::sync::oneshot::Sender<()>>,
+    turns: crate::runtime::answered::Receiver<crate::runtime::sync::oneshot::Sender<()>>,
     /// The turn taken from `turns`, and how many of the interrupts queued by
     /// then are still to be processed before it is answered.
     turn: Option<(usize, crate::runtime::sync::oneshot::Sender<()>)>,

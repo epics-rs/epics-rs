@@ -58,6 +58,7 @@ pub struct OffloadPool {
     /// OS thread-name stem; workers are `"{name_prefix} {index}"`.
     name_prefix: &'static str,
     priority: ThreadPriority,
+    stack: StackSizeClass,
     /// Threads this pool may ever create; past it, jobs queue.
     max_workers: usize,
     queue: Mutex<OffloadQueue>,
@@ -80,6 +81,7 @@ impl OffloadPool {
         Self {
             name_prefix,
             priority,
+            stack: StackSizeClass::Small,
             max_workers,
             queue: Mutex::new(OffloadQueue {
                 pending: VecDeque::new(),
@@ -88,6 +90,12 @@ impl OffloadPool {
             }),
             work: Condvar::new(),
         }
+    }
+
+    /// The same pool with workers of `stack`, `Small` unless said.
+    pub const fn with_stack(mut self, stack: StackSizeClass) -> Self {
+        self.stack = stack;
+        self
     }
 
     /// Threads this pool has created.
@@ -148,7 +156,7 @@ impl OffloadPool {
             spawn_thread_without_runtime(
                 format!("{} {}", self.name_prefix, q.workers),
                 self.priority,
-                StackSizeClass::Small,
+                self.stack,
                 move || self.worker_loop(),
             )?;
             q.workers += 1;
@@ -203,7 +211,7 @@ impl<R> Future for Offloaded<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::task::{CallbackPriority, spawn_background, timeout};
+    use crate::runtime::task::{CallbackPriority, on_callback_thread, spawn_background, timeout};
     use std::time::Duration;
 
     /// A job blocked on its worker leaves the band that awaits it free: a
@@ -269,6 +277,39 @@ mod tests {
         for i in 0..8 {
             assert_eq!(POOL.run(move || i).unwrap().await, i);
             assert_eq!(POOL.worker_count(), 1, "job {i} created a thread");
+        }
+    }
+
+    /// A band is a callback thread; the worker it hands a job to is none.
+    #[epics_macros_rs::epics_test]
+    async fn a_job_leaves_the_callback_thread_that_asked_for_it() {
+        static POOL: OffloadPool = OffloadPool::new("test-offlb", ThreadPriority::Low);
+        let asked = spawn_background(CallbackPriority::Medium, async {
+            let job = POOL.run(on_callback_thread).unwrap();
+            (on_callback_thread(), job.await)
+        });
+        assert_eq!(asked.await.unwrap(), (true, false));
+        assert!(!on_callback_thread());
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_worker_has_the_pools_stack() {
+        use crate::runtime::task::{current_thread_stack_bytes, park_on_interruptible};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        static SMALL: OffloadPool = OffloadPool::new("test-offls", ThreadPriority::Low);
+        static BIG: OffloadPool =
+            OffloadPool::new("test-offlg", ThreadPriority::Low).with_stack(StackSizeClass::Big);
+        for (pool, class) in [(&SMALL, StackSizeClass::Small), (&BIG, StackSizeClass::Big)] {
+            let job = pool.run(current_thread_stack_bytes).unwrap();
+            let got = park_on_interruptible(job, || false).unwrap().unwrap();
+            let asked = class.bytes();
+            assert!(
+                (asked..asked + 64 * 1024).contains(&got),
+                "{class:?}: {got}"
+            );
         }
     }
 }

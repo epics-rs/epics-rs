@@ -1435,7 +1435,7 @@ mod tests {
         const REQUESTS: u64 = 1000;
         let state = accepting();
         let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-        let (motor_cmd_tx, _motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (motor_cmd_tx, _motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
         let mut dev = MotorDeviceSupport::new(
             Default::default(),
             Duration::from_secs(1),

@@ -155,7 +155,7 @@ fn blocking_port_record() -> (AsynRecord, epics_base_rs::server::database::PvDat
         }
     }
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
     let actor = PortActor::new(
         Box::new(Device {
             base: PortDriverBase::new(
@@ -314,7 +314,7 @@ fn a_special_put_on_a_blocking_port_queues_without_allocating() {
             }
         }
 
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(
             Box::new(Device {
                 base: PortDriverBase::new(
@@ -408,7 +408,7 @@ fn a_special_put_refused_by_its_port_reports_without_allocating() {
             InterfaceMask::NONE,
         );
         base.set_enabled(false).unwrap();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(Device { base }), rx);
         let link = actor.link();
         std::thread::spawn(actor.registered());
@@ -595,7 +595,7 @@ fn a_queued_cell_times_out_while_the_driver_blocks() {
 
         let (entered_tx, entered) = mpsc::sync_channel(1);
         let (release, release_rx) = mpsc::channel();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(
             Box::new(Gated {
                 base: PortDriverBase::new(

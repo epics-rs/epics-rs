@@ -13,6 +13,7 @@ use asyn_rs::interrupt::{InterruptFilter, SyncCallbackSubscription};
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::PortDriver;
 use asyn_rs::request::{CellBody, PortCalls, RequestOp, Unrun};
+use asyn_rs::trace::TraceFile;
 use asyn_rs::user::AsynUser;
 
 use crate::capture_put_beside_a_frame::{Port, wait_for};
@@ -414,6 +415,63 @@ fn a_file_put_from_below_a_capture_flush_ends() {
     }
 }
 
+/// While P flushes a capture and waits for D, a client starts a stream on P,
+/// whose open waits for the flush. A WriteMode that D's own work then puts on
+/// P has that file to close: it is refused, and the stream runs on.
+#[test]
+fn a_write_mode_put_from_below_a_flush_with_a_stream_waiting_ends() {
+    let [p, d] = ["P", "D"].map(|n| Arc::new(Port::new(&format!("FPW_{n}"), true)));
+    wire_downstream(&p.plugin, d.plugin.array_sender().clone());
+    p.settled(p.frame());
+    p.files(NDFileMode::Capture, true);
+    let log = std::env::temp_dir().join(format!("FPW_{}.log", std::process::id()));
+    let file = Arc::new(Mutex::new(std::fs::File::create(&log).unwrap()));
+    let port = p.plugin.port_runtime().port_handle();
+    port.trace()
+        .set_trace_file(Some(port.port_name()), TraceFile::File(file));
+    let params = p.ctrl.lock().params;
+    let up = Arc::downgrade(&p);
+    let (tell, told) = channel();
+    let tell = Mutex::new(Some(tell));
+    let _ = d.in_frame.set(Box::new(move |_| {
+        if let Some(tell) = tell.lock().unwrap().take() {
+            let up = up.upgrade().unwrap();
+            let mode = params.write_mode.unwrap();
+            up.put(mode, NDFileMode::Stream as i32);
+            let start = puts(&up, params.capture.unwrap(), 1);
+            wait_for("the stream's open", || up.ctrl.lock().file_base.is_open());
+            let port = up.plugin.port_runtime().port_handle();
+            let put = port.write_int32_blocking(mode, 0, NDFileMode::Single as i32);
+            let _ = tell.send((put.is_err(), start));
+        }
+    }));
+    p.put(params.num_capture.unwrap(), 2);
+    p.put(params.capture.unwrap(), 1);
+    let flush = started({
+        let p = Arc::clone(&p);
+        move || (0..2).for_each(|_| p.settled(p.frame()))
+    });
+    let (refused, start) = told
+        .recv_timeout(fact_budget::FACT_BUDGET)
+        .expect("the put from below never ended");
+    assert!(refused);
+    ends(&start, "the client's start");
+    ends(&flush, "the flush");
+    let stream = NDFileMode::Stream as i32;
+    assert_eq!(
+        (p.int(params.write_mode), p.int(params.capture)),
+        (stream, 1)
+    );
+    let c = p.ctrl.lock();
+    assert_eq!(c.file_base.mode(), NDFileMode::Stream);
+    assert!(c.capture_active && c.file_base.is_open());
+    drop(c);
+    let printed = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    let line = "NDPluginFile::writeInt32: ERROR, a capture file is being written";
+    assert_eq!(printed.matches(line).count(), 1, "{printed}");
+}
+
 type Way<'a> = &'a dyn Fn(&Port, usize) -> AsynResult<()>;
 
 /// The put, made by code that already has the driver: in its own call, or by
@@ -469,7 +527,7 @@ fn a_file_put_that_fails_says_so_to_code_that_has_the_driver() {
     for (name, make) in ways {
         let port = Port::new(name, false);
         port.files(NDFileMode::Single, false);
-        port.frame().join().unwrap();
+        port.settled(port.frame());
         let p = port.ctrl.lock().params;
         port.put_octet(p.file_name, "refused");
 

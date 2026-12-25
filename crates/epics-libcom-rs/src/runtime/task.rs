@@ -910,6 +910,12 @@ pub fn request_callback(
     background().callbacks().request(priority, Box::new(f))
 }
 
+/// Whether this is a callback thread, which must not wait for work that
+/// another callback of its band ends.
+pub fn on_callback_thread() -> bool {
+    crate::runtime::background::on_callback_worker()
+}
+
 /// Start `cell` on the process-global delayed-callback timer — C
 /// `callbackRequestDelayed` (`callback.c:410-419`) of a requester-owned
 /// cell. Cancel with [`CallbackCell::cancel`].

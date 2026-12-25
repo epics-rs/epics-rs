@@ -95,6 +95,10 @@ pub fn register_motor_record_type() {
 }
 
 #[cfg(test)]
+#[global_allocator]
+static ALLOC: alloc_count::Counting = alloc_count::Counting;
+
+#[cfg(test)]
 #[ctor::ctor(unsafe)]
 fn loopback_env() {
     unsafe { own_process::install_loopback_env() }

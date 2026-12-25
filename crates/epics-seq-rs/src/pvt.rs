@@ -8,6 +8,7 @@
 //! crate docs' *Locks*.
 
 use std::num::NonZeroU64;
+use std::ops::DerefMut;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -22,7 +23,7 @@ use crate::program::{SeqChan, SeqProgram, SeqSs};
 use crate::pv::{EventGate, PvEventType, PvSystem, PvVar};
 use crate::seq::SeqThreadId;
 pub use crate::sync_sem::SyncSem;
-use crate::types::{ChId, CharPtr, EfId, PvSevr, PvStat, SeqMask};
+use crate::types::{ChId, CharPtr, EfId, NOEVFLAG, PvSevr, PvStat, SeqMask};
 use crate::var::ProgramVars;
 
 pub use crate::cmd::{create_or_attach_pv_system, traverse_sequencer_programs};
@@ -283,12 +284,93 @@ pub struct ProgDyn {
     pub ev_flags: Box<[SeqMask]>,
     /// The channels each event flag is synced to (index 0 unused).
     pub synced_chans: Box<[Vec<ChId>]>,
-    /// The flag each channel is synced to, [`crate::NOEVFLAG`] if none.
-    pub synced_to: Box<[EfId]>,
-    assign_count: u32,
-    connect_count: u32,
-    monitor_count: u32,
-    got_monitor_count: u32,
+    view: Arc<ProgView>,
+}
+
+/// What of [`ProgDyn`] the queries read without `dynamic`, as C reads it
+/// without `sp->lock`: a record's routine may ask for the statistics under
+/// its record's lock, which `dynamic`'s holders take. [`ProgDyn`]'s methods
+/// alone write it.
+pub(crate) struct ProgView {
+    chans: Box<[ChanView]>,
+    assign_count: AtomicU32,
+    connect_count: AtomicU32,
+    monitor_count: AtomicU32,
+    got_monitor_count: AtomicU32,
+}
+
+struct ChanView {
+    /// `None` while anonymous. Held for a copy only.
+    db: Mutex<Option<DbView>>,
+    /// The flag the channel is synced to, [`crate::NOEVFLAG`] if none.
+    synced_to: AtomicU32,
+}
+
+/// What the queries read of a [`DbChan`].
+#[derive(Clone)]
+pub(crate) struct DbView {
+    pub(crate) db_name: String,
+    pub(crate) connected: bool,
+    /// The state set and kind of each of [`DbChan::requests`].
+    requests: Vec<(usize, PvEventType)>,
+}
+
+impl DbView {
+    /// Whether state set `ss`'s `evt` is pending.
+    pub(crate) fn pending(&self, ss: usize, evt: PvEventType) -> bool {
+        self.requests.contains(&(ss, evt))
+    }
+}
+
+impl ProgView {
+    pub(crate) fn db(&self, ch: ChId) -> Option<DbView> {
+        self.chans[ch.index()].db.lock().clone()
+    }
+
+    pub(crate) fn synced_to(&self, ch: ChId) -> EfId {
+        EfId(self.chans[ch.index()].synced_to.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn assign_count(&self) -> u32 {
+        self.assign_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn connect_count(&self) -> u32 {
+        self.connect_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn monitor_count(&self) -> u32 {
+        self.monitor_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn got_monitor_count(&self) -> u32 {
+        self.got_monitor_count.load(Ordering::Relaxed)
+    }
+}
+
+/// `sp->lock` with what it protects.
+pub struct Dynamic {
+    lock: HandOverMutex<Mutex<ProgDyn>>,
+    view: Arc<ProgView>,
+}
+
+impl Dynamic {
+    pub fn new(d: ProgDyn) -> Self {
+        Dynamic {
+            view: d.view.clone(),
+            lock: HandOverMutex::new(Mutex::new(d)),
+        }
+    }
+
+    /// Nothing waits for the CA client under it: the client's threads take
+    /// it. Nor does a routine that runs under a record's lock.
+    pub fn lock(&self) -> impl DerefMut<Target = ProgDyn> + '_ {
+        self.lock.lock()
+    }
+
+    pub(crate) fn view(&self) -> &ProgView {
+        &self.view
+    }
 }
 
 impl ProgDyn {
@@ -297,18 +379,24 @@ impl ProgDyn {
         num_chans: usize,
         ev_flags: Box<[SeqMask]>,
         synced_chans: Box<[Vec<ChId>]>,
-        synced_to: Box<[EfId]>,
+        synced_to: &[EfId],
     ) -> Self {
+        let chan = |i: usize| ChanView {
+            db: Mutex::new(None),
+            synced_to: AtomicU32::new(synced_to.get(i).map_or(NOEVFLAG.0, |ef| ef.0)),
+        };
         ProgDyn {
             dbch: (0..num_chans).map(|_| None).collect(),
             bindings: 0,
             ev_flags,
             synced_chans,
-            synced_to,
-            assign_count: 0,
-            connect_count: 0,
-            monitor_count: 0,
-            got_monitor_count: 0,
+            view: Arc::new(ProgView {
+                chans: (0..num_chans).map(chan).collect(),
+                assign_count: AtomicU32::new(0),
+                connect_count: AtomicU32::new(0),
+                monitor_count: AtomicU32::new(0),
+                got_monitor_count: AtomicU32::new(0),
+            }),
         }
     }
 
@@ -349,6 +437,11 @@ impl ProgDyn {
         let slot = &mut self.dbch[ch.index()];
         assert!(slot.is_none(), "channel {} is assigned", ch.0);
         self.bindings += 1;
+        *self.view.chans[ch.index()].db.lock() = Some(DbView {
+            db_name: db_name.clone(),
+            connected: false,
+            requests: Vec::new(),
+        });
         *slot = Some(DbChan {
             db_name,
             binding: self.bindings,
@@ -360,9 +453,9 @@ impl ProgDyn {
             requests: Vec::new(),
             reports: None,
         });
-        self.assign_count += 1;
+        self.view.assign_count.fetch_add(1, Ordering::Relaxed);
         if monitor_counted {
-            self.monitor_count += 1;
+            self.view.monitor_count.fetch_add(1, Ordering::Relaxed);
         }
         self.bindings
     }
@@ -384,18 +477,19 @@ impl ProgDyn {
         if let Some(dbch) = self.take(ch)
             && dbch.monitor_counted
         {
-            self.monitor_count -= 1;
+            self.view.monitor_count.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     fn take(&mut self, ch: ChId) -> Option<DbChan> {
         let dbch = self.dbch[ch.index()].take()?;
-        self.assign_count -= 1;
+        *self.view.chans[ch.index()].db.lock() = None;
+        self.view.assign_count.fetch_sub(1, Ordering::Relaxed);
         if dbch.connected {
-            self.connect_count -= 1;
+            self.view.connect_count.fetch_sub(1, Ordering::Relaxed);
         }
         if dbch.got_monitor {
-            self.got_monitor_count -= 1;
+            self.view.got_monitor_count.fetch_sub(1, Ordering::Relaxed);
         }
         Some(dbch)
     }
@@ -428,6 +522,9 @@ impl ProgDyn {
         let dbch = self.dbch[ch.index()].as_mut();
         let dbch = dbch.expect("begin_req: the channel is anonymous");
         dbch.requests.push(Arc::clone(&req));
+        if let Some(db) = &mut *self.view.chans[ch.index()].db.lock() {
+            db.requests.push((ss, evt));
+        }
         if evt == PvEventType::Get {
             dbch.reports.get_or_insert_with(Reports::new);
         }
@@ -456,7 +553,11 @@ impl ProgDyn {
             return false;
         };
         let at = dbch.requests.iter().position(|r| Arc::ptr_eq(r, req));
-        at.map(|at| dbch.requests.swap_remove(at)).is_some()
+        let ended = at.map(|at| dbch.requests.swap_remove(at)).is_some();
+        if ended && let Some(db) = &mut *self.view.chans[req.ch.index()].db.lock() {
+            db.requests.retain(|&r| r != (req.ss, req.evt));
+        }
+        ended
     }
 
     /// Set channel `ch`'s `connected` and `connect_count` with it: `None`
@@ -465,10 +566,13 @@ impl ProgDyn {
         let dbch = self.dbch[ch.index()].as_mut()?;
         let changed = std::mem::replace(&mut dbch.connected, connected) != connected;
         if changed {
+            if let Some(db) = &mut *self.view.chans[ch.index()].db.lock() {
+                db.connected = connected;
+            }
             if connected {
-                self.connect_count += 1;
+                self.view.connect_count.fetch_add(1, Ordering::Relaxed);
             } else {
-                self.connect_count -= 1;
+                self.view.connect_count.fetch_sub(1, Ordering::Relaxed);
             }
         }
         Some(changed)
@@ -481,9 +585,9 @@ impl ProgDyn {
         let changed = std::mem::replace(&mut dbch.got_monitor, got) != got;
         if changed {
             if got {
-                self.got_monitor_count += 1;
+                self.view.got_monitor_count.fetch_add(1, Ordering::Relaxed);
             } else {
-                self.got_monitor_count -= 1;
+                self.view.got_monitor_count.fetch_sub(1, Ordering::Relaxed);
             }
         }
         Some(changed)
@@ -508,19 +612,41 @@ impl ProgDyn {
     }
 
     pub fn assign_count(&self) -> u32 {
-        self.assign_count
+        self.view.assign_count()
     }
 
     pub fn connect_count(&self) -> u32 {
-        self.connect_count
+        self.view.connect_count()
     }
 
     pub fn monitor_count(&self) -> u32 {
-        self.monitor_count
+        self.view.monitor_count()
     }
 
     pub fn got_monitor_count(&self) -> u32 {
-        self.got_monitor_count
+        self.view.got_monitor_count()
+    }
+
+    /// The flag channel `ch` is synced to, [`crate::NOEVFLAG`] if none.
+    pub fn synced_to(&self, ch: ChId) -> EfId {
+        self.view.synced_to(ch)
+    }
+
+    /// `pvSync` of channel `ch`, keeping `synced_chans` with it.
+    pub fn sync(&mut self, ch: ChId, ef: EfId) {
+        let old = self.synced_to(ch);
+        if old == ef {
+            return;
+        }
+        if old != NOEVFLAG {
+            self.synced_chans[old.0 as usize].retain(|&c| c != ch);
+        }
+        let synced_to = &self.view.chans[ch.index()].synced_to;
+        synced_to.store(ef.0, Ordering::Relaxed);
+        if ef != NOEVFLAG {
+            // C pushes onto the head of its list.
+            self.synced_chans[ef.0 as usize].insert(0, ch);
+        }
     }
 }
 
@@ -587,7 +713,7 @@ pub struct Program<V: 'static> {
     pub queues: Box<[SeqQueue]>,
     pub ss: Box<[Sscb<V>]>,
     pub macros: SeqMacros,
-    pub dynamic: HandOverMutex<Mutex<ProgDyn>>,
+    pub dynamic: Dynamic,
     /// Set by `seqStop` / `seq_exit`.
     pub die: AtomicBool,
     /// All channels connected and the first monitors in (`+c`).
@@ -708,7 +834,7 @@ mod tests {
     /// Channel 0 anonymous; 1 assigned; 2 connected; 3 monitored from the
     /// start, connected, with its first monitor in.
     fn dynamic() -> ProgDyn {
-        let mut d = ProgDyn::new(4, Box::new([]), Box::new([]), Box::new([]));
+        let mut d = ProgDyn::new(4, Box::new([]), Box::new([]), &[]);
         for (ch, monitored) in [(1, false), (2, false), (3, true)] {
             d.init_dbch(ChId(ch), String::new(), monitored);
         }
@@ -778,7 +904,7 @@ mod tests {
 
     #[test]
     fn a_create_failure_releases_the_channel_and_its_init_monitor_count() {
-        let mut d = ProgDyn::new(2, Box::new([]), Box::new([]), Box::new([]));
+        let mut d = ProgDyn::new(2, Box::new([]), Box::new([]), &[]);
         d.init_dbch(ChId(0), "a".into(), true);
         d.init_dbch(ChId(1), "b".into(), false);
         d.drop_uncreated_dbch(ChId(0));

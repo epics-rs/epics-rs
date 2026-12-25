@@ -508,9 +508,33 @@ fn on_caller<F: Future>(ctx: &CaClientContext, request: F) -> Result<F::Output, 
     }
 }
 
+/// A channel no [`PvVar`] has yet.
+pub(crate) enum NewChannel {
+    InProcess(InProcessChannel),
+    /// `None` until the program installs its CA client.
+    Network(Option<Arc<dyn ClientChannel>>),
+}
+
+impl NewChannel {
+    /// `ca_create_channel` without its connection handler. It may wait for
+    /// the CA client's start and for a record's lock, so the caller holds no
+    /// lock the client's threads or a record's routines take.
+    pub(crate) fn create(sys: &PvSystem, name: &str) -> Result<NewChannel, PvStat> {
+        if let Some(chan) = sys.ctx.create_in_process(name) {
+            return Ok(NewChannel::InProcess(chan));
+        }
+        on_caller(&sys.ctx, sys.ctx.create_network(name))
+            .map(NewChannel::Network)
+            .map_err(|e| {
+                create_refused(&e);
+                PvStat::Error
+            })
+    }
+}
+
 /// `pvVar`: one channel. A network channel's requests wait on the calling
-/// thread as libca's do: a get or put past its circuit's send backlog, a
-/// monitor-on each time, a create until the client has started. A task of a
+/// thread as libca's do: a get, a put or a monitor-on past its circuit's
+/// send backlog, a create until the client has started. A task of a
 /// current-thread runtime and a worker of the background facility cannot
 /// wait: a request that would have to fails there.
 pub struct PvVar {
@@ -819,22 +843,31 @@ impl PvVar {
         name: &str,
         conn: impl Fn(Option<u32>) + Send + Sync + 'static,
     ) -> Result<PvVar, PvStat> {
+        Ok(PvVar::open(sys, name, NewChannel::create(sys, name)?, conn))
+    }
+
+    /// [`Self::create`] with its channel `chan` already made: waits for
+    /// nothing, so it may run under the lock `conn` takes.
+    pub(crate) fn open(
+        sys: &PvSystem,
+        name: &str,
+        chan: NewChannel,
+        conn: impl Fn(Option<u32>) + Send + Sync + 'static,
+    ) -> PvVar {
         let name: Arc<str> = Arc::from(name);
         let shared = Arc::new(Shared::new());
-        if let Some(chan) = sys.ctx.create_in_process(&name) {
-            shared.state.lock().connected = true;
-            let link = Link::InProcess(InProcess {
-                chan,
-                ctx: sys.ctx.clone(),
-                monitor: MonitorSlot::default(),
-            });
-            return Ok(PvVar { name, shared, link });
+        match chan {
+            NewChannel::InProcess(chan) => {
+                shared.state.lock().connected = true;
+                let link = Link::InProcess(InProcess {
+                    chan,
+                    ctx: sys.ctx.clone(),
+                    monitor: MonitorSlot::default(),
+                });
+                PvVar { name, shared, link }
+            }
+            NewChannel::Network(chan) => PvVar::network(sys, name, shared, chan, Arc::new(conn)),
         }
-        let chan = on_caller(&sys.ctx, sys.ctx.create_network(&name)).map_err(|e| {
-            create_refused(&e);
-            PvStat::Error
-        })?;
-        Ok(PvVar::network(sys, name, shared, chan, Arc::new(conn)))
     }
 
     /// The var of network channel `chan` or, without one, of the channel

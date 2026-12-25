@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::interrupt_accept::{
     EdgeDone, InterruptGate, Outstanding, OutstandingClaim,
 };
@@ -432,7 +433,7 @@ impl Drop for RecDynLinks {
 struct Dispatcher {
     db: AsyncDbHandle,
     ctx: CaClientContext,
-    network: OnceLock<tokio::sync::mpsc::UnboundedSender<(Arc<LinkChan>, Cmd)>>,
+    network: OnceLock<answered::UnboundedSender<(Arc<LinkChan>, Cmd)>>,
 }
 
 /// One lifetime of a link, as the owners see it.
@@ -1157,7 +1158,7 @@ impl Dispatcher {
     /// Hand `cmd` to the network dispatcher, started by the first.
     fn forward(&self, link: &Arc<LinkChan>, cmd: Cmd) {
         let network = self.network.get_or_init(|| {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = answered::channel();
             drop(self.ctx.spawn(network(self.db.clone(), rx)));
             tx
         });
@@ -1169,10 +1170,7 @@ impl Dispatcher {
 /// order the owners made them, whatever the channel, as libca queues each
 /// on its circuit when it is called. A search waits for the program's CA
 /// client, and no request with it: a link makes none before it connects.
-async fn network(
-    db: AsyncDbHandle,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<(Arc<LinkChan>, Cmd)>,
-) {
+async fn network(db: AsyncDbHandle, mut rx: answered::Receiver<(Arc<LinkChan>, Cmd)>) {
     let Some(mut client) = db.ca_client_changes() else {
         return;
     };
@@ -1234,7 +1232,7 @@ impl Served {
         };
         let monitor = MonitorSlot::default();
         let (settle, settled) = tokio::sync::watch::channel(false);
-        let (connects, connected) = tokio::sync::mpsc::unbounded_channel();
+        let (connects, connected) = answered::channel();
         let handler = connect_callback(link.deliver.clone(), connects);
         let handler = match channel.subscribe_connection(Box::new(handler)) {
             Ok(handler) => handler,
@@ -1318,7 +1316,7 @@ type MonitorSlot = Arc<std::sync::Mutex<Option<OrderedSubscription>>>;
 /// among them: each connect's element count goes to [`Connects::run`].
 fn connect_callback(
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
-    connects: tokio::sync::mpsc::UnboundedSender<u32>,
+    connects: answered::UnboundedSender<u32>,
 ) -> impl Fn(Connection) + Send + Sync + 'static {
     move |state| match state {
         Connection::Disconnected => deliver(LinkEvent::Down),
@@ -1348,7 +1346,7 @@ impl Connects {
     /// `getCallback` → `ca_add_array_event` for each connect, in turn. The
     /// monitor is added once per link: C adds another on every reconnect,
     /// each delivering the same value.
-    async fn run(self, mut connected: tokio::sync::mpsc::UnboundedReceiver<u32>) {
+    async fn run(self, mut connected: answered::Receiver<u32>) {
         let Self {
             channel,
             io,

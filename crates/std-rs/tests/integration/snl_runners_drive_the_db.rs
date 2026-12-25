@@ -1002,3 +1002,24 @@ async fn femto_a_refused_index_takes_no_request_back() {
     }
     seq_stop(task);
 }
+
+/// The value `gainidx` has when the program starts is no request, also where
+/// the record refuses the index the program puts for the bits.
+#[tokio::test]
+async fn femto_start_leaves_the_bits_beside_an_index_that_refuses() {
+    let extra = r#"record(mbbo, "TEST:fem01gainidx") { field(VAL, "5") field(PINI, "YES") field(DISP, "1") }"#;
+    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", extra).await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(1)).await;
+    let gain = EpicsValue::Double(1e4);
+    assert!(
+        eventually(async || server.get("TEST:fem01gain").await.unwrap() == gain).await,
+        "gain {:?}",
+        server.get("TEST:fem01gain").await
+    );
+    let noise = server.get("TEST:fem:noise").await.unwrap();
+    assert_eq!(noise, EpicsValue::Long(1));
+    seq_stop(task);
+}

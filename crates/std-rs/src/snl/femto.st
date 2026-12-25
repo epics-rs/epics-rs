@@ -82,6 +82,7 @@ ss femto
             SNLtaskName = macValueGet("name");
 
             idxName = pvName(gainidx);
+            efClear(gainidx_mon);
             pvGet(idxNow,SYNC);
             idxSeen = idxNow;
 
@@ -131,8 +132,8 @@ ss femto
             efClear(t1_mon);
             efClear(t2_mon);
             efClear(tx_mon);
-            /* C defect: clearing gainidx_mon here dropped a request made since
-               the program started. */
+            /* C defect: gainidx_mon was cleared here, not before the read above,
+               and with it a request made since. */
             efClear(debug_flag_mon);
 
             DEBUG_PRINT(2,"init complete");

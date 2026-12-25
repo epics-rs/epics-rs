@@ -1,7 +1,9 @@
 // Re-export tokio sync primitives through the runtime facade.
+pub use atomic_waker::AtomicWaker;
 pub use std::sync::Arc;
 pub use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 
+mod atomic_waker;
 pub mod mpsc;
 
 /// Priority-inheritance mutex (epics-base 7-E `5a8b6e41` "epicsMutex

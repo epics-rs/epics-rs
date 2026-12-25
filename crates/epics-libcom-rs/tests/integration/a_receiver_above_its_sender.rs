@@ -8,15 +8,15 @@
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
-use epics_libcom_rs::runtime::sync::mpsc;
+use epics_libcom_rs::runtime::sync::{AtomicWaker, mpsc};
 use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
 use fact_budget::FACT_BUDGET;
 
@@ -159,6 +159,36 @@ fn of_a_bounded_channel() {
                 std::iter::from_fn(next).count() as u64
             },
             move || (0..MESSAGES).for_each(|n| wait(tx.send(n)).unwrap()),
+        );
+    });
+}
+
+#[test]
+fn of_a_waker() {
+    passes_in_a_child(|| {
+        let sent = Arc::new((AtomicU64::new(0), AtomicWaker::new()));
+        let seen = Arc::clone(&sent);
+        every_message_arrives(
+            move || {
+                let (sent, waker) = &*seen;
+                let mut received = 0;
+                while received < MESSAGES {
+                    received = wait(poll_fn(|cx| {
+                        waker.register(cx.waker());
+                        match sent.load(Ordering::Relaxed) {
+                            now if now > received => Poll::Ready(now),
+                            _ => Poll::Pending,
+                        }
+                    }));
+                }
+                received
+            },
+            move || {
+                for _ in 0..MESSAGES {
+                    sent.0.fetch_add(1, Ordering::Relaxed);
+                    sent.1.wake();
+                }
+            },
         );
     });
 }

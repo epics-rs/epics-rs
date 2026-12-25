@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::error::CaResult;
 use crate::runtime::background::Turn;
 use crate::runtime::task::{BlockingBridge, requeue_background};
+use crate::server::database::db_access::{read_f64, read_i16, read_i32};
 use crate::server::database::{PvDatabase, parse_pv_name};
 use crate::server::record::{ProcessCompletion, PutRefused, ambient_write_origin_scope};
 use crate::types::EpicsValue;
@@ -184,6 +185,9 @@ impl std::fmt::Display for PvStat {
 
 impl std::error::Error for PvStat {}
 
+/// How a [`Request::Get`] reads its name.
+type Read = fn(&PvDatabase, &str) -> CaResult<EpicsValue>;
+
 enum Request {
     Put {
         name: Arc<str>,
@@ -195,6 +199,7 @@ enum Request {
     },
     Get {
         name: Arc<str>,
+        read: Read,
         reply: oneshot::Sender<CaResult<EpicsValue>>,
     },
     /// A `string` variable's `pvGet`, which asks for `DBR_STRING`.
@@ -382,8 +387,8 @@ async fn serve(
                     _ => finish(),
                 }
             }
-            Request::Get { name, reply } => {
-                let _ = reply.send(db.get_pv(&*name));
+            Request::Get { name, read, reply } => {
+                let _ = reply.send(read(&db, &name));
             }
             Request::GetText { name, reply } => {
                 let _ = reply.send(
@@ -534,9 +539,20 @@ impl SeqPv {
     /// once every request made before it has been served, or `None` when the
     /// record is not there or the get times out.
     pub async fn get(&self) -> Option<EpicsValue> {
+        self.read(|db, name| db.get_pv(name)).await
+    }
+
+    /// The value a number is read from ([`PvDatabase::get_pv_source`]).
+    async fn source(&self) -> Option<EpicsValue> {
+        self.read(|db, name| db.get_pv_source(name.as_bytes()))
+            .await
+    }
+
+    async fn read(&self, read: Read) -> Option<EpicsValue> {
         let (reply, rx) = oneshot::channel();
         let _ = self.tx.send(Request::Get {
             name: self.name.clone(),
+            read,
             reply,
         });
         match crate::runtime::task::timeout(DEFAULT_TIMEOUT, rx).await {
@@ -546,23 +562,18 @@ impl SeqPv {
     }
 
     pub async fn get_f64(&self) -> f64 {
-        self.get().await.and_then(|v| v.to_f64()).unwrap_or(0.0)
+        self.source()
+            .await
+            .and_then(|v| read_f64(&v))
+            .unwrap_or(0.0)
     }
 
     pub async fn get_i16(&self) -> i16 {
-        self.get().await.and_then(|v| v.to_dbf_i16()).unwrap_or(0)
+        self.source().await.and_then(|v| read_i16(&v)).unwrap_or(0)
     }
 
-    /// See `DbChannel::get_i32` for why a non-`Long` goes through
-    /// `to_dbf_i32`.
     pub async fn get_i32(&self) -> i32 {
-        self.get()
-            .await
-            .and_then(|v| match v {
-                EpicsValue::Long(i) => Some(i),
-                other => other.to_dbf_i32(),
-            })
-            .unwrap_or(0)
+        self.source().await.and_then(|v| read_i32(&v)).unwrap_or(0)
     }
 
     pub async fn get_string(&self) -> String {

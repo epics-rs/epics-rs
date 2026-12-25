@@ -864,6 +864,16 @@ pub fn request_cell<B: crate::runtime::background::CallbackBody>(
     background().callbacks().request_cell(priority, cell)
 }
 
+/// [`CallbackPool::drained`] of the process-global pool. One not built yet was
+/// given nothing, and is not built to be asked.
+///
+/// [`CallbackPool::drained`]: crate::runtime::background::CallbackPool::drained
+pub fn callbacks_drained() -> bool {
+    BACKGROUND
+        .get()
+        .is_none_or(|exec| exec.callbacks().drained())
+}
+
 /// Queue `f` on the process-global pool's `priority` band — C
 /// `callbackRequest` (`callback.c:341`). Unlike [`spawn_background`] it takes
 /// one of the band's ring slots: `Err` is `QueueFull`, which the band logs

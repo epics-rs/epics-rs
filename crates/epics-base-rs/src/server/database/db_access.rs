@@ -41,6 +41,41 @@ pub fn alloc_origin() -> u64 {
     NEXT_ORIGIN.fetch_add(1, Ordering::Relaxed)
 }
 
+/// `value`, a field as [`PvDatabase::get_pv_source`] reads it, as C's `dbGet`
+/// gives it for `DBR_DOUBLE`: a text is parsed by the get table's string row
+/// ([`EpicsValue::get_convert`]).
+pub(crate) fn read_f64(value: &EpicsValue) -> Option<f64> {
+    match value {
+        EpicsValue::String(_) => value.get_convert_f64(),
+        _ => value.to_f64(),
+    }
+}
+
+/// [`read_f64`] for `DBR_SHORT`.
+pub(crate) fn read_i16(value: &EpicsValue) -> Option<i16> {
+    match value {
+        EpicsValue::String(_) => match value.get_convert(DbFieldType::Short) {
+            Ok(EpicsValue::Short(v)) => Some(v),
+            _ => None,
+        },
+        _ => value.to_dbf_i16(),
+    }
+}
+
+/// [`read_f64`] for `DBR_LONG`. C picks the conversion by the source's type, so
+/// an integer source takes C's defined modular conversion and only a float
+/// source the UB cast ([`EpicsValue::to_dbf_i32`]).
+pub(crate) fn read_i32(value: &EpicsValue) -> Option<i32> {
+    match value {
+        EpicsValue::Long(v) => Some(*v),
+        EpicsValue::String(_) => match value.get_convert(DbFieldType::Long) {
+            Ok(EpicsValue::Long(v)) => Some(v),
+            _ => None,
+        },
+        _ => value.to_dbf_i32(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DbChannel — single PV get/put
 // ---------------------------------------------------------------------------
@@ -84,19 +119,13 @@ impl DbChannel {
     }
 
     pub async fn get_f64(&self) -> f64 {
-        self.db
-            .get_pv(&self.name)
-            .ok()
-            .and_then(|v| v.to_f64())
-            .unwrap_or(0.0)
+        let value = self.db.get_pv_source(self.name.as_bytes());
+        value.ok().and_then(|v| read_f64(&v)).unwrap_or(0.0)
     }
 
     pub async fn get_i16(&self) -> i16 {
-        self.db
-            .get_pv(&self.name)
-            .ok()
-            .and_then(|v| v.to_dbf_i16())
-            .unwrap_or(0)
+        let value = self.db.get_pv_source(self.name.as_bytes());
+        value.ok().and_then(|v| read_i16(&v)).unwrap_or(0)
     }
 
     /// The field as `dbGetField(DBR_STRING)` reads it.
@@ -216,18 +245,8 @@ impl DbChannel {
 
     /// Read i32 value. For longin/longout.
     pub async fn get_i32(&self) -> i32 {
-        self.db
-            .get_pv(&self.name)
-            .ok()
-            .and_then(|v| match v {
-                EpicsValue::Long(i) => Some(i),
-                // C `dbGetLink(.., DBR_LONG, ..)` picks its conversion routine by
-                // the SOURCE type, so this goes through the coercion owner rather
-                // than `c_cast` direct: an integer source takes C's defined
-                // modular conversion, only a float source takes the UB cast.
-                other => other.to_dbf_i32(),
-            })
-            .unwrap_or(0)
+        let value = self.db.get_pv_source(self.name.as_bytes());
+        value.ok().and_then(|v| read_i32(&v)).unwrap_or(0)
     }
 
     pub fn name(&self) -> &str {
@@ -262,6 +281,8 @@ struct Channel {
     pv_name: Box<[u8]>,
     /// Upper-cased.
     field: String,
+    /// Read as its text, which its events carry as chars.
+    long_string: bool,
     /// The GET door [`DbSubscription::recv_snapshot`] reads options through.
     db: PvDatabase,
 }
@@ -507,10 +528,14 @@ impl DbSubscription {
             }
             reader
         };
+        let long_string = !channel.name.string_view
+            && crate::server::record::record_instance::FieldAddr::resolve_in(&rec, &field)
+                .is_long_string();
         Ok(Self {
             channel: Box::new(Channel {
                 pv_name: pv_name.as_ref().into(),
                 field,
+                long_string,
                 db: db.clone(),
             }),
             ignore_origin,
@@ -634,14 +659,25 @@ impl DbSubscription {
         self.reader.npend()
     }
 
+    /// What `event` carries, as `dbGet` gives it for `DBR_DOUBLE`.
+    fn f64_of(&self, event: &MonitorEvent) -> Option<f64> {
+        let value = event.value();
+        let value = value.as_value()?;
+        if self.channel.long_string {
+            let text = super::dbr_delivery::apply_native_long_string(value.clone());
+            return read_f64(&text);
+        }
+        read_f64(value)
+    }
+
     /// Wait for the next value change. Returns the new value as f64.
     /// Silently skips events matching `ignore_origin`, and events whose
     /// field could not be read.
     pub async fn recv_f64(&mut self) -> Option<f64> {
         loop {
             let event = self.next_event().await?;
-            if let Some(value) = event.value().as_value() {
-                return value.to_f64();
+            if event.value().as_value().is_some() {
+                return self.f64_of(&event);
             }
         }
     }
@@ -1139,14 +1175,8 @@ impl PvDatabase {
     /// it before replying lets its client see the updates the put posted
     /// first, which a drain thread racing the reply does not.
     pub fn events_delivered(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let users: Vec<_> = self
-            .inner
-            .event_drains
-            .lock()
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .collect();
-        let owed: Vec<_> = users
+        let owed: Vec<_> = self
+            .event_drains()
             .iter()
             .map(|user| {
                 let (tx, rx) = crate::runtime::sync::oneshot::channel::<()>();
@@ -1160,6 +1190,32 @@ impl PvDatabase {
                 let _ = rx.await;
             }
         }
+    }
+
+    /// [`Self::events_delivered`] for a caller with no task to await it on:
+    /// `delivered` is dropped where that would resolve, at once with no drain
+    /// attached.
+    pub fn hold_until_events_delivered(
+        &self,
+        delivered: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        for user in self.event_drains() {
+            user.post_reply(Vec::new(), Some(Box::new(delivered.clone())));
+        }
+    }
+
+    /// Whether [`Self::events_delivered`] has a drain to wait for.
+    pub fn has_event_drains(&self) -> bool {
+        self.inner
+            .event_drains
+            .lock()
+            .iter()
+            .any(|user| user.strong_count() > 0)
+    }
+
+    fn event_drains(&self) -> Vec<std::sync::Arc<crate::server::event_queue::EventUser>> {
+        let drains = self.inner.event_drains.lock();
+        drains.iter().filter_map(std::sync::Weak::upgrade).collect()
     }
 
     fn register_event_drain(&self, user: &std::sync::Arc<crate::server::event_queue::EventUser>) {
@@ -1215,7 +1271,10 @@ impl DbMultiMonitor {
         let before = self.vars.len();
         for name in names {
             if let Ok(sub) = Self::subscribe(db, name).await {
-                let seed = db.get_pv(name).ok().and_then(|v| v.to_f64());
+                let seed = db
+                    .get_pv_source(name.as_bytes())
+                    .ok()
+                    .and_then(|v| read_f64(&v));
                 self.vars.push((name.clone(), sub, seed.unwrap_or(0.0)));
             }
         }
@@ -1242,7 +1301,7 @@ impl DbMultiMonitor {
     fn drain_vars(&mut self) {
         for (_, sub, last) in &mut self.vars {
             while let Ok(event) = sub.try_next_event() {
-                if let Some(v) = event.value().as_value().and_then(EpicsValue::to_f64) {
+                if let Some(v) = sub.f64_of(&event) {
                     *last = v;
                 }
             }
@@ -1277,11 +1336,7 @@ impl DbMultiMonitor {
                 newest = Some(event);
             }
             if let Some(event) = newest {
-                let val = event
-                    .value()
-                    .as_value()
-                    .and_then(EpicsValue::to_f64)
-                    .unwrap_or(0.0);
+                let val = sub.f64_of(&event).unwrap_or(0.0);
                 changes.push((name.clone(), val));
             }
         }
@@ -1749,6 +1804,44 @@ mod tests {
         crate::runtime::task::timeout(fact_budget::FACT_BUDGET, delivered)
             .await
             .expect("an ended drain releases the barrier it owed");
+    }
+
+    /// `hold_until_events_delivered` drops what it was given where
+    /// `events_delivered` resolves.
+    #[epics_macros_rs::epics_test]
+    async fn a_hold_ends_behind_the_entries_queued_before_it() {
+        let (db, _source, tally, _subs) = held_drain_with_one_queued().await;
+        assert!(db.has_event_drains());
+        let (ended, end) = std::sync::mpsc::channel();
+        let delivered = tally.delivered.clone();
+        db.hold_until_events_delivered(Arc::new(OnDrop(move || {
+            ended.send(delivered.load(Ordering::Acquire)).unwrap();
+        })));
+        open(&tally);
+        assert_eq!(end.recv_timeout(fact_budget::FACT_BUDGET), Ok(2));
+    }
+
+    struct OnDrop<F: Fn()>(F);
+
+    impl<F: Fn()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_hold_ends_with_its_drain_or_at_once_without_one() {
+        let (db, source, tally, subs) = held_drain_with_one_queued().await;
+        let held = Arc::new(());
+        db.hold_until_events_delivered(held.clone());
+        let dropped = std::thread::spawn(move || drop(subs));
+        open(&tally);
+        dropped.join().unwrap();
+        wait_until("the drain to end", || source.live_drains() == 0);
+        wait_until("the hold to end", || Arc::strong_count(&held) == 1);
+        assert!(!db.has_event_drains());
+        db.hold_until_events_delivered(held.clone());
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     /// Lost-wake probe: three producers post into one source while a

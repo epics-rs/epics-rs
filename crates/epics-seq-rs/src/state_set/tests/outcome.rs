@@ -43,9 +43,10 @@ fn event(p: &Program<Vars>, ch: ChId, status: PvStat) -> Told {
 }
 
 /// A request of `ch` that ended with `status`; the program has not asked.
-fn ended(p: &Arc<Program<Vars>>, ev: PvEventType, ch: ChId, status: PvStat) {
+fn ended(p: &Arc<Program<Vars>>, ev: PvEventType, ch: ChId, status: PvStat) -> Arc<PvReq> {
     let req = pend(p, ev, 0, ch);
     complete(p, ev, &req, status);
+    req
 }
 
 fn asked(s: &StateSet<Vars>, ev: PvEventType, ch: ChId, length: u32) -> bool {
@@ -209,7 +210,7 @@ fn a_failure_is_told_to_the_state_set_whose_request_it_was() {
             assert_eq!(meta_of(&other, N), last, "{ev:?}, no request of its own");
             let req = pend(&p, next, 1, N);
             complete(&p, next, &req, PvStat::Ok);
-            assert_eq!(other.wait_complete(next, N, 5.0), PvStat::Ok);
+            assert_eq!(other.wait_complete(&req, 5.0), PvStat::Ok);
             assert_eq!(meta_of(&other, N), last, "{ev:?}, {next:?} answered");
             assert_eq!(meta_of(&fails, N), failure(PvStat::Error), "{ev:?}");
         }
@@ -379,7 +380,7 @@ fn a_complete_call_with_no_request_behind_it_tells_a_lost_circuit() {
             }),
             ("a plain put since", &|| {
                 ended(&p, PvEventType::Put, N, PvStat::Error);
-                s.req_slot(PvEventType::Put, N).lock().supersede();
+                p.ss[0].next_req(&p.dynamic.lock(), PvEventType::Put, N);
             }),
         ];
         for (case, since) in none {
@@ -421,14 +422,14 @@ fn a_timeout_is_told_until_the_next_request() {
     for (p, ev) in cases(1) {
         let s = ss(&p, 0);
         let late = pend(&p, ev, 0, N);
-        assert_eq!(s.wait_complete(ev, N, 0.0), PvStat::Timeout);
+        assert_eq!(s.wait_complete(&late, 0.0), PvStat::Timeout);
         complete(&p, ev, &late, PvStat::Ok);
         assert_eq!(meta_of(&s, N).0, PvStat::Timeout, "{ev:?}");
         assert!(asked(&s, ev, N, 1));
         assert_eq!(meta_of(&s, N).0, PvStat::Timeout, "{ev:?}");
-        pend(&p, ev, 0, N);
+        let next = pend(&p, ev, 0, N);
         let done = complete_after(&p, ev, N, 0);
-        assert_eq!(s.wait_complete(ev, N, 5.0), PvStat::Ok);
+        assert_eq!(s.wait_complete(&next, 5.0), PvStat::Ok);
         done.join().unwrap();
         assert_eq!(meta_of(&s, N), OK, "{ev:?}");
     }
@@ -439,8 +440,8 @@ fn a_wait_returns_the_failure_of_its_request() {
     for (p, ev) in cases(1) {
         let s = ss(&p, 0);
         for status in [PvStat::Error, PvStat::Disconn] {
-            ended(&p, ev, N, status);
-            assert_eq!(s.wait_complete(ev, N, 5.0), status);
+            let req = ended(&p, ev, N, status);
+            assert_eq!(s.wait_complete(&req, 5.0), status);
             assert_eq!(meta_of(&s, N), failure(status), "{ev:?}");
             event(&p, N, PvStat::Ok);
             assert!(asked(&s, ev, N, 1));
@@ -545,7 +546,13 @@ fn a_pv_assigned_in_the_place_of_another_has_none_of_its_failures() {
         assign(&p, N, "xxx:n", true);
         let state_sets = [ss(&p, 0), ss(&p, 1)];
         for s in &state_sets {
-            s.set_error(N, PvStat::Error, message("refused"));
+            let refused = PvFailure {
+                status: PvStat::Error,
+                severity: PvSevr::Error,
+                message: message("refused"),
+                past: false,
+            };
+            s.tell(&p.dynamic.lock(), N, refused);
             assert_eq!(s.pv_status(N), PvStat::Error);
         }
         assert_eq!(state_sets[0].pv_assign(N, "xxx:other"), PvStat::Ok);
@@ -562,41 +569,35 @@ fn a_wait_returns_the_failure_of_a_pv_replaced_since() {
         assign(&p, N, "xxx:n", true);
         let [waits, assigns] = [ss(&p, 0), ss(&p, 1)];
         for ev in REQUESTS {
-            ended(&p, ev, N, PvStat::Disconn);
+            let req = ended(&p, ev, N, PvStat::Disconn);
             for name in ["xxx:other", "xxx:another"] {
                 assert_eq!(assigns.pv_assign(N, name), PvStat::Ok);
             }
-            assert_eq!(waits.wait_complete(ev, N, 5.0), PvStat::Disconn, "{ev:?}");
+            assert_eq!(waits.wait_complete(&req, 5.0), PvStat::Disconn, "{ev:?}");
             assert_eq!(meta_of(&waits, N), OK, "{ev:?} of the pv before");
         }
     }
 }
 
-/// No answer comes to a request behind a `pvAssign`, as in C, unless the
-/// `pvAssign` came inside the call and the request went out on the next pv.
+/// `pvAssign` ends what is pending on the old pv, which only the call that
+/// waits for it hears of. A later answer is nobody's.
 #[test]
 fn a_request_pending_at_a_pv_assign_ends_without_a_word_on_the_next_pv() {
     for (p, ev) in cases(1) {
         let s = ss(&p, 0);
-        for status in [PvStat::Timeout, PvStat::Disconn, PvStat::Error] {
+        for late in [None, Some(PvStat::Ok), Some(PvStat::Error)] {
             let req = pend(&p, ev, 0, N);
             for name in ["xxx:other", "xxx:another"] {
                 assert_eq!(s.pv_assign(N, name), PvStat::Ok);
-                assert!(!asked(&s, ev, N, 1), "{ev:?}");
             }
-            match status {
-                PvStat::Disconn => {
-                    let lost = Some(PvFailure::disconnected());
-                    s.req_slot(ev, N).lock().end(lost);
-                }
-                PvStat::Error => complete(&p, ev, &req, status),
-                _ => {}
+            if let Some(status) = late {
+                complete(&p, ev, &req, status);
             }
-            assert_eq!(s.wait_complete(ev, N, 0.0), status, "{ev:?}");
-            assert_eq!(meta_of(&s, N), OK, "{ev:?} {status:?} of the pv before");
+            assert_eq!(s.wait_complete(&req, 0.0), PvStat::Disconn, "{ev:?}");
+            assert_eq!(meta_of(&s, N), OK, "{ev:?} {late:?} of the pv before");
             connect(&p, N, true);
             assert!(asked(&s, ev, N, 1));
-            assert_eq!(meta_of(&s, N), OK, "{ev:?} {status:?}, asked");
+            assert_eq!(meta_of(&s, N), OK, "{ev:?} {late:?}, asked");
         }
     }
 }
@@ -607,7 +608,7 @@ fn a_request_refused_without_a_pv_is_not_told_of_the_next_one() {
     for (p, ev) in cases(1) {
         let s = ss(&p, 0);
         assert_eq!(s.pv_assign(N, ""), PvStat::Ok);
-        let refused = s.check_connected(Some(s.req_slot(ev, N)), N);
+        let refused = s.check_connected(&p.dynamic.lock(), Some(ev), N);
         assert_eq!(refused, PvStat::Disconn);
         assert_eq!(s.pv_assign(N, "xxx:other"), PvStat::Ok);
         connect(&p, N, true);

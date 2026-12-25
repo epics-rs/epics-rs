@@ -13,7 +13,9 @@ use crate::server::database::filters::db_channel_create;
 use crate::server::database::filters::sync::DbState;
 use crate::server::database::{DbNameParts, DbNode, parse_pv_name};
 use crate::server::db_loader;
+use crate::server::record::record_instance::FieldAddr;
 use crate::server::record::{Base, FieldDeclaration, FieldDesc, Special, served_element_size};
+use crate::types::codec::cap_dbr_strings;
 use crate::types::{DbFieldType, DbfCode, EpicsValue, RecordName};
 use epics_libcom_rs::cfmt::CFloat;
 use std::sync::{Arc, Mutex};
@@ -859,7 +861,7 @@ fn native_readback_lines(dbr: DbfCode, val: &EpicsValue) -> Vec<String> {
     // A `DBR_STRING` element is `getStringString`'s 39-byte copy
     // (`dbConvert.c:141-143`) whatever the field's size.
     match val.get_convert(target) {
-        Ok(v) => printbuffer_block(label, dbr, &crate::types::codec::cap_dbr_strings(v)),
+        Ok(v) => printbuffer_block(label, dbr, &cap_dbr_strings(v)),
         Err(_) => printbuffer_lines(label, 1, None),
     }
 }
@@ -935,7 +937,7 @@ fn dbgf_lines(addr: &DbAddr, val: &EpicsValue) -> Vec<String> {
     let inst = addr.rec.read();
     let (_, dbr) = addr.types(Some(val));
     if dbr == DbfCode::String {
-        return native_readback_lines(dbr, &long_string_value(&inst, val));
+        return native_readback_lines(dbr, &long_string_value(&*inst.record, &addr.field, val));
     }
     if dbr != DbfCode::Enum {
         return native_readback_lines(dbr, val);
@@ -1242,13 +1244,17 @@ impl DbAddr {
 }
 
 /// A char-buffered `DBF_STRING` (lsi/lso/printf VAL) read as `DBR_STRING`
-/// with one element requested: `get_array_info`'s `LEN` decides between no
+/// with one element requested: `get_array_info`'s count decides between no
 /// element and the one string (`dbAccess.c:963-1003`), which is the whole
 /// buffer to its NUL.
-fn long_string_value(inst: &crate::server::record::RecordInstance, val: &EpicsValue) -> EpicsValue {
+fn long_string_value(
+    record: &dyn crate::server::record::Record,
+    field: &str,
+    val: &EpicsValue,
+) -> EpicsValue {
     match val {
         EpicsValue::CharArray(b) | EpicsValue::UCharArray(b) => {
-            if long_string_len(inst) == 0 {
+            if long_string_len(record, field) == 0 {
                 EpicsValue::StringArray(Vec::new().into())
             } else {
                 let text = crate::server::database::char_view::long_string_field_bytes(b);
@@ -2742,6 +2748,15 @@ fn cmd_dbtgf() -> CommandDef {
                 .channel_snapshot_for_field(&addr.rec, &addr.field, false);
             let inst = addr.rec.read();
             let (class, native) = addr.types(snap.as_ref().map(|s| &s.value));
+            let at = FieldAddr::resolve_in(&addr.rec, &addr.field);
+            let long_string = snap
+                .as_ref()
+                .filter(|_| at.is_long_string())
+                .map(|snap| snap.value.count() as usize);
+            let snap = snap.map(|mut snap| {
+                snap.value = at.dbget_source(snap.value);
+                snap
+            });
 
             for line in dbtgf_option_lines(&inst, class, snap.as_ref()) {
                 ctx.println(&line);
@@ -2794,7 +2809,7 @@ fn cmd_dbtgf() -> CommandDef {
                     .then(|| dbtgf_string_elements(&snap))
                     .flatten();
                 let st_e = (target == crate::types::DbFieldType::Enum)
-                    .then(|| crate::server::record::cvt_st_e_input(&snap.value))
+                    .then(|| crate::server::record::cvt_st_e_input(&snap.value, long_string))
                     .flatten();
                 let lines = match (float_string, st_e) {
                     (Some(elements), _) => printbuffer_lines(dbr, elements.len(), Some(&elements)),
@@ -2806,7 +2821,7 @@ fn cmd_dbtgf() -> CommandDef {
                         }
                     },
                     (None, None) => match snap.value.get_convert(target) {
-                        Ok(v) => printbuffer_block(dbr, target.dbf_code(), &v),
+                        Ok(v) => printbuffer_block(dbr, target.dbf_code(), &cap_dbr_strings(v)),
                         Err(_) => printbuffer_lines(dbr, 1, None),
                     },
                 };
@@ -2967,7 +2982,7 @@ fn cmd_dbtpf() -> CommandDef {
                             field_addr_types(fd, Some(&snap.value)).1
                         });
                         let value = if dbr == DbfCode::String {
-                            long_string_value(&inst, &snap.value)
+                            long_string_value(&*inst.record, field, &snap.value)
                         } else {
                             snap.value.clone()
                         };
@@ -4171,9 +4186,11 @@ async fn dbtpn_lines(
                     let first = view.get(crate::types::DbFieldType::String, 1)?;
                     string_elements(&first)?.into_iter().next()
                 }
-                None => Some(dbr_string_text(
-                    db.channel_snapshot_for_field(&rec, &field, false)?,
-                )),
+                None => {
+                    let mut snap = db.channel_snapshot_for_field(&rec, &field, false)?;
+                    snap.value = FieldAddr::resolve_in(&rec, &field).dbget_source(snap.value);
+                    Some(dbr_string_text(snap))
+                }
             });
         match rendered {
             Some(text) => lines.push(format!("dbtpn:getCallback value {text}")),
@@ -4222,7 +4239,8 @@ fn dbr_string_text(mut snap: crate::server::snapshot::Snapshot) -> String {
 
 /// The elements of `value` read as `DBR_STRING`.
 fn string_elements(value: &EpicsValue) -> Option<Vec<String>> {
-    match value.get_convert(crate::types::DbFieldType::String) {
+    let text = value.get_convert(crate::types::DbFieldType::String);
+    match text.map(cap_dbr_strings) {
         Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
         Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
         _ => None,
@@ -14004,6 +14022,66 @@ record(ai, "SIM:C") { field(VAL, "1") }
                 "dbtpn:getCallback value 1.500000",
                 "dbtpnCallback: success record=R:BO",
             ]
+        );
+    }
+
+    /// An `lsi` or `lso` `VAL` never set has no element, and one set is a
+    /// single `DBF_STRING` to every request type.
+    #[test]
+    fn dbtgf_and_dbtpn_read_a_long_string_as_one_string() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(lso, \"L:NEW\") { field(SIZV, \"60\") } \
+             record(lso, \"L:NUM\") { field(SIZV, \"60\") } \
+             record(lso, \"L:TXT\") { field(SIZV, \"60\") } \
+             record(lsi, \"L:ENV\") { field(SIZV, \"60\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+        for (pv, text) in [("L:NUM", "44.5"), ("L:TXT", "ON")] {
+            ctx.block_on(db.put_pv(pv, EpicsValue::String(text.into())))
+                .unwrap();
+        }
+        let long = "y".repeat(50);
+        let rows = |pv: &str| -> Vec<String> {
+            let out = run_cmd(&ctx, "dbtgf", &[pv]);
+            let rows = out.lines().filter(|l| l.starts_with("DBF_")).skip(1);
+            rows.map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        assert_eq!(rows("L:NEW"), ["(empty)"; 12], "nothing was put");
+        let mut num = vec!["\"44.5\"", "44 = 0x2c = ','"];
+        num.extend(["44 = 0x2c"; 7]);
+        num.extend(["44.5", "44.5", "44"]);
+        assert_eq!(rows("L:NUM"), num);
+        let mut txt = vec!["\"ON\""];
+        txt.extend(["failed."; 11]);
+        assert_eq!(rows("L:TXT"), txt);
+        // devEnviron counts no NUL, so this is one element for `cvt_st_e`.
+        {
+            let rec = db.get_record("L:ENV").unwrap();
+            let mut inst = rec.write();
+            let lsi = inst.record.as_any_mut().unwrap();
+            lsi.downcast_mut::<crate::server::records::lsi::LsiRecord>()
+                .unwrap()
+                .read_environ(Some(b"7"));
+        }
+        let mut env = vec!["\"7\"", "7 = 0x7"];
+        env.extend(["7 = 0x7"; 7]);
+        env.extend(["7", "7", "failed."]);
+        assert_eq!(rows("L:ENV"), env);
+
+        let value = |pv: &[u8]| ctx.block_on(dbtpn_lines(&db, pv, None)).remove(0);
+        assert_eq!(value(b"L:NEW"), "dbtpn:getCallback value ");
+        assert_eq!(value(b"L:NUM"), "dbtpn:getCallback value 44.5");
+        assert_eq!(value(b"L:TXT"), "dbtpn:getCallback value ON");
+        let put = EpicsValue::CharArray(long.clone().into_bytes().into());
+        ctx.block_on(db.put_pv("L:TXT.VAL$", put)).unwrap();
+        assert_eq!(rows("L:TXT")[0], format!("\"{}\"", &long[..39]));
+        assert_eq!(
+            value(b"L:TXT"),
+            format!("dbtpn:getCallback value {}", &long[..39])
         );
     }
 

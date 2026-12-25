@@ -5,7 +5,9 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{CaError, CaResult};
+use crate::runtime::background::{CallbackBody, CallbackCell};
 use crate::runtime::sync::oneshot;
+use crate::runtime::task::{CallbackPriority, callbacks_drained, request_cell};
 use crate::server::database::LinkBacking;
 use crate::server::device_support::DeviceSlot;
 use crate::server::event_queue::{EventReader, EventUser, PostBurst};
@@ -414,17 +416,39 @@ impl NotifyWaitSet {
         self.pending.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// A record finished its contribution (C `dbNotifyCompletion`). Fires
-    /// the completion oneshot on the `leave` that empties the set.
+    /// A record finished its contribution (C `dbNotifyCompletion`). The
+    /// `leave` that empties the set gives the put's answer, or has the low
+    /// band give it (`NotifyAnswer`).
     pub fn leave(&self) {
+        self.leave_having(true);
+    }
+
+    /// [`Self::leave`] of the one member of a put that processes nothing: C
+    /// `processNotifyCommon` runs `callDone` itself (`dbNotify.c:263-270`).
+    pub(crate) fn leave_unprocessed(&self) {
+        self.leave_having(false);
+    }
+
+    fn leave_having(&self, processed: bool) {
         let prev = self.pending.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev >= 1, "NotifyWaitSet::leave underflow");
-        if prev == 1 {
-            let tx = self.members.lock().unwrap().tx.take();
-            if let Some(tx) = tx
-                && !self.failed.load(Ordering::Acquire)
-            {
-                let _ = tx.send(());
+        if prev != 1 {
+            return;
+        }
+        let (tx, had_record) = {
+            let mut members = self.members.lock().unwrap();
+            let had_record = self.entry.is_some() || !members.joined.is_empty();
+            (members.tx.take(), had_record)
+        };
+        if let Some(tx) = tx {
+            let answer = NotifyAnswer {
+                tx: StdMutex::new(Some(tx)),
+                failed: self.failed.load(Ordering::Acquire),
+            };
+            if processed && had_record {
+                answer.give_after_callbacks();
+            } else {
+                answer.run();
             }
         }
     }
@@ -444,9 +468,8 @@ impl NotifyWaitSet {
         drop(tx);
     }
 
-    /// True once every chain member has left (the completion has fired).
-    /// Used by the put entry to decide synchronous ([`ProcessCompletion::Sync`])
-    /// vs async-pending ([`ProcessCompletion::Async`]) completion.
+    /// True once every chain member has left. The answer may still be on its
+    /// way (`NotifyAnswer`).
     pub fn completed(&self) -> bool {
         self.pending.load(Ordering::Acquire) == 0
     }
@@ -495,6 +518,40 @@ impl NotifyWaitSet {
     }
 }
 
+/// The answer of a put whose records are done — C `pnotifyPvt->callback`,
+/// which `dbNotifyCompletion` requests at `priorityLow` (`dbNotify.c:131`,
+/// `:461-470`). A pass the put's own write requested is on that band, and its
+/// client reads what the pass wrote.
+struct NotifyAnswer {
+    tx: StdMutex<Option<oneshot::Sender<()>>>,
+    failed: bool,
+}
+
+impl NotifyAnswer {
+    /// Given on the low band, or in place if no band holds a callback to
+    /// overtake or the low one takes none.
+    fn give_after_callbacks(self) {
+        if callbacks_drained() {
+            return self.run();
+        }
+        let cell = CallbackCell::new(self);
+        if request_cell(CallbackPriority::Low, &cell).is_err() {
+            cell.body().run();
+        }
+    }
+}
+
+impl CallbackBody for NotifyAnswer {
+    fn run(&self) {
+        let tx = self.tx.lock().unwrap().take();
+        if let Some(tx) = tx
+            && !self.failed
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
 /// A set that names the record whose `notify` slot is to take it.
 struct Listed(Arc<NotifyWaitSet>);
 
@@ -519,6 +576,12 @@ impl PutCallback {
 
     pub fn try_recv(&mut self) -> Result<(), oneshot::error::TryRecvError> {
         self.rx.try_recv()
+    }
+
+    /// Of an ended put: a member of it never left
+    /// ([`NotifyWaitSet::abandon`]).
+    fn is_abandoned(&self) -> bool {
+        self.put.upgrade().is_none_or(|set| !set.completed())
     }
 }
 
@@ -577,37 +640,38 @@ impl Drop for PutCallback {
 ///
 /// The C `processNotify` state machine forks a put-notify exactly here:
 ///
-/// * **[`Self::Sync`]** — the record was neither active (`pact`) nor selected
-///   for processing, so `processNotifyCommon` runs `callDone`
+/// * **[`Self::Unprocessed`]** — the record was neither active (`pact`) nor
+///   selected for processing, so `processNotifyCommon` runs `callDone`
 ///   (`dbNotify.c:270`), which fires `doneCallback` INLINE on the calling
-///   thread (`dbNotify.c:182`). Our fully-synchronous chain drains the
-///   [`NotifyWaitSet`] before the put entry returns.
+///   thread (`dbNotify.c:182`).
 /// * **[`Self::Async`]** — the record was `pact` (`notifyRestartInProgress`,
-///   `dbNotify.c:225-231`) or processed into an async device
-///   (`notifyProcessInProgress`, `dbNotify.c:252-263`). Completion is deferred
-///   to `dbNotifyCompletion` (`dbNotify.c:445-475`), which fires the user
-///   callback via `callbackRequest` (`:466`/`:470`) when the tracked waitList
-///   empties. Our [`NotifyWaitSet::leave`]-to-zero fires the `handle` oneshot
-///   at that same moment.
+///   `dbNotify.c:225-231`) or was processed (`notifyProcessInProgress`,
+///   `dbNotify.c:252-263`). Completion is deferred to `dbNotifyCompletion`
+///   (`dbNotify.c:445-475`), which fires the user callback via
+///   `callbackRequest` (`:466`/`:470`) when the tracked waitList empties.
+/// * **[`Self::Sync`]** — the same, where the records finished in the call
+///   and no callback band held anything the answer could overtake. C has no
+///   such arm: it hands the answer to its idle callback thread.
 ///
 /// # Invariant (by construction)
 ///
 /// Exactly one of {`Sync` returned, the `Async` handle fires exactly once} per
 /// initiated cycle. The single owner of the fire is [`NotifyWaitSet`]: its
-/// `leave`-to-zero `take`s the oneshot sender and sends once, so the handle can
-/// never fire twice; and `Sync` is returned only when the wait-set already
-/// drained, so no handle is outstanding to fire. There is no parallel
-/// signalling path — the oneshot is the sole completion channel.
+/// `leave`-to-zero `take`s the oneshot sender, and whoever holds it sends once,
+/// so the handle can never fire twice; and `Sync` is returned only for an answer
+/// read off that oneshot, so no handle is outstanding to fire. There is no
+/// parallel signalling path — the oneshot is the sole completion channel.
 #[derive(Debug)]
 pub enum ProcessCompletion {
-    /// The cycle settled within the calling thread — the caller replies inline.
+    /// The put was answered within the call — the caller replies inline.
     Sync,
     /// The put processed nothing: C `processNotifyCommon` finds no
     /// `doProcess` and runs `callDone` on the caller's thread
     /// (`dbNotify.c:243-270`) instead of `dbNotifyCompletion`'s callback.
     Unprocessed,
-    /// The cycle went async; `handle` fires exactly once when the tracked
-    /// FLNK/OUT chain settles (C `dbNotifyCompletion`).
+    /// The answer is still owed; `handle` fires exactly once when the tracked
+    /// FLNK/OUT chain settled and the callbacks it left on the low band ran
+    /// (C `dbNotifyCompletion`).
     /// Dropping the handle cancels the put.
     Async(PutCallback),
 }
@@ -657,14 +721,21 @@ impl From<crate::error::CaError> for PutRefused {
 }
 
 impl ProcessCompletion {
-    /// Build the outcome from the wait-set's internal signal. `None` — the
-    /// wait-set drained synchronously, or the completion receiver lives
-    /// elsewhere (a deferred-restart replay carries only the sender) — is
-    /// [`Self::Sync`]; `Some(rx)` is [`Self::Async`].
-    pub(crate) fn from_signal(rx: Option<PutCallback>) -> Self {
-        match rx {
-            Some(rx) => Self::Async(rx),
-            None => Self::Sync,
+    /// The outcome of a put whose client waits on `callback`:
+    /// [`Self::Sync`] if its answer is there, a refused put's included, whose
+    /// error is [`PutRefused`]'s. `None` is a deferred-restart replay, whose
+    /// receiver its client got when it was queued.
+    pub(crate) fn from_signal(callback: Option<PutCallback>) -> Self {
+        let Some(mut callback) = callback else {
+            return Self::Sync;
+        };
+        match callback.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => Self::Async(callback),
+            // An ended receiver reports it once, and has.
+            Err(oneshot::error::TryRecvError::Closed) if callback.is_abandoned() => {
+                Self::Async(oneshot::channel().1.into())
+            }
+            _ => Self::Sync,
         }
     }
 
@@ -3220,6 +3291,18 @@ impl FieldAddr {
         !self.char_view && self.desc.is_some_and(|d| d.long_string)
     }
 
+    /// The field's `value` as `dbGet` reads it: a long string, which the
+    /// record serves as its chars, is the one `DBF_STRING` element its
+    /// `cvt_dbaddr` makes of it.
+    #[inline(always)]
+    pub(crate) fn dbget_source(&self, value: EpicsValue) -> EpicsValue {
+        if self.is_long_string() {
+            crate::server::database::dbr_delivery::apply_native_long_string(value)
+        } else {
+            value
+        }
+    }
+
     /// Its `cvt_dbaddr` leaves `SPC_DBADDR` in place, so `dbGet` asks
     /// `get_array_info` for its element count.
     #[inline]
@@ -5507,6 +5590,9 @@ pub struct RecordInstance {
     /// apply, consumed (and cleared) by [`Self::run_registered_subroutine`];
     /// `false` for every record without a pending bad re-resolution.
     suppress_subroutine_run: bool,
+    /// The last [`Snapshot::place`](super::super::snapshot::Snapshot::place)
+    /// given.
+    places: std::sync::atomic::AtomicU64,
     /// Every monitor on the record in attach order — C's `mlis`, which
     /// `db_post_events` walks matching the field. Two sit inline; a third
     /// grows the buffer under the hold at attach, never on a post.
@@ -5812,8 +5898,9 @@ impl MonitorPlan {
     }
 }
 
-/// [`RecordInstance::declared_projection`] from the field's declared type and
-/// long-string flag.
+/// The type [`RecordInstance::project_to_declared_type`] converts `value` to,
+/// or `None` when it already serves as it is, from the field's declared type
+/// and long-string flag.
 fn declared_projection_of(
     declared: Option<DbFieldType>,
     value: &EpicsValue,
@@ -7261,21 +7348,30 @@ fn own_field_snapshot(
     backing: LinkBacking<'_>,
 ) -> Option<super::super::snapshot::Snapshot> {
     let view = OwnView { own, meta };
-    let record = own.record();
     let value = if string_view {
         crate::server::database::char_view::string_view_value(&own, field)?
     } else {
-        let value = own.resolve_field(field)?;
-        match declared_projection_of(declared_field_type_of(record, field), &value, || {
-            record.field_is_long_string(field)
-        }) {
-            Some(declared) => value.into_type(declared),
-            None => value,
-        }
+        own_client_value(own, field)?
     };
     let mut snap = common_snapshot(own.common(), value);
     view.finish_metadata(field, backing, &mut snap);
     Some(snap)
+}
+
+/// [`RecordInstance::client_field_value`] of the record `own`.
+pub(crate) fn own_client_value(
+    own: crate::server::record::OwnRecord<'_>,
+    field: &str,
+) -> Option<EpicsValue> {
+    let record = own.record();
+    let value = own.resolve_field(field)?;
+    let declared = declared_projection_of(declared_field_type_of(record, field), &value, || {
+        record.field_is_long_string(field)
+    });
+    Some(match declared {
+        Some(declared) => value.into_type(declared),
+        None => value,
+    })
 }
 
 /// [`FieldReader::source_render_of`] of the record `own`, out of line for the
@@ -7519,7 +7615,11 @@ pub(crate) fn declared_field_type_of<R: Record + ?Sized>(
     record: &R,
     field: &str,
 ) -> Option<DbFieldType> {
-    let desc = field_desc_of(record, field)?;
+    declared_type(field_desc_of(record, field)?)
+}
+
+/// [`declared_field_type_of`] the field declared `desc`.
+fn declared_type(desc: &FieldDesc) -> Option<DbFieldType> {
     (!desc.runtime_typed).then_some(desc.dbf_type)
 }
 
@@ -8907,6 +9007,7 @@ impl RecordInstance {
             name: name.into(),
             record,
             common,
+            places: std::sync::atomic::AtomicU64::new(0),
             subscribers: smallvec::SmallVec::new(),
             parsed_inp: LinkCache::none(),
             parsed_out: LinkCache::none(),
@@ -10379,18 +10480,23 @@ impl RecordInstance {
     /// `DBR_CHAR` address read the same buffer differently, so each channel
     /// projects for itself, and a `String` here would already have lost `LEN`.
     pub fn project_to_declared_type(&self, field: &str, value: EpicsValue) -> EpicsValue {
-        match self.declared_projection(field, &value) {
+        self.project_to_type_of(self.field_desc(field), field, value)
+    }
+
+    /// [`Self::project_to_declared_type`] with the field's declaration in hand.
+    pub(crate) fn project_to_type_of(
+        &self,
+        desc: Option<&FieldDesc>,
+        field: &str,
+        value: EpicsValue,
+    ) -> EpicsValue {
+        let declared = declared_projection_of(desc.and_then(declared_type), &value, || {
+            self.record.field_is_long_string(field)
+        });
+        match declared {
             Some(declared) => value.into_type(declared),
             None => value,
         }
-    }
-
-    /// The type [`Self::project_to_declared_type`] converts `value` to, or
-    /// `None` when it already serves as it is.
-    fn declared_projection(&self, field: &str, value: &EpicsValue) -> Option<DbFieldType> {
-        declared_projection_of(self.declared_field_type(field), value, || {
-            self.record.field_is_long_string(field)
-        })
     }
 
     /// The client-facing value of `field`: the resolved value projected onto
@@ -10481,15 +10587,26 @@ impl RecordInstance {
     /// carry, the record's metadata, per-field routing and RSET overrides, menu
     /// enums, property support — runs here, so the two paths cannot drift
     /// apart.
-    fn finish_field_snapshot(
+    pub(crate) fn finish_field_snapshot(
         &self,
         field: &str,
         value: EpicsValue,
         backing: LinkBacking<'_>,
     ) -> super::super::snapshot::Snapshot {
         let mut snap = common_snapshot(&self.common, value);
+        snap.place = self.next_place();
         self.finish_metadata(field, backing, &mut snap);
         snap
+    }
+
+    /// The next [`Snapshot::place`](super::super::snapshot::Snapshot::place).
+    /// A load and a store: the record's lock set lets one thread in.
+    #[inline(always)]
+    fn next_place(&self) -> Option<std::num::NonZeroU64> {
+        use std::sync::atomic::Ordering;
+        let place = self.places.load(Ordering::Relaxed) + 1;
+        self.places.store(place, Ordering::Relaxed);
+        std::num::NonZeroU64::new(place)
     }
 
     /// Resolve `info(Q:time:tag)` to pvxs's `MappingInfo::nsecMask`.
@@ -12398,6 +12515,7 @@ impl RecordInstance {
             amsg: crate::server::pv::log_record_amsg(&self.common.amsg),
             time: self.common.time,
             utag: self.common.utag as i32,
+            place: self.next_place(),
         }
     }
 
@@ -13581,6 +13699,7 @@ mod record_cell_layout_tests {
             dset_init,
             simpvt,
             suppress_subroutine_run,
+            places,
             // Read every process cycle from here on.
             subscribers,
             common,
@@ -15618,6 +15737,98 @@ mod notify_slot_tests {
     fn notify(entry: &RecordInstance) -> (Arc<NotifyWaitSet>, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         (NotifyWaitSet::for_entry_record(&entry.name, tx), rx)
+    }
+
+    /// What a callback queued behind the last `leave` finds of the answer, where
+    /// that `leave` is itself in a callback of the band: a record that completed
+    /// there is answered behind it, a restarted put that processes nothing was
+    /// answered before it.
+    #[test]
+    fn a_leave_in_a_low_callback_answers_behind_what_is_queued_after_it() {
+        use crate::runtime::task::{background_arm, request_callback};
+        background_arm();
+        for (failed, processed) in [(false, true), (true, true), (false, false)] {
+            let (set, mut rx) = notify(&rec("A"));
+            if failed {
+                set.fail();
+            }
+            let (seen_tx, seen) = std::sync::mpsc::channel();
+            request_callback(CallbackPriority::Low, move || {
+                request_callback(CallbackPriority::Low, move || {
+                    seen_tx.send((rx.try_recv(), rx)).unwrap();
+                })
+                .unwrap();
+                if processed {
+                    set.leave();
+                } else {
+                    set.leave_unprocessed();
+                }
+            })
+            .unwrap();
+            let (in_the_pass, rx) = seen.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            if processed {
+                assert_eq!(in_the_pass, Err(oneshot::error::TryRecvError::Empty));
+                assert_eq!(rx.blocking_recv().is_err(), failed);
+            } else {
+                assert_eq!(in_the_pass, Ok(()));
+            }
+        }
+    }
+
+    /// A callback of another band has its thread's priority over the answer
+    /// only if the low band's thread gives that.
+    #[test]
+    fn a_held_callback_of_another_band_sends_the_answer_to_the_low_one() {
+        use crate::runtime::task::{background_arm, request_callback};
+        use std::future::Future;
+        use std::thread::{ThreadId, current};
+        struct GivenBy(std::sync::mpsc::Sender<ThreadId>);
+        impl std::task::Wake for GivenBy {
+            fn wake(self: Arc<Self>) {
+                self.0.send(current().id()).unwrap();
+            }
+        }
+        background_arm();
+        for priority in [CallbackPriority::Medium, CallbackPriority::High] {
+            let (running_tx, running) = std::sync::mpsc::channel();
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            request_callback(priority, move || {
+                running_tx.send(()).unwrap();
+                let _ = held.recv();
+            })
+            .unwrap();
+            running.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+
+            let (set, mut rx) = notify(&rec("A"));
+            let (giver_tx, giver) = std::sync::mpsc::channel();
+            let waker = Arc::new(GivenBy(giver_tx)).into();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(std::pin::Pin::new(&mut rx).poll(&mut cx).is_pending());
+            set.leave();
+            let giver = giver.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            assert_ne!(giver, current().id(), "{priority:?}");
+            drop(hold);
+        }
+    }
+
+    /// A refused put's end is an answer; the end of one whose record was
+    /// destroyed is its error, once.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_set_is_an_answer_unless_a_member_never_left() {
+        let ended = |end: fn(&NotifyWaitSet)| {
+            let (set, rx) = notify(&rec("A"));
+            let put = Arc::downgrade(&set);
+            let callback = PutCallback { rx, put };
+            end(&set);
+            ProcessCompletion::from_signal(Some(callback))
+        };
+        let refused = ended(|set| {
+            set.fail();
+            set.leave_unprocessed();
+        });
+        assert!(refused.is_sync());
+        let destroyed = ended(NotifyWaitSet::abandon).into_handle().unwrap();
+        assert!(destroyed.await.is_err());
     }
 
     fn holds(r: &RecordInstance, ws: &Arc<NotifyWaitSet>) -> bool {

@@ -77,7 +77,12 @@ Puts
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
 - stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
+
+Sequencer programs
+
 - seq: a `pvGet` or `pvPut` the server refused, or that was lost with its circuit, gives pvStatERROR or pvStatDISCONN at every complete call until the next request on the variable; it counted as done, as in C. A program that leaves a state only on `pvPutComplete(x) && pvStatus(x) == pvStatOK` waits there until a put succeeds: put again, also after a reconnect.
+- snc-rs: the names C's build defines for the target (`linux`, `UNIX`, `__x86_64__`, `__rtems__`, `_WIN32` and others) are defined in `compile_dir` and `compile`, so the part of a .st file behind `#ifdef UNIX` is compiled, where it was left out without a word. Read such parts once.
+- snc-rs: two initializers are refused: a text with nothing but a companion's `enum` constants in its braces, as in `char c[10] = {EN_A}`, and a list of a companion's arrays or texts with more values than the array holds. Write `(char)EN_A`, and take the surplus values out.
 
 QSRV groups
 
@@ -246,6 +251,19 @@ Command lines
 - seq: a program started before `iocInit`, or before the program around it installs its CA client, connects to other IOCs' PVs once the client is there; it never did.
 - seq: a slow or stuck CA server no longer holds up a program's requests to other servers, and what waits for it is bounded: `pvPut` waits, as in C, until the circuit drains or is given up.
 - seq: a program whose monitor is denied READ, or whose field cannot be read as the variable's type, starts and is woken by the error event, as in C; the error is logged once when it begins.
+- seq: a `pvGet` of a PV in the same IOC no longer puts a value back that a monitor event has already replaced; the older value stayed in the variable for good, as in C.
+- seq: a state set is woken by every event, also by the answer of a `SYNC` `pvGet` or `pvPut` in its own `when` conditions and by the monitor event such a put causes. In C a `SYNC` call over CA takes those wakes, and any other that comes while it waits, so a program can stand still with a condition true; against a record of the same IOC C tests the conditions without end and uses a whole core. Here no wake the conditions wait for is lost. After its own answer or echo a state set tests its conditions again after a pause of 1 ms that doubles up to 100 ms and starts anew at each state; every other event ends the pause at once.
+- seq: a condition that puts with `SYNC` to a record of the same IOC is tested again after its own put.
+- seq: a program stopped while a `SYNC` `pvGet` or `pvPut` waits ends after it; it went on for good, as in C.
+- seq: `pvAssign` ends the get or put still under way on the old PV, and a `SYNC` call that waits for it returns pvStatDISCONN. Until then every `ASYNC` request on the new PV was refused and every `SYNC` one ran into its timeout, as in C.
+- seq: `pvMonitor` or `pvStopMonitor` in one state set beside `pvAssign` of the same variable in another no longer ends the state set with a panic; the last call holds.
+- seq: a value that is queued while the program empties the queue with `pvFlushQ` or `pvGetQ` keeps its event flag; it was seen only with the next one, as in C.
+- seq: `pvAssignSubst(x, macValueGet("P"))` without `P` on the `seq` line unassigns `x`, as in C; the state set ended with a panic.
+- seq: a pointer in a union set to another member of the same struct (`n.u.p = &n.x`) no longer stops the state set for good.
+- seq: `seqShow` no longer overwrites the variables of a `+s` program; a value set and not yet put was lost, as in C.
+- snc-rs: a `for` whose body declares a variable named like the one its step changes, `for (i = 0; i < 3; i++) { int i = 10; }`, ends; it ran for ever.
+- snc-rs: `char s[4] = "abcd"` keeps its last character, `unsigned char` arrays take a text, and a flat brace list fills nested arrays as in C.
+- snc-rs: programs that C's snc takes and rustc refused build: names that are Rust keywords (`type`, `match`, `self`), a local or parameter named like an event flag or the program, a `?:` between two kinds of text or in front of a longer expression, `NULL` without a definition of its own, and a companion's text or pointer where C wants a pointer.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
 - optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
 - optics `filterDrive`: a `FilterMaskSetpoint` put while the program runs is carried out, also in its first seconds or while another PV was away; it was dropped.
@@ -311,6 +329,7 @@ Command lines
 - Database: a record that reads a CA or PVA link takes value, alarm and time of one update; an update in between gave the old value the new alarm or time.
 - Database: a text of 40 characters or more goes through a CA link to a STRING field as its first 39, as in C; it was not sent, and no alarm said so.
 - Database: lso and printf put their text, not the code of its first character, to a state or calc link: "0" set a state to true.
+- Database: `VAL` of an lsi, lso or printf read by a sequencer program, by stream's format of another record's field, by `dbtgf` or through `db_get` is its text, or the number the text spells, as in C; it was the code of its first character.
 - Database: of two puts to one `CP` link field at the same time, the record follows the link that is stored; it could go on with the other one.
 - Database: a link to another IOC written with `.VAL` is searched with it, as in C, so a server or gateway that knows only `X.VAL` is found.
 - Database: `\xHH` in a JSON link, a QSRV group or the JSON of pvput-rs is one byte, as in C, so `{const:"\xb0C"}` is a Latin-1 `°C`; it became two bytes.
@@ -318,6 +337,8 @@ Command lines
 - Database: an array of texts written by a link or through QSRV to a menu or `DTYP` field selects the choice its first text names; it was refused, or taken for a state of the bo or mbbo. Texts beyond the end of an array field no longer refuse the put.
 - Database: an empty array put to a `$` name does what it does to the field: an aSub or waveform array of STRING becomes empty, and a plain string such as `DESC$` keeps its text and raises LINK/INVALID.
 - Database: a monitor with `{"sync":{"first":"red"}}` opened while the state is set gets its first update, as in C.
+- Database: a put-callback, of a client, a link or a program, is answered behind the I/O Intr passes that its write queued, as in C, so a read after the answer has their values; it could return the ones from before the put. A callback that holds up the queue of `PRIO` Low now holds up these answers, as in C.
+- CA and PVA servers: the answers to one client's put-callbacks to records leave in the order the puts ended; a later one could pass an earlier one.
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
@@ -340,10 +361,11 @@ Command lines
 - Sequencer programs and `DbChannel`: `get_i16` of a wider integer keeps its low 16 bits, as in C; 70000 and a USHORT of 0x8001 both gave 32767.
 - caputlog-rs and libcom: put log lines keep their order when the log is started anew, and a `scanOnce` request made while the worker stops is no longer lost.
 - libcom on Windows (MSVC), where a panic in a destructor during an unwind ends the process at once: the panic hook waits up to 5 s for errlog to write the lines of both panics; they could be lost. Two such panics on errlog's own thread, in a listener, still are.
-- Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C. `softioc-rs -d=x.db` means what it does in C.
+- Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C, and caget-rs and cainfo-rs with a negative `-w` always end as not connected. `softioc-rs -d=x.db` means what it does in C.
 - procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
 - ad-plugins: SWMR frames go to the dataset their `destination` names.
 - areaDetector: as the IOC ends, the plugins write the frames still queued and the open files are closed; an HDF5 stream file could not be opened. The frames have up to 10 s and the files 20 s more; what is dropped then is printed with the plugin's name and the number of arrays.
+- areaDetector: the `EPICS_PV` attributes of a file read before `iocInit`, by `st.cmd` or autosave, get their values once the IOC runs; they stayed undefined until the file was read again. A line names them until then, and `NDAttributesStatus` is OK, as in C, where it told a syntax error.
 - areaDetector file plugins: a put of Capture, WriteFile, a file name or a count keeps its value when a frame is being written at that moment; the frame set the older value again, so Capture could read 1 with the capture ended. The same holds for SWMRActive and the chunk, layout and flush settings of the HDF5 plugin, and for the error of a WriteFile refused meanwhile. ArrayCounter and NumCaptured go on counting while a captured series is written.
 - areaDetector file plugins: Capture=1 during a Stream capture closes the running file first; the next frames went on into it. A WriteMode put whose close fails takes effect; it read back as Single and no frame was saved.
 - areaDetector file plugins: a put with callback to Capture or `FlushNow` that the plugin refuses ends, and the record shows the value that stands; it stayed at 1 and the client waited for ever.
@@ -377,9 +399,14 @@ Command lines
 - CA server: `CaServer::run_without_signals`, for a program that answers SIGTERM and SIGINT itself.
 - CA: `CaClient::shutdown_bound`, `GatewayServer::shutdown_bound` and `DnsUpdater::shutdown`.
 - CA: `CaClientContext::client_installed`, which waits until the program's CA client is installed.
+- CA: `CaClientContext::on_default_service`, which starts work once the IOC's database is built, and ends it when the `DefaultServiceTask` it returns is dropped.
 - seq: `PvEvent::status` of a get or put says how it ended: `Ok`, `Disconn` or `Error`.
+- snc-rs: `snc::build::Build` gives a module's own macros and include directories (`USR_CPPFLAGS`, `USR_INCLUDES`) to `compile_dir` and `compile`.
+- seq: `Null`, C's `NULL`, which a companion's function can take; `c::InitList` and what belongs to it, for generated code.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
+- Database: `AsyncDbHandle::db_get_addr` and its `DbGetAddr`, which reads the value of one name again and again, without its metadata.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
+- Device support: `AsyncDbHandle::db_get_value`, C's `dbGet` without options. It takes the value alone, so it may read a field whose link leads back to the calling record.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - asyn: `PortDriverBase::leave_port`, with which a driver does the slow work of a write beside its port, `hold_answer`, with which the write is answered when work it left to another thread is done, and `PortHandle::serve`, which marks a thread that works for a port.
@@ -389,6 +416,7 @@ Command lines
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
 - iocsh: `pvxsi`.
 - Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
+- Database: `Snapshot::place`, which tells of two values of one record or PV the newer.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
@@ -403,7 +431,8 @@ Command lines
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
-- scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
+- scaler on a soft port: a put to an input takes 38 % fewer instructions, and a pass of a counting record about 800 more for each input it reads.
+- sscan: a readback or detector value from a record of the same IOC is read with about 4,300 instructions fewer, and stream's format of another record's field with about 2,400 fewer.
 - asyn: a put to a port or a set of its parameters takes 1.4 to 2.9 % more instructions, and an areaDetector frame about 2 % more. A put to `ProcessPlugin` without `BlockingCallbacks` takes 13 % more, as it waits for its frame.
 
 ### Records

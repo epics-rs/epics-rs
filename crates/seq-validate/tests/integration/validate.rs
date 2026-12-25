@@ -21,9 +21,9 @@ use epics_seq_rs::{ProgramVars, SeqProgram, seq};
 use seq_validate::support::exited;
 use seq_validate::unit_test::{Report, TestResult};
 
-/// The `.db` beside the program's `.st`.
-fn db_path(stem: &str) -> String {
-    format!("{}/validate/{stem}.db", env!("CARGO_MANIFEST_DIR"))
+/// The `.db` beside the program's `.st`, in `dir`.
+fn db_path(dir: &str, stem: &str) -> String {
+    format!("{}/{dir}/{stem}.db", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// `subThreadSleep.c`, the `sub` routine of `pvGetSync.db`.
@@ -38,10 +38,10 @@ fn sub_thread_sleep(rec: &mut dyn Record) -> epics_base_rs::error::CaResult<i64>
 
 /// seqMain's `-d <stem>.db` and `iocInit`: the database, which carries the
 /// policy cell its servers enforce.
-async fn ioc_init(stem: &str) -> Arc<PvDatabase> {
+async fn ioc_init(dir: &str, stem: &str) -> Arc<PvDatabase> {
     let ioc = IocBuilder::new()
         .register_subroutine("subThreadSleep", sub_thread_sleep)
-        .db_file(&db_path(stem), &HashMap::new())
+        .db_file(&db_path(dir, stem), &HashMap::new())
         .expect("dbLoadRecords")
         .build_ioc()
         .await
@@ -120,6 +120,7 @@ fn parse_tap_reads_multi_line_diagnostics_and_skips() {
 /// Run `prog` as `<stem>.t` does and hold its report to `golden`.
 async fn validate<V: ProgramVars>(
     prog: &'static SeqProgram<V>,
+    dir: &str,
     stem: &str,
     golden: &str,
     timeout: Duration,
@@ -127,8 +128,8 @@ async fn validate<V: ProgramVars>(
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let db = if std::path::Path::new(&db_path(stem)).exists() {
-        let db = ioc_init(stem).await;
+    let db = if std::path::Path::new(&db_path(dir, stem)).exists() {
+        let db = ioc_init(dir, stem).await;
         sleep(Duration::from_millis(200)).await;
         db
     } else {
@@ -304,6 +305,7 @@ macro_rules! validate {
         async fn $case() {
             validate(
                 &seq_validate::$module::$prog,
+                "validate",
                 $stem,
                 include_str!(concat!("../c/", $stem, ".tap")),
                 Duration::from_secs($secs),
@@ -380,6 +382,94 @@ validate!(stop, stop::stopTest, "stop", 30);
 validate!(userfunc, userfunc::userfuncTest, "userfunc", 30);
 validate!(userfunc_ef, userfunc_ef::userfuncEfTest, "userfuncEf", 30);
 
+/// A program of `own/`, held to the TAP beside it.
+macro_rules! own {
+    ($case:ident, $module:ident :: $prog:ident, $stem:literal, $secs:literal) => {
+        #[epics_base_rs::epics_test]
+        async fn $case() {
+            validate(
+                &seq_validate::$module::$prog,
+                "own",
+                $stem,
+                include_str!(concat!("../../own/", $stem, ".tap")),
+                Duration::from_secs($secs),
+            )
+            .await;
+        }
+    };
+}
+
+own!(own_answer_here, own_answer::ownAnswerTest, "ownAnswer", 60);
+own!(own_beat_here, own_beat::ownBeatTest, "ownBeat", 30);
+own!(own_echo_here, own_echo::ownEchoTest, "ownEcho", 30);
+own!(own_pause_here, own_pause::ownPauseTest, "ownPause", 30);
+own!(
+    own_pause_safe_here,
+    own_pause_safe::ownPauseSafeTest,
+    "ownPauseSafe",
+    30
+);
+own!(
+    own_put_poll_here,
+    own_put_poll::ownPutPollTest,
+    "ownPutPoll",
+    30
+);
+own!(
+    own_assign_monitor,
+    assign_monitor::assignMonitorTest,
+    "assignMonitor",
+    30
+);
+own!(own_assign_req, assign_req::assignReqTest, "assignReq", 30);
+own!(own_cond_first, cond_first::condFirstTest, "condFirst", 30);
+own!(own_cond_text, cond_text::condTextTest, "condText", 30);
+own!(
+    own_flush_queue,
+    flush_queue::flushQueueTest,
+    "flushQueue",
+    30
+);
+own!(own_for_scope, for_scope::forScopeTest, "forScope", 30);
+own!(
+    own_hidden_names,
+    hidden_names::seqg_id_None,
+    "hiddenNames",
+    30
+);
+own!(
+    own_init_foreign,
+    init_foreign::initForeignTest,
+    "initForeign",
+    30
+);
+own!(own_init_rows, init_rows::initRowsTest, "initRows", 30);
+own!(
+    own_init_shapes,
+    init_shapes::initShapesTest,
+    "initShapes",
+    30
+);
+own!(own_init_text, init_text::initTextTest, "initText", 30);
+own!(
+    own_member_cond,
+    member_cond::memberCondTest,
+    "memberCond",
+    30
+);
+own!(own_null_const, null_const::nullConstTest, "nullConst", 30);
+own!(own_null_name, null_name::nullNameTest, "nullName", 30);
+own!(
+    own_ptr_foreign,
+    ptr_foreign::ptrForeignTest,
+    "ptrForeign",
+    30
+);
+own!(own_rust_names, rust_names::r#fn, "rustNames", 30);
+own!(own_show_keeps, show_keeps::showKeepsTest, "showKeeps", 30);
+own!(own_std_bool, std_bool::stdBoolTest, "stdBool", 30);
+own!(own_sync_wait, sync_wait::syncWaitTest, "syncWait", 30);
+
 /// `<stem>Ioc.t`: `seqMain -S -d <stem>.db` serves the database over CA, and
 /// `seqMain -S -t`, with no database, runs the program against it.
 #[cfg(tokio_backend)]
@@ -392,6 +482,7 @@ mod ioc {
 
     async fn validate_ioc<V: ProgramVars>(
         prog: &'static SeqProgram<V>,
+        dir: &str,
         stem: &str,
         golden: &str,
         timeout: Duration,
@@ -403,7 +494,7 @@ mod ioc {
         else {
             return;
         };
-        let ioc_db = ioc_init(stem).await;
+        let ioc_db = ioc_init(dir, stem).await;
         let server = CaServerBuilder::serving(ioc_db, None, None)
             .port(port)
             .tcp_port(0)
@@ -428,6 +519,7 @@ mod ioc {
             async fn $case() {
                 validate_ioc(
                     &seq_validate::$module::$prog,
+                    "validate",
                     $stem,
                     include_str!(concat!("../c/", $stem, ".tap")),
                     Duration::from_secs($secs),
@@ -483,4 +575,37 @@ mod ioc {
     validate_ioc!(pv_put_async, pv_put_async::pvPutAsyncTest, "pvPutAsync", 60);
     validate_ioc!(pv_sync_db, pv_sync_db::pvSyncDbTest, "pvSyncDb", 60);
     validate_ioc!(reassign, reassign::reassignTest, "reassign", 30);
+
+    macro_rules! own_ioc {
+        ($name:ident, $module:ident :: $table:ident, $test:literal, $secs:literal) => {
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $name() {
+                validate_ioc(
+                    &seq_validate::$module::$table,
+                    "own",
+                    $test,
+                    include_str!(concat!("../../own/", $test, ".tap")),
+                    Duration::from_secs($secs),
+                )
+                .await;
+            }
+        };
+    }
+
+    own_ioc!(own_own_answer, own_answer::ownAnswerTest, "ownAnswer", 60);
+    own_ioc!(own_own_beat, own_beat::ownBeatTest, "ownBeat", 30);
+    own_ioc!(own_own_echo, own_echo::ownEchoTest, "ownEcho", 30);
+    own_ioc!(own_own_pause, own_pause::ownPauseTest, "ownPause", 30);
+    own_ioc!(
+        own_own_pause_safe,
+        own_pause_safe::ownPauseSafeTest,
+        "ownPauseSafe",
+        30
+    );
+    own_ioc!(
+        own_own_put_echo,
+        own_put_echo::ownPutEchoTest,
+        "ownPutEcho",
+        30
+    );
 }

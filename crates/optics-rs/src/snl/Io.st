@@ -112,7 +112,7 @@ ASSIGN_MON_FLAG	(double,	airPath,"{P}airPath", airPath_mon)		/* Air path after i
 ASSIGN_MON_FLAG	(double,	Be,"{P}Be", Be_mon)						/* Be after ion chamber (inches) */
 ASSIGN_MON_FLAG	(double,	dEff,"{P}efficiency", dEff_mon)			/* Detector efficiency */
 ASSIGN_MON_FLAG	(short,		ArPcntr,"{P}ArPcntr", ArPcntr_mon)		/* using Argon Proportional counter */
-ASSIGN			(double,	eff_now,"{P}efficiency")				/* read by efficiency() */
+ASSIGN			(double,	eff_now,"{P}efficiency")				/* efficiency, changed by no event */
 ASSIGN			(short,		box_now,"{P}ArPcntr")
 ASSIGN			(double,	E_now,"{P}E_using")						/* E_using, changed by no event */
 
@@ -161,11 +161,13 @@ void monoEnergy(void)
 	pvPut(E_now);
 }
 
-void putEfficiency(void)
+void putEfficiency(double eff)
 {
-	pvPut(dEff);
+	dEff = eff;
+	eff_now = eff;
+	pvPut(eff_now);
 	pvGet(eff_now);
-	if (eff_now == dEff) ownTime = secs(pvTimeStamp(eff_now));
+	if (eff_now == eff) ownTime = secs(pvTimeStamp(eff_now));
 }
 
 /* Serve the last put to the efficiency or the check box.  `box`: the event is
@@ -176,6 +178,7 @@ void efficiency(int box)
 {
 	double	typed;
 	double	ticked;
+	double	eff;
 
 	pvGet(eff_now);
 	pvGet(box_now);
@@ -186,9 +189,9 @@ void efficiency(int box)
 	if (typed != ownTime && (box ? typed > ticked : typed >= ticked)) {
 		PVPUT(ArPcntr,0)					/* set efficiency, turn off check box */
 	} else if (box_now && (box || typed != ownTime)) {
-		dEff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
-		dEff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
-		putEfficiency();
+		eff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
+		eff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
+		putEfficiency(eff);
 	}
 }
 
@@ -247,8 +250,7 @@ ss ionChamber {
 			 * check box and the monochromator after these puts, and with them
 			 * that of a change made meanwhile. */
 			efClear(dEff_mon);
-			dEff = 1.;						/* assume NaI(Tl) */
-			putEfficiency();
+			putEfficiency(1.);				/* assume NaI(Tl) */
 			efClear(ArPcntr_mon);
 			PVPUT(ArPcntr,0)
 			PVPUT(flux,0.)

@@ -264,6 +264,35 @@ async fn only_a_typed_efficiency_takes_the_tick_off() {
     seq_stop(tid);
 }
 
+/// The put of 2 waits for the record while the program puts its own
+/// efficiency, so it is through before the program looks at what it has put.
+#[epics_base_rs::epics_test]
+async fn an_efficiency_right_behind_the_program_s_own_takes_the_tick_off() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(
+        r#"
+record(ao, "io:efficiency") { field(FLNK, "slow") }
+record(sub, "slow") { field(SNAM, "linger") }
+"#,
+    )
+    .await;
+    let tid = start(&db);
+    assert!(eventually(5, || f64_of(&db, "io:E_using") == 10.0).await);
+    let shown = || (f64_of(&db, "io:ArPcntr"), f64_of(&db, "io:efficiency"));
+    let mut before = 1.0;
+    for round in 0..10 {
+        put(&db, "io:ArPcntr", 1.0).await;
+        assert!(eventually(5, || shown().1 != before).await, "no efficiency");
+        put(&db, "io:efficiency", 2.0).await;
+        eventually(3, || shown() == (0.0, 2.0)).await;
+        assert_eq!(shown(), (0.0, 2.0), "{round}");
+        before = 2.0;
+    }
+    seq_stop(tid);
+}
+
 /// Two puts while the program is in its put to `held`: `a` and then `b` with
 /// `armed` 1, `b` and then `a` with 2.
 fn two_during(held: &str, a: (&str, f64), b: (&str, f64)) -> String {

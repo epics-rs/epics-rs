@@ -93,6 +93,7 @@ option -w;  /* Suppress SNC warnings */
 
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 %% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+%% static double upTime(void) { return epicsMonotonicGet() / 1e9; }
 #include "hsc1Answer.h"
 #include "seqPVmacros.h"
 
@@ -128,7 +129,7 @@ option -w;  /* Suppress SNC warnings */
 #define BUSY                (1)
 #define SUPPORTED           (1)
 #define STEPS_PER_mm        (400.0)
-#define FIFO_SIZE           40      /* this requires *no* brackets */
+#define FIFO_SIZE           200     /* this requires *no* brackets */
 
 #define MOVE_TIMEOUT                (5*60.0)
 #define IDLE_POLL_INTERVAL          (30)
@@ -147,6 +148,9 @@ option -w;  /* Suppress SNC warnings */
 #define COMM_ERROR_LOCATES  (3)     /* in a row, then an axis is lost */
 #define STRANGE_TEXTS       (10)    /* in a row, then there is no answer */
 #define LATE_ANSWER         (5.0)   /* seconds until a late one has come */
+#define KILL_TIME           (0.5)   /* seconds until a stopped axis stands */
+#define KILL_POLL_INTERVAL  (1)     /* for an axis that has not answered since */
+#define KILL_OPEN   (kill_due || h_killed || v_killed)
 #define TIMEOUT_TICKS       (30)    /*15*/   /* wait up to 0.5 (was 0.25) seconds */
 
 /* HSC memory write commands (WR) */
@@ -393,8 +397,10 @@ string  word3;
 string  word4;
 string  word5;
 string  word6;
-int     hCSW;
-int     vCSW;
+int     step_delay;
+int     backlash;
+int     csw;
+int     told;
 int     h_state;
 int     v_state;
 int     h_silent;           /* locates in a row without a position or BUSY of the axis */
@@ -478,16 +484,27 @@ int     delta;
 int     init_delay;
 int     ainp_fifo_write;
 int     ainp_fifo_read;
+int     h_last;             /* place of the last answer of h in the full FIFO */
+int     v_last;
 int     hsc_silent_reads;   /* questions without any text for an answer */
 int     asking;             /* the questions to this axis were answered yet */
 int     written;            /* the port wrote the last command */
+double  kill_at;            /* upTime when all were to stop last */
 int     kill_due;           /* a stop of all is still to be written */
+double  h_killed;           /* when h was stopped last, or 0 when it stood or */
+double  v_killed;           /* was sent a move since */
 int     denied;             /* the last one was, with an ERROR */
 int     got;                /* the last processing of the record gave a text */
 int     texts;
 double  before;
 double  h_missed;           /* when h did not answer all questions, or 0 */
 double  v_missed;
+int     h_early;            /* LOST, and an init found it too early to ask: its puts
+                            ** wait until it is asked. 0 in every other state */
+int     v_early;
+int     h_crossed;          /* the origin just read was not below the outer limit */
+int     v_crossed;
+int     crossed;
 string  ainp_fifo[FIFO_SIZE];
 string  scratch;
 
@@ -542,9 +559,26 @@ string  hsc_response;
 /* The one place that stops every axis: due until the port wrote it. */
 #define KILL_ALL()                                      \
 {                                                       \
+    kill_at = upTime();                                 \
+    KILL_AGAIN();                                       \
+}
+#define KILL_AGAIN()                                    \
+{                                                       \
     WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);   \
     kill_due = !written;                                \
+    if (written) h_killed = v_killed = timeNow();       \
     epicsThreadSleep(.1);   /* wait for record to process */    \
+}
+/* The axis still moves. A stop that went into a connection that had just died
+** counts as written and is lost: then this axis alone is stopped again. */
+#define STILL_MOVES(AXIS,ID)                                \
+{                                                           \
+    if (AXIS##_killed && (AXIS##_killed + KILL_TIME < timeNow() \
+                          || AXIS##_killed > timeNow()))    \
+    {                                                       \
+        WRITE_HSC(TMOD_WRITE, ID, HSC1_KILL_MOVEMENT);      \
+        if (written) AXIS##_killed = timeNow();             \
+    }                                                       \
 }
 #define CALIBRATED()                                    \
 {                                                       \
@@ -555,7 +589,7 @@ string  hsc_response;
 #define ZERO_TRIED  (zero_at == putTime(pvTimeStamp(calibrate)))
 /* what goes to every axis before a position is asked or a move is sent */
 #define ALL_DUE     (kill_due || calibrate)
-/* neither axis answers: only the idle poll tries again */
+/* neither axis answers: the idle poll tries again, and after a stop its own */
 #define BOTH_LOST   (h_state == TARGET_LOST && v_state == TARGET_LOST)
 /* no answer to a locate either: the next one tries again */
 #define NOT_LOCATED()       \
@@ -612,12 +646,33 @@ string  hsc_response;
 {                                       \
     if ((PTR) >= FIFO_SIZE) (PTR) = 0;  \
 }
+/* C defect fixed: a FIFO that was full counted as empty. The oldest answer
+** goes now, but never the last one of an axis: the line can have more modules
+** than the FIFO has places. */
+#define DROP_ANSWER()                                                       \
+{                                                                           \
+    h_last = v_last = -1;                                                   \
+    for (i = 0; i < FIFO_SIZE; i++)                                         \
+    {                                                                       \
+        id[0] = 0;                                                          \
+        sscanf(ainp_fifo[(ainp_fifo_write + i) % FIFO_SIZE], "%%%s", id);   \
+        if (!strcmp(id, hID)) h_last = i;                                   \
+        if (!strcmp(id, vID)) v_last = i;                                   \
+    }                                                                       \
+    for (i = 0; i == h_last || i == v_last; i++) ;                          \
+    for (; i > 0; i--)                                                      \
+        strcpy(ainp_fifo[(ainp_fifo_write + i) % FIFO_SIZE],                \
+               ainp_fifo[(ainp_fifo_write + i - 1) % FIFO_SIZE]);           \
+    ainp_fifo_write++;                                                      \
+    FIFO_PTR_CHECK(ainp_fifo_write);                                        \
+}
 #define INPUT_TO_FIFO()                                                     \
 {                                                                           \
     if (efTest(s_ainp_mon))                                                 \
     {                                                                       \
         strcpy(ainp_fifo[ainp_fifo_read++], s_ainp);                        \
         FIFO_PTR_CHECK(ainp_fifo_read);                                     \
+        if (ainp_fifo_read == ainp_fifo_write) DROP_ANSWER();               \
         delta = ainp_fifo_read-ainp_fifo_write;                             \
         if (delta < 0) delta += FIFO_SIZE;                                  \
         DEBUG_PRINT2(10,"FIFO_IN: adding msg %d:\n ->'%s'",delta,s_ainp);   \
@@ -666,46 +721,43 @@ string  hsc_response;
         PVPUT(s_fctl,  FCTL);                   \
     }                                           \
 }
-/* What the controller does not tell is 0, not the value of a module that had
-** the axis before. */
-#define READ_HSC_CSW(ID,CSW,SP,SL,SB,SE,SK,SA,ST)           \
-{                                                           \
-    WRITE_READ_HSC(ID,HSC1_RD_CONTROL_WORD);                \
-    if( sscanf(hsc_response,"%*s %*s %d",&CSW) != 1 )       \
-    {                                                       \
-        DEBUG_PRINT1(1,"%s cntrl word format error",ID);    \
-        CSW = 0;                                            \
-    }                                                       \
-    DEBUG_PRINT2(10,"%s cntrl word data %d",ID,CSW);        \
-    PVPUT(SP, (HSC1_CSW_PWRLVL & CSW) );                    \
-    PVPUT(SL,((HSC1_CSW_LIMITS & CSW)?1:0) );               \
-    PVPUT(SB,((HSC1_CSW_BANNER & CSW)?1:0) );               \
-    PVPUT(SE,((HSC1_CSW_ECHO   & CSW)?1:0) );               \
-    PVPUT(SK,((HSC1_CSW_LOCK   & CSW)?1:0) );               \
-    PVPUT(SA,((HSC1_CSW_ALIAS  & CSW)?1:0) );               \
-    PVPUT(ST,((HSC1_CSW_TEXT   & CSW)?1:0) );               \
+/* What the program only shows. What the controller does not tell is 0, not the
+** value of a module that had the axis before. Each is asked twice, the second
+** time backwards: an answer that comes twice is taken for the one after it,
+** and so on, and then the two rounds agree only if all three are the same. If
+** they do not, none is taken and they are asked again, as after a miss. */
+#define READ_SHOWN(ID,QUESTION,VALUE)                                       \
+{                                                                           \
+    WRITE_READ_HSC(ID, QUESTION);                                           \
+    if (sscanf(hsc_response, "%*s %*s %d", &VALUE) != 1) VALUE = 0;         \
 }
-#define READ_HSC_BACKLASH(ID,BL)                         \
-{                                                        \
-    WRITE_READ_HSC(ID,HSC1_RD_GEAR_BACKLASH);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&BL) != 1)      \
-    {                                                    \
-        DEBUG_PRINT1(1,"%s backlash format error",ID);   \
-        BL = 0;                                          \
-    }                                                    \
-    DEBUG_PRINT2(10,"%s backlash %d",ID,BL);             \
-    pvPut(BL,SYNC);                                      \
+#define READ_SHOWN_AGAIN(ID,QUESTION,VALUE)                                 \
+{                                                                           \
+    READ_SHOWN(ID, QUESTION, told);                                         \
+    if (told != VALUE) asking = 0;                                          \
 }
-#define READ_HSC_STEPDELAY(ID,SD)                           \
-{                                                           \
-    WRITE_READ_HSC(ID,HSC1_RD_MOTOR_STEP_DELAY);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&SD) != 1)         \
-    {                                                       \
-        DEBUG_PRINT1(1,"%s step delay format error",ID);    \
-        SD = 0;                                             \
-    }                                                       \
-    DEBUG_PRINT2(10,"%s step delay %d",ID,SD);              \
-    pvPut(SD,SYNC);                                         \
+#define READ_ALL_SHOWN(ID,SD,BL,SP,SL,SB,SE,SK,SA,ST)                       \
+{                                                                           \
+    READ_SHOWN(ID, HSC1_RD_MOTOR_STEP_DELAY, step_delay);                   \
+    READ_SHOWN(ID, HSC1_RD_GEAR_BACKLASH, backlash);                        \
+    READ_SHOWN(ID, HSC1_RD_CONTROL_WORD, csw);                              \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_CONTROL_WORD, csw);                        \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_GEAR_BACKLASH, backlash);                  \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_MOTOR_STEP_DELAY, step_delay);             \
+    if (!asking)                                                            \
+    {                                                                       \
+        DEBUG_PRINT1(1, "Could not read the parameters of %s", ID);         \
+        step_delay = backlash = csw = 0;                                    \
+    }                                                                       \
+    PVPUT(SD, step_delay);                                                  \
+    PVPUT(BL, backlash);                                                    \
+    PVPUT(SP, (HSC1_CSW_PWRLVL & csw));                                     \
+    PVPUT(SL, ((HSC1_CSW_LIMITS & csw)?1:0));                               \
+    PVPUT(SB, ((HSC1_CSW_BANNER & csw)?1:0));                               \
+    PVPUT(SE, ((HSC1_CSW_ECHO   & csw)?1:0));                               \
+    PVPUT(SK, ((HSC1_CSW_LOCK   & csw)?1:0));                               \
+    PVPUT(SA, ((HSC1_CSW_ALIAS  & csw)?1:0));                               \
+    PVPUT(ST, ((HSC1_CSW_TEXT   & csw)?1:0));                               \
 }
 
 #define MIN(A,B,C)              {if ((A)<(B)) {(C)=(A);} else {(C)=(B);}}
@@ -754,6 +806,9 @@ string  hsc_response;
 /* the next answer of the axis says what its target is */
 #define ANSWER_DUE(AXIS)    \
     (AXIS##_state == TARGET_STALE || AXIS##_state == TARGET_BESIDE)
+
+/* no put is taken yet: the target is to come, or the limits */
+#define PUTS_WAIT(AXIS)     (AXIS##_state == TARGET_STALE || AXIS##_early)
 
 /* also set by a release and by our own putting back: idle looks */
 #define STOP_SEEN       efTest(stop_mon)
@@ -983,7 +1038,7 @@ string  hsc_response;
 }
 #define VOID_ORDERS(AXIS,LOW,HIGH,CENTER,GAP)       \
 {                                                   \
-    if (AXIS##_state != TARGET_LOST)                \
+    if (AXIS##_state != TARGET_LOST || AXIS##_early) \
     {                                               \
         PUTS(LOW);                                  \
         PUTS(HIGH);                                 \
@@ -993,7 +1048,7 @@ string  hsc_response;
         /* the same put again after it is an event alone */ \
         TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
         VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
-        ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);\
+        ENTER(AXIS,(AXIS##_early ? TARGET_LOST : TARGET_STALE),LOW,HIGH,CENTER,GAP);\
     }                                               \
 }
 /* A position was read: the axis stands, and the position is the target unless
@@ -1099,7 +1154,10 @@ string  hsc_response;
             WRITE_HSC(TMOD_WRITE, ID, scratch);             \
         }                                                   \
         if (written)                                        \
-            ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP)     \
+        {                                                   \
+            AXIS##_killed = 0;                              \
+            ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP);    \
+        }                                                   \
         else                                                \
         {                                                   \
             ++AXIS##_silent;                                \
@@ -1108,11 +1166,10 @@ string  hsc_response;
         }                                                   \
     }                                                       \
 }
-/* not all questions to the axis were answered */
-#define UNREAD(AXIS)    (AXIS##_state == TARGET_LOST || AXIS##_missed)
-/* and it is time to ask again: a client's init or a new ID does so at once */
+/* Not all questions to the axis were answered, and it is time to ask again: not
+** before, for a client's init either. */
 #define RETRY_DUE(AXIS)                                     \
-    (UNREAD(AXIS)                                           \
+    ((AXIS##_state == TARGET_LOST || AXIS##_missed)         \
      && (AXIS##_missed + LATE_ANSWER < timeNow()            \
          || AXIS##_missed > timeNow()))
 /* An answer that did not come may still come, in front of that to the next
@@ -1134,8 +1191,12 @@ string  hsc_response;
     }                                                                       \
 }
 /* Read the outer limit and the origin of an axis. Without both neither its
-** position nor its limits are known, and neither changes. */
-#define READ_LIMITS(AXIS,ID,OUTER,ORIGIN,LOW,HIGH,CENTER,GAP)               \
+** position nor its limits are known, and neither changes. An answer that comes
+** later than EMPTY_LINE waits, or twice, is taken for the one after it. So the
+** outer limit is asked again after the origin, and has to be the same, and the
+** origin has to be below it. A controller set up otherwise has a slit that
+** cannot open. */
+#define READ_LIMITS(AXIS,NAME,ID,OUTER,ORIGIN,LOW,HIGH,CENTER,GAP)          \
 {                                                                           \
     count = 0;                                                              \
     WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                         \
@@ -1143,6 +1204,23 @@ string  hsc_response;
     WRITE_READ_HSC(ID, HSC1_RD_ORIGIN_POSITION);                            \
     if (sscanf(hsc_response, "%*s %*s %d", &pos_a) == 1) ++count;           \
     if (count == 2)                                                         \
+    {                                                                       \
+        WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                     \
+        if (sscanf(hsc_response, "%*s %*s %d", &texts) != 1 || texts != pos_b) count = 0; \
+    }                                                                       \
+    crossed = (count == 2 && pos_a >= pos_b);                               \
+    if (crossed && (!error || error == ERROR_COMM_ERROR))                   \
+    {                                                                       \
+        sprintf(scratch, NAME " origin %d >= outer limit %d", pos_a, pos_b); \
+        PVPUT(error, ERROR_COMM_ERROR);                                     \
+        PVPUTSTR(errMsg, scratch);                                          \
+    }                                                                       \
+    else if (AXIS##_crossed && error == ERROR_COMM_ERROR)                   \
+    {                                                                       \
+        PVPUTSTR(errMsg, "origin or limits not read");                      \
+    }                                                                       \
+    AXIS##_crossed = crossed;                                               \
+    if (count == 2 && !crossed)                                             \
     {                                                                       \
         PVPUT(OUTER, pos_b);                                                \
         PVPUT(ORIGIN, pos_a);                                               \
@@ -1251,7 +1329,7 @@ ss xiahsc {
       efClear (vOrient_mon);
     } state init
     when (init && delay(init_delay)) { 
-      if (kill_due) KILL_ALL();
+      if (kill_due) KILL_AGAIN();
       /*
        * verify that the ID strings look OK
        */
@@ -1298,7 +1376,7 @@ ss xiahsc {
       efClear (hID_mon); 
       efClear (vID_mon); 
       /* recheck every 30 seconds for appropriate ID strings */
-      init_delay = 30;
+      init_delay = error ? 30 : 0;	/* a client can put init again at once */
     } state init
     when (!init && delay(0.1)) {
       PVPUT(hBusy,   MOTOR_IDLE);
@@ -1364,27 +1442,31 @@ ss xiahsc {
       hsc_silent_reads = 0;
       /* The program works without the parameters it only shows: they are read
       ** after the limits, and one without an answer is no error. */
-      if (UNREAD(h)) {
+      if (RETRY_DUE(h)) {
         asking = 1;
         EMPTY_LINE(h, hID);
         if (h_state == TARGET_LOST) {
-          READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+          READ_LIMITS(h, "H", hID, hOuterLimit, hOrigin, l, r, h0, width);
         }
-        READ_HSC_STEPDELAY(hID,hStepDelay);
-        READ_HSC_BACKLASH(hID,hGearBacklash);
-        READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
+        READ_ALL_SHOWN(hID, hStepDelay, hGearBacklash,
+                       hStPwr, hStLmts, hStBan, hStEcho, hStLock, hStAlias, hStText);
         h_missed = (asking && h_state != TARGET_LOST) ? 0 : timeNow();
+        h_early = 0;
+      } else {
+        h_early = (h_state == TARGET_LOST);
       }
-      if (UNREAD(v)) {
+      if (RETRY_DUE(v)) {
         asking = 1;
         EMPTY_LINE(v, vID);
         if (v_state == TARGET_LOST) {
-          READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+          READ_LIMITS(v, "V", vID, vOuterLimit, vOrigin, b, t, v0, height);
         }
-        READ_HSC_CSW(vID,vCSW,vStPwr,vStLmts,vStBan,vStEcho,vStLock,vStAlias,vStText);
-        READ_HSC_BACKLASH(vID,vGearBacklash);
-        READ_HSC_STEPDELAY(vID,vStepDelay);
+        READ_ALL_SHOWN(vID, vStepDelay, vGearBacklash,
+                       vStPwr, vStLmts, vStBan, vStEcho, vStLock, vStAlias, vStText);
         v_missed = (asking && v_state != TARGET_LOST) ? 0 : timeNow();
+        v_early = 0;
+      } else {
+        v_early = (v_state == TARGET_LOST);
       }
 
       if (h_state == TARGET_LOST || v_state == TARGET_LOST) {
@@ -1414,6 +1496,9 @@ ss xiahsc {
       KILL_ALL();
       PVPUT(hBusy, MOTOR_IDLE);  PVPUT(h_BusyOff, 0);
       PVPUT(vBusy, MOTOR_IDLE);  PVPUT(v_BusyOff, 0);
+      /* a late answer to the old ID is none to the new one */
+      if (efTest (hID_mon)) h_missed = 0;
+      if (efTest (vID_mon)) v_missed = 0;
     } state init
     when (init) {
       init_delay = 1; PVPUT(init, 1); PVPUT(h_BusyOff, 0);  PVPUT(v_BusyOff, 0);
@@ -1446,9 +1531,30 @@ ss xiahsc {
       }
     } state idle
 
+    /*
+     * process the input data: before all that a client can ask again and again,
+     * or the answers fill the FIFO
+     */
+    when (ainp_fifo_read != ainp_fifo_write) { 
+      FIFO_TO_OUTPUT(scratch);
+      id[0] = word1[0] = word2[0] = word3[0] = word4[0] = 
+        word5[0] = word6[0] = 0;
+      numWords = sscanf (scratch, "%s %s %s %s %s %s", 
+          word1, word2, word3, word4, word5, word6);
+      hasID = sscanf (word1, "%%%s", id);
+      if (debug_flag >= 5 && (numWords>0)) {
+        printf("xia_slit:fifo_read: (%d words)...\n'%s'\n", numWords, scratch);
+      }
+    } state process_response
+
+    /* no move runs that long: neither sent nor looked after any more */
+    when (KILL_OPEN && kill_at + MOVE_TIMEOUT < upTime()) {
+      kill_due = h_killed = v_killed = 0;
+    } state idle
+
     when (kill_due && (locate || (calibrate && !ZERO_TRIED))) {
       if (calibrate) zero_at = putTime(pvTimeStamp(calibrate));
-      KILL_ALL();
+      KILL_AGAIN();
       if (kill_due) {
         NOT_LOCATED();
       } else {
@@ -1491,8 +1597,8 @@ ss xiahsc {
      * target value has changed
      */
     when (!calibrate	/* one still owed voids what is taken before it */
-    &&    ((ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
-    ||     (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE))) {
+    &&    ((ASKED(h, l, r, h0, width) && !PUTS_WAIT(h))
+    ||     (ASKED(v, b, t, v0, height) && !PUTS_WAIT(v)))) {
       DEBUG_PRINT(2,"efTest() -> premove");
     } state premove
 
@@ -1558,7 +1664,10 @@ ss xiahsc {
      * an axis that was not read is, before its position: a read may wait, so
      * not beside a move
      */
-    when (locate && !hBusy && !vBusy && (RETRY_DUE(h) || RETRY_DUE(v))) {
+    when ((locate || h_early || v_early) && !hBusy && !vBusy
+    &&    (RETRY_DUE(h) || RETRY_DUE(v))) {
+    } state init_limits
+    when ((h_early || v_early) && !hBusy && !vBusy && delay(LATE_ANSWER)) {
     } state init_limits
 
     /*
@@ -1585,21 +1694,6 @@ ss xiahsc {
     } state idle
 
     /*
-     * process the input data
-     */
-    when (ainp_fifo_read != ainp_fifo_write) { 
-      FIFO_TO_OUTPUT(scratch);
-      id[0] = word1[0] = word2[0] = word3[0] = word4[0] = 
-        word5[0] = word6[0] = 0;
-      numWords = sscanf (scratch, "%s %s %s %s %s %s", 
-          word1, word2, word3, word4, word5, word6);
-      hasID = sscanf (word1, "%%%s", id);
-      if (debug_flag >= 5 && (numWords>0)) {
-        printf("xia_slit:fifo_read: (%d words)...\n'%s'\n", numWords, scratch);
-      }
-    } state process_response
-
-    /*
      * an axis gave no position in the last locates
      * One can be a read loop skipped on a stale SEVR.
      */
@@ -1616,6 +1710,9 @@ ss xiahsc {
     &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */
     } state idle
+    when (KILL_OPEN && delay (KILL_POLL_INTERVAL)) {
+      PVPUT(locate, 1);
+    } state idle
     when (delay (IDLE_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */
       DEBUG_PRINT(2, "IDLE POLL");
@@ -1627,9 +1724,9 @@ ss xiahsc {
   state premove { 
     when () { 
       refused = NO_ERROR;
-      if (ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
+      if (ASKED(h, l, r, h0, width) && !PUTS_WAIT(h))
         TAKE_ORDER(h, l, r, h0, width, "H");
-      if (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE)
+      if (ASKED(v, b, t, v0, height) && !PUTS_WAIT(v))
         TAKE_ORDER(v, b, t, v0, height, "V");
     } state idle
   }
@@ -1687,11 +1784,13 @@ ss xiahsc {
         PVPUT(hBusy,   MOTOR_BUSY);
         if (h_state == TARGET_BESIDE)
           ENTER(h, TARGET_SENT, l, r, h0, width);
+        STILL_MOVES(h, hID);
       } else if (!strcmp(id, vID)) {
         v_silent = 0;
         PVPUT(vBusy,   MOTOR_BUSY);
         if (v_state == TARGET_BESIDE)
           ENTER(v, TARGET_SENT, b, t, v0, height);
+        STILL_MOVES(v, vID);
       }
       REST_ERROR();
     } state idle
@@ -1729,6 +1828,7 @@ ss xiahsc {
       /* horizontal */
       if (!strcmp(id, hID)) { 
         h_silent = 0;
+        h_killed = 0;
         if (h_state != TARGET_LOST) {
           if (h_state == TARGET_STALE) TAKE_ALL(h, l, r, h0, width);
           pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
@@ -1755,6 +1855,7 @@ ss xiahsc {
       /* vertical */
       if (!strcmp(id, vID)) { 
         v_silent = 0;
+        v_killed = 0;
         if (v_state != TARGET_LOST) {
           if (v_state == TARGET_STALE) TAKE_ALL(v, b, t, v0, height);
           pos_ag = RAW_TO_DIAL(pos_a, vOrigin);

@@ -239,7 +239,14 @@ int    got;		/* its last processing gave a text */
 int    texts;
 int    h_missed;	/* an answer to READ_LIMITS did not come, and still may */
 int    v_missed;
+int    h_crossed;	/* the origin just read was not below the outer limit */
+int    v_crossed;
+int    crossed;
+double h_killed;	/* when h was stopped last, or 0 when it stood or */
+double v_killed;	/* was sent a move since */
+double lost_at;		/* when comm_error was entered */
 int    kill_due;	/* init has to stop the motors, of all slits on the line */
+double kill_at;		/* upTime when that was asked last */
 double before;
 int    h_valid;
 int    v_valid;
@@ -255,6 +262,7 @@ int    v_valid;
 
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 %% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+%% static double upTime(void) { return epicsMonotonicGet() / 1e9; }
 #include "hsc1Answer.h"
 
 /*------------------------------------------------ 
@@ -291,6 +299,16 @@ int    v_valid;
 #define MOVE_TIMEOUT               (5 * 60.0)
 #define MOVE_HESITATION              0.1
 #define ERROR_RECONNECT_INTERVAL   30.0
+/* the look after a stop re-enters comm_error, and that starts its delay anew */
+#define RECONNECT_DUE  (delay (ERROR_RECONNECT_INTERVAL)			\
+                        || lost_at + ERROR_RECONNECT_INTERVAL < timeNow ()	\
+                        || lost_at > timeNow ())
+#define KILL_TIME                  0.5	/* until a stopped axis stands */
+#define KILL_POLL_INTERVAL         1.0	/* for an axis that has not answered since */
+/* a move asked before the last stop can still run */
+#define KILL_OPEN  (kill_at + MOVE_TIMEOUT > upTime ())
+#define KILL_DUE   (kill_due && KILL_OPEN)
+#define KILL_LOOK  ((h_killed || v_killed) && KILL_OPEN)
 
 #define STEPS_PER_mm    400
 
@@ -366,11 +384,37 @@ int    v_valid;
   DEBUG_PRINT2(10,"WRITE_READ_HSC: <%s> -> %s", hsc_command, hsc_response); \
 }
 
-/* init owes this for a client's init, and until it is written once */
-#define KILL_ALL()  {							\
+/* Every stop of all is asked here, and due until it is written once. */
+#define OWE_KILL()  { kill_due = 1;  kill_at = upTime (); }
+#define KILL_ALL()  { OWE_KILL ();  KILL_AGAIN (); }
+#define KILL_AGAIN()  {							\
   WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);			\
   kill_due = failed;							\
+  if (!failed) h_killed = v_killed = timeNow ();			\
   epicsThreadSleep(.1); /* wait for it to happen */			\
+}
+
+/*
+ * The axis still moves. A stop that went into a connection that had just died
+ * counts as written and is lost: then this axis alone is stopped again.
+ */
+#define STILL_MOVES(AXIS, ID)  {					\
+  if (AXIS##_killed && KILL_OPEN					\
+      && (AXIS##_killed + KILL_TIME < timeNow ()			\
+          || AXIS##_killed > timeNow ())) {				\
+    WRITE_HSC (TMOD_WRITE, ID, HSC1_KILL_MOVEMENT);			\
+    if (!failed) AXIS##_killed = timeNow ();				\
+  }									\
+}
+
+/* The same for an axis whose position is not asked for. */
+#define LOOK_AFTER_KILL(AXIS, ID)  {					\
+  if (AXIS##_killed) {							\
+    WRITE_READ_HSC (ID, HSC1_POSITION_INQUIRY);				\
+    if (strstr (hsc_response, "BUSY;")) {				\
+      STILL_MOVES (AXIS, ID);						\
+    } else if (got) AXIS##_killed = 0;					\
+  }									\
 }
 
 #define S_PORT_CONFIG(BAUD, DBIT, SBIT, PRTY, FCTL)   { \
@@ -397,10 +441,12 @@ int    v_valid;
  *           puts until then
  */
 #define TARGET_LOST	0	/* origin or outer limit not read: no moves */
-#define TARGET_STALE	1	/* killed or calibrated and not read since: puts wait */
-#define TARGET_READ	2	/* as read back */
-#define TARGET_ASKED	3	/* taken from a client, not sent */
-#define TARGET_SENT	4	/* sent, the end of the move not seen */
+#define TARGET_STALE	1	/* the limits are read, no position yet: puts wait */
+#define TARGET_VOID	2	/* killed or calibrated, no position since: same */
+#define TARGET_READ	3	/* as read back */
+#define TARGET_ASKED	4	/* taken from a client, not sent */
+#define TARGET_SENT	5	/* sent, the end of the move not seen */
+#define PUTS_WAIT(AXIS) (AXIS##_state == TARGET_STALE || AXIS##_state == TARGET_VOID)
 
 #define PUT_SEEN(LOW, HIGH, CENTER, GAP)				\
   (efTest (LOW##_mon) || efTest (HIGH##_mon)				\
@@ -496,13 +542,22 @@ int    v_valid;
  * record held: a client's put just before our write, and the monitor is that
  * put's, or just after it. A mere processing (SCAN, FLNK) looks the same, and
  * counts as one too.
+ * After a stop (TARGET_VOID) a put of the value that the record holds asks for
+ * something too, and is no news: the record's time says if there was one. Until
+ * the next position a mere processing of a target sends it again, too.
  */
-#define SHOW(VAR) {							\
+#define SHOW(AXIS, VAR) {						\
   if (!VAR##_at) PUTS (VAR);						\
   if (!VAR##_at && VAR != VAR##_set) {					\
     CUT (VAR, VAR##_set);						\
-    if (VAR != cut) {							\
-      shown = VAR;							\
+    shown = VAR;							\
+    if (VAR != cut && AXIS##_state == TARGET_VOID) {			\
+      pvGet (VAR);							\
+      made = putTime (pvTimeStamp (VAR));				\
+      if (VAR == shown && made != VAR##_own_at && !IS_VOID (made)) KEEP (VAR); \
+      VAR = shown;							\
+    }									\
+    if (VAR != cut && !VAR##_at) {					\
       PVPUT (VAR, cut);							\
       wrote = timeNow ();						\
       pvGet (VAR);							\
@@ -528,8 +583,9 @@ int    v_valid;
     }									\
   }									\
 }
-#define SHOW_ALL(LOW, HIGH, CENTER, GAP) {				\
-  SHOW (LOW); SHOW (HIGH); SHOW (CENTER); SHOW (GAP);			\
+#define SHOW_ALL(AXIS, LOW, HIGH, CENTER, GAP) {			\
+  SHOW (AXIS, LOW); SHOW (AXIS, HIGH);					\
+  SHOW (AXIS, CENTER); SHOW (AXIS, GAP);				\
 }
 
 /*
@@ -540,16 +596,11 @@ int    v_valid;
   if (VAR##_set != PLACE) { CUT (VAR, PLACE); VAR##_set = cut; }	\
 }
 /*
- * The one place that changes the state of an axis' targets. READ takes them
- * from what was read, ASKED from pos_ag, pos_bg, center and gap.
+ * The one place that changes the state of an axis' targets. ASKED takes them
+ * from pos_ag, pos_bg, center and gap.
  */
 #define ENTER(AXIS, STATE, LOW, HIGH, CENTER, GAP) {			\
   AXIS##_state = STATE;							\
-  if (AXIS##_state == TARGET_READ) {					\
-    LOW##_set = LOW##_old;        HIGH##_set = HIGH##_old;		\
-    CENTER##_set = CENTER##_old;  GAP##_set = GAP##_old;		\
-    SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
-  }									\
   if (AXIS##_state == TARGET_ASKED) {					\
     ORDER (LOW, pos_ag);          ORDER (HIGH, pos_bg);			\
     ORDER (CENTER, center);       ORDER (GAP, gap);			\
@@ -558,8 +609,12 @@ int    v_valid;
 
 /* a position was read: it is the target, unless one waits to be sent */
 #define TARGETS_READ(AXIS, LOW, HIGH, CENTER, GAP) {			\
-  if (AXIS##_state != TARGET_ASKED)					\
+  if (AXIS##_state != TARGET_ASKED) {					\
+    LOW##_set = LOW##_old;        HIGH##_set = HIGH##_old;		\
+    CENTER##_set = CENTER##_old;  GAP##_set = GAP##_old;		\
+    SHOW_ALL (AXIS, LOW, HIGH, CENTER, GAP);				\
     ENTER (AXIS, TARGET_READ, LOW, HIGH, CENTER, GAP);			\
+  }									\
 }
 
 /*
@@ -575,7 +630,7 @@ int    v_valid;
 #define VOID_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_LOST) {					\
     VOID (LOW); VOID (HIGH); VOID (CENTER); VOID (GAP);			\
-    ENTER (AXIS, TARGET_STALE, LOW, HIGH, CENTER, GAP);			\
+    ENTER (AXIS, TARGET_VOID, LOW, HIGH, CENTER, GAP);			\
   }									\
 }
 
@@ -627,7 +682,7 @@ int    v_valid;
     PVPUT (error, refused);						\
     if (!refused) PVPUTSTR (errMsg, "no error");			\
   }									\
-  SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
+  SHOW_ALL (AXIS, LOW, HIGH, CENTER, GAP);				\
 }
 
 /*
@@ -640,7 +695,10 @@ int    v_valid;
     pos_b = DIAL_TO_RAW (pos_bg, ORIGIN);				\
     sprintf (scratch, "M %d %d", pos_a, pos_b);				\
     WRITE_HSC(TMOD_WRITE, ID, scratch);					\
-    if (!failed) ENTER (AXIS, TARGET_SENT, LOW, HIGH, CENTER, GAP);	\
+    if (!failed) {							\
+      AXIS##_killed = 0;						\
+      ENTER (AXIS, TARGET_SENT, LOW, HIGH, CENTER, GAP);		\
+    }									\
     epicsThreadSleep(.1); /* wait for move to begin */			\
   }									\
 }
@@ -651,8 +709,12 @@ int    v_valid;
  * An answer that did not come may still come, in front of that to the next
  * question, and the two look alike: the origin would be the outer limit. So
  * one more is asked first, and all is read away until nothing comes.
+ * That is not enough for one that comes later than the reads wait, or twice.
+ * So the outer limit is asked again after the origin, and has to be the same,
+ * and the origin has to be below it. A controller set up otherwise has a slit
+ * that cannot open.
  */
-#define READ_LIMITS(AXIS, ID, OUTER, ORIGIN, LOW, HIGH, CENTER, GAP) {	\
+#define READ_LIMITS(AXIS, NAME, ID, OUTER, ORIGIN, LOW, HIGH, CENTER, GAP) {	\
   count = 0;								\
   WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);				\
   if (AXIS##_missed && got) {						\
@@ -665,8 +727,21 @@ int    v_valid;
   if (sscanf (hsc_response, "%*s %*s %d", &OUTER) == 1) count++;	\
   if (count) WRITE_READ_HSC(ID, HSC1_ORIGIN_POSITION);			\
   if (count && sscanf (hsc_response, "%*s %*s %d", &ORIGIN) == 1) count++;	\
-  AXIS##_missed = (count != 2);						\
   if (count == 2) {							\
+    WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);			\
+    if (sscanf (hsc_response, "%*s %*s %d", &texts) != 1 || texts != OUTER) count = 0;	\
+  }									\
+  crossed = (count == 2 && ORIGIN >= OUTER);				\
+  if (crossed && (!error || error == ERROR_COMM_ERROR)) {		\
+    sprintf (scratch, NAME " origin %d >= outer limit %d", ORIGIN, OUTER);	\
+    PVPUT (error, ERROR_COMM_ERROR);					\
+    PVPUTSTR (errMsg, scratch);						\
+  } else if (AXIS##_crossed && error == ERROR_COMM_ERROR) {		\
+    PVPUTSTR (errMsg, "origin or limits not read");			\
+  }									\
+  AXIS##_crossed = crossed;						\
+  AXIS##_missed = (count != 2 || crossed);				\
+  if (!AXIS##_missed) {							\
     pos_ag = RAW_TO_DIAL(0,     ORIGIN);				\
     pos_bg = RAW_TO_DIAL(OUTER, ORIGIN);				\
     PVPUT (LOW##_lo, pos_ag);   PVPUT (LOW##_hi, pos_bg);		\
@@ -781,23 +856,28 @@ ss xiahsc {
    * for a client, not each time we try again, and init is not put then.
    */
   state comm_error {
+    entry { lost_at = timeNow (); }
     when (init) {
       DEBUG_PRINT2 (20, "comm_error: init=%d  s_sevr=%d", init, s_sevr)
       init_delay = 1.0;
       PVPUT (init, 1);
     } state init
     /* an event of stop may be our own 0: a stop owed before it is sent first */
-    when ((STOP_SEEN && kill_due)
-          || (delay (ERROR_RECONNECT_INTERVAL)
+    when ((STOP_SEEN && KILL_DUE)
+          || (RECONNECT_DUE
               && h_state == TARGET_LOST && v_state == TARGET_LOST)) {
       init_delay = 1.0;
     } state init
-    when (STOP_SEEN && !kill_due) { failed = 0; } state idle
+    when (STOP_SEEN && !KILL_DUE) { failed = 0; } state idle
     /* not both axes: the time may end between the two looks at it */
-    when (delay (ERROR_RECONNECT_INTERVAL)
+    when (RECONNECT_DUE
           && (h_state != TARGET_LOST || v_state != TARGET_LOST)) {
       failed = 0;
     } state get_readback_positions
+    when (KILL_LOOK && delay (KILL_POLL_INTERVAL)) {
+      failed = 0;  LOOK_AFTER_KILL (h, hID);
+      failed = 0;  LOOK_AFTER_KILL (v, vID);
+    } state comm_error
   }
 
 /*  */
@@ -829,7 +909,7 @@ ss xiahsc {
       efClear (vOrient_mon);
     } state init
     when (init && delay(init_delay)) { 
-      kill_due = 1;
+      OWE_KILL();
       /*
        * verify that the ID strings look OK
        */
@@ -871,7 +951,7 @@ ss xiahsc {
       efClear (hID_mon); 
       efClear (vID_mon); 
       /* recheck every 30 seconds for appropriate ID strings */
-      init_delay = 30;
+      init_delay = count ? 30 : 0;	/* a client can put init again at once */
     } state init
     when (!init && delay(0.1)) {   /* start slit initialization */
       PVPUT(hBusy,   MOTOR_IDLE);
@@ -897,11 +977,11 @@ ss xiahsc {
       /* PVPUT (s_tmot, 250); */
       PVPUT (s_tmot, .250);	/* timeout in 1/4 second */
 
-      while (pvGetQ (stop)) { if (stop) kill_due = 1; }
+      while (pvGetQ (stop)) { if (stop) OWE_KILL(); }
       pvGet (stop);
-      if (stop) kill_due = 1;
+      if (stop) OWE_KILL();
       PVPUT (stop, STOP_IDLE);
-      while (pvGetQ (stop)) { if (stop) kill_due = 1; }
+      while (pvGetQ (stop)) { if (stop) OWE_KILL(); }
 
       h_silent = v_silent = 0;
       DROP_ALL (l, r, h0, width);
@@ -910,7 +990,7 @@ ss xiahsc {
       ENTER (v, TARGET_LOST, b, t, v0, height);
       PVPUT (calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
 
-      if (efTest (hOrient_mon) || efTest (vOrient_mon)) kill_due = 1;
+      if (efTest (hOrient_mon) || efTest (vOrient_mon)) OWE_KILL();
       efClear (hID_mon);
       efClear (vID_mon);
       efClear (hOrient_mon);
@@ -921,7 +1001,7 @@ ss xiahsc {
        * stop all the motors and ask where are we
        */
       failed = 0;  /* try this, just to see if communications are working now */
-      if (kill_due) KILL_ALL();
+      if (KILL_DUE) KILL_AGAIN();
 
       PVPUT(locate, 1);  /* update the positions from the controller */
 
@@ -1000,8 +1080,8 @@ ss xiahsc {
     /*
      * target value has changed
      */
-    when ((ASKED (l, r, h0, width) && h_state != TARGET_STALE)
-      ||  (ASKED (b, t, v0, height) && v_state != TARGET_STALE)) {
+    when ((ASKED (l, r, h0, width) && !PUTS_WAIT (h))
+      ||  (ASKED (b, t, v0, height) && !PUTS_WAIT (v))) {
     } state premove
 
     /*
@@ -1041,7 +1121,8 @@ ss xiahsc {
       PVPUT (locate, 1);		/* expect a readback */
     } state idle
 
-    when (locate) {
+    /* not while a move waits: each pass would begin its hesitation anew */
+    when (locate && h_state != TARGET_ASKED && v_state != TARGET_ASKED) {
       /*
        * user can request device to resend coordinates
        */
@@ -1055,7 +1136,7 @@ ss xiahsc {
       PVPUT (locate, 0);
     } state get_readback_positions
 
-    when ((hBusy || vBusy || h_state == TARGET_STALE || v_state == TARGET_STALE)
+    when ((hBusy || vBusy || PUTS_WAIT (h) || PUTS_WAIT (v))
     &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT (locate, 1);		/* signal for a position update */
     } state idle
@@ -1071,10 +1152,12 @@ ss xiahsc {
     when ( ) {
       if (!hBusy && !vBusy) {	/* the reads may wait: not beside a move */
         if (h_state == TARGET_LOST)
-          READ_LIMITS (h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+          READ_LIMITS (h, "H", hID, hOuterLimit, hOrigin, l, r, h0, width);
         if (v_state == TARGET_LOST)
-          READ_LIMITS (v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+          READ_LIMITS (v, "V", vID, vOuterLimit, vOrigin, b, t, v0, height);
       }
+      if (h_state == TARGET_LOST) LOOK_AFTER_KILL (h, hID);
+      if (v_state == TARGET_LOST) LOOK_AFTER_KILL (v, vID);
       if (!error && (h_state == TARGET_LOST || v_state == TARGET_LOST))
         REPORT_COMM_ERROR ("origin or limits not read");
 
@@ -1108,6 +1191,7 @@ ss xiahsc {
       	  }
       	  h0_old = (r_old-l_old)/2; width_old = l_old+r_old;
       	  h_silent = 0;
+      	  h_killed = 0;
       	  /*
 	   * also, update width and center readbacks
 	   */
@@ -1122,6 +1206,7 @@ ss xiahsc {
 	    if (!strcmp (scratch, "BUSY;")) {
 	      h_silent = 0;
 	      if (!hBusy) PVPUT (hBusy, MOTOR_BUSY);
+	      STILL_MOVES (h, hID);
 	    } else {
       	      DEBUG_PRINT1(20, "could not understand %s", hsc_response);
 	    }
@@ -1156,6 +1241,7 @@ ss xiahsc {
       	  }
       	  v0_old = (t_old-b_old)/2; height_old = t_old+b_old;
       	  v_silent = 0;
+      	  v_killed = 0;
       	  /*
 	   * also, update height and center readbacks
 	   */
@@ -1170,6 +1256,7 @@ ss xiahsc {
 	    if (!strcmp (scratch, "BUSY;")) {
 	      v_silent = 0;
 	      if (!vBusy) PVPUT (vBusy, MOTOR_BUSY);
+	      STILL_MOVES (v, vID);
 	    } else {
       	      DEBUG_PRINT1(20, "could not understand %s", hsc_response);
 	    }
@@ -1181,7 +1268,7 @@ ss xiahsc {
       if (h_silent >= SILENT_LOCATES) LOSE (h, hBusy, l, r, h0, width);
       if (v_silent >= SILENT_LOCATES) LOSE (v, vBusy, b, t, v0, height);
       if (error == ERROR_COMM_ERROR && !failed
-      &&  h_state > TARGET_STALE && v_state > TARGET_STALE) {
+      &&  h_state > TARGET_VOID && v_state > TARGET_VOID) {
         PVPUT (error, NO_ERROR);
         PVPUTSTR (errMsg, "no error");
       }
@@ -1193,9 +1280,9 @@ ss xiahsc {
   state premove { 
     when () { 
       refused = NO_ERROR;
-      if (ASKED (l, r, h0, width) && h_state != TARGET_STALE)
+      if (ASKED (l, r, h0, width) && !PUTS_WAIT (h))
         TAKE_ORDER (h, l, r, h0, width, "H");
-      if (ASKED (b, t, v0, height) && v_state != TARGET_STALE)
+      if (ASKED (b, t, v0, height) && !PUTS_WAIT (v))
         TAKE_ORDER (v, b, t, v0, height, "V");
     } state idle
   }

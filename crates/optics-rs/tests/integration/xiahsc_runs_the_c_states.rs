@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::types::WallTime;
 use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Behind, Hsc1};
@@ -32,8 +33,9 @@ const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
 
 /// What init sends to the H-1 / V-1 pair.
-const BOOT_SEEN: [&str; 7] = [
-    "!ALL K", "!H-1 R 1", "!H-1 R 2", "!V-1 R 1", "!V-1 R 2", "!H-1 P", "!V-1 P",
+const BOOT_SEEN: [&str; 9] = [
+    "!ALL K", "!H-1 R 1", "!H-1 R 2", "!H-1 R 1", "!V-1 R 1", "!V-1 R 2", "!V-1 R 1", "!H-1 P",
+    "!V-1 P",
 ];
 
 /// H-1 has blades at 1 and 2 (raw 1200 and 1600 against origin 800) and
@@ -562,6 +564,70 @@ async fn an_axis_without_its_origin_waits_for_it() {
     assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
 }
 
+/// An outer limit that is another when it is asked for again is none.
+#[epics_base_rs::epics_test]
+async fn an_outer_limit_comes_twice_alike() {
+    if rig::rerun() {
+        return;
+    }
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.replies_to("!H-1 R 1", &["%H-1 OK 9000", "%H-1 OK 4800"]);
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    said(&rig, "origin or limits not read").await;
+    settled(&rig, &[("error", 18.0), ("l.LOPR", -1.0)]).await;
+    put_hsc(&rig, "init", "1").await;
+    h_axis(&rig, 1.0, 2.0).await;
+    settled(&rig, &[("l.HOPR", 10.0), ("error", 0.0)]).await;
+}
+
+/// An answer to `R 1` that comes twice is no origin, and a controller set up
+/// with an origin like that has a slit that cannot open. The numbers are shown
+/// while they are what comes, so that a user can tell the two.
+#[epics_base_rs::epics_test]
+async fn an_origin_not_below_the_outer_limit_is_refused() {
+    let Some(&(axis, wrong, shown)) = rig::case_of(&[
+        (
+            "H",
+            "%H-1 OK 4800\r\n%H-1 OK 800",
+            "4800 >= outer limit 4800",
+        ),
+        ("H", "%H-1 OK 5000", "5000 >= outer limit 4800"),
+        ("V", "%V-1 OK 4400", "4400 >= outer limit 4400"),
+    ]) else {
+        return;
+    };
+    let (blade, origin, low, mv) = match axis {
+        "H" => ("l", 800, -2.0, "!H-1 M 2000 1600"),
+        _ => ("b", 400, -1.0, "!V-1 M 400 1600"),
+    };
+    let question = format!("!{axis}-1 R 2");
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to(&question, wrong);
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    let shown = format!("{axis} origin {shown}");
+    said(&rig, &shown).await;
+    let limit = format!("{blade}.LOPR");
+    settled(&rig, &[("error", 18.0), (&limit, -1.0)]).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, blade, "3").await;
+    said(&rig, &format!("{axis} origin or limits not read")).await;
+    settled(&rig, &[(blade, 0.0)]).await;
+    said(&rig, &shown).await;
+    rig.hsc.reply_to(&question, &format!("%{axis}-1 OK"));
+    said(&rig, "origin or limits not read").await;
+    rig.hsc
+        .reply_to(&question, &format!("%{axis}-1 OK {origin}"));
+    said(&rig, "no error").await;
+    settled(&rig, &[("error", 0.0), (&limit, low)]).await;
+    assert_eq!(orders(&rig, n), [""; 0]);
+    put_hsc(&rig, blade, "3").await;
+    sent(&rig, mv).await;
+}
+
 /// A text that answers another question is no origin, and one before the reply
 /// is dropped.
 #[epics_base_rs::epics_test]
@@ -1078,6 +1144,78 @@ async fn a_put_between_two_stops_is_not_sent() {
         h_axis(&rig, l, r).await;
         assert!(!orders(&rig, from).iter().any(|c| c.starts_with("!H-1 M")));
     }
+}
+
+/// A put soon after a stop or a calibration moves the slit, also one of the value
+/// that this has just ended: that one changes nothing in the record.
+#[epics_base_rs::epics_test]
+async fn a_put_soon_after_a_stop_is_taken() {
+    let Some(&(stop, on_the_way, [l, r])) = rig::case_of(&[
+        ("stop", false, [1.0, 2.0]),
+        ("stop", true, [1.3, 2.0]),
+        ("calib", false, [0.0, 0.0]),
+    ]) else {
+        return;
+    };
+    let rig = boot(|_| {}).await;
+    let puts = ["1.5", "1.25"].map(|again| [0, 50, 150].map(|wait| (Some(again), wait)));
+    for (again, wait) in puts.into_iter().flatten().chain([(None, 0)]) {
+        epics_base_rs::stderr_println!("{again:?} after {wait} ms");
+        put_hsc(&rig, "l", "1").await;
+        put_hsc(&rig, "r", "2").await;
+        h_axis(&rig, 1.0, 2.0).await;
+        let from = rig.hsc.seen().len();
+        if on_the_way {
+            rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+            put_hsc(&rig, "l", "1.5").await;
+            assert!(eventually(|| rig.hsc.module("H-1").a == 1400).await);
+            rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+        } else {
+            in_a_pass(&rig).await;
+            put_hsc(&rig, "l", "1.5").await;
+        }
+        put_hsc(&rig, stop, "1").await;
+        let stops = |c: &String| c.starts_with("!ALL ") && c != "!ALL P";
+        assert!(eventually(|| rig.hsc.seen()[from..].iter().any(stops)).await);
+        ms(wait).await;
+        if let Some(again) = again {
+            put_hsc(&rig, "l", again).await;
+            h_axis(&rig, again.parse().unwrap(), r).await;
+        } else {
+            let from = rig.hsc.seen().len();
+            quiet().await;
+            h_axis(&rig, l, r).await;
+            assert_eq!(orders(&rig, from), [""; 0]);
+        }
+    }
+}
+
+/// A put carried out before a stop or a calibration is not sent again after it,
+/// though the position shown then changes the value and the alarm of its record.
+#[epics_base_rs::epics_test]
+async fn a_put_carried_out_before_a_stop_is_not_sent_again() {
+    let Some(&(stop, by_hand, [l, r], order)) = rig::case_of(&[
+        ("stop", 1320, [1.3, 2.0], "!ALL K"),
+        ("calib", 1400, [0.0, 0.0], ""),
+    ]) else {
+        return;
+    };
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.HIGH", "1.4").await;
+    put_hsc(&rig, "l.HSV", "MINOR").await;
+    put_hsc(&rig, "l", "1.5").await;
+    h_axis(&rig, 1.5, 2.0).await;
+    settled(&rig, &[("l", 1.5), ("l.SEVR", 1.0)]).await;
+    in_a_pass(&rig).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.a = by_hand);
+    put_hsc(&rig, stop, "1").await;
+    h_axis(&rig, l, r).await;
+    settled(&rig, &[("l", l), ("l.SEVR", 0.0)]).await;
+    quiet().await;
+    h_axis(&rig, l, r).await;
+    let sent = orders(&rig, from);
+    assert_eq!(sent.concat(), order);
 }
 
 /// A put that a second stop voids is asked again by the same put after it,
@@ -1911,7 +2049,41 @@ async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
     let asked = || rig.hsc.seen()[n..].iter().any(|c| c.contains(" R "));
     let missed = || asked() && rig.state() == Some("comm_error");
     assert!(eventually(|| read() || missed()).await);
-    rig::run_again_if(!read() || rig.hsc.end_of_stall_was_slow());
+    rig::run_again_if(!read() && !rig.hsc.end_of_stall_was_slow());
+    settled(&rig, &[("error", 0.0)]).await;
+    h_axis(&rig, 1.0, 2.0).await;
+    v_axis(&rig, 1.5, 0.5).await;
+    let limits = [
+        ("l.LOPR", -2.0),
+        ("l.HOPR", 10.0),
+        ("b.LOPR", -1.5),
+        ("b.HOPR", 9.0),
+    ];
+    settled(&rig, &limits).await;
+}
+
+/// Answers come later than a read waits, and a client's stop or init has the
+/// program ask again before they are there. An outer limit is then no origin:
+/// the error would go, and the blades stand 10 mm beside what is shown.
+#[epics_base_rs::epics_test]
+async fn a_late_outer_limit_is_not_the_origin() {
+    let Some(&(id, pv, late)) = rig::case_of(&[
+        ("H-1", "stop", [550, 300, 40]),
+        ("V-1", "stop", [550, 300, 40]),
+        ("H-1", "init", [1700, 300, 40]),
+    ]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        unlike_axes(hsc);
+        hsc.replies_late_to(&format!("!{id} R 1"), &late);
+    };
+    let mut rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    rig.expect_missed_reply();
+    in_comm_error(&rig).await;
+    put_hsc(&rig, pv, "1").await;
+    let read = || v(&rig, "error") == 0.0 && rig.state() != Some("comm_error");
+    assert!(eventually(read).await);
     h_axis(&rig, 1.0, 2.0).await;
     v_axis(&rig, 1.5, 0.5).await;
     let limits = [
@@ -1977,4 +2149,154 @@ async fn a_start_that_is_tried_again_kills_nothing() {
     let seen = rig.hsc.seen();
     assert_eq!(orders(&rig, 0), vec!["!ALL K"; kills], "{seen:?}");
     assert_eq!(seen[0], "!ALL K", "{seen:?}");
+}
+
+/// The network cuts the connection, and the port has not noticed when a stop is
+/// written into it, or it is dead for longer. The axis that still moves when it
+/// is back is stopped then, and that one alone.
+///
+/// C defect fixed: C took what was written for sent, and the blades ran on.
+#[epics_base_rs::epics_test]
+async fn a_stop_on_a_dead_connection_is_sent_again() {
+    let Some(&(by, long)) = rig::case_of(&[("stop", false), ("init", false), ("stop", true)])
+    else {
+        return;
+    };
+    let mut rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1_000_000)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.expect_missed_reply();
+    if by == "init" {
+        put_hsc(&rig, "init", "1").await;
+        assert!(eventually(|| rig.state() == Some("init")).await);
+        settled(&rig, &[("init", 0.0)]).await;
+    } else {
+        let polls = rig.hsc.seen().len();
+        assert!(eventually(|| rig.hsc.seen()[polls..].iter().any(|c| c == "!V-1 P")).await);
+    }
+    if long {
+        rig.hsc.lose("!ALL K");
+    } else {
+        rig.hsc.power_off();
+        rig.hsc.power_on();
+    }
+    if by == "stop" {
+        put_hsc(&rig, "stop", "1").await;
+        settled(&rig, &[("stop", 0.0)]).await;
+    }
+    if long {
+        assert!(eventually(|| rig.hsc.has_lost()).await);
+        rig.hsc.power_off();
+        in_comm_error(&rig).await;
+        rig.hsc.power_on();
+    }
+    assert!(eventually(|| rig.hsc.connected()).await);
+    let back = Instant::now();
+    let stopped = || orders(&rig, from).iter().any(|c| c.ends_with(" K"));
+    assert!(eventually(stopped).await, "{:?}", rig.hsc.seen());
+    assert!(
+        back.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        back.elapsed()
+    );
+    settled(&rig, &[("error", 0.0), ("hBusy", 0.0), ("lRB", 1.5)]).await;
+    let sent = orders(&rig, from);
+    assert_eq!(sent[0], "!H-1 M 1400 1600");
+    // The port may have noticed before the stop was written.
+    assert!(
+        sent[1..] == ["!H-1 K"] || (!long && sent[1..] == ["!ALL K"]),
+        "{sent:?}"
+    );
+}
+
+/// The controller is off when a stop is asked. It is stopped when it is back,
+/// wherever the clock was set meanwhile.
+#[epics_base_rs::epics_test]
+async fn a_stop_is_owed_wherever_the_clock_is_set() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1_000_000)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.expect_missed_reply();
+    rig.hsc.power_off();
+    in_comm_error(&rig).await;
+    put_hsc(&rig, "stop", "1").await;
+    settled(&rig, &[("stop", 0.0)]).await;
+    let set = Duration::from_secs(3600);
+    general_time::register_current_provider("set", 1, move || Some(WallTime::now() + set));
+    rig.hsc.power_on();
+    assert!(eventually(|| rig.hsc.connected()).await);
+    settled(&rig, &[("error", 0.0), ("hBusy", 0.0), ("lRB", 1.5)]).await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 1400 1600", "!ALL K"]);
+}
+
+/// A move asked after a lost stop is not stopped by it.
+#[epics_base_rs::epics_test]
+async fn a_move_after_a_lost_stop_goes_on() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 8)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    rig.hsc.lose("!ALL K");
+    put_hsc(&rig, "stop", "1").await;
+    settled(&rig, &[("stop", 0.0)]).await;
+    put_hsc(&rig, "l", "1").await;
+    settled(&rig, &[("lRB", 1.0), ("hBusy", 0.0)]).await;
+    // The first move's own stop, and none for the second, which runs on for 2 s.
+    let sent = orders(&rig, from);
+    assert_eq!(sent, ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1200 1600"]);
+}
+
+/// 30 s is the pause after an ID that is none. An init that follows another at
+/// once does not begin it: the blades would run on that long.
+#[epics_base_rs::epics_test]
+async fn a_second_init_does_not_hold_the_stop_back() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1_000_000)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    put_hsc(&rig, "init", "1").await;
+    assert!(eventually(|| rig.state() == Some("init")).await);
+    settled(&rig, &[("init", 0.0)]).await;
+    put_hsc(&rig, "init", "1").await;
+    let asked = Instant::now();
+    assert!(eventually(|| orders(&rig, from).iter().any(|c| c == "!ALL K")).await);
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+}
+
+/// A client that asks for the positions over and over does not hold a move back.
+#[epics_base_rs::epics_test]
+async fn a_client_that_goes_on_locating_does_not_hold_a_move_back() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    let asked = Instant::now();
+    while orders(&rig, from).is_empty() {
+        assert!(asked.elapsed() < FACT_BUDGET, "no move");
+        put_hsc(&rig, "locate", "1").await;
+        // not-a-wait: the pace of the client, less than MOVE_HESITATION
+        task::sleep(Duration::from_millis(50)).await;
+    }
+    let after = asked.elapsed();
+    assert!(after < Duration::from_secs(5), "{after:?}");
+    assert_eq!(orders(&rig, from), ["!H-1 M 1400 1600"]);
 }

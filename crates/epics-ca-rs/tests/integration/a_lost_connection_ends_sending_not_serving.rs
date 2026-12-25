@@ -108,7 +108,6 @@ fn large() -> WaveformRecord {
 
 /// Runs `scenario` against the async server; the stop does not wait for puts
 /// that are still held.
-// RTEMS-EXEC-MODEL-ALLOW(1): this function is not built there.
 #[cfg(tokio_backend)]
 fn with_the_async_loop(scenario: impl FnOnce(SocketAddr, &PvDatabase)) {
     with_the_async_loop_of(|builder| builder, scenario);

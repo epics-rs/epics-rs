@@ -308,17 +308,41 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
 /// inside the runtime if one is entered: `f` may park the thread, but only
 /// [`block_on_sync`] may enter a runtime in it.
 pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
-    match RuntimeHandle::try_current() {
-        // The flavor alone does not tell a worker from the `block_on` thread,
-        // where `block_in_place` panics inside a `LocalSet`.
-        Ok(handle)
-            if handle.runtime_flavor() != RuntimeFlavor::CurrentThread
-                && tokio::runtime::worker_index().is_some() =>
-        {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
+    if on_multi_thread_worker() {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
     }
+}
+
+/// How long [`run_blocking_lock`] waits in place: about what a hand-over
+/// costs.
+#[cfg(tokio_backend)]
+const WAIT_IN_PLACE: Duration = Duration::from_micros(100);
+
+/// Take a lock whose holder may keep it for long, as in [`run_blocking`]. A
+/// wait shorter than a hand-over takes stays on the worker: handing over at
+/// each wait for a lock many tasks share costs more than the tasks do.
+///
+/// `try_lock_for` gives up after the time it is given, `lock` does not.
+#[cfg(tokio_backend)]
+pub(crate) fn run_blocking_lock<G>(
+    try_lock_for: impl FnOnce(Duration) -> Option<G>,
+    lock: impl FnOnce() -> G,
+) -> G {
+    if !on_multi_thread_worker() {
+        return lock();
+    }
+    try_lock_for(WAIT_IN_PLACE).unwrap_or_else(|| tokio::task::block_in_place(lock))
+}
+
+/// Whether the calling thread is a worker with a queue that siblings can take
+/// from. The flavor alone does not tell it from the `block_on` thread, where
+/// `block_in_place` panics inside a `LocalSet`.
+fn on_multi_thread_worker() -> bool {
+    RuntimeHandle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() != RuntimeFlavor::CurrentThread)
+        && tokio::runtime::worker_index().is_some()
 }
 
 /// Whether the calling thread is one no executor runs on: neither a runtime's
@@ -608,7 +632,7 @@ static BACKGROUND: std::sync::OnceLock<crate::runtime::background::BackgroundExe
     std::sync::OnceLock::new();
 
 /// The process-global background executor, initialised on first use.
-fn background() -> &'static crate::runtime::background::BackgroundExecutor {
+pub(super) fn background() -> &'static crate::runtime::background::BackgroundExecutor {
     BACKGROUND.get_or_init(crate::runtime::background::BackgroundExecutor::new)
 }
 
@@ -5499,6 +5523,38 @@ mod tests {
             ParkToken::here().is_none(),
             "refused under an entered handle"
         );
+    }
+
+    /// A lock still held after the wait in place is waited for on every kind
+    /// of thread, and one that came free by then hands no worker over.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_long_wait_for_a_lock_is_allowed_on_any_thread() {
+        use tokio::task::{LocalSet, block_in_place, spawn_local};
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let current = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let wait = || run_blocking_lock(|_| None, || "taken");
+        let local = || async move { spawn_local(async move { wait() }).await.unwrap() };
+
+        assert_eq!(wait(), "taken");
+        assert_eq!(multi.block_on(async { wait() }), "taken");
+        let task = multi.spawn(async move { wait() });
+        assert_eq!(multi.block_on(task).unwrap(), "taken");
+        let nested = multi.spawn(async move { block_in_place(wait) });
+        assert_eq!(multi.block_on(nested).unwrap(), "taken");
+        let pooled = multi.spawn_blocking(wait);
+        assert_eq!(multi.block_on(pooled).unwrap(), "taken");
+        assert_eq!(LocalSet::new().block_on(&multi, local()), "taken");
+        assert_eq!(current.block_on(async { wait() }), "taken");
+        assert_eq!(LocalSet::new().block_on(&current, local()), "taken");
+
+        let short = multi.spawn(async { run_blocking_lock(Some, || unreachable!()) });
+        assert_eq!(multi.block_on(short).unwrap(), WAIT_IN_PLACE);
     }
 
     /// Accepted on a plain thread, where `block_on` parks until another

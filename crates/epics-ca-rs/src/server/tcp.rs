@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
+
+use futures_util::StreamExt;
 // These `tokio::io` traits/wrappers are used only by the async accept/read
 // front-end (`handle_client`, `run_circuit_writer`); the shared read helper takes
 // a `tokio::io::AsyncReadExt` bound by full path. Gated to `tokio_backend`,
@@ -351,8 +353,6 @@ use crate::server::outbox::OutboxDrain;
 use crate::server::pause;
 use crate::server::udp::{Asked, LookUp, Over, WaitingSearches};
 use epics_base_rs::error::CaResult;
-#[cfg(tokio_backend)]
-use epics_base_rs::server::database::channel_io::get_read_snapshot;
 use epics_base_rs::server::database::channel_io::{
     CreateRefusal, get_full_snapshot, read_ack_state, try_get_read_snapshot_local,
 };
@@ -362,6 +362,7 @@ use epics_base_rs::server::database::channel_io::{
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::HandOverMutex;
 use epics_base_rs::runtime::time::deadline_after;
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig};
 use epics_base_rs::server::database::filters::ChannelCreateError;
@@ -1233,6 +1234,16 @@ impl ChannelEntry {
         RefusalChannel::new(&self.cid, &self.target)
     }
 
+    fn read_channel(&self) -> ReadChannel<'_> {
+        ReadChannel {
+            cid: &self.cid,
+            target: &self.target,
+            filter_suffix: self.filter_suffix.as_deref(),
+            long_string_mode: self.long_string_mode,
+            field_element_count: self.field_element_count,
+        }
+    }
+
     /// parse a FRESH channel-filter chain from this channel's
     /// stored `.{...}` suffix. A fresh chain per call is REQUIRED:
     /// stateful filters (`dbnd` last-value, `dec` counter, `sync` state)
@@ -1254,7 +1265,28 @@ impl ChannelEntry {
     /// monitor updates — so the chain is applied uniformly instead of
     /// only on the record-field `EVENT_ADD` path (the prior gap).
     fn filter_chain(&self) -> epics_base_rs::server::database::filters::FilterChain {
-        epics_base_rs::server::database::channel_io::filter_chain_of(self.filter_suffix.as_deref())
+        self.read_channel().filter_chain()
+    }
+}
+
+/// What the reply to a read takes from its channel.
+#[derive(Clone, Copy)]
+struct ReadChannel<'a> {
+    cid: &'a u32,
+    target: &'a ChannelTarget,
+    filter_suffix: Option<&'a str>,
+    long_string_mode: LongStringMode,
+    field_element_count: u32,
+}
+
+impl<'a> ReadChannel<'a> {
+    fn refusal_channel(self) -> RefusalChannel<'a> {
+        RefusalChannel::new(self.cid, self.target)
+    }
+
+    /// See [`ChannelEntry::filter_chain`].
+    fn filter_chain(self) -> epics_base_rs::server::database::filters::FilterChain {
+        epics_base_rs::server::database::channel_io::filter_chain_of(self.filter_suffix)
             .open(self.field_element_count as usize)
     }
 }
@@ -1338,6 +1370,7 @@ pub(crate) struct ClientState {
     /// This circuit's GETs that could not answer at once. See
     /// [`ParkedReads`].
     parked_reads: ParkedReads,
+    own_writes: Arc<OwnWrites>,
     /// This circuit's event task — C `event_task`, the one consumer of
     /// `event_user`. `None` until the first EVENT_ADD. See
     /// [`run_circuit_monitors`].
@@ -1694,6 +1727,7 @@ impl ClientState {
             tls_channel_binding: None,
             searches: CircuitSearches::new(Arc::default()),
             parked_reads: ParkedReads::default(),
+            own_writes: Arc::default(),
             circuit_monitors: None,
             stats,
         }
@@ -2253,30 +2287,14 @@ pub(crate) async fn serve_tcp(
     // accumulated one zombie forwarder per restart cycle, each
     // holding a stale `acf_reload_tx_t` clone.
     {
+        use broadcast::error::RecvError;
         let mut asg_rx = epics_base_rs::server::access_security::subscribe_asg_changes();
         let acf_reload_tx_t = acf_reload_tx.clone();
         accept_tasks.spawn(async move {
-            loop {
-                match asg_rx.recv().await {
-                    Ok(()) => {
-                        let _ = acf_reload_tx_t.send(());
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Coalesce lagged events into one re-eval; the
-                        // downstream `oldaccess != access` filter
-                        // makes a single re-eval sufficient.
-                        tracing::debug!(
-                            target: "epics_ca_rs::server::tcp",
-                            lagged = n,
-                            "ASG-change notifier lagged — issuing one coalesced re-eval"
-                        );
-                        let _ = acf_reload_tx_t.send(());
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        std::future::pending().await
-                    }
-                }
+            while !matches!(asg_rx.recv().await, Err(RecvError::Closed)) {
+                let _ = acf_reload_tx_t.send(());
             }
+            std::future::pending().await
         });
     }
 
@@ -2670,6 +2688,51 @@ pub(crate) fn is_peer_disconnect(kind: std::io::ErrorKind) -> bool {
     )
 }
 
+/// How a circuit ends on an error of its socket.
+pub(crate) fn socket_end(error: std::io::Error) -> CaResult<()> {
+    match is_peer_disconnect(error.kind()) {
+        true => Ok(()),
+        false => Err(error.into()),
+    }
+}
+
+/// What a client loop still takes from its client: a lost connection ends
+/// sending, not serving. Every whole request that came is served, as C
+/// `camessage` finishes the buffer it received whatever `cas_send_bs_msg` met.
+pub(crate) enum CircuitInput {
+    Open,
+    /// A send found the client gone. What it sent before is read to the end of
+    /// the socket, which C `camsgtask` does before it sends.
+    Rest,
+    Ended(CaResult<()>),
+}
+
+impl CircuitInput {
+    /// A send failed. A peer that is not gone could go on sending for ever.
+    pub(crate) fn note_lost(&mut self, end: CaResult<()>) {
+        if let Self::Open = self {
+            *self = match end {
+                Ok(()) => Self::Rest,
+                end => Self::Ended(end),
+            };
+        }
+    }
+
+    /// How the circuit ends, once nothing is left to read and serve. pcas
+    /// deletes a request that its PV postponed with the client.
+    pub(crate) fn over(&mut self, held: Option<&Blocked>) -> Option<CaResult<()>> {
+        match (&*self, held) {
+            (Self::Open, _) | (Self::Rest, None) => return None,
+            (_, Some(Blocked::PutNotify(..) | Blocked::Flush(..))) => return None,
+            _ => {}
+        }
+        match std::mem::replace(self, Self::Open) {
+            Self::Ended(end) => Some(end),
+            _ => Some(Ok(())),
+        }
+    }
+}
+
 /// The circuit's socket writer: the single drain owner that replaces every
 /// former out-of-band `writer.lock().await` write. Once a send is due — a
 /// flush was asked for, or a send's worth is staged — it takes everything the
@@ -2690,9 +2753,9 @@ async fn run_circuit_writer<W: AsyncWrite + Unpin>(
     mut sock: W,
     mut drain: OutboxDrain,
 ) -> std::io::Result<()> {
-    while let Some(batch) = drain.next().await {
+    while let Some(mut batch) = drain.next().await {
         for piece in batch.pieces() {
-            sock.write_all(piece).await?;
+            sock.write_all(&piece).await?;
         }
         sock.flush().await?;
         batch.written();
@@ -2831,6 +2894,15 @@ impl CircuitWriter {
         outbox.make_room(self.flushed(outbox)).await
     }
 
+    /// Start the time the writer has left: once its peer sends nothing more,
+    /// one that reads nothing either must not hold up the requests that are
+    /// still served.
+    fn limit(&mut self) {
+        if let CircuitWriter::Running(writer) = self {
+            writer.open = None;
+        }
+    }
+
     /// The error the writer stopped on; pending while it runs.
     async fn failed(&mut self) -> std::io::Error {
         let error = match self {
@@ -2862,8 +2934,7 @@ impl CircuitWriter {
 }
 
 /// `error` again, for a caller after the first: `io::Error` is not `Clone`.
-#[cfg(tokio_backend)]
-fn copy_error(error: &std::io::Error) -> std::io::Error {
+pub(crate) fn copy_error(error: &std::io::Error) -> std::io::Error {
     match error.raw_os_error() {
         Some(code) => std::io::Error::from_raw_os_error(code),
         None => std::io::Error::new(error.kind(), error.to_string()),
@@ -2884,7 +2955,9 @@ impl PostponedRequest {
     /// The held request's signal; never, with none held.
     async fn signalled(held: &mut Option<Self>) {
         match held {
-            Some(held) => held.blocked.signalled().await,
+            // The client loop builds this future at every turn, so it stays
+            // small while nothing is held.
+            Some(held) => Box::pin(held.blocked.signalled()).await,
             None => std::future::pending().await,
         }
     }
@@ -2904,7 +2977,7 @@ async fn handle_client<S>(
     stream: S,
     peer: SocketAddr,
     db: Arc<PvDatabase>,
-    mut acf_reload_rx: broadcast::Receiver<()>,
+    acf_reload_rx: broadcast::Receiver<()>,
     tcp_port: u16,
     caps: ServerCaps,
     initial_hostname: Option<String>,
@@ -3029,17 +3102,24 @@ where
     // `break 'client_loop <CaResult>` so control always reaches the
     // teardown, and the captured result, which names the exit for the audit
     // log, is returned only afterwards.
-    // Wake-up for database removals. Subscribed here rather than plumbed in
-    // from the accept loop because this task already owns the `Arc<PvDatabase>`
-    // the sender lives in, so the receiver cannot outlive its sender and the
-    // `Closed` arm below is unreachable while the circuit is up.
-    let mut pv_destroyed_rx = db.pv_destroyed_events();
+    let mut changes = table_changes(db.pv_destroyed_events(), acf_reload_rx);
+    // Set by a walk of the channel table: the next waits until a request was
+    // read or none was there, so changes that come faster than a walk cannot
+    // hold the client off.
+    let mut requests_turn = false;
     // The request a PV postponed, held with everything behind it until the PV
     // signals (pcas `ioBlockedList`). Monitors, replies and the other arms
     // keep running meanwhile, as pcas keeps sending to a blocked client.
     let mut postponed: Option<PostponedRequest> = None;
+    let mut input = CircuitInput::Open;
     let loop_result: CaResult<CircuitEnd> = 'client_loop: {
         loop {
+            if !matches!(input, CircuitInput::Open) {
+                if let Some(end) = input.over(postponed.as_ref().map(|held| &held.blocked)) {
+                    break 'client_loop end.map(|()| CircuitEnd::PeerClosed);
+                }
+                writer.limit();
+            }
             // A postponed client's bytes wait in the buffer, which takes only
             // what it has room for: pcas stops reading once its in-buffer is
             // full (`casStreamOS::recvCB`), so sending on cannot overflow it.
@@ -3049,100 +3129,45 @@ where
             };
             // Bound read with inactivity timeout so a fully-silent half-open
             // connection eventually gets cleaned up even if OS keepalive failed.
-            // Race the read against ACF reload notifications so a `reload_acf*()`
-            // call promptly re-pushes CA_PROTO_ACCESS_RIGHTS for every open
-            // channel — RSRV's `sendAllUpdateAS` analog.
+            // A client whose put waits for the one before it is not idle, and
+            // that wait has a limit of its own.
+            let cap = match &postponed {
+                Some(held) if matches!(held.blocked, Blocked::PutNotify(..)) => None,
+                _ => inactivity,
+            };
             let read = tokio::select! {
                 biased;
-                reload = acf_reload_rx.recv() => {
-                    match reload {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // Lagged is fine — even one missed notification still
-                            // means "rules changed", so we always recompute. A
-                            // re-push failure must still pass through teardown.
-                            if let Err(e) = reeval_access_rights(&mut state, &outbox) {
-                                break 'client_loop Err(e);
-                            }
-                            // reeval pushed the ACCESS_RIGHTS / denial frames into
-                            // the outbox; drain them to the socket now so the
-                            // re-evaluation reaches the client promptly (RSRV
-                            // flushes these immediately).
-                            if let Err(e) = writer.flushed(&outbox).await {
-                                if is_peer_disconnect(e.kind()) {
-                                    break 'client_loop Ok(CircuitEnd::PeerClosed);
-                                }
-                                break 'client_loop Err(e.into());
-                            }
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            // Sender dropped — the server is going away.
-                            break 'client_loop Ok(CircuitEnd::ServerGone);
-                        }
+                // Raced against the socket read: an idle client learns of a
+                // withdrawn right (RSRV's `sendAllUpdateAS`), or that its PV
+                // left the database (CAS `casPV` destruction, which ca-gateway
+                // drives with `delete vc` on upstream death,
+                // `gatePv.cc:600-601`), without first sending a frame.
+                wake = changes.next(), if !requests_turn => {
+                    let Some(TableWake { destroyed, access }) = wake else {
+                        // Sender dropped — the server is going away.
+                        break 'client_loop Ok(CircuitEnd::ServerGone);
+                    };
+                    requests_turn = true;
+                    if destroyed {
+                        sweep_destroyed_channels(
+                            &mut state,
+                            peer,
+                            conn_events.as_ref(),
+                            &outbox,
+                            &conn_reactor,
+                        );
                     }
-                }
-                // A PV or record left the database. Retire every channel on
-                // this circuit that served it — CAS `casPV` destruction, which
-                // ca-gateway drives with `delete vc` on upstream death
-                // (`gatePv.cc:600-601`). Raced against the socket read for the
-                // same reason the ACF arm is: an idle `camonitor` must learn of
-                // the disconnect without first sending us a frame.
-                destroyed = pv_destroyed_rx.recv() => {
-                    match destroyed {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            // Lagged is harmless: one missed wake still means
-                            // "re-check what you serve", and the sweep tests
-                            // every channel, not a name the message carried.
-                            if sweep_destroyed_channels(
-                                &mut state,
-                                peer,
-                                conn_events.as_ref(),
-                                &outbox,
-                                &conn_reactor,
-                            ) > 0
-                            {
-                                if let Err(e) = writer.flushed(&outbox).await {
-                                    if is_peer_disconnect(e.kind()) {
-                                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                                    }
-                                    break 'client_loop Err(e.into());
-                                }
-                            }
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            // Unreachable while this task holds `db`; treat it
-                            // the way the ACF arm treats a dropped sender.
-                            break 'client_loop Ok(CircuitEnd::ServerGone);
-                        }
+                    if access {
+                        reeval_access_rights(&mut state, &outbox);
                     }
-                }
-                // A parked GET's fetch settled. Ahead of the socket read, so a
-                // client that keeps sending cannot hold its own replies back.
-                settled = state.parked_reads.next_settled() => {
-                    let sid = settled.sid;
-                    for (read, result) in state.parked_reads.settle(settled) {
-                        match writer.make_room(&outbox).await {
-                            Ok(()) => {}
-                            Err(e) if is_peer_disconnect(e.kind()) => {
-                                break 'client_loop Ok(CircuitEnd::PeerClosed);
-                            }
-                            Err(e) => break 'client_loop Err(e.into()),
-                        }
-                        if let Err(e) = answer_parked_read(&state, &outbox, sid, &read, result) {
-                            let _ = writer.flushed(&outbox).await;
-                            print_forcing_disconnect(peer);
-                            break 'client_loop Err(e);
-                        }
-                    }
-                    match writer.flushed(&outbox).await {
-                        Ok(()) => {}
-                        Err(e) if is_peer_disconnect(e.kind()) => {
-                            break 'client_loop Ok(CircuitEnd::PeerClosed);
-                        }
-                        Err(e) => break 'client_loop Err(e.into()),
-                    }
+                    note_sent(&mut input, writer.flushed(&outbox).await);
                     continue;
+                }
+                // The reply to a parked GET ends the circuit.
+                e = state.parked_reads.failed() => {
+                    let _ = writer.flushed(&outbox).await;
+                    print_forcing_disconnect(peer);
+                    break 'client_loop Err(e);
                 }
                 // The postponing PV ended an IO: serve the held request again
                 // (`casStreamIOWakeup::expire` → `processMsg`). A destroy's
@@ -3159,13 +3184,13 @@ where
                     );
                     None
                 }
-                read = read_with_optional_timeout(&mut reader, &mut buf[..room], inactivity, &activity), if room > 0 => {
+                read = read_with_optional_timeout(&mut reader, &mut buf[..room], cap, &activity), if room > 0 && !matches!(input, CircuitInput::Ended(_)) => {
                     match read {
                         Ok(Ok(n)) => Some(n),
-                        Ok(Err(e)) if is_peer_disconnect(e.kind()) => {
-                            break 'client_loop Ok(CircuitEnd::PeerClosed);
+                        Ok(Err(e)) => {
+                            input = CircuitInput::Ended(socket_end(e));
+                            continue;
                         }
-                        Ok(Err(e)) => break 'client_loop Err(e.into()),
                         Err(idle) => {
                             // Inactivity timeout — close the connection.
                             tracing::warn!(
@@ -3181,16 +3206,21 @@ where
                 // The writer stopped on a socket error while this loop was idle
                 // on the read, writing what a spawned monitor / put-notify task
                 // flushed.
-                e = writer.failed() => {
-                    if is_peer_disconnect(e.kind()) {
-                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                    }
-                    break 'client_loop Err(e.into());
+                e = writer.failed(), if matches!(input, CircuitInput::Open) => {
+                    input.note_lost(socket_end(e));
+                    continue;
+                }
+                // Pending until the runtime has looked at the sockets once.
+                () = tokio::task::yield_now(), if requests_turn => {
+                    requests_turn = false;
+                    continue;
                 }
             };
             if let Some(n) = read {
+                requests_turn = false;
                 if n == 0 {
-                    break 'client_loop Ok(CircuitEnd::PeerClosed);
+                    input = CircuitInput::Ended(Ok(()));
+                    continue;
                 }
 
                 // Chaos: optional stall + simulated read drop. Compiles to a
@@ -3244,13 +3274,8 @@ where
                     // Moved aside, or every message is stored in the task for
                     // the few that wait.
                     let waiting = next;
-                    match writer.make_room(&outbox).await {
-                        Ok(()) => next = waiting,
-                        Err(e) if is_peer_disconnect(e.kind()) => {
-                            break 'client_loop Ok(CircuitEnd::PeerClosed);
-                        }
-                        Err(e) => break 'client_loop Err(e.into()),
-                    }
+                    note_sent(&mut input, writer.make_room(&outbox).await);
+                    next = waiting;
                 }
                 let (hdr, payload) = match next {
                     Gate::NeedMore => break,
@@ -3367,19 +3392,15 @@ where
                 // CA-over-TLS counts post-decrypt plaintext since the rustls
                 // layer wraps the writer externally — matches what the
                 // comment on ServerStats::bytes_out already documents.
-                match writer.flushed(&outbox).await {
-                    Ok(()) => {}
-                    Err(e) if is_peer_disconnect(e.kind()) => {
-                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                    }
-                    Err(e) => break 'client_loop Err(e.into()),
-                }
+                note_sent(&mut input, writer.flushed(&outbox).await);
             }
             if paused {
                 break 'client_loop Ok(CircuitEnd::Paused);
             }
         }
     };
+    // Its gets end with the circuit, not with the time the writer has left.
+    drop(std::mem::take(&mut state.parked_reads));
     writer.stop().await;
 
     // Cleanup: cancel all subscriptions. PR #592 dbServerStats —
@@ -3424,6 +3445,14 @@ where
     };
     state.audit("disconnect", "", "", result);
     loop_result.map(drop)
+}
+
+#[cfg(tokio_backend)]
+#[inline]
+fn note_sent(input: &mut CircuitInput, sent: std::io::Result<()>) {
+    if let Err(e) = sent {
+        input.note_lost(socket_end(e));
+    }
 }
 
 /// Why a circuit ended, when not on an error.
@@ -3510,8 +3539,6 @@ fn destroy_channel(
 /// a channel it keeps alive, so the client's monitor STOPS and `camonitor`
 /// reports the disconnect instead of latching the last value at NO_ALARM.
 ///
-/// Returns the number of channels retired.
-///
 /// `tokio_backend`-only, so the docs that mention it — `server_disconn_frame`'s
 /// below — name it in a code span: those items are compiled on every target and
 /// an intra-doc link to this one resolves in no embedded configuration.
@@ -3522,16 +3549,14 @@ fn sweep_destroyed_channels(
     conn_events: Option<&broadcast::Sender<ServerConnectionEvent>>,
     writer: &Outbox,
     reactor: &epics_base_rs::runtime::task::Reactor,
-) -> usize {
+) {
     let retired = retire_destroyed_channels(state, peer, conn_events);
     if !retired.is_empty() {
         state.start_circuit_monitors(writer, reactor);
     }
-    let count = retired.len();
     for channel in retired {
         channel.post(&state.event_user);
     }
-    count
 }
 
 /// A channel the database destroyed, as its driver retires it: its client
@@ -3837,25 +3862,30 @@ pub(crate) fn on_read(
     // (`S_casApp_asyncCompletion`) — completes later through
     // `casAsyncReadIOI`, and the circuit serves its next request
     // meanwhile. A channel with a read still parked parks this one
-    // too, so one channel's replies leave in request order.
-    if !state.parked_reads.holds(sid) {
-        if let Some(snapshot) = try_get_read_snapshot_local(db, &entry.target) {
-            answer_read(
-                writer,
-                &read,
-                entry,
-                Ok(snapshot),
-                state.client_minor_version(),
-            )?;
-            return Ok(ReadStep::Done);
+    // too, so one channel's replies leave in request order. So does a read
+    // behind a write of this client's that the stored value may not show yet.
+    let refresh = cfg!(tokio_backend) && state.own_writes.awaited(&entry.target);
+    if !refresh && !state.parked_reads.holds(sid) {
+        let minor = state.client_minor_version();
+        if let Some(answered) = read_and_answer(writer, db, &read, entry.read_channel(), minor) {
+            return answered.map(|()| ReadStep::Done);
         }
     }
     #[cfg(tokio_backend)]
     {
-        Ok(ReadStep::Park(ParkedFetch {
+        Ok(ReadStep::Park(Arc::new(ParkedRead {
             read,
+            refresh,
+            cid: entry.cid,
             target: entry.target.clone(),
-        }))
+            rights: entry.rights.clone(),
+            filter_suffix: entry.filter_suffix.clone(),
+            long_string_mode: entry.long_string_mode,
+            field_element_count: entry.field_element_count,
+            minor: state.minor.clone(),
+            db: db.clone(),
+            outbox: writer.clone(),
+        })))
     }
     #[cfg(not(tokio_backend))]
     {
@@ -3992,7 +4022,7 @@ pub(crate) async fn dispatch_message(
             let claimed = payload[..end].to_vec();
             if state.update_identity(|id| id.hostname.claim(claimed.clone())) {
                 // Re-evaluate access rights for all existing channels.
-                reeval_access_rights(state, writer)?;
+                reeval_access_rights(state, writer);
             } else {
                 let claimed = String::from_utf8_lossy(&claimed);
                 tracing::debug!(
@@ -4056,7 +4086,7 @@ pub(crate) async fn dispatch_message(
             };
             state.update_identity(|id| id.user = user);
             // Re-evaluate access rights for all existing channels
-            reeval_access_rights(state, writer)?;
+            reeval_access_rights(state, writer);
         }
 
         CA_PROTO_CREATE_CHAN => {
@@ -4311,17 +4341,11 @@ pub(crate) async fn dispatch_message(
         CA_PROTO_READ | CA_PROTO_READ_NOTIFY => match on_read(hdr, state, db, writer)? {
             ReadStep::Done => {}
             #[cfg(tokio_backend)]
-            ReadStep::Park(ParkedFetch { read, target }) => {
+            ReadStep::Park(read) => {
                 let Some(reactor) = delivery.spawn_on() else {
                     return Err(read_has_no_completion_owner());
                 };
-                let db = Arc::clone(db);
-                let dbr_type = read.hdr.data_type;
-                state
-                    .parked_reads
-                    .park(reactor, read.hdr.cid, read, async move {
-                        get_read_snapshot(&db, &target, dbr_type).await
-                    });
+                state.parked_reads.park(reactor, hdr.cid, read).await;
             }
         },
 
@@ -5411,6 +5435,13 @@ async fn write_admitted(
             let result =
                 crate::server::current_client::attached(id.username(), id.hostname.as_bytes(), put)
                     .await;
+            let taken_by = match (&result, &entry.target) {
+                (
+                    Ok(PutStarted::Started(_) | PutStarted::Posted(_)),
+                    ChannelTarget::SimplePv(pv),
+                ) => Some(pv),
+                _ => None,
+            };
             let (tail, result) = match result {
                 Ok(PutStarted::Started(completion)) => (WriteTail::chain(completion), Ok(())),
                 Ok(PutStarted::Posted(end)) => (WriteTail::posted(end), Ok(())),
@@ -5424,6 +5455,11 @@ async fn write_admitted(
                 }
                 Err(refused) => (WriteTail::chain(refused.completion), Err(refused.error)),
             };
+            // Behind the look at its end, so that it stands for an end that
+            // is answered below too.
+            if let Some(pv) = taken_by {
+                state.own_writes.mark(pv);
+            }
             let failed = result.is_err()
                 || matches!(
                     tail,
@@ -5551,12 +5587,18 @@ async fn write_admitted(
     if let Some(r) = reply.write_notify() {
         register_put_notify(entry, r, completion.clone(), settled);
     }
+    let called_back_by = match &entry.target {
+        ChannelTarget::SimplePv(pv) if is_notify => Arc::downgrade(pv),
+        _ => std::sync::Weak::new(),
+    };
     Ok(WriteHeadOutcome::AsyncPending(PendingWriteNotify {
         rx,
         reply,
         completion,
         sid,
         left_writes: state.left_writes.clone(),
+        own_writes: state.own_writes.clone(),
+        called_back_by,
     }))
 }
 
@@ -5779,6 +5821,9 @@ pub(crate) struct PendingWriteNotify {
     completion: Arc<PutNotifyCompletion>,
     pub sid: u32,
     left_writes: Arc<LeftWrites>,
+    own_writes: Arc<OwnWrites>,
+    /// The simple PV whose write IO a put callback awaits.
+    called_back_by: std::sync::Weak<epics_base_rs::server::pv::ProcessVariable>,
 }
 
 /// Register a put-callback as `entry`'s in-flight one, HERE in the head both
@@ -6019,6 +6064,9 @@ impl PendingWriteNotify {
             }
             PutEnd::Chain(_) | PutEnd::ChainEnded(_) => log.end(self.reply.status(ended)),
         }
+        if let Some(pv) = self.called_back_by.upgrade() {
+            self.own_writes.mark(&pv);
+        }
         let frame = self.reply.frame(ended, client_minor);
         let staged = frame.is_some();
         if let Some(frame) = frame {
@@ -6044,15 +6092,18 @@ impl PendingWriteNotify {
 /// once it ends ([`OwedAnswer`]). Whichever takes it from the cell does its
 /// part, so it is answered or freed, once.
 #[derive(Clone)]
-pub(crate) struct DeferredWrite(Arc<std::sync::Mutex<Option<PendingWriteNotify>>>);
+pub(crate) struct DeferredWrite(Arc<WriteCell>);
+
+type WriteCell = HandOverMutex<parking_lot::Mutex<Option<PendingWriteNotify>>>;
 
 impl DeferredWrite {
     fn new(pending: PendingWriteNotify) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(pending))))
+        let cell = parking_lot::Mutex::new(Some(pending));
+        Self(Arc::new(HandOverMutex::new(cell)))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PendingWriteNotify>> {
-        self.0.lock().expect("deferred write poisoned")
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Option<PendingWriteNotify>> {
+        self.0.lock()
     }
 
     /// Answer the write as it stands, unless its channel freed it first.
@@ -6182,7 +6233,7 @@ fn stage_reply(
 struct WriteWatch {
     events: std::sync::Weak<epics_base_rs::server::event_queue::EventUser>,
     outbox: Outbox,
-    write: std::sync::Weak<std::sync::Mutex<Option<PendingWriteNotify>>>,
+    write: std::sync::Weak<WriteCell>,
     route: CompletionRoute,
     joined: AtomicBool,
 }
@@ -6452,7 +6503,7 @@ pub(crate) fn register_subscription(
     // this client's negotiated version and echoes this header if unbuildable.
     // Its gate is revoked when its channel drops it (C `db_cancel_event`).
     let monitor = Arc::new(CircuitMonitor {
-        gate: crate::server::outbox::MonitorGate::open(),
+        gate: crate::server::outbox::MonitorGate::open(read_advertised(state, sid)),
         rights: entry.rights.clone(),
         ended: AtomicBool::new(false),
         data_type: requested_type,
@@ -6605,7 +6656,7 @@ pub(crate) enum EventTaskControl {
     /// frames are staged. A request a destruction postponed runs again only
     /// after this, so its reply follows the `CA_PROTO_SERVER_DISCONN`: pcas
     /// drains the `channelDestroyEvent`s queued with the canceled IO before
-    /// the IO's wakeup fires. Dropped unanswered if the peer is gone.
+    /// the IO's wakeup fires.
     Sweep(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -6615,63 +6666,82 @@ enum EventStep {
     /// `eventsRemaining`. Not boxed: a step lives on this task's stack for
     /// one turn, and a box is one allocation per delivered event.
     Delivered(bool),
-    /// The database destroyed something since the last sweep.
-    Destroyed,
-    /// Access security changed since the last re-evaluation.
-    AccessChanged,
+    /// The channel table is due a walk.
+    Walk(TableWake),
     /// A control message (`None` = the dispatch thread dropped the sender).
     Control(Option<EventTaskControl>),
     /// A reply posted to the circuit is due, left in the slot.
     Reply,
 }
 
-/// Await the next entry on the circuit's queue and the control channel, in
-/// one `select`. C's `event_task` blocks on one semaphore per `event_user`;
-/// here the control channel also lets the dispatch thread ask for a sweep and
-/// signal shutdown. Every arm is cancel-safe, so
-/// the losing futures are simply dropped and rebuilt next cycle.
+/// Resolves with the event thread's next step, in this order: a sweep the
+/// dispatch thread waits for, a walk of the channel table, the circuit's oldest
+/// entry or reply, the end of the circuit. A walk waits for the `turn` of what
+/// was queued at the end of the walk before it. So however fast rights change,
+/// each walk is followed by one pass over the queues, as C's `event_task` runs
+/// its extra labor (`sendAllUpdateAS`) once ahead of each pass of `event_read`
+/// (`dbEvent.c:1051`, `:1059`), and a backlog of updates does not hold a rights
+/// notice back. Cancel-safe.
 async fn next_event_step(
     events: &epics_base_rs::server::event_queue::EventUser,
     table: &mut impl ChannelTable,
+    turn: &mut Option<epics_base_rs::server::event_queue::QueueTurn>,
     control: &mut answered::Receiver<EventTaskControl>,
     slot: &mut Option<epics_base_rs::server::event_queue::CircuitEvent>,
 ) -> EventStep {
     use epics_base_rs::server::event_queue::CircuitEvent;
-    use futures_util::future::{Either, select};
+    use std::task::Poll;
 
     // C `event_read`: the circuit's oldest entry, whichever monitor it is for,
     // framed from its slot's context. An ended monitor needs nothing here: its
     // channel owns its reader, and drops it when it cancels or retires it.
-    let readers = std::future::poll_fn(|cx| {
-        loop {
-            std::task::ready!(events.poll_next_into(cx, slot));
+    let mut oldest = |cx: &mut std::task::Context<'_>| {
+        while events.poll_next_into(cx, slot).is_ready() {
             match slot {
                 Some(CircuitEvent::Event { remaining, .. }) => {
-                    return std::task::Poll::Ready(EventStep::Delivered(*remaining));
+                    return Poll::Ready(EventStep::Delivered(*remaining));
                 }
-                Some(CircuitEvent::Reply { .. }) => {
-                    return std::task::Poll::Ready(EventStep::Reply);
-                }
+                Some(CircuitEvent::Reply { .. }) => return Poll::Ready(EventStep::Reply),
                 Some(CircuitEvent::Ended(_)) => *slot = None,
                 None => unreachable!("a ready poll fills the slot"),
             }
         }
-    });
-    let woke = table.wake();
-    let ctrl = control.recv();
-    tokio::pin!(readers, woke, ctrl);
-
-    // C `event_task` runs its extra labor, which sends an access change's
-    // `CA_PROTO_ACCESS_RIGHTS`, before `event_read` (`dbEvent.c:1051`,
-    // `:1059`): a backlog of updates must not hold the notice back.
-    match select(select(woke, readers), ctrl).await {
-        Either::Left((Either::Left((TableWake::Destroyed, _)), _ctrl)) => EventStep::Destroyed,
-        Either::Left((Either::Left((TableWake::AccessChanged, _)), _ctrl)) => {
-            EventStep::AccessChanged
-        }
-        Either::Left((Either::Right((step, _woke)), _ctrl)) => step,
-        Either::Right((ctrl_msg, _)) => EventStep::Control(ctrl_msg),
+        Poll::Pending
+    };
+    let turn_over = turn.as_ref().is_none_or(|turn| events.turn_over(turn));
+    if turn_over {
+        *turn = None;
     }
+    let mut wake = std::pin::pin!(table.wake());
+    std::future::poll_fn(|cx| {
+        let leaving = match control.poll_recv(cx) {
+            Poll::Ready(Some(message)) => return Poll::Ready(EventStep::Control(Some(message))),
+            Poll::Ready(None) => true,
+            Poll::Pending => false,
+        };
+        // A leaving client is still told what was destroyed before; rights
+        // that keep changing would hold up its end.
+        let mut walk = |cx: &mut std::task::Context<'_>| match wake.as_mut().poll(cx) {
+            Poll::Ready(wake) if wake.destroyed || !leaving => Some(EventStep::Walk(wake)),
+            _ => None,
+        };
+        if turn_over && let Some(step) = walk(cx) {
+            return Poll::Ready(step);
+        }
+        let step = oldest(cx);
+        if step.is_ready() {
+            return step;
+        }
+        // The rest of the turn was of cancelled monitors, or is withheld by now.
+        if !turn_over && let Some(step) = walk(cx) {
+            return Poll::Ready(step);
+        }
+        if leaving {
+            return Poll::Ready(EventStep::Control(None));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 /// [`run_event_task`]'s hold on the circuit's channel table, for the blocking
@@ -6692,58 +6762,84 @@ async fn next_event_step(
 /// event task sends its `CA_PROTO_ACCESS_RIGHTS` (`rsrv_extra_labor`,
 /// `camessage.c:1039-1107`, `:1471-1477`).
 pub(crate) trait ChannelTable {
-    /// Resolves with the next reason to take the table.
+    /// Resolves once there is reason to walk the table. Cancel-safe.
     async fn wake(&mut self) -> TableWake;
     /// With the table held, retire every channel whose target is destroyed
     /// ([`retire_destroyed_channels`]) and hand them to `post` before
     /// letting go.
     async fn retire(&mut self, post: impl FnOnce(Vec<RetiredChannel>));
     /// With the table held, re-evaluate every channel's rights
-    /// ([`reeval_access_rights`]) and stage what moved. `false` reports the
-    /// peer gone.
-    async fn reevaluate_access(&mut self) -> bool;
+    /// ([`reeval_access_rights`]) and stage what moved.
+    async fn reevaluate_access(&mut self);
 }
 
-/// What [`ChannelTable::wake`] resolved to.
-pub(crate) enum TableWake {
-    /// The database has destroyed something since it last did.
-    Destroyed,
-    /// Access security changed since it last did.
-    AccessChanged,
+/// Why a circuit's channel table is walked.
+pub(crate) struct TableWake {
+    /// The database destroyed something since the last walk for this.
+    destroyed: bool,
+    /// Access security changed since the last walk for this.
+    access: bool,
+}
+
+/// The changes that make a circuit walk its channel table, as a state: one
+/// item answers every change told before it, of either kind, and one told
+/// during the walk makes the next. Ends when a teller is gone. Every request
+/// and every update of the circuit asks this stream first, and `SelectAll`
+/// looks into it only once it was woken.
+pub(crate) type TableChanges =
+    futures_util::stream::SelectAll<futures_util::stream::BoxStream<'static, TableWake>>;
+
+/// `destroyed` is
+/// [`PvDatabase::pv_destroyed_events`](epics_base_rs::server::database::PvDatabase::pv_destroyed_events),
+/// `access` is
+/// [`subscribe_asg_changes`](epics_base_rs::server::access_security::subscribe_asg_changes)
+/// or what a server forwards of it.
+pub(crate) fn table_changes(
+    destroyed: broadcast::Receiver<()>,
+    access: broadcast::Receiver<()>,
+) -> TableChanges {
+    fn take_all(changes: &mut broadcast::Receiver<()>) -> bool {
+        let told = !changes.is_empty();
+        if told {
+            *changes = changes.resubscribe();
+        }
+        told
+    }
+    let changes = futures_util::stream::unfold(
+        (destroyed, access),
+        |(mut destroyed, mut access)| async move {
+            let (told, mut wake) = tokio::select! {
+                biased;
+                told = access.recv() => (told, TableWake { destroyed: false, access: true }),
+                told = destroyed.recv() => (told, TableWake { destroyed: true, access: false }),
+            };
+            if let Err(broadcast::error::RecvError::Closed) = told {
+                return None;
+            }
+            wake.destroyed |= take_all(&mut destroyed);
+            wake.access |= take_all(&mut access);
+            Some((wake, (destroyed, access)))
+        },
+    );
+    futures_util::stream::select_all([changes.boxed()])
 }
 
 /// The blocking driver's [`ChannelTable`]: the client lock, and the wake-ups
 /// that send the event thread to it.
 pub(crate) struct ClientTable {
     pub(crate) client: Arc<tokio::sync::Mutex<ClientState>>,
-    /// [`PvDatabase::pv_destroyed_events`](epics_base_rs::server::database::PvDatabase::pv_destroyed_events).
-    pub(crate) destroyed: broadcast::Receiver<()>,
-    /// [`subscribe_asg_changes`](epics_base_rs::server::access_security::subscribe_asg_changes).
-    pub(crate) access: broadcast::Receiver<()>,
+    pub(crate) changes: TableChanges,
     /// The client's outbox, which `reevaluate_access` stages into.
     pub(crate) outbox: Outbox,
     pub(crate) peer: SocketAddr,
 }
 
-/// A missed wake still means "re-check what you serve". Neither sender is
-/// dropped while the event thread runs: the client holds the database, and
-/// the access-change sender is a process static.
-async fn next_wake(rx: &mut broadcast::Receiver<()>) {
-    match rx.recv().await {
-        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-        Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
-    }
-}
-
 impl ChannelTable for ClientTable {
     async fn wake(&mut self) -> TableWake {
-        use futures_util::future::{Either, select};
-        let destroyed = next_wake(&mut self.destroyed);
-        let access = next_wake(&mut self.access);
-        tokio::pin!(destroyed, access);
-        match select(destroyed, access).await {
-            Either::Left(_) => TableWake::Destroyed,
-            Either::Right(_) => TableWake::AccessChanged,
+        match self.changes.next().await {
+            Some(wake) => wake,
+            // The circuit's end is told on the control channel.
+            None => std::future::pending().await,
         }
     }
 
@@ -6752,9 +6848,9 @@ impl ChannelTable for ClientTable {
         post(retire_destroyed_channels(&mut client, self.peer, None));
     }
 
-    async fn reevaluate_access(&mut self) -> bool {
+    async fn reevaluate_access(&mut self) {
         let mut client = self.client.lock().await;
-        reeval_access_rights(&mut client, &self.outbox).is_ok()
+        reeval_access_rights(&mut client, &self.outbox);
     }
 }
 
@@ -6791,7 +6887,10 @@ impl DestroyedCids {
 impl ChannelTable for DestroyedCids {
     async fn wake(&mut self) -> TableWake {
         self.1.notified().await;
-        TableWake::Destroyed
+        TableWake {
+            destroyed: true,
+            access: false,
+        }
     }
     async fn retire(&mut self, post: impl FnOnce(Vec<RetiredChannel>)) {
         let destroyed = std::mem::take(&mut *self.0.lock().unwrap());
@@ -6802,9 +6901,7 @@ impl ChannelTable for DestroyedCids {
                 .collect(),
         );
     }
-    async fn reevaluate_access(&mut self) -> bool {
-        true
-    }
+    async fn reevaluate_access(&mut self) {}
 }
 
 /// Retire every channel the database destroyed on this circuit. With the
@@ -6836,10 +6933,13 @@ async fn retire_destroyed(
 /// under `SEND_LOCK`, which the dispatch thread appends its replies to as
 /// well, so the order of the two writers' frames is the order they were
 /// staged in.
+///
+/// Nothing here reports a lost connection: C `cas_send_bs_msg` returns
+/// nothing, and `event_task` outlives the peer.
 pub(crate) trait EventSink {
     /// C `cas_copy_in_header` + `cas_commit_msg`: append one complete frame,
     /// first sending what is buffered when the frame does not fit.
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()>;
+    fn stage(&mut self, frame: PooledFrame);
     /// C `cas_copy_in_header` … `cas_commit_msg` with the payload converted in
     /// between, as [`FrameSink::frame_with`]. This default builds the frame
     /// apart and stages the copy.
@@ -6848,34 +6948,26 @@ pub(crate) trait EventSink {
         hdr_len: usize,
         len_hint: usize,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
-    ) -> std::io::Result<()> {
+    ) {
         let mut frame = Vec::with_capacity(len_hint);
         FrameBuf::build_at_end(&mut frame, hdr_len, build);
-        if frame.is_empty() {
-            return Ok(());
+        if !frame.is_empty() {
+            self.stage(frame.into());
         }
-        self.stage(frame.into())
     }
     /// C `cas_send_bs_msg`: put everything staged on the wire.
-    fn send(&mut self) -> std::io::Result<()>;
+    fn send(&mut self);
 }
 
 /// [`run_event_task`]'s [`FrameSink`]: a monitor update is built straight into
 /// the client's send buffer and any other frame staged as it is sealed, so
 /// the event thread's frames join the one ordered reply stream the dispatch
 /// thread stages into, in build order.
-struct StageNow<'a, S: EventSink> {
-    sink: std::cell::RefCell<&'a mut S>,
-    /// A stage failed: the peer is gone and later frames are dropped.
-    gone: std::cell::Cell<bool>,
-}
+struct StageNow<'a, S: EventSink>(std::cell::RefCell<&'a mut S>);
 
 impl<'a, S: EventSink> StageNow<'a, S> {
     fn new(sink: &'a mut S) -> Self {
-        Self {
-            sink: std::cell::RefCell::new(sink),
-            gone: std::cell::Cell::new(false),
-        }
+        Self(std::cell::RefCell::new(sink))
     }
 }
 
@@ -6887,31 +6979,23 @@ impl<S: EventSink> FrameSink for StageNow<'_, S> {
         _credit: crate::server::outbox::Credit,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) {
-        if self.gone.get() {
-            return;
-        }
-        let staged = self.sink.borrow_mut().stage_with(hdr_len, len_hint, build);
-        if staged.is_err() {
-            self.gone.set(true);
-        }
+        self.0.borrow_mut().stage_with(hdr_len, len_hint, build);
     }
 
     // The socket, not credit, bounds this thread.
     fn push_with(&self, frame: impl Into<PooledFrame>, _credit: crate::server::outbox::Credit) {
-        if !self.gone.get() && self.sink.borrow_mut().stage(frame.into()).is_err() {
-            self.gone.set(true);
-        }
+        self.0.borrow_mut().stage(frame.into());
     }
 }
 
 /// [`run_event_task`]'s one exit path for staged frames: whatever ends the
-/// task — clean disconnect, a failed stage, the future dropped — what is
-/// staged still goes out, as it did when every frame was written at once.
+/// task — the end of the circuit, the future dropped — what is staged still
+/// goes out, as it did when every frame was written at once.
 struct FlushOnExit<S: EventSink>(S);
 
 impl<S: EventSink> Drop for FlushOnExit<S> {
     fn drop(&mut self) {
-        let _ = self.0.send();
+        self.0.send();
     }
 }
 
@@ -6940,9 +7024,10 @@ impl<S: EventSink> Drop for FlushOnExit<S> {
 /// owes, and an access change's `CA_PROTO_ACCESS_RIGHTS` is staged here.
 ///
 /// Frames are staged into the client's send buffer and sent at the end of a
-/// drained queue, or once nothing more is ready (see [`EventSink`]); on the
-/// first error (peer gone) the thread exits. It returns when the control sender is dropped (clean disconnect) so
-/// the dispatch thread can join it.
+/// drained queue, or once nothing more is ready (see [`EventSink`]). It ends
+/// only when the dispatch thread drops the control sender, so that a request
+/// received before the connection was lost still finds its put-callback
+/// answered here and its channel's retirement made.
 pub(crate) async fn run_event_task(
     events: Arc<epics_base_rs::server::event_queue::EventUser>,
     mut control: answered::Receiver<EventTaskControl>,
@@ -6956,6 +7041,7 @@ pub(crate) async fn run_event_task(
     // The circuit's oldest entry, moved here from its ring slot once and
     // framed in place; emptied before the next poll.
     let mut slot = None;
+    let mut turn = None;
     let _closed = CloseReplies(&events);
     loop {
         // C `read_reply` sends a delivered frame only `if (!eventsRemaining)`
@@ -6963,32 +7049,35 @@ pub(crate) async fn run_event_task(
         // arms stage go out when the task is about to wait, never per frame
         // and never on a timer.
         let step = {
-            let next = next_event_step(&events, &mut table, &mut control, &mut slot);
+            let next = next_event_step(&events, &mut table, &mut turn, &mut control, &mut slot);
             let mut next = std::pin::pin!(next);
-            std::future::poll_fn(|cx| match next.as_mut().poll(cx) {
-                std::task::Poll::Pending => match sink.0.send() {
-                    Ok(()) => std::task::Poll::Pending,
-                    Err(_) => std::task::Poll::Ready(None),
-                },
-                ready => ready.map(Some),
+            std::future::poll_fn(|cx| {
+                let step = next.as_mut().poll(cx);
+                if step.is_pending() {
+                    sink.0.send();
+                }
+                step
             })
             .await
         };
-        let Some(step) = step else { break };
         match step {
-            // Dispatch thread dropped the control sender: clean disconnect.
+            // The dispatch thread dropped the control sender.
             EventStep::Control(None) => break,
             EventStep::Control(Some(EventTaskControl::Sweep(ack))) => {
                 retire_destroyed(&mut table, &mut control, &events).await;
                 let _ = ack.send(());
             }
-            EventStep::Destroyed => {
-                retire_destroyed(&mut table, &mut control, &events).await;
-            }
-            EventStep::AccessChanged => {
-                if !table.reevaluate_access().await {
-                    break;
+            EventStep::Walk(TableWake { destroyed, access }) => {
+                if destroyed {
+                    retire_destroyed(&mut table, &mut control, &events).await;
                 }
+                // C `rsrv_extra_labor` sends what it framed itself
+                // (`cas_send_bs_msg`): the task may not wait for a long time.
+                if access {
+                    table.reevaluate_access().await;
+                    sink.0.send();
+                }
+                turn = Some(events.turn());
             }
             EventStep::Delivered(remaining) => {
                 use epics_base_rs::server::event_queue::CircuitEvent;
@@ -6998,13 +7087,10 @@ pub(crate) async fn run_event_task(
                 let Some(CircuitEvent::Event { context, event, .. }) = &slot else {
                     unreachable!("a delivered step leaves its event in the slot")
                 };
-                let step = match context.downcast_ref::<CircuitMonitor>() {
-                    Some(m) if m.stage.is_identity() => Some(deliver_update(
-                        m,
-                        Cow::Borrowed(event),
-                        &mut sink.0,
-                        minor.get(),
-                    )),
+                let delivered = match context.downcast_ref::<CircuitMonitor>() {
+                    Some(m) if m.stage.is_identity() => {
+                        deliver_update(m, Cow::Borrowed(event), &mut sink.0, minor.get())
+                    }
                     Some(_) => {
                         let Some(CircuitEvent::Event { context, event, .. }) = slot.take() else {
                             unreachable!()
@@ -7012,27 +7098,15 @@ pub(crate) async fn run_event_task(
                         let m = context
                             .downcast_ref::<CircuitMonitor>()
                             .expect("downcast above");
-                        Some(deliver_update(
-                            m,
-                            Cow::Owned(event),
-                            &mut sink.0,
-                            minor.get(),
-                        ))
+                        deliver_update(m, Cow::Owned(event), &mut sink.0, minor.get())
                     }
-                    None => None,
+                    None => false,
                 };
                 slot = None;
-                let Some(step) = step else { continue };
-                match step {
-                    // Cancelled mid-flight: the frame is dropped. C runs no
-                    // callback for it, so it sends nothing either.
-                    None => {}
-                    Some(DeliverStep::Delivered) => {
-                        if !remaining && sink.0.send().is_err() {
-                            break;
-                        }
-                    }
-                    Some(DeliverStep::PeerGone) => break,
+                // Cancelled mid-flight, the frame is dropped: C runs no
+                // callback for it, so it sends nothing either.
+                if delivered && !remaining {
+                    sink.0.send();
                 }
             }
             EventStep::Reply => {
@@ -7045,9 +7119,6 @@ pub(crate) async fn run_event_task(
                 // successor its hold releases stages behind it.
                 let to = StageNow::new(&mut sink.0);
                 stage_reply(frame, hold, &to, minor.get());
-                if to.gone.get() {
-                    break;
-                }
             }
         }
     }
@@ -7118,16 +7189,16 @@ fn set_monitor_active(
 /// disables them; a gain enables them and posts the current value.
 ///
 /// C runs on every change. This runs once for the changes since it last
-/// looked, so a revoke and its grant can both be over by now and the rights
-/// compare equal, with a delivery between the two that told the client "no
-/// read access". A monitor whose gate holds such a denial
-/// ([`MonitorGate::take_denial`]) is therefore posted the value whenever its
-/// channel may be read, changed rights or not.
+/// looked, so a right can be back where it was and compare equal, with a
+/// delivery in between that sent "no read access" for a channel that may be
+/// read now, or a value for one that may not. A monitor whose gate holds such
+/// a word ([`MonitorGate::take_owed`]) is therefore posted one event more,
+/// changed rights or not.
 ///
-/// [`MonitorGate::take_denial`]: crate::server::outbox::MonitorGate::take_denial
-fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()> {
+/// [`MonitorGate::take_owed`]: crate::server::outbox::MonitorGate::take_owed
+fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
     if state.channels.is_empty() {
-        return Ok(());
+        return;
     }
     let chan_info: Vec<(u32, u32, Arc<ChannelRights>)> = state
         .channels
@@ -7169,9 +7240,6 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
     }
 
     for (sid, old_read, new_read) in reads {
-        if !old_read && !new_read {
-            continue;
-        }
         let Some(entry) = state.channels.get(&sid) else {
             continue;
         };
@@ -7181,8 +7249,8 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
         // enabled and then posts the current value. Both posts take the
         // monitor's pre-chain and ring like any update.
         for sub in &entry.subscriptions {
-            let denial = new_read && sub.monitor.gate.take_denial();
-            if old_read == new_read && !denial {
+            let owed = sub.monitor.gate.take_owed(new_read);
+            if old_read == new_read && !owed {
                 continue;
             }
             let id = sub.id();
@@ -7197,12 +7265,11 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
                     )
                 }
             }
-            if !new_read {
+            if old_read && !new_read {
                 set_monitor_active(&entry.target, id, false);
             }
         }
     }
-    Ok(())
 }
 
 /// Which C function frames a WRITE_NOTIFY reply. A count a pre-V49 client
@@ -8275,7 +8342,7 @@ mod delivery_reads_options {
             sub_id: 1,
             data_type,
             data_count: 0,
-            gate: crate::server::outbox::MonitorGate::open(),
+            gate: crate::server::outbox::MonitorGate::open(true),
             stage: super::super::DeliveryStage::plain(),
             req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
             stats: None,
@@ -8432,7 +8499,7 @@ mod delivery_reads_options {
         }
         drop(held);
         delivering.join().expect("the delivery");
-        assert!(drain.take().to_vec().len() > ELEMENTS * 8);
+        assert!(drain.take().sent_bytes().len() > ELEMENTS * 8);
     }
 
     /// The record-field delivery decides read access under the send lock
@@ -8852,14 +8919,7 @@ pub(crate) enum ReadStep {
     /// parked: the driver parks it on [`ParkedReads`] or refuses it. Only
     /// where an async front-end exists, as with `SubscriptionDelivery::AsyncSpawn`.
     #[cfg(tokio_backend)]
-    Park(ParkedFetch),
-}
-
-/// A read [`on_read`] left for its driver, and the channel it fetches from.
-#[cfg(tokio_backend)]
-pub(crate) struct ParkedFetch {
-    read: ReadRequest,
-    target: ChannelTarget,
+    Park(Arc<ParkedRead>),
 }
 
 /// Only gateway PVs (read hook, pending) park, and the gateway is tokio-only
@@ -8875,19 +8935,21 @@ pub(crate) fn read_has_no_completion_owner() -> epics_base_rs::error::CaError {
 type ReadResult =
     Result<Option<epics_base_rs::server::snapshot::Snapshot>, epics_base_rs::error::CaError>;
 
-/// PCAS `casAsyncReadIOI`: this circuit's GETs that could not answer at once,
-/// each answered by the connection loop when its fetch settles.
+/// PCAS `casAsyncReadIOI`: this circuit's GETs that could not answer at once.
 ///
-/// One channel's replies leave in request order, so a fetch that settles
-/// ahead of an earlier one on its channel waits for it. A channel retired with
-/// reads still parked takes them unanswered, as `casChannelI`'s destructor
-/// does with `destroyAllIO`.
+/// Each is answered where its value arrives, by whoever completes the PV's
+/// read: with a [`ReadForward`](epics_base_rs::server::pv::ReadForward) that
+/// is the task that posts the PV's updates, so the reply enters the send
+/// buffer before any update that follows it is posted.
+///
+/// One channel's replies leave in request order, so a read that settles ahead
+/// of an earlier one on its channel waits for it. A channel retired with reads
+/// still parked takes them unanswered, as `casChannelI`'s destructor does with
+/// `destroyAllIO`.
 #[cfg(tokio_backend)]
 pub(crate) struct ParkedReads {
-    /// Per channel, in request order.
-    channels: HashMap<u32, std::collections::VecDeque<ParkedRead>>,
-    settled_tx: tokio::sync::mpsc::UnboundedSender<SettledRead>,
-    settled_rx: tokio::sync::mpsc::UnboundedReceiver<SettledRead>,
+    parked: Arc<Parked>,
+    failed: tokio::sync::mpsc::UnboundedReceiver<epics_base_rs::error::CaError>,
     next_token: u64,
 }
 
@@ -8903,40 +8965,250 @@ impl ParkedReads {
     }
 }
 
+/// The PVs that followed a source when this client last heard of a write of
+/// its own to them, whichever channel it used: its next GET of one asks the
+/// source, until the stored value shows what the client may know. Each is
+/// kept by its address, which the entry keeps from being another's. Unset on
+/// a circuit with no such write.
+#[derive(Default)]
+struct OwnWrites(std::sync::OnceLock<parking_lot::Mutex<HashMap<usize, OwnWrite>>>);
+
+struct OwnWrite {
+    pv: std::sync::Weak<epics_base_rs::server::pv::ProcessVariable>,
+    mark: epics_base_rs::server::pv::WriteMark,
+}
+
+impl OwnWrites {
+    /// The client is about to hear of its write to `pv`: it was taken, or its
+    /// put callback is answered, however it ended.
+    fn mark(&self, pv: &Arc<epics_base_rs::server::pv::ProcessVariable>) {
+        let Some(mark) = pv.mark_write() else {
+            return;
+        };
+        let mut writes = self.0.get_or_init(Default::default).lock();
+        if writes.len() == writes.capacity() {
+            writes.retain(|_, write| write.pv.strong_count() > 0);
+            let kept = writes.len();
+            writes.reserve(kept);
+        }
+        let pv = Arc::downgrade(pv);
+        writes
+            .entry(pv.as_ptr() as usize)
+            .and_modify(|write| write.mark = write.mark.max(mark))
+            .or_insert(OwnWrite { pv, mark });
+    }
+
+    /// Whether a GET of `target` has to ask its source first.
+    fn awaited(&self, target: &ChannelTarget) -> bool {
+        let (Some(writes), ChannelTarget::SimplePv(pv)) = (self.0.get(), target) else {
+            return false;
+        };
+        let key = Arc::as_ptr(pv) as usize;
+        let mut writes = writes.lock();
+        let Some(write) = writes.get(&key) else {
+            return false;
+        };
+        let shown = pv.shows(write.mark);
+        if shown {
+            writes.remove(&key);
+        }
+        !shown
+    }
+}
+
+/// The parked reads as those who complete them see them.
 #[cfg(tokio_backend)]
-struct ParkedRead {
-    token: u64,
+struct Parked {
+    /// Per channel, in request order. Never held while a lock is waited for:
+    /// the connection loop takes it for every read. A read answered leaves
+    /// under the send lock that its reply is appended under, so whoever finds
+    /// its channel empty and takes that lock is behind the reply.
+    channels: parking_lot::Mutex<HashMap<u32, std::collections::VecDeque<ParkedSlot>>>,
+    failed: FailedReads,
+}
+
+/// Takes the error of a reply that ends the circuit.
+#[cfg(tokio_backend)]
+type FailedReads = tokio::sync::mpsc::UnboundedSender<epics_base_rs::error::CaError>;
+
+/// A read [`on_read`] left to be answered later, with all its reply takes from
+/// the channel and the circuit.
+#[cfg(tokio_backend)]
+pub(crate) struct ParkedRead {
     read: ReadRequest,
-    fetch: epics_base_rs::runtime::task::TaskAbortHandle,
-    /// The fetch's result, held while an earlier read of the channel is
-    /// still unanswered.
+    /// The stored value may not show the client's own write yet, so it is
+    /// fetched anew first.
+    refresh: bool,
+    cid: u32,
+    target: ChannelTarget,
+    rights: Arc<ChannelRights>,
+    filter_suffix: Option<String>,
+    long_string_mode: LongStringMode,
+    field_element_count: u32,
+    minor: CircuitMinor,
+    db: Arc<PvDatabase>,
+    outbox: Outbox,
+}
+
+#[cfg(tokio_backend)]
+struct ParkedSlot {
+    token: u64,
+    read: Arc<ParkedRead>,
+    /// Keeps the read asked for; a record's needs none.
+    _asker: Option<epics_base_rs::server::pv::ReadAsker>,
+    /// Sends the read, where that could not be done at once.
+    sender: Option<epics_base_rs::runtime::task::TaskAbortHandle>,
+    /// The result, held while an earlier read of the channel is still
+    /// unanswered.
     settled: Option<ReadResult>,
 }
 
 /// A parked read leaves by being answered, by its channel's retirement or
-/// with the circuit; each drops it, and this stops its fetch on all three.
+/// with the circuit; each drops it, off every lock, and with it all that is
+/// kept for the read elsewhere: its sender stops here, and its
+/// [`ReadAsker`](epics_base_rs::server::pv::ReadAsker) takes it out of the
+/// line it waits in.
 #[cfg(tokio_backend)]
-impl Drop for ParkedRead {
+impl Drop for ParkedSlot {
     fn drop(&mut self) {
-        self.fetch.abort();
+        if let Some(sender) = &self.sender {
+            sender.abort();
+        }
     }
 }
 
 #[cfg(tokio_backend)]
-struct SettledRead {
-    sid: u32,
-    token: u64,
-    result: ReadResult,
+impl ParkedRead {
+    /// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: the reply, from the channel and
+    /// its rights as they stand now. Rights lost since the request refuse it,
+    /// since the notice may have left already.
+    fn answer(
+        self: &Arc<Self>,
+        sink: &crate::server::outbox::SendLocked<'_>,
+        fetched: ReadResult,
+        failed: &FailedReads,
+    ) -> CaResult<()> {
+        // C's `delete vc` drops the read unanswered (gatePv.cc:599), and
+        // the channel retires with SERVER_DISCONN.
+        if self.target.is_destroyed() {
+            return Ok(());
+        }
+        let minor = self.minor.get();
+        let result = self.rights.can_read().then(|| {
+            let fetched = fetched?;
+            Ok(try_get_read_snapshot_local(&self.db, &self.target).unwrap_or(fetched))
+        });
+        if sink.has_room_for(self.reply_len(&result)) {
+            return self.reply(sink, sink.pool(), result, minor);
+        }
+        let (read, failed) = (self.clone(), failed.clone());
+        sink.push_unbuilt(Box::new(move |sink| {
+            if let Err(e) = read.reply(sink, sink.pool(), result, minor) {
+                let _ = failed.send(e);
+            }
+        }));
+        Ok(())
+    }
+
+    /// Without a `result` the read is refused: its access is gone.
+    fn reply(
+        &self,
+        writer: &impl FrameSink,
+        pool: &Arc<crate::server::frame::FramePool>,
+        result: Option<ReadResult>,
+        minor: u16,
+    ) -> CaResult<()> {
+        match result {
+            Some(read) => answer_read(writer, pool, &self.read, self.channel(), read, minor),
+            None => refuse_read(writer, &self.read, self.channel(), ECA_NORDACCESS, minor),
+        }
+    }
+
+    fn channel(&self) -> ReadChannel<'_> {
+        ReadChannel {
+            cid: &self.cid,
+            target: &self.target,
+            filter_suffix: self.filter_suffix.as_deref(),
+            long_string_mode: self.long_string_mode,
+            field_element_count: self.field_element_count,
+        }
+    }
+
+    /// About how many bytes the reply takes: one without a value carries the
+    /// count asked for in zeros ([`status_event_frame`]).
+    fn reply_len(&self, result: &Option<ReadResult>) -> usize {
+        let count = match result {
+            Some(Ok(Some(snapshot))) => snapshot.value.count(),
+            _ => 0,
+        };
+        let dbr_type = self.read.hdr.data_type;
+        epics_base_rs::types::native_type_for_dbr(dbr_type).map_or(0, |native| {
+            let count = count.max(self.read.count) as usize;
+            epics_base_rs::types::dbr_buffer_size(dbr_type, native, count)
+        })
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Parked {
+    /// Record a read's `result`, and answer every read of its channel that
+    /// lets answer, in request order. The caller holds no lock.
+    fn settle(&self, sid: u32, token: u64, result: ReadResult) {
+        let Some(outbox) = self.record(sid, token, result) else {
+            return;
+        };
+        let answered = outbox.with_send_lock(|sink| {
+            let mut answered = self.take_settled(sid);
+            for slot in &mut answered {
+                if let Some(result) = slot.settled.take()
+                    && let Err(e) = slot.read.answer(sink, result, &self.failed)
+                {
+                    let _ = self.failed.send(e);
+                }
+            }
+            answered
+        });
+        if !answered.is_empty() {
+            outbox.flush();
+        }
+    }
+
+    /// The circuit to answer on, if the channel's next read has its result.
+    fn record(&self, sid: u32, token: u64, result: ReadResult) -> Option<Outbox> {
+        let mut channels = self.channels.lock();
+        let queue = channels.get_mut(&sid)?;
+        let slot = queue.iter_mut().find(|slot| slot.token == token)?;
+        slot.settled = Some(result);
+        let next = queue.front()?;
+        next.settled.is_some().then(|| next.read.outbox.clone())
+    }
+
+    /// The reads of `sid` that let answer, off the channel.
+    fn take_settled(&self, sid: u32) -> Vec<ParkedSlot> {
+        let mut settled = Vec::new();
+        let mut channels = self.channels.lock();
+        if let Some(queue) = channels.get_mut(&sid) {
+            while queue.front().is_some_and(|slot| slot.settled.is_some()) {
+                settled.extend(queue.pop_front());
+            }
+            if queue.is_empty() {
+                channels.remove(&sid);
+            }
+        }
+        settled
+    }
 }
 
 #[cfg(tokio_backend)]
 impl Default for ParkedReads {
     fn default() -> Self {
-        let (settled_tx, settled_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (failed_tx, failed) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            channels: HashMap::new(),
-            settled_tx,
-            settled_rx,
+            parked: Arc::new(Parked {
+                channels: parking_lot::Mutex::default(),
+                failed: failed_tx,
+            }),
+            failed,
             next_token: 0,
         }
     }
@@ -8946,103 +9218,106 @@ impl Default for ParkedReads {
 impl ParkedReads {
     /// Whether a read of `sid` is still unanswered.
     fn holds(&self, sid: u32) -> bool {
-        self.channels.contains_key(&sid)
+        self.parked.channels.lock().contains_key(&sid)
     }
 
-    /// Park `read` at the tail of its channel, its snapshot fetched by `fetch`
-    /// on `reactor`.
-    fn park(
+    /// Park `read` at the tail of its channel, and send it. The first poll,
+    /// made here, gives it its place in the source's send order
+    /// ([`read_with`](epics_base_rs::server::pv::ProcessVariable::read_with)),
+    /// so requests are sent in the order the client made them; what is left to
+    /// wait for runs on `reactor`.
+    async fn park(
         &mut self,
         reactor: &epics_base_rs::runtime::task::Reactor,
         sid: u32,
-        read: ReadRequest,
-        fetch: impl std::future::Future<Output = ReadResult> + Send + 'static,
+        read: Arc<ParkedRead>,
     ) {
         let token = self.next_token;
         self.next_token += 1;
-        let tx = self.settled_tx.clone();
-        let task = reactor.spawn(async move {
-            // A fetch that panicked still settles, or every later read of its
-            // channel would wait behind it.
-            let result = epics_base_rs::runtime::background::facility::contain_future(
-                std::panic::AssertUnwindSafe(fetch),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(epics_base_rs::error::CaError::Protocol(
-                    "GET fetch panicked".into(),
-                ))
+        let parked = Arc::downgrade(&self.parked);
+        let settle = move |result: CaResult<epics_base_rs::server::snapshot::Snapshot>| {
+            if let Some(parked) = parked.upgrade() {
+                parked.settle(sid, token, result.map(Some));
+            }
+        };
+        let (pv, asker) = match &read.target {
+            ChannelTarget::SimplePv(pv) => {
+                let (done, asker) = epics_base_rs::server::pv::ReadDone::new(settle);
+                (Some((pv.clone(), done)), Some(asker))
+            }
+            ChannelTarget::RecordField { .. } => (None, None),
+        };
+        let (dbr_type, refresh) = (read.read.hdr.data_type, read.refresh);
+        self.parked
+            .channels
+            .lock()
+            .entry(sid)
+            .or_default()
+            .push_back(ParkedSlot {
+                token,
+                read,
+                _asker: asker,
+                sender: None,
+                settled: None,
             });
-            let _ = tx.send(SettledRead { sid, token, result });
+        let Some((pv, done)) = pv else {
+            // A record answers at once: `answer` reads it.
+            return self.parked.settle(sid, token, Ok(None));
+        };
+        let fetch = async move {
+            if refresh {
+                pv.refresh_with(dbr_type, done).await
+            } else {
+                pv.read_with(dbr_type, done).await
+            }
+        };
+        let mut sending = Box::pin(
+            epics_base_rs::runtime::background::facility::contain_future(
+                std::panic::AssertUnwindSafe(fetch),
+            ),
+        );
+        let sent =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(sending.as_mut().poll(cx).is_ready()))
+                .await;
+        if sent {
+            return;
+        }
+        let sender = reactor.spawn(async move {
+            let _ = sending.await;
         });
-        self.channels.entry(sid).or_default().push_back(ParkedRead {
-            token,
-            read,
-            fetch: task.abort_handle(),
-            settled: None,
-        });
+        let mut channels = self.parked.channels.lock();
+        if let Some(slot) = channels
+            .get_mut(&sid)
+            .and_then(|queue| queue.iter_mut().find(|slot| slot.token == token))
+        {
+            slot.sender = Some(sender.abort_handle());
+        }
     }
 
-    /// The next fetch to settle. Cancel-safe; pending while nothing is parked.
-    async fn next_settled(&mut self) -> SettledRead {
-        match self.settled_rx.recv().await {
-            Some(settled) => settled,
-            // `settled_tx` lives in `self`, so the channel never closes.
+    /// The next reply that ends the circuit. Cancel-safe.
+    async fn failed(&mut self) -> epics_base_rs::error::CaError {
+        match self.failed.recv().await {
+            Some(e) => e,
+            // The sender lives in `self`, so the channel never closes.
             None => std::future::pending().await,
         }
     }
 
-    /// Record `settled`, and take every read of its channel it lets answer,
-    /// in request order.
-    fn settle(&mut self, settled: SettledRead) -> Vec<(ReadRequest, ReadResult)> {
-        let Some(queue) = self.channels.get_mut(&settled.sid) else {
-            return Vec::new();
-        };
-        let Some(parked) = queue.iter_mut().find(|p| p.token == settled.token) else {
-            return Vec::new();
-        };
-        parked.settled = Some(settled.result);
-        let mut ready = Vec::new();
-        while let Some(result) = queue.front_mut().and_then(|p| p.settled.take()) {
-            let parked = queue.pop_front().expect("front was just read");
-            ready.push((parked.read, result));
-        }
-        if queue.is_empty() {
-            self.channels.remove(&settled.sid);
-        }
-        ready
-    }
-
     /// PCAS `destroyAllIO`: `sid`'s parked reads go unanswered.
     fn free_channel(&mut self, sid: u32) {
-        self.channels.remove(&sid);
-    }
-}
-
-/// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: answer one read a settled fetch let
-/// answer, from the channel as it stands now.
-#[cfg(tokio_backend)]
-fn answer_parked_read(
-    state: &ClientState,
-    writer: &Outbox,
-    sid: u32,
-    read: &ReadRequest,
-    result: ReadResult,
-) -> CaResult<()> {
-    match state.channels.get(&sid) {
-        Some(entry) => answer_read(writer, read, entry, result, state.client_minor_version()),
-        None => Ok(()),
+        let freed = self.parked.channels.lock().remove(&sid);
+        drop(freed);
     }
 }
 
 /// One queued update of `m`, framed into the send buffer under its gate:
-/// `None` when EVENT_CANCEL confirmed it while in flight.
+/// `false` when EVENT_CANCEL confirmed it while in flight.
 fn deliver_update(
     m: &CircuitMonitor,
     event: std::borrow::Cow<'_, epics_base_rs::server::pv::MonitorEvent>,
     sink: &mut impl EventSink,
     client_minor: u16,
-) -> Option<DeliverStep> {
+) -> bool {
     // Read before the gate, which a cancel can hold this thread
     // in; `None` is a failed get, framed inside it.
     let mut read = None;
@@ -9063,65 +9338,54 @@ fn deliver_update(
     // every log still queued for a cancelled subscription
     // (`user_sub == NULL` under LOCKEVQUE), so dropping it is the
     // C answer, not an approximation of one.
-    m.gate.deliver(|last| {
-        // C `db_event_get_field`: one subscription update committed
-        // this cycle (PCAS `subscriptionEventsPosted`), counted
-        // before the read-access gate.
-        if let Some(ref s) = m.stats {
-            s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
-        }
-        let to = StageNow::new(sink);
-        let denied = m.read_denied();
-        if denied {
-            send_denied_event(m, &to, client_minor, last);
-        } else if let Some(update) = source {
-            let sent = super::monitor::send_event(
-                m.refusal_channel(),
-                m.data_type,
-                m.data_count,
-                m.sub_id,
-                update,
-                &to,
-                crate::server::outbox::Credit::none(),
-                &m.stage,
-                client_minor,
-                &m.req_hdr,
-            );
-            if sent {
-                *last = LastSent::Update;
-            }
-        } else {
-            *last = LastSent::Update;
-            send_get_fail_event(
-                &to,
-                m.refusal_channel(),
-                m.data_type,
-                m.data_count,
-                m.sub_id,
-                m.reply(client_minor),
-            );
-        }
-        if to.gone.get() {
-            return DeliverStep::PeerGone;
-        }
-        // Frame written (PCAS `subscriptionEventsProcessed`).
-        if !denied {
+    m.gate
+        .deliver(|last| {
+            // C `db_event_get_field`: one subscription update committed
+            // this cycle (PCAS `subscriptionEventsPosted`), counted
+            // before the read-access gate.
             if let Some(ref s) = m.stats {
-                s.subscription_events_processed
-                    .fetch_add(1, Ordering::Relaxed);
+                s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
             }
-        }
-        DeliverStep::Delivered
-    })
-}
-
-/// What one gated monitor delivery decided, so the decision can leave the
-/// gate's critical section.
-enum DeliverStep {
-    /// The frame went out, or was suppressed by the read-access gate.
-    Delivered,
-    /// The socket write failed; the client is gone.
-    PeerGone,
+            let to = StageNow::new(sink);
+            let denied = m.read_denied();
+            if denied {
+                send_denied_event(m, &to, client_minor, last);
+            } else if let Some(update) = source {
+                let sent = super::monitor::send_event(
+                    m.refusal_channel(),
+                    m.data_type,
+                    m.data_count,
+                    m.sub_id,
+                    update,
+                    &to,
+                    crate::server::outbox::Credit::none(),
+                    &m.stage,
+                    client_minor,
+                    &m.req_hdr,
+                );
+                if sent {
+                    *last = LastSent::Update;
+                }
+            } else {
+                *last = LastSent::Update;
+                send_get_fail_event(
+                    &to,
+                    m.refusal_channel(),
+                    m.data_type,
+                    m.data_count,
+                    m.sub_id,
+                    m.reply(client_minor),
+                );
+            }
+            // Frame written (PCAS `subscriptionEventsProcessed`).
+            if !denied {
+                if let Some(ref s) = m.stats {
+                    s.subscription_events_processed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .is_some()
 }
 
 /// C `claim_ciu_action`'s answer to a channel it cannot make
@@ -9290,15 +9554,80 @@ pub(crate) enum UnloadedReply {
     ReadReply,
 }
 
+/// Answer `read` with what the PV holds now; `None` when the read must wait.
+/// The value is read and its reply appended under one hold of the send lock,
+/// as C's `read_reply` calls `dbChannel_get` under `SEND_LOCK`
+/// (`camessage.c:504-530`): an update posted after the read cannot leave ahead
+/// of the reply.
+fn read_and_answer(
+    writer: &Outbox,
+    db: &PvDatabase,
+    read: &ReadRequest,
+    chan: ReadChannel<'_>,
+    client_minor: u16,
+) -> Option<CaResult<()>> {
+    writer.with_send_lock(|sink| {
+        let snapshot = try_get_read_snapshot_local(db, chan.target)?;
+        Some(answer_read(
+            sink,
+            sink.pool(),
+            read,
+            chan,
+            Ok(snapshot),
+            client_minor,
+        ))
+    })
+}
+
+/// C refuses a READ_NOTIFY in the reply's own frame, `m_cid` carrying the
+/// status over a zeroed body (`read_reply`, `camessage.c:540-557`), and a
+/// READ with an error frame (`read_action`, `camessage.c:634-640`).
+fn refuse_read(
+    writer: &impl FrameSink,
+    read: &ReadRequest,
+    chan: ReadChannel<'_>,
+    eca_status: u32,
+    client_minor: u16,
+) -> CaResult<()> {
+    let hdr = &read.hdr;
+    if hdr.cmmd == CA_PROTO_READ_NOTIFY {
+        send_no_read_access_event(
+            writer,
+            chan.refusal_channel(),
+            StatusEvent {
+                cmd: CA_PROTO_READ_NOTIFY,
+                data_type: hdr.data_type,
+                count: read.count,
+                available: hdr.available,
+                eca_status,
+            },
+            ReplyContext {
+                req_hdr: *hdr,
+                client_minor,
+            },
+        )
+    } else {
+        send_ca_error(
+            writer,
+            hdr,
+            eca_status,
+            *chan.cid,
+            chan.target.rsrv_record_name(),
+            client_minor,
+        )
+    }
+}
+
 /// The reply to one READ / READ_NOTIFY whose snapshot is in hand: C
 /// `read_action` / `read_reply` past `dbChannel_get`, and PCAS `readResponse`
 /// / `readNotifyResponse` for one that completed through `ParkedReads`. One
 /// function, so a read answered late cannot answer differently from one
 /// answered at once.
 fn answer_read(
-    writer: &Outbox,
+    writer: &impl FrameSink,
+    pool: &Arc<crate::server::frame::FramePool>,
     read: &ReadRequest,
-    entry: &ChannelEntry,
+    chan: ReadChannel<'_>,
     snapshot: ReadResult,
     client_minor: u16,
 ) -> CaResult<()> {
@@ -9307,43 +9636,13 @@ fn answer_read(
     let requested_type = hdr.data_type;
     let requested_count = read.count;
     let ioid = hdr.available;
-    // C refuses a READ_NOTIFY in the reply's own frame, `m_cid` carrying the
-    // status over a zeroed body (`read_reply`, `camessage.c:540-557`), and a
-    // READ with an error frame (`read_action`, `camessage.c:634-640`).
-    let refuse = |eca_status| {
-        if is_notify {
-            send_no_read_access_event(
-                writer,
-                entry.refusal_channel(),
-                StatusEvent {
-                    cmd: CA_PROTO_READ_NOTIFY,
-                    data_type: requested_type,
-                    count: requested_count,
-                    available: ioid,
-                    eca_status,
-                },
-                ReplyContext {
-                    req_hdr: *hdr,
-                    client_minor,
-                },
-            )
-        } else {
-            send_ca_error(
-                writer,
-                hdr,
-                eca_status,
-                entry.cid,
-                entry.target.rsrv_record_name(),
-                client_minor,
-            )
-        }
-    };
+    let refuse = |eca_status| refuse_read(writer, read, chan, eca_status, client_minor);
     let snapshot = match snapshot {
         Ok(Some(s)) => s,
         // The PV died under the read: C's `delete vc` drops it
         // unanswered (gatePv.cc:599) and the channel retires with
         // SERVER_DISCONN.
-        Err(_) if entry.target.is_destroyed() => return Ok(()),
+        Err(_) if chan.target.is_destroyed() => return Ok(()),
         Err(e) => {
             tracing::debug!(error = %e, "ca server: read hook (no-cache get) failed");
             return refuse(ECA_GETFAIL);
@@ -9365,10 +9664,10 @@ fn answer_read(
     // then the post chain on a `$` channel's char image.
     // `Err` is a request type `dbGet` refuses (`S_db_badDbrtype`).
     let snapshot = prepare_read(
-        &entry.target,
-        entry.filter_chain(),
-        entry.long_string_mode,
-        entry.field_element_count,
+        chan.target,
+        chan.filter_chain(),
+        chan.long_string_mode,
+        chan.field_element_count,
         requested_type,
         requested_count,
         snapshot,
@@ -9385,12 +9684,12 @@ fn answer_read(
         .map_err(|_| ReadReplyError::GetFail)
         .and_then(|snapshot| {
             build_read_reply(
-                writer.pool(),
+                pool,
                 requested_type,
                 requested_count,
                 is_notify,
                 &snapshot,
-                entry.cid,
+                *chan.cid,
                 ioid,
                 client_minor,
             )
@@ -9428,8 +9727,8 @@ fn answer_read(
                     writer,
                     hdr,
                     ECA_BADTYPE,
-                    entry.cid,
-                    entry.target.rsrv_record_name(),
+                    *chan.cid,
+                    chan.target.rsrv_record_name(),
                     client_minor,
                 )?;
             }
@@ -9451,7 +9750,7 @@ fn answer_read(
             return send_16k_array_client_err(
                 writer,
                 hdr,
-                entry.refusal_channel(),
+                chan.refusal_channel(),
                 if is_notify {
                     UnloadedReply::ReadReply
                 } else {
@@ -9636,13 +9935,10 @@ fn answer_pcas_refusal(
 struct Collected(Vec<u8>);
 
 impl EventSink for Collected {
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+    fn stage(&mut self, frame: PooledFrame) {
         self.0.extend_from_slice(&frame);
-        Ok(())
     }
-    fn send(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    fn send(&mut self) {}
 }
 
 /// [`answer_pcas_refusal`]'s frames, written to `writer`.
@@ -9985,8 +10281,21 @@ mod put_answer_order_tests {
             completion: PutNotifyCompletion::new(PutLog::default()).0,
             sid: 1,
             left_writes: Arc::default(),
+            own_writes: Arc::default(),
+            called_back_by: std::sync::Weak::new(),
         };
         (p, tx)
+    }
+
+    /// A channel frees its write once the answer that waits for the send
+    /// buffer is out, without keeping its worker.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_freed_write_go_on() {
+        let (write, _end) = deferred(1);
+        let freed = ChannelWrite(write.clone());
+        crate::server::outbox::tasks_behind_go_on(write.lock(), move || drop(freed));
+        assert!(write.lock().is_none());
     }
 
     /// Watch `write` for a circuit whose bytes nobody looks at.
@@ -10309,16 +10618,15 @@ mod put_answer_order_tests {
 
     /// What the event task asked of its sink, with each staged frame's
     /// command and `available` and whether the put-callback behind it was
-    /// still held then; stages fail once `refuse` is set.
+    /// still held then.
     #[derive(Clone, Default)]
     struct Staged {
         log: std::sync::Arc<std::sync::Mutex<Vec<(u16, u32, bool)>>>,
         successor: Option<tokio::sync::watch::Receiver<()>>,
-        refuse: bool,
     }
 
     impl super::EventSink for Staged {
-        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        fn stage(&mut self, frame: PooledFrame) {
             let held = self
                 .successor
                 .as_ref()
@@ -10328,14 +10636,8 @@ mod put_answer_order_tests {
                 u32::from_be_bytes(frame[12..16].try_into().unwrap()),
                 held,
             ));
-            if self.refuse {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            Ok(())
         }
-        fn send(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+        fn send(&mut self) {}
     }
 
     /// Hand `write` to the blocking driver's event task, with `destroyed` the
@@ -10362,26 +10664,6 @@ mod put_answer_order_tests {
             .is_ready();
         drop(ctl_tx);
         ended
-    }
-
-    /// A completion whose stage is refused ends the event task: `settle`'s
-    /// commit reports the peer gone, though the sink's sends still succeed.
-    #[test]
-    fn a_refused_completion_stage_ends_the_event_task() {
-        let (write, tx) = deferred(0x1111);
-        tx.send(()).unwrap();
-        let sink = Staged {
-            refuse: true,
-            ..Staged::default()
-        };
-        assert!(
-            settle_on_event_task(write, sink.clone(), super::DestroyedCids::default()),
-            "the control sender is still held, so only the refused stage can end it"
-        );
-        assert_eq!(
-            *sink.log.lock().unwrap(),
-            [(CA_PROTO_WRITE_NOTIFY, 0x1111, false)]
-        );
     }
 
     /// A put-callback on a channel the database destroyed is answered ahead
@@ -10430,6 +10712,8 @@ mod put_answer_order_tests {
             completion,
             sid: 1,
             left_writes: Arc::default(),
+            own_writes: Arc::default(),
+            called_back_by: std::sync::Weak::new(),
         };
         let sink = Staged {
             successor: Some(settled.clone()),
@@ -15641,7 +15925,7 @@ mod destroyed_channel_teardown_tests {
     /// closed ACF broadcast as "the server is going away" and ends the
     /// circuit, so a helper that let it fall out of scope would close every
     /// connection before the first frame.
-    fn spawn_server(
+    pub(super) fn spawn_server(
         db: Arc<PvDatabase>,
         peer: SocketAddr,
     ) -> (
@@ -15818,7 +16102,7 @@ mod destroyed_channel_teardown_tests {
     /// A database holding one pending PV, `AR4:pending`, and one ready one,
     /// `AR4:val`; the pending PV is handed back to ready it.
     #[cfg(tokio_backend)]
-    async fn parked_read_db() -> (
+    pub(super) async fn parked_read_db() -> (
         Arc<PvDatabase>,
         Arc<epics_base_rs::server::pv::ProcessVariable>,
     ) {
@@ -15842,7 +16126,7 @@ mod destroyed_channel_teardown_tests {
     /// Ready `pv` with [`ready_snapshot`], its held writes sent from the
     /// test's runtime.
     #[cfg(tokio_backend)]
-    fn ready(pv: &epics_base_rs::server::pv::ProcessVariable) {
+    pub(super) fn ready(pv: &epics_base_rs::server::pv::ProcessVariable) {
         let reactor = epics_base_rs::runtime::task::Reactor::current().expect("a runtime");
         pv.make_ready(ready_snapshot(), &reactor);
     }
@@ -15893,6 +16177,46 @@ mod destroyed_channel_teardown_tests {
             }
         }
         ioids
+    }
+
+    /// The frames of the next send that is due, one at a time.
+    #[cfg(tokio_backend)]
+    async fn next_sent(drain: &mut crate::server::outbox::OutboxDrain) -> Vec<Vec<u8>> {
+        let sent = tokio::time::timeout(fact_budget::FACT_BUDGET, drain.next())
+            .await
+            .expect("a send is due")
+            .expect("the circuit is up")
+            .sent_bytes();
+        frames_of(&sent)
+    }
+
+    #[cfg(tokio_backend)]
+    fn frames_of(mut rest: &[u8]) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            let (hdr, len) = CaHeader::from_bytes_extended(rest).expect("header");
+            let (frame, after) = rest.split_at(len + hdr.actual_postsize());
+            frames.push(frame.to_vec());
+            rest = after;
+        }
+        frames
+    }
+
+    /// The ioids of the READ_NOTIFY replies in the next send that holds any.
+    #[cfg(tokio_backend)]
+    async fn next_read_notify_ioids(drain: &mut crate::server::outbox::OutboxDrain) -> Vec<u32> {
+        loop {
+            let ioids: Vec<u32> = next_sent(drain)
+                .await
+                .iter()
+                .map(|frame| CaHeader::from_bytes_extended(frame).expect("header").0)
+                .filter(|hdr| hdr.cmmd == CA_PROTO_READ_NOTIFY)
+                .map(|hdr| hdr.available)
+                .collect();
+            if !ioids.is_empty() {
+                return ioids;
+            }
+        }
     }
 
     /// A circuit with one channel on `AR4:pending`, whose sid is returned.
@@ -17126,11 +17450,13 @@ mod destroyed_channel_teardown_tests {
     /// A GET behind a parked one on its channel waits for it, even when it
     /// could answer at once: one channel's replies leave in request order.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn a_get_behind_a_parked_one_on_its_channel_answers_after_it() {
         let (db, pending) = parked_read_db().await;
         let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
 
+        // On this thread alone, so the first GET's sender has not run when
+        // the second is served.
         dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
             .await
             .expect("parked");
@@ -17146,17 +17472,222 @@ mod destroyed_channel_teardown_tests {
 
         let mut answered = Vec::new();
         while answered.len() < 2 {
-            let settled =
-                tokio::time::timeout(Duration::from_secs(3), state.parked_reads.next_settled())
-                    .await
-                    .expect("a parked GET settles");
-            for (read, result) in state.parked_reads.settle(settled) {
-                answer_parked_read(&state, &outbox, sid, &read, result).expect("answered");
-            }
-            answered.extend(read_notify_ioids(&mut drain));
+            answered.extend(next_read_notify_ioids(&mut drain).await);
         }
         assert_eq!(answered, [1, 2]);
         assert!(!state.parked_reads.holds(sid), "the channel has none left");
+    }
+
+    /// A parked GET answers with what the PV holds when the reply is appended,
+    /// not with what its fetch brought: a value set in between has already left
+    /// as an update.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_parked_get_answers_with_the_value_set_after_its_fetch() {
+        let (db, pending) = parked_read_db().await;
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
+            .await
+            .expect("parked");
+        ready(&pending);
+        pending.set(EpicsValue::Double(10.0)).expect("set");
+
+        let answer = loop {
+            if let Some(answer) = next_sent(&mut drain)
+                .await
+                .into_iter()
+                .find(|frame| u16::from_be_bytes([frame[0], frame[1]]) == CA_PROTO_READ_NOTIFY)
+            {
+                break answer;
+            }
+        };
+        let value = answer.last_chunk::<8>().expect("a double");
+        assert_eq!(f64::from_be_bytes(*value), 10.0);
+    }
+
+    /// Read access lost while a GET is parked: the GET is refused, so no value
+    /// follows the notice that access is gone.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_parked_get_is_refused_once_read_access_is_lost() {
+        let (db, pending) = parked_read_db().await;
+        let granted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let read = granted.clone();
+        pending.set_access_hook(Arc::new(move |_, _| {
+            epics_base_rs::server::pv::AccessDecision {
+                read: read.load(Ordering::SeqCst),
+                write: true,
+            }
+        }));
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
+            .await
+            .expect("parked");
+        while drain.try_next().is_some() {}
+
+        granted.store(false, Ordering::SeqCst);
+        reeval_access_rights(&mut state, &outbox);
+        ready(&pending);
+        let mut told = Vec::new();
+        while told.len() < 2 {
+            for frame in next_sent(&mut drain).await {
+                let (hdr, len) = CaHeader::from_bytes_extended(&frame).expect("header");
+                told.push((
+                    hdr.cmmd,
+                    hdr.cid,
+                    frame[len..].iter().all(|&byte| byte == 0),
+                ));
+            }
+        }
+        assert_eq!(
+            told,
+            [
+                (CA_PROTO_ACCESS_RIGHTS, 1, true),
+                (CA_PROTO_READ_NOTIFY, ECA_NORDACCESS, true)
+            ]
+        );
+    }
+
+    /// A PV that follows a source: it keeps each refresh it is asked for, and
+    /// takes every put.
+    #[cfg(tokio_backend)]
+    async fn followed_db() -> (
+        Arc<PvDatabase>,
+        Arc<epics_base_rs::server::pv::ProcessVariable>,
+        Arc<parking_lot::Mutex<Vec<epics_base_rs::server::pv::ReadDone>>>,
+    ) {
+        use epics_base_rs::server::pv::forward_at_once;
+        let (db, pv) = parked_read_db().await;
+        ready(&pv);
+        pv.set_write_hook(Arc::new(|_, _| {
+            Box::pin(async { Ok(forward_at_once(|_| Ok(()))) })
+        }));
+        let owed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let asked = owed.clone();
+        pv.set_read_refresh(Arc::new(move |_, done| {
+            asked.lock().push(done);
+            Box::pin(std::future::ready(()))
+        }));
+        (db, pv, owed)
+    }
+
+    /// Read access lost while a GET behind the client's own put is out: the
+    /// GET is refused, whether its refresh has a value or fails.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_get_behind_the_client_s_put_is_refused_once_read_access_is_lost() {
+        for fetched in [Some(ready_snapshot()), None] {
+            let (db, pv, owed) = followed_db().await;
+            let granted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let read = granted.clone();
+            pv.set_access_hook(Arc::new(move |_, _| {
+                epics_base_rs::server::pv::AccessDecision {
+                    read: read.load(Ordering::SeqCst),
+                    write: true,
+                }
+            }));
+            let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+            for frame in [put_frame(CA_PROTO_WRITE, sid, 0), read_notify_frame(sid, 1)] {
+                dispatch_async(&mut state, &db, &outbox, frame)
+                    .await
+                    .expect("served");
+            }
+            let done = owed.lock().pop().expect("a refresh is out");
+            while drain.try_next().is_some() {}
+
+            granted.store(false, Ordering::SeqCst);
+            reeval_access_rights(&mut state, &outbox);
+            match fetched {
+                Some(snapshot) => done.answer(Ok(snapshot)),
+                None => drop(done),
+            }
+            let mut told = Vec::new();
+            while told.len() < 2 {
+                for frame in next_sent(&mut drain).await {
+                    let (hdr, len) = CaHeader::from_bytes_extended(&frame).expect("header");
+                    let zeroed = frame[len..].iter().all(|&byte| byte == 0);
+                    told.push((hdr.cmmd, hdr.cid, zeroed));
+                }
+            }
+            assert_eq!(
+                told,
+                [
+                    (CA_PROTO_ACCESS_RIGHTS, 1, true),
+                    (CA_PROTO_READ_NOTIFY, ECA_NORDACCESS, true)
+                ]
+            );
+        }
+    }
+
+    /// The circuit keeps a put until a GET has shown it, through whichever of
+    /// the client's channels.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_put_of_the_client_is_kept_until_it_is_shown() {
+        let (db, _pv, owed) = followed_db().await;
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        let kept = |state: &ClientState| {
+            let own_writes = state.own_writes.0.get();
+            own_writes.map(|own_writes| own_writes.lock().len())
+        };
+        assert_eq!(kept(&state), None, "a circuit that put nothing");
+        for frame in [put_frame(CA_PROTO_WRITE, sid, 0), read_notify_frame(sid, 1)] {
+            dispatch_async(&mut state, &db, &outbox, frame)
+                .await
+                .expect("served");
+        }
+        assert_eq!(kept(&state), Some(1));
+        let done = owed.lock().pop().expect("a refresh is out");
+        done.answer(Ok(ready_snapshot()));
+        assert_eq!(next_read_notify_ioids(&mut drain).await, [1]);
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 2))
+            .await
+            .expect("served");
+        assert_eq!(kept(&state), Some(0));
+        assert!(owed.lock().is_empty(), "the stored value answers");
+
+        dispatch_async(
+            &mut state,
+            &db,
+            &outbox,
+            create_chan_frame(2, "AR4:pending"),
+        )
+        .await
+        .expect("served");
+        let mut sids = state.channels.keys().copied();
+        let other = sids.find(|other| *other != sid).expect("the second");
+        let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+        (clear.cid, clear.available) = (sid, 1);
+        for frame in [
+            put_frame(CA_PROTO_WRITE, sid, 0),
+            clear.to_bytes().to_vec(),
+            read_notify_frame(other, 3),
+        ] {
+            dispatch_async(&mut state, &db, &outbox, frame)
+                .await
+                .expect("served");
+        }
+        assert_eq!(owed.lock().len(), 1, "a refresh is out");
+    }
+
+    /// What the circuit keeps of the puts is bounded by the PVs there are.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_put_to_a_pv_that_is_gone_is_let_go() {
+        use epics_base_rs::server::database::channel_io::{LongStringMode, put};
+        use epics_base_rs::server::pv::WriteContext;
+        let own_writes = super::OwnWrites::default();
+        for _ in 0..100 {
+            let (db, pv, _owed) = followed_db().await;
+            let target = ChannelTarget::SimplePv(pv.clone());
+            let (plain, value) = (LongStringMode::Plain, EpicsValue::Double(5.0));
+            let put = put(&db, &target, plain, value, false, WriteContext::default);
+            assert!(put.await.is_ok());
+            own_writes.mark(&pv);
+            assert!(own_writes.awaited(&target));
+        }
+        let own_writes = own_writes.0.get().expect("its puts").lock();
+        assert!(own_writes.len() < 10, "{} are kept", own_writes.len());
     }
 
     /// A GET of a field with no value is refused in the frame its command is
@@ -17175,7 +17706,19 @@ mod destroyed_channel_teardown_tests {
             hdr.cid = sid;
             hdr.available = 7;
             let read = ReadRequest { hdr, count: 1 };
-            answer_parked_read(&state, &outbox, sid, &read, Ok(None)).expect("answered");
+            let chan = state.channels[&sid].read_channel();
+            outbox
+                .with_send_lock(|sink| {
+                    answer_read(
+                        sink,
+                        sink.pool(),
+                        &read,
+                        chan,
+                        Ok(None),
+                        state.client_minor_version(),
+                    )
+                })
+                .expect("answered");
             let frame = drain.try_next().expect("a refusal").to_vec();
             assert!(drain.try_next().is_none(), "one frame");
             frame
@@ -17193,52 +17736,194 @@ mod destroyed_channel_teardown_tests {
         assert_eq!((echoed.cmmd, echoed.available), (CA_PROTO_READ, 7));
     }
 
-    /// The settle rules alone: a fetch that settles ahead of an earlier one on
+    /// The settle rules alone: a read that settles ahead of an earlier one on
     /// its channel is held until that one settles, and one whose channel was
     /// freed is dropped.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_read_settled_out_of_order_waits_for_the_earlier_one() {
-        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("a runtime");
-        let mut parked = ParkedReads::default();
+        let (db, _pending) = parked_read_db().await;
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
         for ioid in [1, 2] {
-            let mut hdr = CaHeader::new(CA_PROTO_READ_NOTIFY);
-            hdr.available = ioid;
-            parked.park(
-                &reactor,
-                7,
-                ReadRequest { hdr, count: 1 },
-                std::future::pending::<ReadResult>(),
-            );
+            dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, ioid))
+                .await
+                .expect("parked");
         }
-        let settled = |token| SettledRead {
-            sid: 7,
-            token,
-            result: Ok(None),
+        let settle = |token| {
+            state
+                .parked_reads
+                .parked
+                .settle(sid, token, Ok(Some(ready_snapshot())))
         };
-        assert!(
-            parked.settle(settled(1)).is_empty(),
+        settle(1);
+        assert_eq!(
+            read_notify_ioids(&mut drain),
+            Vec::<u32>::new(),
             "the second waits for the first"
         );
-        let ready: Vec<u32> = parked
-            .settle(settled(0))
-            .iter()
-            .map(|(read, _)| read.hdr.available)
-            .collect();
-        assert_eq!(ready, [1, 2]);
-        assert!(!parked.holds(7));
+        settle(0);
+        assert_eq!(read_notify_ioids(&mut drain), [1, 2]);
+        assert!(!state.parked_reads.holds(sid));
 
-        // A fetch already settling when its channel is freed answers nothing.
-        let mut hdr = CaHeader::new(CA_PROTO_READ_NOTIFY);
-        hdr.available = 3;
-        parked.park(
-            &reactor,
-            7,
-            ReadRequest { hdr, count: 1 },
-            std::future::pending::<ReadResult>(),
-        );
-        parked.free_channel(7);
-        assert!(parked.settle(settled(2)).is_empty());
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 3))
+            .await
+            .expect("parked");
+        state.parked_reads.free_channel(sid);
+        state
+            .parked_reads
+            .parked
+            .settle(sid, 2, Ok(Some(ready_snapshot())));
+        assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
+    }
+
+    /// An answer may wait for the send buffer as long as another producer reads
+    /// a held record. The client's next request is served meanwhile, and its
+    /// reply comes behind that answer.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn an_answer_waiting_for_the_send_buffer_holds_up_no_request() {
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (db, _pending) = one.block_on(parked_read_db());
+        let (mut state, outbox, mut drain, sid) = one.block_on(circuit_on_pending(&db));
+        one.block_on(dispatch_async(
+            &mut state,
+            &db,
+            &outbox,
+            read_notify_frame(sid, 1),
+        ))
+        .expect("parked");
+        let parked = state.parked_reads.parked.clone();
+
+        let held = outbox.hold_send_buffer();
+        let asked = outbox.asked_for_send_buffer();
+        let answering = one.spawn({
+            let parked = parked.clone();
+            async move { parked.settle(sid, 0, Ok(Some(ready_snapshot()))) }
+        });
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while outbox.asked_for_send_buffer() == asked {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the answer asks for the send buffer"
+            );
+            std::thread::yield_now();
+        }
+        let (served, next) = std::sync::mpsc::channel();
+        one.spawn({
+            let outbox = outbox.clone();
+            async move {
+                dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 2))
+                    .await
+                    .expect("parked");
+                served.send(state).unwrap();
+            }
+        });
+        let next = next.recv_timeout(fact_budget::FACT_BUDGET);
+        let waited = !answering.is_finished();
+        drop(held);
+        let state = next.expect("the next request was served while the answer waited");
+        assert!(waited);
+        one.block_on(answering).unwrap();
+        assert!(state.parked_reads.holds(sid), "the second get is parked");
+        parked.settle(sid, 1, Ok(Some(ready_snapshot())));
+        assert_eq!(read_notify_ioids(&mut drain), [1, 2]);
+    }
+
+    /// A circuit's answers, the clear of one of its channels and its end meet at
+    /// the send buffer in whatever order: all three come to an end, and a
+    /// channel's answers leave in request order, none behind the clear's reply.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answers_a_clear_and_a_hang_up_meet_on_one_circuit() {
+        const ROUNDS: usize = 300;
+        let (db, _pending) = parked_read_db().await;
+        for _ in 0..ROUNDS {
+            let (mut state, outbox, mut drain, cleared) = circuit_on_pending(&db).await;
+            dispatch_async(
+                &mut state,
+                &db,
+                &outbox,
+                create_chan_frame(2, "AR4:pending"),
+            )
+            .await
+            .expect("served");
+            let other = *state
+                .channels
+                .keys()
+                .find(|sid| **sid != cleared)
+                .expect("the second channel");
+            let gets = [(cleared, 1), (other, 2), (cleared, 3)];
+            for (sid, ioid) in gets {
+                dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, ioid))
+                    .await
+                    .expect("parked");
+            }
+            while drain.try_next().is_some() {}
+            let parked = state.parked_reads.parked.clone();
+
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let (ends, ended) = std::sync::mpsc::channel();
+            let beside = |run: Box<dyn FnOnce() + Send>| {
+                let (start, ends) = (start.clone(), ends.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    run();
+                    let _ = ends.send(());
+                });
+            };
+            let held = outbox.hold_send_buffer();
+            beside(Box::new({
+                let parked = parked.clone();
+                move || {
+                    for ((sid, _), token) in gets.into_iter().zip(0..) {
+                        parked.settle(sid, token, Ok(Some(ready_snapshot())));
+                    }
+                }
+            }));
+            beside(Box::new({
+                let (db, outbox) = (db.clone(), outbox.clone());
+                let runtime = tokio::runtime::Handle::current();
+                move || {
+                    let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+                    clear.cid = cleared;
+                    clear.available = 1;
+                    let clear = clear.to_bytes().to_vec();
+                    runtime
+                        .block_on(dispatch_async(&mut state, &db, &outbox, clear))
+                        .expect("cleared");
+                }
+            }));
+            beside(Box::new({
+                let outbox = outbox.clone();
+                move || outbox.end()
+            }));
+            start.wait();
+            drop(held);
+            for _ in 0..3 {
+                ended
+                    .recv_timeout(fact_budget::FACT_BUDGET)
+                    .expect("the answers, the clear and the hang-up all end");
+            }
+
+            assert!(parked.channels.lock().is_empty());
+            let told: Vec<(u16, u32)> = frames_of(&drain.take().sent_bytes())
+                .iter()
+                .map(|frame| CaHeader::from_bytes_extended(frame).expect("header").0)
+                .map(|hdr| (hdr.cmmd, hdr.available))
+                .collect();
+            let of_other = |(cmd, ioid): &(u16, u32)| *cmd == CA_PROTO_READ_NOTIFY && *ioid == 2;
+            assert!(told.iter().filter(|frame| of_other(frame)).count() <= 1);
+            let mut of_cleared: Vec<_> = told.iter().filter(|frame| !of_other(frame)).collect();
+            of_cleared.pop_if(|(cmd, _)| *cmd == CA_PROTO_CLEAR_CHANNEL);
+            let answers = [(CA_PROTO_READ_NOTIFY, 1), (CA_PROTO_READ_NOTIFY, 3)];
+            assert!(
+                of_cleared.len() <= 2 && of_cleared.iter().zip(&answers).all(|(a, b)| *a == b),
+                "{told:?}"
+            );
+        }
     }
 
     /// PCAS `destroyAllIO`: clearing a channel stops its parked GET, which is
@@ -17248,6 +17933,7 @@ mod destroyed_channel_teardown_tests {
     #[tokio::test]
     async fn clearing_a_channel_drops_its_parked_get() {
         let (db, pending) = parked_read_db().await;
+        let held = Arc::strong_count(&pending);
         let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
 
         dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
@@ -17263,17 +17949,157 @@ mod destroyed_channel_teardown_tests {
             !state.parked_reads.holds(sid),
             "the channel's reads went with it"
         );
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while Arc::strong_count(&pending) > held {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cleared channel's read lets go of its PV");
         ready(&pending);
+        assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
+    }
 
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(500),
-                state.parked_reads.next_settled()
-            )
+    /// A GET its PV still holds goes with its channel, and is not sent for
+    /// nobody once the PV can.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn clearing_a_channel_takes_back_the_get_its_pv_holds() {
+        let (db, pending) = parked_read_db().await;
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sending = sent.clone();
+        pending.set_read_forward(Arc::new(move |_, done| {
+            let sending = sending.clone();
+            Box::pin(async move {
+                sending.fetch_add(1, Ordering::SeqCst);
+                done.answer(Ok(ready_snapshot()));
+            })
+        }));
+        let (mut left, left_outbox, _left_drain, left_sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut left, &db, &left_outbox, read_notify_frame(left_sid, 1))
             .await
-            .is_err(),
-            "the cleared channel's fetch was stopped"
-        );
+            .expect("parked");
+        let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+        clear.cid = left_sid;
+        clear.available = 1;
+        dispatch_async(&mut left, &db, &left_outbox, clear.to_bytes().to_vec())
+            .await
+            .expect("cleared");
+
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 2))
+            .await
+            .expect("parked");
+        ready(&pending);
+        assert_eq!(next_read_notify_ioids(&mut drain).await, [2]);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// The places its reads left.
+    #[cfg(tokio_backend)]
+    #[derive(Default)]
+    pub(super) struct Line(pub(super) parking_lot::Mutex<Vec<u64>>);
+
+    #[cfg(tokio_backend)]
+    impl epics_base_rs::server::pv::ReadLine for Line {
+        fn leave(&self, place: u64) {
+            self.0.lock().push(place);
+        }
+    }
+
+    /// The reads of `pv` that are sent, none answered.
+    #[cfg(tokio_backend)]
+    pub(super) fn sent_reads(
+        pv: &epics_base_rs::server::pv::ProcessVariable,
+    ) -> Arc<parking_lot::Mutex<Vec<epics_base_rs::server::pv::ReadDone>>> {
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let reads = sent.clone();
+        pv.set_read_forward(Arc::new(move |_, done| {
+            reads.lock().push(done);
+            Box::pin(std::future::ready(()))
+        }));
+        sent
+    }
+
+    #[cfg(tokio_backend)]
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    /// However a channel ends, its GET leaves the line it waits in upstream,
+    /// and one still on its way there has no line to wait in once it comes.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_get_upstream_ends_with_its_channel() {
+        #[derive(Clone, Copy, Debug)]
+        enum End {
+            Clear,
+            HangUp,
+            PvRemoved,
+        }
+
+        for end in [End::Clear, End::HangUp, End::PvRemoved] {
+            let (db, pv) = parked_read_db().await;
+            ready(&pv);
+            let sent = sent_reads(&pv);
+            let peer: SocketAddr = "127.0.0.1:55309".parse().unwrap();
+            let (mut client, _conn_rx, _acf_tx, circuit) = spawn_server(db.clone(), peer);
+            let opening = [version_frame(), create_chan_frame(1, "AR4:pending")].concat();
+            client.write_all(&opening).await.expect("sent");
+            let sid = read_create_chan_sid(&mut client, fact_budget::FACT_BUDGET).await;
+            let gets = [read_notify_frame(sid, 1), read_notify_frame(sid, 2)].concat();
+            client.write_all(&gets).await.expect("sent");
+            until("both are sent", || sent.lock().len() == 2).await;
+            let line = Arc::new(Line::default());
+            let waits = |get: usize| sent.lock()[get].waits_in(&line, get as u64);
+            assert!(waits(0));
+
+            let mut client = Some(client);
+            match end {
+                End::Clear => {
+                    let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+                    clear.cid = sid;
+                    clear.available = 1;
+                    let client = client.as_mut().expect("it stays");
+                    client.write_all(&clear.to_bytes()).await.expect("sent");
+                }
+                End::HangUp => drop(client.take()),
+                End::PvRemoved => {
+                    assert!(db.remove_simple_pv("AR4:pending").await.is_some());
+                }
+            }
+            let left = format!("{end:?}: the get leaves its line");
+            until(&left, || *line.0.lock() == [0]).await;
+            let ended = format!("{end:?}: the get on its way ends");
+            until(&ended, || !waits(1)).await;
+            drop(client);
+            let _ = circuit.await;
+        }
+    }
+
+    /// C's `delete vc` drops the reads it finds waiting (gatePv.cc:599). The
+    /// PV is removed under the registration gate, which a thread may take
+    /// inside a record's lock, so nothing there may ask for the send lock.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn removing_a_pv_asks_no_client_s_send_lock_for_its_parked_get() {
+        let (db, pending) = parked_read_db().await;
+        pending.set_read_forward(Arc::new(|_, _| unreachable!("the PV never readies")));
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
+            .await
+            .expect("parked");
+        assert!(state.parked_reads.holds(sid));
+
+        let asked = outbox.asked_for_send_buffer();
+        assert!(db.remove_simple_pv("AR4:pending").await.is_some());
+        assert_eq!(outbox.asked_for_send_buffer(), asked);
         assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
     }
 
@@ -17468,13 +18294,10 @@ mod destroyed_channel_teardown_tests {
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         struct Frames(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
         impl EventSink for Frames {
-            fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
+            fn stage(&mut self, bytes: PooledFrame) {
                 let _ = self.0.send(bytes.to_vec());
-                Ok(())
             }
-            fn send(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            fn send(&mut self) {}
         }
         let mut task = std::pin::pin!(run_event_task(
             user.clone(),
@@ -17519,15 +18342,13 @@ mod destroyed_channel_teardown_tests {
     struct Record(tokio::sync::mpsc::UnboundedSender<Op>);
 
     impl EventSink for Record {
-        fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
+        fn stage(&mut self, bytes: PooledFrame) {
             let _ = self
                 .0
                 .send(Op::Stage(u16::from_be_bytes([bytes[0], bytes[1]])));
-            Ok(())
         }
-        fn send(&mut self) -> std::io::Result<()> {
+        fn send(&mut self) {
             let _ = self.0.send(Op::Send);
-            Ok(())
         }
     }
 
@@ -17610,18 +18431,18 @@ mod destroyed_channel_teardown_tests {
     async fn r3_probe_staged_frames_reach_the_wire_when_the_control_sender_drops() {
         use epics_base_rs::server::event_queue::EventUser;
 
-        // The retirement and the sender's drop are both pending before the
-        // task first runs, so it stages the retirement and then sees `None`.
-        let destroyed = DestroyedCids::default();
-        destroyed.destroy(7);
+        // The reply and the sender's drop are both pending before the task
+        // first runs, so it stages the reply and then sees `None`.
+        let events = Arc::new(EventUser::new());
+        events.post_reply(super::server_disconn_frame(7), None);
         let (ctl_tx, ctl_rx) = answered::channel::<EventTaskControl>();
         drop(ctl_tx);
 
         let (op_tx, mut op_rx) = tokio::sync::mpsc::unbounded_channel();
         run_event_task(
-            Arc::new(EventUser::new()),
+            events,
             ctl_rx,
-            destroyed,
+            DestroyedCids::default(),
             Record(op_tx),
             crate::server::tcp::CircuitMinor::new(crate::protocol::CA_MINOR_VERSION),
         )
@@ -18011,13 +18832,10 @@ mod destroyed_channel_teardown_tests {
         #[derive(Default)]
         struct Commands(Vec<u16>);
         impl EventSink for &mut Commands {
-            fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
+            fn stage(&mut self, bytes: PooledFrame) {
                 self.0.push(u16::from_be_bytes([bytes[0], bytes[1]]));
-                Ok(())
             }
-            fn send(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            fn send(&mut self) {}
         }
 
         let destroyed = DestroyedCids::default();
@@ -19687,7 +20505,7 @@ mod access_change_walk_tests {
 
         // Revoke: AR 0, then one post, delivered as `no_read_access_event`.
         state.update_identity(|id| id.user = UserIdentity::Claimed("nobody".into()));
-        reeval_access_rights(&mut state, &outbox).unwrap();
+        reeval_access_rights(&mut state, &outbox);
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
         assert_eq!(access_rights(&out[0]), (0x1234, 0));
@@ -19699,7 +20517,7 @@ mod access_change_walk_tests {
 
         // Restore: AR 3, then the current value.
         state.update_identity(|id| id.user = UserIdentity::Claimed("ops".into()));
-        reeval_access_rights(&mut state, &outbox).unwrap();
+        reeval_access_rights(&mut state, &outbox);
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
         assert_eq!(access_rights(&out[0]), (0x1234, 3));
@@ -19789,7 +20607,7 @@ mod access_change_walk_tests {
         );
 
         state.update_identity(|id| id.user = UserIdentity::Claimed("nobody".into()));
-        reeval_access_rights(&mut state, &outbox).unwrap();
+        reeval_access_rights(&mut state, &outbox);
         wire.extend(frames(&mut drain));
         assert!(futures_util::poll!(delivery.as_mut()).is_ready());
         wire.extend(frames(&mut drain));
@@ -19842,6 +20660,13 @@ mod access_change_walk_tests {
         /// Subscribed as `ops`, who may read and write, with the first value
         /// of 1.5 delivered.
         async fn on(driver: Driver, pv: &'static str) -> Self {
+            let mut m = Self::opened_as("ops", driver, pv).await;
+            m.deliver().await;
+            m
+        }
+
+        /// Subscribed as `name`, with the first event still queued.
+        async fn opened_as(name: &str, driver: Driver, pv: &'static str) -> Self {
             use epics_base_rs::server::records::ai::AiRecord;
             let db = Arc::new(PvDatabase::new());
             db.add_pv("AR:SIMPLE", EpicsValue::Double(1.5))
@@ -19862,7 +20687,7 @@ mod access_change_walk_tests {
                 outbox,
                 drain,
             };
-            m.user("ops");
+            m.user(name);
             let mut version = CaHeader::new(CA_PROTO_VERSION);
             version.count = CA_MINOR_VERSION;
             let name = pad_string(pv);
@@ -19897,7 +20722,6 @@ mod access_change_walk_tests {
                 panic!("EVENT_ADD refused");
             };
             let _ = frames(&mut m.drain);
-            m.deliver().await;
             m
         }
 
@@ -19908,7 +20732,7 @@ mod access_change_walk_tests {
         }
 
         fn look(&mut self) -> Vec<Told> {
-            reeval_access_rights(&mut self.state, &self.outbox).unwrap();
+            reeval_access_rights(&mut self.state, &self.outbox);
             self.told()
         }
 
@@ -20098,6 +20922,105 @@ mod access_change_walk_tests {
             assert_eq!(m.look(), [], "{driver:?} {pv}");
             assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
             m.quiet().await;
+        }
+    }
+
+    /// C posts the denial again on every revoke. The circuit here looks once
+    /// before the grant and once after the next revoke: both find no right,
+    /// and only the value the delivery sent in between tells that the client
+    /// is owed the denial.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_told_a_value_between_two_revokes_gets_the_denial() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            m.user("ops");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.user("nobody");
+            assert_eq!(m.look(), [], "the rights last sent are in force");
+            assert_eq!(m.look(), [], "a second look owes no second denial");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+            m.user("ops");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The monitor was never disabled in a loss the circuit did not see, so an
+    /// update posted in it reaches the client once the right is back.
+    #[epics_macros_rs::epics_test]
+    async fn an_update_posted_in_a_loss_no_look_saw_is_the_last_word() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::told_no_access(driver, pv).await;
+            m.post(3.0).await;
+            m.user("ops");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            let told = m.deliver().await;
+            assert_eq!(told.last(), Some(&Told::Value(3.0)), "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_opened_without_access_is_told_so_once() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::opened_as("nobody", driver, pv).await;
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_opened_without_access_and_told_a_value_gets_the_denial() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::opened_as("nobody", driver, pv).await;
+            m.user("ops");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.user("nobody");
+            assert_eq!(m.look(), [], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::NoReadAccess], "{driver:?} {pv}");
+            m.quiet().await;
+        }
+    }
+
+    /// The monitor was disabled when the value changed, so the value it was
+    /// last sent is an old one.
+    #[epics_macros_rs::epics_test]
+    async fn a_grant_sends_the_value_to_a_monitor_whose_last_word_was_a_value() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            m.user("nobody");
+            assert_eq!(m.look(), [Told::Rights(0)], "{driver:?} {pv}");
+            m.user("ops");
+            assert_eq!(m.deliver().await, [Told::Value(1.5)], "{driver:?} {pv}");
+            m.post(2.0).await;
+            assert_eq!(m.deliver().await, [], "disabled: {driver:?} {pv}");
+            assert_eq!(m.look(), [Told::Rights(3)], "{driver:?} {pv}");
+            assert_eq!(m.deliver().await, [Told::Value(2.0)], "{driver:?} {pv}");
+            m.quiet().await;
+            m.post(3.0).await;
+            assert_eq!(m.deliver().await, [Told::Value(3.0)], "enabled again");
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_second_look_before_the_delivery_posts_nothing_more() {
+        for (driver, pv) in drivers_and_pvs() {
+            let mut m = OneMonitor::on(driver, pv).await;
+            for (user, rights, word) in [
+                ("nobody", 0, Told::NoReadAccess),
+                ("ops", 3, Told::Value(1.5)),
+            ] {
+                m.user(user);
+                assert_eq!(m.look(), [Told::Rights(rights)], "{driver:?} {pv}");
+                assert_eq!(m.look(), [], "{driver:?} {pv}");
+                assert_eq!(m.deliver().await, [word], "{driver:?} {pv}");
+                m.quiet().await;
+            }
         }
     }
 
@@ -20350,7 +21273,7 @@ mod cap_token_identity_tests {
             .await
             .unwrap();
         }
-        let sent = drain.take().to_vec();
+        let sent = drain.take().sent_bytes();
         let rights = sent
             .as_chunks::<16>()
             .0
@@ -20611,13 +21534,10 @@ mod access_change_tests {
     struct Shared(Outbox);
 
     impl EventSink for Shared {
-        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        fn stage(&mut self, frame: PooledFrame) {
             self.0.push(frame);
-            Ok(())
         }
-        fn send(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+        fn send(&mut self) {}
     }
 
     /// An access change that lands with monitor updates queued is sent
@@ -20627,18 +21547,7 @@ mod access_change_tests {
         use std::future::Future;
         let db = Arc::new(PvDatabase::new());
         let (acf, mut state, outbox, mut drain, sid) = open(&db).await;
-        let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
-        add.data_type = DBR_DOUBLE;
-        add.count = 1;
-        add.cid = sid;
-        add.available = 0xAB;
-        let mut mon_info = vec![0u8; 16];
-        mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
-        let Ok(SubscriptionOutcome::Installed { .. }) =
-            register_subscription(&add, &mon_info, &mut state, &outbox)
-        else {
-            panic!("EVENT_ADD refused");
-        };
+        monitor(&mut state, &outbox, sid);
         // The initial value, then two updates.
         let pv = db.find_pv("AR:LIVE").unwrap();
         pv.set(EpicsValue::Double(2.0))
@@ -20654,8 +21563,7 @@ mod access_change_tests {
         let sink = Shared(outbox.clone());
         let table = ClientTable {
             client: Arc::new(tokio::sync::Mutex::new(state)),
-            destroyed: db.pv_destroyed_events(),
-            access,
+            changes: table_changes(db.pv_destroyed_events(), access),
             outbox,
             peer: PEER.parse().unwrap(),
         };
@@ -20684,6 +21592,577 @@ mod access_change_tests {
         );
         drop(task_tx);
         task.await;
+    }
+
+    /// Makes the write right of simple PV `name` turn over at each look, so
+    /// that every walk of a circuit's channel table sends one
+    /// `CA_PROTO_ACCESS_RIGHTS`: no write at the first, write at the second.
+    /// `at_walk` runs in the walk it is given the number of. Returns the walks
+    /// so far.
+    fn turn_over_at_each_walk(
+        db: &PvDatabase,
+        name: &str,
+        at_walk: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let walks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = walks.clone();
+        db.find_pv(name)
+            .unwrap()
+            .set_access_hook(Arc::new(move |_, _| {
+                let walk = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                at_walk(walk);
+                epics_base_rs::server::pv::AccessDecision {
+                    read: true,
+                    write: walk.is_multiple_of(2),
+                }
+            }));
+        walks
+    }
+
+    /// Opens a channel on a new simple PV `name`, its replies drained.
+    async fn open_another(
+        state: &mut ClientState,
+        db: &Arc<PvDatabase>,
+        outbox: &Outbox,
+        drain: &mut crate::server::outbox::OutboxDrain,
+        name: &str,
+    ) {
+        db.add_pv(name, EpicsValue::Double(0.0)).await.unwrap();
+        let payload = pad_string(name);
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 0x5678;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = payload.len() as u16;
+        dispatch(state, db, outbox, create, &payload).await;
+        let _ = frames(drain);
+    }
+
+    fn monitor(state: &mut ClientState, outbox: &Outbox, sid: u32) {
+        let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
+        add.data_type = DBR_DOUBLE;
+        add.count = 1;
+        add.cid = sid;
+        add.available = 0xAB;
+        let mut mon_info = vec![0u8; 16];
+        mon_info[12..14].copy_from_slice(&5u16.to_be_bytes());
+        assert!(matches!(
+            register_subscription(&add, &mon_info, state, outbox),
+            Ok(SubscriptionOutcome::Installed { .. })
+        ));
+    }
+
+    /// Runs the event thread of `state`'s circuit until it waits, and returns
+    /// the commands it sent.
+    fn event_thread_sends(
+        db: &Arc<PvDatabase>,
+        state: ClientState,
+        access: broadcast::Receiver<()>,
+        sink: impl EventSink,
+        outbox: Outbox,
+        drain: &mut crate::server::outbox::OutboxDrain,
+    ) -> Vec<u16> {
+        let changes = table_changes(db.pv_destroyed_events(), access);
+        let (waits, sent) = run_event_thread(state, changes, sink, outbox, drain, false);
+        assert!(waits, "the event thread ended after {sent:?}");
+        sent
+    }
+
+    /// Runs the event thread of `state`'s circuit, the client `leaving` or not,
+    /// and returns whether it waits and the commands it sent.
+    fn run_event_thread(
+        state: ClientState,
+        changes: TableChanges,
+        sink: impl EventSink,
+        outbox: Outbox,
+        drain: &mut crate::server::outbox::OutboxDrain,
+        leaving: bool,
+    ) -> (bool, Vec<u16>) {
+        use std::future::Future;
+        let events = state.event_user();
+        let table = ClientTable {
+            client: Arc::new(tokio::sync::Mutex::new(state)),
+            changes,
+            outbox,
+            peer: PEER.parse().unwrap(),
+        };
+        let (task_tx, task_rx) = answered::channel();
+        let _task_tx = (!leaving).then_some(task_tx);
+        let task = std::pin::pin!(tokio::task::unconstrained(run_event_task(
+            events,
+            task_rx,
+            table,
+            sink,
+            CircuitMinor::new(CA_MINOR_VERSION),
+        )));
+        let waits = task
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending();
+        let sent = frames(drain)
+            .iter()
+            .map(|frame| u16::from_be_bytes([frame[0], frame[1]]))
+            .collect();
+        (waits, sent)
+    }
+
+    /// Rights that change during each walk of the channel table leave the
+    /// event thread its queue between two walks.
+    // RTEMS-EXEC-MODEL-ALLOW(8): all eight run and pass under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
+    #[tokio::test]
+    async fn rights_that_keep_changing_leave_the_event_thread_its_queue() {
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        monitor(&mut state, &outbox, sid);
+        db.find_pv("AR:LIVE")
+            .unwrap()
+            .set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 4 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Shared(outbox.clone());
+        assert_eq!(
+            event_thread_sends(&db, state, access, sink, outbox, &mut drain),
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+            ],
+        );
+    }
+
+    /// Posts an update of AR:LIVE for each one framed, as many as are left.
+    struct Posting(Shared, Arc<PvDatabase>, usize);
+
+    impl EventSink for Posting {
+        fn stage(&mut self, frame: PooledFrame) {
+            if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes() && self.2 > 0 {
+                self.2 -= 1;
+                self.1
+                    .find_pv("AR:LIVE")
+                    .unwrap()
+                    .set(EpicsValue::Double(self.2 as f64))
+                    .expect("a value of the PV's type");
+            }
+            self.0.stage(frame);
+        }
+        fn send(&mut self) {
+            self.0.send();
+        }
+    }
+
+    /// Updates posted as fast as they are framed do not hold back a rights
+    /// change that waits for the queue's turn.
+    #[tokio::test]
+    async fn updates_that_keep_coming_leave_the_event_thread_its_walks() {
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        monitor(&mut state, &outbox, sid);
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 2 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Posting(Shared(outbox.clone()), db.clone(), 20);
+        let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
+        assert_eq!(
+            sent[..3],
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_ACCESS_RIGHTS
+            ],
+            "{sent:?}"
+        );
+        assert_eq!(sent.len(), 23, "{sent:?}");
+    }
+
+    /// Nor with more monitors than one queue takes, when the updates in the
+    /// second wait behind a first that never runs empty; and neither do they
+    /// hold back the `CA_PROTO_SERVER_DISCONN` of a PV that went.
+    #[tokio::test]
+    async fn updates_on_two_queues_leave_the_event_thread_its_walks() {
+        use epics_base_rs::server::event_queue::{event_que_size, events_per_que};
+        use futures_util::FutureExt;
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:GONE").await;
+        for _ in 0..events_per_que() + 4 {
+            monitor(&mut state, &outbox, sid);
+        }
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        let of = db.clone();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk == 1 {
+                of.remove_simple_pv("AR:GONE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+                access_tx.send(()).unwrap();
+            }
+        });
+        // What one pass can take of a queue: its ring, renewed 16 times.
+        let pass = 17 * event_que_size();
+        let sink = Posting(Shared(outbox.clone()), db.clone(), 6 * pass);
+        let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
+        let at = |cmd| sent.iter().rposition(|&c| c == cmd).expect("was sent");
+        assert!(sent.len() > 6 * pass, "{} frames", sent.len());
+        assert!(at(CA_PROTO_ACCESS_RIGHTS) <= 2 * pass + 1);
+        assert!(at(CA_PROTO_SERVER_DISCONN) <= 4 * pass + 2);
+    }
+
+    /// EVENTS_OFF ends updates that come as fast as they are framed, and
+    /// nothing else: what waits for a turn goes out while an update of another
+    /// queue is withheld, a put's answer with it.
+    #[tokio::test]
+    async fn events_off_ends_the_updates_and_nothing_else() {
+        use epics_base_rs::server::event_queue::{EventUser, event_que_size, events_per_que};
+        use futures_util::FutureExt;
+        const QUEUED: f64 = 0.25;
+        const HELD: f64 = 0.75;
+        struct Withholding {
+            sink: Posting,
+            events: Arc<EventUser>,
+            answer: Option<CaHeader>,
+        }
+        impl EventSink for Withholding {
+            fn stage(&mut self, frame: PooledFrame) {
+                assert!(!frame.ends_with(&HELD.to_be_bytes()), "withheld");
+                if frame.ends_with(&QUEUED.to_be_bytes())
+                    && let Some(answer) = self.answer.take()
+                {
+                    self.events.flow_ctrl_on();
+                    self.sink
+                        .1
+                        .find_pv("AR:HELD")
+                        .unwrap()
+                        .set(EpicsValue::Double(HELD))
+                        .expect("a value of the PV's type");
+                    PutAnswers {
+                        writer: &self.sink.0.0,
+                        events: &self.events,
+                    }
+                    .push(answer.to_bytes().to_vec());
+                }
+                self.sink.stage(frame);
+            }
+            fn send(&mut self) {
+                self.sink.send();
+            }
+        }
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:HELD").await;
+        let held = *state.channels.keys().find(|&&at| at != sid).unwrap();
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:GONE").await;
+        for _ in 1..events_per_que() {
+            monitor(&mut state, &outbox, held);
+        }
+        for _ in 0..4 {
+            monitor(&mut state, &outbox, sid);
+        }
+        db.find_pv("AR:LIVE")
+            .unwrap()
+            .set(EpicsValue::Double(QUEUED))
+            .expect("a value of the PV's type");
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        let of = db.clone();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 3 {
+                access_tx.send(()).unwrap();
+            }
+            if walk == 2 {
+                of.remove_simple_pv("AR:GONE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+            }
+        });
+        let ring = event_que_size();
+        let sink = Withholding {
+            sink: Posting(Shared(outbox.clone()), db.clone(), 12 * ring),
+            events: state.event_user(),
+            answer: Some(CaHeader::new(CA_PROTO_WRITE_NOTIFY)),
+        };
+        let sent = event_thread_sends(&db, state, access, sink, outbox, &mut drain);
+        assert!(sent.len() < 2 * ring, "{} frames", sent.len());
+        for cmd in [
+            CA_PROTO_ACCESS_RIGHTS,
+            CA_PROTO_WRITE_NOTIFY,
+            CA_PROTO_SERVER_DISCONN,
+        ] {
+            assert!(sent.contains(&cmd), "{cmd} in {sent:?}");
+        }
+    }
+
+    /// A rights change that waits for the queue's turn is no answer owed: a
+    /// put answered meanwhile is sent at once.
+    #[tokio::test]
+    async fn a_put_is_answered_ahead_of_the_turn_a_walk_waits_for() {
+        struct Answering {
+            sink: Shared,
+            events: Arc<epics_base_rs::server::event_queue::EventUser>,
+            answer: Option<CaHeader>,
+        }
+        impl EventSink for Answering {
+            fn stage(&mut self, frame: PooledFrame) {
+                if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes()
+                    && let Some(answer) = self.answer.take()
+                {
+                    PutAnswers {
+                        writer: &self.sink.0,
+                        events: &self.events,
+                    }
+                    .push(answer.to_bytes().to_vec());
+                }
+                self.sink.stage(frame);
+            }
+            fn send(&mut self) {
+                self.sink.send();
+            }
+        }
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, sid) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+        monitor(&mut state, &outbox, sid);
+        db.find_pv("AR:LIVE")
+            .unwrap()
+            .set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk < 2 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Answering {
+            sink: Shared(outbox.clone()),
+            events: state.event_user(),
+            answer: Some(CaHeader::new(CA_PROTO_WRITE_NOTIFY)),
+        };
+        assert_eq!(
+            event_thread_sends(&db, state, access, sink, outbox, &mut drain),
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_WRITE_NOTIFY,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_EVENT_ADD,
+                CA_PROTO_ACCESS_RIGHTS,
+            ],
+        );
+    }
+
+    /// Rights that change during each walk do not hold back the
+    /// `CA_PROTO_SERVER_DISCONN` of a PV that went.
+    #[tokio::test]
+    async fn rights_that_keep_changing_do_not_hide_a_destroyed_pv() {
+        use futures_util::FutureExt;
+        let db = Arc::new(PvDatabase::new());
+        let (_acf, mut state, outbox, mut drain, _) = open(&db).await;
+        open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+
+        let (access_tx, access) = broadcast::channel(4);
+        access_tx.send(()).unwrap();
+        let of = db.clone();
+        turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk == 2 {
+                of.remove_simple_pv("AR:LIVE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+            }
+            if walk < 4 {
+                access_tx.send(()).unwrap();
+            }
+        });
+        let sink = Shared(outbox.clone());
+        assert_eq!(
+            event_thread_sends(&db, state, access, sink, outbox, &mut drain),
+            [
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_ACCESS_RIGHTS,
+                CA_PROTO_SERVER_DISCONN,
+                CA_PROTO_ACCESS_RIGHTS,
+            ],
+        );
+    }
+
+    /// A client that leaves is told of the PV that went before, and rights that
+    /// keep changing do not hold up its end.
+    #[tokio::test]
+    async fn a_leaving_client_is_told_of_a_pv_that_went_before() {
+        for (gone, told) in [
+            (false, vec![]),
+            (true, vec![CA_PROTO_ACCESS_RIGHTS, CA_PROTO_SERVER_DISCONN]),
+        ] {
+            let db = Arc::new(PvDatabase::new());
+            let (_acf, mut state, outbox, mut drain, _) = open(&db).await;
+            open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+
+            let (access_tx, access) = broadcast::channel(4);
+            access_tx.send(()).unwrap();
+            turn_over_at_each_walk(&db, "AR:MOVES", move |_| {
+                access_tx.send(()).unwrap();
+            });
+            let changes = table_changes(db.pv_destroyed_events(), access);
+            if gone {
+                db.remove_simple_pv("AR:LIVE").await.expect("was there");
+            }
+            let sink = Shared(outbox.clone());
+            assert_eq!(
+                run_event_thread(state, changes, sink, outbox, &mut drain, true),
+                (false, told),
+            );
+        }
+    }
+
+    /// One wake answers all that was told before it, more than the channel
+    /// holds too, and none of what is told after it.
+    #[tokio::test]
+    async fn a_wake_takes_every_change_told_before_it() {
+        use futures_util::FutureExt;
+        for (destroyed, access) in [(1, 0), (0, 1), (1, 1), (3, 0), (0, 9), (9, 9)] {
+            let (destroyed_tx, destroyed_rx) = broadcast::channel(4);
+            let (access_tx, access_rx) = broadcast::channel(4);
+            let mut changes = table_changes(destroyed_rx, access_rx);
+            let mut next = || {
+                let wake = changes.next().now_or_never()?.expect("both tellers live");
+                Some((wake.destroyed, wake.access))
+            };
+            assert_eq!(next(), None);
+            for _ in 0..destroyed {
+                destroyed_tx.send(()).unwrap();
+            }
+            for _ in 0..access {
+                access_tx.send(()).unwrap();
+            }
+            assert_eq!(
+                next(),
+                Some((destroyed > 0, access > 0)),
+                "{destroyed} {access}"
+            );
+            assert_eq!(next(), None, "{destroyed} {access}");
+            access_tx.send(()).unwrap();
+            assert_eq!(next(), Some((false, true)), "{destroyed} {access}");
+        }
+        let (tell, told) = broadcast::channel(4);
+        let mut changes = table_changes(tell.subscribe(), told);
+        drop(tell);
+        assert!(changes.next().await.is_none());
+    }
+
+    /// Rights that change during each walk of the channel table leave the
+    /// client a request between two walks, ten that wait make one walk, and
+    /// the last is answered.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn rights_that_keep_changing_leave_the_client_its_requests() {
+        use super::destroyed_channel_teardown_tests::spawn_server;
+        use super::non_graceful_disconnect_teardown_tests::{
+            create_chan_frame, read_create_chan_sid, version_frame,
+        };
+        use fact_budget::FACT_BUDGET;
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn next_frame(client: &mut tokio::io::DuplexStream) -> (u16, u32) {
+            let mut header = [0u8; CaHeader::SIZE];
+            tokio::time::timeout(FACT_BUDGET, client.read_exact(&mut header))
+                .await
+                .expect("a frame")
+                .expect("the circuit is up");
+            let mut payload = vec![0u8; u16::from_be_bytes([header[2], header[3]]) as usize];
+            client.read_exact(&mut payload).await.unwrap();
+            (
+                u16::from_be_bytes([header[0], header[1]]),
+                word(&header, 12),
+            )
+        }
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("AR:LIVE", EpicsValue::Double(1.5)).await.unwrap();
+        db.add_pv("AR:MOVES", EpicsValue::Double(1.5))
+            .await
+            .unwrap();
+        let (mut client, _events, access_tx, server) =
+            spawn_server(db.clone(), PEER.parse().unwrap());
+        client.write_all(&version_frame()).await.unwrap();
+        client
+            .write_all(&create_chan_frame(1, "AR:LIVE"))
+            .await
+            .unwrap();
+        let sid = read_create_chan_sid(&mut client, FACT_BUDGET).await;
+        client
+            .write_all(&create_chan_frame(2, "AR:MOVES"))
+            .await
+            .unwrap();
+        read_create_chan_sid(&mut client, FACT_BUDGET).await;
+
+        let of = db.clone();
+        let tell = access_tx.clone();
+        let walks = turn_over_at_each_walk(&db, "AR:MOVES", move |walk| {
+            if walk == 3 {
+                of.remove_simple_pv("AR:LIVE")
+                    .now_or_never()
+                    .expect("nothing to wait for")
+                    .expect("was there");
+            }
+            if walk < 5 {
+                tell.send(()).unwrap();
+            }
+        });
+        let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        read.data_type = DBR_DOUBLE;
+        read.count = 1;
+        read.cid = sid;
+        read.available = 7;
+        // The server runs once this test waits.
+        for _ in 0..10 {
+            access_tx.send(()).unwrap();
+        }
+        client.write_all(&read.to_bytes()).await.unwrap();
+        let mut sent = Vec::new();
+        while sent.len() < 7 {
+            sent.push(next_frame(&mut client).await);
+        }
+        // Sent by the circuit's deliverer, a task of its own.
+        let gone = sent.iter().position(|&f| f == (CA_PROTO_SERVER_DISCONN, 0));
+        sent.remove(gone.unwrap_or_else(|| panic!("the PV that went is told: {sent:?}")));
+        assert_eq!(
+            sent,
+            [
+                (CA_PROTO_ACCESS_RIGHTS, 1),
+                (CA_PROTO_READ_NOTIFY, 7),
+                (CA_PROTO_ACCESS_RIGHTS, 3),
+                (CA_PROTO_ACCESS_RIGHTS, 1),
+                (CA_PROTO_ACCESS_RIGHTS, 3),
+                (CA_PROTO_ACCESS_RIGHTS, 1),
+            ]
+        );
+        assert_eq!(walks.load(Ordering::SeqCst), 5);
+        server.abort();
     }
 
     /// A put to a record's `special(SPC_NOMOD)` field under a read-write ACF
@@ -21280,6 +22759,8 @@ mod circuit_writer_tests {
     struct Budgeted {
         io: DuplexStream,
         budget: Arc<AtomicUsize>,
+        /// Beyond the budget the peer is gone, not the write at fault.
+        gone: Arc<AtomicBool>,
         read_faults: std::vec::IntoIter<std::io::Error>,
     }
 
@@ -21303,6 +22784,9 @@ mod circuit_writer_tests {
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             let left = self.budget.load(Ordering::SeqCst);
+            if left == 0 && self.gone.load(Ordering::SeqCst) {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
             if left == 0 {
                 return Poll::Ready(Err(std::io::Error::other("injected write failure")));
             }
@@ -21439,6 +22923,7 @@ mod circuit_writer_tests {
         server: tokio::task::JoinHandle<CaResult<()>>,
         audit: mpsc::UnboundedReceiver<String>,
         budget: Arc<AtomicUsize>,
+        gone: Arc<AtomicBool>,
         stats: Arc<super::super::stats::ServerStats>,
         /// The server's hold on what the circuit leaves behind.
         left_writes: Arc<super::LeftWrites>,
@@ -21458,6 +22943,7 @@ mod circuit_writer_tests {
         read_faults: Vec<std::io::Error>,
     ) -> Circuit {
         let budget = Arc::new(AtomicUsize::new(usize::MAX));
+        let gone = Arc::new(AtomicBool::new(false));
         let (lines, audit) = mpsc::unbounded_channel();
         let logger = AuditLogger::new(
             &epics_base_rs::runtime::task::Reactor::current().expect("test runtime"),
@@ -21473,6 +22959,7 @@ mod circuit_writer_tests {
             Budgeted {
                 io: server_io,
                 budget: budget.clone(),
+                gone: gone.clone(),
                 read_faults: read_faults.into_iter(),
             },
             "127.0.0.1:55501".parse().unwrap(),
@@ -21498,6 +22985,7 @@ mod circuit_writer_tests {
             server,
             audit,
             budget,
+            gone,
             stats,
             left_writes,
             leaves,
@@ -21694,6 +23182,19 @@ mod circuit_writer_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn parked_gets_are_answered_as_the_peer_reads() {
+        parked_gets_end_as_the_peer_reads(ECA_NORMAL).await;
+    }
+
+    /// Likewise their refusals once read access is lost: each carries the
+    /// count asked for in zeros.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn parked_gets_without_access_are_answered_as_the_peer_reads() {
+        parked_gets_end_as_the_peer_reads(ECA_NORDACCESS).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn parked_gets_end_as_the_peer_reads(status: u32) {
         const COUNT: usize = 512 * 1024;
         const GETS: u32 = 32;
         const REPLY: usize = COUNT * 8;
@@ -21710,7 +23211,16 @@ mod circuit_writer_tests {
         db.add_pv("BIG", value.clone()).await.expect("add pv");
         let fetched = Arc::new(AtomicUsize::new(0));
         let first = Arc::new(tokio::sync::Notify::new());
-        db.find_pv("BIG").expect("pv").set_read_hook({
+        let big_pv = db.find_pv("BIG").expect("pv");
+        let granted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let read = granted.clone();
+        big_pv.set_access_hook(Arc::new(move |_, _| {
+            epics_base_rs::server::pv::AccessDecision {
+                read: read.load(Ordering::SeqCst),
+                write: true,
+            }
+        }));
+        big_pv.set_read_hook({
             let (fetched, first) = (fetched.clone(), first.clone());
             Arc::new(move |_| {
                 let nth = fetched.fetch_add(1, Ordering::SeqCst);
@@ -21751,11 +23261,15 @@ mod circuit_writer_tests {
             .expect("write ECHO");
         assert_eq!(read_frame(&mut c.client).await.0.cmmd, CA_PROTO_ECHO);
 
+        granted.store(status != ECA_NORDACCESS, Ordering::SeqCst);
         let before = peak_rss();
         first.notify_one();
         for ioid in 1..=GETS {
             let (hdr, payload) = read_frame(&mut c.client).await;
-            assert_eq!((hdr.cmmd, hdr.available), (CA_PROTO_READ_NOTIFY, ioid));
+            assert_eq!(
+                (hdr.cmmd, hdr.available, hdr.cid),
+                (CA_PROTO_READ_NOTIFY, ioid, status)
+            );
             assert_eq!(payload.len(), REPLY);
         }
         let grown = peak_rss() - before;
@@ -21846,6 +23360,182 @@ mod circuit_writer_tests {
             c.stats.bytes_out.load(Ordering::Relaxed),
             c.client.received as u64
         );
+    }
+
+    /// The puts of a peer that hung up are performed though it takes no more
+    /// answers, and its circuit ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_held_for_a_peer_that_stopped_reading_is_performed() {
+        use super::postponed_put_resume_tests::AsyncOnce;
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        let busy = AsyncOnce {
+            val: 0.0,
+            pending: true,
+        };
+        db.add_record("BUSY", Box::new(busy)).await.expect("add");
+        let mut c = circuit(db.clone(), 1024);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        c.client
+            .write_all(&super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "BUSY"))
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        for n in 1..=3 {
+            c.client
+                .write_all(&write_notify_frame(sid, n, f64::from(n)))
+                .await
+                .expect("write WRITE_NOTIFY");
+        }
+        settled().await;
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        settled().await;
+        c.client.shutdown().await.expect("hang up");
+        settled().await;
+
+        let value = || db.get_pv("BUSY").expect("the record");
+        assert_eq!(value(), EpicsValue::Double(1.0));
+        db.complete_async_record("BUSY").await.expect("it is busy");
+        tokio::time::timeout(FACT_BUDGET, c.server)
+            .await
+            .expect("the circuit ends though its peer reads nothing more")
+            .expect("handle_client does not panic")
+            .expect("a hang-up ends the circuit cleanly");
+        assert_eq!(value(), EpicsValue::Double(3.0));
+    }
+
+    /// A circuit whose next send finds its peer gone, and that send.
+    async fn lost(c: &mut Circuit, sid: u32) {
+        c.gone.store(true, Ordering::SeqCst);
+        c.budget.store(0, Ordering::SeqCst);
+        let get = read_notify(sid, 1, 1);
+        c.client.write_all(&get).await.expect("write READ_NOTIFY");
+        settled().await;
+    }
+
+    /// What a peer sent before a send found it gone is served to the end of its
+    /// socket, and its channels and monitors go there, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_circuit_whose_peer_is_gone_is_read_to_its_end() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        db.add_pv("VAL", EpicsValue::Double(0.0)).await.expect("pv");
+        let mut c = circuit(db.clone(), 1 << 16);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        let create = super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "VAL");
+        c.client
+            .write_all(&create)
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        lost(&mut c, sid).await;
+        let sent = c.stats.bytes_out.load(Ordering::Relaxed);
+
+        for n in 1..=3 {
+            db.put_pv("BIG", big(f64::from(n))).await.expect("post");
+            for frame in [
+                write_notify_frame(sid, n, f64::from(n)),
+                read_notify(sid, 1, n),
+            ] {
+                c.client.write_all(&frame).await.expect("write");
+            }
+            settled().await;
+            assert_eq!(db.get_pv("VAL").unwrap(), EpicsValue::Double(f64::from(n)));
+        }
+        let watchers = || db.find_pv("BIG").expect("pv").subscriber_count();
+        assert_eq!(watchers(), 1);
+        assert!(!c.server.is_finished());
+
+        c.client.shutdown().await.expect("the socket's end");
+        c.server
+            .await
+            .expect("handle_client does not panic")
+            .expect("a peer that is gone ends the circuit cleanly");
+        assert_eq!(watchers(), 0);
+        assert_eq!(c.stats.bytes_out.load(Ordering::Relaxed), sent);
+        let line = disconnect_line(&mut c.audit).await;
+        assert!(line.contains("ok"), "{line}");
+    }
+
+    /// A request its PV postponed goes with the peer, as pcas deletes it with
+    /// the client, though more is still in the socket.
+    #[tokio::test(start_paused = true)]
+    async fn a_postponed_request_goes_with_the_peer_that_is_gone() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        db.add_pv("HELD", EpicsValue::Double(0.0))
+            .await
+            .expect("pv");
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        db.find_pv("HELD")
+            .expect("pv")
+            .set_write_hook(Arc::new(move |_value, _ctx| {
+                let open = open.clone();
+                Box::pin(async move {
+                    Ok(epics_base_rs::server::pv::forward_at_once(move |done| {
+                        open.lock().unwrap().extend(done);
+                        Ok(())
+                    }))
+                })
+            }));
+        let mut c = circuit(db.clone(), 1 << 16);
+        monitoring(&mut c, "BIG", 1).await;
+        let create = super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "HELD");
+        c.client
+            .write_all(&create)
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        for ioid in 1..=101 {
+            c.client
+                .write_all(&write_notify_frame(sid, ioid, 1.0))
+                .await
+                .expect("write WRITE_NOTIFY");
+        }
+        settled().await;
+        assert!(!c.server.is_finished());
+
+        c.gone.store(true, Ordering::SeqCst);
+        c.budget.store(0, Ordering::SeqCst);
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        tokio::time::timeout(FACT_BUDGET, c.server)
+            .await
+            .expect("the circuit ends though its PV ends no IO")
+            .expect("handle_client does not panic")
+            .expect("a peer that is gone ends the circuit cleanly");
+    }
+
+    /// The gets of a peer that hung up end with its circuit, not with the time
+    /// the writer has left for what the peer no longer takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_get_upstream_does_not_wait_for_the_writer_to_give_up() {
+        use super::destroyed_channel_teardown_tests::{Line, parked_read_db, ready, sent_reads};
+        let (db, pv) = parked_read_db().await;
+        ready(&pv);
+        let sent = sent_reads(&pv);
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        let mut c = circuit(db.clone(), 1024);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        let create =
+            super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "AR4:pending");
+        c.client
+            .write_all(&create)
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        let get = read_notify(sid, 1, 1);
+        c.client.write_all(&get).await.expect("write READ_NOTIFY");
+        settled().await;
+        let line = Arc::new(Line::default());
+        assert!(sent.lock()[0].waits_in(&line, 0));
+
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        settled().await;
+        c.client.shutdown().await.expect("hang up");
+        settled().await;
+        assert_eq!(*line.0.lock(), [0]);
+        assert!(!c.server.is_finished(), "the writer still has its time");
+        let _ = c.server.await;
     }
 
     /// A put may end the server, as one to a gateway's quit PV does. The

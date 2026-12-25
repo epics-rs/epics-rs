@@ -33,6 +33,7 @@ PV(int,t2,"{G3}",EvFlag);
 PV(int,tx,"{NO}",EvFlag);
 PV(double,gain,"{P}{H}{F}gain",NoMon);
 PV(int,gainidx,"{P}{H}{F}gainidx",EvFlag);
+PV(int,idxNow,"{P}{H}{F}gainidx",NoMon);	/* gainidx as it is now */
 PV(int,debug_flag,"{P}{H}{F}debug",EvFlag);
 
 int curgain;
@@ -51,6 +52,25 @@ char* SNLtaskName;
 
 %%static int powers[] = {5,6,7,8,9,10,11,0,3,4,5,6,7,8,9,0};
 
+/* C defect fixed: C put its own index over whatever gainidx held, so also over
+   a request it had yet to take. showIdx(), the one place that writes gainidx,
+   goes only over the value the program has seen last, and holds the record
+   between that look and its put; in another IOC it cannot be held. */
+int idxSeen;
+char *idxName;
+
+void showIdx(int idx)
+{
+    %{dbScanLockGuard held(idxName);}%
+    pvGet(idxNow,SYNC);
+    if( idxNow == idxSeen )
+    {
+        idxSeen = idx;
+        idxNow = idx;
+        pvPut(idxNow);
+    }
+}
+
 ss femto
 {
 
@@ -59,6 +79,10 @@ ss femto
         when()
         {
             SNLtaskName = macValueGet("name");
+
+            idxName = pvName(gainidx);
+            pvGet(idxNow,SYNC);
+            idxSeen = idxNow;
 
             pvGet(t0,SYNC);
             pvGet(t1,SYNC);
@@ -97,8 +121,7 @@ ss femto
 
             curgain = -1;
             req = newidx;
-            gainidx = newidx;
-            PVPUT(gainidx,gainidx);
+            showIdx(newidx);
             PVPUT(gain,pow(10,powers[newidx]));
             sprintf(msg,"gainidx = %d",newidx);
             DEBUG_PRINT(2,msg);
@@ -107,7 +130,8 @@ ss femto
             efClear(t1_mon);
             efClear(t2_mon);
             efClear(tx_mon);
-            efClear(gainidx_mon);
+            /* C defect: clearing gainidx_mon here dropped a request made since
+               the program started. */
             efClear(debug_flag_mon);
 
             DEBUG_PRINT(2,"init complete");
@@ -143,8 +167,7 @@ ss femto
             if( newidx != curgain )
             {
                 curgain = newidx;
-                gainidx = newidx;
-                PVPUT(gainidx,gainidx);
+                showIdx(newidx);
             }
             PVPUT(gain,pow(10,powers[newidx]));
             sprintf(msg,"gainidx = %d",newidx);
@@ -164,8 +187,7 @@ ss femto
               req == UNUSED_GAIN || req == MAX_GAIN ) )
         {
             req = 6;
-            gainidx = req;
-            PVPUT(gainidx,gainidx);
+            showIdx(req);
             DEBUG_PRINT(4,"resetting gain to 1e11");
         } state changeGain
 
@@ -176,7 +198,7 @@ ss femto
 
         when( req < MIN_GAIN )
         {
-            PVPUT(gainidx,curgain);
+            showIdx(curgain);
             PVPUT(gain,pow(10,powers[curgain]));
             sprintf(msg,"Requested gain (%d) too low!",req);
             DEBUG_PRINT(2,msg);
@@ -184,7 +206,7 @@ ss femto
 
         when( req > MAX_GAIN )
         {
-            PVPUT(gainidx,curgain);
+            showIdx(curgain);
             PVPUT(gain,pow(10,powers[curgain]));
             sprintf(msg,"Requested gain (%d) too high!",req);
             DEBUG_PRINT(2,msg);
@@ -192,7 +214,7 @@ ss femto
 
         when( req == UNUSED_GAIN || req == MAX_GAIN )
         {
-            PVPUT(gainidx,curgain);
+            showIdx(curgain);
             PVPUT(gain,pow(10,powers[curgain]));
             sprintf(msg,"Requested gain (%d) invalid!",req);
             DEBUG_PRINT(2,msg);
@@ -351,7 +373,9 @@ ss femto
         /* C tested the bits first, and updateGain then wrote over the request. */
         when( efTestAndClear(gainidx_mon) )
         {
-            req = gainidx;
+            pvGet(idxNow,SYNC);
+            idxSeen = idxNow;
+            req = idxNow;
             DEBUG_PRINT(2,"gain change");
         } state changeGain
 

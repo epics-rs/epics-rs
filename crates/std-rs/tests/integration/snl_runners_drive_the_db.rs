@@ -13,7 +13,8 @@
 // `Cargo.toml`.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::recgbl::EventMask;
@@ -514,6 +515,13 @@ async fn femto_ioc_with_bits(bits: [i32; 4]) -> Option<CaServer> {
 /// The same, with a put of a bit PV completing `delay` seconds later, as an
 /// amplifier's own IOC may take.
 async fn femto_ioc_with_bits_taking(bits: [i32; 4], delay: &str) -> Option<CaServer> {
+    femto_ioc_with(bits, delay, "").await
+}
+
+/// "linger" holds, or has held, the records of its chain.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+async fn femto_ioc_with(bits: [i32; 4], delay: &str, extra: &str) -> Option<CaServer> {
     if own_process::rerun_with_env::<&str>(&[]) {
         return None;
     }
@@ -528,7 +536,7 @@ async fn femto_ioc_with_bits_taking(bits: [i32; 4], delay: &str) -> Option<CaSer
     }
     db_str += &format!(
         "\nrecord(ao, \"TEST:fem:done\") {{ }}\n\
-         record(seq, \"TEST:fem:slow\") {{ field(DLY1, \"{delay}\") field(DOL1, \"1\") field(LNK1, \"TEST:fem:done\") }}\n"
+         record(seq, \"TEST:fem:slow\") {{ field(DLY1, \"{delay}\") field(DOL1, \"1\") field(LNK1, \"TEST:fem:done\") }}\n{extra}"
     );
     let macros: HashMap<String, String> = [("P", "TEST:"), ("H", "fem"), ("F", "01")]
         .into_iter()
@@ -537,6 +545,12 @@ async fn femto_ioc_with_bits_taking(bits: [i32; 4], delay: &str) -> Option<CaSer
 
     let server = CaServerBuilder::new()
         .port(0)
+        .register_subroutine("linger", |_| {
+            HELD.store(true, Ordering::Release);
+            // not-a-wait: the records of the chain, held while the program hears of the put
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(0)
+        })
         .db_string(&db_str, &macros)
         .unwrap()
         .build()
@@ -818,7 +832,8 @@ async fn femto_ends_on(server: &CaServer, req: i16, what: &str) {
     let bits: Vec<_> = (0..4)
         .map(|n| EpicsValue::Long(i32::from(req >> n & 1)))
         .collect();
-    let gain = EpicsValue::Double(10f64.powi(i32::from(req) + 5));
+    let power = if req < 8 { req + 5 } else { req - 5 };
+    let gain = EpicsValue::Double(10f64.powi(i32::from(power)));
     let read = async || {
         let mut now = Vec::new();
         for pv in ["bit0", "bit1", "bit2", "noise"] {
@@ -899,6 +914,66 @@ async fn femto_keeps_a_request_that_comes_with_its_own_bits() {
         let gap = Duration::from_micros(50 * step);
         the_later_request_holds(&server, 3, 5, gap).await;
         the_later_request_holds(&server, 5, 3, gap).await;
+    }
+    seq_stop(task);
+}
+
+/// 5 asked for while the start puts `gain`, after the index of the bits.
+#[tokio::test]
+async fn femto_takes_a_request_made_during_the_start() {
+    let chain = r#"
+record(ao, "TEST:fem01gain") { field(FLNK, "TEST:fem:hold") }
+record(sub, "TEST:fem:hold") { field(SNAM, "linger") }
+"#;
+    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", chain).await else {
+        return;
+    };
+    let ask = async {
+        assert!(eventually(async || HELD.load(Ordering::Acquire)).await);
+        ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(5)).await;
+    };
+    let (task, ()) = tokio::join!(start_femto(&server), ask);
+    femto_ends_on(&server, 5, "5 asked for during the start").await;
+    seq_stop(task);
+}
+
+/// A put of `TEST:fem:hand` sets `bit2` and 200 ms later puts 5 to
+/// `gainidx`, which is locked for all that time: what the program puts there
+/// meanwhile comes right after the 5.
+#[tokio::test]
+async fn femto_a_bit_from_outside_takes_no_request_back() {
+    let chain = r#"
+record(longout, "TEST:fem:hand") { field(OUT, "TEST:fem:bit2 PP") field(FLNK, "TEST:fem:hold") }
+record(sub, "TEST:fem:hold") { field(SNAM, "linger") field(FLNK, "TEST:fem:user") }
+record(calcout, "TEST:fem:user") { field(CALC, "5") field(OUT, "TEST:fem01gainidx PP") }
+"#;
+    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", chain).await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    femto_ends_on(&server, 8, "the start").await;
+    ca_put(&server, "TEST:fem:hand", EpicsValue::Long(1)).await;
+    femto_ends_on(&server, 5, "5 asked for after bit2").await;
+    seq_stop(task);
+}
+
+/// The request comes some 10 us later each round, so in one of them between
+/// the program's look at the 99 and its put of the index it goes back to.
+#[tokio::test]
+async fn femto_a_refused_index_takes_no_request_back() {
+    let Some(server) = femto_ioc_holding_index_8().await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    for step in 0..60 {
+        let (req, gap) = ([5, 3][step % 2], Duration::from_micros(10 * step as u64));
+        ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(99)).await;
+        let refused = Instant::now();
+        while refused.elapsed() < gap {
+            std::hint::spin_loop();
+        }
+        ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(req)).await;
+        femto_ends_on(&server, req, &format!("{req}, {gap:?} after 99")).await;
     }
     seq_stop(task);
 }

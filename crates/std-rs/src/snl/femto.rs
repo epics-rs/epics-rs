@@ -4,7 +4,8 @@
 //! Rust has no use for, and the `powers` table its clauses index. The
 //! generated code expands the fragments inside its own `mod seqg`, so the
 //! table is defined here, where `use super::*` reaches it, and its arm
-//! expands to nothing.
+//! expands to nothing. The `dbScanLockGuard` of `showIdx` holds the record
+//! `gainidx`, when this IOC has it, to the end of the function.
 
 use epics_seq_rs::c::*;
 
@@ -12,6 +13,11 @@ macro_rules! seqg_escaped {
     (r#"#include <stdio.h>"#) => {};
     (r#"#include <math.h>"#) => {};
     (r#"static int powers[] = {5,6,7,8,9,10,11,0,3,4,5,6,7,8,9,0};"#) => {};
+    ($env:ident, r#"dbScanLockGuard held(idxName);"#) => {
+        let db = $env.database();
+        let record = db.get_record(&$env.var().idxName.get().to_c_vec());
+        let _held = record.map(|record| db.lock_instance(&record));
+    };
 }
 
 #[allow(non_upper_case_globals)] // the C name, which the generated code uses

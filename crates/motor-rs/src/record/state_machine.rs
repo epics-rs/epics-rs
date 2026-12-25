@@ -65,6 +65,7 @@ impl MotorRecord {
                 self.stat.mip.insert(MipFlags::STOP);
                 self.mark(m::MIP);
                 self.internal.pp = 0;
+                self.internal.backlash_pending = false;
             }
             self.show_running();
             return BlockExit::DoWork;
@@ -198,19 +199,30 @@ impl MotorRecord {
                 return true;
             }
             self.stat.mip.remove(MipFlags::JOG_STOP);
-        } else if mip.contains(MipFlags::MOVE) {
+        } else if self.leg_to_come() {
             // C 978 drops MIP_MOVE here, and with it the retry of a move
             // whose pp an earlier motion armed. Not copied: MOVE stays for
             // retry_test.
-            if self.internal.backlash_pending {
+            if mip.contains(MipFlags::MOVE) {
                 self.start_backlash_final(effects);
-                return true;
+            } else {
+                self.start_jog_backlash_final(effects);
             }
-        } else if mip.contains(MipFlags::JOG_BL1) {
-            self.start_jog_backlash_final(effects);
             return true;
         }
         false
+    }
+
+    /// The end of the leg that ran starts the last one.
+    pub(super) fn leg_to_come(&self) -> bool {
+        let mip = self.stat.mip;
+        let comes = mip.contains(MipFlags::JOG_BL1)
+            || mip.contains(MipFlags::MOVE) && self.internal.backlash_pending;
+        comes && !self.limit_stopped()
+    }
+
+    pub(super) fn motion_is_over(&self) -> bool {
+        self.at_rest() && !self.leg_to_come()
     }
 
     fn start_queued_home(&mut self, forward: bool, effects: &mut ProcessEffects) {

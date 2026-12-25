@@ -915,7 +915,11 @@ impl MotorRecord {
             self.stop_jog(effects);
             return true;
         }
-        mip.intersects(MipFlags::JOG_STOP | MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
+        let legs = mip.intersects(MipFlags::JOG_BL1 | MipFlags::JOG_BL2);
+        if legs {
+            self.name_the_place();
+        }
+        legs || mip.contains(MipFlags::JOG_STOP)
     }
 
     /// C do_work's chain end, on a pass its move block (2241) did not
@@ -2184,7 +2188,7 @@ impl MotorRecord {
         }
         // C 2206-2226, with DMOV 1 for a motion under way too.
         self.mark(m::MIP | m::DMOV);
-        if self.at_rest() {
+        if self.motion_is_over() {
             self.end_dwell();
             self.internal.sent.rest();
             self.stat.mip = MipFlags::empty();
@@ -2330,12 +2334,15 @@ impl MotorRecord {
                 self.settle_place();
             }
         }
-        let under_way = self.internal.sent.phase == Phase::Running;
         let place = match waits {
             Some(position) => position.dial,
             None => {
-                if !under_way && !self.at_rest() {
+                let Sent { to, phase } = self.internal.sent;
+                let goes_on =
+                    phase == Phase::Running || phase == Phase::Rested && self.leg_to_come();
+                if goes_on || !self.at_rest() {
                     let place = match self.internal.loads.last() {
+                        _ if goes_on => to,
                         Some(load) => load.to,
                         None if self.stat.movn == 0 => self.stands_at(),
                         None => self.pos.drbv,

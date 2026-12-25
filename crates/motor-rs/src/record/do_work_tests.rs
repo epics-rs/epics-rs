@@ -7341,6 +7341,228 @@ fn val_names_the_place_being_loaded_for_a_new_resolution() {
     );
 }
 
+/// The backlash leg goes on to the target once the load is answered, so VAL
+/// names that one, as it does while the axis moves. A retry is not sent in SET.
+#[test]
+fn val_names_the_target_the_leg_behind_a_load_goes_on_to() {
+    for (bdst, end) in [(0.5, -2.5), (0.0, -1.5)] {
+        for val in [4.0, -2.0] {
+            let case = format!("{bdst} {val}");
+            let mut axis = Axis::new();
+            axis.write("BDST", bdst);
+            axis.write("BACC", 0.1);
+            axis.write("VAL", -2.0);
+            assert_eq!(axis.pass(), [Move(-2.0 - bdst)], "{case}");
+            assert_eq!(axis.moving(-1.0), [], "{case}");
+            axis.write("MRES", 0.02);
+            assert_eq!(axis.pass(), [], "{case}");
+            let raw = end / 0.01;
+            assert_eq!(counts(&mut axis, raw, false), [Load(end)], "{case}");
+            axis.set("SET", 1);
+            axis.put("VAL", EpicsValue::Double(val));
+            assert_eq!(axis.pass(), [], "{case}");
+            let (leg, named) = if bdst == 0.0 {
+                (vec![], end)
+            } else {
+                (vec![Move(-2.0)], -2.0)
+            };
+            assert_eq!(counts(&mut axis, raw / 2.0, false), leg, "{case}");
+            assert_eq!(counts(&mut axis, named / 0.02, false), [], "{case}");
+            assert_eq!(axis.target(), [val, named, val, named], "{case}");
+            assert_eq!((axis.rec.pos.rbv, axis.rec.stat.dmov), (val, 1), "{case}");
+        }
+    }
+}
+
+/// The first leg of a move to 2 has ended at `end`, and MRES 0.02 put on the
+/// way is being loaded.
+fn between_the_legs(end: f64, high_switch: bool) -> Axis {
+    let mut axis = Axis::new();
+    axis.write("BDST", -0.5);
+    axis.write("BACC", 0.1);
+    axis.write("VAL", 2.0);
+    assert_eq!(axis.pass(), [Move(2.5)]);
+    axis.moving(1.0);
+    axis.write("MRES", 0.02);
+    axis.pass();
+    assert_eq!(axis.report(2.0 * end, false, high_switch), [Load(end)]);
+    axis
+}
+
+#[test]
+fn val_in_set_ends_at_the_number_put_beside_a_leg_and_a_load() {
+    // The leg goes on in the counts of a second MRES.
+    let mut axis = between_the_legs(2.5, false);
+    axis.set("SET", 1);
+    axis.write("MRES", 0.04);
+    axis.put("VAL", EpicsValue::Double(4.0));
+    axis.pass();
+    assert_eq!(counts(&mut axis, 125.0, false), [Move(4.0)]);
+    counts(&mut axis, 100.0, false);
+    assert_eq!((axis.rec.pos.val, axis.rec.pos.rbv), (4.0, 4.0));
+
+    // A limit switch ended the leg before.
+    let mut axis = between_the_legs(1.8, true);
+    axis.set("SET", 1);
+    axis.put("VAL", EpicsValue::Double(4.0));
+    axis.pass();
+    for _ in 0..2 {
+        assert_eq!(axis.report(1.8, false, true), []);
+    }
+    assert_eq!((axis.rec.pos.val, axis.rec.pos.rbv), (4.0, 4.0));
+}
+
+/// At 5.8 on the way to 5.5, the first leg behind a jog stopped at 6.
+fn on_the_leg_of_a_stopped_jog() -> Axis {
+    let mut axis = Axis::new();
+    axis.set("RTRY", 0);
+    axis.write("BDST", 0.5);
+    axis.write("BACC", 0.1);
+    axis.set("JOGF", 1);
+    assert_eq!(axis.pass(), [Jog]);
+    axis.moving(5.0);
+    axis.set("JOGF", 0);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(6.0), [Move(5.5)]);
+    axis.moving(5.8);
+    axis
+}
+
+#[test]
+fn val_in_set_names_where_the_last_leg_of_a_stopped_jog_ends() {
+    let mut axis = on_the_leg_of_a_stopped_jog();
+    axis.write("MRES", 0.02);
+    axis.pass();
+    assert_eq!(counts(&mut axis, 550.0, false), [Load(5.5)]);
+    axis.set("SET", 1);
+    axis.put("VAL", EpicsValue::Double(4.0));
+    axis.pass();
+    axis.set("SET", 0);
+    axis.put("VAL", EpicsValue::Double(10.0));
+    assert_eq!(axis.rec.pos.off, -2.0);
+}
+
+#[test]
+fn val_in_set_names_where_the_legs_of_a_stopped_jog_end_in_new_counts() {
+    for first in [true, false] {
+        let mut axis = on_the_leg_of_a_stopped_jog();
+        let name = |axis: &mut Axis| {
+            axis.set("SET", 1);
+            axis.write("MRES", 0.02);
+            axis.pass();
+            axis.put("VAL", EpicsValue::Double(4.0));
+            axis.pass();
+        };
+        if first {
+            name(&mut axis);
+            assert_eq!(counts(&mut axis, 550.0, false), [Move(12.0)]);
+        } else {
+            assert_eq!(axis.stopped(5.5), [Move(6.0)]);
+            name(&mut axis);
+        }
+        counts(&mut axis, 600.0, false);
+        assert_eq!((axis.rec.pos.val, axis.rec.pos.rbv), (4.0, 4.0), "{first}");
+    }
+}
+
+#[test]
+fn val_in_set_names_no_target_a_home_has_left() {
+    let mut axis = Axis::new();
+    axis.write("BDST", 0.5);
+    axis.write("BACC", 0.1);
+    axis.write("DLY", 1.0);
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(4.5)]);
+    axis.moving(1.0);
+    axis.set("SPMG", PAUSE);
+    axis.pass();
+    axis.stopped(3.0);
+    go(&mut axis);
+    axis.set("HOMF", 1);
+    axis.pass();
+    axis.moving(1.0);
+    axis.set("SET", 1);
+    axis.put("VAL", EpicsValue::Double(10.0));
+    axis.pass();
+    assert_eq!((axis.rec.pos.off, axis.rec.pos.rbv), (9.0, 10.0));
+}
+
+/// The target of a running move is where the axis ends, in the counts of an
+/// MRES put on the way too.
+/// A stop of NTM takes the last leg its start.
+#[test]
+fn val_in_set_waits_for_no_leg_a_wrong_way_stop_took_away() {
+    for bdst in [0.0, 0.5] {
+        let mut axis = Axis::new();
+        axis.write("DLY", 1.0);
+        axis.write("BDST", bdst);
+        axis.write("BACC", 0.1);
+        axis.write("VAL", 8.0);
+        assert_eq!(axis.pass(), [Move(8.0 - bdst)], "{bdst}");
+        axis.moving(1.0);
+        axis.put("VAL", EpicsValue::Double(-8.0));
+        axis.pass();
+        assert_eq!(axis.moving(3.0), [Stop], "{bdst}");
+        assert_eq!(axis.stopped(3.0), [], "{bdst}");
+        axis.set("SET", 1);
+        axis.put("VAL", EpicsValue::Double(4.0));
+        assert_eq!(axis.pass(), [], "{bdst}");
+        let rec = &axis.rec;
+        assert_eq!(
+            (rec.pos.val, rec.pos.rbv, rec.stat.dmov),
+            (4.0, 4.0, 1),
+            "{bdst}"
+        );
+    }
+}
+
+#[test]
+fn val_in_set_names_where_a_running_move_ends_in_new_counts() {
+    for bdst in [0.0, 0.5] {
+        let mut axis = Axis::new();
+        axis.set("RTRY", 0);
+        axis.write("BDST", bdst);
+        axis.write("BACC", 0.1);
+        axis.write("VAL", 8.0);
+        axis.pass();
+        axis.moving(1.0);
+        axis.set("SET", 1);
+        axis.write("MRES", 0.02);
+        axis.pass();
+        axis.put("VAL", EpicsValue::Double(4.0));
+        axis.pass();
+        counts(&mut axis, 700.0, true);
+        let leg = [Move(16.0)];
+        assert_eq!(
+            counts(&mut axis, 800.0 - bdst / 0.01, false),
+            leg[..usize::from(bdst != 0.0)]
+        );
+        counts(&mut axis, 800.0, false);
+        assert_eq!((axis.rec.pos.val, axis.rec.pos.rbv), (4.0, 4.0), "{bdst}");
+    }
+}
+
+/// The answer to STUP shows the first leg at rest and ends nothing.
+#[test]
+fn val_in_set_leaves_the_last_leg_its_start() {
+    let mut axis = Axis::new();
+    axis.write("BDST", 0.5);
+    axis.write("BACC", 0.1);
+    axis.write("VAL", 8.0);
+    assert_eq!(axis.pass(), [Move(7.5)]);
+    axis.set("STUP", 1);
+    axis.pass();
+    assert_eq!(axis.stopped(7.5), []);
+    axis.set("SET", 1);
+    axis.put("VAL", EpicsValue::Double(4.0));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.rec.stat.dmov, 0);
+    assert_eq!(axis.stopped(7.5), [Move(8.0)]);
+    assert_eq!(axis.stopped(8.0), []);
+    let rec = &axis.rec;
+    assert_eq!((rec.pos.val, rec.pos.rbv, rec.stat.dmov), (4.0, 4.0, 1));
+}
+
 #[test]
 fn a_position_put_during_the_load_of_a_new_resolution_is_loaded() {
     for (frozen, field, value) in [

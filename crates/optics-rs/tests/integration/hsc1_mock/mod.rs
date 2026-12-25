@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use named_port::HeldPort;
@@ -108,6 +108,10 @@ struct State {
     lost: Option<String>,
     seen: Vec<String>,
     seen_at: Vec<Instant>,
+    /// Bytes of the commands whose replies are not out yet.
+    unanswered: usize,
+    /// The replies on their way take the time a test gave them.
+    replies_take_time: bool,
     /// Texts the module sent and the IOC's port did not read.
     unread: usize,
     silent: bool,
@@ -193,6 +197,8 @@ impl State {
 #[derive(Clone)]
 pub struct Hsc1 {
     state: Arc<Mutex<State>>,
+    /// `unanswered`, `replies_take_time` or `link` changed.
+    answered: Arc<Condvar>,
     // leased: no other test takes the number while the power is off
     port: Arc<HeldPort>,
 }
@@ -209,7 +215,11 @@ impl Hsc1 {
                 .collect(),
             ..State::default()
         }));
-        let hsc = Hsc1 { state, port };
+        let hsc = Hsc1 {
+            state,
+            answered: Arc::default(),
+            port,
+        };
         hsc.listen(listener);
         hsc
     }
@@ -237,6 +247,7 @@ impl Hsc1 {
                 let _ = link.shutdown(Shutdown::Both);
             }
         }
+        self.answered.notify_all();
         // Wakes the accept, which ends; the port refuses once it has.
         while TcpStream::connect(("127.0.0.1", self.port.port)).is_ok() {
             std::thread::yield_now();
@@ -400,6 +411,23 @@ impl Hsc1 {
         done
     }
 
+    /// `write` of `cmd` to the port, which ends when the reply is out: the
+    /// read after it waits 0.25 s, and a starved machine runs the thread of
+    /// [`Self::serve`] later than that.
+    pub fn answered<T, E>(&self, cmd: &[u8], write: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        self.state.lock().unwrap().unanswered += cmd.len();
+        let done = write();
+        let mut st = self.state.lock().unwrap();
+        if done.is_err() {
+            st.unanswered = st.unanswered.saturating_sub(cmd.len());
+            return done;
+        }
+        let waits =
+            |st: &mut State| st.unanswered > 0 && !st.replies_take_time && st.link.is_some();
+        drop(self.answered.wait_while(st, waits).unwrap());
+        done
+    }
+
     /// Stop answering (`true`), or answer again.
     pub fn set_silent(&self, silent: bool) {
         self.state.lock().unwrap().silent = silent;
@@ -439,6 +467,7 @@ impl Hsc1 {
                 let _ = out.write_all(format!("{line}\r\n").as_bytes());
             }
             st.link = Some(stream.try_clone().unwrap());
+            st.unanswered = 0;
         }
         let mut input = stream;
         input
@@ -460,6 +489,7 @@ impl Hsc1 {
             };
             while let Some(end) = command_end(&buf, quiet) {
                 let cmd: Vec<u8> = buf.drain(..end).collect();
+                let asked = cmd.len();
                 if buf.first() == Some(&b'\r') {
                     buf.remove(0);
                 }
@@ -468,6 +498,7 @@ impl Hsc1 {
                     .to_string();
                 let (replies, slowly) = self.answer(&cmd);
                 let mut late = self.lateness(&cmd);
+                self.takes_time(slowly || late.is_some(), 0);
                 let mut last: Option<Instant> = None;
                 let own = replies.len().saturating_sub(1);
                 for (i, reply) in replies.into_iter().enumerate() {
@@ -483,8 +514,16 @@ impl Hsc1 {
                     }
                     last = Some(Instant::now());
                 }
+                self.takes_time(false, asked);
             }
         }
+    }
+
+    fn takes_time(&self, on: bool, answered: usize) {
+        let mut st = self.state.lock().unwrap();
+        st.replies_take_time = on;
+        st.unanswered = st.unanswered.saturating_sub(answered);
+        self.answered.notify_all();
     }
 
     /// The time a reply takes after a stall; `last` is when the one before went.

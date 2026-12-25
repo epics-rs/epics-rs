@@ -248,7 +248,8 @@ impl OctetInterpose for Slowed {
                 message: "refused by the test".into(),
             });
         }
-        self.0.write_behind(data, || next.write(user, data))
+        let hsc = &self.0;
+        hsc.write_behind(data, || hsc.answered(data, || next.write(user, data)))
     }
 
     fn flush(&mut self, user: &mut AsynUser, next: &mut dyn OctetNext) -> AsynResult<()> {

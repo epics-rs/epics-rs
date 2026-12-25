@@ -31,6 +31,8 @@ char* SNLtaskName;
 double last_set_point;
 double new_set_point;
 double dist_calc;
+double upper;
+double lower;
 double coarse_disp;
 double fine_pos;
 double fine_home;
@@ -179,6 +181,8 @@ ss combinedMotionMain
     {
       /* requested fine position */
       dist_calc = new_set_point - pos_monitor + fine_rbv;
+      upper = upper_limit;
+      lower = lower_limit;
       DEBUG_PRINT3(5, "dist_calc=%f, pos_monitor=%f, fine_rbv=%f", dist_calc, pos_monitor, fine_rbv);
     }
     
@@ -192,21 +196,21 @@ ss combinedMotionMain
     when ( mode == 3 )
     {
       /* In fine mode the coarse motor never moves, so the requested move needs to be limited to the fine motor range */
-      if ( dist_calc > upper_limit )
+      if ( dist_calc > upper )
       {
-        dist_calc = upper_limit;
+        dist_calc = upper;
         DEBUG_PRINT1(5, "dist_calc=%f restricted by upper limit", dist_calc);
       }
-      else if (dist_calc < lower_limit )
+      else if (dist_calc < lower )
       {
-        dist_calc = lower_limit;
+        dist_calc = lower;
         DEBUG_PRINT1(5, "dist_calc=%f restricted by lower limit", dist_calc);
       }
       DEBUG_PRINT(3, "calcDistance -> moveFine: mode = 3\n");
     } state moveFine
     
     /* C defect fixed: C sends a coarse move past a limit again and again. */
-    when ( coarse_limited && (mode == 2 || (dist_calc >= upper_limit) || (dist_calc <= lower_limit)) )
+    when ( coarse_limited && (mode == 2 || (dist_calc >= upper) || (dist_calc <= lower)) )
     {
       DEBUG_PRINT(3, "calcDistance -> resetBusy: coarse motor at a limit");
     } state resetBusy
@@ -217,18 +221,24 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "calcDistance -> homeFine: mode = 2\n");
     } state homeFine
     
-    when ( (dist_calc >= upper_limit) || (dist_calc <= lower_limit) )
+    when ( (dist_calc >= upper) || (dist_calc <= lower) )
     {
       DEBUG_PRINT(3, "calcDistance -> homeFine");
       /* do something */
     } state homeFine
   
-    when ( (dist_calc < upper_limit) && (dist_calc > lower_limit) )
+    when ( (dist_calc < upper) && (dist_calc > lower) )
     {
       DEBUG_PRINT1(5, "dist=%f", dist_calc);
       DEBUG_PRINT(3, "calcDistance -> moveFine");
       /* requested displacement is within the fine motor range */
     } state moveFine
+
+    /* C defect fixed: C stays here for good when a value is not a number. */
+    when ()
+    {
+      DEBUG_PRINT(1, "calcDistance -> resetBusy: a value is not a number");
+    } state resetBusy
   }
 
   state homeFine
@@ -339,18 +349,19 @@ ss combinedMotionMain
 
   state afterMove
   {
-    when ( mode == 0 )
+    when ( mode == 1 || mode == 2 )
+    {
+      DEBUG_PRINT(3, "afterMove -> maybeRetry\n");
+    } state maybeRetry
+
+    /* C defect fixed: C stays here for good unless the mode is 0, 1 or 2. */
+    when ()
     {
       DEBUG_PRINT(3, "afterMove -> calcDistance\n");
       
       /* Go back to calcDistance because New Focus picomotors suck and the motor might still not be within
          the piezo range after one coarse move, if the move is long and the direction is the bad one */
     } state calcDistance
-  
-    when ( mode == 1 || mode == 2 )
-    {
-      DEBUG_PRINT(3, "afterMove -> maybeRetry\n");
-    } state maybeRetry
   }
 
   state maybeRetry
@@ -364,6 +375,11 @@ ss combinedMotionMain
       DEBUG_PRINT2(5, "pos_error=%f, deadband=%f", pos_error, act_db);
     }
     
+    when ( mode != 1 && mode != 2 )
+    {
+      DEBUG_PRINT(3, "maybeRetry -> calcDistance: the mode has changed\n");
+    } state calcDistance
+
     when ( num_retries >= max_retries )
     {
       DEBUG_PRINT(1, "Max retries reached; Giving up.\n");
@@ -384,19 +400,19 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "maybeRetry -> moveCoarse\n");
     } state moveCoarse
     
-    when ( fabs(pos_error) <= act_db && mode == 1)
-    {
-      DEBUG_PRINT(3, "maybeRetry -> calcDistance\n");
-      /* Should this go directly to moveFine instead? */
-    } state calcDistance
-    
-    when ( fabs(pos_error) <= act_db && mode == 2)
+    when ( mode == 2 )
     {
       /* In setup mode the piezo stays parked at the home position */
       DEBUG_PRINT(3, "maybeRetry -> resetBusy\n");
     } state resetBusy
-  }
 
+    when ()
+    {
+      DEBUG_PRINT(3, "maybeRetry -> calcDistance\n");
+      /* Should this go directly to moveFine instead? */
+    } state calcDistance
+  }
+  
   state moveFine
   {
     entry {

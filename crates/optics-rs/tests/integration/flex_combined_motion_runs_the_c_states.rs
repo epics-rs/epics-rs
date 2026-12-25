@@ -6,8 +6,8 @@
 //! behaviour, but for the defects named at the cases: C never sets busy
 //! (the setPoint record's FLNK does), drops the setPoint and stop events of
 //! connect time, uses the limit, deadband and retry PVs as they are (no
-//! substitute for a zero), limits a fine-mode move with if / else if, takes
-//! a setPoint only in idle, and holds in afterMove while the mode is fine.
+//! substitute for a zero), limits a fine-mode move with if / else if, and
+//! takes a setPoint only in idle.
 //! Every case leaves the program idle before `seq_stop`.
 
 use epics_base_rs::runtime::task;
@@ -819,25 +819,63 @@ async fn a_set_point_during_a_coarse_move_waits_for_idle() {
     seq_stop(f.tid);
 }
 
-/// afterMove has no clause for fine mode (`:248-261`): switched to fine
-/// during a coarse move, the program holds there, busy, until the mode
-/// leaves fine.
+/// A mode chosen during a coarse move is the one the program goes on in, and
+/// one that is not in the list works as fast mode.
+///
+/// C defect fixed: afterMove had no clause for fine mode (`:248-261`), and
+/// maybeRetry none but for modes 1 and 2, so the program stayed there, busy,
+/// and took neither a stop nor a set point.
 #[epics_base_rs::epics_test]
-async fn fine_mode_after_a_coarse_move_holds_in_after_move() {
+async fn a_mode_chosen_in_a_coarse_move_is_gone_on_in() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let f = boot(&[]).await;
-    command(&f, 20.0).await;
-    coarse_moving(&f).await;
-    put(&f.ioc, "X:flex:mode", 3.0).await;
-    put(&f.ioc, "X:cap:pos", 19.5).await;
-    reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
-    holds(&f.ioc, "X:flex:busy", 1.0).await;
-    holds(&f.ioc, "X:fm.VAL", 0.0).await;
+    for (before, then) in [(0.0, 3.0), (1.0, 3.0), (2.0, 7.0), (7.0, 7.0)] {
+        put(&f.ioc, "X:flex:mode", before).await;
+        put(&f.ioc, "X:cap:pos", 0.0).await;
+        command(&f, 20.0).await;
+        coarse_moving(&f).await;
+        put(&f.ioc, "X:flex:mode", then).await;
+        put(&f.ioc, "X:cap:pos", 19.5).await;
+        done(&f).await;
+        assert_eq!(f64_of(&f.ioc, "X:cm.DMOV"), 1.0);
+        assert!(
+            near(f64_of(&f.ioc, "X:fm.VAL"), 0.5),
+            "mode {before}, then {then}"
+        );
+    }
+    seq_stop(f.tid);
+}
+
+/// A sensor that gives no number ends the set point, before a coarse move
+/// and after it, and the next set point is taken.
+///
+/// C defect fixed: no clause of calcDistance and of maybeRetry was true then.
+#[epics_base_rs::epics_test]
+async fn a_sensor_without_a_number_ends_the_set_point() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[]).await;
+    for mode in [0.0, 1.0, 2.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        put(&f.ioc, "X:cap:pos", 0.0).await;
+        command(&f, 20.0).await;
+        coarse_moving(&f).await;
+        put(&f.ioc, "X:cap:pos", f64::NAN).await;
+        done(&f).await;
+        if mode != 2.0 {
+            command(&f, 2.0).await;
+            done(&f).await;
+        }
+        holds(&f.ioc, "X:fm.VAL", 0.0).await;
+    }
     put(&f.ioc, "X:flex:mode", 0.0).await;
+    put(&f.ioc, "X:cap:pos", 0.0).await;
+    command(&f, 5.0).await;
     done(&f).await;
-    reaches(&f.ioc, "X:fm.VAL", 0.5).await;
+    assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 5.0);
     seq_stop(f.tid);
 }
 

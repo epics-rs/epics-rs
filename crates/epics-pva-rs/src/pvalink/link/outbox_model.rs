@@ -6,13 +6,14 @@
 //! behind by any number of steps, and each message, reply and loss is a step
 //! of its own. A put that has writes to send on a live binding must be sending
 //! its INIT, and the replaced ops still live are bounded. The server finishes
-//! its PUTs in any order and cancels one on its DESTROY_REQUEST, and another
+//! its PUTs in any order, but those to one field in the order it got them, and
+//! may drop one on its DESTROY_REQUEST, and another
 //! client writes its fields too: no field of its store may ever be older than
 //! a write to it that its reply reported done, nor go back from the other
 //! client's value to one a reply had said was stored ([`Driver::store`]). Its
 //! record may be held, by a `block` PUT it has written or from elsewhere: it
-//! answers no `block` PUT then, and every write must have left the channel all
-//! the same.
+//! stores no `block` PUT to it then, and every write must have left the
+//! channel all the same.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -111,41 +112,36 @@ type View = (
 
 /// The rules: a link writes one field, or forwards, all its life; its
 /// newest write is staged, queued or sent; a put takes every staged write, a
-/// newer one taking over its link's older one's waiters; a build is for the
-/// queued writes and a retry value sent on an ended binding, one going or
-/// waiting together with each to a leaf its own DATA sends, a forward's
-/// every one, and with those to a leaf of the same DATA out. A DATA carries
-/// the values it wrote, and those on their way it sent back, until its reply,
-/// another taking it over or the end of its op, whichever of its writes
-/// leaves; one a reply to another says was stored, if read on the live
-/// binding both are on, goes again as a readback has it. In their way is each
-/// DATA out on a live binding, if one of them goes to a leaf that DATA has:
-/// they take over one that asked `block` or each of whose values shares a leaf with one
-/// of them, a forward's with a forward, its values, what they asked and its
-/// writers' waits with it, and wait for another's reply; so they do with one not in
-/// their way that no write is left in and that would leave nothing to send.
-/// Once a DATA is out, those left waiting have a put of their own. A write
-/// whose own value does not convert leaves the build with its error, and what
-/// is left sends, takes over and asks as if that had never been there: one
-/// none is left for sends nothing, takes nothing over and ends its put. It asks
-/// `block` if a writer waits for a write in it, and sends per leaf the newest
-/// value, of those taken over and of its writes that are no empty
-/// array, and of what the readback marked nothing else but every leaf for a
-/// forward, and the `value` of an NTScalar target and of an NTScalarArray
-/// member it writes in, each under the values still on their way to it; if
-/// its INIT asked something else, or any goes back and a reply came since, it
-/// asks again. A reply answers its own DATA's writes; a non-retry write is
-/// taken connected, or from the channel's server found to the first value, but
-/// none once the monitor has ended; a disconnect drops it, as do the server
-/// lost before that value and the monitor's end, a detach its link's; a DATA's
-/// lost binding drops its own and leaves its retry values a put, whatever the
-/// monitor saw. An answer before its DATA, readable or not, ends the writes a
-/// put would send, those of a DATA it was to take over staying in that one,
-/// and those it held get the next: the writes it was for when it asked, so a
-/// retry value lost since goes again. One that ends so with no answer ends the
-/// waits of all there are to send, and leaves none but the retry ones, which
-/// wait for a connect or another write's put. A put left owing nothing, not by
-/// its own result, hands the staged writes to the next put.
+/// newer one taking over its link's older one's waiters; a build sends every
+/// queued write and every retry value sent on an ended binding, whatever DATA
+/// is out. A DATA carries the values it wrote, and those on their way it sent
+/// back, until its reply, another ending it or the end of its op, whichever of
+/// its writes leaves; one a reply to another says was stored, if read on the
+/// live binding both are on, goes back as a readback has it. A DATA ends those
+/// out on a live binding that it replaces altogether, itself or with those
+/// behind them that stay: every leaf they wrote written over and, but for one
+/// that asked `block` and has a leaf of its own written over, as much
+/// processed; and it takes over their writers' waits, though no value of
+/// theirs. A write whose own value does not convert leaves the build with its
+/// error, and what is left sends, ends and asks as if that had never been
+/// there: one none is left for sends nothing, ends nothing and ends its put.
+/// It asks `block` if a writer waits for a write in it, or for one in a DATA
+/// that the fields it names would end, and sends per leaf the newest value of
+/// its writes that are no empty array, and of what the readback marked nothing
+/// else but every leaf for a forward, and the `value` of an NTScalar target
+/// and of an NTScalarArray member it writes in, each under the values still on
+/// their way to it; if its INIT asked something else, or any goes back and a
+/// reply came since, it asks again. A reply answers its own DATA's writes; a
+/// non-retry write is taken connected, or from the channel's server found to
+/// the first value, but none once the monitor has ended; a disconnect drops
+/// it, as do the server lost before that value and the monitor's end, a detach
+/// its link's; a DATA's lost binding drops its own and leaves its retry values
+/// a put, whatever the monitor saw. An answer before its DATA, readable or
+/// not, ends the writes it was for when it asked, so a retry value lost since
+/// goes again. One that ends so with no answer ends the waits of all there are
+/// to send, and leaves none but the retry ones, which wait for a connect or
+/// another write's put. A put left owing nothing, not by its own result, hands
+/// the staged writes to the next put.
 #[derive(Default)]
 struct Model {
     links: BTreeMap<usize, MLink>,
@@ -161,9 +157,8 @@ struct Model {
     written: u64,
     built: u64,
     replies: u64,
-    /// The writes the put last asked for, by order, and the links with those
-    /// whose DATAs it was to take over.
-    asked_for: (Vec<u64>, Vec<usize>),
+    /// The links whose writes the put last asked for.
+    asked_for: Vec<usize>,
     /// The last put ended with no answer, and what it left waits.
     unsent: bool,
     /// The target is an NTScalar.
@@ -175,16 +170,18 @@ struct Model {
     done: BTreeMap<&'static str, u64>,
 }
 
+#[derive(Clone)]
 struct MData {
     binding: usize,
     /// What it sends.
     leaves: Leaves,
-    /// The values of links in it that no newer one covers, newest first.
+    /// The values it writes, but for those newer ones of it cover, newest
+    /// first.
     carries: Vec<MValue>,
     /// Those of others it sends back.
     returns: BTreeMap<&'static str, (u64, String)>,
-    forward: bool,
-    /// What its values ask, and those of the DATAs it took over.
+    /// What it has the server process, as `proc` asks.
+    processes: Leaves,
     proc: ProcMode,
     block: bool,
 }
@@ -196,6 +193,17 @@ struct MValue {
     leaves: Leaves,
     /// Those a reply to another DATA says it is stored in.
     stored: Leaves,
+}
+
+impl MData {
+    /// The leaves it writes.
+    fn writes(&self) -> Leaves {
+        self.carries
+            .iter()
+            .flat_map(|c| &c.leaves)
+            .copied()
+            .collect()
+    }
 }
 
 /// The most links at a time.
@@ -235,33 +243,29 @@ fn writes(w: &MWrite) -> Leaves {
     (w.value.iter()).flat_map(|_| leaves(w.field)).collect()
 }
 
-#[derive(Default)]
-struct MNext {
-    /// The writes it goes out for, in write order.
-    going: Vec<(usize, MWrite)>,
-    /// The DATAs it takes over.
-    over: Vec<u64>,
-    /// The links its reply answers.
-    links: Vec<usize>,
-}
-
 #[derive(Debug)]
 enum MBuild {
     /// Its put is no longer the channel's, or has no write to send.
     Ended,
-    /// Its INIT asked something else, or it is left with the writes it held.
+    /// Its INIT asked something else, or other writes became its to send.
     Asked,
     Sent {
         at: u64,
         sent: Values,
         superseded: Vec<u64>,
-        /// The put for the writes it held.
-        next: Option<usize>,
     },
     /// No write converted, or their DATA did not encode.
     Unconverted,
     /// Its binding was lost before its DATA went out.
     Lost,
+}
+
+/// PP if a write asks to process, NPP if one asks not to and none to.
+fn asks(going: &[(usize, MWrite)]) -> ProcMode {
+    [ProcMode::Pp, ProcMode::Npp]
+        .into_iter()
+        .find(|proc| going.iter().any(|(_, w)| w.proc == *proc))
+        .unwrap_or(ProcMode::Default)
 }
 
 /// Starts a value no field takes.
@@ -381,13 +385,13 @@ impl Model {
         back
     }
 
-    /// The leaves a DATA of `w` sends.
-    fn sends(&self, w: &MWrite) -> Leaves {
-        if w.value.is_none() {
-            return LEAVES.into();
+    /// What a DATA of `going` that writes `writes` has processed.
+    fn processes(&self, going: &[(usize, MWrite)], writes: &Leaves) -> Leaves {
+        match asks(going) {
+            ProcMode::Npp => Leaves::new(),
+            _ if going.iter().any(|(_, w)| w.value.is_none()) => LEAVES.into(),
+            _ => writes | &self.back(writes),
         }
-        let has = writes(w);
-        &has | &self.back(&has)
     }
 
     /// The DATAs out on a live binding.
@@ -398,95 +402,48 @@ impl Model {
             .collect()
     }
 
-    /// The writes to send, those that go or wait together.
-    fn parts(&self) -> Vec<Vec<(usize, MWrite)>> {
-        let mut left = self.going();
-        let mut parts = Vec::new();
-        while let Some(first) = left.pop() {
-            let (mut write, mut send) = (writes(&first.1), self.sends(&first.1));
-            let mut together = vec![first];
-            loop {
-                let before = (send.len(), together.len());
-                for (_, data) in self.in_the_way() {
-                    let has = &data.leaves | &self.back(&data.leaves);
-                    if !has.is_disjoint(&write) {
-                        send.extend(has);
-                    }
-                }
-                let (with, apart): (Vec<_>, Vec<_>) = (left.into_iter()).partition(|(_, w)| {
-                    !writes(w).is_disjoint(&send) || !self.sends(w).is_disjoint(&write)
-                });
-                for (_, w) in &with {
-                    write.extend(writes(w));
-                    send.extend(self.sends(w));
-                }
-                together.extend(with);
-                left = apart;
-                if before == (send.len(), together.len()) {
-                    break;
+    /// The DATAs a DATA of `going` that writes `writes` ends.
+    fn ended(&self, going: &[(usize, MWrite)], writes: &Leaves) -> Vec<u64> {
+        let new = (asks(going), self.processes(going, writes));
+        let mut stay: Vec<&MData> = Vec::new();
+        let mut ended = Vec::new();
+        for (at, data) in self.in_the_way().into_iter().rev() {
+            let mut written = writes.clone();
+            written.extend(stay.iter().flat_map(|d| d.writes()));
+            let mut again = Leaves::new();
+            for (proc, of) in
+                std::iter::once((new.0, &new.1)).chain(stay.iter().map(|d| (d.proc, &d.processes)))
+            {
+                if proc == ProcMode::Pp || data.proc != ProcMode::Pp {
+                    again.extend(of);
                 }
             }
-            parts.push(together);
+            if data.writes().is_subset(&written)
+                && (data.processes.is_subset(&again)
+                    || data.block && !data.processes.is_disjoint(&written))
+            {
+                ended.push(at);
+            } else {
+                stay.push(data);
+            }
         }
-        parts
-    }
-
-    /// What the next build sends, `None` with no write to send now. A part may
-    /// take over the DATA another waits for, whichever is tried first.
-    fn next(&self) -> Option<MNext> {
-        let mut parts = self.parts();
-        let mut next = MNext::default();
-        while let Some((i, over)) = (parts.iter().enumerate())
-            .find_map(|(i, part)| Some((i, self.takes_over(part, &next.over)?)))
-        {
-            next.going.extend(parts.remove(i));
-            next.over.extend(over);
-        }
-        next.going.sort_by_key(|(_, w)| w.order);
-        next.over.sort_unstable();
-        next.links = next.going.iter().map(|(link, _)| *link).collect();
-        for at in &next.over {
-            (next.links).extend(self.sent_in(*at).iter().map(|(link, _)| *link));
-        }
-        (!next.going.is_empty()).then_some(next)
-    }
-
-    /// The DATAs but `gone` that `together` takes over, `None` if one is in
-    /// the way.
-    fn takes_over(&self, together: &[(usize, MWrite)], gone: &[u64]) -> Option<Vec<u64>> {
-        let mut has: Leaves = together.iter().flat_map(|(_, w)| writes(w)).collect();
-        let forward = together.iter().any(|(_, w)| w.value.is_none());
-        let mut over = Vec::new();
-        loop {
-            let mut left = self.in_the_way();
-            left.retain(|(at, _)| !gone.contains(at) && !over.contains(at));
-            let meets = |data: &MData| !data.leaves.is_disjoint(&has);
-            let more = left.iter().find(|(at, data)| {
-                let covers = (forward || !data.forward)
-                    && data.carries.iter().all(|c| !c.leaves.is_disjoint(&has));
-                meets(data) && (data.block || covers) || covers && self.sent_in(*at).is_empty()
-            });
-            let Some(&(at, data)) = more else {
-                return (!left.iter().any(|(_, data)| meets(data))).then_some(over);
-            };
-            has.extend(data.carries.iter().flat_map(|c| &c.leaves));
-            over.push(at);
-        }
+        ended.sort_unstable();
+        ended
     }
 
     /// What `op`'s INIT asks, `block` if a writer waits for its reply.
     fn request(&self, op: usize) -> Option<Asked> {
-        if self.holder != Some(op) {
+        let going = self.going();
+        if self.holder != Some(op) || going.is_empty() {
             return None;
         }
-        let next = self.next()?;
-        let waits = |link: &usize| {
-            let (w, _) = self.links[link].taken.as_ref().unwrap();
-            !w.waiters.is_empty()
-        };
+        let waits = |(_, w): &(usize, MWrite)| !w.waiters.is_empty();
+        let fields = going.iter().flat_map(|(_, w)| writes(w)).collect();
+        let over = self.ended(&going, &fields);
         Some(Asked {
-            proc: self.asks(&next, |_| true),
-            block: next.links.iter().any(waits),
+            proc: asks(&going),
+            block: going.iter().any(waits)
+                || (over.iter()).any(|at| self.sent_in(*at).iter().any(waits)),
             replies: self.replies,
         })
     }
@@ -494,25 +451,8 @@ impl Model {
     /// `op` sends its INIT.
     fn ask(&mut self, op: usize) -> Option<Asked> {
         let asked = self.request(op)?;
-        let next = self.next()?;
-        self.asked_for = (
-            next.going.iter().map(|(_, w)| w.order).collect(),
-            next.links,
-        );
+        self.asked_for = self.going().into_iter().map(|(link, _)| link).collect();
         Some(asked)
-    }
-
-    /// PP if a write of `next` that `of` picks or a DATA it takes over asks to
-    /// process, NPP if one asks not to and none to.
-    fn asks(&self, next: &MNext, of: impl Fn(&MWrite) -> bool) -> ProcMode {
-        let own = (next.going.iter()).filter_map(|(_, w)| of(w).then_some(w.proc));
-        let procs: Vec<ProcMode> = own
-            .chain(next.over.iter().map(|at| self.datas[at].proc))
-            .collect();
-        [ProcMode::Pp, ProcMode::Npp]
-            .into_iter()
-            .find(|proc| procs.contains(proc))
-            .unwrap_or(ProcMode::Default)
     }
 
     /// `op`'s build over the readback `present`, which marked its leaves or
@@ -529,16 +469,14 @@ impl Model {
         if self.request(op).is_none() {
             return MBuild::Ended;
         }
-        let mut carries: Vec<MValue>;
-        let (asks, next) = loop {
-            let (Some(asks), Some(next)) = (self.request(op), self.next()) else {
+        let (asks, going, mut carries) = loop {
+            let Some(asks) = self.request(op) else {
                 return self.sent_none();
             };
-            carries = (next.over.iter())
-                .flat_map(|at| self.datas[at].carries.clone())
-                .collect();
+            let going = self.going();
+            let mut carries: Vec<MValue> = Vec::new();
             let mut failed: Vec<(usize, MWrite)> = Vec::new();
-            for (link, w) in &next.going {
+            for (link, w) in &going {
                 let Some(value) = w
                     .value
                     .as_ref()
@@ -559,7 +497,7 @@ impl Model {
                 });
             }
             if failed.is_empty() {
-                break (asks, next);
+                break (asks, going, carries);
             }
             for (link, w) in &failed {
                 self.drop_taken(*link, &Outcome::Unconverted(w.value.clone().unwrap()));
@@ -568,20 +506,14 @@ impl Model {
         if (asks.proc, asks.block) != (asked.proc, asked.block) {
             return MBuild::Asked;
         }
-        let proc = self.asks(&next, |w| w.value.is_some());
-        let MNext { going, over, links } = next;
-        carries.sort_by_key(|c| std::cmp::Reverse(c.order));
-        let (mut written, mut stored) = (Values::new(), Leaves::new());
+        carries.reverse();
+        let mut written = Values::new();
         carries.retain(|c| {
-            let new =
-                |leaf: &&&'static str| !written.contains_key(*leaf) && !stored.contains(*leaf);
-            let new: Leaves = c.leaves.iter().filter(new).copied().collect();
+            let new: Vec<_> = (c.leaves.iter())
+                .filter(|leaf| !written.contains_key(*leaf))
+                .collect();
             for leaf in &new {
-                if c.stored.contains(leaf) {
-                    stored.insert(leaf);
-                } else {
-                    written.insert(leaf, c.value.clone());
-                }
+                written.insert(leaf, c.value.clone());
             }
             !new.is_empty()
         });
@@ -601,9 +533,11 @@ impl Model {
         }
         let forward = going.iter().any(|(_, w)| w.value.is_none());
         let mut has: Leaves = written.keys().copied().collect();
+        let over = self.ended(&going, &has);
+        let processes = self.processes(&going, &has);
         let mut back = match forward {
             true => LEAVES.into(),
-            false => &self.back(&(&has | &stored)) | &stored,
+            false => self.back(&has),
         };
         back.retain(|leaf| !has.contains(leaf) && (marked || on_the_way.contains_key(leaf)));
         if !back.is_empty() && asks.replies != asked.replies {
@@ -629,14 +563,16 @@ impl Model {
         }
         self.built += 1;
         let at = self.built;
+        let left = over.iter().flat_map(|at| self.sent_in(*at));
+        let links: Vec<usize> = left.chain(going).map(|(link, _)| link).collect();
         self.datas.retain(|at, _| !over.contains(at));
         let data = MData {
             binding,
             leaves: has,
             carries,
             returns: on_the_way,
-            forward,
-            proc,
+            processes,
+            proc: asked.proc,
             block: asked.block,
         };
         self.datas.insert(at, data);
@@ -645,12 +581,10 @@ impl Model {
                 *state = State::Sent(Sent { binding, at });
             }
         }
-        let held = !self.going().is_empty();
         MBuild::Sent {
             at,
             sent,
             superseded: over,
-            next: held.then(|| self.new_put()),
         }
     }
 
@@ -670,14 +604,13 @@ impl Model {
     }
 
     /// The put fails before its DATA: the waits of the writes of `links` end,
-    /// and of those to send the ones `over` picks leave.
+    /// and those `over` picks leave.
     fn fail(&mut self, links: Vec<usize>, why: &Outcome, over: impl Fn(&MWrite) -> bool) {
-        let going: Vec<usize> = self.going().into_iter().map(|(link, _)| link).collect();
         for link in links {
             let taken = self.links.get_mut(&link).and_then(|l| l.taken.as_mut());
             let Some((w, _)) = taken else { continue };
             Self::end(&mut self.waiters, w, why);
-            if over(w) && going.contains(&link) {
+            if over(w) {
                 self.links.get_mut(&link).unwrap().taken = None;
             }
         }
@@ -687,8 +620,7 @@ impl Model {
 
     /// The put ends with no answer.
     fn unsent(&mut self, why: &Outcome) {
-        let mut links = self.next().map(|n| n.links).unwrap_or_default();
-        links.extend(self.going().into_iter().map(|(link, _)| link));
+        let links = self.going().into_iter().map(|(link, _)| link).collect();
         self.fail(links, why, |w| !w.retry);
         self.unsent = true;
     }
@@ -714,11 +646,14 @@ impl Model {
             }
             // Read after its binding was lost and a later DATA went out, which
             // may have sent an older `retry` write of this one again.
-            let late = data.is_none_or(|data| !self.alive[data.binding] && self.built > at);
+            let late =
+                (data.as_ref()).is_none_or(|data| !self.alive[data.binding] && self.built > at);
+            // Another DATA has the newer value of what it did not write.
+            let wrote = data.map(|data| data.writes()).unwrap_or_default();
             for (link, w) in self.sent_in(at) {
                 let landed = (w.value.as_ref()).is_some_and(|v| v != EMPTY && !v.starts_with(BAD));
                 if outcome == Outcome::Ok && landed && !late {
-                    for leaf in leaves(w.field) {
+                    for leaf in &leaves(w.field) & &wrote {
                         let done = self.done.entry(leaf).or_default();
                         *done = w.order.max(*done);
                     }
@@ -734,8 +669,8 @@ impl Model {
             return None;
         }
         if data.is_none() {
-            let (to_send, answers) = std::mem::take(&mut self.asked_for);
-            self.fail(answers, &outcome, |w| to_send.contains(&w.order));
+            let asked_for = std::mem::take(&mut self.asked_for);
+            self.fail(asked_for, &outcome, |_| true);
         }
         self.holder = None;
         if outcome == Outcome::Ok || !self.going().is_empty() {
@@ -1132,6 +1067,8 @@ struct World {
     reading: Vec<u32>,
     /// The DATAs the server is at.
     flying: BTreeSet<u64>,
+    /// The target is one record, not a group's.
+    single: bool,
     held: Option<Held>,
     store: Values,
 }
@@ -1161,11 +1098,29 @@ impl World {
         &self.datas[at as usize - 1]
     }
 
-    /// The DATAs the server may finish now.
+    /// Whether `data` waits for the one record it is to.
+    fn to_the_record(&self, data: &OnWire) -> bool {
+        self.single || data.values.keys().eq(["value"].iter())
+    }
+
+    /// The DATAs the server may finish now: of those to one leaf the first,
+    /// and none that waits for its record, to which a group's do not.
     fn servable(&self) -> Vec<u64> {
-        (self.flying.iter().copied())
-            .filter(|&at| !(self.data(at).block && self.held.is_some()))
-            .collect()
+        let waits = |at| {
+            let data = self.data(at);
+            self.held.is_some() && data.block && self.to_the_record(data)
+        };
+        let ready: Vec<u64> = (self.flying.iter().copied())
+            .filter(|&at| !waits(at))
+            .collect();
+        let to_one = |at, by| {
+            let (at, by) = (self.data(at), self.data(by));
+            at.values.keys().any(|leaf| by.values.contains_key(leaf))
+        };
+        let first = |&at: &u64| {
+            (ready.iter()).all(|&by| by >= at || self.held == Some(Held::By(by)) || !to_one(at, by))
+        };
+        ready.iter().copied().filter(first).collect()
     }
 
     fn answer(&mut self, op: u32, reply: Reply) {
@@ -1551,8 +1506,8 @@ struct Driver {
     told: BTreeSet<(&'static str, u64)>,
     /// The leaves each DATA sends such a value to though it read another.
     unread: BTreeMap<u64, Leaves>,
-    /// The leaves of the writes each DATA answers or took over.
-    wrote: BTreeMap<u64, Leaves>,
+    /// Every DATA sent.
+    sent: BTreeMap<u64, MData>,
     /// The orders of the `retry` writes.
     retried: BTreeSet<u64>,
     trace: Vec<String>,
@@ -1591,6 +1546,7 @@ impl Driver {
             events: Vec::new(),
             reading: Vec::new(),
             flying: BTreeSet::new(),
+            single: rng.one_in(4),
             held: None,
             store: LEAVES.map(|leaf| (leaf, "0".to_string())).into(),
         };
@@ -1612,7 +1568,7 @@ impl Driver {
             theirs: 0,
             told: BTreeSet::new(),
             unread: BTreeMap::new(),
-            wrote: BTreeMap::new(),
+            sent: BTreeMap::new(),
             retried: BTreeSet::new(),
             trace: Vec::new(),
         }
@@ -1727,7 +1683,6 @@ impl Driver {
                         at,
                         sent,
                         superseded,
-                        next: held,
                     } = built
                     else {
                         continue;
@@ -1753,8 +1708,7 @@ impl Driver {
                     let unread = sent.iter().filter(|&sent| told(sent));
                     let unread = unread.map(|(leaf, _)| *leaf).collect();
                     self.unread.insert(at, unread);
-                    self.check_takes_over(at, &superseded, &sent, marked);
-                    self.spawned(next(&mut events), held, "held");
+                    self.check_ends(at, &superseded);
                     phase = Phase::Sent(at);
                 }
                 Event::Done(at, outcome) => {
@@ -1793,24 +1747,29 @@ impl Driver {
         }
     }
 
-    /// A server may drop the DATA another ends before it processes it, and its
-    /// writers wait for the other's reply: each leaf they wrote goes again.
-    fn check_takes_over(&mut self, at: u64, over: &[u64], sent: &Values, marked: bool) {
-        let answers = self.model.sent_in(at);
-        let landed =
-            |w: &&MWrite| (w.value.as_ref()).is_some_and(|v| v != EMPTY && !v.starts_with(BAD));
-        let mut wrote: Leaves = (answers.iter().map(|(_, w)| w).filter(landed))
-            .flat_map(|w| leaves(w.field))
-            .collect();
-        wrote.extend(over.iter().flat_map(|at| &self.wrote[at]));
-        let left: Vec<_> = wrote
-            .iter()
-            .filter(|leaf| !sent.contains_key(*leaf))
-            .collect();
-        self.check(!marked || left.is_empty(), || {
-            format!("DATA {at} takes over {over:?} and leaves out {left:?}")
-        });
-        self.wrote.insert(at, wrote);
+    /// A server may drop a DATA `at` ends before it processes it: each leaf
+    /// that wrote is written by `at` or one sent since and still out, and so
+    /// is it processed, but for one that waited.
+    fn check_ends(&mut self, at: u64, over: &[u64]) {
+        for by in over {
+            let ended = &self.sent[by];
+            let since = |proc: ProcMode| {
+                (self.model.in_the_way().into_iter())
+                    .filter(move |(at, d)| at > by && (proc != ProcMode::Pp || d.proc == proc))
+                    .map(|(_, data)| data)
+            };
+            let written: Leaves = since(ProcMode::Default).flat_map(|d| d.writes()).collect();
+            self.check(ended.writes().is_subset(&written), || {
+                format!("DATA {at} ends {by}, a leaf of which none has written since")
+            });
+            let processed: Leaves = (since(ended.proc).flat_map(|d| &d.processes))
+                .copied()
+                .collect();
+            self.check(ended.block || ended.processes.is_subset(&processed), || {
+                format!("DATA {at} ends {by}, a leaf of which none has processed since")
+            });
+        }
+        self.sent.insert(at, self.model.datas[&at].clone());
     }
 
     fn real_view(&self) -> BTreeMap<usize, View> {
@@ -1922,8 +1881,7 @@ impl Driver {
                 || format!("op {holder} has a DATA to send and sends no INIT"),
             );
         } else {
-            // A write that waits for a DATA's reply is sent on that.
-            let goes = self.model.next().map(|n| n.going).unwrap_or_default();
+            let goes = self.model.going();
             let stranded = (goes.iter()).find(|(_, w)| !(w.retry && self.model.unsent));
             self.check(stranded.is_none(), || {
                 format!("no put will send {stranded:?}")
@@ -1947,9 +1905,9 @@ impl Driver {
                 format!("DATA {at} has no op left to read its reply")
             });
         }
-        // One a leaf, and of those with no value one a link that writes and
-        // one a link that left.
-        let most = LEAVES.len() + 2 * LINKS;
+        // To each leaf the newest value, the newest PP and the newest
+        // processing at all.
+        let most = 3 * LEAVES.len();
         self.check(replaced <= most, || {
             format!("{replaced} replaced ops live, not {most}")
         });
@@ -1984,6 +1942,8 @@ impl Driver {
             l if l.mixes => a_field(rng),
             l => l.field,
         };
+        let single = self.world.lock().single;
+        let to = to.map(|field| if single && field != "nope" { "" } else { field });
         let retry = rng.one_in(2);
         let order = self.model.written + 1;
         let (field, value, proc) = match to {
@@ -2176,7 +2136,12 @@ impl Driver {
             return false;
         }
         let at = ready[rng.below(ready.len())];
-        if self.world.lock().data(at).block && rng.one_in(2) {
+        let holds = {
+            let world = self.world.lock();
+            let data = world.data(at);
+            data.block && world.held.is_none() && world.to_the_record(data)
+        };
+        if holds && rng.one_in(2) {
             self.store(at);
             self.world.lock().held = Some(Held::By(at));
         } else {
@@ -2599,26 +2564,21 @@ fn a_put_whose_send_fails_after_it_cancelled_a_data_goes_out_again() {
     driver.drain(&mut rng);
 }
 
-/// One write replaces a DATA whose own go out again over what a second DATA
-/// sends back; another replaces that one.
+/// A DATA that two later ones write over between them ends with the second,
+/// which answers its writer.
 #[test]
 fn a_data_two_writes_come_to_replace_ends_once() {
     for block in [true, false] {
         let mut driver = Driver::scripted();
-        driver.writes("display", false, true);
-        driver.writes("alarm.severity", true, false);
-        driver.holder_reads();
-        driver.poll(driver.holder_task());
-        driver.writes("display.display", block, false);
-        driver.holder_reads();
-        driver.poll(driver.holder_task());
-        driver.writes("alarm.severity", false, true);
-        driver.writes("display.display", false, false);
-        driver.holder_reads();
-        driver.poll(driver.holder_task());
-        driver.compare();
-        let sent = driver.world.lock().datas.len();
-        assert_eq!(sent, 3, "DATAs with the second waited for: {block}");
+        for field in ["alarm", "alarm.severity", "alarm.status"] {
+            driver.writes(field, block, false);
+            driver.holder_reads();
+            driver.poll(driver.holder_task());
+            driver.compare();
+        }
+        let out: Vec<u64> = driver.model.datas.keys().copied().collect();
+        assert_eq!(out, [2, 3], "DATAs out, each waited for: {block}");
+        assert_eq!(driver.model.sent_in(3).len(), 2);
         driver.drain(&mut Rng(0));
     }
 }

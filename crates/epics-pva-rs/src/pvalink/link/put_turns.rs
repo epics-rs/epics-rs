@@ -4,6 +4,8 @@
 use super::tests::new_link;
 use super::*;
 
+use epics_base_rs::server::database::LinkRef;
+
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -48,6 +50,8 @@ struct Request {
     step: Step,
     ioid: u32,
     subcmd: u8,
+    /// The fields of a DATA, as bits.
+    fields: u8,
 }
 
 struct Circuit {
@@ -109,6 +113,7 @@ fn serve(
                 step,
                 ioid,
                 subcmd,
+                fields: if step == Step::Data { p[10] } else { 0 },
             });
         };
         match Command::from_code(header[3]) {
@@ -211,7 +216,10 @@ impl Server {
             Step::Init => {
                 let intro = FieldDesc::Structure {
                     struct_id: "epics:nt/NTScalar:1.0".into(),
-                    fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+                    fields: ["value", "b", "c"]
+                        .map(|name| (name.into(), FieldDesc::Scalar(ScalarType::Double)))
+                        .to_vec()
+                        .into(),
                 };
                 crate::pvdata::encode::encode_type_desc(&intro, ORDER, &mut reply);
             }
@@ -269,7 +277,7 @@ impl Wake for Woken {
 struct Task {
     task: Pin<Box<dyn Future<Output = ()> + Send>>,
     woken: Arc<Woken>,
-    /// The write's result.
+    /// The write's result, if it asked for it.
     result: oneshot::Receiver<PvaResult<()>>,
 }
 
@@ -324,23 +332,72 @@ async fn up(channels: usize, bound: Duration) -> Bench {
     }
 }
 
+fn staged(value: QueuedPut, proc: ProcMode, block: bool) -> StagedPut {
+    StagedPut {
+        value,
+        proc,
+        block,
+        retry: true,
+    }
+}
+
+fn five(proc: ProcMode, block: bool) -> StagedPut {
+    staged(QueuedPut::Str("5".into()), proc, block)
+}
+
+fn forward() -> StagedPut {
+    staged(QueuedPut::Forward, ProcMode::Pp, false)
+}
+
 impl Bench {
-    /// Starts a put on channel `pv`.
+    /// Starts a put on channel `pv` that waits for its result.
     fn start(&self, pv: usize) -> Task {
-        let staged = StagedPut {
-            value: QueuedPut::Str("5".into()),
-            proc: ProcMode::Pp,
-            block: true,
-            retry: true,
-        };
-        let written = (self.links[pv])
-            .hand_over(Writer::Link(new_link()), "", staged, false)
+        self.start_with(pv, "", five(ProcMode::Pp, true))
+    }
+
+    fn start_with(&self, pv: usize, field: &str, staged: StagedPut) -> Task {
+        let link = Writer::Link(new_link());
+        self.hand_over(pv, link, field, staged, false).unwrap()
+    }
+
+    /// Starts one put of two `fields` of channel `pv`, each written by its
+    /// link.
+    fn start_of(&self, pv: usize, fields: [(LinkRef<'static>, &str); 2]) -> Task {
+        let [_, put] = [(0, true), (1, false)].map(|(at, defer)| {
+            let (link, field) = fields[at];
+            let staged = five(ProcMode::Pp, false);
+            self.hand_over(pv, Writer::Link(link), field, staged, defer)
+        });
+        put.unwrap()
+    }
+
+    fn hand_over(
+        &self,
+        pv: usize,
+        link: Writer<'_>,
+        field: &str,
+        staged: StagedPut,
+        defer: bool,
+    ) -> Option<Task> {
+        let written = (self.links[pv].hand_over(link, field, staged, defer))
             .unwrap_or_else(|_| panic!("the channel is up"));
-        let sending = written.sending.expect("no put of the channel is out");
-        Task {
-            task: Box::pin(put_task(&self.client, &pv_name(pv), sending)),
+        Some(Task {
+            task: Box::pin(put_task(&self.client, &pv_name(pv), written.sending?)),
             woken: Arc::new(Woken(watch::Sender::new(false))),
-            result: written.waited.expect("a block write is waited for"),
+            result: written.waited.unwrap_or_else(|| oneshot::channel().1),
+        })
+    }
+
+    /// Runs the tasks of `puts`, the last first, for their `step`, read in
+    /// their order and answered.
+    async fn step<const N: usize>(&mut self, step: Step, mut puts: [(usize, &mut Task); N]) {
+        puts.iter_mut().rev().for_each(|(_, put)| put.run());
+        let expected: [_; N] = std::array::from_fn(|at| (puts[at].0, step));
+        for request in self.server.read_of(expected).await {
+            self.server.answer(&request);
+        }
+        for (_, put) in &puts {
+            put.woken().await;
         }
     }
 
@@ -349,13 +406,7 @@ impl Bench {
     async fn waiting_at(&mut self, step: Step) -> (Task, Task) {
         let (mut a, mut b) = (self.start(A), self.start(B));
         for before in STEPS.into_iter().take_while(|s| *s < step) {
-            b.run();
-            a.run();
-            for request in self.server.read_of([(A, before), (B, before)]).await {
-                self.server.answer(&request);
-            }
-            a.woken().await;
-            b.woken().await;
+            self.step(before, [(A, &mut a), (B, &mut b)]).await;
         }
         b.run();
         (a, b)
@@ -405,13 +456,7 @@ async fn puts_of_two_channels_reach_the_server_in_the_order_they_started() {
     let mut bench = up(2, NEVER).await;
     let (mut a, mut b) = (bench.start(A), bench.start(B));
     for step in STEPS {
-        b.run();
-        a.run();
-        for request in bench.server.read_of([(A, step), (B, step)]).await {
-            bench.server.answer(&request);
-        }
-        a.woken().await;
-        b.woken().await;
+        bench.step(step, [(A, &mut a), (B, &mut b)]).await;
     }
     let (a, b) = (a.let_go(), b.let_go());
     done(a).await;
@@ -499,34 +544,60 @@ async fn a_put_that_makes_no_request_holds_a_thousand_others_once() {
     }
 }
 
-/// A's put waits for the reply to the forward before it on its own channel.
+/// Nor does it end with the next one, which does not replace it.
 #[epics_macros_rs::epics_test]
-async fn a_put_that_waits_for_a_reply_keeps_its_place() {
+async fn an_unanswered_put_holds_no_other_back() {
+    for (first, (field, next)) in [
+        (forward(), ("", five(ProcMode::Pp, false))),
+        (forward(), ("", five(ProcMode::Npp, false))),
+        (five(ProcMode::Pp, true), ("b", five(ProcMode::Pp, true))),
+    ] {
+        let case = format!("{first:?}, then {next:?} to {field:?}");
+        let mut bench = up(2, NEVER).await;
+        let mut first = bench.start_with(A, "", first);
+        for step in [Step::Init, Step::Get] {
+            bench.step(step, [(A, &mut first)]).await;
+        }
+        first.let_go();
+        let [unanswered] = bench.server.read_of([(A, Step::Data)]).await;
+        let (mut a, mut b) = (bench.start_with(A, field, next), bench.start(B));
+        for step in [Step::Init, Step::Get] {
+            bench.step(step, [(A, &mut a), (B, &mut b)]).await;
+        }
+        b.run();
+        a.run();
+        let datas = [(A, Step::Data), (B, Step::Data)];
+        let [data, _] = bench.server.read_of(datas).await;
+        a.let_go();
+        for data in [data, unanswered] {
+            bench.server.answer(&data);
+            let [end] = bench.server.read_of([(A, Step::Destroy)]).await;
+            assert_eq!(end.ioid, data.ioid, "{case}");
+        }
+    }
+}
+
+/// `value` was in the first put too, whose `b` the next one does not write.
+#[epics_macros_rs::epics_test]
+async fn a_put_that_replaces_another_in_part_goes_out_whole_beside_it() {
     let mut bench = up(2, NEVER).await;
-    (bench.links[A].scan_forward(LinkSerial::new(), false).await).unwrap();
+    let link = new_link();
+    let mut first = bench.start_of(A, [(link, ""), (new_link(), "b")]);
     for step in [Step::Init, Step::Get] {
-        let [request] = bench.server.read_of([(A, step)]).await;
-        bench.server.answer(&request);
+        bench.step(step, [(A, &mut first)]).await;
     }
-    let [forward] = bench.server.read_of([(A, Step::Data)]).await;
-    let (mut a, mut b) = (bench.start(A), bench.start(B));
-    a.run();
+    first.run();
+    bench.server.read_of([(A, Step::Data)]).await;
+    let mut a = bench.start_of(A, [(link, ""), (new_link(), "c")]);
+    let mut b = bench.start(B);
+    for step in [Step::Init, Step::Get] {
+        bench.step(step, [(A, &mut a), (B, &mut b)]).await;
+    }
     b.run();
-    bench.server.answer(&forward);
-    bench.server.read_of([(A, Step::Destroy)]).await;
-    a.woken().await;
     a.run();
-    for init in bench
-        .server
-        .read_of([(A, Step::Init), (B, Step::Init)])
-        .await
-    {
-        bench.server.answer(&init);
-    }
-    let (a, b) = (a.let_go(), b.let_go());
-    bench.finish_each([Some(Step::Get); 2]).await;
-    done(a).await;
-    done(b).await;
+    let datas = [(A, Step::Data), (B, Step::Data)];
+    let [data, _] = bench.server.read_of(datas).await;
+    assert_eq!(data.fields, 0b1010, "value and c");
 }
 
 /// B's own request goes out in its place, its end right behind it, though

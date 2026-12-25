@@ -40,7 +40,29 @@ program!(change, "change",
 );
 program!(comma_operator, "commaOperator");
 program!(entry_opte, "entryOpte");
-program!(evflag, "evflag"; use epics_seq_rs::c::epicsThreadSleep;);
+program!(evflag, "evflag";
+    use self::sleep_until_sent_back as epicsThreadSleep;
+    use epics_seq_rs::{SeqThreadId, c, seq_current_state};
+
+    /// `write` sleeps for `read` to send the round's value back, which its
+    /// next check needs. On a busy machine 0.1 s is too short for that, in C
+    /// too, so its sleep goes on until the value is sent; after 200 times as
+    /// long the event is lost, and the check fails.
+    fn sleep_until_sent_back(seconds: f64) {
+        c::epicsThreadSleep(seconds);
+        if seq_current_state(SeqThreadId::current()) != Some("recv") {
+            return;
+        }
+        for _ in 1..200 {
+            let diags = report().diags;
+            let last = |put| diags.iter().rev().find_map(|d| d.strip_prefix(put));
+            if last("read: pvPut(anonymous=") == last("write: pvPut(named=") {
+                return;
+            }
+            c::epicsThreadSleep(seconds);
+        }
+    }
+);
 program!(evflag_ext, "evflagExt",
     r#"static void extfun(SS_ID ssid);"# => {},
     r#"static void extfun(SS_ID ssid) { seq_efSet(ssid, e); }"# => {

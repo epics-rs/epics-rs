@@ -632,7 +632,9 @@ impl MotorDeviceState {
     /// `async_callback`): the last move to finish processes the record
     /// with the last status posted.
     pub fn move_done(&mut self) -> IoIntrAction {
-        self.refused.clear();
+        // A move that was taken replaces one that was not, but no position.
+        self.refused
+            .retain(|c| matches!(c, MotorCommand::SetPosition { .. }));
         self.end_moves(1)
     }
 
@@ -1502,11 +1504,13 @@ mod tests {
         assert_eq!(ds.commands_refused(vec![load()], 1), IoIntrAction::Process);
         assert_eq!(ds.take_refused(), Some(vec![load(), load()]));
 
-        ds.move_queued();
-        ds.move_queued();
-        ds.commands_refused(vec![load()], 1);
-        assert_eq!(ds.move_done(), IoIntrAction::Process);
-        assert_eq!(ds.take_refused(), Some(Vec::new()));
+        for (refused, stays) in [(load(), vec![load()]), (move_to(), Vec::new())] {
+            ds.move_queued();
+            ds.move_queued();
+            ds.commands_refused(vec![refused, MotorCommand::Poll], 1);
+            assert_eq!(ds.move_done(), IoIntrAction::Process);
+            assert_eq!(ds.take_refused(), Some(stays));
+        }
     }
 
     // motordevCom: a move processes nothing itself, and every driver

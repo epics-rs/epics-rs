@@ -3,10 +3,7 @@
 //! after the run has gone, on the runtime it was on, or while its caller holds
 //! it and does not poll it. The one a caller dropped the run for is that
 //! caller's, and so is the one `run_to_end` returned for.
-//!
-//! Linux only: whether the child has a handler yet is read from
-//! `/proc/self/status`.
-#![cfg(all(feature = "ca-gateway", tokio_backend, target_os = "linux"))]
+#![cfg(all(feature = "ca-gateway", tokio_backend, unix))]
 
 use std::future::pending;
 use std::io::{BufRead, BufReader};
@@ -28,17 +25,18 @@ const CALLERS: &str = "the caller's";
 const SUPERVISORS: &str = "the supervisor's";
 const DRAINED: &str = "its main's, with a drain";
 
+fn catches(sig: i32) -> bool {
+    // SAFETY: a query into a local.
+    let now = unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut now), 0);
+        now.sa_sigaction
+    };
+    ![libc::SIG_DFL, libc::SIG_IGN].contains(&now)
+}
+
 async fn caught() {
-    loop {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let mask = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
-        let mask = u64::from_str_radix(mask.unwrap().trim(), 16).unwrap();
-        if [libc::SIGTERM, libc::SIGINT]
-            .iter()
-            .all(|sig| mask & (1 << (sig - 1)) != 0)
-        {
-            return;
-        }
+    while ![libc::SIGTERM, libc::SIGINT].into_iter().all(catches) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }

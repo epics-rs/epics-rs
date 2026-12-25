@@ -12,6 +12,7 @@ use tokio::runtime::RuntimeFlavor;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::runtime::background::{CallbackPriority, OnBand};
+use crate::runtime::exit::EndWait;
 use crate::runtime::sync::Sleeper;
 use crate::runtime::turn;
 
@@ -307,17 +308,41 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
 /// inside the runtime if one is entered: `f` may park the thread, but only
 /// [`block_on_sync`] may enter a runtime in it.
 pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
-    match RuntimeHandle::try_current() {
-        // The flavor alone does not tell a worker from the `block_on` thread,
-        // where `block_in_place` panics inside a `LocalSet`.
-        Ok(handle)
-            if handle.runtime_flavor() != RuntimeFlavor::CurrentThread
-                && tokio::runtime::worker_index().is_some() =>
-        {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
+    if on_multi_thread_worker() {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
     }
+}
+
+/// How long [`run_blocking_lock`] waits in place: about what a hand-over
+/// costs.
+#[cfg(tokio_backend)]
+const WAIT_IN_PLACE: Duration = Duration::from_micros(100);
+
+/// Take a lock whose holder may keep it for long, as in [`run_blocking`]. A
+/// wait shorter than a hand-over takes stays on the worker: handing over at
+/// each wait for a lock many tasks share costs more than the tasks do.
+///
+/// `try_lock_for` gives up after the time it is given, `lock` does not.
+#[cfg(tokio_backend)]
+pub(crate) fn run_blocking_lock<G>(
+    try_lock_for: impl FnOnce(Duration) -> Option<G>,
+    lock: impl FnOnce() -> G,
+) -> G {
+    if !on_multi_thread_worker() {
+        return lock();
+    }
+    try_lock_for(WAIT_IN_PLACE).unwrap_or_else(|| tokio::task::block_in_place(lock))
+}
+
+/// Whether the calling thread is a worker with a queue that siblings can take
+/// from. The flavor alone does not tell it from the `block_on` thread, where
+/// `block_in_place` panics inside a `LocalSet`.
+fn on_multi_thread_worker() -> bool {
+    RuntimeHandle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() != RuntimeFlavor::CurrentThread)
+        && tokio::runtime::worker_index().is_some()
 }
 
 /// Whether the calling thread is one no executor runs on: neither a runtime's
@@ -607,7 +632,7 @@ static BACKGROUND: std::sync::OnceLock<crate::runtime::background::BackgroundExe
     std::sync::OnceLock::new();
 
 /// The process-global background executor, initialised on first use.
-fn background() -> &'static crate::runtime::background::BackgroundExecutor {
+pub(super) fn background() -> &'static crate::runtime::background::BackgroundExecutor {
     BACKGROUND.get_or_init(crate::runtime::background::BackgroundExecutor::new)
 }
 
@@ -864,6 +889,16 @@ pub fn request_cell<B: crate::runtime::background::CallbackBody>(
     background().callbacks().request_cell(priority, cell)
 }
 
+/// [`CallbackPool::drained`] of the process-global pool. One not built yet was
+/// given nothing, and is not built to be asked.
+///
+/// [`CallbackPool::drained`]: crate::runtime::background::CallbackPool::drained
+pub fn callbacks_drained() -> bool {
+    BACKGROUND
+        .get()
+        .is_none_or(|exec| exec.callbacks().drained())
+}
+
 /// Queue `f` on the process-global pool's `priority` band — C
 /// `callbackRequest` (`callback.c:341`). Unlike [`spawn_background`] it takes
 /// one of the band's ring slots: `Err` is `QueueFull`, which the band logs
@@ -873,6 +908,12 @@ pub fn request_callback(
     f: impl FnOnce() + Send + 'static,
 ) -> Result<(), crate::runtime::background::CallbackError> {
     background().callbacks().request(priority, Box::new(f))
+}
+
+/// Whether this is a callback thread, which must not wait for work that
+/// another callback of its band ends.
+pub fn on_callback_thread() -> bool {
+    crate::runtime::background::on_callback_worker()
 }
 
 /// Start `cell` on the process-global delayed-callback timer — C
@@ -1207,7 +1248,9 @@ where
 {
     match RuntimeHandle::try_current() {
         Ok(current) => current.spawn_blocking(f),
-        Err(_) => blocking_runtime().spawn_blocking(f),
+        Err(_) => own_runtime()
+            .expect("the blocking-work runtime starts")
+            .spawn_blocking(f),
     }
 }
 
@@ -1232,16 +1275,23 @@ pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
 /// The runtime [`spawn_blocking`] uses from a thread with none entered, never
 /// one another owner can drop: tokio cancels the jobs still queued on a
 /// runtime when it is dropped, and the thread that queued them outlives it.
+///
+/// Its one worker is for what has to run while every worker of the program's
+/// runtime is in a call, and with them its I/O and time drivers. No task on it
+/// may block. Fails while the process has no descriptor for it.
 #[cfg(tokio_backend)]
-fn blocking_runtime() -> &'static tokio::runtime::Runtime {
-    static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| {
-        ioc_runtime_builder()
-            .worker_threads(1)
-            .thread_name("blockingRt")
-            .build()
-            .expect("the blocking-work runtime starts")
-    })
+pub fn own_runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    use tokio::runtime::Runtime;
+    static OWN: std::sync::Mutex<Option<&'static Runtime>> = std::sync::Mutex::new(None);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(own) = *own {
+        return Ok(own);
+    }
+    let built = ioc_runtime_builder()
+        .worker_threads(1)
+        .thread_name("blockingRt")
+        .build()?;
+    Ok(own.insert(Box::leak(Box::new(built))))
 }
 
 /// RTEMS: the process-global [`offload::BLOCKING`] pool, which needs no
@@ -4233,12 +4283,22 @@ where
 /// Wait for `thread` to end; `None` when it is the calling thread, which is
 /// detached and ends once what it runs returns, as C `epicsThreadMustJoin`
 /// has it. For every join that a handler, a callback or a record can reach:
-/// one that drops its own server or exits the IOC is on such a thread. An
-/// owner that can be started again joins by its [`WorkerLine`].
+/// one that drops its own server or exits the IOC is on such a thread. `None`
+/// too for one the way out passes by, see [`EndWait`]. An owner that can be
+/// started again joins by its [`WorkerLine`].
 pub fn join_unless_current<T>(
     thread: std::thread::JoinHandle<T>,
 ) -> Option<std::thread::Result<T>> {
-    (!is_current(&thread)).then(|| thread.join())
+    if is_current(&thread) {
+        return None;
+    }
+    join_by_the_end(thread)
+}
+
+fn join_by_the_end<T>(thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
+    let what = format!("thread '{}'", thread.thread().name().unwrap_or("?"));
+    let ended = EndWait::new(what).wait(|_| thread.is_finished());
+    ended.then(|| thread.join())
 }
 
 pub(crate) fn is_current<T>(thread: &std::thread::JoinHandle<T>) -> bool {
@@ -4274,9 +4334,13 @@ impl WorkerLine {
     }
 
     /// Wait for `thread`, a worker of this line, to end; `None`, with
-    /// `thread` detached, when a worker of this line asks.
+    /// `thread` detached, when a worker of this line asks or the way out
+    /// passes it by, see [`EndWait`].
     pub fn join<T>(&self, thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
-        (WORKS_IN.get() != self.0).then(|| thread.join())
+        if WORKS_IN.get() == self.0 {
+            return None;
+        }
+        join_by_the_end(thread)
     }
 }
 
@@ -5459,6 +5523,38 @@ mod tests {
             ParkToken::here().is_none(),
             "refused under an entered handle"
         );
+    }
+
+    /// A lock still held after the wait in place is waited for on every kind
+    /// of thread, and one that came free by then hands no worker over.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_long_wait_for_a_lock_is_allowed_on_any_thread() {
+        use tokio::task::{LocalSet, block_in_place, spawn_local};
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let current = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let wait = || run_blocking_lock(|_| None, || "taken");
+        let local = || async move { spawn_local(async move { wait() }).await.unwrap() };
+
+        assert_eq!(wait(), "taken");
+        assert_eq!(multi.block_on(async { wait() }), "taken");
+        let task = multi.spawn(async move { wait() });
+        assert_eq!(multi.block_on(task).unwrap(), "taken");
+        let nested = multi.spawn(async move { block_in_place(wait) });
+        assert_eq!(multi.block_on(nested).unwrap(), "taken");
+        let pooled = multi.spawn_blocking(wait);
+        assert_eq!(multi.block_on(pooled).unwrap(), "taken");
+        assert_eq!(LocalSet::new().block_on(&multi, local()), "taken");
+        assert_eq!(current.block_on(async { wait() }), "taken");
+        assert_eq!(LocalSet::new().block_on(&current, local()), "taken");
+
+        let short = multi.spawn(async { run_blocking_lock(Some, || unreachable!()) });
+        assert_eq!(multi.block_on(short).unwrap(), WAIT_IN_PLACE);
     }
 
     /// Accepted on a plain thread, where `block_on` parks until another

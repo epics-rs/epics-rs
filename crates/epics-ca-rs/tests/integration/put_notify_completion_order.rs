@@ -77,9 +77,6 @@ const SECOND: u32 = 0x0000_2222;
 /// hence one thread per entry in `PVS`, all firing into the same
 /// two-worker server.
 const TRIALS: usize = 100;
-/// How long a read waits before the circuit is declared silent. Loopback
-/// replies land in microseconds; this only has to outrun scheduling noise.
-const READ_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long the circuit must stay quiet to count as parked in the channel's
 /// put-callback wait. A busy box can make the server slow to read the second
 /// request, which only weakens the proof — it cannot fail the check, because
@@ -176,7 +173,8 @@ enum Read1 {
 impl Raw {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
-        sock.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("timeout");
         Self {
             sock,
             pending: VecDeque::new(),
@@ -251,7 +249,7 @@ impl Raw {
             }
         };
         self.sock
-            .set_read_timeout(Some(READ_TIMEOUT))
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .expect("timeout");
         quiet
     }

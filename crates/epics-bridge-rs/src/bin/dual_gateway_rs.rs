@@ -59,6 +59,8 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
 
 #[cfg(tokio_backend)]
+use epics_base_rs::runtime::exit::CALL_LIMIT;
+#[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::shutdown_signal::{self, ShutdownSignal};
@@ -942,7 +944,7 @@ fn main() -> ExitCode {
     });
     let signal = async {
         let name = tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
+            _ = epics_base_rs::runtime::signal::ctrl_c() => "SIGINT",
             () = shutdown_signal::recv(ShutdownSignal::Terminate) => "SIGTERM",
         };
         tracing::info!("dual-gateway-rs: {name} received");
@@ -988,10 +990,11 @@ impl Stop {
             .expect("a half states its gateway's wait once");
     }
 
-    /// How long after the request the half is given up as stuck.
+    /// How long after the request the half is given up as stuck: what it
+    /// stated with [`Stop::may_wait`] comes on top.
     fn bound(&self) -> Duration {
         let waits = self.waits.get().copied().unwrap_or_default();
-        TEARDOWN_BOUND.saturating_add(waits)
+        CALL_LIMIT.saturating_add(waits)
     }
 }
 
@@ -1019,11 +1022,6 @@ fn half_runtime(workers: NonZeroUsize) -> std::io::Result<tokio::runtime::Runtim
         .worker_threads(workers.get())
         .build()
 }
-
-/// How long a half may take to end besides what it states with
-/// [`Stop::may_wait`].
-#[cfg(tokio_backend)]
-const TEARDOWN_BOUND: Duration = Duration::from_secs(10);
 
 /// How a half's thread ended: its result, or the panic it raised.
 #[cfg(tokio_backend)]
@@ -1750,9 +1748,9 @@ mod tests {
             );
         };
         std::thread::scope(|cases| {
-            cases.spawn(|| fails_after(None, TEARDOWN_BOUND));
-            cases.spawn(|| fails_after(Some(Duration::ZERO), TEARDOWN_BOUND + WAIT));
-            cases.spawn(|| fails_after(Some(WAIT), TEARDOWN_BOUND + WAIT));
+            cases.spawn(|| fails_after(None, CALL_LIMIT));
+            cases.spawn(|| fails_after(Some(Duration::ZERO), CALL_LIMIT + WAIT));
+            cases.spawn(|| fails_after(Some(WAIT), CALL_LIMIT + WAIT));
         });
     }
 
@@ -1811,13 +1809,13 @@ mod tests {
 
         ctrl_c.send(()).expect("serve waits on Ctrl-C");
         let result = served
-            .recv_timeout(TEARDOWN_BOUND + waits + FACT_BUDGET)
+            .recv_timeout(CALL_LIMIT + waits + FACT_BUDGET)
             .expect("serve returns at the bound");
         assert_eq!(
             result.unwrap(),
             Err(format!(
                 "CA gateway did not stop within {:?}",
-                TEARDOWN_BOUND + waits
+                CALL_LIMIT + waits
             ))
         );
     }

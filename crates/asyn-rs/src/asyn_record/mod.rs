@@ -5573,10 +5573,10 @@ mod tests {
         use crate::drivers::null_port::NullOctetPort;
         use crate::interrupt::InterruptManager;
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         let port_name = "errs_attach_readback_refused";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(NullOctetPort::new(port_name)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -6155,7 +6155,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct ParamDriver(PortDriverBase);
         impl PortDriver for ParamDriver {
@@ -6180,7 +6180,7 @@ mod tests {
             base.params.create_param("FIRST", ParamType::Int32).unwrap(),
             0
         );
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(ParamDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -6223,7 +6223,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         #[derive(Default)]
         struct Log {
@@ -6306,7 +6306,7 @@ mod tests {
         // is not consulted for a waived request, and must not be needed for one.
         base.init_auto_connect(false);
         base.set_connected(false);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(DeadLineDriver {
                 base,
@@ -6438,7 +6438,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// Logs every `setOption` it is given and refuses the ones it cannot
         /// parse — a real serial driver's answer to "Unknown"
@@ -6490,7 +6490,7 @@ mod tests {
 
         let port_name = "r10_48_unknown_option";
         let sets = Arc::new(Mutex::new(Vec::new()));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(LoggingDriver {
                 base: PortDriverBase::new(
@@ -6567,7 +6567,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TfilDriver(PortDriverBase);
         impl PortDriver for TfilDriver {
@@ -6580,7 +6580,7 @@ mod tests {
         }
 
         let port_name = "r9_51_tfil";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TfilDriver(PortDriverBase::new(
                 port_name,
@@ -7034,7 +7034,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TsizDriver(PortDriverBase);
         impl PortDriver for TsizDriver {
@@ -7047,7 +7047,7 @@ mod tests {
         }
 
         let port_name = "r9_52_tsiz";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TsizDriver(PortDriverBase::new(
                 port_name,
@@ -7110,7 +7110,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -7123,7 +7123,7 @@ mod tests {
         }
 
         let port_name = "refused_tsiz";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -7166,7 +7166,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TestDriver(PortDriverBase);
         impl TestDriver {
@@ -7190,7 +7190,7 @@ mod tests {
         }
 
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(TestDriver::new()), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -7226,7 +7226,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct MdDriver(PortDriverBase);
         impl PortDriver for MdDriver {
@@ -7243,7 +7243,7 @@ mod tests {
             multi_device: true,
             ..PortFlags::default()
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(MdDriver(PortDriverBase::new(
                 port_name,
@@ -7297,7 +7297,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct MdDriver(PortDriverBase);
         impl PortDriver for MdDriver {
@@ -7315,7 +7315,7 @@ mod tests {
             ..PortFlags::default()
         };
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(MdDriver(PortDriverBase::new(
                 port_name,
@@ -7374,7 +7374,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct DpDriver(PortDriverBase);
         impl PortDriver for DpDriver {
@@ -7396,7 +7396,7 @@ mod tests {
                 ..PortFlags::default()
             };
             let interrupts = Arc::new(InterruptManager::new());
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = answered::channel();
             let actor = PortActor::new(
                 Box::new(DpDriver(PortDriverBase::new(
                     port_name,
@@ -7600,7 +7600,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -7614,7 +7614,7 @@ mod tests {
 
         let port_name = "test_trace_info_sync";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -7663,7 +7663,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -7677,7 +7677,7 @@ mod tests {
 
         let port_name = "test_trace_info_live";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -7740,7 +7740,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         // No byte of it may change on the way, UTF-8 or not.
         const PAYLOAD: &[u8] = &[0xFF, b'A', b'B'];
@@ -7766,7 +7766,7 @@ mod tests {
 
         let port_name = "test_ifmt_octet_read";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(OctetDriver(PortDriverBase::new(
                 port_name,
@@ -7840,7 +7840,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct LongDriver(PortDriverBase);
         impl PortDriver for LongDriver {
@@ -7876,7 +7876,7 @@ mod tests {
 
         let port_name = "r17_48_escape_bounds";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(LongDriver(PortDriverBase::new(
                 port_name,
@@ -7944,7 +7944,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct FailingOctetDriver(PortDriverBase);
         impl PortDriver for FailingOctetDriver {
@@ -7978,7 +7978,7 @@ mod tests {
 
         let port_name = "test_octet_error_reset";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FailingOctetDriver(PortDriverBase::new(
                 port_name,
@@ -8087,7 +8087,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         fn boom(what: &str) -> AsynError {
             AsynError::Status {
@@ -8163,7 +8163,7 @@ mod tests {
 
         let port_name = "test_register_errs_text";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(AllFailDriver(PortDriverBase::new(
                 port_name,
@@ -8259,7 +8259,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct ParamPort(PortDriverBase);
         impl PortDriver for ParamPort {
@@ -8293,7 +8293,7 @@ mod tests {
             base.params.set_status(p, 0, AsynStatus::Error).unwrap();
         }
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(ParamPort(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -8360,7 +8360,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// A driver whose hardware ignores what it is told: the baud set is
         /// accepted but the line stays at 9600, and both EOS sets are rejected
@@ -8425,7 +8425,7 @@ mod tests {
 
         let port_name = "test_option_eos_reread";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(StubbornDriver(PortDriverBase::new(
                 port_name,
@@ -8491,7 +8491,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// Flush fails; the write and the read that follow it succeed. C's
         /// Write/Read flushes first (:1518-1523), so this is the exact shape
@@ -8529,7 +8529,7 @@ mod tests {
 
         let port_name = "test_flush_failure_discarded";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FlushFailsDriver(PortDriverBase::new(
                 port_name,
@@ -8590,7 +8590,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// One read per status word C distinguishes; the third read carries a
         /// partial transfer so the `%d` count is not trivially zero.
@@ -8636,7 +8636,7 @@ mod tests {
 
         let port_name = "test_octet_read_errs_text";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(StatusDriver {
                 base: PortDriverBase::new(
@@ -8704,7 +8704,7 @@ mod tests {
         use crate::user::AsynUser;
         use epics_base_rs::server::recgbl::alarm_status;
         use epics_base_rs::server::record::{AlarmSeverity, CommonFields};
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// The EOS interpose's output for "device sent `abc`, then nothing
         /// until the timeout": the bytes are in the caller's buffer AND on
@@ -8736,7 +8736,7 @@ mod tests {
 
         let port_name = "test_octet_partial_read";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(PartialThenTimeout(PortDriverBase::new(
                 port_name,
@@ -8816,8 +8816,8 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::mpsc;
 
         /// Counts the transport calls C would make through `pasynCommon`.
         struct CountingDriver {
@@ -8847,7 +8847,7 @@ mod tests {
         let port_name = "test_cnct_transport";
         let connects = Arc::new(AtomicUsize::new(0));
         let disconnects = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(CountingDriver {
                 base: PortDriverBase::new(
@@ -8968,8 +8968,8 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::mpsc;
 
         #[derive(Default)]
         struct Log {
@@ -9053,7 +9053,7 @@ mod tests {
         let port_name = "r14_46_gate_refusal";
         let log = Arc::new(Mutex::new(Log::default()));
         let connects = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(GateDriver {
                 base: PortDriverBase::new(
@@ -9201,7 +9201,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use epics_base_rs::server::database::PvDatabase;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -9214,7 +9214,7 @@ mod tests {
         }
 
         let port_name = "as15_P";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -9557,7 +9557,7 @@ mod tests {
             let mut base =
                 PortDriverBase::new(name, 1, flags, InterfaceMask::INT32, InterfaceMask::NONE);
             base.seconds_between_port_connect = Duration::from_millis(20);
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
             let mut actor = PortActor::new(
                 Box::new(Drops {
                     base,
@@ -9710,26 +9710,36 @@ mod tests {
     fn a_syncio_call_queued_before_its_port_drops_fails_at_the_lock_port_deadline() {
         use std::time::{Duration, Instant};
 
-        let mut port = JammedPort::new("syncio_park");
-        let sio = crate::sync_io::SyncIOHandle::from_handle(
-            port.handle.clone(),
-            0,
-            Duration::from_millis(200),
-            crate::interfaces::InterfaceType::Int32,
-        )
-        .unwrap();
-        let (got_tx, got) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let r = sio.read_int32(0);
-            let _ = got_tx.send((started.elapsed(), r));
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        port.release();
-        let (took, r) = got
-            .recv_timeout(Duration::from_secs(6))
-            .expect("the SyncIO read never returned");
-        assert!(r.unwrap_err().is_queue_timeout());
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut attempt = 0;
+        let took = loop {
+            attempt += 1;
+            let mut port = JammedPort::new(&format!("syncio_park_{attempt}"));
+            let sio = crate::sync_io::SyncIOHandle::from_handle(
+                port.handle.clone(),
+                0,
+                Duration::from_millis(200),
+                crate::interfaces::InterfaceType::Int32,
+            )
+            .unwrap();
+            let (got_tx, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let r = sio.read_int32(0);
+                let _ = got_tx.send((started.elapsed(), r));
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            port.release();
+            let (took, r) = got
+                .recv_timeout(Duration::from_secs(6))
+                .expect("the SyncIO read never returned");
+            let err = r.unwrap_err();
+            if err.is_queue_timeout() {
+                break took;
+            }
+            // The port was down before the read was queued.
+            assert!(Instant::now() < deadline, "{err:?}");
+        };
         assert!(took >= crate::user::QUEUE_LOCK_PORT_TIMEOUT, "{took:?}");
     }
 
@@ -9771,7 +9781,7 @@ mod tests {
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
         use epics_base_rs::server::record::{AlarmSeverity, CommonFields};
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// A port that takes `accept` bytes of every write and then reports
         /// `outcome` — the shape of a device whose buffer filled mid-command.
@@ -9806,7 +9816,7 @@ mod tests {
 
         fn writer(port_name: &'static str, accept: usize, fail: bool) -> AsynRecord {
             let interrupts = Arc::new(InterruptManager::new());
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = answered::channel();
             let actor = PortActor::new(
                 Box::new(ShortWriteDriver {
                     base: PortDriverBase::new(
@@ -9898,7 +9908,7 @@ mod tests {
         use crate::user::AsynUser;
         use epics_base_rs::server::recgbl::alarm_status;
         use epics_base_rs::server::record::{AlarmSeverity, CommonFields};
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         fn boom() -> AsynError {
             AsynError::Status {
@@ -9943,7 +9953,7 @@ mod tests {
 
         let port_name = "test_io_alarm_fail";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FailDriver(PortDriverBase::new(
                 port_name,
@@ -10034,7 +10044,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct FillDriver {
             base: PortDriverBase,
@@ -10065,7 +10075,7 @@ mod tests {
 
         let requested = Arc::new(Mutex::new(None));
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FillDriver {
                 base: PortDriverBase::new(
@@ -10155,7 +10165,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TimeoutSpy {
             base: PortDriverBase,
@@ -10183,7 +10193,7 @@ mod tests {
 
         let port_name = "test_tmot_zero_to_driver";
         let seen = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TimeoutSpy {
                 base: PortDriverBase::new(
@@ -10230,7 +10240,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TimeoutSpy {
             base: PortDriverBase,
@@ -10256,7 +10266,7 @@ mod tests {
 
         let port_name = "test_tmot_forever_to_driver";
         let seen = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TimeoutSpy {
                 base: PortDriverBase::new(
@@ -10326,7 +10336,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PhaseLogDriver {
             base: PortDriverBase,
@@ -10366,7 +10376,7 @@ mod tests {
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(PhaseLogDriver {
                 base: PortDriverBase::new(
@@ -11163,7 +11173,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct ReadDriver {
             base: PortDriverBase,
@@ -11187,7 +11197,7 @@ mod tests {
         let val = base.create_param("VAL", ParamType::Int32).unwrap();
         base.set_int32_param(val, 0, value).unwrap();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(ReadDriver { base }), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -11307,8 +11317,8 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use epics_base_rs::server::database::PvDatabase;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::Barrier;
-        use tokio::sync::mpsc;
 
         struct BlockingReadDriver {
             base: PortDriverBase,
@@ -11331,7 +11341,7 @@ mod tests {
 
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(BlockingReadDriver {
                 base: PortDriverBase::new(
@@ -11453,9 +11463,9 @@ mod tests {
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::Barrier;
         use std::sync::atomic::AtomicBool;
-        use tokio::sync::mpsc;
 
         // A can_block port whose Int32 read parks on a barrier until released,
         // signalling when it has entered the driver so the test can cancel
@@ -11497,7 +11507,7 @@ mod tests {
             release: release.clone(),
         };
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -11586,7 +11596,7 @@ mod tests {
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TraceDriver(PortDriverBase);
         impl PortDriver for TraceDriver {
@@ -11599,7 +11609,7 @@ mod tests {
         }
 
         let port_name = "test_trace_immediate_post";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TraceDriver(PortDriverBase::new(
                 port_name,
@@ -11715,8 +11725,8 @@ mod tests {
         use epics_base_rs::server::database::filters::{FilteredMonitorEvent, SubscriptionFilter};
         use epics_base_rs::server::recgbl::EventMask;
         use epics_base_rs::types::DbFieldType;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         const WANT: &str = "\
 --
@@ -11770,7 +11780,7 @@ A.TMSK 1
         }
 
         let port_name = "test_trace_oracle_as6";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TraceDriver(PortDriverBase::new(
                 port_name,
@@ -12324,8 +12334,8 @@ A.OEOS
         use crate::trace::{TraceIoMask, TraceManager};
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct TraceDriver(PortDriverBase);
         impl PortDriver for TraceDriver {
@@ -12338,7 +12348,7 @@ A.OEOS
         }
 
         let port_name = "test_trace_post_if_new";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TraceDriver(PortDriverBase::new(
                 port_name,
@@ -12482,8 +12492,8 @@ A.OEOS
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct DownDriver(PortDriverBase);
         impl PortDriver for DownDriver {
@@ -12507,7 +12517,7 @@ A.OEOS
         );
         base.init_connected(false);
         base.init_auto_connect(false);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(DownDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -12604,8 +12614,8 @@ A.OEOS
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct DownDriver(PortDriverBase);
         impl PortDriver for DownDriver {
@@ -12627,7 +12637,7 @@ A.OEOS
         );
         base.init_connected(false);
         base.init_auto_connect(false);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(DownDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -12761,7 +12771,7 @@ A.OEOS
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// A serial-shaped port: 19200 baud and an input EOS the driver already
         /// holds (st.cmd's `asynOctetSetInputEos`).
@@ -12801,7 +12811,7 @@ A.OEOS
         base.install_octet_interpose(Box::new(crate::interpose::eos::EosInterpose::default()));
         let mut drv = Serialish(base);
         drv.set_input_eos(&AsynUser::default(), b"\r\n").unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(drv), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -12886,8 +12896,8 @@ A.OEOS
         use crate::user::AsynUser;
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         /// A device stuck on one reading — the case the row is about.
         struct SteadyDevice(PortDriverBase);
@@ -12918,7 +12928,7 @@ A.OEOS
             InterfaceMask::OPTION | InterfaceMask::OCTET,
             InterfaceMask::NONE,
         );
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(SteadyDevice(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13004,7 +13014,7 @@ A.OEOS
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13032,7 +13042,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13113,8 +13123,8 @@ A.OEOS
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
         use epics_base_rs::server::recgbl::EventMask;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13138,7 +13148,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13244,7 +13254,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13269,7 +13279,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13314,7 +13324,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13338,7 +13348,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13396,7 +13406,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13417,7 +13427,7 @@ A.OEOS
             InterfaceMask::OPTION | InterfaceMask::OCTET,
             InterfaceMask::NONE,
         );
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13467,7 +13477,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13491,7 +13501,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());

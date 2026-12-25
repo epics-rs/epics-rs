@@ -160,6 +160,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "tests/integration/a_band_blocks_on_the_seams_own_runtime.rs",
     ),
     ("epics-base-rs", "tests/integration/client_server.rs"),
+    ("epics-base-rs", "tests/integration/ioc_signal_exit.rs"),
     (
         "epics-bridge-rs",
         "tests/alloc/connected_pva_link_lset_calls_allocate_nothing.rs",
@@ -324,6 +325,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     (
         "epics-ca-rs",
         "tests/integration/a_build_without_tls_refuses_a_tls_setup.rs",
+    ),
+    (
+        "epics-ca-rs",
+        "tests/integration/a_builder_reads_the_environment_at_build.rs",
     ),
     (
         "epics-ca-rs",
@@ -632,6 +637,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/zero_length_array_write_is_not_a_short_frame.rs",
     ),
+    ("epics-libcom-rs", "src/runtime/signal.rs"),
     (
         "epics-libcom-rs",
         "tests/integration/a_panic_tokio_catches_is_contained.rs",

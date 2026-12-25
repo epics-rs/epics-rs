@@ -36,9 +36,9 @@ pub struct CaServerBuilder {
     /// The database this server will serve when someone else already
     /// built it — see [`AdoptedDatabase`]. `None` builds one from `ioc`.
     served: Option<AdoptedDatabase>,
-    /// UDP discovery port — clients send SEARCH packets here. Defaults
-    /// to `EPICS_CA_SERVER_PORT` or 5064.
-    port: u16,
+    /// UDP discovery port — clients send SEARCH packets here. `None`
+    /// leaves it to the environment, at [`Self::build`].
+    port: Option<u16>,
     /// Explicit TCP listen port override. When `None`, resolved at
     /// `build()` time from `EPICS_CAS_SERVER_PORT`, falling back to
     /// `port`. Lets the canonical UDP port stay at 5064 while each
@@ -58,9 +58,6 @@ pub struct CaServerBuilder {
     audit: Option<crate::audit::AuditLogger>,
     /// Optional bind address for the HTTP introspection listener.
     introspection_addr: Option<std::net::SocketAddr>,
-    /// Grace (seconds) of the opt-in SIGTERM drain; `None` when
-    /// `EPICS_CAS_DRAIN_GRACE_SECS` is unset and SIGTERM has no drain.
-    drain_grace_secs: Option<u64>,
     /// Optional capability-token verifier. When set, the CLIENT_NAME
     /// payload is treated as a `cap:<token>` and verified before its
     /// resolved subject is used for ACF matching. Unset, such a payload
@@ -114,9 +111,7 @@ impl CaServerBuilder {
         Self {
             ioc: ioc_builder::IocBuilder::new(),
             served: None,
-            // SERVER-side port reader honours EPICS_CAS_SERVER_PORT >
-            // EPICS_CA_SERVER_PORT > 5064 (caservertask.c:492-499).
-            port: cas_server_port(),
+            port: None,
             tcp_port: None,
             acf: None,
             #[cfg(feature = "experimental-rust-tls")]
@@ -128,8 +123,7 @@ impl CaServerBuilder {
             // a caller may run before any runtime exists. An explicit
             // `.audit(..)` still wins over the environment.
             audit: None,
-            introspection_addr: introspection_from_env(),
-            drain_grace_secs: drain_grace_from_env(),
+            introspection_addr: None,
             #[cfg(feature = "cap-tokens")]
             cap_token_verifier: None,
             bound: None,
@@ -201,14 +195,16 @@ impl CaServerBuilder {
 
     // ── CA-specific methods ──────────────────────────────────────────
 
-    /// Set the UDP discovery port (default: `EPICS_CA_SERVER_PORT` or 5064).
+    /// Set the UDP discovery port. When unset it is what
+    /// `EPICS_CAS_SERVER_PORT`, else `EPICS_CA_SERVER_PORT`, says at
+    /// [`Self::build`]; default 5064.
     ///
     /// When no [`Self::tcp_port`] override is provided, the TCP listener
     /// inherits this port — preserving the historical
     /// "one port for both" behaviour for callers that don't need a
     /// split-port deployment.
     pub fn port(mut self, port: u16) -> Self {
-        self.port = port;
+        self.port = Some(port);
         self
     }
 
@@ -368,13 +364,13 @@ impl CaServerBuilder {
         let (acf_reload_tx, _) = tokio::sync::broadcast::channel(16);
         // C parity (caservertask.c:492-500): `ca_udp_port =
         // ca_server_port` — UDP and TCP bind the same value unless
-        // the Rust-extension `.tcp_port(...)` was used to split. The
-        // `self.port` field already incorporates the
-        // `EPICS_CAS_SERVER_PORT > EPICS_CA_SERVER_PORT` precedence
-        // via cas_server_port() at builder construction.
+        // the Rust-extension `.tcp_port(...)` was used to split.
         let (tcp, udp) = match self.bound {
             Some(RsrvSockets { tcp, udp }) => (tcp, udp),
-            None => bind_sockets(self.port, self.tcp_port.unwrap_or(self.port)).await?,
+            None => {
+                let port = self.port.unwrap_or_else(cas_server_port);
+                bind_sockets(port, self.tcp_port.unwrap_or(port)).await?
+            }
         };
         // After the last failure: an adopted database's cell is shared, and a
         // server that does not start leaves its policy alone.
@@ -404,8 +400,8 @@ impl CaServerBuilder {
             #[cfg(feature = "discovery-dns-update")]
             dns_update: self.dns_update,
             audit: self.audit.or_else(|| audit_from_env(&build_reactor)),
-            introspection_addr: self.introspection_addr,
-            drain_grace_secs: self.drain_grace_secs,
+            introspection_addr: self.introspection_addr.or_else(introspection_from_env),
+            drain_grace_secs: drain_grace_from_env(),
             #[cfg(feature = "cap-tokens")]
             cap_token_verifier: self.cap_token_verifier,
             beacon_reset: Arc::new(tokio::sync::Notify::new()),
@@ -1052,8 +1048,8 @@ impl CaServer {
         // the one difference from C left (user decision 2026-10-17).
         #[cfg(unix)]
         use epics_base_rs::server::shutdown_signal::RunAlone;
-        // Held until the process ends, so with a drain a second SIGTERM cannot
-        // cut the exit callbacks short.
+        // Held until the process ends: with a drain no other wait may take a
+        // SIGTERM for its own.
         #[cfg(unix)]
         let alone = match self.drain_grace_secs {
             Some(grace) => {

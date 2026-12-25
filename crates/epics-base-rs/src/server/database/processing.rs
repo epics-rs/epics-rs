@@ -128,6 +128,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::runtime::background::facility::run_isolated;
+use crate::server::device_support::{DeviceSlot, LentTo};
 use crate::server::record::record_instance::{
     ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, PactWait, ScanAdd, ScanMove,
 };
@@ -1082,6 +1083,43 @@ pub struct AsyncDbHandle {
     inner: std::sync::Weak<super::PvDatabaseInner>,
 }
 
+/// A name whose value is read again and again, and what it resolved to: C's
+/// `dbNameToAddr` once and a `dbGet` per read. Made by
+/// [`AsyncDbHandle::db_get_addr`]; it resolves at the first read, and again
+/// once a record, alias or simple PV has come or gone, so each read answers
+/// for what the name means then. No value is kept.
+#[derive(Clone)]
+pub struct DbGetAddr {
+    db: AsyncDbHandle,
+    name: Box<[u8]>,
+    /// With the [`PvDatabase::name_revision`] it was resolved under. Weak: an
+    /// address kept past the removal of what it names does not hold it.
+    target: Option<(u64, WeakDbGetTarget)>,
+}
+
+impl DbGetAddr {
+    /// C `dbGet(&addr, dbr_type, buf, NULL, &count, NULL)`: the value
+    /// [`AsyncDbHandle::db_get`] gives, without the metadata. `None` and `own`
+    /// are as there.
+    pub fn get(
+        &mut self,
+        dbr_type: DbFieldType,
+        count: usize,
+        own: Option<OwnRecord<'_>>,
+    ) -> Option<EpicsValue> {
+        let db = self.db.db()?;
+        let revision = db.name_revision();
+        let target = (self.target.take())
+            .filter(|(at, _)| *at == revision)
+            // One that has gone since: the name may have another by now.
+            .and_then(|(_, target)| target.upgrade())
+            .or_else(|| db.db_get_target(&self.name))?;
+        let value = db.db_get_value(&target, dbr_type, count, own);
+        self.target = Some((revision, target.downgrade()));
+        value
+    }
+}
+
 /// C `DBADDR`, what [`AsyncDbHandle::name_to_dbaddr`] resolves a name to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbAddr {
@@ -1219,8 +1257,8 @@ impl<'a> HeldInstance<'a> {
     ) -> Option<R> {
         let mut instance = self.rec.write();
         let instance = &mut *instance;
-        let dev = instance.device.as_mut()?;
-        Some(f(&mut *instance.record, &mut instance.common, &mut **dev))
+        let dev = instance.device.here_mut()?;
+        Some(f(&mut *instance.record, &mut instance.common, dev))
     }
 
     /// C `recGblGetTimeStamp` from a dset call: the time of the record's TSEL,
@@ -1338,6 +1376,19 @@ impl<'a> InitHold<'a> {
     }
 }
 
+fn hold_for<R>(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    f: impl FnOnce(&HeldInstance<'_>) -> R,
+) -> R {
+    let gate = FrameGate::of_instance(db, rec);
+    let frame = gate.frame(rec);
+    let mut visited = ProcStack::new();
+    let r = f(&HeldInstance::entry(db, frame, &mut visited));
+    super::field_io::emit_cycle_posts(&mut frame.write());
+    r
+}
+
 impl AsyncDbHandle {
     /// Upgrade to a temporary owning [`PvDatabase`], or `None` if the
     /// database has been dropped.
@@ -1400,6 +1451,22 @@ impl AsyncDbHandle {
     ) -> bool {
         admits_cell_request(&self.inner)
             && crate::runtime::task::request_cell(priority, cell).is_ok()
+    }
+
+    /// C `iocshCmd(line)` called by device support, on the calling thread:
+    /// whether it returned 0. The thread holds no record and no runtime
+    /// runs on it. `false`, with nothing run, once the database is gone or
+    /// where it was made outside a runtime.
+    pub fn iocsh_cmd(&self, line: impl AsRef<[u8]>) -> bool {
+        use crate::server::iocsh::{IocShell, registry::CommandOutcome};
+        let Some(db) = self.db() else {
+            return false;
+        };
+        let Some(bridge) = db.inner.link_puts.network().cloned() else {
+            return false;
+        };
+        let outcome = IocShell::new(Arc::new(db), bridge).iocsh_cmd(line);
+        !matches!(outcome, Ok(CommandOutcome::Failed) | Err(_))
     }
 
     /// Whether a `callbackRequest` made now would run.
@@ -1477,6 +1544,32 @@ impl AsyncDbHandle {
         snap.value = crate::types::codec::snapshot_value_as(&snap, dbr_type).ok()?;
         snap.value.truncate(count);
         Some(snap)
+    }
+
+    /// C `dbGet(&addr, dbr_type, buf, NULL, &count, NULL)`: the value of
+    /// [`Self::db_get`] alone. It reads `name`'s record and no other: a field
+    /// like `calc`'s `A` has its metadata from its link's target, which the
+    /// caller may hold. Only a `DBR_STRING`, rendered by that metadata, needs
+    /// it here too.
+    pub fn db_get_value(
+        &self,
+        name: impl AsRef<[u8]>,
+        dbr_type: crate::types::DbFieldType,
+        count: usize,
+        own: Option<OwnRecord<'_>>,
+    ) -> Option<EpicsValue> {
+        let db = self.db()?;
+        let target = db.db_get_target(name.as_ref())?;
+        db.db_get_value(&target, dbr_type, count, own)
+    }
+
+    /// The address of `name` for reading its value again and again.
+    pub fn db_get_addr(&self, name: impl AsRef<[u8]>) -> DbGetAddr {
+        DbGetAddr {
+            db: self.clone(),
+            name: name.as_ref().into(),
+            target: None,
+        }
     }
 
     /// C `dbNameToAddr(name, &addr)` on a record field, the `DBADDR` a
@@ -1708,16 +1801,40 @@ impl AsyncDbHandle {
         super::CaClientContext::from_weak(self.inner.clone())
     }
 
+    /// [`PvDatabase::lacks_ca_client`]; a database that is gone lacks none.
+    pub(crate) fn lacks_ca_client(&self) -> bool {
+        self.db().is_some_and(|db| db.lacks_ca_client())
+    }
+
+    /// Changes whenever [`Self::lacks_ca_client`] may. `None` once the
+    /// database is gone.
+    pub(crate) fn ca_client_changes(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.inner.upgrade()?.ca_links.network_changes())
+    }
+
     /// The database's `recDynLink` queues and their threads. `None` once
     /// the database is gone.
     pub(crate) fn rec_dyn_links(&self) -> Option<Arc<crate::server::rec_dyn_link::RecDynLinks>> {
         let inner = self.inner.upgrade()?;
         let links = inner.rec_dyn_links.get_or_init(|| {
             Arc::new(crate::server::rec_dyn_link::RecDynLinks::new(
-                self.ca_client(),
+                self.clone(),
+                inner.scan_ctl.dyn_links_gate(),
             ))
         });
         links.clone().downcast().ok()
+    }
+
+    /// [`RecDynLinks::starting`], where a record has asked for the queues.
+    ///
+    /// [`RecDynLinks::starting`]: crate::server::rec_dyn_link::RecDynLinks::starting
+    pub(super) fn rec_dyn_links_starting(
+        &self,
+    ) -> Option<Arc<crate::runtime::interrupt_accept::Outstanding>> {
+        let inner = self.inner.upgrade()?;
+        let links = inner.rec_dyn_links.get()?.clone();
+        let links = links.downcast::<crate::server::rec_dyn_link::RecDynLinks>();
+        Some(links.ok()?.starting().clone())
     }
 
     /// C `dbScanLock`, the record's own code, `dbScanUnlock`, from a thread
@@ -1814,56 +1931,61 @@ impl AsyncDbHandle {
         + Send
         + 'static,
     ) -> crate::server::device_support::IoIntrRun {
+        let db = self.db();
+        match db.as_ref().and_then(|db| db.get_record(name.as_ref())) {
+            Some(rec) => self.run_io_intr_callback_on(rec, f),
+            None => crate::server::device_support::IoIntrRun::Refused,
+        }
+    }
+
+    fn run_io_intr_callback_on(
+        &self,
+        rec: Arc<RecordCell>,
+        f: impl FnOnce(&HeldInstance<'_>) -> crate::server::device_support::IoIntrAction
+        + Send
+        + 'static,
+    ) -> crate::server::device_support::IoIntrRun {
         use crate::server::device_support::{IoIntrAction, IoIntrRun};
-        let name = name.as_ref();
         let Some(db) = self.db() else {
             return IoIntrRun::Refused;
         };
         if !db.scan_control().dev_sup_gate().is_open() {
             return IoIntrRun::Refused;
         }
-        if let Some(rec) = db.get_record(name)
-            && rec.busy_on_this_thread()
-        {
-            let handle = self.clone();
-            let name = name.to_vec();
+        if rec.busy_on_this_thread() {
+            let (handle, own) = (self.clone(), rec.clone());
             super::owe_callback(
                 &rec,
                 Box::new(move || {
-                    let _ = handle.run_io_intr_callback_with(name, f);
+                    let _ = handle.run_io_intr_callback_on(own, f);
                 }),
             );
             return IoIntrRun::Owed;
         }
-        let scan_once = self.with_held(name, |held| {
+        let scan_once = hold_for(&db, &rec, |held| {
             let action = f(held);
             {
                 let mut instance = held.rec.write();
                 let posts = instance
                     .device
-                    .as_mut()
+                    .here_mut()
                     .map(|dev| dev.take_device_posts())
                     .unwrap_or_default();
                 instance.post_device_values(posts);
             }
             match action {
                 IoIntrAction::Process => {
-                    let _ = held.db_process(name);
+                    let _ = held.db_process(rec.name());
                     false
                 }
                 IoIntrAction::ScanOnce => true,
                 IoIntrAction::Skip => false,
             }
         });
-        match scan_once {
-            None => IoIntrRun::Refused,
-            Some(scan_once) => {
-                if scan_once {
-                    db.scan_once(name);
-                }
-                IoIntrRun::Ran
-            }
+        if scan_once {
+            db.scan_once(rec.name().as_ref());
         }
+        IoIntrRun::Ran
     }
 
     /// [`run_io_intr_callback_with`](Self::run_io_intr_callback_with) the
@@ -1887,11 +2009,24 @@ impl AsyncDbHandle {
     /// record's own dset call, once that returns. `false` if there is no such
     /// record.
     pub fn owe_landing(&self, name: impl AsRef<[u8]>) -> bool {
-        let Some(rec) = self.db().and_then(|db| db.get_record(name.as_ref())) else {
+        self.land(name.as_ref(), false)
+    }
+
+    /// [`Self::owe_landing`], the next hold being this thread's, before the
+    /// call returns, when no thread has the set.
+    pub fn land_or_owe(&self, name: impl AsRef<[u8]>) -> bool {
+        self.land(name.as_ref(), true)
+    }
+
+    fn land(&self, name: &[u8], if_free: bool) -> bool {
+        let Some(rec) = self.db().and_then(|db| db.get_record(name)) else {
             return false;
         };
         if !rec.lock_record().held_by_this_thread() {
             super::owe_fresh_hold(&rec);
+            if if_free {
+                drop(rec.lock_record().try_acquire());
+            }
         } else if rec.busy_on_this_thread() {
             let own = rec.clone();
             super::owe_callback(&rec, Box::new(move || own.land_callback()));
@@ -1914,12 +2049,7 @@ impl AsyncDbHandle {
     ) -> Option<R> {
         let db = self.db()?;
         let rec = db.get_record(name.as_ref())?;
-        let gate = FrameGate::of_instance(&db, &rec);
-        let frame = gate.frame(&rec);
-        let mut visited = ProcStack::new();
-        let r = f(&HeldInstance::entry(&db, frame, &mut visited));
-        super::field_io::emit_cycle_posts(&mut frame.write());
-        Some(r)
+        Some(hold_for(&db, &rec, f))
     }
 
     /// The rest of a link field's `dbPutField` an entry's hold handed back
@@ -2782,7 +2912,7 @@ impl PvDatabase {
         let value = match at.put.field().slot() {
             Some(slot) => instance.record.get_slot_f64(slot).map(Ok),
             None => self
-                .read_field_through_link(&instance, field, at.put.field())
+                .read_field_through_link(&instance, field, at)
                 .map(|value| value.into_double()),
         };
         let alarm = inherits.then(|| LinkAlarm::committed(&instance.common));
@@ -4205,12 +4335,55 @@ impl PvDatabase {
         self.run_process_frame(ProcessTarget::Name(name), visited, true, false, true)
     }
 
+    /// A cycle that comes while the record's device is lent. C's dset would
+    /// run here; ours is on the stack of the call that has it. The request
+    /// fails and leaves nothing behind, PACT least of all: the record is
+    /// whole again once the device is back. What a cycle under way holds is
+    /// that cycle's: a request from inside it touches none of it, and a pass
+    /// that resumes it ends it as C's callback does.
+    #[cold]
+    fn refuse_lent(
+        &self,
+        name: &[u8],
+        to: LentTo,
+        resumed: bool,
+        cycle_end: &mut CycleEndGuard<'_>,
+        guard: &mut DataGuard<'_>,
+        visited: &mut ProcStack,
+    ) -> CaResult<()> {
+        guard.release();
+        crate::server::recgbl::rec_gbl_record_error(
+            &to.refusal().to_string(),
+            &String::from_utf8_lossy(name),
+            match to {
+                LentTo::Init => "dbProcess: device support is in its init",
+                LentTo::Call => "dbProcess: device support is in its own call",
+            },
+        );
+        if cycle_end.in_process.nested() {
+            cycle_end.owes = Owes::Nothing;
+        } else if resumed {
+            let rest = self.run_forward_link_tail(name, guard.rec, visited);
+            let exit = cycle_end.take_in(guard);
+            self.end_process_cycle(name, guard, exit, rest);
+        } else {
+            cycle_end.owes = Owes::Nothing;
+            let instance = guard.hold();
+            instance.common.rpro = 0;
+            instance.common.putf = false;
+            let exit = instance.leave_notify();
+            guard.release();
+            self.apply_pact_exit(name, exit);
+        }
+        Err(CaError::ProcessStatus(to.refusal()))
+    }
+
     /// An output's callback-readback read, in its OUT stage: the device sets
     /// VAL (and states UDF) from the callback; whether the read failed. The
     /// record stamped before it, so a `TIME` that `tsel`'s stamp left to the
     /// device is taken here, with the value it belongs to.
     fn read_callback_value(instance: &mut RecordInstance, tsel: super::TselStamp) -> bool {
-        let Some(mut dev) = instance.device.take() else {
+        let Some(mut dev) = instance.device.lend(LentTo::Call) else {
             return false;
         };
         let failed = match dev.read_common(&mut *instance.record, &mut instance.common) {
@@ -4225,7 +4398,7 @@ impl PvDatabase {
             }
             Err(_) => true,
         };
-        instance.device = Some(dev);
+        instance.device.give_back(dev);
         if tsel.left_time_to_device(&instance.common) {
             Self::take_device_time(instance);
         }
@@ -4237,7 +4410,7 @@ impl PvDatabase {
     /// read in one borrow, so the pair is of one value.
     #[inline(always)]
     fn take_device_time(instance: &mut RecordInstance) {
-        let Some(dev) = &instance.device else {
+        let Some(dev) = instance.device.here() else {
             return;
         };
         let (time, utag) = (dev.last_timestamp(), dev.last_utag());
@@ -4254,7 +4427,7 @@ impl PvDatabase {
     #[cold]
     fn arm_readback_callback(rec: InFrame<'_>) {
         let mut instance = rec.write();
-        let Some(dev) = instance.device.as_mut() else {
+        let Some(dev) = instance.device.here_mut() else {
             return;
         };
         use crate::server::device_support::DeviceUdf;
@@ -4270,7 +4443,7 @@ impl PvDatabase {
     /// [`crate::server::device_support::DeviceSupport::reconcile_readback_callback`].
     #[cold]
     fn reconcile_readback_callback(rec: InFrame<'_>) {
-        if let Some(dev) = rec.write().device.as_mut() {
+        if let Some(dev) = rec.write().device.here_mut() {
             dev.reconcile_readback_callback();
         }
     }
@@ -4430,7 +4603,7 @@ impl PvDatabase {
                         .frame(rec)
                         .read()
                         .device
-                        .as_ref()
+                        .here()
                         .is_some_and(|d| d.output_callback_readback());
                 if table.before_process(self, name, callback)
                     == crate::server::database::breakpoint::Before::Skip
@@ -5442,7 +5615,7 @@ impl PvDatabase {
                     .expect("not owned, tested above");
             } else {
                 drop(tg);
-                notify.leave();
+                notify.leave_unprocessed();
                 return rx;
             }
         }
@@ -5798,8 +5971,7 @@ impl PvDatabase {
 
     /// Run `f` with the frame gate of `rec`, for code outside any frame that
     /// needs a frame function: the set `rec` is in is taken (or recursed into)
-    /// for the call, as `RecordCell::write` always did, so a record not yet in
-    /// a lock set stays in the bootstrap set.
+    /// for the call, as `RecordCell::write` always did.
     #[inline]
     pub(crate) fn with_frame<R>(
         &self,
@@ -7476,16 +7648,25 @@ impl PvDatabase {
         // <undefined>` where this port left it `PACT 0`, `STAT NO_ALARM` and
         // stamped.
         //
-        // The gate is `dev_sup_process_refusal`, which is `None` for every
+        // With no device the gate is `dev_sup_process_refusal`, `None` for every
         // record type whose C `process()` has no dset test — `calc`, `sub`,
         // `fanout`, and `calcout`, which refuses only at init.
-        if plan.dset_can_refuse && !PLAIN {
+        if !PLAIN {
             let refusal = {
                 let instance = guard.hold();
-                if instance.common.dtyp.is_soft() || instance.device.is_some() {
-                    None
-                } else {
-                    crate::server::recgbl::dev_sup_process_refusal(instance.record.record_type())
+                match instance.device {
+                    DeviceSlot::Here(_) => None,
+                    DeviceSlot::Lent(to) => {
+                        return self.refuse_lent(name, to, resumed, cycle_end, guard, visited);
+                    }
+                    DeviceSlot::Empty
+                        if !plan.dset_can_refuse || instance.common.dtyp.is_soft() =>
+                    {
+                        None
+                    }
+                    DeviceSlot::Empty => crate::server::recgbl::dev_sup_process_refusal(
+                        instance.record.record_type(),
+                    ),
                 }
             };
             if let Some(message) = refusal {
@@ -7992,10 +8173,10 @@ impl PvDatabase {
                 let callback_readback = device_callback
                     && instance
                         .device
-                        .as_ref()
+                        .here()
                         .is_some_and(|d| d.output_callback_readback());
                 if !is_soft && (!is_output || (device_callback && !callback_readback)) {
-                    if let Some(mut dev) = instance.device.take() {
+                    if let Some(mut dev) = instance.device.lend(LentTo::Call) {
                         // Push framework-owned common state (PHAS/TSE/TSEL/
                         // UDF) so device support's read() can see it — C
                         // device support reads `dbCommon` directly
@@ -8040,7 +8221,7 @@ impl PvDatabase {
                             let sim_read = match begun {
                                 Ok(crate::server::device_support::ReadStart::Reentered) => {
                                     instance.enter_pact();
-                                    instance.device = Some(dev);
+                                    instance.device.give_back(dev);
                                     guard.release();
                                     if rec.callbacks_owed() {
                                         guard.run_owed_callbacks();
@@ -8049,7 +8230,7 @@ impl PvDatabase {
                                     None
                                 }
                                 Ok(crate::server::device_support::ReadStart::ReadValue) => {
-                                    instance.device = Some(dev);
+                                    instance.device.give_back(dev);
                                     guard.release();
                                     if rec.callbacks_owed() {
                                         guard.run_owed_callbacks();
@@ -8061,7 +8242,7 @@ impl PvDatabase {
                             instance = guard.hold();
                             dev = instance
                                 .device
-                                .take()
+                                .lend(LentTo::Call)
                                 .expect("the nested pass puts the device back");
                             let pact = instance.holds_pact();
                             begun = if facts.device_held {
@@ -8088,7 +8269,7 @@ impl PvDatabase {
                         }
                         if let Ok(crate::server::device_support::ReadStart::Pending) = begun {
                             cycle_end.hold_pact(instance);
-                            instance.device = Some(dev);
+                            instance.device.give_back(dev);
                             if rec.callbacks_owed() {
                                 guard.run_owed_callbacks();
                                 instance = guard.hold();
@@ -8151,7 +8332,7 @@ impl PvDatabase {
                         if !read_outcome.actions.is_empty() {
                             device_actions = Some(read_outcome.actions);
                         }
-                        instance.device = Some(dev);
+                        instance.device.give_back(dev);
                         if rec.callbacks_owed() {
                             guard.run_owed_callbacks();
                             instance = guard.hold();
@@ -8325,8 +8506,10 @@ impl PvDatabase {
                 // process() is a no-op for sub/aSub), so without this the main
                 // engine path — SCAN, event, CA-put-to-PP, FLNK — never ran the
                 // subroutine and VAL/VALA..VALU/OUTA..OUTU never updated.
+                let mut subroutine_pends = false;
                 if plan.runs_subroutine {
-                    cycle_status.record(instance.run_registered_subroutine()?);
+                    let pending = (!resumed).then_some(&mut subroutine_pends);
+                    cycle_status.record(instance.run_registered_subroutine(pending)?);
                 }
 
                 // Process, after pushing framework-owned common state
@@ -8340,7 +8523,12 @@ impl PvDatabase {
                 if let Some(deferred) = deferred_device_actions {
                     outcome.actions.extend(deferred);
                 }
-                let process_result = outcome.result;
+                let process_result = if subroutine_pends {
+                    // C `if (!pact && prec->pact) return 0;` (subRecord.c:150)
+                    crate::server::record::RecordProcessResult::AsyncPending
+                } else {
+                    outcome.result
+                };
                 let process_actions = crate::server::record::ProcessActions::from(outcome.actions);
                 // Captured before the `AsyncPendingNotify` `if let` below moves
                 // `process_result`; consulted after the monitor epilogue to defer
@@ -8416,7 +8604,7 @@ impl PvDatabase {
                     self.run_process_actions(name, rec, process_actions, visited, &mut Ok(()))
                 {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end);
+                    self.return_from_process(name, rec, cycle_end);
                     return cycle_status.frame_result(guard);
                 }
                 // A record left idle replays a queued notify straight away; one
@@ -8494,7 +8682,7 @@ impl PvDatabase {
                     ControlFlow::Continue(status) => cycle_status.record(status),
                     ControlFlow::Break(e) => {
                         cycle_status.record(Err(e.status));
-                        self.return_from_process(name, rec, e.pact, cycle_end);
+                        self.return_from_process(name, rec, cycle_end);
                         return cycle_status.frame_result(guard);
                     }
                 }
@@ -9074,7 +9262,7 @@ impl PvDatabase {
                         } else if device_callback
                             && instance
                                 .device
-                                .as_ref()
+                                .here()
                                 .is_some_and(|d| d.output_callback_readback())
                         {
                             // Driver-callback (`asyn:READBACK`) cycle on a hardware output
@@ -9099,7 +9287,7 @@ impl PvDatabase {
                             apply_device_alarm(instance, false);
                             None
                         } else {
-                            if let Some(mut dev) = instance.device.take() {
+                            if let Some(mut dev) = instance.device.lend(LentTo::Call) {
                                 // C device support reads `dbCommon` on a write
                                 // too (StreamEpics.cc `Stream::process`).
                                 dev.set_process_context(&instance.common.process_context());
@@ -9131,7 +9319,7 @@ impl PvDatabase {
                                         // on a callback band when the write lands, and
                                         // `complete_async_write` ends the cycle there.
                                         instance.enter_pact_for_output();
-                                        instance.device = Some(dev);
+                                        instance.device.give_back(dev);
                                         if rec.callbacks_owed() {
                                             guard.run_owed_callbacks();
                                         }
@@ -9163,7 +9351,7 @@ impl PvDatabase {
                                 if write_failed {
                                     cycle_status.io(Err(DbStatus::FAILED));
                                 }
-                                instance.device = Some(dev);
+                                instance.device.give_back(dev);
                                 if rec.callbacks_owed() {
                                     guard.run_owed_callbacks();
                                     instance = guard.hold();
@@ -9399,7 +9587,7 @@ impl PvDatabase {
                 ControlFlow::Continue(status) => cycle_status.record(status),
                 ControlFlow::Break(e) => {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end);
+                    self.return_from_process(name, rec, cycle_end);
                     return ControlFlow::Break(cycle_status.frame_result(guard));
                 }
             }
@@ -10554,9 +10742,10 @@ impl PvDatabase {
         ControlFlow::Continue(status)
     }
 
-    /// A failed [`ProcessAction::WriteDbLinkOrReturn`]: C's `process()` has
-    /// returned, so the cycle ends here; a held PACT is left for nothing to
-    /// release.
+    /// The end of a cycle whose [`ProcessAction::WriteDbLinkOrReturn`] failed.
+    /// C's `process()` returned ahead of `recGblFwdLink`: no forward link runs.
+    /// Deliberate deviation: the put that drove the cycle is answered, where C
+    /// leaves its callback waiting for good.
     ///
     /// [`ProcessAction::WriteDbLinkOrReturn`]: crate::server::record::ProcessAction::WriteDbLinkOrReturn
     #[cold]
@@ -10564,13 +10753,15 @@ impl PvDatabase {
         &self,
         name: &[u8],
         rec: InFrame<'_>,
-        pact: crate::server::record::ReturnPact,
         cycle_end: &mut CycleEndGuard<'_>,
     ) {
-        if pact == crate::server::record::ReturnPact::Held {
-            cycle_end.hold_pact(&rec.read());
-        }
-        self.apply_pact_exit(name, cycle_end.take());
+        let exit = cycle_end.take();
+        let left = {
+            let mut inst = rec.write();
+            inst.common.putf = false;
+            inst.leave_pact().merge(inst.leave_notify())
+        };
+        self.apply_pact_exit(name, exit.merge(left));
     }
 
     #[cold]
@@ -10664,22 +10855,33 @@ impl PvDatabase {
                 ProcessAction::WriteDbLinkByTarget { link_field } => {
                     self.write_db_link_by_target(rec, link_field, visited);
                 }
-                ProcessAction::WriteDbLinkOrReturn {
-                    link_field,
-                    value,
-                    pact,
-                } => {
+                ProcessAction::WriteDbLinkOrReturn { link_field, value } => {
                     let (put, more) =
                         self.write_db_link_action(rec, link_field, value, None, visited, returned);
                     if let Err(status) = put {
-                        returned_from = Some(Returned { status, pact });
+                        returned_from = Some(Returned { status });
                         answers = Answers::default();
                     }
                     answers.push(more);
                 }
+                ProcessAction::DbPutFields(puts) => {
+                    for (addr, value) in puts {
+                        let held = HeldInstance::new(self, rec, visited);
+                        if let FieldPut::Done(Err(e)) = held.db_put_field(&addr, value) {
+                            crate::runtime::log::errlog_printf(&format!(
+                                "{}: dbPutField {}.{}: {e}\n",
+                                String::from_utf8_lossy(record_name),
+                                addr.record,
+                                addr.field_part(),
+                            ));
+                        }
+                    }
+                    answers.push(rec.write().db_put_fields_done_and_drain());
+                }
                 ProcessAction::DeviceCommand { command, ref args } => {
+                    let _loan = LoanEnd::new(rec.unframed(), LentTo::Call);
                     let mut instance = rec.write();
-                    if let Some(mut dev) = instance.device.take() {
+                    if let Some(mut dev) = instance.device.lend(LentTo::Call) {
                         // `handle_command` runs after the process snapshot
                         // was already built/notified, so any record field
                         // it mutated needs an explicit monitor post. The
@@ -10689,7 +10891,7 @@ impl PvDatabase {
                         let changed = dev
                             .handle_command(&mut *instance.record, command, args)
                             .unwrap_or_default();
-                        instance.device = Some(dev);
+                        instance.device.give_back(dev);
                         for field in changed {
                             instance.notify_field(field, crate::server::recgbl::EventMask::VALUE);
                         }
@@ -11057,7 +11259,7 @@ impl PvDatabase {
                 let device_writes = !skip_out && matches!(sim_switch, SimSwitch::No);
                 if device_writes {
                     let inst = &mut *instance;
-                    if let Some(dev) = inst.device.as_mut() {
+                    if let Some(dev) = inst.device.here_mut() {
                         dev.async_write_completed_common(&mut *inst.record, &mut inst.common);
                     }
                     apply_device_alarm(&mut instance, is_soft);
@@ -12078,14 +12280,15 @@ impl PvDatabase {
     /// record is lent for the call, as the cycle lends it to `read_begin`.
     /// Whether the dset accepted.
     pub(crate) fn lend_scan_add(&self, rec: InFrame<'_>, visited: &mut ProcStack) -> bool {
-        let Some(mut dev) = rec.write().device.take() else {
+        let _loan = LoanEnd::new(rec.unframed(), LentTo::Call);
+        let Some(mut dev) = rec.write().device.lend(LentTo::Call) else {
             return false;
         };
         let added = dev.get_ioint_info_add_held(&HeldInstance::new(self, rec, visited));
         let mut instance = rec.write();
         let posts = dev.take_device_posts();
         instance.post_device_values(posts);
-        instance.device = Some(dev);
+        instance.device.give_back(dev);
         super::field_io::emit_cycle_posts(&mut instance);
         added
     }
@@ -13348,7 +13551,7 @@ fn apply_device_alarm(instance: &mut RecordInstance, is_soft: bool) {
 /// [`apply_device_alarm`] for a device that is not soft, out of line so a
 /// soft record pays a branch and not this frame.
 fn apply_hard_device_alarm(instance: &mut RecordInstance) {
-    let Some(alarm) = instance.device.as_ref().and_then(|d| d.last_alarm()) else {
+    let Some(alarm) = instance.device.here().and_then(|d| d.last_alarm()) else {
         return;
     };
     crate::server::recgbl::rec_gbl_set_sevr_msg(
@@ -13365,7 +13568,7 @@ fn apply_hard_device_alarm(instance: &mut RecordInstance) {
 fn apply_refused_read_alarm(instance: &mut RecordInstance) {
     use crate::server::recgbl::alarm_status::{NO_ALARM, READ_ALARM};
     use crate::server::record::AlarmSeverity;
-    let alarm = instance.device.as_ref().and_then(|d| d.last_alarm());
+    let alarm = instance.device.here().and_then(|d| d.last_alarm());
     let (stat, sevr, msg) = alarm.map_or((NO_ALARM, 0, ""), |a| (a.stat, a.sevr, a.msg));
     let stat = if stat == NO_ALARM { READ_ALARM } else { stat };
     let sevr = match AlarmSeverity::from_u16(sevr) {
@@ -13622,6 +13825,16 @@ impl<'a> CycleEndGuard<'a> {
 }
 
 impl CycleEndGuard<'_> {
+    /// A call this cycle lent the device to unwound. A cycle inside another
+    /// leaves that to the other, whose loan it may be.
+    #[cold]
+    #[inline(never)]
+    fn end_loan(&self) {
+        if !self.in_process.nested() {
+            LoanEnd::new(self.rec.unframed(), LentTo::Call).unwound();
+        }
+    }
+
     /// The unwind of a cycle that left with its token still armed — every
     /// normal exit disarms it first.
     #[cold]
@@ -13634,9 +13847,44 @@ impl CycleEndGuard<'_> {
     }
 }
 
+/// Ends what a [`DeviceSlot`] lent to a call that unwinds, with every borrow
+/// of the record down: the slot would answer for a device that is freed.
+pub(super) struct LoanEnd<'a> {
+    rec: &'a RecordCell,
+    to: LentTo,
+}
+
+impl<'a> LoanEnd<'a> {
+    pub(super) fn new(rec: &'a RecordCell, to: LentTo) -> Self {
+        Self { rec, to }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unwound(&self) {
+        // Another thread may be in the record: an init call does not hold it.
+        let _set = self.rec.lock_record().acquire();
+        if let Some(mut instance) = self.rec.try_write() {
+            instance.device.lose(self.to);
+        }
+    }
+}
+
+impl Drop for LoanEnd<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.unwound();
+        }
+    }
+}
+
 impl Drop for CycleEndGuard<'_> {
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.end_loan();
+        }
         if !matches!(self.owes, Owes::Nothing) {
             self.end_armed();
         }
@@ -14431,6 +14679,7 @@ fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
             | crate::server::record::ProcessAction::WriteDbLinkOrReturn { .. }
             | crate::server::record::ProcessAction::WriteDbLinkNotify { .. }
             | crate::server::record::ProcessAction::WriteDbLinkCallback { .. }
+            | crate::server::record::ProcessAction::DbPutFields(_)
             | crate::server::record::ProcessAction::GetLink { .. }
             | crate::server::record::ProcessAction::ReadDbLink { .. }
             | crate::server::record::ProcessAction::PutInLinkStage { .. }
@@ -14463,13 +14712,12 @@ impl Answers {
 }
 
 /// A failed [`ProcessAction::WriteDbLinkOrReturn`]: the status C's
-/// `process()` returned, and PACT as it left it.
+/// `process()` returned.
 ///
 /// [`ProcessAction::WriteDbLinkOrReturn`]: crate::server::record::ProcessAction::WriteDbLinkOrReturn
 #[derive(Clone, Copy, Debug)]
 struct Returned {
     status: DbStatus,
-    pact: crate::server::record::ReturnPact,
 }
 
 /// [`PvDatabase::fetch_input_link`]'s answer: C `dbGetLink`'s status and what
@@ -14648,7 +14896,8 @@ impl PvDatabase {
         request: CharGet,
         own: Option<OwnRecord<'_>>,
     ) -> Option<crate::server::snapshot::Snapshot> {
-        self.db_get_owed(name, request, own, |pv| Some(pv.snapshot()), snapshot_at)
+        let target = self.db_get_target(name)?;
+        self.db_get_at(&target, request, own, |pv| Some(pv.snapshot()), snapshot_at)
     }
 
     /// [`AsyncDbHandle::get_dbr_string`]'s read, taken as
@@ -14658,8 +14907,8 @@ impl PvDatabase {
             dbr: DbFieldType::String,
             count: 1,
         };
-        self.db_get_owed(
-            name,
+        self.db_get_at(
+            &self.db_get_target(name)?,
             request,
             own,
             |pv| crate::server::record::record_instance::value_as_dbr_string(&pv.get()),
@@ -14667,41 +14916,77 @@ impl PvDatabase {
         )
     }
 
-    /// `read` of `name`'s field under a hold of its set, or by the set's
-    /// holder at its release; `simple` answers a simple PV.
-    fn db_get_owed<T: Send + 'static>(
+    /// [`DbGetAddr::get`] of `target`.
+    fn db_get_value(
         &self,
-        name: &[u8],
+        target: &DbGetTarget,
+        dbr: DbFieldType,
+        count: usize,
+        own: Option<OwnRecord<'_>>,
+    ) -> Option<EpicsValue> {
+        let request = CharGet { dbr, count };
+        let mut value = if dbr == DbFieldType::String {
+            // Rendered with the field's precision and labels.
+            let snap =
+                self.db_get_at(target, request, own, |pv| Some(pv.snapshot()), snapshot_at)?;
+            crate::types::codec::snapshot_value_as(&snap, dbr).ok()?
+        } else {
+            self.db_get_at(target, request, own, |pv| Some(pv.get()), value_at)?
+                .get_convert(dbr)
+                .ok()?
+        };
+        value.truncate(count);
+        Some(value)
+    }
+
+    /// What a `dbGet` of `name` reads now, in [`PvDatabase::get_pv`]'s order: a
+    /// simple PV, then a record. Takes no record's lock.
+    fn db_get_target(&self, name: &[u8]) -> Option<DbGetTarget> {
+        if let Some(pv) = self.simple_pv_bytes(name) {
+            return Some(DbGetTarget::SimplePv(pv));
+        }
+        let parts = super::DbNameParts::of(name);
+        let cell = self.get_record(parts.record)?;
+        let name = cell.canonical_field(parts.field_or_val()).into_owned();
+        self.no_elements(&cell, &name)?;
+        if parts.char_view() {
+            self.char_addressed(&cell, &name, None)?;
+        }
+        let field = DbGetField {
+            at: crate::server::record::record_instance::FieldAddr::resolve_in(&cell, &name),
+            // `getAttrValue` reads the attribute's text with or without `$`, and
+            // refuses any request but a string or chars
+            // (`dbAccess.c:865-895,950-953`).
+            chars: parts.char_view() || self.attribute_field_type(&cell, &name).is_some(),
+            name,
+        };
+        Some(DbGetTarget::Field(cell, field))
+    }
+
+    /// `read` of `target`'s field under a hold of its set, or by the set's
+    /// holder at its release; `simple` answers a simple PV.
+    fn db_get_at<T: Send + 'static>(
+        &self,
+        target: &DbGetTarget,
         request: CharGet,
         own: Option<OwnRecord<'_>>,
         simple: impl FnOnce(&crate::server::pv::ProcessVariable) -> Option<T>,
         read: FieldRead<T>,
     ) -> Option<T> {
-        // [`PvDatabase::get_pv`]'s order: a simple PV, then a record.
-        if let Some(pv) = self.simple_pv_bytes(name) {
-            return simple(&pv);
-        }
-        let parts = super::DbNameParts::of(name);
-        let cell = self.get_record(parts.record)?;
-        let field = cell.canonical_field(parts.field_or_val()).into_owned();
-        self.no_elements(&cell, &field)?;
-        if parts.char_view() {
-            self.char_addressed(&cell, &field, None)?;
-        }
-        // `getAttrValue` reads the attribute's text with or without `$`, and
-        // refuses any request but a string or chars (`dbAccess.c:865-895,950-953`).
-        let attribute = self.attribute_field_type(&cell, &field).is_some();
-        let char_view = (parts.char_view() || attribute).then_some(request);
+        let (cell, field) = match target {
+            DbGetTarget::SimplePv(pv) => return simple(pv),
+            DbGetTarget::Field(cell, field) => (cell, field),
+        };
         let own = own.and_then(|own| Some((self.get_record(own.name())?, own)));
         let own = own.as_ref().map(|(cell, own)| (&**cell, *own));
-        if let Some(got) = self.db_get_held(&cell, &field, char_view, own, read) {
+        if let Some(got) = self.db_get_held(cell, field, request, own, read) {
             return got;
         }
         let read = Arc::new(OwedDbGet {
             db: Arc::downgrade(&self.inner),
-            cell: Arc::clone(&cell),
-            field,
-            char_view,
+            cell: Arc::clone(cell),
+            field: field.clone(),
+            request,
             read,
             got: parking_lot::Mutex::new(None),
             reader: std::thread::current(),
@@ -14716,7 +15001,7 @@ impl PvDatabase {
             wait.serve(own);
             // The holder can let the set go between its last look at what it
             // owed and its unlock.
-            if let Some(got) = self.db_get_held(&cell, &read.field, char_view, own, read.read) {
+            if let Some(got) = self.db_get_held(cell, field, request, own, read.read) {
                 *read.got.lock() = Some(None);
                 return got;
             }
@@ -14735,26 +15020,89 @@ impl PvDatabase {
     fn db_get_held<T>(
         &self,
         cell: &Arc<RecordCell>,
-        field: &str,
-        char_view: Option<CharGet>,
+        field: &DbGetField,
+        request: CharGet,
         own: Option<(&RecordCell, OwnRecord<'_>)>,
         read: FieldRead<T>,
     ) -> Option<Option<T>> {
         let _held = cell.lock_record().try_acquire()?;
-        Some(read(
-            self,
-            cell,
-            field,
-            char_view,
-            ReadPolicy::NoWait { own },
-        ))
+        Some(read(self, cell, field, request, ReadPolicy::NoWait { own }))
     }
 }
 
-/// What [`PvDatabase::db_get_owed`] reads of a field, its set held: through
-/// its `$` address, or an attribute's text, as the [`CharGet`] asks.
+/// What [`PvDatabase::db_get_at`] reads of a field, its set held:
+/// [`DbGetField::chars`] as the [`CharGet`] asks.
 type FieldRead<T> =
-    fn(&PvDatabase, &Arc<RecordCell>, &str, Option<CharGet>, ReadPolicy<'_>) -> Option<T>;
+    fn(&PvDatabase, &Arc<RecordCell>, &DbGetField, CharGet, ReadPolicy<'_>) -> Option<T>;
+
+/// What a `dbGet` by name reads.
+#[derive(Clone)]
+enum DbGetTarget<P = Arc<crate::server::pv::ProcessVariable>, R = Arc<RecordCell>> {
+    SimplePv(P),
+    Field(R, DbGetField),
+}
+
+type WeakDbGetTarget =
+    DbGetTarget<std::sync::Weak<crate::server::pv::ProcessVariable>, std::sync::Weak<RecordCell>>;
+
+impl DbGetTarget {
+    fn downgrade(self) -> WeakDbGetTarget {
+        match self {
+            Self::SimplePv(pv) => DbGetTarget::SimplePv(Arc::downgrade(&pv)),
+            Self::Field(cell, field) => DbGetTarget::Field(Arc::downgrade(&cell), field),
+        }
+    }
+}
+
+impl WeakDbGetTarget {
+    fn upgrade(self) -> Option<DbGetTarget> {
+        Some(match self {
+            Self::SimplePv(pv) => DbGetTarget::SimplePv(pv.upgrade()?),
+            Self::Field(cell, field) => DbGetTarget::Field(cell.upgrade()?, field),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct DbGetField {
+    /// As [`RecordCell::canonical_field`] spells it.
+    name: String,
+    at: crate::server::record::record_instance::FieldAddr,
+    /// Read through a `$` address, or an attribute's text.
+    chars: bool,
+}
+
+impl DbGetField {
+    /// `value`, just read from this field of `cell`, as `dbGet` converts it to
+    /// `dbr` with an `nRequest`: a long string as its text, and one string
+    /// read as `DBR_ENUM` as the state
+    /// [`cvt_st_e`](crate::server::record::cvt_st_e) answers, `None` with C's
+    /// line printed where it fails.
+    #[inline]
+    fn dbget_as(
+        &self,
+        cell: &RecordCell,
+        record: &dyn crate::server::record::Record,
+        dbr: DbFieldType,
+        value: EpicsValue,
+    ) -> Option<EpicsValue> {
+        if dbr != DbFieldType::Enum {
+            return Some(self.at.dbget_source(value));
+        }
+        let long_string = self.at.is_long_string().then(|| value.count() as usize);
+        let value = self.at.dbget_source(value);
+        let Some(s) = crate::server::record::cvt_st_e_input(&value, long_string) else {
+            return Some(value);
+        };
+        match crate::server::record::cvt_st_e(record, s) {
+            Ok(state) => Some(EpicsValue::Enum(state)),
+            Err(report) => {
+                report.emit(&cell.name().to_str_lossy(), &self.name);
+                None
+            }
+        }
+    }
+}
 
 /// `dbGet`'s request type and `nRequest`, which a read through a `$`
 /// address, or of an attribute's text, converts in (`CharView::get`).
@@ -14768,56 +15116,103 @@ pub(crate) struct CharGet {
 fn snapshot_at(
     db: &PvDatabase,
     cell: &Arc<RecordCell>,
-    field: &str,
-    char_view: Option<CharGet>,
+    field: &DbGetField,
+    get: CharGet,
     policy: ReadPolicy<'_>,
 ) -> Option<crate::server::snapshot::Snapshot> {
-    let chars = match char_view {
-        Some(get) => Some(char_get_at(cell, field, get, policy)?),
-        None => None,
-    };
-    let mut snap = db.channel_snapshot_for_field_guarded(
-        cell,
-        field,
-        chars.is_some(),
-        &mut std::collections::HashSet::new(),
-        policy,
-    )?;
-    if let Some(chars) = chars {
+    let mut visited = std::collections::HashSet::new();
+    if field.chars {
+        let chars = char_get_at(cell, &field.name, get, policy)?;
+        let mut snap =
+            db.channel_snapshot_for_field_guarded(cell, &field.name, true, &mut visited, policy)?;
         snap.value = chars;
+        return Some(snap);
     }
-    Some(snap)
+    use crate::server::record::record_instance::FieldReader;
+    db.read_link_backed(
+        cell,
+        &field.name,
+        &mut visited,
+        policy,
+        |reader, backing| {
+            let (record, mut snap) = match reader {
+                FieldReader::Held(inst) => {
+                    let value = held_value_at(db, inst, field)?;
+                    let snap = inst.finish_field_snapshot(&field.name, value, backing);
+                    (&*inst.record, snap)
+                }
+                FieldReader::Own(own, _) => {
+                    (own.record(), reader.snapshot(&field.name, false, backing)?)
+                }
+            };
+            snap.value = field.dbget_as(cell, record, get.dbr, snap.value)?;
+            Some(snap)
+        },
+    )
+}
+
+/// The value [`snapshot_at`] gives, alone.
+fn value_at(
+    db: &PvDatabase,
+    cell: &Arc<RecordCell>,
+    field: &DbGetField,
+    get: CharGet,
+    policy: ReadPolicy<'_>,
+) -> Option<EpicsValue> {
+    if field.chars {
+        return char_get_at(cell, &field.name, get, policy);
+    }
+    if let Some(own) = policy.own(cell) {
+        let value = crate::server::record::record_instance::own_client_value(own, &field.name)?;
+        return field.dbget_as(cell, own.record(), get.dbr, value);
+    }
+    policy
+        .read(cell, |inst| {
+            let value = held_value_at(db, inst, field)?;
+            field.dbget_as(cell, &*inst.record, get.dbr, value)
+        })
+        .flatten()
+}
+
+/// [`crate::server::record::RecordInstance::client_field_value`] by address.
+fn held_value_at(
+    db: &PvDatabase,
+    inst: &crate::server::record::RecordInstance,
+    field: &DbGetField,
+) -> Option<EpicsValue> {
+    let value = db.read_field_at(inst, &field.name, field.at)?;
+    Some(inst.project_to_type_of(field.at.desc, &field.name, value))
 }
 
 /// The field as C `dbGet(DBR_STRING)` renders it at its source, uncut.
 fn dbr_string_at(
     db: &PvDatabase,
     cell: &Arc<RecordCell>,
-    field: &str,
-    char_view: Option<CharGet>,
+    field: &DbGetField,
+    get: CharGet,
     policy: ReadPolicy<'_>,
 ) -> Option<PvString> {
-    if let Some(get) = char_view {
-        return match char_get_at(cell, field, get, policy)? {
+    let (name, addr) = (field.name.as_str(), field.at);
+    if field.chars {
+        return match char_get_at(cell, name, get, policy)? {
             EpicsValue::String(s) => Some(s),
             EpicsValue::StringArray(a) => a.first().cloned(),
             _ => None,
         };
     }
     use crate::server::record::record_instance::FieldReader;
-    let addr = crate::server::record::record_instance::FieldAddr::resolve_in(cell, field);
     db.read_link_backed(
         cell,
-        field,
+        name,
         &mut std::collections::HashSet::new(),
         policy,
         |reader, backing| {
             let value = match reader {
-                FieldReader::Held(inst) => db.read_field_at(inst, field, addr)?,
-                FieldReader::Own(own, _) => own.resolve_field(field)?,
+                FieldReader::Held(inst) => db.read_field_at(inst, name, addr)?,
+                FieldReader::Own(own, _) => own.resolve_field(name)?,
             };
             reader
-                .source_render_of(field, &value, backing)
+                .source_render_of(name, &value, backing)
                 .dbr_string(value)
         },
     )
@@ -14840,14 +15235,14 @@ fn char_get_at(
         .flatten()
 }
 
-/// A [`PvDatabase::db_get_owed`] read owed to the set of a record held
+/// A [`PvDatabase::db_get_at`] read owed to the set of a record held
 /// elsewhere. `got` is `Some` once it is answered, by the set's holder or by
 /// the reader itself.
 struct OwedDbGet<T> {
     db: std::sync::Weak<super::PvDatabaseInner>,
     cell: Arc<RecordCell>,
-    field: String,
-    char_view: Option<CharGet>,
+    field: DbGetField,
+    request: CharGet,
     read: FieldRead<T>,
     got: parking_lot::Mutex<Option<Option<T>>>,
     reader: std::thread::Thread,
@@ -14884,7 +15279,7 @@ impl<T: Send> super::OwedRead for OwedDbGet<T> {
             &PvDatabase { inner },
             &self.cell,
             &self.field,
-            self.char_view,
+            self.request,
             ReadPolicy::Served { own },
         ));
         self.reader.unpark();

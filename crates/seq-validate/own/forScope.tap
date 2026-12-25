@@ -1,0 +1,8 @@
+1..7
+ok  1 - in an entry block: 2 14
+ok  2 - in a function a condition calls
+ok  3 - at the end of the body: 3 30
+ok  4 - at a continue: 5 35
+ok  5 - in nested loops: 2 204
+ok  6 - a comma step: 5 5 704
+ok  7 - without a condition: 3 4

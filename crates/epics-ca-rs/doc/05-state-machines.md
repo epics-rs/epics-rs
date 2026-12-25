@@ -388,7 +388,7 @@ cleanup:
    stop the writer
    cancel_all_subscriptions: each ChannelMonitor's drop takes its
       subscriber off the PV or record
-   drop the put-callback and monitor consumers
+   drop the circuit's event consumer, with the answers still queued
    audit "disconnect" with the reason (CircuitEnd)
      ▼
 ServedClient's drop: frees the slot and gauge, then

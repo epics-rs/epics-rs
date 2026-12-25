@@ -1,6 +1,6 @@
 use asyn_rs::port::InterfaceMask;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use ad_core_rs::attributes::{NDAttrSource, NDAttrValue, NDAttribute, NDAttributeList};
 use ad_core_rs::color::NDColorMode;
 use ad_core_rs::error::{ADError, ADResult};
+use ad_core_rs::memory::checked_product;
 use ad_core_rs::ndarray::{NDArray, NDDataType, NDDimension};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::{NDFileOpenMode, NDFileWriter};
@@ -565,7 +566,7 @@ impl NDFileWriter for TiffWriter {
             ));
         }
         if mode.contains(NDFileOpenMode::READ) {
-            let bytes = std::fs::read(path).map_err(|e| open_failed(path, e))?;
+            let bytes = read_tiff(path).map_err(|e| open_failed(path, e))?;
             let directory = TiffDirectory::parse(&bytes).map_err(|e| open_failed(path, e))?;
             self.open = Some(OpenTiff::Read { bytes, directory });
             return Ok(());
@@ -665,6 +666,55 @@ fn tiff_error(m: &str) -> ADError {
     ADError::UnsupportedConversion(format!("TIFF decode error: {m}"))
 }
 
+/// The file's bytes, the rest of them only behind a TIFF header, which is all
+/// TIFFOpen reads of another file.
+fn read_tiff(path: &Path) -> ADResult<Vec<u8>> {
+    let mut file = crate::named_file::open(path)?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file).take(8).read_to_end(&mut bytes)?;
+    tiff_format(&bytes)?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn u16_at(bytes: &[u8], big_endian: bool, off: usize) -> ADResult<u16> {
+    bytes
+        .get(off..)
+        .and_then(|b| b.first_chunk())
+        .map(|&b| {
+            if big_endian {
+                u16::from_be_bytes(b)
+            } else {
+                u16::from_le_bytes(b)
+            }
+        })
+        .ok_or_else(|| tiff_error("truncated"))
+}
+
+/// Whether the file with these first 8 bytes is big-endian, and a BigTIFF.
+fn tiff_format(bytes: &[u8]) -> ADResult<(bool, bool)> {
+    // libtiff reads either byte order: the header and IFD in the file's,
+    // the samples swabbed to the host's (tif_postdecode).
+    let big_endian = match bytes.get(0..2) {
+        Some(b"II") => false,
+        Some(b"MM") => true,
+        _ => return Err(tiff_error("not a TIFF")),
+    };
+    let word = |off| u16_at(bytes, big_endian, off);
+    // A BigTIFF widens the IFD offset, the entry count, and each entry's
+    // count and value field to 8 bytes.
+    let big = match word(2)? {
+        42 => false,
+        43 if word(4)? == 8 && word(6)? == 0 => true,
+        _ => {
+            return Err(tiff_error(
+                "not a TIFF version 42, or 43 with 8-byte offsets",
+            ));
+        }
+    };
+    Ok((big_endian, big))
+}
+
 /// TIFFFetchStripThing cuts or zero-fills a table to the strip count; a
 /// strip past the file's entries reads 0 here without that table, which C
 /// allocates whole and crashes on for a 2^32-strip header.
@@ -708,27 +758,9 @@ impl TiffDirectory {
     fn parse(bytes: &[u8]) -> ADResult<Self> {
         let err = tiff_error;
 
-        // libtiff reads either byte order: the header and IFD in the file's,
-        // the samples swabbed to the host's (tif_postdecode).
-        let big_endian = match bytes.get(0..2) {
-            Some(b"II") => false,
-            Some(b"MM") => true,
-            _ => return Err(err("not a TIFF")),
-        };
+        let (big_endian, big) = tiff_format(bytes)?;
         // An offset read from a BigTIFF can be anywhere up to u64::MAX.
-        let read_u16 = |off: usize| -> ADResult<u16> {
-            bytes
-                .get(off..)
-                .and_then(|b| b.first_chunk())
-                .map(|&b| {
-                    if big_endian {
-                        u16::from_be_bytes(b)
-                    } else {
-                        u16::from_le_bytes(b)
-                    }
-                })
-                .ok_or_else(|| err("truncated"))
-        };
+        let read_u16 = |off: usize| u16_at(bytes, big_endian, off);
         let read_u32 = |off: usize| -> ADResult<u32> {
             bytes
                 .get(off..)
@@ -756,13 +788,6 @@ impl TiffDirectory {
                 .ok_or_else(|| err("truncated"))
         };
 
-        // A BigTIFF widens the IFD offset, the entry count, and each entry's
-        // count and value field to 8 bytes.
-        let big = match read_u16(2)? {
-            42 => false,
-            43 if read_u16(4)? == 8 && read_u16(6)? == 0 => true,
-            _ => return Err(err("not a TIFF version 42, or 43 with 8-byte offsets")),
-        };
         let field = if big { 8 } else { 4 };
         let word = |off: usize| -> ADResult<usize> {
             let v = if big {
@@ -1207,19 +1232,18 @@ impl TiffDirectory {
         if tiled {
             return Err(err("a tiled TIFF is not read"));
         }
+        // Checked first: no row or strip of the image is larger.
+        let sizes = dims.iter().map(|d| d.size);
+        let size = checked_product(sizes.chain([data_type.element_size()]))?;
         let num_strips = strips_per_plane * planes;
-        let mut array = pool.alloc(dims, data_type)?;
-        let image = array.data_mut().as_u8_slice_mut();
-        let size = image.len();
         let scanline = scanline as usize;
         let file_size = bytes.len() as u64;
         let estimate = (scanline * (height / strips_per_plane)) as u64;
-        let mut total = 0;
-        for strip in 0..num_strips {
-            // TIFFReadEncodedStrip: the strip's rows from the geometry, capped at
-            // what the image has left; the count only has to cover them.
+        // TIFFReadEncodedStrip: the strip's rows from the geometry, capped at
+        // what the image has `left`; the count only has to cover them.
+        let strip_bytes = |strip: usize, left: usize| {
             let rows = (height - strip % strips_per_plane * rows_per_strip).min(rows_per_strip);
-            let len = (rows * scanline).min(size - total);
+            let len = (rows * scanline).min(left);
             let offset = at(offsets, strip);
             let count = counts.as_deref().map_or(estimate, |c| at(c, strip));
             if count > file_size || offset > file_size - count {
@@ -1231,12 +1255,23 @@ impl TiffDirectory {
                 )));
             }
             let start = offset as usize;
-            let strip_bytes = &mut image[total..total + len];
-            strip_bytes.copy_from_slice(&bytes[start..start + len]);
+            Ok(&bytes[start..start + len])
+        };
+        // A header claims no memory its strips do not fill.
+        (0..num_strips).try_fold(size, |left, strip| {
+            strip_bytes(strip, left).map(|b| left - b.len())
+        })?;
+        let mut array = pool.alloc(dims, data_type)?;
+        let image = array.data_mut().as_u8_slice_mut();
+        let mut total = 0;
+        for strip in 0..num_strips {
+            let from = strip_bytes(strip, size - total)?;
+            let to = &mut image[total..total + from.len()];
+            to.copy_from_slice(from);
             if reverse_bits {
-                strip_bytes.iter_mut().for_each(|b| *b = b.reverse_bits());
+                to.iter_mut().for_each(|b| *b = b.reverse_bits());
             }
-            total += len;
+            total += from.len();
         }
         if big_endian != cfg!(target_endian = "big") {
             image
@@ -1319,6 +1354,23 @@ impl NDPluginProcess for TiffFileProcessor {
     ) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
         let mut ctrl = self.ctrl.lock();
         ctrl.write_int32(reason, value, verdict, params)
+    }
+
+    fn off_port_writes(&self) -> Vec<usize> {
+        self.ctrl.lock().off_port_writes()
+    }
+
+    fn int32_off_port(
+        &self,
+        reason: usize,
+        _addr: i32,
+        value: i32,
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<i32>,
+        port: ad_core_rs::plugin::runtime::OffPort,
+    ) -> ad_core_rs::plugin::runtime::SettledWrite {
+        self.ctrl
+            .lock()
+            .int32_off_port(reason, value, verdict, port)
     }
 
     /// C NDPluginFile::writeOctet: the setting is stored inside the write.
@@ -1641,6 +1693,39 @@ mod tests {
         std::fs::remove_file(&foreign).ok();
     }
 
+    #[cfg(unix)]
+    fn read_open_error(path: &Path) -> String {
+        let array = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt8);
+        let error = TiffWriter::new()
+            .open_file(path, NDFileOpenMode::READ, &array)
+            .unwrap_err();
+        error.to_string()
+    }
+
+    /// 4 TiB of a file with another header are not read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_open_reads_a_tiff_header_first() {
+        let mut other = tempfile::NamedTempFile::new().unwrap();
+        for header in [&b"\x89HDF\r\n\x1a\n"[..], b"II+\0\x04\0\0\0", b""] {
+            other.as_file().set_len(0).unwrap();
+            std::io::Seek::rewind(&mut other).unwrap();
+            other.write_all(header).unwrap();
+            other.as_file().set_len(4 << 40).unwrap();
+            let error = read_open_error(other.path());
+            assert!(error.contains("not a TIFF"), "{header:?}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_opens_regular_files_alone() {
+        crate::test_util::with_irregular_files(b"II", |path| {
+            let error = read_open_error(path);
+            assert!(error.contains("not a regular file"), "{path:?}: {error}");
+        });
+    }
+
     /// C's FilePath and FileName are byte strings from the octet write to
     /// the open (asynNDArrayDriver.cpp:524-538, NDPluginFile.cpp:43-65), so a
     /// directory and file whose names are not UTF-8 are written as named.
@@ -1696,12 +1781,15 @@ mod tests {
         }
     }
 
-    /// A 3-frame capture into a TIFF plugin whose output feeds a
-    /// BlockingCallbacks downstream, flushed by AutoSave or by WriteFile:
-    /// what a NumCaptured monitor and the downstream saw, in one sequence.
-    /// `hold` keeps the port's actor in the NumCaptured=3 callback until the
-    /// downstream has frame 1, as a loaded box can.
-    fn capture_flush_log(port: &str, write_file: bool, hold: bool) -> Vec<Seen> {
+    /// The frames of a [`capture_flush_log`].
+    const CAPTURED: i32 = 4;
+
+    /// A capture into a TIFF plugin whose output feeds a BlockingCallbacks
+    /// downstream, flushed by AutoSave or by WriteFile: what a NumCaptured
+    /// monitor and the downstream saw, in one sequence. `hold`, a count and a
+    /// frame, keeps the port's actor in the callback for the one, once the
+    /// buffer is full, until the downstream has the other, as a loaded box can.
+    fn capture_flush_log(port: &str, write_file: bool, hold: Option<(i32, i32)>) -> Vec<Seen> {
         use crate::test_util::{auto_save_to, publish, registered, running, wait_saved};
         use std::time::Duration;
         let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1730,7 +1818,7 @@ mod tests {
             .unwrap();
         up.write_int32_blocking(p.file_write_mode, 0, NDFileMode::Capture as i32)
             .unwrap();
-        up.write_int32_blocking(p.num_capture, 0, 3).unwrap();
+        up.write_int32_blocking(p.num_capture, 0, CAPTURED).unwrap();
         up.write_int32_blocking(p.capture, 0, 1).unwrap();
         assert!(handle.wait_params_applied(Duration::from_secs(10)));
 
@@ -1744,13 +1832,14 @@ mod tests {
                 },
                 move |iv| {
                     if let asyn_rs::param::ParamValue::Int32(v) = iv.value {
+                        let full =
+                            v == CAPTURED || posts.lock().contains(&Seen::NumCaptured(CAPTURED));
                         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(
                             Duration::from_secs(10),
                         );
-                        while hold
-                            && v == 3
-                            && !posts.lock().contains(&Seen::Frame(1))
-                            && std::time::Instant::now() < deadline
+                        while hold.is_some_and(|(count, frame)| {
+                            full && v == count && !posts.lock().contains(&Seen::Frame(frame))
+                        }) && std::time::Instant::now() < deadline
                         {
                             std::thread::yield_now();
                         }
@@ -1759,7 +1848,7 @@ mod tests {
                 },
             )
             .unwrap();
-        for id in 1..=3 {
+        for id in 1..=CAPTURED {
             let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
             arr.unique_id = id;
             publish(&handle, &arr);
@@ -1777,40 +1866,32 @@ mod tests {
         std::mem::take(&mut *log.lock())
     }
 
-    /// Whether the flush after the last buffered frame handed frames 1-3 on
+    /// Whether the flush after the last buffered frame handed every frame on
     /// in order, each before the NumCaptured posted for it. The count's order
     /// against the next frame is not asserted: in C a record only gets a
     /// scanIoRequest from the callback (devAsynInt32.c:575), so a PV has none.
-    /// That includes the 3 the last buffered frame posts, so it only marks
-    /// where the flush's counts start, not where its frames do.
+    /// That includes the full count the last buffered frame posts, so it only
+    /// marks where the flush's counts start, not where its frames do.
     fn hands_on_before_each_post(log: &[Seen]) -> bool {
-        let Some(start) = log.iter().position(|s| *s == Seen::NumCaptured(3)) else {
+        let Some(start) = log.iter().position(|s| *s == Seen::NumCaptured(CAPTURED)) else {
             return false;
         };
-        let flush = &log[start + 1..];
-        let at = |seen: Seen| log.iter().position(|s| *s == seen);
-        let posted = |n: i32| {
-            flush
-                .iter()
-                .position(|s| *s == Seen::NumCaptured(n))
-                .map(|i| start + 1 + i)
+        let counts = || {
+            let flush = log.iter().enumerate().skip(start + 1);
+            flush.filter_map(|(at, s)| match s {
+                Seen::NumCaptured(n) => Some((at, *n)),
+                Seen::Frame(_) => None,
+            })
         };
-        let frames: Vec<_> = log
-            .iter()
-            .filter(|s| matches!(s, Seen::Frame(k) if *k > 0))
-            .collect();
-        let counts: Vec<_> = flush
-            .iter()
-            .filter(|s| matches!(s, Seen::NumCaptured(_)))
-            .collect();
-        frames == [&Seen::Frame(1), &Seen::Frame(2), &Seen::Frame(3)]
-            && counts
-                == [
-                    &Seen::NumCaptured(2),
-                    &Seen::NumCaptured(1),
-                    &Seen::NumCaptured(0),
-                ]
-            && (1..=3).all(|k| at(Seen::Frame(k)) < posted(3 - k))
+        let frames = || {
+            log.iter().enumerate().filter_map(|(at, s)| match s {
+                Seen::Frame(id) if *id > 0 => Some((at, *id)),
+                _ => None,
+            })
+        };
+        frames().map(|(_, id)| id).eq(1..=CAPTURED)
+            && counts().map(|(_, n)| n).eq((0..CAPTURED).rev())
+            && std::iter::zip(frames(), counts()).all(|((frame, _), (count, _))| frame < count)
     }
 
     /// C's capture loop writes frame N, hands it to endProcessCallbacks,
@@ -1818,28 +1899,41 @@ mod tests {
     /// downstream has frame N before a monitor sees N's count.
     #[test]
     fn an_autosave_flush_hands_each_frame_on_before_its_post() {
-        let log = capture_flush_log("TIFF_FLUSH_ORDER", false, false);
+        let log = capture_flush_log("TIFF_FLUSH_ORDER", false, None);
         assert!(hands_on_before_each_post(&log), "{log:?}");
     }
 
     /// The flush's frame 1 can reach the downstream before the monitor sees
-    /// the 3 posted ahead of it: the frame callback's posts queue on the
+    /// the count posted ahead of it: the frame callback's posts queue on the
     /// port's actor while the frames are handed on from the callback's thread.
     #[test]
     fn a_late_count_before_the_flush_keeps_the_order() {
-        let log = capture_flush_log("TIFF_FLUSH_LATE", false, true);
-        let three = log.iter().position(|s| *s == Seen::NumCaptured(3));
+        let log = capture_flush_log("TIFF_FLUSH_LATE", false, Some((CAPTURED, 1)));
+        let full = log.iter().position(|s| *s == Seen::NumCaptured(CAPTURED));
         let one = log.iter().position(|s| *s == Seen::Frame(1));
-        assert!(one < three, "not held: {log:?}");
+        assert!(one < full, "not held: {log:?}");
         assert!(hands_on_before_each_post(&log), "{log:?}");
     }
 
-    /// WriteFile runs the same loop on the port thread, so a blocking
-    /// downstream makes the write wait for it as C's port thread does, and
-    /// the write still returns (NDPluginFile.cpp:296-321, :801-820).
+    /// WriteFile runs the same loop, so a blocking downstream makes the write
+    /// wait for it as C's port thread does, and the write still returns
+    /// (NDPluginFile.cpp:296-321, :801-820).
     #[test]
     fn a_write_file_flush_waits_on_a_blocking_downstream_in_order() {
-        let log = capture_flush_log("TIFF_WRITE_ORDER", true, false);
+        let log = capture_flush_log("TIFF_WRITE_ORDER", true, None);
+        assert!(hands_on_before_each_post(&log), "{log:?}");
+    }
+
+    /// The write goes on beside a port that is behind with its posts; every
+    /// count reaches the monitor all the same, as C's callParamCallbacks per
+    /// frame gives it (NDPluginFile.cpp:315-321).
+    #[test]
+    fn a_write_file_flush_posts_each_count_to_a_port_behind_it() {
+        let hold = (CAPTURED - 1, CAPTURED);
+        let log = capture_flush_log("TIFF_WRITE_LATE", true, Some(hold));
+        let count = log.iter().rposition(|s| *s == Seen::NumCaptured(hold.0));
+        let frame = log.iter().position(|s| *s == Seen::Frame(hold.1));
+        assert!(frame < count, "not held: {log:?}");
         assert!(hands_on_before_each_post(&log), "{log:?}");
     }
 
@@ -1852,8 +1946,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_write_file_during_a_single_mode_write_returns() {
-        use crate::test_util::{frame, gated, publish, wait_saved, write_file_returns};
-        use std::io::Read;
+        use crate::test_util::{frame, gated, publish, wait_saved, wait_taken, write_file_returns};
+        use std::os::unix::fs::OpenOptionsExt;
         use std::time::Duration;
         let path = temp_path("single_write_file");
         let made = std::process::Command::new("mkfifo")
@@ -1863,41 +1957,35 @@ mod tests {
         assert!(made.success());
         let (keep, handle, _gate, entered) =
             gated("TIFF_SINGLE_WF", TiffFileProcessor::new(), &path);
-        let (permit, permits) = std::sync::mpsc::channel::<()>();
-        let (read, reads) = std::sync::mpsc::channel();
-        let fifo = path.clone();
-        std::thread::spawn(move || {
-            for () in permits {
-                let mut bytes = Vec::new();
-                let mut file = std::fs::File::open(&fifo).unwrap();
-                file.read_to_end(&mut bytes).unwrap();
-                let _ = read.send(bytes.len());
-            }
-        });
-        permit.send(()).unwrap();
+        let reader = || {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).custom_flags(libc::O_NONBLOCK);
+            open.open(&path).unwrap()
+        };
+        let first = reader();
         publish(&handle, &frame(1));
         wait_saved(&handle, 1);
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)), Ok(1));
-        assert!(reads.recv_timeout(Duration::from_secs(10)).is_ok());
+        drop(first);
 
-        // Frame 2's write waits on the FIFO with the writer held.
+        // Frame 2's write waits for a reader with the writer held.
         publish(&handle, &frame(2));
-        std::thread::sleep(Duration::from_millis(300));
+        wait_taken(&handle, 2);
+        let mut both = None;
         let returned = write_file_returns(&handle, || {
             std::thread::sleep(Duration::from_millis(300));
-            permit.send(()).unwrap();
-            permit.send(()).unwrap();
+            both = Some(reader());
         });
         if !returned {
             // The port is deadlocked; its threads cannot be joined.
-            std::mem::forget((keep, handle, permit));
+            std::mem::forget((keep, handle));
             std::fs::remove_file(&path).ok();
             panic!("WriteFile during a Single-mode write never returned");
         }
         wait_saved(&handle, 2);
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)), Ok(2));
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)), Ok(2));
-        drop(permit);
+        drop(both);
         std::fs::remove_file(&path).ok();
     }
 
@@ -4103,18 +4191,52 @@ mod tests {
 
     /// C sizes its strip tables to the strip count before it reads a strip,
     /// and crashes on a header of 2^32 - 2 one-row strips; the tables here
-    /// hold the file's entries, so the pool's limit refuses the image.
+    /// hold the file's entries, and no pixel is allocated for a strip the
+    /// file does not have, in a pool with no limit of its own.
     #[test]
-    fn strip_tables_are_not_sized_by_the_geometry() {
-        let file = TagFile {
-            values: &[(TAG_IMAGE_LENGTH, &[0xffff_fffe])],
-            ..TagFile::default()
-        };
-        let read = decode(
-            &file.file(),
-            NDAttributeList::new(),
-            &NDArrayPool::new(1 << 20),
-        );
-        assert!(read.is_err());
+    fn a_header_allocates_nothing_its_strips_do_not_fill() {
+        let s = TagFile::default();
+        let file = |values, bits| TagFile { values, bits, ..s }.file();
+        let pool = NDArrayPool::new(0);
+        for (name, file) in [
+            (
+                "one-row strips",
+                file(&[(TAG_IMAGE_LENGTH, &[0xffff_fffe])], 8),
+            ),
+            (
+                "one strip",
+                file(
+                    &[
+                        (TAG_IMAGE_LENGTH, &[0x7fff_ffff]),
+                        (TAG_ROWS_PER_STRIP, &[0x7fff_ffff]),
+                    ],
+                    8,
+                ),
+            ),
+            // 2^31 x 2^30 x 8 bytes, which wrap to none.
+            (
+                "2^64 bytes",
+                file(
+                    &[
+                        (TAG_IMAGE_WIDTH, &[1 << 31]),
+                        (TAG_IMAGE_LENGTH, &[1 << 30]),
+                        (TAG_ROWS_PER_STRIP, &[1 << 30]),
+                    ],
+                    64,
+                ),
+            ),
+        ] {
+            assert!(
+                decode(&file, NDAttributeList::new(), &pool).is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                (pool.num_alloc_buffers(), pool.allocated_bytes()),
+                (0, 0),
+                "{name}"
+            );
+        }
+        let read = decode(&file(&[], 8), NDAttributeList::new(), &pool).unwrap();
+        assert_eq!(read.data().len(), 12);
     }
 }

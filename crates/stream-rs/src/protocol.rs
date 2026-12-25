@@ -78,6 +78,9 @@ pub trait Client {
     ) -> bool;
     /// `getFieldAddress`; see [`crate::core`].
     fn get_field_address(&mut self, fieldname: &[u8], address: &mut StreamBuffer) -> bool;
+    /// An `in` stores what a format reads: in the field at `address`, or in
+    /// the record's value.
+    fn stores(&mut self, _address: Option<&[u8]>) {}
     fn name(&self) -> String;
 }
 
@@ -126,6 +129,55 @@ fn c_range(p: CPtr<'_>, from: usize, to: usize) -> Vec<u8> {
 
 fn back(p: CPtr<'_>, n: usize) -> CPtr<'_> {
     CPtr::at_offset(p.base(), p.offset() - n)
+}
+
+/// The name in the `$` token at `p`, after the mark of a quoted one.
+fn reference_name(p: CPtr<'_>) -> CPtr<'_> {
+    let name = p.plus(1);
+    if name.peek() == b'"' {
+        name.plus(1)
+    } else {
+        name
+    }
+}
+
+/// How `compile_string_at` codes a string.
+#[derive(Clone, Copy)]
+struct Coding {
+    format_type: FormatType,
+    /// A byte given by its value follows an ESC, so that none is read as one
+    /// of [`codes`].
+    escape: bool,
+}
+
+/// A `$` reference whose value is being compiled, and the one whose value
+/// it stands in.
+struct Reference<'a> {
+    name: &'a [u8],
+    within: Option<&'a Reference<'a>>,
+}
+
+impl<'a> Reference<'a> {
+    fn new(p: CPtr<'a>, within: Option<&'a Reference<'a>>) -> Self {
+        let name = reference_name(p).cstr();
+        // One digit is the whole name of a parameter.
+        let len = match name {
+            [b'0'..=b'9', ..] => 1,
+            _ => name.len(),
+        };
+        Self {
+            name: &name[..len],
+            within,
+        }
+    }
+
+    fn chain<'s>(first: Option<&'s Reference<'s>>) -> impl Iterator<Item = &'s Reference<'s>> {
+        std::iter::successors(first, |r| r.within)
+    }
+
+    fn refers_to_itself(&self) -> bool {
+        Self::chain(self.within).any(|r| r.name == self.name)
+    }
 }
 
 impl Protocol {
@@ -331,7 +383,13 @@ impl Protocol {
         }
         let pvalue = self.variables[i].value.clone();
         let mut source = pvalue.ptr(0);
-        if !self.compile_string(value, &mut source, FormatType::NoFormat, None, 0) {
+        let coding = Coding {
+            format_type: FormatType::NoFormat,
+            // The only string variable whose `\?` and `\_` StreamCore reads
+            // as such; a terminator is compared and sent as it is stored.
+            escape: varname == b"separator",
+        };
+        if !self.compile_string_at(value, &mut source, coding, None, 0, None) {
             stream_error(&cmsg!(
                 b"in string variable '",
                 varname,
@@ -427,12 +485,8 @@ impl Protocol {
             varname.cstr(),
             b"\n"
         );
-        let mut varname = varname.plus(1);
-        let mut quoted = false;
-        if varname.peek() == b'"' {
-            varname.advance(1);
-            quoted = true;
-        }
+        let quoted = varname.plus(1).peek() == b'"';
+        let varname = reference_name(varname);
         let linenr = varname.line_number();
         let d = varname.peek();
         if d.is_ascii_digit() {
@@ -600,18 +654,26 @@ impl Protocol {
         client: Option<&mut (dyn Client + 'c)>,
         quoted: u8,
     ) -> bool {
-        self.compile_string_at(buffer, source, format_type, client, quoted, 0)
+        let coding = Coding {
+            format_type,
+            escape: format_type != FormatType::NoFormat,
+        };
+        self.compile_string_at(buffer, source, coding, client, quoted, None)
     }
 
     fn compile_string_at<'c>(
         &mut self,
         buffer: &mut StreamBuffer,
         source: &mut CPtr<'_>,
-        format_type: FormatType,
+        coding: Coding,
         mut client: Option<&mut (dyn Client + 'c)>,
         quoted: u8,
-        recursion_depth: i32,
+        within: Option<&Reference<'_>>,
     ) -> bool {
+        let Coding {
+            format_type,
+            escape,
+        } = coding;
         let mut quoted = quoted;
         let mut escaped = false;
         let mut newline = 0;
@@ -629,7 +691,7 @@ impl Protocol {
                 "\" formatType={} quoted={} recursionDepth={}\n",
                 format_type.to_str(),
                 quoted,
-                recursion_depth
+                Reference::chain(within).count()
             )
         );
 
@@ -657,7 +719,7 @@ impl Protocol {
                 // compile all formats in this line
                 // We do this here after all variables in this line
                 // have been replaced and after string has been coded.
-                if recursion_depth == 0 && format_type != FormatType::NoFormat {
+                if within.is_none() && format_type != FormatType::NoFormat {
                     let mut nformats = 0;
                     while formatpos < buffer.length() && buffer.get(formatpos as isize) != 0 {
                         let c = buffer.get(formatpos as isize);
@@ -815,7 +877,7 @@ impl Protocol {
                     other => c = other as u32, // escaped literals
                 }
                 source.advance(n);
-                if format_type != FormatType::NoFormat {
+                if escape {
                     buffer.append_byte(ESC);
                 }
                 buffer.append_byte(c as u8);
@@ -840,6 +902,15 @@ impl Protocol {
             match c0 {
                 b'$' => {
                     // parameter or variable
+                    let reference = Reference::new(*source, within);
+                    if reference.refers_to_itself() {
+                        stream_error_at(
+                            reference_name(*source).line_number(),
+                            self.filename.bytes(),
+                            &cmsg!(b"The value of $", reference.name, b" refers to itself\n"),
+                        );
+                        return false;
+                    }
                     let mut value = StreamBuffer::new();
                     if !self.replace_variable(&mut value, *source) {
                         return false;
@@ -850,10 +921,10 @@ impl Protocol {
                     if !self.compile_string_at(
                         buffer,
                         &mut p,
-                        format_type,
+                        coding,
                         client.as_deref_mut(),
                         0,
-                        recursion_depth + 1,
+                        Some(&reference),
                     ) {
                         return false;
                     }
@@ -893,7 +964,7 @@ impl Protocol {
                     );
                     return false;
                 }
-                if format_type != FormatType::NoFormat {
+                if escape {
                     buffer.append_byte(ESC);
                 }
                 buffer.append_byte(c as u8);
@@ -916,7 +987,7 @@ impl Protocol {
                 // compileString), so `nul` went unescaped into a format
                 // string and ended it there; only the two skip entries are
                 // meant to stay bare.
-                if format_type != FormatType::NoFormat && i > 1 {
+                if escape && i > 1 {
                     buffer.append_byte(ESC);
                 }
                 buffer.append_byte(c);
@@ -946,15 +1017,16 @@ impl Protocol {
         buffer: &mut StreamBuffer,
         formatstr: &mut CPtr<'_>,
         format_type: FormatType,
-        client: Option<&mut (dyn Client + 'c)>,
+        mut client: Option<&mut (dyn Client + 'c)>,
     ) -> bool {
         let mut source = *formatstr;
         let mut stream_format = StreamFormat::default();
         let mut fieldname = 0;
+        let mut address = None;
         // look for fieldname
         if source.at(1) == b'(' {
             buffer.append_byte(FORMAT_FIELD);
-            let Some(client) = client else {
+            let Some(client) = client.as_deref_mut() else {
                 stream_error_at(
                     self.line,
                     self.filename.bytes(),
@@ -994,6 +1066,7 @@ impl Protocol {
             let length = field_address.length() as u16;
             buffer.append(&length.to_ne_bytes());
             buffer.append_buffer(&field_address);
+            address = Some(field_address);
         } else {
             buffer.append_byte(FORMAT);
         }
@@ -1050,6 +1123,13 @@ impl Protocol {
             return false;
         }
         stream_format.type_ = type_;
+        if format_type == FormatType::ScanFormat
+            && stream_format.flags & SKIP_FLAG == 0
+            && type_ < PSEUDO_FORMAT
+            && let Some(client) = client
+        {
+            client.stores(address.as_ref().map(StreamBuffer::bytes));
+        }
         if info_string.is_set() && info_string.get(-1) != EOS {
             // terminate if necessary
             info_string.append_byte(EOS);
@@ -1791,6 +1871,34 @@ impl StreamProtocolParser {
         c
     }
 
+    /// The byte of a quoted string that follows a variable in it. C reads it
+    /// with `readChar`; protocols in use were tried with the one blank it
+    /// makes of several, so that stays and is told.
+    fn read_after_variable(&mut self) -> i32 {
+        let first = self.file.getc();
+        if !c_isspace(first) {
+            return first;
+        }
+        let startline = self.line;
+        let mut blanks = 0;
+        let mut c = first;
+        while c_isspace(c) {
+            blanks += 1;
+            self.line += (c == b'\n' as i32) as i32;
+            c = self.file.getc();
+        }
+        self.file.ungetc(c);
+        if blanks > 1 || first != b' ' as i32 {
+            stream_error_at(
+                startline,
+                self.filename.bytes(),
+                b"Blanks after a variable in a quoted string are read as one blank \
+                  (write \\x20 for each one to keep)\n",
+            );
+        }
+        b' ' as i32
+    }
+
     /// `readToken`: append the next token to `buffer`.
     ///
     /// A token is a string in "" or '' (with escaped \" or \' inside), one of
@@ -1808,7 +1916,11 @@ impl StreamProtocolParser {
         let token = buffer.length();
         let l = self.line;
 
-        let mut c = self.read_char();
+        let mut c = if self.quote != 0 {
+            self.read_after_variable()
+        } else {
+            self.read_char()
+        };
         if c == b'$' as i32 {
             // a variable
             debug2!(b"StreamProtocolParser::readToken: Variable\n");
@@ -1922,11 +2034,18 @@ impl StreamProtocolParser {
         debug2!(b"StreamProtocolParser::readToken: word\n");
         loop {
             buffer.append_byte(c_tolower(c) as u8);
-            c = self.read_char();
+            let ends = if self.quote != 0 {
+                // What follows the name is text of the string.
+                c = self.file.getc();
+                c_isspace(c) || c == b'#' as i32 || c == b'\\' as i32
+            } else {
+                c = self.read_char();
+                false
+            };
             if c == EOF {
                 break;
             }
-            if c_strchr(specialchars, c) {
+            if ends || c_strchr(specialchars, c) {
                 self.file.ungetc(c); // put back char of next token
                 break;
             }

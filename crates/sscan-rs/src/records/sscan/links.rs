@@ -15,6 +15,8 @@ use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::record::OwnFrame;
 use epics_base_rs::server::snapshot::Snapshot;
+use epics_base_rs::types::DbfCode;
+use epics_base_rs::types::c_parse::{NumericField, get_string};
 use epics_libcom_rs::cfmt::CFloat;
 
 use crate::rec_dyn_link::{
@@ -182,30 +184,62 @@ impl SscanRecord {
             record: self.name.as_bytes(),
         };
         self.links[li].add(host, pv, spec, deliver);
+        self.lpvt[li].get = UserGet::None;
+    }
+
+    /// `recDynLinkClear` on link `li`.
+    pub(crate) fn clear_link(&mut self, li: usize) {
+        self.links[li].clear();
+        self.lpvt[li].get = UserGet::None;
     }
 
     /// C `dbNameToAddr(pvn[i], pAddr)` for read-back or detector `i`: when
     /// it resolves, the PV is read by `dbGet` and the search callback runs
     /// now, with no link.
     fn lookup_local(&mut self, own: OwnFrame<'_>, i: usize) -> bool {
-        let nelem = self
-            .handle
-            .as_ref()
-            .and_then(|h| h.name_to_addr(self.pvn[i].as_bytes()));
-        self.lpvt[i].local = nelem.map(|n| n as usize);
-        if nelem.is_none() {
+        let pv = self.pvn[i].as_bytes();
+        self.lpvt[i].local = self.handle.as_ref().and_then(|h| {
+            Some(LocalPv {
+                no_elements: h.name_to_addr(pv)? as usize,
+                is_string: h
+                    .name_to_dbaddr(pv, Some(own.of(self)))
+                    .is_some_and(|a| a.field_type == DbfCode::String),
+                addr: h.db_get_addr(pv),
+            })
+        });
+        if self.lpvt[i].local.is_none() {
             return false;
         }
         // C defect, not copied: C `lookupPV` leaves the link of an earlier
         // remote PV open and unused (`sscanRecord.c:2378`, `:2393`).
         if self.links[i].is_added() {
-            self.links[i].clear();
+            self.clear_link(i);
         }
         self.pv_search_callback(own, i);
         true
     }
 
     /// C `dbGet(puserPvt->pAddr, ty, .., &nRequest = n)` on local link `li`.
+    pub(crate) fn db_get_value(
+        &mut self,
+        own: OwnFrame<'_>,
+        li: usize,
+        ty: DbFieldType,
+        n: usize,
+    ) -> Option<EpicsValue> {
+        if self.lpvt[li].local.as_ref()?.is_string {
+            return self.db_get(own, li, ty, n).map(|s| s.value);
+        }
+        // Out of the record, which the read borrows.
+        let mut local = self.lpvt[li].local.take()?;
+        let value = local.addr.get(ty, n, Some(own.of(self)));
+        self.lpvt[li].local = Some(local);
+        value
+    }
+
+    /// [`Self::db_get_value`] with the field's metadata, C's `options`. Of a
+    /// `DBF_STRING` field, the elements C's conversion loop writes: up to the
+    /// first of the `n` that is no number.
     pub(crate) fn db_get(
         &self,
         own: OwnFrame<'_>,
@@ -213,16 +247,36 @@ impl SscanRecord {
         ty: DbFieldType,
         n: usize,
     ) -> Option<Snapshot> {
-        self.handle
-            .as_ref()?
-            .db_get(self.pvn[li % NUM_PVS].as_bytes(), ty, n, Some(own.of(self)))
+        let handle = self.handle.as_ref()?;
+        let pv = self.pvn[li % NUM_PVS].as_bytes();
+        let get = |ty| handle.db_get(pv, ty, n, Some(own.of(self)));
+        let local = self.lpvt[li].local.as_ref()?;
+        if !local.is_string {
+            return get(ty);
+        }
+        let mut snap = get(DbFieldType::String)?;
+        let text = match std::mem::replace(&mut snap.value, EpicsValue::Double(0.0)) {
+            EpicsValue::StringArray(a) if local.no_elements > 1 => a,
+            _ => Vec::from_iter(handle.get_dbr_string(pv, Some(own.of(self)))).into(),
+        };
+        let row = NumericField::of(ty)?;
+        let read: Vec<f64> = text
+            .iter()
+            .map_while(|s| get_string(row, &s.as_str_lossy()).ok()?.to_f64())
+            .collect();
+        if read.is_empty() && !text.is_empty() {
+            return None;
+        }
+        snap.value = EpicsValue::DoubleArray(read.into());
+        Some(snap)
     }
 
     /// `recDynLinkGetNelem`, or `pAddr->no_elements` for a local PV.
     fn nelem(&self, li: usize) -> usize {
-        self.lpvt[li]
-            .local
-            .unwrap_or_else(|| self.links[li].nelem().unwrap_or(1))
+        match &self.lpvt[li].local {
+            Some(pv) => pv.no_elements,
+            None => self.links[li].nelem().unwrap_or(1),
+        }
     }
 
     /// C `lookupPV`: open the link(s) of PV name `i`.
@@ -496,7 +550,7 @@ impl SscanRecord {
                 if self.num_trig_cb != 0 {
                     self.num_trig_cb -= 1;
                     if self.num_trig_cb == 0 {
-                        self.triggers_done(called_by::NOTIFY_TRIG);
+                        self.settle(After::Triggers, called_by::NOTIFY_TRIG);
                     }
                 }
             }
@@ -504,7 +558,7 @@ impl SscanRecord {
                 if self.num_aread_cb != 0 {
                     self.num_aread_cb -= 1;
                     if self.num_aread_cb == 0 {
-                        if self.paus != 0 {
+                        if self.held() {
                             self.set_smsg("Scan paused by operator");
                             return;
                         }
@@ -521,22 +575,21 @@ impl SscanRecord {
                 if self.num_pos_cb != 0 {
                     return;
                 }
-                if self.paus != 0 {
+                if self.faze == faze::CHECK_MOTORS {
+                    self.settle(After::Moves, called_by::NOTIFY);
+                    return;
+                }
+                if self.held() {
                     self.set_smsg("Scan paused by operator");
                     return;
                 }
                 self.called_by = called_by::NOTIFY;
                 if self.faze == faze::RETRACE_WAIT {
                     self.set_faze(faze::AFTER_SCAN_DO);
-                    self.scan_once();
                 } else if self.faze == faze::AFTER_SCAN_WAIT {
                     self.faze = faze::SCAN_DONE;
-                    self.scan_once();
-                } else if self.faze != faze::CHECK_MOTORS || self.pdly == 0.0 {
-                    self.scan_once();
-                } else {
-                    self.request_delay(self.pdly);
                 }
+                self.scan_once();
             }
         }
     }
@@ -544,45 +597,29 @@ impl SscanRecord {
     /// C `userGetCallback`: a get the scan queued completed.
     fn user_get_callback(&mut self, li: usize) {
         let status = self.links[li].status;
-        if status != 0 {
-            self.errlog(&format!(
-                "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
-                self.name,
-                link_name(li)
-            ));
-            let mut n = if self.faze == faze::RECORD_SCALAR_DATA {
-                1
-            } else {
-                self.npts.max(0) as usize
-            };
-            self.links[li].get_callback(&mut n, Cb::UserGet);
+        match self.lpvt[li].get {
+            UserGet::Out(n) if status != 0 => {
+                self.errlog(&format!(
+                    "{}:userGetCallback: error {status} on link '{}'.  Retrying.",
+                    self.name,
+                    link_name(li)
+                ));
+                self.send_get(li, n);
+            }
+            UserGet::Out(n) => self.lpvt[li].get = UserGet::Answered(n),
+            UserGet::Again(n) => self.send_get(li, n),
+            UserGet::Abandoned => {
+                self.lpvt[li].get = UserGet::None;
+                return;
+            }
+            UserGet::None | UserGet::Answered(_) => return,
+        }
+        if self.gets_waiting() != 0 {
             return;
         }
-        if !self.links[li].get_callback_in_progress {
-            self.errlog(&format!(
-                "{}:userGetCallback:callback while getCallbackInProgress==0 ignored",
-                self.name
-            ));
-            return;
-        }
-        self.links[li].get_callback_in_progress = false;
-        self.num_get_cb -= 1;
-        if self.num_get_cb < 0 {
-            self.errlog(&format!(
-                "{}:userGetCallback:ERROR: numGetCallbacks<0 ({})",
-                self.name, self.num_get_cb
-            ));
-            self.num_get_cb = 0;
-        }
-        if self.num_get_cb != 0 {
-            return;
-        }
-        if self.paus != 0 {
+        if self.held() {
             self.set_smsg("Scan paused by operator");
             return;
-        }
-        if self.dstate == dstate::ARRAY_GET_CALLBACK_WAIT {
-            self.dstate = dstate::RECORD_ARRAY_DATA;
         }
         self.called_by = called_by::USERGETCALLBACK;
         self.scan_once();
@@ -590,13 +627,11 @@ impl SscanRecord {
 
     /// C `delayCallback`: a `DDLY`/`PDLY`/`RDLY` wait ran out.
     pub(crate) fn delay_callback(&mut self) {
-        if self.wcnt != 0 {
-            self.wtng = 1;
-            self.post(WTNG);
-            self.set_smsg("Waiting for client");
-        } else {
-            self.called_by |= called_by::DELAY;
-            self.scan_once();
+        self.called_by |= called_by::DELAY;
+        let resumed = matches!(self.timer.take(), Some(Timer::Resume));
+        match self.settling.and_then(|after| self.own_delay(after)) {
+            Some(secs) if resumed => self.request_delay(Timer::Settle, secs),
+            _ => self.wait_for_client(),
         }
     }
 
@@ -666,8 +701,9 @@ mod tests {
     use std::time::Duration;
 
     use epics_base_rs::server::ioc_builder::IocBuilder;
+    use epics_base_rs::types::{DbFieldType, EpicsValue};
 
-    use super::super::{PvString, SscanRecord, T1_OUT, with_sscan};
+    use super::super::{D1_IN, PvString, R1_IN, SscanRecord, T1_OUT, with_sscan};
     use crate::rec_dyn_link::LinkEvent;
 
     /// C's `special` logs "Waiting..." and only then tests
@@ -802,5 +838,56 @@ mod tests {
                 "SNAN:posMonCallback: recDynLinkGet returned -1, pvIndex=0, cv=-nan",
             ]
         );
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_local_input_keeps_its_size_its_type_and_its_address() {
+        let (name, factory) = crate::sscan_record_factory();
+        let (db, _) = IocBuilder::new()
+            .register_record_type(name, factory)
+            .db_string(
+                "record(waveform, \"NUM\") { field(NELM, \"2\") field(FTVL, \"DOUBLE\") }\n\
+                 record(waveform, \"STR\") { field(NELM, \"3\") field(FTVL, \"STRING\") }\n\
+                 record(sscan, \"S\") {}\n",
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let h = db.async_handle();
+        let numbers = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
+        let texts = |v: &[&str]| EpicsValue::StringArray(v.iter().map(|s| (*s).into()).collect());
+        db.put_pv("NUM", numbers(&[1.5, 2.5])).await.unwrap();
+        db.put_pv("STR", texts(&["3", "4", "x"])).await.unwrap();
+        std::thread::spawn(move || {
+            with_sscan(&h, "S", |s: &mut SscanRecord, own| {
+                for (li, pv) in [(R1_IN, b"NUM"), (D1_IN, b"STR")] {
+                    s.pvn[li] = PvString::from_bytes(pv);
+                    s.lookup_pv(own, li);
+                }
+                let ty = DbFieldType::Double;
+                for _ in 0..2 {
+                    assert_eq!(
+                        s.db_get_value(own, R1_IN, ty, 2),
+                        Some(numbers(&[1.5, 2.5]))
+                    );
+                    let read = s.db_get_value(own, D1_IN, ty, 3);
+                    assert_eq!(read, Some(numbers(&[3.0, 4.0])));
+                    for (li, size, is_string) in [(R1_IN, 2, false), (D1_IN, 3, true)] {
+                        let local = s.lpvt[li].local.as_ref().unwrap();
+                        assert_eq!((local.no_elements, local.is_string), (size, is_string));
+                    }
+                }
+                let kept = |li: usize| s.lpvt[li].local.as_ref().unwrap().addr.clone();
+                let own = Some(own.of(s));
+                let read = kept(R1_IN).get(ty, 2, own);
+                assert_eq!(read, Some(numbers(&[1.5, 2.5])));
+                let read = kept(D1_IN).get(DbFieldType::String, 3, own);
+                assert_eq!(read, Some(texts(&["3", "4", "x"])));
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

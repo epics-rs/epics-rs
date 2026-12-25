@@ -75,10 +75,10 @@ fn frame(tag: u8, len: usize) -> Vec<u8> {
 #[test]
 fn a_frame_that_exactly_fills_the_buffer_stays_staged() {
     let (wire, mut sb) = send_buf();
-    sb.stage(frame(1, 100).into()).unwrap();
-    sb.stage(frame(2, MAX_TCP - 100).into()).unwrap();
+    sb.stage(frame(1, 100).into());
+    sb.stage(frame(2, MAX_TCP - 100).into());
     assert!(wire.writes().is_empty(), "a full buffer is not yet a send");
-    sb.send().unwrap();
+    sb.send();
     assert_eq!(
         wire.writes(),
         [[frame(1, 100), frame(2, MAX_TCP - 100)].concat()]
@@ -88,43 +88,39 @@ fn a_frame_that_exactly_fills_the_buffer_stays_staged() {
 #[test]
 fn a_frame_that_does_not_fit_sends_the_staged_bytes_first() {
     let (wire, mut sb) = send_buf();
-    sb.stage(frame(1, MAX_TCP - 10).into()).unwrap();
-    sb.stage(frame(2, 11).into()).unwrap();
+    sb.stage(frame(1, MAX_TCP - 10).into());
+    sb.stage(frame(2, 11).into());
     assert_eq!(wire.writes(), [frame(1, MAX_TCP - 10)]);
-    sb.send().unwrap();
+    sb.send();
     assert_eq!(wire.writes(), [frame(1, MAX_TCP - 10), frame(2, 11)]);
 }
 
 #[test]
 fn a_frame_larger_than_the_buffer_follows_the_staged_bytes_on_the_wire() {
     let (wire, mut sb) = send_buf();
-    sb.stage(frame(1, 16).into()).unwrap();
-    sb.stage(frame(2, MAX_TCP + 1).into()).unwrap();
+    sb.stage(frame(1, 16).into());
+    sb.stage(frame(2, MAX_TCP + 1).into());
     assert_eq!(wire.writes(), [frame(1, 16)]);
-    sb.stage(frame(3, 16).into()).unwrap();
+    sb.stage(frame(3, 16).into());
     assert_eq!(wire.writes(), [frame(1, 16), frame(2, MAX_TCP + 1)]);
 }
 
+/// C `cas_send_bs_msg` sets `disconnect` at a failed send, and every later call
+/// only empties the buffer.
 #[test]
-fn a_failed_send_reports_it_and_drops_what_was_staged() {
+fn a_failed_send_ends_the_sending() {
     let (wire, mut sb) = send_buf();
-    sb.stage(frame(1, 16).into()).unwrap();
+    sb.stage(frame(1, MAX_TCP).into());
     wire.broken.store(true, Ordering::Relaxed);
-    assert!(sb.send().is_err());
+    sb.stage(frame(2, 16).into());
+    let lost = sb.send_lock.lock().unwrap().lost();
+    assert!(
+        matches!(lost, Some(Ok(()))),
+        "a broken pipe is a disconnect"
+    );
     wire.broken.store(false, Ordering::Relaxed);
-    sb.stage(frame(2, 16).into()).unwrap();
-    sb.send().unwrap();
-    assert_eq!(wire.writes(), [frame(2, 16)]);
-}
-
-#[test]
-fn a_stage_whose_flush_fails_reports_it_and_stages_nothing() {
-    let (wire, mut sb) = send_buf();
-    sb.stage(frame(1, MAX_TCP).into()).unwrap();
-    wire.broken.store(true, Ordering::Relaxed);
-    assert!(sb.stage(frame(2, 16).into()).is_err());
-    wire.broken.store(false, Ordering::Relaxed);
-    sb.send().unwrap();
+    sb.stage(frame(3, MAX_TCP + 1).into());
+    sb.send();
     assert!(wire.writes().is_empty());
 }
 
@@ -139,12 +135,12 @@ fn a_frame_built_in_place_keeps_the_staging_boundary() {
             None
         }
     };
-    sb.stage(frame(1, MAX_TCP - 24).into()).unwrap();
-    sb.stage_with(16, 24, sized(8)).unwrap();
+    sb.stage(frame(1, MAX_TCP - 24).into());
+    sb.stage_with(16, 24, sized(8));
     assert!(wire.writes().is_empty(), "24 bytes fit");
-    sb.stage_with(16, 32, sized(16)).unwrap();
+    sb.stage_with(16, 32, sized(16));
     assert_eq!(wire.writes(), [frame(1, MAX_TCP - 24)]);
-    sb.send().unwrap();
+    sb.send();
     assert_eq!(wire.writes().len(), 1, "a dropped frame stages nothing");
 }
 
@@ -153,14 +149,13 @@ fn a_frame_built_in_place_keeps_the_staging_boundary() {
 #[test]
 fn a_held_reply_is_sent_ahead_of_a_later_update() {
     let user = Arc::new(EventUser::new());
-    let (_ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (_ctl_tx, ctl_rx) = answered::channel();
     let (pvs, _readers) = circuit_monitored_pvs(1, &user);
     let wire = Arc::new(Wire::default());
     let (sink, outbox) = event_sink(wire.clone());
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
-        write_end_queue().1,
         DestroyedCids::default(),
         sink,
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -182,13 +177,10 @@ fn a_held_reply_is_sent_ahead_of_a_later_update() {
 struct Copies(Arc<Mutex<Vec<u8>>>);
 
 impl crate::server::tcp::EventSink for Copies {
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+    fn stage(&mut self, frame: PooledFrame) {
         self.0.lock().unwrap().extend_from_slice(&frame);
-        Ok(())
     }
-    fn send(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    fn send(&mut self) {}
 }
 
 /// Monitor updates built straight into the send buffer reach the wire as
@@ -198,11 +190,11 @@ fn updates_built_in_place_are_the_frames_built_apart() {
     const N: u32 = 5;
     let run = |sink: &mut dyn FnMut(
         Arc<EventUser>,
-        mpsc::UnboundedReceiver<EventTaskControl>,
+        answered::Receiver<EventTaskControl>,
         &[Arc<epics_base_rs::server::pv::ProcessVariable>],
     )| {
         let user = Arc::new(EventUser::new());
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = answered::channel();
         let (pvs, _readers) = circuit_monitored_pvs(N, &user);
         sink(user, ctl_rx, &pvs);
         drop(ctl_tx);
@@ -219,7 +211,6 @@ fn updates_built_in_place_are_the_frames_built_apart() {
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
-            write_end_queue().1,
             DestroyedCids::default(),
             sink,
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -233,7 +224,6 @@ fn updates_built_in_place_are_the_frames_built_apart() {
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
-            write_end_queue().1,
             DestroyedCids::default(),
             copies.clone(),
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -304,13 +294,12 @@ fn retirements_swept_together_reach_the_wire_in_one_write() {
         for cid in 0..k {
             destroyed.destroy(cid);
         }
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = answered::channel();
         let wire = Arc::new(Wire::default());
         let sink = event_sink(wire.clone()).0;
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
-            write_end_queue().1,
             destroyed,
             sink,
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -334,14 +323,13 @@ fn streams_ended_together_leave_their_channels_to_the_sweep() {
         let db = PvDatabase::new();
         let user = Arc::new(EventUser::new());
         let _readers = monitored_pvs(&db, &user, k);
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = answered::channel();
         let destroyed = DestroyedCids::default();
         let wire = Arc::new(Wire::default());
         let sink = event_sink(wire.clone()).0;
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
-            write_end_queue().1,
             destroyed.clone(),
             sink,
             crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -412,7 +400,7 @@ fn gated_circuit_monitored_pvs(n: u32, user: &Arc<EventUser>) -> (Vec<GatedPv>, 
             ));
             let target = ChannelTarget::SimplePv(pv.clone());
             let monitor = Arc::new(crate::server::tcp::CircuitMonitor {
-                gate: crate::server::outbox::MonitorGate::open(),
+                gate: crate::server::outbox::MonitorGate::open(true),
                 rights: Arc::new(crate::server::tcp::ChannelRights::new(
                     Arc::new(crate::server::tcp::CircuitRights::new(&db)),
                     target.clone(),
@@ -450,14 +438,13 @@ fn gated_circuit_monitored_pvs(n: u32, user: &Arc<EventUser>) -> (Vec<GatedPv>, 
 fn updates_ready_together_reach_the_wire_in_one_write() {
     const N: u32 = 8;
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (ctl_tx, ctl_rx) = answered::channel();
     let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(Wire::default());
     let sink = event_sink(wire.clone()).0;
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
-        write_end_queue().1,
         DestroyedCids::default(),
         sink,
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -480,13 +467,11 @@ fn updates_ready_together_reach_the_wire_in_one_write() {
 struct Calls(Arc<Mutex<Vec<&'static str>>>);
 
 impl crate::server::tcp::EventSink for Calls {
-    fn stage(&mut self, _: PooledFrame) -> std::io::Result<()> {
+    fn stage(&mut self, _: PooledFrame) {
         self.0.lock().unwrap().push("stage");
-        Ok(())
     }
-    fn send(&mut self) -> std::io::Result<()> {
+    fn send(&mut self) {
         self.0.lock().unwrap().push("send");
-        Ok(())
     }
 }
 
@@ -496,13 +481,12 @@ impl crate::server::tcp::EventSink for Calls {
 #[test]
 fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (ctl_tx, ctl_rx) = answered::channel();
     let (pvs, _readers) = circuit_monitored_pvs(2, &user);
     let calls = Calls::default();
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
-        write_end_queue().1,
         DestroyedCids::default(),
         calls.clone(),
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -525,13 +509,12 @@ fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
 #[test]
 fn a_cancelled_last_event_sends_nothing() {
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (ctl_tx, ctl_rx) = answered::channel();
     let (pvs, _readers) = gated_circuit_monitored_pvs(2, &user);
     let calls = Calls::default();
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
-        write_end_queue().1,
         DestroyedCids::default(),
         calls.clone(),
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -553,135 +536,89 @@ fn a_cancelled_last_event_sends_nothing() {
     assert!(poll_once(task.as_mut()).is_ready());
 }
 
-/// A [`Calls`] whose sends fail once the peer is gone.
-#[derive(Clone, Default)]
-struct GoneCalls(Calls, Arc<AtomicBool>);
-
-impl crate::server::tcp::EventSink for GoneCalls {
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
-        self.0.stage(frame)
-    }
-    fn send(&mut self) -> std::io::Result<()> {
-        self.0.send()?;
-        if self.1.load(Ordering::Relaxed) {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(())
-    }
-}
-
-/// The send at the end of a drained queue is where a peer that went away
-/// after the last successful send shows up first, and it ends the task there:
-/// a retirement already waiting to be swept is never staged.
+/// C `event_task` ends at `db_close_events`, not at a failed send: what is due
+/// after the peer went is done all the same, and nothing of it is written.
 #[test]
-fn a_failed_send_at_a_drained_queue_ends_the_task() {
+fn a_lost_connection_does_not_end_the_task() {
     let user = Arc::new(EventUser::new());
-    let (_ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (ctl_tx, ctl_rx) = answered::channel();
     let (pvs, _readers) = circuit_monitored_pvs(1, &user);
-    let sink = GoneCalls::default();
     let destroyed = DestroyedCids::default();
-    let mut task = pin!(run_event_task(
-        user,
-        ctl_rx,
-        write_end_queue().1,
-        destroyed.clone(),
-        sink.clone(),
-        crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
-    ));
-    assert!(poll_once(task.as_mut()).is_pending());
-    assert_eq!(*sink.0.0.lock().unwrap(), ["send"], "the peer was there");
-    sink.0.0.lock().unwrap().clear();
-    sink.1.store(true, Ordering::Relaxed);
-    pvs[0]
-        .set(EpicsValue::Double(1.0))
-        .expect("a value of the PV's type");
-    // Another channel's retirement is one staged frame, reached only if the
-    // task outlives the drained-queue send.
-    destroyed.destroy(7);
-    assert!(
-        poll_once(task.as_mut()).is_ready(),
-        "the control sender is still held, so only the send error can end it"
-    );
-    assert_eq!(
-        *sink.0.0.lock().unwrap(),
-        ["stage", "send", "send"],
-        "update staged, drained-queue send failed, exit flush"
-    );
-}
-
-/// A [`Calls`] whose stages fail and whose sends do not, so only the stage
-/// error can tell the task the peer is gone.
-#[derive(Clone, Default)]
-struct RefusedStages(Calls);
-
-impl crate::server::tcp::EventSink for RefusedStages {
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
-        self.0.stage(frame)?;
-        Err(std::io::ErrorKind::BrokenPipe.into())
-    }
-    fn send(&mut self) -> std::io::Result<()> {
-        self.0.send()
-    }
-}
-
-/// A failed stage ends the task at that update: the next update queued
-/// behind it is never built for the gone peer.
-#[test]
-fn a_failed_update_stage_ends_the_task() {
-    let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let (pvs, _readers) = circuit_monitored_pvs(2, &user);
-    let sink = RefusedStages::default();
-    let mut task = pin!(run_event_task(
-        user,
-        ctl_rx,
-        write_end_queue().1,
-        DestroyedCids::default(),
-        sink.clone(),
-        crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
-    ));
-    assert!(poll_once(task.as_mut()).is_pending());
-    sink.0.0.lock().unwrap().clear();
-    for pv in &pvs {
-        pv.set(EpicsValue::Double(1.0))
-            .expect("a value of the PV's type");
-    }
-    assert!(
-        poll_once(task.as_mut()).is_ready(),
-        "the control sender is still held, so only the stage error can end it"
-    );
-    assert_eq!(
-        *sink.0.0.lock().unwrap(),
-        ["stage", "send"],
-        "one refused stage, then the exit flush"
-    );
-    drop(ctl_tx);
-}
-
-/// Frames no queue drain sends, such as a retirement, go out at the send
-/// before waiting, and a gone peer there ends the task too.
-#[test]
-fn a_failed_send_before_waiting_ends_the_task() {
-    let user = Arc::new(EventUser::new());
-    let destroyed = DestroyedCids::default();
-    destroyed.destroy(0);
-    let (_ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let wire = Arc::new(Wire::default());
     wire.broken.store(true, Ordering::Relaxed);
-    let sink = event_sink(wire.clone()).0;
+    let (sink, _outbox) = event_sink(wire.clone());
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
-        write_end_queue().1,
-        destroyed,
+        destroyed.clone(),
         sink,
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
     ));
-    assert!(
-        poll_once(task.as_mut()).is_ready(),
-        "the control sender is still held, so only the send error can end it"
-    );
+    pvs[0]
+        .set(EpicsValue::Double(1.0))
+        .expect("a value of the PV's type");
+    assert!(poll_once(task.as_mut()).is_pending());
+    wire.broken.store(false, Ordering::Relaxed);
+    destroyed.destroy(7);
+    let (ack, swept) = tokio::sync::oneshot::channel();
+    assert!(ctl_tx.send(EventTaskControl::Sweep(ack)).is_ok());
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert_eq!(poll_once(pin!(swept)), Poll::Ready(Ok(())));
+    drop(ctl_tx);
+    assert!(poll_once(task.as_mut()).is_ready());
     assert!(wire.writes().is_empty());
+}
+
+/// A sweep whose send is under way when the event thread dies is refused, or
+/// the dispatch thread waits for it with the circuit held.
+#[test]
+fn a_sweep_asked_for_as_the_task_ends_is_refused() {
+    use alloc_count::stall::{Gate, wait_for};
+
+    /// What the queue holds before it grows.
+    const ROOM: usize = 32;
+    const LARGER: usize = (ROOM + 1) * size_of::<EventTaskControl>();
+
+    let user = Arc::new(EventUser::new());
+    let (ctl_tx, ctl_rx) = answered::channel();
+    let (sink, _outbox) = event_sink(Arc::new(Wire::default()));
+    let mut task = Box::pin(run_event_task(
+        user,
+        ctl_rx,
+        DestroyedCids::default(),
+        sink,
+        crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION),
+    ));
+    let (ack, mut swept) = tokio::sync::oneshot::channel();
+    assert!(ctl_tx.send(EventTaskControl::Sweep(ack)).is_ok());
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert_eq!(swept.try_recv(), Ok(()));
+    for _ in 0..ROOM {
+        let (ack, _) = tokio::sync::oneshot::channel();
+        assert!(ctl_tx.send(EventTaskControl::Sweep(ack)).is_ok());
+    }
+
+    let gate = Gate::leaked();
+    let (ack, mut swept) = tokio::sync::oneshot::channel();
+    let asks = ctl_tx.clone();
+    let dispatch = std::thread::spawn(move || {
+        gate.arm_this_thread(LARGER);
+        asks.send(EventTaskControl::Sweep(ack)).is_ok()
+    });
+    gate.wait_stalled("the sweep did not grow the queue");
+    let asks = ctl_tx.clone();
+    let release = std::thread::spawn(move || {
+        wait_for(|| asks.is_closed(), "the task never ended");
+        gate.release();
+    });
+    drop(task);
+    release.join().unwrap();
+    assert!(!dispatch.join().unwrap(), "the end refuses the sweep");
+    assert_eq!(
+        swept.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+        "the sweep was never answered"
+    );
 }
 
 /// The CAS-event thread allocates nothing per event once primed: `n`
@@ -690,14 +627,13 @@ fn a_failed_send_before_waiting_ends_the_task() {
 fn delivering_events_through_the_real_sink_allocates_nothing() {
     const N: u32 = 8;
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (ctl_tx, ctl_rx) = answered::channel();
     let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(CountWire::default());
     let sink = event_sink(wire.clone()).0;
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
-        write_end_queue().1,
         DestroyedCids::default(),
         sink,
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
@@ -717,15 +653,14 @@ fn delivering_events_through_the_real_sink_allocates_nothing() {
         pv.set(EpicsValue::Double(2.0))
             .expect("a value of the PV's type");
     }
-    let before = super::super::delivery_alloc_tests::allocs();
-    assert!(poll_once(task.as_mut()).is_pending());
-    let allocs = super::super::delivery_alloc_tests::allocs() - before;
+    let (delivered, counts) = alloc_count::thread::counted(|| poll_once(task.as_mut()));
+    assert!(delivered.is_pending());
     assert_eq!(
         wire.0.load(Ordering::Relaxed) - primed,
         primed,
         "every update was framed and sent"
     );
-    assert_eq!(allocs, 0, "{N} events delivered");
+    assert_eq!(counts.allocs, 0, "{N} events delivered");
     drop(ctl_tx);
     assert!(poll_once(task.as_mut()).is_ready());
 }

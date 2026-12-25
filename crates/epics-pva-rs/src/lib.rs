@@ -69,6 +69,10 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+// The `epics-macros-rs` derives name this crate `::epics_pva_rs` wherever they
+// expand, in the library itself too.
+extern crate self as epics_pva_rs;
+
 pub mod auth;
 pub mod channel_shape;
 pub mod cli;

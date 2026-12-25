@@ -3,6 +3,7 @@
 //! restarts it".
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use epics_libcom_rs::runtime::background::facility::{contain, run_isolated};
 use epics_libcom_rs::runtime::log::{errlog_add_listener, errlog_flush, install_panic_hook};
@@ -52,6 +53,13 @@ fn a_caught_callback_panic_is_not_announced_as_a_lost_thread() {
     std::process::exit(0);
 }
 
+/// The worker still has the lines when a process that waits for none of them
+/// has ended.
+fn put_the_worker_behind() {
+    // not-a-wait: the late worker is the case.
+    errlog_add_listener(|_| std::thread::sleep(Duration::from_millis(200)));
+}
+
 /// A destructor that panics while a contained panic unwinds aborts the
 /// process, and both panics reach the console first. The hook calls the
 /// second one contained as well: it cannot tell it from a panic after a bare
@@ -60,6 +68,7 @@ fn a_caught_callback_panic_is_not_announced_as_a_lost_thread() {
 fn a_destructor_panic_during_a_contained_unwind_is_announced() {
     if own_process::is_child() {
         install_panic_hook();
+        put_the_worker_behind();
         struct PanicsInDrop;
         impl Drop for PanicsInDrop {
             fn drop(&mut self) {
@@ -199,6 +208,7 @@ fn a_resumed_panic_that_a_boundary_stops_is_contained_there() {
 fn a_destructor_panic_during_a_resumed_unwind_is_announced() {
     if own_process::is_child() {
         install_panic_hook();
+        put_the_worker_behind();
         struct PanicsInDrop;
         impl Drop for PanicsInDrop {
             fn drop(&mut self) {

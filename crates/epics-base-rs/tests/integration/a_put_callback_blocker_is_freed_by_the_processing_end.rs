@@ -51,8 +51,8 @@ async fn a_second_put_callback_behind_a_held_completion_completes() {
         return;
     }
     let (db, chan) = open().await;
-    let first = chan.put(EpicsValue::Double(1.0), true).await;
     let t0 = Instant::now();
+    let first = chan.put(EpicsValue::Double(1.0), true).await;
     let second = chan
         .put(EpicsValue::Double(2.0), true)
         .await
@@ -63,7 +63,7 @@ async fn a_second_put_callback_behind_a_held_completion_completes() {
     drop(first);
     assert_eq!(done, Ok(()), "after {waited:?}");
     assert!(
-        (Duration::from_millis(600)..Duration::from_secs(5)).contains(&waited),
+        (Duration::from_millis(800)..Duration::from_secs(5)).contains(&waited),
         "completed after {waited:?}; the two processings take 0.8 s"
     );
     assert_eq!(db.get_pv("CO.A").unwrap(), EpicsValue::Double(2.0));
@@ -110,6 +110,7 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
         return;
     }
     let (db, chan) = open().await;
+    let t0 = Instant::now();
     drop(
         chan.put(EpicsValue::Double(1.0), true)
             .await
@@ -117,7 +118,6 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
     );
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
-        let t0 = Instant::now();
         let put = block_on_sync(c.put(EpicsValue::Double(2.0), true)).expect("plain thread blocks");
         let waited = t0.elapsed();
         let done = put.map(|d| d.map(|d| block_on_sync(d).expect("plain thread blocks")));
@@ -125,7 +125,7 @@ async fn a_dropped_completion_holds_the_blocker_until_its_processing_ends() {
     });
     let (waited, done) = join(plain).await;
     assert!(
-        waited >= Duration::from_millis(200),
+        waited >= Duration::from_millis(400),
         "issued before the first's processing ended: {waited:?}"
     );
     assert_eq!(done, Ok(Some(Ok(()))));
@@ -141,6 +141,7 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
         return;
     }
     let (db, chan) = open().await;
+    let t0 = Instant::now();
     let first = chan
         .put(EpicsValue::Double(1.0), true)
         .await
@@ -149,7 +150,6 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
     let first = Reactor::current().expect("reactor").spawn(first);
     let c = Arc::clone(&chan);
     let plain = std::thread::spawn(move || {
-        let t0 = Instant::now();
         let put = block_on_sync(c.put(EpicsValue::Double(2.0), true)).expect("plain thread blocks");
         let waited = t0.elapsed();
         let done = put.map(|d| d.map(|d| block_on_sync(d).expect("plain thread blocks")));
@@ -159,7 +159,7 @@ async fn a_plain_thread_put_callback_behind_a_driven_one_waits_and_lands() {
     first.await.unwrap().expect("first completion");
     let (waited, done, got) = join(plain).await;
     assert!(
-        waited >= Duration::from_millis(200),
+        waited >= Duration::from_millis(400),
         "issued before the first's processing ended: {waited:?}"
     );
     assert_eq!(done, Ok(Some(Ok(()))));

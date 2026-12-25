@@ -95,6 +95,8 @@ use clap::Parser;
 use serde::Deserialize;
 
 #[cfg(tokio_backend)]
+use epics_base_rs::runtime::exit::CALL_LIMIT;
+#[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::shutdown_signal::{self, ShutdownSignal};
@@ -1145,7 +1147,7 @@ async fn run_from_config(
         gw.upstream_count(),
         gw.downstream_count()
     );
-    if let Err(e) = tokio::signal::ctrl_c().await {
+    if let Err(e) = epics_base_rs::runtime::signal::ctrl_c().await {
         epics_base_rs::stderr_println!("pva-gateway-rs: signal wait failed: {e}");
     }
     gw.stop_all();
@@ -1235,11 +1237,6 @@ impl ResolvedConfig {
     }
 }
 
-/// How long the end of the process waits for a blocking call, such as a put
-/// log write, that has started.
-#[cfg(tokio_backend)]
-const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
-
 #[cfg(tokio_backend)]
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -1278,7 +1275,7 @@ fn main() -> ExitCode {
     if terminated {
         tracing::info!("pva-gateway-rs: SIGTERM received");
     }
-    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    runtime.shutdown_timeout(CALL_LIMIT);
     // SIGINT ends with 0, as p4p's gateway does.
     if terminated {
         shutdown_signal::exit_if_received();

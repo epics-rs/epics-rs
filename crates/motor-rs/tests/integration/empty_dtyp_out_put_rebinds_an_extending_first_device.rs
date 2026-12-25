@@ -68,7 +68,10 @@ async fn an_out_put_rebinds_the_row_0_device_of_an_empty_dtyp() {
             .await
             .unwrap();
         let rec = db.get_record(record).unwrap();
-        assert!(rec.read().device.is_some(), "{record} lost its device");
+        assert!(
+            rec.read().device.here().is_some(),
+            "{record} lost its device"
+        );
     }
     assert_eq!(made.load(Ordering::SeqCst), 4, "each put binds a device");
 }

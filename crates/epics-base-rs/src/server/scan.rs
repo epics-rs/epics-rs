@@ -177,6 +177,9 @@ pub struct ScanControl {
     /// Open from C `finishDevSup` on: when a dset's `init(after=1)` ran.
     /// Never closes, and opens before `gate` can.
     dev_sup: Arc<crate::runtime::interrupt_accept::InterruptGate>,
+    /// Open while the `recDynLink`s' commands are served: closed by a build
+    /// ([`BuildHold`]) and by `pause`.
+    dyn_links: Arc<crate::runtime::interrupt_accept::InterruptGate>,
     /// Set by C `scanInit`'s `buildScanLists`; never cleared.
     lists_built: std::sync::atomic::AtomicBool,
     /// The I/O Intr pumps' wakes, judged at each transition.
@@ -205,6 +208,7 @@ impl ScanControl {
             claimed: std::sync::atomic::AtomicBool::new(false),
             gate: crate::runtime::interrupt_accept::InterruptGate::new(),
             dev_sup: crate::runtime::interrupt_accept::InterruptGate::new(),
+            dyn_links: crate::runtime::interrupt_accept::InterruptGate::opened(),
             lists_built: std::sync::atomic::AtomicBool::new(false),
             io_intr: parking_lot::Mutex::default(),
             once: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
@@ -284,6 +288,13 @@ impl ScanControl {
         &self.gate
     }
 
+    /// The gate of the `recDynLink`s' commands. C holds them back while
+    /// `interruptAccept` is FALSE (`recDynLink.c:830`, `:930`), which a
+    /// database that is served without an `iocRun` would leave for good.
+    pub(crate) fn dyn_links_gate(&self) -> &Arc<crate::runtime::interrupt_accept::InterruptGate> {
+        &self.dyn_links
+    }
+
     /// The facility's current state — what every gate reads.
     pub fn ctl(&self) -> ScanCtl {
         if self.gate.is_open() {
@@ -342,6 +353,7 @@ impl ScanControl {
         self.finish_dev_sup();
         self.judge_io_intr(true);
         self.gate.set(true);
+        self.dyn_links.set(true);
     }
 
     /// C `scanPause` (`dbScan.c:225-237`). The periodic threads stay alive
@@ -352,6 +364,7 @@ impl ScanControl {
             .store(SCAN_CTL_PAUSE, std::sync::atomic::Ordering::Release);
         // C `scanPause` clears `interruptAccept` (`dbScan.c:241`).
         self.gate.set(false);
+        self.dyn_links.set(false);
         self.judge_io_intr(false);
     }
 
@@ -369,6 +382,42 @@ impl ScanControl {
         // C `scanStop` clears `interruptAccept` (`dbScan.c:165`).
         self.gate.set(false);
         self.judge_io_intr(false);
+    }
+}
+
+/// A build's hold on its database: the link sets hear
+/// [`LinkSet::ioc_building`](crate::server::database::LinkSet::ioc_building)
+/// and the `recDynLink`s' commands wait. Every way out of the build ends it.
+#[must_use]
+pub(crate) struct BuildHold {
+    db: Arc<PvDatabase>,
+    /// An `iocRun` follows, whose [`ScanControl::run`] serves the commands.
+    runs: bool,
+}
+
+impl BuildHold {
+    /// A build of `db` begins.
+    pub(crate) fn of(db: &Arc<PvDatabase>) -> Self {
+        db.scan_control().dyn_links.set(false);
+        db.ioc_building();
+        Self {
+            db: db.clone(),
+            runs: false,
+        }
+    }
+
+    /// The build is `iocBuilt`.
+    pub(crate) fn ioc_built(mut self) {
+        self.runs = true;
+    }
+}
+
+impl Drop for BuildHold {
+    fn drop(&mut self) {
+        self.db.ioc_built();
+        if !self.runs {
+            self.db.scan_control().dyn_links.set(true);
+        }
     }
 }
 
@@ -2009,7 +2058,7 @@ impl Drop for ScanOwner {
         if let Some(join) = self.join.take()
             && !ON_SCAN_THREAD.get()
         {
-            let _ = join.join();
+            let _ = crate::runtime::task::join_unless_current(join);
         }
     }
 }

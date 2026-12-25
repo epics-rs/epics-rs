@@ -1,0 +1,4 @@
+record(longout,"ownPutEchoBoth") {}
+record(longout,"ownPutEchoSource") { field(FLNK,"ownPutEchoTarget") }
+record(calc,"ownPutEchoTarget") { field(CALC,"VAL+1") }
+record(longout,"ownPutEchoOther") {}

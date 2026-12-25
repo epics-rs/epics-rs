@@ -1,0 +1,9 @@
+1..8
+ok  1 - variables that hide a flag, the program and a C variable
+ok  2 - variables named as Rust's prelude
+ok  3 - a variable that hides a variable
+ok  4 - the hidden names after the block
+ok  5 - parameters that hide a flag and the program
+ok  6 - a parameter that hides a C variable
+ok  7 - the flags
+ok  8 - a variable changed beside a flag named v

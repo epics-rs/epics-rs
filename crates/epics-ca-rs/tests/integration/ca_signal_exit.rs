@@ -1636,6 +1636,17 @@ mod with_a_save_under_way {
 
     /// `end` the child with its one set's first save under way.
     fn check(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        // absence-window: an IOC that does not wait for the save ends at once
+        check_held(test, end, ended_by, Duration::from_millis(500));
+    }
+
+    /// [`check`] with the save `held` up for so long: what the child printed.
+    fn check_held(
+        test: &str,
+        end: fn(&mut Ioc),
+        ended_by: fn(ExitStatus) -> bool,
+        held_for: Duration,
+    ) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let disk = DeadDisk::new(dir.path());
         let vars = [(DIR, dir.path().to_str().unwrap().to_owned())];
@@ -1644,14 +1655,14 @@ mod with_a_save_under_way {
         serves(&rx);
 
         end(&mut child);
-        // absence-window: an IOC that does not wait for the save ends at once
-        assert_eq!(ended(&mut child, Duration::from_millis(500)), None);
+        assert_eq!(ended(&mut child, held_for), None);
         disk.answers(held);
         let status = ended_within_the_budget(&mut child);
         assert!(ended_by(status), "{status:?}");
         let saved = std::fs::read_to_string(dir.path().join("x.sav")).unwrap();
         assert!(saved.lines().any(|line| line == "X 1"), "{saved:?}");
         assert!(saved.ends_with("<END>\n"), "{saved:?}");
+        rx.iter().collect()
     }
 
     pub(super) fn eof(child: &mut Ioc) {
@@ -1933,61 +1944,46 @@ mod with_a_save_under_way {
         );
     }
 
-    /// Unlike C's, the wait has a bound: a dead file server does not keep the
-    /// process for ever. `end` the child with one, and check it waited for it
-    /// once and said what it left.
-    fn check_left(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let disk = DeadDisk::new(dir.path());
-        let vars = [(DIR, dir.path().to_str().unwrap().to_owned())];
-        let (mut child, rx) = spawn_child_with(test, None, None, &vars);
-        let _held = disk.holds_the_save();
-
-        let ending = Instant::now();
-        end(&mut child);
-        let status = ended_within_the_budget(&mut child);
-        assert!(ended_by(status), "{status:?}");
-        let waited = ending.elapsed().as_secs();
-        assert!((10..20).contains(&waited), "waited {waited} s");
-        let rest: Vec<String> = rx.iter().collect();
-        let left: Vec<_> = rest
-            .iter()
-            .filter(|l| l.contains("not waiting for it"))
-            .collect();
-        let sav = dir.path().join("x.sav");
-        assert_eq!(
-            left,
-            [&format!(
-                "save_restore: the save of '{}' has not finished within 10 s, not waiting for it",
-                sav.display()
-            )],
-            "{rest:?}"
-        );
+    /// The limit for a stuck call does not cut a save: the exit says what it
+    /// waits for, and no more.
+    fn check_past_the_limit(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        let held_for = exit::CALL_LIMIT + Duration::from_secs(2);
+        let printed = check_held(test, end, ended_by, held_for);
+        let waits: Vec<_> = (printed.iter().filter(|l| l.contains("waiting for"))).collect();
+        assert!(!waits.is_empty(), "{printed:?}");
+        for wait in waits {
+            assert!(
+                wait.starts_with("exit: still waiting for save file '")
+                    && wait.contains("/x.sav' to close; ")
+                    && wait.ends_with("SIGINT or SIGTERM ends the process at once"),
+                "{printed:?}"
+            );
+        }
     }
 
     #[test]
-    fn that_never_ends_is_left_after_ten_seconds() {
+    fn of_more_than_ten_seconds_is_finished() {
         if own_process::is_child() {
             child(async { saving().await.run_with_shell(|_| {}).await.unwrap() });
         }
-        check_left(
-            "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_after_ten_seconds",
+        check_past_the_limit(
+            "ca_signal_exit::with_a_save_under_way::of_more_than_ten_seconds_is_finished",
             eof,
             |status| status.code() == Some(0),
         );
     }
 
-    /// The bound needs nothing of the runtime, whose one worker waits.
+    /// The wait needs nothing of the runtime, whose one worker waits.
     #[test]
-    fn that_never_ends_is_left_by_an_only_worker() {
+    fn of_more_than_ten_seconds_is_finished_beside_an_only_worker() {
         if own_process::is_child() {
             child_on(1, async {
                 let ioc = tokio::spawn(async { exit_from_the_task_of(saving().await).await });
                 ioc.await.unwrap();
             });
         }
-        check_left(
-            "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_by_an_only_worker",
+        check_past_the_limit(
+            "ca_signal_exit::with_a_save_under_way::of_more_than_ten_seconds_is_finished_beside_an_only_worker",
             a_line,
             by_exit,
         );
@@ -1995,15 +1991,15 @@ mod with_a_save_under_way {
 
     /// The drop and the exit callbacks wait for it together.
     #[test]
-    fn that_never_ends_is_left_by_a_dropped_run() {
+    fn of_more_than_ten_seconds_is_finished_for_a_dropped_run() {
         if own_process::is_child() {
             child(async {
                 dropped_on_a_line(saving().await).await;
                 exit::call_at_exits();
             });
         }
-        check_left(
-            "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_by_a_dropped_run",
+        check_past_the_limit(
+            "ca_signal_exit::with_a_save_under_way::of_more_than_ten_seconds_is_finished_for_a_dropped_run",
             a_line,
             by_main,
         );
@@ -2401,6 +2397,7 @@ mod while_the_exit_callbacks_run {
 
 /// A signal ends the process once the server's run has gone too, and is the
 /// caller's if that dropped the run for it.
+#[expect(clippy::disallowed_methods, reason = "a program's own listener")]
 mod once_the_run_has_gone {
     use super::with_a_write_open::{a_line_comes_in, child};
     use super::*;
@@ -2758,11 +2755,12 @@ mod once_the_run_has_gone {
 
 /// A run that its caller holds and does not poll: a signal ends the process all
 /// the same, unless the caller goes on with the run or drops it in time.
+#[expect(clippy::disallowed_methods, reason = "a program's own listener")]
 mod while_the_run_is_held {
     use super::once_the_run_has_gone::{
         BOTH, GONE, HOW, Lines, caught, gone, has_gone, how, once, saves_then_exits, server,
     };
-    use super::with_a_write_open::{a_line_comes_in, child};
+    use super::with_a_write_open::{a_line_comes_in, child, child_on};
     use super::*;
 
     use std::future::{pending, ready};
@@ -2776,6 +2774,7 @@ mod while_the_run_is_held {
 
     const HELD: &str = "ca-signal-exit: the run is held";
     const IN_ITS_DRAIN: &str = "in its drain";
+    const BESIDE_A_CALL: &str = "its only worker in a call";
 
     /// Poll `run` until `then`, and hold it from there on, during what `begin`
     /// begins.
@@ -2835,6 +2834,18 @@ mod while_the_run_is_held {
                 };
                 hold(waits, ready(()), pending).await
             }
+            BESIDE_A_CALL => {
+                let server = server().await;
+                tokio::spawn(async move { server.run().await });
+                caught().await;
+                tokio::spawn(async {
+                    println!("{HELD}");
+                    loop {
+                        std::thread::park();
+                    }
+                });
+                pending().await
+            }
             "an IOC's" => {
                 let ioc = IocApplication::new().port(0);
                 let ended = ioc.run(|config| async move {
@@ -2862,11 +2873,13 @@ mod while_the_run_is_held {
     #[test]
     fn a_signal_ends_the_process_once() {
         if own_process::is_child() {
-            child(async { holds(&how()).await });
+            let workers = if how() == BESIDE_A_CALL { 1 } else { 2 };
+            child_on(workers, async { holds(&how()).await });
         }
         std::thread::scope(|all| {
             for (how, drain, signals) in [
                 ("", None, &BOTH[..]),
+                (BESIDE_A_CALL, None, &BOTH),
                 ("", Some("1"), &BOTH),
                 ("told itself", None, &BOTH),
                 ("another after it", None, &BOTH),

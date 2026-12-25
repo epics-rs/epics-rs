@@ -7405,7 +7405,6 @@ mod tests {
                 if seen.windows(pv.len()).any(|w| w == pv.as_bytes()) {
                     let _ = stream.write_all(&search_reply(cid, server_addr)).await;
                     let _ = stream.flush().await;
-                    return;
                 }
             }
         });
@@ -7731,7 +7730,7 @@ mod tests {
             assert_eq!(ns.searched().await, cid);
             let ended = Instant::now();
             dial.circuit
-                .shutdown(std::net::Shutdown::Both)
+                .shutdown(std::net::Shutdown::Write)
                 .expect("shutdown");
             ns.closed().await;
             dial = if cid == 1 {

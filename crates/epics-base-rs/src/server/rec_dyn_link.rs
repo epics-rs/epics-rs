@@ -2,7 +2,8 @@
 //!
 //! As in C, every link of a database goes through two threads,
 //! `recDynInp` and `recDynOut` (`RecDynLinks`), each draining its own
-//! bounded queue in the order the calls were made: an input's search on the
+//! queue in the order the calls were made, but neither during a build, up to
+//! the `iocRun` if one follows, nor in a pause: an input's search on the
 //! first; an output's search and every get and put on the second. A name
 //! the database serves is `dbContext`'s channel, whose search connects at
 //! once, so the owner thread itself runs the connect, the metadata read, the
@@ -25,18 +26,23 @@
 //! and every add start a new one, and an event of an older lifetime is
 //! dropped, which is what `ca_set_puser(chid, NULL)` does for C.
 
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::interrupt_accept::{
+    EdgeDone, InterruptGate, Outstanding, OutstandingClaim,
+};
+use epics_base_rs::runtime::sync::{Event, EventWaiter, UnlistedPriorityInheritanceMutex};
 use epics_base_rs::runtime::task::{
     StackSizeClass, TaskHandle, ThreadPriority, spawn_dedicated_thread,
 };
 use epics_base_rs::server::database::{
-    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot,
-    InProcessChannel, InProcessOrderedSubscription, IssuedGet, Ordered, OrderedSubscription,
-    PutCompletion,
+    AsyncDbHandle, CaClientContext, ClientChannel, ClientSubscription, Connection,
+    InProcessChannel, InProcessOrderedSubscription, Ordered, OrderedSubscription, PutCompletion,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -46,10 +52,12 @@ use epics_base_rs::types::{DbFieldType, EpicsValue};
 /// iocsh `recDynLinkDebug`. Stored for an `st.cmd` that sets it; nothing
 /// here prints by level.
 pub static REC_DYN_LINK_DEBUG: AtomicI32 = AtomicI32::new(0);
-/// iocsh `recDynLinkQsize`, the depth of each of a database's two queues,
-/// read when its first link is added (`recDynLinkStartTasks`). C's
-/// unexported `recDynINPCallPend*` poll knobs have no counterpart: no
-/// thread here polls.
+/// iocsh `recDynLinkQsize`, the gets and puts each of a database's two
+/// queues holds, read when its first link is added (`recDynLinkStartTasks`).
+/// C counts the searches and clears too, and a link whose search finds the
+/// queue full stays dead; those are never refused here. C's unexported
+/// `recDynINPCallPend*` poll knobs have no counterpart: no thread here
+/// polls.
 pub static REC_DYN_LINK_QSIZE: AtomicI32 = AtomicI32::new(256);
 
 /// The iocsh variables `sscanSupport.dbd` declares for `recDynLink.c`.
@@ -210,69 +218,202 @@ enum Entry {
     Clear(Arc<LinkChan>),
 }
 
+/// One of `recDynLink.c`'s two message queues, with its task's loop over it
+/// (`:840`, `:940`).
+///
+/// Bounded in a pause, which may last: gets and puts by `depth`, the rest
+/// because a link's clear takes back a search that still waits, so a link
+/// has at most one of each here.
+struct CmdQueue {
+    state: UnlistedPriorityInheritanceMutex<Queued>,
+    wake: Event,
+    /// The database's [`ScanControl::dyn_links_gate`].
+    ///
+    /// [`ScanControl::dyn_links_gate`]: crate::server::scan::ScanControl::dyn_links_gate
+    gate: Arc<InterruptGate>,
+    depth: usize,
+}
+
+struct Queued {
+    entries: VecDeque<Entry>,
+    /// The gets and puts among `entries`.
+    requests: usize,
+    /// Nothing more is queued: the database is gone (C's `shutting_down`),
+    /// or the thread is.
+    closed: bool,
+}
+
+impl Entry {
+    fn is_request(&self) -> bool {
+        matches!(self, Entry::Cmd(_, Cmd::Request(_)))
+    }
+}
+
+impl CmdQueue {
+    fn new(gate: Arc<InterruptGate>, depth: usize) -> Arc<Self> {
+        let queue = Arc::new(Self {
+            state: UnlistedPriorityInheritanceMutex::new(Queued {
+                entries: VecDeque::new(),
+                requests: 0,
+                closed: false,
+            }),
+            wake: Event::new(),
+            gate: gate.clone(),
+            depth,
+        });
+        let waiting = Arc::downgrade(&queue);
+        gate.on_open(move || {
+            if let Some(queue) = waiting.upgrade() {
+                queue.opened();
+            }
+            EdgeDone::Inline
+        });
+        queue
+    }
+
+    /// The gate has opened. The drain reads it under the state lock, so
+    /// taking the lock once orders the opening with a drain about to sleep.
+    fn opened(&self) {
+        drop(self.state.lock());
+        self.wake.signal();
+    }
+
+    /// `false` when the queue is closed or, for a get or a put, full.
+    fn push(&self, entry: Entry) -> bool {
+        let request = entry.is_request();
+        {
+            let mut state = self.state.lock();
+            if state.closed || (request && state.requests >= self.depth) {
+                return false;
+            }
+            state.requests += usize::from(request);
+            state.entries.push_back(entry);
+        }
+        self.wake.signal();
+        true
+    }
+
+    /// `cmdClear` of `link`.
+    fn clear(&self, link: Arc<LinkChan>) -> bool {
+        if link.route.get().is_none() {
+            let mut state = self.state.lock();
+            let search = state.entries.iter().rposition(
+                |entry| matches!(entry, Entry::Cmd(l, Cmd::Search) if Arc::ptr_eq(l, &link)),
+            );
+            if let Some(at) = search {
+                let taken = state.entries.remove(at);
+                drop(state);
+                drop(taken);
+                return true;
+            }
+        }
+        self.push(Entry::Clear(link))
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.wake.signal();
+    }
+
+    /// The next entry once the gate lets one through; `None` when the queue
+    /// is closed and no entry may run any more.
+    fn next(&self, parked: &EventWaiter<'_>) -> Option<Entry> {
+        let mut entry = None;
+        parked.wait_until(|| {
+            let mut state = self.state.lock();
+            if self.gate.is_open() {
+                entry = state.entries.pop_front();
+            }
+            if let Some(entry) = &entry {
+                state.requests -= usize::from(entry.is_request());
+            }
+            entry.is_some() || state.closed
+        });
+        entry
+    }
+
+    /// The task's loop.
+    fn drain(&self, dispatcher: &Dispatcher) {
+        let _ended = Ended(self);
+        let parked = self.wake.waiter();
+        while let Some(entry) = self.next(&parked) {
+            match entry {
+                Entry::Cmd(link, cmd) => dispatcher.dispatch(&link, cmd),
+                Entry::Clear(link) => drop(link),
+            }
+        }
+    }
+}
+
+/// Closes the queue when its thread ends, however it ends, and drops what
+/// no thread will run.
+struct Ended<'a>(&'a CmdQueue);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        let rest = {
+            let mut state = self.0.state.lock();
+            state.closed = true;
+            state.requests = 0;
+            std::mem::take(&mut state.entries)
+        };
+        for entry in rest {
+            if let Entry::Cmd(link, Cmd::Search) = entry {
+                link.started();
+            }
+        }
+    }
+}
+
 /// C's `recDynInp` and `recDynOut` for one database: the queue each link's
-/// commands go to, and the threads that drain them, started at the first
-/// link's record init, as C's drain waits for `interruptAccept`.
+/// commands go to, and the threads that drain them (`recDynLinkStartTasks`).
 pub(crate) struct RecDynLinks {
-    inp: SyncSender<Entry>,
-    out: SyncSender<Entry>,
-    /// The queues' far ends, until [`Self::open`] hands them to the threads.
-    idle: Mutex<Option<[Receiver<Entry>; 2]>>,
-    dispatcher: Arc<Dispatcher>,
+    inp: Arc<CmdQueue>,
+    out: Arc<CmdQueue>,
+    gate: Arc<InterruptGate>,
+    starting: Arc<Outstanding>,
 }
 
 impl RecDynLinks {
-    pub(crate) fn new(ctx: CaClientContext) -> Self {
+    /// `gate` is as [`CmdQueue::gate`].
+    pub(crate) fn new(db: AsyncDbHandle, gate: &Arc<InterruptGate>) -> Self {
         let depth = REC_DYN_LINK_QSIZE.load(Ordering::Relaxed).max(0) as usize;
-        let (inp, inp_rx) = sync_channel(depth);
-        let (out, out_rx) = sync_channel(depth);
-        Self {
-            inp,
-            out,
-            idle: Mutex::new(Some([inp_rx, out_rx])),
-            dispatcher: Arc::new(Dispatcher {
-                ctx,
-                network: OnceLock::new(),
-            }),
-        }
-    }
-
-    /// Open the queues when `host`'s record init runs, unless they are open.
-    fn open_at(self: &Arc<Self>, host: &LinkHost<'_>) {
-        if self.idle.lock().unwrap().is_none() {
-            return;
-        }
-        let links = self.clone();
-        host.handle
-            .schedule_record_init(host.record, async move { links.open() });
-    }
-
-    fn open(&self) {
-        let Some(queues) = self.idle.lock().unwrap().take() else {
-            return;
-        };
-        for (name, rx) in ["recDynInp", "recDynOut"].into_iter().zip(queues) {
-            let dispatcher = self.dispatcher.clone();
+        let dispatcher = Arc::new(Dispatcher {
+            ctx: db.ca_client(),
+            db,
+            network: OnceLock::new(),
+        });
+        let start = |name: &str| {
+            let queue = CmdQueue::new(gate.clone(), depth);
+            let (drained, dispatcher) = (queue.clone(), dispatcher.clone());
             let spawned = spawn_dedicated_thread(
                 name.into(),
                 ThreadPriority::Custom(ThreadPriority::CaServerHigh.value() + 3),
                 StackSizeClass::Big,
-                move || {
-                    while let Ok(entry) = rx.recv() {
-                        match entry {
-                            Entry::Cmd(link, cmd) => dispatcher.dispatch(&link, cmd),
-                            Entry::Clear(link) => drop(link),
-                        }
-                    }
-                },
+                move || drained.drain(&dispatcher),
             );
             if spawned.is_err() {
+                queue.close();
                 tracing::error!("recDynLinkStartTasks: taskSpawn Failure");
             }
+            queue
+        };
+        Self {
+            inp: start("recDynInp"),
+            out: start("recDynOut"),
+            gate: gate.clone(),
+            starting: Arc::default(),
         }
     }
 
-    fn queue(&self, io: Io) -> &SyncSender<Entry> {
+    /// The links added while the gate was closed that its opener still waits
+    /// for: each until its record has applied the connection and, for an
+    /// input, the first value. Not one to another IOC's record.
+    pub(crate) fn starting(&self) -> &Arc<Outstanding> {
+        &self.starting
+    }
+
+    fn queue(&self, io: Io) -> &CmdQueue {
         match io {
             Io::Input => &self.inp,
             Io::Output => &self.out,
@@ -280,11 +421,19 @@ impl RecDynLinks {
     }
 }
 
+impl Drop for RecDynLinks {
+    fn drop(&mut self) {
+        self.inp.close();
+        self.out.close();
+    }
+}
+
 /// The owners' one client context — `recDynInp`'s `ca_context_create`,
 /// which `recDynOut` attaches to — and its network half.
 struct Dispatcher {
+    db: AsyncDbHandle,
     ctx: CaClientContext,
-    network: OnceLock<tokio::sync::mpsc::UnboundedSender<(Arc<LinkChan>, Cmd)>>,
+    network: OnceLock<answered::UnboundedSender<(Arc<LinkChan>, Cmd)>>,
 }
 
 /// One lifetime of a link, as the owners see it.
@@ -296,6 +445,48 @@ struct LinkChan {
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
     /// Set by the search, before the record can learn of a connect.
     route: OnceLock<Route>,
+    /// Its place among [`RecDynLinks::starting`].
+    starting: Mutex<Option<OutstandingClaim>>,
+    /// When, if the gate was closed.
+    added: Option<Instant>,
+    /// When its search was made, not when that began to wait for a client.
+    searched: OnceLock<Instant>,
+}
+
+/// Up to so long after `iocRun` C's `recDynOut` searches for the outputs
+/// added before it (`recDynLink.c:929`).
+pub(crate) const OUTPUT_SEARCH: Duration = Duration::from_secs(1);
+
+/// Up to so long after `iocRun` a swait's put for its inputs' first values
+/// is withheld. C's own is lost for 0.3 to 0.5 s, [`OUTPUT_SEARCH`] less what
+/// `iocInit` took, and an ODLY that outlasts it puts there.
+pub(crate) const OUTPUT_START: Duration = Duration::from_millis(500);
+
+impl LinkChan {
+    fn is_starting(&self) -> bool {
+        self.starting.lock().unwrap().is_some()
+    }
+
+    /// Whether it was not already.
+    fn started(&self) -> bool {
+        let claim = self.starting.lock().unwrap().take();
+        claim.is_some()
+    }
+}
+
+/// Ends `link`'s start with its search, however that ends, unless the record
+/// has been handed the event that ends it.
+struct Searched<'a> {
+    link: &'a LinkChan,
+    handed: Arc<AtomicBool>,
+}
+
+impl Drop for Searched<'_> {
+    fn drop(&mut self) {
+        if !self.handed.load(Ordering::Relaxed) {
+            self.link.started();
+        }
+    }
 }
 
 enum Route {
@@ -355,6 +546,11 @@ struct Pvt<K> {
     state: State,
     /// `ca_state(chid) == cs_conn`.
     connected: bool,
+    /// An input added while the gate was closed that has had no value.
+    first_due: bool,
+    /// `buffer` holds that input's first value, and whether it is one of a
+    /// record of this IOC.
+    first: Option<bool>,
     nelem: u32,
     access: (bool, bool),
     buffer: Vec<f64>,
@@ -414,8 +610,7 @@ impl<K: Copy> RecDynLink<K> {
     /// `recDynLinkAddInput` / `recDynLinkAddOutput`. A blank name is refused
     /// with -1, as C refuses it, and so is any name once the database is
     /// gone; a link already added is cleared first. The search is queued
-    /// now and made once the record's init has run (C's tasks wait for
-    /// `interruptAccept`); a full queue loses it, as C's does.
+    /// now and made when no build or pause of the database holds it back.
     pub fn add(
         &mut self,
         host: LinkHost<'_>,
@@ -434,6 +629,8 @@ impl<K: Copy> RecDynLink<K> {
         }
         self.generation += 1;
         let generation = self.generation;
+        let starting = (!links.gate.is_open()).then(|| links.starting.claim());
+        let first_due = starting.is_some() && spec.io == Io::Input;
         let chan = Arc::new(LinkChan {
             pvname: pvname.to_owned(),
             io: spec.io,
@@ -441,22 +638,27 @@ impl<K: Copy> RecDynLink<K> {
             scalar: spec.scalar,
             deliver: Arc::new(move |event| deliver(generation, event)),
             route: OnceLock::new(),
+            added: starting.is_some().then(Instant::now),
+            searched: OnceLock::new(),
+            starting: Mutex::new(starting),
         });
         let search = Entry::Cmd(chan.clone(), Cmd::Search);
-        if links.queue(spec.io).try_send(search).is_err() {
+        if !links.queue(spec.io).push(search) {
             let add = match spec.io {
                 Io::Input => "recDynLinkAddInput",
                 Io::Output => "recDynLinkAddOutput",
             };
             tracing::error!("{add}: epicsMessageQueueTrySend error");
+            chan.started();
         }
-        links.open_at(&host);
         self.pvt = Some(Pvt {
             io: spec.io,
             ca_type: spec.ca_type,
             scalar: spec.scalar,
             state: State::Starting,
             connected: false,
+            first_due,
+            first: None,
             nelem: 0,
             access: (false, false),
             buffer: Vec::new(),
@@ -492,9 +694,36 @@ impl<K: Copy> RecDynLink<K> {
         let Some(p) = self.pvt.take() else {
             return;
         };
-        if p.links.queue(p.io).try_send(Entry::Clear(p.chan)).is_err() {
+        if !p.links.queue(p.io).clear(p.chan) {
             tracing::error!("recDynLinkClear: epicsMessageQueueTrySend error");
         }
+    }
+
+    /// When the start of the IOC was that brought the monitored value, `None`
+    /// for a change of the input: its first value, from the `iocRun` that also
+    /// let `out`'s search through. A record of this IOC has its value at the
+    /// start, however late in [`OUTPUT_SEARCH`] it arrives.
+    pub(crate) fn start_of_value(&self, out: &Self) -> Option<Instant> {
+        let (p, out) = (self.pvt.as_ref()?, out.pvt.as_ref()?);
+        let (local, added) = (p.first?, p.chan.added?);
+        out.chan.added?;
+        match out.chan.searched.get() {
+            Some(searched) if *searched < added => None,
+            Some(searched) if !local || searched.elapsed() >= OUTPUT_SEARCH => Some(*searched),
+            _ => Some(Instant::now()),
+        }
+    }
+
+    /// When the search went out, for a link added before the `iocRun` that
+    /// let it through.
+    pub(crate) fn searched_at_start(&self) -> Option<Instant> {
+        let chan = &self.pvt.as_ref()?.chan;
+        chan.added.and(chan.searched.get().copied())
+    }
+
+    /// An input added before the `iocRun` whose first value is still to come.
+    pub(crate) fn first_due(&self) -> bool {
+        self.pvt.as_ref().is_some_and(|p| p.first_due)
     }
 
     pub fn is_added(&self) -> bool {
@@ -659,6 +888,9 @@ impl<K: Copy> RecDynLink<K> {
                 // again, and its first value may already be in.
                 p.buffer.resize(p.n_request, 0.0);
                 p.state = State::Connected;
+                if p.io == Io::Output {
+                    p.chan.started();
+                }
                 p.search_callback
             }
             LinkEvent::Down => {
@@ -668,6 +900,7 @@ impl<K: Copy> RecDynLink<K> {
             }
             LinkEvent::Monitor(values) => {
                 p.store(values);
+                p.first = std::mem::take(&mut p.first_due).then(|| p.chan.started());
                 p.monitor_callback
             }
             LinkEvent::Read(values) => {
@@ -704,7 +937,7 @@ impl<K> Pvt<K> {
     /// `false` when the queue is full, reported as `caller` reports it.
     fn request(&self, request: Request, caller: &str) -> bool {
         let entry = Entry::Cmd(self.chan.clone(), Cmd::Request(request));
-        let queued = self.links.out.try_send(entry).is_ok();
+        let queued = self.links.out.push(entry);
         if !queued {
             tracing::error!("{caller}: epicsMessageQueueTrySend error");
         }
@@ -805,11 +1038,16 @@ impl Dispatcher {
     /// `ca_add_array_event` all run here, in that order, and the first
     /// monitor event is queued behind whatever the context already holds.
     fn search(&self, link: &Arc<LinkChan>) {
+        let searched = Searched {
+            link,
+            handed: Arc::default(),
+        };
         let Some(chan) = self.ctx.create_in_process(&link.pvname) else {
             let _ = link.route.set(Route::Network(OnceLock::new()));
             self.forward(link, Cmd::Search);
             return;
         };
+        let _ = link.searched.set(Instant::now());
         let route = link.route.get_or_init(|| {
             Route::Local(Local {
                 chan,
@@ -836,15 +1074,31 @@ impl Dispatcher {
             }
         };
         (link.deliver)(LinkEvent::Ctrl(meta));
+        if link.io == Io::Output {
+            searched.handed.store(true, Ordering::Relaxed);
+        }
         let sub = (link.io == Io::Input).then(|| {
             let count = if link.scalar { 1 } else { nelem };
             let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-            let callback = ordered_events(link.ca_type, link.deliver.clone());
+            let events = ordered_events(link.ca_type, link.deliver.clone());
+            let handed = searched.handed.clone();
+            let callback = move |event| {
+                let value = matches!(event, Ordered::Event(Ok(_)));
+                events(event);
+                if value {
+                    handed.store(true, Ordering::Relaxed);
+                }
+            };
             chan.subscribe_ordered(link.ca_type.time_dbr(), count, mask, callback)
                 .inspect_err(|e| tracing::error!("ca_add_array_event: {e}"))
                 .ok()
         });
         settle.to(sub.flatten());
+        // A filter can keep the first value back, so only what the context
+        // holds now is waited for.
+        if link.io == Io::Input && link.is_starting() {
+            let _ = self.ctx.events().deliver();
+        }
     }
 
     /// A get or put on a channel served here, made on this thread as
@@ -904,8 +1158,8 @@ impl Dispatcher {
     /// Hand `cmd` to the network dispatcher, started by the first.
     fn forward(&self, link: &Arc<LinkChan>, cmd: Cmd) {
         let network = self.network.get_or_init(|| {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            drop(self.ctx.spawn(network(self.ctx.clone(), rx)));
+            let (tx, rx) = answered::channel();
+            drop(self.ctx.spawn(network(self.db.clone(), rx)));
             tx
         });
         let _ = network.send((link.clone(), cmd));
@@ -914,64 +1168,101 @@ impl Dispatcher {
 
 /// The owners' commands on network channels, issued one at a time in the
 /// order the owners made them, whatever the channel, as libca queues each
-/// on its circuit when it is called.
-async fn network(
-    ctx: CaClientContext,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<(Arc<LinkChan>, Cmd)>,
-) {
-    while let Some((link, cmd)) = rx.recv().await {
-        let Some(Route::Network(served)) = link.route.get() else {
-            continue;
+/// on its circuit when it is called. A search waits for the program's CA
+/// client, and no request with it: a link makes none before it connects.
+async fn network(db: AsyncDbHandle, mut rx: answered::Receiver<(Arc<LinkChan>, Cmd)>) {
+    let Some(mut client) = db.ca_client_changes() else {
+        return;
+    };
+    let ctx = db.ca_client();
+    let mut searches = Searches::default();
+    loop {
+        while !searches.0.is_empty() && !db.lacks_ca_client() {
+            let link = searches.0.pop_front().and_then(|link| link.upgrade());
+            if let Some(link) = link {
+                Served::search(&ctx, &link).await;
+            }
+        }
+        let next = tokio::select! {
+            biased;
+            Ok(()) = client.changed(), if !searches.0.is_empty() => continue,
+            next = rx.recv() => next,
+        };
+        let Some((link, cmd)) = next else {
+            return;
         };
         match cmd {
-            Cmd::Search => {
-                // A search nobody answers: the link never connects, so the
-                // record makes no request on it.
-                let Some(channel) = ctx.create_network(&link.pvname).await else {
+            Cmd::Search => searches.push(&link),
+            Cmd::Request(request) => {
+                let Some(Route::Network(served)) = link.route.get() else {
                     continue;
                 };
-                let monitor = MonitorSlot::default();
-                let (settle, settled) = tokio::sync::watch::channel(false);
-                let (connects, connected) = tokio::sync::mpsc::unbounded_channel();
-                let handler = connect_callback(link.deliver.clone(), connects);
-                let handler = match channel.subscribe_connection(Box::new(handler)) {
-                    Ok(handler) => handler,
-                    Err(e) => {
-                        tracing::error!("recDynLink: ca_create_channel {}: {e}", link.pvname);
-                        continue;
-                    }
-                };
-                let connecting = Connects {
-                    channel: channel.clone(),
-                    io: link.io,
-                    ca_type: link.ca_type,
-                    scalar: link.scalar,
-                    deliver: link.deliver.clone(),
-                    monitor: monitor.clone(),
-                    settle,
-                }
-                .run(connected);
-                let _ = served.set(Served {
-                    _connection: (Mutex::new(handler), AbortOnDrop(ctx.spawn(connecting))),
-                    channel,
-                    monitor,
-                    settled,
-                });
-            }
-            Cmd::Request(request) => {
                 if let Some(served) = served.get() {
-                    served.request(&ctx, &link, request).await;
+                    served.request(&link, request).await;
                 }
             }
         }
     }
 }
 
+/// The links whose search waits, in the order they were added. One cleared
+/// since is gone, and its search with it.
+#[derive(Default)]
+struct Searches(VecDeque<Weak<LinkChan>>);
+
+impl Searches {
+    fn push(&mut self, link: &Arc<LinkChan>) {
+        if self.0.len() == self.0.capacity() {
+            self.0.retain(|link| link.strong_count() > 0);
+        }
+        self.0.push_back(Arc::downgrade(link));
+    }
+}
+
 impl Served {
+    /// `ca_create_channel` on the program's CA client. A search that client
+    /// does not make leaves the link unconnected.
+    async fn search(ctx: &CaClientContext, link: &LinkChan) {
+        let Some(Route::Network(served)) = link.route.get() else {
+            return;
+        };
+        let _ = link.searched.set(Instant::now());
+        let Some(channel) = ctx.create_network(&link.pvname).await else {
+            return;
+        };
+        let monitor = MonitorSlot::default();
+        let (settle, settled) = tokio::sync::watch::channel(false);
+        let (connects, connected) = answered::channel();
+        let handler = connect_callback(link.deliver.clone(), connects);
+        let handler = match channel.subscribe_connection(Box::new(handler)) {
+            Ok(handler) => handler,
+            Err(e) => {
+                tracing::error!("recDynLink: ca_create_channel {}: {e}", link.pvname);
+                return;
+            }
+        };
+        let connecting = Connects {
+            channel: channel.clone(),
+            io: link.io,
+            ca_type: link.ca_type,
+            scalar: link.scalar,
+            deliver: link.deliver.clone(),
+            monitor: monitor.clone(),
+            settle,
+        }
+        .run(connected);
+        let _ = served.set(Served {
+            _connection: (Mutex::new(handler), AbortOnDrop(ctx.spawn(connecting))),
+            channel,
+            monitor,
+            settled,
+        });
+    }
+
     /// Issue one request; it is on its way when this returns. Past the
     /// channel's send backlog it waits there, and the requests behind it
     /// with it, as behind C's calling thread.
-    async fn request(&self, ctx: &CaClientContext, link: &LinkChan, request: Request) {
+    async fn request(&self, link: &LinkChan, request: Request) {
         let (deliver, ca_type) = (&link.deliver, link.ca_type);
         match request {
             Request::Put(value) => {
@@ -983,17 +1274,14 @@ impl Served {
                     tracing::error!("recDynLinkTask pv={} CA Error {e}", link.pvname);
                 }
             }
-            Request::PutCallback(value) => match self.channel.put(value, true).await {
-                Ok(Some(done)) => {
-                    let deliver = deliver.clone();
-                    drop(ctx.spawn(async move { deliver(LinkEvent::PutDone(done.await)) }));
-                }
-                Ok(None) => deliver(LinkEvent::PutDone(Ok(()))),
-                Err(e) => {
+            Request::PutCallback(value) => {
+                let answer = deliver.clone();
+                let done = Box::new(move |put| answer(LinkEvent::PutDone(put)));
+                if let Err(e) = self.channel.put_callback(value, done).await {
                     tracing::error!("recDynLinkTask pv={} CA Error {e}", link.pvname);
                     deliver(LinkEvent::PutDone(Err(e)));
                 }
-            },
+            }
             Request::GetCallback { count } => {
                 // Read among the monitor's events once the connect that let
                 // the record ask has added it; a sender gone is a link
@@ -1011,21 +1299,11 @@ impl Served {
                 if let Some(read) = read {
                     return read.await;
                 }
-                // Sent in the dispatcher's order; the answer is awaited off
-                // the dispatcher, so it holds up nothing.
-                match self
-                    .channel
-                    .issue_get(ca_type.time_dbr(), count, &mut GetSlot::default())
-                    .await
-                {
-                    IssuedGet::Ready(got) => deliver_get(&**deliver, ca_type, got.take()),
-                    IssuedGet::Pending(reply) => {
-                        let deliver = deliver.clone();
-                        drop(ctx.spawn(async move {
-                            let got = reply.await;
-                            deliver_get(&*deliver, ca_type, got)
-                        }));
-                    }
+                let answer = deliver.clone();
+                let done = Box::new(move |got| deliver_get(&*answer, ca_type, got));
+                let sent = self.channel.get_callback(ca_type.time_dbr(), count, done);
+                if let Err(e) = sent.await {
+                    deliver_get(&**deliver, ca_type, Err(e))
                 }
             }
         }
@@ -1038,7 +1316,7 @@ type MonitorSlot = Arc<std::sync::Mutex<Option<OrderedSubscription>>>;
 /// among them: each connect's element count goes to [`Connects::run`].
 fn connect_callback(
     deliver: Arc<dyn Fn(LinkEvent) + Send + Sync>,
-    connects: tokio::sync::mpsc::UnboundedSender<u32>,
+    connects: answered::UnboundedSender<u32>,
 ) -> impl Fn(Connection) + Send + Sync + 'static {
     move |state| match state {
         Connection::Disconnected => deliver(LinkEvent::Down),
@@ -1068,7 +1346,7 @@ impl Connects {
     /// `getCallback` → `ca_add_array_event` for each connect, in turn. The
     /// monitor is added once per link: C adds another on every reconnect,
     /// each delivering the same value.
-    async fn run(self, mut connected: tokio::sync::mpsc::UnboundedReceiver<u32>) {
+    async fn run(self, mut connected: answered::Receiver<u32>) {
         let Self {
             channel,
             io,
@@ -1111,11 +1389,14 @@ impl Connects {
 mod tests {
     use super::*;
     use crate::error::{CaError, CaResult};
+    use crate::runtime::sync::Notify;
     use crate::server::database::{
-        CaClientService, ClientSubscription, Connect, InProcessEvents, LinkRef, LinkSet, PvDatabase,
+        AnswerCallback, CaClientService, ClientSubscription, Connect, GetSlot, InProcessEvents,
+        IssuedGet, LinkRef, LinkSet, PvDatabase,
     };
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{FieldDesc, Record};
+    use crate::server::scan::BuildHold;
     use crate::types::RecordName;
     use std::collections::HashMap;
     use tokio::sync::watch;
@@ -1358,11 +1639,13 @@ mod tests {
     type Handler = Box<dyn Fn(Connection) + Send + Sync>;
     type OnOrdered = Box<dyn Fn(Ordered) + Send + Sync>;
 
-    /// A channel whose connection handler and monitor callback the test
-    /// calls, as the context's network thread calls them.
+    /// A channel whose connection handler, monitor callback and get's answer
+    /// the test calls, as the context's network thread calls them.
     struct Scripted {
         handler: watch::Sender<Option<Arc<Handler>>>,
         monitor: watch::Sender<Option<Arc<OnOrdered>>>,
+        get: Mutex<Option<AnswerCallback<Snapshot>>>,
+        asked: Notify,
         /// Whether a get is answered; one asked while not waits.
         answering: watch::Sender<bool>,
     }
@@ -1394,6 +1677,17 @@ mod tests {
                 .await;
             let at = std::time::SystemTime::UNIX_EPOCH;
             slot.ready(Ok(Snapshot::new(EpicsValue::Double(0.0), 0, 0, at)))
+        }
+
+        async fn get_callback(
+            &self,
+            _: u16,
+            _: u32,
+            done: AnswerCallback<Snapshot>,
+        ) -> Result<(), String> {
+            *self.get.lock().unwrap() = Some(done);
+            self.asked.notify_one();
+            Ok(())
         }
 
         async fn subscribe(
@@ -1463,6 +1757,8 @@ mod tests {
         let chan = Arc::new(Scripted {
             handler: watch::channel(None).0,
             monitor: watch::channel(None).0,
+            get: Mutex::default(),
+            asked: Notify::new(),
             answering: watch::channel(true).0,
         });
         let network = ScriptedNet(chan.clone());
@@ -1535,6 +1831,24 @@ mod tests {
         assert_eq!(called.borrow()[before..], [Cb::Search, Cb::Monitor]);
     }
 
+    /// A get the monitor does not read among its events is answered where
+    /// the channel calls its answer: the event before it is not left over it.
+    #[epics_macros_rs::epics_test]
+    async fn a_gets_answer_reaches_the_record_behind_the_events_before_it() {
+        let (db, chan, _handler, monitor, called) = scripted_link().await;
+        let before = called.borrow().len();
+        assert_eq!(with_t(&db, |t| t.links[0].get_callback(&mut 1, Cb::Get)), 0);
+        within(chan.asked.notified(), "no get asked").await;
+        let answer = chan.get.lock().unwrap().take().unwrap();
+
+        monitor(value(2.0));
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        answer(Ok(Snapshot::new(EpicsValue::Double(3.0), 0, 0, at)));
+        assert_eq!(called.borrow()[before..], [Cb::Monitor, Cb::Get]);
+        let holds = with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec));
+        assert_eq!(holds, Some(vec![3.0]));
+    }
+
     /// The value a reconnected link holds is the remote's, not zero: the
     /// monitor's first value after a reconnect lands before the connect's
     /// control get, which sizes the buffer and leaves it.
@@ -1559,5 +1873,231 @@ mod tests {
             with_t(&db, |t| t.links[0].get(1).map(<[f64]>::to_vec)),
             Some(vec![12.3])
         );
+    }
+
+    /// A database in its iocBuild, with record `T`.
+    async fn building() -> Arc<PvDatabase> {
+        let (db, _) = IocBuilder::new()
+            .register_record_type("in_out", || Box::new(InOut::default()))
+            .db_string(r#"record(in_out, "T") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        BuildHold::of(&db).ioc_built();
+        db
+    }
+
+    fn add_input(db: &PvDatabase, li: usize, pv: &str) {
+        with_t(db, |t| {
+            let handle = t.handle.clone().unwrap();
+            let spec = LinkSpec {
+                io: Io::Input,
+                ca_type: CaType::Double,
+                scalar: true,
+                search_callback: Some(Cb::Search),
+                monitor_callback: None,
+            };
+            let host = LinkHost {
+                handle: &handle,
+                record: b"T",
+            };
+            assert_eq!(t.links[li].add(host, pv, spec, Arc::new(|_, _| {})), 0);
+        });
+    }
+
+    fn queues(db: &PvDatabase) -> [Arc<CmdQueue>; 2] {
+        let links = with_t(db, |t| t.handle.clone().unwrap())
+            .rec_dyn_links()
+            .unwrap();
+        [links.inp.clone(), links.out.clone()]
+    }
+
+    fn waiting(queue: &CmdQueue) -> usize {
+        queue.state.lock().entries.len()
+    }
+
+    /// A name put again and again while no command is served leaves the last
+    /// search waiting, not one of each put.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_that_still_waits_is_taken_back() {
+        let db = building().await;
+        for n in 0..1000 {
+            add_input(&db, 0, &format!("GONE:{n}"));
+        }
+        let [inp, _] = queues(&db);
+        assert_eq!(waiting(&inp), 1);
+        with_t(&db, |t| t.links[0].clear());
+        assert_eq!(waiting(&inp), 0);
+    }
+
+    /// Boundary `requests == depth`: a get or a put is refused, a search and
+    /// a clear are not.
+    #[epics_macros_rs::epics_test]
+    async fn only_gets_and_puts_are_refused_by_a_full_queue() {
+        let db = building().await;
+        add_input(&db, 0, "GONE");
+        let link = with_t(&db, |t| t.links[0].pvt.as_ref().unwrap().chan.clone());
+        let queue = CmdQueue::new(InterruptGate::new(), 2);
+        let search = || Entry::Cmd(link.clone(), Cmd::Search);
+        let put = || {
+            Entry::Cmd(
+                link.clone(),
+                Cmd::Request(Request::Put(EpicsValue::Double(0.0))),
+            )
+        };
+        assert!([search(), put(), search(), put()].map(|e| queue.push(e)) == [true; 4]);
+        assert!(!queue.push(put()));
+        assert!(queue.push(search()) && queue.push(Entry::Clear(link.clone())));
+        assert_eq!(waiting(&queue), 6);
+    }
+
+    /// Both threads end with their database although commands wait for a
+    /// gate that never opens.
+    #[epics_macros_rs::epics_test]
+    async fn the_threads_end_while_commands_wait() {
+        let db = building().await;
+        add_input(&db, 0, "GONE");
+        let ended = queues(&db).map(|queue| Arc::downgrade(&queue));
+        drop(db);
+        let gone = async {
+            while ended.iter().any(|queue| queue.strong_count() > 0) {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(gone, "a thread outlived its database").await;
+    }
+
+    /// A CA client that finds no name, and keeps the ones it was asked for.
+    #[derive(Clone, Default)]
+    struct Asked(Arc<Mutex<Vec<String>>>);
+
+    impl Asked {
+        async fn install(&self, db: &PvDatabase) {
+            db.register_link_set("ca", Arc::new(self.clone())).await;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for Asked {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for Asked {
+        async fn create_channel(
+            &self,
+            name: &[u8],
+            _: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            let name = String::from_utf8(name.to_vec()).unwrap();
+            self.0.lock().unwrap().push(name);
+            None
+        }
+    }
+
+    /// Record `T` of a database that has no CA client.
+    async fn without_client() -> Arc<PvDatabase> {
+        let (db, _) = IocBuilder::new()
+            .register_record_type("in_out", || Box::new(InOut::default()))
+            .db_string(r#"record(in_out, "T") {}"#, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db
+    }
+
+    fn chan(db: &PvDatabase, li: usize) -> Arc<LinkChan> {
+        with_t(db, |t| t.links[li].pvt.as_ref().unwrap().chan.clone())
+    }
+
+    /// Until `chan`'s search is with the network dispatcher and waits there.
+    async fn waits(chan: &Arc<LinkChan>) {
+        let waits = async {
+            while Arc::weak_count(chan) == 0 {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(waits, "the search does not wait for a client").await;
+    }
+
+    async fn waits_no_more(chan: &Arc<LinkChan>) {
+        let ends = async {
+            while Arc::weak_count(chan) > 0 {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(ends, "the search still waits for a client").await;
+    }
+
+    /// A client installed after the links were added searches for the names
+    /// they still have, in the order they were put.
+    #[epics_macros_rs::epics_test]
+    async fn searches_wait_for_the_client() {
+        let db = without_client().await;
+        for (li, pv) in [(0, "PUT:OVER"), (1, "NET:1"), (0, "NET:2")] {
+            add_input(&db, li, pv);
+            waits(&chan(&db, li)).await;
+        }
+        let client = Asked::default();
+        client.install(&db).await;
+        for li in [0, 1] {
+            waits_no_more(&chan(&db, li)).await;
+        }
+        assert_eq!(*client.0.lock().unwrap(), ["NET:1", "NET:2"]);
+        add_input(&db, 0, "NET:3");
+        let asked = async {
+            while client.0.lock().unwrap().len() < 3 {
+                crate::runtime::task::yield_now().await;
+            }
+        };
+        within(asked, "no search with the client there").await;
+    }
+
+    /// Without a client one search waits for each link, however often the
+    /// link's name is put.
+    #[epics_macros_rs::epics_test]
+    async fn one_search_of_a_link_waits() {
+        let db = building().await;
+        let mut searches = Searches::default();
+        for n in 0..1000 {
+            for li in [0, 1] {
+                add_input(&db, li, &format!("GONE:{n}"));
+                searches.push(&chan(&db, li));
+            }
+            assert!(searches.0.len() <= 8, "{} wait", searches.0.len());
+        }
+        let left = searches.0.iter().filter_map(|link| link.upgrade());
+        let left: Vec<_> = left.map(|link| link.pvname.clone()).collect();
+        assert_eq!(left, ["GONE:999", "GONE:999"]);
+    }
+
+    /// Neither an isolated database nor one that ends keeps a search.
+    #[epics_macros_rs::epics_test]
+    async fn a_search_waits_for_no_client_that_cannot_come() {
+        let db = without_client().await;
+        add_input(&db, 0, "NET:A");
+        let isolated = chan(&db, 0);
+        waits(&isolated).await;
+        db.ca_link_isolate();
+        waits_no_more(&isolated).await;
+
+        let db = without_client().await;
+        add_input(&db, 0, "NET:A");
+        let ended = chan(&db, 0);
+        waits(&ended).await;
+        drop(db);
+        waits_no_more(&ended).await;
     }
 }

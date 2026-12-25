@@ -156,6 +156,8 @@ app = register_z2m_commands(app);  // adds mqttZ2m* commands
 |---------|-----------|-------------|
 | `mqttDriverConfigure` | `portName brokerUrl clientId [qos] [connPvName]` | Create driver, connect to broker |
 
+`brokerUrl` is `[mqtt://|tcp://]host[:port]`, port 1883 if absent; a path after it is ignored. Any other scheme, and a port that is not a number in 1..65535, is refused with an error line and creates no port.
+
 ### Z2M Builders
 
 | Command | Arguments | Description |
@@ -215,6 +217,7 @@ and masks, so `asynSetTraceMask` / `asynSetTraceFile` govern them:
 | Event | Mask | Message |
 |-------|------|---------|
 | Live session lost | `ERROR` | `MqttDriver::onDisconnectCb: Connection lost. Reconnecting...` |
+| Before that line, when the session ended on a DISCONNECT of the broker or an error of the protocol, not on the loss of the TCP connection or a broker gone silent | `ERROR` | `MqttDriver: MQTT session ended: <cause>` |
 | Boot connect failed: every attempt while the address lookup, `socket()` or `connect()` fails at once (`<error>` empty), else only the first, with paho's `TCP/TLS connect failure`, `TCP connect completion failure`, `TCP connect timeout`, `CONNACK return code` or `Received disconnect`; subscribe or publish failed | `ERROR` | `MqttDriver::onFailCb: MQTT Operation error: 'Error: <error>\n'` |
 | Broker refused a subscribe or publish (SUBACK/PUBACK/PUBREC/PUBCOMP reason ≥ 0x80); the session stays up | `ERROR` | `MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'` |
 | A subscribe or publish written and still unacked when its session ends, on a loss (before the `onDisconnectCb` line) or at the exit disconnect; one not yet written waits for the next session, as paho's command queue keeps it | `ERROR` | `MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'` |

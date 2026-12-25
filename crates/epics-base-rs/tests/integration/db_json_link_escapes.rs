@@ -115,3 +115,56 @@ async fn a_quoted_value_still_uses_the_db_translator() {
 
     assert_eq!(val(&db, "Q1").await.as_bytes(), b"a\tb");
 }
+
+/// `\xHH` is one byte (`yajl_encode.c:199-207`), so the string a link loads
+/// is not UTF-8. Bytes as softIoc's `dbgf` prints them.
+#[epics_macros_rs::epics_test]
+async fn a_hex_escape_is_one_byte_in_every_const_load() {
+    let soft = r#"field(DTYP,"Soft Channel")"#;
+    let db_text = [
+        format!(r#"record(stringin,"X:SI") {{ {soft} field(INP,{{const:"\xb0C"}}) }}"#),
+        format!(r#"record(stringin,"X:SIQ") {{ {soft} field(INP,"{{const:\"\\xb0C\"}}") }}"#),
+        format!(r#"record(stringin,"X:SIA") {{ {soft} field(INP,{{const:["\xb0C","b"]}}) }}"#),
+        r#"record(stringout,"X:SO") { field(DOL,{const:"\xb0C"}) }"#.to_string(),
+        r#"record(lsi,"X:LSI") { field(INP,{const:"\xb0C"}) }"#.to_string(),
+        r#"record(lsi,"X:LSIA") { field(INP,["\xb0C"]) }"#.to_string(),
+        r#"record(lso,"X:LSO") { field(DOL,{const:["\xb0C","b"]}) }"#.to_string(),
+        r#"record(waveform,"X:WS") { field(FTVL,"STRING") field(NELM,"3") field(INP,{const:["\xb0C","b"]}) }"#
+            .to_string(),
+        r#"record(waveform,"X:WC") { field(FTVL,"CHAR") field(NELM,"8") field(INP,{const:"\xb0C"}) }"#
+            .to_string(),
+    ]
+    .join("\n");
+    let (db, _) = IocBuilder::new()
+        .db_string(&db_text, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let field = |rec: &str| {
+        let inst = db.get_record(rec).unwrap_or_else(|| panic!("{rec}"));
+        let inst = inst.read();
+        inst.record.get_field("VAL").unwrap()
+    };
+
+    for rec in ["X:SI", "X:SIQ", "X:SIA", "X:SO"] {
+        let EpicsValue::String(s) = field(rec) else {
+            panic!("{rec}: {:?}", field(rec));
+        };
+        assert_eq!(s.as_bytes(), b"\xb0C", "{rec}");
+    }
+    for rec in ["X:LSI", "X:LSIA", "X:LSO", "X:WC"] {
+        let bytes = match field(rec) {
+            EpicsValue::CharArray(v) => v.to_vec(),
+            EpicsValue::String(s) => s.into_bytes(),
+            other => panic!("{rec}: {other:?}"),
+        };
+        let text = bytes.split(|&b| b == 0).next().unwrap();
+        assert_eq!(text, b"\xb0C", "{rec}");
+    }
+    let EpicsValue::StringArray(v) = field("X:WS") else {
+        panic!("X:WS: {:?}", field("X:WS"));
+    };
+    let v: Vec<&[u8]> = v.iter().map(|s| s.as_bytes()).collect();
+    assert_eq!(v, [&b"\xb0C"[..], b"b"]);
+}

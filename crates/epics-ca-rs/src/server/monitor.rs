@@ -430,7 +430,7 @@ mod tests {
                             sub_id,
                             data_type: DBR_DOUBLE,
                             data_count: 0,
-                            gate: crate::server::outbox::MonitorGate::open(),
+                            gate: crate::server::outbox::MonitorGate::open(true),
                             stage: crate::server::DeliveryStage::plain(),
                             req_hdr: crate::protocol::CaHeader::new(
                                 crate::protocol::CA_PROTO_EVENT_ADD,
@@ -458,12 +458,12 @@ mod tests {
         async fn sends(drain: &mut OutboxDrain, n: usize) -> Vec<usize> {
             let mut sends = Vec::new();
             while sends.iter().sum::<usize>() < n {
-                let batch =
+                let mut batch =
                     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.next())
                         .await
                         .expect("the circuit sends its frames")
                         .expect("the circuit is open");
-                let frames = crate::server::outbox::frames(&batch.to_vec()).len();
+                let frames = crate::server::outbox::frames(&batch.sent_bytes()).len();
                 batch.written();
                 if frames > 0 {
                     sends.push(frames);

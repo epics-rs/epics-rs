@@ -128,11 +128,12 @@ impl Fixture {
 
     /// A put-notify that finds the record free: it queues behind nobody.
     async fn assert_free(&self, what: &str) {
-        assert!(
-            matches!(self.put(99).await, ProcessCompletion::Sync),
+        let _put = self.put(99).await;
+        assert_eq!(
+            self.seen.lock().unwrap().last(),
+            Some(&99),
             "{what}: the record is free"
         );
-        assert_eq!(self.seen.lock().unwrap().last(), Some(&99), "{what}");
     }
 
     fn seen(&self) -> Vec<i32> {

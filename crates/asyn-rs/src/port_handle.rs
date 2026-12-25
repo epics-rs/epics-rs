@@ -17,13 +17,15 @@ use epics_libcom_rs::runtime::time::deadline_from_now;
 
 use crate::param::ParamValue;
 use std::any::Any;
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::{mpsc, oneshot};
+use epics_libcom_rs::runtime::answered;
+use tokio::sync::oneshot;
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
 use crate::interfaces::{InterfaceType, Registered};
@@ -32,8 +34,8 @@ use crate::port::QueueGate;
 use crate::port::{DrvUserInfo, DrvUserRequest, PortDriver};
 use crate::port_actor::{ActorId, ActorLink, ActorMessage, Claimed, Lend};
 use crate::request::{
-    CancelToken, DriverCall, PortCalls, PortLockCall, RequestOp, RequestResult, SectionCallbacks,
-    SectionScope,
+    AnswerHold, CancelToken, DriverCall, PortCalls, PortLockCall, RequestOp, RequestResult,
+    ScopeGuard, SectionCallbacks, SectionScope,
 };
 use crate::trace::TraceManager;
 use crate::user::{AsynUser, QueueDeadline};
@@ -113,11 +115,11 @@ fn block_on_reply_until<F: Future>(fut: F, deadline: Instant) -> Option<F::Outpu
 /// Block until `fut` resolves, with no deadline of our own.
 ///
 /// Precondition, which the name exists to make the caller state out loud:
-/// `fut` must already resolve on its own bound. The single caller is
-/// [`PortHandle::blocking`], whose future is `submit_cancellable` — that one
-/// resolves at the request's `AsynUser::queue_timeout`, so a deadline here
-/// would be a second, competing bound on the same wait.
-fn block_on_prebounded_reply<F: Future>(fut: F) -> F::Output {
+/// `fut` must already resolve on its own bound: a request's reply does at its
+/// `AsynUser::queue_timeout`, so a deadline here would be a second, competing
+/// bound on the same wait, and an [`AnswerHold`] when the work it waits for
+/// ends, however it does.
+pub(crate) fn block_on_prebounded_reply<F: Future>(fut: F) -> F::Output {
     // Not a guard against an impossible state: `park_on` returns `None` only
     // for a `Some` deadline, and this function is the sole `None` site.
     block_on_reply(fut, None).expect("a park with no deadline cannot expire")
@@ -137,7 +139,9 @@ fn block_on_prebounded_reply<F: Future>(fut: F) -> F::Output {
 /// (registries, `Arc`s, callbacks set up long after the port is built), so
 /// "this handle points at me" is not knowable at any call site the compiler can
 /// see. The error names the fix.
-fn guard_reentrant(actor: ActorId, port_name: &str, what: &str) -> AsynResult<()> {
+///
+/// Says whether the thread holds another port.
+fn guard_reentrant(actor: ActorId, port_name: &str, what: &str) -> AsynResult<bool> {
     if FORBIDDEN.with(|ports| ports.borrow().iter().any(|p| p == port_name)) {
         let message = format!(
             "{what} called on port {port_name} by a thread inside a ForbidBlocking \
@@ -153,7 +157,11 @@ fn guard_reentrant(actor: ActorId, port_name: &str, what: &str) -> AsynResult<()
             message,
         });
     }
-    if HELD.with(|held| held.borrow().contains(&actor)) {
+    let holds = HELD.with(|held| {
+        let held = held.borrow();
+        (!held.is_empty()).then(|| held.contains(&actor))
+    });
+    if holds == Some(true) {
         return Err(AsynError::Status {
             status: AsynStatus::Error,
             message: format!(
@@ -175,14 +183,93 @@ fn guard_reentrant(actor: ActorId, port_name: &str, what: &str) -> AsynResult<()
             ),
         });
     }
-    Ok(())
+    Ok(holds.is_some())
 }
 
 thread_local! {
     /// The ports whose driver this thread holds through a [`DriverHold`].
     static HELD: std::cell::RefCell<Vec<ActorId>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The ports that wait for the work this thread does [`off_port`].
+    static LEFT: std::cell::RefCell<Vec<ActorId>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The port this thread is [`Serving`].
+    static SERVES: Cell<Option<ActorId>> = const { Cell::new(None) };
     /// The ports this thread is inside a [`ForbidBlocking`] scope for.
     static FORBIDDEN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks this thread as one that does a port's work until it drops: the
+/// port's own thread, or one the port keeps for its frames
+/// ([`PortHandle::serve`]). No other port's section keeps its requests back,
+/// since that section's callbacks may be waiting for this port.
+#[must_use]
+pub struct Serving {
+    outer: Option<ActorId>,
+    _own: ScopeGuard,
+}
+
+impl Serving {
+    pub(crate) fn enter(port: ActorId) -> Self {
+        Self::of(port, SectionScope::unique())
+    }
+
+    /// The thread does `port`'s work for a request of `scope`.
+    pub(crate) fn of(port: ActorId, scope: SectionScope) -> Self {
+        Self {
+            outer: SERVES.with(|serves| serves.replace(Some(port))),
+            _own: scope.enter(),
+        }
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        SERVES.with(|serves| serves.set(self.outer));
+    }
+}
+
+/// Whether the port of `actor` cannot end before this thread returns: its own
+/// thread, one that holds it, or one in work it left and has yet to end.
+pub(crate) fn waits_for_this_thread(actor: ActorId) -> bool {
+    crate::port_actor::current_actor() == Some(actor)
+        || HELD.with(|held| held.borrow().contains(&actor))
+        || LEFT.with(|left| left.borrow().contains(&actor))
+}
+
+/// Counts its port in [`LEFT`] while alive.
+struct Left;
+
+impl Left {
+    fn enter(port: ActorId) -> Self {
+        LEFT.with(|left| left.borrow_mut().push(port));
+        Self
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        LEFT.with(|left| left.borrow_mut().pop());
+    }
+}
+
+/// The port whose work this thread does: the one it holds, else the one it
+/// serves.
+pub(crate) fn served_port() -> Option<ActorId> {
+    HELD.with(|held| held.borrow().last().copied())
+        .or_else(|| SERVES.with(Cell::get))
+}
+
+/// The scope this thread's requests come from. One of its own while it holds
+/// a port, which the work an answer waits for ([`AnswerHold`]) may need.
+fn caller_scope() -> SectionScope {
+    scope_of_caller(HELD.with(|held| !held.borrow().is_empty()))
+}
+
+fn scope_of_caller(holds_a_port: bool) -> SectionScope {
+    let scope = SectionScope::current();
+    if holds_a_port && scope == SectionScope::default() {
+        return SectionScope::unique();
+    }
+    scope
 }
 
 /// While alive, a blocking request from this thread to the port named
@@ -209,14 +296,15 @@ impl Drop for ForbidBlocking {
 /// One count of C's recursive port lock on this thread: the port the actor
 /// lent it ([`Lend`]) is given back when the last count drops — C
 /// `unlockPort`, the `synchronousLock` release after `processUser`
-/// (asynManager.c:1581-1583), a driver's `unlock()`.
-struct Holding {
+/// (asynManager.c:1581-1583), a driver's `unlock()`. The thread then waits for
+/// the work its requests left to others ([`AnswerHold`]).
+pub(crate) struct Holding {
     lend: Arc<Lend>,
     actor: ActorId,
 }
 
 impl Holding {
-    fn enter(lend: &Arc<Lend>, actor: ActorId) -> Self {
+    pub(crate) fn enter(lend: &Arc<Lend>, actor: ActorId) -> Self {
         HELD.with(|held| held.borrow_mut().push(actor));
         Self {
             lend: Arc::clone(lend),
@@ -232,16 +320,58 @@ impl Drop for Holding {
         // Still counted while given back: the pass's tail `give_back` runs on
         // an actor taken idle reaches the driver, and a call from there into
         // its own port is refused as one from inside a driver call is.
-        if last {
-            self.lend.give_back();
-        }
+        let answer = if last { self.lend.give_back() } else { None };
         HELD.with(|held| {
             let mut held = held.borrow_mut();
             if let Some(at) = held.iter().rposition(|a| *a == self.actor) {
                 held.remove(at);
             }
         });
+        if let Some(answer) = answer
+            && caller_scope() == SectionScope::default()
+        {
+            let (done_tx, done) = oneshot::channel::<()>();
+            answer.then(move || drop(done_tx));
+            let _ = block_on_prebounded_reply(done);
+        }
     }
+}
+
+/// The port lock [`SyncIOHandle::queue_lock_port`] took; dropping it is C's
+/// `queueUnlockPort`. Tied to the thread that took it: only that thread's
+/// requests run inside the lock.
+///
+/// [`SyncIOHandle::queue_lock_port`]: crate::sync_io::SyncIOHandle::queue_lock_port
+#[must_use = "dropping it unlocks the port"]
+pub struct PortLock {
+    _holding: Holding,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+/// Run `work` with the port this thread holds through `lend` let go, then hold
+/// it again. A thread that holds it more than once keeps it, as C's one
+/// `unlock()` of a recursive lock does. Meanwhile the thread does the port's
+/// work in a scope of its own, or in the one its request came from: what it
+/// asks of the port gets in, and so does its return.
+pub(crate) fn off_port<R>(lend: &Lend, work: impl FnOnce() -> R) -> AsynResult<R> {
+    let port = lend.with(|actor| actor.id())?;
+    let (at, holds) = HELD.with(|held| {
+        let held = held.borrow();
+        let holds = held.iter().filter(|a| **a == port).count();
+        (held.iter().rposition(|a| *a == port), holds)
+    });
+    let Some(at) = at.filter(|_| holds == 1) else {
+        return Ok(work());
+    };
+    let answer = lend.leave()?;
+    HELD.with(|held| held.borrow_mut().remove(at));
+    let scope = scope_of_caller(true);
+    let _serving = Serving::of(served_port().unwrap_or(port), scope);
+    let _left = Left::enter(port);
+    let done = work();
+    lend.take_again(scope, answer)?;
+    HELD.with(|held| held.borrow_mut().insert(at, port));
+    Ok(done)
 }
 
 /// The driver lock [`PortHandle::hold_driver_blocking`] took; dropping it is
@@ -361,7 +491,7 @@ impl std::future::Future for AsyncCompletionHandle {
 /// and return a completion handle.
 #[derive(Clone)]
 pub struct PortHandle {
-    tx: mpsc::UnboundedSender<ActorMessage>,
+    tx: answered::UnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     /// Identity of the actor on the receiving end of `tx`. Every blocking entry
     /// point compares it against the calling thread — see [`guard_reentrant`].
@@ -407,7 +537,7 @@ pub struct PortHandle {
 /// helper thread, which C holds as `this` and so never keeps the port up.
 #[derive(Clone)]
 pub struct WeakPortHandle {
-    tx: mpsc::WeakUnboundedSender<ActorMessage>,
+    tx: answered::WeakUnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     actor: ActorId,
     cells: Arc<crate::request::CellQueue>,
@@ -434,6 +564,12 @@ impl WeakPortHandle {
     /// ([`crate::port::PortDriverBase::sync_connection_edge`]).
     pub(crate) fn wake(&self) {
         self.cells.nudge();
+    }
+
+    /// Whether the port cannot end before this thread returns: the port's own
+    /// thread, or one that is in a request of it.
+    pub fn waits_for_this_thread(&self) -> bool {
+        waits_for_this_thread(self.actor)
     }
 
     /// The handle, or `None` once the last [`PortHandle`] has dropped.
@@ -475,7 +611,7 @@ impl PortHandle {
     /// re-entrant call from that actor's own thread and a queueing caller reads
     /// that port's gate.
     pub(crate) fn new(
-        tx: mpsc::UnboundedSender<ActorMessage>,
+        tx: answered::UnboundedSender<ActorMessage>,
         port_name: String,
         interrupts: Arc<InterruptManager>,
         actor: ActorLink,
@@ -720,6 +856,14 @@ impl PortHandle {
         self.input_eos.get(&asker)
     }
 
+    /// The input terminator `user`'s device has when nobody holds the port,
+    /// or the status it is refused with. [`Self::get_input_eos`] answers a
+    /// callback inside a read with the terminator that read may have set for
+    /// itself.
+    pub fn own_input_eos(&self, user: &AsynUser) -> AsynResult<Vec<u8>> {
+        self.input_eos.own(user.addr)
+    }
+
     /// Access the interrupt manager for subscribing to interrupt callbacks.
     pub fn interrupts(&self) -> &Arc<InterruptManager> {
         &self.interrupts
@@ -740,7 +884,13 @@ impl PortHandle {
     ) -> AsynResult<AsyncCompletionHandle> {
         crate::port_actor::queue_request_gate(&self.gate, &op, &user, self.multi_device)?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(ActorMessage::new(op, user, cancel, reply_tx))?;
+        self.send(ActorMessage::new(
+            op,
+            user,
+            cancel,
+            reply_tx,
+            caller_scope(),
+        ))?;
         Ok(AsyncCompletionHandle {
             rx: reply_rx,
             actor: self.actor,
@@ -772,18 +922,24 @@ impl PortHandle {
     /// never complete), and otherwise parks the calling thread on the actor's
     /// reply — correctly from a plain thread, from a current-thread runtime, or
     /// from a multi-threaded worker.
-    fn blocking<T>(&self, what: &str, fut: impl Future<Output = AsynResult<T>>) -> AsynResult<T> {
-        self.may_wait(what)?;
-        // `fut` is `submit_cancellable`, which already resolves at the
+    /// `fut` gets the scope the thread's request comes from.
+    fn blocking<T, F: Future<Output = AsynResult<T>>>(
+        &self,
+        what: &str,
+        fut: impl FnOnce(SectionScope) -> F,
+    ) -> AsynResult<T> {
+        let scope = scope_of_caller(self.may_wait(what)?);
+        // `fut` is `submit_in`, which already resolves at the
         // request's own `AsynUser::queue_timeout` — `await_reply` arms that
         // deadline on this thread like any other. That satisfies the
         // precondition; see the function's doc.
-        block_on_prebounded_reply(fut)
+        block_on_prebounded_reply(fut(scope))
     }
 
-    /// Whether this thread may park on the actor's reply ([`guard_reentrant`]).
-    fn may_wait(&self, what: &str) -> AsynResult<()> {
-        guard_reentrant(self.actor, &self.port_name, what)?;
+    /// Whether this thread may park on the actor's reply, and whether it does
+    /// so holding another port ([`guard_reentrant`]).
+    fn may_wait(&self, what: &str) -> AsynResult<bool> {
+        let holds_a_port = guard_reentrant(self.actor, &self.port_name, what)?;
         // A blocking port's actor answers only after the driver call it is in,
         // so waiting under a record's hold holds the record for that call — a
         // read's whole timeout. C waits there on a synchronous port's
@@ -798,7 +954,7 @@ impl PortHandle {
             "{what} on port {} under a record's hold",
             self.port_name
         );
-        Ok(())
+        Ok(holds_a_port)
     }
 
     /// Whether C runs `op`'s driver calls on the calling thread: every
@@ -840,8 +996,8 @@ impl PortHandle {
             let ran = crate::port_actor::run_lent(&self.lend, Claimed::in_place(op, user));
             return Ok((holding, ran.map_err(through)));
         }
-        self.may_wait(what)?;
-        if self.lend.take_idle(&op, SectionScope::current()) {
+        let scope = scope_of_caller(self.may_wait(what)?);
+        if self.lend.take_idle(&op, scope) {
             let holding = Holding::enter(&self.lend, self.actor);
             let ran = crate::port_actor::run_lent(&self.lend, Claimed::in_place(op, user));
             return Ok((holding, ran.map_err(through)));
@@ -849,13 +1005,25 @@ impl PortHandle {
         let cancel = CancelToken::new();
         let queue_timeout = user.queue_timeout;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.send(ActorMessage::lending(op, user, cancel.clone(), reply_tx))?;
+        self.send(ActorMessage::lending(
+            op,
+            user,
+            cancel.clone(),
+            reply_tx,
+            scope,
+        ))?;
         let claimed = block_on_prebounded_reply(self.await_reply(reply_rx, cancel, queue_timeout))
             .map_err(through)?;
         self.lend.take();
         let holding = Holding::enter(&self.lend, self.actor);
         let ran = crate::port_actor::run_lent(&self.lend, claimed);
         Ok((holding, ran.map_err(through)))
+    }
+
+    /// Mark this thread as one that does the port's work, as a plugin's data
+    /// loop does.
+    pub fn serve(&self) -> Serving {
+        Serving::enter(self.actor)
     }
 
     /// This thread's hold of the port: a request that does nothing, lent.
@@ -867,6 +1035,16 @@ impl PortHandle {
         )?;
         ran?;
         Ok(holding)
+    }
+
+    /// C `queueLockPort`: `user`'s place in the port's queue, kept.
+    pub(crate) fn queue_lock_port(&self, user: AsynUser) -> AsynResult<PortLock> {
+        let (holding, ran) = self.lend_request("queue_lock_port", RequestOp::NoIo, user)?;
+        ran?;
+        Ok(PortLock {
+            _holding: holding,
+            _thread: std::marker::PhantomData,
+        })
     }
 
     /// Submit a request and block until completion (for sync callers).
@@ -888,10 +1066,9 @@ impl PortHandle {
             let (_holding, ran) = self.lend_request("submit_blocking", op, user)?;
             return ran;
         }
-        self.blocking(
-            "submit_blocking",
-            self.submit_cancellable(op, user, CancelToken::new()),
-        )
+        self.blocking("submit_blocking", |scope| {
+            self.submit_in(scope, op, user, CancelToken::new())
+        })
     }
 
     /// [`Self::submit_blocking`] with `held` run on the outcome before the
@@ -939,12 +1116,23 @@ impl PortHandle {
         user: AsynUser,
         cancel: CancelToken,
     ) -> AsynResult<RequestResult> {
+        self.submit_in(caller_scope(), op, user, cancel).await
+    }
+
+    /// [`Self::submit_cancellable`] from a caller in `scope`.
+    async fn submit_in(
+        &self,
+        scope: SectionScope,
+        op: RequestOp,
+        user: AsynUser,
+        cancel: CancelToken,
+    ) -> AsynResult<RequestResult> {
         let lock_port = user.lock_port == Some(crate::user::LockPort::Queued);
         let result = async {
             crate::port_actor::queue_request_gate(&self.gate, &op, &user, self.multi_device)?;
             let queue_timeout = user.queue_timeout;
             let (reply_tx, reply_rx) = oneshot::channel();
-            self.send(ActorMessage::new(op, user, cancel.clone(), reply_tx))?;
+            self.send(ActorMessage::new(op, user, cancel.clone(), reply_tx, scope))?;
             self.await_reply(reply_rx, cancel, queue_timeout).await
         }
         .await;
@@ -1460,9 +1648,17 @@ impl PortHandle {
     /// A [`CallbacksGate`] on this port, for one caller to reuse section
     /// after section.
     pub fn callbacks_gate(&self) -> CallbacksGate {
+        self.callbacks_gate_keeping()
+    }
+
+    /// A [`Self::callbacks_gate`] whose caller keeps a `T` until a section's
+    /// callbacks have fired ([`CallbacksAfter::end_keeping`]).
+    pub fn callbacks_gate_keeping<T: Send + 'static>(&self) -> CallbacksGate<T> {
+        let kept = Arc::<crate::request::Kept<T>>::default();
         CallbacksGate {
             port: self.clone(),
-            sections: Arc::default(),
+            sections: Arc::new(crate::request::Sections::keeping(kept.clone())),
+            kept,
             seq: 0,
         }
     }
@@ -1480,8 +1676,7 @@ impl PortHandle {
         addr: i32,
         updates: Vec<crate::request::ParamSetValue>,
     ) -> AsynResult<()> {
-        self.blocking(
-            "set_params_and_notify_blocking",
+        self.blocking("set_params_and_notify_blocking", |_| {
             self.enqueue(
                 RequestOp::CallParamCallbacks {
                     addr,
@@ -1490,8 +1685,8 @@ impl PortHandle {
                     gate: None,
                 },
                 addr,
-            ),
-        )
+            )
+        })
     }
 
     /// C `setXxxParam` of each update without the `callParamCallbacks`: the
@@ -1507,10 +1702,9 @@ impl PortHandle {
         addr: i32,
         updates: Vec<crate::request::ParamSetValue>,
     ) -> AsynResult<()> {
-        self.blocking(
-            "set_params_blocking",
-            self.enqueue(RequestOp::SetParams { updates }, addr),
-        )
+        self.blocking("set_params_blocking", |_| {
+            self.enqueue(RequestOp::SetParams { updates }, addr)
+        })
     }
 
     /// Enqueue-only async helper: guaranteed delivery, no reply wait.
@@ -2236,14 +2430,15 @@ fn string_param_result(result: &StringParamSlot) -> AsynResult<Vec<u8>> {
 /// C runs the sets, a section and `callParamCallbacks` under one lock
 /// (NDPluginDriver.cpp:332, :539). One per caller, reused: a section
 /// allocates nothing of its own.
-pub struct CallbacksGate {
+pub struct CallbacksGate<T = ()> {
     port: PortHandle,
     sections: Arc<crate::request::Sections>,
+    kept: Arc<crate::request::Kept<T>>,
     /// The next section's number.
     seq: u32,
 }
 
-impl CallbacksGate {
+impl<T> CallbacksGate<T> {
     /// An empty `updates` for [`Self::open`]: the one an earlier section
     /// left once the actor has run it, so a section's sets allocate nothing.
     pub fn updates(&self) -> Vec<crate::request::ParamSetValue> {
@@ -2253,9 +2448,11 @@ impl CallbacksGate {
     /// Make spare `updates` for a caller whose steady pattern has up to `n`
     /// sections the actor has not run yet, before its first section: they
     /// carry sections from the start, so the pattern's peak takes them all
-    /// from spares however late it first comes.
+    /// from spares however late it first comes. There is room for what `n`
+    /// sections keep, too.
     pub fn keep_spares(&self, n: usize) {
         self.sections.keep(n);
+        self.kept.reserve(n);
     }
 
     /// Queue the sets ahead of anything the section causes; the callbacks
@@ -2268,7 +2465,7 @@ impl CallbacksGate {
         time_stamp: Option<SystemTime>,
         updates: Vec<crate::request::ParamSetValue>,
         within: SectionScope,
-    ) -> AsynResult<CallbacksAfter<'_>> {
+    ) -> AsynResult<CallbacksAfter<'_, T>> {
         let scope = SectionScope::for_section(within);
         self.sections.open(scope);
         self.port.submit_unanswered_in(
@@ -2276,10 +2473,7 @@ impl CallbacksGate {
                 addr,
                 updates,
                 time_stamp,
-                gate: Some(SectionCallbacks::Open {
-                    sections: self.sections.clone(),
-                    seq: self.seq,
-                }),
+                gate: Some(SectionCallbacks::of_sets(&self.sections, self.seq)),
             },
             AsynUser::new(0).with_addr(addr),
             within,
@@ -2295,13 +2489,13 @@ impl CallbacksGate {
 /// The callbacks a [`CallbacksGate::open`] section owes at its end:
 /// [`Self::end`], or the drop of one never ended.
 #[must_use = "the callbacks fire when the section ends"]
-pub struct CallbacksAfter<'a> {
-    gate: &'a mut CallbacksGate,
+pub struct CallbacksAfter<'a, T = ()> {
+    gate: &'a mut CallbacksGate<T>,
     addr: i32,
     scope: SectionScope,
 }
 
-impl CallbacksAfter<'_> {
+impl<T> CallbacksAfter<'_, T> {
     /// The scope whose requests the port runs while it holds the callbacks.
     pub fn scope(&self) -> SectionScope {
         self.scope
@@ -2311,6 +2505,13 @@ impl CallbacksAfter<'_> {
     /// the actor holds them, else as soon as it reaches the sets.
     pub fn end(self) -> AsynResult<()> {
         std::mem::ManuallyDrop::new(self).finish()
+    }
+
+    /// [`Self::end`], dropping `kept` once the callbacks have fired, or will
+    /// not because the port is gone.
+    pub fn end_keeping(self, kept: T) -> AsynResult<()> {
+        self.gate.kept.keep(self.gate.seq, kept);
+        self.end()
     }
 
     fn finish(&mut self) -> AsynResult<()> {
@@ -2325,7 +2526,7 @@ impl CallbacksAfter<'_> {
                 addr: self.addr,
                 updates: Vec::new(),
                 time_stamp: None,
-                gate: Some(SectionCallbacks::Held(gate.sections.clone())),
+                gate: Some(SectionCallbacks::of_end(&gate.sections, seq)),
             },
             AsynUser::new(0).with_addr(self.addr),
             self.scope,
@@ -2333,7 +2534,7 @@ impl CallbacksAfter<'_> {
     }
 }
 
-impl Drop for CallbacksAfter<'_> {
+impl<T> Drop for CallbacksAfter<'_, T> {
     fn drop(&mut self) {
         // A gone actor has nothing to post.
         let _ = self.finish();
@@ -2391,7 +2592,7 @@ mod tests {
 
     fn make_handle(driver: impl PortDriver) -> PortHandle {
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -2409,7 +2610,7 @@ mod tests {
 
     /// A handle on `driver`'s actor parked idle, with no thread to run it.
     fn make_parked_handle(driver: impl PortDriver) -> PortHandle {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         actor.parked();
@@ -2664,11 +2865,11 @@ mod tests {
         handle.queue_request(&cell, &AsynUser::new(0)).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("blocked"));
 
-        let other = handle.clone();
+        let other = handle
+            .try_submit(RequestOp::Int32Read, AsynUser::new(0))
+            .unwrap();
         std::thread::spawn(move || {
-            other
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap();
+            other.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
             tx.send("other").unwrap();
         });
         assert!(
@@ -2816,15 +3017,7 @@ mod tests {
         handle
             .submit_blocking(RequestOp::BlockProcess { all_devices: true }, as_t(t))
             .unwrap();
-        let waiter = handle.clone();
-        let (tx, ran) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            waiter
-                .submit_blocking(RequestOp::Int32Read, as_t(t))
-                .unwrap();
-            tx.send(()).unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(200));
+        let read = handle.try_submit(RequestOp::Int32Read, as_t(t)).unwrap();
         assert_eq!(
             handle
                 .submit_blocking(RequestOp::BlockProcess { all_devices: true }, as_t(t))
@@ -2842,7 +3035,7 @@ mod tests {
         // Released, both run in queue order; T's read leaves T the holder.
         cell.unblock_process_callback(true).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("other"));
-        ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        read.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
         handle
             .submit_blocking(RequestOp::UnblockProcess { all_devices: true }, as_t(t))
             .unwrap();
@@ -3412,7 +3605,7 @@ mod tests {
 
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3454,7 +3647,7 @@ mod tests {
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
         driver.base.trace = trace.clone();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3521,7 +3714,7 @@ mod tests {
                 hits2.fetch_add(1, Ordering::Relaxed);
             }
         });
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3681,8 +3874,8 @@ mod tests {
         base.seconds_between_port_connect = Duration::from_millis(20);
         // The handle queues into `queued`; the test hands each request on to
         // the actor, so it knows when one is queued.
-        let (tx, mut queued) = mpsc::unbounded_channel();
-        let (relay, rx) = mpsc::unbounded_channel();
+        let (tx, mut queued) = answered::channel();
+        let (relay, rx) = answered::channel();
         let mut hand_on = || relay.send(queued.blocking_recv().unwrap()).unwrap();
         let mut actor = PortActor::new(
             Box::new(Drops {
@@ -3699,7 +3892,7 @@ mod tests {
         line_up.store(false, Ordering::SeqCst);
         let link = actor.link();
         // The production loop: the test loop runs no connect-retry timer.
-        let (_shutdown, shutdown_rx) = mpsc::channel(1);
+        let (_shutdown, shutdown_rx) = tokio::sync::mpsc::channel(1);
         std::thread::spawn(move || actor.run_with_shutdown(shutdown_rx));
         let mut handle = PortHandle::new(
             tx,
@@ -4685,7 +4878,7 @@ mod tests {
                 seen2.lock().unwrap().push((event.addr, event.exception));
             }
         });
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -5653,19 +5846,23 @@ mod tests {
     }
 
     /// A read by `section`'s own thread, which C's recursive lock lets in.
-    fn read_in(handle: &PortHandle, section: &CallbacksAfter<'_>, addr: i32) -> AsynResult<i32> {
+    fn read_in<T>(
+        handle: &PortHandle,
+        section: &CallbacksAfter<'_, T>,
+        addr: i32,
+    ) -> AsynResult<i32> {
         let _in = section.scope().enter();
         handle.read_int32_blocking(0, addr)
     }
 
-    /// Hold `handle`'s actor, from the caller's scope, until the returned
-    /// sender sends.
-    fn hold_actor(
-        handle: &PortHandle,
-    ) -> (
+    type ActorHold = (
         std::sync::mpsc::Sender<()>,
         std::thread::JoinHandle<AsynResult<()>>,
-    ) {
+    );
+
+    /// Hold `handle`'s actor, from the caller's scope, until the returned
+    /// sender sends.
+    fn hold_actor(handle: &PortHandle) -> ActorHold {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let busy = handle.clone();
@@ -5814,6 +6011,71 @@ mod tests {
         assert_eq!(read.int_val, Some(91));
     }
 
+    /// The section's callbacks may wait for another port, so whatever does
+    /// that port's work gets in: its own thread, one it keeps, one that holds
+    /// it. A thread of the section's own port, or of none, waits.
+    #[test]
+    fn a_section_admits_what_does_another_ports_work() {
+        let (handle, _posts, _sub) = gated_handle();
+        let other = make_handle(TestDriver::new());
+        let mut gate = handle.callbacks_gate();
+        let section = gate
+            .open(0, None, vec![set_val(0, 70)], SectionScope::default())
+            .unwrap();
+
+        let asks = |of: &PortHandle| of.try_submit(RequestOp::Int32Read, AsynUser::new(0));
+        let outside = asks(&handle).unwrap();
+        let own = {
+            let _serving = handle.serve();
+            asks(&handle).unwrap()
+        };
+
+        let (tx, answers) = std::sync::mpsc::channel();
+        let reads = || {
+            let (tx, handle) = (tx.clone(), handle.clone());
+            move || tx.send(handle.read_int32_blocking(0, 0)).unwrap()
+        };
+        let (serves, read) = (other.clone(), reads());
+        std::thread::spawn(move || {
+            let _serving = serves.serve();
+            read();
+        });
+        let (holds, read) = (other.clone(), reads());
+        std::thread::spawn(move || holds.lent_driver_blocking(|_| read()).unwrap());
+        let read = reads();
+        other
+            .submit_unanswered(
+                RequestOp::WithDriver(DriverCall::new(move |_| read())),
+                AsynUser::new(0),
+            )
+            .unwrap();
+        let (serves, lends) = (other.clone(), handle.clone());
+        let lent = tx.clone();
+        std::thread::spawn(move || {
+            let _serving = serves.serve();
+            let driver = lends.hold_driver_blocking::<TestDriver>();
+            lent.send(driver.map(|_| 70)).unwrap();
+        });
+        for _ in 0..4 {
+            let answer = answers.recv_timeout(fact_budget::FACT_BUDGET);
+            assert_eq!(answer.expect("kept back").unwrap(), 70);
+        }
+
+        let mut waits = [outside, own];
+        for wait in &mut waits {
+            assert!(
+                std::pin::Pin::new(wait)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        section.end().unwrap();
+        for wait in waits {
+            let read = wait.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+            assert_eq!(read.int_val, Some(70));
+        }
+    }
+
     /// A section that ends before the actor reaches the sets leaves the
     /// callbacks to the actor, in the same order.
     #[test]
@@ -5857,6 +6119,93 @@ mod tests {
         second.end().unwrap();
         handle.read_int32_blocking(0, 0).unwrap();
         assert_eq!(*posts.lock(), [(0, 40), (0, 41)]);
+    }
+
+    /// Logs its drop beside the posts, as `(-1, n)`.
+    struct Goes(Posts, i32);
+
+    impl Drop for Goes {
+        fn drop(&mut self) {
+            self.0.lock().push((-1, self.1));
+        }
+    }
+
+    /// What a caller keeps for a section goes once its callbacks have fired,
+    /// not when it ends: with them held to the end, left to the actor by an
+    /// end that came first, and with nothing to post.
+    #[test]
+    fn what_a_section_keeps_goes_after_its_callbacks() {
+        let (handle, posts, _sub) = gated_handle();
+        let mut gate = handle.callbacks_gate_keeping::<Goes>();
+        for (n, held, value) in [(1, true, 10), (2, false, 20), (3, true, 20), (4, false, 20)] {
+            posts.lock().clear();
+            let sets = vec![set_val(0, value)];
+            let run = |section: CallbacksAfter<'_, Goes>, (go, hold): ActorHold| {
+                section.end_keeping(Goes(posts.clone(), n)).unwrap();
+                assert!(posts.lock().is_empty(), "went before the actor ran");
+                go.send(()).unwrap();
+                hold.join().unwrap().unwrap();
+            };
+            if held {
+                let section = gate.open(0, None, sets, SectionScope::default()).unwrap();
+                assert_eq!(read_in(&handle, &section, 0).unwrap(), value);
+                let hold = {
+                    let _in = section.scope().enter();
+                    hold_actor(&handle)
+                };
+                run(section, hold);
+            } else {
+                let hold = hold_actor(&handle);
+                let section = gate.open(0, None, sets, SectionScope::default()).unwrap();
+                run(section, hold);
+            }
+            handle.read_int32_blocking(0, 0).unwrap();
+            let want: &[_] = match n {
+                1 => &[(0, 10), (-1, 1)],
+                2 => &[(0, 20), (-1, 2)],
+                _ => &[(-1, n)],
+            };
+            assert_eq!(*posts.lock(), want);
+        }
+    }
+
+    /// A port that is gone fires nothing, and what a section keeps goes with
+    /// it: the section it had not reached yet, and the one it held, which
+    /// ends after it.
+    #[test]
+    fn what_a_section_keeps_goes_with_the_port() {
+        let (tx, rx) = answered::channel();
+        let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
+        actor.register();
+        let handle = PortHandle::new(
+            tx,
+            "gone".into(),
+            Arc::new(InterruptManager::new()),
+            actor.link(),
+            Arc::new(TraceManager::new()),
+        );
+        let (stop, stopped) = tokio::sync::mpsc::channel(1);
+        let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
+        let gone = Posts::default();
+        let mut gates = [(); 2].map(|()| handle.callbacks_gate_keeping::<Goes>());
+        let [holds, waits] = &mut gates;
+        let sets = || vec![set_val(0, 1)];
+        let held = holds
+            .open(0, None, sets(), SectionScope::default())
+            .unwrap();
+        read_in(&handle, &held, 0).unwrap();
+        waits
+            .open(0, None, sets(), SectionScope::default())
+            .unwrap()
+            .end_keeping(Goes(gone.clone(), 1))
+            .unwrap();
+        read_in(&handle, &held, 0).unwrap();
+        assert!(gone.lock().is_empty(), "went while the port was held");
+        stop.blocking_send(()).unwrap();
+        port.join().unwrap();
+        assert_eq!(*gone.lock(), [(-1, 1)]);
+        assert!(held.end_keeping(Goes(gone.clone(), 2)).is_err());
+        assert_eq!(*gone.lock(), [(-1, 1), (-1, 2)]);
     }
 
     /// Held sections back to back: the next section's sets queue behind the
@@ -5942,6 +6291,103 @@ mod tests {
         outer.end().unwrap();
         handle.read_int32_blocking(0, 0).unwrap();
         assert_eq!(*posts.lock(), [(1, 81), (0, 80), (0, 82)]);
+    }
+
+    /// What a port does for a request is in that request's scope, as C does it
+    /// on one thread: the callbacks fired at a section's end or with its sets,
+    /// and the driver call of a write. Whatever the scope, that work gets into
+    /// another port a section holds; a thread that does no port's work waits
+    /// ([`PortActor::section_admits`]).
+    #[test]
+    fn a_ports_work_runs_in_its_requests_scope() {
+        let upstream = make_handle(TestDriver::new());
+        let mut base = PortDriverBase::new(
+            "downstream",
+            1,
+            PortFlags::default(),
+            InterfaceMask::INT32,
+            InterfaceMask::NONE,
+        );
+        base.create_param("VAL", ParamType::Int32).unwrap();
+        base.own_interrupts(epics_libcom_rs::runtime::interrupt_accept::InterruptGate::opened());
+        let (read_tx, read) = std::sync::mpsc::channel();
+        let reads = {
+            let upstream = upstream.clone();
+            move || {
+                let read = upstream.read_int32_blocking(0, 0).unwrap();
+                read_tx.send((SectionScope::current(), read)).unwrap();
+            }
+        };
+        let _sub = base
+            .interrupts
+            .register_sync_callback(crate::interrupt::InterruptFilter::default(), {
+                let reads = reads.clone();
+                move |_| reads()
+            })
+            .unwrap();
+        let downstream = make_handle(TestDriver { base });
+        let next = |what: &str| {
+            read.recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+        };
+
+        let mut upstream_gate = upstream.callbacks_gate();
+        let mut gate = downstream.callbacks_gate();
+        let held = upstream_gate
+            .open(0, None, vec![set_val(0, 1)], SectionScope::default())
+            .unwrap();
+        assert_eq!(read_in(&upstream, &held, 0).unwrap(), 1);
+
+        let section = gate
+            .open(0, None, vec![set_val(0, 1)], held.scope())
+            .unwrap();
+        read_in(&downstream, &section, 0).unwrap();
+        section.end().unwrap();
+        assert_eq!(next("fired at the end"), (held.scope(), 1));
+
+        let (go, hold) = hold_actor(&downstream);
+        gate.open(0, None, vec![set_val(0, 2)], held.scope())
+            .unwrap()
+            .end()
+            .unwrap();
+        go.send(()).unwrap();
+        hold.join().unwrap().unwrap();
+        assert_eq!(next("fired with the sets"), (held.scope(), 1));
+
+        {
+            let _in = held.scope().enter();
+            downstream
+                .submit_unanswered(
+                    RequestOp::WithDriver(DriverCall::new(move |_| reads())),
+                    AsynUser::new(0),
+                )
+                .unwrap();
+        }
+        assert_eq!(next("a driver call"), (held.scope(), 1));
+
+        gate.open(0, None, vec![set_val(0, 3)], SectionScope::default())
+            .unwrap()
+            .end()
+            .unwrap();
+        let (scope, read) = next("fired for another section");
+        assert_ne!(scope, held.scope());
+        assert_eq!(read, 1);
+
+        let mut outside = upstream
+            .try_submit(RequestOp::Int32Read, AsynUser::new(0))
+            .unwrap();
+        {
+            let _in = held.scope().enter();
+            upstream.write_int32_blocking(0, 0, 2).unwrap();
+        }
+        assert!(
+            std::pin::Pin::new(&mut outside)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        held.end().unwrap();
+        let read = outside.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!(read.int_val, Some(2));
     }
 
     /// A section dropped without its end still ends it.
@@ -6345,5 +6791,348 @@ mod tests {
             layer_disconnects.load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    type HoldSlot = Arc<parking_lot::Mutex<Option<AnswerHold>>>;
+
+    /// Leaves the work of a VAL write to whoever empties `left`, and refuses a
+    /// negative one.
+    struct LeavesWork {
+        inner: TestDriver,
+        left: HoldSlot,
+    }
+
+    impl PortDriver for LeavesWork {
+        fn base(&self) -> &PortDriverBase {
+            &self.inner.base
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.inner.base
+        }
+        fn write_int32(&mut self, user: &mut AsynUser, value: i32) -> AsynResult<()> {
+            let held = self.inner.base.hold_answer();
+            if value < 0 {
+                return Err(AsynError::Status {
+                    status: AsynStatus::Error,
+                    message: "refused".into(),
+                });
+            }
+            *self.left.lock() = Some(held);
+            self.inner.base.params.set_int32(user.reason, 0, value)
+        }
+    }
+
+    fn leaves_work(can_block: bool) -> (PortHandle, HoldSlot) {
+        let mut inner = TestDriver::new();
+        inner.base.flags.can_block = can_block;
+        let left = HoldSlot::default();
+        let mut handle = make_handle(LeavesWork {
+            inner,
+            left: left.clone(),
+        });
+        handle.set_can_block(can_block);
+        (handle, left)
+    }
+
+    fn work_left(left: &HoldSlot) {
+        while left.lock().is_none() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// `write` on its own thread, and whether `released` was set when it
+    /// returned.
+    fn answered_after(
+        released: &Arc<std::sync::atomic::AtomicBool>,
+        write: impl FnOnce() -> AsynResult<()> + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<(AsynResult<()>, bool)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let released = released.clone();
+        std::thread::spawn(move || {
+            let answer = write();
+            tx.send((answer, released.load(std::sync::atomic::Ordering::SeqCst)))
+        });
+        rx
+    }
+
+    /// C does such work inside the write (NDPluginDriver.cpp:750-762); here
+    /// the port serves others until the write is answered.
+    #[test]
+    fn a_write_is_answered_when_the_work_it_left_is_done() {
+        for can_block in [false, true] {
+            let (handle, left) = leaves_work(can_block);
+            let released = Arc::default();
+            let writer = handle.clone();
+            let answer = answered_after(&released, move || writer.write_int32_blocking(0, 0, 7));
+            work_left(&left);
+            for _ in 0..100 {
+                assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 7);
+            }
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(left.lock().take());
+            let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            assert_eq!(
+                (answer.is_ok(), after),
+                (true, true),
+                "can_block {can_block}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_write_is_answered_at_once() {
+        for can_block in [false, true] {
+            let (handle, _left) = leaves_work(can_block);
+            let e = handle.write_int32_blocking(0, 0, -1).unwrap_err();
+            assert_eq!(e.message(), "refused");
+        }
+    }
+
+    /// Two writes whose work is still out: each is answered by its own.
+    #[test]
+    fn a_second_write_has_its_own_answer() {
+        for can_block in [false, true] {
+            let (handle, left) = leaves_work(can_block);
+            let released = Arc::default();
+            let mut works = Vec::new();
+            let mut answers = Vec::new();
+            for value in [1, 2] {
+                let writer = handle.clone();
+                answers.push(answered_after(&released, move || {
+                    writer.write_int32_blocking(0, 0, value)
+                }));
+                work_left(&left);
+                works.push(left.lock().take());
+            }
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            for (work, answer) in works.into_iter().zip(answers).rev() {
+                drop(work);
+                let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+                assert_eq!(
+                    (answer.is_ok(), after),
+                    (true, true),
+                    "can_block {can_block}"
+                );
+            }
+        }
+    }
+
+    /// The work may wait for a thread inside a section, for one that holds a
+    /// port, or for another port's own thread, so none of them waits for it.
+    #[test]
+    fn a_caller_the_work_may_need_is_answered_at_once() {
+        for can_block in [false, true] {
+            let (handle, left) = leaves_work(can_block);
+            let write = move |handle: PortHandle, value| {
+                handle.write_int32_blocking(0, 0, value).unwrap();
+                handle.read_int32_blocking(0, 0).unwrap()
+            };
+
+            let inside = handle.clone();
+            let in_section = answered_after(&Arc::default(), move || {
+                let _scope = SectionScope::unique().enter();
+                assert_eq!(write(inside, 1), 1);
+                Ok(())
+            });
+            in_section
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap()
+                .0
+                .unwrap();
+            assert!(left.lock().take().is_some());
+
+            let inside = handle.clone();
+            let holding = answered_after(&Arc::default(), move || {
+                let other = make_handle(TestDriver::new());
+                other.lent_driver_blocking(|_| assert_eq!(write(inside, 2), 2))
+            });
+            holding
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap()
+                .0
+                .unwrap();
+            assert!(left.lock().take().is_some());
+
+            // A sync write from another port's thread, queued to it as a cell.
+            struct Writes(PortHandle, std::sync::mpsc::Sender<AsynResult<()>>);
+            impl crate::request::CellBody for Writes {
+                fn process(&self, _port: &mut dyn PortCalls) {
+                    self.1.send(self.0.write_int32_blocking(0, 0, 3)).unwrap();
+                }
+                fn unrun(&self, why: crate::request::Unrun) {
+                    panic!("the write did not run: {why:?}");
+                }
+                fn done(self: Arc<Self>) {}
+            }
+            let mut driver = TestDriver::new();
+            driver.base.flags.can_block = true;
+            let mut other = make_handle(driver);
+            other.set_can_block(true);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cell = other.new_cell(Arc::new(Writes(handle.clone(), tx)));
+            other.queue_request(&cell, &AsynUser::new(0)).unwrap();
+            rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap().unwrap();
+            assert!(left.lock().take().is_some());
+        }
+    }
+
+    /// `callback` ends the request a queued cell made once its work is done.
+    #[test]
+    fn a_queued_cell_is_done_when_the_work_it_left_is_done() {
+        struct Writes(std::sync::mpsc::Sender<()>);
+        impl crate::request::CellBody for Writes {
+            fn process(&self, port: &mut dyn PortCalls) {
+                port.call(&mut RequestOp::Int32Write { value: 7 }, AsynUser::new(0))
+                    .unwrap();
+            }
+            fn unrun(&self, why: crate::request::Unrun) {
+                panic!("the write did not run: {why:?}");
+            }
+            fn done(self: Arc<Self>) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (handle, left) = leaves_work(true);
+        let (tx, done) = std::sync::mpsc::channel();
+        let cell = handle.new_cell(Arc::new(Writes(tx)));
+        handle.queue_request(&cell, &AsynUser::new(0)).unwrap();
+        // The port's thread is past the cell once it answers this.
+        work_left(&left);
+        assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 7);
+        assert!(done.try_recv().is_err(), "done before its work");
+        drop(left.lock().take());
+        done.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    }
+
+    /// One callback makes two such writes, and ends with the later work.
+    #[test]
+    fn a_queued_cell_is_done_when_all_its_work_is_done() {
+        struct WritesTwice(HoldSlot, std::sync::mpsc::Sender<Option<AnswerHold>>);
+        impl crate::request::CellBody for WritesTwice {
+            fn process(&self, port: &mut dyn PortCalls) {
+                for value in [7, 8] {
+                    port.call(&mut RequestOp::Int32Write { value }, AsynUser::new(0))
+                        .unwrap();
+                    self.1.send(self.0.lock().take()).unwrap();
+                }
+            }
+            fn unrun(&self, why: crate::request::Unrun) {
+                panic!("the writes did not run: {why:?}");
+            }
+            fn done(self: Arc<Self>) {
+                self.1.send(None).unwrap();
+            }
+        }
+        for later in [0, 1] {
+            let (handle, left) = leaves_work(true);
+            let (tx, seen) = std::sync::mpsc::channel();
+            let cell = handle.new_cell(Arc::new(WritesTwice(left, tx)));
+            handle.queue_request(&cell, &AsynUser::new(0)).unwrap();
+            let next = || seen.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            let mut works = [next(), next()];
+            assert!(works.iter().all(Option::is_some));
+            works[1 - later] = None;
+            assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 8);
+            assert!(seen.try_recv().is_err(), "done before the work of {later}");
+            works[later] = None;
+            assert!(next().is_none());
+        }
+    }
+
+    /// `queueRequest`'s timeout bounds the wait in the queue only
+    /// (asynManager.c:1619-1625): a write already run is not given up.
+    #[test]
+    fn a_held_answer_outlasts_the_queue_timeout() {
+        let (handle, left) = leaves_work(true);
+        let released = Arc::default();
+        let answer = loop {
+            // not-a-wait: the queue timeout under test.
+            let user = AsynUser::new(0).with_queue_timeout(Duration::from_millis(1));
+            let writer = handle.clone();
+            let answer = answered_after(&released, move || {
+                writer
+                    .submit_blocking(RequestOp::Int32Write { value: 7 }, user)
+                    .map(drop)
+            });
+            // Answered already: it timed out in the queue and never ran.
+            while left.lock().is_none() && answer.try_recv().is_err() {
+                std::thread::yield_now();
+            }
+            if left.lock().is_some() {
+                break answer;
+            }
+        };
+        // not-a-wait: a deadline of the same length, armed after the writer's.
+        let after = deadline_from_now(Duration::from_millis(1));
+        assert!(block_on_reply_until(std::future::pending::<()>(), after).is_none());
+        assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 7);
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(left.lock().take());
+        let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!((answer.is_ok(), after), (true, true));
+    }
+
+    /// A caller that stops waiting leaves the port and the work alone.
+    #[test]
+    fn a_held_answer_whose_caller_is_gone_is_dropped() {
+        let (handle, left) = leaves_work(true);
+        let mut write = Box::pin(handle.write_int32(0, 0, 7));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        work_left(&left);
+        assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 7);
+        assert!(write.as_mut().poll(&mut cx).is_pending(), "answered early");
+        drop(write);
+        drop(left.lock().take());
+        assert_eq!(handle.read_int32_blocking(0, 0).unwrap(), 7);
+    }
+
+    /// A port that stops drops the work it holds, and answers.
+    #[test]
+    fn a_write_held_by_a_port_that_stops_is_answered() {
+        struct KeepsWork(TestDriver, Option<AnswerHold>);
+        impl PortDriver for KeepsWork {
+            fn base(&self) -> &PortDriverBase {
+                &self.0.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.0.base
+            }
+            fn write_int32(&mut self, _user: &mut AsynUser, _value: i32) -> AsynResult<()> {
+                self.1 = Some(self.0.base.hold_answer());
+                Ok(())
+            }
+        }
+        let mut inner = TestDriver::new();
+        inner.base.flags.can_block = true;
+        let (tx, rx) = answered::channel();
+        let actor = PortActor::new(Box::new(KeepsWork(inner, None)), rx);
+        let link = actor.link();
+        let (stop, stopped) = tokio::sync::mpsc::channel(1);
+        let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
+        let mut handle = PortHandle::new(
+            tx,
+            "stops".into(),
+            Arc::new(InterruptManager::new()),
+            link,
+            Arc::new(TraceManager::new()),
+        );
+        handle.set_can_block(true);
+        let ran = |h: &PortHandle| {
+            h.with_driver_blocking(|d: &mut KeepsWork| d.1.is_some())
+                .unwrap()
+        };
+        assert!(!ran(&handle), "answered once the port has connected");
+        let released = Arc::default();
+        let writer = handle.clone();
+        let answer = answered_after(&released, move || writer.write_int32_blocking(0, 0, 7));
+        while !ran(&handle) {
+            std::thread::yield_now();
+        }
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        stop.blocking_send(()).unwrap();
+        let (answer, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!((answer.is_ok(), after), (true, true));
+        port.join().unwrap();
     }
 }

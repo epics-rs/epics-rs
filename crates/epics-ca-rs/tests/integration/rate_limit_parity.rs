@@ -18,24 +18,22 @@
 
 #![cfg(tokio_backend)]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use epics_base_rs::runtime::task::block_on_sync;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::EpicsValue;
-use epics_ca_rs::protocol::{CA_MINOR_VERSION, CA_PROTO_ERROR, CA_PROTO_VERSION, CaHeader};
+use epics_ca_rs::protocol::{
+    CA_MINOR_VERSION, CA_PROTO_ECHO, CA_PROTO_ERROR, CA_PROTO_VERSION, CaHeader,
+};
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::server::blocking::BlockingCaServer;
 use serial_test::serial;
 
 const PV: &str = "RATE:PARITY";
-/// Long enough that a server which is *not* going to close has demonstrably
-/// not closed, short enough to keep the suite quick.
-const READ_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// What a loop did with the script.
 #[derive(Debug, PartialEq, Eq)]
@@ -68,25 +66,29 @@ fn commands_of(buf: &[u8]) -> Vec<u16> {
     out
 }
 
-/// Send every frame, then read until the server closes or goes quiet.
+/// Send every frame, then read until the server answers an ECHO or closes.
 fn drive(addr: SocketAddr, script: &[Vec<u8>]) -> Outcome {
     let mut sock = TcpStream::connect(addr).expect("connect");
-    sock.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+    sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+        .expect("timeout");
     for frame in script {
         sock.write_all(frame).expect("send frame");
     }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let closed = loop {
-        match sock.read(&mut chunk) {
-            Ok(0) => break true,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => break false, // read timeout: still up
+    loop {
+        let closed = match sock.read(&mut chunk) {
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                n == 0
+            }
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => true,
+            Err(e) => panic!("neither an ECHO reply nor a close: {e}"),
+        };
+        let replies = commands_of(&buf);
+        if closed || replies.contains(&CA_PROTO_ECHO) {
+            return Outcome { replies, closed };
         }
-    };
-    Outcome {
-        replies: commands_of(&buf),
-        closed,
     }
 }
 
@@ -193,7 +195,8 @@ fn the_same_script_keeps_the_circuit_when_the_policy_is_off() {
     if rerun_with_policy(None, "0", "2") {
         return;
     }
-    let script = vec![version_frame(), version_frame(), version_frame()];
+    let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec();
+    let script = vec![version_frame(), version_frame(), version_frame(), echo];
 
     for (which, got) in [
         ("blocking", against_blocking(&script)),

@@ -21,7 +21,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::blocking::BlockingCaServer;
 
-const T: Duration = Duration::from_secs(5);
+const T: Duration = fact_budget::FACT_BUDGET;
 
 #[derive(Default)]
 struct Gate {

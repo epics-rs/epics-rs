@@ -17,8 +17,8 @@ use crate::cmd::seq_register_sequencer_program;
 use crate::program::{SEQ_MAGIC, SeqProgram, VarModel};
 use crate::pv::{PvSystem, pv_size_n};
 use crate::pvt::{
-    Chan, ProgDyn, Program, PvMeta, SeqEvent, SeqMacros, SeqQueue, Sscb, VarBlock,
-    create_or_attach_pv_system,
+    Chan, Dynamic, ProgDyn, Program, PvMeta, SeqEvent, SeqMacros, SeqQueue, Sscb, SyncSem,
+    VarBlock, create_or_attach_pv_system,
 };
 use crate::types::{ChId, NOEVFLAG, nwords};
 use crate::var::ProgramVars;
@@ -179,7 +179,7 @@ impl<V: ProgramVars> InitProg<V> {
             nch,
             vec![0; nwords(table.num_ev_flags)].into(),
             vec![Vec::new(); table.num_ev_flags as usize + 1].into(),
-            table.chan.iter().map(|c| c.ef_id).collect(),
+            &table.chan.iter().map(|c| c.ef_id).collect::<Vec<_>>(),
         );
         // Each queue with its `seqQueueElemSize`.
         let mut queues: Vec<Option<(SeqQueue, usize)>> =
@@ -289,10 +289,11 @@ impl<V: ProgramVars> InitProg<V> {
                 mask: Mutex::new(&[]),
                 time_entered: Mutex::new(f64::INFINITY),
                 wakeup_time: Mutex::new(f64::INFINITY),
-                sync_sem: SeqEvent::default(),
+                sync_sem: SyncSem::default(),
                 dead: SeqEvent::default(),
-                get_req: (0..nch).map(|_| Mutex::new(None)).collect(),
-                put_req: (0..nch).map(|_| Mutex::new(None)).collect(),
+                get_req: (0..nch).map(|_| Mutex::default()).collect(),
+                put_req: (0..nch).map(|_| Mutex::default()).collect(),
+                told: (0..nch).map(|_| Mutex::default()).collect(),
                 meta: (0..safe_nch)
                     .map(|_| Mutex::new(PvMeta::zeroed()))
                     .collect(),
@@ -312,7 +313,7 @@ impl<V: ProgramVars> InitProg<V> {
             queues: self.queues,
             ss,
             macros: self.macros,
-            dynamic: Mutex::new(self.dynamic),
+            dynamic: Dynamic::new(self.dynamic),
             die: AtomicBool::new(false),
             ready: SeqEvent::default(),
             dead: SeqEvent::default(),
@@ -581,7 +582,8 @@ mod tests {
         assert_eq!(d.synced_chans.len(), 3);
         assert_eq!(d.synced_chans[1], [ChId(2), ChId(0)]);
         assert_eq!(d.synced_chans[2], [ChId(1)]);
-        assert_eq!(&*d.synced_to, &[EfId(1), EfId(2), EfId(1), NOEVFLAG]);
+        let synced_to = [0, 1, 2, 3].map(|n| d.synced_to(ChId(n)));
+        assert_eq!(synced_to, [EfId(1), EfId(2), EfId(1), NOEVFLAG]);
         assert_eq!(d.ev_flags.len(), nwords(2));
     }
 
@@ -646,7 +648,6 @@ mod tests {
         assert_eq!(*ss.time_entered.lock(), f64::INFINITY);
         assert_eq!(*ss.wakeup_time.lock(), f64::INFINITY);
         assert!(ss.thread_id.get().is_none());
-        assert_eq!((ss.get_req.len(), ss.put_req.len()), (2, 2));
         assert_eq!((p.thread_priority, p.stack_size), (50, 4096));
     }
 

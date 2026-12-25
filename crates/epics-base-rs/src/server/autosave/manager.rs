@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::runtime::answered;
 use crate::runtime::time::deadline_after;
 use crate::server::database::PvDatabase;
 use crate::types::{DbFieldType, EpicsValue, PvString};
@@ -169,7 +170,7 @@ pub struct AutosaveManager {
     /// Serialises [`Self::add_set`]: the lookup by request file and the
     /// push of a new set are one step, across the build's awaits.
     adding: tokio::sync::Mutex<()>,
-    shutdown: watch::Sender<bool>,
+    pub(super) shutdown: watch::Sender<bool>,
     global_macros: HashMap<String, String>,
     /// The manager's own latest SR_recentlyStr event; see [`SaveSet::recent`].
     recent: Mutex<Option<(std::time::Instant, String)>>,
@@ -195,13 +196,13 @@ pub struct AutosaveManager {
 /// even one with no file; until then it is NULL.
 pub struct OpQueue {
     opened: AtomicBool,
-    tx: tokio::sync::mpsc::UnboundedSender<TaskOp>,
-    rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TaskOp>>>,
+    tx: answered::UnboundedSender<TaskOp>,
+    rx: Mutex<Option<answered::Receiver<TaskOp>>>,
 }
 
 impl Default for OpQueue {
     fn default() -> Self {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         Self {
             opened: AtomicBool::new(false),
             tx,
@@ -665,7 +666,7 @@ impl AutosaveManager {
     async fn serve_ops(
         &self,
         db: &PvDatabase,
-        ops: &mut tokio::sync::mpsc::UnboundedReceiver<TaskOp>,
+        ops: &mut answered::Receiver<TaskOp>,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> bool {
         loop {
@@ -2281,6 +2282,60 @@ mod tests {
         mgr.shutdown();
         assert_eq!(priority_reaching(None), None, "the task has not ended");
         [at_first_pass, after_save]
+    }
+
+    /// The task stops while the send of a wait for the ops is under way: it is
+    /// stalled in the growth of the queue, which the task, held in an op, has
+    /// left full.
+    #[test]
+    fn a_wait_for_the_ops_begun_as_the_task_stops_ends() {
+        use crate::runtime::task::block_on_sync;
+        use fact_budget::FACT_BUDGET;
+        use std::task::{Context, Waker};
+
+        const ROOM: usize = 32;
+        let db = Arc::new(PvDatabase::new());
+        let mgr = block_on_sync(async { Arc::new(AutosaveBuilder::new().build().await) }).unwrap();
+        assert!(mgr.clone().start_holding(db, || ()));
+        let (in_op, held) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(mgr.ops.send(TaskOp::Save {
+            request_file: "none.req".into(),
+            filename: "none.sav".into(),
+            callback: Box::new(move |_| {
+                in_op.send(()).unwrap();
+                let _ = wait.recv_timeout(FACT_BUDGET);
+            }),
+        }));
+        held.recv_timeout(FACT_BUDGET).expect("no op ran");
+
+        let gate = alloc_count::stall::Gate::leaked();
+        let (done, waited) = std::sync::mpsc::channel();
+        let waiter = mgr.clone();
+        std::thread::spawn(move || {
+            gate.arm_this_thread((ROOM + 1) * size_of::<TaskOp>());
+            let waits: Vec<_> = (0..=ROOM)
+                .map(|_| {
+                    let mut wait = Box::pin(waiter.ops_served());
+                    let mut cx = Context::from_waker(Waker::noop());
+                    wait.as_mut().poll(&mut cx).is_pending().then_some(wait)
+                })
+                .collect();
+            for wait in waits.into_iter().flatten() {
+                block_on_sync(wait).unwrap();
+            }
+            let _ = done.send(());
+        });
+        gate.wait_stalled("no wait grew the queue");
+        mgr.shutdown();
+        drop(go);
+        alloc_count::stall::wait_for(|| mgr.ops.tx.is_closed(), "the task never stopped");
+        gate.release();
+        assert_eq!(
+            waited.recv_timeout(FACT_BUDGET),
+            Ok(()),
+            "a wait for the ops"
+        );
     }
 
     /// C moves the thread from the moment it is made (save_restore.c:2644),

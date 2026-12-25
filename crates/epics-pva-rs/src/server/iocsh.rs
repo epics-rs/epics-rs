@@ -33,16 +33,21 @@
 //! interactive shell, which is the half a registrar at the head cannot
 //! reach for a caller that has no `IocApplication` at all.
 
-use std::sync::{OnceLock, RwLock};
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use epics_base_rs::server::ioc_app::IocApplication;
+use epics_base_rs::runtime::env;
+use epics_base_rs::server::ioc_app::{IocApplication, IocState, get_ioc_state};
 use epics_base_rs::server::iocsh::registry::{
     ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome,
 };
 
+use crate::config::env::{ServerTlsEnv, expand_dollar_vars};
 use crate::server_native::PvaServerConfig;
 use crate::server_native::ServerReportHandle;
-use crate::server_native::SharedPV;
+#[cfg(exec_backend)]
+use crate::server_native::driver::DriverKind;
+use crate::server_native::{SharedPV, SharedSource};
 
 /// pvxs's `server()` singleton as this port can spell it: `None` until a
 /// server is bound, which is the state `pvxsr` is registered in.
@@ -142,6 +147,7 @@ fn pvxs_log_config_command() -> CommandDef {
         }],
         "Append logger configuration.  eg. pvxs_log_config \"pvxs.*=DEBUG\"",
         |args: &[ArgValue], _: &CommandContext| {
+            take_pvxs_log();
             if let Some(ArgValue::String(config)) = args.first() {
                 crate::pvxs_log::logger_config_str(&String::from_utf8_lossy(config.as_bytes()));
             }
@@ -157,6 +163,7 @@ fn pvxs_log_clear_command() -> CommandDef {
         vec![],
         "Reset logger configuration to defaults",
         |_: &[ArgValue], _: &CommandContext| {
+            take_pvxs_log();
             crate::pvxs_log::logger_level_clear();
             Ok(CommandOutcome::Continue)
         },
@@ -280,36 +287,165 @@ pub fn qsrv2_enabled() -> bool {
 /// the runner. A bind that fails prints pvxs's catch line and leaves the IOC
 /// without pvAccess.
 ///
+/// A site's `st.cmd` sets `EPICS_PVAS_*` ahead of its
+/// `*_registerRecordDeviceDriver` line, which calls this in C. There is no such
+/// line here, so `iocInit` reads the environment again and, if it now makes
+/// another server, binds that one in place of the first.
+///
 /// Must be called on the IOC's runtime, which the bound sockets register with.
 pub fn pvxs_base_registrar(app: IocApplication) -> IocApplication {
-    crate::pvxs_log::logger_config_env();
+    take_pvxs_log();
     qsrv2_enabled();
     let app = register_pvxs_commands(app);
-    let config = PvaServerConfig::default().with_env();
-    let bound = match config.map_err(Into::into).and_then(bind_pvxs_server) {
-        Ok(bound) => {
-            publish_server_port(bound.bound_tcp_port());
-            publish_pvxs_report(bound.report_handle());
-            register_pvxs_init_hook();
-            Some(bound)
+    let early = EarlyServer::bind();
+    app.hand_to_runner_at_init(PVXS_SERVER, move || {
+        take_pvxs_log();
+        PvxsServer(early.at_ioc_init())
+    })
+}
+
+/// Up to `iocInit`, configures the loggers from a `$PVXS_LOG` they have not
+/// taken yet. A log command does this first, so that of two lines of a script
+/// the later one wins.
+fn take_pvxs_log() {
+    static TAKEN: Mutex<Option<OsString>> = Mutex::new(None);
+    if get_ioc_state() != IocState::Void {
+        return;
+    }
+    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let now = env::get("PVXS_LOG");
+    if *taken != now {
+        crate::pvxs_log::logger_config_env();
+        *taken = now;
+    }
+}
+
+/// The server bound ahead of the startup script, and what it was bound from.
+struct EarlyServer {
+    env: ServerEnv,
+    settings: ServerSettings,
+    bound: Option<BoundPvxsServer>,
+}
+
+impl EarlyServer {
+    fn bind() -> Self {
+        let env = server_env();
+        let settings = ServerSettings::read();
+        let bound = settings.bind(None);
+        Self {
+            env,
+            settings,
+            bound,
         }
-        Err(e) => {
-            epics_libcom_rs::stderr_println!("Error in pvxsBaseRegistrar : {}", pvxs_what(&e));
-            None
+    }
+
+    fn at_ioc_init(self) -> Option<BoundPvxsServer> {
+        if server_env() == self.env {
+            return self.bound;
         }
-    };
-    app.hand_to_runner(PVXS_SERVER, PvxsServer(bound))
+        let settings = ServerSettings::read();
+        if settings.make_the_server_of(&self.settings) {
+            return self.bound;
+        }
+        // Named by nobody, the old sockets close before the new ones bind,
+        // which may want their ports.
+        let builtin = self.bound.map(|old| {
+            withdraw_server();
+            old.builtin().clone()
+        });
+        settings.bind(builtin)
+    }
+}
+
+/// The variables a server's settings come from, as the environment has them.
+type ServerEnv = Vec<(OsString, OsString)>;
+
+/// Compared first, so that settings nobody touched are neither read nor
+/// complained about twice.
+fn server_env() -> ServerEnv {
+    let mut env: ServerEnv = std::env::vars_os()
+        .filter(|(name, _)| {
+            name.as_encoded_bytes().starts_with(b"EPICS_PVA") || name == "PVXS_ENABLE_IPV6"
+        })
+        .map(|(name, value)| (name, expand_dollar_vars(value)))
+        .collect();
+    env.sort();
+    env
+}
+
+/// What the environment says of a server.
+struct ServerSettings {
+    config: std::io::Result<PvaServerConfig>,
+    tls: ServerTlsEnv,
+    ipv6: bool,
+    #[cfg(exec_backend)]
+    driver: Result<DriverKind, String>,
+}
+
+impl ServerSettings {
+    fn read() -> Self {
+        Self {
+            config: PvaServerConfig::default().with_env(),
+            tls: ServerTlsEnv::read(),
+            ipv6: crate::sock_attach::can_ipv6(),
+            #[cfg(exec_backend)]
+            driver: DriverKind::from_env(),
+        }
+    }
+
+    fn make_the_server_of(&self, other: &Self) -> bool {
+        let Self {
+            config,
+            tls,
+            ipv6,
+            #[cfg(exec_backend)]
+            driver,
+        } = self;
+        #[cfg(exec_backend)]
+        if *driver != other.driver {
+            return false;
+        }
+        let (Ok(config), Ok(others)) = (config, &other.config) else {
+            return false;
+        };
+        config.same_but_for_tls_identity(others) && *tls == other.tls && *ipv6 == other.ipv6
+    }
+
+    /// The server of these settings, published, with the PVs of `builtin` if
+    /// it takes the place of another; or pvxs's catch line.
+    fn bind(&self, builtin: Option<Arc<SharedSource>>) -> Option<BoundPvxsServer> {
+        let config = match &self.config {
+            Ok(config) => Ok(config.clone()),
+            Err(e) => Err(std::io::Error::new(e.kind(), e.to_string()).into()),
+        };
+        match config.and_then(bind_pvxs_server) {
+            Ok(mut bound) => {
+                if let Some(builtin) = builtin {
+                    bound = bound.with_builtin(builtin);
+                }
+                publish_server_port(bound.bound_tcp_port());
+                publish_pvxs_report(bound.report_handle());
+                register_pvxs_init_hook();
+                Some(bound)
+            }
+            Err(e) => {
+                epics_libcom_rs::stderr_println!("Error in pvxsBaseRegistrar : {}", pvxs_what(&e));
+                None
+            }
+        }
+    }
 }
 
 /// pvxs `initHookRegister(&pvxsInitHook)` (`ioc/iochooks.cpp:501`), which a
 /// failed bind's throw skips. C dedups the registration by function pointer;
 /// a closure cannot be compared, so a second registrar call is a no-op here.
+/// The server may be gone by then: one bound anew at `iocInit` can fail.
 fn register_pvxs_init_hook() {
     use epics_base_rs::server::ioc_app::{InitHookState, init_hook_register};
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         init_hook_register(std::sync::Arc::new(|state| {
-            if matches!(state, InitHookState::AtBeginning) {
+            if matches!(state, InitHookState::AtBeginning) && pvxs_report().is_some() {
                 register_qsrv2_db_server();
             }
         }));
@@ -346,9 +482,19 @@ pub(crate) fn pvxs_what(e: &crate::error::PvaError) -> String {
 /// too so either stack answers.
 pub(crate) fn publish_server_port(port: u16) {
     let portstr = port.to_string();
-    for name in ["PVXS_SERVER_PORT", "PVAS_SERVER_PORT"] {
-        epics_base_rs::runtime::env::set(name, &portstr);
+    for name in SERVER_PORT_NAMES {
+        env::set(name, &portstr);
     }
+}
+
+const SERVER_PORT_NAMES: [&str; 2] = ["PVXS_SERVER_PORT", "PVAS_SERVER_PORT"];
+
+/// The published server is about to close.
+fn withdraw_server() {
+    for name in SERVER_PORT_NAMES {
+        env::unset(name);
+    }
+    *report_cell().write().unwrap() = None;
 }
 
 /// `pvxsr [<detail>]` — report the running pvAccess server.
@@ -468,6 +614,70 @@ fn report_server(detail: i64, out: &dyn Fn(&[u8])) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the server of the settings stays the same with `name` set.
+    fn same_with(name: &str, value: &str) -> bool {
+        let server = ServerSettings::read();
+        env::set(name, value);
+        let same = ServerSettings::read().make_the_server_of(&server);
+        env::unset(name);
+        same
+    }
+
+    #[test]
+    fn only_a_setting_of_the_server_makes_another() {
+        let unset = |name| (name, None::<&str>);
+        let of_the_server = [
+            ("EPICS_PVA_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_PVA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_PVA_BROADCAST_PORT", "7001"),
+            ("EPICS_PVA_CONN_TMO", "11"),
+            ("EPICS_PVA_SERVER_PORT", "7002"),
+            ("EPICS_PVA_TLS_KEYCHAIN", "no-such.p12"),
+            ("EPICS_PVA_TLS_KEYCHAIN_PASSWORD", "secret"),
+            ("EPICS_PVA_TLS_OPTIONS", "disable_plaintext=yes"),
+            ("EPICS_PVA_TLS_PORT", "7003"),
+            ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", "NO"),
+            ("EPICS_PVAS_BEACON_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_PVAS_BEACON_PERIOD", "7"),
+            ("EPICS_PVAS_BEACON_PERIOD_LONG", "70"),
+            ("EPICS_PVAS_BROADCAST_PORT", "7001"),
+            ("EPICS_PVAS_IGNORE_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_PVAS_MAX_CONNECTIONS", "7"),
+            ("EPICS_PVAS_SEND_TMO", "7"),
+            ("EPICS_PVAS_SERVER_PORT", "7002"),
+            ("EPICS_PVAS_TLS_HANDSHAKE_TMO", "7"),
+            ("EPICS_PVAS_TLS_KEYCHAIN", "no-such.p12"),
+            ("EPICS_PVAS_TLS_KEYCHAIN_PASSWORD", "secret"),
+            ("EPICS_PVAS_TLS_OPTIONS", "disable_plaintext=yes"),
+            ("EPICS_PVAS_TLS_PORT", "7003"),
+        ];
+        let not_of_it = [
+            ("EPICS_PVA_NAME_SERVERS", "127.0.0.1"),
+            ("EPICS_PVAS_SERVER_PORT", "5075"),
+            ("EPICS_PVAS_BEACON_PERIOD", "15"),
+        ];
+        let mut vars: Vec<_> = (of_the_server.iter().chain(&not_of_it))
+            .map(|&(name, _)| unset(name))
+            .collect();
+        vars.extend(["EPICS_PVA_RS_DRIVER", "PVXS_ENABLE_IPV6"].map(unset));
+        if own_process::rerun_with_env(&vars) {
+            return;
+        }
+        let stay = of_the_server.map(|(name, value)| (name, same_with(name, value)));
+        assert_eq!(stay, of_the_server.map(|(name, _)| (name, false)));
+        let stay = not_of_it.map(|(name, value)| (name, same_with(name, value)));
+        assert_eq!(stay, not_of_it.map(|(name, _)| (name, true)));
+        assert_eq!(
+            same_with("EPICS_PVA_RS_DRIVER", "blocking"),
+            cfg!(tokio_backend) || cfg!(not(unix))
+        );
+        assert_eq!(
+            same_with("PVXS_ENABLE_IPV6", "NO"),
+            !crate::sock_attach::can_ipv6()
+        );
+    }
 
     // ── pvxs enable2() decision (resolve_qsrv2_enable) ──
 

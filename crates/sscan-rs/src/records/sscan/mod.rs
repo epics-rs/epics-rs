@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{QueueCell, QueueTurns};
-use epics_base_rs::server::database::{AsyncDbHandle, RecordBand};
+use epics_base_rs::server::database::{AsyncDbHandle, DbGetAddr, RecordBand};
 use epics_base_rs::server::recgbl::simm::LinkFetch;
 use epics_base_rs::server::record::dbd_generated::DB_COMMON_FIELDS;
 use epics_base_rs::server::record::{
@@ -54,6 +54,8 @@ pub(crate) const A1_OUT: usize = 82;
 pub(crate) const BS_OUT: usize = 83;
 pub(crate) const AS_OUT: usize = 84;
 pub(crate) const P1_OUT: usize = 85;
+/// The links the scan reads: read-backs, then detectors.
+pub(crate) const INPUTS: std::ops::Range<usize> = R1_IN..T1_OUT;
 /// C `DEF_WF_SIZE`, the least MPTS `init_record` accepts.
 const DEF_WF_SIZE: i32 = 10;
 /// C `MIN_MON`: seconds between the value posts `checkMonitors` makes.
@@ -92,7 +94,6 @@ pub(crate) mod dstate {
     pub const TRIG_ARRAY_READ: u16 = 1;
     pub const ARRAY_READ_WAIT: u16 = 2;
     pub const ARRAY_GET_CALLBACK_WAIT: u16 = 3;
-    pub const RECORD_ARRAY_DATA: u16 = 4;
     pub const SAVE_DATA_WAIT: u16 = 5;
     pub const PACKED: u16 = 6;
     pub const POSTED: u16 = 7;
@@ -147,6 +148,23 @@ pub(crate) mod called_by {
     pub const DO_PUTS: u16 = 0x0b;
     pub const DO_PUTS_TRIG: u16 = 0x0c;
     pub const DELAY: u16 = 0x10;
+}
+
+/// What a point waits for once these are all done: `PDLY` or `DDLY`, then
+/// the client.
+#[derive(Clone, Copy)]
+pub(crate) enum After {
+    Moves,
+    Triggers,
+}
+
+/// What the scan's one timer runs for.
+#[derive(Clone, Copy)]
+pub(crate) enum Timer {
+    /// `RDLY`, after a pause.
+    Resume,
+    /// `PDLY` or `DDLY`.
+    Settle,
 }
 
 /// C `calledByNames`.
@@ -469,8 +487,37 @@ pub(crate) struct LinkPvt {
     pub connect_in_progress: bool,
     pub waiting_for_pos_mon: bool,
     /// A read-back or detector PV of this database (C `dbAddrNv == 0` on a
-    /// link not `useDynLinkAlways`), read by `dbGet`: `pAddr->no_elements`.
-    pub local: Option<usize>,
+    /// link not `useDynLinkAlways`), read by `dbGet`.
+    pub local: Option<LocalPv>,
+    pub get: UserGet,
+}
+
+/// The scan's get on a remote input, by the elements it asks for.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum UserGet {
+    #[default]
+    None,
+    Out(usize),
+    /// Sent for a scan that was killed since.
+    Abandoned,
+    /// An earlier get is out; this one is sent when it is answered.
+    Again(usize),
+    Answered(usize),
+}
+
+impl UserGet {
+    fn is_waited_for(self) -> bool {
+        matches!(self, UserGet::Out(_) | UserGet::Again(_))
+    }
+}
+
+/// C `puserPvt->pAddr`.
+#[derive(Clone)]
+pub(crate) struct LocalPv {
+    pub no_elements: usize,
+    /// `field_type == DBF_STRING`.
+    pub is_string: bool,
+    pub addr: DbGetAddr,
 }
 
 /// What a link's `recDynLink` calls back into, C's callback functions.
@@ -625,10 +672,15 @@ pub struct SscanRecord {
     pub(crate) bad_output: bool,
     pub(crate) bad_input: bool,
     pub(crate) npts_cause: i8,
+    /// The writes of the current step were asked for and are not made yet.
+    pub(crate) puts_due: bool,
+    /// The wait the current point is in or, after a pause, still owes.
+    pub(crate) settling: Option<After>,
+    /// Set while `dly` is armed or its expiry is on its way.
+    pub(crate) timer: Option<Timer>,
     pub(crate) num_pos_cb: i16,
     pub(crate) num_trig_cb: i16,
     pub(crate) num_aread_cb: i16,
-    pub(crate) num_get_cb: i16,
     pub(crate) prev_acqm: u16,
     pub(crate) prev_num_pts: i32,
     pub(crate) scan_by_search: bool,
@@ -740,10 +792,12 @@ impl Default for SscanRecord {
             bad_output: false,
             bad_input: false,
             npts_cause: -1,
+            puts_due: false,
+            settling: None,
+            timer: None,
             num_pos_cb: 0,
             num_trig_cb: 0,
             num_aread_cb: 0,
-            num_get_cb: 0,
             prev_acqm: 0,
             prev_num_pts: 0,
             scan_by_search: false,
@@ -1260,7 +1314,8 @@ impl SscanRecord {
     }
 
     /// C `callbackRequest(&precPvt->doPutsCallback)`.
-    pub(crate) fn request_do_puts(&self) {
+    pub(crate) fn request_do_puts(&mut self) {
+        self.puts_due = true;
         self.spawn_locked(|s| s.do_puts());
     }
 
@@ -1268,13 +1323,14 @@ impl SscanRecord {
     /// so a new request restarts the pending one (timer.cpp:65-126). A
     /// record no `iocBuild` ran on arms bands still in `cbInit`, or the
     /// expiry would be refused.
-    pub(crate) fn request_delay(&mut self, secs: f32) {
+    pub(crate) fn request_delay(&mut self, timer: Timer, secs: f32) {
         let Some(cell) = self.dly.as_ref() else {
             return;
         };
         let wait = epics_base_rs::runtime::time::duration_from_secs(f64::from(secs));
         epics_base_rs::runtime::task::background_arm();
         epics_base_rs::runtime::task::start_cell_background(self.band.priority(), wait, cell);
+        self.timer = Some(timer);
     }
 
     /// C `epicsTimerCancel(precPvt->dlyCallback.timer)`.
@@ -1282,6 +1338,7 @@ impl SscanRecord {
         if let Some(cell) = &self.dly {
             cell.cancel();
         }
+        self.timer = None;
     }
 
     /// `psscan->scan = 0; POST(&psscan->scan)` (`sscanRecord.c:1571`): a

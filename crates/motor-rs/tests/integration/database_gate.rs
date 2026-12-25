@@ -166,7 +166,7 @@ async fn a_pid_gain_put_reaches_the_driver_at_put_time() {
 /// Stands in for the poller thread: runs the driver commands the record
 /// passes queued.
 fn run_queued(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<motor_rs::poll_loop::ToAxis>,
+    rx: &mut epics_base_rs::runtime::answered::Receiver<motor_rs::poll_loop::ToAxis>,
     motor: &std::sync::Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>,
 ) {
     while let Ok(motor_rs::poll_loop::ToAxis::Batch(batch)) = rx.try_recv() {
@@ -281,7 +281,7 @@ async fn retry_dispatched_on_callback_pass_reaches_the_driver() {
     // poll_cmd_rx is held alive so PollDirective sends succeed; the test
     // drives statuses by hand instead of running the poll loop.
     let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-    let (motor_cmd_tx, mut motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (motor_cmd_tx, mut motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
     // The poller's startup poll fills the cache init reads.
     state.lock().unwrap().latest_status = Some(motor_rs::device_state::StampedStatus {
         seq: 1,
@@ -308,7 +308,7 @@ async fn retry_dispatched_on_callback_pass_reaches_the_driver() {
     if let Some(arc) = db.get_record("M1") {
         let mut inst = arc.write();
         inst.common.dtyp = "simMotor".into();
-        inst.device = Some(Box::new(dev));
+        inst.device = epics_base_rs::server::device_support::DeviceSlot::Here(Box::new(dev));
     }
 
     // init_record took the cached status (seq 1); the startup pass reads
@@ -464,7 +464,7 @@ async fn a_put_before_the_first_pulse_moves_at_once() {
         .unwrap();
 
     let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-    let (motor_cmd_tx, mut motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (motor_cmd_tx, mut motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
     // The poller's startup poll fills the cache init reads.
     state.lock().unwrap().latest_status = Some(motor_rs::device_state::StampedStatus {
         seq: 1,
@@ -491,7 +491,7 @@ async fn a_put_before_the_first_pulse_moves_at_once() {
     if let Some(arc) = db.get_record("M1") {
         let mut inst = arc.write();
         inst.common.dtyp = "simMotor".into();
-        inst.device = Some(Box::new(dev));
+        inst.device = epics_base_rs::server::device_support::DeviceSlot::Here(Box::new(dev));
     }
 
     db.put_record_field_from_ca_no_notify("M1", "VAL", EpicsValue::Double(1.0))

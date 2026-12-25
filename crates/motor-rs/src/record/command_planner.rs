@@ -1768,9 +1768,8 @@ impl MotorRecord {
 
     /// C do_work resolution block (motorRecord.cc:1937-1991): a runtime
     /// MRES/ERES/UEIP change re-anchors the record. USE mode loads the
-    /// controller position, in `load_place`; SET mode arms post-process and
-    /// re-reads the controller (1981-1987), so the status callback re-derives
-    /// the drive values at the new resolution. Runs ungated by stop_or_pause —
+    /// controller position, in `load_place`; SET mode re-reads the controller
+    /// (1981-1987) and owes the drive values the place at the new resolution. Runs ungated by stop_or_pause —
     /// a steady SPMG Stop/Pause does not suppress it in C.
     ///
     /// With an encoder present the ratio goes down ahead of the position
@@ -1829,7 +1828,14 @@ impl MotorRecord {
     fn take_counts(&mut self, effects: &mut ProcessEffects) {
         self.send_encoder_ratio(effects);
         self.count_as_shown();
-        self.internal.pp = 1;
+        // C 1983 by way of postProcess (827-849): as at the end of a stop, but
+        // not of one a Pause sent, which would drop what is put behind it.
+        if self.links.omsl != 1 && !self.stat.mip.intersects(MipFlags::ON_TARGET) {
+            if !self.loads_position() {
+                self.internal.asked.end();
+            }
+            self.internal.sent.phase = Phase::Owed;
+        }
         effects.commands.push(MotorCommand::Poll);
     }
 

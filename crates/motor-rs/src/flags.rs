@@ -32,6 +32,11 @@ bitflags! {
 }
 
 impl MipFlags {
+    /// The motions whose end keeps VAL (motorRecord.cc:827-829).
+    pub(crate) const ON_TARGET: Self = Self::MOVE
+        .union(Self::MOVE_BL)
+        .union(Self::JOG_BL1)
+        .union(Self::JOG_BL2);
     /// The parts of a motion to VAL.
     pub(crate) const TARGETED: Self = Self::MOVE
         .union(Self::MOVE_BL)

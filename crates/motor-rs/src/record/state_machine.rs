@@ -134,11 +134,7 @@ impl MotorRecord {
     }
 
     fn store_end(&mut self, effects: &mut ProcessEffects) -> bool {
-        const ON_TARGET: MipFlags = MipFlags::MOVE
-            .union(MipFlags::MOVE_BL)
-            .union(MipFlags::JOG_BL1)
-            .union(MipFlags::JOG_BL2);
-        if !self.stat.mip.intersects(ON_TARGET) {
+        if !self.stat.mip.intersects(MipFlags::ON_TARGET) {
             self.take_readback();
         }
         if !self.internal.sent.is_over() {

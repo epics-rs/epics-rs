@@ -1074,10 +1074,9 @@ fn test_runtime_mres_change_without_an_encoder_sends_no_ratio() {
 
 #[test]
 fn test_runtime_mres_change_set_mode_resyncs_drive_values() {
-    // C do_work 1981-1987: in SET mode the resolution change arms pp
-    // and sends GET_INFO — no LOAD_POS. The status callback then runs
-    // postProcess (process 1382-1402 -> 827-849), re-deriving the
-    // drive values from the readback at the new resolution.
+    // C do_work 1981-1987: in SET mode the resolution change sends GET_INFO,
+    // no LOAD_POS. The drive values are then taken from the readback at the
+    // new resolution, as postProcess does (827-849).
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
     rec.init_record(1).unwrap();
@@ -1094,7 +1093,6 @@ fn test_runtime_mres_change_set_mode_resyncs_drive_values() {
         "SET mode re-anchors without LOAD_POS"
     );
     assert!(sends_get_info(&effects), "C 1984-1986: GET_INFO");
-    assert!(rec.internal.pp != 0, "C 1983: pp = TRUE");
     assert!(rec.stat.dmov != 0, "no motion: DMOV stays TRUE");
 
     // GET_INFO callback: the controller still reports 8 steps, now 4 EGU.
@@ -1129,7 +1127,6 @@ fn a_resolution_change_with_no_step_count_takes_the_readback() {
         rec.put_field("MRES", EpicsValue::Double(mres)).unwrap();
         let effects = rec.do_process();
         assert_eq!(effects.commands, [MotorCommand::Poll], "MRES {mres:e}");
-        assert!(rec.internal.pp != 0, "MRES {mres:e}");
         assert!(rec.stat.dmov != 0 && rec.stat.mip.is_empty());
 
         // GET_INFO callback: the controller still reports 10000 steps.

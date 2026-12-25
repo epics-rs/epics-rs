@@ -6933,6 +6933,46 @@ fn a_refused_load_of_a_new_resolution_is_made_again() {
     assert_eq!(axis.rec.stat.dmov, 1);
 }
 
+/// It has moved the axis' number, not the axis: the number shown so far is a
+/// target like any other.
+#[test]
+fn a_target_put_after_a_new_resolution_in_set_mode_is_gone_to() {
+    for (paused, stands) in [(false, 5.0), (true, 2.0)] {
+        for put in [None, Some(stands), Some(8.0)] {
+            let case = format!("{paused} {put:?}");
+            let mut axis = Axis::to_five();
+            if paused {
+                axis.set("SPMG", PAUSE);
+                assert_eq!(axis.pass(), [Stop]);
+            }
+            assert_eq!(axis.stopped(stands), []);
+            axis.set("SET", 1);
+            axis.write("MRES", 0.02);
+            assert_eq!(axis.pass(), []);
+            axis.set("SET", 0);
+            let mut sent = vec![];
+            if let Some(put) = put {
+                axis.put("DVAL", EpicsValue::Double(put));
+                sent = axis.pass();
+            }
+            if sent.is_empty() {
+                sent = counts(&mut axis, 100.0 * stands, false);
+            }
+            if sent.is_empty() {
+                axis.set("SPMG", GO);
+                sent = axis.pass();
+            }
+            assert_eq!(
+                sent,
+                put.map(Move).into_iter().collect::<Vec<_>>(),
+                "{case}"
+            );
+            let end = put.unwrap_or(2.0 * stands);
+            assert_eq!((axis.rec.pos.dval, axis.rec.pos.drbv), (end, 2.0 * stands));
+        }
+    }
+}
+
 #[test]
 fn a_new_resolution_put_in_a_comm_alarm_waits_for_its_end() {
     let mut axis = Axis::new();

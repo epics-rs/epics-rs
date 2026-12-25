@@ -17,7 +17,7 @@ use tokio::sync::{oneshot, watch};
 use crate::client::PvaClient;
 use crate::client_native::context::ConnectHandle;
 use crate::client_native::ops_v2::{
-    MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutEnd, PutLeaf, PutOp, PutSent,
+    MonitorEvent, MonitorEventMask, OpLife, PutAnswer, PutClaim, PutEnd, PutLeaf, PutOp, PutSent,
     effective_typed_put_path, field_desc_at_path,
 };
 use crate::error::{PvaError, PvaResult};
@@ -621,11 +621,15 @@ impl PutWire for PutOp {
 /// The client a put is sent with: [`PvaClient`], or a test's.
 trait PutClient: Clone + Send + Sync + 'static {
     type Op: PutWire<Sent: PutWait> + Send;
-    /// INIT an op that asks `asked`, and read the target back.
+    /// [`PvaClient::pvput_claim`]'s.
+    type Claim: Send;
+    /// INIT an op that asks `asked`, the one `claimed` if there is one, and
+    /// read the target back.
     fn begin(
         &self,
         pv: &str,
         asked: Asked,
+        claimed: Option<Self::Claim>,
     ) -> impl Future<Output = Result<Self::Op, PutEnd>> + Send;
     /// [`send_put`] of `next`, in a task of its own.
     fn spawn_next(&self, pv: &str, next: Sending);
@@ -633,10 +637,16 @@ trait PutClient: Clone + Send + Sync + 'static {
 
 impl PutClient for PvaClient {
     type Op = PutOp;
+    type Claim = PutClaim;
 
-    async fn begin(&self, pv: &str, asked: Asked) -> Result<PutOp, PutEnd> {
+    async fn begin(
+        &self,
+        pv: &str,
+        asked: Asked,
+        claimed: Option<PutClaim>,
+    ) -> Result<PutOp, PutEnd> {
         let request = build_put_request(asked.proc, asked.block);
-        self.pvput_begin_or_end(pv, Some(&request), true).await
+        self.pvput_begin_claimed(pv, &request, claimed).await
     }
 
     fn spawn_next(&self, pv: &str, next: Sending) {
@@ -1799,14 +1809,19 @@ impl Drop for Sending {
 ///
 /// No deadline: the put lasts until its result, the put replacing it, or a
 /// disconnect that keeps nothing of it, as pvxs's.
-async fn send_put<C: PutClient>(client: &C, pv_name: &str, sending: Sending) {
+async fn send_put<C: PutClient>(
+    client: &C,
+    pv_name: &str,
+    sending: Sending,
+    mut claimed: Option<C::Claim>,
+) {
     let landing = loop {
         // The replacing put, or a disconnect that keeps nothing of it, drops
         // the attempt, which destroys its op on the wire.
         let attempt = tokio::select! {
             biased;
             () = sending.op.ended() => return,
-            attempt = put_once(client, pv_name, &sending) => attempt,
+            attempt = put_once(client, pv_name, &sending, &mut claimed) => attempt,
         };
         match attempt {
             Attempt::Unsent(PvaError::Disconnected) => {}
@@ -1861,11 +1876,13 @@ async fn reply<S: PutWait>(sending: &Sending, sent: S, data: &Data) -> Option<Re
 /// One attempt of [`send_put`]: pvxs's op, its INIT asking what its put
 /// asks, built by [`Outbox::build`]. A put with no write to send now makes no
 /// attempt until its state or the outbox changes: the op whose DATA lost its
-/// circuit wakes it ([`Connection::lost`]), or the reply it waits for.
+/// circuit wakes it ([`Connection::lost`]), or the reply it waits for. It
+/// keeps its place, so nothing started after it passes its values.
 async fn put_once<C: PutClient>(
     client: &C,
     pv_name: &str,
     sending: &Sending,
+    claimed: &mut Option<C::Claim>,
 ) -> Attempt<<C::Op as PutWire>::Sent> {
     let mut state = sending.op.state.subscribe();
     let mut changes = sending.channel.outbox.changes();
@@ -1883,7 +1900,7 @@ async fn put_once<C: PutClient>(
             }
             continue;
         };
-        let put = match client.begin(pv_name, init.asks).await {
+        let put = match client.begin(pv_name, init.asks, claimed.take()).await {
             Ok(put) => put,
             Err(PutEnd::Answered(answer)) => return Attempt::Refused(answer, init),
             Err(PutEnd::NoReply(e)) => return Attempt::Unsent(e),
@@ -1925,8 +1942,19 @@ fn spawn_put(
     pv_name: &str,
     sending: Sending,
 ) {
+    reactor.spawn(put_task(client, pv_name, sending));
+}
+
+/// The task of [`spawn_put`], its op claimed when this returns: the puts of a
+/// circuit's channels reach the server in the order they are started in.
+fn put_task(
+    client: &PvaClient,
+    pv_name: &str,
+    sending: Sending,
+) -> impl Future<Output = ()> + Send + 'static {
+    let claimed = client.pvput_claim(pv_name);
     let (client, pv_name) = (client.clone(), pv_name.to_owned());
-    reactor.spawn(async move { send_put(&client, &pv_name, sending).await });
+    async move { send_put(&client, &pv_name, sending, claimed).await }
 }
 
 /// The channel's monitor saw a value: the first since it was down connects
@@ -3891,6 +3919,8 @@ fn string_field(root: &PvField, path: &str) -> Option<String> {
 mod outbox_model;
 #[cfg(test)]
 mod overlapping_puts;
+#[cfg(test)]
+mod put_turns;
 
 #[cfg(test)]
 mod tests {

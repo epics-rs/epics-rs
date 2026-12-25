@@ -1243,8 +1243,9 @@ struct SentOp(Hold);
 
 impl PutClient for Client {
     type Op = ReadOp;
+    type Claim = ();
 
-    async fn begin(&self, _pv: &str, asked: Asked) -> Result<ReadOp, PutEnd> {
+    async fn begin(&self, _pv: &str, asked: Asked, _claimed: Option<()>) -> Result<ReadOp, PutEnd> {
         self.0.lock().events.push(Event::Began(asked));
         let binding = poll_fn(|cx| {
             let mut world = self.0.lock();
@@ -1659,7 +1660,7 @@ impl Driver {
         let client = Client(self.world.clone());
         self.tasks.push(Task {
             op,
-            run: Box::pin(async move { send_put(&client, "PV", sending).await }),
+            run: Box::pin(async move { send_put(&client, "PV", sending, None).await }),
             woken: Arc::new(Woken(AtomicBool::new(true))),
             phase: Phase::Idle,
         });

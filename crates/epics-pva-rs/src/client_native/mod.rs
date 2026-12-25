@@ -35,6 +35,7 @@ pub mod search;
 pub mod search_engine;
 pub mod server_conn;
 mod transport;
+mod turns;
 
 pub use context::{AssertedIdentity, CacheAction, PvGetResult, PvaClient, PvaClientBuilder};
 pub use operation::PvaOperation;
@@ -76,6 +77,7 @@ mod seam_guard {
         ("search_engine.rs", "async fn run_engine"),
         ("server_conn.rs", "impl ServerConn"),
         ("transport.rs", "fn offered"),
+        ("turns.rs", "impl Turns"),
     ];
 
     /// Every file of `client_native`, with its production slice and its

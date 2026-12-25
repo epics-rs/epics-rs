@@ -32,8 +32,8 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector, Resolver};
 use super::login::Login;
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutEnd, PutOp, PutSession, RpcArg, RpcOp,
-    SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutClaim, PutEnd, PutOp, PutSession, RpcArg,
+    RpcOp, SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
     op_rpc_open, op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
@@ -856,6 +856,19 @@ impl PvaClient {
         channels.get(pv_name).is_some_and(|e| e.chan.is_found())
     }
 
+    /// The client's channel to `pv_name`, if it has one.
+    fn cached_channel(&self, pv_name: &str) -> Option<Arc<Channel>> {
+        // A hit is use, so it clears the GC mark — pvxs `Channel::build`
+        // does the same on its cache hit (`client.cpp:364-367`). Taking the
+        // write lock for the read is what keeps the clear and the lookup one
+        // operation: a `Clean` sweep cannot land between them and collect
+        // the entry this caller is about to return.
+        let mut chans = self.inner.channels.write();
+        let entry = chans.get_mut(pv_name)?;
+        entry.garbage = false;
+        Some(entry.chan.clone())
+    }
+
     async fn channel_with_forced(
         &self,
         pv_name: &str,
@@ -890,15 +903,8 @@ impl PvaClient {
         // Forced-server channels skip the cache entirely — pinning is a
         // per-call request, not a global property of the PV name.
         if forced.is_none() {
-            // A hit is use, so it clears the GC mark — pvxs `Channel::build`
-            // does the same on its cache hit (`client.cpp:364-367`). Taking the
-            // write lock for the read is what keeps the clear and the lookup one
-            // operation: a `Clean` sweep cannot land between them and collect
-            // the entry this caller is about to return.
-            let mut chans = self.inner.channels.write();
-            if let Some(e) = chans.get_mut(pv_name) {
-                e.garbage = false;
-                return Ok(e.chan.clone());
+            if let Some(ch) = self.cached_channel(pv_name) {
+                return Ok(ch);
             }
         }
 
@@ -1767,19 +1773,38 @@ impl PvaClient {
         request: Option<&crate::pv_request::PvRequestExpr>,
         fetch_present: bool,
     ) -> PvaResult<PutOp> {
-        Ok((self.pvput_begin_or_end(pv_name, request, fetch_present)).await?)
+        let ch = self.channel(pv_name).await?;
+        Ok(super::ops_v2::op_put_begin_unbounded(&ch, request, fetch_present).await?)
     }
 
-    /// [`Self::pvput_begin_unbounded`], saying of a put that failed whether it
-    /// was answered.
-    pub(crate) async fn pvput_begin_or_end(
+    /// The op of a link's put starting now, if its channel is connected. Puts
+    /// claimed one after another on one circuit reach the server in that
+    /// order: each request in the place its op claimed here or got with the
+    /// reply before, though the ops' tasks make them in any other.
+    pub(crate) fn pvput_claim(&self, pv_name: &str) -> Option<PutClaim> {
+        let ch = self.cached_channel(pv_name)?;
+        let at = ch.try_get_active()?;
+        Some(PutClaim::new(ch, at, Some(self.inner.config.timeout)))
+    }
+
+    /// [`Self::pvput_begin_unbounded`] with the readback, of the op `claimed`
+    /// or one claimed once the channel is connected, saying of a put that
+    /// failed whether it was answered.
+    pub(crate) async fn pvput_begin_claimed(
         &self,
         pv_name: &str,
-        request: Option<&crate::pv_request::PvRequestExpr>,
-        fetch_present: bool,
+        request: &crate::pv_request::PvRequestExpr,
+        claimed: Option<PutClaim>,
     ) -> Result<PutOp, PutEnd> {
-        let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_put_begin_unbounded(&ch, request, fetch_present).await
+        let claimed = match claimed {
+            Some(claimed) => claimed,
+            None => {
+                let ch = self.channel(pv_name).await?;
+                let at = ch.ensure_active().await?;
+                PutClaim::new(ch, at, Some(self.inner.config.timeout))
+            }
+        };
+        claimed.begin(Some(request), true, None).await
     }
 
     /// Open a PUT op that stays open across puts ([`PutSession`]), pvxs's

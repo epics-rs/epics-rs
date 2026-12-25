@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::timeout;
+use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout, timeout_at};
 use epics_base_rs::types::PvString;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -399,6 +399,10 @@ struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
     stage: OpStage,
+    /// A link put's: its requests go out in their turn
+    /// ([`ServerConn::send_in_turn`]), or past the places open ahead of one
+    /// that waited this long.
+    turn: Option<Duration>,
 }
 
 #[derive(Clone, Copy)]
@@ -418,6 +422,27 @@ impl IoidGuard {
             server,
             ioid,
             stage: OpStage::Unsent,
+            turn: None,
+        }
+    }
+
+    /// Queues the op's next request: `Some` when it waits its turn, until
+    /// then at most.
+    fn send(&self, sid: u32, frame: Vec<u8>) -> PvaResult<Option<Instant>> {
+        match self.turn {
+            Some(bound) => {
+                let due = deadline_from_now(bound);
+                let waits = self.server.send_in_turn(sid, self.ioid, frame, due)?;
+                Ok(waits.then_some(due))
+            }
+            None => (self.server.send_for_channel_sync(sid, frame)).map(|()| None),
+        }
+    }
+
+    fn end(&self, how: fn(&ServerConn, u32)) {
+        match self.turn {
+            Some(_) => self.server.end_in_turn(self.ioid, how),
+            None => how(&self.server, self.ioid),
         }
     }
 
@@ -429,8 +454,8 @@ impl IoidGuard {
     /// End the op on the server's reply.
     fn done(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
-            OpStage::Live => self.server.finish_op(self.ioid),
-            OpStage::Unsent | OpStage::Ended => self.server.unregister_ioid(self.ioid),
+            OpStage::Live => self.end(ServerConn::finish_op),
+            OpStage::Unsent | OpStage::Ended => self.end(ServerConn::unregister_ioid),
         }
     }
 
@@ -451,7 +476,7 @@ impl IoidGuard {
 
     /// Hand the op the server answered to its caller as a [`HeldIoid`].
     fn hold(self) -> HeldIoid {
-        HeldIoid { _op: self }
+        HeldIoid { op: self }
     }
 }
 
@@ -461,15 +486,15 @@ impl IoidGuard {
 /// its one end is the caller's release, `_cancel`, whose DESTROY is not
 /// counted (`:201-203`).
 struct HeldIoid {
-    _op: IoidGuard,
+    op: IoidGuard,
 }
 
 impl Drop for IoidGuard {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.stage, OpStage::Ended) {
             OpStage::Ended => {}
-            OpStage::Unsent => self.server.unregister_ioid(self.ioid),
-            OpStage::Live => self.server.cancel_op(self.ioid),
+            OpStage::Unsent => self.end(ServerConn::unregister_ioid),
+            OpStage::Live => self.end(ServerConn::cancel_op),
         }
     }
 }
@@ -628,7 +653,7 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = PvaResult<T>>,
 {
-    use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at, yield_now};
+    use epics_base_rs::runtime::task::yield_now;
     let deadline = deadline_from_now(op_timeout);
     loop {
         if deadline <= Instant::now() {
@@ -1981,11 +2006,12 @@ impl OpLife {
         self.circuit.load(Ordering::SeqCst) && !self.binding.is_destroyed()
     }
 
-    /// End the op now, its DESTROY_REQUEST queued when this returns, though
-    /// its owner still waits on it. One that has ended sends nothing.
+    /// End the link put now, its DESTROY_REQUEST queued when this returns,
+    /// behind its DATA if that waits its turn, though its owner still waits on
+    /// it. One that has ended sends nothing.
     pub(crate) fn cancel(&self) {
         if let Some(server) = self.op.0.upgrade() {
-            server.cancel_op(self.op.1);
+            server.end_in_turn(self.op.1, ServerConn::cancel_op);
         }
     }
 }
@@ -2074,58 +2100,108 @@ async fn op_put_begin_attempt(
     fetch_present: bool,
     commit_timeout: Option<Duration>,
 ) -> Result<PutOp, PutEnd> {
-    let (server, sid) = channel.ensure_active().await?;
-    // `Channel::activate` registers the binding before the channel is
-    // active: none is a channel letting its SID go.
-    let binding = channel
-        .binding_of(&server, sid)
-        .ok_or(PvaError::Disconnected)?;
-    let order = server.byte_order();
-    let big_endian = matches!(order, ByteOrder::Big);
-    let codec = PvaCodec { big_endian };
+    let at = channel.ensure_active().await?;
+    PutClaim::new(channel.clone(), at, None)
+        .begin(request, fetch_present, commit_timeout)
+        .await
+}
 
-    // Encoded per attempt: a reconnect may land on a server of the other
-    // byte order.
-    let pv_req = match request {
-        Some(req) => req.encode_pv_request(order)?,
-        None => sentinel_all_fields().to_vec(),
-    };
-    let (ioid, mut stream) = server.register_ioid_stream(sid, Command::Put.code());
-    let mut ioid_guard = IoidGuard::new(server.clone(), ioid);
+/// A PUT op with nothing sent yet. A link put claims its own where it starts,
+/// ahead of the task that sends it: with it goes the place of its INIT among
+/// its circuit's requests.
+pub(crate) struct PutClaim {
+    channel: Arc<Channel>,
+    server: Arc<ServerConn>,
+    sid: u32,
+    stream: mpsc::UnboundedReceiver<Reply>,
+    op: IoidGuard,
+}
 
-    let init_req = codec.build_put_init(sid, ioid, &pv_req);
-    server.send_for_channel(sid, init_req).await?;
-    ioid_guard.sent();
-    let init_frame = await_put_reply(&server, ioid, &mut stream, None).await?;
-    let init = op_init_reply(&server, sid, &init_frame, "PUT").map_err(PutAnswer::Unreadable)?;
-    let intro = init.and_then(|d| reply_type(d, "PUT"));
-    let intro = Arc::new((ioid_guard.done_on_err(intro)).map_err(PutAnswer::Refused)?);
+impl PutClaim {
+    /// `turn` is [`IoidGuard::turn`].
+    pub(crate) fn new(
+        channel: Arc<Channel>,
+        (server, sid): (Arc<ServerConn>, u32),
+        turn: Option<Duration>,
+    ) -> Self {
+        let (ioid, stream) = match turn {
+            Some(_) => server.register_ioid_in_turn(sid, Command::Put.code()),
+            None => server.register_ioid_stream(sid, Command::Put.code()),
+        };
+        let mut op = IoidGuard::new(server.clone(), ioid);
+        op.turn = turn;
+        Self {
+            channel,
+            server,
+            sid,
+            stream,
+            op,
+        }
+    }
 
-    let present = if fetch_present {
-        let get_oput = codec.build_put_get(sid, ioid);
-        server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_put_reply(&server, ioid, &mut stream, None).await?;
-        let readback =
-            put_readback_reply(&server, sid, &snap_frame, &intro).map_err(PutAnswer::Unreadable)?;
-        let d = (ioid_guard.done_on_err(readback)).map_err(PutAnswer::Refused)?;
-        Some((d.value, d.changed))
-    } else {
-        None
-    };
+    /// See [`op_put_begin_attempt`].
+    pub(crate) async fn begin(
+        self,
+        request: Option<&dyn EncodePvRequest>,
+        fetch_present: bool,
+        commit_timeout: Option<Duration>,
+    ) -> Result<PutOp, PutEnd> {
+        let PutClaim {
+            channel,
+            server,
+            sid,
+            mut stream,
+            op: mut ioid_guard,
+        } = self;
+        let ioid = ioid_guard.ioid;
+        // `Channel::activate` registers the binding before the channel is
+        // active: none is a channel letting its SID go.
+        let binding = channel
+            .binding_of(&server, sid)
+            .ok_or(PvaError::Disconnected)?;
+        let order = server.byte_order();
+        let big_endian = matches!(order, ByteOrder::Big);
+        let codec = PvaCodec { big_endian };
 
-    Ok(PutOp {
-        server,
-        sid,
-        ioid,
-        stream,
-        held: ioid_guard.hold(),
-        order,
-        intro,
-        present,
-        op_timeout: commit_timeout,
-        channel: channel.clone(),
-        binding,
-    })
+        // Encoded per attempt: a reconnect may land on a server of the other
+        // byte order.
+        let pv_req = match request {
+            Some(req) => req.encode_pv_request(order)?,
+            None => sentinel_all_fields().to_vec(),
+        };
+        let waits = ioid_guard.send(sid, codec.build_put_init(sid, ioid, &pv_req))?;
+        ioid_guard.sent();
+        let init_frame = await_put_reply(&server, ioid, &mut stream, None, waits).await?;
+        let init =
+            op_init_reply(&server, sid, &init_frame, "PUT").map_err(PutAnswer::Unreadable)?;
+        let intro = init.and_then(|d| reply_type(d, "PUT"));
+        let intro = Arc::new((ioid_guard.done_on_err(intro)).map_err(PutAnswer::Refused)?);
+
+        let present = if fetch_present {
+            let waits = ioid_guard.send(sid, codec.build_put_get(sid, ioid))?;
+            let snap_frame = await_put_reply(&server, ioid, &mut stream, None, waits).await?;
+            let readback = put_readback_reply(&server, sid, &snap_frame, &intro)
+                .map_err(PutAnswer::Unreadable)?;
+            let d = (ioid_guard.done_on_err(readback)).map_err(PutAnswer::Refused)?;
+            Some((d.value, d.changed))
+        } else {
+            None
+        };
+
+        Ok(PutOp {
+            server,
+            sid,
+            ioid,
+            stream,
+            held: ioid_guard.hold(),
+            order,
+            intro,
+            present,
+            op_timeout: commit_timeout,
+            channel,
+            binding,
+        })
+    }
 }
 
 impl PutOp {
@@ -2194,7 +2270,7 @@ impl PutOp {
         // ioid — the same finalizer every abandoned op reaches.
         let frame = put_data_frame(sid, ioid, order, &intro, value, changed)?;
         superseded.iter().for_each(OpLife::cancel);
-        server.send_for_channel_sync(sid, frame)?;
+        let waits = held.op.send(sid, frame)?;
         Ok(PutSent {
             server,
             sid,
@@ -2203,6 +2279,7 @@ impl PutOp {
             held,
             intro,
             op_timeout,
+            waits,
             _channel: channel,
         })
     }
@@ -2280,6 +2357,8 @@ pub struct PutSent {
     intro: Arc<FieldDesc>,
     /// `None` for `op_put_begin_unbounded`'s op.
     op_timeout: Option<Duration>,
+    /// [`IoidGuard::send`]'s, of the DATA.
+    waits: Option<Instant>,
     /// See [`PutOp`]'s.
     _channel: Arc<Channel>,
 }
@@ -2309,10 +2388,11 @@ impl PutSent {
             held,
             intro,
             op_timeout,
+            waits,
             ..
         } = self;
 
-        let done_frame = await_put_reply(&server, ioid, &mut stream, op_timeout).await?;
+        let done_frame = await_put_reply(&server, ioid, &mut stream, op_timeout, waits).await?;
         let result =
             put_done_reply(&server, sid, &done_frame, &intro).map_err(PutAnswer::Unreadable)?;
         drop(held);
@@ -5229,19 +5309,31 @@ async fn await_frame_within(
 }
 
 /// [`await_frame_within`] for a PUT, whose reply counts as its answer when
-/// the circuit's reader could not read it.
+/// the circuit's reader could not read it. `waits` is [`IoidGuard::send`]'s:
+/// a request still not out by then goes out past the places it waits behind,
+/// one an op's task holds for good among them.
 async fn await_put_reply(
     server: &ServerConn,
     ioid: u32,
     stream: &mut mpsc::UnboundedReceiver<Reply>,
     op_timeout: Option<Duration>,
+    waits: Option<Instant>,
 ) -> Result<super::decode::Frame, PutEnd> {
-    await_frame_within(stream, op_timeout)
-        .await
-        .map_err(|e| match server.unreadable_reply(ioid) {
-            Some(fault) => PutAnswer::Unreadable(fault).into(),
-            None => e.into(),
-        })
+    let mut reply = std::pin::pin!(await_frame_within(stream, op_timeout));
+    let reply = match waits {
+        None => reply.await,
+        Some(due) => match timeout_at(due, reply.as_mut()).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                server.pass_turns(ioid);
+                reply.await
+            }
+        },
+    };
+    reply.map_err(|e| match server.unreadable_reply(ioid) {
+        Some(fault) => PutAnswer::Unreadable(fault).into(),
+        None => e.into(),
+    })
 }
 
 /// The next reply, settled behind the monitor frames read before it. The

@@ -2208,6 +2208,108 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel")
     }
 
     #[cfg(tokio_backend)]
+    /// A record's OUT writes a field of the record its FLNK forwards to, each
+    /// link its own channel: the target processes with that value, as from
+    /// pvxs, which sends every step of both puts where it reads the reply
+    /// before (`pvxs/src/clientget.cpp:510-543`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forward_processes_the_value_put_to_a_field_of_its_target() {
+        use crate::server::PvDatabaseSource;
+        use crate::server_native::PvaServer;
+        use epics_base_rs::server::ioc_builder::IocBuilder;
+        const PAIRS: usize = 20;
+        const PASSES: usize = 20;
+        let mut target = String::new();
+        let mut source = String::new();
+        for i in 0..PAIRS {
+            target += &format!(
+                r#"
+record(calc, "T{i}") {{ field(CALC, "A") field(FLNK, "T{i}:N") }}
+record(calc, "T{i}:N") {{ field(CALC, "VAL+1") }}
+"#
+            );
+            source += &format!(
+                r#"
+record(ao, "FLNK{i}") {{ field(OUT, {{pva:{{pv:"T{i}.A"}}}}) field(FLNK, {{pva:{{pv:"T{i}"}}}}) }}
+record(dfanout, "FAN{i}") {{ field(OUTA, {{pva:{{pv:"T{i}.A"}}}}) field(OUTB, {{pva:{{pv:"T{i}.PROC"}}}}) }}
+"#
+            );
+        }
+        let no_macros = std::collections::HashMap::new();
+        let target = IocBuilder::new().db_string(&target, &no_macros).unwrap();
+        let (target, _) = target.build().await.unwrap();
+        target.ioc_init().await;
+        let served = Arc::new(PvDatabaseSource::new(target.clone()));
+        let server = PvaServer::isolated(served).expect("test PVA server must start");
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let links: Vec<_> = (0..PAIRS)
+            .flat_map(|i| [format!("T{i}.A"), format!("T{i}"), format!("T{i}.PROC")])
+            .map(|pv| {
+                let cfg = PvaLinkConfig::defaults_for(&pv, LinkDirection::Out);
+                (cfg.clone(), Arc::new(PvaLink::held(cfg, client.clone())))
+            })
+            .collect();
+        let held = links.clone();
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                let resolver = install_pvalink_resolver(&db).await;
+                for (cfg, link) in held {
+                    resolver.registry.insert_for_test(&cfg, link);
+                }
+                Vec::new()
+            })
+            .db_string(&source, &no_macros)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        for (_, link) in &links {
+            until_connected(link).await;
+        }
+
+        let number = |pv: String| match target.get_pv(&pv).unwrap() {
+            EpicsValue::Double(v) => v,
+            other => panic!("{pv}: {other:?}"),
+        };
+        let mut stale = Vec::new();
+        for pass in 1..=PASSES {
+            for rec in ["FLNK", "FAN"] {
+                let v = (2 * pass) as f64 + if rec == "FAN" { 1.0 } else { 0.0 };
+                let processed: Vec<_> = (0..PAIRS).map(|i| number(format!("T{i}:N"))).collect();
+                for i in 0..PAIRS {
+                    let field = format!("{rec}{i}.VAL");
+                    let value = EpicsValue::Double(v);
+                    db.put_pv_no_process(&field, value).await.unwrap();
+                    db.process_record(&format!("{rec}{i}")).await.unwrap();
+                }
+                for (i, before) in processed.into_iter().enumerate() {
+                    let deadline =
+                        epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                    while number(format!("T{i}:N")) == before {
+                        let now = std::time::Instant::now();
+                        assert!(now < deadline, "{rec}{i}: T{i} never processed");
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    let processed_with = number(format!("T{i}"));
+                    if processed_with != v {
+                        stale.push((rec, i, v, processed_with));
+                    }
+                }
+                db.sync_external_link_puts().await;
+                for (_, link) in &links {
+                    link.put_landed().await;
+                }
+            }
+        }
+        let first: Vec<_> = stale.iter().take(4).collect();
+        assert!(stale.is_empty(), "{} stale: {first:?}", stale.len());
+    }
+
+    #[cfg(tokio_backend)]
     /// A `retry` value and forward for a target no server has yet hold no
     /// other link's put back, and go in their order once one does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

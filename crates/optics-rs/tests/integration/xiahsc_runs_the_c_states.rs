@@ -2191,10 +2191,13 @@ async fn a_client_that_goes_on_locating_does_not_hold_a_move_back() {
     let from = rig.hsc.seen().len();
     put_hsc(&rig, "l", "1.5").await;
     let asked = Instant::now();
-    while orders(&rig, from).is_empty() && asked.elapsed() < Duration::from_secs(5) {
+    while orders(&rig, from).is_empty() {
+        assert!(asked.elapsed() < FACT_BUDGET, "no move");
         put_hsc(&rig, "locate", "1").await;
         // not-a-wait: the pace of the client, less than MOVE_HESITATION
         task::sleep(Duration::from_millis(50)).await;
     }
+    let after = asked.elapsed();
+    assert!(after < Duration::from_secs(5), "{after:?}");
     assert_eq!(orders(&rig, from), ["!H-1 M 1400 1600"]);
 }

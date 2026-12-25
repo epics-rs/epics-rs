@@ -4980,10 +4980,21 @@ mod tests {
     }
 
     fn line_port(mgr: &PortManager, name: &str) -> crate::port_handle::PortHandle {
+        line_port_of(mgr, name, PortFlags::default().can_block)
+    }
+
+    fn line_port_of(
+        mgr: &PortManager,
+        name: &str,
+        can_block: bool,
+    ) -> crate::port_handle::PortHandle {
         let mut base = PortDriverBase::new(
             name,
             1,
-            PortFlags::default(),
+            PortFlags {
+                can_block,
+                ..PortFlags::default()
+            },
             InterfaceMask::OCTET,
             InterfaceMask::OCTET,
         );
@@ -5092,6 +5103,55 @@ mod tests {
             .unwrap();
         read_line(&handle);
         assert_eq!(*seen.lock().unwrap(), [b"".to_vec(), b"\r\n".to_vec()]);
+    }
+
+    /// What a holder of the port sets shows as the port's own when it lets the
+    /// port go, on the port's thread and on the caller's.
+    #[test]
+    fn the_own_input_eos_is_the_one_no_holder_of_the_port_has_changed() {
+        for (can_block, name) in [(false, "eos_own_sync"), (true, "eos_own_queued")] {
+            let mgr = Arc::new(PortManager::new());
+            let handle = line_port_of(&mgr, name, can_block);
+            let user = || AsynUser::new(0);
+            let eos = {
+                let handle = handle.clone();
+                move || {
+                    [handle.get_input_eos(&user()), handle.own_input_eos(&user())]
+                        .map(Result::unwrap)
+                }
+            };
+            assert_eq!(eos(), [b"", b""], "{name}");
+            handle.set_input_eos_blocking(user(), b"\n").unwrap();
+            assert_eq!(eos(), [b"\n", b"\n"], "{name}");
+
+            for left in [b"\n", b"\r"] {
+                let seen = {
+                    let eos = eos.clone();
+                    handle.lock_port_blocking(user(), move |calls| {
+                        [b";", b",", left].map(|to| {
+                            let to = crate::request::RequestOp::SetInputEos { eos: to.to_vec() };
+                            calls.call(&mut { to }, AsynUser::new(0)).unwrap();
+                            eos()
+                        })
+                    })
+                };
+                let own = b"\n";
+                assert_eq!(
+                    seen.unwrap(),
+                    [[b";", own], [b",", own], [left, own]],
+                    "{name}"
+                );
+                assert_eq!(eos(), [left, left], "{name}");
+            }
+
+            let hold = handle.queue_lock_port(user()).unwrap();
+            let to = crate::request::RequestOp::SetInputEos { eos: b"\n".into() };
+            let in_the_lock = user().locking_port(&handle);
+            handle.submit_blocking(to, in_the_lock).unwrap();
+            assert_eq!(eos(), [b"\n", b"\r"], "{name}");
+            drop(hold);
+            assert_eq!(eos(), [b"\n", b"\n"], "{name}");
+        }
     }
 
     /// C `getInputEos` called on its caller's thread (StreamDevice's

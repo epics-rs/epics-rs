@@ -304,7 +304,7 @@ impl RequestCell {
     }
 
     /// The part of [`Self::cancel`] that waits for nothing.
-    fn unqueue(&self) -> bool {
+    pub fn unqueue(&self) -> bool {
         let was_queued = {
             let mut slot = self.lock();
             let was_queued = slot.state.is_queued() && self.token.cancel();

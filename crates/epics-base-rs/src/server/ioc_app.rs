@@ -3513,7 +3513,7 @@ pub(crate) fn wire_subroutine(
             // `subRecord.c:116`, `aSubRecord.c:143`: the status is dropped
             // and nothing is printed, whatever the routine returned.
             let init_fn = init_fn.clone();
-            let _ = instance.call_subroutine(&init_fn);
+            let _ = instance.call_subroutine(&init_fn, None);
         }
     }
     // C resolves SNAM at init only for a record that will USE the resolution:

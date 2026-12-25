@@ -141,10 +141,20 @@ impl Drop for SyncLockHeld {
 /// after every driver `set_input_eos` it makes ([`PortActor::set_input_eos`])
 /// and every layer it pushes ([`PortActor::install_octet_interpose`]), and
 /// nothing else writes it.
+///
+/// Many a read sets a terminator for itself and the old one back at its end.
+/// The port's own is therefore the one it has when nobody holds it.
 #[derive(Clone, Default)]
 pub(crate) struct InputEos {
     multi_device: bool,
-    by_key: Arc<parking_lot::RwLock<HashMap<i32, EosAnswer>>>,
+    answers: Arc<parking_lot::RwLock<EosAnswers>>,
+}
+
+#[derive(Default)]
+struct EosAnswers {
+    now: HashMap<i32, EosAnswer>,
+    /// `now` as the port's holder found it, once that has changed it.
+    found: Option<HashMap<i32, EosAnswer>>,
 }
 
 /// One device's `getInputEos` answer and who gave it: C's EOS layer prints a
@@ -157,37 +167,60 @@ enum EosAnswer {
     Refused(AsynStatus, String),
 }
 
+impl EosAnswer {
+    fn into_result(self) -> AsynResult<Vec<u8>> {
+        match self {
+            Self::Layer(eos) | Self::Driver(eos) => Ok(eos),
+            Self::Refused(status, message) => Err(AsynError::Status { status, message }),
+        }
+    }
+}
+
 impl InputEos {
     fn of(driver: &dyn PortDriver) -> Self {
         let eos = Self {
             multi_device: driver.base().flags.multi_device,
-            by_key: Arc::default(),
+            answers: Arc::default(),
         };
         eos.publish(driver, -1);
+        eos.released();
         eos
     }
 
-    /// What `get_input_eos` answers `user`, a user linked to the port. An addr
-    /// no device was published for resolves to the port, as C `findInterface`
-    /// falls back to the port's interface (asynManager.c:1494-1502).
+    /// `addr`'s answer. An addr no device was published for resolves to the
+    /// port, as C `findInterface` falls back to the port's interface
+    /// (asynManager.c:1494-1502).
+    fn answer(&self, by_key: &HashMap<i32, EosAnswer>, addr: i32) -> AsynResult<EosAnswer> {
+        let key = crate::port::eos_device_key(self.multi_device, addr);
+        let answer = by_key.get(&key).or_else(|| by_key.get(&-1));
+        answer.cloned().ok_or_else(|| AsynError::Status {
+            status: AsynStatus::Error,
+            message: "getInputEos: no driver behind this port".into(),
+        })
+    }
+
+    /// What `get_input_eos` answers `user`, a user linked to the port.
     pub(crate) fn get(&self, user: &AsynUser) -> AsynResult<Vec<u8>> {
-        let key = crate::port::eos_device_key(self.multi_device, user.addr);
-        let answer = {
-            let by_key = self.by_key.read();
-            by_key.get(&key).or_else(|| by_key.get(&-1)).cloned()
-        };
-        match answer {
-            Some(EosAnswer::Layer(eos)) => {
-                crate::interpose::eos::trace_get_eos(user, &eos);
-                Ok(eos)
-            }
-            Some(EosAnswer::Driver(eos)) => Ok(eos),
-            Some(EosAnswer::Refused(status, message)) => Err(AsynError::Status { status, message }),
-            None => Err(AsynError::Status {
-                status: AsynStatus::Error,
-                message: "getInputEos: no driver behind this port".into(),
-            }),
+        let answer = self.answer(&self.answers.read().now, user.addr)?;
+        if let EosAnswer::Layer(eos) = &answer {
+            crate::interpose::eos::trace_get_eos(user, eos);
         }
+        answer.into_result()
+    }
+
+    /// What it answers at `addr` when nobody holds the port.
+    pub(crate) fn own(&self, addr: i32) -> AsynResult<Vec<u8>> {
+        let answer = {
+            let answers = self.answers.read();
+            self.answer(answers.found.as_ref().unwrap_or(&answers.now), addr)?
+        };
+        answer.into_result()
+    }
+
+    /// The holder of the port is done: what it leaves is the port's own.
+    fn released(&self) {
+        let found = self.answers.write().found.take();
+        drop(found);
     }
 
     /// Every device's readback, not only `addr`'s: a driver may keep one
@@ -198,7 +231,7 @@ impl InputEos {
         } else {
             0..0
         };
-        let known: Vec<i32> = self.by_key.read().keys().copied().collect();
+        let known: Vec<i32> = self.answers.read().now.keys().copied().collect();
         let readback: HashMap<_, _> = [-1, addr]
             .into_iter()
             .chain(devices)
@@ -215,7 +248,9 @@ impl InputEos {
                 (crate::port::eos_device_key(self.multi_device, addr), answer)
             })
             .collect();
-        *self.by_key.write() = readback;
+        let mut answers = self.answers.write();
+        let before = std::mem::replace(&mut answers.now, readback);
+        answers.found.get_or_insert(before);
     }
 }
 
@@ -555,7 +590,7 @@ impl Lend {
         else {
             unreachable!("only the holder gives the actor back, between its steps");
         };
-        let held = actor.answer.take();
+        let held = actor.released();
         match parked {
             None => {
                 *slot = LendSlot::Back(actor);
@@ -935,7 +970,7 @@ fn run_and_answer(access: &mut Access<'_>, request: Taken) {
         let _in = scope.enter();
         run_claimed(access, op, user)
     };
-    let held = access.with(|actor| actor.answer.take()).ok().flatten();
+    let held = access.with(PortActor::released).ok().flatten();
     if let Reply::Result(reply) = reply {
         match held {
             Some(held) if scope == SectionScope::default() => {
@@ -1908,6 +1943,8 @@ pub(crate) struct PortActor {
     rescanned_exceptions: u64,
     sync_lock: SyncLock,
     input_eos: InputEos,
+    /// The port's holder has changed `input_eos`.
+    eos_changed: bool,
     lend: Arc<Lend>,
     /// What the driver calls of the running request hold its answer back by
     /// ([`crate::port::PortDriverBase::hold_answer`]).
@@ -1978,6 +2015,7 @@ impl PortActor {
             rescanned_exceptions: seen_exceptions,
             sync_lock: SyncLock::default(),
             input_eos,
+            eos_changed: false,
             lend,
             answer: None,
             left: None,
@@ -2020,8 +2058,22 @@ impl PortActor {
     /// as of the last set, refused or not.
     fn set_input_eos(&mut self, user: &AsynUser, eos: &[u8]) -> AsynResult<()> {
         let set = self.driver.set_input_eos(user, eos);
-        self.input_eos.publish(&*self.driver, user.addr);
+        self.publish_input_eos(user.addr);
         set
+    }
+
+    fn publish_input_eos(&mut self, addr: i32) {
+        self.input_eos.publish(&*self.driver, addr);
+        self.eos_changed = true;
+    }
+
+    /// The end of a hold of the port, of one request or of more: what the
+    /// driver calls in it hold the answer back by.
+    fn released(&mut self) -> Option<AnswerHold> {
+        if std::mem::take(&mut self.eos_changed) {
+            self.input_eos.released();
+        }
+        self.answer.take()
     }
 
     /// A layer pushed onto `addr`'s octet chain, which can change what that
@@ -2035,7 +2087,7 @@ impl PortActor {
         self.driver
             .base_mut()
             .install_octet_interpose_addr(addr, layer);
-        self.input_eos.publish(&*self.driver, addr);
+        self.publish_input_eos(addr);
     }
 
     /// A fixture's registration: the connect `new` armed runs now, as C's

@@ -8,6 +8,7 @@ static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
 use alloc_count::named::Name;
 
+mod a_command_sent_as_its_driver_ends_is_dropped;
 mod a_put_sent_as_its_plugin_ends_is_answered;
 mod an_array_sent_as_its_plugin_ends_is_given_back;
 mod driver_thread_burst_allocates_nothing;

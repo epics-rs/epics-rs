@@ -26,6 +26,7 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
+use epics_libcom_rs::runtime::answered;
 pub use epics_libcom_rs::runtime::task::{StackSizeClass, ThreadPriority};
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -65,7 +66,7 @@ impl fmt::Display for TryRecvError {
 impl std::error::Error for TryRecvError {}
 
 /// Cloneable sender side of an acquisition command channel.
-pub struct CommandSender<T>(tokio::sync::mpsc::Sender<T>);
+pub struct CommandSender<T>(answered::Sender<T>);
 
 impl<T> Clone for CommandSender<T> {
     fn clone(&self) -> Self {
@@ -81,15 +82,15 @@ impl<T> CommandSender<T> {
 
     /// Send a command without waiting. Returns the value back on failure.
     pub fn try_send(&self, value: T) -> Result<(), SendError<T>> {
-        self.0.try_send(value).map_err(|e| match e {
-            tokio::sync::mpsc::error::TrySendError::Full(v)
-            | tokio::sync::mpsc::error::TrySendError::Closed(v) => SendError(v),
-        })
+        match self.0.try_reserve() {
+            Ok(permit) => permit.send(value).map_err(|e| SendError(e.0)),
+            Err(_) => Err(SendError(value)),
+        }
     }
 }
 
 /// Receiver side of an acquisition command channel.
-pub struct CommandReceiver<T>(tokio::sync::mpsc::Receiver<T>);
+pub struct CommandReceiver<T>(answered::BoundedReceiver<T>);
 
 impl<T> CommandReceiver<T> {
     /// Await the next command. Returns `None` when all senders have been dropped.
@@ -108,7 +109,7 @@ impl<T> CommandReceiver<T> {
 
 /// Create a bounded acquisition command channel.
 pub fn command_channel<T>(capacity: usize) -> (CommandSender<T>, CommandReceiver<T>) {
-    let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+    let (tx, rx) = answered::bounded(capacity.max(1));
     (CommandSender(tx), CommandReceiver(rx))
 }
 

@@ -179,7 +179,7 @@ Command lines
 - CA server: a stop, SIGTERM or `iocPause` first sends the replies a client is owed, and ends a TLS connection in order; they were lost.
 - CA server: the audit file gets each put when it ends, and alarm acknowledgements are in the put log and the audit.
 - CA server and client TLS, PVA TLS: a session is never resumed, so a client whose certificate has expired no longer gets back in on an old session.
-- IOC and gateways: a SIGTERM that arrives while another wait begins is no longer missed.
+- IOC, gateways, PVA servers and procserv-rs: a SIGTERM or SIGINT that arrives while the program begins to listen for it is no longer missed. The program ran on.
 - IOC: SIGTERM and SIGINT run the exit callbacks to their end, with autosave stopped in order; no further line of `st.cmd` runs after one. A terminal or log pipe that is gone no longer ends a thread of the CA server or softioc-rs that writes a message, and softioc-rs shows warnings and errors on the console.
 - IOC: device calls and ports that do not return no longer keep `exit`, SIGTERM and SIGINT from ending the process. They wait about 8 s for all such calls together, name each record or port on the console and go on. A record held in a call keeps no other record from closing its links.
 - IOC: a second SIGINT or SIGTERM, a second or more after the first, ends the process at once, also while an exit callback runs. The first one says so on the console if the process is still there after 1 s.
@@ -442,6 +442,7 @@ Command lines
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
+- libcom: `runtime::signal::signal`, tokio's Unix signal listener that also tells of a signal that comes while it is set up.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
 - libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue` and `PortHandle::own_input_eos`, the terminator a port has when nobody holds it.

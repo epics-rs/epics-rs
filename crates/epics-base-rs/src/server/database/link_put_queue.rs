@@ -243,13 +243,15 @@ struct StagedPut {
     /// Its place in [`QueueInner::ready`], [`Self::HELD_BACK`] with none.
     place: u64,
     /// The one before it on its link, at a place of its own. One staged
-    /// between the two gave its place up, so a link has two at most.
+    /// between the two gave its place up, and this one is given its own when
+    /// the older leaves.
     older: Option<Box<StagedPut>>,
 }
 
 impl StagedPut {
-    /// Its turn came while its link was held: it is given a place, behind
-    /// every other, when the hold ends.
+    /// Its turn came while its link was held, or it replaced a forward that
+    /// had an older one: it is given a place, behind every other, when the
+    /// hold ends or the older leaves.
     const HELD_BACK: u64 = u64::MAX;
 
     /// Drop a value whose link was removed before it was sent.
@@ -506,8 +508,8 @@ type ReadyOpen = (Channel, Option<super::CaLinkInit>, Option<super::OpenPass>);
 struct QueueInner {
     /// Each link's last value not issued yet, with the one before it. For
     /// each its key is in `ready`, a put task waits for its turn with it, its
-    /// put is `in_flight` and has not taken it, or its turn came while the
-    /// link was `held`: exactly one of these.
+    /// put is `in_flight` and has not taken it, or it is
+    /// [`StagedPut::HELD_BACK`]: exactly one of these.
     links: HashMap<LinkKey, StagedPut>,
     /// Each with its number, which rises.
     ready: VecDeque<(u64, Ready)>,
@@ -579,19 +581,35 @@ impl QueueInner {
         self.places
     }
 
-    /// The value of the put at `place` leaves its link.
+    /// The value of the put at `place` leaves its link, and whether that
+    /// leaves one held back.
     fn take_at<K: Clone + Eq + std::hash::Hash>(
         links: &mut HashMap<K, StagedPut>,
         key: &K,
         place: u64,
-    ) -> Option<StagedPut> {
+    ) -> Option<(StagedPut, bool)> {
         let mut newest = links.remove(key)?;
         if newest.place == place {
-            return Some(newest);
+            return Some((newest, false));
         }
         let older = newest.older.take_if(|older| older.place == place);
+        let held_back = newest.place == StagedPut::HELD_BACK;
         links.insert(key.clone(), newest);
-        older.map(|older| *older)
+        older.map(|older| (*older, held_back))
+    }
+
+    /// Give the link's newest value a place if it has none and waits for no
+    /// older one. True if it did.
+    fn place_held_back(&mut self, key: &LinkKey) -> bool {
+        let waits = |s: &StagedPut| s.place == StagedPut::HELD_BACK && s.older.is_none();
+        let found = self.links.get(key).is_some_and(waits);
+        if found {
+            let place = self.place_put(key.clone());
+            if let Some(staged) = self.links.get_mut(key) {
+                staged.place = place;
+            }
+        }
+        found
     }
 
     /// The forward at `place` is one staged later no more.
@@ -780,25 +798,29 @@ impl LinkPutQueue {
             // C's `callAdd` is false for a link already on the list
             // (`dbCa.c:135`), and its forward then leaves ahead of a value
             // staged before it. Here that one gets a place behind the value
-            // too, as in [`Self::stage_forward`].
+            // too, as in [`Self::stage_forward`], a third once the first has
+            // left.
             let keeps_place = (prev.as_ref())
                 .is_some_and(|p| p.place > inner.last_ca_put || !key.channel.is_ca_forward());
-            match prev {
-                Some(prev) if !keeps_place && prev.older.is_none() => {
-                    staged.older = Some(Box::new(prev));
-                }
-                Some(prev) => {
-                    staged.place = prev.place;
+            let placed = match prev {
+                Some(prev) if keeps_place || prev.older.is_some() => {
+                    staged.place = if keeps_place {
+                        prev.place
+                    } else {
+                        StagedPut::HELD_BACK
+                    };
                     staged.older = prev.older;
                     Self::supersede(&mut inner, &key, prev.completion);
+                    false
                 }
-                None => {}
-            }
-            if !keeps_place {
-                staged.place = inner.place_put(key.clone());
-            }
+                prev => {
+                    staged.older = prev.map(Box::new);
+                    staged.place = inner.place_put(key.clone());
+                    true
+                }
+            };
             inner.links.insert(key, staged);
-            !keeps_place
+            placed
         };
         if wake {
             self.work.signal();
@@ -879,7 +901,7 @@ impl LinkPutQueue {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         if key.channel.removed() {
-            let staged = QueueInner::take_at(&mut inner.links, key, turn.number)?;
+            let staged = inner.links.remove(key)?;
             let idle = inner.is_idle();
             drop(guard);
             staged.removed();
@@ -935,24 +957,27 @@ impl LinkPutQueue {
         else {
             return;
         };
-        let mut wake_work = holds
-            && inner.held.remove(&key)
-            && (inner.links.get(&key)).is_some_and(|s| s.place == StagedPut::HELD_BACK);
+        let mut held_back = holds && inner.held.remove(&key);
         let removed = key.channel.removed();
         let mut dropped = None;
         let op = match op {
+            None if removed => {
+                dropped = inner.links.remove(&key);
+                None
+            }
             None => match QueueInner::take_at(&mut inner.links, &key, turn.number) {
-                Some(staged) if removed => {
-                    dropped = Some(staged);
-                    None
-                }
-                Some(staged) if staged.renewed && !inner.links.contains_key(&key) => {
+                Some((mut staged, _)) if staged.renewed && !inner.links.contains_key(&key) => {
+                    staged.place = StagedPut::HELD_BACK;
                     inner.links.insert(key.clone(), staged);
-                    wake_work = true;
+                    held_back = true;
                     None
                 }
-                staged => staged.map(|staged| {
+                taken => taken.map(|(staged, behind)| {
                     completion = staged.completion;
+                    held_back = behind;
+                    if let Some(older) = staged.older {
+                        inner.links.insert(key.clone(), *older);
+                    }
                     staged.op
                 }),
             },
@@ -972,12 +997,7 @@ impl LinkPutQueue {
                 inner.unsent.insert(site(&key));
             }
         }
-        if wake_work {
-            let place = inner.place_put(key.clone());
-            if let Some(staged) = inner.links.get_mut(&key) {
-                staged.place = place;
-            }
-        }
+        let wake_work = held_back && inner.place_held_back(&key);
         let wake_idle = inner.is_idle();
         drop(guard);
         if let Some(staged) = dropped {
@@ -1330,22 +1350,30 @@ impl HeldValue for LinkPutQueue {
     /// Off its link as the put is issued: one staged from here on is another.
     /// `None` for a link removed since its turn came.
     fn take(&self, turn: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)> {
-        let inner = &mut *self.inner.lock();
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
         let put = inner.in_flight.get_mut(&turn)?;
         if put.key.channel.removed() {
             return None;
         }
+        let (staged, held_back) = QueueInner::take_at(&mut inner.links, &put.key, turn)?;
         let StagedPut {
             value,
             op,
             completion,
             ..
-        } = QueueInner::take_at(&mut inner.links, &put.key, turn)?;
+        } = staged;
         put.op = Some(op);
         put.completion = completion;
         put.holds = waits && op == LinkPutOp::Plain;
         if put.holds {
             inner.held.insert(put.key.clone());
+        }
+        if held_back {
+            let key = put.key.clone();
+            inner.place_held_back(&key);
+            drop(guard);
+            self.work.signal();
         }
         Some((value, op))
     }
@@ -2237,6 +2265,42 @@ mod tests {
         }
     }
 
+    /// Boundary: of two puts of a link that wait for their circuit the later
+    /// fails first. The earlier is still sent, and before one staged since.
+    #[test]
+    fn a_put_that_fails_before_its_links_earlier_one_leaves_that_one() {
+        for renewed in [false, true] {
+            let q = LinkPutQueue::default();
+            let forward = |v| {
+                q.stage_put(key("T.PROC"), EpicsValue::Long(v), PutWaiter::Notify)
+                    .expect("a completion")
+            };
+            let earlier = forward(1);
+            let (_, first) = start(&q);
+            put(&q, "T.A", 2);
+            let later = forward(3);
+            let (_, value, _) = issue(&q).expect("the value");
+            q.finish(&value, written(false));
+            let (_, second) = start(&q);
+            let since = renewed.then(|| forward(4));
+            q.finish(&second, written(true));
+            assert!(q.take_ready().is_none(), "behind the earlier");
+            assert_eq!(value_of(&q, &first), EpicsValue::Long(1));
+            q.finish(&first, written(false));
+            resolved(earlier).unwrap();
+            let failed = resolved(later).unwrap_err();
+            assert_eq!(failed.contains("superseded"), renewed, "{failed}");
+            if let Some(since) = since {
+                let (_, turn, value) = issue(&q).expect("the one staged since");
+                assert_eq!(value, EpicsValue::Long(4));
+                q.finish(&turn, written(false));
+                resolved(since).unwrap();
+            }
+            assert!(q.take_ready().is_none(), "{renewed}");
+            assert!(q.is_idle(), "{renewed}");
+        }
+    }
+
     /// Boundary: a held link's turns, one or two, send nothing, and its last
     /// value goes out behind all, staged before the hold ends or after.
     #[test]
@@ -2731,7 +2795,11 @@ mod tests {
         };
         let sent = |name: &str, v| (name.to_string(), EpicsValue::Long(v));
         assert!(first.try_recv().is_err(), "before its put");
+        let mut woken = std::pin::pin!(q.work.listen());
+        woken.as_mut().enable();
         assert_eq!(leave(), sent("T.PROC", 1));
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(woken.poll(cx).is_ready(), "the third has its place");
         resolved(first).unwrap();
         assert_eq!(leave(), sent("T.A", 1));
         assert_eq!(leave(), sent("U.A", 1));
@@ -2739,6 +2807,245 @@ mod tests {
         assert_eq!(leave(), sent("T.PROC", 3));
         resolved(third).unwrap();
         assert!(q.is_idle());
+    }
+
+    /// Seven steps, in each order: puts of two values and of the forward to
+    /// their record, and turns; or of one value, with a circuit that is full
+    /// when the forward's turn comes and sends one at a step.
+    #[test]
+    fn a_forward_is_sent_behind_its_values_and_once_a_round() {
+        const FORWARD: usize = 2;
+        let links = ["T.A", "T.B", "T.PROC"].map(key);
+        for order in 0..2 * 4_u32.pow(7) {
+            let full = order & 1 == 1;
+            let steps: Vec<_> = (0..7)
+                .map(|i| (order >> (2 * i + 1)) as usize & 3)
+                .collect();
+            let q = LinkPutQueue::default();
+            let (mut given, mut sent) = ([0_usize; 3], [0; 3]);
+            // By forward: its answer, the values staged before it, and
+            // whether it was sent.
+            let mut forwards = Vec::new();
+            let mut since_forward = [0; 3];
+            let mut circuit = VecDeque::new();
+            let mut send =
+                |link: usize, turn: &PutTurn, given: &[usize; 3], forwards: &mut Vec<_>| {
+                    let taken = q.take(turn.number, false);
+                    q.finish(turn, written(false));
+                    let Some((value, _)) = taken else { return };
+                    let Some(EpicsValue::Long(value)) = value.for_target(None) else {
+                        panic!("not the value staged");
+                    };
+                    let value = value as usize;
+                    assert!(value > sent[link], "{full} {steps:?}: {link} sends {value}");
+                    if link == FORWARD {
+                        let (_, owed, went): &mut (_, [usize; 3], bool) = &mut forwards[value - 1];
+                        assert!(
+                            sent[0] >= owed[0] && sent[1] >= owed[1],
+                            "{full} {steps:?}: {value} finds {sent:?}"
+                        );
+                        *went = true;
+                        since_forward = [0; 3];
+                    } else if given[FORWARD] > sent[FORWARD] {
+                        since_forward[link] += 1;
+                        assert!(
+                            full || since_forward[link] < 2,
+                            "{steps:?}: a forward waits for two rounds"
+                        );
+                    }
+                    sent[link] = value;
+                };
+            let next_turn = |circuit: &mut VecDeque<PutTurn>| loop {
+                let (key, turn) = take_put(&q)?;
+                if q.start(&key, &turn).is_none() {
+                    continue;
+                }
+                let link = links.iter().position(|l| *l == key).unwrap();
+                if !full || link != FORWARD {
+                    return Some((link, turn));
+                }
+                circuit.push_back(turn);
+                assert!(circuit.len() <= 3, "{steps:?}");
+            };
+            for &step in &steps {
+                match step {
+                    3 => {
+                        if let Some((link, turn)) = next_turn(&mut circuit) {
+                            send(link, &turn, &given, &mut forwards);
+                        }
+                    }
+                    1 if full => {
+                        if let Some(turn) = circuit.pop_front() {
+                            send(FORWARD, &turn, &given, &mut forwards);
+                        }
+                    }
+                    link => {
+                        let owed = given;
+                        given[link] += 1;
+                        let value = EpicsValue::Long(given[link] as i32);
+                        let waiter = match link {
+                            FORWARD => PutWaiter::Notify,
+                            _ => PutWaiter::None,
+                        };
+                        if let Some(done) = q.stage_put(links[link].clone(), value, waiter) {
+                            forwards.push((done, owed, false));
+                        }
+                    }
+                }
+            }
+            loop {
+                if let Some((link, turn)) = next_turn(&mut circuit) {
+                    send(link, &turn, &given, &mut forwards);
+                } else if let Some(turn) = circuit.pop_front() {
+                    send(FORWARD, &turn, &given, &mut forwards);
+                } else {
+                    break;
+                }
+            }
+            assert!(q.is_idle(), "{full} {steps:?}");
+            assert_eq!(sent, given, "{full} {steps:?}");
+            for (done, _, went) in forwards {
+                match resolved(done) {
+                    Ok(()) => assert!(went, "{full} {steps:?}"),
+                    Err(e) => assert!(!went && e.contains("superseded"), "{full} {steps:?}: {e}"),
+                }
+            }
+        }
+    }
+
+    /// A circuit that sends nothing keeps two puts of a forward, however
+    /// often its value goes out before it, and sends them in the end.
+    #[test]
+    fn forwards_that_wait_for_a_circuit_do_not_add_up() {
+        const PASSES: i32 = 1000;
+        let q = LinkPutQueue::default();
+        let mut waiting = VecDeque::new();
+        let mut turns = || {
+            while let Some((key, turn)) = take_put(&q) {
+                if q.start(&key, &turn).is_none() {
+                    continue;
+                }
+                if key.channel.is_ca_forward() {
+                    waiting.push_back(turn);
+                } else {
+                    q.take(turn.number, false).expect("a value");
+                    q.finish(&turn, written(false));
+                }
+            }
+            std::mem::take(&mut waiting)
+        };
+        let mut circuit = VecDeque::new();
+        for pass in 1..=PASSES {
+            put(&q, "T.A", pass);
+            put(&q, "T.PROC", pass);
+            circuit.append(&mut turns());
+        }
+        assert_eq!(circuit.len(), 2);
+        let mut sent = Vec::new();
+        while let Some(turn) = circuit.pop_front() {
+            if let Some((value, _)) = q.take(turn.number, false) {
+                sent.push(value.for_target(None).unwrap());
+            }
+            q.finish(&turn, written(false));
+            circuit.append(&mut turns());
+        }
+        assert_eq!(sent, [1, PASSES].map(EpicsValue::Long));
+        assert!(q.is_idle());
+    }
+
+    /// Three forwards, each behind a value, the third while the first waits
+    /// for its turn, for its circuit, or for a target that does not take puts.
+    #[test]
+    fn a_forward_behind_a_waiting_one_is_sent_or_ends_with_its_link() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum First {
+            InLine,
+            Started,
+            Held,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Sent,
+            Refused,
+            Removed { told: bool },
+        }
+        for first in [First::InLine, First::Started, First::Held] {
+            for end in [
+                End::Sent,
+                End::Refused,
+                End::Removed { told: false },
+                End::Removed { told: true },
+            ] {
+                let q = LinkPutQueue::default();
+                let link = crate::server::record::OpenLatch::default();
+                let proc = key_on("T.PROC", &link);
+                let waiter = || match first {
+                    First::Held => PutWaiter::None,
+                    _ => PutWaiter::Notify,
+                };
+                let forward = |v| q.stage_put(proc.clone(), EpicsValue::Long(v), waiter());
+                let mut answers = vec![forward(1)];
+                let started = (first != First::InLine).then(|| start(&q).1);
+                if first == First::Held {
+                    q.take(started.as_ref().unwrap().number, true).unwrap();
+                }
+                for (v, value) in [(2, "T.A"), (3, "T.B")] {
+                    put(&q, value, v);
+                    answers.push(forward(v));
+                    if first != First::InLine {
+                        let (_, value, _) = issue_next(&q).expect("the value");
+                        q.finish(&value, written(false));
+                    }
+                }
+                if let End::Removed { told } = end {
+                    link.remove();
+                    if told {
+                        q.remove_link(None, "OUT");
+                    }
+                }
+                let mut sent = Vec::new();
+                let mut leave = |key: &LinkKey, turn: &PutTurn, refused: bool| {
+                    if !refused && let Some((value, _)) = q.take(turn.number, true) {
+                        let value = value.for_target(None).unwrap();
+                        sent.push((key.channel.name.to_string(), value));
+                    }
+                    q.finish(turn, written(refused));
+                };
+                let mut refused = end == End::Refused;
+                if let Some(turn) = &started {
+                    let refused = std::mem::take(&mut refused);
+                    match first {
+                        First::Held => q.finish(turn, written(refused)),
+                        _ => leave(&proc, turn, refused),
+                    }
+                }
+                while let Some((key, turn)) = take_put(&q) {
+                    if q.start(&key, &turn).is_some() {
+                        let refused = key == proc && std::mem::take(&mut refused);
+                        leave(&key, &turn, refused);
+                    }
+                }
+                sent.retain(|(name, _)| name == "T.PROC");
+                let sent: Vec<_> = sent.into_iter().map(|(_, value)| value).collect();
+                let due: &[i32] = match (end, first) {
+                    (End::Removed { .. }, _) => &[],
+                    (End::Sent, First::InLine | First::Started) => &[1, 3],
+                    _ => &[3],
+                };
+                let due: Vec<_> = due.iter().map(|v| EpicsValue::Long(*v)).collect();
+                assert_eq!(sent, due, "{first:?} {end:?}");
+                assert!(q.is_idle(), "{first:?} {end:?}");
+                assert!(q.take_ready().is_none(), "{first:?} {end:?}");
+                for (v, answer) in (1..).zip(answers.into_iter().flatten()) {
+                    let answer = resolved(answer);
+                    assert_eq!(
+                        answer.is_ok(),
+                        due.contains(&EpicsValue::Long(v)),
+                        "{first:?} {end:?}: {v} {answer:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Boundary: a forward whose task runs before that of the value ahead of

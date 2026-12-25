@@ -2324,6 +2324,10 @@ record(ao, "B") { field(VAL, "2") field(OUT, "T2 CA") }
     /// Two passes of `S`, its value 1 and then 2, while another thread has
     /// `T`, whose put from the first pass is in its turn.
     async fn two_passes_while_t_is_held(source: &str) -> Arc<PvDatabase> {
+        written_while_t_is_held(source, &[("S", 1.0), ("S", 2.0)]).await
+    }
+
+    async fn written_while_t_is_held(source: &str, writes: &[(&str, f64)]) -> Arc<PvDatabase> {
         let target = r#"record(calc, "T") { field(CALC, "A") field(INPA, "T.LOPR") }"#;
         let db = crate::server::ioc_builder::IocBuilder::new()
             .db_string(&format!("{target}\n{source}"), &HashMap::new())
@@ -2348,9 +2352,9 @@ record(ao, "B") { field(VAL, "2") field(OUT, "T2 CA") }
             }
         });
         lock.await.unwrap();
-        for value in [1.0, 2.0] {
-            db.put_pv("S", EpicsValue::Double(value)).await.unwrap();
-            db.process_record("S").await.unwrap();
+        for (record, value) in writes {
+            db.put_pv(record, EpicsValue::Double(*value)).await.unwrap();
+            db.process_record(record).await.unwrap();
             while !db.inner.link_puts.is_in_flight() {
                 crate::runtime::task::yield_now().await;
             }
@@ -2385,6 +2389,44 @@ record(ao, "B") { field(VAL, "2") field(OUT, "T2 CA") }
                     "{t}: {source}"
                 );
             }
+        }
+    }
+
+    /// `A` and `C` of `W` process it, `LOPR` does not. A link staged again
+    /// keeps its place, so the last value of `A` goes out before the `C`
+    /// staged between two of its puts, and `LOPR` between the two.
+    #[cfg_attr(
+        tokio_backend,
+        tokio::test(flavor = "multi_thread", worker_threads = 4)
+    )]
+    #[cfg_attr(exec_backend, epics_macros_rs::epics_test)]
+    async fn a_waiting_put_that_processes_its_target_keeps_its_place() {
+        let source = r#"
+record(ao, "S") { field(OUT, "T CA") }
+record(ao, "A") { field(OUT, "W.A CA") }
+record(ao, "V") { field(OUT, "W.LOPR CA") }
+record(ao, "C") { field(OUT, "W.C CA") }
+record(calc, "W") { field(INPB, "W.LOPR") field(CALC, "A*100+B*10+C") field(FLNK, "L") }
+record(compress, "L") { field(INP, "W") field(ALG, "Circular Buffer") field(NSAM, "9") }
+"#;
+        let twice = [
+            ("A", 1.0),
+            ("V", 1.0),
+            ("C", 1.0),
+            ("A", 2.0),
+            ("V", 2.0),
+            ("C", 2.0),
+        ];
+        let thrice = [("A", 1.0), ("A", 2.0), ("C", 2.0), ("A", 3.0)];
+        for (writes, processed) in [(&twice[..], [200.0, 222.0]), (&thrice[..], [300.0, 302.0])] {
+            let writes = [&[("S", 1.0)], writes].concat();
+            let db = written_while_t_is_held(source, &writes).await;
+            let log = db.get_pv("L").unwrap();
+            assert_eq!(
+                log,
+                EpicsValue::DoubleArray(processed.to_vec().into()),
+                "{writes:?}"
+            );
         }
     }
 

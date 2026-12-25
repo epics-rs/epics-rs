@@ -194,7 +194,9 @@ async fn ioc_of(servers: &[&Server], targets: &[String]) -> Arc<PvDatabase> {
         "record(aao, \"{FILL}_\") {{ field(NELM, \"{ELEMENTS}\") field(FTVL, \"DOUBLE\") \
          field(OUT, \"{FILL} CA\") }}\n\
          record(calcout, \"LOCAL\") {{ field(ODLY, \"10\") }}\n\
-         record(ao, \"LOCAL_\") {{ field(OUT, \"LOCAL.PROC CA\") }}\n"
+         record(ao, \"LOCAL_\") {{ field(OUT, \"LOCAL.PROC CA\") }}\n\
+         record(ao, \"NEAR\") {{ }}\n\
+         record(ao, \"PASS\") {{ field(OUT, \"NEAR.LOPR CA\") field(FLNK, \"FAR.PROC CA\") }}\n"
     );
     for name in targets {
         records += &format!("record(ao, \"{name}_\") {{ field(OUT, \"{name} CA\") }}\n");
@@ -426,6 +428,55 @@ fn a_full_circuit_holds_up_no_put_to_another_server() {
             read,
             sent.map(|(name, value)| (name.to_string(), false, value))
         );
+    });
+}
+
+/// A value put to a local record before each forward to a server that reads
+/// nothing: two of the forwards wait, however many are made.
+#[test]
+fn forwards_do_not_add_up_at_a_full_circuit() {
+    const PASSES: u32 = 100;
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
+        return;
+    };
+    on_the_runtime_of_an_ioc(async {
+        let server = Server::start(port, false);
+        let db = ioc_of(&[&server], &[]).await;
+        let pass = async |value| {
+            let value = EpicsValue::Double(value);
+            let put = db.put_record_field_from_ca("PASS", "VAL", value);
+            put.await.expect("put");
+        };
+        let far = |(name, ..): &Put| name == "FAR.PROC";
+        let deadline = deadline_from_now(FACT_BUDGET);
+        while !server.writes.lock().iter().any(far) {
+            assert!(Instant::now() < deadline, "FAR.PROC takes no put");
+            pass(0.0).await;
+            sleep(Duration::from_millis(5)).await;
+        }
+        db.sync_external_link_puts().await;
+        let passes = async || {
+            server.writes.lock().retain(|put| !far(put));
+            for n in 1..=PASSES {
+                pass(f64::from(n)).await;
+                until("the value is put", || {
+                    db.get_pv("NEAR.LOPR").unwrap().to_f64() == Some(f64::from(n))
+                })
+                .await;
+            }
+            db.external_link_puts_completed()
+        };
+        let completed = server.past_the_bound(&db, passes).await;
+        server.held.store(false, Ordering::SeqCst);
+        db.sync_external_link_puts().await;
+        let waited = db.external_link_puts_completed() - completed;
+        assert!(waited <= 5, "{waited} puts waited");
+        until("both forwards are read", || {
+            server.writes.lock().iter().filter(|put| far(put)).count() == 2
+        })
+        .await;
     });
 }
 

@@ -1898,16 +1898,19 @@ impl MotorRecord {
     /// The controller comes to count in the record's resolution once the axis
     /// is at rest: its position is loaded as the place it stands at. C loads
     /// DVAL and at once (1988-1989), also when that is a target the axis has
-    /// not reached. What the pass was to do waits for the answer.
+    /// not reached. Whether the pass is to wait: DMOV is 0 until the load, this
+    /// one or one on its way, is answered.
     pub(super) fn load_place(&mut self, effects: &mut ProcessEffects) -> bool {
         let Some(counts) = self.internal.other_counts else {
             return false;
         };
         let unread = self.use_relative_moves() && self.readback_fails();
+        if counts.loading.is_some() {
+            return true;
+        }
         let refused = self.internal.load_refused();
-        let sent = counts.loading.is_some() || refused;
         let down = self.stat.msta.contains(MstaFlags::COMM_ERR) || self.comm_alarm_refuses();
-        if sent || !self.at_rest() || unread || down {
+        if refused || !self.at_rest() || unread || down {
             return false;
         }
         let place = self.stands_at();

@@ -9536,3 +9536,54 @@ fn no_status_is_asked_for_ahead_of_a_leg() {
     assert!(is(|c| matches!(c, MotorCommand::MoveAbsolute { .. })));
     assert!(!is(|c| matches!(c, MotorCommand::Poll)));
 }
+
+#[test]
+fn no_pass_ends_a_delay_beside_the_load_of_the_place() {
+    for again in [false, true] {
+        let mut axis = Axis::to_five();
+        axis.write("DLY", 0.5);
+        assert_eq!(axis.stopped(5.0), []);
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [Load(5.0)]);
+        let id = axis.rec.next_delay_id - 1;
+        axis.state.lock().unwrap().expired_delay_id = Some(id);
+        assert_eq!(axis.pass(), []);
+        if again {
+            axis.write("MRES", 0.05);
+        }
+        assert_eq!((axis.pass(), axis.rec.stat.dmov), (vec![], 0), "{again}");
+        let next = if again { vec![Load(5.0)] } else { vec![] };
+        assert_eq!(counts(&mut axis, 250.0, false), next);
+        if again {
+            assert_eq!(axis.rec.stat.dmov, 0);
+            assert_eq!(counts(&mut axis, 100.0, false), []);
+        }
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+    }
+}
+
+#[test]
+fn a_stop_waits_for_no_load_of_the_place() {
+    for (field, on) in [("STOP", 1), ("SPMG", 0)] {
+        for beside in [false, true] {
+            let mut axis = Axis::to_five();
+            axis.write("DLY", 0.5);
+            assert_eq!(axis.stopped(5.0), []);
+            let id = axis.rec.next_delay_id - 1;
+            axis.state.lock().unwrap().expired_delay_id = Some(id);
+            assert_eq!(axis.pass(), []);
+            axis.write("MRES", 0.02);
+            if !beside {
+                assert_eq!(axis.pass(), [Load(5.0)]);
+            }
+            axis.set(field, on);
+            let sent = if beside {
+                vec![Load(5.0), Stop]
+            } else {
+                vec![Stop]
+            };
+            assert_eq!(axis.pass(), sent, "{field} {beside}");
+            assert_eq!((axis.rec.ctrl.stop, axis.rec.stat.dmov), (0, 0));
+        }
+    }
+}

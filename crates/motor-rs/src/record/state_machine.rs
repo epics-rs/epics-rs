@@ -75,7 +75,12 @@ impl MotorRecord {
         }
         self.end_running();
         if self.load_place(effects) {
-            return BlockExit::ProcessExit;
+            // A STOP waits for no answer.
+            return if self.stop_asked() {
+                BlockExit::DoWork
+            } else {
+                BlockExit::ProcessExit
+            };
         }
 
         // C 1357-1364 (9c8a8e8c, PR #56): the controller stopped a jog on

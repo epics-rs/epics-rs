@@ -7542,6 +7542,113 @@ fn val_in_set_names_where_a_running_move_ends_in_new_counts() {
     }
 }
 
+/// The pass that takes the resolution is the one that reads the move's end.
+#[test]
+fn a_new_resolution_in_set_beside_the_end_of_a_move_leaves_the_true_place() {
+    for (rtry, unread, bdst, omsl) in [
+        (0, false, 0.0, 0),
+        (0, true, 0.0, 0),
+        (10, false, 0.0, 0),
+        (10, true, 0.0, 0),
+        (10, true, 0.5, 0),
+        (10, true, 0.0, 1),
+    ] {
+        let case = format!("RTRY {rtry}, unread {unread}, BDST {bdst}, OMSL {omsl}");
+        let mut axis = Axis::new();
+        axis.set("RTRY", rtry);
+        axis.write("BDST", bdst);
+        axis.write("BACC", 0.1);
+        if omsl == 1 {
+            axis.close_the_loop();
+            axis.source(8.0);
+        } else {
+            axis.write("VAL", 8.0);
+        }
+        assert_eq!(axis.pass(), [Move(8.0 - bdst)], "{case}");
+        axis.moving(1.0);
+        axis.set("SET", 1);
+        assert_eq!(axis.pass(), [], "{case}");
+        let end = 800.0 - bdst / 0.01;
+        if !unread {
+            assert_eq!(counts(&mut axis, end, false), [], "{case}");
+        }
+        axis.write("MRES", 0.02);
+        let leg = [Move(16.0)];
+        let sent = counts(&mut axis, end, false);
+        assert_eq!(sent, leg[..usize::from(bdst != 0.0)], "{case}");
+        assert_eq!(counts(&mut axis, 800.0, false), [], "{case}");
+        let (pos, dmov) = (&axis.rec.pos, axis.rec.stat.dmov);
+        let val = if omsl == 1 { 8.0 } else { 16.0 };
+        assert_eq!((pos.val, pos.rbv, dmov), (val, 16.0, 1), "{case}");
+    }
+}
+
+/// The move is not over in its settle delay: the retry test is still to come.
+#[test]
+fn a_new_resolution_in_set_leaves_a_settling_move_its_target() {
+    for paused in [false, true] {
+        let mut axis = Axis::new();
+        axis.write("DLY", 1.0);
+        axis.write("VAL", 8.0);
+        assert_eq!(axis.pass(), [Move(8.0)], "{paused}");
+        axis.moving(1.0);
+        assert_eq!(axis.stopped(4.0), [], "{paused}");
+        if paused {
+            axis.set("SPMG", PAUSE);
+            axis.pass();
+        }
+        axis.set("SET", 1);
+        assert_eq!(axis.pass(), [], "{paused}");
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [], "{paused}");
+        assert_eq!(counts(&mut axis, 200.0, false), [], "{paused}");
+        assert_eq!(
+            (axis.rec.pos.dval, axis.rec.pos.drbv),
+            (8.0, 4.0),
+            "{paused}"
+        );
+        axis.set("SET", 0);
+        axis.pass();
+        let mut sent = delay_over(&mut axis, 4.0);
+        if paused {
+            assert_eq!(sent, [], "{paused}");
+            axis.set("SPMG", GO);
+            sent = axis.pass();
+        }
+        assert_eq!(sent, [Move(8.0)], "{paused}");
+    }
+}
+
+/// The status that starts the settle delay ends the motion, not the move.
+#[test]
+fn a_new_resolution_in_set_leaves_a_move_about_to_settle_its_target() {
+    for beside in [false, true] {
+        let mut axis = Axis::new();
+        axis.write("DLY", 1.0);
+        axis.write("VAL", 10.0);
+        assert_eq!(axis.pass(), [Move(10.0)], "{beside}");
+        axis.moving(1.0);
+        axis.set("SET", 1);
+        assert_eq!(axis.pass(), [], "{beside}");
+        if !beside {
+            assert_eq!(counts(&mut axis, 400.0, false), [], "{beside}");
+        }
+        axis.write("MRES", 0.02);
+        assert_eq!(counts(&mut axis, 400.0, false), [], "{beside}");
+        assert_eq!(
+            (axis.rec.pos.dval, axis.rec.pos.drbv, axis.rec.stat.dmov),
+            (10.0, 8.0, 0),
+            "{beside}"
+        );
+        axis.set("SET", 0);
+        assert_eq!(axis.pass(), [], "{beside}");
+        let id = axis.rec.next_delay_id - 1;
+        axis.state.lock().unwrap().expired_delay_id = Some(id);
+        assert_eq!(axis.pass(), [], "{beside}");
+        assert_eq!(counts(&mut axis, 400.0, false), [Move(10.0)], "{beside}");
+    }
+}
+
 /// The answer to STUP shows the first leg at rest and ends nothing.
 #[test]
 fn val_in_set_leaves_the_last_leg_its_start() {
@@ -9345,4 +9452,87 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
             }
         }
     }
+}
+
+/// A put's pass takes a status that is still unread: the resolution put in it
+/// is judged there, and not by the pass behind it.
+#[test]
+fn a_new_resolution_beside_an_unread_status_holds_no_target_back() {
+    let mut axis = Axis::to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.write("VAL", 8.0);
+    assert_eq!(axis.pass(), []);
+    axis.write("MRES", 0.01);
+    assert_eq!(counts(&mut axis, 250.0, false), [Load(5.0)]);
+    assert_eq!(axis.stopped(5.0), [Move(8.0)]);
+    assert_eq!((axis.rec.stat.dmov, axis.rec.pos.val), (0, 8.0));
+}
+
+#[test]
+fn a_new_resolution_put_in_set_mode_beside_an_unread_status_loads_nothing() {
+    for unread in [false, true] {
+        let mut axis = Axis::to_five();
+        assert_eq!(axis.stopped(5.0), []);
+        axis.set("SET", 1);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.stopped(5.0), []);
+        axis.write("MRES", 0.02);
+        if !unread {
+            assert_eq!(axis.pass(), []);
+        }
+        assert_eq!(counts(&mut axis, 500.0, false), [], "{unread}");
+        assert_eq!(axis.pass(), []);
+        let pos = &axis.rec.pos;
+        assert_eq!((pos.val, pos.rbv), (10.0, 10.0), "{unread}");
+    }
+}
+
+/// A move to 4 and on to 5, in SET mode, with a status at rest and MRES put
+/// ahead of the pass that reads it.
+fn a_first_leg_ends_beside_a_new_resolution(dir: i16, mres: f64, high_limit: bool) -> Axis {
+    let mut axis = Axis::new();
+    axis.set("DIR", dir);
+    axis.write("BDST", 1.0);
+    axis.write("BVEL", 0.5);
+    axis.write("DVAL", 5.0);
+    assert_eq!(axis.pass(), [Move(4.0)]);
+    axis.set("SET", 1);
+    assert_eq!(axis.moving(2.0), []);
+    axis.write("MRES", mres);
+    axis.seq += 1;
+    axis.state.lock().unwrap().latest_status = Some(StampedStatus {
+        seq: axis.seq,
+        status: MotorStatus {
+            done: true,
+            high_limit,
+            ..MotorStatus::default()
+                .with_position(400.0)
+                .with_encoder_position(400.0)
+        },
+    });
+    axis
+}
+
+#[test]
+fn a_limit_stops_a_move_beside_a_resolution_of_another_sign() {
+    for (dir, mres) in [(0, 0.02), (0, -0.01), (1, 0.02), (1, -0.01)] {
+        let mut axis = a_first_leg_ends_beside_a_new_resolution(dir, mres, true);
+        assert_eq!(axis.pass(), [], "{dir} {mres}");
+        assert_eq!(counts(&mut axis, 400.0, false), [], "{dir} {mres}");
+        assert_eq!(axis.rec.stat.dmov, 1, "{dir} {mres}");
+    }
+}
+
+#[test]
+fn no_status_is_asked_for_ahead_of_a_leg() {
+    let mut axis = a_first_leg_ends_beside_a_new_resolution(0, 0.02, false);
+    let _ = axis.rec.process().unwrap();
+    let sent = axis.state.lock().unwrap().pending_actions.take().unwrap();
+    let is = |test: fn(&MotorCommand) -> bool| sent.commands.iter().any(test);
+    assert!(is(|c| matches!(c, MotorCommand::MoveAbsolute { .. })));
+    assert!(!is(|c| matches!(c, MotorCommand::Poll)));
 }

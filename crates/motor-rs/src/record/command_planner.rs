@@ -22,11 +22,7 @@ impl MotorRecord {
     /// buttons came last.
     pub(super) fn do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
         let written = self.last_write.take();
-        let res_reanchor = std::mem::take(&mut self.internal.res_reanchor);
-        if res_reanchor {
-            self.defend_resolution();
-            self.count_rval();
-        }
+        let res_reanchor = self.take_resolution();
         let stopped = self.stop_or_mode_change(effects);
         if res_reanchor {
             self.dispatch_res_reanchor(effects);
@@ -672,11 +668,15 @@ impl MotorRecord {
     /// With the dwell of a stopped motion goes its last readback, which would
     /// take the place of what is put from here on.
     pub(super) fn end_dwell(&mut self) {
-        let dwell = MipFlags::DELAY_REQ | MipFlags::DELAY_ACK;
-        if self.stat.mip.intersects(dwell) {
+        if self.settles() {
             self.internal.pp = 0;
             self.judge_put(false);
         }
+    }
+
+    fn settles(&self) -> bool {
+        let dwell = MipFlags::DELAY_REQ | MipFlags::DELAY_ACK;
+        self.stat.mip.intersects(dwell)
     }
 
     /// Ends a pass that sends nothing and leaves no MIP: DMOV is 1 only at rest.
@@ -1825,6 +1825,18 @@ impl MotorRecord {
         }
     }
 
+    /// Whether a new resolution was put since the last pass. Taken ahead of
+    /// all else in a pass, the callback block's too: left to a later one, it
+    /// would end that one (C 1991).
+    pub(super) fn take_resolution(&mut self) -> bool {
+        let put = std::mem::take(&mut self.internal.res_reanchor);
+        if put {
+            self.defend_resolution();
+            self.count_rval();
+        }
+        put
+    }
+
     /// C 1950-1959: defend the ratio math against MRES ~ 0 and an unset ERES;
     /// 1972-1973: make sure the retry deadband is achievable.
     fn defend_resolution(&mut self) {
@@ -1862,7 +1874,10 @@ impl MotorRecord {
         self.refresh_readback();
         // C 1983 by way of postProcess (827-849): as at the end of a stop, but
         // not of one a Pause sent, which would drop what is put behind it.
-        if self.links.omsl != 1 && !self.stat.mip.intersects(MipFlags::ON_TARGET) {
+        // A move ends with its settle delay: the retry test is still to come.
+        let goes_on = self.stat.mip.intersects(MipFlags::ON_TARGET)
+            && (self.settles() || self.timing.dly > 0.0 || !self.motion_is_over());
+        if self.links.omsl != 1 && !goes_on {
             self.internal.sent.phase = Phase::Owed;
         }
         effects.commands.push(MotorCommand::Poll);
@@ -2592,6 +2607,12 @@ impl MotorRecord {
         // (process_exit 1498-1502, `after_outputs`).
         let stup_fired = self.stat.stup == 1 && self.request_get_info();
         let mut effects = self.do_process_inner(event);
+        let asks = |c: &MotorCommand| matches!(c, MotorCommand::Poll);
+        let begins = |c: &MotorCommand| c.in_flight() == InFlight::Motion;
+        if effects.commands.iter().any(asks) && effects.commands.iter().any(begins) {
+            // Read ahead of the motion, a status at rest would end it.
+            effects.commands.retain(|c| !asks(c));
+        }
         if stup_fired {
             // Sent before the rest of the pass, as C's do_work top does.
             effects.commands.insert(0, MotorCommand::Poll);

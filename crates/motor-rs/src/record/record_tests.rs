@@ -1830,7 +1830,7 @@ fn test_ls_stop_syncs_drive_values_to_readback() {
     rec.retry.rtry = 3; // retry would fire on a 1.0 error...
     // Commanded the +direction into the high limit; the switch is struck.
     rec.stat.cdir = 1;
-    rec.limits.hls = 1;
+    (rec.limits.hls, rec.limits.rhls) = (1, 1);
     // Target 10, but the axis stopped at the limit (9.0) one EGU short.
     rec.pos.dval = 10.0;
     rec.pos.val = 10.0;
@@ -1945,7 +1945,7 @@ fn test_ls_stop_replays_a_target_written_before_the_get_info_reply() {
     rec.limits.dhlm = 100.0;
     rec.limits.dllm = -100.0;
     rec.stat.cdir = 1;
-    rec.limits.hls = 1;
+    (rec.limits.hls, rec.limits.rhls) = (1, 1);
     rec.internal.lval = 10.0;
     rec.pos.val = 10.0;
     rec.pos.dval = 10.0;
@@ -12775,7 +12775,7 @@ mod miss_semantics {
         rec.retry.rtry = 3;
         rec.retry.miss = 1;
         rec.stat.cdir = 1; // commanded toward high limit
-        rec.limits.hls = 1;
+        (rec.limits.hls, rec.limits.rhls) = (1, 1);
         rec.check_completion();
         rec.check_completion();
         assert_eq!(rec.stat.dmov, 1);

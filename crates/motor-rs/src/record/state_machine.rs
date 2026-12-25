@@ -37,6 +37,9 @@ impl MotorRecord {
         // C-faithful RDBD even when this is reached without an
         // intervening field-write pass.
         self.enforce_min_retry_deadband();
+        if self.take_resolution() {
+            self.dispatch_res_reanchor(effects);
+        }
 
         // C process (1301/1345) branches the callback on MOVN, not on
         // the raw RA_DONE bit — and process_motor_info (3741-3748)
@@ -452,8 +455,8 @@ impl MotorRecord {
     /// C 1368: `(rhls && cdir) || (rlls && !cdir)` — the axis rests on the
     /// limit switch in its commanded direction.
     fn limit_stopped(&self) -> bool {
-        let user_cdir = (self.stat.cdir != 0) == self.same_polarity();
-        (self.limits.hls != 0 && user_cdir) || (self.limits.lls != 0 && !user_cdir)
+        let forward = self.stat.cdir != 0;
+        (self.limits.rhls != 0 && forward) || (self.limits.rlls != 0 && !forward)
     }
 
     /// The C `maybeRetry` port (motorRecord.cc:1042-1104), run only by

@@ -2688,6 +2688,51 @@ pub(crate) fn is_peer_disconnect(kind: std::io::ErrorKind) -> bool {
     )
 }
 
+/// How a circuit ends on an error of its socket.
+pub(crate) fn socket_end(error: std::io::Error) -> CaResult<()> {
+    match is_peer_disconnect(error.kind()) {
+        true => Ok(()),
+        false => Err(error.into()),
+    }
+}
+
+/// What a client loop still takes from its client: a lost connection ends
+/// sending, not serving. Every whole request that came is served, as C
+/// `camessage` finishes the buffer it received whatever `cas_send_bs_msg` met.
+pub(crate) enum CircuitInput {
+    Open,
+    /// A send found the client gone. What it sent before is read to the end of
+    /// the socket, which C `camsgtask` does before it sends.
+    Rest,
+    Ended(CaResult<()>),
+}
+
+impl CircuitInput {
+    /// A send failed. A peer that is not gone could go on sending for ever.
+    pub(crate) fn note_lost(&mut self, end: CaResult<()>) {
+        if let Self::Open = self {
+            *self = match end {
+                Ok(()) => Self::Rest,
+                end => Self::Ended(end),
+            };
+        }
+    }
+
+    /// How the circuit ends, once nothing is left to read and serve. pcas
+    /// deletes a request that its PV postponed with the client.
+    pub(crate) fn over(&mut self, held: Option<&Blocked>) -> Option<CaResult<()>> {
+        match (&*self, held) {
+            (Self::Open, _) | (Self::Rest, None) => return None,
+            (_, Some(Blocked::PutNotify(..) | Blocked::Flush(..))) => return None,
+            _ => {}
+        }
+        match std::mem::replace(self, Self::Open) {
+            Self::Ended(end) => Some(end),
+            _ => Some(Ok(())),
+        }
+    }
+}
+
 /// The circuit's socket writer: the single drain owner that replaces every
 /// former out-of-band `writer.lock().await` write. Once a send is due — a
 /// flush was asked for, or a send's worth is staged — it takes everything the
@@ -3066,21 +3111,13 @@ where
     // signals (pcas `ioBlockedList`). Monitors, replies and the other arms
     // keep running meanwhile, as pcas keeps sending to a blocked client.
     let mut postponed: Option<PostponedRequest> = None;
-    // How the circuit ends, once nothing more is read from it. What was read is
-    // served first, as C `camessage` finishes the buffer it received whatever
-    // `cas_send_bs_msg` met: `camsgtask` looks at `disconnect` after it. With
-    // no request held here, every whole one is served.
-    let mut over: Option<CaResult<CircuitEnd>> = None;
+    let mut input = CircuitInput::Open;
     let loop_result: CaResult<CircuitEnd> = 'client_loop: {
         loop {
-            // pcas deletes a request that its PV postponed with the client.
-            let serving = postponed
-                .as_ref()
-                .is_some_and(|held| !matches!(held.blocked, Blocked::Pv(_)));
-            if let Some(end) = over.take_if(|_| !serving) {
-                break 'client_loop end;
-            }
-            if over.is_some() {
+            if !matches!(input, CircuitInput::Open) {
+                if let Some(end) = input.over(postponed.as_ref().map(|held| &held.blocked)) {
+                    break 'client_loop end.map(|()| CircuitEnd::PeerClosed);
+                }
                 writer.limit();
             }
             // A postponed client's bytes wait in the buffer, which takes only
@@ -3123,7 +3160,7 @@ where
                     if access {
                         reeval_access_rights(&mut state, &outbox);
                     }
-                    note_loss(&mut over, writer.flushed(&outbox).await);
+                    note_sent(&mut input, writer.flushed(&outbox).await);
                     continue;
                 }
                 // The reply to a parked GET ends the circuit.
@@ -3147,11 +3184,11 @@ where
                     );
                     None
                 }
-                read = read_with_optional_timeout(&mut reader, &mut buf[..room], cap, &activity), if room > 0 && over.is_none() => {
+                read = read_with_optional_timeout(&mut reader, &mut buf[..room], cap, &activity), if room > 0 && !matches!(input, CircuitInput::Ended(_)) => {
                     match read {
                         Ok(Ok(n)) => Some(n),
                         Ok(Err(e)) => {
-                            note_loss(&mut over, Err(e));
+                            input = CircuitInput::Ended(socket_end(e));
                             continue;
                         }
                         Err(idle) => {
@@ -3169,8 +3206,8 @@ where
                 // The writer stopped on a socket error while this loop was idle
                 // on the read, writing what a spawned monitor / put-notify task
                 // flushed.
-                e = writer.failed(), if over.is_none() => {
-                    note_loss(&mut over, Err(e));
+                e = writer.failed(), if matches!(input, CircuitInput::Open) => {
+                    input.note_lost(socket_end(e));
                     continue;
                 }
                 // Pending until the runtime has looked at the sockets once.
@@ -3182,7 +3219,7 @@ where
             if let Some(n) = read {
                 requests_turn = false;
                 if n == 0 {
-                    over = Some(Ok(CircuitEnd::PeerClosed));
+                    input = CircuitInput::Ended(Ok(()));
                     continue;
                 }
 
@@ -3237,7 +3274,7 @@ where
                     // Moved aside, or every message is stored in the task for
                     // the few that wait.
                     let waiting = next;
-                    note_loss(&mut over, writer.make_room(&outbox).await);
+                    note_sent(&mut input, writer.make_room(&outbox).await);
                     next = waiting;
                 }
                 let (hdr, payload) = match next {
@@ -3355,7 +3392,7 @@ where
                 // CA-over-TLS counts post-decrypt plaintext since the rustls
                 // layer wraps the writer externally — matches what the
                 // comment on ServerStats::bytes_out already documents.
-                note_loss(&mut over, writer.flushed(&outbox).await);
+                note_sent(&mut input, writer.flushed(&outbox).await);
             }
             if paused {
                 break 'client_loop Ok(CircuitEnd::Paused);
@@ -3410,15 +3447,11 @@ where
     loop_result.map(drop)
 }
 
-/// The first error of a circuit's socket is how the circuit will end.
 #[cfg(tokio_backend)]
 #[inline]
-fn note_loss(over: &mut Option<CaResult<CircuitEnd>>, io: std::io::Result<()>) {
-    if let Err(e) = io {
-        over.get_or_insert_with(|| match is_peer_disconnect(e.kind()) {
-            true => Ok(CircuitEnd::PeerClosed),
-            false => Err(e.into()),
-        });
+fn note_sent(input: &mut CircuitInput, sent: std::io::Result<()>) {
+    if let Err(e) = sent {
+        input.note_lost(socket_end(e));
     }
 }
 
@@ -22726,6 +22759,8 @@ mod circuit_writer_tests {
     struct Budgeted {
         io: DuplexStream,
         budget: Arc<AtomicUsize>,
+        /// Beyond the budget the peer is gone, not the write at fault.
+        gone: Arc<AtomicBool>,
         read_faults: std::vec::IntoIter<std::io::Error>,
     }
 
@@ -22749,6 +22784,9 @@ mod circuit_writer_tests {
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             let left = self.budget.load(Ordering::SeqCst);
+            if left == 0 && self.gone.load(Ordering::SeqCst) {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
             if left == 0 {
                 return Poll::Ready(Err(std::io::Error::other("injected write failure")));
             }
@@ -22885,6 +22923,7 @@ mod circuit_writer_tests {
         server: tokio::task::JoinHandle<CaResult<()>>,
         audit: mpsc::UnboundedReceiver<String>,
         budget: Arc<AtomicUsize>,
+        gone: Arc<AtomicBool>,
         stats: Arc<super::super::stats::ServerStats>,
         /// The server's hold on what the circuit leaves behind.
         left_writes: Arc<super::LeftWrites>,
@@ -22904,6 +22943,7 @@ mod circuit_writer_tests {
         read_faults: Vec<std::io::Error>,
     ) -> Circuit {
         let budget = Arc::new(AtomicUsize::new(usize::MAX));
+        let gone = Arc::new(AtomicBool::new(false));
         let (lines, audit) = mpsc::unbounded_channel();
         let logger = AuditLogger::new(
             &epics_base_rs::runtime::task::Reactor::current().expect("test runtime"),
@@ -22919,6 +22959,7 @@ mod circuit_writer_tests {
             Budgeted {
                 io: server_io,
                 budget: budget.clone(),
+                gone: gone.clone(),
                 read_faults: read_faults.into_iter(),
             },
             "127.0.0.1:55501".parse().unwrap(),
@@ -22944,6 +22985,7 @@ mod circuit_writer_tests {
             server,
             audit,
             budget,
+            gone,
             stats,
             left_writes,
             leaves,
@@ -23360,6 +23402,107 @@ mod circuit_writer_tests {
             .expect("handle_client does not panic")
             .expect("a hang-up ends the circuit cleanly");
         assert_eq!(value(), EpicsValue::Double(3.0));
+    }
+
+    /// A circuit whose next send finds its peer gone, and that send.
+    async fn lost(c: &mut Circuit, sid: u32) {
+        c.gone.store(true, Ordering::SeqCst);
+        c.budget.store(0, Ordering::SeqCst);
+        let get = read_notify(sid, 1, 1);
+        c.client.write_all(&get).await.expect("write READ_NOTIFY");
+        settled().await;
+    }
+
+    /// What a peer sent before a send found it gone is served to the end of its
+    /// socket, and its channels and monitors go there, once.
+    #[tokio::test(start_paused = true)]
+    async fn a_circuit_whose_peer_is_gone_is_read_to_its_end() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        db.add_pv("VAL", EpicsValue::Double(0.0)).await.expect("pv");
+        let mut c = circuit(db.clone(), 1 << 16);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        let create = super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "VAL");
+        c.client
+            .write_all(&create)
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        lost(&mut c, sid).await;
+        let sent = c.stats.bytes_out.load(Ordering::Relaxed);
+
+        for n in 1..=3 {
+            db.put_pv("BIG", big(f64::from(n))).await.expect("post");
+            for frame in [
+                write_notify_frame(sid, n, f64::from(n)),
+                read_notify(sid, 1, n),
+            ] {
+                c.client.write_all(&frame).await.expect("write");
+            }
+            settled().await;
+            assert_eq!(db.get_pv("VAL").unwrap(), EpicsValue::Double(f64::from(n)));
+        }
+        let watchers = || db.find_pv("BIG").expect("pv").subscriber_count();
+        assert_eq!(watchers(), 1);
+        assert!(!c.server.is_finished());
+
+        c.client.shutdown().await.expect("the socket's end");
+        c.server
+            .await
+            .expect("handle_client does not panic")
+            .expect("a peer that is gone ends the circuit cleanly");
+        assert_eq!(watchers(), 0);
+        assert_eq!(c.stats.bytes_out.load(Ordering::Relaxed), sent);
+        let line = disconnect_line(&mut c.audit).await;
+        assert!(line.contains("ok"), "{line}");
+    }
+
+    /// A request its PV postponed goes with the peer, as pcas deletes it with
+    /// the client, though more is still in the socket.
+    #[tokio::test(start_paused = true)]
+    async fn a_postponed_request_goes_with_the_peer_that_is_gone() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        db.add_pv("HELD", EpicsValue::Double(0.0))
+            .await
+            .expect("pv");
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        db.find_pv("HELD")
+            .expect("pv")
+            .set_write_hook(Arc::new(move |_value, _ctx| {
+                let open = open.clone();
+                Box::pin(async move {
+                    Ok(epics_base_rs::server::pv::forward_at_once(move |done| {
+                        open.lock().unwrap().extend(done);
+                        Ok(())
+                    }))
+                })
+            }));
+        let mut c = circuit(db.clone(), 1 << 16);
+        monitoring(&mut c, "BIG", 1).await;
+        let create = super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "HELD");
+        c.client
+            .write_all(&create)
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        for ioid in 1..=101 {
+            c.client
+                .write_all(&write_notify_frame(sid, ioid, 1.0))
+                .await
+                .expect("write WRITE_NOTIFY");
+        }
+        settled().await;
+        assert!(!c.server.is_finished());
+
+        c.gone.store(true, Ordering::SeqCst);
+        c.budget.store(0, Ordering::SeqCst);
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        tokio::time::timeout(FACT_BUDGET, c.server)
+            .await
+            .expect("the circuit ends though its PV ends no IO")
+            .expect("handle_client does not panic")
+            .expect("a peer that is gone ends the circuit cleanly");
     }
 
     /// The gets of a peer that hung up end with its circuit, not with the time

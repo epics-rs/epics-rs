@@ -881,6 +881,9 @@ impl FrameSink for Outbox {
             self.with_send_lock(|locked| locked.frame_with(hdr_len, len_hint, credit, build));
             return;
         }
+        if self.shared.send_lock().closed {
+            return;
+        }
         let mut frame = FrameBuf::acquire(self.pool(), len_hint);
         if let Some(hdr) = build(&mut frame) {
             self.push_with(frame.seal(&hdr), credit);
@@ -1565,6 +1568,16 @@ mod tests {
         outbox.push(vec![9, 9, 9]);
         let mut reserve = Box::pin(outbox.reserve());
         assert!(futures_util::poll!(reserve.as_mut()).is_ready());
+    }
+
+    /// Nor is a reply built for it, of either size.
+    #[test]
+    fn a_circuit_that_is_over_has_no_reply_built() {
+        let (outbox, drain) = channel();
+        drop(drain);
+        for len in [MAX_TCP, MAX_TCP + 1] {
+            outbox.frame_with(16, len, Credit::none(), |_| unreachable!("{len}"));
+        }
     }
 
     /// A producer waits out whoever holds the send buffer, a get of a held

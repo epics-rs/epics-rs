@@ -161,11 +161,11 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::send::RetryTransient;
 use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
-    Blocked, CircuitActivity, CircuitSearches, ClientState, ClientTable, Dispatched,
+    Blocked, CircuitActivity, CircuitInput, CircuitSearches, ClientState, ClientTable, Dispatched,
     EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery, copy_error,
     dispatch_message, finish_write, is_peer_disconnect, log_circuit, on_event_add, on_event_cancel,
     on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
-    serve_write_head, start_reply_owner, table_changes,
+    serve_write_head, socket_end, start_reply_owner, table_changes,
 };
 use crate::server::udp::{
     self, Deferred, DeferredSearch, SearchReplyBatch, WaitingPlace, WaitingSearches,
@@ -1376,10 +1376,7 @@ where
     /// C `client->disconnect`: how the circuit ends, once a send failed.
     fn lost(&self) -> Option<CaResult<()>> {
         let error = self.staged.as_ref().err()?;
-        Some(match is_peer_disconnect(error.kind()) {
-            true => Ok(()),
-            false => Err(CaError::Io(copy_error(error))),
-        })
+        Some(socket_end(copy_error(error)))
     }
 }
 
@@ -1674,6 +1671,7 @@ fn handle_client_blocking(
     let result: CaResult<()> = (|| {
         let mut accumulated = RecvAccumulator::new();
         let mut buf = vec![0u8; 8192];
+        let mut input = CircuitInput::Open;
 
         loop {
             // C `camsgtask.c:47`.
@@ -1689,21 +1687,20 @@ fn handle_client_blocking(
             // bottom is gone — a single request/response still flushes here on the
             // next iteration (the client is then idle, so FIONREAD == 0), while a
             // pipelined burst coalesces into one write.
-            //
-            // Nor does a lost client end before that: C `camsgtask` looks at
-            // `disconnect` between any two receives and drops the rest.
             match blocking_io::pending_bytes(reader) {
                 // More bytes pending: hold to coalesce pipelined replies, up to
                 // a send.
                 Ok(1..) if outbox.has_room() => {}
-                Ok(1..) => send_staged(&send_lock),
                 _ => {
                     let mut send = send_lock.lock().expect("CA send-lock poisoned");
                     send.send();
                     if let Some(end) = send.lost() {
-                        return end;
+                        input.note_lost(end);
                     }
                 }
+            }
+            if let Some(end) = input.over(None) {
+                return end;
             }
 
             let n = match RetryTransient(reader).read(&mut buf) {

@@ -4,6 +4,7 @@
 use super::tests::new_link;
 use super::*;
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::LinkRef;
 
 use std::collections::HashMap;
@@ -11,7 +12,6 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::pin::Pin;
 use std::task::{Context, Wake, Waker};
-use tokio::sync::mpsc;
 
 use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,

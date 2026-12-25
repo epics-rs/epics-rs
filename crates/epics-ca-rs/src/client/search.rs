@@ -813,41 +813,64 @@ mod round {
     use std::collections::BTreeMap;
     use std::time::Instant;
 
-    struct Sent {
-        cid: u32,
-        paced: bool,
-        replied: bool,
-    }
-
-    /// The searches a rung's last expiry sent, C `chanListRespPending`, and
-    /// what the replies to the paced ones say of the pace, C `searchAttempts`
-    /// and `searchResponses`. A search taken out before a reply to it counted
-    /// is as if never sent here: the rest alone rate the round and end it. One
-    /// answered late is lost to the pace.
+    /// The searches a rung's last expiry sent, C `chanListRespPending`, each
+    /// under its key in the list that says whether it waits for a reply: a
+    /// count beside them could outlast the last one and block the rungs above
+    /// for good. All leave by [`Self::remove`]. A paced one taken out before a
+    /// reply to it counted is as if never sent here: the rest alone rate the
+    /// round and end it.
     #[derive(Default)]
     pub(super) struct Round {
-        sent: BTreeMap<i64, Sent>,
-        unanswered: u32,
-        paced_unanswered: u32,
-        paced_answered: u32,
+        owed: BTreeMap<i64, u32>,
+        paced: BTreeMap<i64, u32>,
+        /// These stay, the newest last: this client may drop the reply, else
+        /// it takes the search out next.
+        replied: Vec<(i64, u32)>,
+        /// A reply to a paced one counted, C `searchResponses`.
+        paced_answered: bool,
+        /// A paced one was found by the reply to an earlier search: one that
+        /// slow counts as none, as in C (`searchTimer.cpp:335-361`).
+        paced_late: bool,
         /// The next round goes no earlier: the reply to a search it may repeat
         /// may be on the way.
         held_until: Option<Instant>,
         unrated: bool,
     }
 
+    #[derive(PartialEq)]
+    enum Was {
+        Owed,
+        Paced,
+        Replied,
+    }
+
     impl Round {
+        fn remove(&mut self, key: i64) -> Option<(Was, u32)> {
+            if let Some(cid) = self.owed.remove(&key) {
+                return Some((Was::Owed, cid));
+            }
+            if let Some(cid) = self.paced.remove(&key) {
+                return Some((Was::Paced, cid));
+            }
+            let place = self.replied.iter().rposition(|&(at, _)| at == key)?;
+            Some((Was::Replied, self.replied.swap_remove(place).1))
+        }
+
         pub(super) fn is_empty(&self) -> bool {
-            self.sent.is_empty()
+            self.owed.is_empty() && self.paced.is_empty() && self.replied.is_empty()
         }
 
         pub(super) fn is_answered(&self) -> bool {
-            self.unanswered == 0
+            self.owed.is_empty() && self.paced_in_full()
+        }
+
+        fn paced_in_full(&self) -> bool {
+            self.paced.is_empty() && !self.paced_late
         }
 
         /// Whether it waits for the reply to a search that was not paced.
         pub(super) fn owes(&self) -> bool {
-            self.unanswered > self.paced_unanswered
+            !self.owed.is_empty()
         }
 
         pub(super) fn held_until(&self) -> Option<Instant> {
@@ -859,47 +882,35 @@ mod round {
         }
 
         pub(super) fn send(&mut self, key: i64, cid: u32, paced: bool) {
-            self.sent.insert(
-                key,
-                Sent {
-                    cid,
-                    paced,
-                    replied: false,
-                },
-            );
-            self.unanswered += 1;
-            self.paced_unanswered += u32::from(paced);
+            let list = if paced {
+                &mut self.paced
+            } else {
+                &mut self.owed
+            };
+            list.insert(key, cid);
         }
 
-        /// The first reply to the search at `key` counts, and says so. The
-        /// search stays: this client may drop the reply.
+        /// The first reply to the search at `key` counts, and says so.
         pub(super) fn reply(&mut self, key: i64) -> bool {
-            let Some(sent) = self.sent.get_mut(&key).filter(|s| !s.replied) else {
+            let Some((was, cid)) = self.remove(key) else {
                 return false;
             };
-            sent.replied = true;
-            self.unanswered -= 1;
-            self.paced_unanswered -= u32::from(sent.paced);
-            self.paced_answered += u32::from(sent.paced);
-            true
+            self.paced_answered |= was == Was::Paced;
+            self.replied.push((key, cid));
+            was != Was::Replied
         }
 
         /// One unanswered may be asked again next: its reply can come until
         /// `answered_by`.
         pub(super) fn take_out(&mut self, key: i64, answered_by: Instant) {
-            if let Some(sent) = self.sent.remove(&key)
-                && !sent.replied
-            {
-                self.unanswered -= 1;
-                self.paced_unanswered -= u32::from(sent.paced);
+            if matches!(self.remove(key), Some((Was::Owed | Was::Paced, _))) {
                 self.hold_next(answered_by);
             }
         }
 
-        /// Found by the reply to an earlier search: one that slow counts as
-        /// none, as in C (`searchTimer.cpp:335-361`).
+        /// Found by the reply to an earlier search.
         pub(super) fn take_late(&mut self, key: i64) {
-            self.sent.remove(&key);
+            self.paced_late |= matches!(self.remove(key), Some((Was::Paced, _)));
         }
 
         pub(super) fn leave_unrated(&mut self) {
@@ -909,12 +920,14 @@ mod round {
         /// Whether every paced search was answered, if the round had one and
         /// is rated.
         pub(super) fn in_full(&self) -> Option<bool> {
-            let paced = self.paced_unanswered + self.paced_answered;
-            (paced > 0 && !self.unrated).then_some(self.paced_unanswered == 0)
+            let paced = self.paced_answered || !self.paced_in_full();
+            (paced && !self.unrated).then(|| self.paced_in_full())
         }
 
-        pub(super) fn into_cids(self) -> impl DoubleEndedIterator<Item = u32> {
-            self.sent.into_values().map(|s| s.cid)
+        pub(super) fn into_cids(mut self) -> impl DoubleEndedIterator<Item = u32> {
+            self.paced.append(&mut self.owed);
+            self.paced.extend(self.replied);
+            self.paced.into_values()
         }
     }
 }
@@ -1688,7 +1701,8 @@ impl SearchEngineState {
     /// rest staying in line. This alone sizes a round. Paced channels open at
     /// most `frames_per_try` datagrams, or as many as [`RequestLine::floor`]
     /// needs to send every search within the ring's window of joining the rung;
-    /// owed ones open theirs beside them, up to [`MAX_TRIES_PER_FRAME`] in all.
+    /// owed ones open theirs beside them, up to [`MAX_TRIES_PER_FRAME`] in all;
+    /// rungs due together send a round each.
     /// Returns the datagrams to send.
     fn expire(&mut self, rung: usize, now: Instant) -> Vec<Vec<u8>> {
         let period = rung_period(rung, &self.rtte, self.tick);
@@ -4695,6 +4709,106 @@ mod tests {
                 "{took} ms after {expiries}, {beside} beside them"
             );
         }
+    }
+
+    /// 1 waits on rung `rung + 1` until the unpaced search for 0, sent last on
+    /// `rung` as datagram `seq`, is over. However that ends, 1 is searched on.
+    #[track_caller]
+    fn assert_1_is_searched_on_after(end: impl Fn(&mut SearchEngineState, u32, Instant)) {
+        for (rung, apart) in [(0, 10), (1, 40)] {
+            let (mut state, later) = ring_of(0..2);
+            seek(&mut state, &[1], &[], later);
+            let sought = deadline_after(later, Duration::from_millis(apart));
+            while state.next_due().is_some_and(|due| due < sought) {
+                let due = state.next_due().unwrap();
+                state.expire_due(due);
+            }
+            seek(&mut state, &[0], &[], sought);
+            let on_rung = |s: &SearchEngineState| match s.pending[&0].slot {
+                Slot::EarlyResp { rung, .. } => Some(rung),
+                _ => None,
+            };
+            let sent = step_until(&mut state, 0, |s, _| on_rung(s) == Some(rung));
+            assert!(matches!(
+                state.pending[&1].slot,
+                Slot::EarlyReq { rung: r, place: Place::Again(_), .. } if r == rung + 1
+            ));
+
+            let ended = deadline_after(sent, Duration::from_millis(5));
+            let seq = state.dgram_seq;
+            end(&mut state, seq, ended);
+            while !state.unanswered.contains(&1) {
+                let now = state.next_due().expect("1 stays on a rung");
+                assert!(now - ended < Duration::from_millis(500), "rung {rung}");
+                state.expire_due(now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_is_searched_on_after_the_one_ahead_is_found() {
+        assert_1_is_searched_on_after(|state, seq, now| {
+            state.take_found(0, Answers::Datagram(seq), now);
+        });
+    }
+
+    #[test]
+    fn a_name_is_searched_on_after_the_one_ahead_is_found_late() {
+        assert_1_is_searched_on_after(|state, seq, now| {
+            state.take_found(0, Answers::Datagram(seq.wrapping_sub(1)), now);
+        });
+    }
+
+    #[test]
+    fn a_name_is_searched_on_after_a_reply_not_taken_for_the_one_ahead() {
+        assert_1_is_searched_on_after(|state, seq, now| {
+            state.count_reply(0, Answers::Datagram(seq), now);
+        });
+        assert_1_is_searched_on_after(|state, seq, now| {
+            state.count_reply(0, Answers::Datagram(seq), now);
+            state.take_found(0, Answers::Datagram(seq.wrapping_sub(1)), now);
+        });
+    }
+
+    #[test]
+    fn a_name_is_searched_on_after_the_one_ahead_goes() {
+        assert_1_is_searched_on_after(|state, _, now| {
+            handle_request(state, SearchRequest::Cancel { cid: 0 }, now);
+        });
+        assert_1_is_searched_on_after(|state, _, now| {
+            let server_addr = "127.0.0.1:5064".parse().unwrap();
+            let connected = SearchRequest::Connected {
+                cid: 0,
+                server_addr,
+            };
+            handle_request(state, connected, now);
+        });
+    }
+
+    #[test]
+    fn a_name_is_searched_on_after_the_one_ahead_starts_over() {
+        for reason in [
+            SearchReason::Reconnect,
+            SearchReason::Refused,
+            SearchReason::Undialable,
+        ] {
+            assert_1_is_searched_on_after(|state, _, now| schedule(state, 0, reason, now));
+        }
+    }
+
+    #[test]
+    fn a_name_is_searched_on_after_the_one_ahead_is_sought_again() {
+        for awaited in [true, false] {
+            assert_1_is_searched_on_after(|state, _, now| {
+                let (first, rest): (&[_], &[_]) = if awaited { (&[0], &[]) } else { (&[], &[0]) };
+                seek(state, first, rest, now);
+            });
+        }
+    }
+
+    #[test]
+    fn a_name_is_searched_on_after_a_name_server_is_back() {
+        assert_1_is_searched_on_after(|state, _, now| state.search_anew(now));
     }
 
     /// A name too long to share a datagram with its like still goes out with

@@ -470,12 +470,13 @@ async fn an_error_code_that_does_not_scan_after_a_refusal_is_unknown() {
         return;
     }
     let rig = boot(|hsc| hsc.set("H-1", |m| m.outer = 4000)).await;
-    put_hsc(&rig, "l", "9").await;
-    assert!(eventually(|| v(&rig, "error") == 15.0).await);
-    quiet().await;
     rig.hsc.reply_to("!ALL P", "%H-1 ERROR; x");
     put_hsc(&rig, "locate", "1").await;
-    sent(&rig, "!ALL P").await;
+    // Behind this no position of the start is left to clear the refusal.
+    said(&rig, "Missing Command").await;
+    put_hsc(&rig, "l", "9").await;
+    settled(&rig, &[("error", 15.0)]).await;
+    put_hsc(&rig, "locate", "1").await;
     said(&rig, "H-1: unknown error").await;
     assert_eq!(v(&rig, "error"), 15.0);
 }

@@ -40,7 +40,7 @@ double pos_error;
 double act_db;
 int num_retries;
 int coarse_sent;
-int coarse_limited;
+int coarse_limit;
 int stop_looks;
 double set_point_time;
 double stop_time;
@@ -197,7 +197,7 @@ ss combinedMotionMain
       new_set_point = set_point;
       set_point_time = secs(pvTimeStamp(set_point));
       coarse_sent = 0;
-      coarse_limited = 0;
+      coarse_limit = 0;
       num_retries = 0;
       PVPUT(retries, num_retries);
       DEBUG_PRINT(3, "idle -> checkSetPoint");
@@ -276,13 +276,6 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "calcDistance -> moveFine: mode = 3\n");
     } state moveFine
     
-    /* C defects fixed: C sends a coarse move past a limit again and again,
-    ** and counts no round that homeFine begins. */
-    when ( coarse_limited && (mode == 2 || (dist_calc >= upper) || (dist_calc <= lower)) )
-    {
-      DEBUG_PRINT(3, "calcDistance -> resetBusy: coarse motor at a limit");
-    } state resetBusy
-
     when ( coarse_sent && num_retries >= max_retries && (mode == 2 || (dist_calc >= upper) || (dist_calc <= lower)) )
     {
       DEBUG_PRINT(1, "Max retries reached; Giving up.\n");
@@ -352,12 +345,6 @@ ss combinedMotionMain
 
     when () 
     {
-      if (coarse_sent)
-      {
-        num_retries += 1;
-        PVPUT(retries, num_retries);
-      }
-
       PVPUT(fine_val_put, fine_home);
       DEBUG_PRINT(3, "homeFine -> moveCoarse");
     } state moveCoarse
@@ -379,8 +366,21 @@ ss combinedMotionMain
       DEBUG_PRINT(1, "moveCoarse -> resetBusy: the distance is not a number");
     } state resetBusy
 
+    /* C defect fixed: C sends a coarse move past a limit again and again. */
+    when ( coarse_disp * coarse_limit > 0 )
+    {
+      DEBUG_PRINT(3, "moveCoarse -> resetBusy: coarse motor at a limit");
+    } state resetBusy
+
     when ()
     {
+      /* C defect fixed: C counts no round that homeFine begins. */
+      if (coarse_sent)
+      {
+        num_retries += 1;
+        PVPUT(retries, num_retries);
+      }
+
       DEBUG_PRINT1(5, "coarse_disp=%f", coarse_disp);
 
       coarse_rel_put = coarse_disp;
@@ -404,7 +404,13 @@ ss combinedMotionMain
       pvGet(coarse_lvio, SYNC);
       pvGet(coarse_hls, SYNC);
       pvGet(coarse_lls, SYNC);
-      coarse_limited = coarse_lvio || (coarse_disp > 0 && coarse_hls) || (coarse_disp < 0 && coarse_lls);
+      /* The side on which a limit ended this move, or refused it. */
+      if (coarse_disp > 0 && (coarse_lvio || coarse_hls))
+        coarse_limit = 1;
+      else if (coarse_disp < 0 && (coarse_lvio || coarse_lls))
+        coarse_limit = -1;
+      else
+        coarse_limit = 0;
     } state afterMove
   }
 
@@ -522,17 +528,10 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "maybeRetry -> resetBusy\n");
     } state resetBusy
     
-    when ( fabs(pos_error) > act_db && coarse_limited )
-    {
-      DEBUG_PRINT(3, "maybeRetry -> resetBusy: coarse motor at a limit");
-    } state resetBusy
-
     when ( fabs(pos_error) > act_db )
     {
       dist_calc = pos_error + fine_home;
       DEBUG_PRINT1(5, "dist_calc=%f", dist_calc);
-      num_retries += 1;
-      PVPUT(retries, num_retries);
       DEBUG_PRINT(3, "maybeRetry -> moveCoarse\n");
     } state moveCoarse
     

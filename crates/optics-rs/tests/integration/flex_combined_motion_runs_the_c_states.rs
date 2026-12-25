@@ -1350,6 +1350,30 @@ async fn a_coarse_move_cut_at_a_limit_switch_is_the_last() {
     seq_stop(f.tid);
 }
 
+/// A limit switch bars the coarse axis from that side only: an axis that has run onto it past
+/// the set point goes back, as C's does.
+#[epics_base_rs::epics_test]
+async fn a_coarse_move_cut_past_the_set_point_goes_back() {
+    if own_process::rerun_with_env(&[(SWITCH, "19900")]) {
+        return;
+    }
+    let long = FOLLOW.replace("A+B", "A*1.1+B");
+    let f = boot_with(&[("X:flex:lowerLimit", -1.0)], &long).await;
+    for mode in [0.0, 1.0, 2.0] {
+        put(&f.ioc, "X:flex:mode", 0.0).await;
+        put(&f.ioc, "X:cm", 0.0).await;
+        reaches(&f.ioc, "X:cm.RBV", 0.0).await;
+        reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
+        put(&f.ioc, "X:flex:mode", mode).await;
+        command(&f, 20.0).await;
+        done(&f).await;
+        stands(&f).await;
+        let at = f64_of(&f.ioc, "X:cap:pos");
+        assert!((at - 20.0).abs() < 0.05, "mode {mode} at {at}");
+    }
+    seq_stop(f.tid);
+}
+
 /// idle takes a stop by efTest (`:97-100`): with nothing moving, it still
 /// stops the coarse axis and resets busy.
 #[epics_base_rs::epics_test]

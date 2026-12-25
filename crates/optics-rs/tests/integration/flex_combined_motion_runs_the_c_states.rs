@@ -10,21 +10,21 @@
 //! takes a setPoint only in idle.
 //! Every case leaves the program idle before `seq_stop`.
 
-use epics_base_rs::error::CaResult;
+use crate::c_axis;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{FieldDesc, ProcessCompletion, Record};
+use epics_base_rs::server::record::ProcessCompletion;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
-use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::flex_combined_motion::flexCombinedMotion;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const FLEX_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/flexCombinedMotion.db");
@@ -38,57 +38,12 @@ record(motor, "X:cm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)cm,0)"
 record(ao, "X:cap:pos") { }
 "#;
 
-/// Both axes in an IOC with C's motor record, which takes a target that is not
-/// a number.
+/// Both axes with C's motor record.
 const AXES_OF_C: &str = r#"
 record(axis, "X:fm") { }
 record(axis, "X:cm") { }
 record(ao, "X:cap:pos") { }
 "#;
-
-/// The targets the axes of [`AXES_OF_C`] were put, with their fields.
-static SENT: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
-
-struct Axis;
-
-impl Record for Axis {
-    fn record_type(&self) -> &'static str {
-        "axis"
-    }
-    fn get_field(&self, name: &str) -> Option<EpicsValue> {
-        let field = self.declared_fields().iter().find(|f| f.name == name)?;
-        Some(match field.dbf_type {
-            DbFieldType::Double => EpicsValue::Double(0.0),
-            _ => EpicsValue::Short((name == "DMOV") as i16),
-        })
-    }
-    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        if let EpicsValue::Double(v) = value {
-            SENT.lock().unwrap().push((name.to_string(), v));
-        }
-        Ok(())
-    }
-    fn declared_fields(&self) -> &'static [FieldDesc] {
-        const fn double(name: &'static str) -> FieldDesc {
-            FieldDesc::new(name, DbFieldType::Double, false)
-        }
-        const fn short(name: &'static str) -> FieldDesc {
-            FieldDesc::new(name, DbFieldType::Short, false)
-        }
-        static FIELDS: [FieldDesc; 9] = [
-            double("VAL"),
-            double("RBV"),
-            double("RLV"),
-            double("MRES"),
-            short("DMOV"),
-            short("STOP"),
-            short("LVIO"),
-            short("HLS"),
-            short("LLS"),
-        ];
-        &FIELDS
-    }
-}
 
 /// The sensor sees where the two axes have taken the stage.
 const FOLLOW: &str = r#"
@@ -111,6 +66,7 @@ const SWITCH: &str = "FLEX_COARSE_SWITCH";
 
 fn sim_axes() -> String {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
+    use std::sync::Mutex;
     static BOOTS: AtomicUsize = AtomicUsize::new(0);
     let port = format!("FLEXSIM{}_", BOOTS.fetch_add(1, Ordering::Relaxed));
     for m in ["fm", "cm"] {
@@ -169,13 +125,12 @@ async fn boot_on(axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     let (name, factory) = motor_rs::motor_record_factory();
-    let ioc = IocBuilder::new()
+    let ioc = c_axis::register(IocBuilder::new())
         .register_record_type(name, factory)
         .register_dynamic_device_support(
             &motor_rs::devices::devices(),
             motor_rs::devices::device_support_factory(),
         )
-        .register_record_type("axis", || Box::new(Axis))
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("sseq", || {
             Box::new(epics_base_rs::server::records::sseq::SseqRecord::default())
@@ -1340,7 +1295,6 @@ async fn no_target_without_a_number_goes_out() {
         return;
     }
     let f = boot_on(AXES_OF_C, &[], "").await;
-    let sent = || std::mem::take(&mut *SENT.lock().unwrap());
     let sensor = [f64::NAN, f64::INFINITY]
         .into_iter()
         .flat_map(|v| [0.0, 1.0, 2.0, 3.0].map(|mode| (mode, "X:cap:pos", v, 0.5)));
@@ -1358,7 +1312,7 @@ async fn no_target_without_a_number_goes_out() {
         done(&f).await;
         put(&f.ioc, "X:flex:stop", 1.0).await;
         reaches(&f.ioc, "X:flex:stop", 0.0).await;
-        let out = sent();
+        let out = c_axis::sent();
         if !out.is_empty() {
             wrong.push((mode, pv, bad, out));
         }
@@ -1367,7 +1321,11 @@ async fn no_target_without_a_number_goes_out() {
         command(&f, 0.5).await;
         done(&f).await;
         let axis = if mode == 2.0 { "RLV" } else { "VAL" };
-        assert_eq!(sent().last(), Some(&(axis.to_string(), 0.5)), "{mode} {pv}");
+        assert_eq!(
+            c_axis::sent().last(),
+            Some(&(axis.to_string(), 0.5)),
+            "{mode} {pv}"
+        );
     }
     assert!(wrong.is_empty(), "{wrong:?}");
     seq_stop(f.tid);

@@ -246,6 +246,7 @@ double h_killed;	/* when h was stopped last, or 0 when it stood or */
 double v_killed;	/* was sent a move since */
 double lost_at;		/* when comm_error was entered */
 int    kill_due;	/* init has to stop the motors, of all slits on the line */
+double kill_at;		/* upTime when that was asked last */
 double before;
 int    h_valid;
 int    v_valid;
@@ -261,6 +262,7 @@ int    v_valid;
 
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 %% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+%% static double upTime(void) { return epicsMonotonicGet() / 1e9; }
 #include "hsc1Answer.h"
 
 /*------------------------------------------------ 
@@ -303,9 +305,10 @@ int    v_valid;
                         || lost_at > timeNow ())
 #define KILL_TIME                  0.5	/* until a stopped axis stands */
 #define KILL_POLL_INTERVAL         1.0	/* for an axis that has not answered since */
-/* as long as a move can take: a controller that is off keeps no line busy */
-#define KILL_LOOK  ((h_killed && h_killed + MOVE_TIMEOUT > timeNow ())	\
-                    || (v_killed && v_killed + MOVE_TIMEOUT > timeNow ()))
+/* a move asked before the last stop can still run */
+#define KILL_OPEN  (kill_at + MOVE_TIMEOUT > upTime ())
+#define KILL_DUE   (kill_due && KILL_OPEN)
+#define KILL_LOOK  ((h_killed || v_killed) && KILL_OPEN)
 
 #define STEPS_PER_mm    400
 
@@ -381,8 +384,10 @@ int    v_valid;
   DEBUG_PRINT2(10,"WRITE_READ_HSC: <%s> -> %s", hsc_command, hsc_response); \
 }
 
-/* init owes this for a client's init, and until it is written once */
-#define KILL_ALL()  {							\
+/* Every stop of all is asked here, and due until it is written once. */
+#define OWE_KILL()  { kill_due = 1;  kill_at = upTime (); }
+#define KILL_ALL()  { OWE_KILL ();  KILL_AGAIN (); }
+#define KILL_AGAIN()  {							\
   WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);			\
   kill_due = failed;							\
   if (!failed) h_killed = v_killed = timeNow ();			\
@@ -394,8 +399,9 @@ int    v_valid;
  * counts as written and is lost: then this axis alone is stopped again.
  */
 #define STILL_MOVES(AXIS, ID)  {					\
-  if (AXIS##_killed && (AXIS##_killed + KILL_TIME < timeNow ()		\
-                        || AXIS##_killed > timeNow ())) {		\
+  if (AXIS##_killed && KILL_OPEN					\
+      && (AXIS##_killed + KILL_TIME < timeNow ()			\
+          || AXIS##_killed > timeNow ())) {				\
     WRITE_HSC (TMOD_WRITE, ID, HSC1_KILL_MOVEMENT);			\
     if (!failed) AXIS##_killed = timeNow ();				\
   }									\
@@ -846,12 +852,12 @@ ss xiahsc {
       PVPUT (init, 1);
     } state init
     /* an event of stop may be our own 0: a stop owed before it is sent first */
-    when ((STOP_SEEN && kill_due)
+    when ((STOP_SEEN && KILL_DUE)
           || (RECONNECT_DUE
               && h_state == TARGET_LOST && v_state == TARGET_LOST)) {
       init_delay = 1.0;
     } state init
-    when (STOP_SEEN && !kill_due) { failed = 0; } state idle
+    when (STOP_SEEN && !KILL_DUE) { failed = 0; } state idle
     /* not both axes: the time may end between the two looks at it */
     when (RECONNECT_DUE
           && (h_state != TARGET_LOST || v_state != TARGET_LOST)) {
@@ -892,7 +898,7 @@ ss xiahsc {
       efClear (vOrient_mon);
     } state init
     when (init && delay(init_delay)) { 
-      kill_due = 1;
+      OWE_KILL();
       /*
        * verify that the ID strings look OK
        */
@@ -960,11 +966,11 @@ ss xiahsc {
       /* PVPUT (s_tmot, 250); */
       PVPUT (s_tmot, .250);	/* timeout in 1/4 second */
 
-      while (pvGetQ (stop)) { if (stop) kill_due = 1; }
+      while (pvGetQ (stop)) { if (stop) OWE_KILL(); }
       pvGet (stop);
-      if (stop) kill_due = 1;
+      if (stop) OWE_KILL();
       PVPUT (stop, STOP_IDLE);
-      while (pvGetQ (stop)) { if (stop) kill_due = 1; }
+      while (pvGetQ (stop)) { if (stop) OWE_KILL(); }
 
       h_silent = v_silent = 0;
       DROP_ALL (l, r, h0, width);
@@ -973,7 +979,7 @@ ss xiahsc {
       ENTER (v, TARGET_LOST, b, t, v0, height);
       PVPUT (calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
 
-      if (efTest (hOrient_mon) || efTest (vOrient_mon)) kill_due = 1;
+      if (efTest (hOrient_mon) || efTest (vOrient_mon)) OWE_KILL();
       efClear (hID_mon);
       efClear (vID_mon);
       efClear (hOrient_mon);
@@ -984,7 +990,7 @@ ss xiahsc {
        * stop all the motors and ask where are we
        */
       failed = 0;  /* try this, just to see if communications are working now */
-      if (kill_due) KILL_ALL();
+      if (KILL_DUE) KILL_AGAIN();
 
       PVPUT(locate, 1);  /* update the positions from the controller */
 

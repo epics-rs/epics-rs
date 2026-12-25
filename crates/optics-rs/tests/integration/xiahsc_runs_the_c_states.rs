@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::types::WallTime;
 use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Behind, Hsc1};
@@ -2135,6 +2136,31 @@ async fn a_stop_on_a_dead_connection_is_sent_again() {
         sent[1..] == ["!H-1 K"] || (!long && sent[1..] == ["!ALL K"]),
         "{sent:?}"
     );
+}
+
+/// The controller is off when a stop is asked. It is stopped when it is back,
+/// wherever the clock was set meanwhile.
+#[epics_base_rs::epics_test]
+async fn a_stop_is_owed_wherever_the_clock_is_set() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1_000_000)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.expect_missed_reply();
+    rig.hsc.power_off();
+    in_comm_error(&rig).await;
+    put_hsc(&rig, "stop", "1").await;
+    settled(&rig, &[("stop", 0.0)]).await;
+    let set = Duration::from_secs(3600);
+    general_time::register_current_provider("set", 1, move || Some(WallTime::now() + set));
+    rig.hsc.power_on();
+    assert!(eventually(|| rig.hsc.connected()).await);
+    settled(&rig, &[("error", 0.0), ("hBusy", 0.0), ("lRB", 1.5)]).await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 1400 1600", "!ALL K"]);
 }
 
 /// A move asked after a lost stop is not stopped by it.

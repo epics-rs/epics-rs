@@ -651,6 +651,13 @@ const TYPES: [&str; 33] = [
     "waveform",
 ];
 
+/// The text of `read` without its [`Snapshot::place`], which no two reads of
+/// one record share.
+fn but_its_place(read: &Option<Snapshot>) -> String {
+    let place = read.as_ref().and_then(Snapshot::place);
+    format!("{read:?}").replace(&format!("place: {place:?}"), "")
+}
+
 /// Of every field of every record type, plain and `$`, from outside the
 /// record and from inside: the value `db_get` serves, or its refusal.
 #[epics_macros_rs::epics_test]
@@ -706,8 +713,8 @@ async fn an_address_gives_the_value_db_get_does() {
                             Some(snap)
                         });
                         assert_eq!(
-                            format!("{by_name:?}"),
-                            format!("{as_dbr:?}"),
+                            but_its_place(&by_name),
+                            but_its_place(&as_dbr),
                             "{name} {dbr:?}"
                         );
                     }

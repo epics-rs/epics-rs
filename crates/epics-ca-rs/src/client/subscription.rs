@@ -898,8 +898,29 @@ pub(crate) struct Asked {
 /// A caller enters its subscription before it reads the channel's snapshot,
 /// and the coordinator retires the snapshot before it comes here: what was
 /// asked of an installation hears of its end.
-#[derive(Clone, Default)]
-pub(crate) struct Begun(Arc<parking_lot::Mutex<HashMap<u32, Vec<BegunSubscription>>>>);
+#[derive(Clone)]
+pub(crate) struct Begun(Arc<dyn BegunTable>);
+
+type BegunByCid = HashMap<u32, Vec<BegunSubscription>>;
+
+/// `dyn`, as every channel and every request to the coordinator holds this
+/// table and it holds circuits: the proof that a client is `Send` would take
+/// 11 steps more of its holder's recursion limit.
+trait BegunTable: Send + Sync {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, BegunByCid>;
+}
+
+impl BegunTable for parking_lot::Mutex<BegunByCid> {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, BegunByCid> {
+        parking_lot::Mutex::lock(self)
+    }
+}
+
+impl Default for Begun {
+    fn default() -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(BegunByCid::new())))
+    }
+}
 
 pub(crate) struct BegunSubscription {
     subid: u32,

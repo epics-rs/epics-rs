@@ -9211,19 +9211,22 @@ mod tests {
             .expect("the engine runs")
     }
 
-    /// The last search is counted in and not stored when the engine ends: its
-    /// sender is stalled in the allocation of the channel's second block.
+    /// The send of the last search is under way when the engine ends: it is
+    /// stalled in the growth of the queue, which the engine has not emptied.
     #[test]
     fn a_search_asked_for_as_the_engine_ends_is_answered() {
-        const BLOCK: usize = 32;
+        const ROOM: usize = 32;
 
         let closed = tokio_util::sync::CancellationToken::new();
-        let (cmd_tx, engine) = idle_engine_until(closed.clone(), || {});
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let (cmd_tx, engine) = idle_engine_until(closed.clone(), move || {
+            let _ = held.recv_timeout(fact_budget::FACT_BUDGET);
+        });
         let gate = alloc_count::stall::Gate::leaked();
         let asker = {
             let cmd_tx = cmd_tx.clone();
             std::thread::spawn(move || {
-                gate.arm_this_thread(BLOCK * size_of::<SearchCommand>());
+                gate.arm_this_thread((ROOM + 1) * size_of::<SearchCommand>());
                 let ask = |_| {
                     let (responder, answer) = oneshot::channel();
                     let find = SearchCommand::Find {
@@ -9231,14 +9234,16 @@ mod tests {
                         responder,
                         reason: SearchReason::Reconnect,
                     };
-                    tell(&cmd_tx, find);
+                    let _ = epics_base_rs::runtime::task::block_on_sync(cmd_tx.send(find))
+                        .expect("a plain thread parks");
                     answer
                 };
-                (0..=BLOCK).map(ask).collect::<Vec<_>>()
+                (0..=ROOM).map(ask).collect::<Vec<_>>()
             })
         };
         gate.wait_stalled("no search grew the channel");
         closed.cancel();
+        drop(go);
         alloc_count::stall::wait_for(|| cmd_tx.is_closed(), "the engine never ended");
         gate.release();
         engine.join().unwrap();

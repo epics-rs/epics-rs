@@ -1,7 +1,8 @@
 //! A message an [`answered`] channel accepted is dropped at the latest with its
-//! receiver, also one whose send was under way when the receiver ended, and
-//! with other senders alive. The send here is stalled in the allocation of the
-//! channel's next block: counted, and not stored yet.
+//! receiver, with other senders alive too, and one whose send was under way
+//! when the receiver ended goes back to its sender. The send here is stalled in
+//! the allocation of a larger buffer; until it is done it is not begun, and
+//! holds up nobody.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
@@ -10,7 +11,7 @@ use alloc_count::stall::{Gate, wait_for};
 use epics_libcom_rs::runtime::answered;
 use epics_libcom_rs::runtime::task::{BlockingBridge, block_on_sync};
 use fact_budget::FACT_BUDGET;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::error::TryRecvError;
 
 /// Some of these sends come before the stalled one, and some after the end.
 const SENDS: usize = 64;
@@ -27,7 +28,7 @@ trait Asks: Clone + Send + 'static {
     fn ended(&self) -> bool;
 }
 
-impl Asks for UnboundedSender<Question> {
+impl Asks for answered::UnboundedSender<Question> {
     fn takes(&self, question: Question) -> bool {
         self.send(question).is_ok()
     }
@@ -46,8 +47,9 @@ impl Asks for answered::Sender<Question> {
     }
 }
 
-/// A channel stores its messages in blocks of 32.
-const BLOCK_SIZED: usize = 32 * size_of::<Question>();
+/// How many messages a channel takes before its buffer grows.
+const ROOM: usize = 32;
+const LARGER: usize = (ROOM + 1) * size_of::<Question>();
 
 struct Asked {
     gate: &'static Gate,
@@ -71,7 +73,7 @@ fn ask(tx: &impl Asks) -> Asked {
         .unzip();
     let tx = tx.clone();
     let sender = std::thread::spawn(move || {
-        gate.arm_this_thread(BLOCK_SIZED);
+        gate.arm_this_thread(LARGER);
         let send = |question| usize::from(tx.takes(question));
         questions.into_iter().map(send).sum()
     });
@@ -135,7 +137,10 @@ fn when_the_receivers_thread_panics() {
 fn when_the_receiver_takes_what_is_left() {
     let (tx, mut rx) = answered::channel();
     let asked = ask(&tx);
-    let end = std::thread::spawn(move || std::iter::from_fn(|| rx.take_last()).count());
+    let end = std::thread::spawn(move || {
+        rx.close();
+        std::iter::from_fn(|| rx.blocking_recv()).count()
+    });
     let accepted = asked.all_answered(&tx);
     assert_eq!(end.join().unwrap(), accepted);
     assert!(accepted < SENDS, "no send came after the end");
@@ -151,4 +156,29 @@ async fn when_the_receivers_task_is_aborted() {
     task.abort();
     task.await.unwrap_err();
     answered.join().unwrap();
+}
+
+#[test]
+fn a_stalled_send_holds_up_neither_the_receiver_nor_another_sender() {
+    let (tx, mut rx) = answered::channel();
+    let asked = ask(&tx);
+    let (done, received) = mpsc::channel();
+    let other = tx.clone();
+    let end = std::thread::spawn(move || {
+        let before = std::iter::from_fn(|| rx.try_recv().ok()).count();
+        let (answer, waiter) = mpsc::channel();
+        assert!(other.takes(Question {
+            _answer: answer,
+            _weight: [0; 64],
+        }));
+        drop(rx.blocking_recv());
+        assert_eq!(waiter.recv(), Err(mpsc::RecvError));
+        assert_eq!(rx.try_recv().err(), Some(TryRecvError::Empty));
+        drop(rx);
+        done.send(before).unwrap();
+    });
+    let before = received.recv_timeout(FACT_BUDGET);
+    let accepted = asked.all_answered(&tx);
+    end.join().unwrap();
+    assert_eq!((before, accepted), (Ok(ROOM), ROOM));
 }

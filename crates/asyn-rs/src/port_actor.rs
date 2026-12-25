@@ -1920,8 +1920,9 @@ impl Drop for PortActor {
         if let Some(taken) = claimed {
             taken.abandon(refused());
         }
+        self.rx.close();
         // Before the driver goes: what it waits for may be among these.
-        for msg in queued.chain(std::iter::from_fn(|| self.rx.take_last())) {
+        for msg in queued.chain(std::iter::from_fn(|| self.rx.try_recv().ok())) {
             if let RequestOp::Cell(_) = msg.op {
                 msg.refuse(refused());
             }
@@ -1930,10 +1931,7 @@ impl Drop for PortActor {
 }
 
 impl PortActor {
-    pub fn new(
-        mut driver: Box<dyn PortDriver>,
-        rx: impl Into<answered::Receiver<ActorMessage>>,
-    ) -> Self {
+    pub fn new(mut driver: Box<dyn PortDriver>, rx: answered::Receiver<ActorMessage>) -> Self {
         // C `registerInterface(asynCommonType)` calls `portConnectTimerCallback`
         // (asynManager.c:2133-2135), queueing the port's connect at Connect
         // priority before any request can exist (:3283-3297). Every port starts
@@ -1953,7 +1951,7 @@ impl PortActor {
         let mut actor = Self {
             id: ActorId::new(),
             driver,
-            rx: rx.into(),
+            rx,
             cells,
             queue: Queue::default(),
             rescan_parked: false,
@@ -4505,8 +4503,8 @@ mod tests {
     /// for the tests that count the attempts a later wake makes.
     fn spawn_actor_past_registration(
         driver: impl PortDriver,
-    ) -> mpsc::UnboundedSender<ActorMessage> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> answered::UnboundedSender<ActorMessage> {
+        let (tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(driver), rx);
         actor.register();
         let past = Instant::now() - Duration::from_secs(3);
@@ -4515,8 +4513,8 @@ mod tests {
         tx
     }
 
-    fn spawn_actor(driver: impl PortDriver) -> mpsc::UnboundedSender<ActorMessage> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn spawn_actor(driver: impl PortDriver) -> answered::UnboundedSender<ActorMessage> {
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         std::thread::Builder::new()
             .name("test-actor".into())
@@ -4528,7 +4526,7 @@ mod tests {
     /// An actor and C `queueRequest`'s gate in front of it, as a
     /// [`crate::port_handle::PortHandle`] holds them.
     struct GatedTx {
-        tx: mpsc::UnboundedSender<ActorMessage>,
+        tx: answered::UnboundedSender<ActorMessage>,
         gate: QueueGate,
         multi_device: bool,
     }
@@ -4551,7 +4549,7 @@ mod tests {
     }
 
     fn send_and_wait(
-        tx: &mpsc::UnboundedSender<ActorMessage>,
+        tx: &answered::UnboundedSender<ActorMessage>,
         op: RequestOp,
         user: AsynUser,
     ) -> AsynResult<RequestResult> {
@@ -4653,7 +4651,7 @@ mod tests {
         driver
             .base_mut()
             .defer_to_driver(move |_| r.store(true, Ordering::Release));
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let _actor = PortActor::new(Box::new(driver), rx);
         assert!(ran.load(Ordering::Acquire));
     }
@@ -4681,7 +4679,7 @@ mod tests {
         }
         let op = RequestOp::Int32Read;
         let here = SectionScope::current();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
         actor.register();
         assert!(actor.runs_next(&op, here));
@@ -4766,7 +4764,7 @@ mod tests {
         Arc<crate::request::RequestCell>,
         Log<&'static str>,
     ) {
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let mut driver = TestDriver::new();
         driver.base.flags.can_block = true;
         let mut actor = PortActor::new(Box::new(driver), rx);
@@ -4788,7 +4786,7 @@ mod tests {
         for limit in [0, 1] {
             for waits in [false, true] {
                 let what = format!("{limit} threads, waits {waits}");
-                let (tx, rx) = mpsc::unbounded_channel();
+                let (tx, rx) = answered::channel();
                 let mut driver = TestDriver::new();
                 driver.base.flags.can_block = true;
                 driver.base.run_off_port(&[0]);
@@ -4901,7 +4899,7 @@ mod tests {
             slow: Arc::clone(&slow),
             connects: Arc::clone(&connects),
         };
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(driver), rx);
         actor.register();
         assert!(
@@ -5120,7 +5118,7 @@ mod tests {
     /// driver was handed, and the `(addr, value)` of every callback a list-0
     /// client of `VAL` received.
     struct AddrPort {
-        tx: mpsc::UnboundedSender<ActorMessage>,
+        tx: answered::UnboundedSender<ActorMessage>,
         seen: Log<i32>,
         got: Log<(i32, i32)>,
         _sub: crate::interrupt::SyncCallbackSubscription,
@@ -5168,14 +5166,18 @@ mod tests {
         }
     }
 
-    fn write_at(tx: &mpsc::UnboundedSender<ActorMessage>, addr: i32, value: i32) -> AsynResult<()> {
+    fn write_at(
+        tx: &answered::UnboundedSender<ActorMessage>,
+        addr: i32,
+        value: i32,
+    ) -> AsynResult<()> {
         let user = AsynUser::new(0)
             .with_addr(addr)
             .with_timeout(Duration::from_secs(1));
         send_and_wait(tx, RequestOp::Int32Write { value }, user).map(|_| ())
     }
 
-    fn read_at(tx: &mpsc::UnboundedSender<ActorMessage>, addr: i32) -> AsynResult<Option<i32>> {
+    fn read_at(tx: &answered::UnboundedSender<ActorMessage>, addr: i32) -> AsynResult<Option<i32>> {
         let user = AsynUser::new(0)
             .with_addr(addr)
             .with_timeout(Duration::from_secs(1));
@@ -5682,7 +5684,7 @@ mod tests {
             ActorMessage::new(op, user, CancelToken::new(), reply, SectionScope::current())
         };
         // Bands exist only on a CANBLOCK port.
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(multi_device_driver(true)), rx);
 
         // A High scan stream already queued...
@@ -5771,7 +5773,7 @@ mod tests {
             )
         };
         let order = |can_block: bool| {
-            let (_tx, rx) = mpsc::unbounded_channel();
+            let (_tx, rx) = answered::channel();
             let mut actor = PortActor::new(Box::new(multi_device_driver(can_block)), rx);
             let mut seqs = Vec::new();
             for msg in [
@@ -5812,7 +5814,7 @@ mod tests {
                 SectionScope::current(),
             )
         };
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(multi_device_driver(true)), rx);
         let mut seqs = Vec::new();
         for msg in [
@@ -5847,7 +5849,7 @@ mod tests {
         // A Low write queued ahead, then the sweep: whether it ran, and the
         // write's reply as the sweep left it, read while `tx` keeps the actor
         // alive (an exiting actor drops a parked write unanswered).
-        let behind = |tx: &mpsc::UnboundedSender<ActorMessage>, addr: i32| {
+        let behind = |tx: &answered::UnboundedSender<ActorMessage>, addr: i32| {
             let mut ahead = send(
                 tx,
                 RequestOp::Int32Write { value: 9 },
@@ -6361,7 +6363,7 @@ mod tests {
         };
         // Each reply is sent before the pass's tail; a plain read after it is
         // the barrier that lets the tail run first.
-        let barrier = |tx: &mpsc::UnboundedSender<ActorMessage>| {
+        let barrier = |tx: &answered::UnboundedSender<ActorMessage>| {
             send_and_wait(tx, RequestOp::GetEnable, AsynUser::default()).unwrap();
         };
 
@@ -6739,7 +6741,7 @@ mod tests {
                 connect_calls: calls.clone(),
                 connect_addr_calls: addr_calls.clone(),
             };
-            let (_tx, rx) = mpsc::unbounded_channel();
+            let (_tx, rx) = answered::channel();
             (PortActor::new(Box::new(drv), rx), calls, addr_calls, _tx)
         };
 
@@ -6858,7 +6860,7 @@ mod tests {
             base,
             fail: fail.clone(),
         };
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(drv), rx);
         let log = || std::fs::read_to_string(&path).unwrap();
         // Each attempt outside the 2 s throttle window.
@@ -6978,7 +6980,7 @@ mod tests {
     }
 
     fn send(
-        tx: &mpsc::UnboundedSender<ActorMessage>,
+        tx: &answered::UnboundedSender<ActorMessage>,
         op: RequestOp,
         user: AsynUser,
     ) -> oneshot::Receiver<AsynResult<RequestResult>> {
@@ -7744,7 +7746,7 @@ mod tests {
         fail_first: usize,
         between: Duration,
     ) -> (
-        mpsc::UnboundedSender<ActorMessage>,
+        answered::UnboundedSender<ActorMessage>,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
@@ -7794,7 +7796,7 @@ mod tests {
             up: up.clone(),
             fail_first,
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(driver), rx);
         actor.register();
         let (_shutdown, shutdown_rx) = mpsc::channel(1);
@@ -8652,7 +8654,7 @@ mod tests {
     /// reports `numberConnects 1`.
     #[test]
     fn registration_counts_the_connect_that_brings_a_port_up() {
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
         assert!(
             actor
@@ -8669,7 +8671,7 @@ mod tests {
         let srv =
             crate::drivers::ip_server_port::DrvAsynIPServerPort::new("ipsrv_rep", "127.0.0.1:0")
                 .expect("server");
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(srv), rx);
 
         assert_eq!(
@@ -8713,7 +8715,7 @@ mod tests {
                 1,
                 Box::new(crate::interpose::eos::EosInterpose::default()),
             );
-            let (_tx, rx) = mpsc::unbounded_channel();
+            let (_tx, rx) = answered::channel();
             (PortActor::new(Box::new(Plain(base)), rx), _tx)
         };
 
@@ -8928,7 +8930,7 @@ mod tests {
             base.init_auto_connect(port_auto_connect);
             base.device_state(0);
             base.device_state(1);
-            let (_tx, rx) = mpsc::unbounded_channel();
+            let (_tx, rx) = answered::channel();
             (PortActor::new(Box::new(TestDriverBase(base)), rx), _tx)
         };
 

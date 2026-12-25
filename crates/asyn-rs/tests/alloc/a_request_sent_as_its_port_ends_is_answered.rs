@@ -1,8 +1,7 @@
 //! Requests sent around the end of their port are all refused, handles to the
-//! port still alive: the ones queued before it, the one the queue has counted
-//! and not stored yet, and the ones that come after it. The one in between is
-//! stalled in the allocation of the queue's next block, while the port's
-//! thread is inside its driver.
+//! port still alive: the ones queued before it, the one whose send is under
+//! way, and the ones that come after it. The one in between is stalled in the
+//! growth of the queue, while the port's thread is inside its driver.
 
 use std::sync::{Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
@@ -19,8 +18,8 @@ use fact_budget::FACT_BUDGET;
 /// Some are queued before the stalled one, and some are sent after the end.
 const WRITES: i32 = 64;
 
-/// The queue stores its requests in blocks of 32, of more than this each.
-const BLOCK_SIZED: usize = 32 * 128;
+/// The queue holds 32 requests, of more than this each, before it grows.
+const LARGER: usize = 33 * 128;
 
 struct Device {
     base: PortDriverBase,
@@ -72,7 +71,7 @@ fn the_ones_before_in_flight_and_after() {
         let mut writes: Vec<_> = (0..WRITES)
             .map(|v| Box::pin(sender.write_int32(val, 0, v)))
             .collect();
-        gate.arm_this_thread(BLOCK_SIZED);
+        gate.arm_this_thread(LARGER);
         let mut cx = Context::from_waker(Waker::noop());
         let sent: Vec<_> = writes
             .iter_mut()

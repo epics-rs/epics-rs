@@ -196,7 +196,7 @@ pub struct AutosaveManager {
 /// even one with no file; until then it is NULL.
 pub struct OpQueue {
     opened: AtomicBool,
-    tx: tokio::sync::mpsc::UnboundedSender<TaskOp>,
+    tx: answered::UnboundedSender<TaskOp>,
     rx: Mutex<Option<answered::Receiver<TaskOp>>>,
 }
 
@@ -2284,35 +2284,58 @@ mod tests {
         [at_first_pass, after_save]
     }
 
-    /// The task stops while a wait for the ops is counted into its queue and
-    /// not stored: the waiter is stalled in the allocation of the queue's
-    /// second block.
+    /// The task stops while the send of a wait for the ops is under way: it is
+    /// stalled in the growth of the queue, which the task, held in an op, has
+    /// left full.
     #[test]
     fn a_wait_for_the_ops_begun_as_the_task_stops_ends() {
         use crate::runtime::task::block_on_sync;
+        use fact_budget::FACT_BUDGET;
+        use std::task::{Context, Waker};
 
-        const BLOCK: usize = 32;
+        const ROOM: usize = 32;
         let db = Arc::new(PvDatabase::new());
         let mgr = block_on_sync(async { Arc::new(AutosaveBuilder::new().build().await) }).unwrap();
         assert!(mgr.clone().start_holding(db, || ()));
+        let (in_op, held) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(mgr.ops.send(TaskOp::Save {
+            request_file: "none.req".into(),
+            filename: "none.sav".into(),
+            callback: Box::new(move |_| {
+                in_op.send(()).unwrap();
+                let _ = wait.recv_timeout(FACT_BUDGET);
+            }),
+        }));
+        held.recv_timeout(FACT_BUDGET).expect("no op ran");
 
         let gate = alloc_count::stall::Gate::leaked();
         let (done, waited) = std::sync::mpsc::channel();
         let waiter = mgr.clone();
         std::thread::spawn(move || {
-            for _ in 0..BLOCK {
-                block_on_sync(waiter.ops_served()).unwrap();
+            gate.arm_this_thread((ROOM + 1) * size_of::<TaskOp>());
+            let waits: Vec<_> = (0..=ROOM)
+                .map(|_| {
+                    let mut wait = Box::pin(waiter.ops_served());
+                    let mut cx = Context::from_waker(Waker::noop());
+                    wait.as_mut().poll(&mut cx).is_pending().then_some(wait)
+                })
+                .collect();
+            for wait in waits.into_iter().flatten() {
+                block_on_sync(wait).unwrap();
             }
-            gate.arm_this_thread(BLOCK * size_of::<TaskOp>());
-            block_on_sync(waiter.ops_served()).unwrap();
             let _ = done.send(());
         });
         gate.wait_stalled("no wait grew the queue");
         mgr.shutdown();
+        drop(go);
         alloc_count::stall::wait_for(|| mgr.ops.tx.is_closed(), "the task never stopped");
         gate.release();
-        let ended = waited.recv_timeout(fact_budget::FACT_BUDGET);
-        assert_eq!(ended, Ok(()), "the wait for the ops");
+        assert_eq!(
+            waited.recv_timeout(FACT_BUDGET),
+            Ok(()),
+            "a wait for the ops"
+        );
     }
 
     /// C moves the thread from the moment it is made (save_restore.c:2644),

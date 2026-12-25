@@ -102,7 +102,7 @@ enum PluginParamMsg {
 /// the channel, so an array stamped with it waits only on changes the data
 /// loop can already receive.
 struct ParamChanges {
-    tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+    tx: answered::UnboundedSender<PluginParamMsg>,
     admission: Arc<crate::plugin::channel::ArrayAdmission>,
     /// The EnableCallbacks and BlockingCallbacks a producer reads as it hands
     /// the plugin an array; its MinCallbackTime is the admission's.
@@ -116,7 +116,7 @@ struct ParamChanges {
 
 impl ParamChanges {
     fn new(
-        tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+        tx: answered::UnboundedSender<PluginParamMsg>,
         admission: Arc<crate::plugin::channel::ArrayAdmission>,
         enabled: Arc<AtomicBool>,
         blocking: Arc<AtomicBool>,
@@ -168,8 +168,8 @@ impl ParamChanges {
 }
 
 /// A port no producer stamps arrays from, with an input that is closed.
-impl From<tokio::sync::mpsc::UnboundedSender<PluginParamMsg>> for ParamChanges {
-    fn from(tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>) -> Self {
+impl From<answered::UnboundedSender<PluginParamMsg>> for ParamChanges {
+    fn from(tx: answered::UnboundedSender<PluginParamMsg>) -> Self {
         let closed = ndarray_channel("", 1).0.downgrade();
         Self::new(tx, Arc::default(), Arc::default(), Arc::default(), closed)
     }
@@ -4382,7 +4382,7 @@ pub struct PluginRuntimeHandle {
     array_sender: NDArraySender,
     array_outputs: Vec<Arc<parking_lot::Mutex<NDArrayOutput>>>,
     port_name: String,
-    param_tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+    param_tx: answered::UnboundedSender<PluginParamMsg>,
     pub ndarray_params: NDArrayDriverParams,
     pub plugin_params: PluginBaseParams,
     threads: PluginThreads,
@@ -7091,7 +7091,7 @@ mod tests {
         let served: Arc<parking_lot::Mutex<Option<Arc<NDArray>>>> = Arc::default();
         let driver = |name: &str, array_data| {
             let wiring = test_wiring();
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, _rx) = answered::channel();
             PluginPortDriver::new(
                 name,
                 "Serving",
@@ -9205,7 +9205,7 @@ mod tests {
     #[test]
     fn a_generic_pointer_write_is_accepted_and_ignored() {
         let wiring = test_wiring();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "GPWRITE",
             "Passthrough",
@@ -9235,7 +9235,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "BASELINES",
             "Passthrough",
@@ -9323,7 +9323,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "SLOTCHECK",
             "Gathering",
@@ -9379,7 +9379,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = ValidatingProcessor {
             addrs: 2,
             ..Default::default()
@@ -9593,7 +9593,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = Countdown::default();
         let (ids, seen, fired) = (
             processor.ids.clone(),
@@ -9948,7 +9948,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = ArrayFrame {
             flush,
             ..ArrayFrame::default()
@@ -10075,7 +10075,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = answered::channel();
         let processor = ArraySide::default();
         let ids = processor.ids.clone();
         let (mut drv, _, _) = PluginPortDriver::new(
@@ -10264,7 +10264,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = ValidatingProcessor::default();
         let ids = processor.ids.clone();
         let (mut drv, _, _) = PluginPortDriver::new(
@@ -10316,7 +10316,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             port,
             "Refusing",
@@ -10416,7 +10416,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "OCTETNUL",
             "Passthrough",
@@ -10527,7 +10527,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = AddrZeroStatus::<EPILOGUE>::default();
         let ids = processor.ids.clone();
         let (mut drv, _, _) = PluginPortDriver::new(
@@ -10645,7 +10645,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             port,
             "AddrZeroStatus",
@@ -10713,7 +10713,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "ADDRLIST0",
             "Passthrough",
@@ -10752,7 +10752,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "ADDRDONE",
             "Passthrough",
@@ -10797,7 +10797,7 @@ mod tests {
     #[test]
     fn a_refused_plugin_reason_calls_back_the_resolved_list() {
         let wiring = test_wiring();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "ADDRLIST",
             "Passthrough",
@@ -10840,7 +10840,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "FILEPATH",
             "Passthrough",

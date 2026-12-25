@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::{mpsc, oneshot};
+use epics_libcom_rs::runtime::answered;
+use tokio::sync::oneshot;
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
 use crate::interfaces::{InterfaceType, Registered};
@@ -463,7 +464,7 @@ impl std::future::Future for AsyncCompletionHandle {
 /// and return a completion handle.
 #[derive(Clone)]
 pub struct PortHandle {
-    tx: mpsc::UnboundedSender<ActorMessage>,
+    tx: answered::UnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     /// Identity of the actor on the receiving end of `tx`. Every blocking entry
     /// point compares it against the calling thread — see [`guard_reentrant`].
@@ -509,7 +510,7 @@ pub struct PortHandle {
 /// helper thread, which C holds as `this` and so never keeps the port up.
 #[derive(Clone)]
 pub struct WeakPortHandle {
-    tx: mpsc::WeakUnboundedSender<ActorMessage>,
+    tx: answered::WeakUnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     actor: ActorId,
     cells: Arc<crate::request::CellQueue>,
@@ -577,7 +578,7 @@ impl PortHandle {
     /// re-entrant call from that actor's own thread and a queueing caller reads
     /// that port's gate.
     pub(crate) fn new(
-        tx: mpsc::UnboundedSender<ActorMessage>,
+        tx: answered::UnboundedSender<ActorMessage>,
         port_name: String,
         interrupts: Arc<InterruptManager>,
         actor: ActorLink,
@@ -2550,7 +2551,7 @@ mod tests {
 
     fn make_handle(driver: impl PortDriver) -> PortHandle {
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -2568,7 +2569,7 @@ mod tests {
 
     /// A handle on `driver`'s actor parked idle, with no thread to run it.
     fn make_parked_handle(driver: impl PortDriver) -> PortHandle {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         actor.parked();
@@ -3571,7 +3572,7 @@ mod tests {
 
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3613,7 +3614,7 @@ mod tests {
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
         driver.base.trace = trace.clone();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3680,7 +3681,7 @@ mod tests {
                 hits2.fetch_add(1, Ordering::Relaxed);
             }
         });
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3840,8 +3841,8 @@ mod tests {
         base.seconds_between_port_connect = Duration::from_millis(20);
         // The handle queues into `queued`; the test hands each request on to
         // the actor, so it knows when one is queued.
-        let (tx, mut queued) = mpsc::unbounded_channel();
-        let (relay, rx) = mpsc::unbounded_channel();
+        let (tx, mut queued) = answered::channel();
+        let (relay, rx) = answered::channel();
         let mut hand_on = || relay.send(queued.blocking_recv().unwrap()).unwrap();
         let mut actor = PortActor::new(
             Box::new(Drops {
@@ -3858,7 +3859,7 @@ mod tests {
         line_up.store(false, Ordering::SeqCst);
         let link = actor.link();
         // The production loop: the test loop runs no connect-retry timer.
-        let (_shutdown, shutdown_rx) = mpsc::channel(1);
+        let (_shutdown, shutdown_rx) = tokio::sync::mpsc::channel(1);
         std::thread::spawn(move || actor.run_with_shutdown(shutdown_rx));
         let mut handle = PortHandle::new(
             tx,
@@ -4844,7 +4845,7 @@ mod tests {
                 seen2.lock().unwrap().push((event.addr, event.exception));
             }
         });
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -6140,7 +6141,7 @@ mod tests {
     /// ends after it.
     #[test]
     fn what_a_section_keeps_goes_with_the_port() {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
         actor.register();
         let handle = PortHandle::new(
@@ -6150,7 +6151,7 @@ mod tests {
             actor.link(),
             Arc::new(TraceManager::new()),
         );
-        let (stop, stopped) = mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::mpsc::channel(1);
         let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
         let gone = Posts::default();
         let mut gates = [(); 2].map(|()| handle.callbacks_gate_keeping::<Goes>());
@@ -7055,10 +7056,10 @@ mod tests {
         }
         let mut inner = TestDriver::new();
         inner.base.flags.can_block = true;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(KeepsWork(inner, None)), rx);
         let link = actor.link();
-        let (stop, stopped) = mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::mpsc::channel(1);
         let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
         let mut handle = PortHandle::new(
             tx,

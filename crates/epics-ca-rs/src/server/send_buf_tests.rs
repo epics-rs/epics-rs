@@ -600,15 +600,15 @@ fn a_failed_send_at_a_drained_queue_ends_the_task() {
     );
 }
 
-/// A sweep whose send is under way when the peer goes is answered, or the
+/// A sweep whose send is under way when the peer goes is refused, or the
 /// dispatch thread waits for it with the circuit held.
 #[test]
-fn a_sweep_asked_for_as_the_task_ends_is_answered() {
+fn a_sweep_asked_for_as_the_task_ends_is_refused() {
     use alloc_count::stall::{Gate, wait_for};
 
-    /// What one block of the queue holds.
-    const BLOCK: usize = 32;
-    const BLOCK_SIZED: usize = BLOCK * size_of::<EventTaskControl>();
+    /// What the queue holds before it grows.
+    const ROOM: usize = 32;
+    const LARGER: usize = (ROOM + 1) * size_of::<EventTaskControl>();
 
     let user = Arc::new(EventUser::new());
     let (ctl_tx, ctl_rx) = answered::channel();
@@ -621,18 +621,20 @@ fn a_sweep_asked_for_as_the_task_ends_is_answered() {
         sink.clone(),
         crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
     ));
-    for _ in 0..BLOCK {
-        let (ack, mut swept) = tokio::sync::oneshot::channel();
+    let (ack, mut swept) = tokio::sync::oneshot::channel();
+    assert!(ctl_tx.send(EventTaskControl::Sweep(ack)).is_ok());
+    assert!(poll_once(task.as_mut()).is_pending());
+    assert_eq!(swept.try_recv(), Ok(()));
+    for _ in 0..ROOM {
+        let (ack, _) = tokio::sync::oneshot::channel();
         assert!(ctl_tx.send(EventTaskControl::Sweep(ack)).is_ok());
-        assert!(poll_once(task.as_mut()).is_pending());
-        assert_eq!(swept.try_recv(), Ok(()));
     }
 
     let gate = Gate::leaked();
     let (ack, mut swept) = tokio::sync::oneshot::channel();
     let asks = ctl_tx.clone();
     let dispatch = std::thread::spawn(move || {
-        gate.arm_this_thread(BLOCK_SIZED);
+        gate.arm_this_thread(LARGER);
         asks.send(EventTaskControl::Sweep(ack)).is_ok()
     });
     gate.wait_stalled("the sweep did not grow the queue");
@@ -647,7 +649,7 @@ fn a_sweep_asked_for_as_the_task_ends_is_answered() {
         .expect("a value of the PV's type");
     assert!(poll_once(task.as_mut()).is_ready());
     release.join().unwrap();
-    assert!(dispatch.join().unwrap(), "the channel took the sweep");
+    assert!(!dispatch.join().unwrap(), "the end refuses the sweep");
     assert_eq!(
         swept.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed),

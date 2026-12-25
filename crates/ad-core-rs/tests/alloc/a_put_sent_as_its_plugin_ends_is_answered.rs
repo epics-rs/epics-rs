@@ -1,7 +1,6 @@
 //! A put handed to a plugin whose frame panics at that moment is answered,
 //! with the port and its other puts going on: the send of one is stalled in
-//! the allocation of the parameter queue's next block while the data loop
-//! ends.
+//! the growth of the parameter queue while the data loop ends.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -21,9 +20,9 @@ use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::test_block_on;
 use fact_budget::FACT_BUDGET;
 
-/// More than one block of the queue holds, which is 32.
+/// More than the queue holds before it grows, which is 32.
 const PUTS: usize = 40;
-const BLOCK_SIZED: usize = 32 * 64;
+const LARGER: usize = 33 * 64;
 
 /// Its first frame is the one a put runs again, which panics.
 struct Panics {
@@ -91,7 +90,7 @@ fn a_put_in_flight_at_the_panic_is_answered() {
     };
     let _arms = port
         .interrupts()
-        .register_sync_callback(filter, move |_| gate.arm_this_thread(BLOCK_SIZED))
+        .register_sync_callback(filter, move |_| gate.arm_this_thread(LARGER))
         .unwrap();
     let (answered, answers) = mpsc::channel();
     let (puts, process_plugin) = (port.clone(), of.process_plugin);

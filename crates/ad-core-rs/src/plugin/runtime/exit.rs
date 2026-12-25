@@ -11,9 +11,9 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
+use epics_libcom_rs::runtime::answered::{UnboundedSender, WeakUnboundedSender};
 use epics_libcom_rs::runtime::exit::at_exit;
 use epics_libcom_rs::runtime::time::deadline_from_now;
-use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::watch;
 
 use super::PluginParamMsg;

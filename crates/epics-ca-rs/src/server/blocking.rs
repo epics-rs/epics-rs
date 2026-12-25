@@ -149,7 +149,6 @@ use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, Work
 use epics_base_rs::server::database::PvDatabase;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use tokio::sync::mpsc;
 
 use crate::protocol::{
     CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_READ,
@@ -1442,7 +1441,7 @@ fn resume_after<'a>(
     guard: tokio::sync::MutexGuard<'a, ClientState>,
     client: &'a tokio::sync::Mutex<ClientState>,
     mut blocked: Blocked,
-    ev_tx: &mpsc::UnboundedSender<EventTaskControl>,
+    ev_tx: &answered::UnboundedSender<EventTaskControl>,
     park: &ParkToken,
 ) -> (tokio::sync::MutexGuard<'a, ClientState>, Resume) {
     drop(guard);

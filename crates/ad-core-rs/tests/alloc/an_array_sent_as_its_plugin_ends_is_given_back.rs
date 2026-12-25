@@ -1,7 +1,8 @@
 //! An array published to a plugin whose data loop ends at that moment does
 //! not stay in the queue while its driver lives on: a blocking publish comes
-//! back, a queued array is counted off its driver. The send is stalled in the
-//! allocation of the queue's next block meanwhile.
+//! back, a queued array is counted off its driver. The send is stalled
+//! meanwhile in the growth of the queue, which the data loop, held in a frame,
+//! has left full.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -18,12 +19,14 @@ use asyn_rs::port::{InterfaceMask, PortFlags};
 use epics_libcom_rs::runtime::task::test_block_on;
 use fact_budget::FACT_BUDGET;
 
-/// What one block of the queue holds.
-const BLOCK: usize = 32;
-const BLOCK_SIZED: usize = BLOCK * 64;
+/// What the queue holds before it grows; a message has more than 64 bytes.
+const ROOM: usize = 32;
+const LARGER: usize = (ROOM + 1) * 64;
+const QUEUE_SIZE: i32 = 100;
 
 struct Frames {
-    panics: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
+    panics: bool,
     entered: mpsc::SyncSender<()>,
     go: Mutex<mpsc::Receiver<()>>,
 }
@@ -33,12 +36,12 @@ impl NDPluginProcess for Frames {
     const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
     const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
     fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
-        if !self.panics.load(Ordering::Relaxed) {
-            return ProcessResult::empty();
+        if self.held.swap(false, Ordering::Relaxed) {
+            let _ = self.entered.send(());
+            let _ = self.go.lock().unwrap().recv_timeout(FACT_BUDGET);
+            assert!(!self.panics, "the frame's");
         }
-        let _ = self.entered.send(());
-        let _ = self.go.lock().unwrap().recv_timeout(FACT_BUDGET);
-        panic!("the frame's");
+        ProcessResult::empty()
     }
     fn plugin_type(&self) -> &str {
         "Frames"
@@ -61,17 +64,18 @@ fn frame(pool: &DriverPool) -> DriverArray {
 fn an_array_in_flight(name: &str, end: End, blocking: bool) {
     let (entered, inside) = mpsc::sync_channel(1);
     let (go, waits) = mpsc::channel();
-    let panics = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
     let claim = asyn_rs::asyn_record::claim_port(name).unwrap();
     let (plugin, _data_loop) = create_plugin_runtime(
         &claim,
         Frames {
-            panics: Arc::clone(&panics),
+            held: Arc::clone(&held),
+            panics: end == End::Panicked,
             entered,
             go: Mutex::new(waits),
         },
         0,
-        4,
+        QUEUE_SIZE,
         0,
         "",
         Arc::new(WiringRegistry::new()),
@@ -86,40 +90,36 @@ fn an_array_in_flight(name: &str, end: End, blocking: bool) {
     // The one its driver's port holds.
     let sender = plugin.array_sender().clone();
     let driver = DriverPool::standalone(0);
-    for _ in 0..BLOCK {
-        test_block_on(sender.publish(frame(&driver)));
+    test_block_on(sender.publish(frame(&driver)));
+    held.store(true, Ordering::Relaxed);
+    let (put, process_plugin) = (port.clone(), of.process_plugin);
+    std::thread::spawn(move || test_block_on(put.write_int32(process_plugin, 0, 1)));
+    inside.recv_timeout(FACT_BUDGET).expect("no frame ran");
+    port.write_int32_blocking(of.blocking_callbacks, 0, 0)
+        .unwrap();
+    for _ in 0..ROOM {
+        let queued = test_block_on(sender.publish(frame(&driver)));
+        assert_eq!(queued, PublishOutcome::Delivered);
     }
-    if end == End::Panicked {
-        panics.store(true, Ordering::Relaxed);
-        let (put, process_plugin) = (port.clone(), of.process_plugin);
-        std::thread::spawn(move || test_block_on(put.write_int32(process_plugin, 0, 1)));
-        inside.recv_timeout(FACT_BUDGET).expect("no frame ran");
-    }
-    if !blocking {
-        port.write_int32_blocking(of.blocking_callbacks, 0, 0)
-            .unwrap();
-    }
+    port.write_int32_blocking(of.blocking_callbacks, 0, blocking.into())
+        .unwrap();
 
     let gate = Gate::leaked();
     let (published, back) = mpsc::channel();
     let (publisher, last) = (sender.clone(), frame(&driver));
     std::thread::spawn(move || {
         let outcome = test_block_on(async {
-            gate.arm_this_thread(BLOCK_SIZED);
+            gate.arm_this_thread(LARGER);
             publisher.publish(last).await
         });
         let _ = published.send(outcome);
     });
-    gate.wait_stalled("the array grew no block");
-    match end {
-        End::Stopped => {
-            plugin.port_runtime().shutdown_and_wait();
-            drop((port, plugin));
-        }
-        End::Panicked => drop(go),
+    gate.wait_stalled("the array did not grow the queue");
+    if end == End::Stopped {
+        plugin.port_runtime().shutdown_and_wait();
+        drop((port, plugin));
     }
-    // Behind the stalled one none is delivered, so the first refused as
-    // closed tells of the end.
+    drop(go);
     let others = DriverPool::standalone(0);
     let (asked, outcomes) = mpsc::channel();
     let refused = || {

@@ -26,7 +26,7 @@ use crate::trace::MotorTrace;
 ///
 /// Unbounded like the asyn request queue C `devMotorAsyn::build_trans` feeds,
 /// so a record pass never waits on the driver.
-pub type MotorCommandSender = mpsc::UnboundedSender<ToAxis>;
+pub type MotorCommandSender = answered::UnboundedSender<ToAxis>;
 
 /// What reaches an axis's poller, in the order sent.
 #[derive(Debug)]
@@ -127,7 +127,7 @@ pub enum PollCommand {
 /// pass queued (drained first, so a ForcePoll sees their effect).
 pub struct PollerInbox {
     pub poll: mpsc::Receiver<PollCommand>,
-    pub commands: mpsc::UnboundedReceiver<ToAxis>,
+    pub commands: answered::Receiver<ToAxis>,
 }
 
 /// An address's queue and the records bound there, as the axis there takes
@@ -159,7 +159,7 @@ impl Place {
         Self(Arc::new(PlaceState {
             queue: Mutex::new(AxisQueue {
                 poll: inbox.poll,
-                commands: inbox.commands.into(),
+                commands: inbox.commands,
                 batches: std::collections::VecDeque::new(),
             }),
             records,
@@ -5536,7 +5536,7 @@ mod tests {
         let gate = epics_base_rs::runtime::interrupt_accept::InterruptGate::new();
         let handle = crate::devices::register_controller_port(&gate, port, 1, Hooked).unwrap();
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = mpsc::unbounded_channel();
+        let (_tx, commands) = answered::channel();
         let script = std::iter::once(MotorStatus::default()).chain(script);
         let motor: Arc<Mutex<dyn AsynMotor>> =
             Arc::new(Mutex::new(Script(script.map(Some).collect())));
@@ -5655,7 +5655,7 @@ mod tests {
         let set = ParamSetValue::new(STATUS_COMMS_ERROR, 0, ParamValue::Int32(1));
         handle.set_params_and_notify_blocking(0, vec![set]).unwrap();
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = mpsc::unbounded_channel();
+        let (_tx, commands) = answered::channel();
         let cleared = MotorStatus {
             comms_error: false,
             ..at(2.0)
@@ -5919,7 +5919,7 @@ mod tests {
     fn a_hook_set_rides_the_next_port_write_callback() {
         let (mut poll_loop, handle, gate) =
             hooked_poller("PLHOOKPORT", vec![MotorStatus::default()]);
-        let (motor_tx, _commands) = mpsc::unbounded_channel();
+        let (motor_tx, _commands) = answered::channel();
         let (poll_tx, _polls) = mpsc::channel(1);
         crate::devices::register_axis(crate::device_support::MotorAxis::new(
             TraceUser::Asyn {
@@ -5955,7 +5955,7 @@ mod tests {
 
     fn model1_task_on(motor: Arc<Mutex<dyn Model1Motor>>) -> MotorPollLoop {
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = mpsc::unbounded_channel();
+        let (_tx, commands) = answered::channel();
         let inbox = PollerInbox { poll, commands };
         let axis = Axis::task(Place::new(inbox, AxisSubscribers::new()), motor);
         let poll_loop = MotorPollLoop::motor_task(vec![axis], SCAN);
@@ -6946,7 +6946,7 @@ mod tests {
 
     fn poller_on(motor: Arc<Mutex<dyn AsynMotor>>) -> MotorPollLoop {
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = mpsc::unbounded_channel();
+        let (_tx, commands) = answered::channel();
         let mut poll_loop = MotorPollLoop::new(
             PollerInbox { poll, commands },
             motor,

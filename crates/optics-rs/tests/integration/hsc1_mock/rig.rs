@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
 use std::pin::pin;
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -74,16 +76,25 @@ pub fn case_of<T: Debug>(cases: &[T]) -> Option<&T> {
         epics_base_rs::stderr_println!("{:?}", cases[case]);
         return Some(&cases[case]);
     }
-    let start = |case: usize| {
-        let mut child = own_process::Child::of_this_test();
-        child.command().env(CASE, case.to_string());
+    all_passed(CASE, (0..cases.len()).map(|case| case.to_string()));
+    None
+}
+
+/// Runs a child of this test for each of `values`, in its variable `key`. All
+/// are read while they run: a child stands still at its next line once its
+/// pipe is full, and a user's many pipes are of 8 KiB each.
+fn all_passed(key: &str, values: impl IntoIterator<Item = String>) {
+    let test = std::thread::current().name().unwrap().to_owned();
+    let start = |value: &str| {
+        let mut child = own_process::Child::new(&test);
+        child.command().env(key, value);
         child.spawn()
     };
-    let children: Vec<_> = (0..cases.len()).map(start).collect();
-    for (case, child) in children.into_iter().enumerate() {
-        passed(child, || start(case));
-    }
-    None
+    std::thread::scope(|s| {
+        for value in values {
+            s.spawn(move || passed(start(&value), || start(&value)));
+        }
+    });
 }
 
 fn is_child() -> bool {
@@ -458,4 +469,24 @@ pub async fn posted_at(posts: &mut DbSubscription, value: f64) -> Instant {
 /// longer than this.
 pub async fn quiet() {
     task::sleep(Duration::from_millis(1500)).await;
+}
+
+/// Each of the two ends once both have written more than a pipe holds.
+#[test]
+fn each_child_is_read_while_the_other_runs() {
+    const BOTH_WROTE: &str = "HSC1_BOTH_WROTE";
+    if is_child() {
+        for _ in 0..4096 {
+            epics_base_rs::stderr_println!("{:127}", "");
+        }
+        let port: u16 = std::env::var(BOTH_WROTE).unwrap().parse().unwrap();
+        let mut both = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        both.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        assert_eq!(both.read(&mut [0]).unwrap(), 0);
+        return;
+    }
+    let children = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = children.local_addr().unwrap().port().to_string();
+    std::thread::spawn(move || [children.accept().unwrap(), children.accept().unwrap()]);
+    all_passed(BOTH_WROTE, [port.clone(), port]);
 }

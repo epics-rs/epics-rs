@@ -3414,6 +3414,31 @@ impl CaChannel {
         Ok(())
     }
 
+    /// [`Self::get_with_completion`] whose answer has its [`Arrival`] among
+    /// this channel's monitor deliveries, as
+    /// [`MonitorHandle::recv_arrival`] gives theirs: the lower one was read
+    /// off the circuit first. `done` is called exactly once, by the circuit's
+    /// read loop, so it must neither block nor wait; with the refusal when
+    /// nothing was sent, and `Disconnected` when the get ends unanswered. The
+    /// request has its place in the circuit's send order from the first poll,
+    /// and is sent when this resolves.
+    pub async fn get_arrival(
+        &self,
+        dbr_type: u16,
+        count: impl Into<ReqCount>,
+        done: impl FnOnce(Arrival, CaResult<RawGet>) + Send + 'static,
+    ) {
+        let lane = self.conn_tx.lane().clone();
+        let done = types::OrderedRead::direct(move |reply: CaResult<ReadReply>| {
+            done(Arrival(lane.next_arrival()), reply.map(RawGet))
+        });
+        let mut waiter = Some(self.ordered(done));
+        let sent = self.read_ordered(dbr_type, count.into(), &mut waiter);
+        if let (Err(e), Some(waiter)) = (sent.await, waiter) {
+            waiter.send(types::Answer::local(Err(e)));
+        }
+    }
+
     fn ordered(&self, done: types::OrderedRead) -> ReadWaiter {
         ReadWaiter::Ordered {
             cid: self.cid,
@@ -4565,9 +4590,21 @@ pub use crate::protocol::ca_version;
 /// Where a monitor update stands among the updates of every subscription of
 /// its channel: of two, the one read off the circuit first compares less, as
 /// libca runs their callbacks in that order. An update merged into a queued
-/// one under flow control stands where it arrived.
+/// one under flow control stands where it arrived. A get's answer has its
+/// place among them with [`CaChannel::get_arrival`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Arrival(pub(crate) u64);
+
+/// The answer of [`CaChannel::get_arrival`] as it came off the wire, so that
+/// a large array is decoded by who takes it and not by the circuit's read
+/// loop.
+pub struct RawGet(types::ReadReply);
+
+impl RawGet {
+    pub fn decode(self) -> CaResult<Snapshot> {
+        CaChannel::decode_raw_read_reply(self.0)
+    }
+}
 
 /// Handle for a monitor subscription. Dropping it cancels the subscription.
 pub struct MonitorHandle {

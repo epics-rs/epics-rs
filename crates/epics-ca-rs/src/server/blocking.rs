@@ -116,8 +116,8 @@
 //! question: it queues, so neither loop has a database-level refusal to
 //! relay.
 //!
-//! A READ goes async only on a gateway PV (a `-no_cache` read hook or a pending
-//! PV), which `handle_client` answers later through `ParkedReads`; it is
+//! A READ goes async only on a gateway PV (a `-no_cache` read forward or a
+//! pending PV), which `handle_client` leaves to `ParkedReads`; it is
 //! unreachable for a local record (`try_get_read_snapshot_local` returns
 //! `Some`). The gateway is `tokio_backend`-only, as C's is `PROD_HOST`, so this
 //! driver refuses such a READ rather than block the client thread on it.
@@ -1355,13 +1355,13 @@ where
     /// what C's send loop does under the same `SEND_LOCK`. The buffer is
     /// emptied on failure too: C resets `send.stk` once the circuit is gone.
     fn send(&mut self) -> std::io::Result<()> {
-        let batch = self.staged.take();
+        let mut batch = self.staged.take();
         let mut wire = RetryTransient(MarkingWrites {
             sock: &*self.sock,
             activity: &self.activity,
         });
         for piece in batch.pieces() {
-            wire.write_all(piece)?;
+            wire.write_all(&piece)?;
         }
         batch.written();
         Ok(())

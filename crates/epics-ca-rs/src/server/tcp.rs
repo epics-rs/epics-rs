@@ -353,8 +353,6 @@ use crate::server::outbox::OutboxDrain;
 use crate::server::pause;
 use crate::server::udp::{Asked, LookUp, Over, WaitingSearches};
 use epics_base_rs::error::CaResult;
-#[cfg(tokio_backend)]
-use epics_base_rs::server::database::channel_io::get_read_snapshot;
 use epics_base_rs::server::database::channel_io::{
     CreateRefusal, get_full_snapshot, read_ack_state, try_get_read_snapshot_local,
 };
@@ -1234,6 +1232,16 @@ impl ChannelEntry {
         RefusalChannel::new(&self.cid, &self.target)
     }
 
+    fn read_channel(&self) -> ReadChannel<'_> {
+        ReadChannel {
+            cid: &self.cid,
+            target: &self.target,
+            filter_suffix: self.filter_suffix.as_deref(),
+            long_string_mode: self.long_string_mode,
+            field_element_count: self.field_element_count,
+        }
+    }
+
     /// parse a FRESH channel-filter chain from this channel's
     /// stored `.{...}` suffix. A fresh chain per call is REQUIRED:
     /// stateful filters (`dbnd` last-value, `dec` counter, `sync` state)
@@ -1255,7 +1263,28 @@ impl ChannelEntry {
     /// monitor updates — so the chain is applied uniformly instead of
     /// only on the record-field `EVENT_ADD` path (the prior gap).
     fn filter_chain(&self) -> epics_base_rs::server::database::filters::FilterChain {
-        epics_base_rs::server::database::channel_io::filter_chain_of(self.filter_suffix.as_deref())
+        self.read_channel().filter_chain()
+    }
+}
+
+/// What the reply to a read takes from its channel.
+#[derive(Clone, Copy)]
+struct ReadChannel<'a> {
+    cid: &'a u32,
+    target: &'a ChannelTarget,
+    filter_suffix: Option<&'a str>,
+    long_string_mode: LongStringMode,
+    field_element_count: u32,
+}
+
+impl<'a> ReadChannel<'a> {
+    fn refusal_channel(self) -> RefusalChannel<'a> {
+        RefusalChannel::new(self.cid, self.target)
+    }
+
+    /// See [`ChannelEntry::filter_chain`].
+    fn filter_chain(self) -> epics_base_rs::server::database::filters::FilterChain {
+        epics_base_rs::server::database::channel_io::filter_chain_of(self.filter_suffix)
             .open(self.field_element_count as usize)
     }
 }
@@ -2675,9 +2704,9 @@ async fn run_circuit_writer<W: AsyncWrite + Unpin>(
     mut sock: W,
     mut drain: OutboxDrain,
 ) -> std::io::Result<()> {
-    while let Some(batch) = drain.next().await {
+    while let Some(mut batch) = drain.next().await {
         for piece in batch.pieces() {
-            sock.write_all(piece).await?;
+            sock.write_all(&piece).await?;
         }
         sock.flush().await?;
         batch.written();
@@ -3068,32 +3097,11 @@ where
                     }
                     continue;
                 }
-                // A parked GET's fetch settled. Ahead of the socket read, so a
-                // client that keeps sending cannot hold its own replies back.
-                settled = state.parked_reads.next_settled() => {
-                    let sid = settled.sid;
-                    for (read, result) in state.parked_reads.settle(settled) {
-                        match writer.make_room(&outbox).await {
-                            Ok(()) => {}
-                            Err(e) if is_peer_disconnect(e.kind()) => {
-                                break 'client_loop Ok(CircuitEnd::PeerClosed);
-                            }
-                            Err(e) => break 'client_loop Err(e.into()),
-                        }
-                        if let Err(e) = answer_parked_read(&state, &db, &outbox, sid, &read, result) {
-                            let _ = writer.flushed(&outbox).await;
-                            print_forcing_disconnect(peer);
-                            break 'client_loop Err(e);
-                        }
-                    }
-                    match writer.flushed(&outbox).await {
-                        Ok(()) => {}
-                        Err(e) if is_peer_disconnect(e.kind()) => {
-                            break 'client_loop Ok(CircuitEnd::PeerClosed);
-                        }
-                        Err(e) => break 'client_loop Err(e.into()),
-                    }
-                    continue;
+                // The reply to a parked GET ends the circuit.
+                e = state.parked_reads.failed() => {
+                    let _ = writer.flushed(&outbox).await;
+                    print_forcing_disconnect(peer);
+                    break 'client_loop Err(e);
                 }
                 // The postponing PV ended an IO: serve the held request again
                 // (`casStreamIOWakeup::expire` → `processMsg`). A destroy's
@@ -3777,16 +3785,24 @@ pub(crate) fn on_read(
     // too, so one channel's replies leave in request order.
     if !state.parked_reads.holds(sid) {
         let minor = state.client_minor_version();
-        if let Some(answered) = read_and_answer(writer, db, &read, entry, None, minor) {
+        if let Some(answered) = read_and_answer(writer, db, &read, entry.read_channel(), minor) {
             return answered.map(|()| ReadStep::Done);
         }
     }
     #[cfg(tokio_backend)]
     {
-        Ok(ReadStep::Park(ParkedFetch {
+        Ok(ReadStep::Park(Arc::new(ParkedRead {
             read,
+            cid: entry.cid,
             target: entry.target.clone(),
-        }))
+            rights: entry.rights.clone(),
+            filter_suffix: entry.filter_suffix.clone(),
+            long_string_mode: entry.long_string_mode,
+            field_element_count: entry.field_element_count,
+            minor: state.minor.clone(),
+            db: db.clone(),
+            outbox: writer.clone(),
+        })))
     }
     #[cfg(not(tokio_backend))]
     {
@@ -4242,17 +4258,11 @@ pub(crate) async fn dispatch_message(
         CA_PROTO_READ | CA_PROTO_READ_NOTIFY => match on_read(hdr, state, db, writer)? {
             ReadStep::Done => {}
             #[cfg(tokio_backend)]
-            ReadStep::Park(ParkedFetch { read, target }) => {
+            ReadStep::Park(read) => {
                 let Some(reactor) = delivery.spawn_on() else {
                     return Err(read_has_no_completion_owner());
                 };
-                let db = Arc::clone(db);
-                let dbr_type = read.hdr.data_type;
-                state
-                    .parked_reads
-                    .park(reactor, read.hdr.cid, read, async move {
-                        get_read_snapshot(&db, &target, dbr_type).await
-                    });
+                state.parked_reads.park(reactor, hdr.cid, read).await;
             }
         },
 
@@ -8404,7 +8414,7 @@ mod delivery_reads_options {
         }
         drop(held);
         delivering.join().expect("the delivery");
-        assert!(drain.take().to_vec().len() > ELEMENTS * 8);
+        assert!(drain.take().sent_bytes().len() > ELEMENTS * 8);
     }
 
     /// The record-field delivery decides read access under the send lock
@@ -8824,14 +8834,7 @@ pub(crate) enum ReadStep {
     /// parked: the driver parks it on [`ParkedReads`] or refuses it. Only
     /// where an async front-end exists, as with `SubscriptionDelivery::AsyncSpawn`.
     #[cfg(tokio_backend)]
-    Park(ParkedFetch),
-}
-
-/// A read [`on_read`] left for its driver, and the channel it fetches from.
-#[cfg(tokio_backend)]
-pub(crate) struct ParkedFetch {
-    read: ReadRequest,
-    target: ChannelTarget,
+    Park(Arc<ParkedRead>),
 }
 
 /// Only gateway PVs (read hook, pending) park, and the gateway is tokio-only
@@ -8847,19 +8850,21 @@ pub(crate) fn read_has_no_completion_owner() -> epics_base_rs::error::CaError {
 type ReadResult =
     Result<Option<epics_base_rs::server::snapshot::Snapshot>, epics_base_rs::error::CaError>;
 
-/// PCAS `casAsyncReadIOI`: this circuit's GETs that could not answer at once,
-/// each answered by the connection loop when its fetch settles.
+/// PCAS `casAsyncReadIOI`: this circuit's GETs that could not answer at once.
 ///
-/// One channel's replies leave in request order, so a fetch that settles
-/// ahead of an earlier one on its channel waits for it. A channel retired with
-/// reads still parked takes them unanswered, as `casChannelI`'s destructor
-/// does with `destroyAllIO`.
+/// Each is answered where its value arrives, by whoever completes the PV's
+/// read: with a [`ReadForward`](epics_base_rs::server::pv::ReadForward) that
+/// is the task that posts the PV's updates, so the reply enters the send
+/// buffer before any update that follows it is posted.
+///
+/// One channel's replies leave in request order, so a read that settles ahead
+/// of an earlier one on its channel waits for it. A channel retired with reads
+/// still parked takes them unanswered, as `casChannelI`'s destructor does with
+/// `destroyAllIO`.
 #[cfg(tokio_backend)]
 pub(crate) struct ParkedReads {
-    /// Per channel, in request order.
-    channels: HashMap<u32, std::collections::VecDeque<ParkedRead>>,
-    settled_tx: tokio::sync::mpsc::UnboundedSender<SettledRead>,
-    settled_rx: tokio::sync::mpsc::UnboundedReceiver<SettledRead>,
+    parked: Arc<Parked>,
+    failed: tokio::sync::mpsc::UnboundedReceiver<epics_base_rs::error::CaError>,
     next_token: u64,
 }
 
@@ -8875,40 +8880,169 @@ impl ParkedReads {
     }
 }
 
+/// The parked reads as those who complete them see them.
 #[cfg(tokio_backend)]
-struct ParkedRead {
-    token: u64,
+struct Parked {
+    /// Per channel, in request order. Held while a reply is appended, so
+    /// before the send lock: a channel with none left has them all in the
+    /// send buffer.
+    channels: parking_lot::Mutex<HashMap<u32, std::collections::VecDeque<ParkedSlot>>>,
+    failed: FailedReads,
+}
+
+/// Takes the error of a reply that ends the circuit.
+#[cfg(tokio_backend)]
+type FailedReads = tokio::sync::mpsc::UnboundedSender<epics_base_rs::error::CaError>;
+
+/// A read [`on_read`] left to be answered later, with all its reply takes from
+/// the channel and the circuit.
+#[cfg(tokio_backend)]
+pub(crate) struct ParkedRead {
     read: ReadRequest,
-    fetch: epics_base_rs::runtime::task::TaskAbortHandle,
-    /// The fetch's result, held while an earlier read of the channel is
-    /// still unanswered.
+    cid: u32,
+    target: ChannelTarget,
+    rights: Arc<ChannelRights>,
+    filter_suffix: Option<String>,
+    long_string_mode: LongStringMode,
+    field_element_count: u32,
+    minor: CircuitMinor,
+    db: Arc<PvDatabase>,
+    outbox: Outbox,
+}
+
+#[cfg(tokio_backend)]
+struct ParkedSlot {
+    token: u64,
+    read: Arc<ParkedRead>,
+    /// Sends the read, where that could not be done at once.
+    sender: Option<epics_base_rs::runtime::task::TaskAbortHandle>,
+    /// The result, held while an earlier read of the channel is still
+    /// unanswered.
     settled: Option<ReadResult>,
 }
 
 /// A parked read leaves by being answered, by its channel's retirement or
-/// with the circuit; each drops it, and this stops its fetch on all three.
+/// with the circuit; each drops it, and this stops its sender on all three.
 #[cfg(tokio_backend)]
-impl Drop for ParkedRead {
+impl Drop for ParkedSlot {
     fn drop(&mut self) {
-        self.fetch.abort();
+        if let Some(sender) = &self.sender {
+            sender.abort();
+        }
     }
 }
 
 #[cfg(tokio_backend)]
-struct SettledRead {
-    sid: u32,
-    token: u64,
-    result: ReadResult,
+impl ParkedRead {
+    /// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: the reply, from the channel and
+    /// its rights as they stand now. Rights lost since the request refuse it,
+    /// since the notice may have left already.
+    fn answer(self: &Arc<Self>, fetched: ReadResult, failed: &FailedReads) -> CaResult<()> {
+        let minor = self.minor.get();
+        self.outbox.with_send_lock(|sink| {
+            // C's `delete vc` drops the read unanswered (gatePv.cc:599), and
+            // the channel retires with SERVER_DISCONN.
+            if self.target.is_destroyed() {
+                return Ok(());
+            }
+            let result = self
+                .rights
+                .can_read()
+                .then(|| try_get_read_snapshot_local(&self.db, &self.target).map_or(fetched, Ok));
+            if sink.has_room_for(self.reply_len(&result)) {
+                return self.reply(sink, sink.pool(), result, minor);
+            }
+            let (read, failed) = (self.clone(), failed.clone());
+            sink.push_unbuilt(Box::new(move |sink| {
+                if let Err(e) = read.reply(sink, sink.pool(), result, minor) {
+                    let _ = failed.send(e);
+                }
+            }));
+            Ok(())
+        })
+    }
+
+    /// Without a `result` the read is refused: its access is gone.
+    fn reply(
+        &self,
+        writer: &impl FrameSink,
+        pool: &Arc<crate::server::frame::FramePool>,
+        result: Option<ReadResult>,
+        minor: u16,
+    ) -> CaResult<()> {
+        match result {
+            Some(read) => answer_read(writer, pool, &self.read, self.channel(), read, minor),
+            None => refuse_read(writer, &self.read, self.channel(), ECA_NORDACCESS, minor),
+        }
+    }
+
+    fn channel(&self) -> ReadChannel<'_> {
+        ReadChannel {
+            cid: &self.cid,
+            target: &self.target,
+            filter_suffix: self.filter_suffix.as_deref(),
+            long_string_mode: self.long_string_mode,
+            field_element_count: self.field_element_count,
+        }
+    }
+
+    /// About how many bytes the reply takes: one without a value carries the
+    /// count asked for in zeros ([`status_event_frame`]).
+    fn reply_len(&self, result: &Option<ReadResult>) -> usize {
+        let count = match result {
+            Some(Ok(Some(snapshot))) => snapshot.value.count(),
+            _ => 0,
+        };
+        let dbr_type = self.read.hdr.data_type;
+        epics_base_rs::types::native_type_for_dbr(dbr_type).map_or(0, |native| {
+            let count = count.max(self.read.count) as usize;
+            epics_base_rs::types::dbr_buffer_size(dbr_type, native, count)
+        })
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Parked {
+    /// Record a read's `result`, and answer every read of its channel that
+    /// lets answer, in request order. The caller holds no lock.
+    fn settle(&self, sid: u32, token: u64, result: ReadResult) {
+        let mut answered = Vec::new();
+        {
+            let mut channels = self.channels.lock();
+            let Some(queue) = channels.get_mut(&sid) else {
+                return;
+            };
+            let Some(slot) = queue.iter_mut().find(|slot| slot.token == token) else {
+                return;
+            };
+            slot.settled = Some(result);
+            while let Some(result) = queue.front_mut().and_then(|slot| slot.settled.take()) {
+                let slot = queue.pop_front().expect("front was just read");
+                if let Err(e) = slot.read.answer(result, &self.failed) {
+                    let _ = self.failed.send(e);
+                }
+                answered.push(slot);
+            }
+            if queue.is_empty() {
+                channels.remove(&sid);
+            }
+        }
+        if let Some(slot) = answered.first() {
+            slot.read.outbox.flush();
+        }
+    }
 }
 
 #[cfg(tokio_backend)]
 impl Default for ParkedReads {
     fn default() -> Self {
-        let (settled_tx, settled_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (failed_tx, failed) = tokio::sync::mpsc::unbounded_channel();
         Self {
-            channels: HashMap::new(),
-            settled_tx,
-            settled_rx,
+            parked: Arc::new(Parked {
+                channels: parking_lot::Mutex::default(),
+                failed: failed_tx,
+            }),
+            failed,
             next_token: 0,
         }
     }
@@ -8918,95 +9052,84 @@ impl Default for ParkedReads {
 impl ParkedReads {
     /// Whether a read of `sid` is still unanswered.
     fn holds(&self, sid: u32) -> bool {
-        self.channels.contains_key(&sid)
+        self.parked.channels.lock().contains_key(&sid)
     }
 
-    /// Park `read` at the tail of its channel, its snapshot fetched by `fetch`
-    /// on `reactor`.
-    fn park(
+    /// Park `read` at the tail of its channel, and send it. The first poll,
+    /// made here, gives it its place in the source's send order
+    /// ([`read_with`](epics_base_rs::server::pv::ProcessVariable::read_with)),
+    /// so requests are sent in the order the client made them; what is left to
+    /// wait for runs on `reactor`.
+    async fn park(
         &mut self,
         reactor: &epics_base_rs::runtime::task::Reactor,
         sid: u32,
-        read: ReadRequest,
-        fetch: impl std::future::Future<Output = ReadResult> + Send + 'static,
+        read: Arc<ParkedRead>,
     ) {
         let token = self.next_token;
         self.next_token += 1;
-        let tx = self.settled_tx.clone();
-        let task = reactor.spawn(async move {
-            // A fetch that panicked still settles, or every later read of its
-            // channel would wait behind it.
-            let result = epics_base_rs::runtime::background::facility::contain_future(
-                std::panic::AssertUnwindSafe(fetch),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(epics_base_rs::error::CaError::Protocol(
-                    "GET fetch panicked".into(),
-                ))
+        let pv = match &read.target {
+            ChannelTarget::SimplePv(pv) => Some(pv.clone()),
+            ChannelTarget::RecordField { .. } => None,
+        };
+        let dbr_type = read.read.hdr.data_type;
+        self.parked
+            .channels
+            .lock()
+            .entry(sid)
+            .or_default()
+            .push_back(ParkedSlot {
+                token,
+                read,
+                sender: None,
+                settled: None,
             });
-            let _ = tx.send(SettledRead { sid, token, result });
+        let Some(pv) = pv else {
+            // A record answers at once: `answer` reads it.
+            return self.parked.settle(sid, token, Ok(None));
+        };
+        let parked = Arc::downgrade(&self.parked);
+        let mut sending = Box::pin(
+            epics_base_rs::runtime::background::facility::contain_future(
+                std::panic::AssertUnwindSafe(pv.read_with(dbr_type, move |result| {
+                    if let Some(parked) = parked.upgrade() {
+                        parked.settle(sid, token, result.map(Some));
+                    }
+                })),
+            ),
+        );
+        let sent =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(sending.as_mut().poll(cx).is_ready()))
+                .await;
+        if sent {
+            return;
+        }
+        let sender = reactor.spawn(async move {
+            let _ = sending.await;
         });
-        self.channels.entry(sid).or_default().push_back(ParkedRead {
-            token,
-            read,
-            fetch: task.abort_handle(),
-            settled: None,
-        });
+        let mut channels = self.parked.channels.lock();
+        if let Some(slot) = channels
+            .get_mut(&sid)
+            .and_then(|queue| queue.iter_mut().find(|slot| slot.token == token))
+        {
+            slot.sender = Some(sender.abort_handle());
+        }
     }
 
-    /// The next fetch to settle. Cancel-safe; pending while nothing is parked.
-    async fn next_settled(&mut self) -> SettledRead {
-        match self.settled_rx.recv().await {
-            Some(settled) => settled,
-            // `settled_tx` lives in `self`, so the channel never closes.
+    /// The next reply that ends the circuit. Cancel-safe.
+    async fn failed(&mut self) -> epics_base_rs::error::CaError {
+        match self.failed.recv().await {
+            Some(e) => e,
+            // The sender lives in `self`, so the channel never closes.
             None => std::future::pending().await,
         }
     }
 
-    /// Record `settled`, and take every read of its channel it lets answer,
-    /// in request order.
-    fn settle(&mut self, settled: SettledRead) -> Vec<(ReadRequest, ReadResult)> {
-        let Some(queue) = self.channels.get_mut(&settled.sid) else {
-            return Vec::new();
-        };
-        let Some(parked) = queue.iter_mut().find(|p| p.token == settled.token) else {
-            return Vec::new();
-        };
-        parked.settled = Some(settled.result);
-        let mut ready = Vec::new();
-        while let Some(result) = queue.front_mut().and_then(|p| p.settled.take()) {
-            let parked = queue.pop_front().expect("front was just read");
-            ready.push((parked.read, result));
-        }
-        if queue.is_empty() {
-            self.channels.remove(&settled.sid);
-        }
-        ready
-    }
-
     /// PCAS `destroyAllIO`: `sid`'s parked reads go unanswered.
     fn free_channel(&mut self, sid: u32) {
-        self.channels.remove(&sid);
+        let freed = self.parked.channels.lock().remove(&sid);
+        drop(freed);
     }
-}
-
-/// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: answer one read a settled fetch let
-/// answer, from the channel as it stands now.
-#[cfg(tokio_backend)]
-fn answer_parked_read(
-    state: &ClientState,
-    db: &PvDatabase,
-    writer: &Outbox,
-    sid: u32,
-    read: &ReadRequest,
-    result: ReadResult,
-) -> CaResult<()> {
-    let Some(entry) = state.channels.get(&sid) else {
-        return Ok(());
-    };
-    let minor = state.client_minor_version();
-    read_and_answer(writer, db, read, entry, Some(result), minor).unwrap_or(Ok(()))
 }
 
 /// One queued update of `m`, framed into the send buffer under its gate:
@@ -9264,26 +9387,68 @@ pub(crate) enum UnloadedReply {
     ReadReply,
 }
 
-/// Answer `read` with what the PV holds now, or with `fetched` where only a
-/// fetch can answer it; `None` when neither can. The value is read and its
-/// reply appended under one hold of the send lock, as C's `read_reply` calls
-/// `dbChannel_get` under `SEND_LOCK` (`camessage.c:504-530`): an update posted
-/// after the read cannot leave ahead of the reply.
+/// Answer `read` with what the PV holds now; `None` when the read must wait.
+/// The value is read and its reply appended under one hold of the send lock,
+/// as C's `read_reply` calls `dbChannel_get` under `SEND_LOCK`
+/// (`camessage.c:504-530`): an update posted after the read cannot leave ahead
+/// of the reply.
 fn read_and_answer(
     writer: &Outbox,
     db: &PvDatabase,
     read: &ReadRequest,
-    entry: &ChannelEntry,
-    fetched: Option<ReadResult>,
+    chan: ReadChannel<'_>,
     client_minor: u16,
 ) -> Option<CaResult<()>> {
     writer.with_send_lock(|sink| {
-        let snapshot = match try_get_read_snapshot_local(db, &entry.target) {
-            Some(snapshot) => Ok(snapshot),
-            None => fetched?,
-        };
-        Some(answer_read(sink, read, entry, snapshot, client_minor))
+        let snapshot = try_get_read_snapshot_local(db, chan.target)?;
+        Some(answer_read(
+            sink,
+            sink.pool(),
+            read,
+            chan,
+            Ok(snapshot),
+            client_minor,
+        ))
     })
+}
+
+/// C refuses a READ_NOTIFY in the reply's own frame, `m_cid` carrying the
+/// status over a zeroed body (`read_reply`, `camessage.c:540-557`), and a
+/// READ with an error frame (`read_action`, `camessage.c:634-640`).
+fn refuse_read(
+    writer: &impl FrameSink,
+    read: &ReadRequest,
+    chan: ReadChannel<'_>,
+    eca_status: u32,
+    client_minor: u16,
+) -> CaResult<()> {
+    let hdr = &read.hdr;
+    if hdr.cmmd == CA_PROTO_READ_NOTIFY {
+        send_no_read_access_event(
+            writer,
+            chan.refusal_channel(),
+            StatusEvent {
+                cmd: CA_PROTO_READ_NOTIFY,
+                data_type: hdr.data_type,
+                count: read.count,
+                available: hdr.available,
+                eca_status,
+            },
+            ReplyContext {
+                req_hdr: *hdr,
+                client_minor,
+            },
+        )
+    } else {
+        send_ca_error(
+            writer,
+            hdr,
+            eca_status,
+            *chan.cid,
+            chan.target.rsrv_record_name(),
+            client_minor,
+        )
+    }
 }
 
 /// The reply to one READ / READ_NOTIFY whose snapshot is in hand: C
@@ -9292,9 +9457,10 @@ fn read_and_answer(
 /// function, so a read answered late cannot answer differently from one
 /// answered at once.
 fn answer_read(
-    writer: &crate::server::outbox::SendLocked<'_>,
+    writer: &impl FrameSink,
+    pool: &Arc<crate::server::frame::FramePool>,
     read: &ReadRequest,
-    entry: &ChannelEntry,
+    chan: ReadChannel<'_>,
     snapshot: ReadResult,
     client_minor: u16,
 ) -> CaResult<()> {
@@ -9303,43 +9469,13 @@ fn answer_read(
     let requested_type = hdr.data_type;
     let requested_count = read.count;
     let ioid = hdr.available;
-    // C refuses a READ_NOTIFY in the reply's own frame, `m_cid` carrying the
-    // status over a zeroed body (`read_reply`, `camessage.c:540-557`), and a
-    // READ with an error frame (`read_action`, `camessage.c:634-640`).
-    let refuse = |eca_status| {
-        if is_notify {
-            send_no_read_access_event(
-                writer,
-                entry.refusal_channel(),
-                StatusEvent {
-                    cmd: CA_PROTO_READ_NOTIFY,
-                    data_type: requested_type,
-                    count: requested_count,
-                    available: ioid,
-                    eca_status,
-                },
-                ReplyContext {
-                    req_hdr: *hdr,
-                    client_minor,
-                },
-            )
-        } else {
-            send_ca_error(
-                writer,
-                hdr,
-                eca_status,
-                entry.cid,
-                entry.target.rsrv_record_name(),
-                client_minor,
-            )
-        }
-    };
+    let refuse = |eca_status| refuse_read(writer, read, chan, eca_status, client_minor);
     let snapshot = match snapshot {
         Ok(Some(s)) => s,
         // The PV died under the read: C's `delete vc` drops it
         // unanswered (gatePv.cc:599) and the channel retires with
         // SERVER_DISCONN.
-        Err(_) if entry.target.is_destroyed() => return Ok(()),
+        Err(_) if chan.target.is_destroyed() => return Ok(()),
         Err(e) => {
             tracing::debug!(error = %e, "ca server: read hook (no-cache get) failed");
             return refuse(ECA_GETFAIL);
@@ -9361,10 +9497,10 @@ fn answer_read(
     // then the post chain on a `$` channel's char image.
     // `Err` is a request type `dbGet` refuses (`S_db_badDbrtype`).
     let snapshot = prepare_read(
-        &entry.target,
-        entry.filter_chain(),
-        entry.long_string_mode,
-        entry.field_element_count,
+        chan.target,
+        chan.filter_chain(),
+        chan.long_string_mode,
+        chan.field_element_count,
         requested_type,
         requested_count,
         snapshot,
@@ -9381,12 +9517,12 @@ fn answer_read(
         .map_err(|_| ReadReplyError::GetFail)
         .and_then(|snapshot| {
             build_read_reply(
-                writer.pool(),
+                pool,
                 requested_type,
                 requested_count,
                 is_notify,
                 &snapshot,
-                entry.cid,
+                *chan.cid,
                 ioid,
                 client_minor,
             )
@@ -9424,8 +9560,8 @@ fn answer_read(
                     writer,
                     hdr,
                     ECA_BADTYPE,
-                    entry.cid,
-                    entry.target.rsrv_record_name(),
+                    *chan.cid,
+                    chan.target.rsrv_record_name(),
                     client_minor,
                 )?;
             }
@@ -9447,7 +9583,7 @@ fn answer_read(
             return send_16k_array_client_err(
                 writer,
                 hdr,
-                entry.refusal_channel(),
+                chan.refusal_channel(),
                 if is_notify {
                     UnloadedReply::ReadReply
                 } else {
@@ -15891,6 +16027,42 @@ mod destroyed_channel_teardown_tests {
         ioids
     }
 
+    /// The frames of the next send that is due, one at a time.
+    #[cfg(tokio_backend)]
+    async fn next_sent(drain: &mut crate::server::outbox::OutboxDrain) -> Vec<Vec<u8>> {
+        let sent = tokio::time::timeout(fact_budget::FACT_BUDGET, drain.next())
+            .await
+            .expect("a send is due")
+            .expect("the circuit is up")
+            .sent_bytes();
+        let mut rest = &sent[..];
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            let (hdr, len) = CaHeader::from_bytes_extended(rest).expect("header");
+            let (frame, after) = rest.split_at(len + hdr.actual_postsize());
+            frames.push(frame.to_vec());
+            rest = after;
+        }
+        frames
+    }
+
+    /// The ioids of the READ_NOTIFY replies in the next send that holds any.
+    #[cfg(tokio_backend)]
+    async fn next_read_notify_ioids(drain: &mut crate::server::outbox::OutboxDrain) -> Vec<u32> {
+        loop {
+            let ioids: Vec<u32> = next_sent(drain)
+                .await
+                .iter()
+                .map(|frame| CaHeader::from_bytes_extended(frame).expect("header").0)
+                .filter(|hdr| hdr.cmmd == CA_PROTO_READ_NOTIFY)
+                .map(|hdr| hdr.available)
+                .collect();
+            if !ioids.is_empty() {
+                return ioids;
+            }
+        }
+    }
+
     /// A circuit with one channel on `AR4:pending`, whose sid is returned.
     #[cfg(tokio_backend)]
     async fn circuit_on_pending(
@@ -17122,11 +17294,13 @@ mod destroyed_channel_teardown_tests {
     /// A GET behind a parked one on its channel waits for it, even when it
     /// could answer at once: one channel's replies leave in request order.
     #[cfg(tokio_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn a_get_behind_a_parked_one_on_its_channel_answers_after_it() {
         let (db, pending) = parked_read_db().await;
         let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
 
+        // On this thread alone, so the first GET's sender has not run when
+        // the second is served.
         dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
             .await
             .expect("parked");
@@ -17142,14 +17316,7 @@ mod destroyed_channel_teardown_tests {
 
         let mut answered = Vec::new();
         while answered.len() < 2 {
-            let settled =
-                tokio::time::timeout(Duration::from_secs(3), state.parked_reads.next_settled())
-                    .await
-                    .expect("a parked GET settles");
-            for (read, result) in state.parked_reads.settle(settled) {
-                answer_parked_read(&state, &db, &outbox, sid, &read, result).expect("answered");
-            }
-            answered.extend(read_notify_ioids(&mut drain));
+            answered.extend(next_read_notify_ioids(&mut drain).await);
         }
         assert_eq!(answered, [1, 2]);
         assert!(!state.parked_reads.holds(sid), "the channel has none left");
@@ -17167,20 +17334,62 @@ mod destroyed_channel_teardown_tests {
             .await
             .expect("parked");
         ready(&pending);
-        let settled =
-            tokio::time::timeout(fact_budget::FACT_BUDGET, state.parked_reads.next_settled())
-                .await
-                .expect("the parked GET settles");
         pending.set(EpicsValue::Double(10.0)).expect("set");
 
-        for (read, result) in state.parked_reads.settle(settled) {
-            answer_parked_read(&state, &db, &outbox, sid, &read, result).expect("answered");
-        }
-        let answer = std::iter::from_fn(|| drain.try_next().map(|frame| frame.to_vec()))
-            .find(|frame| u16::from_be_bytes([frame[0], frame[1]]) == CA_PROTO_READ_NOTIFY)
-            .expect("the GET is answered");
+        let answer = loop {
+            if let Some(answer) = next_sent(&mut drain)
+                .await
+                .into_iter()
+                .find(|frame| u16::from_be_bytes([frame[0], frame[1]]) == CA_PROTO_READ_NOTIFY)
+            {
+                break answer;
+            }
+        };
         let value = answer.last_chunk::<8>().expect("a double");
         assert_eq!(f64::from_be_bytes(*value), 10.0);
+    }
+
+    /// Read access lost while a GET is parked: the GET is refused, so no value
+    /// follows the notice that access is gone.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_parked_get_is_refused_once_read_access_is_lost() {
+        let (db, pending) = parked_read_db().await;
+        let granted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let read = granted.clone();
+        pending.set_access_hook(Arc::new(move |_, _| {
+            epics_base_rs::server::pv::AccessDecision {
+                read: read.load(Ordering::SeqCst),
+                write: true,
+            }
+        }));
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
+            .await
+            .expect("parked");
+        while drain.try_next().is_some() {}
+
+        granted.store(false, Ordering::SeqCst);
+        reeval_access_rights(&mut state, &outbox).expect("told");
+        ready(&pending);
+        let mut told = Vec::new();
+        while told.len() < 2 {
+            for frame in next_sent(&mut drain).await {
+                let (hdr, len) = CaHeader::from_bytes_extended(&frame).expect("header");
+                told.push((
+                    hdr.cmmd,
+                    hdr.cid,
+                    frame[len..].iter().all(|&byte| byte == 0),
+                ));
+            }
+        }
+        assert_eq!(
+            told,
+            [
+                (CA_PROTO_ACCESS_RIGHTS, 1, true),
+                (CA_PROTO_READ_NOTIFY, ECA_NORDACCESS, true)
+            ]
+        );
     }
 
     /// A GET of a field with no value is refused in the frame its command is
@@ -17199,7 +17408,19 @@ mod destroyed_channel_teardown_tests {
             hdr.cid = sid;
             hdr.available = 7;
             let read = ReadRequest { hdr, count: 1 };
-            answer_parked_read(&state, &db, &outbox, sid, &read, Ok(None)).expect("answered");
+            let chan = state.channels[&sid].read_channel();
+            outbox
+                .with_send_lock(|sink| {
+                    answer_read(
+                        sink,
+                        sink.pool(),
+                        &read,
+                        chan,
+                        Ok(None),
+                        state.client_minor_version(),
+                    )
+                })
+                .expect("answered");
             let frame = drain.try_next().expect("a refusal").to_vec();
             assert!(drain.try_next().is_none(), "one frame");
             frame
@@ -17217,52 +17438,44 @@ mod destroyed_channel_teardown_tests {
         assert_eq!((echoed.cmmd, echoed.available), (CA_PROTO_READ, 7));
     }
 
-    /// The settle rules alone: a fetch that settles ahead of an earlier one on
+    /// The settle rules alone: a read that settles ahead of an earlier one on
     /// its channel is held until that one settles, and one whose channel was
     /// freed is dropped.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_read_settled_out_of_order_waits_for_the_earlier_one() {
-        let reactor = epics_base_rs::runtime::task::Reactor::current().expect("a runtime");
-        let mut parked = ParkedReads::default();
+        let (db, _pending) = parked_read_db().await;
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
         for ioid in [1, 2] {
-            let mut hdr = CaHeader::new(CA_PROTO_READ_NOTIFY);
-            hdr.available = ioid;
-            parked.park(
-                &reactor,
-                7,
-                ReadRequest { hdr, count: 1 },
-                std::future::pending::<ReadResult>(),
-            );
+            dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, ioid))
+                .await
+                .expect("parked");
         }
-        let settled = |token| SettledRead {
-            sid: 7,
-            token,
-            result: Ok(None),
+        let settle = |token| {
+            state
+                .parked_reads
+                .parked
+                .settle(sid, token, Ok(Some(ready_snapshot())))
         };
-        assert!(
-            parked.settle(settled(1)).is_empty(),
+        settle(1);
+        assert_eq!(
+            read_notify_ioids(&mut drain),
+            Vec::<u32>::new(),
             "the second waits for the first"
         );
-        let ready: Vec<u32> = parked
-            .settle(settled(0))
-            .iter()
-            .map(|(read, _)| read.hdr.available)
-            .collect();
-        assert_eq!(ready, [1, 2]);
-        assert!(!parked.holds(7));
+        settle(0);
+        assert_eq!(read_notify_ioids(&mut drain), [1, 2]);
+        assert!(!state.parked_reads.holds(sid));
 
-        // A fetch already settling when its channel is freed answers nothing.
-        let mut hdr = CaHeader::new(CA_PROTO_READ_NOTIFY);
-        hdr.available = 3;
-        parked.park(
-            &reactor,
-            7,
-            ReadRequest { hdr, count: 1 },
-            std::future::pending::<ReadResult>(),
-        );
-        parked.free_channel(7);
-        assert!(parked.settle(settled(2)).is_empty());
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 3))
+            .await
+            .expect("parked");
+        state.parked_reads.free_channel(sid);
+        state
+            .parked_reads
+            .parked
+            .settle(sid, 2, Ok(Some(ready_snapshot())));
+        assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
     }
 
     /// PCAS `destroyAllIO`: clearing a channel stops its parked GET, which is
@@ -17272,6 +17485,7 @@ mod destroyed_channel_teardown_tests {
     #[tokio::test]
     async fn clearing_a_channel_drops_its_parked_get() {
         let (db, pending) = parked_read_db().await;
+        let held = Arc::strong_count(&pending);
         let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
 
         dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
@@ -17287,17 +17501,69 @@ mod destroyed_channel_teardown_tests {
             !state.parked_reads.holds(sid),
             "the channel's reads went with it"
         );
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while Arc::strong_count(&pending) > held {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cleared channel's read lets go of its PV");
         ready(&pending);
+        assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
+    }
 
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(500),
-                state.parked_reads.next_settled()
-            )
+    /// A GET its PV still holds goes with its channel, and is not sent for
+    /// nobody once the PV can.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn clearing_a_channel_takes_back_the_get_its_pv_holds() {
+        let (db, pending) = parked_read_db().await;
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sending = sent.clone();
+        pending.set_read_forward(Arc::new(move |_, done| {
+            let sending = sending.clone();
+            Box::pin(async move {
+                sending.fetch_add(1, Ordering::SeqCst);
+                done.answer(Ok(ready_snapshot()));
+            })
+        }));
+        let (mut left, left_outbox, _left_drain, left_sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut left, &db, &left_outbox, read_notify_frame(left_sid, 1))
             .await
-            .is_err(),
-            "the cleared channel's fetch was stopped"
-        );
+            .expect("parked");
+        let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+        clear.cid = left_sid;
+        clear.available = 1;
+        dispatch_async(&mut left, &db, &left_outbox, clear.to_bytes().to_vec())
+            .await
+            .expect("cleared");
+
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 2))
+            .await
+            .expect("parked");
+        ready(&pending);
+        assert_eq!(next_read_notify_ioids(&mut drain).await, [2]);
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// C's `delete vc` drops the reads it finds waiting (gatePv.cc:599). The
+    /// PV is removed under the registration gate, which a thread may take
+    /// inside a record's lock, so nothing there may ask for the send lock.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn removing_a_pv_asks_no_client_s_send_lock_for_its_parked_get() {
+        let (db, pending) = parked_read_db().await;
+        pending.set_read_forward(Arc::new(|_, _| unreachable!("the PV never readies")));
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 1))
+            .await
+            .expect("parked");
+        assert!(state.parked_reads.holds(sid));
+
+        let asked = outbox.asked_for_send_buffer();
+        assert!(db.remove_simple_pv("AR4:pending").await.is_some());
+        assert_eq!(outbox.asked_for_send_buffer(), asked);
         assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
     }
 
@@ -20479,7 +20745,7 @@ mod cap_token_identity_tests {
             .await
             .unwrap();
         }
-        let sent = drain.take().to_vec();
+        let sent = drain.take().sent_bytes();
         let rights = sent
             .as_chunks::<16>()
             .0
@@ -22210,6 +22476,19 @@ mod circuit_writer_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn parked_gets_are_answered_as_the_peer_reads() {
+        parked_gets_end_as_the_peer_reads(ECA_NORMAL).await;
+    }
+
+    /// Likewise their refusals once read access is lost: each carries the
+    /// count asked for in zeros.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn parked_gets_without_access_are_answered_as_the_peer_reads() {
+        parked_gets_end_as_the_peer_reads(ECA_NORDACCESS).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn parked_gets_end_as_the_peer_reads(status: u32) {
         const COUNT: usize = 512 * 1024;
         const GETS: u32 = 32;
         const REPLY: usize = COUNT * 8;
@@ -22226,7 +22505,16 @@ mod circuit_writer_tests {
         db.add_pv("BIG", value.clone()).await.expect("add pv");
         let fetched = Arc::new(AtomicUsize::new(0));
         let first = Arc::new(tokio::sync::Notify::new());
-        db.find_pv("BIG").expect("pv").set_read_hook({
+        let big_pv = db.find_pv("BIG").expect("pv");
+        let granted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let read = granted.clone();
+        big_pv.set_access_hook(Arc::new(move |_, _| {
+            epics_base_rs::server::pv::AccessDecision {
+                read: read.load(Ordering::SeqCst),
+                write: true,
+            }
+        }));
+        big_pv.set_read_hook({
             let (fetched, first) = (fetched.clone(), first.clone());
             Arc::new(move |_| {
                 let nth = fetched.fetch_add(1, Ordering::SeqCst);
@@ -22267,11 +22555,15 @@ mod circuit_writer_tests {
             .expect("write ECHO");
         assert_eq!(read_frame(&mut c.client).await.0.cmmd, CA_PROTO_ECHO);
 
+        granted.store(status != ECA_NORDACCESS, Ordering::SeqCst);
         let before = peak_rss();
         first.notify_one();
         for ioid in 1..=GETS {
             let (hdr, payload) = read_frame(&mut c.client).await;
-            assert_eq!((hdr.cmmd, hdr.available), (CA_PROTO_READ_NOTIFY, ioid));
+            assert_eq!(
+                (hdr.cmmd, hdr.available, hdr.cid),
+                (CA_PROTO_READ_NOTIFY, ioid, status)
+            );
             assert_eq!(payload.len(), REPLY);
         }
         let grown = peak_rss() - before;

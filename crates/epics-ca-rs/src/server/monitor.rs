@@ -458,12 +458,12 @@ mod tests {
         async fn sends(drain: &mut OutboxDrain, n: usize) -> Vec<usize> {
             let mut sends = Vec::new();
             while sends.iter().sum::<usize>() < n {
-                let batch =
+                let mut batch =
                     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.next())
                         .await
                         .expect("the circuit sends its frames")
                         .expect("the circuit is open");
-                let frames = crate::server::outbox::frames(&batch.to_vec()).len();
+                let frames = crate::server::outbox::frames(&batch.sent_bytes()).len();
                 batch.written();
                 if frames > 0 {
                     sends.push(frames);

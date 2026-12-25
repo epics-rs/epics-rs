@@ -51,7 +51,8 @@ async fn ended_by(
     refuse: impl FnOnce(&Ioc),
     go: impl AsyncFnOnce(&Ioc),
 ) {
-    let protocol = format!("Terminator = {terminator}; p {{ event(4); in \"%d\"; }}");
+    let protocol =
+        format!("Terminator = {terminator}; ReadTimeout = 100000; p {{ event(4); in \"%d\"; }}");
     let ioc = ioc(&protocol, RECORD, false, |_| {}).await;
     let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
     waits();

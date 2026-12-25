@@ -1,10 +1,12 @@
 //! `tokio::signal` for signals none of which may be lost. tokio puts its handler
 //! in place before the listener it is for: a signal between the two is caught
 //! and told to nobody. Here handlers of ours count each signal before tokio is
-//! told of it, and a new listener compares the count.
+//! told of it, and a new listener compares the count. Another handler of the
+//! program's may stand over ours, or tokio's own be put back over them: while
+//! that stands, what tokio tells of and ours have not counted is told too.
 
 #[cfg(unix)]
-pub use unix::{Signal, arrivals, listen, signal, signal_after};
+pub use unix::{Seen, Signal, arrivals, listen, signal, signal_after};
 
 /// `tokio::signal::ctrl_c`. On Windows tokio's own loses none: one that finds no
 /// listener ends the process.
@@ -27,7 +29,7 @@ mod unix {
     use std::sync::{Mutex, PoisonError};
     use tokio::signal::unix::SignalKind;
 
-    use crate::runtime::key_signals::own_action;
+    use crate::runtime::key_signals::{own_action, own_handler};
 
     type Handler = extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void);
 
@@ -35,6 +37,9 @@ mod unix {
     /// [`first`], and that what was there before.
     struct Counted {
         arrivals: AtomicUsize,
+        /// The handler in force at the last of them: ours, or one that calls
+        /// ours.
+        in_force: AtomicUsize,
         /// What each took the place of, never freed. Null until it is put.
         beneath_first: AtomicPtr<libc::sigaction>,
         beneath_last: AtomicPtr<libc::sigaction>,
@@ -44,12 +49,20 @@ mod unix {
     static COUNTED: [Counted; 65] = [const {
         Counted {
             arrivals: AtomicUsize::new(0),
+            in_force: AtomicUsize::new(libc::SIG_DFL),
             beneath_first: AtomicPtr::new(std::ptr::null_mut()),
             beneath_last: AtomicPtr::new(std::ptr::null_mut()),
         }
     }; 65];
 
     impl Counted {
+        fn count(&self, signo: c_int) {
+            if let Ok(now) = sigaction(signo, std::ptr::null()) {
+                self.in_force.store(now.sa_sigaction, SeqCst);
+            }
+            self.arrivals.fetch_add(1, SeqCst);
+        }
+
         /// No handler was there before [`first`].
         fn first_alone(&self) -> bool {
             // SAFETY: `put` has set it; never freed.
@@ -100,7 +113,7 @@ mod unix {
             let context = unsafe { (*context.cast::<Through>()).context };
             return go_on(&counted.beneath_first, signo, info, context);
         }
-        counted.arrivals.fetch_add(1, SeqCst);
+        counted.count(signo);
         if counted.beneath_last.load(SeqCst).is_null() {
             // The listener these handlers are put for has yet to compare, or
             // there is none and this has gone.
@@ -117,7 +130,7 @@ mod unix {
     /// told of from one it is not.
     extern "C" fn last(signo: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
         let counted = &COUNTED[signo as usize];
-        counted.arrivals.fetch_add(1, SeqCst);
+        counted.count(signo);
         tell(counted, signo, info, context);
     }
 
@@ -211,7 +224,7 @@ mod unix {
     }
 
     /// tokio's own listener. An arrival it stood too late for is among
-    /// [`arrivals`], and so is each it tells of.
+    /// [`arrivals`]; whether one it tells of is new, [`Seen`] says.
     #[expect(clippy::disallowed_methods, reason = "the owner")]
     pub fn listen(kind: SignalKind) -> io::Result<tokio::signal::unix::Signal> {
         static PUT: Mutex<()> = Mutex::new(());
@@ -250,16 +263,66 @@ mod unix {
         number(kind).map_or(0, |signo| COUNTED[signo].arrivals.load(SeqCst))
     }
 
+    /// Which arrivals have been told to one who hears of them by the count and
+    /// from tokio, by one listener of [`listen`]'s or one after another: each
+    /// arrival once.
+    #[derive(Debug)]
+    pub struct Seen {
+        kind: SignalKind,
+        /// Of [`arrivals`], those told or gone by.
+        pub(super) counted: usize,
+        /// Of those, tokio may still tell of so many at most.
+        late: usize,
+    }
+
+    impl Seen {
+        /// The first `gone_by` [`arrivals`] are not to be told.
+        pub fn new(kind: SignalKind, gone_by: usize) -> Self {
+            Self {
+                kind,
+                counted: gone_by,
+                late: gone_by,
+            }
+        }
+
+        /// Whether any more have been counted.
+        pub fn more(&mut self) -> bool {
+            let now = arrivals(self.kind);
+            let more = now - std::mem::replace(&mut self.counted, now);
+            self.late += more;
+            more > 0
+        }
+
+        /// tokio tells of one: whether it is a new one.
+        pub fn is_new(&mut self) -> bool {
+            let more = self.more();
+            if !more && (self.late == 0 || self.passes_ours_by()) {
+                return true;
+            }
+            self.late -= 1;
+            more
+        }
+
+        /// The signal has a handler that is not known to call ours: tokio's
+        /// own, put back by who had saved it, does not count what it tells of.
+        fn passes_ours_by(&self) -> bool {
+            let own = own_handler(self.kind.as_raw_value());
+            let calls_ours = |signo: usize| COUNTED[signo].in_force.load(SeqCst) == own;
+            let ours = [first, last].map(|ours: Handler| ours as libc::sighandler_t);
+            ![libc::SIG_DFL, libc::SIG_IGN].contains(&own)
+                && !ours.contains(&own)
+                && !number(self.kind).is_ok_and(calls_ours)
+        }
+    }
+
     /// `tokio::signal::unix::Signal`, told of every arrival after it was asked for.
     #[derive(Debug)]
     #[must_use = "it tells nothing unless polled"]
     pub struct Signal {
-        kind: SignalKind,
         listener: tokio::signal::unix::Signal,
         /// There was an arrival `listener` may have stood too late for.
         missed: bool,
-        /// Of [`arrivals`], those told of or from before it was asked for.
-        pub(super) seen: usize,
+        pub(super) seen: Seen,
     }
 
     /// `tokio::signal::unix::signal`, with no arrival lost while it is set up.
@@ -272,10 +335,9 @@ mod unix {
     pub fn signal_after(kind: SignalKind, seen: usize) -> io::Result<Signal> {
         let listener = listen(kind)?;
         Ok(Signal {
-            kind,
             listener,
             missed: arrivals(kind) > seen,
-            seen,
+            seen: Seen::new(kind, seen),
         })
     }
 
@@ -284,12 +346,13 @@ mod unix {
         /// Always `Some`.
         pub async fn recv(&mut self) -> Option<()> {
             loop {
-                if !std::mem::take(&mut self.missed) {
+                let new = if std::mem::take(&mut self.missed) {
+                    self.seen.more()
+                } else {
                     self.listener.recv().await?;
-                }
-                let arrivals = arrivals(self.kind);
-                // Else `listener` tells of one that was `missed`, or from before.
-                if std::mem::replace(&mut self.seen, arrivals) != arrivals {
+                    self.seen.is_new()
+                };
+                if new {
                     return Some(());
                 }
             }
@@ -339,6 +402,8 @@ mod tests {
         }
     }
 
+    /// Of what a listener beside it has been told of, where no other runtime
+    /// may still be handing it out.
     fn is_told(listener: &mut Signal) -> bool {
         let mut look = Context::from_waker(Waker::noop());
         pin!(listener.recv()).poll(&mut look).is_ready()
@@ -440,7 +505,7 @@ mod tests {
                 }
                 raise(kind);
             });
-            while listener.seen < 2 * (round + 1) {
+            while listener.seen.counted < 2 * (round + 1) {
                 soon(listener.recv()).await;
             }
             raised.await.unwrap();
@@ -560,6 +625,93 @@ mod tests {
         }
     }
 
+    /// Who has saved tokio's handler puts it back, as `system` does, over ours
+    /// or where ours have not stayed.
+    #[tokio::test]
+    async fn an_arrival_only_tokio_hears_of_is_told_once() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        extern "C" fn theirs(_: c_int) {}
+        for (signo, over) in [
+            (libc::SIGUSR2, libc::SIG_DFL),
+            (libc::SIGSYS, libc::SIG_IGN),
+            (libc::SIGTRAP, theirs as *const () as _),
+        ] {
+            let kind = SignalKind::from_raw(signo);
+            let mut tokio_s = tokio::signal::unix::signal(kind).unwrap();
+            let saved = action(kind);
+            put(kind, over, 0);
+            let mut ours = vec![signal(kind).unwrap()];
+            put(kind, saved.sa_sigaction, saved.sa_flags);
+            for told in 0..4 {
+                raise(kind);
+                soon(tokio_s.recv()).await;
+                for listener in &mut ours {
+                    assert!(is_told(listener), "{kind:?} after {told}");
+                    assert!(!is_told(listener), "{kind:?} twice after {told}");
+                }
+                if told == 1 {
+                    assert_eq!(arrivals(kind), 0, "{kind:?}");
+                    ours.push(signal(kind).unwrap());
+                }
+            }
+        }
+    }
+
+    /// tokio tells of one told already, or of one it alone heard of.
+    #[tokio::test]
+    async fn an_arrival_told_ahead_of_tokio_is_told_once() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let kind = SignalKind::user_defined1();
+        let mut tokio_s = tokio::signal::unix::signal(kind).unwrap();
+        let saved = action(kind);
+        drop(listen(kind).unwrap());
+        let stands = action(kind);
+        for since in [libc::SIG_DFL, libc::SIG_IGN, stands.sa_sigaction] {
+            let before = arrivals(kind);
+            raise(kind);
+            let mut ours = signal_after(kind, before).unwrap();
+            assert!(is_told(&mut ours));
+            put(kind, since, stands.sa_flags);
+            soon(tokio_s.recv()).await;
+            assert!(!is_told(&mut ours), "twice");
+
+            put(kind, saved.sa_sigaction, saved.sa_flags);
+            raise(kind);
+            soon(tokio_s.recv()).await;
+            if before == 0 {
+                // It has told of all that were counted: the action says no more.
+                put(kind, since, stands.sa_flags);
+            }
+            assert!(is_told(&mut ours), "tokio's handler was back");
+            assert!(!is_told(&mut ours), "that twice");
+            put(kind, stands.sa_sigaction, stands.sa_flags);
+        }
+
+        static STANDS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn theirs(signo: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
+            // SAFETY: ours, of the same type.
+            let ours: extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) =
+                unsafe { std::mem::transmute(STANDS.load(Ordering::SeqCst)) };
+            ours(signo, info, context);
+        }
+        STANDS.store(stands.sa_sigaction, Ordering::SeqCst);
+        let theirs = theirs as *const () as libc::sighandler_t;
+        for since in [theirs, stands.sa_sigaction] {
+            put(kind, theirs, stands.sa_flags);
+            let before = arrivals(kind);
+            raise(kind);
+            let mut ours = signal_after(kind, before).unwrap();
+            assert!(is_told(&mut ours));
+            put(kind, since, stands.sa_flags);
+            soon(tokio_s.recv()).await;
+            assert!(!is_told(&mut ours), "twice, as theirs calls ours");
+        }
+    }
+
     /// A shell's command has the keys, and the program listened before it.
     #[tokio::test]
     async fn a_listener_asked_for_under_a_command_has_the_key_after_it() {
@@ -575,6 +727,14 @@ mod tests {
         drop(command);
         raise(kind);
         soon(async { tokio::join!(ours.recv(), theirs.recv()) }).await;
+
+        let before = arrivals(kind);
+        raise(kind);
+        let mut ours = signal_after(kind, before).unwrap();
+        assert!(is_told(&mut ours));
+        let _command = Command::begin();
+        soon(theirs.recv()).await;
+        assert!(!is_told(&mut ours), "told twice");
     }
 
     #[tokio::test]

@@ -886,7 +886,7 @@ impl ApplicationSignals {
 #[cfg(all(unix, tokio_backend))]
 mod caught {
     use super::{ShutdownSignal, beside};
-    use crate::runtime::signal;
+    use crate::runtime::signal::{self, Seen};
     use crate::runtime::sync::Notify;
     use std::future::Future;
     use std::pin::pin;
@@ -908,8 +908,7 @@ mod caught {
             /// The one last looked at in vain, for its waker, and for the next
             /// look when no fresh one could be opened.
             parked: Option<Signal>,
-            /// As [`signal::arrivals`] when the last one was counted.
-            seen: usize,
+            seen: Seen,
             arrivals: usize,
         },
     }
@@ -934,8 +933,9 @@ mod caught {
     }
 
     fn open(sig: ShutdownSignal) -> std::io::Result<Signal> {
-        let beside = beside();
-        let _entered = beside.as_ref().map(|beside| beside.enter());
+        // tokio panics where there is no runtime.
+        let beside = beside().ok_or_else(|| std::io::Error::other("no runtime to listen on"))?;
+        let _entered = beside.enter();
         signal::listen(kind(sig))
     }
 
@@ -943,7 +943,7 @@ mod caught {
     pub(super) fn install(sig: ShutdownSignal) {
         let mut state = catch(sig);
         if let Catch::Untouched = *state {
-            let before = signal::arrivals(kind(sig));
+            let mut seen = Seen::new(kind(sig), signal::arrivals(kind(sig)));
             let ignored = {
                 let _own = crate::runtime::key_signals::own_action(sig.number());
                 super::disposition(sig.number()) == Some(libc::SIG_IGN)
@@ -953,13 +953,12 @@ mod caught {
             } else if let Ok(stream) = open(sig).inspect_err(
                 |e| tracing::warn!(error = %e, ?sig, "cannot install the signal handler"),
             ) {
-                // One that came first may find no stream.
-                let seen = signal::arrivals(kind(sig));
                 *state = Catch::Installed {
                     fresh: Some(stream),
                     parked: None,
+                    // One that came first may find no stream.
+                    arrivals: usize::from(seen.more()),
                     seen,
-                    arrivals: usize::from(seen > before),
                 };
                 ARRIVED.notify_waiters();
                 static FIRST: Once = Once::new();
@@ -987,13 +986,16 @@ mod caught {
     /// arrival any listener of tokio's has been told of, and [`ARRIVED`] is
     /// notified when that goes up.
     pub(super) fn arrivals(sig: ShutdownSignal) -> usize {
-        let mut state = catch(sig);
+        told(sig, &mut catch(sig))
+    }
+
+    fn told(sig: ShutdownSignal, state: &mut Catch) -> usize {
         let Catch::Installed {
             fresh,
             parked,
             seen,
             arrivals,
-        } = &mut *state
+        } = state
         else {
             return 0;
         };
@@ -1015,7 +1017,7 @@ mod caught {
                 return *arrivals;
             }
             *fresh = Some(stream);
-            count(sig, seen, arrivals);
+            *arrivals += usize::from(seen.is_new());
         }
     }
 
@@ -1024,18 +1026,12 @@ mod caught {
     /// tokio does tell.
     pub(super) fn arrivals_so_far(sig: ShutdownSignal) -> usize {
         let mut state = catch(sig);
+        told(sig, &mut state);
         let Catch::Installed { seen, arrivals, .. } = &mut *state else {
             return 0;
         };
-        count(sig, seen, arrivals);
+        *arrivals += usize::from(seen.more());
         *arrivals
-    }
-
-    fn count(sig: ShutdownSignal, seen: &mut usize, arrivals: &mut usize) {
-        let now = signal::arrivals(kind(sig));
-        if std::mem::replace(seen, now) != now {
-            *arrivals += 1;
-        }
     }
 
     /// Return once `sig` has arrived more than `before` times since it was
@@ -1645,6 +1641,81 @@ mod tests {
             let mut wait = pin!(recv(Terminate));
             assert!(is_waiting(&mut wait).await, "the program took it");
         }
+    }
+
+    /// Another action stood over tokio's handler when it was caught, and who
+    /// had saved that has put it back.
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_only_tokio_hears_of_ends_one_wait() {
+        use tokio::signal::unix::{SignalKind, signal};
+        const OVER: &str = "SHUTDOWN_SIGNAL_OVER";
+        extern "C" fn theirs(_: libc::c_int) {}
+        for over in ["default", "handler"] {
+            if !own_process::rerun_with_env(&[(OVER, over)]) {
+                break;
+            }
+        }
+        if !own_process::is_child() {
+            return;
+        }
+        let over = match std::env::var(OVER).unwrap().as_str() {
+            "default" => libc::SIG_DFL,
+            _ => theirs as *const () as libc::sighandler_t,
+        };
+        let mut the_program_s = signal(SignalKind::terminate()).unwrap();
+        // SAFETY: a zeroed `sigaction` to fill, and handlers that fit it.
+        let saved = unsafe {
+            let mut saved: libc::sigaction = std::mem::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut saved),
+                0
+            );
+            libc::signal(libc::SIGTERM, over);
+            saved
+        };
+        let mut wait = Box::pin(recv(Terminate));
+        assert!(is_waiting(&mut wait.as_mut()).await);
+        // SAFETY: the action it had.
+        unsafe { libc::sigaction(libc::SIGTERM, &saved, std::ptr::null_mut()) };
+        for _ in 0..3 {
+            sigterm();
+            ends(wait, "the wait").await;
+            delivered().await;
+            wait = Box::pin(recv(Terminate));
+            assert!(is_waiting(&mut wait.as_mut()).await, "it ended two");
+        }
+        drop(wait);
+        the_program_s.recv().await;
+        sigterm();
+        the_program_s.recv().await;
+        taken_by_the_program();
+        delivered().await;
+        assert!(
+            is_waiting(&mut pin!(recv(Terminate))).await,
+            "the program took it"
+        );
+    }
+
+    /// The process had no descriptor left for a runtime of its own.
+    #[test]
+    fn a_run_can_end_where_there_is_no_runtime() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let the_program_s = tokio::runtime::Runtime::new().unwrap();
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a plain call; the descriptors there are stay open.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &none) }, 0);
+        let run = server();
+        the_program_s.block_on(async { run.catch() });
+        assert!(beside().is_none());
+        sigterm();
+        drop(run);
+        let wait = async { is_waiting(&mut pin!(recv(Terminate))).await };
+        assert!(the_program_s.block_on(wait), "the run's");
     }
 
     /// A server that begins to serve, and one that is done, while the startup

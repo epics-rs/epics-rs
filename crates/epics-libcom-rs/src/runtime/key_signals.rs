@@ -166,9 +166,24 @@ pub struct OwnAction {
     key: usize,
 }
 
+fn key(signo: c_int) -> Option<usize> {
+    KEYS.iter().position(|key| *key == signo)
+}
+
+/// The handler of the process's own action, in force or with a stand-in over
+/// it.
+pub fn own_handler(signo: c_int) -> libc::sighandler_t {
+    let Some(key) = key(signo) else {
+        return in_force(signo).sa_sigaction;
+    };
+    let mut actions = Actions::lock();
+    actions.look();
+    actions.own[key].sa_sigaction
+}
+
 /// `None` for a signal that no key sends.
 pub fn own_action(signo: c_int) -> Option<OwnAction> {
-    let key = KEYS.iter().position(|key| *key == signo)?;
+    let key = key(signo)?;
     let mut actions = Actions::lock();
     actions.look();
     put_own(signo, &actions.own[key]);

@@ -56,30 +56,16 @@ char* SNLtaskName;
    a request it had yet to take. showIdx(), the one place that writes gainidx,
    goes only over the value the program has seen last, and holds the record
    from that look to the next; in another IOC it cannot be held.
-   A request for the index gainidx has brings no event: one made after the
-   bits is known by its time stamp. */
+   A request for the index gainidx has brings no event, so a bit changed from
+   outside is shown over it, as in C. Their time stamps do not tell which came
+   first: the bits' IOC has a clock of its own. */
 int idxSeen;
-double seenAt;
 char *idxName;
-
-%{
-static double secs(epicsTimeStamp stamp)
-{ return(stamp.secPastEpoch + 1.e-9*stamp.nsec); }
-}%
 
 void lookAtIdx()
 {
     pvGet(idxNow,SYNC);
     idxSeen = idxNow;
-    seenAt = secs(pvTimeStamp(idxNow));
-}
-
-int askedSince()
-{
-    double at = secs(pvTimeStamp(idxNow));
-    return( at != seenAt &&
-            at > secs(pvTimeStamp(t0)) && at > secs(pvTimeStamp(t1)) &&
-            at > secs(pvTimeStamp(t2)) && at > secs(pvTimeStamp(tx)) );
 }
 
 void showIdx(int idx)
@@ -88,16 +74,9 @@ void showIdx(int idx)
     pvGet(idxNow,SYNC);
     if( idxNow == idxSeen )
     {
-        if( askedSince() )
-        {
-            efSet(gainidx_mon);
-        }
-        else
-        {
-            idxNow = idx;
-            pvPut(idxNow);
-            lookAtIdx();   /* pvPut is OK when it is refused */
-        }
+        idxNow = idx;
+        pvPut(idxNow);
+        lookAtIdx();   /* pvPut is OK when it is refused */
     }
 }
 

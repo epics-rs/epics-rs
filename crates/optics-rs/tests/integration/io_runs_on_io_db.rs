@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::error::CaResult;
+use epics_base_rs::runtime::general_time;
 use epics_base_rs::runtime::task::sleep;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{FieldDesc, ProcessOutcome, Record};
 use epics_base_rs::server::records::{ao::AoRecord, bo::BoRecord, mbbo::MbboRecord};
-use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_base_rs::types::{DbFieldType, EpicsValue, WallTime};
 use epics_seq_rs::{seq, seq_stop};
 use optics_rs::snl::io::Io;
 
@@ -367,61 +368,84 @@ async fn the_last_of_a_tick_and_the_efficiency_it_has_counts() {
     seq_stop(tid);
 }
 
-/// Of a change of the monochromator and an energy typed at the value it has,
-/// which posts no event, the last counts.
+/// A record with TSE 7 or 8 has the clock of another IOC, 5 s behind or ahead
+/// of ours.
+fn other_clocks() {
+    general_time::register_event_provider("other IOCs", 50, |event| match event {
+        7 => Some(WallTime::now().saturating_sub(Duration::from_secs(5))),
+        8 => Some(WallTime::now() + Duration::from_secs(5)),
+        _ => None,
+    });
+}
+
+async fn mono_on_clock(db: &PvDatabase, tse: i16) {
+    db.put_record_field_from_ca_no_notify("mono", "TSE", EpicsValue::Short(tse))
+        .await
+        .unwrap();
+}
+
+/// Each change of the monochromator is followed, also behind a put of the
+/// energy that stands, and an energy typed after it stays.
 #[epics_base_rs::epics_test]
-async fn the_last_of_a_mono_change_and_the_energy_it_has_counts() {
+async fn the_mono_is_followed_whatever_its_clock_says() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let db = ioc_with(&two_during(
-        "io:detector",
-        ("mono", 12.0),
-        ("io:E_using", 10.0),
-    ))
-    .await;
-    let tid = start(&db);
-    let shown = || f64_of(&db, "io:E_using");
-    assert!(eventually(5, || shown() == 10.0).await);
-    for (armed, want) in [(1.0, 10.0), (2.0, 12.0)] {
-        put(&db, "mono", 10.0).await;
-        // absence-window: the energy stays at that of the monochromator
-        sleep(Duration::from_millis(300)).await;
-        put(&db, "armed", armed).await;
-        put(&db, "io:HePath", armed).await;
-        assert!(eventually(5, || f64_of(&db, "armed") == 0.0).await);
-        eventually(3, || shown() == want).await;
-        // absence-window: nothing changes it afterwards
-        sleep(Duration::from_millis(700)).await;
-        assert_eq!(shown(), want, "{armed}");
-    }
-    seq_stop(tid);
-}
-
-/// Of a change of the monochromator and a typed energy in one pass the last
-/// counts. `wake` makes the program put to `held`.
-async fn the_last_energy_counts(held: &str, wake: &str) {
-    let chain = two_during(held, ("mono", 12.0), ("io:E_using", 8.0));
-    let db =
-        ioc_with(&chain.replace("record(ao, \"io:ArPcntr\")", "record(bo, \"io:ArPcntr\")")).await;
+    let db = ioc().await;
+    other_clocks();
     let tid = start(&db);
     let shown = || f64_of(&db, "io:E_using");
     assert!(eventually(5, || shown() == 10.0).await);
     let mut wrong = Vec::new();
-    for (round, (armed, want)) in [(1.0, 8.0), (2.0, 12.0), (1.0, 8.0)]
+    for tse in [0, 7, 8] {
+        mono_on_clock(&db, tse).await;
+        for (pv, v) in [
+            ("io:E_using", 10.0),
+            ("mono", 12.0),
+            ("io:E_using", 8.0),
+            ("io:E_using", 8.0),
+            ("mono", 10.0),
+        ] {
+            put(&db, pv, v).await;
+            eventually(3, || shown() == v).await;
+            // absence-window: nothing changes it afterwards
+            sleep(Duration::from_millis(300)).await;
+            if shown() != v {
+                wrong.push(format!("TSE {tse}, {pv} {v}: {}", shown()));
+            }
+        }
+    }
+    seq_stop(tid);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Of a change of the monochromator and a put of `typed` in one pass, in
+/// either order, the monochromator's is followed. `wake` makes the program put
+/// to `held`.
+async fn the_mono_is_followed_in_one_pass(held: &str, wake: &str, typed: f64) {
+    let chain = two_during(held, ("mono", 12.0), ("io:E_using", typed));
+    let db =
+        ioc_with(&chain.replace("record(ao, \"io:ArPcntr\")", "record(bo, \"io:ArPcntr\")")).await;
+    other_clocks();
+    let tid = start(&db);
+    let shown = || f64_of(&db, "io:E_using");
+    assert!(eventually(5, || shown() == 10.0).await);
+    let mut wrong = Vec::new();
+    let rounds = [0, 7, 8]
         .into_iter()
-        .enumerate()
-    {
+        .flat_map(|tse| [(tse, 1.0), (tse, 2.0)]);
+    for (round, (tse, armed)) in rounds.enumerate() {
+        mono_on_clock(&db, tse).await;
         put(&db, "mono", 10.0).await;
         assert!(eventually(5, || shown() == 10.0).await);
         put(&db, "armed", armed).await;
         put(&db, wake, 0.1 + 0.1 * round as f64).await;
         assert!(eventually(5, || f64_of(&db, "armed") == 0.0).await);
-        eventually(3, || shown() == want).await;
+        eventually(3, || shown() == 12.0).await;
         // absence-window: nothing changes it afterwards
         sleep(Duration::from_millis(700)).await;
-        if shown() != want {
-            wrong.push(format!("{armed}: {}, not {want}", shown()));
+        if shown() != 12.0 {
+            wrong.push(format!("TSE {tse}, armed {armed}: {}", shown()));
         }
     }
     seq_stop(tid);
@@ -429,17 +453,26 @@ async fn the_last_energy_counts(held: &str, wake: &str) {
 }
 
 #[epics_base_rs::epics_test]
-async fn the_last_energy_in_the_put_of_the_detector_counts() {
+async fn the_mono_is_followed_beside_an_energy_in_the_put_of_the_detector() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    the_last_energy_counts("io:detector", "io:HePath").await;
+    the_mono_is_followed_in_one_pass("io:detector", "io:HePath", 8.0).await;
+}
+
+/// The energy typed is the one that stands, so its put posts nothing.
+#[epics_base_rs::epics_test]
+async fn the_mono_is_followed_beside_the_energy_that_stands() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    the_mono_is_followed_in_one_pass("io:detector", "io:HePath", 10.0).await;
 }
 
 #[epics_base_rs::epics_test]
-async fn the_last_energy_in_the_put_of_the_box_counts() {
+async fn the_mono_is_followed_beside_an_energy_in_the_put_of_the_box() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    the_last_energy_counts("io:ArPcntr", "io:efficiency").await;
+    the_mono_is_followed_in_one_pass("io:ArPcntr", "io:efficiency", 8.0).await;
 }

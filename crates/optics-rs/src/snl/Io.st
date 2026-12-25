@@ -114,14 +114,13 @@ ASSIGN_MON_FLAG	(double,	dEff,"{P}efficiency", dEff_mon)			/* Detector efficienc
 ASSIGN_MON_FLAG	(short,		ArPcntr,"{P}ArPcntr", ArPcntr_mon)		/* using Argon Proportional counter */
 ASSIGN			(double,	eff_now,"{P}efficiency")				/* read by efficiency() */
 ASSIGN			(short,		box_now,"{P}ArPcntr")
-ASSIGN			(double,	E_now,"{P}E_using")						/* read by typedEnergy() */
+ASSIGN			(double,	E_now,"{P}E_using")						/* E_using, changed by no event */
 
 char	new_msg[256];  
 double	updateRate;			/* delay time between forced updates */
 char	*SNLtaskName;
 short	Io_debug;
 double	ownTime;			/* time of the last efficiency this program put */
-double	E_time;				/* time of the last put to E_using looked at */
 
 %% #include <stdlib.h>
 %% #include <math.h>
@@ -158,38 +157,8 @@ static double secs(epicsTimeStamp stamp)
 /* Put the energy of the monochromator. */
 void monoEnergy(void)
 {
-	double	mono;
-
-	mono = Emono;
-	PVPUT(E_using,mono);
-	pvGet(E_now);
-	if (E_now == mono) E_time = secs(pvTimeStamp(E_now));
-}
-
-/* Whether an energy was typed after the last change of the monochromator. */
-int typedSince(void)
-{
-	double	typed;
-
-	pvGet(E_now);
-	typed = secs(pvTimeStamp(E_now));
-	return typed != E_time && typed >= secs(pvTimeStamp(Emono));
-}
-
-/* Read the energy; a typed one takes the place of a change of the
- * monochromator made before it and not served yet.
- * C defect fixed: that change was served after it. */
-void typedEnergy(void)
-{
-	double	typed;
-
-	pvGet(E_now);
-	E_using = E_now;
-	typed = secs(pvTimeStamp(E_now));
-	if (typed != E_time && efTestAndClear(Emono_mon)) {
-		if (typed < secs(pvTimeStamp(Emono))) efSet(Emono_mon);
-	}
-	E_time = typed;
+	E_now = Emono;
+	pvPut(E_now);
 }
 
 void putEfficiency(void)
@@ -333,10 +302,8 @@ ss ionChamber {
 			DEBUG_PRINT(2, "monochromator (actual) changed");
 			/* C defect fixed: it cleared Emono_mon behind this put, and stayed
 			 * at the old energy when the monochromator had moved on. */
-			if (!typedSince()) {
-				monoEnergy();
-				efClear(E_using_mon);
-			}
+			monoEnergy();
+			efClear(E_using_mon);
 		} state UpdateDisplay
 
 		when (efTestAndClear(VperA_mon)) {
@@ -429,7 +396,8 @@ ss ionChamber {
 	state UpdateDisplay {
 		when() {
 			efClear(E_using_mon);
-			typedEnergy();
+			pvGet(E_now);
+			E_using = E_now;
 			EvalFlux(activeLen,deadFront,deadRear,HePath,airPath,Be,E_using);
 			if (icChannel==2) { pvGet(nm2); PVPUTSTR(icName,nm2) }
 			if (icChannel==3) { pvGet(nm3); PVPUTSTR(icName,nm3) }

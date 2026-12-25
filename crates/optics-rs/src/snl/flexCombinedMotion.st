@@ -41,6 +41,7 @@ double act_db;
 int num_retries;
 int coarse_sent;
 int coarse_limited;
+int stop_looks;
 double set_point_time;
 double stop_time;
 char* stopName;
@@ -56,6 +57,7 @@ PV(double,  pos_monitor,     "{P}{C}:pos",               Monitor);
 PV(double,  fine_val_put,    "{P}{FM}.VAL",              NoMon);
 PV(double,  fine_rbv,        "{P}{FM}.RBV",              Monitor);
 PV(double,  coarse_rel_put,  "{P}{CM}.RLV",              NoMon);
+PV(double,  coarse_rel,      "{P}{CM}.RLV",              EvFlag);
 PV(double,  coarse_rbv,      "{P}{CM}.RBV",              Monitor);
 PV(double,  coarse_mres,     "{P}{CM}.MRES",             Monitor);
 PV(short,   coarse_dmov,     "{P}{CM}.DMOV",             EvFlag);
@@ -127,6 +129,28 @@ void resetStopRecord(void)
   }
 }
 
+/* Whether stop was pressed once more while it still stands at 1. */
+int stopPressedAgain(void)
+{
+  int pressed;
+
+  pressed = stopPressed();
+  pvGet(stop_put, SYNC);
+  if (stop_put && secs(pvTimeStamp(stop_put)) != stop_time)
+  {
+    pressed = 1;
+    stop_time = secs(pvTimeStamp(stop_put));
+  }
+  return pressed;
+}
+
+/* Whether the motor has taken the RLV of the program's open put since the stop,
+** and not another client's move. */
+int stoppedMoveBegun(void)
+{
+  return efTest(coarse_rel_mon) && !pvPutComplete(coarse_rel_put);
+}
+
 ss combinedMotionMain
 {
 
@@ -162,6 +186,11 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "idle -> abort");
     } state abort
 
+    when ( stoppedMoveBegun() )
+    {
+      DEBUG_PRINT(3, "idle -> abort: the move has begun");
+    } state abort
+
     when ( efTestAndClear(set_point_mon) )
     {
       DEBUG_PRINT1(5, "set_point = %f", set_point);
@@ -173,6 +202,12 @@ ss combinedMotionMain
       PVPUT(retries, num_retries);
       DEBUG_PRINT(3, "idle -> checkSetPoint");
     } state checkSetPoint
+
+    /* The stop has been given up, and the move it is for may still begin. */
+    when ( !pvPutComplete(coarse_rel_put) )
+    {
+      DEBUG_PRINT(3, "idle -> waitStop");
+    } state waitStop
   }
 
   state checkSetPoint
@@ -303,6 +338,13 @@ ss combinedMotionMain
       DEBUG_PRINT1(5, "fine_home=%f", fine_home);
     }
 
+    /* No coarse move goes out behind one that a stop was given up for. */
+    when ( !pvPutComplete(coarse_rel_put) )
+    {
+      efSet(set_point_mon);
+      DEBUG_PRINT(3, "homeFine -> waitStop: the last coarse move has not ended");
+    } state waitStop
+
     when ( !SENDABLE(fine_home) )
     {
       DEBUG_PRINT(1, "homeFine -> resetBusy: the home is not a number");
@@ -373,24 +415,61 @@ ss combinedMotionMain
       /* stop the coarse motor -- the fine motor should not be moving right now */
       /* C defect fixed: a put with callback waits until the move it is to
       ** stop has ended. */
+      efClear(coarse_rel_mon);
+      stop_looks = 0;
       coarse_stop_put = 1;
       pvPut(coarse_stop_put);
       DEBUG_PRINT(3, "abort -> waitStop");
     } state waitStop
   }
 
+  /* C defect fixed: the program's own move waits at the motor while another
+  ** client's put with callback is open, and begins when the stop has ended that
+  ** one. It gets a stop of its own, however late; stop and busy go back to 0
+  ** after 10 s all the same, as in C. */
   state waitStop
   {
+    when ( stoppedMoveBegun() )
+    {
+      DEBUG_PRINT(3, "waitStop -> abort: the move has begun");
+    } state abort
+
+    /* The stop has been given up before: the put has ended, or a set point has come
+    ** that the fine axis may do for. */
+    when ( stop_looks > 100
+           && (pvPutComplete(coarse_rel_put)
+               || (efTest(set_point_mon) && secs(pvTimeStamp(set_point)) != set_point_time)) )
+    {
+      DEBUG_PRINT(3, "waitStop -> idle");
+    } state idle
+
     when ( pvPutComplete(coarse_rel_put) && coarse_dmov == 1 )
     {
       DEBUG_PRINT(3, "waitStop -> resetStop");
     } state resetStop
 
-    when ( delay(10.) )
+    when ( delay(0.1) )
     {
+    } state stopAgain
+  }
+
+  state stopAgain
+  {
+    when ( stopPressedAgain() )
+    {
+      DEBUG_PRINT(3, "stopAgain -> abort: pressed again");
+    } state abort
+
+    when ( stop_looks == 100 )
+    {
+      stop_looks += 1;
       DEBUG_PRINT(1, "The coarse motor does not stop.");
-      pvPutCancel(coarse_rel_put);
     } state resetStop
+
+    when ()
+    {
+      stop_looks += 1;
+    } state waitStop
   }
 
   state resetStop

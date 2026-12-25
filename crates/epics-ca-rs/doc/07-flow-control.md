@@ -198,13 +198,15 @@ once; a round that lost a reply costs it a period, as in C. A fully
 answered round doubles `frames_per_try` up to the
 congestion threshold, then raises it by `1 / frames_per_try` a round
 while below 64; any loss halves the threshold and restarts
-from one datagram (`EarlyRung::rate_last_round`). A burst of new
+from one datagram (`EarlyRung::end_round`). A search that leaves its
+round unanswered does not count in it (`Round::take_out`). A burst of new
 channels, or of the ring's searches a beacon anomaly or an answer sends to
 the recall rung, is paced this way. The channels lost with a circuit,
 or opened in one pass of links, are not once one of them is answered
 (`RequestLine::push_owed`): each is sent once in datagrams beside those
-of the rung's `frames_per_try`, 64 a round with them, and changes no
-rating; only `expire` ends a round.
+of the first rung's `frames_per_try`, or of the second's if it was sent less
+than a round trip ago, 64 a round with them, and changes no rating; only
+`expire` ends a round.
 
 A search still unanswered on the last rung at a tick moves to a fixed
 `N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each

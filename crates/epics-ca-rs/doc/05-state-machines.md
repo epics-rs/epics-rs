@@ -115,7 +115,8 @@ Sources:
   there ahead of the ring's
 - Lost circuit answered: the first `Found` for a channel lost with a
   circuit → `SearchRequest::Seek`, once per loss: the others lost with
-  it go back to the first early rung
+  it go back to the first early rung, those sent less than a round trip
+  ago to the second
 - Ring search answered, or one on the two rungs before the ring: every
   search of the ring joins the recall rung's line too and keeps its
   bucket and `attempt` (`SearchEngineState::boost_ring`); it leaves the

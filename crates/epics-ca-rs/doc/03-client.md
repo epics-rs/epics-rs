@@ -212,13 +212,17 @@ The search engine combines several layered policies:
    enough, at the rung's current period, to send each within
    `RING_SPILL_WINDOW` (15) ticks of joining the rung, whatever the
    round-trip estimate does; a cid leaves a rung's line only when sent.
-   `rate_last_round` doubles that figure after a fully answered round,
+   `EarlyRung::end_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
    `searchTimer::expire` does. The searches of item 5 count for neither.
-   A reply that completes a fully answered
-   round expires its rung at once when cids are still waiting.
+   A search that leaves a round unanswered, because its channel is
+   cancelled or searched elsewhere, takes its counts along (`Round`), as in
+   libca's `moveChannels`: the rest of the round is rated without it. One
+   whose channel the reply to an earlier search finds counts as lost.
+   A reply that completes a fully answered round expires its rung at once
+   when cids are still waiting.
 3. **Bucket ring** — a search still unanswered on the last rung moves to
    the current bucket of a ring of
    `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. A tick a round trip
@@ -257,8 +261,10 @@ The search engine combines several layered policies:
    up. Their `Place` in the rung's line is ahead of names nobody may
    have, and those a CP/CPP link's set awaits go first, of several
    circuits in the order they were answered: the set waits 1 s,
-   which paced rounds outlast over a long round trip. Those just sent and
-   governed ones keep their places. The first answer for a link of one
+   which paced rounds outlast over a long round trip. Those sent less than a
+   round trip ago go to the head of the second rung's line instead, which
+   waits until they have had one; those in the first rung's round and
+   governed ones stay where they are. The first answer for a link of one
    opening pass asks for the pass's other links the same way.
 6. **Boost** — an answer to a search in the ring, or on the last early
    rung or the recall rung before it, puts the ring's searches in the
@@ -299,7 +305,11 @@ The search engine combines several layered policies:
 (`next_due`) and sends what `expire_due` packs, earliest rung first as
 C's timer queue runs them. A search joining a rung whose last round was
 answered in full, or that sent none, goes out at once
-(`restart_if_answered`); any other waits for the rung's next expiry.
+(`restart_if_answered`); any other waits for the rung's next expiry. A round
+that a search left unanswered holds the next until the search has had a round
+trip (`Round::hold_next`), as a name just sent does the rung it moves to: the
+reply may be on the way, and a caller creating and clearing names nobody has
+sends no datagram for each.
 
 The ring's tick calls `process_bucket`, which expires penalties and then
 the last early rung and the recall rung if their rounds have had a round

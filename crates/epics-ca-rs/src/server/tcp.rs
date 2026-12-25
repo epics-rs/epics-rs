@@ -3806,8 +3806,10 @@ pub(crate) fn on_read(
     // (`S_casApp_asyncCompletion`) — completes later through
     // `casAsyncReadIOI`, and the circuit serves its next request
     // meanwhile. A channel with a read still parked parks this one
-    // too, so one channel's replies leave in request order.
-    if !state.parked_reads.holds(sid) {
+    // too, so one channel's replies leave in request order. So does a read
+    // behind a write of this client's that the stored value may not show yet.
+    let refresh = state.parked_reads.awaits_own_write(&entry.target);
+    if !refresh && !state.parked_reads.holds(sid) {
         let minor = state.client_minor_version();
         if let Some(answered) = read_and_answer(writer, db, &read, entry.read_channel(), minor) {
             return answered.map(|()| ReadStep::Done);
@@ -3817,6 +3819,7 @@ pub(crate) fn on_read(
     {
         Ok(ReadStep::Park(Arc::new(ParkedRead {
             read,
+            refresh,
             cid: entry.cid,
             target: entry.target.clone(),
             rights: entry.rights.clone(),
@@ -5376,6 +5379,9 @@ async fn write_admitted(
             let result =
                 crate::server::current_client::attached(id.username(), id.hostname.as_bytes(), put)
                     .await;
+            if let Ok(PutStarted::Started(_) | PutStarted::Posted(_)) = result {
+                state.parked_reads.wrote(sid, &entry.target);
+            }
             let (tail, result) = match result {
                 Ok(PutStarted::Started(completion)) => (WriteTail::chain(completion), Ok(())),
                 Ok(PutStarted::Posted(end)) => (WriteTail::posted(end), Ok(())),
@@ -8865,6 +8871,16 @@ pub(crate) struct ParkedReads {
     parked: Arc<Parked>,
     failed: tokio::sync::mpsc::UnboundedReceiver<epics_base_rs::error::CaError>,
     next_token: u64,
+    /// The circuit's last write to each PV whose stored value may not show it
+    /// yet, by the PV's address: the writing channel, which holds the PV, takes
+    /// its entry along. Unset on a circuit with no such write.
+    own_writes: std::sync::OnceLock<parking_lot::Mutex<HashMap<usize, OwnWrite>>>,
+}
+
+#[cfg(tokio_backend)]
+struct OwnWrite {
+    sid: u32,
+    mark: epics_base_rs::server::pv::WriteMark,
 }
 
 /// The embedded targets have no async front-end, so no read parks there.
@@ -8875,6 +8891,12 @@ pub(crate) struct ParkedReads {}
 #[cfg(not(tokio_backend))]
 impl ParkedReads {
     fn holds(&self, _sid: u32) -> bool {
+        false
+    }
+
+    fn wrote(&self, _sid: u32, _target: &ChannelTarget) {}
+
+    fn awaits_own_write(&self, _target: &ChannelTarget) -> bool {
         false
     }
 }
@@ -8898,6 +8920,9 @@ type FailedReads = tokio::sync::mpsc::UnboundedSender<epics_base_rs::error::CaEr
 #[cfg(tokio_backend)]
 pub(crate) struct ParkedRead {
     read: ReadRequest,
+    /// The stored value may not show the client's own write yet, so it is
+    /// fetched anew first.
+    refresh: bool,
     cid: u32,
     target: ChannelTarget,
     rights: Arc<ChannelRights>,
@@ -8944,10 +8969,10 @@ impl ParkedRead {
             if self.target.is_destroyed() {
                 return Ok(());
             }
-            let result = self
-                .rights
-                .can_read()
-                .then(|| try_get_read_snapshot_local(&self.db, &self.target).map_or(fetched, Ok));
+            let result = self.rights.can_read().then(|| {
+                let fetched = fetched?;
+                Ok(try_get_read_snapshot_local(&self.db, &self.target).unwrap_or(fetched))
+            });
             if sink.has_room_for(self.reply_len(&result)) {
                 return self.reply(sink, sink.pool(), result, minor);
             }
@@ -9043,6 +9068,7 @@ impl Default for ParkedReads {
             }),
             failed,
             next_token: 0,
+            own_writes: Default::default(),
         }
     }
 }
@@ -9052,6 +9078,37 @@ impl ParkedReads {
     /// Whether a read of `sid` is still unanswered.
     fn holds(&self, sid: u32) -> bool {
         self.parked.channels.lock().contains_key(&sid)
+    }
+
+    /// The client's write through `sid` has been taken.
+    fn wrote(&self, sid: u32, target: &ChannelTarget) {
+        if let ChannelTarget::SimplePv(pv) = target
+            && let Some(mark) = pv.unshown_write()
+        {
+            let own_writes = self.own_writes.get_or_init(Default::default);
+            own_writes
+                .lock()
+                .insert(Arc::as_ptr(pv) as usize, OwnWrite { sid, mark });
+        }
+    }
+
+    /// Whether the client wrote to `target` what its stored value may not show
+    /// yet.
+    fn awaits_own_write(&self, target: &ChannelTarget) -> bool {
+        let (Some(own_writes), ChannelTarget::SimplePv(pv)) = (self.own_writes.get(), target)
+        else {
+            return false;
+        };
+        let key = Arc::as_ptr(pv) as usize;
+        let mut own_writes = own_writes.lock();
+        let Some(write) = own_writes.get(&key) else {
+            return false;
+        };
+        let shown = pv.shows(write.mark);
+        if shown {
+            own_writes.remove(&key);
+        }
+        !shown
     }
 
     /// Park `read` at the tail of its channel, and send it. The first poll,
@@ -9071,7 +9128,7 @@ impl ParkedReads {
             ChannelTarget::SimplePv(pv) => Some(pv.clone()),
             ChannelTarget::RecordField { .. } => None,
         };
-        let dbr_type = read.read.hdr.data_type;
+        let (dbr_type, refresh) = (read.read.hdr.data_type, read.refresh);
         self.parked
             .channels
             .lock()
@@ -9088,13 +9145,21 @@ impl ParkedReads {
             return self.parked.settle(sid, token, Ok(None));
         };
         let parked = Arc::downgrade(&self.parked);
+        let settle = move |result: CaResult<epics_base_rs::server::snapshot::Snapshot>| {
+            if let Some(parked) = parked.upgrade() {
+                parked.settle(sid, token, result.map(Some));
+            }
+        };
+        let fetch = async move {
+            if refresh {
+                pv.refresh_with(dbr_type, settle).await
+            } else {
+                pv.read_with(dbr_type, settle).await
+            }
+        };
         let mut sending = Box::pin(
             epics_base_rs::runtime::background::facility::contain_future(
-                std::panic::AssertUnwindSafe(pv.read_with(dbr_type, move |result| {
-                    if let Some(parked) = parked.upgrade() {
-                        parked.settle(sid, token, result.map(Some));
-                    }
-                })),
+                std::panic::AssertUnwindSafe(fetch),
             ),
         );
         let sent =
@@ -9128,6 +9193,9 @@ impl ParkedReads {
     fn free_channel(&mut self, sid: u32) {
         let freed = self.parked.channels.lock().remove(&sid);
         drop(freed);
+        if let Some(own_writes) = self.own_writes.get_mut() {
+            own_writes.get_mut().retain(|_, write| write.sid != sid);
+        }
     }
 }
 
@@ -17348,6 +17416,114 @@ mod destroyed_channel_teardown_tests {
                 (CA_PROTO_READ_NOTIFY, ECA_NORDACCESS, true)
             ]
         );
+    }
+
+    /// A PV that follows a source: it keeps each refresh it is asked for, and
+    /// takes every put.
+    #[cfg(tokio_backend)]
+    async fn followed_db() -> (
+        Arc<PvDatabase>,
+        Arc<epics_base_rs::server::pv::ProcessVariable>,
+        Arc<parking_lot::Mutex<Vec<epics_base_rs::server::pv::ReadDone>>>,
+    ) {
+        use epics_base_rs::server::pv::forward_at_once;
+        let (db, pv) = parked_read_db().await;
+        ready(&pv);
+        pv.set_write_hook(Arc::new(|_, _| {
+            Box::pin(async { Ok(forward_at_once(|_| Ok(()))) })
+        }));
+        let owed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let asked = owed.clone();
+        pv.set_read_refresh(Arc::new(move |_, done| {
+            asked.lock().push(done);
+            Box::pin(std::future::ready(()))
+        }));
+        (db, pv, owed)
+    }
+
+    /// Read access lost while a GET behind the client's own put is out: the
+    /// GET is refused, whether its refresh has a value or fails.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_get_behind_the_client_s_put_is_refused_once_read_access_is_lost() {
+        for fetched in [Some(ready_snapshot()), None] {
+            let (db, pv, owed) = followed_db().await;
+            let granted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let read = granted.clone();
+            pv.set_access_hook(Arc::new(move |_, _| {
+                epics_base_rs::server::pv::AccessDecision {
+                    read: read.load(Ordering::SeqCst),
+                    write: true,
+                }
+            }));
+            let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+            for frame in [put_frame(CA_PROTO_WRITE, sid, 0), read_notify_frame(sid, 1)] {
+                dispatch_async(&mut state, &db, &outbox, frame)
+                    .await
+                    .expect("served");
+            }
+            let done = owed.lock().pop().expect("a refresh is out");
+            while drain.try_next().is_some() {}
+
+            granted.store(false, Ordering::SeqCst);
+            reeval_access_rights(&mut state, &outbox);
+            match fetched {
+                Some(snapshot) => done.answer(Ok(snapshot)),
+                None => drop(done),
+            }
+            let mut told = Vec::new();
+            while told.len() < 2 {
+                for frame in next_sent(&mut drain).await {
+                    let (hdr, len) = CaHeader::from_bytes_extended(&frame).expect("header");
+                    let zeroed = frame[len..].iter().all(|&byte| byte == 0);
+                    told.push((hdr.cmmd, hdr.cid, zeroed));
+                }
+            }
+            assert_eq!(
+                told,
+                [
+                    (CA_PROTO_ACCESS_RIGHTS, 1, true),
+                    (CA_PROTO_READ_NOTIFY, ECA_NORDACCESS, true)
+                ]
+            );
+        }
+    }
+
+    /// The circuit keeps a put only until a GET has shown it or its channel is
+    /// cleared.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_put_of_the_client_is_kept_until_it_is_shown_or_its_channel_goes() {
+        let (db, _pv, owed) = followed_db().await;
+        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        let kept = |state: &ClientState| {
+            let own_writes = state.parked_reads.own_writes.get();
+            own_writes.map(|own_writes| own_writes.lock().len())
+        };
+        assert_eq!(kept(&state), None, "a circuit that put nothing");
+        for frame in [put_frame(CA_PROTO_WRITE, sid, 0), read_notify_frame(sid, 1)] {
+            dispatch_async(&mut state, &db, &outbox, frame)
+                .await
+                .expect("served");
+        }
+        assert_eq!(kept(&state), Some(1));
+        let done = owed.lock().pop().expect("a refresh is out");
+        done.answer(Ok(ready_snapshot()));
+        assert_eq!(next_read_notify_ioids(&mut drain).await, [1]);
+        dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 2))
+            .await
+            .expect("served");
+        assert_eq!(kept(&state), Some(0));
+        assert!(owed.lock().is_empty(), "the stored value answers");
+
+        let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+        (clear.cid, clear.available) = (sid, 1);
+        for frame in [put_frame(CA_PROTO_WRITE, sid, 0), clear.to_bytes().to_vec()] {
+            dispatch_async(&mut state, &db, &outbox, frame)
+                .await
+                .expect("served");
+        }
+        assert_eq!(kept(&state), Some(0));
     }
 
     /// A GET of a field with no value is refused in the frame its command is

@@ -814,13 +814,23 @@ struct ReadAnswer {
     done: ReadDone,
 }
 
-/// The answers of a PV's reads in arrival order, and the one taken off that
-/// waits for the monitors' earlier arrivals.
+/// What upstream answered and the [`PvTask`] has yet to take, in arrival
+/// order. Every shadow PV has one, and few are ever read through it: unlike
+/// a tokio channel it holds no block before its first answer.
 #[cfg(tokio_backend)]
+#[derive(Default)]
+struct Answers {
+    waiting: std::collections::VecDeque<ReadAnswer>,
+    task: Option<std::task::Waker>,
+    /// The task is gone: an answer is dropped, which answers its read.
+    closed: bool,
+}
+
+/// The answers of a PV's reads.
+#[cfg(tokio_backend)]
+#[derive(Default)]
 struct Reads {
-    answers: tokio::sync::mpsc::UnboundedReceiver<ReadAnswer>,
-    /// Never locked: a [`ReadDone`] is not `Sync`, the [`PvTask`] is.
-    taken: parking_lot::Mutex<Option<ReadAnswer>>,
+    answers: Arc<parking_lot::Mutex<Answers>>,
     polled: bool,
 }
 
@@ -828,9 +838,11 @@ struct Reads {
 impl Reads {
     /// The reads of a PV on `channel`: a downstream GET costs one upstream
     /// get, a [`ReqCount::Autosize`] one of the [`read_type`] that brings all
-    /// the answer shows, where C forwards it too (gateVc.cc:1361-1369).
-    fn through(channel: Arc<CaChannel>) -> (ReadForward, Self) {
-        let (queue, answers) = tokio::sync::mpsc::unbounded_channel();
+    /// the answer shows, where C forwards it too (gateVc.cc:1361-1369). A
+    /// `cached` PV's brings what its value monitor does, to be stored.
+    fn through(channel: Arc<CaChannel>, cached: bool) -> (ReadForward, Self) {
+        let reads = Self::default();
+        let queue = reads.answers.clone();
         let forward: ReadForward = Arc::new(move |dbr_type, done| {
             let (channel, queue) = (channel.clone(), queue.clone());
             Box::pin(async move {
@@ -838,48 +850,73 @@ impl Reads {
                     Ok(native) => native,
                     Err(e) => return done.answer(Err(e)),
                 };
-                let asked = read_type(dbr_type, &native, || channel_elements(&channel));
+                let asked = if cached {
+                    native.time_dbr_type()
+                } else {
+                    read_type(dbr_type, &native, || channel_elements(&channel))
+                };
                 let answer = move |arrival, reply| {
-                    let _ = queue.send(ReadAnswer {
+                    let answer = ReadAnswer {
                         arrival,
                         reply,
                         done,
-                    });
+                    };
+                    let mut answers = queue.lock();
+                    if answers.closed {
+                        // The read is answered as this drops, off the lock.
+                        drop(answers);
+                        return drop(answer);
+                    }
+                    answers.waiting.push_back(answer);
+                    let task = answers.task.take();
+                    drop(answers);
+                    if let Some(task) = task {
+                        task.wake();
+                    }
                 };
                 channel
                     .get_arrival(asked, ReqCount::Autosize(0), answer)
                     .await
             })
         });
-        let reads = Self {
-            answers,
-            taken: Default::default(),
-            polled: false,
-        };
         (forward, reads)
     }
 
-    /// The turn of the next answer, taken off the queue when due unless one
-    /// was.
+    /// The turn of the next answer.
     fn peek(&mut self, due: &mut Due) -> Option<Turn> {
-        let taken = self.taken.get_mut();
-        if taken.is_none() {
-            let fresh = !std::mem::replace(&mut self.polled, true);
-            let answer = due.poll(Wait::Read, fresh, |cx| self.answers.poll_recv(cx));
-            let Poll::Ready(Some(answer)) = answer else {
-                return None;
-            };
-            *taken = Some(answer);
-            self.polled = false;
-        }
-        taken.as_ref().map(|answer| Turn::At(answer.arrival))
+        let fresh = !std::mem::replace(&mut self.polled, true);
+        let next = due.poll(Wait::Read, fresh, |cx| {
+            let mut answers = self.answers.lock();
+            if let Some(answer) = answers.waiting.front() {
+                return Poll::Ready(Turn::At(answer.arrival));
+            }
+            answers.task = Some(cx.waker().clone());
+            Poll::Pending
+        });
+        let Poll::Ready(turn) = next else {
+            return None;
+        };
+        self.polled = false;
+        Some(turn)
     }
 
-    /// The answers that came in the life that ended.
+    fn take(&mut self) -> Option<ReadAnswer> {
+        self.answers.lock().waiting.pop_front()
+    }
+
+    /// Drop the answers that came in the life that ended, off the lock.
     fn end_life(&mut self) {
-        *self.taken.get_mut() = None;
-        while self.answers.try_recv().is_ok() {}
+        let ended = std::mem::take(&mut self.answers.lock().waiting);
+        drop(ended);
         self.polled = false;
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Drop for Reads {
+    fn drop(&mut self) {
+        self.answers.lock().closed = true;
+        self.end_life();
     }
 }
 
@@ -1565,8 +1602,9 @@ struct PvTask {
     property: Follower,
     log: Follower,
     /// The clients' reads, each answered from this task in its turn among the
-    /// events. `None` in cached mode, where the shadow PV answers them.
-    reads: Option<Reads>,
+    /// events. In cached mode the shadow PV answers them, all but a client's
+    /// behind a put of its own that the shadow may not show yet.
+    reads: Reads,
     /// Every downstream monitor selecting `DBE_LOG`, `DBE_PROPERTY` too or
     /// not, holds the snapshot the shadow stores: each took it at its
     /// `EVENT_ADD`, from the readying, or from the last post that reached
@@ -1747,10 +1785,7 @@ impl PvTask {
         }
         let monitor = match arriving {
             Arriving::Event(monitor) => monitor,
-            Arriving::Read => {
-                let taken = self.reads.as_mut()?.taken.get_mut();
-                return taken.take().map(Input::Read);
-            }
+            Arriving::Read => return self.reads.take().map(Input::Read),
         };
         let (event, first) = self.follower(monitor).next()?;
         Some(match monitor {
@@ -1770,7 +1805,7 @@ impl PvTask {
                 first = Some((turn, Arriving::Event(monitor)));
             }
         }
-        if let Some(turn) = self.reads.as_mut().and_then(|reads| reads.peek(due))
+        if let Some(turn) = self.reads.peek(due)
             && first.is_none_or(|(least, _)| turn < least)
         {
             return Some(Arriving::Read);
@@ -1780,8 +1815,10 @@ impl PvTask {
 
     /// C `getTimeCB` and `getCB`: what a client read is, without its
     /// metadata, the event data (gatePv.cc:1732-1736, 1789-1794), and the
-    /// client is answered before the next event is posted.
-    async fn read_answered(&self, ReadAnswer { reply, done, .. }: ReadAnswer) {
+    /// client is answered before the next event is posted. In cached mode it
+    /// is stored for the shadow PV to answer with, posting nothing: upstream
+    /// sends its event of that value to the monitors.
+    async fn read_answered(&mut self, ReadAnswer { reply, done, .. }: ReadAnswer) {
         let mut read = match reply.and_then(RawGet::decode) {
             Ok(read) => read,
             Err(e) => return done.answer(Err(e)),
@@ -1792,6 +1829,12 @@ impl PvTask {
             entry.set_event_data(read.clone());
         }
         drop(entry);
+        if self.cached
+            && let Some(read) = self.offer(read.clone(), false)
+            && let Some(pv) = self.life.shadow().cloned()
+        {
+            self.store(&pv, &pv.snapshot(), read, EventMask::NONE);
+        }
         (read.display, read.control, read.enums) = metadata;
         done.answer(Ok(read));
     }
@@ -1849,9 +1892,7 @@ impl PvTask {
         for monitor in Monitor::ALL {
             self.follower(monitor).end_life();
         }
-        if let Some(reads) = &mut self.reads {
-            reads.end_life();
-        }
+        self.reads.end_life();
     }
 
     /// `gatePvData::life` (gatePv.cc:505-556): a fresh shadow PV with the
@@ -3568,11 +3609,13 @@ impl UpstreamManager {
         pv.set_write_hook(hook);
         pv.set_access_hook(access_hook);
         pv.set_attach_hook(attachments.hook());
-        let reads = self.cache_mode.is_no_cache().then(|| {
-            let (forward, reads) = Reads::through(channel.clone());
+        let cached = !self.cache_mode.is_no_cache();
+        let (forward, reads) = Reads::through(channel.clone(), cached);
+        if cached {
+            pv.set_read_refresh(forward);
+        } else {
             pv.set_read_forward(forward);
-            reads
-        });
+        }
 
         // A PV a non-gateway record or alias holds the name with is a
         // collision surfacing as `Err`: only its holder removes it.
@@ -8530,7 +8573,7 @@ ASG(NewGroup) {
             value,
             property,
             log: Follower::unwanted(),
-            reads: None,
+            reads: Reads::default(),
             log_in_step: true,
             alarm_in_step: true,
             zero_precision: ZeroPrecision::Unknown,
@@ -13931,10 +13974,10 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// Gets and events through a no-cache gateway, as its clients' circuits
-    /// carry them.
+    /// Gets and events through a gateway, a no-cache one unless the test says
+    /// otherwise, as its clients' circuits carry them.
     #[cfg(tokio_backend)]
-    mod no_cache_reads {
+    mod client_reads {
         use super::*;
         use epics_ca_rs::protocol::*;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -14007,12 +14050,17 @@ ASG(NewGroup) {
             a: Source,
             b: Source,
             upstream: Arc<PvDatabase>,
+            shadow: Arc<PvDatabase>,
             tcp_port: u16,
             _mgr: UpstreamManager,
         }
 
         impl Gateway {
             async fn start() -> Option<Self> {
+                Self::start_in(CacheMode::NoCache).await
+            }
+
+            async fn start_in(mode: CacheMode) -> Option<Self> {
                 let [up, down] = named_port::rerun_holding_ports(
                     [named_port::HeldPort::udp, named_port::HeldPort::udp],
                     own_process::ca_search,
@@ -14034,7 +14082,7 @@ ASG(NewGroup) {
                 let mgr = pinned_manager_full(
                     db.clone(),
                     Arc::new(RwLock::new(PvCache::new())),
-                    CacheMode::NoCache,
+                    mode,
                     NO_CONNECT_DEADLINE,
                 )
                 .await;
@@ -14048,6 +14096,7 @@ ASG(NewGroup) {
                     })
                     .await;
                 }
+                let shadow = db.clone();
                 let downstream = CaServer::from_parts(db, down, Some(0), None, None)
                     .await
                     .expect("downstream CA server");
@@ -14057,6 +14106,7 @@ ASG(NewGroup) {
                     a,
                     b,
                     upstream,
+                    shadow,
                     tcp_port,
                     _mgr: mgr,
                 })
@@ -14079,6 +14129,8 @@ ASG(NewGroup) {
             Event(f64),
             /// A get's id, status and value.
             Reply(u32, u32, Option<f64>),
+            /// A put callback's id and status.
+            Put(u32, u32),
             Gone,
         }
 
@@ -14124,6 +14176,9 @@ ASG(NewGroup) {
                         (CA_PROTO_EVENT_ADD, Some(value)) => return Told::Event(value),
                         (CA_PROTO_READ_NOTIFY, value) => {
                             return Told::Reply(header.available, header.cid, value);
+                        }
+                        (CA_PROTO_WRITE_NOTIFY, _) => {
+                            return Told::Put(header.available, header.cid);
                         }
                         (CA_PROTO_SERVER_DISCONN, _) => return Told::Gone,
                         _ => {}
@@ -14183,10 +14238,17 @@ ASG(NewGroup) {
             request(CA_PROTO_READ_NOTIFY, sid, ioid).to_bytes().to_vec()
         }
 
-        fn put(sid: u32, value: f64) -> Vec<u8> {
-            let mut put = request(CA_PROTO_WRITE, sid, 0);
+        fn write(mut put: CaHeader, value: f64) -> Vec<u8> {
             (put.count, put.postsize) = (1, 8);
             [&put.to_bytes()[..], &value.to_be_bytes()].concat()
+        }
+
+        fn put(sid: u32, value: f64) -> Vec<u8> {
+            write(request(CA_PROTO_WRITE, sid, 0), value)
+        }
+
+        fn put_callback(sid: u32, ioid: u32, value: f64) -> Vec<u8> {
+            write(request(CA_PROTO_WRITE_NOTIFY, sid, ioid), value)
         }
 
         fn monitor(sid: u32, id: u32) -> Vec<u8> {
@@ -14396,6 +14458,245 @@ ASG(NewGroup) {
             for ioid in 1..=GETS {
                 let (header, body) = stalled.message().await;
                 assert_eq!((header.available, body.len()), (ioid, 8 * ELEMENTS));
+            }
+        }
+
+        /// A cached gateway answers a get from its shadow PV, all but a
+        /// client's behind a put of its own that the shadow may not show yet.
+        mod cached {
+            use super::*;
+            use epics_base_rs::server::pv::forward_at_once;
+
+            /// The puts the upstream `A` took: it holds the value of each, and
+            /// sends its event and ends its callback when the test does.
+            struct Puts(mpsc::UnboundedReceiver<Option<WriteDone>>);
+
+            impl Puts {
+                fn to(pv: &Arc<ProcessVariable>) -> Self {
+                    let (took, puts) = mpsc::unbounded_channel();
+                    let source = Arc::downgrade(pv);
+                    pv.set_write_hook(Arc::new(move |write, _| {
+                        let (source, took) = (source.clone(), took.clone());
+                        Box::pin(async move {
+                            let forward: WriteForward = forward_at_once(move |done| {
+                                if let (Some(pv), PvWrite::Value(value)) = (source.upgrade(), write)
+                                {
+                                    let mut stored = pv.snapshot();
+                                    stored.value = value;
+                                    pv.set_snapshot_as(stored, EventMask::NONE)
+                                        .expect("a value of the PV's type");
+                                }
+                                let _ = took.send(done);
+                                Ok(())
+                            });
+                            Ok(forward)
+                        })
+                    }));
+                    Self(puts)
+                }
+
+                /// The callback of the next put, if it asks for one.
+                async fn next(&mut self) -> Option<WriteDone> {
+                    bounded("a put reaches the upstream", self.0.recv())
+                        .await
+                        .expect("the hook lives")
+                }
+            }
+
+            async fn start() -> Option<(Gateway, Puts)> {
+                let gateway = Gateway::start_in(CacheMode::Cached).await?;
+                let puts = Puts::to(&gateway.a.pv);
+                Some((gateway, puts))
+            }
+
+            /// The put needs no callback, and its event is still to come. Once
+            /// a get has shown it, the shadow PV answers again.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_get_behind_a_plain_put_shows_it() {
+                let Some((gateway, _puts)) = start().await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+
+                gateway.a.hold(true);
+                client.send([get(sid, 2)]).await;
+                assert_eq!(client.told().await, reply(2, 2.0));
+            }
+
+            /// So does one while the put callback is out, and a later one
+            /// waits neither for the callback nor for the upstream.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_get_behind_a_put_callback_still_out_shows_it() {
+                let Some((gateway, mut puts)) = start().await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put_callback(sid, 7, 2.0), get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+
+                gateway.a.hold(true);
+                client.send([get(sid, 2)]).await;
+                assert_eq!(client.told().await, reply(2, 2.0));
+                puts.next().await.expect("a callback").succeed();
+                assert_eq!(client.told().await, Told::Put(7, ECA_NORMAL));
+            }
+
+            /// An IOC answers a put callback ahead of the put's event, so its
+            /// end does not say that the shadow PV shows the put.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_get_behind_a_put_callback_that_ended_shows_it() {
+                let Some((gateway, mut puts)) = start().await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put_callback(sid, 7, 2.0)]).await;
+                puts.next().await.expect("a callback").succeed();
+                assert_eq!(client.told().await, Told::Put(7, ECA_NORMAL));
+                client.send([get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+            }
+
+            /// Each put needs a value behind it: a get between two shows the
+            /// first, and does not stand for the second.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn every_put_of_the_client_counts() {
+                let Some((gateway, _puts)) = start().await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                let second = client.channel("A").await;
+                for round in 1..=100 {
+                    let value = f64::from(round);
+                    let puts_and_gets = [
+                        put(sid, value),
+                        get(sid, round),
+                        put(sid, value + 0.5),
+                        get(sid, round + 1000),
+                    ];
+                    client.send(puts_and_gets).await;
+                    assert_eq!(client.told().await, reply(round, value));
+                    assert_eq!(client.told().await, reply(round + 1000, value + 0.5));
+                }
+                client.send([put(sid, 200.0), get(second, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 200.0), "its other channel");
+            }
+
+            /// The put and the parked get are one client's matter: nobody else
+            /// waits or goes upstream, nor does that client's get of another
+            /// PV.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_parked_get_holds_up_nobody_else() {
+                let Some((mut gateway, _puts)) = start().await else {
+                    return;
+                };
+                gateway.a.hold(true);
+                gateway.b.hold(true);
+                let mut client = gateway.client().await;
+                let (a, b) = (client.channel("A").await, client.channel("B").await);
+                let requests = [put_callback(a, 7, 2.0), get(a, 1), get(b, 2)];
+                client.send(requests).await;
+                assert_eq!(client.told().await, reply(2, 1.0));
+                let done = gateway.a.asked().await;
+
+                let mut other = gateway.client().await;
+                let sid = other.channel("A").await;
+                other.send([get(sid, 3)]).await;
+                assert_eq!(other.told().await, reply(3, 1.0));
+
+                gateway.a.answer(done);
+                assert_eq!(client.told().await, reply(1, 2.0));
+                other.send([get(sid, 4)]).await;
+                assert_eq!(other.told().await, reply(4, 2.0), "the shadow has it");
+            }
+
+            /// The client leaves with its get out; the shadow PV serves on.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_client_may_leave_with_its_get_out() {
+                let Some((mut gateway, _puts)) = start().await else {
+                    return;
+                };
+                gateway.a.hold(true);
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                let done = gateway.a.asked().await;
+                drop(client);
+                gateway.a.answer(done);
+                let shadow = gateway.shadow.find_pv("A").expect("shadow PV");
+                until("the shadow PV has the answer", || {
+                    shadow.snapshot().value == EpicsValue::Double(2.0)
+                })
+                .await;
+            }
+
+            /// The monitors have the put's value from its event alone, once,
+            /// whatever a get stored before.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn the_put_s_event_is_posted_once() {
+                let Some((gateway, _puts)) = start().await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([monitor(sid, 1)]).await;
+                assert_eq!(client.told().await, Told::Event(1.0));
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+                gateway.a.post(2.0);
+                assert_eq!(client.told().await, Told::Event(2.0));
+                gateway.a.post(3.0);
+                assert_eq!(client.told().await, Told::Event(3.0));
+            }
+
+            /// The upstream refuses the get: so does the gateway, as without
+            /// a cache, and the client's next get asks again.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_get_the_upstream_refuses_fails() {
+                let Some((mut gateway, _puts)) = start().await else {
+                    return;
+                };
+                gateway.a.hold(true);
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                drop(gateway.a.asked().await);
+                assert_eq!(client.told().await, Told::Reply(1, ECA_GETFAIL, None));
+                client.send([get(sid, 2)]).await;
+                let done = gateway.a.asked().await;
+                gateway.a.answer(done);
+                assert_eq!(client.told().await, reply(2, 2.0));
+            }
+
+            /// The upstream PV goes with the get out: the client's channel
+            /// goes.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_upstream_gone_with_the_get_out_ends_the_channel() {
+                let Some((mut gateway, _puts)) = start().await else {
+                    return;
+                };
+                gateway.a.hold(true);
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                let unanswered = gateway.a.asked().await;
+                gateway.upstream.remove_simple_pv("A").await.expect("A");
+                client.gone_after(Told::Reply(1, ECA_GETFAIL, None)).await;
+                drop(unanswered);
             }
         }
     }

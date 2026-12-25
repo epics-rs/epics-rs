@@ -361,6 +361,11 @@ struct WriteIo {
     /// `pendWio`: one per [`WriteDone`] not yet posted, added only under
     /// `held`.
     in_flight: std::sync::atomic::AtomicUsize,
+    /// How many writes have their place in the send order, each counted once
+    /// it has: a read sent after a look at this is behind that many.
+    placed: std::sync::atomic::AtomicUsize,
+    /// How many of `placed` the stored value is known to be behind.
+    shown: std::sync::atomic::AtomicUsize,
     /// `ioBlockedList`, signalled only by the last of an IO's post and its
     /// [`WriteEnd`].
     unblocked: tokio::sync::watch::Sender<()>,
@@ -451,6 +456,10 @@ impl WriteIo {
                 Err(held) => held.send().await,
             }
         }
+    }
+
+    fn place(&self) {
+        self.placed.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `ioBlockedList::signal`.
@@ -545,6 +554,10 @@ pub type ReadForward = Arc<dyn Fn(u16, ReadDone) -> ReadSent + Send + Sync>;
 
 /// The future a [`ReadForward`] returns.
 pub type ReadSent = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// A write a PV took, as [`ProcessVariable::unshown_write`] names it.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteMark(usize);
 
 /// The answer owed to one read of a PV ([`ProcessVariable::read_with`]).
 /// Dropped without one, it answers [`CaError::Disconnected`]; the PV's own
@@ -1488,6 +1501,9 @@ pub struct ProcessVariable {
     /// the optional `Arc` without an `.await`, then awaits the hook
     /// outside any lock. See [`ReadHook`].
     read_source: parking_lot::RwLock<Option<ReadSource>>,
+    /// Fetches the stored value anew for a client whose own write it may not
+    /// show yet. See [`Self::set_read_refresh`].
+    read_refresh: parking_lot::RwLock<Option<ReadForward>>,
     /// Optional hook told of every channel and monitor a server opens on
     /// this PV. See [`AttachHook`].
     attach_hook: parking_lot::RwLock<Option<AttachHook>>,
@@ -1624,12 +1640,15 @@ impl ProcessVariable {
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
             read_source: parking_lot::RwLock::new(None),
+            read_refresh: parking_lot::RwLock::new(None),
             attach_hook: parking_lot::RwLock::new(None),
             serving: std::sync::atomic::AtomicU8::new(Serving::Value as u8),
             ready_wake: tokio::sync::Notify::new(),
             writes: Arc::new(WriteIo {
                 held: parking_lot::Mutex::new(Held::default()),
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
+                placed: std::sync::atomic::AtomicUsize::new(0),
+                shown: std::sync::atomic::AtomicUsize::new(0),
                 unblocked: tokio::sync::watch::Sender::new(()),
             }),
         }
@@ -1814,11 +1833,15 @@ impl ProcessVariable {
             Taken::Decided(started) => Ok(started),
             // gatePvData::put's -1, which ca-gateway returns from write().
             Taken::Plain(forward) => Ok(match forward(None).await {
-                Ok(()) => PutStarted::Started(ProcessCompletion::Unprocessed),
+                Ok(()) => {
+                    self.writes.place();
+                    PutStarted::Started(ProcessCompletion::Unprocessed)
+                }
                 Err(_) => PutStarted::Failed(DbStatus::FAILED),
             }),
             Taken::Notify(forward, done, posted) => {
                 let _ = forward(Some(done)).await;
+                self.writes.place();
                 Ok(PutStarted::Posted(WriteEnd::pending(posted, &self.writes)))
             }
         }
@@ -1855,6 +1878,7 @@ impl ProcessVariable {
                 (true, true) => DeferredDone::Counted(WriteDone::start(&self.writes, done)),
             };
             held.push(HeldRequest::Write(DeferredWrite { forward, done }));
+            self.writes.place();
             return Ok(Taken::Decided(PutStarted::Posted(WriteEnd::pending(
                 posted,
                 &self.writes,
@@ -1994,6 +2018,29 @@ impl ProcessVariable {
     /// [`Self::set_read_hook`] with one that answers each read itself.
     pub fn set_read_forward(&self, forward: ReadForward) {
         *self.read_source.write() = Some(ReadSource::Forward(forward));
+    }
+
+    /// Give a PV that answers reads with its stored value, which follows its
+    /// source, a way to read that source: `refresh` stores what it reads
+    /// before it answers the [`ReadDone`]. A client's write goes to the source
+    /// and comes back as an update, so a read behind it that must show it or
+    /// something newer goes through [`Self::refresh_with`] first. Only a
+    /// server that can answer a read later asks.
+    pub fn set_read_refresh(&self, refresh: ReadForward) {
+        *self.read_refresh.write() = Some(refresh);
+    }
+
+    /// The last write this PV took, unless its stored value is known to be
+    /// behind it; `None` for a PV without [`Self::set_read_refresh`].
+    pub fn unshown_write(&self) -> Option<WriteMark> {
+        self.read_refresh.read().as_ref()?;
+        let last = WriteMark(self.writes.placed.load(Ordering::SeqCst));
+        (!self.shows(last)).then_some(last)
+    }
+
+    /// Whether the stored value is known to be behind `write`.
+    pub fn shows(&self, write: WriteMark) -> bool {
+        self.writes.shown.load(Ordering::SeqCst) >= write.0
     }
 
     fn read_source(&self) -> Option<ReadSource> {
@@ -2187,6 +2234,30 @@ impl ProcessVariable {
         match source {
             ReadSource::Fetch(hook) => done.answer(hook(dbr_type).await),
             ReadSource::Forward(forward) => self.forward_read(forward, dbr_type, done).await,
+        }
+    }
+
+    /// Read this PV's source anew ([`Self::set_read_refresh`]), behind every
+    /// write it took so far: once `done` has a value, [`Self::snapshot`] shows
+    /// them or something newer. `done` is called and the future resolves as in
+    /// [`Self::read_with`].
+    pub async fn refresh_with(
+        self: Arc<Self>,
+        dbr_type: u16,
+        done: impl FnOnce(Result<Snapshot, CaError>) + Send + 'static,
+    ) {
+        let behind = self.writes.placed.load(Ordering::SeqCst);
+        let writes = self.writes.clone();
+        let done = ReadDone::new(move |read: Result<Snapshot, CaError>| {
+            if read.is_ok() {
+                writes.shown.fetch_max(behind, Ordering::SeqCst);
+            }
+            done(read);
+        });
+        let refresh = self.read_refresh.read().clone();
+        match refresh {
+            Some(refresh) => self.forward_read(refresh, dbr_type, done).await,
+            None => done.answer(Ok(self.snapshot())),
         }
     }
 
@@ -2766,6 +2837,10 @@ impl ProcessVariable {
         fill(fresh.write_hook.get_mut(), self.write_hook());
         fill(fresh.access_hook.get_mut(), self.access_hook());
         fill(fresh.read_source.get_mut(), self.read_source());
+        fill(
+            fresh.read_refresh.get_mut(),
+            self.read_refresh.read().clone(),
+        );
         fill(fresh.attach_hook.get_mut(), self.attach_hook.read().clone());
         let old = self.metadata.read().clone();
         let own = fresh.metadata.get_mut();
@@ -4763,6 +4838,77 @@ mod pending_tests {
         sender_done(&pv).await;
         assert_eq!(*sent.lock(), [(1, true)]);
         assert!(matches!(left.lock()[..], [Err(CaError::Disconnected)]));
+    }
+
+    /// Refresh `pv` as a server does, polled once; the answers, and the future
+    /// where the read is held.
+    async fn refresh_now(pv: &Arc<ProcessVariable>) -> (Answers, Option<ReadSent>) {
+        let answers = Answers::default();
+        let answered = answers.clone();
+        let done = move |result: Result<Snapshot, CaError>| {
+            answered.lock().push(result.map(|snapshot| snapshot.value));
+        };
+        let mut read: ReadSent = Box::pin(pv.clone().refresh_with(DBR_TIME_DOUBLE, done));
+        let held = poll_once(std::pin::Pin::new(&mut read)).await.is_pending();
+        (answers, held.then_some(read))
+    }
+
+    /// The stored value is known to be behind a write once a refresh sent
+    /// after it is answered, and not by one that fails or was sent before it.
+    #[epics_macros_rs::epics_test]
+    async fn a_write_is_shown_by_the_refresh_sent_behind_it() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(0.0)));
+        let sent = Sent::default();
+        started(forward_write_now(&pv, forward(&sent, 1, true), false));
+        assert!(pv.unshown_write().is_none(), "there is no way to ask");
+
+        let (refresh, owed) = reads_into(&sent);
+        pv.set_read_refresh(refresh);
+        let first_write = pv.unshown_write().expect("not known to be shown");
+        let (failed, _) = refresh_now(&pv).await;
+        drop(owed.lock().pop());
+        assert!(matches!(failed.lock()[..], [Err(CaError::Disconnected)]));
+        assert!(!pv.shows(first_write));
+
+        let (early, _) = refresh_now(&pv).await;
+        started(forward_write_now(&pv, forward(&sent, 2, true), true));
+        let second_write = pv.unshown_write().expect("not known to be shown");
+        let (late, _) = refresh_now(&pv).await;
+        let [first_answer, second_answer]: [ReadDone; 2] = std::mem::take(&mut *owed.lock())
+            .try_into()
+            .ok()
+            .expect("two");
+        first_answer.answer(Ok(first(1.0)));
+        assert!(matches!(early.lock()[..], [Ok(EpicsValue::Double(1.0))]));
+        assert!(pv.shows(first_write) && !pv.shows(second_write));
+        second_answer.answer(Ok(first(2.0)));
+        assert!(matches!(late.lock()[..], [Ok(EpicsValue::Double(2.0))]));
+        assert!(pv.shows(second_write) && pv.unshown_write().is_none());
+    }
+
+    /// A write a pending PV holds counts from then on, and the refresh behind
+    /// it is held with it. One that is refused does not count.
+    #[epics_macros_rs::epics_test]
+    async fn a_refresh_is_sent_behind_the_writes_held_before_it() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (refresh, owed) = reads_into(&sent);
+        pv.set_read_refresh(refresh);
+        started(forward_write_now(&pv, forward(&sent, 1, true), false)).expect("held");
+        let held_write = pv.unshown_write().expect("not known to be shown");
+        let (answers, held) = refresh_now(&pv).await;
+        pv.make_ready(first(1.0), &reactor());
+        sender_done(&pv).await;
+        held.expect("held").await;
+        assert_eq!(*sent.lock(), [(1, false), (0, false)]);
+        assert!(!pv.shows(held_write), "the refresh is still out");
+        owed.lock().pop().expect("sent").answer(Ok(first(2.0)));
+        assert_eq!(answers.lock().len(), 1);
+        assert!(pv.unshown_write().is_none());
+
+        let refused = forward_write_now(&pv, forward(&sent, 2, false), false);
+        assert!(matches!(refused, Ok(PutStarted::Failed(_))));
+        assert!(pv.unshown_write().is_none(), "nothing was sent");
     }
 
     /// Held reads take no write's place: a pending PV with one more read than

@@ -58,10 +58,13 @@ pub mod scripted;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use epics_base_rs::runtime::taskwd::{
+    TaskInfo, TaskwdMonitor, TaskwdMonitorEntry, taskwd_monitor_add,
+};
 use epics_base_rs::server::database::PvDatabase;
 use epics_ca_rs::protocol::{
     CA_MINOR_VERSION, CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CLIENT_NAME,
@@ -93,6 +96,34 @@ pub fn start_server(
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve().expect("the accept loop starts"));
     (server, addr, accept)
+}
+
+/// Keeps the thread that sends a circuit's queued replies and monitor updates
+/// from starting on them, on every circuit a [`BlockingCaServer`] of this
+/// process accepts, until the guard drops.
+pub fn hold_event_threads() -> HeldEventThreads {
+    let (release, released) = mpsc::channel();
+    HeldEventThreads {
+        _release: release,
+        _monitor: taskwd_monitor_add(Arc::new(EventThreadGate(Mutex::new(released)))),
+    }
+}
+
+/// See [`hold_event_threads`].
+pub struct HeldEventThreads {
+    _release: mpsc::Sender<()>,
+    _monitor: TaskwdMonitorEntry,
+}
+
+/// Stands in the event thread's `taskwd_insert`, before its loop.
+struct EventThreadGate(Mutex<mpsc::Receiver<()>>);
+
+impl TaskwdMonitor for EventThreadGate {
+    fn insert(&self, task: &TaskInfo) {
+        if task.name.starts_with("CAS-event ") {
+            let _ = self.0.lock().unwrap().recv();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

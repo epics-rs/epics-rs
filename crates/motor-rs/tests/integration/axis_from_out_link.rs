@@ -486,16 +486,16 @@ record(calc, "NC:flnk") { field(CALC, "VAL+1") }
         .put_record_field_from_ca("NC:m", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
-    assert!(
-        matches!(
-            completion,
-            epics_base_rs::server::record::ProcessCompletion::Sync
-        ),
-        "{completion:?}"
-    );
+    assert!(!db.get_record("NC:m").unwrap().read().has_notify());
     assert_eq!(field(&db, "NC:m.DMOV"), EpicsValue::Short(1));
     assert_eq!(field(&db, "NC:m.MSTA"), EpicsValue::ULong(0x200));
     assert_eq!(field(&db, "NC:flnk.VAL"), EpicsValue::Double(1.0));
+    if let Some(answer) = completion.into_handle() {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, answer)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     // special's blink, then motor_end_trans_com's post; do_work found DMOV
     // already clear, so monitor() has no mark to post.
     assert_eq!(

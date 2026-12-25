@@ -818,6 +818,13 @@ impl PriorityQueue {
             .sum()
     }
 
+    /// Every request the band was given before this call has run. The
+    /// finishes are read first, so one counted since is never among them.
+    fn drained(&self) -> bool {
+        let finished = self.runs() * band_state::ONE;
+        self.word.load(Ordering::Acquire) & !(band_state::ONE - 1) == finished
+    }
+
     /// `STOPPING` to `STOPPED`, if every request the band was given has
     /// run; true once the band is `STOPPED`, whoever sealed it. The finishes
     /// are read first: a request made from a callback is counted before that
@@ -1553,6 +1560,12 @@ impl CallbackPool {
                 Arc::clone(cell) as Arc<dyn CellRun>
             })
             .map(drop)
+    }
+
+    /// Whether every request the pool was given before this call has run. A
+    /// callback that asks is one still running.
+    pub fn drained(&self) -> bool {
+        self.queues.iter().all(|pq| pq.drained())
     }
 
     /// Lifetime overflow count for a band — C `queueOverflows`
@@ -3315,12 +3328,16 @@ mod tests {
         (cell, rx)
     }
 
-    /// Pin the band's only worker inside a callback until the sender drops.
     fn hold_worker(pool: &CallbackPool) -> mpsc::Sender<()> {
+        hold_worker_of(pool, CallbackPriority::Low)
+    }
+
+    /// Pin the band's only worker inside a callback until the sender drops.
+    fn hold_worker_of(pool: &CallbackPool, priority: CallbackPriority) -> mpsc::Sender<()> {
         let (started_tx, started_rx) = mpsc::channel();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         pool.request(
-            CallbackPriority::Low,
+            priority,
             Box::new(move || {
                 started_tx.send(()).unwrap();
                 let _ = gate_rx.recv();
@@ -3329,6 +3346,26 @@ mod tests {
         .unwrap();
         started_rx.recv_timeout(T).unwrap();
         gate_tx
+    }
+
+    #[test]
+    fn a_pool_is_drained_when_what_any_band_was_given_has_run() {
+        let mut pool = CallbackPool::with_config(4, 1);
+        assert!(pool.drained(), "given nothing");
+
+        for priority in CallbackPriority::ALL {
+            let gate = hold_worker_of(&pool, priority);
+            assert!(!pool.drained(), "running at {priority:?}");
+            let (cell, rx) = count_cell();
+            pool.request_cell(priority, &cell).unwrap();
+            drop(gate);
+            rx.recv_timeout(T).unwrap();
+            while !pool.drained() {
+                std::thread::yield_now();
+            }
+        }
+        pool.shutdown();
+        assert!(pool.drained(), "stopped");
     }
 
     /// Requests of a queued cell are taken by its pending run: one run.

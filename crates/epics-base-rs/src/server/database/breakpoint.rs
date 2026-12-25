@@ -2035,7 +2035,10 @@ mod tests {
                     Some(*stop),
                     "{case}"
                 );
-                assert_eq!(held_elsewhere(&db), [false; 5], "{case}: held at {stop}");
+                // The console hears of the stop before the locks are given up.
+                await_true(&format!("{case}: held at {stop}"), || {
+                    held_elsewhere(&db) == [false; 5]
+                });
                 for (from, to) in *relinks {
                     relink(&db, from, to).await;
                 }

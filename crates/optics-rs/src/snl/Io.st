@@ -112,12 +112,16 @@ ASSIGN_MON_FLAG	(double,	airPath,"{P}airPath", airPath_mon)		/* Air path after i
 ASSIGN_MON_FLAG	(double,	Be,"{P}Be", Be_mon)						/* Be after ion chamber (inches) */
 ASSIGN_MON_FLAG	(double,	dEff,"{P}efficiency", dEff_mon)			/* Detector efficiency */
 ASSIGN_MON_FLAG	(short,		ArPcntr,"{P}ArPcntr", ArPcntr_mon)		/* using Argon Proportional counter */
+ASSIGN			(double,	eff_now,"{P}efficiency")				/* read by efficiency() */
+ASSIGN			(short,		box_now,"{P}ArPcntr")
+ASSIGN			(double,	E_now,"{P}E_using")						/* read by typedEnergy() */
 
 char	new_msg[256];  
 double	updateRate;			/* delay time between forced updates */
 char	*SNLtaskName;
 short	Io_debug;
 double	ownEff;				/* the last efficiency this program put */
+double	E_time;				/* time of the last put to E_using looked at */
 
 %% #include <stdlib.h>
 %% #include <math.h>
@@ -142,6 +146,67 @@ double	ownEff;				/* the last efficiency this program put */
 #define _KAPTON_	6
 #define _CO2_		7
 #define CMperINCH	2.54
+
+%{
+/* a time stamp in seconds */
+static double secs(epicsTimeStamp stamp)
+{
+	return(stamp.secPastEpoch + 1.e-9*stamp.nsec);
+}
+}%
+
+/* Put the energy of the monochromator. */
+void monoEnergy(void)
+{
+	double	mono;
+
+	mono = Emono;
+	PVPUT(E_using,mono);
+	pvGet(E_now);
+	if (E_now == mono) E_time = secs(pvTimeStamp(E_now));
+}
+
+/* Read the energy; a typed one takes the place of a change of the
+ * monochromator made before it and not served yet.
+ * C defect fixed: that change was served after it. */
+void typedEnergy(void)
+{
+	double	typed;
+
+	pvGet(E_now);
+	E_using = E_now;
+	typed = secs(pvTimeStamp(E_now));
+	if (typed != E_time && efTestAndClear(Emono_mon)) {
+		if (typed < secs(pvTimeStamp(Emono))) efSet(Emono_mon);
+	}
+	E_time = typed;
+}
+
+/* Serve the last put to the efficiency or the check box.  `box`: the event is
+ * the check box's.
+ * C defect fixed: the check box went first, and its efficiency took the place
+ * of one typed after the tick. */
+void efficiency(int box)
+{
+	double	typed;
+	double	ticked;
+
+	pvGet(eff_now);
+	pvGet(box_now);
+	typed = secs(pvTimeStamp(eff_now));
+	ticked = secs(pvTimeStamp(box_now));
+	/* C defect fixed: the event of the efficiency put for the check box comes
+	 * after the efClear that was to drop it, and turned the check box off again. */
+	if (eff_now != ownEff && (box ? typed > ticked : typed >= ticked)) {
+		PVPUT(ArPcntr,0)					/* set efficiency, turn off check box */
+	} else if (box_now && (box || eff_now != ownEff)) {
+		dEff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
+		dEff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
+		ownEff = dEff;
+		pvPut(dEff);
+	}
+}
+
 /* 
  * state set:  ionChamber
  */
@@ -207,7 +272,7 @@ ss ionChamber {
 			PVPUT(detector,0.)
 
 			efClear(Emono_mon);
-			PVPUT(E_using,Emono);
+			monoEnergy();
 			efClear(E_using_mon);
 			efClear(VperA_mon);
 			efClear(cnt_mon);
@@ -252,7 +317,7 @@ ss ionChamber {
 			DEBUG_PRINT(2, "monochromator (actual) changed");
 			/* C defect fixed: it cleared Emono_mon behind this put, and stayed
 			 * at the old energy when the monochromator had moved on. */
-			PVPUT(E_using,Emono);
+			monoEnergy();
 			efClear(E_using_mon);
 		} state UpdateDisplay
 
@@ -264,21 +329,13 @@ ss ionChamber {
 		} state UpdateDisplay
 
 		when (efTestAndClear(ArPcntr_mon)) {
-			if (ArPcntr) {
-				dEff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
-				dEff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
-				ownEff = dEff;
-				pvPut(dEff);
-			}
+			efficiency(1);
 			sprintf(new_msg, "changed, ArPcntr=%d,  set dEff = %g", ArPcntr,dEff);
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
 		when (efTestAndClear(dEff_mon)) {
-			/* C defect fixed: the event of the efficiency put for the check box
-			 * comes after the efClear that was to drop it, and turned the check
-			 * box off again. */
-			if (dEff != ownEff) PVPUT(ArPcntr,0)					/* set efficiency, turn off check box */
+			efficiency(0);
 			sprintf(new_msg, "changed, dEff=%g", dEff);
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
@@ -353,8 +410,8 @@ ss ionChamber {
 
 	state UpdateDisplay {
 		when() {
-			pvGet(E_using);
 			efClear(E_using_mon);
+			typedEnergy();
 			EvalFlux(activeLen,deadFront,deadRear,HePath,airPath,Be,E_using);
 			if (icChannel==2) { pvGet(nm2); PVPUTSTR(icName,nm2) }
 			if (icChannel==3) { pvGet(nm3); PVPUTSTR(icName,nm3) }

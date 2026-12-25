@@ -262,3 +262,119 @@ async fn only_a_typed_efficiency_takes_the_tick_off() {
     }
     seq_stop(tid);
 }
+
+/// Two puts while the program is in its put to `held`: `a` and then `b` with
+/// `armed` 1, `b` and then `a` with 2.
+fn two_during(held: &str, a: (&str, f64), b: (&str, f64)) -> String {
+    let step = |name: &str, calc: &str, value: f64, to: &str, next: &str| {
+        format!(
+            r#"
+record(calcout, "{name}") {{
+    field(INPA, "armed") field(CALC, "{calc}") field(OOPT, "When Non-zero")
+    field(DOPT, "Use OCAL") field(OCAL, "{value}")
+    field(OUT, "{to} PP") field(FLNK, "{next}")
+}}"#
+        )
+    };
+    [
+        format!(r#"record(ao, "{held}") {{ field(FLNK, "first") }}"#),
+        r#"record(ao, "armed") {}"#.to_string(),
+        step("first", "A=1", a.1, a.0, "then"),
+        step("then", "A>0", b.1, b.0, "last"),
+        step("last", "A=2", a.1, a.0, "disarm"),
+        step("disarm", "A>0", 0.0, "armed", "slow"),
+        r#"record(sub, "slow") { field(SNAM, "linger") }"#.to_string(),
+    ]
+    .join("\n")
+}
+
+/// Of a tick and an efficiency put in one pass the last counts.
+#[epics_base_rs::epics_test]
+async fn the_last_of_a_tick_and_an_efficiency_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&two_during(
+        "io:detector",
+        ("io:ArPcntr", 1.0),
+        ("io:efficiency", 0.5),
+    ))
+    .await;
+    let tid = start(&db);
+    assert!(eventually(5, || f64_of(&db, "io:E_using") == 10.0).await);
+    let shown = || (f64_of(&db, "io:ArPcntr"), f64_of(&db, "io:efficiency"));
+    put(&db, "io:ArPcntr", 1.0).await;
+    assert!(eventually(5, || shown().1 != 1.0).await, "no efficiency");
+    let argon = shown().1;
+    let mut wrong = Vec::new();
+    for (ticked, armed, want) in [
+        (0.0, 1.0, (0.0, 0.5)),
+        (1.0, 1.0, (0.0, 0.5)),
+        (0.0, 2.0, (1.0, argon)),
+        (1.0, 2.0, (1.0, argon)),
+    ] {
+        put(&db, "io:ArPcntr", 0.0).await;
+        put(&db, "io:ArPcntr", ticked).await;
+        if ticked == 1.0 {
+            assert!(eventually(5, || shown() == (1.0, argon)).await);
+        }
+        put(&db, "armed", armed).await;
+        // a new value makes the program go round
+        put(&db, "io:HePath", 10.0 * ticked + armed).await;
+        assert!(eventually(5, || f64_of(&db, "armed") == 0.0).await);
+        eventually(3, || shown() == want).await;
+        // absence-window: nothing changes it afterwards
+        sleep(Duration::from_millis(700)).await;
+        if shown() != want {
+            wrong.push(format!("{ticked} {armed}: {:?}, not {want:?}", shown()));
+        }
+    }
+    seq_stop(tid);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Of a change of the monochromator and a typed energy in one pass the last
+/// counts. `wake` makes the program put to `held`.
+async fn the_last_energy_counts(held: &str, wake: &str) {
+    let chain = two_during(held, ("mono", 12.0), ("io:E_using", 8.0));
+    let db =
+        ioc_with(&chain.replace("record(ao, \"io:ArPcntr\")", "record(bo, \"io:ArPcntr\")")).await;
+    let tid = start(&db);
+    let shown = || f64_of(&db, "io:E_using");
+    assert!(eventually(5, || shown() == 10.0).await);
+    let mut wrong = Vec::new();
+    for (round, (armed, want)) in [(1.0, 8.0), (2.0, 12.0), (1.0, 8.0)]
+        .into_iter()
+        .enumerate()
+    {
+        put(&db, "mono", 10.0).await;
+        assert!(eventually(5, || shown() == 10.0).await);
+        put(&db, "armed", armed).await;
+        put(&db, wake, 0.1 + 0.1 * round as f64).await;
+        assert!(eventually(5, || f64_of(&db, "armed") == 0.0).await);
+        eventually(3, || shown() == want).await;
+        // absence-window: nothing changes it afterwards
+        sleep(Duration::from_millis(700)).await;
+        if shown() != want {
+            wrong.push(format!("{armed}: {}, not {want}", shown()));
+        }
+    }
+    seq_stop(tid);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[epics_base_rs::epics_test]
+async fn the_last_energy_in_the_put_of_the_detector_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    the_last_energy_counts("io:detector", "io:HePath").await;
+}
+
+#[epics_base_rs::epics_test]
+async fn the_last_energy_in_the_put_of_the_box_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    the_last_energy_counts("io:ArPcntr", "io:efficiency").await;
+}

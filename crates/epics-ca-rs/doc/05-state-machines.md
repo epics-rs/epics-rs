@@ -116,6 +116,10 @@ Sources:
 - Lost circuit answered: the first `Found` for a channel lost with a
   circuit → `SearchRequest::Seek`, once per loss: the others lost with
   it go back to the first early rung
+- Ring search answered, or one on the two rungs before the ring: every
+  search of the ring joins the recall rung's line too and keeps its
+  bucket and `attempt` (`SearchEngineState::boost_ring`); it leaves the
+  rung sent in vain, or when its bucket's tick sends it
 - Refused: the server's `CA_PROTO_CREATE_CH_FAIL` for one channel
   (`handle_create_ch_fail`), or a create reply with a bad native type →
   `SearchRequest::Schedule { reason: Refused }` → `Slot::Governed`
@@ -317,7 +321,7 @@ Client                                    Server
 
 Net effect: an IOC restart is detected within tens of milliseconds via
 the fast beacon ramp, and the ring's searches are re-sent from the recall
-rung, whose next expiry is at most 4.096 s away at the round-trip floor;
+rung, whose next expiry is at most 1.024 s away at the round-trip floor;
 once the IOC answers, each answered round sends the next at once with
 twice the datagrams. A surviving TCP circuit is not closed by the anomaly
 or by an echo timeout: an unanswered ECHO marks it Unresponsive, and

@@ -145,55 +145,120 @@ mod ring {
     /// goes in only through [`Self::insert`], which holds every bucket to the
     /// cap: entering the ring or re-armed in it, one due in a full bucket
     /// spills to the next, and cohorts escalating in step cannot meet in one
-    /// tick.
+    /// tick. Boosted ones get what the cap leaves, in [`Self::end_boosts`].
     pub(super) struct SearchRing {
-        /// Sets, so a beacon anomaly that takes every channel out of the ring
-        /// does not scan a bucket per channel.
-        buckets: Vec<BTreeSet<u32>>,
+        buckets: Vec<Bucket>,
         len: usize,
+    }
+
+    /// Sets, so a beacon anomaly that takes every channel out of the ring
+    /// does not scan a bucket per channel.
+    #[derive(Default)]
+    struct Bucket {
+        waiting: BTreeSet<u32>,
+        /// On the recall rung too, until they are sent there or here. They
+        /// take no place at the cap: a dead name's would push a name lost
+        /// meanwhile up to half the ring back.
+        boosted: BTreeSet<u32>,
     }
 
     impl SearchRing {
         pub(super) fn new() -> Self {
             Self {
-                buckets: (0..N_SEARCH_BUCKETS).map(|_| BTreeSet::new()).collect(),
+                buckets: (0..N_SEARCH_BUCKETS).map(|_| Bucket::default()).collect(),
                 len: 0,
             }
         }
 
-        /// `cid`, in no bucket, goes in the first bucket from `due` holding
-        /// fewer than `ceil((len + 1) / RING_SPILL_WINDOW)`, or the floor,
-        /// which is returned. The window's buckets cannot all hold that many.
-        pub(super) fn insert(&mut self, cid: u32, due: usize) -> usize {
-            let cap = (self.len + 1)
+        /// What a bucket holds, so that with one search more the window's
+        /// buckets cannot all be full.
+        fn cap(&self) -> usize {
+            (self.len + 1)
                 .div_ceil(RING_SPILL_WINDOW)
-                .max(RING_BUCKET_FLOOR);
+                .max(RING_BUCKET_FLOOR)
+        }
+
+        /// `cid`, in no bucket, goes in the first bucket from `due` below the
+        /// cap, which is returned.
+        pub(super) fn insert(&mut self, cid: u32, due: usize) -> usize {
+            let cap = self.cap();
             let b = (0..RING_SPILL_WINDOW)
                 .map(|k| (due + k) % N_SEARCH_BUCKETS)
-                .find(|&b| self.buckets[b].len() < cap)
+                .find(|&b| self.buckets[b].waiting.len() < cap)
                 .expect("the window's buckets hold at most the ring, below window * cap");
-            if self.buckets[b].insert(cid) {
+            if self.buckets[b].waiting.insert(cid) {
                 self.len += 1;
             }
             b
         }
 
         pub(super) fn remove(&mut self, cid: u32, bucket: usize) {
-            if self.buckets[bucket].remove(&cid) {
+            let b = &mut self.buckets[bucket];
+            if b.waiting.remove(&cid) || b.boosted.remove(&cid) {
                 self.len -= 1;
             }
         }
 
         /// `bucket`'s searches, taken out.
         pub(super) fn take(&mut self, bucket: usize) -> BTreeSet<u32> {
-            let taken = std::mem::take(&mut self.buckets[bucket]);
+            let Bucket {
+                waiting: mut taken,
+                mut boosted,
+            } = std::mem::take(&mut self.buckets[bucket]);
+            taken.append(&mut boosted);
             self.len -= taken.len();
             taken
         }
 
+        /// Boost `bucket`'s searches but those `kept`: the ones that were not
+        /// are returned.
+        pub(super) fn boost(
+            &mut self,
+            bucket: usize,
+            mut kept: impl FnMut(u32) -> bool,
+        ) -> Vec<u32> {
+            let b = &mut self.buckets[bucket];
+            let mut boosted = Vec::new();
+            b.waiting.retain(|&c| {
+                let kept = kept(c);
+                if !kept {
+                    boosted.push(c);
+                }
+                kept
+            });
+            b.boosted.extend(&boosted);
+            boosted
+        }
+
+        /// End the boost of as many of `bucket`'s searches as the cap has room
+        /// for, and put the others off to the next bucket, boosted still: a
+        /// bucket boosted and filled anew before its tick holds more than a
+        /// tick may send. Both are returned.
+        pub(super) fn end_boosts(&mut self, bucket: usize) -> (Vec<u32>, Vec<u32>) {
+            let cap = self.cap();
+            let b = &mut self.buckets[bucket];
+            let mut ended: Vec<u32> = std::mem::take(&mut b.boosted).into_iter().collect();
+            let put_off = ended.split_off(ended.len().min(cap.saturating_sub(b.waiting.len())));
+            b.waiting.extend(&ended);
+            let next = &mut self.buckets[(bucket + 1) % N_SEARCH_BUCKETS];
+            next.boosted.extend(&put_off);
+            (ended, put_off)
+        }
+
+        /// End the boost of `cid`, in `bucket`, which a search that came in
+        /// meanwhile may have filled: the bucket it is in now is returned.
+        pub(super) fn end_boost(&mut self, cid: u32, bucket: usize) -> usize {
+            self.remove(cid, bucket);
+            self.insert(cid, bucket)
+        }
+
+        /// Every bucket's searches, boosted or not.
         #[cfg(test)]
-        pub(super) fn buckets(&self) -> &[BTreeSet<u32>] {
-            &self.buckets
+        pub(super) fn buckets(&self) -> Vec<BTreeSet<u32>> {
+            self.buckets
+                .iter()
+                .map(|b| b.waiting.union(&b.boosted).copied().collect())
+                .collect()
         }
     }
 }
@@ -347,7 +412,10 @@ fn resolve_max_search_period_secs() -> f64 {
 /// installs it in the first timer. A beacon anomaly moves the ring's
 /// searches to the recall rung, as `udpiiu::beaconAnomalyNotify` moves the
 /// channels of the timers above its own (`udpiiu.cpp:1201-1209`), and leaves
-/// the early rungs, and so new channels, alone.
+/// the early rungs, and so new channels, alone. An answer to a search that had
+/// reached the ring sends the ring's others there once, as libca's timers above
+/// that one boost what they hold (`searchTimer.cpp:138-146`)
+/// ([`SearchEngineState::boost_ring`]).
 fn normal_tick_for(period_secs: f64) -> Period {
     Period::at_least(
         crate::estdlib::duration_from_secs(period_secs / N_SEARCH_BUCKETS as f64),
@@ -382,6 +450,11 @@ const SEQUENCE_NO_IS_VALID: u16 = 1;
 /// or the ring's tick would leave it alone for up to 18 s.
 const EARLY_PERIODS: [u32; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 128, 128, 128];
 
+/// The recall rung's period in round trips, 1 s at the 32 ms floor. libca's
+/// is 256, but its boost comes again from every timer whose round had an
+/// answer, and this one once for all names of the ring.
+const RECALL_PERIOD: u32 = 32;
+
 /// The early rungs below the ring's `tick` at the round-trip floor, which the
 /// ring's first tick would not beat.
 fn early_rung_count(tick: Duration) -> usize {
@@ -413,8 +486,13 @@ const PENALTY_DURATION: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
     /// In early rung `rung`'s request list (C `cs_searchReqPending<n>`), at
-    /// list position `key`: sent at one of the rung's next expiries.
-    EarlyReq { rung: usize, key: i64 },
+    /// list position `key`: sent at one of the rung's next expiries. A
+    /// boosted search is on the recall rung and in its `bucket` both.
+    EarlyReq {
+        rung: usize,
+        key: i64,
+        bucket: Option<usize>,
+    },
     /// Sent at early rung `rung`'s last expiry (C `cs_searchRespPending<n>`),
     /// and `replied` once a reply has counted toward that round: a reply
     /// this client drops leaves the search here, and a later one must not
@@ -423,6 +501,7 @@ enum Slot {
         rung: usize,
         key: i64,
         replied: bool,
+        bucket: Option<usize>,
     },
     /// In `buckets[i]`: sent when the bucket tick reaches it.
     Bucket(usize),
@@ -440,6 +519,15 @@ impl Slot {
             Self::EarlyReq { rung, .. } | Self::EarlyResp { rung, .. } => rung > 0,
             Self::Bucket(_) => true,
             Self::Governed => false,
+        }
+    }
+
+    /// The ring's bucket that holds it.
+    fn bucket(self) -> Option<usize> {
+        match self {
+            Self::EarlyReq { bucket, .. } | Self::EarlyResp { bucket, .. } => bucket,
+            Self::Bucket(b) => Some(b),
+            Self::Governed => None,
         }
     }
 }
@@ -545,6 +633,16 @@ impl SendRound {
         };
         sent.map(|sent| now.saturating_duration_since(sent).as_secs_f64())
     }
+
+    /// Whether a reply naming no datagram can answer this round: the search
+    /// was `last` sent by it.
+    fn sent(&self, last: Option<Instant>, of: Answers) -> bool {
+        match of {
+            Answers::Datagram(_) => true,
+            Answers::Unnumbered => last == Some(self.at),
+            Answers::Circuit { up } => last.is_some_and(|last| last.max(up) == self.at.max(up)),
+        }
+    }
 }
 
 /// Which send a SEARCH reply answers.
@@ -563,10 +661,15 @@ enum Answers {
 /// rung's at the round-trip floor, or one round trip where that is longer, for
 /// a shorter period ends every round before its answers. None is longer than
 /// the ring's `tick`, where C's uncapped period can hold a search for minutes.
-/// The recall rung has the last early rung's.
+/// The recall rung, the one after the last early rung, has
+/// [`RECALL_PERIOD`].
 fn rung_period(index: usize, rtte: &RoundTripEstimate, tick: Duration) -> Duration {
     let last = early_rung_count(tick) - 1;
-    let round_trips = f64::from(EARLY_PERIODS[index.min(last)]);
+    let round_trips = f64::from(if index > last {
+        RECALL_PERIOD
+    } else {
+        EARLY_PERIODS[index]
+    });
     let slowest = (f64::from(EARLY_PERIODS[last]) * MIN_ROUND_TRIP_ESTIMATE_SECS)
         .max(rtte.get())
         .min(tick.as_secs_f64());
@@ -823,8 +926,8 @@ struct SearchEngineState {
     unanswered: Vec<u32>,
     /// The early rungs, C `udpiiu::ppSearchTmr` below the ring's tick, and
     /// the recall rung last. That one holds what a beacon anomaly takes from
-    /// the ring, thousands of dead names perhaps, which a search still on its
-    /// early rungs must not queue behind.
+    /// the ring and what an answer boosts, thousands of dead names perhaps,
+    /// which a search still on its early rungs must not queue behind.
     rungs: Vec<EarlyRung>,
     rtte: RoundTripEstimate,
     /// The ring's tick: a search whose next early rung would be as slow
@@ -840,6 +943,13 @@ struct SearchEngineState {
     /// The ring's last tick: every tick opens a window, as C
     /// `searchTimer::expire` does whether or not it sends.
     ring_last: SendRound,
+    /// The last answer that boosts the ring. A search of the ring sent before
+    /// it is sent once more.
+    ring_answered: Option<Instant>,
+    /// The last [`Self::boost_unasked_since`], and when it is owed another for
+    /// what it left.
+    ring_boosted: Option<Instant>,
+    boost_due: Option<Instant>,
     /// Shared per-channel SEARCH attempt counter — bumped on every
     /// fanout (each early-rung and bucket-tick send) so
     /// [`super::CaChannel::search_attempts`] (CA-035) returns the
@@ -935,6 +1045,9 @@ impl SearchEngineState {
             ring: SearchRing::new(),
             current_bucket: 0,
             ring_last: SendRound::new(now),
+            ring_answered: None,
+            ring_boosted: None,
+            boost_due: None,
             attempts,
             penalty: HashMap::new(),
             breakers: CircuitBreakerRegistry::new(),
@@ -953,15 +1066,21 @@ impl SearchEngineState {
         Some(p)
     }
 
-    /// Take `cid` out of the list `slot` names.
+    /// Take `cid` out of the lists `slot` names.
     fn delist(&mut self, cid: u32, slot: Slot) {
+        self.leave_rung(slot);
+        if let Some(b) = slot.bucket() {
+            self.ring.remove(cid, b);
+        }
+    }
+
+    fn leave_rung(&mut self, slot: Slot) {
         match slot {
-            Slot::EarlyReq { rung, key } => self.rungs[rung].req.remove(key),
+            Slot::EarlyReq { rung, key, .. } => self.rungs[rung].req.remove(key),
             Slot::EarlyResp { rung, key, .. } => {
                 self.rungs[rung].resp.remove(&key);
             }
-            Slot::Bucket(b) => self.ring.remove(cid, b),
-            Slot::Governed => {}
+            Slot::Bucket(_) | Slot::Governed => {}
         }
     }
 
@@ -977,7 +1096,11 @@ impl SearchEngineState {
         let key = self.tail_key;
         self.tail_key += 1;
         self.rungs[rung].req.push_back(key, cid, now, self.tick);
-        Slot::EarlyReq { rung, key }
+        Slot::EarlyReq {
+            rung,
+            key,
+            bucket: None,
+        }
     }
 
     /// [`Self::install_early`], at the list's head.
@@ -991,7 +1114,11 @@ impl SearchEngineState {
         self.head_key -= 1;
         let key = self.head_key;
         self.rungs[rung].req.push_ahead(key, cid, now);
-        Slot::EarlyReq { rung, key }
+        Slot::EarlyReq {
+            rung,
+            key,
+            bucket: None,
+        }
     }
 
     /// `cid` joins early rung `rung` and waits for its expiry, where the
@@ -1043,6 +1170,13 @@ impl SearchEngineState {
         }
     }
 
+    /// [`Self::relisted`], its ring escalation going on.
+    fn in_slot(&mut self, cid: u32, slot: Slot) {
+        if let Some(p) = self.pending.get_mut(&cid) {
+            p.slot = slot;
+        }
+    }
+
     /// C `udpiiu::beaconAnomalyNotify` (`udpiiu.cpp:1201-1209`): the
     /// searches the ring holds move to the tail of the recall rung, in the
     /// order the ring would send them, their escalation starting over, as C
@@ -1051,7 +1185,8 @@ impl SearchEngineState {
     /// their places, as C's lower timers keep theirs, and governed ones stay
     /// governed. So does a round under way, for a booting server's beacons come
     /// 20 ms apart at first; what it leaves unanswered goes to the recall
-    /// rung where it would enter the ring.
+    /// rung where it would enter the ring. A boosted search is on the recall
+    /// rung already.
     #[cfg(ca_beacon_monitor)]
     fn beacon_anomaly(&mut self, now: Instant) {
         for rung in self.rungs_before_the_ring() {
@@ -1060,8 +1195,97 @@ impl SearchEngineState {
         let recall = self.recall_rung();
         for k in 0..N_SEARCH_BUCKETS {
             for cid in self.ring.take((self.current_bucket + k) % N_SEARCH_BUCKETS) {
-                let slot = self.install_early(recall, cid, now);
+                let slot = match self.pending[&cid].slot {
+                    Slot::EarlyReq { rung, key, .. } => Slot::EarlyReq {
+                        rung,
+                        key,
+                        bucket: None,
+                    },
+                    Slot::EarlyResp {
+                        rung, key, replied, ..
+                    } => Slot::EarlyResp {
+                        rung,
+                        key,
+                        replied,
+                        bucket: None,
+                    },
+                    Slot::Bucket(_) | Slot::Governed => self.install_early(recall, cid, now),
+                };
                 self.relisted(cid, slot);
+            }
+        }
+    }
+
+    /// C `searchTimer::expire`'s boost (`searchTimer.cpp:138-146`): a search
+    /// that had reached the ring was answered, so its server is there and may
+    /// hold others of the ring. They join the tail of the recall rung in the
+    /// order the ring would send them, once more than their turns: each keeps
+    /// its bucket and its escalation, for among thousands of dead names every
+    /// answer would otherwise start all of them over, and a name lost just
+    /// then would queue behind them. One sent within a round trip is left, its
+    /// reply may be on the way, and so is what the next answers of the same
+    /// server would add within one of this boost: [`Self::expire_due`] boosts
+    /// the ring again for them.
+    fn boost_ring(&mut self, now: Instant) {
+        self.ring_answered = Some(now);
+        self.boost_unasked_since(now);
+    }
+
+    /// Boost the ring's searches last sent before [`Self::ring_answered`].
+    fn boost_unasked_since(&mut self, now: Instant) {
+        let period = rung_period(0, &self.rtte, self.tick);
+        let within = |at: Instant| now.saturating_duration_since(at) < period;
+        if let Some(last) = self.ring_boosted.filter(|&at| within(at)) {
+            self.boost_due = Some(deadline_after(last, period));
+            return;
+        }
+        self.ring_boosted = Some(now);
+        self.boost_due = None;
+        for k in 0..N_SEARCH_BUCKETS {
+            let b = (self.current_bucket + k) % N_SEARCH_BUCKETS;
+            let pending = &self.pending;
+            let boosted = self.ring.boost(b, |cid| {
+                let sent = pending[&cid].last_attempt;
+                if sent >= self.ring_answered {
+                    return true;
+                }
+                let under_way = sent.is_some_and(within);
+                if under_way {
+                    self.boost_due = Some(deadline_after(now, period));
+                }
+                under_way
+            });
+            for cid in boosted {
+                self.line_up_boosted(cid, b, now);
+            }
+        }
+        let recall = self.recall_rung();
+        self.rungs[recall].restart_if_answered(now);
+    }
+
+    /// `cid`, boosted in the ring's `bucket`, joins the recall rung's line.
+    fn line_up_boosted(&mut self, cid: u32, bucket: usize, now: Instant) {
+        let Slot::EarlyReq { rung, key, .. } = self.line_up(self.recall_rung(), cid, now) else {
+            unreachable!("line_up returns a place in a request list");
+        };
+        let bucket = Some(bucket);
+        self.in_slot(cid, Slot::EarlyReq { rung, key, bucket });
+    }
+
+    /// The boosted searches of `bucket` leave the recall rung, sent there or
+    /// not: `bucket`'s tick, now due, sends them. Those past what it may send
+    /// stay on the rung, due in the next bucket.
+    fn end_boosts(&mut self, bucket: usize) {
+        let (ended, put_off) = self.ring.end_boosts(bucket);
+        for cid in ended {
+            self.leave_rung(self.pending[&cid].slot);
+            self.in_slot(cid, Slot::Bucket(bucket));
+        }
+        for cid in put_off {
+            if let Some(Slot::EarlyReq { bucket: b, .. } | Slot::EarlyResp { bucket: b, .. }) =
+                self.pending.get_mut(&cid).map(|p| &mut p.slot)
+            {
+                *b = Some((bucket + 1) % N_SEARCH_BUCKETS);
             }
         }
     }
@@ -1129,18 +1353,22 @@ impl SearchEngineState {
         }
     }
 
-    /// When the earliest rung holding a channel expires.
+    /// When the earliest rung holding a channel expires, or a boost is due.
     fn next_due(&self) -> Option<Instant> {
         self.rungs
             .iter()
             .filter(|r| !r.is_idle())
             .map(|r| r.next_expiry)
+            .chain(self.boost_due)
             .min()
     }
 
-    /// Every due rung's expiry, earliest first as C's timer queue runs
-    /// them. Returns the datagrams to send.
+    /// The boost due, and every due rung's expiry, earliest first as C's timer
+    /// queue runs them. Returns the datagrams to send.
     fn expire_due(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        if self.boost_due.is_some_and(|due| due <= now) {
+            self.boost_unasked_since(now);
+        }
         let mut frames = Vec::new();
         while let Some(rung) = (0..self.rungs.len())
             .filter(|&i| !self.rungs[i].is_idle() && self.rungs[i].next_expiry <= now)
@@ -1153,7 +1381,8 @@ impl SearchEngineState {
 
     /// C `udpiiu::noSearchRespNotify`: the searches of `rung`'s last round that
     /// nothing answered climb a rung, or enter the ring from the last one, or
-    /// after a beacon anomaly go to the recall rung.
+    /// after a beacon anomaly go to the recall rung. A boosted one is in the
+    /// ring still, and boosted still if the ring was answered since.
     fn climb_unanswered(&mut self, rung: usize, now: Instant) {
         let recall = std::mem::take(&mut self.rungs[rung].recall);
         let unanswered = std::mem::take(&mut self.rungs[rung].resp);
@@ -1161,6 +1390,17 @@ impl SearchEngineState {
             return self.recall_ahead(unanswered, now);
         }
         for cid in unanswered.into_values() {
+            if let Some(p) = self.pending.get(&cid)
+                && let Some(b) = p.slot.bucket()
+            {
+                if p.last_attempt < self.ring_answered {
+                    self.line_up_boosted(cid, b, now);
+                } else {
+                    let b = self.ring.end_boost(cid, b);
+                    self.in_slot(cid, Slot::Bucket(b));
+                }
+                continue;
+            }
             let slot = if recall {
                 self.line_up(rung, cid, now)
             } else {
@@ -1245,6 +1485,7 @@ impl SearchEngineState {
             let Some(p) = pending.get_mut(&cid) else {
                 continue;
             };
+            let bucket = p.slot.bucket();
             let mut packed = frame.push(&p.search_payload);
             if !packed {
                 if flush(&mut frame, dgram_seq, &mut frames) {
@@ -1261,6 +1502,7 @@ impl SearchEngineState {
                     p.slot = Slot::EarlyReq {
                         rung,
                         key: *head_key,
+                        bucket,
                     };
                     break;
                 }
@@ -1272,6 +1514,7 @@ impl SearchEngineState {
                 rung,
                 key,
                 replied: false,
+                bucket,
             };
             p.last_attempt = Some(now);
             r.search_attempts = r.search_attempts.saturating_add(1);
@@ -1292,18 +1535,43 @@ impl SearchEngineState {
 
     /// C `uninstallChanDueToSuccessfulSearchResponse` (`udpiiu.cpp:1211-1226`,
     /// `searchTimer.cpp:323-361`): a reply resolving its search. One to a ring
-    /// search echoing the ring's last datagrams, or echoing none, times the
-    /// round trip; one to a search on a rung counts as [`Self::count_reply`]
-    /// says. A governed search, in no timer, times nothing.
+    /// search echoing the ring's last datagrams, or echoing none if they were
+    /// the last to ask for it, times the round trip, boosted since or not; one
+    /// to a search on a rung counts as
+    /// [`Self::count_reply`] says. A governed search, in no timer, times
+    /// nothing. One to a search in the ring, or a step before it, boosts the
+    /// ring.
     fn take_found(&mut self, cid: u32, of: Answers, now: Instant) -> Option<PendingSearch> {
-        if let Slot::Bucket(_) = self.pending.get(&cid)?.slot {
-            if let Some(measured) = self.ring_last.round_trip(of, now) {
+        let p = self.pending.get(&cid)?;
+        let slot = p.slot;
+        if matches!(
+            slot,
+            Slot::Bucket(_)
+                | Slot::EarlyReq {
+                    bucket: Some(_),
+                    ..
+                }
+        ) {
+            if self.ring_last.sent(p.last_attempt, of)
+                && let Some(measured) = self.ring_last.round_trip(of, now)
+            {
                 self.rtte.update(measured);
             }
         } else {
             self.count_reply(cid, of, now);
         }
-        self.take_pending(cid)
+        let found = self.take_pending(cid);
+        let boosts = match slot {
+            Slot::EarlyReq { rung, .. } | Slot::EarlyResp { rung, .. } => {
+                self.rungs_before_the_ring().contains(&rung)
+            }
+            Slot::Bucket(_) => true,
+            Slot::Governed => false,
+        };
+        if boosts {
+            self.boost_ring(now);
+        }
+        found
     }
 
     /// A reply to `cid`'s search on a rung, found or dropped. One echoing a
@@ -1323,6 +1591,7 @@ impl SearchEngineState {
             rung,
             key,
             replied: false,
+            bucket,
         } = p.slot
         else {
             return;
@@ -1341,6 +1610,7 @@ impl SearchEngineState {
             rung,
             key,
             replied: true,
+            bucket,
         };
         self.rtte.update(measured);
         r.search_responses += 1;
@@ -3228,9 +3498,10 @@ async fn process_bucket(
     // Expire old penalties.
     state.penalty.retain(|_, entry| entry.until > now);
 
+    let current = state.current_bucket;
+    state.end_boosts(current);
     let early = state.expire_into_the_ring_at_tick(now);
     send_early(early, transport, nameserver_txs).await;
-    let current = state.current_bucket;
     let bucket_ids = state.ring.take(current);
 
     let mut to_send: Vec<u32> = Vec::new();
@@ -3728,7 +3999,6 @@ mod tests {
     }
 
     const LAST_RUNG: usize = EARLY_PERIODS.len() - 1;
-    #[cfg(ca_beacon_monitor)]
     const RECALL_RUNG: usize = LAST_RUNG + 1;
 
     /// The early rungs and the ring on one clock, nothing answering.
@@ -4829,6 +5099,387 @@ mod tests {
         assert!(state.ring.buckets().iter().all(BTreeSet::is_empty));
     }
 
+    fn boosted_line(state: &SearchEngineState) -> Vec<u32> {
+        state.rungs[RECALL_RUNG].req.cids().collect()
+    }
+
+    /// `cid`'s bucket in the ring and its escalation.
+    fn turn(state: &SearchEngineState, cid: u32) -> (Option<usize>, u32) {
+        let p = &state.pending[&cid];
+        (p.slot.bucket(), p.attempt)
+    }
+
+    /// C `searchTimer::expire` boosts what its later timers hold when one of
+    /// them had an answer: the ring's searches are sent once more, in the
+    /// ring's order, for an answer to one of the ring or of the two steps
+    /// before it, and for none earlier.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_from_the_ring_or_a_step_before_it_boosts_the_ring() {
+        for (rung, boosts) in [
+            (Some(LAST_RUNG - 1), false),
+            (Some(LAST_RUNG), true),
+            (Some(RECALL_RUNG), true),
+            (None, true),
+        ] {
+            let t0 = Instant::now();
+            let mut state = engine(t0);
+            state.current_bucket = 3;
+            for (cid, bucket, attempt) in [(5, 2, 2), (4, 6, 0), (2, 5, 4), (6, 3, 1)] {
+                ring_search(&mut state, cid, bucket, attempt);
+            }
+            match rung {
+                Some(rung) => {
+                    state.pending.insert(1, pending_search(1));
+                    let slot = state.line_up(rung, 1, t0);
+                    state.relisted(1, slot);
+                    let due = state.next_due().unwrap();
+                    assert_eq!(state.expire_due(due).len(), 1);
+                }
+                None => ring_search(&mut state, 1, 9, 7),
+            }
+            let now = deadline_after(t0, Duration::from_secs(20));
+            state.take_found(1, Answers::Unnumbered, now);
+
+            let line = if boosts { vec![6, 2, 4, 5] } else { vec![] };
+            assert_eq!(boosted_line(&state), line, "answered on {rung:?}");
+            for (cid, bucket, attempt) in [(5, 2, 2), (4, 6, 0), (2, 5, 4), (6, 3, 1)] {
+                assert_eq!(turn(&state, cid), (Some(bucket), attempt), "{cid}");
+            }
+            state.take_found(6, Answers::Unnumbered, now);
+            assert_eq!(boosted_line(&state), [2, 4, 5], "each is there once");
+        }
+    }
+
+    /// A search the ring sent within a round trip is not boosted, its reply
+    /// may be on the way, and the answers coming within one of a boost start
+    /// no other.
+    #[test]
+    fn a_ring_search_under_way_is_not_boosted() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        let period = rung_period(0, &state.rtte, state.tick);
+        // Of no round of the ring's, so the period stays.
+        let untimed = Answers::Datagram(9);
+        for (cid, bucket) in [(1, 9), (2, 10), (3, 11), (4, 12)] {
+            ring_search(&mut state, cid, bucket, 7);
+        }
+        for cid in 1..=3 {
+            state.pending.get_mut(&cid).unwrap().last_attempt = Some(t0);
+        }
+        let within = deadline_after(t0, period - Duration::from_millis(1));
+        state.take_found(1, untimed, within);
+        assert_eq!(boosted_line(&state), [4]);
+        assert_eq!(state.pending[&2].slot, Slot::Bucket(10));
+
+        state.take_found(2, untimed, deadline_after(t0, period));
+        assert_eq!(boosted_line(&state), [4]);
+        ring_search(&mut state, 5, 13, 7);
+        let later = deadline_after(within, period);
+        state.take_found(5, untimed, later);
+        assert_eq!(boosted_line(&state), [4, 3]);
+    }
+
+    /// The reply to a ring datagram times it though the search was boosted
+    /// meanwhile, as long as it is not sent anew.
+    #[test]
+    fn a_reply_to_the_ring_times_a_boosted_search_not_sent_anew() {
+        for boosted in [false, true] {
+            let t0 = Instant::now();
+            let mut state = engine(t0);
+            ring_search(&mut state, 1, 9, 7);
+            state.ring_last = SendRound {
+                seq_begin: 5,
+                seq_end: 5,
+                at: t0,
+            };
+            if boosted {
+                state.boost_ring(t0);
+                assert!(matches!(state.pending[&1].slot, Slot::EarlyReq { .. }));
+            }
+            let mut timed = engine(t0).rtte;
+            timed.update(0.2);
+            assert_ne!(state.rtte.mean, timed.mean);
+            let now = deadline_after(t0, Duration::from_millis(200));
+            state.take_found(1, Answers::Datagram(5), now);
+            assert_eq!(state.rtte.mean, timed.mean, "boosted: {boosted}");
+        }
+    }
+
+    /// A reply naming no datagram times the ring's last round only if that sent
+    /// the search last, or the circuit held both: the recall rung may have sent
+    /// a boosted one since.
+    #[test]
+    fn a_reply_naming_no_datagram_times_the_round_that_sent_the_search_last() {
+        let t0 = Instant::now();
+        let at = |ms| deadline_after(t0, Duration::from_millis(ms));
+        let circuit = |ms| Answers::Circuit { up: at(ms) };
+        for (sent, of, timed_from) in [
+            (Some(at(1000)), Answers::Unnumbered, Some(1000)),
+            (Some(at(1100)), Answers::Unnumbered, None),
+            (Some(at(0)), Answers::Unnumbered, None),
+            (Some(at(1000)), circuit(500), Some(1000)),
+            (Some(at(1100)), circuit(1000), None),
+            (Some(at(1100)), circuit(1100), Some(1100)),
+            (Some(at(0)), circuit(1100), Some(1100)),
+        ] {
+            let mut state = engine(t0);
+            ring_search(&mut state, 1, 9, 7);
+            state.pending.get_mut(&1).unwrap().last_attempt = sent;
+            state.ring_last = SendRound::new(at(1000));
+            let mut timed = engine(t0).rtte;
+            if let Some(from) = timed_from {
+                timed.update((at(1200) - at(from)).as_secs_f64());
+            }
+            state.take_found(1, of, at(1200));
+            assert_eq!(state.rtte.mean, timed.mean, "{sent:?} {timed_from:?}");
+        }
+    }
+
+    /// The boost due after an answer's: it takes the searches the first left,
+    /// or that went out before the next answer, none that went out since.
+    #[test]
+    fn a_search_left_by_a_boost_is_boosted_a_round_trip_later_if_not_sent_since() {
+        for (last_answer, sent, boosted) in [
+            (0, -1, true),
+            (0, 0, false),
+            (0, 1, false),
+            (5, 4, true),
+            (5, 5, false),
+        ] {
+            let start = Instant::now();
+            let mut state = engine(start);
+            let period = rung_period(0, &state.rtte, state.tick);
+            let t0 = deadline_after(start, period);
+            let at = |ms: i64| match u64::try_from(ms) {
+                Ok(ms) => deadline_after(t0, Duration::from_millis(ms)),
+                Err(_) => t0 - Duration::from_millis(ms.unsigned_abs()),
+            };
+            ring_search(&mut state, 1, 9, 7);
+            ring_search(&mut state, 2, 10, 7);
+            state.pending.get_mut(&2).unwrap().last_attempt = Some(at(sent.min(0)));
+            state.boost_ring(t0);
+            assert_eq!(boosted_line(&state), [1]);
+            state.pending.get_mut(&2).unwrap().last_attempt = Some(at(sent));
+            if last_answer > 0 {
+                state.boost_ring(at(last_answer));
+                assert_eq!(state.boost_due, Some(deadline_after(t0, period)));
+            }
+            state.remove_channel(1);
+            assert_eq!(state.next_due(), state.boost_due);
+            for _ in 0..2 {
+                if let Some(due) = state.boost_due {
+                    state.expire_due(due);
+                }
+            }
+            assert_eq!(state.boost_due, None, "no boost owes another for ever");
+            assert_eq!(
+                !matches!(state.pending[&2].slot, Slot::Bucket(_)),
+                boosted,
+                "answer at {last_answer} ms, sent at {sent} ms"
+            );
+        }
+    }
+
+    /// A boosted search the recall rung sent in vain goes on in the ring as if
+    /// not boosted, but one sent before the ring's last answer is sent again.
+    #[test]
+    fn a_boosted_search_sent_before_the_last_answer_is_sent_again() {
+        for answered_since in [false, true] {
+            let t0 = Instant::now();
+            let mut state = engine(t0);
+            ring_search(&mut state, 1, 9, 7);
+            state.boost_ring(t0);
+            let recall = state.recall_rung();
+            assert_eq!(state.expire(recall, t0).len(), 1);
+            let later = deadline_after(t0, Duration::from_millis(1));
+            if answered_since {
+                state.boost_ring(later);
+            }
+            let sent = state.expire(recall, deadline_after(t0, state.tick)).len();
+            assert_eq!(sent, usize::from(answered_since));
+            let sent = state
+                .expire(recall, deadline_after(t0, 2 * state.tick))
+                .len();
+            assert_eq!(sent, 0, "one answer sends it once");
+            assert_eq!(state.pending[&1].slot, Slot::Bucket(9));
+        }
+    }
+
+    /// A tick sends no more than the cap: of a bucket boosted and filled anew
+    /// the boosted ones past it stay on the rung, due in the next bucket.
+    #[epics_macros_rs::epics_test]
+    async fn a_tick_sends_the_cap_of_a_bucket_boosted_and_filled_anew() {
+        let floor = RING_BUCKET_FLOOR as u32;
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..floor {
+            ring_search(&mut state, cid, 0, 3);
+        }
+        state.boost_ring(t0);
+        for cid in floor..2 * floor - 10 {
+            ring_search(&mut state, cid, 0, 3);
+        }
+        let mut ring = TestRing::new();
+        let sent = ring.tick(&mut state, t0).await;
+        let expect: Vec<u32> = (0..10).chain(floor..2 * floor - 10).collect();
+        assert_eq!(BTreeSet::from_iter(sent), BTreeSet::from_iter(expect));
+        assert_eq!(boosted_line(&state), (10..floor).collect::<Vec<_>>());
+        assert!((10..floor).all(|cid| turn(&state, cid) == (Some(1), 3)));
+        let sent = ring.tick(&mut state, t0).await;
+        assert_eq!(BTreeSet::from_iter(sent), (10..floor).collect());
+        assert!(state.rungs[RECALL_RUNG].is_idle());
+    }
+
+    /// A boosted search nothing answers is back in its bucket with its
+    /// escalation, as if there had been no boost.
+    #[epics_macros_rs::epics_test]
+    async fn a_boosted_search_nothing_answers_keeps_its_turn_in_the_ring() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        ring_search(&mut state, 1, 9, 7);
+        ring_search(&mut state, 2, 20, 12);
+        state.take_found(1, Answers::Unnumbered, t0);
+        assert_eq!(boosted_line(&state), [2]);
+
+        let sent_at = step_until(&mut state, 2, |_, sent| sent);
+        assert_eq!(turn(&state, 2), (Some(20), 12));
+        let back_at = step_until(&mut state, 2, |state, _| {
+            state.pending[&2].slot == Slot::Bucket(20)
+        });
+        assert_eq!(back_at - sent_at, Duration::from_millis(32 * 32));
+        assert_eq!(turn(&state, 2), (Some(20), 12));
+        assert_eq!(state.next_due(), None);
+
+        state.current_bucket = 20;
+        let mut ring = TestRing::new();
+        assert_eq!(ring.tick(&mut state, back_at).await, [2]);
+        assert_eq!(turn(&state, 2), (Some((20 + 13) % N_SEARCH_BUCKETS), 13));
+    }
+
+    /// The tick of a boosted search's bucket sends it, in the recall rung's
+    /// line or sent there: it is then on the rung no more.
+    #[epics_macros_rs::epics_test]
+    async fn the_tick_of_a_boosted_searchs_bucket_ends_its_boost() {
+        for sent_on_the_rung in [false, true] {
+            let t0 = Instant::now();
+            let mut state = engine(t0);
+            ring_search(&mut state, 1, 9, 7);
+            ring_search(&mut state, 2, 0, 3);
+            state.take_found(1, Answers::Unnumbered, t0);
+            if sent_on_the_rung {
+                step_until(&mut state, 2, |_, sent| sent);
+            }
+            assert!(matches!(
+                state.pending[&2].slot,
+                Slot::EarlyReq { .. } | Slot::EarlyResp { .. }
+            ));
+
+            let mut ring = TestRing::new();
+            assert_eq!(ring.tick(&mut state, t0).await, [2]);
+            assert_eq!(state.pending[&2].slot, Slot::Bucket(4));
+            assert_eq!(turn(&state, 2), (Some(4), 4));
+            assert!(state.rungs[RECALL_RUNG].is_idle());
+        }
+    }
+
+    /// A beacon anomaly starts a boosted search over, as it does one in the
+    /// ring: it is out of the ring, in its place in the line.
+    #[cfg(ca_beacon_monitor)]
+    #[test]
+    fn a_beacon_anomaly_starts_a_boosted_search_over() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for (cid, bucket) in [(1, 9), (2, 0), (3, 1)] {
+            ring_search(&mut state, cid, bucket, 5);
+        }
+        state.take_found(1, Answers::Unnumbered, t0);
+        handle_request(&mut state, SearchRequest::BeaconAnomaly, t0);
+        assert_eq!(boosted_line(&state), [2, 3]);
+        assert_eq!([2, 3].map(|cid| turn(&state, cid)), [(None, 0); 2]);
+        assert!(state.ring.buckets().iter().all(BTreeSet::is_empty));
+    }
+
+    /// Found, dropped or asked for anew during its boost, a search leaves the
+    /// recall rung and its bucket both.
+    #[test]
+    fn a_search_that_ends_during_its_boost_is_in_no_list() {
+        for sent_on_the_rung in [false, true] {
+            for end in [
+                |state: &mut SearchEngineState, now| {
+                    state.take_found(2, Answers::Unnumbered, now);
+                },
+                |state: &mut SearchEngineState, now| {
+                    handle_request(state, SearchRequest::Cancel { cid: 2 }, now);
+                },
+                |state: &mut SearchEngineState, now| {
+                    schedule(state, 2, SearchReason::Reconnect, now);
+                },
+            ] {
+                let t0 = Instant::now();
+                let mut state = engine(t0);
+                ring_search(&mut state, 1, 9, 7);
+                ring_search(&mut state, 2, 20, 12);
+                state.take_found(1, Answers::Unnumbered, t0);
+                let mut now = t0;
+                if sent_on_the_rung {
+                    now = step_until(&mut state, 2, |_, sent| sent);
+                }
+                end(&mut state, now);
+                assert!(state.rungs[RECALL_RUNG].is_idle());
+                assert!(state.ring.buckets().iter().all(BTreeSet::is_empty));
+                if let Some(p) = state.pending.get(&2) {
+                    assert!(matches!(p.slot, Slot::EarlyReq { rung: 0, .. }));
+                    assert_eq!(turn(&state, 2), (None, 0));
+                }
+            }
+        }
+    }
+
+    /// Two servers' names have been away for long. One is back with nine in
+    /// ten of its names: on the ring's first answer it is asked for them all,
+    /// at worst a period for each datagram, where the ring takes five minutes.
+    /// The names it does not hold, and the other server's, keep the turns they
+    /// would have had.
+    #[epics_macros_rs::epics_test]
+    async fn a_server_back_is_asked_for_all_its_names_soon_after_the_first_answer() {
+        const NAMES: u32 = 300;
+        let back = |cid: u32| cid < NAMES && !cid.is_multiple_of(10);
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..2 * NAMES {
+            let bucket = cid as usize % N_SEARCH_BUCKETS;
+            ring_search(&mut state, cid, bucket, N_SEARCH_BUCKETS as u32 - 1);
+        }
+        let mut run = Run::new(&state, t0);
+        let mut answered = Vec::new();
+        while run.clock < deadline_after(t0, 4 * state.tick) {
+            let frames = run.step_frames(&mut state).await;
+            for (seq, cids) in frames {
+                let rtt = Duration::from_millis(1);
+                for cid in cids.into_iter().filter(|&cid| back(cid)) {
+                    answered.push(run.clock);
+                    let now = deadline_after(run.clock, rtt);
+                    state.take_found(cid, Answers::Datagram(seq), now);
+                }
+            }
+        }
+        assert_eq!(answered.len(), (0..NAMES).filter(|&cid| back(cid)).count());
+        let took = *answered.last().unwrap() - answered[0];
+        let datagrams = (2 * NAMES).div_ceil(42);
+        let period = rung_period(RECALL_RUNG, &state.rtte, state.tick);
+        assert!(
+            took <= datagrams * period,
+            "{took:?} after the first answer"
+        );
+        for cid in (0..2 * NAMES).filter(|&cid| !back(cid)) {
+            let bucket = cid as usize % N_SEARCH_BUCKETS;
+            let ticks = (run.next_tick - t0).as_millis() / state.tick.as_millis() - 1;
+            let sent = (bucket as u128) < ticks;
+            let attempt = N_SEARCH_BUCKETS as u32 - 1 + u32::from(sent);
+            assert_eq!(turn(&state, cid), (Some(bucket), attempt), "{cid}");
+        }
+    }
+
     /// When a booting IOC sends the beacons that raise an anomaly, in
     /// milliseconds after its first: they come 20 ms apart at first and twice
     /// as far each time, against an average of 15 s before the boot.
@@ -5576,6 +6227,24 @@ mod tests {
         let mut ring = ring_holding(&[(6, RING_BUCKET_FLOOR as u32 - 1)]);
         assert_eq!(ring.insert(1_000, 6), 6);
         assert_eq!(ring.insert(1_001, 6), 7);
+    }
+
+    /// Boosted searches take no place at the cap, so one that enters the ring
+    /// meanwhile is not pushed back; one whose boost ends when its bucket is
+    /// full spills like any other.
+    #[test]
+    fn a_boosted_search_takes_no_place_in_its_bucket() {
+        let floor = RING_BUCKET_FLOOR as u32;
+        let mut ring = ring_holding(&[(6, floor)]);
+        assert_eq!(ring.boost(6, |_| false).len(), RING_BUCKET_FLOOR);
+        assert!(ring.boost(6, |_| false).is_empty());
+        for cid in 1_000..1_000 + floor {
+            assert_eq!(ring.insert(cid, 6), 6);
+        }
+        let boosted = *ring.buckets()[6].first().unwrap();
+        assert_eq!(ring.end_boost(boosted, 6), 7);
+        assert_eq!(ring.buckets()[6].len(), 2 * RING_BUCKET_FLOOR - 1);
+        assert_eq!(ring.buckets()[7], BTreeSet::from([boosted]));
     }
 
     /// Five thousand re-sends due in one bucket, a reconnect storm's first

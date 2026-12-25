@@ -236,9 +236,9 @@ The search engine combines several layered policies:
    searches to the tail of the recall rung in the order the ring would
    send them, each `attempt` reset, as libca's `beaconAnomalyNotify`
    moves the channels of its timers above `beaconAnomalyTimerIndex`.
-   The recall rung has the last early rung's period and is of its own,
-   so that a search on an early rung does not queue behind the ring's
-   dead names. Searches on the early rungs and governed ones stay where
+   The recall rung has a period of 32 round trips, 1 s at the floor, and
+   is of its own, so that a search on an early rung does not queue behind
+   the ring's dead names. Searches on the early rungs and governed ones stay where
    they are. The rounds of the last early rung and of the recall rung go
    on, for a booting server raises several anomalies within its first
    seconds; what they leave unanswered goes to the recall rung, not to the
@@ -254,17 +254,30 @@ The search engine combines several layered policies:
    its first answer uses it up. Those a CP/CPP link's set awaits go to
    the head of the rung's line, ahead of names nobody may have. The others
    on the first rung and governed ones keep their places.
-6. **Disconnect governor** — a `Refused` or `Undialable` search waits in
+6. **Boost** — an answer to a search in the ring, or on the last early
+   rung or the recall rung before it, puts the ring's searches in the
+   recall rung's line once (`SearchEngineState::boost_ring`), as libca's
+   later timers boost what they hold when one of their searches was
+   answered. A boosted search stays in its bucket with its `attempt`: the
+   bucket's tick sends it if it comes first, and one that the recall rung
+   sends in vain goes on in the ring as if not boosted, or stays in the
+   line if the ring was answered since. It takes no place at the bucket's
+   cap meanwhile; what the bucket's tick has no room for under the cap
+   stays boosted, due in the next bucket. A search sent within a round
+   trip is not boosted, and neither is the ring a second time within one:
+   it is boosted again a round trip later, for those searches so left that
+   were sent before the last answer.
+7. **Disconnect governor** — a `Refused` or `Undialable` search waits in
    `Slot::Governed`, in no rung or bucket, until the free-running
    `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
    rung (`release_governed`), as C's `disconnectGovernorTimer` does. A
    governed search stays governed whatever re-schedules it.
-7. **Penalty box and breaker** — after a dial the server failed,
+8. **Penalty box and breaker** — after a dial the server failed,
    the server address is in penalty for `PENALTY_DURATION` (30 s);
    repeated failures trip its `CircuitBreakerRegistry` entry open with
    a doubling cooldown. `handle_search_response` ignores replies from a
    penalised or blocking server so the channel can find another one.
-8. **Datagram sequence number** — outgoing VERSION header carries
+9. **Datagram sequence number** — outgoing VERSION header carries
    `data_type = 1` (sequenceNoIsValid) plus `cid = seq_no`, which the
    server echoes. The echo times the round trip for the estimate above
    and tells a reply to the rung's last round (`count_reply`) from one to

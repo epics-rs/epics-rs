@@ -1753,3 +1753,62 @@ async fn a_dead_port_is_tried_until_it_is_back() {
     quiet().await;
     assert_eq!(orders(&rig, from), want);
 }
+
+/// What the record could not write is written later: the order of a client is
+/// neither dropped nor taken as done. A kill goes before such a move: half of
+/// the command may have got through.
+#[epics_base_rs::epics_test]
+async fn a_command_that_was_not_written_is_sent_later() {
+    const M: &str = "!H-1 M 1400 1600";
+    const BACK: &str = "!H-1 M 1200 1600";
+    let both: &[&str] = &["!H-1 K", M, "!V-1 K", "!V-1 M 800 400"];
+    // refused, sent from the start on, hBusy posted from the refusal on, l, r
+    let Some(&(refused, want, busy, l, r)) = rig::case_of(&[
+        ("!H-1 M", both, &[1.0, 0.0] as &[f64], 1.5, 2.0),
+        ("!H-1 K", &[M, "!H-1 K", BACK], &[0.0], 1.0, 2.0),
+        ("!ALL K", &[M, "!ALL K"], &[0.0], 1.5, 2.0),
+        ("!ALL 0 I", &["!ALL 0 I"], &[], 0.0, 0.0),
+    ]) else {
+        return;
+    };
+    let mut rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    if refused.ends_with(" K") {
+        rig.hsc.set("H-1", |m| m.busy_polls = 1_000_000);
+        put_hsc(&rig, "l", "1.5").await;
+        settled(&rig, &[("hBusy", 1.0)]).await;
+        assert!(eventually(|| orders(&rig, from).len() == 1).await);
+        rig.hsc.set("H-1", |m| m.busy_polls = 0);
+    }
+    let mut posts = DbSubscription::subscribe(&rig.db, "T:hsc1:hBusy")
+        .await
+        .unwrap();
+    rig.expect_missed_reply();
+    rig.hsc.refuse(refused);
+    match refused {
+        "!H-1 M" => {
+            put_hsc(&rig, "l", "1.5").await;
+            put_hsc(&rig, "t", "1").await;
+        }
+        "!H-1 K" => put_hsc(&rig, "l", "1").await,
+        "!ALL K" => put_hsc(&rig, "stop", "1").await,
+        _ => put_hsc(&rig, "calib", "1").await,
+    }
+    // A stop is sent again at once.
+    if refused != "!ALL K" {
+        in_comm_error(&rig).await;
+    }
+    let sent = || {
+        let mut seen = rig.hsc.seen().split_off(from);
+        seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
+        seen
+    };
+    let all = eventually(|| sent().len() >= want.len()).await;
+    assert!(all, "{:?}", sent());
+    settled(&rig, &[("error", 0.0), ("hBusy", 0.0), ("vBusy", 0.0)]).await;
+    h_axis(&rig, l, r).await;
+    settled(&rig, &[("stop", 0.0), ("calib", 0.0)]).await;
+    quiet().await;
+    assert_eq!(sent(), want);
+    assert_eq!(all_of(&mut posts), busy, "hBusy");
+}

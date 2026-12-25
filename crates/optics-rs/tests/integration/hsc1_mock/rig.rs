@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use asyn_rs::asyn_record::AsynRecord;
 use asyn_rs::drivers::ip_port::DrvAsynIPPort;
-use asyn_rs::error::AsynResult;
+use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::interpose::{OctetInterpose, OctetNext, OctetReadResult};
 use asyn_rs::manager::{PortManager, claim_port_driver};
 use asyn_rs::port::PortDriver;
@@ -197,6 +197,12 @@ impl OctetInterpose for Slowed {
         data: &[u8],
         next: &mut dyn OctetNext,
     ) -> AsynResult<usize> {
+        if self.0.refuses(data) {
+            return Err(AsynError::Status {
+                status: AsynStatus::Error,
+                message: "refused by the test".into(),
+            });
+        }
         self.0.write_behind(data, || next.write(user, data))
     }
 

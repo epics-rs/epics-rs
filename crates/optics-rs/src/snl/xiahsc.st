@@ -107,6 +107,7 @@ ASSIGN        (short,  s_prty,  "{S}.PRTY")
 ASSIGN        (short,  s_sbit,  "{S}.SBIT")
 ASSIGN        (short,  s_scan,  "{S}.SCAN")
 ASSIGN        (int,    s_sevr,  "{S}.SEVR")
+ASSIGN        (int,    s_nawt,  "{S}.NAWT")
 ASSIGN        (short,  s_tmod,  "{S}.TMOD")
 /* ASSIGN_MONITOR(long,   s_tmot,  "{S}.TMOT") */
 ASSIGN_MONITOR(double,   s_tmot,  "{S}.TMOT") /* was long milliseconds */
@@ -232,7 +233,7 @@ int    hOrigin;      int    vOrigin;
 int    hOuterLimit;  int    vOuterLimit;
 string hsc_command;
 string hsc_response;
-int    failed;		/* severity of the asyn record after our last command */
+int    failed;		/* severity of our last command: 0 if it was written */
 int    got;		/* its last processing gave a text */
 int    texts;
 double before;
@@ -303,6 +304,7 @@ int    v_valid;
 
 
 
+#define MAJOR_ALARM       2
 #define BUSY_TICKS    1000	/* 2 seconds */
 #define STRANGE_TEXTS   10	/* in a row, then there is no answer */
 
@@ -327,6 +329,7 @@ int    v_valid;
   got = !s_sevr && putTime (pvTimeStamp (s_ainp)) != before;		\
 }
 
+/* A command that the port could not write is no alarm of the asyn record. */
 #define WRITE_HSC(MODE, HSC_ID, HSC_COMMAND)  {				\
   if (!failed) {							\
    sprintf (hsc_command, "!%s %s", HSC_ID, HSC_COMMAND);		\
@@ -337,6 +340,8 @@ int    v_valid;
    strcpy (s_aout, hsc_command);					\
    PROCESS (s_aout, MODE);						\
    failed = s_sevr;							\
+   pvGet (s_nawt);							\
+   if (!failed && s_nawt < strlen (hsc_command)) failed = MAJOR_ALARM;	\
   }									\
 }
 

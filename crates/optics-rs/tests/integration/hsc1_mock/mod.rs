@@ -83,6 +83,8 @@ struct State {
     late: Option<String>,
     /// The next command with this start finds the record behind.
     behind: Option<(String, Behind, Duration)>,
+    /// The next command with this start is not written.
+    refused: Option<String>,
     seen: Vec<String>,
     silent: bool,
     off: bool,
@@ -199,6 +201,18 @@ impl Hsc1 {
     /// A command has met what [`Self::record_behind`] set.
     pub fn met_the_record_behind(&self) -> bool {
         self.state.lock().unwrap().behind.is_none()
+    }
+
+    /// Fail the asyn record's next write that starts with `cmd`.
+    pub fn refuse(&self, cmd: &str) {
+        self.state.lock().unwrap().refused = Some(cmd.to_string());
+    }
+
+    pub fn refuses(&self, cmd: &[u8]) -> bool {
+        let refused = &mut self.state.lock().unwrap().refused;
+        refused
+            .take_if(|of| cmd.starts_with(of.as_bytes()))
+            .is_some()
     }
 
     /// `write` of `cmd` to the port, as [`Self::record_behind`] has it.

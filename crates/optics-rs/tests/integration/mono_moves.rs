@@ -480,16 +480,16 @@ impl Rig {
                 self.shown()
             );
             for count in [1.0, -1.0] {
-                self.first_encoder_goes(count);
+                self.encoder_goes(self.prog.motors[0], count);
                 // not-a-wait: how long the encoder keeps a count.
                 task::sleep(Duration::from_millis(20)).await;
             }
         }
     }
 
-    fn first_encoder_goes(&self, counts: f64) {
-        let first = self.prog.motors[0].trim_start_matches("M:");
-        let (mut sim, user) = (self.sims[first].0.lock().unwrap(), AsynUser::new(0));
+    fn encoder_goes(&self, motor: &str, counts: f64) {
+        let name = motor.trim_start_matches("M:");
+        let (mut sim, user) = (self.sims[name].0.lock().unwrap(), AsynUser::new(0));
         let mut at = MotorStatus::default();
         sim.poll(&user, &mut at).unwrap();
         sim.set_position(&user, at.position() + counts).unwrap();
@@ -1626,6 +1626,77 @@ impl Scene {
         (r, hold)
     }
 
+    /// The encoder of the first motor creeps on while the program shows the end
+    /// of its own move; `echo` shows the last motor's, which goes behind it.
+    async fn a_readback_in_the_showing(self, echo: &str) {
+        let (r, hold) = self.start_held_by(self.prog.e_rdbk).await;
+        let last = *self.prog.motors.last().unwrap();
+        r.ready(0.0).await;
+        self.request(&r, 14.0).await;
+        r.idle().await;
+        let in_the_move = self.hold(&r, &hold, "updateRdbk");
+        r.put(self.prog.put, 1.0).await;
+        r.until("the move shown", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.until("the motors at rest", |r| {
+            r.of_motors("DMOV").iter().all(|done| *done == 1.0)
+        })
+        .await;
+        let at_its_end = self.hold(&r, &hold, "updateRdbk");
+        drop(in_the_move);
+        r.until("the end shown", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.encoder_goes(self.prog.motors[0], 100.0);
+        r.until("the encoder read", |r| self.at(r) > 14.005).await;
+        r.encoder_goes(last, 100.0);
+        r.until("the last encoder told", |r| {
+            let rbv = r.f(&format!("{last}.RBV"));
+            r.f(echo) == rbv && rbv != r.f(&format!("{last}.VAL"))
+        })
+        .await;
+        drop(at_its_end);
+        let e = self.energy(&r, self.at(&r));
+        r.until("the last readback shown", |r| {
+            (r.f(self.prog.e_rdbk) - e).abs() < 1e-5
+        })
+        .await;
+    }
+
+    /// `m`, on its way, is sent further while the program writes `echo`, which
+    /// shows its target; `shown` is where the program says it is, in degrees.
+    async fn a_target_in_the_showing(self, echo: &str, m: &str, shown: &str) {
+        let (r, hold) = self.start_held_by(echo).await;
+        r.ready(0.0).await;
+        r.put("M:HR1_Mode2MO", 2.0).await;
+        r.idle().await;
+        let [val, rbv] = ["VAL", "RBV"].map(|field| format!("{m}.{field}"));
+        let (from, start) = (r.f(&rbv), r.f(shown));
+        let to = from + 200_000.0;
+        let go = self.hold(&r, &hold, "");
+        r.put(&val, to - 1000.0).await;
+        r.until("the program held", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.put(&val, to).await;
+        let there = start + 50_000.0 * 1e-6_f64.to_degrees();
+        r.until("its new way shown", |r| r.f(shown) > there).await;
+        drop(go);
+        r.until("the last target", |r| r.f(echo) == to).await;
+        assert!(r.f(&rbv) < to - 50_000.0, "told late: {}", r.shown());
+    }
+
+    /// The next put in `state` stands until the sender is dropped.
+    fn hold(
+        &self,
+        r: &Rig,
+        hold: &Mutex<Option<Hold>>,
+        state: &'static str,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (go, until) = std::sync::mpsc::channel();
+        let tid = r.tid;
+        *hold.lock().unwrap() = Some(Hold { tid, state, until });
+        go
+    }
+
     /// The program stands in calcMovements until the sender is dropped.
     async fn held_before_the_drive(
         &self,
@@ -1643,9 +1714,7 @@ impl Scene {
         hold: &Mutex<Option<Hold>>,
         degrees: f64,
     ) -> std::sync::mpsc::Sender<()> {
-        let (go, until) = std::sync::mpsc::channel();
-        let tid = r.tid;
-        *hold.lock().unwrap() = Some(Hold { tid, state, until });
+        let go = self.hold(r, hold, state);
         self.request(r, degrees).await;
         r.until("the program held", |_| hold.lock().unwrap().is_none())
             .await;
@@ -1990,7 +2059,7 @@ impl Scene {
         r.put(self.prog.e, e).await;
         r.put(self.prog.put, 1.0).await;
         let was = self.at(&r);
-        r.first_encoder_goes(1.0);
+        r.encoder_goes(self.prog.motors[0], 1.0);
         r.until("the encoder read", |r| self.at(r) != was).await;
         drop(go);
         r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
@@ -4272,6 +4341,11 @@ cases! {
     hr_a_stop_behind_a_put: hr().free().a_stop_behind_a_put();
     hr_a_put_in_somebody_else_s_motion_then_a_stop: hr().free().a_put_in_somebody_else_s_motion_then_a_stop();
     hr_a_stop_put_to_0: hr().free().a_stop_put_to_0();
+    kohzu_a_readback_in_the_showing: kohzu().free().a_readback_in_the_showing("M:KohzuZRdbkAI");
+    kohzu_soft_a_readback_in_the_showing: kohzu_soft().free().a_readback_in_the_showing("M:m:ZRdbk");
+    ml_mono_a_readback_in_the_showing: ml_mono().free().a_readback_in_the_showing("M:ml_monoZRdbk");
+    hr_a_target_in_the_showing: hr().free().a_target_in_the_showing("M:HR1_phi1CmdAO", "M:p1", "M:HR1_phi1RdbkAO");
+    hr_a_target_of_phi2_in_the_showing: hr().free().a_target_in_the_showing("M:HR1_phi2CmdAO", "M:p2", "M:HR1_phi2RdbkAO");
 }
 
 #[cfg(tokio_backend)]

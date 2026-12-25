@@ -1278,6 +1278,9 @@ state updateRdbk {
 			%%printf("ml_monoCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n",
 			%%	ml_monoDone, ml_monoMoving);
 		}
+		/* C defect: cleared behind the puts, and with it a readback told during them. */
+		efClear(thetaMotRdbk_mon);
+		efClear(theta2MotRdbk_mon);
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = TwoD * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1287,9 +1290,7 @@ state updateRdbk {
 		ml_monoDone = 1;
 		LS_REST;
 		efSet(thetaMotRdbkPseudo_mon);
-		efClear(thetaMotRdbk_mon);
 		efSet(theta2MotRdbkPseudo_mon);
-		efClear(theta2MotRdbk_mon);
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:updateRdbk: done\n");
 	} state thetaMotStopped
 

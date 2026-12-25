@@ -1777,28 +1777,24 @@ ss updatePsuedo
 			pvPut(phi2MotRdbkEcho);
 		} state update
 
-		when (efTest(phi1MotCmdMon_mon)) {
+		when (efTestAndClear(phi1MotCmdMon_mon)) {
 			phi1MotCmdEcho = phi1MotCmdMon;
 			pvPut(phi1MotCmdEcho);
-			efClear(phi1MotCmdMon_mon);
 		} state update
 
-		when (efTest(phi2MotCmdMon_mon)) {
+		when (efTestAndClear(phi2MotCmdMon_mon)) {
 			phi2MotCmdEcho = phi2MotCmdMon;
 			pvPut(phi2MotCmdEcho);
-			efClear(phi2MotCmdMon_mon);
 		} state update
 
-		when (efTest(phi1Dmov_mon)) {
+		when (efTestAndClear(phi1Dmov_mon)) {
 			phi1DmovEcho = phi1Dmov;
 			pvPut(phi1DmovEcho);
-			efClear(phi1Dmov_mon);
 		} state update
 
-		when (efTest(phi2Dmov_mon)) {
+		when (efTestAndClear(phi2Dmov_mon)) {
 			phi2DmovEcho = phi2Dmov;
 			pvPut(phi2DmovEcho);
-			efClear(phi2Dmov_mon);
 		} state update
     }
 

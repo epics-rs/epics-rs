@@ -1232,6 +1232,8 @@ state updateRdbk {
 	/* when (thetaDmov && yDmov && zDmov) {  */  /* on linux, some motor readback monitors arrive after *Dmov */
 	when (atRest && MOTORS_DONE && delay(0.01)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
+		/* C defect: cleared behind the puts, and with it a readback told during them. */
+		efClear(thetaMotRdbk_mon);
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = D * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1241,7 +1243,6 @@ state updateRdbk {
 		kohzuDone = 1;
 		LS_REST;
 		efSet(thetaMotRdbkPseudo_mon);
-		efClear(thetaMotRdbk_mon);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk: done\n");
 	} state thetaMotStopped
 

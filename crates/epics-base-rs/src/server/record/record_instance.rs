@@ -3220,6 +3220,18 @@ impl FieldAddr {
         !self.char_view && self.desc.is_some_and(|d| d.long_string)
     }
 
+    /// The field's `value` as `dbGet` reads it: a long string, which the
+    /// record serves as its chars, is the one `DBF_STRING` element its
+    /// `cvt_dbaddr` makes of it.
+    #[inline(always)]
+    pub(crate) fn dbget_source(&self, value: EpicsValue) -> EpicsValue {
+        if self.is_long_string() {
+            crate::server::database::dbr_delivery::apply_native_long_string(value)
+        } else {
+            value
+        }
+    }
+
     /// Its `cvt_dbaddr` leaves `SPC_DBADDR` in place, so `dbGet` asks
     /// `get_array_info` for its element count.
     #[inline]
@@ -5812,8 +5824,9 @@ impl MonitorPlan {
     }
 }
 
-/// [`RecordInstance::declared_projection`] from the field's declared type and
-/// long-string flag.
+/// The type [`RecordInstance::project_to_declared_type`] converts `value` to,
+/// or `None` when it already serves as it is, from the field's declared type
+/// and long-string flag.
 fn declared_projection_of(
     declared: Option<DbFieldType>,
     value: &EpicsValue,
@@ -7261,21 +7274,30 @@ fn own_field_snapshot(
     backing: LinkBacking<'_>,
 ) -> Option<super::super::snapshot::Snapshot> {
     let view = OwnView { own, meta };
-    let record = own.record();
     let value = if string_view {
         crate::server::database::char_view::string_view_value(&own, field)?
     } else {
-        let value = own.resolve_field(field)?;
-        match declared_projection_of(declared_field_type_of(record, field), &value, || {
-            record.field_is_long_string(field)
-        }) {
-            Some(declared) => value.into_type(declared),
-            None => value,
-        }
+        own_client_value(own, field)?
     };
     let mut snap = common_snapshot(own.common(), value);
     view.finish_metadata(field, backing, &mut snap);
     Some(snap)
+}
+
+/// [`RecordInstance::client_field_value`] of the record `own`.
+pub(crate) fn own_client_value(
+    own: crate::server::record::OwnRecord<'_>,
+    field: &str,
+) -> Option<EpicsValue> {
+    let record = own.record();
+    let value = own.resolve_field(field)?;
+    let declared = declared_projection_of(declared_field_type_of(record, field), &value, || {
+        record.field_is_long_string(field)
+    });
+    Some(match declared {
+        Some(declared) => value.into_type(declared),
+        None => value,
+    })
 }
 
 /// [`FieldReader::source_render_of`] of the record `own`, out of line for the
@@ -7519,7 +7541,11 @@ pub(crate) fn declared_field_type_of<R: Record + ?Sized>(
     record: &R,
     field: &str,
 ) -> Option<DbFieldType> {
-    let desc = field_desc_of(record, field)?;
+    declared_type(field_desc_of(record, field)?)
+}
+
+/// [`declared_field_type_of`] the field declared `desc`.
+fn declared_type(desc: &FieldDesc) -> Option<DbFieldType> {
     (!desc.runtime_typed).then_some(desc.dbf_type)
 }
 
@@ -10379,18 +10405,23 @@ impl RecordInstance {
     /// `DBR_CHAR` address read the same buffer differently, so each channel
     /// projects for itself, and a `String` here would already have lost `LEN`.
     pub fn project_to_declared_type(&self, field: &str, value: EpicsValue) -> EpicsValue {
-        match self.declared_projection(field, &value) {
+        self.project_to_type_of(self.field_desc(field), field, value)
+    }
+
+    /// [`Self::project_to_declared_type`] with the field's declaration in hand.
+    pub(crate) fn project_to_type_of(
+        &self,
+        desc: Option<&FieldDesc>,
+        field: &str,
+        value: EpicsValue,
+    ) -> EpicsValue {
+        let declared = declared_projection_of(desc.and_then(declared_type), &value, || {
+            self.record.field_is_long_string(field)
+        });
+        match declared {
             Some(declared) => value.into_type(declared),
             None => value,
         }
-    }
-
-    /// The type [`Self::project_to_declared_type`] converts `value` to, or
-    /// `None` when it already serves as it is.
-    fn declared_projection(&self, field: &str, value: &EpicsValue) -> Option<DbFieldType> {
-        declared_projection_of(self.declared_field_type(field), value, || {
-            self.record.field_is_long_string(field)
-        })
     }
 
     /// The client-facing value of `field`: the resolved value projected onto
@@ -10481,7 +10512,7 @@ impl RecordInstance {
     /// carry, the record's metadata, per-field routing and RSET overrides, menu
     /// enums, property support — runs here, so the two paths cannot drift
     /// apart.
-    fn finish_field_snapshot(
+    pub(crate) fn finish_field_snapshot(
         &self,
         field: &str,
         value: EpicsValue,

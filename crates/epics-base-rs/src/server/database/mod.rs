@@ -62,9 +62,9 @@ pub(crate) use links::{
     multi_output_dispatch_owned, posts_software_event, reads_sell, resolves_subroutine_from_link,
 };
 pub use processing::{
-    AsyncDbHandle, AsyncToken, CaLinkInit, DbAddr, DeviceDone, DeviceDoneSource, ExternalCpProcess,
-    FieldPut, HeldInstance, InitHold, InputLinkTexts, PostItem, PostRule, ProcStack,
-    ProcessCallback, RecordBand, TokenWatch, hop_floor,
+    AsyncDbHandle, AsyncToken, CaLinkInit, DbAddr, DbGetAddr, DeviceDone, DeviceDoneSource,
+    ExternalCpProcess, FieldPut, HeldInstance, InitHold, InputLinkTexts, PostItem, PostRule,
+    ProcStack, ProcessCallback, RecordBand, TokenWatch, hop_floor,
 };
 pub(crate) use processing::{
     DelayedCallbackTimers, NotifiedRead, ReadPolicy, seed_record_constants,

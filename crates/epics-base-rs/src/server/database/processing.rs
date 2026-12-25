@@ -5599,7 +5599,7 @@ impl PvDatabase {
                     .expect("not owned, tested above");
             } else {
                 drop(tg);
-                notify.leave();
+                notify.leave_unprocessed();
                 return rx;
             }
         }

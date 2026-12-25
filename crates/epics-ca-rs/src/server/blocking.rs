@@ -95,10 +95,9 @@
 //! synchronous head on THIS thread via `park_on`. C `camsgtask` never blocks on
 //! the async put-callback (`dbNotify.c` callDone fires later on a background
 //! thread), so when a record's process cycle goes async the head returns the
-//! completion receiver and the shared core hands it to the event thread
-//! (`SubscriptionDelivery::HandOff`, the circuit's `WriteEnds`); the
-//! event thread awaits it in its `select` and writes the deferred WRITE_NOTIFY
-//! reply under the SAME send lock, so the dispatch thread stays responsive and
+//! completion receiver and the shared core has its end queue the deferred
+//! WRITE_NOTIFY reply on the circuit's `EventUser`; the event thread writes it
+//! at its turn under the SAME send lock, so the dispatch thread stays responsive and
 //! there is ONE owner of async socket writes. The one thing that does park the
 //! dispatch thread is a postponed request, waited out in `resume_after` with the
 //! client lock let go — among them the channel-level wait below, which is C
@@ -167,7 +166,7 @@ use crate::server::tcp::{
     EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery,
     dispatch_message, finish_write, is_peer_disconnect, log_circuit, on_event_add, on_event_cancel,
     on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
-    serve_write_head, start_reply_owner, write_end_queue,
+    serve_write_head, start_reply_owner,
 };
 use crate::server::udp::{
     self, Deferred, DeferredSearch, SearchReplyBatch, WaitingPlace, WaitingSearches,
@@ -1385,7 +1384,7 @@ fn make_room<W>(outbox: &Outbox, send_lock: &Mutex<SendBuf<W>>, len: usize) -> s
 where
     for<'a> &'a W: Write,
 {
-    if outbox.has_room(len) {
+    if outbox.fits(len) {
         Ok(())
     } else {
         send_staged(send_lock)
@@ -1613,7 +1612,6 @@ fn handle_client_blocking(
     // silence — and it is gone rather than handled: admission moved up to the
     // accept loop's one `acquire`, which refuses *before* any of this runs.
     let (ev_tx, ev_rx) = answered::channel::<EventTaskControl>();
-    let (write_ends, ended_writes) = write_end_queue();
     let sink = EventSendBuf {
         outbox: outbox.clone(),
         send_lock: send_lock.clone(),
@@ -1643,7 +1641,7 @@ fn handle_client_blocking(
             epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
             None,
         );
-        let task = run_event_task(event_user, ev_rx, ended_writes, table, sink, event_minor);
+        let task = run_event_task(event_user, ev_rx, table, sink, event_minor);
         if block_on_sync(task).is_err() {
             tracing::error!(
                 target: "epics_ca_rs::server::blocking",
@@ -1739,10 +1737,16 @@ fn handle_client_blocking(
             // `casClientMutex` across its input (`casStrmClient.cc:117`).
             let mut guard = lock_client(&client, &park);
             loop {
-                match make_room(&outbox, &send_lock, 0) {
-                    Ok(()) => {}
-                    Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
-                    Err(e) => return Err(CaError::Io(e)),
+                if !outbox.has_room() {
+                    // The answers in the queue wait for the event thread, which
+                    // takes the client lock to retire a channel.
+                    drop(guard);
+                    match park.block_on(outbox.make_room(async { send_staged(&send_lock) })) {
+                        Ok(()) => {}
+                        Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
+                        Err(e) => return Err(CaError::Io(e)),
+                    }
+                    guard = lock_client(&client, &park);
                 }
                 let c = &mut *guard;
                 let (hdr, payload) = match accumulated.next_message(c.client_minor_version()) {
@@ -1791,7 +1795,7 @@ fn handle_client_blocking(
                         Err(e) => Err(e),
                     }
                 } else if hdr.cmmd == CA_PROTO_EVENT_ADD {
-                    let delivery = SubscriptionDelivery::HandOff(&write_ends);
+                    let delivery = SubscriptionDelivery::HandOff;
                     on_event_add(&hdr, &payload, c, &outbox, peer, None, &delivery)
                 } else if hdr.cmmd == CA_PROTO_EVENT_CANCEL {
                     on_event_cancel(&hdr, c, &outbox, peer, None)
@@ -1825,7 +1829,7 @@ fn handle_client_blocking(
                             }
                         }
                         let c = &mut *guard;
-                        let delivery = SubscriptionDelivery::HandOff(&write_ends);
+                        let delivery = SubscriptionDelivery::HandOff;
                         // Each branch matches its own result in place: merged
                         // into one before the match, the outcome is copied
                         // twice more on every WRITE.
@@ -1906,8 +1910,7 @@ mod tests {
         CA_PROTO_EVENTS_OFF, CA_PROTO_EVENTS_ON, CA_PROTO_HOST_NAME, CA_PROTO_SEARCH, ECA_TOLARGE,
     };
     use crate::server::tcp::{
-        SubscriptionOutcome, WriteHeadOutcome, ended_event_thread, register_subscription,
-        serve_write_head,
+        SubscriptionOutcome, WriteHeadOutcome, register_subscription, serve_write_head,
     };
     use source_guard::{Comments, production};
     use std::sync::atomic::AtomicUsize;
@@ -2777,7 +2780,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff(&ended_event_thread()),
+                SubscriptionDelivery::HandOff,
             ))
             .unwrap()
             .unwrap();
@@ -4848,7 +4851,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff(&ended_event_thread()),
+                SubscriptionDelivery::HandOff,
             ))
             .unwrap()
             .unwrap();
@@ -4947,7 +4950,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff(&ended_event_thread()),
+                SubscriptionDelivery::HandOff,
             ))
             .unwrap()
             .unwrap();
@@ -4965,6 +4968,177 @@ mod tests {
             }
         }
         panic!("no CREATE_CHAN reply")
+    }
+
+    /// A put callback whose end the caller decides.
+    fn put_in_flight(state: &mut ClientState, db: &Arc<PvDatabase>, outbox: &Outbox, sid: u32) {
+        let put = write_notify_frame(sid, 0x71, DBR_DOUBLE_MON, 7.5);
+        let (hdr, size) =
+            CaHeader::from_bytes_for_peer(&put, state.client_minor_version()).unwrap();
+        block_on_sync(dispatch_message(
+            &hdr,
+            &put[size..],
+            state,
+            db,
+            outbox,
+            "127.0.0.1:5064".parse().unwrap(),
+            None,
+            SubscriptionDelivery::HandOff,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!state.event_user().owes_reply(), "the put has ended");
+    }
+
+    /// Run `end`, the end of a put callback on `name`, on a thread of its own
+    /// while this one holds the send lock.
+    fn ends_beside_a_holder_of_the_send_lock(
+        db: Arc<PvDatabase>,
+        name: &str,
+        end: impl FnOnce(&PvDatabase) + Send + 'static,
+    ) {
+        let (db, mut state, outbox, _drain, sid) = write_test_session_on(db, name);
+        put_in_flight(&mut state, &db, &outbox, sid);
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        outbox.with_send_lock(|_| {
+            std::thread::spawn(move || {
+                end(&db);
+                ended_tx.send(()).unwrap();
+            });
+            ended
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the put's end waits for the send lock");
+        });
+        assert!(state.event_user().owes_reply(), "no answer is queued");
+    }
+
+    #[test]
+    fn a_put_on_a_record_ends_beside_a_holder_of_the_send_lock() {
+        let name = "BLK:END";
+        ends_beside_a_holder_of_the_send_lock(seed_async_db(name), name, move |db| {
+            block_on_sync(db.complete_async_record(name))
+                .unwrap()
+                .expect("completed");
+        });
+        ends_beside_a_holder_of_the_send_lock(seed_async_db(name), name, move |db| {
+            assert!(block_on_sync(db.remove_record(name)).unwrap());
+        });
+    }
+
+    #[test]
+    fn a_put_on_a_simple_pv_ends_beside_a_holder_of_the_send_lock() {
+        use epics_base_rs::server::pv::{WriteDone, WriteForward, forward_at_once};
+
+        let name = "BLK:END";
+        let ends: [fn(&PvDatabase, WriteDone); 3] = [
+            |_, done| done.succeed(),
+            |_, done| drop(done),
+            |db, _done| {
+                assert!(
+                    block_on_sync(db.remove_simple_pv("BLK:END"))
+                        .unwrap()
+                        .is_some()
+                );
+            },
+        ];
+        for end in ends {
+            let db = seed_db(&[(name, EpicsValue::Double(0.0))]);
+            let (sent_tx, sent) = std::sync::mpsc::channel();
+            simple_pv(&db, name).set_write_hook(Arc::new(move |_value, _ctx| {
+                let sent_tx = sent_tx.clone();
+                Box::pin(async move {
+                    let forward: WriteForward = forward_at_once(move |done| {
+                        sent_tx.send(done.expect("a put callback")).unwrap();
+                        Ok(())
+                    });
+                    Ok(forward)
+                })
+            }));
+            ends_beside_a_holder_of_the_send_lock(db, name, move |db| {
+                end(db, sent.recv().expect("sent upstream"));
+            });
+        }
+    }
+
+    /// An update's read check asks for its record under the send buffer's lock
+    /// after a policy load, while the record's put ends and queues its answer.
+    #[test]
+    fn a_put_ends_while_an_update_checks_its_rights() {
+        use crate::server::outbox::{Credit, LastSent};
+        use crate::server::tcp::{
+            ChannelRights, ChannelTarget, CircuitMonitor, CircuitRights, EventUnsent, append_event,
+            deliver_denied,
+        };
+        use epics_base_rs::server::access_security::parse_acf;
+
+        let deliveries: [fn(&CircuitMonitor, &Outbox); 2] = [
+            |m, outbox| {
+                let failed = Err(EventUnsent::GetFail);
+                let mut last = LastSent::Update;
+                append_event(m, outbox, failed, Credit::none(), 13, &mut last);
+            },
+            |m, outbox| assert!(!deliver_denied(m, outbox, 13)),
+        ];
+        for (n, deliver) in deliveries.into_iter().enumerate() {
+            let name = "BLK:RIGHTS";
+            let (db, mut state, outbox, drain, sid) =
+                write_test_session_on(seed_async_db(name), name);
+            put_in_flight(&mut state, &db, &outbox, sid);
+
+            let target = ChannelTarget::RecordField {
+                record: db.get_record(name).unwrap(),
+                field: "VAL".into(),
+            };
+            let monitor = CircuitMonitor {
+                rights: Arc::new(ChannelRights::new(
+                    Arc::new(CircuitRights::new(&db)),
+                    target.clone(),
+                )),
+                target,
+                db: db.clone(),
+                cid: 0,
+                sub_id: 1,
+                data_type: DBR_DOUBLE_MON,
+                data_count: 0,
+                gate: crate::server::outbox::MonitorGate::open(),
+                stage: crate::server::DeliveryStage::plain(),
+                req_hdr: CaHeader::new(CA_PROTO_EVENT_ADD),
+                stats: None,
+                ended: std::sync::atomic::AtomicBool::new(false),
+            };
+            assert!(!monitor.read_denied());
+            let policy = parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }\n").unwrap();
+            db.acf().store(Some(Arc::new(policy)));
+
+            let (record_held_tx, record_held) = std::sync::mpsc::channel();
+            let (ended_tx, ended) = std::sync::mpsc::channel();
+            let ending = {
+                let (db, outbox) = (db.clone(), outbox.clone());
+                std::thread::spawn(move || {
+                    let _record = db.lock_record(name);
+                    record_held_tx.send(()).unwrap();
+                    let deadline =
+                        epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                    while !outbox.send_buffer_is_held() {
+                        assert!(std::time::Instant::now() < deadline, "no update is checked");
+                        std::thread::yield_now();
+                    }
+                    block_on_sync(db.complete_async_record(name))
+                        .expect("no runtime on this thread")
+                        .expect("completed");
+                    ended_tx.send(()).unwrap();
+                })
+            };
+            record_held.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            let delivery = std::thread::spawn(move || deliver(&monitor, &outbox));
+            if let Err(e) = ended.recv_timeout(fact_budget::FACT_BUDGET) {
+                // Their drop takes the send lock, which is never given back.
+                std::mem::forget((state, drain));
+                panic!("delivery {n} and the put's end: {e}");
+            }
+            ending.join().unwrap();
+            delivery.join().unwrap();
+        }
     }
 
     /// epics-base #934 (4128a7c07): `write_notify_action` cross-checks
@@ -4998,7 +5172,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff(&ended_event_thread()),
+            SubscriptionDelivery::HandOff,
         ))
         .unwrap();
         assert!(
@@ -5051,7 +5225,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff(&ended_event_thread()),
+            SubscriptionDelivery::HandOff,
         ))
         .unwrap()
         .unwrap();
@@ -5099,7 +5273,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff(&ended_event_thread()),
+            SubscriptionDelivery::HandOff,
         ))
         .unwrap();
         assert!(
@@ -5137,7 +5311,7 @@ mod tests {
             &outbox,
             peer,
             None,
-            SubscriptionDelivery::HandOff(&ended_event_thread()),
+            SubscriptionDelivery::HandOff,
         ))
         .unwrap()
         .map(|_| ());
@@ -5189,7 +5363,7 @@ mod tests {
                     &outbox,
                     peer,
                     None,
-                    SubscriptionDelivery::HandOff(&ended_event_thread()),
+                    SubscriptionDelivery::HandOff,
                 ))
                 .unwrap();
                 let what = format!("cmmd {cmmd}, {} bytes", body.len());
@@ -5271,7 +5445,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff(&ended_event_thread()),
+                SubscriptionDelivery::HandOff,
             ))
             .unwrap()
             .unwrap();
@@ -5813,7 +5987,7 @@ mod tests {
 
     /// The WRITE_NOTIFY completion reply the SHARED path produces for an async
     /// put on `AsyncOnceRecord`: `serve_write_head` (the sync head → the async
-    /// fork) then `finish_write_notify` (the deferred reply), driven entirely
+    /// fork) then `stage_reply` (the deferred reply), driven entirely
     /// in-process against its own db. The async server's WRITE_NOTIFY completion
     /// task runs these exact functions, so these are the async server's bytes —
     /// the byte-parity reference. Uses its own db so completing it here does not
@@ -5837,7 +6011,7 @@ mod tests {
                 &outbox,
                 peer,
                 None,
-                SubscriptionDelivery::HandOff(&ended_event_thread()),
+                SubscriptionDelivery::HandOff,
             ))
             .unwrap()
             .unwrap();
@@ -5855,24 +6029,19 @@ mod tests {
         let outcome = block_on_sync(serve_write_head(&hdr, &payload, &state, &db, &outbox))
             .expect("blockable")
             .expect("head ok");
-        let mut p = match outcome {
-            WriteHeadOutcome::AsyncPending(p) => p,
-            WriteHeadOutcome::Done | WriteHeadOutcome::Postponed(_) => {
-                panic!("WRITE_NOTIFY on the async record must fork to AsyncPending")
-            }
-        };
+        assert!(
+            matches!(outcome, WriteHeadOutcome::AsyncPending(_)),
+            "WRITE_NOTIFY on the async record must fork to AsyncPending"
+        );
+        finish_write(outcome, &mut state, &outbox, &SubscriptionDelivery::HandOff);
 
         // The device round-trip finishes: C `dbNotifyCompletion` fires the
-        // completion, then the shared tail sends the deferred reply.
+        // completion, which queues the deferred reply for the event thread.
         block_on_sync(db.complete_async_record("REF:ASYW"))
             .expect("blockable")
             .expect("completion");
-        let chain = block_on_sync(&mut p.rx).expect("blockable");
-        let events = state.event_user();
-        p.settle(chain, &outbox, &events, crate::protocol::CA_MINOR_VERSION)
-            .expect("encode completion");
 
-        crate::server::tcp::due_replies(&events)
+        crate::server::tcp::due_replies(&state.event_user())
             .into_iter()
             .find(|f| u16::from_be_bytes([f[0], f[1]]) == CA_PROTO_WRITE_NOTIFY)
             .expect("reference produced no WRITE_NOTIFY completion frame")
@@ -5927,7 +6096,7 @@ mod tests {
         assert_eq!(
             reply, reference,
             "blocking WRITE_NOTIFY completion must be byte-identical to the shared \
-             serve_write_head/finish_write_notify path (= the async server's bytes)"
+             serve_write_head/stage_reply path (= the async server's bytes)"
         );
 
         server.shutdown();

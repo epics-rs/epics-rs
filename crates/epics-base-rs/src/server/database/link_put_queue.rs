@@ -112,7 +112,7 @@ impl Channel {
     /// A `ca` put to a `PROC` is a forward: a forward link's
     /// (`dbCa.c:614-619`), or another link's that asks for the same.
     fn is_ca_forward(&self) -> bool {
-        self.scheme == "ca" && self.name.ends_with(b".PROC")
+        self.scheme == "ca" && crate::server::record::names_proc(&self.name)
     }
 }
 
@@ -2311,6 +2311,30 @@ mod tests {
         q.finish(&second, written(false));
         assert!(q.take_ready().is_none());
         assert!(q.is_idle());
+    }
+
+    /// A put is a forward where a forward link of that name is one.
+    #[test]
+    fn a_forward_is_told_by_its_name_as_a_forward_link_is() {
+        use crate::server::record::{LinkFieldType, ca_forward_flag};
+        for name in ["T.PROC", "T.PROC{}", "T.A", "PROC", "T.PROC.A"] {
+            let q = LinkPutQueue::default();
+            put(&q, name, 1);
+            put(&q, "U.A", 2);
+            put(&q, name, 3);
+            let left = std::iter::from_fn(|| {
+                let (key, turn, _) = issue_next(&q)?;
+                q.finish(&turn, written(false));
+                Some(key.channel.name.to_string())
+            });
+            let forward = ca_forward_flag(LinkFieldType::Fwd, name.as_bytes());
+            let places: &[_] = if forward {
+                &[name, "U.A", name]
+            } else {
+                &[name, "U.A"]
+            };
+            assert_eq!(left.collect::<Vec<_>>(), places);
+        }
     }
 
     /// Boundary: a put that ends without its value leaves it to its link's

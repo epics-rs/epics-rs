@@ -2375,6 +2375,7 @@ record(ao, "B") { field(VAL, "2") field(OUT, "T2 CA") }
     async fn a_held_up_target_is_forwarded_to_behind_its_last_value() {
         for source in [
             r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "T.PROC CA") }"#,
+            r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "T.PROC{} CA") }"#,
             r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "F") }
                record(fanout, "F") { field(LNK1, "T.PROC CA") }"#,
             r#"record(ao, "S") { field(FLNK, "D") }

@@ -140,6 +140,7 @@ Command lines
 - PVA gateway: `ChannelCache::lookup_with_request`, `subscribe` and `subscribe_raw` take an `Option<&PvRequest>`, and `ChannelContext::pv_request` is an `Option<PvRequest>`. `PvListSyntax` gains `channel_modifiers`.
 - CA gateway: a PV put into `GatewayServer::shadow_database()` under the statistics prefix is no longer served.
 - CA gateway: SIGTERM or SIGINT ends the process once the gateway has stopped, and `GatewayServer::run` does not return, as it did at SIGINT; a program with work to do after the gateway runs `GatewayServer::run_to_end`, which returns.
+- QSRV and seq: `GroupPvDef::atomic_write_lock` is an `Arc<HandOverMutex<UnlistedPriorityInheritanceMutex<()>>>` and `Program::dynamic` a `Dynamic`. Both are locked with `lock()` as before.
 - QSRV: `RecordPutKind::decide` takes no descriptor.
 - QSRV: `group_config::merge_group_defs` is removed: load the sources through `BridgeProvider`.
 - QSRV: `GroupMonitor::poll` returns `None` and ends the monitor when its client may no longer read a member.

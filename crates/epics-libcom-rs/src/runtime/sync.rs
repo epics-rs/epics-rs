@@ -238,8 +238,12 @@ impl<M: std::fmt::Debug> std::fmt::Debug for HandOverMutex<M> {
     }
 }
 
-/// What a [`HandOverMutex`] can wrap.
-pub trait HandOverLock {
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// What a [`HandOverMutex`] can wrap. Sealed: these locks and no others.
+pub trait HandOverLock: sealed::Sealed {
     type Guard<'a>
     where
         Self: 'a;
@@ -253,6 +257,8 @@ pub trait HandOverLock {
 
 macro_rules! hand_over_locks {
     ($($mutex:ty => $guard:ty;)+) => {$(
+        impl<T> sealed::Sealed for $mutex {}
+
         impl<T> HandOverLock for $mutex {
             type Guard<'a>
                 = $guard

@@ -1830,8 +1830,9 @@ impl PvTask {
         if self.cached
             && let Some(read) = self.offer(read.clone(), false)
             && let Some(pv) = self.life.shadow().cloned()
+            && !self.store(&pv, &pv.snapshot(), read, EventMask::NONE)
         {
-            self.store(&pv, &pv.snapshot(), read, EventMask::NONE);
+            return done.answer(Err(CaError::TypeMismatch(self.name.to_string())));
         }
         (read.display, read.control, read.enums) = metadata;
         done.answer(Ok(read));
@@ -14458,6 +14459,51 @@ ASG(NewGroup) {
             assert!(reads.peek(&mut due).is_none());
             reads.0.lock().waiting.push_back(answer);
             assert!(reads.peek(&mut due).is_some());
+        }
+
+        /// An answer the shadow PV cannot hold is an error to the client that
+        /// waits for its put, not the older value that stays.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_answer_the_shadow_cannot_hold_is_an_error() {
+            let Some(gateway) = Gateway::start().await else {
+                return;
+            };
+            let text = EpicsValue::String("abc".into());
+            gateway.upstream.add_pv("S", text).await.expect("S");
+            let channel = Arc::new(gateway.mgr.client.create_channel("S"));
+            let connected = channel.wait_connected(fact_budget::FACT_BUDGET).await;
+            connected.expect("connects upstream");
+            let (forward, reads) = Reads::through(channel.clone(), true);
+            let pv = Arc::new(ProcessVariable::new("S", EpicsValue::Double(1.0)));
+            pv.set_read_refresh(forward);
+            let mut task = played_task(
+                Arc::downgrade(&channel),
+                "S",
+                gateway.mgr.cache.clone(),
+                gateway.shadow.clone(),
+                ShadowLife::Alive(0, pv.clone()),
+                Follower::unwanted(),
+                Follower::unwanted(),
+            )
+            .await;
+            task.reads = reads;
+            let (_events, events_rx) = broadcast::channel(8);
+            let task = tokio::spawn(async move { task.run(events_rx).await });
+
+            let (told, answer) = tokio::sync::oneshot::channel();
+            let done = |read: Result<Snapshot, _>| drop(told.send(read.map(|read| read.value)));
+            let read = pv
+                .clone()
+                .refresh_with(epics_base_rs::types::DBR_DOUBLE, done);
+            read.await;
+            let answer = bounded("an answer", answer).await.expect("one");
+            assert!(
+                matches!(answer, Err(CaError::TypeMismatch(_))),
+                "{answer:?}"
+            );
+            assert_eq!(pv.snapshot().value, EpicsValue::Double(1.0));
+            task.abort();
         }
 
         /// A get right behind a put on its circuit shows what was put.

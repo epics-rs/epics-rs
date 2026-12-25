@@ -909,8 +909,7 @@ state thetaLimits {
 state eChanged {
 	when () { 
 		if (kohzuCtlDebug) %%printf("kohzuCtl:eChanged\n");
-		lambda = hc/E;
-		pvPut(lambda);
+		GIVE(ASKED_LAMBDA, lambda, hc/E);
 	} state lChanged
 }
 
@@ -926,8 +925,7 @@ state lChanged {
 
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:lChanged\n");
-		theta = radConv * asin(lambda/D);
-		pvPut(theta);
+		GIVE(ASKED_THETA, theta, radConv * asin(lambda/D));
 	} state thChanged
 }
 
@@ -939,7 +937,7 @@ state thChanged {
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
-			SHOW(theta, CLAMPED(theta, thetaLo, thetaHi));
+			SHOW(ASKED_THETA, theta, CLAMPED(theta, thetaLo, thetaHi));
 			if (riskAverse) {
 				autoMode = 0;
 				pvPut(autoMode);
@@ -949,8 +947,8 @@ state thChanged {
 				willViolateLimit = 1;
 			}
 		}
-		SHOW(lambda, D*sin(theta/radConv));
-		SHOW(E, hc/lambda);
+		SHOW(ASKED_LAMBDA, lambda, D*sin(theta/radConv));
+		SHOW(ASKED_E, E, hc/lambda);
 
 		/* Update the readback values as well */
 		thetaRdbk = thetaMotRdbk;
@@ -1287,6 +1285,7 @@ state thetaMotStopped {
 	when (!causedMove) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped:!causedMove (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
 		if (initSeqDone) {
+			REQUESTS;
 			opAlert = 1;
 			pvPut(opAlert);
 			if (limitStop == NO_LIMIT) {
@@ -1298,12 +1297,9 @@ state thetaMotStopped {
 			autoMode = 0;
 			pvPut(autoMode);
 		}
-		theta = thetaMotRdbk;
-		pvPut(theta);
-		lambda = D*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);  
+		GIVE(ASKED_THETA, theta, thetaMotRdbk);
+		GIVE(ASKED_LAMBDA, lambda, D*sin(theta/radConv));
+		GIVE(ASKED_E, E, hc/lambda);
 	} state thChanged
 }
 

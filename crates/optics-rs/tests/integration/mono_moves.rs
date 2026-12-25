@@ -1903,6 +1903,21 @@ impl Scene {
         assert_eq!(r.of_motors("VAL"), first, "{}", r.shown());
     }
 
+    /// An energy and Put typed in a move, and the encoder does not rest.
+    async fn a_put_in_a_move_with_a_dithering_encoder(self) {
+        let (r, _moving) = self.on_the_way().await;
+        r.put(self.prog.mode, 0.0).await;
+        let e = self.energy(&r, 10.5);
+        r.put(self.prog.e, e).await;
+        r.put(self.prog.put, 1.0).await;
+        r.until_dithering("10.5 degrees", |r| {
+            r.f(r.prog.put) == 0.0 && (self.at(r) - 10.5).abs() < 1e-3
+        })
+        .await;
+        self.ends_at(&r, e, 10.5).await;
+        self.stays(&r).await;
+    }
+
     /// Set, typed before Put, sends no motor.
     async fn set_then_put(self, target: &str, use_set: &str) {
         let (r, hold) = self.start_held_by(target).await;
@@ -3083,6 +3098,7 @@ cases! {
     kohzu_a_put_in_a_stream_of_tweaks: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:BraggEIncBO", [1.0, 1.0]);
     kohzu_a_put_in_a_stream_of_offsets: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO", [17.4999999, 17.5]);
     kohzu_a_put_in_the_start: kohzu().free().a_put_in_the_start();
+    kohzu_a_put_in_a_move_with_a_dithering_encoder: kohzu().free().a_put_in_a_move_with_a_dithering_encoder();
     kohzu_a_stop_with_a_manual_put_waiting: kohzu().free().a_stop_with_a_manual_put_waiting();
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
     kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
@@ -3141,6 +3157,7 @@ cases! {
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_set_in_the_start: kohzu_soft().free().set_in_the_start("M:m:UseSet");
     kohzu_soft_auto_in_the_start: kohzu_soft().free().auto_in_the_start("M:m:ThetaSet");
+    kohzu_soft_a_put_in_a_move_with_a_dithering_encoder: kohzu_soft().free().a_put_in_a_move_with_a_dithering_encoder();
     kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
@@ -3190,6 +3207,7 @@ cases! {
     ml_mono_a_put_in_a_stream_of_tweaks: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_monoEInc", [1.0, 1.0]);
     ml_mono_a_put_in_a_stream_of_offsets: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_mono_yOffset", [34.9, 35.0]);
     ml_mono_a_put_in_the_start: ml_mono().free().a_put_in_the_start();
+    ml_mono_a_put_in_a_move_with_a_dithering_encoder: ml_mono().free().a_put_in_a_move_with_a_dithering_encoder();
     ml_mono_a_stop_with_a_manual_put_waiting: ml_mono().free().a_stop_with_a_manual_put_waiting();
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
     ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
@@ -3244,6 +3262,7 @@ cases! {
     hr_a_tweak_then_put: hr().free().a_tweak_then_put("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
     hr_a_put_in_a_stream_of_tweaks: hr().free().a_put_in_a_stream_of("M:HR1_phi1SetAO", "M:HR1_EIncBO", [1.0, 1.0]);
     hr_a_put_in_the_start: hr().free().a_put_in_the_start();
+    hr_a_put_in_a_move_with_a_dithering_encoder: hr().free().a_put_in_a_move_with_a_dithering_encoder();
     hr_set_then_put: hr().free().set_then_put("M:HR1_phi1SetAO", "M:HR1_UseSetBO");
     hr_a_stop_with_a_manual_put_waiting: hr().free().a_stop_with_a_manual_put_waiting();
     hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();

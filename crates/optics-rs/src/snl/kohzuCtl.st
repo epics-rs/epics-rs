@@ -597,8 +597,8 @@ int willViolateLimit;
 #define BACK_TO(PREV)	PREV
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
-	SHOW(lambda, D*sin(theta/radConv)); \
-	SHOW(E, hc/lambda);
+	SHOW(ASKED_LAMBDA, lambda, D*sin(theta/radConv)); \
+	SHOW(ASKED_E, E, hc/lambda);
 #define TARGETS	\
 	thetaMotDesired = theta; \
 	if (geom == 1) { \
@@ -904,9 +904,9 @@ state tweak {
 	when (ETweakInc || ETweakDec) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:tweak:E+\n");
 		temp = E + ETweakVal * (ETweakInc?1:-1);
+		REQUESTS;
 		if ((temp>=ELo) && (temp<=EHi)) {
-			E = temp;
-			pvPut(E);
+			GIVE(ASKED_E, E, temp);
 			kohzuDone = 0;
 		} else {
 			sprintf(seqMsg1, "E tweak exceeds limit");
@@ -926,9 +926,9 @@ state tweak {
 	when (LTweakInc || LTweakDec) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:tweak:L\n");
 		temp = lambda + LTweakVal * (LTweakInc?1:-1);
+		REQUESTS;
 		if ((temp>=lambdaLo) && (temp<=lambdaHi)) {
-			lambda = temp;
-			pvPut(lambda);
+			GIVE(ASKED_LAMBDA, lambda, temp);
 			kohzuDone = 0;
 		} else {
 			sprintf(seqMsg1, "Lambda tweak exceeds limit");
@@ -948,9 +948,9 @@ state tweak {
 	when (thTweakInc || thTweakDec) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:tweak:th\n");
 		temp = theta + thTweakVal * (thTweakInc?1:-1);
+		REQUESTS;
 		if ((temp>=thetaLo) && (temp<=thetaHi)) {
-			theta = temp;
-			pvPut(theta);
+			GIVE(ASKED_THETA, theta, temp);
 			kohzuDone = 0;
 		} else {
 			sprintf(seqMsg1, "Theta tweak exceeds limit");
@@ -1023,9 +1023,7 @@ state thetaLimits {
 			pvPut(yMotDesired);
 			pvPut(zMotDesired);
 			REQUESTS;
-			if (!asked) {
-				ANGLES;
-			}
+			ANGLES;
 		}
 	} state checkDone
 }
@@ -1049,8 +1047,7 @@ state busyChanged {
 state eChanged {
 	when () { 
 		if (kohzuCtlDebug) %%printf("kohzuCtl:eChanged\n");
-		lambda = hc/E;
-		pvPut(lambda);
+		GIVE(ASKED_LAMBDA, lambda, hc/E);
 	} state lChanged
 }
 
@@ -1066,8 +1063,7 @@ state lChanged {
 
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:lChanged\n");
-		theta = radConv * asin(lambda/D);
-		pvPut(theta);
+		GIVE(ASKED_THETA, theta, radConv * asin(lambda/D));
 	} state thChanged
 }
 
@@ -1079,7 +1075,7 @@ state thChanged {
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
-			SHOW(theta, theta < thetaLo ? thetaLo : theta > thetaHi ? thetaHi : theta);
+			SHOW(ASKED_THETA, theta, theta < thetaLo ? thetaLo : theta > thetaHi ? thetaHi : theta);
 			if (riskAverse) {
 				autoMode = 0;
 				pvPut(autoMode);
@@ -1422,6 +1418,7 @@ state thetaMotStopped {
 	when (!causedMove) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped:!causedMove (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
 		if (initSeqDone) {
+			REQUESTS;
 			opAlert = 1;
 			pvPut(opAlert);
 			if (limitStop == NO_LIMIT) {
@@ -1433,12 +1430,9 @@ state thetaMotStopped {
 			autoMode = 0;
 			pvPut(autoMode);
 		}
-		theta = thetaMotRdbk;
-		pvPut(theta);
-		lambda = D*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);  
+		GIVE(ASKED_THETA, theta, thetaMotRdbk);
+		GIVE(ASKED_LAMBDA, lambda, D*sin(theta/radConv));
+		GIVE(ASKED_E, E, hc/lambda);
 	} state thChanged
 }
 

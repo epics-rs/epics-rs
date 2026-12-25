@@ -553,8 +553,8 @@ double temp;
 #define TYPED	(LATTICE_TYPED + TWEAKED + efTest(yOffset_mon))
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
-	SHOW(lambda, TwoD*sin(theta/radConv)); \
-	SHOW(E, hc/lambda);
+	SHOW(ASKED_LAMBDA, lambda, TwoD*sin(theta/radConv)); \
+	SHOW(ASKED_E, E, hc/lambda);
 #define TARGETS	\
 	thetaMotDesired = theta; \
 	theta2MotDesired = theta; \
@@ -878,9 +878,9 @@ state tweak {
 	when (ETweakInc || ETweakDec) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:E+\n");
 		temp = E + ETweakVal * (ETweakInc?1:-1);
+		REQUESTS;
 		if ((temp>=ELo) && (temp<=EHi)) {
-			E = temp;
-			pvPut(E);
+			GIVE(ASKED_E, E, temp);
 			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "E tweak exceeds limit");
@@ -900,9 +900,9 @@ state tweak {
 	when (LTweakInc || LTweakDec) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:L\n");
 		temp = lambda + LTweakVal * (LTweakInc?1:-1);
+		REQUESTS;
 		if ((temp>=lambdaLo) && (temp<=lambdaHi)) {
-			lambda = temp;
-			pvPut(lambda);
+			GIVE(ASKED_LAMBDA, lambda, temp);
 			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "Lambda tweak exceeds limit");
@@ -922,9 +922,9 @@ state tweak {
 	when (thTweakInc || thTweakDec) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:tweak:th\n");
 		temp = theta + thTweakVal * (thTweakInc?1:-1);
+		REQUESTS;
 		if ((temp>=thetaLo) && (temp<=thetaHi)) {
-			theta = temp;
-			pvPut(theta);
+			GIVE(ASKED_THETA, theta, temp);
 			ml_monoDone = 0;
 		} else {
 			sprintf(seqMsg1, "Theta tweak exceeds limit");
@@ -1002,9 +1002,7 @@ state thetaLimits {
 			pvPut(theta2MotDesired);
 			pvPut(zMotDesired);
 			REQUESTS;
-			if (!asked) {
-				ANGLES;
-			}
+			ANGLES;
 		}
 	} state checkDone
 }
@@ -1012,8 +1010,7 @@ state thetaLimits {
 state eChanged {
 	when () { 
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:eChanged\n");
-		lambda = hc/E;
-		pvPut(lambda);
+		GIVE(ASKED_LAMBDA, lambda, hc/E);
 	} state lChanged
 }
 
@@ -1029,8 +1026,7 @@ state lChanged {
 
 	when () {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:lChanged\n");
-		theta = radConv * asin(lambda/TwoD);
-		pvPut(theta);
+		GIVE(ASKED_THETA, theta, radConv * asin(lambda/TwoD));
 	} state thChanged
 }
 
@@ -1320,6 +1316,7 @@ state thetaMotStopped {
 			%%	ml_monoDone, ml_monoMoving);
 		}
 		if (initSeqDone) {
+			REQUESTS;
 			opAlert = 1;
 			pvPut(opAlert);
 			if (limitStop == NO_LIMIT) {
@@ -1331,12 +1328,9 @@ state thetaMotStopped {
 			autoMode = 0;
 			pvPut(autoMode);
 		}
-		theta = thetaMotRdbk;
-		pvPut(theta);
-		lambda = TwoD*sin(theta/radConv);
-		pvPut(lambda);
-		E = hc/lambda;
-		pvPut(E);  
+		GIVE(ASKED_THETA, theta, thetaMotRdbk);
+		GIVE(ASKED_LAMBDA, lambda, TwoD*sin(theta/radConv));
+		GIVE(ASKED_E, E, hc/lambda);
 	} state thChanged
 }
 

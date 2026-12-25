@@ -643,14 +643,13 @@ double	lambdaMade;
 	if (opMode != 0) { \
 		pvPut(phi2); \
 	} \
-	SHOW(lambda, lambdaMade); \
-	SHOW(E, hc/lambda);
+	SHOW(ASKED_LAMBDA, lambda, lambdaMade); \
+	SHOW(ASKED_E, E, hc/lambda);
 
 /* LIMITS, and what they draw in. An energy drawn in takes along the angle it is
  * made of, and crystal 2 if it was tuned to crystal 1; a detuned one stays where
  * it is shown. The motors' angles are made anew also when nothing is drawn in,
- * for a new mode or geometry; in Set they would become new offsets. A request
- * that waits computes its own. */
+ * for a new mode or geometry; in Set they would become new offsets. */
 short	drawnIn;	/* the energy */
 short	tuned;
 #define DRAW_IN	\
@@ -658,14 +657,12 @@ short	tuned;
 	drawnIn = OUTSIDE(lambda, lambdaLo, lambdaHi); \
 	tuned = (fabs(D1*sin(theta1*D2R) - D2*sin(theta2*D2R)) <= 1e-9*D1); \
 	REQUESTS; \
-	if (!useSetMode && (!asked || asked == ASKED_WORLD)) { \
+	if (!useSetMode) { \
 		if (drawnIn) { \
 			if (opMode != 2) theta1 = asin(lambda/D1) * R2D; \
 			if (opMode == 2 || (opMode == 1 && tuned)) theta2 = asin(lambda/D2) * R2D; \
-			theta1 = CLAMPED(theta1, theta1Lo, theta1Hi); \
-			theta2 = CLAMPED(theta2, theta2Lo, theta2Hi); \
-			pvPut(theta1); \
-			pvPut(theta2); \
+			GIVE(ASKED_THETA, theta1, CLAMPED(theta1, theta1Lo, theta1Hi)); \
+			GIVE(ASKED_THETA2, theta2, CLAMPED(theta2, theta2Lo, theta2Hi)); \
 		} \
 		ANGLES; \
 	}
@@ -1134,9 +1131,9 @@ ss hr_Ctl
 			} else {
 				temp = E - ETweakVal/1000000;
 			}
+			REQUESTS;
 			if (useSetMode || ((temp>=ELo) && (temp<=EHi))) {
-				E = temp;
-				pvPut(E);
+				GIVE(ASKED_E, E, temp);
 				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked E");
 				pvPut(seqMsg1);
@@ -1160,9 +1157,9 @@ ss hr_Ctl
 			} else {
 				temp = lambda - LTweakVal/100000;
 			}
+			REQUESTS;
 			if (useSetMode || ((temp>=lambdaLo) && (temp<=lambdaHi))) {
-				lambda = temp;
-				pvPut(lambda);
+				GIVE(ASKED_LAMBDA, lambda, temp);
 				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked Lambda");
 				pvPut(seqMsg1);
@@ -1185,9 +1182,9 @@ ss hr_Ctl
 			} else {
 				temp = theta1 - th1TweakVal;
 			}
+			REQUESTS;
 			if (useSetMode || ((temp>=theta1Lo) && (temp<=theta1Hi))) {
-				theta1 = temp;
-				pvPut(theta1);
+				GIVE(ASKED_THETA, theta1, temp);
 				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked Theta 1");
 				pvPut(seqMsg1);
@@ -1210,9 +1207,9 @@ ss hr_Ctl
 			} else {
 				temp = theta2 - th2TweakVal;
 			}
+			REQUESTS;
 			if (useSetMode || ((temp>=theta2Lo) && (temp<=theta2Hi))) {
-				theta2 = temp;
-				pvPut(theta2);
+				GIVE(ASKED_THETA2, theta2, temp);
 				hr_Done = 0;
 				sprintf(seqMsg1, "Tweaked Theta 2");
 				pvPut(seqMsg1);
@@ -1230,12 +1227,8 @@ ss hr_Ctl
 		} state thChanged
 
         when (worldTweakInc || worldTweakDec) {
-			if (worldTweakInc) {
-				worldOff = worldOff + worldTweakVal;
-			} else {
-				worldOff = worldOff - worldTweakVal;
-			}
-			pvPut(worldOff);
+			REQUESTS;
+			GIVE(ASKED_WORLD, worldOff, worldOff + worldTweakVal * (worldTweakInc?1:-1));
 			DRAW_IN;
 			sprintf(seqMsg1, "Tweaked world");
 			pvPut(seqMsg1);
@@ -1254,8 +1247,7 @@ ss hr_Ctl
 		}
 		when () {                
 			if (hrCtlDebug) %%printf("hrCtl:eChanged\n");
-			lambda = hc/E;
-			pvPut(lambda);
+			GIVE(ASKED_LAMBDA, lambda, hc/E);
 		} state lChanged
 	}
 
@@ -1282,17 +1274,14 @@ ss hr_Ctl
 		when (opMode == 0) {
 			if (hrCtlDebug) %%printf("hrCtl:lChanged, opMode 0\n");
 			/* single-crystal mode */
-			theta1 = asin(lambda/D1) * R2D;
-			pvPut(theta1);
+			GIVE(ASKED_THETA, theta1, asin(lambda/D1) * R2D);
 		} state thChanged
 
 		when (opMode == 1) {
 			if (hrCtlDebug) %%printf("hrCtl:lChanged, opMode 1\n");
 			/* two crystals locked together */
-			theta1 = asin(lambda/D1) * R2D;
-			pvPut(theta1);
-			theta2 = asin(lambda/D2) * R2D;
-			pvPut(theta2);
+			GIVE(ASKED_THETA, theta1, asin(lambda/D1) * R2D);
+			GIVE(ASKED_THETA2, theta2, asin(lambda/D2) * R2D);
 		} state thChanged
 
 		when (opMode == 2) {
@@ -1303,8 +1292,7 @@ ss hr_Ctl
 			 * We regard theta 1 as defining the nominal energy, and
 			 * can move theta 2 to vary energy by a small amount.
 			 */
-			theta2 = asin(lambda/D2) * R2D;
-			pvPut(theta2);
+			GIVE(ASKED_THETA2, theta2, asin(lambda/D2) * R2D);
 		} state thChanged
 	}
 

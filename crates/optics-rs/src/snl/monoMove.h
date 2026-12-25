@@ -26,7 +26,8 @@
  * as the program's own echoes.
  *
  * What was typed is not put back. C defect: E and lambda, computed again from
- * the angle, were, over an energy typed within a ms or so of the first.
+ * the angle, were, over an energy typed within a ms or so of the first, and a
+ * readback was, over one that waited.
  *
  * Put is taken by the drive, for all that was typed before it. C defect: a pass
  * for an older value drove that value, and cleared Put, with a newer one typed.
@@ -144,29 +145,37 @@ int	stopping;
 
 #define SAME(A, B)	(A == B || (A != A && B != B))
 
-/* A setpoint computed again: one that comes out as it is was typed, and a newer
- * one may stand in the PV by now. */
-double	shown;
-#define SHOW(VAR, X) \
-	shown = VAR; \
-	VAR = X; \
-	if (SAME(VAR, shown) || fabs(VAR - shown) < 1e-12*fabs(shown)) { \
-		VAR = shown; \
-	} else { \
-		pvPut(VAR); \
-	}
-
 /* What an ao shows of X. */
 #define CLAMPED(X, LO, HI)	(HI > LO && X > HI ? HI : HI > LO && X < LO ? LO : X)
 #define OUTSIDE(X, LO, HI)	(HI > LO && (X > HI || X < LO))
 
-/* The setpoint that was typed and still waits, and its value. */
+/* The setpoint that was typed and still waits, and its value. Until it is taken
+ * its PV belongs to who typed it: GIVE and SHOW, by which alone the programs
+ * write E, lambda, theta and hrCtl's world offset, leave that PV as it is. What
+ * was typed must have been looked at, by REQUESTS, before one of them changes. */
 #define ASKED_E	1
 #define ASKED_LAMBDA	2
 #define ASKED_THETA	3
 #define ASKED_AGAIN	4	/* where it is, by a new lattice */
 int	asked;
 double	wanted;
+#define GIVE(WHAT, VAR, X) \
+	VAR = X; \
+	if (asked != WHAT) { \
+		pvPut(VAR); \
+	}
+
+/* A setpoint computed again: one that comes out as it is was typed, and a newer
+ * one may stand in the PV by now. */
+double	shown;
+#define SHOW(WHAT, VAR, X) \
+	shown = VAR; \
+	VAR = X; \
+	if (SAME(VAR, shown) || fabs(VAR - shown) < 1e-12*fabs(shown)) { \
+		VAR = shown; \
+	} else if (asked != WHAT) { \
+		pvPut(VAR); \
+	}
 
 /* It waited for a move that was stopped. */
 int	held;
@@ -236,8 +245,7 @@ int	putPass;
  * client that waits for that and then looks at the motors. */
 #define TAKE_PUT	putVals = 0; pvPut(putVals); putPass = NO_PUT
 
-/* What a refused setpoint falls back to: what came through the limits last. A
- * newer request stays in its PV. */
+/* What a refused setpoint falls back to: what came through the limits last. */
 #define KEEP_SETPOINTS \
 	prev_theta = theta; \
 	prev_E = E; \
@@ -245,16 +253,11 @@ int	putPass;
 	prev_thetaMotDesired = thetaMotDesired; \
 	prev_yMotDesired = yMotDesired; \
 	prev_zMotDesired = zMotDesired
-#define FALL_BACK(WHAT, VAR, PREV) \
-	VAR = BACK_TO(PREV); \
-	if (asked != WHAT) { \
-		pvPut(VAR); \
-	}
 #define COMMAND_IGNORED \
 	REQUESTS; \
-	FALL_BACK(ASKED_E, E, prev_E); \
-	FALL_BACK(ASKED_THETA, theta, prev_theta); \
-	FALL_BACK(ASKED_LAMBDA, lambda, prev_lambda); \
+	GIVE(ASKED_E, E, BACK_TO(prev_E)); \
+	GIVE(ASKED_THETA, theta, BACK_TO(prev_theta)); \
+	GIVE(ASKED_LAMBDA, lambda, BACK_TO(prev_lambda)); \
 	thetaMotDesired = prev_thetaMotDesired; \
 	pvPut(thetaMotDesired); \
 	yMotDesired = prev_yMotDesired; \

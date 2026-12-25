@@ -559,7 +559,9 @@ pub(crate) enum Phase {
     /// Ended short of the target, and nothing takes it up again: refused, paused
     /// with no retry to come, or left for a newer one.
     Short,
-    /// Ended short of the target by a Pause or a button; Go takes it up again.
+    /// Ended short of the target by a Pause; Go takes it up again.
+    Paused,
+    /// Ended short of the target by NTM or a button; a retry takes it up again.
     GivenUp,
     /// Given up for good by a stop still under way: what VAL, DVAL and RVAL
     /// become is for `stand_down` to say where the axis comes to rest.
@@ -603,6 +605,11 @@ impl Sent {
         matches!(self.phase, Phase::Rested | Phase::Short)
     }
 
+    /// Ended short of the target, which the axis is still to go on to.
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self.phase, Phase::Paused | Phase::GivenUp)
+    }
+
     pub(crate) fn rest(&mut self) {
         if self.phase == Phase::Running {
             self.phase = Phase::Rested;
@@ -611,7 +618,7 @@ impl Sent {
 
     /// Neither Go nor a refused put is to start the paused motion again.
     pub(crate) fn end_pause(&mut self) {
-        if self.phase == Phase::GivenUp {
+        if self.is_held() {
             self.phase = Phase::Short;
         }
     }

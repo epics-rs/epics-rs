@@ -5888,6 +5888,97 @@ fn a_target_put_back_after_a_wrong_way_stop_has_its_retries() {
     assert_eq!((axis.rec.retry.rcnt, axis.rec.retry.miss), (1, 0));
 }
 
+/// A retry a Pause holds back is counted once, however often the axis reports.
+#[test]
+fn a_paused_target_keeps_its_retries_until_go() {
+    for (rmod, dly) in [(0, 0.0), (0, 0.5), (3, 0.0), (3, 0.5)] {
+        let case = format!("RMOD {rmod}, DLY {dly}");
+        let mut axis = Axis::to_five();
+        axis.set("RTRY", 1);
+        axis.set("RMOD", rmod);
+        axis.write("DLY", dly);
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop], "{case}");
+        axis.stopped(2.0);
+        if dly > 0.0 {
+            assert_eq!(delay_over(&mut axis, 2.0), [], "{case}");
+        }
+        for at in [2.1, 2.0, 2.1] {
+            assert_eq!(axis.stopped(at), [], "{case}");
+            let retry = &axis.rec.retry;
+            assert_eq!((retry.rcnt, retry.miss), (1, 0), "{case}");
+        }
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [Move(5.0)], "{case}");
+    }
+    for rmod in [0, 3] {
+        let mut axis = Axis::to_five();
+        axis.set("RTRY", 1);
+        axis.set("RMOD", rmod);
+        axis.write("DLY", 0.5);
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop], "RMOD {rmod}");
+        assert_eq!(axis.stopped(2.0), [], "RMOD {rmod}");
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [], "RMOD {rmod}");
+        assert_eq!(delay_over(&mut axis, 2.0), [Move(5.0)], "RMOD {rmod}");
+    }
+    // The Stop of a Pause ends the settling of an in-position retry too.
+    let mut axis = Axis::to_five();
+    axis.set("RTRY", 1);
+    axis.set("RMOD", 3);
+    assert_eq!(axis.stopped(4.0), []);
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(delay_over(&mut axis, 4.0), []);
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+}
+
+/// RMOD In-Position waits for a servo, except where Go is to send the axis on.
+#[test]
+fn an_in_position_retry_settles_after_a_stop_of_ntm() {
+    for (rmod, sent) in [(0, vec![Move(5.0)]), (3, vec![])] {
+        let mut axis = Axis::to_five();
+        axis.set("NTM", 1);
+        axis.set("RTRY", 2);
+        axis.set("RMOD", rmod);
+        assert_eq!(axis.moving(6.0), [Stop], "RMOD {rmod}");
+        assert_eq!(axis.stopped(6.0), sent, "RMOD {rmod}");
+        assert_eq!(axis.rec.retry.rcnt, 1, "RMOD {rmod}");
+    }
+}
+
+/// A leg RMOD Arithmetic scales by a count past RTRY would go the other way.
+#[test]
+fn a_paused_target_is_missed_once_rtry_is_below_its_count() {
+    let paused_twice = || {
+        let mut axis = Axis::to_five();
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(2.0), []);
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [Move(5.0)]);
+        assert_eq!(axis.moving(3.0), []);
+        axis.set("SPMG", PAUSE);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(3.0), []);
+        assert_eq!(axis.rec.retry.rcnt, 2);
+        axis
+    };
+    for (rtry, miss) in [(2, 0), (1, 1)] {
+        let mut axis = paused_twice();
+        axis.set("RTRY", rtry);
+        assert_eq!(axis.stopped(3.1), [], "RTRY {rtry}");
+        assert_eq!(axis.rec.retry.miss, miss, "RTRY {rtry}");
+        assert_eq!(axis.rec.stat.dmov, miss, "RTRY {rtry}");
+    }
+    let mut newer = paused_twice();
+    newer.write("VAL", 8.0);
+    assert_eq!(newer.stopped(3.1), []);
+    assert_eq!(newer.rec.retry.rcnt, 1);
+}
+
 /// DOL alone gives a closed loop's target, whether it can be read or not.
 #[test]
 fn a_target_put_before_the_loop_is_closed_is_not_gone_to() {

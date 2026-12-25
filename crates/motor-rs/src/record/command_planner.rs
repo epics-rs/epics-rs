@@ -579,7 +579,7 @@ impl MotorRecord {
             // where the last move left it, and Go does not try it again.
             if !self.internal.sent.is_over() && self.misses_target() {
                 self.internal.sent.phase = match self.internal.sent.phase {
-                    Phase::GivenUp | Phase::Short => Phase::Dropped,
+                    Phase::Paused | Phase::GivenUp | Phase::Short => Phase::Dropped,
                     _ => Phase::Missed,
                 };
             }
@@ -1200,7 +1200,10 @@ impl MotorRecord {
         match end {
             End::WrongWay | End::Pause | End::Button => {
                 if pursued || sent.phase == Phase::Running {
-                    sent.phase = Phase::GivenUp;
+                    sent.phase = match end {
+                        End::Pause => Phase::Paused,
+                        _ => Phase::GivenUp,
+                    };
                 }
             }
             End::Stop | End::LimitSwitch => {
@@ -1446,7 +1449,7 @@ impl MotorRecord {
     }
 
     fn leave_paused_target(&mut self) {
-        if matches!(self.internal.sent.phase, Phase::GivenUp | Phase::Short) {
+        if self.internal.sent.is_held() || self.internal.sent.phase == Phase::Short {
             self.take_place();
             if self.internal.sent.phase == Phase::Owed {
                 self.internal.sent.phase = Phase::Left;
@@ -1480,9 +1483,9 @@ impl MotorRecord {
             Phase::Rested | Phase::Short => !self.stat.mip.is_empty(),
             _ => false,
         };
-        let paused = self.internal.sent.phase == Phase::GivenUp;
+        let held = self.internal.sent.is_held();
         let next = self.internal.asked.admitted();
-        let next = next.or(paused.then_some(self.internal.ldvl));
+        let next = next.or(held.then_some(self.internal.ldvl));
         let next = next.filter(|&next| !goes_on && next != refused);
         self.set_last_target(self.internal.ldvl);
         self.internal.asked.admit(next);

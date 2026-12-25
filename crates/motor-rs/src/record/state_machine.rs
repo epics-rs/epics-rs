@@ -350,6 +350,11 @@ impl MotorRecord {
         }
     }
 
+    /// A retry counted as it was asked for, which a Pause keeps until Go.
+    fn retry_held(&self) -> bool {
+        self.stat.mip == MipFlags::RETRY && !self.can_accept_command()
+    }
+
     /// C process() retry test (motorRecord.cc:1405-1456), the single owner
     /// of a stopped callback's choice between DONE, maybeRetry and the DLY
     /// watchdog. Every stopped callback that dispatches no new leg calls it
@@ -365,6 +370,7 @@ impl MotorRecord {
             self.mark(m::MIP);
         } else if mip.contains(MipFlags::DELAY_ACK)
             || self.timing.dly <= 0.0
+            || self.retry_held()
             || !dmov_edge && mip.contains(MipFlags::STOP) && self.can_accept_command()
         {
             // A stop beside a load that left DMOV 1 (SET, 3796-3815) has no
@@ -452,6 +458,9 @@ impl MotorRecord {
         let over = self.internal.sent.is_over();
         let settled = diff < self.retry.rdbd;
         if !over && !settled && self.retry.rtry != 0 {
+            if self.retry_held() && !newer && self.retry.rcnt <= self.retry.rtry {
+                return;
+            }
             // C gives up a target put on the last retry with it (1066-1068).
             if !newer && self.retry.rcnt >= self.retry.rtry {
                 // C 1059-1073: too many retries — give up and latch MISS
@@ -489,7 +498,8 @@ impl MotorRecord {
             // RETRY bit (2461).
             self.retry.rcnt = if newer { 1 } else { self.retry.rcnt + 1 };
             self.stat.mip = MipFlags::RETRY;
-            if self.retry.rmod == RetryMode::IN_POSITION && !newer {
+            let paused = self.internal.sent.phase == Phase::Paused;
+            if self.retry.rmod == RetryMode::IN_POSITION && !newer && !paused {
                 // C 1432-1438 re-arms the settle watchdog unconditionally
                 // (dly == 0 fires it at once). The move block still runs the
                 // SET test and too_small, then returns at the RMOD chain

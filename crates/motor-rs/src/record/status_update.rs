@@ -1,6 +1,10 @@
 use super::*;
 use epics_libcom_rs::cfmt::CFloat;
 
+fn is_load(command: &MotorCommand) -> bool {
+    matches!(command, MotorCommand::SetPosition { .. })
+}
+
 impl MotorRecord {
     /// C `update_values`'s line (devMotorAsyn.c:445-447), which every
     /// process prints.
@@ -62,19 +66,23 @@ impl MotorRecord {
     }
 
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.
-    pub(crate) fn effects_to_actions(&mut self, effects: &ProcessEffects) -> DeviceActions {
-        let schedule_delay = effects.schedule_delay.map(|dur| {
-            let id = self.next_delay_id;
-            self.next_delay_id += 1;
-            DelayRequest { id, duration: dur }
-        });
-
+    pub(crate) fn effects_to_actions(&mut self, effects: &mut ProcessEffects) -> DeviceActions {
         let commands = self.transaction(effects.commands.clone(), true);
         if commands == Err(BuildError::Queue) {
             self.internal.refused.extend_from_slice(&effects.commands);
             self.unload_refused();
-            if self.end_refused(&effects.commands) && self.give_up_waiting_target() {
-                self.mark_missed_target();
+            if self.end_refused(&effects.commands) {
+                if self.give_up_waiting_target() {
+                    self.mark_missed_target();
+                }
+            } else if self.at_rest() && effects.commands.iter().any(is_load) {
+                // Of the place: what waited for its answer goes on.
+                let rest = self.check_completion();
+                effects.commands = rest.commands;
+                effects.request_poll |= rest.request_poll;
+                effects.schedule_delay = rest.schedule_delay.or(effects.schedule_delay);
+                effects.process_exit = rest.process_exit;
+                return self.effects_to_actions(effects);
             }
         } else if commands.is_ok() {
             let sent = |test: fn(&MotorCommand) -> bool| effects.commands.iter().any(test);
@@ -83,6 +91,11 @@ impl MotorRecord {
                 self.internal.refusal_stands = false;
             }
         }
+        let schedule_delay = effects.schedule_delay.map(|dur| {
+            let id = self.next_delay_id;
+            self.next_delay_id += 1;
+            DelayRequest { id, duration: dur }
+        });
         DeviceActions {
             commands: commands.unwrap_or_default(),
             force_poll: effects.request_poll,
@@ -101,8 +114,11 @@ impl MotorRecord {
             self.stat.stup = 0;
             self.mark(m::STUP);
         }
-        if refused(|c| matches!(c, MotorCommand::SetPosition { .. })) {
-            self.undo_loads(commands);
+        let undone = self.undo_loads(commands);
+        let place = !undone && refused(is_load);
+        if place {
+            // The pass ends that load, not only a STUP.
+            self.internal.stup_ack = false;
         }
         if refused(|c| matches!(c, MotorCommand::Stop { .. })) {
             self.drop_button_behind_stop();
@@ -111,9 +127,11 @@ impl MotorRecord {
         // one after DLY its ACK.
         let mip = self.stat.mip;
         let waits = asked
+            && !place
             && self.stat.dmov == 0
             && (mip.is_empty() && self.internal.pp != 0 || mip.contains(MipFlags::DELAY_ACK));
-        let ends = self.at_rest() && (waits || refused(MotorCommand::starts_motion));
+        let begun = refused(|c| c.starts_motion() && !is_load(c));
+        let ends = self.at_rest() && (waits || undone || begun);
         if ends {
             self.end_where_the_axis_rests();
         }

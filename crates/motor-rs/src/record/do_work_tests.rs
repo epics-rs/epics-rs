@@ -6933,6 +6933,92 @@ fn a_refused_load_of_a_new_resolution_is_made_again() {
     assert_eq!(axis.rec.stat.dmov, 1);
 }
 
+/// The place is loaded once the port takes it; until then nothing changes.
+#[test]
+fn a_refused_load_of_a_new_resolution_leaves_the_target_as_it_is() {
+    for refusals in 0..3 {
+        for new in [None, Some(8.0)] {
+            let mut axis = Axis::to_five();
+            axis.set("SPMG", PAUSE);
+            assert_eq!(axis.pass(), [Stop]);
+            assert_eq!(axis.stopped(2.0), []);
+            if let Some(new) = new {
+                axis.write("VAL", new);
+                assert_eq!(axis.pass(), []);
+            }
+            let target = axis.target();
+            let state = |axis: &Axis| {
+                let (stat, retry) = (&axis.rec.stat, &axis.rec.retry);
+                (stat.dmov, stat.mip, retry.miss, retry.rcnt)
+            };
+            let left = state(&axis);
+            axis.write("MRES", 0.02);
+            assert_eq!(axis.pass(), [Load(2.0)]);
+            let case = format!("{refusals} {new:?}");
+            for _ in 0..refusals {
+                axis.refuse(&[2.0]);
+                assert_eq!(counts(&mut axis, 200.0, false), [], "{case}");
+                assert_eq!((axis.target(), axis.rec.pos.drbv), (target, 2.0), "{case}");
+                assert_eq!(state(&axis), left, "{case}");
+                assert_eq!(counts(&mut axis, 200.0, false), [Load(2.0)], "{case}");
+            }
+            assert_eq!(counts(&mut axis, 100.0, false), [], "{case}");
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), [Move(new.unwrap_or(5.0))], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_load_of_a_new_resolution_ends_beside_a_refused_status() {
+    for stup in [false, true] {
+        let mut axis = Axis::new();
+        if stup {
+            axis.set("STUP", 1);
+            assert_eq!(axis.pass(), []);
+        }
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [Load(0.0)]);
+        assert_eq!(axis.rec.stat.dmov, 0);
+        axis.refuse(&[0.0]);
+        assert_eq!(counts(&mut axis, 0.0, false), []);
+        let stat = &axis.rec.stat;
+        assert_eq!((stat.dmov, stat.stup), (1, 0), "STUP {stup}");
+        assert_eq!(stat.mip, MipFlags::empty(), "STUP {stup}");
+    }
+}
+
+#[test]
+fn a_refused_load_of_a_new_resolution_leaves_a_missed_target() {
+    let mut axis = Axis::to_five();
+    axis.set("RTRY", 0);
+    assert_eq!(axis.stopped(2.0), []);
+    axis.write("MRES", 0.02);
+    for _ in 0..3 {
+        assert_eq!(axis.pass(), [Load(2.0)]);
+        assert_eq!(axis.rec.stat.dmov, 0);
+        axis.refuse(&[2.0]);
+        assert_eq!(counts(&mut axis, 200.0, false), []);
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+        assert_eq!(axis.rec.stat.mip, MipFlags::empty());
+        assert_eq!(axis.rec.pos.drbv, 2.0);
+    }
+}
+
+/// The load goes ahead of what the end of the move has left to do.
+#[test]
+fn a_move_goes_on_behind_a_refused_load_of_a_new_resolution() {
+    let mut axis = Axis::to_five();
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(counts(&mut axis, 400.0, false), [Load(4.0)]);
+    axis.refuse(&[4.0]);
+    assert_eq!(counts(&mut axis, 400.0, false), [Move(10.0)]);
+    assert_eq!((axis.rec.stat.dmov, axis.rec.retry.rcnt), (0, 1));
+    assert_eq!(counts(&mut axis, 500.0, false), [Load(5.0)]);
+    assert_eq!(counts(&mut axis, 250.0, false), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
 #[test]
 fn a_button_pressed_beside_a_load_of_a_new_resolution_is_not_lost() {
     for (button, sent) in [("JOGF", Jog), ("JOGR", Jog), ("HOMF", Home)] {

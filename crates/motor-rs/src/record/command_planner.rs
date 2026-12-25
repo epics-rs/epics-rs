@@ -1701,22 +1701,23 @@ impl MotorRecord {
     /// The controller never got the positions of `refused`: OFF and the drive
     /// fields are what they were, and a target written since, in a frame that
     /// never was, is given up. A position is not. C keeps the new OFF, and
-    /// every later move goes to the wrong dial position.
-    pub(super) fn undo_loads(&mut self, refused: &[MotorCommand]) {
-        self.name_the_place();
-        let (mut newest, mut oldest) = (None, None);
-        for command in refused.iter().rev() {
-            let MotorCommand::SetPosition { position } = command else {
-                continue;
-            };
-            // One the controller has got since is where it stands.
-            let Some(load) = self.internal.loads.pop_if(|l| l.position == *position) else {
-                break;
-            };
-            newest.get_or_insert((load.dol, load.sent_for));
-            oldest = Some(load);
+    /// every later move goes to the wrong dial position. Returns whether there
+    /// was one to undo: the load of the place changes nothing.
+    pub(super) fn undo_loads(&mut self, refused: &[MotorCommand]) -> bool {
+        let refused = refused.iter().rev().filter_map(|command| match command {
+            MotorCommand::SetPosition { position } => Some(*position),
+            _ => None,
+        });
+        // One the controller has got since is where it stands.
+        let sent = self.internal.loads.iter().rev().map(|load| load.position);
+        let count = sent.zip(refused).take_while(|(a, b)| a == b).count();
+        if count == 0 {
+            return false;
         }
-        if let (Some((dol, sent_for)), Some(load)) = (newest, oldest) {
+        self.name_the_place();
+        let keep = self.internal.loads.len() - count;
+        let undone = self.internal.loads.split_off(keep);
+        if let (Some(load), Some(newest)) = (undone.first(), undone.last()) {
             if self.pos.off != load.off {
                 self.pos.off = load.off;
                 self.mark(m::OFF);
@@ -1753,8 +1754,8 @@ impl MotorRecord {
                 _ => {}
             }
             self.internal.sent = Sent::rested(load.sent);
-            self.internal.dol_refused = dol;
-            if self.internal.dol == sent_for {
+            self.internal.dol_refused = newest.dol;
+            if self.internal.dol == newest.sent_for {
                 self.internal.dol = None;
             }
         }
@@ -1762,6 +1763,7 @@ impl MotorRecord {
         self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
         self.mark(m::RBV);
         self.internal.pp = 1;
+        true
     }
 
     /// C do_work resolution block (motorRecord.cc:1937-1991): a runtime

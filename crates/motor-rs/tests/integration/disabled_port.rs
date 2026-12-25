@@ -892,6 +892,82 @@ async fn a_refused_load_of_a_new_resolution_goes_out_later() {
     }
 }
 
+#[epics_base_rs::epics_test]
+async fn a_refused_load_of_a_new_resolution_leaves_a_paused_target_to_go() {
+    let rig = Rig::new("DPMRESPAU", r#"field(DHLM, "1000")"#).await;
+    let mut mres = 1.0;
+    for refusal in REFUSALS {
+        for new in [None, Some(48.0)] {
+            rig.go(0, 64.0).await;
+            rig.until(0, "MOVN", 1).await;
+            rig.axes[0].0.lock().unwrap().position = 32.0 / mres;
+            rig.put_during(0, "SPMG", EpicsValue::Enum(1)).await;
+            rig.until(0, "MOVN", 0).await;
+            if let Some(new) = new {
+                rig.go(0, new).await;
+            }
+            let to = new.unwrap_or(64.0);
+            let shown = || {
+                let numbers = ["DRBV", "VAL", "DVAL"].map(|field| rig.double(0, field));
+                (numbers, ["DMOV", "MISS"].map(|field| rig.short(0, field)))
+            };
+            rig.polled().await;
+            rig.axes[0].0.lock().unwrap().sent.clear();
+            mres = if mres == 1.0 { 0.5 } else { 1.0 };
+            let put = rig.put_during(0, "MRES", EpicsValue::Double(mres));
+            rig.refused(refusal, put).await;
+            rig.until(0, "SEVR", INVALID).await;
+            rig.enable(refusal);
+            rig.polled().await;
+            let case = format!("{refusal:?} {new:?}");
+            assert_eq!(shown(), ([32.0, to, to], [0, 0]), "{case}");
+            rig.put_during(0, "STUP", EpicsValue::Short(1)).await;
+            let load = format!("load {}", 32.0 / mres);
+            rig.sent(0, &[&load]).await;
+            rig.polled().await;
+            assert_eq!(shown(), ([32.0, to, to], [0, 0]), "{case}");
+            rig.put_during(0, "SPMG", EpicsValue::Enum(3)).await;
+            rig.sent(0, &[&load, &format!("move {}", to / mres)]).await;
+            rig.until(0, "MOVN", 1).await;
+            rig.axes[0].arrive(0.0);
+            rig.until(0, "DMOV", 1).await;
+            rig.back_to_zero().await;
+        }
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_move_ends_behind_a_refused_load_of_a_new_resolution() {
+    for (name, retries, short, left) in [
+        ("DPMRESEND0", 10, 0.0, ([64.0; 3], [1, 0])),
+        ("DPMRESEND1", 10, 4.0, ([60.0, 64.0, 64.0], [1, 1])),
+        ("DPMRESEND2", 0, 4.0, ([60.0, 64.0, 64.0], [1, 0])),
+    ] {
+        let fields = format!(r#"field(DHLM, "1000") field(RTRY, "{retries}")"#);
+        let rig = Rig::new(name, &fields).await;
+        let put = rig.go(0, 64.0).await;
+        rig.until(0, "MOVN", 1).await;
+        rig.put_during(0, "MRES", EpicsValue::Double(0.5)).await;
+        rig.axes[0].0.lock().unwrap().off_at_rest = Some(rig.port.clone());
+        rig.axes[0].arrive(short);
+        called_back(put).await;
+        rig.until(0, "DMOV", 1).await;
+        rig.until(0, "SEVR", INVALID).await;
+        rig.port.set_enable(-1, true).unwrap();
+        rig.polled().await;
+        let shown = || {
+            let numbers = ["DRBV", "VAL", "DVAL"].map(|field| rig.double(0, field));
+            (numbers, ["DMOV", "MISS"].map(|field| rig.short(0, field)))
+        };
+        assert_eq!(shown(), left, "{name}");
+        rig.put_during(0, "STUP", EpicsValue::Short(1)).await;
+        rig.sent(0, &["move 64", &format!("load {}", (64.0 - short) / 0.5)])
+            .await;
+        rig.polled().await;
+        assert_eq!(shown(), left, "{name}");
+    }
+}
+
 /// The target a Pause holds waits for Go, not for the status STUP asks for.
 #[epics_base_rs::epics_test]
 async fn a_status_request_refused_in_a_pause_leaves_the_target_it_holds() {

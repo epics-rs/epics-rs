@@ -947,14 +947,14 @@ impl Record for MotorRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        let effects = match self.opened.take() {
+        let mut effects = match self.opened.take() {
             Some(effects) => effects,
             None => self.run_pass(),
         };
 
         // Write effects to shared mailbox for DeviceSupport.write() to consume.
         if let Some(state) = self.device_state.clone() {
-            let actions = self.effects_to_actions(&effects);
+            let actions = self.effects_to_actions(&mut effects);
             let settling = self.settling();
             if let Ok(mut ds) = state.lock() {
                 ds.hand_over(actions, settling);
@@ -1513,15 +1513,15 @@ mod tests {
         let mut rec = MotorRecord::new();
         rec.stat.dmov = 1;
         assert!(
-            !rec.effects_to_actions(&ProcessEffects::default())
+            !rec.effects_to_actions(&mut ProcessEffects::default())
                 .force_poll
         );
-        let request_poll = ProcessEffects {
+        let mut request_poll = ProcessEffects {
             request_poll: true,
             ..Default::default()
         };
         assert!(
-            rec.effects_to_actions(&request_poll).force_poll,
+            rec.effects_to_actions(&mut request_poll).force_poll,
             "request_poll must force a poll"
         );
     }

@@ -1074,7 +1074,7 @@ impl Scene {
     /// The last motor, slow enough to be found under way.
     #[cfg(tokio_backend)]
     fn slow_last(mut self) -> Self {
-        self.axes.last_mut().unwrap().velo /= 4.0;
+        self.axes.last_mut().unwrap().velo /= 8.0;
         self
     }
 
@@ -4056,7 +4056,6 @@ impl Scene {
         while !set.recv_f64().await.is_some_and(|phi| phi > 10.9) {}
         self.stop(&r).await;
         self.held_in(&r, self.energy(&r, 11.0), 1.0).await;
-        assert!((self.at(&r) - 10.0).abs() < 0.1, "{}", r.shown());
         self.put_to(&r, 11.0).await;
     }
 

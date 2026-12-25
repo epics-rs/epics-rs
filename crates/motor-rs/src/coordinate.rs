@@ -1,6 +1,6 @@
 use epics_libcom_rs::cfmt::CFloat;
 
-use crate::flags::{FreezeOffset, MotorDir, MotorError};
+use crate::flags::{MotorDir, MotorError};
 
 /// Convert dial position to user position.
 /// user = dir.sign() * dial + off
@@ -66,37 +66,6 @@ pub fn dial_limits_to_user(dhlm: f64, dllm: f64, dir: MotorDir, off: f64) -> (f6
 /// OFF is never stored non-finite.
 pub fn calc_offset(user: f64, dial: f64, dir: MotorDir) -> Option<f64> {
     Some(user - dir.sign() * dial).filter(|off| off.is_finite())
-}
-
-/// Update position cascade when VAL is written.
-/// Returns (new_dval, new_rval, new_off).
-pub fn cascade_from_val(
-    val: f64,
-    dir: MotorDir,
-    off: f64,
-    _foff: FreezeOffset,
-    mres: f64,
-    set_mode: bool,
-    current_dval: f64,
-) -> Result<(f64, i32, f64), MotorError> {
-    if set_mode {
-        // SET mode: redefine offset, no move
-        let new_off = calc_offset(val, current_dval, dir).ok_or_else(|| {
-            MotorError::InvalidFieldValue(format!(
-                "offset is not finite (val={}, dval={})",
-                CFloat(val).g(),
-                CFloat(current_dval).g()
-            ))
-        })?;
-        let rval = dial_to_raw(current_dval, mres)?;
-        Ok((current_dval, rval, new_off))
-    } else {
-        // C: non-SET mode always cascades VAL -> DVAL normally.
-        // FOFF has no effect outside SET mode.
-        let dval = user_to_dial(val, dir, off);
-        let rval = dial_to_raw(dval, mres)?;
-        Ok((dval, rval, off))
-    }
 }
 
 #[cfg(test)]
@@ -206,56 +175,5 @@ mod tests {
         assert_eq!(hlm, -20.0);
         assert_eq!(llm, -10.0);
         assert!(hlm < llm, "inverted pair must be carried through");
-    }
-
-    #[test]
-    fn test_cascade_val_normal() {
-        let (dval, rval, off) = cascade_from_val(
-            10.0,
-            MotorDir::POS,
-            0.0,
-            FreezeOffset::VARIABLE,
-            0.01,
-            false,
-            0.0,
-        )
-        .unwrap();
-        assert_eq!(dval, 10.0);
-        assert_eq!(rval, 1000);
-        assert_eq!(off, 0.0);
-    }
-
-    #[test]
-    fn test_cascade_val_set_mode() {
-        let (dval, rval, off) = cascade_from_val(
-            20.0,
-            MotorDir::POS,
-            0.0,
-            FreezeOffset::VARIABLE,
-            0.01,
-            true,
-            10.0,
-        )
-        .unwrap();
-        assert_eq!(dval, 10.0); // unchanged
-        assert_eq!(rval, 1000);
-        assert_eq!(off, 10.0); // 20 - 1*10
-    }
-
-    #[test]
-    fn test_set_mode_val_write_updates_off() {
-        // SET=1, writing VAL changes OFF but not DVAL
-        let (dval, _rval, off) = cascade_from_val(
-            100.0,
-            MotorDir::POS,
-            50.0,
-            FreezeOffset::VARIABLE,
-            0.01,
-            true,
-            25.0,
-        )
-        .unwrap();
-        assert_eq!(dval, 25.0); // DVAL unchanged (= current_dval)
-        assert_eq!(off, 75.0); // 100 - 1*25
     }
 }

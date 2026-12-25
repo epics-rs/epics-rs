@@ -25,6 +25,7 @@ use epics_base_rs::server::record::{
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
+use crate::asked::{Drive, Order, Position, Restored};
 use crate::coordinate;
 use crate::device_state::*;
 use crate::device_support::{BuildError, DialLimitReset, EndTrans, LimitBuild};
@@ -620,6 +621,7 @@ impl MotorRecord {
             None if self.device_state.is_some() => self.determine_event(),
             injected => injected,
         };
+        self.end_open_loop_target();
         self.process_event(event)
     }
 
@@ -629,6 +631,7 @@ impl MotorRecord {
     fn open_pass(&mut self) -> ProcessActions {
         if !self.closed_loop_dol_collection() {
             self.internal.dol = None;
+            self.internal.dol_seen = None;
             return ProcessActions::new();
         }
         self.dol_read = DolRead::Ahead;
@@ -1103,8 +1106,8 @@ impl Record for MotorRecord {
         {
             // In a closed loop the others ask for DOL's value, a refused one
             // too.
-            if !dval {
-                self.internal.dol_refused = None;
+            if !dval && self.internal.dol_refused.take().is_some() {
+                self.internal.dol_seen = None;
             }
             if self.stat.dmov != 0 {
                 // C 2603-2606 posts the blink itself.

@@ -1,9 +1,14 @@
 use super::*;
 
 impl MotorRecord {
-    /// The pass a put to `src` starts.
+    /// The pass for a drive field the caller has stored itself.
     pub fn plan_motion(&mut self, src: CommandSource) -> ProcessEffects {
         self.note_raw_write(src);
+        self.serve_put(src)
+    }
+
+    /// The pass a put to `src` starts.
+    fn serve_put(&mut self, src: CommandSource) -> ProcessEffects {
         self.last_write = Some(src);
         self.recompute_lvio_during_motion();
         let mut effects = ProcessEffects::default();
@@ -26,19 +31,19 @@ impl MotorRecord {
         if res_reanchor {
             self.dispatch_res_reanchor(effects);
         }
-        let loading = self.stat.mip.contains(MipFlags::LOAD_P);
-        let loads = !loading && self.load_place(effects);
-        if stopped || res_reanchor || loads {
+        self.load_place(effects);
+        if stopped || res_reanchor {
             return;
         }
         self.choose_restored();
-        if self.internal.sent.phase == Phase::Owed
-            && self.at_rest()
-            && !self.closed_loop_dol_collection()
-        {
+        let owed = match self.internal.sent.phase {
+            Phase::Owed => !self.closed_loop_dol_collection(),
+            phase => phase == Phase::Left,
+        };
+        if owed && self.at_rest() {
             self.refresh_readback();
-            if !self.target_waits() {
-                self.settle_place();
+            if !self.target_waits() || self.loads_position() {
+                self.beside_position(Self::settle_place);
             }
         }
         // C 1994-2198: a closed loop with a DOL link reads neither the
@@ -75,7 +80,7 @@ impl MotorRecord {
             if self.stat.dmov == 0 {
                 return;
             }
-        } else if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl || waits {
+        } else if self.stat.dmov == 0 || waits {
             // C 2241. A put to a drive field has dropped DMOV (2591-2620), so a
             // put of the same value moves again.
             self.plan_absolute_move(effects);
@@ -94,7 +99,7 @@ impl MotorRecord {
         };
         let failed = read == LinkRead::Failed;
         self.internal.dol_udf = Some(failed);
-        if failed {
+        if failed && !self.loads_position() {
             self.leave_at_failed_dol(&mut effects);
         } else {
             // #231: the VAL put's refusal, for the VAL a source gives.
@@ -111,8 +116,14 @@ impl MotorRecord {
 
     /// A value the port refused is no target: VAL and LVAL are the last one's,
     /// in the frame a DIR put may have left since. A DVAL put goes ahead of the
-    /// value DOL gave before (2204).
+    /// value DOL gave before (2204). In SET mode, or beside a position, the value
+    /// read last is no order again; C loads it where the axis was stopped short
+    /// of it (2257).
     fn collect_dol(&mut self, value: f64) {
+        let seen = self.internal.dol_seen;
+        if self.load_admissible(self.dial_of(Drive::Dol, value)) {
+            self.internal.dol_seen = Some(value);
+        }
         let refused = self.internal.dol_refused.filter(|&v| v == value);
         let value = if refused.is_some() {
             let last = coordinate::dial_to_user(self.internal.ldvl, self.conv.dir, self.pos.off);
@@ -121,25 +132,48 @@ impl MotorRecord {
         } else {
             value
         };
-        // A put DOL replaces has been seen by a client.
-        if value != self.pos.val {
-            self.mark(m::VAL);
-        }
-        self.pos.val = value;
-        self.internal.dol_refused = refused;
-        self.internal.dol = Some(value);
         // LVAL is the VAL of the last target's DVAL, which rounding may keep
         // apart from the value that gave it.
-        let new = value != self.internal.lval
-            && coordinate::user_to_dial(value, self.conv.dir, self.pos.off) != self.internal.ldvl;
+        let last = self.internal.lval;
+        let for_positions = self.in_set_mode() || self.loads_position();
+        let new = if for_positions {
+            let settled = self.settled();
+            refused.is_none() && value != seen.unwrap_or(last) && !(settled && value == last)
+        } else {
+            let dial = self.dial_of(Drive::Dol, value);
+            let last = if self.target_given_by(&[Drive::Dol]) {
+                self.internal.asked.dial() == Some(dial)
+            } else {
+                value == last || dial == self.internal.ldvl
+            };
+            !last
+        };
         if new {
-            self.internal.asked = Some(Drive::Dol);
-        } else if self.internal.asked == Some(Drive::Val) {
-            self.internal.served();
-            if self.pos.dval != self.internal.ldvl {
-                self.pos.dval = self.internal.ldvl;
-                self.mark(m::DVAL);
-            }
+            self.leave_other_kind();
+        }
+        let val = if new || !for_positions {
+            value
+        } else {
+            self.internal.lval
+        };
+        // A put DOL replaces has been seen by a client.
+        if val != self.pos.val {
+            self.mark(m::VAL);
+        }
+        self.pos.val = val;
+        self.internal.dol_refused = refused;
+        self.internal.dol = Some(value);
+        if new {
+            self.note(Drive::Dol, value);
+        }
+    }
+
+    /// DOL alone gives VAL and RVAL in a closed loop: a target one of them gave
+    /// before the loop was closed ends.
+    pub(super) fn end_open_loop_target(&mut self) {
+        if self.closed_loop_dol_collection() && self.target_given_by(&[Drive::Val, Drive::Rval]) {
+            self.internal.asked.end();
+            self.set_last_target(self.internal.ldvl);
         }
     }
 
@@ -157,6 +191,11 @@ impl MotorRecord {
     /// Plan an absolute move to current DVAL: C do_work's move block,
     /// dispatching only at `mip == MIP_DONE || mip == MIP_RETRY`.
     pub(crate) fn plan_absolute_move(&mut self, effects: &mut ProcessEffects) {
+        let loads = self.loads_position();
+        if !loads && self.in_set_mode() {
+            self.stay_in_set_mode();
+            return;
+        }
         // A target load_admissible refuses is one C dispatches to sit moving
         // (the oracle on motorSim, for NaN, ±Inf and -1e300). It is refused
         // like a refused move (2434-2452), before the SET test.
@@ -188,14 +227,12 @@ impl MotorRecord {
             0
         };
         self.mark(m::RDIF);
-        // C set test (2257-2263): in SET mode every move-block dispatch
-        // is a position redefinition routed to load_pos, never a motion
-        // — including deferred passes (Go/Move resume, retry, queued
-        // replay). Sits right after the DIFF/RDIF recompute and before
-        // too_small/LVIO, as in C.
-        if self.conv.set != 0 && self.conv.igset == 0 {
-            if !self.stat.mip.contains(MipFlags::LOAD_P) {
+        // C 2257-2263 loads the position of a moving axis too.
+        if loads {
+            if self.at_rest() {
                 self.load_pos(effects);
+            } else {
+                self.beside_position(Self::leave_paused_target);
             }
             return;
         }
@@ -214,9 +251,9 @@ impl MotorRecord {
         let ended = mip.is_empty() || mip == MipFlags::RETRY;
         let settles = mip.intersects(MipFlags::DELAY_REQ | MipFlags::DELAY_ACK);
         let passes = sent.phase == Phase::Running
-            || sent.phase != Phase::Rested && !self.at_rest()
+            || !sent.is_rested() && !self.at_rest()
             || mip.intersects(MipFlags::TARGETED) && !(ended || settles);
-        if !passes && self.too_close(mip.contains(MipFlags::RETRY)) {
+        if !passes && self.too_close(self.pos.dval, mip.contains(MipFlags::RETRY)) {
             // C 2334-2343: a pending non-move — the put's special()
             // blink, or a paused-RETRY resume whose error drifted
             // under RDBD — completes on this pass, put-notify included.
@@ -381,10 +418,10 @@ impl MotorRecord {
         // C 2523: a move that will need a backlash correction arms pp
         // ("do backlash from postprocess()"). Collaterally, a Pause that
         // interrupts such a move syncs at its stop completion instead of
-        // arming the paused-resume state — matching C.
-        if backlash {
-            self.internal.pp = 1;
-        }
+        // arming the paused-resume state — matching C. C only ever arms it, so
+        // the move Go sends while a STOP still slows the axis inherits the
+        // STOP's and is lost at the next Pause; that defect is not copied.
+        self.internal.pp = i16::from(backlash);
 
         let frac = f64::from(self.retry.frac);
         // The absolute FRAC dispatch (2488/2513): position = currpos +
@@ -449,17 +486,23 @@ impl MotorRecord {
     fn take_stop_or_mode(&mut self, effects: &mut ProcessEffects) -> bool {
         // A C defect not copied: with an SPMG change beside it C leaves STOP
         // at 1 (1858-1865), and the next pass stops the axis again.
-        self.internal.lspg = self.ctrl.spmg;
+        let before = std::mem::replace(&mut self.internal.lspg, self.ctrl.spmg);
         let stop = std::mem::take(&mut self.ctrl.stop) != 0;
         if stop {
             self.mark(m::STOP);
         }
         match self.ctrl.spmg {
             mode if stop || mode == SpmgMode::STOP => {
-                self.stop_axis(effects);
+                let held = matches!(before, SpmgMode::STOP | SpmgMode::PAUSE);
+                self.stop_axis(held, effects);
                 true
             }
             SpmgMode::PAUSE => {
+                // A position on its way is no motion: C moves to it on Go.
+                if self.stat.mip.contains(MipFlags::LOAD_P) {
+                    effects.commands.push(MotorCommand::stop_axis());
+                    return true;
+                }
                 self.send_stop(End::Pause, effects);
                 // C 1899-1911. pp stays as it is: the drive fields keep the
                 // target Go resumes. A home is given up with every button,
@@ -493,12 +536,25 @@ impl MotorRecord {
             }
             // Move and any ordinal past it (C 1927-1933).
             _ => {
+                self.retry.rcnt = 0;
+                self.mark(m::RCNT);
+                // What runs keeps its own end where no move takes over: in SET
+                // mode, ahead of a position, and a jog still at the target.
+                let target = self.internal.asked.dial().unwrap_or(self.pos.dval);
+                let jogs = self.stat.mip.intersects(MipFlags::JOGF | MipFlags::JOGR);
+                let takes_over = !(self.in_set_mode()
+                    || self.loads_position()
+                    || jogs && self.too_close(target, false));
+                if !takes_over && !self.at_rest() {
+                    return false;
+                }
                 // What a refused put leaves running keeps its last leg.
                 self.internal.backlash_pending |= self.stat.mip.contains(MipFlags::JOG_BL1);
-                self.stat.mip = MipFlags::empty();
-                self.retry.rcnt = 0;
+                self.end_dwell();
+                // C moves to a position it has only just sent.
+                self.stat.mip &= MipFlags::LOAD_P;
                 self.internal.queued_motion = None;
-                self.mark(m::MIP | m::RCNT);
+                self.mark(m::MIP);
                 false
             }
         }
@@ -508,7 +564,7 @@ impl MotorRecord {
     /// DMOV waits for the axis to rest. C leaves a stop under way, a retry, a
     /// queued home and whatever waits for Go as they are (1874-1888, 1895-1896),
     /// and they start after the STOP.
-    pub(super) fn stop_axis(&mut self, effects: &mut ProcessEffects) {
+    pub(super) fn stop_axis(&mut self, held: bool, effects: &mut ProcessEffects) {
         let mip = self.stat.mip;
         // The limit check may ask for the stop of a leg this very pass started.
         let rests = self.at_rest() && !effects.commands.iter().any(MotorCommand::starts_motion);
@@ -517,13 +573,15 @@ impl MotorRecord {
         let relatives = self.relatives_put();
         let waits = relatives
             || self.internal.asked.is_some()
-            || self.pos.dval != self.internal.ldvl
             || [ctrl.jogf, ctrl.jogr, ctrl.homf, ctrl.homr] != [0; 4];
         if rests && !waits && self.stat.dmov != 0 && (mip.is_empty() || mip == MipFlags::STOP) {
             // "Just in case" (C 1870): a servo may still be settling. VAL stays
             // where the last move left it, and Go does not try it again.
             if !self.internal.sent.is_over() && self.misses_target() {
-                self.internal.sent.phase = Phase::Dropped;
+                self.internal.sent.phase = match self.internal.sent.phase {
+                    Phase::GivenUp | Phase::Short => Phase::Dropped,
+                    _ => Phase::Missed,
+                };
             }
             effects.commands.push(MotorCommand::stop_axis());
             return;
@@ -544,8 +602,16 @@ impl MotorRecord {
             self.read_place();
         }
         let ended = rests && self.stat.mip.is_empty();
-        self.stand_down(ended);
-        self.internal.asked = None;
+        let end = |rec: &mut Self| {
+            rec.internal.asked.end();
+            rec.stand_down(ended);
+        };
+        // What waits for Go is given up, a position too, as in C.
+        if rests || held {
+            end(self);
+        } else {
+            self.beside_position(end);
+        }
         // As in C, the end of the stop drops what is put until then only where
         // MOVN is 1 now.
         self.internal.pp = i16::from(moves || self.stat.mip.contains(MipFlags::DELAY_REQ));
@@ -565,16 +631,15 @@ impl MotorRecord {
         let phase = self.internal.sent.phase;
         if !self.internal.sent.is_over() {
             // The axis rests at its last target.
-        } else if self.closed_loop_dol_collection() {
+        } else if self.closed_loop_dol_collection() && phase != Phase::Left {
             let (val, dval, last) = (self.pos.val, self.pos.dval, self.internal.ldvl);
             self.pos.dval = last;
             if phase == Phase::Owed {
                 if let Some(value) = self.internal.dol {
                     self.pos.val = value;
-                    self.internal.asked = Some(Drive::Dol);
-                    self.collect_put();
+                    self.pos.dval = self.dial_of(Drive::Dol, value);
                     if !self.target_admissible() {
-                        self.pos.dval = self.internal.ldvl;
+                        self.pos.dval = last;
                     }
                 }
                 // A loop opened before DLY is over leaves the place.
@@ -599,6 +664,15 @@ impl MotorRecord {
         }
     }
 
+    /// With the dwell of a stopped motion goes its last readback, which would
+    /// take the place of what is put from here on.
+    fn end_dwell(&mut self) {
+        let dwell = MipFlags::DELAY_REQ | MipFlags::DELAY_ACK;
+        if self.stat.mip.intersects(dwell) {
+            self.internal.pp = 0;
+        }
+    }
+
     /// Ends a pass that sends nothing and leaves no MIP: DMOV is 1 only at rest.
     /// A stop whose MIP Go or Move took runs out as one, any other motion as an
     /// external one.
@@ -611,7 +685,7 @@ impl MotorRecord {
             return;
         }
         let phase = self.internal.sent.phase;
-        if matches!(phase, Phase::Running | Phase::Rested) {
+        if phase == Phase::Running || self.internal.sent.is_rested() {
             self.stat.mip = MipFlags::EXTERNAL;
         } else {
             self.stat.mip = MipFlags::STOP;
@@ -1127,16 +1201,15 @@ impl MotorRecord {
             End::WrongWay | End::Pause | End::Button => {
                 if pursued || sent.phase == Phase::Running {
                     sent.phase = Phase::GivenUp;
-                    self.internal.next.get_or_insert(self.internal.ldvl);
                 }
             }
             End::Stop | End::LimitSwitch => {
-                let stopped = matches!(sent.phase, Phase::Owed | Phase::Dropped);
+                let stopped = matches!(sent.phase, Phase::Owed | Phase::Dropped | Phase::Missed);
                 sent.phase = match end {
                     End::LimitSwitch if driven && !stopped => Phase::Barred,
                     _ => Phase::Owed,
                 };
-                self.internal.next = None;
+                self.internal.asked.admit(None);
             }
         }
     }
@@ -1170,8 +1243,8 @@ impl MotorRecord {
 
     /// C 2313-2330: under RDBD for a retry, else under one motor step or inside
     /// the open SPDB window around DRBV.
-    pub(super) fn too_close(&self, retry: bool) -> bool {
-        let (mres, dval, drbv) = (self.conv.mres, self.pos.dval, self.pos.drbv);
+    pub(super) fn too_close(&self, dval: f64, retry: bool) -> bool {
+        let (mres, drbv) = (self.conv.mres, self.pos.drbv);
         if mres == 0.0 {
             return false;
         }
@@ -1226,7 +1299,7 @@ impl MotorRecord {
             && self.target_admissible()
             && !self.readback_fails()
         {
-            self.internal.next = Some(self.pos.dval);
+            self.internal.asked.admit(Some(self.pos.dval));
         }
     }
 
@@ -1235,7 +1308,7 @@ impl MotorRecord {
     /// Returns whether a target was adopted; no drive field is new to do_work
     /// either way.
     pub(super) fn settle_target(&mut self) -> bool {
-        if !self.target_waits() {
+        if !self.target_waits() || self.loads_position() {
             return false;
         }
         let adopted = self.pos.dval != self.internal.ldvl && self.move_admitted();
@@ -1268,11 +1341,7 @@ impl MotorRecord {
 
     /// Whether a target is put that do_work has not served.
     pub(super) fn target_waits(&self) -> bool {
-        match self.internal.asked {
-            None => false,
-            Some(Drive::Val | Drive::Rval) => !self.closed_loop_dol_collection(),
-            Some(Drive::Dval | Drive::Dol | Drive::Restored(_)) => true,
-        }
+        self.internal.asked.is_some()
     }
 
     /// What the end of a motion asks before it stores the lasts. RLV and the
@@ -1330,7 +1399,9 @@ impl MotorRecord {
 
     pub(super) fn move_admitted(&mut self) -> bool {
         let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
-        self.load_admissible(self.pos.dval)
+        !self.loads_position()
+            && !self.in_set_mode()
+            && self.load_admissible(self.pos.dval)
             && self.soft_limits_admit(preferred)
             && !self.readback_fails()
     }
@@ -1351,9 +1422,36 @@ impl MotorRecord {
         }
     }
 
-    /// Whether a target redefines the position (C 2257) and moves nothing.
     pub(super) fn loads_position(&self) -> bool {
+        self.internal.asked.is_position()
+    }
+
+    fn target_given_by(&self, fields: &[Drive]) -> bool {
+        matches!(self.internal.asked.get(), Some(Order::Target { from, .. }) if fields.contains(&from))
+    }
+
+    /// Where the axis moves to no target.
+    fn in_set_mode(&self) -> bool {
         self.conv.set != 0 && self.conv.igset == 0
+    }
+
+    /// A target, a paused one or a retry met in SET mode is given up once
+    /// nothing is under way that may still end after SET is 0 again.
+    fn stay_in_set_mode(&mut self) {
+        if !(self.stat.mip.is_empty() || self.stat.mip == MipFlags::RETRY) {
+            return;
+        }
+        self.leave_paused_target();
+        self.refuse_move_restore_lasts();
+    }
+
+    fn leave_paused_target(&mut self) {
+        if matches!(self.internal.sent.phase, Phase::GivenUp | Phase::Short) {
+            self.take_place();
+            if self.internal.sent.phase == Phase::Owed {
+                self.internal.sent.phase = Phase::Left;
+            }
+        }
     }
 
     pub(super) fn readback_fails(&self) -> bool {
@@ -1374,19 +1472,27 @@ impl MotorRecord {
     /// Returns whether the axis is to go to it.
     fn take_back_target(&mut self) -> bool {
         let refused = self.pos.dval;
+        if self.in_set_mode() {
+            self.leave_paused_target();
+        }
         let goes_on = match self.internal.sent.phase {
             Phase::Running => true,
-            Phase::Rested => !self.stat.mip.is_empty(),
-            Phase::GivenUp | Phase::Dropped | Phase::Barred | Phase::Owed => false,
+            Phase::Rested | Phase::Short => !self.stat.mip.is_empty(),
+            _ => false,
         };
-        let next = self.internal.next;
+        let paused = self.internal.sent.phase == Phase::GivenUp;
+        let next = self.internal.asked.admitted();
+        let next = next.or(paused.then_some(self.internal.ldvl));
         let next = next.filter(|&next| !goes_on && next != refused);
         self.set_last_target(self.internal.ldvl);
-        self.internal.next = next;
+        self.internal.asked.admit(next);
         if let Some(next) = next.filter(|&next| next != self.pos.dval) {
             self.pos.dval = next;
             self.derive_from_dval();
-            self.internal.asked = Some(Drive::Dval);
+            self.internal.asked.put(Order::Target {
+                dial: next,
+                from: Drive::Dval,
+            });
         }
         next.is_some() || goes_on && self.pos.dval != refused
     }
@@ -1414,12 +1520,12 @@ impl MotorRecord {
         let (mip, lvio) = (self.stat.mip, self.limits.lvio);
         if lvio == 0 && self.readback_fails() && self.internal.sent.phase != Phase::Running {
             // The link refuses the pass and not the target, which stays, as in C.
-            let next = self.internal.next;
+            let next = self.internal.asked.admitted();
             self.refuse_move_restore_lasts();
-            if !self.at_rest() {
-                self.internal.next = next;
-            } else if self.internal.sent.phase == Phase::GivenUp {
-                self.internal.sent.phase = Phase::Rested;
+            if self.at_rest() {
+                self.internal.sent.end_pause();
+            } else {
+                self.internal.asked.admit(next);
             }
             return;
         }
@@ -1439,9 +1545,9 @@ impl MotorRecord {
         }
         if !goes {
             match self.internal.sent.phase {
-                Phase::Rested => {}
+                Phase::Rested | Phase::Short | Phase::Left => {}
                 // The last target stays, or DOL's value would be new beside it.
-                Phase::Owed | Phase::Dropped | Phase::Barred
+                Phase::Owed | Phase::Dropped | Phase::Barred | Phase::Missed
                     if self.closed_loop_dol_collection() => {}
                 _ => self.take_place(),
             }
@@ -1458,7 +1564,8 @@ impl MotorRecord {
         }
     }
 
-    /// The refusal of a position load: the drive fields roll back to the last
+    /// The refusal of a position load, or of a target in SET mode: the drive
+    /// fields roll back to the last
     /// target, an armed retry collapses to DONE, and a pending completion (DMOV
     /// still low with nothing left in flight) finishes with DMOV = TRUE.
     pub(crate) fn refuse_move_restore_lasts(&mut self) {
@@ -1503,18 +1610,22 @@ impl MotorRecord {
     /// the cycle (process 1405-1409: MIP_LOAD_P -> MIP_DONE, DMOV ->
     /// TRUE, no DLY and no retry evaluation).
     pub(crate) fn load_pos(&mut self, effects: &mut ProcessEffects) {
-        // A C defect not copied: C 3796-3798 stores a Variable offset that
-        // is not finite. The redefinition is refused like a refused move
-        // (2434-2452).
-        let variable_off = if self.conv.foff.is_frozen() {
-            None
-        } else {
-            let off = coordinate::calc_offset(self.pos.val, self.pos.dval, self.conv.dir);
-            if off.is_none() {
-                self.refuse_move_restore_lasts();
-                return;
-            }
+        let Some(position) = self.internal.asked.position() else {
+            return;
+        };
+        let val = self.val_of(position);
+        let Position { dial, frozen, .. } = position;
+        // C 3782-3800: a frozen offset keeps OFF, a variable one VAL.
+        let new_off = if frozen {
+            self.pos.off
+        } else if let Some(off) = coordinate::calc_offset(val, dial, self.conv.dir) {
             off
+        } else {
+            // A C defect not copied: C 3796-3798 stores a Variable offset that
+            // is not finite. The redefinition is refused like a refused move
+            // (2434-2452).
+            self.refuse_move_restore_lasts();
+            return;
         };
         let last = self.internal.loads.last();
         let loaded = last.map(|load| load.position * self.conv.mres);
@@ -1523,29 +1634,27 @@ impl MotorRecord {
         let off = self.pos.off;
         let dol = self
             .closed_loop_dol_collection()
-            .then(|| self.internal.dol_refused.unwrap_or(self.pos.val));
-        self.internal.served();
-        self.internal.ldvl = self.pos.dval;
-        self.internal.sent = Sent::running(self.pos.dval);
-        self.internal.set_lval(self.pos.val);
+            .then_some(self.internal.dol_seen)
+            .flatten();
+        self.internal.asked.end();
+        self.pos.dval = dial;
+        self.internal.ldvl = dial;
+        self.internal.sent = Sent::running(dial);
+        if frozen || val != self.pos.val {
+            self.mark(m::VAL);
+        }
+        self.pos.val = val;
+        self.internal.set_lval(val);
         if self.conv.mres != 0.0 {
             self.set_rval(coordinate::to_long(
                 (self.pos.dval / self.conv.mres).round(),
             ));
         }
         self.internal.lrvl = self.pos.rval;
-        if let Some(off) = variable_off {
-            // C 3792-3800: adjust the offset to keep VAL and retranslate
-            // the user limits.
-            self.pos.off = off;
+        if !frozen {
+            self.pos.off = new_off;
             self.mark(m::OFF);
             self.set_userlimits();
-        } else {
-            // C 3782-3791: translate dial to user through the frozen
-            // offset.
-            self.pos.val = coordinate::dial_to_user(self.pos.dval, self.conv.dir, self.pos.off);
-            self.mark(m::VAL);
-            self.internal.set_lval(self.pos.val);
         }
         // C load_pos (motorRecord.cc:3771-3817) marks M_RVAL/M_VAL/M_OFF/
         // M_MIP/M_DMOV but never recomputes or MARKs RBV: the readback is
@@ -1561,6 +1670,7 @@ impl MotorRecord {
         if self.device_state.is_some() {
             self.internal.loads.push(PositionLoad {
                 position,
+                to: self.pos.dval,
                 dval,
                 sent,
                 off,
@@ -1587,9 +1697,10 @@ impl MotorRecord {
 
     /// The controller never got the positions of `refused`: OFF and the drive
     /// fields are what they were, and a target written since, in a frame that
-    /// never was, is given up. C keeps the new OFF, and every later move goes
-    /// to the wrong dial position.
+    /// never was, is given up. A position is not. C keeps the new OFF, and
+    /// every later move goes to the wrong dial position.
     pub(super) fn undo_loads(&mut self, refused: &[MotorCommand]) {
+        self.name_the_place();
         let (mut newest, mut oldest) = (None, None);
         for command in refused.iter().rev() {
             let MotorCommand::SetPosition { position } = command else {
@@ -1607,7 +1718,37 @@ impl MotorRecord {
                 self.pos.off = load.off;
                 self.mark(m::OFF);
             }
-            self.set_last_target(load.dval);
+            let val = self.pos.val;
+            let asked = self.internal.asked.get();
+            self.beside_position(|rec| rec.set_last_target(load.dval));
+            match asked {
+                Some(Order::Target {
+                    from: from @ Drive::Val,
+                    ..
+                }) => {
+                    self.pos.val = val;
+                    let dial = self.dial_of(from, val);
+                    self.internal.asked.put(Order::Target { dial, from });
+                }
+                // DOL is read again.
+                Some(Order::Target {
+                    from: Drive::Dol, ..
+                }) => {}
+                Some(order @ Order::Target { .. }) => self.internal.asked.put(order),
+                Some(Order::Position(Position {
+                    val: Some(val),
+                    frozen: true,
+                    ..
+                })) => {
+                    self.pos.dval = self.dial_of(Drive::Val, val);
+                    self.internal.asked.put(Order::Position(Position {
+                        dial: self.pos.dval,
+                        val: Some(val),
+                        frozen: true,
+                    }));
+                }
+                _ => {}
+            }
             self.internal.sent = Sent::rested(load.sent);
             self.internal.dol_refused = dol;
             if self.internal.dol == sent_for {
@@ -1722,8 +1863,10 @@ impl MotorRecord {
             m::OFF
         });
         if self.stat.dmov != 0 {
-            self.stat.mip = MipFlags::LOAD_P;
-            self.mark(m::MIP);
+            if self.stat.mip.is_empty() {
+                self.stat.mip = MipFlags::LOAD_P;
+                self.mark(m::MIP);
+            }
             self.set_dmov(false);
         }
         let position = self.raw_position(place);
@@ -1749,53 +1892,206 @@ impl MotorRecord {
         self.mark(m::HLM | m::LLM);
     }
 
-    /// A put to `field`, ahead of its store: the target it gives replaces any
-    /// that waits. `same` says the field holds the value already, which is a
-    /// target only beside another one, after the end of that target, or where
-    /// `special` has dropped an idle axis' DMOV for it.
-    pub(super) fn ask(&mut self, field: Drive, same: bool) {
+    /// A put of `value` to `field`, ahead of its store. In Use mode the value
+    /// the field holds already is a target only beside another one, after the
+    /// end of that target, or where `special` has dropped an idle axis' DMOV for
+    /// it.
+    pub(super) fn ask(&mut self, field: Drive, value: f64) {
         if !self.closed_loop_dol_collection() {
             self.drop_relatives();
-        } else if field != Drive::Dval && self.internal.asked.is_some() {
-            return;
         }
+        let shown = match field {
+            Drive::Val | Drive::Dol => self.pos.val,
+            Drive::Dval => self.pos.dval,
+            Drive::Rval => f64::from(self.pos.rval),
+        };
         let dropped_dmov = self.stat.dmov == 0 && self.stat.mip.is_empty();
-        let new = !same || self.internal.asked.is_some() || self.internal.sent.is_over();
-        if new || dropped_dmov {
-            self.internal.asked = Some(field);
+        if value != shown
+            || dropped_dmov
+            || self.in_set_mode()
+            || self.internal.asked.is_some()
+            || self.internal.sent.is_over()
+        {
+            self.leave_other_kind();
+            self.note(field, value);
+        }
+    }
+
+    /// The one way a value comes to wait for do_work, after
+    /// [`Self::leave_other_kind`].
+    fn note(&mut self, field: Drive, value: f64) {
+        let dial = self.dial_of(field, value);
+        let waits = self.internal.asked.position();
+        let frozen = self.conv.foff.is_frozen();
+        let by_val = matches!(field, Drive::Val | Drive::Dol);
+        let order = if !self.in_set_mode() {
+            Order::Target { dial, from: field }
+        } else if by_val && !frozen && !(self.settled() && value == self.internal.lval) {
+            Order::Name { val: value, waits }
+        } else {
+            let val = if by_val {
+                Some(value)
+            } else {
+                waits.filter(|p| !p.frozen && !frozen).and_then(|p| p.val)
+            };
+            Order::Position(Position { dial, val, frozen })
+        };
+        self.internal.asked.put(order);
+    }
+
+    fn val_of(&self, position: Position) -> f64 {
+        let Position { dial, val, frozen } = position;
+        val.unwrap_or(if frozen {
+            coordinate::dial_to_user(dial, self.conv.dir, self.pos.off)
+        } else {
+            self.pos.val
+        })
+    }
+
+    fn nothing_waits(&self) -> bool {
+        self.internal.asked.is_none() && self.internal.asked.admitted().is_none()
+    }
+
+    /// At rest at the last target, with nothing waiting.
+    fn settled(&self) -> bool {
+        self.at_rest() && self.nothing_waits() && self.internal.sent.phase == Phase::Rested
+    }
+
+    /// A value that is DVAL's in its own field is no other dial value, though it
+    /// may not convert back to the same one.
+    fn dial_of(&self, field: Drive, value: f64) -> f64 {
+        let (dir, off) = (self.conv.dir, self.pos.off);
+        match field {
+            Drive::Dval => value,
+            Drive::Val | Drive::Dol => {
+                if value == coordinate::dial_to_user(self.pos.dval, dir, off) {
+                    self.pos.dval
+                } else {
+                    coordinate::user_to_dial(value, dir, off)
+                }
+            }
+            Drive::Rval => {
+                let steps = coordinate::to_long(value);
+                if steps == self.target_rval() {
+                    self.pos.dval
+                } else {
+                    coordinate::raw_to_dial(steps, self.conv.mres)
+                }
+            }
+        }
+    }
+
+    /// What a stop, the end of a motion or a refusal stores is not for a
+    /// position that waits for the axis to rest: C has loaded it by then (2257).
+    pub(super) fn beside_position<T>(&mut self, store: impl FnOnce(&mut Self) -> T) -> T {
+        if self.loads_position() {
+            self.collect_put();
+        }
+        let Some(waits) = self.internal.asked.position() else {
+            return store(self);
+        };
+        let position = self.internal.asked.set_aside();
+        self.pos.dval = self.internal.ldvl;
+        let stored = store(self);
+        self.internal.asked = position;
+        self.pos.dval = waits.dial;
+        self.pos.val = self.val_of(waits);
+        stored
+    }
+
+    /// An OFF or DIR put is newer than the VAL a position was put with.
+    pub(super) fn reframe_position(&mut self) {
+        if let Some(position) = self.internal.asked.position() {
+            self.internal.asked.put(Order::Position(Position {
+                val: (!position.frozen).then_some(self.pos.val),
+                ..position
+            }));
+        }
+    }
+
+    /// Ahead of the store of a put: a position counts from where the axis is,
+    /// not from a target that waits, nor a target from a position.
+    fn leave_other_kind(&mut self) {
+        self.name_the_place();
+        if self.target_waits() && self.loads_position() != self.in_set_mode() {
+            self.set_last_target(self.internal.ldvl);
         }
     }
 
     /// A restore has changed `field`. Which field gives the target is asked
-    /// only by the pass, as OMSL may come later in the file; so a DVAL put that
-    /// waits is kept for a closed loop.
+    /// only by the pass, as OMSL may come later in the file; so a target or a
+    /// position that waits in DVAL is kept for a closed loop.
     pub(super) fn ask_restored(&mut self, field: fn(&mut Restored) -> &mut bool) {
-        let mut changed = match self.internal.asked {
-            Some(Drive::Restored(changed)) => changed,
-            waits => Restored {
-                dval: waits == Some(Drive::Dval),
+        let mut changed = match self.internal.asked.get() {
+            Some(Order::Restored(changed)) => changed,
+            _ => Restored {
+                dval: !self.target_given_by(&[Drive::Val, Drive::Rval, Drive::Dol])
+                    && self.internal.asked.dial() == Some(self.pos.dval),
                 ..Restored::default()
             },
         };
         *field(&mut changed) = true;
-        self.internal.asked = Some(Drive::Restored(changed));
+        self.internal.asked.put(Order::Restored(changed));
+        self.restored_in();
+    }
+
+    /// SET and FOFF may come later in the file than the drive fields too.
+    pub(super) fn restored_in(&mut self) {
+        if let Some(Order::Restored(changed)) = self.internal.asked.get() {
+            self.internal.asked.put(Order::Restored(Restored {
+                set: self.in_set_mode(),
+                frozen: self.conv.foff.is_frozen(),
+                ..changed
+            }));
+        }
     }
 
     /// C's order: RVAL goes into DVAL, and VAL ahead of both (2196-2204). A
     /// closed loop reads DVAL alone.
     fn choose_restored(&mut self) {
-        let Some(Drive::Restored(changed)) = self.internal.asked else {
+        let Some(Order::Restored(changed)) = self.internal.asked.get() else {
             return;
         };
+        self.internal.asked.end();
+        let Restored {
+            val,
+            dval,
+            rval,
+            set,
+            frozen,
+        } = changed;
         let led = self.closed_loop_dol_collection();
-        if changed.val && changed.rval && !led {
-            self.pos.dval = coordinate::raw_to_dial(self.pos.rval, self.conv.mres);
+        if led && !dval {
+            self.set_last_target(self.internal.ldvl);
+            return;
         }
-        self.internal.asked = Some(match changed {
-            Restored { dval: true, .. } if led => Drive::Dval,
-            Restored { val: true, .. } => Drive::Val,
-            Restored { rval: true, .. } => Drive::Rval,
-            _ => Drive::Dval,
+        if rval && !led {
+            self.pos.dval = self.dial_of(Drive::Rval, f64::from(self.pos.rval));
+        }
+        let by_val = val && !led;
+        let dial = if by_val {
+            self.dial_of(Drive::Val, self.pos.val)
+        } else {
+            self.pos.dval
+        };
+        let from = if by_val { Drive::Val } else { Drive::Dval };
+        self.internal.asked.put(if !set {
+            Order::Target { dial, from }
+        } else if by_val && !frozen {
+            Order::Name {
+                val: self.pos.val,
+                waits: (dval || rval).then_some(Position {
+                    dial: self.pos.dval,
+                    val: None,
+                    frozen,
+                }),
+            }
+        } else {
+            Order::Position(Position {
+                dial,
+                val: by_val.then_some(self.pos.val),
+                frozen,
+            })
         });
     }
 
@@ -1807,88 +2103,151 @@ impl MotorRecord {
         }
     }
 
-    /// A caller of `plan_motion` may have stored the drive field itself: C's
-    /// question (2196-2204).
+    /// C's question (2196-2204), for a field no put has stored.
     fn note_raw_write(&mut self, src: CommandSource) {
-        let val = matches!(src, CommandSource::Val | CommandSource::Set);
-        let rval = matches!(src, CommandSource::Rval | CommandSource::Set);
-        if self.internal.asked.is_some() {
-        } else if val && self.pos.val != self.internal.lval {
-            self.internal.asked = Some(Drive::Val);
-        } else if rval && self.pos.rval != self.internal.lrvl {
-            self.internal.asked = Some(Drive::Rval);
+        use CommandSource::{Dval, Rval, Set, Spmg, Val};
+        let waits = self.internal.asked.get();
+        if waits.is_none() && matches!(src, Val | Set) && self.pos.val != self.internal.lval {
+            self.note(Drive::Val, self.pos.val);
+        } else if waits.is_none()
+            && matches!(src, Rval | Set)
+            && self.pos.rval != self.internal.lrvl
+        {
+            self.note(Drive::Rval, f64::from(self.pos.rval));
+        } else if matches!(waits, None | Some(Order::Target { .. }))
+            && matches!(src, Val | Dval | Set | Spmg)
+            && self.pos.dval != self.internal.ldvl
+            && Some(self.pos.dval) != self.internal.asked.dial()
+        {
+            self.note(Drive::Dval, self.pos.dval);
         }
     }
 
     /// C do_work's collection of the drive fields (2163-2235). Whether VAL
-    /// redefined the offset (SET with a variable offset), which ends the pass
-    /// ahead of the Stop and Pause return.
+    /// named the place and that was all, which ends the pass ahead of the Stop
+    /// and Pause return.
     fn collect(&mut self) -> bool {
         self.fold_relatives();
         self.mark_val_collected();
-        if self.redefines_offset() {
-            self.set_mode_redefine_val(self.pos.val);
-            return true;
-        }
+        let named = matches!(self.internal.asked.get(), Some(Order::Name { .. }));
         self.collect_put();
-        false
+        if !named || self.loads_position() {
+            return false;
+        }
+        // C 2206-2226, with DMOV 1 for a motion under way too.
+        self.mark(m::MIP | m::DMOV);
+        if self.at_rest() {
+            self.end_dwell();
+            self.internal.sent.rest();
+            self.stat.mip = MipFlags::empty();
+            self.stat.dmov = 1;
+        }
+        true
     }
 
-    /// The target of the field put last goes into DVAL. One the axis is on its
-    /// way to is served.
+    /// What waits is shown in DVAL. A target the axis is on its way to is
+    /// served, and so is a position on its way to the controller.
     pub(super) fn collect_put(&mut self) {
         const TO_THE_LAST_TARGET: MipFlags = MipFlags::MOVE
             .union(MipFlags::MOVE_BL)
             .union(MipFlags::RETRY)
             .union(MipFlags::JOG_BL1)
-            .union(MipFlags::JOG_BL2)
-            .union(MipFlags::LOAD_P);
+            .union(MipFlags::JOG_BL2);
         self.choose_restored();
-        let (dir, off, mres) = (self.conv.dir, self.pos.off, self.conv.mres);
-        // A value that is DVAL's in its own field is no other target, though it
-        // may not convert back to the same DVAL.
-        let dval = match self.internal.asked {
-            None => return,
-            Some(Drive::Val | Drive::Rval) if self.closed_loop_dol_collection() => return,
-            Some(Drive::Val | Drive::Dol) if self.val_sets_offset() => {
-                if !self.redefines_offset() {
-                    self.val_names_the_place();
-                }
-                return;
-            }
-            Some(Drive::Val | Drive::Dol)
-                if self.pos.val != coordinate::dial_to_user(self.pos.dval, dir, off) =>
-            {
-                coordinate::user_to_dial(self.pos.val, dir, off)
-            }
-            Some(Drive::Rval) if self.pos.rval != self.target_rval() => {
-                coordinate::raw_to_dial(self.pos.rval, mres)
-            }
-            Some(_) => self.pos.dval,
+        self.name_the_place();
+        let Some(dial) = self.internal.asked.dial().filter(|_| self.target_waits()) else {
+            return;
         };
-        // From here on DVAL holds it, whatever a step is worth later.
-        if self.internal.asked == Some(Drive::Rval) {
-            self.internal.asked = Some(Drive::Dval);
-        }
-        let back = dval == self.internal.ldvl;
-        if self.pos.dval != dval {
-            self.pos.dval = dval;
+        let back = dial == self.internal.ldvl;
+        if self.pos.dval != dial {
+            self.pos.dval = dial;
             if back {
                 self.mark(m::VAL | m::DVAL);
             }
         }
-        if back {
+        if !back {
+            return;
+        }
+        let mip = self.stat.mip;
+        let served = if let Some(position) = self.internal.asked.position() {
+            let val = self.val_of(position);
+            let same = mip.contains(MipFlags::LOAD_P)
+                && (position.frozen
+                    || coordinate::calc_offset(val, dial, self.conv.dir) == Some(self.pos.off));
+            if same {
+                self.pos.val = val;
+                self.internal.set_lval(val);
+                self.set_rval(self.target_rval());
+            }
+            same
+        } else {
             self.restate_target();
             // RETRY alone is a retry no pass has sent, and a stopped axis does
             // not get there.
-            let mip = self.stat.mip;
-            if mip != MipFlags::RETRY
+            mip != MipFlags::RETRY
                 && mip.intersects(TO_THE_LAST_TARGET)
                 && !mip.contains(MipFlags::STOP)
-            {
-                self.internal.served();
+        };
+        if served {
+            self.internal.asked.end();
+        }
+    }
+
+    /// VAL put in SET mode with a variable offset (2206-2227): it names the
+    /// position that waits, else the target the axis is going to or the position
+    /// being loaded, else where the axis is. The dial value stays, and nothing goes to the controller. C takes
+    /// DVAL for the place, which a target given up may still stand in.
+    fn name_the_place(&mut self) {
+        let Some(Order::Name { val, waits }) = self.internal.asked.get() else {
+            return;
+        };
+        self.internal.asked.end();
+        if let Some(position) = waits {
+            self.internal.asked.put(Order::Position(position));
+        } else {
+            if matches!(self.internal.sent.phase, Phase::Dropped | Phase::Barred) {
+                self.take_place();
+            }
+            self.leave_paused_target();
+            if self.at_rest() {
+                self.settle_place();
             }
         }
+        let under_way = self.internal.sent.phase == Phase::Running;
+        let place = match waits {
+            Some(position) => position.dial,
+            None => {
+                if !under_way && !self.at_rest() {
+                    let loaded = self.internal.loads.last().map(|load| load.to);
+                    self.set_last_target(loaded.unwrap_or(self.pos.drbv));
+                }
+                self.pos.dval
+            }
+        };
+        // A C defect not copied: C 2215 stores the offset unchecked, so
+        // a NaN or infinite VAL, RLV, TWV or DOL makes OFF, RBV and the
+        // user limits non-finite, and every later VAL a NaN DVAL (the
+        // oracle on motorSim). The redefinition is refused like a
+        // refused move (2434-2452).
+        let Some(off) = coordinate::calc_offset(val, place, self.conv.dir) else {
+            self.beside_position(Self::refuse_move_restore_lasts);
+            return;
+        };
+        self.pos.val = val;
+        self.set_rval(self.target_rval());
+        self.pos.off = off;
+        self.reframe_loads(self.conv.dir, Some(val));
+        self.set_userlimits();
+        self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
+        self.internal.set_lval(val);
+        if let Some(position) = waits {
+            self.internal.asked.put(Order::Position(Position {
+                val: Some(val),
+                frozen: false,
+                ..position
+            }));
+        }
+        self.mark(m::VAL | m::OFF | m::RBV);
     }
 
     fn fold_rlv(&mut self) {
@@ -1909,37 +2268,22 @@ impl MotorRecord {
     /// A relative put counts from the target put last.
     fn ask_beside(&mut self, delta: f64) {
         let shown = self.pos.val;
+        self.leave_other_kind();
         self.collect_put();
-        if !self.val_sets_offset() && matches!(self.internal.asked, Some(Drive::Dval | Drive::Rval))
-        {
+        if let Some(position) = self.internal.asked.position() {
+            self.pos.val = self.val_of(position);
+        } else if self.target_given_by(&[Drive::Dval, Drive::Rval]) {
             self.pos.val = coordinate::dial_to_user(self.pos.dval, self.conv.dir, self.pos.off);
         }
         let val = self.pos.val + delta;
         if val != self.pos.val || self.internal.asked.is_some() {
-            self.internal.asked = Some(Drive::Val);
+            self.note(Drive::Val, val);
         }
         self.pos.val = val;
         // LVAL may be the same.
         if val != shown {
             self.mark(m::VAL);
         }
-    }
-
-    fn redefines_offset(&self) -> bool {
-        matches!(self.internal.asked, Some(Drive::Val | Drive::Dol))
-            && self.val_sets_offset()
-            && self.pos.val != self.internal.lval
-    }
-
-    /// Of the puts so far, a DVAL one alone can still wait.
-    fn val_names_the_place(&mut self) {
-        let waits = self.pos.dval != self.internal.ldvl;
-        self.internal.served();
-        self.internal.asked = waits.then_some(Drive::Dval);
-    }
-
-    fn val_sets_offset(&self) -> bool {
-        self.conv.set != 0 && self.conv.igset == 0 && !self.conv.foff.is_frozen()
     }
 
     /// C 2294-2305: the collection does not know which field moved DVAL, so
@@ -1954,20 +2298,16 @@ impl MotorRecord {
         (mres != 0.0).then(|| coordinate::to_long((dial / mres).round()))
     }
 
-    /// RVAL and LRVL in steps of the present MRES. An RVAL put no pass has
-    /// served counts in them already.
+    /// RVAL and LRVL in steps of the present MRES. A restored RVAL counts in them
+    /// already.
     fn count_rval(&mut self) {
-        let (Some(rval), Some(lrvl)) = (
-            self.steps_of(self.pos.dval),
-            self.steps_of(self.internal.ldvl),
-        ) else {
+        let dial = self.internal.asked.dial().unwrap_or(self.pos.dval);
+        let (Some(rval), Some(lrvl)) = (self.steps_of(dial), self.steps_of(self.internal.ldvl))
+        else {
             return;
         };
-        let put = matches!(
-            self.internal.asked,
-            Some(Drive::Rval | Drive::Restored(Restored { rval: true, .. }))
-        );
-        if !put {
+        let restored = self.internal.asked.get();
+        if !matches!(restored, Some(Order::Restored(Restored { rval: true, .. }))) {
             self.set_rval(rval);
         }
         self.internal.lrvl = lrvl;
@@ -1997,48 +2337,6 @@ impl MotorRecord {
     pub(super) fn give_up_waiting_target(&mut self) -> bool {
         self.collect();
         self.settle_target()
-    }
-
-    /// C SET + FOFF=Variable VAL collection (motorRecord.cc:2206-2227):
-    /// redefine VAL to `new_val` by adjusting the offset (DVAL
-    /// untouched), retranslate the user limits and RBV, sync LVAL. No
-    /// controller command (LOAD_POS belongs to the Frozen/DVAL/RVAL
-    /// redefinition paths). C ends a motion under way too, with DMOV 1.
-    pub(crate) fn set_mode_redefine_val(&mut self, new_val: f64) {
-        match coordinate::cascade_from_val(
-            new_val,
-            self.conv.dir,
-            self.pos.off,
-            self.conv.foff,
-            self.conv.mres,
-            true,
-            self.pos.dval,
-        ) {
-            Ok((_, _, off)) => {
-                self.pos.val = new_val;
-                self.set_rval(self.target_rval());
-                self.pos.off = off;
-                self.reframe_loads(self.conv.dir, Some(new_val));
-                self.set_userlimits();
-                self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
-                self.internal.set_lval(self.pos.val);
-                self.val_names_the_place();
-                // C 2206-2226, all unconditional.
-                self.mark(m::VAL | m::OFF | m::RBV | m::MIP | m::DMOV);
-                if self.at_rest() {
-                    self.stat.mip = MipFlags::empty();
-                    self.stat.dmov = 1;
-                } else if self.internal.sent.phase == Phase::GivenUp {
-                    self.take_place();
-                }
-            }
-            // A C defect not copied: C 2215 stores the offset unchecked, so
-            // a NaN or infinite VAL, RLV, TWV or DOL makes OFF, RBV and the
-            // user limits non-finite, and every later VAL a NaN DVAL (the
-            // oracle on motorSim). The redefinition is refused like a
-            // refused move (2434-2452).
-            Err(_) => self.refuse_move_restore_lasts(),
-        }
     }
 
     /// C: use_rel = rtry != 0 && rmod != InPosition && (ueip || urip)
@@ -2203,7 +2501,7 @@ impl MotorRecord {
         // put processed the record; a put that rode it gets do_work at the
         // callback block's exit (callback_do_work).
         match &event {
-            Some(MotorEvent::UserWrite(cmd_src)) => self.plan_motion(*cmd_src),
+            Some(MotorEvent::UserWrite(cmd_src)) => self.serve_put(*cmd_src),
             Some(MotorEvent::DeviceUpdate(status)) => {
                 self.process_motor_info(status);
                 // C 1345: the callback acknowledging a BUSY STUP skips

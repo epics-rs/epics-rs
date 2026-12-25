@@ -4,6 +4,7 @@ use asyn_rs::interfaces::motor::PostMessage;
 use epics_base_rs::server::device_support::DevicePost;
 use epics_base_rs::types::PvString;
 
+use crate::asked::Asked;
 use crate::flags::*;
 
 /// Position-related fields.
@@ -494,6 +495,8 @@ pub mod m {
 pub struct PositionLoad {
     /// What its SetPosition carries.
     pub position: f64,
+    /// Where the axis stands once it is taken.
+    pub(crate) to: f64,
     /// The last target without it.
     pub dval: f64,
     /// The target sent last without it.
@@ -553,17 +556,24 @@ pub(crate) enum Phase {
     /// with it.
     #[default]
     Rested,
-    /// Ended short of the target, which waits in `next` if the axis is to go on
-    /// to it.
+    /// Ended short of the target, and nothing takes it up again: refused, paused
+    /// with no retry to come, or left for a newer one.
+    Short,
+    /// Ended short of the target by a Pause or a button; Go takes it up again.
     GivenUp,
     /// Given up for good by a stop still under way: what VAL, DVAL and RVAL
     /// become is for `stand_down` to say where the axis comes to rest.
     Owed,
+    /// Given up in SET mode by an axis still moving: its last target is the place
+    /// where it comes to rest, while DOL drives the record too.
+    Left,
     /// Given up for good, and VAL stays.
     Dropped,
     /// Given up at a limit switch and no STOP while DOL drives the record: its
     /// next value sends the axis on from there, as in C.
     Barred,
+    /// Missed, and given up by a STOP of the axis at rest, which moves no VAL.
+    Missed,
 }
 
 impl Sent {
@@ -583,7 +593,14 @@ impl Sent {
 
     /// Given up for good, and nothing went to another target since.
     pub(crate) fn is_over(&self) -> bool {
-        matches!(self.phase, Phase::Dropped | Phase::Barred | Phase::Owed)
+        matches!(
+            self.phase,
+            Phase::Owed | Phase::Left | Phase::Dropped | Phase::Barred | Phase::Missed
+        )
+    }
+
+    pub(crate) fn is_rested(&self) -> bool {
+        matches!(self.phase, Phase::Rested | Phase::Short)
     }
 
     pub(crate) fn rest(&mut self) {
@@ -592,31 +609,17 @@ impl Sent {
         }
     }
 
+    /// Neither Go nor a refused put is to start the paused motion again.
+    pub(crate) fn end_pause(&mut self) {
+        if self.phase == Phase::GivenUp {
+            self.phase = Phase::Short;
+        }
+    }
+
     /// Nothing is to go on to it, and nothing owes a readback.
     pub(crate) fn leave(&mut self) {
         self.phase = Phase::Rested;
     }
-}
-
-/// What gives a target. The relative fields count from the target put last and
-/// become [`Drive::Val`]. A closed loop reads VAL and RVAL puts no more: `Dol`
-/// is the VAL its source gave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Drive {
-    Val,
-    Dval,
-    Rval,
-    Dol,
-    /// do_work chooses among them.
-    Restored(Restored),
-}
-
-/// The drive fields a restore after init has changed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Restored {
-    pub val: bool,
-    pub dval: bool,
-    pub rval: bool,
 }
 
 /// Internal bookkeeping fields (not directly exposed as PVs).
@@ -629,15 +632,13 @@ pub struct InternalFields {
     /// `MotorRecord::place` says where that is. C takes LDVL, which a target
     /// too close to go to becomes too, unchecked by the limits.
     pub(crate) sent: Sent,
-    /// The drive field put last, as long as its target waits for do_work to
-    /// serve it. C infers it from the fields that differ from their lasts, so
-    /// a second put loses to the first.
-    pub(crate) asked: Option<Drive>,
-    /// The target the limits admitted last while a motion kept it waiting:
-    /// what a put refused after it goes back to once that motion is given up.
-    pub(crate) next: Option<f64>,
+    /// What was put last, as long as it waits for do_work to serve it.
+    pub(crate) asked: Asked,
     /// The target DOL gave last since the loop is closed, unless it was refused.
     pub(crate) dol: Option<f64>,
+    /// The last value DOL gave since the loop is closed that an axis can have:
+    /// in SET mode the same one is no order again.
+    pub(crate) dol_seen: Option<f64>,
     /// A command that can set the axis going, or a position, went out, and no
     /// status knows of it yet.
     pub(crate) in_flight: bool,
@@ -742,12 +743,6 @@ impl InternalFields {
     pub(crate) fn load_refused(&self) -> bool {
         let load = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
         self.refused.iter().any(load)
-    }
-
-    /// No drive field is new to do_work.
-    pub(crate) fn served(&mut self) {
-        self.asked = None;
-        self.next = None;
     }
 
     /// LVAL's one writer: beside another target a refused DOL value is new.

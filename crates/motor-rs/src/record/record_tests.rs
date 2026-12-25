@@ -1900,9 +1900,8 @@ fn test_dly_passes_through_process_exit_skip_the_rlnk_put() {
     rec.timing.dly = 0.5;
     rec.limits.dhlm = 100.0;
     rec.limits.hlm = 100.0;
+    rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.set_event(MotorEvent::UserWrite(CommandSource::Val));
-    rec.pos.val = 10.0;
-    rec.pos.dval = 10.0;
     assert!(fires_rlnk(&mut rec), "the move-start pass");
     assert!(rec.stat.dmov == 0);
 
@@ -13495,6 +13494,7 @@ fn test_same_value_set_redefinition_resends_load_pos_when_blinked() {
     rec.pos.drbv = 5.0;
     rec.internal.lval = 5.0;
     rec.internal.ldvl = 5.0;
+    rec.internal.init_invariants_synced = true;
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
 
     rec.special("DVAL", false, &Default::default()).unwrap();
@@ -14523,29 +14523,26 @@ fn review_probe_settling() -> MotorRecord {
     rec
 }
 
+/// C's next settle pass loads the target the axis stands short of as its
+/// position (2241, 2257-2262).
 #[test]
-fn review_probe_set_mode_in_position_settle_pass_loads_position() {
-    // C: SET is not pp, so switching it on during an RMOD_I settle runs no
-    // pass. The next settle pass's maybeRetry re-arms RMOD_I (1432-1438),
-    // do_work runs (1489 MIP_RETRY), the move block enters on !dmov (2241)
-    // and its set test (2257-2262) calls load_pos: LOAD_POS + GET_INFO,
-    // mip = MIP_LOAD_P (3802).
+fn an_in_position_settle_in_set_mode_ends_with_nothing_loaded() {
     let mut rec = review_probe_settling();
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.set_event(MotorEvent::DelayExpired);
-    rec.do_process();
-    rec.set_event(MotorEvent::DeviceUpdate(review_probe_status(
-        4980.0, 16600.0, false,
-    )));
-    let e = rec.do_process();
-    assert!(
-        e.commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::SetPosition { .. })),
-        "{:?}",
-        e.commands
-    );
-    assert_eq!(rec.stat.mip, MipFlags::LOAD_P);
+    let mut passes = 0;
+    while rec.stat.dmov == 0 {
+        passes += 1;
+        assert!(passes < 10, "{:?}", rec.stat.mip);
+        rec.set_event(MotorEvent::DelayExpired);
+        let e = rec.do_process();
+        assert_eq!(e.commands, [MotorCommand::Poll]);
+        rec.set_event(MotorEvent::DeviceUpdate(review_probe_status(
+            4980.0, 16600.0, false,
+        )));
+        let e = rec.do_process();
+        assert!(e.commands.is_empty(), "{:?}", e.commands);
+    }
+    assert_eq!((rec.stat.mip, rec.retry.miss), (MipFlags::empty(), 1));
 }
 
 /// A menu put keeps the raw index, as dbConvert.c putDoubleEnum stores it,

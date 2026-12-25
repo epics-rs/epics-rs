@@ -128,11 +128,11 @@ impl MotorRecord {
     /// 1059-1073); anything else takes the readback, as in postProcess
     /// (827-849). A held button would start again by itself.
     fn end_where_the_axis_rests(&mut self) {
-        if self.pursues_target() {
-            self.internal.sent.rest();
-            // A refused put does not start it again.
-            if self.internal.next == Some(self.internal.ldvl) {
-                self.internal.next = None;
+        let pursued = self.pursues_target();
+        self.internal.sent.end_pause();
+        if pursued {
+            if self.internal.sent.phase == Phase::Running {
+                self.internal.sent.phase = Phase::Short;
             }
             self.mark_missed_target();
         } else if self.newer_target() {
@@ -162,6 +162,12 @@ impl MotorRecord {
 
     pub(super) fn misses_target(&self) -> bool {
         (self.internal.ldvl - self.pos.drbv).abs() >= self.retry.rdbd
+    }
+
+    pub(super) fn leave_for_newer_target(&mut self) {
+        if self.internal.sent.phase == Phase::Rested && self.misses_target() {
+            self.internal.sent.phase = Phase::Short;
+        }
     }
 
     /// Update readback positions from driver status. The runtime poll path
@@ -274,8 +280,12 @@ impl MotorRecord {
             && !self.stat.mip.is_empty()
         {
             self.clear_buttons();
-            self.ctrl.stop = 1;
-            self.mark(m::STOP);
+            // At rest there is nothing to stop, and a STOP would give up the
+            // position that waits for it.
+            if self.reports_motion(msta) || !self.loads_position() {
+                self.ctrl.stop = 1;
+                self.mark(m::STOP);
+            }
         }
 
         // RBV from DRBV
@@ -442,7 +452,7 @@ impl MotorRecord {
 
     /// Nothing is gone to any more: the targets take the place of the axis.
     pub(super) fn take_place(&mut self) {
-        self.internal.next = None;
+        self.internal.asked.admit(None);
         self.internal.sent.phase = Phase::Owed;
         self.settle_place();
     }
@@ -451,11 +461,14 @@ impl MotorRecord {
     /// moving axis, nor one that cannot be read. A command whose first status is
     /// still to come may move the axis yet, so there it stays owed.
     pub(super) fn settle_place(&mut self) {
-        if self.internal.sent.phase == Phase::Owed && self.stat.movn == 0 && !self.readback_fails()
+        let phase = self.internal.sent.phase;
+        if matches!(phase, Phase::Owed | Phase::Left)
+            && self.stat.movn == 0
+            && !self.readback_fails()
         {
             self.sync_positions();
             if !self.at_rest() {
-                self.internal.sent.phase = Phase::Owed;
+                self.internal.sent.phase = phase;
             }
             self.mark(m::DIFF | m::RDIF);
         }
@@ -514,7 +527,7 @@ impl MotorRecord {
 
     /// What the drive fields hold is no longer new to do_work.
     pub(crate) fn save_lasts(&mut self) {
-        self.internal.served();
+        self.internal.asked.end();
         self.internal.set_lval(self.pos.val);
         self.internal.ldvl = self.pos.dval;
         self.internal.lrvl = self.pos.rval;

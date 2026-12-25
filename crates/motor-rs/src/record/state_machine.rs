@@ -126,6 +126,14 @@ impl MotorRecord {
     /// C syncs them, the next leg starts, and what the drive fields hold then
     /// is no longer new to do_work. Returns whether a leg started.
     fn post_process(&mut self, effects: &mut ProcessEffects) -> bool {
+        let homes = MipFlags::HOMF | MipFlags::HOMR;
+        if self.stat.mip.intersects(homes) {
+            return self.store_end(effects);
+        }
+        self.beside_position(|rec| rec.store_end(effects))
+    }
+
+    fn store_end(&mut self, effects: &mut ProcessEffects) -> bool {
         const ON_TARGET: MipFlags = MipFlags::MOVE
             .union(MipFlags::MOVE_BL)
             .union(MipFlags::JOG_BL1)
@@ -147,6 +155,7 @@ impl MotorRecord {
     /// The drive fields follow the axis where a motion ends; in a closed loop
     /// only `stand_down` moves them.
     pub(super) fn take_readback(&mut self) {
+        self.internal.sent.end_pause();
         if self.links.omsl != 1 {
             self.take_place();
         }
@@ -283,7 +292,7 @@ impl MotorRecord {
         if self.can_accept_command()
             && self.stat.mip.intersects(MipFlags::TARGETED)
             && !self.loads_position()
-            && self.too_close(false)
+            && self.too_close(self.pos.dval, false)
         {
             self.save_target();
             if std::mem::take(&mut self.retry.rcnt) != 0 {
@@ -295,6 +304,7 @@ impl MotorRecord {
         if self.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR) {
             self.clear_buttons();
         }
+        self.leave_for_newer_target();
         self.stat.mip = MipFlags::empty();
         self.mark(m::MIP);
         self.internal.backlash_pending = false;
@@ -424,7 +434,9 @@ impl MotorRecord {
         // C's DIFF does not know a newer target put on this very pass yet.
         let known = self.pos.dval;
         let newer = self.newer_target_admitted();
-        if !newer {
+        if newer {
+            self.leave_for_newer_target();
+        } else {
             self.settle_place();
         }
         let target = if newer { known } else { self.pos.dval };
@@ -502,10 +514,8 @@ impl MotorRecord {
             }
             if !newer {
                 // With RTRY 0 Go does not resume the target a Pause held.
-                self.internal.next = None;
-                if !over {
-                    self.internal.sent.phase = Phase::Rested;
-                }
+                self.internal.asked.admit(None);
+                self.internal.sent.end_pause();
             }
             // C 1055/1088: a jog request parked under Pause or the
             // closed-loop collection bypass outlives the completion.

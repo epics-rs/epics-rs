@@ -2,6 +2,7 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::recgbl::{rec_gbl_get_alarm_double, rec_gbl_get_graphic_double};
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 
+use crate::asked::Drive;
 use crate::coordinate;
 use crate::fields::*;
 use crate::flags::*;
@@ -199,7 +200,11 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
-            rec.ask(Drive::Val, v == rec.pos.val);
+            // DOL is read into VAL, and its value stands.
+            if rec.closed_loop_dol_collection() {
+                return Ok(());
+            }
+            rec.ask(Drive::Val, v);
             if rec.conv.set != 0 && rec.conv.igset == 0 && rec.conv.foff.is_frozen() {
                 rec.pos.val = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -214,7 +219,7 @@ pub(crate) fn motor_put_field(
                 EpicsValue::Double(v) => v,
                 _ => return Err(CaError::TypeMismatch(name.into())),
             };
-            rec.ask(Drive::Dval, v == rec.pos.dval);
+            rec.ask(Drive::Dval, v);
             if rec.conv.set != 0 && rec.conv.igset == 0 {
                 rec.pos.dval = v;
                 rec.last_write = Some(CommandSource::Set);
@@ -226,11 +231,11 @@ pub(crate) fn motor_put_field(
         }
         "RVAL" => {
             let v = as_long(value, name)?;
-            rec.ask(Drive::Rval, v == rec.pos.rval);
-            // Under closed-loop OMSL with a DB-link DOL the collection
-            // never reads RVAL (1994): the put stays inert, and is not a
-            // SET-mode redefinition either.
-            if rec.conv.set != 0 && rec.conv.igset == 0 && !rec.closed_loop_dol_collection() {
+            if rec.closed_loop_dol_collection() {
+                return Ok(());
+            }
+            rec.ask(Drive::Rval, f64::from(v));
+            if rec.conv.set != 0 && rec.conv.igset == 0 {
                 rec.pos.rval = v;
                 rec.last_write = Some(CommandSource::Set);
             } else {
@@ -276,6 +281,7 @@ pub(crate) fn motor_put_field(
                     ));
                     // C special OFF (2786-2793).
                     rec.mark(m::VAL | m::RBV);
+                    rec.reframe_position();
                     rec.set_userlimits();
                     Ok(())
                 }
@@ -309,6 +315,7 @@ pub(crate) fn motor_put_field(
                         rec.mark(m::OFF);
                     }
                     rec.conv.dir = dir;
+                    rec.reframe_position();
                     // C special DIR (2769-2783).
                     rec.pos.rbv = coordinate::dial_to_user(rec.pos.drbv, rec.conv.dir, rec.pos.off);
                     rec.mark(m::RBV);
@@ -922,6 +929,7 @@ pub(super) fn motor_load_field(
         "VAL" if rec.pos.val != val => rec.ask_restored(|changed| &mut changed.val),
         "DVAL" if rec.pos.dval != dval => rec.ask_restored(|changed| &mut changed.dval),
         "RVAL" if rec.pos.rval != rval => rec.ask_restored(|changed| &mut changed.rval),
+        "SET" | "IGSET" | "FOFF" => rec.restored_in(),
         _ => {}
     }
     if rec.internal.init_invariants_synced {

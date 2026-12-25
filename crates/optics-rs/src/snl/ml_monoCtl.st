@@ -210,12 +210,27 @@ assign  zDmovEcho to "{P}ml_monoZDmov";
 
 short   thetaMotStop;
 assign  thetaMotStop to "{P}{M_THETA}.STOP";
+short   thetaStopTold;
+assign  thetaStopTold to "{P}{M_THETA}.STOP";
+monitor thetaStopTold;
+evflag  thetaStop_mon;
+syncQ    thetaStopTold thetaStop_mon 100;
 
 short   theta2MotStop;
 assign  theta2MotStop to "{P}{M_THETA2}.STOP";
+short   theta2StopTold;
+assign  theta2StopTold to "{P}{M_THETA2}.STOP";
+monitor theta2StopTold;
+evflag  theta2Stop_mon;
+syncQ    theta2StopTold theta2Stop_mon 100;
 
 short   zStop;
 assign  zStop to "{P}{M_Z}.STOP";
+short   zStopTold;
+assign  zStopTold to "{P}{M_Z}.STOP";
+monitor zStopTold;
+evflag  zStop_mon;
+syncQ    zStopTold zStop_mon 100;
 
 short   thetaRests;
 assign  thetaRests to "{P}{M_THETA}.DMOV";
@@ -551,6 +566,7 @@ double temp;
 	THE_LAST_COUNTS
 #define BACK_TO(PREV)	PREV
 #define LATTICE_TYPED	(efTest(Order_mon) || efTest(D_mon))
+#define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
 #define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+thTweakInc+thTweakDec)
 #define TWEAKS_AFTER(PASS, ELSE) \
 	E_TWEAKS_AFTER(PASS, \
@@ -586,6 +602,8 @@ double temp;
 	(STOP_LOST(LS_THETA, thetaMotStop) || \
 	 STOP_LOST(LS_THETA2, theta2MotStop) || \
 	 STOP_LOST(LS_Z, zStop))
+#define STOPS_TOLD	(efTest(thetaStop_mon) || efTest(theta2Stop_mon) || efTest(zStop_mon))
+#define HEAR_STOPS	HEAR_STOP(thetaStopTold); HEAR_STOP(theta2StopTold); HEAR_STOP(zStopTold)
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
@@ -701,6 +719,14 @@ state initSequence {
 }
 
 state waitForCmndEnter {
+	option -t;	/* hearing something does not start the delay anew */
+	entry {
+		LOOK;
+	}
+	when (STOPS_TOLD || UNSEEN) {
+		LOOK;
+	} state waitForCmndEnter
+
 	when (initSeqDone && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmndEnter:initSeqDone\n");
 		efClear(ml_monoMoving_mon);
@@ -764,6 +790,10 @@ state waitForCmndReady {
 }
 
 state waitForCmnd {
+	option -t;	/* hearing something does not start the delay anew */
+	when (STOPS_TOLD) {
+	} state waitForCmndReady
+
 	when (LATTICE_TYPED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:Order/D_mon\n");
 		sprintf(seqMsg1, "Layer Spacing Changed");
@@ -808,8 +838,8 @@ state waitForCmnd {
 		/*efSet(theta2MotRdbkPseudo_mon);*/
 	} state updateRdbk
 
-	when (asked || efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon)) {
-		REQUESTS;
+	when (asked || SETPOINTS_TOLD) {
+		LOOK;
 	} state request
 
 	/* A setpoint processed, or put as it is shown, raises Moving too. It sends
@@ -818,6 +848,10 @@ state waitForCmnd {
 	when (efTestAndClear(ml_monoMoving_mon) && ml_monoMoving) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:ml_monoMoving_mon\n");
 	} state waitForCmndReady
+
+	when (UNSEEN) {
+		LOOK;
+	} state waitForCmnd
 
 	when (putVals && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
@@ -1141,6 +1175,7 @@ state calcSpeeds {
 state move_ml_mono {
 	entry {
 		LOOK_FOR_PUT;
+		LOOK_FOR_STOP;
 	}
 	when (held && putPass == NO_PUT) {
 		ml_monoDone = 1;
@@ -1185,14 +1220,17 @@ state move_ml_mono {
 			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, pvPut(zMotCmd));
 		}
 		TAKE_PUT;
-		if (!refused && MOTORS_LOST) {
-			REFUSE("A motor refused the move");
-		}
-		if (refused) {
+		LOOK_FOR_LOST(MOTORS_LOST);
+		HEAR_STOPS;
+		if (refused || pressed) {
 			RECALL(LS_THETA, thetaMotStop);
 			RECALL(LS_THETA2, theta2MotStop);
 			RECALL(LS_Z, zStop);
+		}
+		if (refused) {
 			MOVE_REFUSED;
+		} else if (pressed) {
+			TELL_STOPPED;
 		}
 		ml_monoDone = 0;
 		causedMove = 1;
@@ -1317,9 +1355,11 @@ state thetaMotStopped {
 		pvPut(thSpeedCmd);
 		pvPut(th2SpeedCmd);
 		pvPut(zSpeedCmd);
-		if (!refused && limitStop == NO_LIMIT && MOTORS_LOST) {
-			REFUSE("A motor refused the move");
-			MOVE_REFUSED;
+		if (!refused && limitStop == NO_LIMIT) {
+			LOOK_FOR_LOST(MOTORS_LOST);
+			if (refused) {
+				MOVE_REFUSED;
+			}
 		}
 		HOLD_REQUESTS(STRAYED(LS_THETA, thetaMotCmd, thetaMotDesired)
 			|| STRAYED(LS_THETA2, theta2MotCmd, theta2MotDesired)
@@ -1346,6 +1386,7 @@ state thetaMotStopped {
 			}
 			autoMode = 0;
 			pvPut(autoMode);
+			HOLD_PUT;
 		}
 		GIVE(ASKED_THETA, theta, thetaMotRdbk);
 		GIVE(ASKED_LAMBDA, lambda, TwoD*sin(theta/radConv));

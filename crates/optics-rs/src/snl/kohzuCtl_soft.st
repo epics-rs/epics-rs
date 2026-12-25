@@ -251,12 +251,27 @@ assign  zDmovEcho to "{P}{MONO}ZDmov";
 
 short   thetaMotStop;
 assign  thetaMotStop to "{P}{M_THETA}.STOP";
+short   thetaStopTold;
+assign  thetaStopTold to "{P}{M_THETA}.STOP";
+monitor thetaStopTold;
+evflag  thetaStop_mon;
+syncQ    thetaStopTold thetaStop_mon 100;
 
 short   yStop;
 assign  yStop to "{P}{M_Y}.STOP";
+short   yStopTold;
+assign  yStopTold to "{P}{M_Y}.STOP";
+monitor yStopTold;
+evflag  yStop_mon;
+syncQ    yStopTold yStop_mon 100;
 
 short   zStop;
 assign  zStop to "{P}{M_Z}.STOP";
+short   zStopTold;
+assign  zStopTold to "{P}{M_Z}.STOP";
+monitor zStopTold;
+evflag  zStop_mon;
+syncQ    zStopTold zStop_mon 100;
 
 short   thetaRests;
 assign  thetaRests to "{P}{M_THETA}.DMOV";
@@ -567,6 +582,7 @@ int	atRdbk;
 	ASK_OF(ASKED_E, E, EReq, E_mon, 0, 0, IS_RDBK(E, ERdbk, EStep), atRdbk); \
 	THE_LAST_COUNTS
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
+#define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
 #define TWEAKED	0
 #define TYPED_AFTER(PASS) \
 	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
@@ -588,6 +604,8 @@ int	atRdbk;
 	(STOP_LOST(LS_THETA, thetaMotStop) || \
 	 STOP_LOST(LS_Y, yStop) || \
 	 STOP_LOST(LS_Z, zStop))
+#define STOPS_TOLD	(efTest(thetaStop_mon) || efTest(yStop_mon) || efTest(zStop_mon))
+#define HEAR_STOPS	HEAR_STOP(thetaStopTold); HEAR_STOP(yStopTold); HEAR_STOP(zStopTold)
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
@@ -703,6 +721,14 @@ state initSequence {
 }
 
 state waitForCmndEnter {
+	option -t;	/* hearing something does not start the delay anew */
+	entry {
+		LOOK;
+	}
+	when (STOPS_TOLD || UNSEEN) {
+		LOOK;
+	} state waitForCmndEnter
+
 	when (initSeqDone && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter:initSeqDone\n");
 	} state waitForCmndReady
@@ -762,6 +788,10 @@ state waitForCmndReady {
 }
 
 state waitForCmnd {
+	option -t;	/* hearing something does not start the delay anew */
+	when (STOPS_TOLD) {
+	} state waitForCmndReady
+
 	when (LATTICE_TYPED) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:HKLA_mon\n");
 		sprintf(seqMsg1, "Lattice Spacing Changed");
@@ -789,14 +819,18 @@ state waitForCmnd {
 		efSet(thetaMotRdbkPseudo_mon);
 	} state updateRdbk
 
-	when (asked || efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon)) {
-		REQUESTS;
+	when (asked || SETPOINTS_TOLD) {
+		LOOK;
 	} state request
 
 	/* C defect: a soft motor whose VAL was put in a move starts again when
 	 * Done comes, and set the Busy record for good. */
 	when (efTestAndClear(kMbusy) && kohzuMoving) {
 	} state waitForCmndReady
+
+	when (UNSEEN) {
+		LOOK;
+	} state waitForCmnd
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
@@ -1083,6 +1117,7 @@ state moveKohzu {
 	entry {
 		if (!willViolateLimit) {
 			LOOK_FOR_PUT;
+			LOOK_FOR_STOP;
 			KEEP_SETPOINTS;
 		}
 	}
@@ -1138,14 +1173,17 @@ state moveKohzu {
 				DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, pvPut(zMotCmd));
 			}
 			TAKE_PUT;
-			if (!refused && MOTORS_LOST) {
-				REFUSE("A motor refused the move");
-			}
-			if (refused) {
+			LOOK_FOR_LOST(MOTORS_LOST);
+			HEAR_STOPS;
+			if (refused || pressed) {
 				RECALL(LS_THETA, thetaMotStop);
 				RECALL(LS_Y, yStop);
 				RECALL(LS_Z, zStop);
+			}
+			if (refused) {
 				MOVE_REFUSED;
+			} else if (pressed) {
+				TELL_STOPPED;
 			}
 			kohzuDone = 0;
 			causedMove = 1;
@@ -1278,9 +1316,11 @@ state thetaMotStopped {
 			pvPut(zSpeedCmd);
 		}
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped: ySpeed = %f\n", ySpeed);
-		if (!refused && limitStop == NO_LIMIT && MOTORS_LOST) {
-			REFUSE("A motor refused the move");
-			MOVE_REFUSED;
+		if (!refused && limitStop == NO_LIMIT) {
+			LOOK_FOR_LOST(MOTORS_LOST);
+			if (refused) {
+				MOVE_REFUSED;
+			}
 		}
 		HOLD_REQUESTS(STRAYED(LS_THETA, thetaMotCmd, thetaMotDesired)
 			|| STRAYED(LS_Y, yMotCmd, yMotDesired)
@@ -1304,6 +1344,7 @@ state thetaMotStopped {
 			}
 			autoMode = 0;
 			pvPut(autoMode);
+			HOLD_PUT;
 		}
 		GIVE(ASKED_THETA, theta, thetaMotRdbk);
 		GIVE(ASKED_LAMBDA, lambda, D*sin(theta/radConv));

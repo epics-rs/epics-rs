@@ -305,9 +305,19 @@ assign  phi2DmovEcho to "{P}HR{N}_phi2DmovBI";
  
 short   phi1MotStop;
 assign  phi1MotStop to "{P}{M_PHI1}.STOP";
+short   phi1StopTold;
+assign  phi1StopTold to "{P}{M_PHI1}.STOP";
+monitor phi1StopTold;
+evflag  phi1Stop_mon;
+syncQ    phi1StopTold phi1Stop_mon 100;
 
 short   phi2MotStop;
 assign  phi2MotStop to "{P}{M_PHI2}.STOP";
+short   phi2StopTold;
+assign  phi2StopTold to "{P}{M_PHI2}.STOP";
+monitor phi2StopTold;
+evflag  phi2Stop_mon;
+syncQ    phi2StopTold phi2Stop_mon 100;
 
 short   phi1Rests;
 assign  phi1Rests to "{P}{M_PHI1}.DMOV";
@@ -617,6 +627,7 @@ double  theta2LoMot;
 	efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon))
 #define LATTICE_TYPED	(efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) || \
 	efTest(H2_mon) || efTest(K2_mon) || efTest(L2_mon) || efTest(A2_mon))
+#define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta1_mon) || efTest(theta2_mon) || efTest(worldOff_mon))
 #define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+th1TweakInc+ \
 	th1TweakDec+th2TweakInc+th2TweakDec+ \
 	worldTweakInc+worldTweakDec)
@@ -722,6 +733,8 @@ short	tuned;
 #define STOPS_LOST \
 	(STOP_LOST(LS_PHI1, phi1MotStop) || \
 	 STOP_LOST(LS_PHI2, phi2MotStop))
+#define STOPS_TOLD	(efTest(phi1Stop_mon) || efTest(phi2Stop_mon))
+#define HEAR_STOPS	HEAR_STOP(phi1StopTold); HEAR_STOP(phi2StopTold)
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
 #define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
 	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)
@@ -842,9 +855,15 @@ ss hr_Ctl
 	}
 
 	state waitForCmndEnter {
+		option -t;	/* hearing something does not start the delay anew */
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmndEnter: entry\n");
+			LOOK;
 		}
+		when (STOPS_TOLD || UNSEEN) {
+			LOOK;
+		} state waitForCmndEnter
+
 		when (initSeqDone && delay(.1)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmdEnter: initSeqDone\n");
 			efClear(hr_Moving_mon);
@@ -925,9 +944,13 @@ ss hr_Ctl
 	}
 
 	state waitForCmnd {
+		option -t;	/* hearing something does not start the delay anew */
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: entry\n");
 		}
+		when (STOPS_TOLD) {
+		} state waitForCmndReady
+
 		when (TURN(FOR_PHI_LIMITS) && PHI_LIMITS_TYPED) {
 			efClear(phi1MotHiLim_mon);
 			efClear(phi1MotLoLim_mon);
@@ -967,9 +990,8 @@ ss hr_Ctl
 			efSet(phi2MotRdbkPseudo_mon);
 		} state updateRdbk
 
-		when ((TURN(FOR_SETPOINT) || FOR_SETPOINTS) && (asked || efTest(E_mon) || efTest(lambda_mon) ||
-				efTest(theta1_mon) || efTest(theta2_mon) || efTest(worldOff_mon))) {
-			REQUESTS;
+		when ((TURN(FOR_SETPOINT) || FOR_SETPOINTS) && (asked || SETPOINTS_TOLD)) {
+			LOOK;
 		} state request
 
 		when (TURN(FOR_PHI_OFF) && PHI_OFF_TYPED) {
@@ -987,6 +1009,10 @@ ss hr_Ctl
 			pvPut(lambdaRdbk);
 			pvPut(ERdbk);
 		} state phiLimits
+
+		when (UNSEEN) {
+			LOOK;
+		} state waitForCmnd
 
 		when (putVals && delay(.1)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd:putVals\n");
@@ -1470,6 +1496,7 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR entry\n");
 			LOOK_FOR_PUT;
+			LOOK_FOR_STOP;
 		}
 		when (held && putPass == NO_PUT) {
 			hr_Done = 1;
@@ -1498,10 +1525,15 @@ ss hr_Ctl
 			}
 			DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotCmdMon, phi1MotWas, PUT_PHI(phi1MotCmd, phi1Rests));
 			TAKE_PUT;
-			if (refused) {
+			HEAR_STOPS;
+			if (refused || pressed) {
 				RECALL(LS_PHI1, phi1MotStop);
 				RECALL(LS_PHI2, phi2MotStop);
+			}
+			if (refused) {
 				MOVE_REFUSED;
+			} else if (pressed) {
+				TELL_STOPPED;
 			}
 			hr_Done = 0;
 			causedMove = 1;
@@ -1600,11 +1632,12 @@ ss hr_Ctl
 		}
 		when (causedMove) {
 			if (hrCtlDebug) %%printf("hrCtl:motorsStopped (we started them)\n");
-			if (!refused && limitStop == NO_LIMIT
-				&& (LOST(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotWas)
-				|| LOST(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotWas))) {
-				REFUSE("A motor refused the move");
-				MOVE_REFUSED;
+			if (!refused && limitStop == NO_LIMIT) {
+				LOOK_FOR_LOST(LOST(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotWas)
+					|| LOST(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotWas));
+				if (refused) {
+					MOVE_REFUSED;
+				}
 			}
 			HOLD_REQUESTS(STRAYED(LS_PHI1, phi1MotCmd, phi1MotDesired)
 				|| STRAYED(LS_PHI2, phi2MotCmd, phi2MotDesired));
@@ -1624,6 +1657,7 @@ ss hr_Ctl
 				}
 				autoMode = 0;
 				pvPut(autoMode);
+				HOLD_PUT;
 			}
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        

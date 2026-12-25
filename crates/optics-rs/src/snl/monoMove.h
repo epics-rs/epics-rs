@@ -36,8 +36,8 @@
  * for an older value drove that value, and cleared Put, with a newer one typed.
  *
  * A stop is never followed by a move of its own: a request, a tweak or a Put
- * that waited for a move which ended elsewhere is not sent until somebody asks
- * again.
+ * that waited when STOP was pressed on a motor, or for a move which ended
+ * elsewhere, is not sent until somebody asks again.
  *
  * Moving stays 1 as long as a move or a typed setpoint is open, and no longer.
  * C defect: the program's own puts, of E's limits for a new lattice, set it
@@ -50,11 +50,14 @@
  *	DONE	no move and no typed setpoint is open
  *	STARTED	theta is its motor's, and the limits it is held to are read
  *	SETPOINTS	ASK of every setpoint, then YIELD of it, or THE_LAST_COUNTS
+ *	SETPOINTS_TOLD	an event of any setpoint is there
  *	TWEAKED	tweaks that were pressed and still wait
  *	TYPED_AFTER(PASS)	the first kind behind PASS that is typed, or PUT_NOW
  *	MOTORS_DONE	AT_REST of every motor
  *	MOTORS_LOST	LOST of any motor
  *	STOPS_LOST	STOP_LOST of every motor
+ *	STOPS_TOLD	an event of any motor's STOP is there
+ *	HEAR_STOPS	HEAR_STOP of every motor
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its targets lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
@@ -206,14 +209,15 @@ double	shown;
 		pvPut(VAR); \
 	}
 
-/* It waited for a move that was stopped. */
+/* It waited when the motors were stopped. */
 int	held;
 
 /* The PV is read, as an event may be the late echo of an earlier put; the
  * events of its monitored twin SEEN tell when it was typed, as a record that
- * is processed later has a new time. A held request that a limit draws in is not a new one. An
- * ECHO is the readback, put back by the PV's own record, and nobody's request:
- * it is taken over as it is AT_RDBK, or else by a pass that sends no motor. */
+ * is processed later has a new time. A held request that a limit draws in is
+ * not a new one. An ECHO is the readback, put back by the PV's own record, and
+ * nobody's request: it is taken over as it is AT_RDBK, or else by a pass that
+ * sends no motor. */
 double	own;
 int	echo;
 int	fresh;
@@ -271,9 +275,31 @@ int	fresh;
 int	looks;	/* the start is over, which writes the setpoints itself */
 #define REQUESTS	if (looks) { SETPOINTS; FIND_NEXT; }
 
-/* Between two passes: a hold ends with the request it was for. Moving is read
- * first, so a request that raised it is seen. */
-#define READY_FOR_REQUESTS	looks = 1; pvGet(movingNow); REQUESTS; PASS_ENDS; if (!asked && !(TWEAKED)) held = 0; if (!putVals) putPass = NO_PUT
+/* Between two moves: a hold ends with the request it was for. */
+#define BY_TYPING	1
+#define BY_TWEAK	2
+#define BY_PUT	4
+#define WAITING \
+	(BY_TYPING*(asked != 0) + BY_TWEAK*(TWEAKED != 0) + BY_PUT*(putVals != 0))
+int	waits;	/* at this look */
+int	waited;	/* at the look before, and since then */
+#define LOOK \
+	LISTEN; \
+	if (pressed && (waited & waits)) { \
+		HOLD(waited & waits); \
+		TELL_STOPPED; \
+	} \
+	HEARD; \
+	if (!asked && !(TWEAKED)) held = 0
+#define UNSEEN \
+	(looks && ((WAITING & ~waited) || (!(waited & BY_TYPING) && SETPOINTS_TOLD)))
+/* Moving is read first, so a request that raised it is seen. */
+#define READY_FOR_REQUESTS \
+	looks = 1; \
+	pvGet(movingNow); \
+	LOOK; \
+	PASS_ENDS; \
+	if (!putVals) putPass = NO_PUT
 #define MOVING_ENDS	(movingNow && DONE && !asked && !putVals)
 #define TAKE(VAR)	PASS_ENDS; serving = asked; VAR = typed[serving]; FIND_NEXT
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
@@ -340,23 +366,81 @@ int	button;	/* the tweak that is served */
 	sprintf(seqMsg2, "Command ignored"); \
 	pvPut(seqMsg2)
 
-/* The motor did not end where it was sent, and was not left there either. */
+/* What waited is not done any more, so Moving ends: its pass only shows it. */
+#define HOLD(WHAT) \
+	held = (((WHAT) & ~BY_PUT) != 0); \
+	DONE = 1; \
+	if ((WHAT) & BY_PUT) { \
+		TAKE_PUT; \
+	}
+#define TELL_STOPPED \
+	sprintf(seqMsg1, "Move stopped, new request not done"); \
+	pvPut(seqMsg1); \
+	sprintf(seqMsg2, "Hit MOVE to do it"); \
+	pvPut(seqMsg2); \
+	opAlert = 1; \
+	pvPut(opAlert)
+
+/* STOP was pressed on a motor and that is not judged yet. A motor that settles
+ * where it was sent, or rests, tells of it in no other way. The monitored twin
+ * of its STOP is TOLD every press, also one that comes while the program is
+ * busy, and the program's own; a press holds what waited at the look before it,
+ * and what is typed after it is done. So what waits is read before the presses:
+ * one that is older than what was typed is told before it. */
+int	pressed;
+#define HEAR_STOP(TOLD)	while (pvGetQ(TOLD)) { if (TOLD) pressed = 1; }
+#define LISTEN \
+	REQUESTS; \
+	waits = (looks ? WAITING : 0); \
+	HEAR_STOPS
+#define HEARD \
+	pressed = 0; \
+	waited = (waits & WAITING)
+
+/* A motor stopped before it got off stands where a refused one does. */
+#define LOOK_FOR_LOST(ANY_LOST) \
+	if (!refused && (ANY_LOST)) { \
+		HEAR_STOPS; \
+		if (!pressed) { \
+			REFUSE("A motor refused the move"); \
+		} \
+	}
+
+/* On the way to the motors: the drive is held, and what was typed behind it. */
+#define LOOK_FOR_STOP \
+	HEAR_STOPS; \
+	if (pressed) { \
+		REQUESTS; \
+		if (putVals || (autoMode && !held)) { \
+			HOLD(BY_TYPING | BY_PUT); \
+			TELL_STOPPED; \
+		} \
+		pressed = 0; \
+	} \
+	waited = (waited & WAITING)
+
+/* The motor did not end where it was sent, and was not left there either: its
+ * SPMG or another client, or a STOP whose event was lost with the line. */
 #define STRAYED(MOTOR, CMD, TARGET) \
 	((sent & (MOTOR)) && pvGet(CMD) == pvStatOK && CMD != TARGET)
 #define HOLD_REQUESTS(ANY_STRAYED) \
-	REQUESTS; \
-	if ((asked || TWEAKED || putVals) && (refused || limitStop != NO_LIMIT || ANY_STRAYED)) { \
-		held = (asked || TWEAKED); \
-		TAKE_PUT; \
+	LISTEN; \
+	if (waits && (refused || limitStop != NO_LIMIT || pressed || ANY_STRAYED)) { \
+		HOLD(waits); \
 		if (!refused && limitStop == NO_LIMIT) { \
-			sprintf(seqMsg1, "Move stopped, new request not done"); \
-			pvPut(seqMsg1); \
-			sprintf(seqMsg2, "Hit MOVE to do it"); \
-			pvPut(seqMsg2); \
-			opAlert = 1; \
-			pvPut(opAlert); \
+			TELL_STOPPED; \
 		} \
-	}
+	} \
+	HEARD
+
+/* Behind a motion that is not the program's, which ends in Manual. */
+#define HOLD_PUT \
+	LISTEN; \
+	if (pressed && (waits & BY_PUT)) { \
+		HOLD(waits); \
+		TELL_STOPPED; \
+	} \
+	HEARD
 
 /* DMOV keeps its last value while the motor's IOC is away. */
 #define AT_REST(MOTOR, DMOV) \

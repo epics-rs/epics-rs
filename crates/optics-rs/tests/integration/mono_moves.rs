@@ -1140,8 +1140,8 @@ impl Scene {
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;
         line.lose(&[&format!("{goes}.STOP"), gone]);
-        r.until("the stop, the setpoint and its monitor gone", |_| {
-            lost_channels() == 3
+        r.until("the stop, the setpoint and their monitors gone", |_| {
+            lost_channels() == 4
         })
         .await;
         self.request(&r, 14.0).await;
@@ -3432,6 +3432,297 @@ impl Scene {
     }
 }
 
+/// STOP is pressed where it changes no setpoint: what was typed before it is not
+/// done, and what is typed after it is.
+impl Scene {
+    /// The angle next to `degrees` that the first motor has to its last digit.
+    fn exact(&self, degrees: f64) -> f64 {
+        if !std::ptr::eq(self.prog, &HR) {
+            return degrees;
+        }
+        let steps_per_degree = 1e6 * std::f64::consts::PI / 180.0;
+        let mut steps = (degrees * steps_per_degree).round();
+        while steps / steps_per_degree * steps_per_degree != steps {
+            steps += 1.0;
+        }
+        steps / steps_per_degree
+    }
+
+    /// `typed` during a move to 10.75 degrees, where the first motor settles now.
+    async fn settling(&self, r: &Rig, mode: f64, typed: &[(&str, f64)]) {
+        r.ready(1.0).await;
+        let moving = self.sent_to(r, 10.1).await;
+        self.at_when_done(r, moving, 10.1).await;
+        r.ready(mode).await;
+        let [val, rbv, dmov, movn] = ["VAL", "RBV", "DMOV", "MOVN"].map(|f| self.first(f));
+        r.put(&self.first("DLY"), 5.0).await;
+        r.put(self.prog.theta, self.exact(10.75)).await;
+        if mode == 0.0 {
+            r.idle().await;
+            r.put(self.prog.put, 1.0).await;
+        }
+        self.under_way(r).await;
+        for (pv, v) in typed {
+            r.put(pv, *v).await;
+        }
+        r.until("the first motor settles", |r| {
+            r.f(&rbv) == r.f(&val) && r.f(&movn) == 0.0
+        })
+        .await;
+        assert_eq!(r.f(&dmov), 0.0, "{}", r.shown());
+    }
+
+    async fn settled(&self, r: &Rig) {
+        assert!((self.at(r) - 10.75).abs() < 1e-3, "{}", r.shown());
+        r.put(&self.first("DLY"), 0.0).await;
+        self.put_to(r, 10.5).await;
+    }
+
+    async fn stopped_while_it_settles(&self, r: Rig, kind: char) {
+        let shown = self.all_for(&r, 10.5);
+        self.settling(&r, 1.0, &[self.one_for(&r, kind, 10.5)])
+            .await;
+        self.stop(&r).await;
+        self.held(&r, shown[0].1).await;
+        self.shows(&r, &shown);
+        self.settled(&r).await;
+    }
+
+    async fn a_stop_while_it_settles(self, kind: char) {
+        let (r, _) = self.start().await;
+        self.stopped_while_it_settles(r, kind).await;
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_stop_while_it_settles_elsewhere(self, ports: [u16; 2]) {
+        let _line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        self.stopped_while_it_settles(r, 'E').await;
+    }
+
+    async fn a_stop_while_it_settles_with_put_waiting(self) {
+        let (r, _) = self.start().await;
+        let e = self.energy(&r, 10.5);
+        self.settling(&r, 0.0, &[(self.prog.e, e), (self.prog.put, 1.0)])
+            .await;
+        self.stop(&r).await;
+        self.held_in(&r, e, 0.0).await;
+        self.settled(&r).await;
+    }
+
+    /// The program is past the end of the move, in the way to what waits.
+    /// `echo` is written there.
+    async fn a_stop_behind_the_move(self, echo: &str) {
+        let (r, hold) = self.start_held_by(echo).await;
+        let e = self.energy(&r, 10.5);
+        let (go, until) = std::sync::mpsc::channel();
+        *hold.lock().unwrap() = Some(Hold {
+            tid: r.tid,
+            state: "waitForCmndReady",
+            until,
+        });
+        self.request(&r, 10.75).await;
+        self.under_way(&r).await;
+        r.put(self.prog.e, e).await;
+        r.until("the move over", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.stop(&r).await;
+        drop(go);
+        self.held(&r, e).await;
+        self.settled(&r).await;
+    }
+
+    async fn a_stop_before_the_drive(self, target: &str, auto: bool) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(f64::from(auto)).await;
+        let e = self.energy(&r, 11.0);
+        let go = self.held_before_the_drive(&r, &hold, 11.0).await;
+        if !auto {
+            r.put(self.prog.put, 1.0).await;
+        }
+        self.stop(&r).await;
+        drop(go);
+        self.held_in(&r, e, f64::from(auto)).await;
+        assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
+        self.put_to(&r, 11.0).await;
+    }
+
+    async fn stop_all(&self, r: &Rig) {
+        for m in r.prog.motors {
+            r.put(&format!("{m}.STOP"), 1.0).await;
+        }
+    }
+
+    /// STOP ends nothing here, and what comes at once behind it is done.
+    async fn a_request_behind_a_stop_at_rest(self) {
+        let (r, _) = self.start().await;
+        for degrees in [10.3, 10.5, 10.2] {
+            self.stop_all(&r).await;
+            let moving = self.sent_to(&r, degrees).await;
+            self.at_when_done(&r, moving, degrees).await;
+        }
+        r.ready(0.0).await;
+        self.request(&r, 10.4).await;
+        r.idle().await;
+        self.stop_all(&r).await;
+        self.put_to(&r, 10.4).await;
+    }
+
+    /// The same before the program is back from the move.
+    async fn a_request_behind_a_stop_behind_the_move(self, echo: &str) {
+        let (r, hold) = self.start_held_by(echo).await;
+        let go = self.stopped_in("waitForCmndReady", &r, &hold, 10.75).await;
+        self.stop_all(&r).await;
+        let e = self.energy(&r, 10.5);
+        r.put(self.prog.e, e).await;
+        drop(go);
+        r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, e, 10.5).await;
+    }
+
+    /// The same behind the pass that shows an energy which a STOP held.
+    async fn a_request_behind_a_stop_behind_a_held_one(self, echo: &str) {
+        let (r, hold) = self.start_held_by(echo).await;
+        let back = || {
+            let (go, until) = std::sync::mpsc::channel();
+            *hold.lock().unwrap() = Some(Hold {
+                tid: r.tid,
+                state: "waitForCmndReady",
+                until,
+            });
+            go
+        };
+        let behind_the_move = back();
+        self.request(&r, 10.75).await;
+        self.under_way(&r).await;
+        let (waits, e) = (self.energy(&r, 11.0), self.energy(&r, 10.5));
+        r.put(self.prog.e, waits).await;
+        r.until("the move over", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.stop(&r).await;
+        let behind_the_pass = back();
+        drop(behind_the_move);
+        r.until("the energy shown", |_| hold.lock().unwrap().is_none())
+            .await;
+        assert_eq!(r.f(self.prog.e), waits, "{}", r.shown());
+        self.stop_all(&r).await;
+        r.put(self.prog.e, e).await;
+        drop(behind_the_pass);
+        r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, e, 10.5).await;
+    }
+
+    /// Put waits 0.1 s for what else is typed: STOP comes in that time.
+    async fn a_stop_behind_a_put(self) {
+        let (r, _) = self.start().await;
+        r.ready(0.0).await;
+        let mut in_time = false;
+        while !in_time {
+            self.request(&r, 10.0).await;
+            r.idle().await;
+            self.put_to(&r, 10.0).await;
+            self.request(&r, 11.0).await;
+            r.idle().await;
+            let put = task::Instant::now();
+            r.put(self.prog.put, 1.0).await;
+            // not-a-wait: the operator's gap, under test.
+            task::sleep(Duration::from_millis(20)).await;
+            self.stop(&r).await;
+            in_time = put.elapsed() < Duration::from_millis(60);
+            r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
+            r.rests().await;
+        }
+        assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
+        self.stays(&r).await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    async fn a_put_in_somebody_else_s_motion_then_a_stop(self) {
+        let (r, _) = self.start().await;
+        self.drive(&r, 12.0).await;
+        self.under_way(&r).await;
+        self.request(&r, 11.8).await;
+        r.put(self.prog.put, 1.0).await;
+        self.stop(&r).await;
+        r.rests().await;
+        assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
+        assert!(self.at(&r) < 11.7, "{}", r.shown());
+        self.stays(&r).await;
+        self.put_to(&r, 11.8).await;
+    }
+
+    /// Pressed while the motors are sent, on a motor that may not be under way:
+    /// the others stop too, once the program has heard of it.
+    async fn a_stop_in_the_drive(self) {
+        let (r, hold) = self.start_held_by(&self.put1()).await;
+        r.ready(0.0).await;
+        let last = format!("{}.STOP", self.prog.motors.last().unwrap());
+        let mut heard = false;
+        let mut hearing = Duration::from_millis(40);
+        while !heard {
+            assert!(hearing < Duration::from_secs(2), "{}", r.shown());
+            self.request(&r, 10.0).await;
+            r.idle().await;
+            self.put_to(&r, 10.0).await;
+            self.request(&r, 11.0).await;
+            r.idle().await;
+            let (go, until) = std::sync::mpsc::channel();
+            *hold.lock().unwrap() = Some(Hold {
+                tid: r.tid,
+                state: "move",
+                until,
+            });
+            r.put(self.prog.put, 1.0).await;
+            r.until("the motors sent", |_| hold.lock().unwrap().is_none())
+                .await;
+            r.put(&last, 1.0).await;
+            // not-a-wait: the way of the event to the program, longer each time.
+            task::sleep(hearing).await;
+            hearing *= 4;
+            drop(go);
+            r.rests().await;
+            heard = r.s(self.prog.msg1) == "Move stopped, new request not done";
+        }
+        assert_eq!(r.f(self.prog.mode), 0.0, "{}", r.shown());
+        assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
+        assert!(self.at(&r) < 10.9, "{}", r.shown());
+        self.stays(&r).await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    /// The same for hrCtl, which only asks its motors on the way: phi 1 is
+    /// stopped before it is sent.
+    #[cfg(tokio_backend)]
+    async fn a_stop_in_hr_s_drive(self, ports: [u16; 2]) {
+        let _line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let mut set = DbSubscription::subscribe(&r.ioc, "M:HR1_phi1SetAO")
+            .await
+            .unwrap();
+        self.request(&r, 11.0).await;
+        while !set.recv_f64().await.is_some_and(|phi| phi > 10.9) {}
+        self.stop(&r).await;
+        self.held_in(&r, self.energy(&r, 11.0), 1.0).await;
+        assert!((self.at(&r) - 10.0).abs() < 0.1, "{}", r.shown());
+        self.put_to(&r, 11.0).await;
+    }
+
+    /// Only a press is one.
+    async fn a_stop_put_to_0(self) {
+        let (r, _) = self.start().await;
+        let e = self.energy(&r, 10.5);
+        self.settling(&r, 1.0, &[(self.prog.e, e)]).await;
+        r.put(&self.first("STOP"), 0.0).await;
+        r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, e, 10.5).await;
+    }
+}
+
 /// Each case in a process of its own: a program without option `r` runs once
 /// in a process.
 macro_rules! cases {
@@ -3922,6 +4213,67 @@ fn two_servers() -> Option<[u16; 2]> {
     named_port::rerun_holding_ports([port, port], own_process::ca_search)
 }
 
+cases! {
+    kohzu_a_stop_while_it_settles: kohzu().free().a_stop_while_it_settles('E');
+    kohzu_a_stop_while_it_settles_with_a_lambda: kohzu().free().a_stop_while_it_settles('L');
+    kohzu_a_stop_while_it_settles_with_a_theta: kohzu().free().a_stop_while_it_settles('T');
+    kohzu_a_stop_while_it_settles_with_put_waiting: kohzu().free().a_stop_while_it_settles_with_put_waiting();
+    kohzu_a_stop_behind_the_move: kohzu().free().a_stop_behind_the_move("M:KohzuThetaCmdAO");
+    kohzu_a_stop_before_the_drive: kohzu().free().a_stop_before_the_drive("M:KohzuThetaSetAO", true);
+    kohzu_a_stop_before_the_drive_by_put: kohzu().free().a_stop_before_the_drive("M:KohzuThetaSetAO", false);
+    kohzu_a_request_behind_a_stop_at_rest: kohzu().free().a_request_behind_a_stop_at_rest();
+    kohzu_a_request_behind_a_stop_behind_the_move: kohzu().free().a_request_behind_a_stop_behind_the_move("M:KohzuThetaCmdAO");
+    kohzu_a_request_behind_a_stop_behind_a_held_one: kohzu().free().a_request_behind_a_stop_behind_a_held_one("M:KohzuThetaCmdAO");
+    kohzu_a_stop_in_the_drive: kohzu().free().a_stop_in_the_drive();
+    kohzu_a_stop_behind_a_put: kohzu().free().a_stop_behind_a_put();
+    kohzu_a_put_in_somebody_else_s_motion_then_a_stop: kohzu().free().a_put_in_somebody_else_s_motion_then_a_stop();
+    kohzu_a_stop_put_to_0: kohzu().free().a_stop_put_to_0();
+
+    kohzu_soft_a_stop_while_it_settles: kohzu_soft().free().a_stop_while_it_settles('E');
+    kohzu_soft_a_stop_while_it_settles_with_a_lambda: kohzu_soft().free().a_stop_while_it_settles('L');
+    kohzu_soft_a_stop_while_it_settles_with_a_theta: kohzu_soft().free().a_stop_while_it_settles('T');
+    kohzu_soft_a_stop_while_it_settles_with_put_waiting: kohzu_soft().free().a_stop_while_it_settles_with_put_waiting();
+    kohzu_soft_a_stop_behind_the_move: kohzu_soft().free().a_stop_behind_the_move("M:m:ThetaCmd");
+    kohzu_soft_a_stop_before_the_drive: kohzu_soft().free().a_stop_before_the_drive("M:m:ThetaSet", true);
+    kohzu_soft_a_stop_before_the_drive_by_put: kohzu_soft().free().a_stop_before_the_drive("M:m:ThetaSet", false);
+    kohzu_soft_a_request_behind_a_stop_at_rest: kohzu_soft().free().a_request_behind_a_stop_at_rest();
+    kohzu_soft_a_request_behind_a_stop_behind_the_move: kohzu_soft().free().a_request_behind_a_stop_behind_the_move("M:m:ThetaCmd");
+    kohzu_soft_a_request_behind_a_stop_behind_a_held_one: kohzu_soft().free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
+    kohzu_soft_a_stop_in_the_drive: kohzu_soft().free().a_stop_in_the_drive();
+    kohzu_soft_a_stop_behind_a_put: kohzu_soft().free().a_stop_behind_a_put();
+    kohzu_soft_a_put_in_somebody_else_s_motion_then_a_stop: kohzu_soft().free().a_put_in_somebody_else_s_motion_then_a_stop();
+    kohzu_soft_a_stop_put_to_0: kohzu_soft().free().a_stop_put_to_0();
+
+    ml_mono_a_stop_while_it_settles: ml_mono().free().a_stop_while_it_settles('E');
+    ml_mono_a_stop_while_it_settles_with_a_lambda: ml_mono().free().a_stop_while_it_settles('L');
+    ml_mono_a_stop_while_it_settles_with_a_theta: ml_mono().free().a_stop_while_it_settles('T');
+    ml_mono_a_stop_while_it_settles_with_put_waiting: ml_mono().free().a_stop_while_it_settles_with_put_waiting();
+    ml_mono_a_stop_behind_the_move: ml_mono().free().a_stop_behind_the_move("M:ml_monoThetaCmd");
+    ml_mono_a_stop_before_the_drive: ml_mono().free().a_stop_before_the_drive("M:ml_monoThetaSet", true);
+    ml_mono_a_stop_before_the_drive_by_put: ml_mono().free().a_stop_before_the_drive("M:ml_monoThetaSet", false);
+    ml_mono_a_request_behind_a_stop_at_rest: ml_mono().free().a_request_behind_a_stop_at_rest();
+    ml_mono_a_request_behind_a_stop_behind_the_move: ml_mono().free().a_request_behind_a_stop_behind_the_move("M:ml_monoThetaCmd");
+    ml_mono_a_request_behind_a_stop_behind_a_held_one: ml_mono().free().a_request_behind_a_stop_behind_a_held_one("M:ml_monoThetaCmd");
+    ml_mono_a_stop_in_the_drive: ml_mono().free().a_stop_in_the_drive();
+    ml_mono_a_stop_behind_a_put: ml_mono().free().a_stop_behind_a_put();
+    ml_mono_a_put_in_somebody_else_s_motion_then_a_stop: ml_mono().free().a_put_in_somebody_else_s_motion_then_a_stop();
+    ml_mono_a_stop_put_to_0: ml_mono().free().a_stop_put_to_0();
+
+    hr_a_stop_while_it_settles: hr().free().a_stop_while_it_settles('E');
+    hr_a_stop_while_it_settles_with_a_lambda: hr().free().a_stop_while_it_settles('L');
+    hr_a_stop_while_it_settles_with_a_theta: hr().free().a_stop_while_it_settles('T');
+    hr_a_stop_while_it_settles_with_put_waiting: hr().free().a_stop_while_it_settles_with_put_waiting();
+    hr_a_stop_behind_the_move: hr().free().a_stop_behind_the_move("M:HR1_phi1CmdAO");
+    hr_a_stop_before_the_drive: hr().free().a_stop_before_the_drive("M:HR1_phi1SetAO", true);
+    hr_a_stop_before_the_drive_by_put: hr().free().a_stop_before_the_drive("M:HR1_phi1SetAO", false);
+    hr_a_request_behind_a_stop_at_rest: hr().free().a_request_behind_a_stop_at_rest();
+    hr_a_request_behind_a_stop_behind_the_move: hr().free().a_request_behind_a_stop_behind_the_move("M:HR1_phi1CmdAO");
+    hr_a_request_behind_a_stop_behind_a_held_one: hr().free().a_request_behind_a_stop_behind_a_held_one("M:HR1_phi1CmdAO");
+    hr_a_stop_behind_a_put: hr().free().a_stop_behind_a_put();
+    hr_a_put_in_somebody_else_s_motion_then_a_stop: hr().free().a_put_in_somebody_else_s_motion_then_a_stop();
+    hr_a_stop_put_to_0: hr().free().a_stop_put_to_0();
+}
+
 #[cfg(tokio_backend)]
 remote_cases! {
     two_servers;
@@ -3967,6 +4319,11 @@ remote_cases! {
     kohzu_soft_a_stop_in_a_motion_not_yet_told: kohzu_soft().free(), a_stop_in_a_motion_not_yet_told;
     ml_mono_a_stop_in_a_motion_not_yet_told: ml_mono().free(), a_stop_in_a_motion_not_yet_told;
     hr_a_stop_in_a_motion_not_yet_told: hr().free(), a_stop_in_a_motion_not_yet_told;
+    kohzu_a_stop_while_it_settles_elsewhere: kohzu().free(), a_stop_while_it_settles_elsewhere;
+    kohzu_soft_a_stop_while_it_settles_elsewhere: kohzu_soft().free(), a_stop_while_it_settles_elsewhere;
+    ml_mono_a_stop_while_it_settles_elsewhere: ml_mono().free(), a_stop_while_it_settles_elsewhere;
+    hr_a_stop_while_it_settles_elsewhere: hr().free(), a_stop_while_it_settles_elsewhere;
+    hr_a_stop_in_the_drive: hr().free(), a_stop_in_hr_s_drive;
 
     kohzu_a_stop_that_finds_no_line: kohzu().slow_last(), a_stop_that_finds_no_line;
     kohzu_a_stop_too_late: kohzu().slow_last(), a_stop_too_late;

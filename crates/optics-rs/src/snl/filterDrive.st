@@ -220,6 +220,7 @@ int      myAction;
 int      fltrsReq;
 int      fltrsSetpt;
 double   maskTime;
+double   transmTime;
 int      maxMask;
 char     str[64];
 double   transMis[MAX_PERMS];
@@ -342,6 +343,9 @@ static double secs(epicsTimeStamp stamp)
         /* Show that we are starting up. */
         changeFlag = 1;
         maskTime = secs(pvTimeStamp(FILTERMASK_SETPT));
+        transmTime = secs(pvTimeStamp(TRANSM_SETPT));
+        TRANSM_UP = 0; pvPut(TRANSM_UP);
+        TRANSM_DN = 0; pvPut(TRANSM_DN);
         
         /* Wait a bit to let things settle down */
         epicsThreadSleep(1.0);
@@ -410,9 +414,14 @@ static double secs(epicsTimeStamp stamp)
         epicsThreadSleep(2.0);
 
         sprintf(MSGE, "Initialising ..."); pvPut(MSGE); strcpy(MSGE, "");
-        efClear(EvFlgTRANSM_SETPT);
-        TRANSM_UP = 0; pvPut(TRANSM_UP);
-        TRANSM_DN = 0; pvPut(TRANSM_DN);
+        /* C defect fixed: C forgot here what was put since the start or the
+        ** loss. Only a button that no one pressed is put back. */
+        if (secs(pvTimeStamp(TRANSM_UP)) == 0.) {
+          TRANSM_UP = 0; pvPut(TRANSM_UP);
+        }
+        if (secs(pvTimeStamp(TRANSM_DN)) == 0.) {
+          TRANSM_DN = 0; pvPut(TRANSM_DN);
+        }
         efSet(needRecalc);
       } state waiting
     }
@@ -437,13 +446,19 @@ static double secs(epicsTimeStamp stamp)
       } state update_filters
 
       /* Transmission setpoint changed */
-      when(efTestAndClear(EvFlgTRANSM_SETPT)) {
+      /* As for the mask below: only a put stamps a request anew. */
+      when(efTestAndClear(EvFlgTRANSM_SETPT)
+           && secs(pvTimeStamp(TRANSM_SETPT)) != transmTime
+           && secs(pvTimeStamp(TRANSM_SETPT)) != 0.) {
+        transmTime = secs(pvTimeStamp(TRANSM_SETPT));
         if(DEBUG & 0x1) printf("%s: transmission setpoint changed.\n", name);
         myAction = 0;
       } state action
 
       /* Transmission step up */
-      when(TRANSM_UP) {
+      /* C defect fixed: C stepped before it had taken over the blades that
+      ** just moved, so a step pressed during another one changed nothing. */
+      when(TRANSM_UP && !efTest(externalIO)) {
         TRANSM_UP = 0;
         pvPut(TRANSM_UP);
         if(DEBUG & 0x1) printf("%s: step up.\n", name);
@@ -451,7 +466,7 @@ static double secs(epicsTimeStamp stamp)
       } state action
 
       /* Transmission step down */
-      when(TRANSM_DN) {
+      when(TRANSM_DN && !efTest(externalIO)) {
         TRANSM_DN = 0;
         pvPut(TRANSM_DN);
         if(DEBUG & 0x1) printf("%s: step down.\n", name);
@@ -647,7 +662,9 @@ static double secs(epicsTimeStamp stamp)
         }
 
         /* Clear the busy record */
-        if(changeFlag){
+        /* C defect fixed: C cleared the busy of a request still to be served. */
+        if(changeFlag && !TRANSM_UP && !TRANSM_DN
+           && !efTest(EvFlgTRANSM_SETPT) && !efTest(EvFlgFILTERMASK_SETPT)){
           if(DEBUG & 0x1) printf("%s: clearing busy record.\n", name);
           changeFlag = 0;
 
@@ -812,10 +829,6 @@ static double secs(epicsTimeStamp stamp)
             }
           }
         }
-
-        /* clear the filter up/down push buttons */
-        TRANSM_UP = 0; pvPut(TRANSM_UP);
-        TRANSM_DN = 0; pvPut(TRANSM_DN);
 
       } state change_filters
     }

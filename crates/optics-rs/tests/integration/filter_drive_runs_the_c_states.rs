@@ -61,9 +61,21 @@ fn filter_db() -> String {
 
 /// [`boot_with`] on `builder`, with `filter_db` for `filterDrive.db`.
 async fn boot_on(builder: IocBuilder, filter_db: &str, n: usize, extra: &str) -> Fd {
+    let f = start_on(builder, filter_db, n, extra).await;
+    settle(&f, n).await;
+    f
+}
+
+/// [`boot_on`] without the wait for the end of the start.
+async fn start_on(builder: IocBuilder, filter_db: &str, n: usize, extra: &str) -> Fd {
     let mut b = builder
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
+        .register_subroutine("linger", |_| {
+            // not-a-wait: the program's put, held until it has heard what the put led to
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(0)
+        })
         .db_string(&outs(n), &macros(&[]))
         .unwrap()
         .db_string(
@@ -98,20 +110,23 @@ async fn boot_on(builder: IocBuilder, filter_db: &str, n: usize, extra: &str) ->
         &ioc,
     )
     .expect("filterDrive starts");
-    // The first pass computes every blade and clears the busy `init` set;
-    // the passes behind it take milliseconds.
-    let last = format!("F:f:Fi{}:Transmission", n.min(32));
-    let t0 = std::time::Instant::now();
-    while f64_of(&ioc, &last).await == 0.0 || f64_of(&ioc, "F:f:Status").await != 0.0 {
-        assert!(t0.elapsed() < Duration::from_secs(60), "boot never ended");
-        task::sleep(Duration::from_millis(50)).await;
-    }
-    task::sleep(Duration::from_millis(1000)).await;
     Fd {
         ioc,
         _scan: scan,
         tid,
     }
+}
+
+async fn settle(f: &Fd, n: usize) {
+    // The first pass computes every blade and clears the busy `init` set;
+    // the passes behind it take milliseconds.
+    let last = format!("F:f:Fi{}:Transmission", n.min(32));
+    let t0 = std::time::Instant::now();
+    while f64_of(&f.ioc, &last).await == 0.0 || f64_of(&f.ioc, "F:f:Status").await != 0.0 {
+        assert!(t0.elapsed() < Duration::from_secs(60), "boot never ended");
+        task::sleep(Duration::from_millis(50)).await;
+    }
+    task::sleep(Duration::from_millis(1000)).await;
 }
 
 async fn put(ioc: &PvDatabase, pv: &str, v: EpicsValue) {
@@ -171,10 +186,129 @@ record(ao, "F:f:TransmissionSetpoint") { field(VAL, "1") }
 "#;
 const FIRST_IN: &str = "in out 1";
 const SECOND_IN: &str = "out in 2";
-#[cfg(tokio_backend)]
 const BOTH_IN: &str = "in in 3";
-#[cfg(tokio_backend)]
 const NONE_IN: &str = "out out 0";
+
+/// The four seconds of `start` and `init` are over long after `NumFilters`
+/// is published; C forgot what was put in them.
+async fn put_during_the_start_is_carried_out(name: &str, value: EpicsValue) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = start_on(IocBuilder::new(), &filter_db(), 2, SAVED).await;
+    assert!(once(async || f64_of(&f.ioc, "F:f:NumFilters").await == 2.0).await);
+    put(&f.ioc, &format!("F:f:{name}"), value).await;
+    assert!(once(async || blades(&f.ioc).await == NONE_IN).await);
+    assert!(once(async || f64_of(&f.ioc, "F:f:Status").await == 0.0).await);
+    seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_setpoint_put_during_the_start_is_carried_out() {
+    put_during_the_start_is_carried_out("TransmissionSetpoint", EpicsValue::Double(1.0)).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_step_pressed_during_the_start_is_carried_out() {
+    put_during_the_start_is_carried_out("TransmissionStepUp", EpicsValue::Enum(1)).await;
+}
+
+/// A button found pressed at the start is no request.
+#[epics_base_rs::epics_test]
+async fn a_step_that_stood_before_the_start_is_reset() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let stands = r#"record(bo, "F:f:TransmissionStepUp") { field(VAL, "1") }"#;
+    let f = boot_with(2, &format!("{SAVED}{stands}")).await;
+    assert_eq!(f64_of(&f.ioc, "F:f:TransmissionStepUp").await, 0.0);
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
+    seq_stop(f.tid);
+}
+
+/// Two blades in.
+const TWO_IN: &str = r#"
+record(stringout, "F:o1") { field(VAL, "in") }
+record(stringout, "F:o2") { field(VAL, "in") }
+"#;
+
+/// Once armed, the program's next put of `after` puts `to` into `into` before
+/// it returns, and the program has heard of it by then.
+fn put_during(after: &str, into: &str, to: u32) -> String {
+    format!(
+        r#"
+record({after}") {{ field(FLNK, "other") }}
+record(ao, "armed") {{}}
+record(calcout, "other") {{
+    field(INPA, "armed") field(CALC, "A") field(OOPT, "Transition To Non-zero")
+    field(DOPT, "Use OCAL") field(OCAL, "{to}")
+    field(OUT, "F:f:{into} PP") field(FLNK, "slow")
+}}
+record(sub, "slow") {{ field(SNAM, "linger") }}
+"#
+    )
+}
+
+/// The buttons were put back at the end of an action, with a press that came
+/// during it.
+#[epics_base_rs::epics_test]
+async fn a_step_pressed_during_an_action_is_carried_out() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let step = put_during(r#"stringin, "F:f:Message"#, "TransmissionStepUp", 1);
+    let f = boot_with(2, &format!("{TWO_IN}{step}")).await;
+    put(&f.ioc, "armed", EpicsValue::Double(1.0)).await;
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
+    assert!(once(async || blades(&f.ioc).await == NONE_IN).await);
+    seq_stop(f.tid);
+}
+
+/// The busy of a request that comes while the one before ends holds until its
+/// own blades have moved.
+#[epics_base_rs::epics_test]
+async fn a_request_that_comes_at_the_end_of_another_stays_busy() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let mask = put_during(r#"ai, "F:f:TransmissionDown"#, "FilterMaskSetpoint", 0);
+    let early = r#"
+record(busy, "F:f:Status") { field(FLNK, "early") }
+record(calc, "early") {
+    field(INPA, "armed") field(INPB, "F:f:Status") field(INPC, "F:f:FilterMask")
+    field(CALC, "VAL||(A&&!B&&C)")
+}
+"#;
+    let f = boot_with(2, &format!("{TWO_IN}{mask}{early}")).await;
+    put(&f.ioc, "armed", EpicsValue::Double(1.0)).await;
+    put(&f.ioc, "F:f:TransmissionStepUp", EpicsValue::Enum(1)).await;
+    assert!(once(async || blades(&f.ioc).await == NONE_IN).await);
+    assert!(once(async || f64_of(&f.ioc, "F:f:Status").await == 0.0).await);
+    assert_eq!(f64_of(&f.ioc, "early").await, 0.0);
+    seq_stop(f.tid);
+}
+
+/// A step pressed while the blades of the one before move is a step from
+/// where they go; C took it from where they were, so it changed nothing.
+#[epics_base_rs::epics_test]
+async fn a_step_pressed_while_the_blades_move_is_a_step_more() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(2, TWO_IN).await;
+    assert_eq!(blades(&f.ioc).await, BOTH_IN);
+    let outs = async || {
+        [
+            string_of(&f.ioc, "F:o1").await,
+            string_of(&f.ioc, "F:o2").await,
+        ]
+    };
+    put(&f.ioc, "F:f:TransmissionStepUp", EpicsValue::Enum(1)).await;
+    assert!(once(async || outs().await != ["in", "in"]).await);
+    put(&f.ioc, "F:f:TransmissionStepUp", EpicsValue::Enum(1)).await;
+    assert!(once(async || blades(&f.ioc).await == NONE_IN).await);
+    seq_stop(f.tid);
+}
 
 /// The outputs of two blades, and the mask read back.
 async fn blades(ioc: &PvDatabase) -> String {
@@ -325,6 +459,62 @@ async fn a_mask_channel_that_comes_back_moves_no_blade() {
     }
     server.shutdown_background();
     seq_stop(f.tid);
+}
+
+/// The setpoint and a button of another IOC, as the mask above.
+#[cfg(tokio_backend)]
+async fn a_request_channel_that_comes_back(name: &str, record: &str, request: EpicsValue) {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let pv = format!("F:f:{name}");
+    let mut there = load(record).await;
+    let mut server = serve(port, &there).await;
+    let f = boot_without(name).await;
+    for (case, restarted, requested, want) in [
+        ("the circuit", false, false, FIRST_IN),
+        ("a restart", true, false, FIRST_IN),
+        ("a request after the restart", true, true, NONE_IN),
+    ] {
+        server.shutdown_background();
+        assert!(is_in(&f, "init").await, "{case}");
+        if restarted {
+            there = load(record).await;
+        }
+        if requested {
+            put(&there, &pv, request.clone()).await;
+        }
+        server = serve(port, &there).await;
+        assert!(is_in(&f, "waiting").await, "{case}");
+        assert_eq!(blades(&f.ioc).await, want, "{case}");
+        if name == "TransmissionStepUp" {
+            assert!(once(async || f64_of(&there, &pv).await == 0.0).await);
+        }
+    }
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_setpoint_channel_that_comes_back_moves_no_blade() {
+    a_request_channel_that_comes_back(
+        "TransmissionSetpoint",
+        r#"record(ao, "F:f:TransmissionSetpoint") { field(VAL, "1") field(MDEL, "-1") }"#,
+        EpicsValue::Double(1.0),
+    )
+    .await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_button_channel_that_comes_back_moves_no_blade() {
+    a_request_channel_that_comes_back(
+        "TransmissionStepUp",
+        r#"record(bo, "F:f:TransmissionStepUp") { field(VAL, "1") }"#,
+        EpicsValue::Enum(1),
+    )
+    .await;
 }
 
 /// `sync THICK needRecalc`: a thickness change recomputes that blade.

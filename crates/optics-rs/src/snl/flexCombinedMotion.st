@@ -88,6 +88,8 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
         printf(FMT,V1,V2,V3);                   \
         printf("\n");                           \
     }
+/* C defect fixed: C sends an axis also a target that is not a number. */
+#define SENDABLE(target) ((target) - (target) == 0.)
 
 /* A stop pressed since the last call, at stop_time. A 0 releases the button, and
 ** the press of stop_time itself has been served by resetStopRecord. */
@@ -217,6 +219,12 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "calcDistance -> abort");
     } state abort
 
+    /* A limit that is not a number limits nothing. */
+    when ( !SENDABLE(dist_calc) || (mode == 3 && (upper != upper || lower != lower)) )
+    {
+      DEBUG_PRINT(1, "calcDistance -> resetBusy: a value is not a number");
+    } state resetBusy
+
     when ( mode == 3 )
     {
       /* In fine mode the coarse motor never moves, so the requested move needs to be limited to the fine motor range */
@@ -265,23 +273,17 @@ ss combinedMotionMain
       /* requested displacement is within the fine motor range */
     } state moveFine
 
-    /* C defect fixed: C stays here for good when a value is not a number. */
+    /* C defect fixed: C stays here for good when a limit is not a number. */
     when ()
     {
-      DEBUG_PRINT(1, "calcDistance -> resetBusy: a value is not a number");
+      DEBUG_PRINT(1, "calcDistance -> resetBusy: a limit is not a number");
     } state resetBusy
   }
 
   state homeFine
   {
-    when () 
+    entry
     {
-      if (coarse_sent)
-      {
-        num_retries += 1;
-        PVPUT(retries, num_retries);
-      }
-
       /* Do not allow home to be outside of limits */
       if (home_pos > upper_limit)
       {
@@ -299,6 +301,21 @@ ss combinedMotionMain
       }
       
       DEBUG_PRINT1(5, "fine_home=%f", fine_home);
+    }
+
+    when ( !SENDABLE(fine_home) )
+    {
+      DEBUG_PRINT(1, "homeFine -> resetBusy: the home is not a number");
+    } state resetBusy
+
+    when () 
+    {
+      if (coarse_sent)
+      {
+        num_retries += 1;
+        PVPUT(retries, num_retries);
+      }
+
       PVPUT(fine_val_put, fine_home);
       DEBUG_PRINT(3, "homeFine -> moveCoarse");
     } state moveCoarse
@@ -314,6 +331,11 @@ ss combinedMotionMain
     {
       DEBUG_PRINT(3, "moveCoarse -> abort");
     } state abort
+
+    when ( !SENDABLE(coarse_disp) )
+    {
+      DEBUG_PRINT(1, "moveCoarse -> resetBusy: the distance is not a number");
+    } state resetBusy
 
     when ()
     {
@@ -463,6 +485,11 @@ ss combinedMotionMain
       }
     }
     
+    when ( !SENDABLE(fine_pos) )
+    {
+      DEBUG_PRINT(1, "moveFine -> resetBusy: the position is not a number");
+    } state resetBusy
+
     when ()
     {
       DEBUG_PRINT2(5, "fine_pos=%f, dist=%f", fine_pos, dist_calc);

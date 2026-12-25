@@ -10,20 +10,21 @@
 //! takes a setPoint only in idle.
 //! Every case leaves the program idle before `seq_stop`.
 
+use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::ProcessCompletion;
+use epics_base_rs::server::record::{FieldDesc, ProcessCompletion, Record};
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::flex_combined_motion::flexCombinedMotion;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const FLEX_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/flexCombinedMotion.db");
@@ -36,6 +37,58 @@ record(motor, "X:fm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)fm,0)"
 record(motor, "X:cm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)cm,0)") field(MRES, "0.001") field(VELO, "20") field(ACCL, "1") }
 record(ao, "X:cap:pos") { }
 "#;
+
+/// Both axes in an IOC with C's motor record, which takes a target that is not
+/// a number.
+const AXES_OF_C: &str = r#"
+record(axis, "X:fm") { }
+record(axis, "X:cm") { }
+record(ao, "X:cap:pos") { }
+"#;
+
+/// The targets the axes of [`AXES_OF_C`] were put, with their fields.
+static SENT: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
+
+struct Axis;
+
+impl Record for Axis {
+    fn record_type(&self) -> &'static str {
+        "axis"
+    }
+    fn get_field(&self, name: &str) -> Option<EpicsValue> {
+        let field = self.declared_fields().iter().find(|f| f.name == name)?;
+        Some(match field.dbf_type {
+            DbFieldType::Double => EpicsValue::Double(0.0),
+            _ => EpicsValue::Short((name == "DMOV") as i16),
+        })
+    }
+    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        if let EpicsValue::Double(v) = value {
+            SENT.lock().unwrap().push((name.to_string(), v));
+        }
+        Ok(())
+    }
+    fn declared_fields(&self) -> &'static [FieldDesc] {
+        const fn double(name: &'static str) -> FieldDesc {
+            FieldDesc::new(name, DbFieldType::Double, false)
+        }
+        const fn short(name: &'static str) -> FieldDesc {
+            FieldDesc::new(name, DbFieldType::Short, false)
+        }
+        static FIELDS: [FieldDesc; 9] = [
+            double("VAL"),
+            double("RBV"),
+            double("RLV"),
+            double("MRES"),
+            short("DMOV"),
+            short("STOP"),
+            short("LVIO"),
+            short("HLS"),
+            short("LLS"),
+        ];
+        &FIELDS
+    }
+}
 
 /// The sensor sees where the two axes have taken the stage.
 const FOLLOW: &str = r#"
@@ -58,7 +111,6 @@ const SWITCH: &str = "FLEX_COARSE_SWITCH";
 
 fn sim_axes() -> String {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
-    use std::sync::Mutex;
     static BOOTS: AtomicUsize = AtomicUsize::new(0);
     let port = format!("FLEXSIM{}_", BOOTS.fetch_add(1, Ordering::Relaxed));
     for m in ["fm", "cm"] {
@@ -97,6 +149,11 @@ async fn boot(presets: &[(&str, f64)]) -> Flex {
 
 /// [`boot`] with the records `extra`.
 async fn boot_with(presets: &[(&str, f64)], extra: &str) -> Flex {
+    boot_on(AXES, presets, extra).await
+}
+
+/// [`boot_with`] on the records `axes`.
+async fn boot_on(axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
     let port = sim_axes();
     let macros: HashMap<String, String> = [
         ("P", "X:"),
@@ -118,11 +175,12 @@ async fn boot_with(presets: &[(&str, f64)], extra: &str) -> Flex {
             &motor_rs::devices::devices(),
             motor_rs::devices::device_support_factory(),
         )
+        .register_record_type("axis", || Box::new(Axis))
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("sseq", || {
             Box::new(epics_base_rs::server::records::sseq::SseqRecord::default())
         })
-        .db_string(AXES, &macros)
+        .db_string(axes, &macros)
         .unwrap()
         .db_string(&format!("{}\n{extra}", program_records()), &macros)
         .unwrap()
@@ -1266,6 +1324,52 @@ async fn a_sensor_without_a_number_ends_the_set_point() {
     command(&f, 5.0).await;
     done(&f).await;
     assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 5.0);
+    seq_stop(f.tid);
+}
+
+/// A target computed from a value that is not a number, or is infinite, goes to
+/// no axis in any mode, nor does one that a limit without a number has not
+/// limited. STOP is served meanwhile, and the next set point is carried out
+/// when the value is back.
+///
+/// C defect fixed: C sent NaN to the fine axis in fine mode, to the coarse one
+/// in setup mode, and to both for a home that is not a number.
+#[epics_base_rs::epics_test]
+async fn no_target_without_a_number_goes_out() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_on(AXES_OF_C, &[], "").await;
+    let sent = || std::mem::take(&mut *SENT.lock().unwrap());
+    let sensor = [f64::NAN, f64::INFINITY]
+        .into_iter()
+        .flat_map(|v| [0.0, 1.0, 2.0, 3.0].map(|mode| (mode, "X:cap:pos", v, 0.5)));
+    let home = [0.0, 1.0, 2.0].map(|mode| (mode, "X:flex:homePos", f64::NAN, 20.0));
+    let limits = [
+        (3.0, "X:flex:upperLimit", f64::NAN, 20.0),
+        (3.0, "X:flex:lowerLimit", f64::NAN, -20.0),
+    ];
+    let mut wrong = Vec::new();
+    for (mode, pv, bad, goal) in sensor.chain(home).chain(limits) {
+        let good = f64_of(&f.ioc, pv);
+        put(&f.ioc, "X:flex:mode", mode).await;
+        put(&f.ioc, pv, bad).await;
+        command(&f, goal).await;
+        done(&f).await;
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        reaches(&f.ioc, "X:flex:stop", 0.0).await;
+        let out = sent();
+        if !out.is_empty() {
+            wrong.push((mode, pv, bad, out));
+        }
+
+        put(&f.ioc, pv, good).await;
+        command(&f, 0.5).await;
+        done(&f).await;
+        let axis = if mode == 2.0 { "RLV" } else { "VAL" };
+        assert_eq!(sent().last(), Some(&(axis.to_string(), 0.5)), "{mode} {pv}");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
     seq_stop(f.tid);
 }
 

@@ -93,6 +93,7 @@ option -w;  /* Suppress SNC warnings */
 
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 %% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+%% static double upTime(void) { return epicsMonotonicGet() / 1e9; }
 #include "hsc1Answer.h"
 #include "seqPVmacros.h"
 
@@ -149,9 +150,7 @@ option -w;  /* Suppress SNC warnings */
 #define LATE_ANSWER         (5.0)   /* seconds until a late one has come */
 #define KILL_TIME           (0.5)   /* seconds until a stopped axis stands */
 #define KILL_POLL_INTERVAL  (1)     /* for an axis that has not answered since */
-/* as long as a move can take: a controller that is off keeps no line busy */
-#define KILL_LOOK   ((h_killed && h_killed + MOVE_TIMEOUT > timeNow())      \
-                     || (v_killed && v_killed + MOVE_TIMEOUT > timeNow()))
+#define KILL_OPEN   (kill_due || h_killed || v_killed)
 #define TIMEOUT_TICKS       (30)    /*15*/   /* wait up to 0.5 (was 0.25) seconds */
 
 /* HSC memory write commands (WR) */
@@ -490,6 +489,7 @@ int     v_last;
 int     hsc_silent_reads;   /* questions without any text for an answer */
 int     asking;             /* the questions to this axis were answered yet */
 int     written;            /* the port wrote the last command */
+double  kill_at;            /* upTime when all were to stop last */
 int     kill_due;           /* a stop of all is still to be written */
 double  h_killed;           /* when h was stopped last, or 0 when it stood or */
 double  v_killed;           /* was sent a move since */
@@ -558,6 +558,11 @@ string  hsc_response;
 }
 /* The one place that stops every axis: due until the port wrote it. */
 #define KILL_ALL()                                      \
+{                                                       \
+    kill_at = upTime();                                 \
+    KILL_AGAIN();                                       \
+}
+#define KILL_AGAIN()                                    \
 {                                                       \
     WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);   \
     kill_due = !written;                                \
@@ -1324,7 +1329,7 @@ ss xiahsc {
       efClear (vOrient_mon);
     } state init
     when (init && delay(init_delay)) { 
-      if (kill_due) KILL_ALL();
+      if (kill_due) KILL_AGAIN();
       /*
        * verify that the ID strings look OK
        */
@@ -1542,10 +1547,14 @@ ss xiahsc {
       }
     } state process_response
 
-    when (kill_due && (locate || delay (KILL_POLL_INTERVAL)
-                       || (calibrate && !ZERO_TRIED))) {
+    /* no move runs that long: neither sent nor looked after any more */
+    when (KILL_OPEN && kill_at + MOVE_TIMEOUT < upTime()) {
+      kill_due = h_killed = v_killed = 0;
+    } state idle
+
+    when (kill_due && (locate || (calibrate && !ZERO_TRIED))) {
       if (calibrate) zero_at = putTime(pvTimeStamp(calibrate));
-      KILL_ALL();
+      KILL_AGAIN();
       if (kill_due) {
         NOT_LOCATED();
       } else {
@@ -1664,8 +1673,7 @@ ss xiahsc {
     /*
      * user can request device to resend coordinates
      */
-    when (locate
-    ||    (KILL_LOOK && delay (KILL_POLL_INTERVAL))) { 	/* poll the generic serial port for input */
+    when (locate) { 	/* poll the generic serial port for input */
       /*
        * users have requested some mention of the associated serial port name
        * reset here in case some curious user changed it
@@ -1701,6 +1709,9 @@ ss xiahsc {
            || (ALL_DUE && !BOTH_LOST))
     &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */
+    } state idle
+    when (KILL_OPEN && delay (KILL_POLL_INTERVAL)) {
+      PVPUT(locate, 1);
     } state idle
     when (delay (IDLE_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */

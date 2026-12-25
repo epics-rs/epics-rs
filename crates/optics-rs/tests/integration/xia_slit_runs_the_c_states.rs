@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::types::WallTime;
 use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Hsc1, Module};
@@ -2682,15 +2683,42 @@ async fn a_stop_is_sent_soon_after_the_port_is_back() {
     h_at(&rig, 1.5, 2.0).await;
 }
 
+/// An axis that missed an answer is asked again within the idle poll while the
+/// other one is silent, and a client's stops or inits do not put that off.
+#[epics_base_rs::epics_test]
+async fn an_axis_is_asked_again_beside_a_silent_one() {
+    let Some(&put) = rig::case_of(&["", "stop", "init"]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to("!H-1 R 1", "");
+    };
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", &["H-1"], setup, IDS).await;
+    rig.expect_missed_reply();
+    assert!(eventually(|| v(&rig, "error") == 18.0).await);
+    let missed = rig.hsc.seen_at("!H-1 R 1")[0];
+    rig.hsc.reply_to("!H-1 R 1", "%H-1 OK 4800");
+    while v(&rig, "hOuterLimitLI") != 4800.0 {
+        assert!(missed.elapsed() < FACT_BUDGET, "{:?}", rig.hsc.seen());
+        if !put.is_empty() {
+            put_hsc(&rig, put, "1").await;
+        }
+        // not-a-wait: how long a client waits between two puts
+        task::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// A stop on a dead port is the first thing written when the port is back. A
 /// calibration is not kept: the blades may have been moved by then.
 ///
 /// C defect fixed: C took both as sent.
 #[epics_base_rs::epics_test]
 async fn a_stop_on_a_dead_port_is_sent_when_it_is_back() {
-    if rig::rerun() {
+    // How far the clock is set meanwhile.
+    let Some(&hours) = rig::case_of(&[0, 1]) else {
         return;
-    }
+    };
     let mut rig = boot(|_| {}).await;
     rig.expect_missed_reply();
     rig.hsc.power_off();
@@ -2698,6 +2726,8 @@ async fn a_stop_on_a_dead_port_is_sent_when_it_is_back() {
     put_hsc(&rig, "stop", "1").await;
     put_hsc(&rig, "calib", "1").await;
     settled(&rig, &[("stop", 0.0), ("calib", 0.0), ("error", 18.0)]).await;
+    let set = Duration::from_secs(hours * 3600);
+    general_time::register_current_provider("set", 1, move || Some(WallTime::now() + set));
     let from = rig.hsc.seen().len();
     rig.hsc.power_on();
     read_again(&rig).await;

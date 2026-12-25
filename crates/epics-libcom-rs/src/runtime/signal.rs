@@ -196,6 +196,17 @@ mod unix {
         Ok(())
     }
 
+    /// Set `new` for `signo` in the place of the handler `old`. An action that
+    /// another thread has set meanwhile stays.
+    pub(super) fn replace(signo: c_int, mut old: libc::sighandler_t, new: &libc::sigaction) {
+        let mut new = *new;
+        while let Ok(found) = sigaction(signo, &new)
+            && found.sa_sigaction != old
+        {
+            (old, new) = (new.sa_sigaction, found);
+        }
+    }
+
     /// Puts back what [`first`] took the place of, where tokio puts no handler
     /// over it: the signal keeps the effect it had.
     struct Alone {
@@ -215,7 +226,9 @@ mod unix {
     impl Drop for Alone {
         fn drop(&mut self) {
             if self.stands() {
-                let _ = sigaction(self.signo, self.counted.beneath_first.load(SeqCst));
+                // SAFETY: `put` has set it; never freed.
+                let beneath = unsafe { &*self.counted.beneath_first.load(SeqCst) };
+                replace(self.signo, first as Handler as libc::sighandler_t, beneath);
             }
             if self.counted.arrivals.load(SeqCst) != self.before {
                 self.counted.default_if_back(self.signo);
@@ -710,6 +723,20 @@ mod tests {
             soon(tokio_s.recv()).await;
             assert!(!is_told(&mut ours), "twice, as theirs calls ours");
         }
+    }
+
+    #[test]
+    fn an_action_put_meanwhile_stays() {
+        extern "C" fn theirs(_: c_int) {}
+        let kind = SignalKind::from_raw(libc::SIGABRT);
+        let theirs = theirs as *const () as libc::sighandler_t;
+        put(kind, libc::SIG_IGN, 0);
+        let ignored = action(kind);
+        put(kind, theirs, 0);
+        replace(kind.as_raw_value(), first as *const () as _, &ignored);
+        assert_eq!(action(kind).sa_sigaction, theirs);
+        replace(kind.as_raw_value(), theirs, &ignored);
+        assert_eq!(action(kind).sa_sigaction, libc::SIG_IGN);
     }
 
     /// A shell's command has the keys, and the program listened before it.

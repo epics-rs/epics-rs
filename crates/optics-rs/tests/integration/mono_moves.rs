@@ -827,8 +827,16 @@ impl Scene {
         }
     }
 
-    /// The switch opens and closes again while the others slow down.
-    async fn a_bouncing_switch_stops_all_once(self) {
+    /// The switch opens and closes again while the others slow down, seconds
+    /// longer than the program waits before it looks again.
+    async fn a_bouncing_switch_stops_all_once(mut self) {
+        for a in &mut self.axes {
+            if a.accl < 1.0 {
+                a.velo /= 3.0;
+            } else {
+                a.accl *= 6.0;
+            }
+        }
         let (r, mut stops) = self.start().await;
         self.request(&r, 14.0).await;
         self.hit_shown(&r, &[self.hit]).await;

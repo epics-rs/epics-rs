@@ -38,15 +38,15 @@ use ad_core_rs::ndarray::{
     NDArray, NDDataBuffer, NDDataType, NDDataView, NDDataViewMut, NDDimension,
 };
 use ad_core_rs::ndarray_pool::{DriverPool, NDArrayPool};
+use ad_core_rs::plugin::port_state::PortState;
 use ad_core_rs::plugin::runtime::{
-    ArrayCallbacks, NDPluginProcess, ParamPost, ParamUpdate, PluginAttributes, PluginPool,
-    ProcessResult, WriteOutcome, WritePort, WriteVerdict,
+    ArrayCallbacks, NDPluginProcess, ParamChangeResult, ParamPost, ParamUpdate, PluginAttributes,
+    PluginParamSnapshot, PluginPool, ProcessResult, WriteOutcome, WritePort, WriteVerdict,
 };
 use ad_core_rs::timestamp::EpicsTimestamp;
 use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
-use parking_lot::Mutex;
 
 /// C `DEFAULT_NUM_TSPOINTS` (NDPluginTimeSeries.cpp:19).
 const DEFAULT_NUM_TSPOINTS: usize = 2048;
@@ -187,7 +187,7 @@ fn coalesce_updates(updates: Vec<ParamUpdate>) -> Vec<ParamUpdate> {
 
 /// Standalone `NDPluginTimeSeries` processor.
 pub struct TimeSeriesProcessor {
-    state: Mutex<TimeSeriesState>,
+    state: PortState<TimeSeriesState>,
     /// The runtime's NDArrayCallbacks; the posts and the copy, allocation and
     /// uniqueId they take happen only while it is set (C :341-385).
     array_callbacks: ArrayCallbacks,
@@ -257,6 +257,9 @@ struct TimeSeriesState {
     start_time: Instant,
     /// C `uniqueId_`, the uniqueId of the next posted NDArray.
     unique_id: i32,
+    /// What a write posts, until its `on_param_change` or the next frame
+    /// sends it, whichever is first: no later frame may overtake it.
+    owed: Vec<(usize, Arc<NDArray>)>,
     /// The port timestamp C stamps on its posts (`getTimeStamp`): the last
     /// input's epicsTS, set by `beginProcessCallbacks` (NDPluginDriver.cpp:232).
     epics_ts: EpicsTimestamp,
@@ -268,7 +271,7 @@ impl TimeSeriesProcessor {
     /// `if (maxSignals < 1) maxSignals = 1`).
     pub fn new(max_signals: usize) -> Self {
         Self {
-            state: Mutex::new(TimeSeriesState::new(max_signals)),
+            state: PortState::new(TimeSeriesState::new(max_signals)),
             array_callbacks: ArrayCallbacks::new(true),
             attributes: None,
             framed: Arc::default(),
@@ -301,6 +304,7 @@ impl TimeSeriesState {
             circular: None,
             start_time: Instant::now(),
             unique_id: 0,
+            owed: Vec::new(),
             epics_ts: EpicsTimestamp::default(),
             p: Params::sentinel(),
         };
@@ -624,68 +628,72 @@ impl NDPluginProcess for TimeSeriesProcessor {
             accepted => accepted,
         };
         let value = verdict.kept();
-        let mut state = self.state.lock();
-        let p = &state.p;
-        let mut keep = value;
-        let mut posts = Vec::new();
-        let mut updates = Vec::new();
-        let done = if reason == p.ts_num_points {
-            // allocateArrays sizes from the address-0 value whatever address
-            // was written (:121). C sizes the buffers from any value; 0
-            // overruns them on the next point and a negative one fails the
-            // calloc. That C bug is not copied (the template's DRVL is 1).
-            if addr == 0 {
-                state.num_time_points = value.max(1) as usize;
-            }
-            state.allocate_arrays(&mut updates)
-        } else if reason == p.ts_acquire_mode {
-            state.acquire_mode = if value == 0 {
-                AcquireMode::Fixed
-            } else {
-                AcquireMode::Circular
-            };
-            updates.push(state.acquire_reset());
-            state.create_axis_array().map(|axis| updates.push(axis))
-        } else if reason == p.ts_acquire {
-            let done = if value == 0 {
-                state.do_time_series_callbacks(&self.array_callbacks, &mut posts, &mut updates)
-            } else if state.circular.is_none() {
+        self.state.write(reason, addr, |state| {
+            let p = &state.p;
+            let mut keep = value;
+            let mut posts = Vec::new();
+            let mut updates = Vec::new();
+            let done = if reason == p.ts_num_points {
+                // allocateArrays sizes from the address-0 value whatever address
+                // was written (:121). C sizes the buffers from any value; 0
+                // overruns them on the next point and a negative one fails the
+                // calloc. That C bug is not copied (the template's DRVL is 1).
+                if addr == 0 {
+                    state.num_time_points = value.max(1) as usize;
+                }
                 state.allocate_arrays(&mut updates)
-            } else {
+            } else if reason == p.ts_acquire_mode {
+                state.acquire_mode = if value == 0 {
+                    AcquireMode::Fixed
+                } else {
+                    AcquireMode::Circular
+                };
                 updates.push(state.acquire_reset());
-                Ok(())
+                state.create_axis_array().map(|axis| updates.push(axis))
+            } else if reason == p.ts_acquire {
+                let done = if value == 0 {
+                    state.do_time_series_callbacks(&self.array_callbacks, &mut posts, &mut updates)
+                } else if state.circular.is_none() {
+                    state.allocate_arrays(&mut updates)
+                } else {
+                    updates.push(state.acquire_reset());
+                    Ok(())
+                };
+                if value != 0 && done.is_err() {
+                    // No buffer, no start.
+                    keep = state.acquiring as i32;
+                } else if addr == 0 {
+                    // processCallbacks reads the address-0 value (:425).
+                    state.acquiring = value != 0;
+                }
+                done
+            } else if reason == p.ts_read {
+                state.do_time_series_callbacks(&self.array_callbacks, &mut posts, &mut updates)
+            } else {
+                return verdict.into();
             };
-            if value != 0 && done.is_err() {
-                // No buffer, no start.
-                keep = state.acquiring as i32;
-            } else if addr == 0 {
-                // processCallbacks reads the address-0 value (:425).
-                state.acquiring = value != 0;
+            let verdict = match done {
+                Ok(()) => verdict,
+                Err(e) => WriteVerdict::Refuse {
+                    keep,
+                    message: format!("NDPluginTimeSeries::writeInt32: {e}"),
+                },
+            };
+            // C stores the written value (:455) before the posts read it.
+            if !posts.is_empty()
+                && let Some(view) = params.attribute_view()
+            {
+                view.record([(reason, addr, ParamValue::Int32(value))]);
+                view.with_evaluated(|fresh| with_attributes(&mut posts, fresh));
             }
-            done
-        } else if reason == p.ts_read {
-            state.do_time_series_callbacks(&self.array_callbacks, &mut posts, &mut updates)
-        } else {
-            return verdict.into();
-        };
-        let verdict = match done {
-            Ok(()) => verdict,
-            Err(e) => WriteVerdict::Refuse {
-                keep,
-                message: format!("NDPluginTimeSeries::writeInt32: {e}"),
-            },
-        };
-        // C stores the written value (:455) before the posts read it.
-        if !posts.is_empty()
-            && let Some(view) = params.attribute_view()
-        {
-            view.record([(reason, addr, ParamValue::Int32(value))]);
-            view.with_evaluated(|fresh| with_attributes(&mut posts, fresh));
-        }
-        WriteOutcome::from(verdict)
-            .set_updates(updates)
-            .post_addressed(posts)
-            .settled()
+            let outcome = WriteOutcome::from(verdict).set_updates(updates);
+            if posts.is_empty() {
+                return outcome.settled();
+            }
+            state.owed.append(&mut posts);
+            params.answer_when_applied();
+            outcome
+        })
     }
 
     /// C `NDPluginTimeSeries::writeFloat64` (NDPluginTimeSeries.cpp:492-530):
@@ -694,34 +702,36 @@ impl NDPluginProcess for TimeSeriesProcessor {
     fn validate_float64(
         &self,
         reason: usize,
-        _addr: i32,
+        addr: i32,
         _value: f64,
         verdict: WriteVerdict<f64>,
         _params: &PortDriverBase,
     ) -> WriteOutcome<f64> {
         let value = verdict.kept();
-        let mut state = self.state.lock();
-        if reason == state.p.ts_time_per_point {
-            state.time_per_point = value;
-        } else if reason == state.p.ts_averaging_time {
-            state.averaging_time_requested = value;
-        } else {
-            return verdict.into();
-        }
-        let mut updates = Vec::new();
-        let done = state.compute_num_average(&mut updates);
-        let verdict = match done {
-            Ok(()) => verdict,
-            Err(e) => WriteVerdict::Refuse {
-                keep: value,
-                message: format!("NDPluginTimeSeries::writeFloat64: {e}"),
-            },
-        };
-        WriteOutcome::from(verdict).set_updates(updates).settled()
+        self.state.write(reason, addr, |state| {
+            if reason == state.p.ts_time_per_point {
+                state.time_per_point = value;
+            } else if reason == state.p.ts_averaging_time {
+                state.averaging_time_requested = value;
+            } else {
+                return verdict.into();
+            }
+            let mut updates = Vec::new();
+            let done = state.compute_num_average(&mut updates);
+            let verdict = match done {
+                Ok(()) => verdict,
+                Err(e) => WriteVerdict::Refuse {
+                    keep: value,
+                    message: format!("NDPluginTimeSeries::writeFloat64: {e}"),
+                },
+            };
+            WriteOutcome::from(verdict).set_updates(updates).settled()
+        })
     }
 
     fn process_array(&self, array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
-        let mut state = self.state.lock();
+        let mut updates: Vec<ParamUpdate> = Vec::new();
+        let mut state = self.state.frame(&mut updates);
         state.epics_ts = array.timestamp;
 
         // C processCallbacks: this plugin only handles 1-D or 2-D arrays.
@@ -736,7 +746,6 @@ impl NDPluginProcess for TimeSeriesProcessor {
             return result;
         }
 
-        let mut updates: Vec<ParamUpdate> = Vec::new();
         let mut posts = Vec::new();
         let mut made = Ok(());
 
@@ -758,6 +767,7 @@ impl NDPluginProcess for TimeSeriesProcessor {
             (None, Ok(()))
         };
 
+        let owed = std::mem::take(&mut state.owed);
         // Off the state lock: the evaluation waits on the actor, whose
         // writes take it.
         drop(state);
@@ -768,6 +778,7 @@ impl NDPluginProcess for TimeSeriesProcessor {
         {
             with_attributes(&mut posts, &fresh);
         }
+        posts.splice(0..0, owed);
         let mut result = ProcessResult::sink(coalesce_updates(updates));
         result.addressed = posts;
         result.trace.extend(made.and(posted).err().map(|e| {
@@ -776,6 +787,12 @@ impl NDPluginProcess for TimeSeriesProcessor {
                 format!("NDPluginTimeSeries::processCallbacks: error, {e}\n"),
             )
         }));
+        result
+    }
+
+    fn on_param_change(&self, _reason: usize, _params: &PluginParamSnapshot) -> ParamChangeResult {
+        let mut result = ParamChangeResult::empty();
+        result.addressed = std::mem::take(&mut self.state.lock().owed);
         result
     }
 
@@ -1172,7 +1189,7 @@ mod tests {
             &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
         );
         assert_eq!(side_array(&out, series, 0), None);
-        assert!(out.addressed.0.is_empty());
+        assert_eq!(proc.state.lock().owed.len(), 0);
         assert_eq!(pool.allocated_bytes(), 0);
     }
 
@@ -1211,7 +1228,7 @@ mod tests {
             &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
         );
         assert!(matches!(out.verdict, WriteVerdict::Refuse { keep: 1, .. }));
-        assert!(out.addressed.0.is_empty());
+        assert_eq!(proc.state.lock().owed.len(), 0);
     }
 
     fn side_array(out: &WriteOutcome<i32>, reason: usize, addr: i32) -> Option<Vec<f64>> {
@@ -1248,12 +1265,12 @@ mod tests {
             WriteVerdict::Accept(0),
             &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
         );
-        assert!(out.settled);
         assert!(!proc.state.lock().acquiring);
         assert_eq!(side_array(&out, series, 0), Some(vec![1.0, 2.0, 3.0]));
         assert_eq!(side_array(&out, series, 1), Some(vec![10.0, 20.0, 30.0]));
-        assert_eq!(out.addressed.0.len(), 3);
-        assert!(out.addressed.0.iter().all(|(_, a)| a.unique_id == 1));
+        let owed = &proc.state.lock().owed;
+        assert_eq!(owed.len(), 3);
+        assert!(owed.iter().all(|(_, a)| a.unique_id == 1));
     }
 
     /// processCallbacks gates on TSAcquire at address 0 (:425); a write at
@@ -1365,7 +1382,6 @@ mod tests {
             &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
         );
         assert!(out.settled && proc.state.lock().acquiring);
-        assert!(out.addressed.0.is_empty());
     }
 
     /// C writeFloat64 :509 and :512: computeNumAverage posts AveragingTime,
@@ -1433,7 +1449,7 @@ mod tests {
             WriteVerdict::Accept(1),
             &mut ad_core_rs::plugin::runtime::WritePort::new(&mut base),
         );
-        assert!(!out.settled && out.side.is_empty() && out.addressed.0.is_empty());
+        assert!(!out.settled && out.side.is_empty());
         let out = proc.validate_float64(BASE, 0, 1.0, WriteVerdict::Accept(1.0), &base);
         assert!(!out.settled && out.side.is_empty());
     }

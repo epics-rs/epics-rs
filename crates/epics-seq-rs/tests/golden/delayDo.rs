@@ -699,7 +699,7 @@ mod seqg {
     static seqg_chans: [seqg_rt::SeqChan<seqg_vars>; 7] = [
         seqg_rt::SeqChan {
             ch_name: Some("{P}{R}:debug.VAL"),
-            var: |v| &v.debug_flag,
+            var: |seqg_v| &seqg_v.debug_flag,
             var_name: "debug_flag",
             var_type: seqg_rt::PrimType::Int,
             count: 1,
@@ -711,7 +711,7 @@ mod seqg {
         },
         seqg_rt::SeqChan {
             ch_name: Some("{P}{R}:enable.VAL"),
-            var: |v| &v.enable,
+            var: |seqg_v| &seqg_v.enable,
             var_name: "enable",
             var_type: seqg_rt::PrimType::Short,
             count: 1,
@@ -723,7 +723,7 @@ mod seqg {
         },
         seqg_rt::SeqChan {
             ch_name: Some("{P}{R}:standbyCalc"),
-            var: |v| &v.standby,
+            var: |seqg_v| &seqg_v.standby,
             var_name: "standby",
             var_type: seqg_rt::PrimType::Int,
             count: 1,
@@ -735,7 +735,7 @@ mod seqg {
         },
         seqg_rt::SeqChan {
             ch_name: Some("{P}{R}:activeCalc"),
-            var: |v| &v.active,
+            var: |seqg_v| &seqg_v.active,
             var_name: "active",
             var_type: seqg_rt::PrimType::Int,
             count: 1,
@@ -747,7 +747,7 @@ mod seqg {
         },
         seqg_rt::SeqChan {
             ch_name: Some("{P}{R}:delay"),
-            var: |v| &v.delayPeriod,
+            var: |seqg_v| &seqg_v.delayPeriod,
             var_name: "delayPeriod",
             var_type: seqg_rt::PrimType::Double,
             count: 1,
@@ -759,7 +759,7 @@ mod seqg {
         },
         seqg_rt::SeqChan {
             ch_name: Some("{P}{R}:doSeq.PROC"),
-            var: |v| &v.doSeq,
+            var: |seqg_v| &seqg_v.doSeq,
             var_name: "doSeq",
             var_type: seqg_rt::PrimType::Int,
             count: 1,
@@ -771,7 +771,7 @@ mod seqg {
         },
         seqg_rt::SeqChan {
             ch_name: Some("{P}{R}:state"),
-            var: |v| &v.seqState,
+            var: |seqg_v| &seqg_v.seqState,
             var_name: "seqState",
             var_type: seqg_rt::PrimType::String,
             count: 1,

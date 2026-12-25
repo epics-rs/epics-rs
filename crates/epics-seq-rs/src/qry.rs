@@ -24,7 +24,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use crate::c::CSrc;
 use crate::prog::{seq_find_state_set, seq_traverse_prog};
 use crate::program::ProgOptions;
-use crate::pv::{put_value, pv_size_n, pv_time_get_current_double};
+use crate::pv::{PvEventType, put_value, pv_size_n, pv_time_get_current_double};
 use crate::pvt::{DbView, ProgInstance, Program};
 use crate::seq::SeqThreadId;
 use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG, PvType};
@@ -308,9 +308,8 @@ impl<V: ProgramVars> Program<V> {
             .map_or(0, |def| pv_size_n(def.var_type.get_type(), def.count))
     }
 
-    /// `seqShow`'s report on this instance and every state set, whose
-    /// `pv_get_complete` / `pv_put_complete` it calls (`seq_qry.c:96-106`).
-    pub fn show(self: &Arc<Self>) {
+    /// `seqShow`'s report on this instance and every state set.
+    pub fn show(&self) {
         self.show_with(&pv_time_get_current_double)
     }
 
@@ -356,7 +355,7 @@ impl<V: ProgramVars> Program<V> {
         }
         pr!("\n");
 
-        for ss in &self.ss {
+        for (nss, ss) in self.ss.iter().enumerate() {
             pr!("  State Set: \"{}\"\n", ss.def.ss_name);
             let tid = ss.thread_id.get().copied();
             if let Some(tid) = tid {
@@ -393,16 +392,24 @@ impl<V: ProgramVars> Program<V> {
                 CFloat(*ss.wakeup_time.lock() - time_now)
             );
 
-            let listed = |&ch: &ChId| safe || view.db(ch).is_some();
-            let chans = || (0..self.chans.len() as u32).map(ChId).filter(listed);
-            // C asks the program's own complete calls, which take the outcome.
-            for (what, slots) in [("Get", &ss.get_req), ("Put", &ss.put_req)] {
-                pr!("  {what} in progress = [");
-                for ch in chans() {
-                    pr!("{}", i32::from(slots[ch.index()].lock().is_pending()));
+            // Read here, not through pvGetComplete and pvPutComplete, which
+            // copy the shared value in under `+s` and set a disconnected
+            // channel's pvStatus.
+            let in_progress = |evt| {
+                for ch in (0..self.chans.len()).map(|n| ChId(n as u32)) {
+                    let db = view.db(ch);
+                    if safe || db.is_some() {
+                        let pending = db.is_some_and(|db| db.pending(nss, evt));
+                        pr!("{}", i32::from(pending));
+                    }
                 }
-                pr!("]\n");
-            }
+            };
+            pr!("  Get in progress = [");
+            in_progress(PvEventType::Get);
+            pr!("]\n");
+            pr!("  Put in progress = [");
+            in_progress(PvEventType::Put);
+            pr!("]\n");
 
             if safe {
                 pr!(
@@ -601,7 +608,8 @@ mod tests {
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
     use crate::pvt::{
-        Chan, Dynamic, ProgDyn, PvFailure, PvMeta, PvReq, ReqState, SeqEvent, Sscb, Told, VarBlock,
+        Chan, Dynamic, ProgDyn, PvFailure, PvMeta, ReqState, SeqEvent, Sscb, SyncSem, Told,
+        VarBlock,
     };
     use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
@@ -796,7 +804,7 @@ mod tests {
                     mask: Mutex::new(&[]),
                     time_entered: Mutex::new(0.0),
                     wakeup_time: Mutex::new(f64::INFINITY),
-                    sync_sem: SeqEvent::default(),
+                    sync_sem: SyncSem::default(),
                     dead: SeqEvent::default(),
                     get_req: (0..n).map(|_| Mutex::default()).collect(),
                     put_req: (0..n).map(|_| Mutex::default()).collect(),
@@ -1021,9 +1029,8 @@ mod tests {
         let in_progress = |vars| {
             let prog = instance(leak(table("qryReq", vars, three_chans(), &["ss"])));
             assigned(&prog);
-            let ss = &prog.ss[0];
-            for (slot, ch) in [(&ss.get_req[1], ChId(1)), (&ss.put_req[2], ChId(2))] {
-                *slot.lock() = ReqState::Pending(Arc::new(PvReq { ch, ss: 0 }));
+            for (ch, evt) in [(1, PvEventType::Get), (2, PvEventType::Put)] {
+                prog.dynamic.lock().begin_req(ChId(ch), 0, evt);
             }
             let prog = Arc::new(prog);
             let out = capture(b"", || prog.show_with(&|| 0.0));
@@ -1055,6 +1062,32 @@ mod tests {
             let out = capture(b"", || prog.show_with(&|| 0.0));
             for slot in slots {
                 assert!(matches!(*slot.lock(), ReqState::Failed(_)), "{out}");
+            }
+        }
+    }
+
+    /// `Fixed` has no `store` and no `copy_from`, so a value copied into the
+    /// state set panics.
+    #[test]
+    fn show_leaves_a_safe_program_s_state_sets_as_they_are() {
+        let prog = instance(leak(table(
+            "qryKeep",
+            VarModel::Safe,
+            three_chans(),
+            &["ss1", "ss2"],
+        )));
+        assigned(&prog);
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                *own.lock() = meta(PvStat::High, PvSevr::Minor, Some("own"));
+                ss.dirty[n].store(true, Ordering::Relaxed);
+            }
+        }
+        capture(b"", || prog.show());
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                assert_eq!(own.lock().status, PvStat::High, "channel {n}");
+                assert!(ss.dirty[n].load(Ordering::Relaxed), "channel {n}");
             }
         }
     }
@@ -1249,8 +1282,9 @@ mod tests {
         const TID: SeqThreadId = SeqThreadId(0xc7);
         let _registry = REGISTRY.lock();
         let running = chan_program("qryHeld", TID.0);
-        let asked = Arc::new(PvReq { ch: ChId(1), ss: 0 });
-        *running.0.ss[0].get_req[1].lock() = ReqState::Pending(asked);
+        let mut d = running.0.dynamic.lock();
+        d.begin_req(ChId(1), 0, PvEventType::Get);
+        drop(d);
         let queries: [(fn(), &str); 5] = [
             (|| seq_show(Some(TID)), "channels connected = 1"),
             (|| seq_chan_show(Some(TID), None), "ioc:c"),

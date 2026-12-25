@@ -91,6 +91,23 @@ impl NDPluginProcess for NullFileProcessor {
         self.ctrl.lock().write_int32(reason, value, verdict, params)
     }
 
+    fn off_port_writes(&self) -> Vec<usize> {
+        self.ctrl.lock().off_port_writes()
+    }
+
+    fn int32_off_port(
+        &self,
+        reason: usize,
+        _addr: i32,
+        value: i32,
+        verdict: ad_core_rs::plugin::runtime::WriteVerdict<i32>,
+        port: ad_core_rs::plugin::runtime::OffPort,
+    ) -> ad_core_rs::plugin::runtime::SettledWrite {
+        self.ctrl
+            .lock()
+            .int32_off_port(reason, value, verdict, port)
+    }
+
     /// C NDPluginFile::writeOctet: the setting is stored inside the write.
     fn validate_octet(
         &self,

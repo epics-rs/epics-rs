@@ -54,7 +54,7 @@
  *	TWEAKED	tweaks that were pressed and still wait
  *	TYPED_AFTER(PASS)	the first kind behind PASS that is typed, or PUT_NOW
  *	MOTORS_DONE	AT_REST of every motor
- *	MOTORS_LOST	LOST of any motor
+ *	MOTORS_LOST	LOST of every motor
  *	STOPS_LOST	STOP_LOST of every motor
  *	STOPS_TOLD	an event of any motor's STOP is there
  *	HEAR_STOPS	HEAR_STOP of every motor
@@ -115,6 +115,7 @@ int	stopping;
 	}
 #define RECALL(MOTOR, STOP) \
 	if (sent & (MOTOR)) { \
+		pressed = pressed | (MOTOR); \
 		STOP_MOTOR(MOTOR, STOP); \
 	}
 #define STOP_LOST(MOTOR, STOP) \
@@ -135,10 +136,11 @@ int	stopping;
 
 /* A server's refusal and a soft limit show only in the motor's own setpoint,
  * which is back where it was. One that moved elsewhere was stopped or sent on
- * by somebody; a closed switch in the way is LS_HIT's. */
+ * by somebody, and one that was stopped before it got off stands there too; a
+ * closed switch in the way is LS_HIT's. */
 #define LOST(MOTOR, CMD, TARGET, WAS) \
-	((sent & (MOTOR)) && !(LS_CLOSED & LS_AHEAD & 3*(MOTOR)) \
-	&& pvGet(CMD) == pvStatOK && CMD == WAS && CMD != TARGET)
+	((sent & ~pressed & (MOTOR)) && !(LS_CLOSED & LS_AHEAD & 3*(MOTOR)) \
+	&& pvGet(CMD) == pvStatOK && CMD == WAS && CMD != TARGET ? (MOTOR) : 0)
 
 #define MOVE_REFUSED \
 	pvPut(seqMsg1); \
@@ -384,14 +386,15 @@ int	button;	/* the tweak that is served */
 	opAlert = 1; \
 	pvPut(opAlert)
 
-/* STOP was pressed on a motor and that is not judged yet. A motor that settles
+/* The motors on which STOP was pressed and is not judged yet. One that settles
  * where it was sent, or rests, tells of it in no other way. The monitored twin
  * of its STOP is TOLD every press, also one that comes while the program is
  * busy, and the program's own; a press holds what waited at the look before it,
  * and what is typed after it is done. So what waits is read before the presses:
  * one that is older than what was typed is told before it. */
 int	pressed;
-#define HEAR_STOP(TOLD)	while (pvGetQ(TOLD)) { if (TOLD) pressed = 1; }
+#define HEAR_STOP(MOTOR, TOLD) \
+	while (pvGetQ(TOLD)) { if (TOLD) pressed = pressed | (MOTOR); }
 #define LISTEN \
 	REQUESTS; \
 	waits = (looks ? WAITING : 0); \
@@ -400,11 +403,16 @@ int	pressed;
 	pressed = 0; \
 	waited = (waits & WAITING)
 
-/* A motor stopped before it got off stands where a refused one does. */
-#define LOOK_FOR_LOST(ANY_LOST) \
-	if (!refused && (ANY_LOST)) { \
-		HEAR_STOPS; \
-		if (!pressed) { \
+/* A press that is not heard yet may be why. It is told before the setpoint that
+ * went back by it, so each is read once, and then its press is heard. */
+int	lost;
+#define LOOK_FOR_LOST(THE_LOST) \
+	if (!refused) { \
+		lost = THE_LOST; \
+		if (lost) { \
+			HEAR_STOPS; \
+		} \
+		if (lost & ~pressed) { \
 			REFUSE("A motor refused the move"); \
 		} \
 	}

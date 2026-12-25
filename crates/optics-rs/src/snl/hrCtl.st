@@ -734,7 +734,7 @@ short	tuned;
 	(STOP_LOST(LS_PHI1, phi1MotStop) || \
 	 STOP_LOST(LS_PHI2, phi2MotStop))
 #define STOPS_TOLD	(efTest(phi1Stop_mon) || efTest(phi2Stop_mon))
-#define HEAR_STOPS	HEAR_STOP(phi1StopTold); HEAR_STOP(phi2StopTold)
+#define HEAR_STOPS	HEAR_STOP(LS_PHI1, phi1StopTold); HEAR_STOP(LS_PHI2, phi2StopTold)
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
 #define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
 	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)
@@ -1634,7 +1634,7 @@ ss hr_Ctl
 			if (hrCtlDebug) %%printf("hrCtl:motorsStopped (we started them)\n");
 			if (!refused && limitStop == NO_LIMIT) {
 				LOOK_FOR_LOST(LOST(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotWas)
-					|| LOST(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotWas));
+					| LOST(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotWas));
 				if (refused) {
 					MOVE_REFUSED;
 				}

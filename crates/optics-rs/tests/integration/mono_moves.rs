@@ -3793,6 +3793,80 @@ impl Scene {
         self.put_to(&r, 11.0).await;
     }
 
+    /// STOP is pressed on another motor than the one that refuses, which is told.
+    async fn a_refusal_and_a_stop_in_the_drive(self) {
+        let (r, hold) = self.start_held_by(&self.put1()).await;
+        let [first, .., last] = self.prog.motors else {
+            unreachable!()
+        };
+        r.ready(0.0).await;
+        self.request(&r, 11.0).await;
+        r.idle().await;
+        r.put(&format!("{first}.DISP"), 1.0).await;
+        let go = self.hold(&r, &hold, "move");
+        r.put(self.prog.put, 1.0).await;
+        r.until("the motors sent", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.put(&format!("{last}.STOP"), 1.0).await;
+        // not-a-wait: the way of the event to the program, which is held.
+        task::sleep(Duration::from_millis(300)).await;
+        drop(go);
+        self.refused(&r).await;
+        r.put(&format!("{first}.DISP"), 0.0).await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    /// The same for hrCtl, which hears of a refusal at the end of the move.
+    async fn a_refusal_and_a_stop_on_the_way(self) {
+        let (r, _) = self.start().await;
+        r.put("M:p1.DISP", 1.0).await;
+        self.request(&r, 14.0).await;
+        r.until("phi 2 on its way", |r| {
+            r.f("M:p2.DMOV") == 0.0
+                && seq_current_state(r.tid).is_some_and(|now| now.starts_with("updateRdbk"))
+        })
+        .await;
+        r.put("M:p2.STOP", 1.0).await;
+        self.refused(&r).await;
+        r.put("M:p1.DISP", 0.0).await;
+        self.put_again(&r).await;
+    }
+
+    /// Two motors are stopped and sent back while the drive looks for refusals,
+    /// the last one when the drive has seen the other's setpoint back.
+    #[cfg(tokio_backend)]
+    async fn two_stops_in_the_drive(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let [_, second, last] = self.prog.motors else {
+            unreachable!()
+        };
+        let was = [second, last].map(|m| r.f(&format!("{m}.VAL")));
+        let sent_back = async |m: &str, was: f64| {
+            r.put(&format!("{m}.STOP"), 1.0).await;
+            r.until("stopped", |r| r.f(&format!("{m}.DMOV")) == 1.0)
+                .await;
+            r.put(&format!("{m}.VAL"), was).await;
+        };
+        self.request(&r, 14.0).await;
+        r.until("the last one sent", |r| {
+            r.f(&format!("{last}.VAL")) != was[1]
+        })
+        .await;
+        sent_back(second, was[0]).await;
+        line.reads_behind_a_put(3).await;
+        sent_back(last, was[1]).await;
+        r.rests().await;
+        let shown = r.shown();
+        assert_eq!(
+            r.s(r.prog.msg1),
+            "Move stopped, new request not done",
+            "{shown}"
+        );
+        assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
+    }
+
     /// The same for hrCtl, which only asks its motors on the way: phi 1 is
     /// stopped before it is sent.
     #[cfg(tokio_backend)]
@@ -4328,6 +4402,7 @@ cases! {
     kohzu_a_request_behind_a_stop_behind_the_move: kohzu().free().a_request_behind_a_stop_behind_the_move("M:KohzuThetaCmdAO");
     kohzu_a_request_behind_a_stop_behind_a_held_one: kohzu().free().a_request_behind_a_stop_behind_a_held_one("M:KohzuThetaCmdAO");
     kohzu_a_stop_in_the_drive: kohzu().free().a_stop_in_the_drive();
+    kohzu_a_refusal_and_a_stop_in_the_drive: kohzu().free().a_refusal_and_a_stop_in_the_drive();
     kohzu_a_stop_behind_a_put: kohzu().free().a_stop_behind_a_put();
     kohzu_a_put_in_somebody_else_s_motion_then_a_stop: kohzu().free().a_put_in_somebody_else_s_motion_then_a_stop();
     kohzu_a_stop_put_to_0: kohzu().free().a_stop_put_to_0();
@@ -4343,6 +4418,7 @@ cases! {
     kohzu_soft_a_request_behind_a_stop_behind_the_move: kohzu_soft().free().a_request_behind_a_stop_behind_the_move("M:m:ThetaCmd");
     kohzu_soft_a_request_behind_a_stop_behind_a_held_one: kohzu_soft().free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
     kohzu_soft_a_stop_in_the_drive: kohzu_soft().free().a_stop_in_the_drive();
+    kohzu_soft_a_refusal_and_a_stop_in_the_drive: kohzu_soft().free().a_refusal_and_a_stop_in_the_drive();
     kohzu_soft_a_stop_behind_a_put: kohzu_soft().free().a_stop_behind_a_put();
     kohzu_soft_a_put_in_somebody_else_s_motion_then_a_stop: kohzu_soft().free().a_put_in_somebody_else_s_motion_then_a_stop();
     kohzu_soft_a_stop_put_to_0: kohzu_soft().free().a_stop_put_to_0();
@@ -4358,6 +4434,7 @@ cases! {
     ml_mono_a_request_behind_a_stop_behind_the_move: ml_mono().free().a_request_behind_a_stop_behind_the_move("M:ml_monoThetaCmd");
     ml_mono_a_request_behind_a_stop_behind_a_held_one: ml_mono().free().a_request_behind_a_stop_behind_a_held_one("M:ml_monoThetaCmd");
     ml_mono_a_stop_in_the_drive: ml_mono().free().a_stop_in_the_drive();
+    ml_mono_a_refusal_and_a_stop_in_the_drive: ml_mono().free().a_refusal_and_a_stop_in_the_drive();
     ml_mono_a_stop_behind_a_put: ml_mono().free().a_stop_behind_a_put();
     ml_mono_a_put_in_somebody_else_s_motion_then_a_stop: ml_mono().free().a_put_in_somebody_else_s_motion_then_a_stop();
     ml_mono_a_stop_put_to_0: ml_mono().free().a_stop_put_to_0();
@@ -4375,6 +4452,7 @@ cases! {
     hr_a_stop_behind_a_put: hr().free().a_stop_behind_a_put();
     hr_a_put_in_somebody_else_s_motion_then_a_stop: hr().free().a_put_in_somebody_else_s_motion_then_a_stop();
     hr_a_stop_put_to_0: hr().free().a_stop_put_to_0();
+    hr_a_refusal_and_a_stop_on_the_way: hr().free().a_refusal_and_a_stop_on_the_way();
     kohzu_a_readback_in_the_showing: kohzu().free().a_readback_in_the_showing("M:KohzuZRdbkAI");
     kohzu_soft_a_readback_in_the_showing: kohzu_soft().free().a_readback_in_the_showing("M:m:ZRdbk");
     ml_mono_a_readback_in_the_showing: ml_mono().free().a_readback_in_the_showing("M:ml_monoZRdbk");
@@ -4432,6 +4510,9 @@ remote_cases! {
     ml_mono_a_stop_while_it_settles_elsewhere: ml_mono().free(), a_stop_while_it_settles_elsewhere;
     hr_a_stop_while_it_settles_elsewhere: hr().free(), a_stop_while_it_settles_elsewhere;
     hr_a_stop_in_the_drive: hr().free(), a_stop_in_hr_s_drive;
+    kohzu_two_stops_in_the_drive: kohzu().free(), two_stops_in_the_drive;
+    kohzu_soft_two_stops_in_the_drive: kohzu_soft().free(), two_stops_in_the_drive;
+    ml_mono_two_stops_in_the_drive: ml_mono().free(), two_stops_in_the_drive;
 
     kohzu_a_stop_that_finds_no_line: kohzu().slow_last(), a_stop_that_finds_no_line;
     kohzu_a_stop_too_late: kohzu().slow_last(), a_stop_too_late;

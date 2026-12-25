@@ -38,6 +38,8 @@ struct Fault {
     ends_at_a_put: AtomicBool,
     /// Nothing the client says arrives any more.
     ended: watch::Sender<bool>,
+    /// Since the last put without a callback.
+    reads: watch::Sender<usize>,
 }
 
 /// The line's port, on which the client searches, and the server's.
@@ -85,6 +87,12 @@ impl SlowLine {
         let mut refused = self.fault.refused.subscribe();
         let to = *refused.borrow() + n;
         refused.wait_for(|now| *now >= to).await.unwrap();
+    }
+
+    /// Waits until the client has asked for `n` values since its last put.
+    pub async fn reads_behind_a_put(&self, n: usize) {
+        let mut reads = self.fault.reads.subscribe();
+        reads.wait_for(|now| *now >= n).await.unwrap();
     }
 
     pub async fn cut(mut self) {
@@ -207,6 +215,11 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
             }
             if header.cmmd == CA_PROTO_CREATE_CHAN {
                 channels.lock().unwrap().push((header.cid, named(&said)));
+            }
+            match header.cmmd {
+                CA_PROTO_WRITE => _ = fault.reads.send_replace(0),
+                CA_PROTO_READ_NOTIFY => fault.reads.send_modify(|n| *n += 1),
+                _ => {}
             }
             if header.cmmd == CA_PROTO_WRITE && fault.ends_at_a_put.load(Ordering::Relaxed) {
                 fault.ended.send_replace(true);

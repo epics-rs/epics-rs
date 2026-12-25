@@ -598,14 +598,14 @@ int	atRdbk;
 	&& AT_REST(LS_Y, yDmov) \
 	&& AT_REST(LS_Z, zDmov))
 #define MOTORS_LOST	(LOST(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotWas) \
-	|| LOST(LS_Y, yMotCmd, yMotDesired, yMotWas) \
-	|| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))
+	| LOST(LS_Y, yMotCmd, yMotDesired, yMotWas) \
+	| LOST(LS_Z, zMotCmd, zMotDesired, zMotWas))
 #define STOPS_LOST \
 	(STOP_LOST(LS_THETA, thetaMotStop) || \
 	 STOP_LOST(LS_Y, yStop) || \
 	 STOP_LOST(LS_Z, zStop))
 #define STOPS_TOLD	(efTest(thetaStop_mon) || efTest(yStop_mon) || efTest(zStop_mon))
-#define HEAR_STOPS	HEAR_STOP(thetaStopTold); HEAR_STOP(yStopTold); HEAR_STOP(zStopTold)
+#define HEAR_STOPS	HEAR_STOP(LS_THETA, thetaStopTold); HEAR_STOP(LS_Y, yStopTold); HEAR_STOP(LS_Z, zStopTold)
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \

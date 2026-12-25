@@ -11,14 +11,20 @@
 //! Every case leaves the program idle before `seq_stop`.
 
 use crate::c_axis;
+use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::ProcessCompletion;
+use epics_base_rs::server::recgbl::{alarm_status, rec_gbl_set_sevr};
+use epics_base_rs::server::record::{
+    AlarmSeverity, CommonFields, FieldDesc, ProcessCompletion, Record,
+};
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_ca_rs::server::blocking_serving::BlockingCaServing;
+use epics_ca_rs::server::stats::ServerStats;
 use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::flex_combined_motion::flexCombinedMotion;
@@ -44,6 +50,59 @@ record(axis, "X:fm") { }
 record(axis, "X:cm") { }
 record(ao, "X:cap:pos") { }
 "#;
+
+/// The position of [`AXES`] and [`AXES_OF_C`], and one that bears the alarm put to its STATUS
+/// at its SEVERITY.
+const POSITION: &str = r#"record(ao, "X:cap:pos") { }"#;
+const ALARMING: &str = r#"record(sensor, "X:cap:pos") { }"#;
+
+struct Sensor {
+    val: f64,
+    status: i16,
+    severity: AlarmSeverity,
+}
+
+impl Record for Sensor {
+    fn record_type(&self) -> &'static str {
+        "sensor"
+    }
+    fn check_alarms(&mut self, common: &mut CommonFields) {
+        if self.status != 0 {
+            rec_gbl_set_sevr(common, self.status as u16, self.severity);
+        }
+    }
+    fn get_field(&self, name: &str) -> Option<EpicsValue> {
+        match name {
+            "VAL" => Some(EpicsValue::Double(self.val)),
+            "STATUS" => Some(EpicsValue::Short(self.status)),
+            "SEVERITY" => Some(EpicsValue::Short(self.severity as i16)),
+            _ => None,
+        }
+    }
+    fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        let v = value.to_f64().unwrap();
+        match name {
+            "VAL" => self.val = v,
+            "SEVERITY" => self.severity = AlarmSeverity::from_u16(v as u16),
+            _ => self.status = v as i16,
+        }
+        Ok(())
+    }
+    fn declared_fields(&self) -> &'static [FieldDesc] {
+        const fn processed(name: &'static str, dbf_type: DbFieldType) -> FieldDesc {
+            FieldDesc {
+                pp: true,
+                ..FieldDesc::new(name, dbf_type, false)
+            }
+        }
+        static FIELDS: [FieldDesc; 3] = [
+            processed("VAL", DbFieldType::Double),
+            processed("STATUS", DbFieldType::Short),
+            processed("SEVERITY", DbFieldType::Short),
+        ];
+        &FIELDS
+    }
+}
 
 /// The sensor sees where the two axes have taken the stage.
 const FOLLOW: &str = r#"
@@ -110,6 +169,11 @@ async fn boot_with(presets: &[(&str, f64)], extra: &str) -> Flex {
 
 /// [`boot_with`] on the records `axes`.
 async fn boot_on(axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
+    boot_in(IocBuilder::new(), axes, presets, extra).await
+}
+
+/// [`boot_on`] in the IOC of `builder`.
+async fn boot_in(builder: IocBuilder, axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
     let port = sim_axes();
     let macros: HashMap<String, String> = [
         ("P", "X:"),
@@ -125,7 +189,14 @@ async fn boot_on(axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     let (name, factory) = motor_rs::motor_record_factory();
-    let ioc = c_axis::register(IocBuilder::new())
+    let ioc = c_axis::register(builder)
+        .register_record_type("sensor", || {
+            Box::new(Sensor {
+                val: 0.0,
+                status: 0,
+                severity: AlarmSeverity::Invalid,
+            })
+        })
         .register_record_type(name, factory)
         .register_dynamic_device_support(
             &motor_rs::devices::devices(),
@@ -1551,22 +1622,30 @@ async fn a_sensor_without_a_number_ends_the_set_point() {
     seq_stop(f.tid);
 }
 
-/// A target computed from a value that is not a number, or is infinite, goes to
-/// no axis in any mode, nor does one that a limit without a number has not
-/// limited. STOP is served meanwhile, and the next set point is carried out
+/// A target computed from a value that is not a number, or is infinite, or from
+/// a position that could not be read, goes to no axis in any mode, nor does one
+/// that a limit without a number has not limited. STOP is served meanwhile, and the next set point is carried out
 /// when the value is back.
 ///
 /// C defect fixed: C sent NaN to the fine axis in fine mode, to the coarse one
-/// in setup mode, and to both for a home that is not a number.
+/// in setup mode, and to both for a home that is not a number; and it went on
+/// with the position read last.
 #[epics_base_rs::epics_test]
 async fn no_target_without_a_number_goes_out() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_on(AXES_OF_C, &[], "").await;
-    let sensor = [f64::NAN, f64::INFINITY]
-        .into_iter()
-        .flat_map(|v| [0.0, 1.0, 2.0, 3.0].map(|mode| (mode, "X:cap:pos", v, 0.5)));
+    let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
+    let sensor = [
+        ("X:cap:pos", f64::NAN),
+        ("X:cap:pos", f64::INFINITY),
+        ("X:cap:pos.STATUS", f64::from(alarm_status::READ_ALARM)),
+        ("X:cap:pos.STATUS", f64::from(alarm_status::COMM_ALARM)),
+        ("X:cap:pos.STATUS", f64::from(alarm_status::TIMEOUT_ALARM)),
+        ("X:cap:pos.STATUS", f64::from(alarm_status::DISABLE_ALARM)),
+    ]
+    .into_iter()
+    .flat_map(|(pv, v)| [0.0, 1.0, 2.0, 3.0].map(|mode| (mode, pv, v, 0.5)));
     let home = [0.0, 1.0, 2.0].map(|mode| (mode, "X:flex:homePos", f64::NAN, 20.0));
     let limits = [
         (3.0, "X:flex:upperLimit", f64::NAN, 20.0),
@@ -1597,6 +1676,160 @@ async fn no_target_without_a_number_goes_out() {
         );
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+    seq_stop(f.tid);
+}
+
+/// Any other alarm is one of the position, not of its reading, whatever its severity; so is
+/// that of a record disabled below INVALID.
+#[epics_base_rs::epics_test]
+async fn a_position_in_alarm_is_gone_by() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
+    for (status, severity) in [
+        (alarm_status::HIHI_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::UDF_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::LINK_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::CALC_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::DISABLE_ALARM, AlarmSeverity::Major),
+    ] {
+        put(&f.ioc, "X:cap:pos.SEVERITY", f64::from(severity as u16)).await;
+        put(&f.ioc, "X:cap:pos.STATUS", f64::from(status)).await;
+        for mode in [0.0, 1.0, 2.0, 3.0] {
+            put(&f.ioc, "X:flex:mode", mode).await;
+            command(&f, 0.5).await;
+            done(&f).await;
+            let axis = if mode == 2.0 { "RLV" } else { "VAL" };
+            assert_eq!(
+                c_axis::sent().last(),
+                Some(&(axis.to_string(), 0.5)),
+                "{mode} {status}"
+            );
+        }
+    }
+    seq_stop(f.tid);
+}
+
+/// The position is on another IOC, which goes away in a coarse move: that move is the last,
+/// no axis moves while the IOC is gone, and the next set point after it is carried out.
+///
+/// C defect fixed: C sent the move again until the retries were used up, 11 times as far as
+/// asked.
+#[epics_base_rs::epics_test]
+async fn a_sensor_that_goes_away_moves_no_axis() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let (there, _) = IocBuilder::new()
+        .pv("X:cap:pos", EpicsValue::Double(0.0))
+        .build_served()
+        .await
+        .unwrap();
+    let _serving =
+        BlockingCaServing::start(port, 0, there.clone(), Arc::new(ServerStats::default())).unwrap();
+    let reactor = task::Reactor::current().unwrap();
+    let here = IocBuilder::new().register_link_type("ca", move |db| {
+        epics_ca_rs::calink::calink_link_set_install(db, reactor)
+    });
+    let axes = AXES.replace(POSITION, "");
+    let f = boot_in(here, &axes, &[("X:flex:mode", 1.0)], "").await;
+    let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
+        .await
+        .unwrap();
+    command(&f, 30.0).await;
+    coarse_moving(&f).await;
+    ones(&mut dmov);
+    there.remove_simple_pv("X:cap:pos").await.unwrap();
+    stands(&f).await;
+    assert!(near(f64_of(&f.ioc, "X:cm.RBV"), 30.0));
+    assert_eq!(ones(&mut dmov), 1);
+
+    for mode in [0.0, 1.0, 2.0, 3.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        for sp in [35.0, 60.0] {
+            command(&f, sp).await;
+            stands(&f).await;
+        }
+        assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0, "mode {mode}");
+        assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 0.0, "mode {mode}");
+    }
+
+    there
+        .add_pv("X:cap:pos", EpicsValue::Double(30.0))
+        .await
+        .unwrap();
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    while f64_of(&f.ioc, "X:fm.VAL") != 5.0 {
+        assert!(task::Instant::now() < deadline, "the sensor is not back");
+        command(&f, 35.0).await;
+        done(&f).await;
+    }
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
+    seq_stop(f.tid);
+}
+
+/// A limit and a stop end the coarse move whose sensor fails on the way, and bar nothing
+/// afterwards.
+#[epics_base_rs::epics_test]
+async fn a_limit_and_a_stop_hold_without_the_sensor() {
+    if own_process::rerun_with_env(&[(SWITCH, "19900")]) {
+        return;
+    }
+    let fast = [("X:cm.VELO", 60.0), ("X:cm.ACCL", 0.5)];
+    let f = boot_on(&AXES.replace(POSITION, ALARMING), &fast, FOLLOW).await;
+    let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
+        .await
+        .unwrap();
+    let timeout = f64::from(alarm_status::TIMEOUT_ALARM);
+    for mode in [0.0, 1.0, 2.0] {
+        for stop in [false, true] {
+            put(&f.ioc, "X:flex:mode", mode).await;
+            command(&f, 30.0).await;
+            coarse_moving(&f).await;
+            ones(&mut dmov);
+            put(&f.ioc, "X:cap:pos.STATUS", timeout).await;
+            if stop {
+                put(&f.ioc, "X:flex:stop", 1.0).await;
+            }
+            stands(&f).await;
+            let at = f64_of(&f.ioc, "X:cm.RBV");
+            assert_eq!(at > 19.0, !stop, "mode {mode}, stop {stop}: at {at}");
+            assert_eq!(ones(&mut dmov), 1, "mode {mode}, stop {stop}");
+
+            put(&f.ioc, "X:cap:pos.STATUS", 0.0).await;
+            put(&f.ioc, "X:flex:mode", 2.0).await;
+            command(&f, 0.0).await;
+            stands(&f).await;
+            let at = f64_of(&f.ioc, "X:cap:pos");
+            assert!(at.abs() < 0.01, "mode {mode}, stop {stop}: back at {at}");
+        }
+    }
+    seq_stop(f.tid);
+}
+
+/// A stop holds for the coarse move that waits at the motor when the sensor fails.
+#[epics_base_rs::epics_test]
+async fn a_stop_holds_for_a_waiting_move_without_the_sensor() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_on(&AXES.replace(POSITION, ALARMING), &[], FOLLOW).await;
+    for mode in [0.0, 1.0, 2.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        let other = queued(&f, 150.0).await;
+        let timeout = f64::from(alarm_status::TIMEOUT_ALARM);
+        put(&f.ioc, "X:cap:pos.STATUS", timeout).await;
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        ends(other).await;
+        stands(&f).await;
+        let at = f64_of(&f.ioc, "X:cm.RBV");
+        assert!(at < 0.0, "mode {mode}: the waiting move went to {at}");
+        put(&f.ioc, "X:cap:pos.STATUS", 0.0).await;
+    }
     seq_stop(f.tid);
 }
 

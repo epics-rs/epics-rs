@@ -93,6 +93,21 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
 /* C defect fixed: C sends an axis also a target that is not a number. */
 #define SENDABLE(target) ((target) - (target) == 0.)
 
+/* The position, not a number where the sensor is gone, disabled or could not be
+** read; an alarm of the position itself does not count.
+** C defect fixed: C goes on with the last position, and sends the same move
+** again and again. */
+double sensedPos(void)
+{
+  if (!pvConnected(pos_monitor)
+      || pvStatus(pos_monitor) == pvStatREAD
+      || pvStatus(pos_monitor) == pvStatCOMM
+      || pvStatus(pos_monitor) == pvStatTIMEOUT
+      || (pvStatus(pos_monitor) == pvStatDISABLE && pvSeverity(pos_monitor) == pvSevrINVALID))
+    return 0. / 0.;
+  return pos_monitor;
+}
+
 /* A stop pressed since the last call, at stop_time. A 0 releases the button, and
 ** the press of stop_time itself has been served by resetStopRecord. */
 int stopPressed(void)
@@ -241,7 +256,7 @@ ss combinedMotionMain
     entry
     {
       /* requested fine position */
-      dist_calc = new_set_point - pos_monitor + fine_rbv;
+      dist_calc = new_set_point - sensedPos() + fine_rbv;
       upper = upper_limit;
       lower = lower_limit;
       DEBUG_PRINT3(5, "dist_calc=%f, pos_monitor=%f, fine_rbv=%f", dist_calc, pos_monitor, fine_rbv);
@@ -257,7 +272,7 @@ ss combinedMotionMain
     /* A limit that is not a number limits nothing. */
     when ( !SENDABLE(dist_calc) || (mode == 3 && (upper != upper || lower != lower)) )
     {
-      DEBUG_PRINT(1, "calcDistance -> resetBusy: a value is not a number");
+      DEBUG_PRINT(1, "calcDistance -> resetBusy: a value is not a number, or the sensor is gone");
     } state resetBusy
 
     when ( mode == 3 )
@@ -509,7 +524,7 @@ ss combinedMotionMain
   state maybeRetry
   {
     entry {
-      pos_error = new_set_point - pos_monitor;
+      pos_error = new_set_point - sensedPos();
       if (deadband < coarse_mres)
         act_db = coarse_mres;
       else
@@ -554,7 +569,7 @@ ss combinedMotionMain
       if ( mode != 3)
       {
         /* fine_pos is the same calc as dist_calc, but we recalculate it because pos_mon and fine_rbv have changed */
-        fine_pos = new_set_point - pos_monitor + fine_rbv;	  
+        fine_pos = new_set_point - sensedPos() + fine_rbv;	  
       }
       else
       {
@@ -565,7 +580,7 @@ ss combinedMotionMain
     
     when ( !SENDABLE(fine_pos) )
     {
-      DEBUG_PRINT(1, "moveFine -> resetBusy: the position is not a number");
+      DEBUG_PRINT(1, "moveFine -> resetBusy: the position is not a number, or the sensor is gone");
     } state resetBusy
 
     when ()

@@ -33,7 +33,7 @@ impl MotorRecord {
         }
         self.choose_restored();
         let owed = match self.internal.sent.phase {
-            Phase::Owed => !self.closed_loop_dol_collection(),
+            Phase::Stopping => !self.closed_loop_dol_collection(),
             phase => phase == Phase::Left,
         };
         if owed && self.at_rest() {
@@ -156,7 +156,14 @@ impl MotorRecord {
         }
         self.pos.val = val;
         self.internal.dol_refused = refused;
-        self.internal.dol = Some(value);
+        let slows = self.internal.sent.phase == Phase::Stopping
+            && self.internal.pp != 0
+            && !self.motion_ended();
+        let again = (self.internal.dol).is_some_and(|dol| dol.given_up && dol.value == value);
+        self.internal.dol = Some(DolGave {
+            value,
+            given_up: slows || again,
+        });
         if new {
             self.note(Drive::Dol, value, waits);
         }
@@ -591,6 +598,11 @@ impl MotorRecord {
                     _ => Phase::Missed,
                 };
             }
+            // The Go this pass brought too ends an idle Pause.
+            if self.can_accept_command() && !mip.is_empty() {
+                self.stat.mip = MipFlags::empty();
+                self.mark(m::MIP);
+            }
             effects.commands.push(MotorCommand::stop_axis());
             return;
         }
@@ -598,6 +610,10 @@ impl MotorRecord {
         // C 1902-1907: "When we wait for DLY, keep it. Otherwise the record may
         // lock up."
         self.stat.mip &= MipFlags::DELAY_REQ;
+        let ended = rests && self.stat.mip.is_empty();
+        if !ended && self.stat.mip.is_empty() {
+            self.stat.mip = MipFlags::STOP;
+        }
         self.mark(m::MIP);
         if relatives {
             self.drop_relatives();
@@ -609,10 +625,9 @@ impl MotorRecord {
         if !moves && !self.closed_loop_dol_collection() {
             self.read_place();
         }
-        let ended = rests && self.stat.mip.is_empty();
         let end = |rec: &mut Self| {
             rec.internal.asked.end();
-            rec.stand_down(ended);
+            rec.stand_down();
         };
         // What waits for Go is given up, a position too, as in C.
         if rests || held {
@@ -625,6 +640,8 @@ impl MotorRecord {
         self.internal.pp = i16::from(moves || self.stat.mip.contains(MipFlags::DELAY_REQ));
         if ended {
             self.finalize_motion();
+        } else {
+            self.set_dmov(false);
         }
     }
 
@@ -633,26 +650,23 @@ impl MotorRecord {
     /// record has no target until the next order. While DOL drives it, VAL,
     /// DVAL, RVAL and their lasts are the value DOL gave last if the limits
     /// admit it, else the last target, for any other would let DOL start the
-    /// axis; otherwise they are the place where the axis comes to rest. MIP is
-    /// STOP until then.
-    pub(super) fn stand_down(&mut self, ended: bool) {
+    /// axis; otherwise they are the place where the axis comes to rest.
+    pub(super) fn stand_down(&mut self) {
         let phase = self.internal.sent.phase;
         if !self.internal.sent.is_over() {
             // The axis rests at its last target.
         } else if self.closed_loop_dol_collection() && phase != Phase::Left {
             let (val, dval, last) = (self.pos.val, self.pos.dval, self.internal.ldvl);
             self.pos.dval = last;
-            if phase == Phase::Owed {
-                if let Some(value) = self.internal.dol {
-                    self.pos.val = value;
-                    self.pos.dval = self.dial_of(Drive::Dol, value);
-                    if !self.target_admissible() {
-                        self.pos.dval = last;
-                    }
-                }
-                // A loop opened before DLY is over leaves the place.
-                if ended && !self.stat.mip.contains(MipFlags::DELAY_REQ) {
-                    self.internal.sent.phase = Phase::Dropped;
+            if let Some(DolGave {
+                value,
+                given_up: true,
+            }) = self.internal.dol
+            {
+                self.pos.val = value;
+                self.pos.dval = self.dial_of(Drive::Dol, value);
+                if !self.target_admissible() {
+                    self.pos.dval = last;
                 }
             }
             self.save_target();
@@ -663,12 +677,6 @@ impl MotorRecord {
             }
         } else {
             self.take_place();
-            if !ended {
-                self.internal.sent.phase = Phase::Owed;
-            }
-        }
-        if !ended && !self.stat.mip.contains(MipFlags::DELAY_REQ) {
-            self.stat.mip = MipFlags::STOP;
         }
     }
 
@@ -1235,11 +1243,15 @@ impl MotorRecord {
                 }
             }
             End::Stop | End::LimitSwitch => {
-                let stopped = matches!(sent.phase, Phase::Owed | Phase::Dropped | Phase::Missed);
+                let stopped =
+                    matches!(sent.phase, Phase::Stopping | Phase::Dropped | Phase::Missed);
                 sent.phase = match end {
                     End::LimitSwitch if driven && !stopped => Phase::Barred,
-                    _ => Phase::Owed,
+                    _ => Phase::Stopping,
                 };
+                if let Some(dol) = &mut self.internal.dol {
+                    dol.given_up = sent.phase == Phase::Stopping;
+                }
                 self.internal.asked.admit(None);
             }
         }
@@ -1518,9 +1530,6 @@ impl MotorRecord {
     fn leave_paused_target(&mut self) {
         if self.internal.sent.is_held() || self.internal.sent.phase == Phase::Short {
             self.take_place();
-            if self.internal.sent.phase == Phase::Owed {
-                self.internal.sent.phase = Phase::Left;
-            }
         }
     }
 
@@ -1613,9 +1622,9 @@ impl MotorRecord {
         }
         if !goes {
             match self.internal.sent.phase {
-                Phase::Rested | Phase::Short | Phase::Left => {}
+                Phase::Rested | Phase::Short => {}
                 // The last target stays, or DOL's value would be new beside it.
-                Phase::Owed | Phase::Dropped | Phase::Barred | Phase::Missed
+                Phase::Stopping | Phase::Dropped | Phase::Barred | Phase::Missed
                     if self.closed_loop_dol_collection() => {}
                 _ => self.take_place(),
             }
@@ -1850,7 +1859,7 @@ impl MotorRecord {
             }
             self.internal.sent = Sent::rested(load.sent);
             self.internal.dol_refused = newest.dol;
-            if self.internal.dol == newest.sent_for {
+            if self.internal.dol.map(|dol| dol.value) == newest.sent_for {
                 self.internal.dol = None;
             }
         }
@@ -1949,7 +1958,7 @@ impl MotorRecord {
             by_val || !held || mip.contains(MipFlags::DELAY_REQ)
         };
         if self.end_recalibrated(kept) {
-            self.internal.sent.phase = Phase::Owed;
+            self.leave_for_place();
         }
     }
 
@@ -1969,7 +1978,7 @@ impl MotorRecord {
         };
         if self.end_recalibrated(kept) {
             if self.stat.mip.contains(MipFlags::STOP) {
-                self.internal.sent.phase = Phase::Owed;
+                self.leave_for_place();
             } else {
                 self.set_last_target(self.internal.ldvl);
             }
@@ -2002,7 +2011,7 @@ impl MotorRecord {
                 self.stay_in_set_mode();
             }
             if !goes_on {
-                self.internal.sent.phase = Phase::Owed;
+                self.leave_for_place();
             }
         }
         effects.commands.push(MotorCommand::Poll);
@@ -2124,10 +2133,6 @@ impl MotorRecord {
     }
 
     fn target_put(&self, dial: f64, from: Drive, waits: Option<Order>) -> Order {
-        // A STUP answer may show MOVN 0 with the end of a motion still to come;
-        // a load is sent only behind it.
-        let runs = Self::MIP_JOG | MipFlags::JOG_STOP | MipFlags::STOP;
-        let ended = self.internal.in_flight == InFlight::Load || !self.stat.mip.intersects(runs);
         let goes = match self.internal.sent.phase {
             Phase::Running => true,
             Phase::GivenUp if self.stat.mip.contains(MipFlags::STOP) => true,
@@ -2146,10 +2151,19 @@ impl MotorRecord {
         Order::Target {
             dial,
             from,
-            at_rest: self.stands() && ended,
+            at_rest: self.motion_ended(),
             held: !self.can_accept_command(),
             again,
         }
+    }
+
+    /// Whether what is put now is an order the end of the last motion leaves. A
+    /// STUP answer may show MOVN 0 with that end still to come; a load is sent
+    /// only behind it.
+    fn motion_ended(&self) -> bool {
+        let runs = Self::MIP_JOG | MipFlags::JOG_STOP | MipFlags::STOP;
+        self.stands()
+            && (self.internal.in_flight == InFlight::Load || !self.stat.mip.intersects(runs))
     }
 
     fn val_of(&self, position: Position) -> f64 {
@@ -2362,7 +2376,7 @@ impl MotorRecord {
             self.end_dwell();
             self.internal.sent.rest();
             self.stat.mip = MipFlags::empty();
-            self.stat.dmov = 1;
+            self.set_dmov(true);
         }
         true
     }

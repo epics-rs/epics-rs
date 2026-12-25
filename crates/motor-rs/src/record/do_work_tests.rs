@@ -3965,6 +3965,491 @@ fn a_home_after_a_stop_during_a_retry_waits_for_the_axis() {
     }
 }
 
+/// An axis whose stop at `at` waits for the end of DLY: the STOP came on the way
+/// there, or when it stood there already.
+fn stop_waits_out_the_delay(mut axis: Axis, moving: bool, at: f64) -> Axis {
+    axis.set("RTRY", 3);
+    axis.write("DLY", 1.0);
+    if moving {
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+        assert_eq!(axis.stopped(at), []);
+    } else {
+        assert_eq!(axis.stopped(at), []);
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop]);
+    }
+    assert_eq!(axis.rec.stat.dmov, 0);
+    axis
+}
+
+const STOP_COMES: [(bool, &str); 2] = [(true, "moving"), (false, "in the delay")];
+
+#[test]
+fn a_stop_moves_nothing_if_dly_is_0_before_its_delay_is_over() {
+    for (moving, case) in STOP_COMES {
+        for closed in [false, true] {
+            let axis = if closed {
+                Axis::led_to_five()
+            } else {
+                Axis::to_five()
+            };
+            let mut axis = stop_waits_out_the_delay(axis, moving, 4.0);
+            axis.write("DLY", 0.0);
+            assert_eq!(axis.stopped(4.0), [], "{case}, closed {closed}");
+            assert_eq!(axis.pass(), [], "{case}, closed {closed}");
+            assert_eq!(axis.rec.stat.dmov, 1, "{case}, closed {closed}");
+            let place = if closed { 5.0 } else { 4.0 };
+            assert_eq!(axis.target(), [place; 4], "{case}, closed {closed}");
+        }
+    }
+}
+
+#[test]
+fn a_stopped_axis_shows_its_place_before_the_delay_is_over() {
+    for axis in [Axis::to_five(), stopped_before_the_first_status("STOP", 1)] {
+        let axis = stop_waits_out_the_delay(axis, true, 4.0);
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([4.0; 4], 0));
+    }
+}
+
+#[test]
+fn a_loop_opened_in_the_delay_of_a_stop_leaves_the_place() {
+    for (moving, case) in STOP_COMES {
+        let mut axis = stop_waits_out_the_delay(Axis::led_to_five(), moving, 4.0);
+        axis.set("OMSL", 0);
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(delay_over(&mut axis, 4.0), [], "{case}");
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([4.0; 4], 1), "{case}");
+    }
+}
+
+#[test]
+fn an_axis_that_creeps_in_the_delay_of_a_stop_is_not_brought_back() {
+    for (moving, case) in STOP_COMES {
+        let mut axis = stop_waits_out_the_delay(Axis::to_five(), moving, 4.0);
+        assert_eq!(delay_over(&mut axis, 4.3), [], "{case}");
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([4.3; 4], 1), "{case}");
+    }
+}
+
+/// It is the frame of the place, not a target to go back to, and none while DOL
+/// drives.
+#[test]
+fn a_position_named_in_the_delay_of_a_stop_moves_nothing() {
+    for (moving, case) in STOP_COMES {
+        for closed in [false, true] {
+            let axis = if closed {
+                Axis::led_to_five()
+            } else {
+                Axis::to_five()
+            };
+            let mut axis = stop_waits_out_the_delay(axis, moving, 4.0);
+            axis.set("SET", 1);
+            axis.put("VAL", EpicsValue::Double(10.0));
+            assert_eq!(axis.pass(), [], "{case}, closed {closed}");
+            axis.set("SET", 0);
+            assert_eq!(axis.pass(), [], "{case}, closed {closed}");
+            assert_eq!(delay_over(&mut axis, 4.3), [], "{case}, closed {closed}");
+            assert_eq!(axis.pass(), [], "{case}, closed {closed}");
+            let (off, dval) = if closed { (0.0, 5.0) } else { (6.0, 4.3) };
+            let val = off + dval;
+            assert_eq!(axis.rec.pos.off, off, "{case}, closed {closed}");
+            assert_eq!(
+                axis.target(),
+                [val, dval, val, dval],
+                "{case}, closed {closed}"
+            );
+        }
+    }
+}
+
+/// The place a stop leaves is that at the end of its delay, also where what is
+/// put before it is taken for a recalibration.
+#[test]
+fn a_recalibration_beside_a_stop_takes_no_place_before_the_end_of_its_delay() {
+    let ways: [(&str, fn(&mut Axis)); 3] = [
+        ("MRES", |axis| {
+            axis.set("SET", 1);
+            axis.write("MRES", 0.02);
+        }),
+        ("VAL, MRES", |axis| {
+            axis.put("VAL", EpicsValue::Double(9.0));
+            axis.set("SET", 1);
+            axis.write("MRES", 0.02);
+        }),
+        ("VAL, OFF", |axis| {
+            axis.set("FOFF", 1);
+            axis.put("VAL", EpicsValue::Double(9.0));
+            axis.set("SET", 1);
+            axis.write("OFF", 1.0);
+        }),
+    ];
+    for (put, puts) in ways {
+        let mut axis = Axis::to_five();
+        axis.write("DLY", 1.0);
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass(), [Stop], "{put}");
+        puts(&mut axis);
+        assert_eq!(axis.pass(), [], "{put}");
+        assert_eq!(axis.stopped(4.0), [], "{put}");
+        axis.set("SET", 0);
+        assert_eq!(axis.pass(), [], "{put}");
+        assert_eq!(delay_over(&mut axis, 4.3), [], "{put}");
+        let val = 4.3 + axis.rec.pos.off;
+        assert_eq!(axis.target(), [val, 4.3, val, 4.3], "{put}");
+    }
+}
+
+/// A relative put beside that position ends the delay, and the stop with it.
+#[test]
+fn a_relative_position_named_in_the_delay_of_a_stop_ends_the_stop() {
+    for (moving, case) in STOP_COMES {
+        let mut axis = stop_waits_out_the_delay(Axis::to_five(), moving, 4.0);
+        axis.set("SET", 1);
+        axis.put("VAL", EpicsValue::Double(10.0));
+        assert_eq!(axis.pass(), [], "{case}");
+        axis.put("RLV", EpicsValue::Double(1.0));
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(axis.rec.stat.dmov, 1, "{case}");
+        let target = axis.target();
+        assert_eq!(axis.stopped(4.5), [], "{case}");
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(axis.target(), target, "{case}");
+    }
+}
+
+/// DOL ends the wait for the delay where it takes the place of a position.
+#[test]
+fn a_position_dol_replaces_in_the_delay_of_a_stop_ends_the_stop() {
+    for (moving, case) in STOP_COMES {
+        let mut axis = stop_waits_out_the_delay(Axis::to_five(), moving, 4.0);
+        axis.set("SET", 1);
+        axis.close_the_loop();
+        axis.put("VAL", EpicsValue::Double(-7.0));
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(delay_over(&mut axis, 4.3), [], "{case}");
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(axis.rec.stat.dmov, 1, "{case}");
+        // The stop is over: what the axis does now is not its place.
+        let target = axis.target();
+        axis.set("SET", 0);
+        axis.set("OMSL", 0);
+        assert_eq!(axis.stopped(4.5), [], "{case}");
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(axis.target(), target, "{case}");
+    }
+}
+
+/// Read first by the pass that finds the axis at rest, before the delay.
+#[test]
+fn a_value_dol_gives_as_the_stopped_axis_rests_is_served_after_the_delay() {
+    let mut axis = Axis::led_to_five();
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.write("DLY", 1.0);
+    axis.source(6.0);
+    assert_eq!(axis.stopped(4.0), []);
+    assert_eq!(delay_over(&mut axis, 4.0), [Move(6.0)]);
+}
+
+/// Read again when the axis rests, a value the stop gave up is still no order.
+#[test]
+fn a_value_dol_gives_while_a_stop_slows_the_axis_is_dropped_for_good() {
+    let mut axis = Axis::led_to_five();
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), []);
+    axis.source(6.0);
+    assert_eq!(axis.pass(), []);
+    // 400 old steps, which the port already gives as new ones.
+    assert_eq!(axis.stopped(8.0), [Load(4.0)]);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(4.0), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.val(), axis.rec.stat.dmov), (6.0, 1));
+    axis.source(7.0);
+    assert_eq!(axis.pass(), [Move(7.0)]);
+}
+
+/// What DOL gives when the stopped axis rests is an order the stop did not give
+/// up, so it is served when nothing holds it back any more.
+#[test]
+fn a_value_dol_gives_in_the_delay_of_a_stop_is_served_once_it_can_be() {
+    for (moving, case) in STOP_COMES {
+        let mut axis = stop_waits_out_the_delay(Axis::led_to_five(), moving, 4.0);
+        axis.source(6.0);
+        assert_eq!(axis.pass(), [], "{case}");
+        axis.set("SET", 1);
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(delay_over(&mut axis, 4.0), [], "{case}");
+        assert_eq!(axis.pass(), [], "{case}");
+        axis.set("SET", 0);
+        assert_eq!(axis.pass(), [Move(6.0)], "{case}");
+    }
+}
+
+/// The put of an equal target that also brings the load a communication alarm
+/// held up ends with DMOV at 1.
+#[test]
+fn a_stop_beside_a_load_at_dmov_1_is_under_way_until_its_answer() {
+    let mut axis = Axis::to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.rec.internal.comm_alarm = true;
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), []);
+    axis.rec.internal.comm_alarm = false;
+    axis.put("DVAL", EpicsValue::Double(5.0));
+    assert_eq!(axis.pass(), [Load(5.0)]);
+    assert_eq!((axis.rec.stat.dmov, axis.rec.stat.movn), (1, 0));
+
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.rec.stat.dmov, 0);
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
+
+/// A STOP while the end of the delay is read stops a load still on its way: it is
+/// under way until that has ended, and what DOL gives next is served.
+#[test]
+fn a_stop_at_the_end_of_the_delay_waits_for_the_load() {
+    let mut axis = Axis::led_to_five();
+    axis.write("DLY", 1.0);
+    assert_eq!(axis.stopped(5.0), []);
+    axis.write("MRES", 0.02);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+    let expired = axis.rec.next_delay_id.wrapping_sub(1);
+    axis.state.lock().unwrap().expired_delay_id = Some(expired);
+    assert_eq!(axis.pass(), []);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.rec.stat.dmov, 0);
+
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!(delay_over(&mut axis, 5.0), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(
+        (axis.rec.stat.dmov, axis.rec.stat.mip),
+        (1, MipFlags::empty())
+    );
+    axis.source(6.0);
+    assert_eq!(axis.pass(), [Move(6.0)]);
+}
+
+/// The same beside a readback link that fails when DOL is read.
+#[test]
+fn a_value_dol_gives_in_the_delay_of_a_stop_outlasts_a_failed_readback() {
+    let mut axis = Axis::new();
+    encoder(&mut axis);
+    axis.close_the_loop();
+    axis.source(5.0);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    axis.rdbl = Some(2.0);
+    assert_eq!(axis.moving(2.0), []);
+    axis.write("DLY", 1.0);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.rdbl = Some(4.0);
+    assert_eq!(axis.stopped(4.0), []);
+    axis.source(6.0);
+    axis.rdbl = None;
+    assert_eq!(axis.pass(), []);
+    axis.rdbl = Some(4.0);
+    let mut sent = delay_over(&mut axis, 4.0);
+    sent.extend(axis.pass());
+    assert_eq!(sent, [Move(6.0)]);
+}
+
+/// The same beside a stop put before the first status, whose end drops nothing.
+#[test]
+fn a_value_dol_gives_behind_a_stop_before_the_first_status_outlasts_a_failed_readback() {
+    let mut axis = Axis::new();
+    encoder(&mut axis);
+    axis.close_the_loop();
+    axis.source(5.0);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.source(6.0);
+    assert_eq!(axis.pass(), []);
+    axis.rdbl = None;
+    assert_eq!(axis.pass(), []);
+    axis.rdbl = Some(0.3);
+    assert_eq!(axis.moving(0.3), []);
+    let mut sent = axis.stopped(0.4);
+    sent.extend(axis.pass());
+    assert_eq!(sent, [Move(6.0)]);
+}
+
+/// Named on the way, it is the frame of the place to come.
+#[test]
+fn a_position_named_while_a_stop_slows_the_axis_moves_with_it() {
+    let mut axis = Axis::to_five();
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.set("SET", 1);
+    axis.put("VAL", EpicsValue::Double(10.0));
+    assert_eq!(axis.pass(), []);
+    let off = axis.rec.pos.off;
+    assert_eq!(axis.stopped(4.5), []);
+    assert_eq!(axis.target(), [4.5 + off, 4.5, 4.5 + off, 4.5]);
+}
+
+/// Behind the STOP the record has no target but that position.
+#[test]
+fn a_position_to_load_behind_a_stop_waits_for_go() {
+    let mut axis = Axis::to_five();
+    axis.set("RTRY", 3);
+    axis.write("DLY", 1.0);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.set("SPMG", PAUSE);
+    axis.set("FOFF", 1);
+    axis.set("SET", 1);
+    axis.put("VAL", EpicsValue::Double(-3.0));
+    axis.pass();
+    assert_eq!(axis.stopped(4.5), []);
+    assert_eq!(delay_over(&mut axis, 4.5), []);
+    assert_eq!((axis.val(), axis.rec.stat.dmov), (-3.0, 0));
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), [Load(-3.0)]);
+}
+
+/// DOL gives what the STOP gave up, so it is no new order.
+#[test]
+fn a_loop_closed_while_a_stop_slows_the_axis_moves_nothing() {
+    let mut axis = Axis::to_five();
+    axis.set("RTRY", 3);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.close_the_loop();
+    axis.source(5.0);
+    assert_eq!(axis.stopped(4.0), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+}
+
+/// The stop ends without a place. Where the axis is when the link is back is
+/// the last target then, so DOL's value is a new order.
+#[test]
+fn a_loop_closed_before_the_place_of_a_stop_is_read_goes_to_dol() {
+    let mut axis = Axis::new();
+    encoder(&mut axis);
+    axis.write("VAL", 9.0);
+    assert_eq!(axis.pass(), [Move(9.0)]);
+    axis.rdbl = Some(3.0);
+    assert_eq!(axis.moving(3.0), []);
+    axis.rdbl = None;
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    // A readback that fails stops the axis, too.
+    assert_eq!(axis.stopped(3.0), [Stop]);
+    assert_eq!(axis.rec.stat.dmov, 1);
+
+    axis.close_the_loop();
+    assert_eq!(axis.pass(), []);
+    axis.source(5.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(3.0), []);
+    // DOL's value is not gone to before the readback is back.
+    axis.rdbl = Some(3.0);
+    axis.source(5.0);
+    let mut sent = axis.stopped(3.0);
+    sent.extend(axis.pass());
+    assert_eq!(sent, [Move(5.0)]);
+    assert_eq!((axis.val(), axis.rec.stat.dmov), (5.0, 0));
+}
+
+/// At rest at 5 under a Pause, whose stop has had its status.
+fn paused_at_rest(delay: f64) -> Axis {
+    let mut axis = Axis::to_five();
+    assert_eq!(axis.stopped(5.0), []);
+    axis.set("RTRY", 3);
+    axis.write("DLY", delay);
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    axis
+}
+
+/// C goes back to the target after Go and counts a retry.
+#[test]
+fn an_axis_that_drifts_under_an_idle_pause_is_not_brought_back() {
+    for delay in [0.0, 1.0] {
+        for mode in [MOVE, GO] {
+            for with_a_status in [false, true] {
+                let case = format!("DLY {delay}, SPMG {mode}, status {with_a_status}");
+                let mut axis = paused_at_rest(delay);
+                assert_eq!(axis.stopped(4.0), [], "{case}");
+                axis.set("SPMG", mode);
+                let sent = if with_a_status {
+                    axis.stopped(4.0)
+                } else {
+                    axis.pass()
+                };
+                assert_eq!(sent, [], "{case}");
+                assert_eq!(axis.stopped(4.0), [], "{case}");
+                let stat = &axis.rec.stat;
+                assert_eq!((stat.dmov, stat.mip), (1, MipFlags::empty()), "{case}");
+                assert_eq!(axis.rec.ctrl.spmg.0, mode, "{case}");
+                axis.write("VAL", 7.0);
+                assert_eq!(axis.pass(), [Move(7.0)], "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stop_put_with_go_ends_an_idle_pause() {
+    let mut axis = paused_at_rest(1.0);
+    assert_eq!(axis.stopped(5.0), []);
+    axis.set("STOP", 1);
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(5.0), []);
+    let stat = &axis.rec.stat;
+    assert_eq!((stat.dmov, stat.mip), (1, MipFlags::empty()));
+}
+
+/// As in C, where DLY keeps it until Go.
+#[test]
+fn a_stop_under_an_idle_pause_stays_until_go() {
+    let mut axis = paused_at_rest(1.0);
+    assert_eq!(axis.stopped(5.0), []);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(5.0), []);
+    let stat = &axis.rec.stat;
+    assert_eq!((stat.dmov, stat.mip), (1, MipFlags::STOP));
+}
+
+/// As in C the place is that of the next status, and nothing follows the axis
+/// after it.
+#[test]
+fn a_limit_switch_under_an_idle_pause_ends_its_stop() {
+    let mut axis = paused_at_rest(1.0);
+    assert_eq!(axis.report(5.0, false, true), []);
+    assert_eq!(axis.stopped(4.0), []);
+    assert_eq!(axis.stopped(3.0), []);
+    assert_eq!((axis.target(), axis.rec.stat.dmov), ([4.0; 4], 1));
+}
+
+#[test]
+fn a_new_resolution_under_an_idle_pause_moves_nothing() {
+    for delay in [0.0, 1.0] {
+        let mut axis = paused_at_rest(delay);
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [Load(5.0)], "DLY {delay}");
+        assert_eq!(axis.stopped(4.0), [], "DLY {delay}");
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [], "DLY {delay}");
+        assert_eq!(axis.stopped(4.0), [], "DLY {delay}");
+        let stat = &axis.rec.stat;
+        assert_eq!((stat.dmov, stat.mip), (1, MipFlags::empty()), "DLY {delay}");
+    }
+}
+
 /// What a STOP gave up stays given up, also for a Pause that follows it before
 /// the delay is over.
 #[test]

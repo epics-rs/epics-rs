@@ -525,6 +525,14 @@ impl LoadSent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DolGave {
+    pub(crate) value: f64,
+    /// Given up by a stop: at the STOP, or read before the motion it stopped has
+    /// ended, and no order until DOL gives another value.
+    pub(crate) given_up: bool,
+}
+
 /// What one count of the motor and of the encoder is worth.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Resolution {
@@ -587,11 +595,11 @@ pub(crate) enum Phase {
     Paused,
     /// Ended short of the target by NTM or a button; a retry takes it up again.
     GivenUp,
-    /// Given up for good by a stop still under way: what VAL, DVAL and RVAL
-    /// become is for `stand_down` to say where the axis comes to rest.
-    Owed,
-    /// Given up in SET mode by an axis still moving: its last target is the place
-    /// where it comes to rest, while DOL drives the record too.
+    /// Given up for good by a stop that is under way until DMOV is 1, DLY
+    /// included: `end_stop` alone says what VAL, DVAL and RVAL are from then on.
+    Stopping,
+    /// Given up for the place where the axis rests, which is still to be read:
+    /// it becomes the last target, while DOL drives the record too.
     Left,
     /// Given up for good, and VAL stays.
     Dropped,
@@ -629,7 +637,7 @@ impl Sent {
     pub(crate) fn is_over(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Owed | Phase::Left | Phase::Dropped | Phase::Barred | Phase::Missed
+            Phase::Stopping | Phase::Left | Phase::Dropped | Phase::Barred | Phase::Missed
         )
     }
 
@@ -673,8 +681,9 @@ pub struct InternalFields {
     pub(crate) sent: Sent,
     /// What was put last, as long as it waits for do_work to serve it.
     pub(crate) asked: Asked,
-    /// The target DOL gave last since the loop is closed, unless it was refused.
-    pub(crate) dol: Option<f64>,
+    /// The value DOL gave last since the loop is closed; the last target's beside
+    /// one the port refused.
+    pub(crate) dol: Option<DolGave>,
     /// The last value DOL gave since the loop is closed that an axis can have:
     /// in SET mode the same one is no order again.
     pub(crate) dol_seen: Option<f64>,

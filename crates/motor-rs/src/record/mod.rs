@@ -725,6 +725,9 @@ impl MotorRecord {
     /// DMOV as C writes it: marked where it changes (`if (pmr->dmov) { dmov
     /// = FALSE; MARK(M_DMOV); }`).
     pub(crate) fn set_dmov(&mut self, dmov: bool) {
+        if dmov {
+            self.end_stop();
+        }
         if (self.stat.dmov != 0) != dmov {
             self.stat.dmov = i16::from(dmov);
             self.mark(m::DMOV);

@@ -112,22 +112,31 @@ impl MotorRecord {
         // no maybeRetry. That defect is not copied.
         let goes_on = std::mem::take(&mut self.internal.pp) != 0
             && (self.replay_overtaken_target() || self.post_process(effects));
-        self.end_driven_stop();
+        if self.internal.sent.phase == Phase::Stopping && !self.newer_target() {
+            self.stand_down();
+        }
         if goes_on {
             return BlockExit::DoWork;
         }
         self.retry_test(effects)
     }
 
-    /// VAL stays where a stop is over while DOL drives the record, even if the
-    /// loop is opened from there on. A newer target is still to be served.
-    pub(super) fn end_driven_stop(&mut self) {
-        if self.internal.sent.phase == Phase::Owed && self.closed_loop_dol_collection() {
-            if self.newer_target() {
-                self.internal.sent.phase = Phase::Dropped;
-            } else {
-                self.stand_down(true);
-            }
+    /// The end of every stop: what drives the record now, and not at the STOP,
+    /// says what the last target is until the next order, one that waits
+    /// already included.
+    pub(super) fn end_stop(&mut self) {
+        if self.internal.sent.phase != Phase::Stopping {
+            return;
+        }
+        let driven = self.closed_loop_dol_collection();
+        if !driven {
+            self.internal.sent.phase = Phase::Left;
+        }
+        if !self.newer_target() || self.loads_position() {
+            self.beside_position(Self::stand_down);
+        }
+        if driven {
+            self.internal.sent.phase = Phase::Dropped;
         }
     }
 
@@ -178,9 +187,7 @@ impl MotorRecord {
         if self.links.omsl != 1 {
             self.take_place();
         }
-        if self.internal.sent.is_over() {
-            self.stand_down(true);
-        }
+        self.stand_down();
     }
 
     fn start_next_leg(&mut self, effects: &mut ProcessEffects) -> bool {
@@ -400,14 +407,16 @@ impl MotorRecord {
         if self.limit_stopped() || mip == MipFlags::LOAD_P {
             self.stat.mip = MipFlags::empty();
             self.mark(m::MIP);
-        } else if mip.contains(MipFlags::DELAY_ACK)
-            || self.timing.dly <= 0.0
-            || self.retry_held()
-            || !dmov_edge && mip.contains(MipFlags::STOP) && self.can_accept_command()
-        {
-            // A stop beside a load that left DMOV 1 (SET, 3796-3815) has no
-            // edge to wait for DLY from; one of an SPMG Pause waits for Go.
-            //
+        } else if !dmov_edge && mip.contains(MipFlags::STOP) {
+            // A stop sent to an axis at rest ends no motion, so there is no
+            // position error to correct. C corrects one where DLY is 0, and Go
+            // after an idle Pause moves an axis that has drifted. Under DLY the
+            // Pause's MIP_STOP waits for Go, as in C.
+            if self.timing.dly <= 0.0 {
+                self.stat.mip = MipFlags::empty();
+                self.mark(m::MIP);
+            }
+        } else if mip.contains(MipFlags::DELAY_ACK) || self.timing.dly <= 0.0 || self.retry_held() {
             // The ACK-without-REQ pass (1416-1426) is the DelayExpired
             // pass. 1427 tests `mip != MIP_DONE` before dropping the
             // DELAY bits, so every post-delay pass runs maybeRetry.
@@ -429,10 +438,10 @@ impl MotorRecord {
             }
             return BlockExit::ProcessExit;
         }
-        // Nothing more runs: DMOV is TRUE from 1351, and a MIP left
-        // without that edge (an idle Pause's MIP_STOP under DLY) stays.
         if dmov_edge {
             self.finalize_motion();
+        } else {
+            self.end_stop();
         }
         BlockExit::DoWork
     }
@@ -473,6 +482,7 @@ impl MotorRecord {
         // C's DIFF does not know a newer target put on this very pass yet.
         let known = self.pos.dval;
         let newer = self.newer_target_admitted() && !self.end_put_again();
+        self.end_stop();
         if newer {
             self.leave_for_newer_target();
         } else {

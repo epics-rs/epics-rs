@@ -12641,9 +12641,10 @@ mod retry_after_dly_settle {
         }
     }
 
+    /// A stop leaves no target to retry: the axis may still creep during DLY.
     #[test]
-    fn stop_completion_post_delay_runs_maybe_retry() {
-        for drift in [false, true] {
+    fn stop_completion_post_delay_takes_the_place() {
+        for at in [8.0, 10.0] {
             let mut rec = dly_record();
             rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
             rec.do_process();
@@ -12660,7 +12661,14 @@ mod retry_after_dly_settle {
             rec.pos.rbv = 8.0;
             let effects = rec.check_completion();
             assert!(effects.schedule_delay.is_some(), "delay armed");
-            assert_post_delay_maybe_retry(&mut rec, drift);
+            rec.set_event(MotorEvent::DelayExpired);
+            let _ = rec.do_process();
+            rec.pos.drbv = at;
+            rec.pos.rbv = at;
+            assert_eq!(rec.check_completion().commands, []);
+            assert!(rec.stat.mip.is_empty());
+            assert!(rec.stat.dmov != 0);
+            assert_eq!((rec.pos.val, rec.pos.dval, rec.retry.rcnt), (at, at, 0));
         }
     }
 

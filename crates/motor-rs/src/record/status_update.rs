@@ -179,9 +179,7 @@ impl MotorRecord {
                 self.internal.sent.phase = Phase::Short;
             }
             self.mark_missed_target();
-        } else if self.newer_target() {
-            self.end_driven_stop();
-        } else {
+        } else if !self.newer_target() {
             self.take_readback();
         }
         self.internal.pp = 0;
@@ -570,21 +568,29 @@ impl MotorRecord {
     /// Nothing is gone to any more: the targets take the place of the axis.
     pub(super) fn take_place(&mut self) {
         self.internal.asked.admit(None);
-        self.internal.sent.phase = Phase::Owed;
+        self.leave_for_place();
         self.settle_place();
+    }
+
+    /// What a stop under way leaves behind is for `end_stop` to say.
+    pub(super) fn leave_for_place(&mut self) {
+        if self.internal.sent.phase != Phase::Stopping {
+            self.internal.sent.phase = Phase::Left;
+        }
     }
 
     /// The only way a readback becomes a target after init: never that of a
     /// moving axis, nor one that cannot be read. A command whose first status is
-    /// still to come may move the axis yet, so there it stays owed.
+    /// still to come may move the axis yet, so there it stays owed, and it ends
+    /// no stop.
     pub(super) fn settle_place(&mut self) {
         let phase = self.internal.sent.phase;
-        if matches!(phase, Phase::Owed | Phase::Left)
+        if matches!(phase, Phase::Stopping | Phase::Left)
             && self.stat.movn == 0
             && !self.readback_fails()
         {
             self.sync_positions();
-            if !self.at_rest() {
+            if phase == Phase::Stopping || !self.at_rest() {
                 self.internal.sent.phase = phase;
             }
             self.mark(m::DIFF | m::RDIF);

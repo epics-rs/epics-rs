@@ -252,7 +252,8 @@ async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() 
         "Set to Manual Mode",
         0.0,
         &[
-            ("K:m:Theta", 0.5),
+            // C left the readback there, 0.5, beside a ThetaSet of 1.
+            ("K:m:Theta", 1.0),
             ("K:m:Theta.HLM", 89.0),
             ("K:m:Theta.LLM", 1.0),
             ("K:m:Lambda", 0.109448),
@@ -343,9 +344,9 @@ async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
     ready(&ioc, "y offset changed to 17.500000").await;
     let db = PvDatabase::clone(&ioc);
     // Each pass puts the readback to the theta motor, whose HLM refuses it,
-    // so theta posts once per pass. SeqMsg1 cannot count passes: a string
-    // monitor is by-reference, so a slow reader loses a message the next one
-    // overwrites; a double monitor queues each.
+    // and then shows the HLM, so theta posts 89 once per pass. SeqMsg1 cannot
+    // count passes: a string monitor is by-reference, so a slow reader loses a
+    // message the next one overwrites; a double monitor queues each.
     let mut theta = DbSubscription::subscribe(&db, "K:m:Theta").await.unwrap();
     // RBV and DMOV are readbacks a database put refuses: the record's own
     // put stores them as the driver would, then post the monitor
@@ -367,10 +368,13 @@ async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
     post("RBV", 70.0);
     post("RBV", 89.5);
     post("DMOV", 1.0);
-    task::timeout(Duration::from_secs(10), theta.recv_f64())
-        .await
-        .expect("no Only Theta Motor Moved pass")
-        .unwrap();
+    let mut next = async || {
+        task::timeout(Duration::from_secs(10), theta.recv_f64())
+            .await
+            .expect("no Only Theta Motor Moved pass")
+            .unwrap()
+    };
+    while next().await != 89.0 {}
     let mut passes = 1;
     // The theta HLM is monitored after its RBV, so its pass runs only once
     // no RBV event is left queued, and every theta post before it is queued.
@@ -379,8 +383,9 @@ async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
         .await
         .unwrap();
     eventually_near(&ioc, "K:m:Theta.HLM", 85.0).await;
-    while theta.try_recv_event().is_ok() {
-        passes += 1;
+    while let Ok(event) = theta.try_recv_event() {
+        let shown = event.value().as_value().and_then(EpicsValue::to_f64);
+        passes += i32::from(shown == Some(89.0));
     }
     assert_eq!(passes, 1, "Only Theta Motor Moved passes");
 }

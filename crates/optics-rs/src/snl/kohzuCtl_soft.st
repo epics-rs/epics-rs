@@ -549,6 +549,9 @@ int willViolateLimit;
 	ASK(ASKED_E, E, E_mon, 0, 0)
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define TYPED	(LATTICE_TYPED + efTest(yOffset_mon))
+/* C defect: a refused value stayed shown. A motor record in motion, with a new
+ * target waiting, drops a put of the one it was sent to last. */
+#define BACK_TO(PREV)	(PREV*(1 + 2.3e-16))
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
@@ -730,12 +733,7 @@ state waitForCmndReady {
 			pvPut(kohzuMoving);
 		}
 		/* store previous values, in case we have to restore them */
-		prev_theta = theta;
-		prev_E = E;
-		prev_lambda = lambda;
-		prev_thetaMotDesired = thetaMotDesired;
-		prev_yMotDesired = yMotDesired;
-		prev_zMotDesired = zMotDesired;
+		KEEP_SETPOINTS;
 		willViolateLimit = 0;
 	} state waitForCmnd  
 }
@@ -922,15 +920,15 @@ state thChanged {
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
-			if (theta < thetaLo) theta = thetaLo;
-			if (theta > thetaHi) theta = thetaHi;
+			SHOW(theta, CLAMPED(theta, thetaLo, thetaHi));
 			if (riskAverse) {
 				autoMode = 0;
 				pvPut(autoMode);
 				sprintf(seqMsg2, "Set to Manual Mode");
 				pvPut(seqMsg2);
 			} else {
-				willViolateLimit = 1;
+				/* The start does not know the limits yet. */
+				willViolateLimit = (thetaLo < thetaHi);
 			}
 		}
 		SHOW(lambda, D*sin(theta/radConv));
@@ -1056,6 +1054,9 @@ state calcMovements {
 state moveKohzu {
 	entry {
 		LOOK_FOR_PUT;
+		if (!willViolateLimit) {
+			KEEP_SETPOINTS;
+		}
 	}
 	when (held && putPass == NO_PUT && !willViolateLimit) {
 		kohzuDone = 1;
@@ -1073,20 +1074,7 @@ state moveKohzu {
 
 	when (autoMode || putPass != NO_PUT || useSetMode) {
 		if (willViolateLimit) {
-			E = prev_E;
-			pvPut(E);
-			theta = prev_theta;
-			pvPut(theta);
-			lambda = prev_lambda;
-			pvPut(lambda);
-			thetaMotDesired = prev_thetaMotDesired;
-			pvPut(thetaMotDesired);
-			yMotDesired = prev_yMotDesired;
-			pvPut(yMotDesired);
-			zMotDesired = prev_zMotDesired;
-			pvPut(zMotDesired);
-			sprintf(seqMsg2, "Command ignored");
-			pvPut(seqMsg2);
+			COMMAND_IGNORED;
 			kohzuDone = 1;
 		} else {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");

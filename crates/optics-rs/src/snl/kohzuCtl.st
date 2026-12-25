@@ -593,6 +593,7 @@ int willViolateLimit;
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+thTweakInc+thTweakDec)
 #define TYPED	(LATTICE_TYPED + TWEAKED + efTest(yOffset_mon))
+#define BACK_TO(PREV)	PREV
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
 	SHOW(lambda, D*sin(theta/radConv)); \
@@ -790,12 +791,7 @@ state waitForCmndReady {
 			pvPut(kohzuMoving);
 		}
 		/* store previous values, in case we have to restore them */
-		prev_theta = theta;
-		prev_E = E;
-		prev_lambda = lambda;
-		prev_thetaMotDesired = thetaMotDesired;
-		prev_yMotDesired = yMotDesired;
-		prev_zMotDesired = zMotDesired;
+		KEEP_SETPOINTS;
 		willViolateLimit = 0;
 	} state waitForCmnd  
 }
@@ -1082,8 +1078,7 @@ state thChanged {
 			pvPut(seqMsg1);
 			opAlert = 1;
 			pvPut(opAlert);
-			if (theta < thetaLo) theta = thetaLo;
-			if (theta > thetaHi) theta = thetaHi;
+			SHOW(theta, theta < thetaLo ? thetaLo : theta > thetaHi ? thetaHi : theta);
 			if (riskAverse) {
 				autoMode = 0;
 				pvPut(autoMode);
@@ -1213,22 +1208,12 @@ state calcSpeeds {
 state moveKohzu {
 	entry {
 		LOOK_FOR_PUT;
+		if (!willViolateLimit) {
+			KEEP_SETPOINTS;
+		}
 	}
 	when (willViolateLimit) {
-		E = prev_E;
-		pvPut(E);
-		theta = prev_theta;
-		pvPut(theta);
-		lambda = prev_lambda;
-		pvPut(lambda);
-		thetaMotDesired = prev_thetaMotDesired;
-		pvPut(thetaMotDesired);
-		yMotDesired = prev_yMotDesired;
-		pvPut(yMotDesired);
-		zMotDesired = prev_zMotDesired;
-		pvPut(zMotDesired);
-		sprintf(seqMsg2, "Command ignored");
-		pvPut(seqMsg2);
+		COMMAND_IGNORED;
 		kohzuDone = 1;
 	} state waitForCmndEnter
 

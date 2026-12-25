@@ -1764,6 +1764,37 @@ impl Scene {
         self.stays(&r).await;
     }
 
+    /// The energy to 7 degrees is refused for Z, and in its pass another one is
+    /// typed: that one stays, and Auto or Put drives it.
+    async fn an_energy_typed_in_a_refused_pass(self, target: &str, auto: bool) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(f64::from(auto)).await;
+        let e = self.energy(&r, 10.5);
+        let go = self.held_before_the_drive(&r, &hold, 7.0).await;
+        r.put(self.prog.e, e).await;
+        if !auto {
+            r.put(self.prog.put, 1.0).await;
+        }
+        drop(go);
+        r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, e, 10.5).await;
+        self.stays(&r).await;
+    }
+
+    /// Put drives the last energy that was not refused.
+    async fn a_refused_energy_behind_a_good_one(self, target: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
+        let go = self.held_before_the_drive(&r, &hold, 10.5).await;
+        self.request(&r, 7.0).await;
+        r.put(self.prog.put, 1.0).await;
+        drop(go);
+        self.ends_at(&r, e, 10.5).await;
+        self.stays(&r).await;
+    }
+
     /// Something else than a setpoint is typed in every pass, and Put is taken.
     async fn a_put_in_a_stream_of(self, target: &str, pv: &str, typed: [f64; 2]) {
         let (r, hold) = self.start_held_by(target).await;
@@ -2895,6 +2926,9 @@ cases! {
     kohzu_a_put_in_a_stream_of_energies: kohzu().free().a_put_in_a_stream_of_energies();
     kohzu_a_tweak_then_put: kohzu().free().a_tweak_then_put("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
     kohzu_an_offset_then_put: kohzu().free().an_offset_then_put("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
+    kohzu_an_energy_typed_in_a_refused_pass: kohzu().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:KohzuThetaSetAO", false);
+    kohzu_an_energy_typed_in_a_refused_pass_in_auto: kohzu().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:KohzuThetaSetAO", true);
+    kohzu_a_refused_energy_behind_a_good_one: kohzu().free().limits("z", -500.0, 110.0).a_refused_energy_behind_a_good_one("M:KohzuThetaSetAO");
     kohzu_a_put_in_a_stream_of_tweaks: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:BraggEIncBO", [1.0, 1.0]);
     kohzu_a_put_in_a_stream_of_offsets: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO", [17.4999999, 17.5]);
     kohzu_a_put_in_the_start: kohzu().free().a_put_in_the_start();
@@ -2938,6 +2972,9 @@ cases! {
     kohzu_soft_a_put_behind_theta_with_a_dithering_encoder: kohzu_soft().free().a_put_behind_theta_with_a_dithering_encoder();
     kohzu_soft_a_put_in_a_stream_of_energies: kohzu_soft().free().a_put_in_a_stream_of_energies();
     kohzu_soft_an_offset_then_put: kohzu_soft().free().an_offset_then_put("M:m:ThetaSet", "M:m:yOffset");
+    kohzu_soft_an_energy_typed_in_a_refused_pass: kohzu_soft().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:m:ThetaSet", false);
+    kohzu_soft_an_energy_typed_in_a_refused_pass_in_auto: kohzu_soft().free().limits("z", -500.0, 110.0).an_energy_typed_in_a_refused_pass("M:m:ThetaSet", true);
+    kohzu_soft_a_refused_energy_behind_a_good_one: kohzu_soft().free().limits("z", -500.0, 110.0).a_refused_energy_behind_a_good_one("M:m:ThetaSet");
     kohzu_soft_a_put_in_a_stream_of_offsets: kohzu_soft().free().a_put_in_a_stream_of("M:m:ThetaSet", "M:m:yOffset", [17.4999999, 17.5]);
     kohzu_soft_a_put_in_the_start: kohzu_soft().free().a_put_in_the_start();
     kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();

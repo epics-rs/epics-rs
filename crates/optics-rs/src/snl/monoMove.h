@@ -51,6 +51,7 @@
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its targets lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
+ *	BACK_TO(PREV)	PREV as its record takes it, for COMMAND_IGNORED
  */
 
 /* The motors a move was sent to, by their low bit of LS_BITS. */
@@ -222,6 +223,34 @@ int	putPass;
  * waits for a Put of its own. It is cleared behind the motors' puts, for a
  * client that waits for that and then looks at the motors. */
 #define TAKE_PUT	putVals = 0; pvPut(putVals); putPass = NO_PUT
+
+/* What a refused setpoint falls back to: what came through the limits last. A
+ * newer request stays in its PV. */
+#define KEEP_SETPOINTS \
+	prev_theta = theta; \
+	prev_E = E; \
+	prev_lambda = lambda; \
+	prev_thetaMotDesired = thetaMotDesired; \
+	prev_yMotDesired = yMotDesired; \
+	prev_zMotDesired = zMotDesired
+#define FALL_BACK(WHAT, VAR, PREV) \
+	VAR = BACK_TO(PREV); \
+	if (asked != WHAT) { \
+		pvPut(VAR); \
+	}
+#define COMMAND_IGNORED \
+	REQUESTS; \
+	FALL_BACK(ASKED_E, E, prev_E); \
+	FALL_BACK(ASKED_THETA, theta, prev_theta); \
+	FALL_BACK(ASKED_LAMBDA, lambda, prev_lambda); \
+	thetaMotDesired = prev_thetaMotDesired; \
+	pvPut(thetaMotDesired); \
+	yMotDesired = prev_yMotDesired; \
+	pvPut(yMotDesired); \
+	zMotDesired = prev_zMotDesired; \
+	pvPut(zMotDesired); \
+	sprintf(seqMsg2, "Command ignored"); \
+	pvPut(seqMsg2)
 
 /* The motor did not end where it was sent, and was not left there either. */
 #define STRAYED(MOTOR, CMD, TARGET) \

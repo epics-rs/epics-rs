@@ -8904,9 +8904,10 @@ impl ParkedReads {
 /// The parked reads as those who complete them see them.
 #[cfg(tokio_backend)]
 struct Parked {
-    /// Per channel, in request order. Held while a reply is appended, so
-    /// before the send lock: a channel with none left has them all in the
-    /// send buffer.
+    /// Per channel, in request order. Never held while a lock is waited for:
+    /// the connection loop takes it for every read. A read answered leaves
+    /// under the send lock that its reply is appended under, so whoever finds
+    /// its channel empty and takes that lock is behind the reply.
     channels: parking_lot::Mutex<HashMap<u32, std::collections::VecDeque<ParkedSlot>>>,
     failed: FailedReads,
 }
@@ -8961,29 +8962,32 @@ impl ParkedRead {
     /// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: the reply, from the channel and
     /// its rights as they stand now. Rights lost since the request refuse it,
     /// since the notice may have left already.
-    fn answer(self: &Arc<Self>, fetched: ReadResult, failed: &FailedReads) -> CaResult<()> {
+    fn answer(
+        self: &Arc<Self>,
+        sink: &crate::server::outbox::SendLocked<'_>,
+        fetched: ReadResult,
+        failed: &FailedReads,
+    ) -> CaResult<()> {
+        // C's `delete vc` drops the read unanswered (gatePv.cc:599), and
+        // the channel retires with SERVER_DISCONN.
+        if self.target.is_destroyed() {
+            return Ok(());
+        }
         let minor = self.minor.get();
-        self.outbox.with_send_lock(|sink| {
-            // C's `delete vc` drops the read unanswered (gatePv.cc:599), and
-            // the channel retires with SERVER_DISCONN.
-            if self.target.is_destroyed() {
-                return Ok(());
+        let result = self.rights.can_read().then(|| {
+            let fetched = fetched?;
+            Ok(try_get_read_snapshot_local(&self.db, &self.target).unwrap_or(fetched))
+        });
+        if sink.has_room_for(self.reply_len(&result)) {
+            return self.reply(sink, sink.pool(), result, minor);
+        }
+        let (read, failed) = (self.clone(), failed.clone());
+        sink.push_unbuilt(Box::new(move |sink| {
+            if let Err(e) = read.reply(sink, sink.pool(), result, minor) {
+                let _ = failed.send(e);
             }
-            let result = self.rights.can_read().then(|| {
-                let fetched = fetched?;
-                Ok(try_get_read_snapshot_local(&self.db, &self.target).unwrap_or(fetched))
-            });
-            if sink.has_room_for(self.reply_len(&result)) {
-                return self.reply(sink, sink.pool(), result, minor);
-            }
-            let (read, failed) = (self.clone(), failed.clone());
-            sink.push_unbuilt(Box::new(move |sink| {
-                if let Err(e) = read.reply(sink, sink.pool(), result, minor) {
-                    let _ = failed.send(e);
-                }
-            }));
-            Ok(())
-        })
+        }));
+        Ok(())
     }
 
     /// Without a `result` the read is refused: its access is gone.
@@ -9030,30 +9034,48 @@ impl Parked {
     /// Record a read's `result`, and answer every read of its channel that
     /// lets answer, in request order. The caller holds no lock.
     fn settle(&self, sid: u32, token: u64, result: ReadResult) {
-        let mut answered = Vec::new();
-        {
-            let mut channels = self.channels.lock();
-            let Some(queue) = channels.get_mut(&sid) else {
-                return;
-            };
-            let Some(slot) = queue.iter_mut().find(|slot| slot.token == token) else {
-                return;
-            };
-            slot.settled = Some(result);
-            while let Some(result) = queue.front_mut().and_then(|slot| slot.settled.take()) {
-                let slot = queue.pop_front().expect("front was just read");
-                if let Err(e) = slot.read.answer(result, &self.failed) {
+        let Some(outbox) = self.record(sid, token, result) else {
+            return;
+        };
+        let answered = outbox.with_send_lock(|sink| {
+            let mut answered = self.take_settled(sid);
+            for slot in &mut answered {
+                if let Some(result) = slot.settled.take()
+                    && let Err(e) = slot.read.answer(sink, result, &self.failed)
+                {
                     let _ = self.failed.send(e);
                 }
-                answered.push(slot);
+            }
+            answered
+        });
+        if !answered.is_empty() {
+            outbox.flush();
+        }
+    }
+
+    /// The circuit to answer on, if the channel's next read has its result.
+    fn record(&self, sid: u32, token: u64, result: ReadResult) -> Option<Outbox> {
+        let mut channels = self.channels.lock();
+        let queue = channels.get_mut(&sid)?;
+        let slot = queue.iter_mut().find(|slot| slot.token == token)?;
+        slot.settled = Some(result);
+        let next = queue.front()?;
+        next.settled.is_some().then(|| next.read.outbox.clone())
+    }
+
+    /// The reads of `sid` that let answer, off the channel.
+    fn take_settled(&self, sid: u32) -> Vec<ParkedSlot> {
+        let mut settled = Vec::new();
+        let mut channels = self.channels.lock();
+        if let Some(queue) = channels.get_mut(&sid) {
+            while queue.front().is_some_and(|slot| slot.settled.is_some()) {
+                settled.extend(queue.pop_front());
             }
             if queue.is_empty() {
                 channels.remove(&sid);
             }
         }
-        if let Some(slot) = answered.first() {
-            slot.read.outbox.flush();
-        }
+        settled
     }
 }
 
@@ -16062,7 +16084,11 @@ mod destroyed_channel_teardown_tests {
             .expect("a send is due")
             .expect("the circuit is up")
             .sent_bytes();
-        let mut rest = &sent[..];
+        frames_of(&sent)
+    }
+
+    #[cfg(tokio_backend)]
+    fn frames_of(mut rest: &[u8]) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         while !rest.is_empty() {
             let (hdr, len) = CaHeader::from_bytes_extended(rest).expect("header");
@@ -17645,6 +17671,156 @@ mod destroyed_channel_teardown_tests {
             .parked
             .settle(sid, 2, Ok(Some(ready_snapshot())));
         assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
+    }
+
+    /// An answer may wait for the send buffer as long as another producer reads
+    /// a held record. The client's next request is served meanwhile, and its
+    /// reply comes behind that answer.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn an_answer_waiting_for_the_send_buffer_holds_up_no_request() {
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (db, _pending) = one.block_on(parked_read_db());
+        let (mut state, outbox, mut drain, sid) = one.block_on(circuit_on_pending(&db));
+        one.block_on(dispatch_async(
+            &mut state,
+            &db,
+            &outbox,
+            read_notify_frame(sid, 1),
+        ))
+        .expect("parked");
+        let parked = state.parked_reads.parked.clone();
+
+        let held = outbox.hold_send_buffer();
+        let asked = outbox.asked_for_send_buffer();
+        let answering = one.spawn({
+            let parked = parked.clone();
+            async move { parked.settle(sid, 0, Ok(Some(ready_snapshot()))) }
+        });
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while outbox.asked_for_send_buffer() == asked {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the answer asks for the send buffer"
+            );
+            std::thread::yield_now();
+        }
+        let (served, next) = std::sync::mpsc::channel();
+        one.spawn({
+            let outbox = outbox.clone();
+            async move {
+                dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, 2))
+                    .await
+                    .expect("parked");
+                served.send(state).unwrap();
+            }
+        });
+        let next = next.recv_timeout(fact_budget::FACT_BUDGET);
+        let waited = !answering.is_finished();
+        drop(held);
+        let state = next.expect("the next request was served while the answer waited");
+        assert!(waited);
+        one.block_on(answering).unwrap();
+        assert!(state.parked_reads.holds(sid), "the second get is parked");
+        parked.settle(sid, 1, Ok(Some(ready_snapshot())));
+        assert_eq!(read_notify_ioids(&mut drain), [1, 2]);
+    }
+
+    /// A circuit's answers, the clear of one of its channels and its end meet at
+    /// the send buffer in whatever order: all three come to an end, and a
+    /// channel's answers leave in request order, none behind the clear's reply.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answers_a_clear_and_a_hang_up_meet_on_one_circuit() {
+        const ROUNDS: usize = 300;
+        let (db, _pending) = parked_read_db().await;
+        for _ in 0..ROUNDS {
+            let (mut state, outbox, mut drain, cleared) = circuit_on_pending(&db).await;
+            dispatch_async(
+                &mut state,
+                &db,
+                &outbox,
+                create_chan_frame(2, "AR4:pending"),
+            )
+            .await
+            .expect("served");
+            let other = *state
+                .channels
+                .keys()
+                .find(|sid| **sid != cleared)
+                .expect("the second channel");
+            let gets = [(cleared, 1), (other, 2), (cleared, 3)];
+            for (sid, ioid) in gets {
+                dispatch_async(&mut state, &db, &outbox, read_notify_frame(sid, ioid))
+                    .await
+                    .expect("parked");
+            }
+            while drain.try_next().is_some() {}
+            let parked = state.parked_reads.parked.clone();
+
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let (ends, ended) = std::sync::mpsc::channel();
+            let beside = |run: Box<dyn FnOnce() + Send>| {
+                let (start, ends) = (start.clone(), ends.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    run();
+                    let _ = ends.send(());
+                });
+            };
+            let held = outbox.hold_send_buffer();
+            beside(Box::new({
+                let parked = parked.clone();
+                move || {
+                    for ((sid, _), token) in gets.into_iter().zip(0..) {
+                        parked.settle(sid, token, Ok(Some(ready_snapshot())));
+                    }
+                }
+            }));
+            beside(Box::new({
+                let (db, outbox) = (db.clone(), outbox.clone());
+                let runtime = tokio::runtime::Handle::current();
+                move || {
+                    let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+                    clear.cid = cleared;
+                    clear.available = 1;
+                    let clear = clear.to_bytes().to_vec();
+                    runtime
+                        .block_on(dispatch_async(&mut state, &db, &outbox, clear))
+                        .expect("cleared");
+                }
+            }));
+            beside(Box::new({
+                let outbox = outbox.clone();
+                move || outbox.end()
+            }));
+            start.wait();
+            drop(held);
+            for _ in 0..3 {
+                ended
+                    .recv_timeout(fact_budget::FACT_BUDGET)
+                    .expect("the answers, the clear and the hang-up all end");
+            }
+
+            assert!(parked.channels.lock().is_empty());
+            let told: Vec<(u16, u32)> = frames_of(&drain.take().sent_bytes())
+                .iter()
+                .map(|frame| CaHeader::from_bytes_extended(frame).expect("header").0)
+                .map(|hdr| (hdr.cmmd, hdr.available))
+                .collect();
+            let of_other = |(cmd, ioid): &(u16, u32)| *cmd == CA_PROTO_READ_NOTIFY && *ioid == 2;
+            assert!(told.iter().filter(|frame| of_other(frame)).count() <= 1);
+            let mut of_cleared: Vec<_> = told.iter().filter(|frame| !of_other(frame)).collect();
+            of_cleared.pop_if(|(cmd, _)| *cmd == CA_PROTO_CLEAR_CHANNEL);
+            let answers = [(CA_PROTO_READ_NOTIFY, 1), (CA_PROTO_READ_NOTIFY, 3)];
+            assert!(
+                of_cleared.len() <= 2 && of_cleared.iter().zip(&answers).all(|(a, b)| *a == b),
+                "{told:?}"
+            );
+        }
     }
 
     /// PCAS `destroyAllIO`: clearing a channel stops its parked GET, which is

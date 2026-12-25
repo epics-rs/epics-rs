@@ -448,10 +448,10 @@ impl Staged {
 }
 
 /// The connection loop, as whoever ends a queued answer sees it. Lock order:
-/// the circuit's parked reads (`tcp::Parked`), the send lock, a record's or a
-/// PV's lock, the database's registration gate, this one, since a
-/// [`QueuedAnswer`] is made and may drop on a thread that holds the record of
-/// its put.
+/// the send lock, a record's or a PV's lock, the database's registration gate,
+/// this one, since a [`QueuedAnswer`] is made and may drop on a thread that
+/// holds the record of its put. The circuit's parked reads (`tcp::Parked`)
+/// come after the send lock too, and no lock is taken under them.
 struct Reader {
     /// Waiting in [`make_room`](Outbox::make_room).
     waiting: Option<Waker>,

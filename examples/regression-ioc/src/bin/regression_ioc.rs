@@ -41,7 +41,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         ioc.pva_search_port
     );
     println!("Ctrl-C to stop.");
-    tokio::signal::ctrl_c().await?;
+    epics_base_rs::runtime::signal::ctrl_c().await?;
     println!("shutting down.");
     Ok(())
 }

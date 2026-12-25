@@ -34,6 +34,9 @@ pub mod getopt;
 pub mod interrupt_accept;
 pub mod ioc_role;
 pub mod json_string;
+#[cfg(all(unix, not(epics_embedded_target)))]
+#[doc(hidden)]
+pub mod key_signals;
 pub mod log;
 pub mod log_client;
 pub mod mac_lib;
@@ -45,6 +48,8 @@ pub mod offload;
 pub mod readiness;
 pub mod restart;
 pub mod scanf;
+#[cfg(not(epics_embedded_target))]
+pub mod signal;
 pub mod socket;
 pub mod stdio;
 pub mod stdlib;

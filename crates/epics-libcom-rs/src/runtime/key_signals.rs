@@ -2,7 +2,7 @@
 //! ^C and ^\ send them to this process too. C's `system` ignores both until
 //! the command ends (`miscIocRegister.c:93`).
 //!
-//! [`absorb`] stands in for `SIG_IGN`, which the command would inherit.
+//! `absorb` stands in for `SIG_IGN`, which the command would inherit.
 
 use std::io;
 use std::process::ExitStatus;
@@ -106,10 +106,10 @@ impl Actions {
 }
 
 /// A command has the terminal until this is dropped.
-pub(super) struct Command(());
+pub struct Command(());
 
 impl Command {
-    pub(super) fn begin() -> Self {
+    pub fn begin() -> Self {
         Actions::lock().change(|actions| actions.commands += 1);
         Self(())
     }
@@ -122,7 +122,7 @@ impl Drop for Command {
 }
 
 /// The end of `command`, which has the terminal until then.
-pub(super) fn status(command: &mut std::process::Command) -> io::Result<ExitStatus> {
+pub fn status(command: &mut std::process::Command) -> io::Result<ExitStatus> {
     let _keys = Command::begin();
     let started = {
         // It would inherit the `SIG_IGN` that `put_own` puts for a moment.
@@ -133,17 +133,17 @@ pub(super) fn status(command: &mut std::process::Command) -> io::Result<ExitStat
 }
 
 /// The line editor reads until this is dropped.
-pub(super) struct Editing(());
+pub struct Editing(());
 
 impl Editing {
-    pub(super) fn begin() -> Self {
+    pub fn begin() -> Self {
         Actions::lock().change(|actions| actions.editing = true);
         Self(())
     }
 
     /// The editor has just taken SIGINT. `keep`: it stays with whoever
     /// catches it.
-    pub(super) fn taken(&self, keep: bool) {
+    pub fn taken(&self, keep: bool) {
         let mut actions = Actions::lock();
         let own = actions.own[0].sa_sigaction;
         let caught = ![libc::SIG_DFL, libc::SIG_IGN].contains(&own);
@@ -161,15 +161,13 @@ impl Drop for Editing {
 
 /// The process's own action is in force until this is dropped, for the holder
 /// to read or change.
-#[cfg(tokio_backend)]
-pub(super) struct OwnAction {
+pub struct OwnAction {
     actions: MutexGuard<'static, Actions>,
     key: usize,
 }
 
 /// `None` for a signal that no key sends.
-#[cfg(tokio_backend)]
-pub(super) fn own_action(signo: c_int) -> Option<OwnAction> {
+pub fn own_action(signo: c_int) -> Option<OwnAction> {
     let key = KEYS.iter().position(|key| *key == signo)?;
     let mut actions = Actions::lock();
     actions.look();
@@ -177,7 +175,6 @@ pub(super) fn own_action(signo: c_int) -> Option<OwnAction> {
     Some(OwnAction { actions, key })
 }
 
-#[cfg(tokio_backend)]
 impl Drop for OwnAction {
     fn drop(&mut self) {
         let own = in_force(KEYS[self.key]);
@@ -218,7 +215,6 @@ mod tests {
         ReadEnds,
         /// By code that does not know of this file.
         QuitIsSet,
-        #[cfg(tokio_backend)]
         InterruptIsSet,
     }
 
@@ -230,7 +226,6 @@ mod tests {
         Step::Prompts,
         Step::ReadEnds,
         Step::QuitIsSet,
-        #[cfg(tokio_backend)]
         Step::InterruptIsSet,
     ];
 
@@ -271,7 +266,6 @@ mod tests {
                         commands.push(Command::begin());
                     }
                 }
-                #[cfg(tokio_backend)]
                 Step::InterruptIsSet if own[0] != handler(second) => {
                     let _own = own_action(SIGINT).unwrap();
                     assert_eq!(in_force(SIGINT).sa_sigaction, own[0], "{steps:?}");
@@ -340,7 +334,6 @@ mod tests {
         }
     }
 
-    #[cfg(tokio_backend)]
     #[test]
     fn a_command_begun_as_a_run_takes_the_signal_has_the_default() {
         if own_process::rerun_with_env::<&str>(&[]) {
@@ -364,43 +357,5 @@ mod tests {
             over.store(true, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(ignored, 0);
         });
-    }
-
-    /// A server that begins to serve, and one that is done, while the startup
-    /// script runs a command.
-    #[cfg(tokio_backend)]
-    #[epics_macros_rs::epics_test]
-    async fn a_run_that_begins_or_ends_under_a_command_has_the_keys_after_it() {
-        use crate::server::shutdown_signal::{ShutdownSignal, recv, restore_default_action};
-        use std::os::unix::process::ExitStatusExt;
-        use std::task::Poll;
-        use std::time::Duration;
-
-        // SAFETY: sends to this thread; its handlers are tokio's and `absorb`.
-        let interrupt = || assert_eq!(unsafe { libc::raise(SIGINT) }, 0);
-        let child = own_process::Child::of_this_test();
-        if own_process::is_child() {
-            let command = Command::begin();
-            let mut run = std::pin::pin!(recv(ShutdownSignal::Interrupt));
-            std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_pending())).await;
-            interrupt();
-            // absence-window: what the command had shows nothing to wait for.
-            let told = tokio::time::timeout(Duration::from_millis(200), &mut run).await;
-            assert!(told.is_err(), "the run had the command's");
-            drop(command);
-            interrupt();
-            run.await;
-
-            let command = Command::begin();
-            restore_default_action();
-            interrupt();
-            drop(command);
-            println!("alive");
-            interrupt();
-            unreachable!("SIGINT ends it again");
-        }
-        let ended = child.output();
-        assert_eq!(ended.stdout, b"alive\n", "{ended:?}");
-        assert_eq!(ended.status.signal(), Some(SIGINT), "{ended:?}");
     }
 }

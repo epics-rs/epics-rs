@@ -2397,6 +2397,7 @@ mod while_the_exit_callbacks_run {
 
 /// A signal ends the process once the server's run has gone too, and is the
 /// caller's if that dropped the run for it.
+#[expect(clippy::disallowed_methods, reason = "a program's own listener")]
 mod once_the_run_has_gone {
     use super::with_a_write_open::{a_line_comes_in, child};
     use super::*;
@@ -2754,6 +2755,7 @@ mod once_the_run_has_gone {
 
 /// A run that its caller holds and does not poll: a signal ends the process all
 /// the same, unless the caller goes on with the run or drops it in time.
+#[expect(clippy::disallowed_methods, reason = "a program's own listener")]
 mod while_the_run_is_held {
     use super::once_the_run_has_gone::{
         BOTH, GONE, HOW, Lines, caught, gone, has_gone, how, once, saves_then_exits, server,

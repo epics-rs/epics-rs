@@ -180,7 +180,7 @@ fn since([terminate, interrupt]: Before) -> Option<ShutdownSignal> {
 pub fn restore_default_action() {
     #[cfg(all(unix, tokio_backend))]
     for sig in [ShutdownSignal::Terminate, ShutdownSignal::Interrupt] {
-        let _own = super::key_signals::own_action(sig.number());
+        let _own = crate::runtime::key_signals::own_action(sig.number());
         // SAFETY: a query into a local, and a disposition that runs no code
         // of ours.
         unsafe {
@@ -311,7 +311,7 @@ fn take(sig: ShutdownSignal, before: usize) {
 fn arrived_are_answered(signals: &[ShutdownSignal]) {
     #[cfg(all(unix, tokio_backend))]
     for &sig in signals {
-        answered(sig).fetch_max(caught::arrivals(sig), Ordering::AcqRel);
+        answered(sig).fetch_max(caught::arrivals_so_far(sig), Ordering::AcqRel);
     }
     #[cfg(not(all(unix, tokio_backend)))]
     let _ = signals;
@@ -886,12 +886,13 @@ impl ApplicationSignals {
 #[cfg(all(unix, tokio_backend))]
 mod caught {
     use super::{ShutdownSignal, beside};
+    use crate::runtime::signal;
     use crate::runtime::sync::Notify;
     use std::future::Future;
     use std::pin::pin;
     use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
     use std::task::{Context, Wake, Waker};
-    use tokio::signal::unix::{Signal, SignalKind, signal};
+    use tokio::signal::unix::{Signal, SignalKind};
 
     /// What this process does with one signal.
     enum Catch {
@@ -907,6 +908,8 @@ mod caught {
             /// The one last looked at in vain, for its waker, and for the next
             /// look when no fresh one could be opened.
             parked: Option<Signal>,
+            /// As [`signal::arrivals`] when the last one was counted.
+            seen: usize,
             arrivals: usize,
         },
     }
@@ -923,30 +926,40 @@ mod caught {
         .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open(sig: ShutdownSignal) -> std::io::Result<Signal> {
-        let kind = match sig {
+    fn kind(sig: ShutdownSignal) -> SignalKind {
+        match sig {
             ShutdownSignal::Terminate => SignalKind::terminate(),
             ShutdownSignal::Interrupt => SignalKind::interrupt(),
-        };
+        }
+    }
+
+    fn open(sig: ShutdownSignal) -> std::io::Result<Signal> {
         let beside = beside();
         let _entered = beside.as_ref().map(|beside| beside.enter());
-        signal(kind)
+        signal::listen(kind(sig))
     }
 
     /// Catch `sig` from here on, unless the process started with it ignored.
     pub(super) fn install(sig: ShutdownSignal) {
         let mut state = catch(sig);
         if let Catch::Untouched = *state {
-            let _own = crate::server::key_signals::own_action(sig.number());
-            if super::disposition(sig.number()) == Some(libc::SIG_IGN) {
+            let before = signal::arrivals(kind(sig));
+            let ignored = {
+                let _own = crate::runtime::key_signals::own_action(sig.number());
+                super::disposition(sig.number()) == Some(libc::SIG_IGN)
+            };
+            if ignored {
                 *state = Catch::Ignored;
             } else if let Ok(stream) = open(sig).inspect_err(
                 |e| tracing::warn!(error = %e, ?sig, "cannot install the signal handler"),
             ) {
+                // One that came first may find no stream.
+                let seen = signal::arrivals(kind(sig));
                 *state = Catch::Installed {
                     fresh: Some(stream),
                     parked: None,
-                    arrivals: 0,
+                    seen,
+                    arrivals: usize::from(seen > before),
                 };
                 ARRIVED.notify_waiters();
                 static FIRST: Once = Once::new();
@@ -971,13 +984,14 @@ mod caught {
     }
 
     /// How often `sig` has arrived since it was first caught, with every
-    /// arrival any listener has been told of, and [`ARRIVED`] is notified when
-    /// that goes up.
+    /// arrival any listener of tokio's has been told of, and [`ARRIVED`] is
+    /// notified when that goes up.
     pub(super) fn arrivals(sig: ShutdownSignal) -> usize {
         let mut state = catch(sig);
         let Catch::Installed {
             fresh,
             parked,
+            seen,
             arrivals,
         } = &mut *state
         else {
@@ -1001,6 +1015,25 @@ mod caught {
                 return *arrivals;
             }
             *fresh = Some(stream);
+            count(sig, seen, arrivals);
+        }
+    }
+
+    /// [`arrivals`], and one that tokio has yet to tell of: a listener of
+    /// [`signal`]'s may have gone by the count alone. No wait ends by it before
+    /// tokio does tell.
+    pub(super) fn arrivals_so_far(sig: ShutdownSignal) -> usize {
+        let mut state = catch(sig);
+        let Catch::Installed { seen, arrivals, .. } = &mut *state else {
+            return 0;
+        };
+        count(sig, seen, arrivals);
+        *arrivals
+    }
+
+    fn count(sig: ShutdownSignal, seen: &mut usize, arrivals: &mut usize) {
+        let now = signal::arrivals(kind(sig));
+        if std::mem::replace(seen, now) != now {
             *arrivals += 1;
         }
     }
@@ -1057,7 +1090,7 @@ mod caught {
     pub(super) async fn arrived(sig: ShutdownSignal, _before: usize) {
         if sig == ShutdownSignal::Interrupt {
             let _ = LEFT_ALONE.acquire().await;
-            if tokio::signal::ctrl_c().await.is_ok() {
+            if crate::runtime::signal::ctrl_c().await.is_ok() {
                 return;
             }
         }
@@ -1577,6 +1610,77 @@ mod tests {
         drop(claim);
         assert!(is_waiting(&mut left).await, "no turn after the claim");
         ends(left, "the one left").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_from_before_it_was_caught_ends_no_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use crate::runtime::signal::signal;
+        let mut the_program_s = signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        sigterm();
+        the_program_s.recv().await;
+        let mut wait = pin!(recv(Terminate));
+        assert!(is_waiting(&mut wait).await);
+        sigterm();
+        ends(wait, "the wait").await;
+    }
+
+    /// A listener may be told by the count, before tokio tells anybody.
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_the_program_took_before_tokio_told_ends_no_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use crate::runtime::signal::{arrivals, signal_after};
+        let kind = tokio::signal::unix::SignalKind::terminate();
+        catch(Terminate);
+        for _ in 0..50 {
+            let before = arrivals(kind);
+            sigterm();
+            signal_after(kind, before).unwrap().recv().await;
+            taken_by_the_program();
+            delivered().await;
+            let mut wait = pin!(recv(Terminate));
+            assert!(is_waiting(&mut wait).await, "the program took it");
+        }
+    }
+
+    /// A server that begins to serve, and one that is done, while the startup
+    /// script runs a command.
+    #[epics_macros_rs::epics_test]
+    async fn a_run_that_begins_or_ends_under_a_command_has_the_keys_after_it() {
+        use crate::runtime::key_signals::Command;
+        use libc::SIGINT;
+        use std::os::unix::process::ExitStatusExt;
+
+        // SAFETY: sends to this thread; its handlers are tokio's and `absorb`.
+        let interrupt = || assert_eq!(unsafe { libc::raise(SIGINT) }, 0);
+        let child = own_process::Child::of_this_test();
+        if own_process::is_child() {
+            let command = Command::begin();
+            let mut run = std::pin::pin!(recv(ShutdownSignal::Interrupt));
+            std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_pending())).await;
+            interrupt();
+            // absence-window: what the command had shows nothing to wait for.
+            let told = tokio::time::timeout(Duration::from_millis(200), &mut run).await;
+            assert!(told.is_err(), "the run had the command's");
+            drop(command);
+            interrupt();
+            run.await;
+
+            let command = Command::begin();
+            restore_default_action();
+            interrupt();
+            drop(command);
+            println!("alive");
+            interrupt();
+            unreachable!("SIGINT ends it again");
+        }
+        let ended = child.output();
+        assert_eq!(ended.stdout, b"alive\n", "{ended:?}");
+        assert_eq!(ended.status.signal(), Some(SIGINT), "{ended:?}");
     }
 
     #[epics_macros_rs::epics_test]

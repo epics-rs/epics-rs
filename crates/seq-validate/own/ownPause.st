@@ -34,8 +34,9 @@ entry {
  * next one, by the monitor event of their put; after some they are a tenth of
  * a second apart. What else comes in between is seen at once: of 50 events,
  * each raised when that put has returned, more than 5 of the last 40 are seen
- * within 0.05 s, however long the puts take. A flag that is not cleared is
- * set again: in C the wait of a put takes the wake-up of what comes in it. */
+ * within 0.05 s, however long the puts take. While a flag is not cleared, its
+ * state set is woken again: in C the wait of a put takes the wake-up of what
+ * comes in it. */
 ss ticks {
     int events = 0;
     int soon = 0;
@@ -123,7 +124,7 @@ ss others {
             efSet(eventsBusy);
         } state next
         when (delay(0.01)) {
-            efSet(otherUnseen);
+            efSet(eventsBusy);
         } state seen
     }
     state done {

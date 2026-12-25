@@ -6933,6 +6933,35 @@ fn a_refused_load_of_a_new_resolution_is_made_again() {
     assert_eq!(axis.rec.stat.dmov, 1);
 }
 
+/// Beside a load of the place the port refuses, it would go out in counts the
+/// controller has not taken.
+#[test]
+fn a_position_put_after_a_refused_load_of_the_place_goes_alone() {
+    for put in ["DVAL", "RLV", "TWF", "DOL"] {
+        let mut axis = match put {
+            "DOL" => Axis::led_to_five(),
+            _ => Axis::to_five(),
+        };
+        assert_eq!(axis.stopped(5.0), []);
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [Load(5.0)]);
+        axis.refuse(&[5.0]);
+        assert_eq!(counts(&mut axis, 500.0, false), []);
+        axis.set("SET", 1);
+        axis.set("FOFF", 1);
+        axis.write("TWV", 3.0);
+        match put {
+            "TWF" => axis.set("TWF", 1),
+            "RLV" => axis.write("RLV", 3.0),
+            "DOL" => axis.source(8.0),
+            _ => axis.write("DVAL", 8.0),
+        }
+        assert_eq!(axis.pass(), [Load(8.0)], "{put}");
+        assert_eq!(counts(&mut axis, 400.0, false), [], "{put}");
+        assert_eq!((axis.rec.pos.dval, axis.rec.pos.drbv), (8.0, 8.0), "{put}");
+    }
+}
+
 /// It has moved the axis' number, not the axis: the number shown so far is a
 /// target like any other.
 #[test]

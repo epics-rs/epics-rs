@@ -1681,11 +1681,21 @@ impl MotorRecord {
                 sent_for: dol,
             });
         }
+        Self::send_load(position, effects);
+    }
+
+    /// A pass sends one load: a position takes the place of the one the axis
+    /// stands at. With both sent, a controller that refuses the first and takes
+    /// the second would have it in counts of another resolution.
+    fn send_load(position: f64, effects: &mut ProcessEffects) {
+        let load = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
+        if let Some(place) = effects.commands.iter().position(load) {
+            effects.commands.drain(place..=place + 1);
+        }
+        // C sends GET_INFO after LOAD_POS (motorRecord.cc:3814-3816).
         effects
             .commands
-            .push(MotorCommand::SetPosition { position });
-        // C sends GET_INFO after LOAD_POS (motorRecord.cc:3814-3816).
-        effects.commands.push(MotorCommand::Poll);
+            .extend([MotorCommand::SetPosition { position }, MotorCommand::Poll]);
     }
 
     /// A put that turns the axis (`dir`) or gives its place another user value
@@ -1883,9 +1893,7 @@ impl MotorRecord {
             self.set_dmov(false);
         }
         let position = self.raw_position(place);
-        effects
-            .commands
-            .extend([MotorCommand::SetPosition { position }, MotorCommand::Poll]);
+        Self::send_load(position, effects);
         true
     }
 

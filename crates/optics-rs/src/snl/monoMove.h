@@ -313,7 +313,8 @@ int	waited;	/* at the look before, and since then */
 /* What Put means to the drive: the kind of what was typed before it that passes
  * first, in waitForCmnd's order, and PUT_NOW behind them all. Each kind passes
  * once, or a client that goes on typing would keep Put waiting. Before the
- * program has STARTED, Put would drive the theta the IOC came up with. */
+ * program has STARTED, Put would drive the theta the IOC came up with, and
+ * before it looks what was typed is not seen. */
 #define NO_PUT	0
 #define FOR_LATTICE	3
 #define FOR_SETPOINT	9
@@ -335,7 +336,7 @@ int	button;	/* the tweak that is served */
 	FIRST(L_INC, LTweakInc, PASS, \
 	FIRST(L_DEC, LTweakDec, PASS, ELSE))))
 #define LOOK_FOR_PUT \
-	if (!putVals || !(STARTED)) { \
+	if (!putVals || !looks || !(STARTED)) { \
 		putPass = NO_PUT; \
 	} else if (autoMode) { \
 		putPass = PUT_NOW; \

@@ -1997,6 +1997,12 @@ impl Scene {
     /// `button` pressed by the start's first put of `by`, with theta come up at
     /// 12 degrees and the motors elsewhere.
     async fn pressed_in_the_start(&self, by: &str, button: &str) -> Rig {
+        self.typed_in_the_start(by, &[(button, "1")]).await
+    }
+
+    /// The same for all of `typed`; in what is typed A is the energy shown and B
+    /// theta.
+    async fn typed_in_the_start(&self, by: &str, typed: &[(&str, &str)]) -> Rig {
         let theta = self.prog.theta;
         let theta = theta.trim_end_matches(".VAL");
         let rtyp = if theta == self.prog.theta {
@@ -2005,17 +2011,34 @@ impl Scene {
             "motor"
         };
         let by_rtyp = if by == self.prog.ack { "bo" } else { "ao" };
-        let records = format!(
-            "record({by_rtyp}, \"{by}\") {{ field(FLNK, \"M:press\") }}\n\
-             record(calcout, \"M:press\") {{\n\
-             field(CALC, \"1\") field(OOPT, \"Transition To Non-zero\")\n\
-             field(OUT, \"{button} PP\")\n\
-             }}\n\
+        let mut records = format!(
+            "record({by_rtyp}, \"{by}\") {{ field(FLNK, \"M:press0\") }}\n\
+             record(sub, \"M:told\") {{ field(SNAM, \"told\") }}\n\
              record({rtyp}, \"{theta}\") {{ field(VAL, \"12\") }}\n"
         );
-        let r = local(self.prog, &self.axes, &records).await;
-        r.until("the button pressed", |r| r.f("M:press.OVAL") == 1.0)
-            .await;
+        for (i, (pv, what)) in typed.iter().enumerate() {
+            records += &format!(
+                "record(calcout, \"M:press{i}\") {{\n\
+                 field(INPA, \"{}\") field(INPB, \"{}\") field(CALC, \"{what}\")\n\
+                 field(OOPT, \"Transition To Non-zero\") field(OUT, \"{pv} PP\")\n\
+                 }}\n",
+                self.prog.e, self.prog.theta
+            );
+            if i > 0 {
+                let before = i - 1;
+                records += &format!(
+                    "record(calcout, \"M:press{before}\") {{ field(FLNK, \"M:press{i}\") }}\n"
+                );
+            }
+        }
+        let builder = IocBuilder::new().register_subroutine("told", |_| {
+            // not-a-wait: the way of the events to the program, whose put this holds.
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(0)
+        });
+        let r = local_on(builder, self.prog, &self.axes, &records).await;
+        let last = format!("M:press{}.OVAL", typed.len() - 1);
+        r.until("all of it typed", |r| r.f(&last) != 0.0).await;
         r
     }
 
@@ -2028,6 +2051,25 @@ impl Scene {
         r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
         r.rests().await;
         self.there(&r, 10.0);
+        self.stays(&r).await;
+    }
+
+    /// An energy and Put, typed when the start has shown the motors' own angle and
+    /// makes the setpoints of it.
+    async fn a_request_and_put_in_the_start(self, target: &str) {
+        let r = self
+            .typed_in_the_start(
+                target,
+                &[
+                    (self.prog.e, "(B<11)*A*.95"),
+                    (self.prog.put, "B<11"),
+                    ("M:told.A", "B<11"),
+                ],
+            )
+            .await;
+        let e = r.f("M:press0.OVAL");
+        let degrees = (10_f64.to_radians().sin() / 0.95).asin().to_degrees();
+        self.ends_at(&r, e, degrees).await;
         self.stays(&r).await;
     }
 
@@ -4184,6 +4226,7 @@ cases! {
     ml_mono_a_put_in_a_stream_of_tweaks: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_monoEInc", [1.0, 1.0]);
     ml_mono_a_put_in_a_stream_of_offsets: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_mono_yOffset", [34.9, 35.0]);
     ml_mono_a_put_in_the_start: ml_mono().free().a_put_in_the_start();
+    ml_mono_a_request_and_put_in_the_start: ml_mono().free().a_request_and_put_in_the_start("M:ml_monoThetaSet");
     ml_mono_a_tweak_in_a_stream_of_energies: ml_mono().free().a_tweak_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
     ml_mono_an_offset_in_a_stream_of_energies: ml_mono().free().an_offset_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_mono_yOffset");
     ml_mono_a_put_in_a_move_with_a_dithering_encoder: ml_mono().free().a_put_in_a_move_with_a_dithering_encoder();

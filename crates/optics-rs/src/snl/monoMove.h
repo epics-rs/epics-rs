@@ -178,17 +178,20 @@ int	kind;
 %%static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }
 #define ARRIVED(VAR)	(2 + monoMove_seconds(pvTimeStamp(VAR)))
 
-/* What the events told last, and when its PV changed to that: a motor record
- * tells a value again, with a new time, when it turns towards it. */
+/* What the events told last, and when it was typed: a motor record tells a value
+ * again, with a new time, when it turns towards it, and a limit that draws one
+ * in makes no new request of it. */
 double	told[KINDS];
 double	toldAt[KINDS];
-#define HEAR(WHAT, SEEN) \
+#define IS_TOLD(WHAT, X, LO, HI) \
+	(toldAt[WHAT] != 0 && (SAME(X, told[WHAT]) || SAME(X, CLAMPED(told[WHAT], LO, HI))))
+#define HEAR(WHAT, SEEN, LO, HI) \
 	while (pvGetQ(SEEN)) { \
 		fresh = 1; \
-		if (toldAt[WHAT] == 0 || !SAME(SEEN, told[WHAT])) { \
-			told[WHAT] = SEEN; \
+		if (!IS_TOLD(WHAT, SEEN, LO, HI)) { \
 			toldAt[WHAT] = ARRIVED(SEEN); \
 		} \
+		told[WHAT] = SEEN; \
 	}
 
 #define GIVE(WHAT, VAR, X) \
@@ -214,10 +217,10 @@ int	held;
 
 /* The PV is read, as an event may be the late echo of an earlier put; the
  * events of its monitored twin SEEN tell when it was typed, as a record that
- * is processed later has a new time. A held request that a limit draws in is
- * not a new one. An ECHO is the readback, put back by the PV's own record, and
- * nobody's request: it is taken over as it is AT_RDBK, or else by a pass that
- * sends no motor. */
+ * is processed later has a new time. A request that a limit draws in is not a
+ * new one: it stays held, and as old as it was. An ECHO is the readback, put
+ * back by the PV's own record, and nobody's request: it is taken over as it is
+ * AT_RDBK, or else by a pass that sends no motor. */
 double	own;
 int	echo;
 int	fresh;
@@ -225,7 +228,7 @@ int	fresh;
 #define ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, ECHO, AT_RDBK) \
 	VAR = CLAMPED(VAR, LO, HI); \
 	fresh = efTestAndClear(FLAG); \
-	HEAR(WHAT, SEEN); \
+	HEAR(WHAT, SEEN, LO, HI); \
 	if (fresh || !WAITS(WHAT)) { \
 		own = VAR; \
 		if (pvGet(VAR) != pvStatOK || SAME(VAR, own)) { \
@@ -240,7 +243,7 @@ int	fresh;
 				if (!WAITS(WHAT) || !SAME(VAR, CLAMPED(typed[WHAT], LO, HI))) { \
 					held = echo; \
 				} \
-				typedAt[WHAT] = (echo ? AN_ECHO : fresh && SAME(told[WHAT], VAR) ? toldAt[WHAT] : ARRIVED(VAR)); \
+				typedAt[WHAT] = (echo ? AN_ECHO : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? toldAt[WHAT] : ARRIVED(VAR)); \
 				typed[WHAT] = VAR; \
 				VAR = own; \
 				if (serving == WHAT) serving = 0; \

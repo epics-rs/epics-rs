@@ -3431,7 +3431,8 @@ impl Scene {
     }
 
     /// hrCtl's setpoints, also theta 2 and the world offset W, typed in a move
-    /// end as they do when each is typed at rest.
+    /// end as they do when each is typed at rest. A new world offset, w, or
+    /// limit of phi 1, h, draws in the energy and lambda of 14 degrees, e and l.
     async fn orders_typed_at_rest(self, crystals: f64, orders: &[&str]) {
         let (r, _) = self.start().await;
         let ends = |r: &Rig| -> Vec<f64> {
@@ -3447,11 +3448,13 @@ impl Scene {
         let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
         r.ready(0.0).await;
         let from = self.energy(&r, 10.0);
+        let hlm = r.f("M:p1.HLM");
         let mut start = Vec::new();
         for kinds in orders {
             let mut ended = Vec::new();
             for in_a_move in [false, true] {
                 for (pv, v) in [
+                    ("M:p1.HLM", hlm),
                     ("M:HR1_Mode2MO", 1.0),
                     ("M:HR1_worldOffAO", 0.0),
                     (self.prog.theta, 9.9),
@@ -3470,6 +3473,9 @@ impl Scene {
                     .map(|(kind, v)| match kind {
                         '2' => ("M:HR1_Theta2AO", v),
                         'W' => ("M:HR1_worldOffAO", 500.0 * (v - 10.0)),
+                        'w' => ("M:HR1_worldOffAO", -10_000.0),
+                        'h' => ("M:p1.HLM", 240_000.0),
+                        'e' | 'l' => self.one_for(&r, kind.to_ascii_uppercase(), 14.0),
                         _ => self.one_for(&r, kind, v),
                     })
                     .collect();
@@ -3498,6 +3504,30 @@ impl Scene {
             };
             assert!(same(rest, moving), "{kinds}: {rest:?} not {moving:?}");
         }
+    }
+
+    /// An energy, typed again just before a limit draws it in, counts as typed
+    /// then, behind theta 1.
+    async fn an_energy_typed_again_as_it_is_drawn_in(self) {
+        let records = "record(stringin, \"M:HR1_SeqMsg2SI\") { field(FLNK, \"M:again\") }\n\
+             record(calcout, \"M:again\") {\n\
+             field(INPA, \"M:p1.HLM\") field(CALC, \"A<245000\")\n\
+             field(OOPT, \"Transition To Non-zero\") field(DOPT, \"Use OCAL\")\n\
+             field(OCAL, \"B\") field(OUT, \"M:HR1_EAO PP\")\n\
+             }\n";
+        let r = local(self.prog, &self.axes, records).await;
+        self.auto(&r).await;
+        r.put("M:again.B", self.energy(&r, 14.2)).await;
+        self.request(&r, 11.0).await;
+        r.until("under way", |r| r.of_motors("DMOV").contains(&0.0))
+            .await;
+        self.request(&r, 14.0).await;
+        r.put(self.prog.theta, 10.5).await;
+        r.put("M:p1.HLM", 240_000.0).await;
+        assert!(r.of_motors("DMOV").contains(&0.0), "{}", r.shown());
+        r.until("typed again", |r| r.f("M:again.OVAL") != 0.0).await;
+        r.rests().await;
+        self.there(&r, 240_000.0 / self.degree);
     }
 }
 
@@ -4265,6 +4295,9 @@ cases! {
     hr_the_world_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["EW", "WE", "TW", "WT", "2W", "W2"]);
     hr_more_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["ETW2", "2TE", "TE2", "E2T", "W2ET", "T2L"]);
     hr_crystal_1_as_typed_at_rest: hr().free().orders_typed_at_rest(0.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
+    hr_one_the_world_draws_in_as_typed_at_rest: hr().free().limits("p1", 10_000.0, 250_000.0).orders_typed_at_rest(1.0, &["weT", "wlT", "wTe"]);
+    hr_one_a_limit_draws_in_as_typed_at_rest: hr().free().limits("p1", 10_000.0, 250_000.0).orders_typed_at_rest(1.0, &["ehT", "heT", "we2"]);
+    hr_an_energy_typed_again_as_it_is_drawn_in: hr().free().limits("p1", 10_000.0, 250_000.0).an_energy_typed_again_as_it_is_drawn_in();
     hr_crystal_2_as_typed_at_rest: hr().free().orders_typed_at_rest(2.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
 
     kohzu_a_stop_in_somebody_else_s_motion: kohzu().free().a_stop_in_somebody_else_s_motion();

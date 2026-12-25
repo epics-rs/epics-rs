@@ -9,6 +9,14 @@ option +r;
 
 #include "seqPVmacros.h"
 
+#define STOP_QUEUE 100
+
+/* EvFlag, with every event queued for pvGetQ */
+#define EvQueue(_VAR_) ; \
+  monitor _VAR_; \
+  evflag _VAR_##_mon; \
+  syncq _VAR_ to _VAR_##_mon STOP_QUEUE
+
 %%#include <math.h>
 
 char* SNLtaskName;
@@ -40,7 +48,7 @@ PV(short,   coarse_stop_put, "{P}{CM}.STOP",             NoMon);
 PV(double,  upper_limit,     "{P}{M}:upperLimit.VAL",    Monitor);
 PV(double,  home_pos,        "{P}{M}:homePos.VAL",       Monitor);
 PV(double,  lower_limit,     "{P}{M}:lowerLimit.VAL",    Monitor);
-PV(short,   stop,            "{P}{M}:stop.VAL",          EvFlag);
+PV(short,   stop,            "{P}{M}:stop.VAL",          EvQueue);
 PV(short,   stop_put,        "{P}{M}:stop.VAL",          NoMon);
 /*PV(short,   reset_busy_put,  "{P}{M}:resetBusy.PROC",    NoMon);*/
 PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
@@ -63,6 +71,20 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
         printf("\n");                           \
     }
 
+/* A stop pressed since the last call. A 0 releases the button. */
+int stopPressed(void)
+{
+  int pressed;
+
+  pressed = 0;
+  while (pvGetQ(stop))
+  {
+    if (stop)
+      pressed = 1;
+  }
+  return pressed;
+}
+
 ss combinedMotionMain
 {
 
@@ -79,7 +101,13 @@ ss combinedMotionMain
       /* Only respond to changes in the set point after the program is running.
          This does mean it is possible for the readback and set point to be out of sync. */
       efClear(set_point_mon);
-      efClear(stop_mon);
+      /* C defect fixed: C left stop at 1 where it was pressed before, and no
+      ** press posts it then, and busy at 1 for the set point it ignores. */
+      stopPressed();
+      if (stop)
+        PVPUT(stop_put, 0);
+      if (!efTest(set_point_mon))
+        PVPUT(busy_put, 0);
     } state idle
   }
 
@@ -94,7 +122,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "idle -> checkSetPoint");
     } state checkSetPoint
   
-    when ( efTest(stop_mon) )
+    when ( efTest(stop_mon) && stopPressed() )
     {
       DEBUG_PRINT(3, "idle -> abort");
     } state abort
@@ -217,7 +245,7 @@ ss combinedMotionMain
       /* DMOV changed and is currently done */
     } state afterMove
     
-    when ( efTestAndClear(stop_mon) )
+    when ( efTest(stop_mon) && stopPressed() )
     {
       DEBUG_PRINT(3, "waitMove -> abort");
     } state abort
@@ -237,11 +265,13 @@ ss combinedMotionMain
   {
     when ()
     {
+      /* C defect fixed: C clears stop_mon after its put, and forgets a stop
+      ** pressed in between. */
+      stopPressed();
       /* reset the stop PV -- this should not be necessary */
       /*PVPUT(stop_put, 0);*/
       stop_put = 0;
       pvPut(stop_put, SYNC);
-      efClear(stop_mon);
     } state resetBusy
   }
 
@@ -331,8 +361,10 @@ ss combinedMotionMain
     {
       /* Process the reset-busy calcout */
       /*PVPUT(reset_busy_put, 1);*/
-      /* Reset the busy record */
-      PVPUT(busy_put, 0);
+      /* Reset the busy record. C defect fixed: not under a set point that
+      ** has come during this move, whose busy it is. */
+      if (!efTest(set_point_mon))
+        PVPUT(busy_put, 0);
       
       DEBUG_PRINT(3, "resetBusy -> idle\n");
     } state idle

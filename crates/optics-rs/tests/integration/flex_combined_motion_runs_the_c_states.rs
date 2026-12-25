@@ -3,8 +3,8 @@
 //! coarse axis moves. One case per boundary of the state machine.
 //!
 //! Where the hand port these replace differed, the case holds C's
-//! behaviour: C leaves busy alone at start and never sets it (the
-//! setPoint record's FLNK does), drops the setPoint and stop events of
+//! behaviour, but for the defects named at the cases: C never sets busy
+//! (the setPoint record's FLNK does), drops the setPoint and stop events of
 //! connect time, uses the limit, deadband and retry PVs as they are (no
 //! substitute for a zero), limits a fine-mode move with if / else if, takes
 //! a coarse DMOV only in waitCoarse and a setPoint only in idle, holds in
@@ -39,6 +39,11 @@ record(motor, "X:fm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)fm,0)"
 record(motor, "X:cm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)cm,0)") field(MRES, "0.001") field(VELO, "20") field(ACCL, "1") }
 record(ao, "X:cap:pos") { }
 "#;
+
+/// The template, with its combined soft motor ahead of the program's records.
+fn program_records() -> String {
+    std::fs::read_to_string(FLEX_DB).unwrap()
+}
 
 fn sim_axes() -> String {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
@@ -76,6 +81,11 @@ struct Flex {
 /// Boot with limits ±10, home 0, and `presets` put before the program
 /// starts. retries reads -1 until the program takes a setPoint.
 async fn boot(presets: &[(&str, f64)]) -> Flex {
+    boot_with(presets, "").await
+}
+
+/// [`boot`] with the records `extra`.
+async fn boot_with(presets: &[(&str, f64)], extra: &str) -> Flex {
     let port = sim_axes();
     let macros: HashMap<String, String> = [
         ("P", "X:"),
@@ -103,7 +113,7 @@ async fn boot(presets: &[(&str, f64)]) -> Flex {
         })
         .db_string(AXES, &macros)
         .unwrap()
-        .db_file(FLEX_DB, &macros)
+        .db_string(&format!("{}\n{extra}", program_records()), &macros)
         .unwrap()
         .build_served()
         .await
@@ -192,8 +202,10 @@ async fn done(f: &Flex) {
 }
 
 /// init's efClears (`flexCombinedMotion.st:81-82`) drop the setPoint and
-/// stop events of connect time, and nothing touches busy, which the
-/// setPoint record's FLNK left at 1.
+/// stop events of connect time.
+///
+/// C defect fixed: C left busy, set by the setPoint record's FLNK, and stop
+/// at 1 for good, and a stop at 1 posts nothing when it is pressed.
 #[epics_base_rs::epics_test]
 async fn connect_time_set_point_and_stop_are_dropped() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -205,7 +217,8 @@ async fn connect_time_set_point_and_stop_are_dropped() {
         .unwrap();
     task::sleep(Duration::from_millis(500)).await;
     holds(&f.ioc, "X:flex:retries", -1.0).await;
-    holds(&f.ioc, "X:flex:busy", 1.0).await;
+    holds(&f.ioc, "X:flex:busy", 0.0).await;
+    holds(&f.ioc, "X:flex:stop", 0.0).await;
     holds(&f.ioc, "X:fm.VAL", 0.0).await;
     while let Ok(event) = coarse_stop.try_recv_event() {
         let v = event.value().as_value().and_then(EpicsValue::to_f64);
@@ -215,6 +228,9 @@ async fn connect_time_set_point_and_stop_are_dropped() {
     command(&f, 5.0).await;
     done(&f).await;
     reaches(&f.ioc, "X:fm.VAL", 5.0).await;
+    // And the stop pressed again is.
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    stops_the_coarse_axis(&f, &mut coarse_stop).await;
     seq_stop(f.tid);
 }
 
@@ -499,6 +515,50 @@ async fn a_stop_in_idle_stops_the_coarse_axis() {
     seq_stop(f.tid);
 }
 
+/// The program's own reset of stop, held in its put while `X:holding` is 1.
+const HELD_RESET: &str = r#"
+record(bo, "X:flex:stop") { field(FLNK, "X:held") }
+record(calcout, "X:held") {
+    field(INPA, "X:flex:stop") field(INPB, "X:holding") field(CALC, "!A&&B")
+    field(OOPT, "When Non-zero") field(OUT, "X:hold PP")
+}
+record(bo, "X:holding") {}
+record(busy, "X:hold") {}
+"#;
+
+/// A stop pressed while the program resets the last one is served too, and
+/// the reset itself is not taken for one.
+///
+/// C defect fixed: resetStop cleared the event after its put (`:241`), which
+/// left stop at 1, where pressing it again posts nothing.
+#[epics_base_rs::epics_test]
+async fn a_stop_pressed_during_the_reset_is_served() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(&[], HELD_RESET).await;
+    let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
+        .await
+        .unwrap();
+    command(&f, 0.0).await;
+    done(&f).await;
+    put(&f.ioc, "X:holding", 1.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    reaches(&f.ioc, "X:hold", 1.0).await;
+    put(&f.ioc, "X:holding", 0.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    put(&f.ioc, "X:hold", 0.0).await;
+    reaches(&f.ioc, "X:flex:stop", 0.0).await;
+    holds(&f.ioc, "X:flex:stop", 0.0).await;
+    let mut stops = 0;
+    while let Ok(event) = coarse_stop.try_recv_event() {
+        let v = event.value().as_value().and_then(EpicsValue::to_f64);
+        stops += usize::from(v == Some(1.0));
+    }
+    assert_eq!(stops, 2);
+    seq_stop(f.tid);
+}
+
 /// Only waitCoarse tests the coarse DMOV (`:214`): a coarse move made
 /// outside the program, while it idles, moves nothing and leaves busy.
 #[epics_base_rs::epics_test]
@@ -520,6 +580,9 @@ async fn a_coarse_move_outside_the_program_is_ignored() {
 
 /// Only idle takes a setPoint (`:88-95`): one put during a coarse move
 /// waits for the move to finish, then starts the next.
+///
+/// C defect fixed: the first move's resetBusy put 0 over the busy of the
+/// second (`:335`), which ended a put with callback before its move.
 #[epics_base_rs::epics_test]
 async fn a_set_point_during_a_coarse_move_waits_for_idle() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -531,14 +594,20 @@ async fn a_set_point_during_a_coarse_move_waits_for_idle() {
     coarse_moving(&f).await;
     put(&f.ioc, "X:flex:retries", -1.0).await;
     put(&f.ioc, "X:flex:setPoint", 30.0).await;
+    let mut busy = DbSubscription::subscribe(&f.ioc, "X:flex:busy")
+        .await
+        .unwrap();
     put(&f.ioc, "X:cap:pos", 19.5).await;
     holds(&f.ioc, "X:flex:retries", -1.0).await;
     // The first move finishes fine at 0.5; 30 - 19.5 + 0.5 is then over
     // the limit, so the next homes the fine axis and moves coarse by 11.
     reaches(&f.ioc, "X:flex:retries", 0.0).await;
-    // The first move's resetBusy cleared busy; set it to see the second end.
-    put(&f.ioc, "X:flex:busy", 1.0).await;
     reaches(&f.ioc, "X:cm.VAL", 31.0).await;
+    while let Ok(event) = busy.try_recv_event() {
+        let v = event.value().as_value().and_then(EpicsValue::to_f64);
+        assert_ne!(v, Some(0.0), "busy ended with the first move");
+    }
+    assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 1.0);
     put(&f.ioc, "X:cap:pos", 30.0).await;
     done(&f).await;
     let mut seen = Vec::new();

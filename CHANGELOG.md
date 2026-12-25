@@ -145,6 +145,7 @@ Command lines
 - QSRV: `group_config::merge_group_defs` is removed: load the sources through `BridgeProvider`.
 - QSRV: `GroupMonitor::poll` returns `None` and ends the monitor when its client may no longer read a member.
 - pvalink: `PvaLink`'s writes, `PvaLinkRegistry::attach_link` and `detach_link`, and `PvaLink::scan_forward` take the `LinkSerial` of the link that asks, `put_out_*` its `LinkRef`; `ChannelLink` gains `link`, `PvaLinkError` gains `Removed`.
+- pvalink: `LinkForward` has `admission` and `forward` in place of `scan_forward`, and `ForwardSlot::scan_forward` is gone: the database sends a record's forwards and values in one order.
 - pvalink: `PvaLinkResolver::open_link_for_record`, `open_json_link_for_record`, `open_out_link` and `open_json_out_link` take the `LinkRef` of the link they attach.
 - pvalink: PVA links start to receive when the IOC is built.
 - saveData: the texts of `save_data::mda`, and what `ReqFile::read_mac_id` and `read_string` return, are `PvString`. `ReqFile::open`, `mda::file_status` and `task::save_data_init` take `impl AsRef<[u8]>`; no macros are an empty text for `ReqFile::open`.
@@ -342,6 +343,7 @@ Command lines
 - QSRV: `dbLoadGroup` with a relative name finds its file although a `cd` follows before `iocInit`.
 - QSRV: a group file with a character that is not UTF-8 in a comment, such as a Latin-1 `µ`, is loaded; it was skipped. Anywhere else such a character still skips the file, and the message now names the line.
 - pvalink: a put to one field no longer writes its neighbours; a put made before the channel is up, or with `retry` over a disconnect, is sent when it is; a value the server has confirmed is not sent again over a later one; a forward link fires once.
+- pvalink: a forward link (`FLNK` with `{pva:...}`) no longer reaches the server ahead of the value its record has just put to the same target, which was then processed with the value before; on a busy IOC up to 1 pass in 15.
 - pvalink: with `retry`, a value whose answer was lost with the connection is sent again, so its record may process twice.
 - pvalink: a write without `retry` is now taken once the target's server is found; it was refused until the first value had come. The record keeps its LINK alarm until then. A write lost because the connection went away prints `<pv> PVA link put ERROR: channel disconnected`.
 - pvalink: an array written right after a start or a restart arrives whole, where its first element did, and a long string is no longer lost. The same holds for CA links.
@@ -367,6 +369,7 @@ Command lines
 - Database: a monitor with `{"sync":{"first":"red"}}` opened while the state is set gets its first update, as in C.
 - Database: a put-callback, of a client, a link or a program, is answered behind the I/O Intr passes that its write queued, as in C, so a read after the answer has their values; it could return the ones from before the put. A callback that holds up the queue of `PRIO` Low now holds up these answers, as in C.
 - CA and PVA servers: the answers to one client's put-callbacks to records leave in the order the puts ended; a later one could pass an earlier one.
+- PVA server: the answers of one connection to gets, puts, readbacks and RPCs leave in the order they were ready, also when the client does not read for a while; with the send queue full, or in a burst of requests to a source that waits for a lock, a later answer could pass an earlier one.
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.

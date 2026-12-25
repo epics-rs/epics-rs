@@ -26,8 +26,8 @@ use std::sync::Arc;
 use crate::pvdata::{PvField, ScalarValue, TypedScalarArray};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
-    LinkForward, LinkForwardRefused, LinkHolder, LinkOpen, LinkPutDone, LinkPutOp, LinkRead,
-    LinkRef, LinkSet, LinkWant, PutAdmission, PutForms, PvDatabase,
+    LinkForward, LinkHolder, LinkOpen, LinkPutDone, LinkPutOp, LinkRead, LinkRef, LinkSet,
+    LinkWant, PutAdmission, PutForms, PvDatabase,
 };
 use epics_base_rs::server::record::{
     JlinkValue, PVAJSON_IDENTITY_SEP, pvajson_identity_key, pvajson_identity_parts,
@@ -773,9 +773,9 @@ impl PvaLinkResolver {
         }
     }
 
-    /// What [`LinkSet::forward_handle`]'s handle shares with its worker, on
-    /// the channel `link` attached to; `None` when it attached to none.
-    fn forward_shared(&self, link: LinkRef<'_>) -> Option<Arc<ForwardShared>> {
+    /// The forward of `link` on the channel it attached to; `None` when it
+    /// attached to none.
+    fn forward_of(&self, link: LinkRef<'_>) -> Option<PvaForward> {
         let Some(full) = link_text(link.name) else {
             epics_base_rs::runtime::log::errlog_vprintf(format_args!(
                 "pvalink: link name is not UTF-8: {}\n",
@@ -792,15 +792,13 @@ impl PvaLinkResolver {
         let Ok(Some(link)) = self.opener.attached(&cfg) else {
             return None;
         };
-        Some(Arc::new(ForwardShared {
+        Some(PvaForward {
             enabled: self.enabled.clone(),
             retry: cfg.retry,
             latch,
             link,
-            pending: std::sync::atomic::AtomicBool::new(false),
-            wake: tokio::sync::Notify::new(),
-            closed: std::sync::atomic::AtomicBool::new(false),
-        }))
+            reactor: self.reactor.clone(),
+        })
     }
 }
 
@@ -1351,15 +1349,13 @@ impl LinkSet for PvaLinkResolver {
     /// The forward of a link [`LinkSet::open_link`] attached: the config
     /// resolved once and the channel it attached to held, as pvxs
     /// `pvaScanForward` forwards through `self->lchan`
-    /// (`pvxs/ioc/pvalink_lset.cpp:683`), so a `PvaForward` dispatch only
-    /// gates and signals and its worker opens nothing. A link attached to
-    /// no channel forwards nothing.
+    /// (`pvxs/ioc/pvalink_lset.cpp:683`), so a forward opens nothing. A link
+    /// attached to no channel forwards nothing.
     fn forward_handle(&self, link: LinkRef<'_>) -> Box<dyn LinkForward> {
-        let Some(shared) = self.forward_shared(link) else {
-            return Box::new(RefusedForward);
-        };
-        self.reactor.spawn(run_forward(shared.clone()));
-        Box::new(PvaForward(shared))
+        match self.forward_of(link) {
+            Some(forward) => Box::new(forward),
+            None => Box::new(RefusedForward),
+        }
     }
 
     fn alarm_message(&self, link: LinkRef<'_>) -> Option<Arc<str>> {
@@ -1546,30 +1542,14 @@ impl LinkSet for PvaLinkResolver {
 
 /// A `pva` forward link, opened by [`PvaLinkResolver::forward_handle`].
 ///
-/// C `dbCa.c:614-619` `scanForward`: the FWD link is a
-/// `dbCaPutLink(plink, DBR_SHORT, &fwdLinkValue, 1)`, i.e. it stages a
-/// `CA_WRITE_NATIVE` action and **returns** — the upstream round trip is the
-/// `dbCaTask`'s work, never the record thread's. Here the staged action is
-/// `pending`, and the link's own worker ([`run_forward`]) is the `dbCaTask`.
-/// Forwards staged before the worker runs coalesce into one put, as pvxs's
-/// `put(true)` cancels a put still in progress
-/// (`pvxs/ioc/pvalink_channel.cpp:220-280`).
-///
-/// The gate before staging is C's
-/// `if (!pca->isConnected || !pca->hasWriteAccess) return -1`
-/// (`dbCa.c:529-532`), which pvxs surfaces as `pvaScanForward`'s
-/// `if(!self->retry && !self->valid())` (`pvxs/ioc/pvalink_lset.cpp:677`);
-/// a link not yet open is refused too, as a cache miss on the value-read path
-/// is. A refusal is LINK/INVALID on the source record — pvxs's
-/// `recGblSetSevrMsg(..., "Disconn")` at `:678` — and so is a forward taken
-/// from a channel still opening ([`PutAdmission::Opening`]), which ours keeps
-/// where pvxs drops it. A failure of the put itself
-/// stays a console diagnostic and raises no alarm, because pvxs's is one
-/// too: `linkPutDone` reports it with `errlogPrintf` and carries an explicit
-/// `// TODO: signal INVALID_ALARM ?` (`pvxs/ioc/pvalink_channel.cpp:192-195`).
-struct PvaForward(Arc<ForwardShared>);
-
-struct ForwardShared {
+/// Its gate is pvxs's `if(!self->retry && !self->valid())`
+/// (`pvxs/ioc/pvalink_lset.cpp:677`). A forward taken from a channel still
+/// opening ([`PutAdmission::Opening`]) is kept where pvxs drops it. A failure
+/// of the put itself stays a console diagnostic and raises no alarm, because
+/// pvxs's is one too: `linkPutDone` reports it with `errlogPrintf` and carries
+/// an explicit `// TODO: signal INVALID_ALARM ?`
+/// (`pvxs/ioc/pvalink_channel.cpp:192-195`).
+struct PvaForward {
     enabled: Arc<std::sync::atomic::AtomicBool>,
     /// This link's own, pvxs `self->retry`: the channel is shared by every
     /// link to the PV, so its config holds whichever opened it first.
@@ -1578,37 +1558,23 @@ struct ForwardShared {
     /// database removed writes nothing, whichever clone of its parse forwards.
     latch: epics_base_rs::server::record::OpenLatch,
     link: Arc<PvaLink>,
-    pending: std::sync::atomic::AtomicBool,
-    wake: tokio::sync::Notify,
-    /// The handle dropped: the worker exits.
-    closed: std::sync::atomic::AtomicBool,
+    reactor: task::Reactor,
 }
 
 impl LinkForward for PvaForward {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
-        use std::sync::atomic::Ordering;
-        let shared = &*self.0;
-        if !shared.enabled.load(Ordering::Relaxed) {
-            return Err(LinkForwardRefused);
-        }
-        let admission = shared.link.admission(shared.retry);
-        // A forward already pending has its wake on the way.
-        if admission != PutAdmission::Refused && !shared.pending.swap(true, Ordering::AcqRel) {
-            shared.wake.notify_one();
-        }
-        match admission {
-            PutAdmission::Connected => Ok(()),
-            PutAdmission::Opening | PutAdmission::Refused => Err(LinkForwardRefused),
+    fn admission(&self) -> PutAdmission {
+        if self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            self.link.admission(self.retry)
+        } else {
+            PutAdmission::Refused
         }
     }
-}
 
-impl Drop for PvaForward {
-    fn drop(&mut self) {
-        self.0
-            .closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.0.wake.notify_one();
+    fn forward(&self) {
+        // A failed put is printed by the channel's put, as pvxs
+        // `linkPutDone` prints it; a link that went down prints nothing.
+        let link = Writer::Link(LinkRef::new(b"", &self.latch));
+        let _ = self.link.forward(link, self.retry, &self.reactor);
     }
 }
 
@@ -1616,26 +1582,11 @@ impl Drop for PvaForward {
 struct RefusedForward;
 
 impl LinkForward for RefusedForward {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
-        Err(LinkForwardRefused)
+    fn admission(&self) -> PutAdmission {
+        PutAdmission::Refused
     }
-}
 
-/// [`PvaForward`]'s worker: puts once per wake that found a forward staged.
-async fn run_forward(shared: Arc<ForwardShared>) {
-    use std::sync::atomic::Ordering;
-    loop {
-        if shared.closed.load(Ordering::Acquire) {
-            return;
-        }
-        while shared.pending.swap(false, Ordering::AcqRel) {
-            // A failed put is printed by the channel's put, as pvxs
-            // `linkPutDone` prints it; a link that went down prints nothing.
-            let link = Writer::Link(LinkRef::new(b"", &shared.latch));
-            let _ = shared.link.forward(link, shared.retry).await;
-        }
-        shared.wake.notified().await;
-    }
+    fn forward(&self) {}
 }
 
 /// The link name as text: PVA names are text until the PVA name layer.
@@ -2035,7 +1986,7 @@ mod tests {
             LinkOpen::Lset
         );
         let forward = resolver.forward_handle(lref(forwarding));
-        assert!(forward.scan_forward().is_err(), "no server yet");
+        assert_eq!(forward.admission(), PutAdmission::Refused, "no server yet");
         LinkSet::ioc_built(&resolver);
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while LinkSet::put_admission(&resolver, lref(name)) == PutAdmission::Refused {
@@ -2047,7 +1998,7 @@ mod tests {
             PutAdmission::Opening,
             "the target is not open"
         );
-        assert!(forward.scan_forward().is_err());
+        assert_eq!(forward.admission(), PutAdmission::Opening);
         LinkSet::put_value(
             &resolver,
             lref(name),
@@ -2065,7 +2016,7 @@ mod tests {
             LinkSet::put_admission(&resolver, lref(name)),
             PutAdmission::Connected
         );
-        assert!(forward.scan_forward().is_ok());
+        assert_eq!(forward.admission(), PutAdmission::Connected);
     }
 
     #[cfg(tokio_backend)]
@@ -2149,6 +2100,200 @@ record(ao, "OA:FLNK") { field(DOL, "4") field(FLNK, {pva:{pv:"RT:OPENING"}}) }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         }
+    }
+
+    #[cfg(tokio_backend)]
+    /// A target its record's forward processes has the value the record put
+    /// before it, however late that put's task runs: pvxs does both under the
+    /// channel's lock as the record processes
+    /// (`pvxs/ioc/pvalink_lset.cpp:661,691`). The target is the IOC's own.
+    #[test]
+    fn a_forward_processes_the_value_put_before_it() {
+        use crate::server::PvDatabaseSource;
+        use crate::server_native::PvaServer;
+        const DB: &str = r#"
+record(ao, "T") { field(FLNK, "T:SAW") }
+record(calc, "T:SAW") { field(INPA, "T") field(CALC, "A") field(FLNK, "T:N") }
+record(calc, "T:N") { field(CALC, "VAL+1") }
+record(ao, "NPP") { field(OUT, {pva:{pv:"T", proc:"NPP"}}) field(FLNK, {pva:"T"}) }
+record(ao, "PP") { field(OUT, {pva:{pv:"T", proc:"PP"}}) field(FLNK, {pva:"T"}) }
+record(ao, "RETRY") { field(OUT, {pva:{pv:"T", proc:"NPP", retry:true}})
+                      field(FLNK, {pva:{pv:"T", retry:true}}) }
+record(ao, "TWO") { field(OUT, {pva:{pv:"T", proc:"NPP"}}) field(FLNK, "TWO:F") }
+record(ao, "TWO:F") { field(FLNK, {pva:"T"}) }
+record(ao, "ASYNC") { field(DTYP, "Async Soft Channel")
+                      field(OUT, {pva:{pv:"T", proc:"NPP"}}) field(FLNK, {pva:"T"}) }
+"#;
+        let threads = |n| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(n)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        // The puts' tasks run on `ioc`'s one thread, which the test holds.
+        let (wire, ioc) = (threads(4), threads(1));
+        let on_wire = wire.handle().clone();
+        let (kept, keep) = std::sync::mpsc::channel();
+        let build = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| {
+                let kept = kept.clone();
+                let installed = on_wire.spawn(async move {
+                    let source = Arc::new(PvDatabaseSource::new(db.clone()));
+                    let server = PvaServer::isolated(source).expect("test PVA server must start");
+                    let client = crate::client_native::context::PvaClient::builder()
+                        .server_addr(server.tcp_addr())
+                        .timeout(fact_budget::FACT_BUDGET)
+                        .build();
+                    let cfg = PvaLinkConfig::defaults_for("T", LinkDirection::Out);
+                    let link = Arc::new(PvaLink::held(cfg.clone(), client));
+                    let resolver = install_pvalink_resolver(&db).await;
+                    resolver.registry.insert_for_test(&cfg, link.clone());
+                    kept.send((server, link)).unwrap();
+                });
+                async move {
+                    installed.await.unwrap();
+                    Vec::new()
+                }
+            })
+            .db_string(DB, &std::collections::HashMap::new())
+            .unwrap()
+            .build();
+        let (db, _) = ioc.block_on(build).unwrap();
+        let (_server, link) = keep.recv().unwrap();
+        wire.block_on(async {
+            db.ioc_init().await;
+            until_connected(&link).await;
+            let number = |pv: &str| match db.get_pv(pv).unwrap() {
+                EpicsValue::Double(v) => v,
+                other => panic!("{pv}: {other:?}"),
+            };
+            for (n, rec) in ["NPP", "PP", "RETRY", "TWO", "ASYNC"].iter().enumerate() {
+                let processed = number("T:N");
+                let (go, held) = std::sync::mpsc::channel::<()>();
+                let (holds, holding) = tokio::sync::oneshot::channel();
+                ioc.spawn(async move {
+                    holds.send(()).unwrap();
+                    let _ = held.recv();
+                });
+                holding.await.unwrap();
+                let first = 10.0 * (n + 1) as f64;
+                // An ASYNC pass is not over before its put is answered.
+                let passes = if *rec == "ASYNC" { 1 } else { 2 };
+                for pass in 0..passes {
+                    let v = EpicsValue::Double(first + f64::from(pass));
+                    db.put_pv_no_process(&format!("{rec}.VAL"), v)
+                        .await
+                        .unwrap();
+                    db.process_record(rec).await.unwrap();
+                }
+                // absence-window: a forward sent ahead of the values held
+                // would process the target in it.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert_eq!(number("T:N"), processed, "{rec}");
+                drop(go);
+                let deadline =
+                    epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while number("T:SAW") != first + f64::from(passes - 1) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{rec}: never processed"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                db.sync_external_link_puts().await;
+                link.put_landed().await;
+            }
+        });
+    }
+
+    #[cfg(tokio_backend)]
+    /// A `retry` value and forward for a target no server has yet hold no
+    /// other link's put back, and go in their order once one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_value_and_forward_kept_for_their_target_hold_nothing_back() {
+        use crate::server::PvDatabaseSource;
+        use crate::server_native::{CompositeSource, PvaServer, SharedPV, SharedSource};
+        use epics_base_rs::server::ioc_builder::IocBuilder;
+        const TARGET: &str = r#"
+record(ao, "T") { field(FLNK, "T:SAW") }
+record(calc, "T:SAW") { field(INPA, "T") field(CALC, "A") }
+"#;
+        const DB: &str = r#"
+record(ao, "RETRY") { field(OUT, {pva:{pv:"T", proc:"NPP", retry:true}})
+                      field(FLNK, {pva:{pv:"T", retry:true}}) }
+record(ao, "OTHER") { field(OUT, {pva:{pv:"U"}}) }
+"#;
+        let no_macros = std::collections::HashMap::new();
+        let target = IocBuilder::new().db_string(TARGET, &no_macros).unwrap();
+        let (target, _) = target.build().await.unwrap();
+        target.ioc_init().await;
+
+        let (served, other) = (CompositeSource::new(), Arc::new(SharedSource::new()));
+        let u = SharedPV::build_mailbox();
+        open_double(&u);
+        other.add("U", u.clone());
+        served.add_source("other", other, 0).unwrap();
+        let server = PvaServer::isolated(served.clone()).expect("test PVA server must start");
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let link = |pv: &str, retry| {
+            let cfg = PvaLinkConfig {
+                retry,
+                ..PvaLinkConfig::defaults_for(pv, LinkDirection::Out)
+            };
+            (cfg.clone(), Arc::new(PvaLink::held(cfg, client.clone())))
+        };
+        let links = [link("T", true), link("U", false)];
+        let (to_t, to_u) = (links[0].1.clone(), links[1].1.clone());
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                let resolver = install_pvalink_resolver(&db).await;
+                for (cfg, link) in links {
+                    resolver.registry.insert_for_test(&cfg, link);
+                }
+                Vec::new()
+            })
+            .db_string(DB, &no_macros)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        until_connected(&to_u).await;
+
+        let put = async |rec: &str, v: f64| {
+            let v = EpicsValue::Double(v);
+            db.put_pv_no_process(&format!("{rec}.VAL"), v)
+                .await
+                .unwrap();
+            db.process_record(rec).await.unwrap();
+        };
+        let until = async |what: &str, there: &dyn Fn() -> bool| {
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !there() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        put("RETRY", 1.0).await;
+        put("RETRY", 2.0).await;
+        put("OTHER", 5.0).await;
+        until("the other link's put is held back", &|| {
+            u.current() == Some(PvField::Scalar(ScalarValue::Double(5.0)))
+        })
+        .await;
+        assert!(!to_t.is_connected() && to_t.put_in_flight());
+
+        let source = Arc::new(PvDatabaseSource::new(target.clone()));
+        served.add_source("target", source, 0).unwrap();
+        until("the target never processed with the last value", &|| {
+            target.get_pv("T:SAW").unwrap() == EpicsValue::Double(2.0)
+        })
+        .await;
     }
 
     #[cfg(tokio_backend)]
@@ -3437,11 +3582,6 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
     /// removed forwards nothing ([`a_forward_of_a_removed_link_sends_nothing`]).
     #[epics_base_rs::epics_test]
     async fn a_forward_after_the_last_link_left_opens_no_channel() {
-        #[derive(Debug)]
-        struct Seen {
-            links: usize,
-            staged: bool,
-        }
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let holder = LinkHolder::new("ao", b"O", "FLNK");
         let name = b"GONE:FWD?retry=true";
@@ -3454,29 +3594,10 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
         let forward = resolver.forward_handle(lref(name));
         LinkSet::remove_link(&resolver, holder, lref(name));
         assert_eq!(resolver.link_count(), 0);
-        assert!(forward.scan_forward().is_ok());
-        fact_budget::barrier::until_async(
-            "a forward after its link left",
-            |seen: &Seen| seen.links > 0,
-            |seen: &Seen| seen.staged,
-            async |within| {
-                let deadline = task::deadline_from_now(within);
-                loop {
-                    let seen = Seen {
-                        links: resolver.link_count(),
-                        staged: held.put_in_flight(),
-                    };
-                    if seen.links > 0 || seen.staged {
-                        return Some(seen);
-                    }
-                    if task::Instant::now() >= deadline {
-                        return None;
-                    }
-                    task::sleep(std::time::Duration::from_millis(1)).await;
-                }
-            },
-        )
-        .await;
+        assert_eq!(forward.admission(), PutAdmission::Connected);
+        forward.forward();
+        assert!(held.put_in_flight());
+        assert_eq!(resolver.link_count(), 0);
     }
 
     /// A forward link leaving its channel takes its forward along: a retry
@@ -3493,12 +3614,8 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
         let cfg = resolver.inp_cfg_for("LEFT:FWD?retry=true");
         let held = resolver.opener.attached(&cfg).unwrap().unwrap();
         let forward = resolver.forward_handle(lref(name));
-        assert!(forward.scan_forward().is_ok());
-        let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !held.put_in_flight() {
-            assert!(task::Instant::now() < deadline, "the forward never started");
-            task::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        forward.forward();
+        assert!(held.put_in_flight(), "the forward never started");
         LinkSet::remove_link(&resolver, holder, lref(name));
         assert!(!held.put_in_flight(), "kept for nothing");
     }
@@ -3527,20 +3644,14 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
         assert_eq!(LinkSet::open_link(&resolver, holder, link), LinkOpen::Lset);
         let cfg = resolver.inp_cfg_for("GONE:FWD?retry=true");
         let held = resolver.opener.attached(&cfg).unwrap().unwrap();
-        let shared = resolver.forward_shared(link).expect("attached");
+        let forward = resolver.forward_of(link).expect("attached");
         db.put_pv_no_process("R.OUT", EpicsValue::String("".into()))
             .await
             .unwrap();
         assert!(link.is_removed());
         LinkSet::remove_link(&resolver, holder, link);
-        let forward = PvaForward(shared.clone());
-        assert!(forward.scan_forward().is_ok());
-        let worker = futures_util::FutureExt::now_or_never(run_forward(shared.clone()));
-        assert!(worker.is_none(), "the worker waits for the next forward");
-        assert!(
-            !shared.pending.load(std::sync::atomic::Ordering::Acquire),
-            "never forwarded"
-        );
+        assert_eq!(forward.admission(), PutAdmission::Connected);
+        forward.forward();
         assert!(!held.put_in_flight());
         assert_eq!(resolver.link_count(), 0);
     }

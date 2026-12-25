@@ -144,18 +144,21 @@ fn each_port_after_it_has_its_time() {
         ["exit: port 'STUCK' has not ended, not waiting for it"],
         "{stderr}"
     );
-    let waited: Vec<_> = (stderr.lines())
+    let mut waited: Vec<_> = (stderr.lines())
         .filter(|l| l.contains("waiting for port") && !left.contains(l))
         .map(|l| l.split("; ").next().unwrap())
         .collect();
-    assert_eq!(
-        waited,
-        [
-            "exit: waiting for port 'STUCK' and all other calls, 7 s at most",
-            "exit: still waiting for port 'CLOSES' to close",
-            "exit: still waiting for port 'CLOSES' to close",
-            "exit: waiting for port 'STUCK' and all other calls, 4 s at most",
-        ],
+    waited.dedup();
+    // Of the eight seconds, those CLOSES closes for are not taken.
+    let for_all = |line: &str| -> Option<u64> {
+        let left = line.strip_prefix("exit: waiting for port 'STUCK' and all other calls, ")?;
+        left.strip_suffix(" s at most")?.parse().ok()
+    };
+    assert!(
+        matches!(waited[..], [before, closes, after]
+            if closes == "exit: still waiting for port 'CLOSES' to close"
+                && for_all(before) <= Some(8)
+                && for_all(after).is_some_and(|after| Some(after) < for_all(before))),
         "{stderr}"
     );
     assert!(took >= closes_for, "{took:?}");

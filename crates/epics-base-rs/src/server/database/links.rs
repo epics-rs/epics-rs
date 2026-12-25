@@ -5101,13 +5101,15 @@ impl PvDatabase {
     ///
     /// A CA link is dbCa's `scanForward` (`dbCa.c:614-619`): a plain
     /// `dbCaPutLink` of 1 when `pvlOptFWD` is set, nothing otherwise, and its
-    /// status is dropped, so it never alarms. A `pva` link runs the handle
-    /// its lset opened it with ([`Self::bind_external_forward`]).
+    /// status is dropped, so it never alarms. A `pva` link's is staged for
+    /// the handle its lset opened it with ([`Self::bind_external_forward`]),
+    /// behind the values staged before it.
     pub(crate) fn scan_forward_external_pv(
         &self,
         link: super::LinkId,
         target: crate::server::record::ExternalForward<'_>,
     ) -> Result<(), super::LinkForwardRefused> {
+        use super::link_set::PutAdmission;
         use crate::server::record::ExternalForward;
         match target {
             ExternalForward::Ca {
@@ -5124,7 +5126,20 @@ impl PvDatabase {
                 }
                 Ok(())
             }
-            ExternalForward::Pva(slot) => slot.scan_forward(),
+            ExternalForward::Pva(slot) => {
+                let Some(admission) = slot.admission() else {
+                    return Ok(());
+                };
+                let queue = &self.inner.link_puts;
+                if admission == PutAdmission::Refused || queue.network().is_none() {
+                    return Err(super::LinkForwardRefused);
+                }
+                queue.stage_forward(slot);
+                match admission {
+                    PutAdmission::Connected => Ok(()),
+                    _ => Err(super::LinkForwardRefused),
+                }
+            }
         }
     }
 
@@ -7420,13 +7435,16 @@ mod nonlocal_db_link_write_tests {
     }
 
     impl crate::server::database::LinkForward for RecordedForward {
-        fn scan_forward(&self) -> Result<(), crate::server::database::LinkForwardRefused> {
-            self.forwards.lock().unwrap().push(self.name.clone());
+        fn admission(&self) -> crate::server::database::PutAdmission {
             if self.connected {
-                Ok(())
+                crate::server::database::PutAdmission::Connected
             } else {
-                Err(crate::server::database::LinkForwardRefused)
+                crate::server::database::PutAdmission::Refused
             }
+        }
+
+        fn forward(&self) {
+            self.forwards.lock().unwrap().push(self.name.clone());
         }
     }
 
@@ -7437,6 +7455,7 @@ mod nonlocal_db_link_write_tests {
     #[epics_macros_rs::epics_test]
     async fn external_forward_link_dispatches_through_scan_forward() {
         let db = PvDatabase::new();
+        db.ca_link_init();
         let forwards = Arc::new(Mutex::new(Vec::new()));
         db.register_link_set(
             "pva",
@@ -7455,6 +7474,7 @@ mod nonlocal_db_link_write_tests {
         };
         db.scan_forward_external_pv(flnk, link.external_forward().unwrap())
             .expect("a connected forward must succeed");
+        db.sync_external_link_puts().await;
 
         let captured = forwards.lock().unwrap();
         assert_eq!(captured.len(), 1);
@@ -7494,11 +7514,12 @@ mod nonlocal_db_link_write_tests {
             .await
             .unwrap();
 
+        db.sync_external_link_puts().await;
         let captured = forwards.lock().unwrap();
         assert_eq!(
             captured.len(),
             1,
-            "an external pva FLNK must fire scan_forward exactly once"
+            "an external pva FLNK must forward exactly once"
         );
         assert_eq!(captured[0], "TARGET");
     }
@@ -7537,11 +7558,8 @@ mod nonlocal_db_link_write_tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            forwards.lock().unwrap().len(),
-            1,
-            "scan_forward is still attempted on a disconnected link"
-        );
+        db.sync_external_link_puts().await;
+        assert!(forwards.lock().unwrap().is_empty(), "nothing is forwarded");
         let rec = db.get_record("SRC").unwrap();
         let inst = rec.read();
         assert_eq!(inst.common.nsev, AlarmSeverity::Invalid);
@@ -7585,6 +7603,7 @@ mod nonlocal_db_link_write_tests {
             .await
             .unwrap();
 
+        db.sync_external_link_puts().await;
         assert_eq!(*forwards.lock().unwrap(), ["TARGET"]);
         assert_eq!(
             db.get_record("SRC").unwrap().read().common.nsev,
@@ -9095,8 +9114,8 @@ mod external_forward_borrow_tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    /// A `pva` lset whose forward handle reads the count of `watched` as it
-    /// forwards.
+    /// A `pva` lset whose forward handle reads the count of `watched` as a
+    /// record asks to forward.
     #[derive(Default)]
     struct CountAtForward(Arc<Counts>);
 
@@ -9122,12 +9141,14 @@ mod external_forward_borrow_tests {
     struct CountingForward(Arc<Counts>);
 
     impl crate::server::database::LinkForward for CountingForward {
-        fn scan_forward(&self) -> Result<(), crate::server::database::LinkForwardRefused> {
+        fn admission(&self) -> crate::server::database::PutAdmission {
             if let Some(link) = &*self.0.watched.lock().unwrap() {
                 self.0.seen.lock().unwrap().push(Arc::strong_count(link));
             }
-            Ok(())
+            crate::server::database::PutAdmission::Connected
         }
+
+        fn forward(&self) {}
     }
 
     async fn counts_at_forward(db: &PvDatabase, lset: &CountAtForward, rec: &str, field: &str) {

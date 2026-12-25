@@ -26,17 +26,11 @@ impl MotorRecord {
     /// with `needUpdate`, the settle delay's expiry, a model-1 driver's
     /// `mr->cdir` — so the callback's own later pass reads nothing new.
     pub(crate) fn determine_event(&mut self) -> Option<MotorEvent> {
-        let (cdir, delay_id, update, refused) = self.device_state.as_ref().and_then(|state| {
-            let mut ds = state.lock().ok()?;
-            let update = ds.update_values();
-            let refused = update.as_ref().and_then(|_| ds.take_refused());
-            Some((
-                ds.driver_cdir.take(),
-                ds.expired_delay_id.take(),
-                update,
-                refused,
-            ))
-        })?;
+        let mut ds = self.device_state.as_ref()?.lock().ok()?;
+        let update = ds.update_values();
+        let refused = update.as_ref().and_then(|_| ds.take_refused());
+        let (cdir, delay_id) = (ds.driver_cdir.take(), ds.expired_delay_id.take());
+        drop(ds);
         if refused.as_ref().is_some_and(Vec::is_empty) {
             self.internal.loads.clear();
         }
@@ -67,45 +61,74 @@ impl MotorRecord {
 
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.
     pub(crate) fn effects_to_actions(&mut self, effects: &mut ProcessEffects) -> DeviceActions {
-        let commands = self.transaction(effects.commands.clone(), true);
-        let load = effects.commands.iter().any(is_load);
-        if commands == Err(BuildError::Queue) || load && commands == Err(BuildError::CommAlarm) {
-            self.internal.refused.extend_from_slice(&effects.commands);
-            self.unload_refused();
-            if self.end_refused(&effects.commands) {
-                if self.give_up_waiting_target() {
-                    self.mark_missed_target();
-                }
-            } else if self.at_rest() && load {
-                // Of the place: what waited for its answer goes on.
-                let rest = self.check_completion();
-                effects.commands = rest.commands;
-                effects.request_poll |= rest.request_poll;
-                effects.schedule_delay = rest.schedule_delay.or(effects.schedule_delay);
-                effects.process_exit = rest.process_exit;
-                return self.effects_to_actions(effects);
-            }
-        } else if commands.is_ok() {
-            let sent = |test: fn(&MotorCommand) -> bool| effects.commands.iter().any(test);
-            let new = effects.commands.iter().map(MotorCommand::in_flight).max();
-            self.internal.in_flight = self.internal.in_flight.max(new.unwrap_or_default());
-            if new == Some(InFlight::Motion) {
-                self.internal.asked.motion_sent();
-            }
-            if sent(MotorCommand::acts_on_axis) {
-                self.internal.refusal_stands = false;
-            }
-        }
+        let commands = std::mem::take(&mut effects.commands);
+        let commands = if commands.is_empty() {
+            commands
+        } else {
+            self.send(commands, effects)
+        };
         let schedule_delay = effects.schedule_delay.map(|dur| {
             let id = self.next_delay_id;
             self.next_delay_id += 1;
             DelayRequest { id, duration: dur }
         });
         DeviceActions {
-            commands: commands.unwrap_or_default(),
+            commands,
             force_poll: effects.request_poll,
             schedule_delay,
         }
+    }
+
+    /// What the port takes of a pass's `commands`.
+    fn send(
+        &mut self,
+        commands: Vec<MotorCommand>,
+        effects: &mut ProcessEffects,
+    ) -> Vec<MotorCommand> {
+        let load = commands.iter().any(is_load);
+        let acts = commands.iter().any(MotorCommand::acts_on_axis);
+        let new = commands.iter().map(MotorCommand::in_flight).max();
+        let refused = match self.transaction(commands, true) {
+            Ok(built) => {
+                self.internal.in_flight = self.internal.in_flight.max(new.unwrap_or_default());
+                if new == Some(InFlight::Motion) {
+                    self.internal.asked.motion_sent();
+                }
+                if acts {
+                    self.internal.refusal_stands = false;
+                }
+                return built;
+            }
+            Err((BuildError::Queue, refused)) => refused,
+            Err((BuildError::CommAlarm, refused)) if load => refused,
+            Err(_) => return Vec::new(),
+        };
+        self.internal.refused.extend_from_slice(&refused);
+        self.unload_refused();
+        if self.end_refused(&refused) {
+            if self.give_up_waiting_target() {
+                self.mark_missed_target();
+            }
+        } else if self.at_rest() && load {
+            // Of the place: what waited for its answer goes on.
+            let rest = self.check_completion();
+            effects.request_poll |= rest.request_poll;
+            effects.schedule_delay = rest.schedule_delay.or(effects.schedule_delay);
+            effects.process_exit = rest.process_exit;
+            if !rest.commands.is_empty() {
+                return self.send(rest.commands, effects);
+            }
+        }
+        Vec::new()
+    }
+
+    /// `end_refused` for what the port refused since the last pass.
+    pub(super) fn end_answered(&mut self) -> bool {
+        if self.internal.refused.is_empty() {
+            return false;
+        }
+        let refused = self.internal.refused.clone();
+        self.end_refused(&refused)
     }
 
     /// The port's queue refused `commands`, so no callback of theirs will end
@@ -485,7 +508,7 @@ impl MotorRecord {
 
     /// The resolution of RMP and REP.
     pub(super) fn counted_in(&self) -> Resolution {
-        let other = self.internal.other_counts;
+        let other = self.internal.other_counts.as_ref();
         other.map_or_else(|| self.resolution(), |c| c.now)
     }
 
@@ -507,7 +530,7 @@ impl MotorRecord {
 
     /// The resolution the controller counts in when a command gets to it.
     pub(super) fn sent_in(&self) -> Resolution {
-        let other = self.internal.other_counts;
+        let other = self.internal.other_counts.as_ref();
         other.map_or_else(
             || self.resolution(),
             |c| c.loading.map_or(c.now, |loading| loading.taken),

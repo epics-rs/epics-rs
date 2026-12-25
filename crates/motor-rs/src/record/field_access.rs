@@ -1604,6 +1604,9 @@ fn no_setting(name: &str, value: &EpicsValue) -> Option<&'static str> {
         EpicsValue::Float(v) => v.into(),
         _ => return None,
     };
+    if v.is_finite() {
+        return None;
+    }
     match name {
         "HLM" | "LLM" | "DHLM" | "DLLM" | "RHLM" | "RLLM" | "RDBD" | "SPDB" | "FRAC" | "PCOF"
         | "ICOF" | "DCOF"
@@ -1611,7 +1614,7 @@ fn no_setting(name: &str, value: &EpicsValue) -> Option<&'static str> {
         {
             Some("not a number")
         }
-        "BDST" | "DLY" if !v.is_finite() => Some("not finite"),
+        "BDST" | "DLY" => Some("not finite"),
         _ => None,
     }
 }

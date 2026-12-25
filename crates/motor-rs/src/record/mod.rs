@@ -76,6 +76,8 @@ pub struct MotorRecord {
     initialized: bool,
     /// Monotonic counter for delay request IDs
     next_delay_id: u64,
+    /// The settle delay the mailbox was told of last.
+    settling_told: Option<u64>,
     /// C `pmr->dol.type`, the framework's ([`Record::set_link_type`]): only
     /// the DOL as `iocInit` resolved it tells a local name from a CA one.
     dol_type: LinkType,
@@ -268,6 +270,7 @@ impl Default for MotorRecord {
             device_state: None,
             initialized: false,
             next_delay_id: 0,
+            settling_told: None,
             dol_type: LinkType::Constant,
         }
     }
@@ -359,6 +362,7 @@ impl MotorRecord {
     /// Set the shared device state (for late injection by device support init).
     pub fn set_device_state(&mut self, state: SharedDeviceState) {
         self.device_state = Some(state);
+        self.settling_told = None;
     }
 
     /// Bind the axis's asyn user; its record name is the one console lines
@@ -510,19 +514,22 @@ impl MotorRecord {
         &mut self,
         commands: Vec<MotorCommand>,
         pact: bool,
-    ) -> Result<Vec<MotorCommand>, BuildError> {
+    ) -> Result<Vec<MotorCommand>, (BuildError, Vec<MotorCommand>)> {
+        let mres = self.sent_in().mres;
         let Some(port) = self.port.as_ref().filter(|_| !commands.is_empty()) else {
             return Ok(commands);
         };
-        let mut built = Vec::with_capacity(commands.len());
         let mut last_deferred = false;
-        for command in commands {
-            last_deferred = port.defers(&command);
+        // What the device builds of `commands`, once that is not all of them.
+        let mut built: Option<Vec<MotorCommand>> = None;
+        for (at, command) in commands.iter().enumerate() {
+            last_deferred = port.defers(command);
             if last_deferred {
                 self.retry.rcnt = (self.retry.rcnt - 1).max(0);
+                built.get_or_insert_with(|| commands[..at].to_vec());
                 continue;
             }
-            if let LimitBuild::Refused(reset) = port.build_limit(&command, self.sent_in().mres) {
+            if let LimitBuild::Refused(reset) = port.build_limit(command, mres) {
                 match reset {
                     Some(DialLimitReset::Dhlm(dial)) => {
                         self.limits.dhlm = dial;
@@ -534,15 +541,20 @@ impl MotorRecord {
                     }
                     None => {}
                 }
-                return Err(BuildError::Limit);
+                return Err((BuildError::Limit, commands));
             }
-            built.push(command);
+            if let Some(built) = &mut built {
+                built.push(command.clone());
+            }
         }
-        if last_deferred {
+        if let Some(built) = built.as_mut().filter(|_| last_deferred) {
             built.push(MotorCommand::Poll);
         }
-        port.build_trans(&built, pact, self.internal.comm_alarm)?;
-        Ok(built)
+        let sent = built.as_ref().unwrap_or(&commands);
+        match port.build_trans(sent, pact, self.internal.comm_alarm) {
+            Ok(()) => Ok(built.unwrap_or(commands)),
+            Err(error) => Err((error, commands)),
+        }
     }
 
     /// `commands` as C `build_trans` builds them from the record: led by
@@ -555,7 +567,7 @@ impl MotorRecord {
         &mut self,
         commands: Vec<MotorCommand>,
         pact: bool,
-    ) -> Result<Vec<MotorCommand>, BuildError> {
+    ) -> Result<Vec<MotorCommand>, (BuildError, Vec<MotorCommand>)> {
         let commands = self.build(commands, pact)?;
         let prem = &self.links.prem;
         // C `if (strlen(mr->post) != 0) postmsgptr = &mr->post`: the field,
@@ -953,11 +965,15 @@ impl Record for MotorRecord {
         };
 
         // Write effects to shared mailbox for DeviceSupport.write() to consume.
-        if let Some(state) = self.device_state.clone() {
+        if self.device_state.is_some() {
             let actions = self.effects_to_actions(&mut effects);
             let settling = self.settling();
-            if let Ok(mut ds) = state.lock() {
+            if (!actions.is_empty() || settling != self.settling_told)
+                && let Some(state) = &self.device_state
+                && let Ok(mut ds) = state.lock()
+            {
                 ds.hand_over(actions, settling);
+                self.settling_told = settling;
             }
         }
 

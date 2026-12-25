@@ -1066,23 +1066,31 @@ impl MotorRecord {
         velocity: f64,
         acceleration: f64,
     ) {
-        let min_velocity = self.effective_vbas();
+        let mres = self.sent_in().mres;
+        let min_velocity = self.effective_vbas() / mres.abs();
+        let velocity = velocity / mres.abs();
+        let acceleration = acceleration / mres.abs();
         let leg = if use_rel {
             MotorCommand::MoveRelative {
-                distance: self.raw_position(rel_distance),
-                min_velocity: self.raw_rate(min_velocity),
-                velocity: self.raw_rate(velocity),
-                acceleration: self.raw_rate(acceleration),
+                distance: rel_distance / mres,
+                min_velocity,
+                velocity,
+                acceleration,
             }
         } else {
             MotorCommand::MoveAbsolute {
-                position: self.raw_position(abs_position),
-                min_velocity: self.raw_rate(min_velocity),
-                velocity: self.raw_rate(velocity),
-                acceleration: self.raw_rate(acceleration),
+                position: abs_position / mres,
+                min_velocity,
+                velocity,
+                acceleration,
             }
         };
-        effects.commands.extend(leg.after_speeds(SpeedWrites::MOVE));
+        let commands = leg.after_speeds(SpeedWrites::MOVE);
+        if effects.commands.is_empty() {
+            effects.commands = commands;
+        } else {
+            effects.commands.extend(commands);
+        }
     }
 
     /// The admission every move and position load passes: the move block
@@ -1901,7 +1909,7 @@ impl MotorRecord {
     /// not reached. Whether the pass is to wait: DMOV is 0 until the load, this
     /// one or one on its way, is answered.
     pub(super) fn load_place(&mut self, effects: &mut ProcessEffects) -> bool {
-        let Some(counts) = self.internal.other_counts else {
+        let Some(counts) = &self.internal.other_counts else {
             return false;
         };
         let unread = self.use_relative_moves() && self.readback_fails();
@@ -2119,10 +2127,13 @@ impl MotorRecord {
     /// C's order: RVAL goes into DVAL, and VAL ahead of both (2196-2204). A
     /// closed loop reads DVAL alone.
     fn choose_restored(&mut self) {
-        let Some(Order::Restored(changed)) = self.internal.asked.get() else {
-            return;
-        };
-        self.internal.asked.end();
+        if let Some(Order::Restored(changed)) = self.internal.asked.get() {
+            self.internal.asked.end();
+            self.choose(changed);
+        }
+    }
+
+    fn choose(&mut self, changed: Restored) {
         let Restored {
             val,
             dval,
@@ -2199,6 +2210,9 @@ impl MotorRecord {
     fn collect(&mut self) -> bool {
         self.fold_relatives();
         self.mark_val_collected();
+        if !self.target_waits() {
+            return false;
+        }
         let named = matches!(self.internal.asked.get(), Some(Order::Name { .. }));
         self.collect_put();
         if !named || self.loads_position() {
@@ -2337,10 +2351,13 @@ impl MotorRecord {
     /// goes to the controller. C takes DVAL for the place, which a target given
     /// up may still stand in.
     fn name_the_place(&mut self) {
-        let Some(Order::Name { val, waits }) = self.internal.asked.get() else {
-            return;
-        };
-        self.internal.asked.end();
+        if let Some(Order::Name { val, waits }) = self.internal.asked.get() {
+            self.internal.asked.end();
+            self.name_place(val, waits);
+        }
+    }
+
+    fn name_place(&mut self, val: f64, waits: Option<Position>) {
         if let Some(position) = waits {
             self.internal.asked.put(Order::Position(position));
         } else {
@@ -2652,8 +2669,6 @@ impl MotorRecord {
     }
 
     fn do_process_inner(&mut self, event: Option<MotorEvent>) -> ProcessEffects {
-        let refused = self.internal.refused.clone();
-
         // C process() 1276-1293: what update_values read, or a settle
         // delay's ACK, makes this a CALLBACK_DATA pass whether or not a
         // put processed the record; a put that rode it gets do_work at the
@@ -2672,7 +2687,7 @@ impl MotorRecord {
                 // C also runs: the gate only covers the stopped case),
                 // and the next poll evaluates completion. The answer to a
                 // load or to a delay's own GET_INFO is that poll.
-                let ended = self.end_refused(&refused);
+                let ended = self.end_answered();
                 let answered = self.internal.stup_ack && self.stat.movn == 0 && !awaited;
                 if ended || answered {
                     let mut effects = ProcessEffects::default();
@@ -2687,7 +2702,7 @@ impl MotorRecord {
                 // (C 1299, 1416).
                 if let Some(status) = self.delay_update.take() {
                     self.process_motor_info(&status);
-                    if self.end_refused(&refused) {
+                    if self.end_answered() {
                         let mut effects = ProcessEffects::default();
                         self.recompute_lvio_during_motion();
                         self.callback_do_work(&mut effects);

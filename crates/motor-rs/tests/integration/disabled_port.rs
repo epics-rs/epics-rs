@@ -21,7 +21,9 @@ use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::ProcessCompletion;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use motor_rs::builder::{ControllerAxis, ControllerBuilder};
+use motor_rs::device_support::BuildTrans;
 use motor_rs::devices::{device_support_factory, devices, register_axis, register_controller_port};
+use motor_rs::flags::MotorCommand;
 use motor_rs::trace::TraceUser;
 
 use crate::common::{PortTrace, drain, startup_pass_ended, wait_until};
@@ -181,6 +183,15 @@ impl Rig {
     }
 
     async fn booted(name: &'static str, fields: &str, enabled: bool) -> Self {
+        Self::of(name, fields, enabled, None).await
+    }
+
+    async fn of(
+        name: &'static str,
+        fields: &str,
+        enabled: bool,
+        device: Option<Arc<dyn BuildTrans>>,
+    ) -> Self {
         let port = register_controller_port(&open_owner(), name, 2, ()).unwrap();
         let trace = PortTrace::of(name, &[0, 1]);
         let axes = <[Axis; 2]>::default();
@@ -193,7 +204,10 @@ impl Rig {
             };
             let ControllerAxis { axis, .. } =
                 controller.axis(Arc::new(Mutex::new(axis.clone())), user);
-            handles.push(axis);
+            handles.push(match device.clone() {
+                Some(device) => axis.with_build_trans(device),
+                None => axis,
+            });
         }
         let period = Duration::from_millis(5);
         controller.build(period, period, 0).start();
@@ -458,6 +472,19 @@ async fn a_move_ends_refused_and_the_next_one_goes() {
             rig.axes[0].0.lock().unwrap().sent.clear();
         }
     }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_move_the_device_defers_ends_refused() {
+    struct DefersMoves;
+    impl BuildTrans for DefersMoves {
+        fn defers(&self, command: &MotorCommand) -> bool {
+            matches!(command, MotorCommand::MoveAbsolute { .. })
+        }
+    }
+    let rig = Rig::of("DPDEFER", "", true, Some(Arc::new(DefersMoves))).await;
+    called_back(rig.refused(REFUSALS[0], rig.go(0, 5.0)).await).await;
+    rig.ended_refused(0);
 }
 
 #[epics_base_rs::epics_test]

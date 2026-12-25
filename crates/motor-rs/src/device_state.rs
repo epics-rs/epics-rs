@@ -60,6 +60,10 @@ pub struct DeviceActions {
 }
 
 impl DeviceActions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.commands.is_empty() && !self.force_poll && self.schedule_delay.is_none()
+    }
+
     /// Fold a newer batch into `self` when a previous batch has not yet been
     /// consumed by DeviceSupport.write(). Commands are appended (FIFO order
     /// preserved); a forced poll from either survives; schedule_delay takes
@@ -742,15 +746,15 @@ impl MotorDeviceState {
     /// the record waiting out. One that a move or a home replaced ends here,
     /// with its expiry (C callbackFunc, motorRecord.cc:469).
     pub(crate) fn hand_over(&mut self, actions: DeviceActions, settling: Option<u64>) {
-        let mut actions = match self.pending_actions.take() {
-            Some(mut earlier) => {
+        let pending = match &mut self.pending_actions {
+            Some(earlier) => {
                 earlier.merge_newer(actions);
                 earlier
             }
-            None => actions,
+            none => none.insert(actions),
         };
-        actions.schedule_delay = actions.schedule_delay.filter(|d| settling == Some(d.id));
-        self.pending_actions = Some(actions);
+        let delay = &mut pending.schedule_delay;
+        *delay = delay.take().filter(|d| settling == Some(d.id));
         self.expired_delay_id = self.expired_delay_id.filter(|id| settling == Some(*id));
         self.settling = settling;
     }

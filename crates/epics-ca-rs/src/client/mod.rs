@@ -53,6 +53,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use std::time::Duration;
 
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
@@ -867,9 +868,9 @@ impl CaClient {
         let (search_resp_tx, search_resp_rx) = mpsc::unbounded_channel();
 
         let (transport_tx, transport_rx) = mpsc::unbounded_channel();
-        let (transport_evt_tx, transport_evt_rx) = mpsc::unbounded_channel();
+        let (transport_evt_tx, transport_evt_rx) = answered::channel();
 
-        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
+        let (coord_tx, coord_rx) = answered::channel();
 
         let search_attempts: types::SearchAttempts = Arc::new(dashmap::DashMap::new());
         let client_identity: types::ClientIdentitySlot =
@@ -4731,9 +4732,9 @@ type Channels = BTreeMap<u32, ChannelInner>;
 
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
-    mut coord_rx: mpsc::UnboundedReceiver<CoordRequest>,
+    mut coord_rx: answered::Receiver<CoordRequest>,
     mut search_rx: mpsc::UnboundedReceiver<SearchResponse>,
-    mut transport_rx: mpsc::UnboundedReceiver<TransportEvent>,
+    mut transport_rx: answered::Receiver<TransportEvent>,
     search_tx: mpsc::UnboundedSender<SearchRequest>,
     transport_tx: mpsc::UnboundedSender<TransportCommand>,
     in_flight: types::InFlightOps,
@@ -7761,9 +7762,9 @@ mod receive_watchdog_delay_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_delay_is_the_time_left_on_the_channels_circuit() {
         let addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
+        let (coord_tx, coord_rx) = answered::channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = answered::channel();
         let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
@@ -8191,9 +8192,9 @@ mod disconnect_transition_tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_create_reply_read_after_its_circuits_close_connects_nothing() {
-        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
+        let (coord_tx, coord_rx) = answered::channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = answered::channel();
         let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -10836,9 +10837,19 @@ mod review_race_tests {
     }
 
     fn rig() -> Rig {
-        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
+        let (mut r, coordinator) = unstarted();
+        let coordinator = epics_base_rs::runtime::task::Reactor::current()
+            .expect("reactor")
+            .spawn(coordinator);
+        r._coordinator = Box::new(coordinator);
+        r
+    }
+
+    /// A rig and its coordinator, which nothing runs yet.
+    fn unstarted() -> (Rig, impl Future<Output = ()> + Send + 'static) {
+        let (coord_tx, coord_rx) = answered::channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = answered::channel();
         let (search_tx, search_rx) = mpsc::unbounded_channel();
         let (transport_tx, commands) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -10861,25 +10872,23 @@ mod review_race_tests {
         let (beacon_ctrl_tx, beacon_ctrl_rx) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
         std::mem::forget(beacon_ctrl_rx);
-        let coordinator = epics_base_rs::runtime::task::Reactor::current()
-            .expect("reactor")
-            .spawn(run_coordinator(
-                coord_rx,
-                found_rx,
-                event_rx,
-                search_tx,
-                transport_tx,
-                types::InFlightOps::new(),
-                types::CidAllocator::new(),
-                snapshots.clone(),
-                Arc::new(CaDiagnostics::default()),
-                slot,
-                Arc::new(dashmap::DashMap::new()),
-                callbacks::CallbackThread::inline(),
-                #[cfg(ca_beacon_monitor)]
-                beacon_ctrl_tx,
-            ));
-        Rig {
+        let coordinator = run_coordinator(
+            coord_rx,
+            found_rx,
+            event_rx,
+            search_tx,
+            transport_tx,
+            types::InFlightOps::new(),
+            types::CidAllocator::new(),
+            snapshots.clone(),
+            Arc::new(CaDiagnostics::default()),
+            slot,
+            Arc::new(dashmap::DashMap::new()),
+            callbacks::CallbackThread::inline(),
+            #[cfg(ca_beacon_monitor)]
+            beacon_ctrl_tx,
+        );
+        let rig = Rig {
             coord_tx,
             found_tx,
             event_tx,
@@ -10889,8 +10898,80 @@ mod review_race_tests {
             search_rx,
             probed,
             read_past: Default::default(),
-            _coordinator: Box::new(coordinator),
+            _coordinator: Box::new(()),
+        };
+        (rig, coordinator)
+    }
+
+    /// What one block of a tokio channel holds.
+    const BLOCK: usize = 32;
+
+    /// End `coordinator`, which has its `Shutdown`, while the send of `last`
+    /// on `queue`, whose first block is full, is under way.
+    fn end_during_a_send<M: Send + 'static>(
+        coordinator: impl Future<Output = ()>,
+        queue: &mpsc::UnboundedSender<M>,
+        last: M,
+    ) {
+        use alloc_count::stall::{Gate, wait_for};
+
+        let gate = Gate::leaked();
+        let sender = queue.clone();
+        let sends = std::thread::spawn(move || {
+            gate.arm_this_thread(BLOCK * size_of::<M>());
+            sender.send(last).is_ok()
+        });
+        gate.wait_stalled("the send did not grow the queue");
+        let sender = queue.clone();
+        let releases = std::thread::spawn(move || {
+            wait_for(|| sender.is_closed(), "the coordinator never ended");
+            gate.release();
+        });
+        assert!(coordinator.now_or_never().is_some());
+        releases.join().unwrap();
+        assert!(sends.join().unwrap(), "the channel took the message");
+    }
+
+    /// A caller holds a sender itself, so a request the channel kept past
+    /// the coordinator would leave it waiting for good.
+    #[test]
+    fn a_request_sent_as_the_coordinator_ends_is_answered() {
+        let (r, coordinator) = unstarted();
+        for _ in 1..BLOCK {
+            let (reply, _) = oneshot::channel();
+            let count = CoordRequest::GetIocConnectionCount { reply };
+            assert!(r.coord_tx.send(count).is_ok());
         }
+        assert!(r.coord_tx.send(CoordRequest::Shutdown).is_ok());
+        let (reply, mut answer) = oneshot::channel();
+        end_during_a_send(
+            coordinator,
+            &r.coord_tx,
+            CoordRequest::GetIocConnectionCount { reply },
+        );
+        assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    /// The read loop waits for its event to be applied, holding a sender.
+    #[test]
+    fn an_event_sent_as_the_coordinator_ends_is_applied() {
+        let (r, coordinator) = unstarted();
+        for _ in 0..BLOCK {
+            let failed = TransportEvent::DialFailed {
+                server_addr: addr(),
+            };
+            assert!(r.event_tx.send(failed).is_ok());
+        }
+        assert!(r.coord_tx.send(CoordRequest::Shutdown).is_ok());
+        let (applied, applying) = types::applying();
+        let last = TransportEvent::ServerDisconnect {
+            cid: 1,
+            server_addr: addr(),
+            circuit: types::CircuitIo::new(),
+            applied,
+        };
+        end_during_a_send(coordinator, &r.event_tx, last);
+        assert!(applying.wait().now_or_never().is_some());
     }
 
     fn created(io: &Arc<CircuitIo>, sid: u32) -> TransportEvent {

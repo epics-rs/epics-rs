@@ -1932,8 +1932,7 @@ impl GroupChannel {
     }
 
     /// Convert an incoming PvField to an EpicsValue typed against the
-    /// member's actual DBF field. This avoids context-free fallback
-    /// conversions (e.g. ScalarValue::Long → EpicsValue::Double).
+    /// member's actual DBF field.
     ///
     /// For arrays and structures, falls back to `pv_field_to_epics`.
     fn convert_member_value<'m>(
@@ -3617,6 +3616,7 @@ fn build_alarm_from_snapshot(snapshot: &epics_base_rs::server::snapshot::Snapsho
 mod tests {
     use super::*;
     use crate::qsrv::provider::Channel;
+    use epics_base_rs::runtime::sync::{HandOverMutex, UnlistedPriorityInheritanceMutex};
     use std::time::Duration;
 
     /// Boundary: every mark set over a type with a nested, a partly marked
@@ -5018,7 +5018,7 @@ mod tests {
     impl ExternalLockHolder {
         /// Returns once the lock is genuinely held — no sleep-and-hope.
         fn take(
-            lock: Arc<epics_base_rs::runtime::sync::UnlistedPriorityInheritanceMutex<()>>,
+            lock: Arc<HandOverMutex<UnlistedPriorityInheritanceMutex<()>>>,
         ) -> ExternalLockHolder {
             let (release, release_rx) = std::sync::mpsc::channel();
             let (held, held_rx) = std::sync::mpsc::channel();
@@ -6902,6 +6902,103 @@ mod tests {
             }
             other => panic!("unexpected member values: {other:?}"),
         }
+    }
+
+    /// Two atomic PUTs wait, the first for a member record and the second for
+    /// the group's lock the first holds: another client's get goes on
+    /// meanwhile, and both PUTs land whole and in their order.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_second_atomic_put_waiting_for_the_first_holds_up_no_other_client() {
+        use crate::qsrv::provider::{AccessContext, AccessControl, ClientCreds, WriteGrant};
+        use epics_base_rs::server::{recgbl::EventMask, records::ai::AiRecord};
+        use epics_base_rs::types::{DBR_DOUBLE, EpicsValue};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Waker};
+
+        /// Lets a PUT rest once, where its members' records are checked.
+        #[derive(Default)]
+        struct RestsOnce(AtomicBool);
+        #[async_trait::async_trait]
+        impl AccessControl for RestsOnce {
+            async fn write_grant(&self, _channel: &[u8], _creds: &ClientCreds) -> WriteGrant {
+                if !self.0.swap(true, Ordering::Relaxed) {
+                    tokio::task::yield_now().await;
+                }
+                WriteGrant {
+                    allowed: true,
+                    rule_was_trap: false,
+                }
+            }
+        }
+
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (db, def) = one.block_on(async {
+            let (db, def) = atomic_group_fixture().await;
+            let other = Box::new(AiRecord::new(3.0));
+            db.add_record("C:rec", other).await.unwrap();
+            (db, def)
+        });
+        let ctx = db.ca_client();
+        let (lands, landed) = std::sync::mpsc::channel();
+        let _monitors = ["A:rec", "B:rec"].map(|name| {
+            let chan = ctx.create_in_process(name).unwrap();
+            let lands = lands.clone();
+            let sub = chan
+                .subscribe(DBR_DOUBLE, 1, EventMask::VALUE.bits(), move |event| {
+                    let _ = lands.send((name, event.unwrap().value.to_f64().unwrap()));
+                })
+                .unwrap();
+            (chan, sub)
+        });
+        let next = || landed.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!([next(), next()], [("A:rec", 0.0), ("B:rec", 0.0)]);
+
+        let [first, second] = [1.0, 2.0].map(|v| {
+            let access = AccessContext::anonymous(Arc::new(RestsOnce::default()));
+            let channel = GroupChannel::new(db.clone(), def.clone()).with_access(access);
+            let mut put =
+                Box::pin(async move { channel.put(&atomic_put_value(v, v)).await.unwrap() });
+            let checked = put.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(checked.is_pending());
+            put
+        });
+        let held = db.lock_record("B:rec");
+        let first = one.spawn(first);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while def.atomic_write_lock.try_lock().is_some() {
+            let now = std::time::Instant::now();
+            assert!(now < deadline, "the first PUT holds the group");
+            std::thread::yield_now();
+        }
+        let (answers, answered) = std::sync::mpsc::channel();
+        let get = db.clone();
+        let second = one.spawn(async move {
+            tokio::spawn(async move { answers.send(get.get_pv("C:rec.VAL").unwrap()).unwrap() });
+            second.await
+        });
+        assert_eq!(
+            answered.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(EpicsValue::Double(3.0)),
+            "the get behind the second PUT ran while the first held the group"
+        );
+        assert!(!first.is_finished() && !second.is_finished());
+        drop(held);
+        one.block_on(first).unwrap();
+        one.block_on(second).unwrap();
+        assert_eq!(
+            [next(), next(), next(), next()],
+            [
+                ("A:rec", 1.0),
+                ("B:rec", 1.0),
+                ("A:rec", 2.0),
+                ("B:rec", 2.0)
+            ]
+        );
     }
 
     // ---- atomic group PUT is DBManyLock-equivalent ----

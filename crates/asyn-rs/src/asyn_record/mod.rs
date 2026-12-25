@@ -24,7 +24,7 @@ pub use crate::registry::{
 };
 
 use epics_base_rs::server::record::{RecordFields, record_impl};
-use io_intr::{IoIntrBinding, IoIntrSample, IoIntrScan, RegisterRefusal};
+use io_intr::{CycleStart, IoIntrBinding, IoIntrSample, IoIntrScan, RegisterRefusal, Slot};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -37,9 +37,10 @@ use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, CycleHooks, CycleMarks, CyclePostMask, FieldDeclaration,
     FieldMetadataOverride, ProcessOutcome, Record, RecordProcessResult, ScanType,
 };
-use epics_base_rs::types::{DbFieldType, EpicsValue};
-use epics_libcom_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
+use epics_libcom_rs::runtime::background::{CallbackPriority, QueueBody, QueueCell, QueueTurns};
 use epics_libcom_rs::runtime::epics_string::raw_from_escaped_into;
+use epics_libcom_rs::runtime::task::request_cell;
 
 use crate::drivers::option_parse::{is_option_key, option_key};
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -408,8 +409,8 @@ pub struct AsynRecord {
     pub f64iv: i32,    // asynFloat64 is valid
 
     // --- asynOctet output ---
-    pub aout: String,
-    pub oeos: String,
+    pub aout: PvString,
+    pub oeos: PvString,
     #[field(hand, get = Self::get_bout, put = Self::put_bout)]
     pub bout: Vec<u8>, // head of the OMAX-byte buffer; reads serve NOWT bytes
     pub omax: i32,
@@ -418,9 +419,9 @@ pub struct AsynRecord {
     pub ofmt: u16, // Output format (menu asynFMT)
 
     // --- asynOctet input ---
-    pub ainp: String,
+    pub ainp: PvString,
     pub tinp: String,
-    pub ieos: String,
+    pub ieos: PvString,
     #[field(hand, get = Self::get_binp, put = Self::put_binp)]
     pub binp: Vec<u8>, // head of the IMAX-byte buffer; reads serve NORD bytes
     pub imax: i32,
@@ -518,7 +519,7 @@ pub struct AsynRecord {
     band: RecordBand,
     /// The `asynCallbackSpecial` requests queued on a blocking port.
     #[state]
-    special_lane: Arc<CallbackCell<SpecialLane>>,
+    special_lane: Arc<QueueCell<SpecialLane>>,
     /// The record's `asynCallbackSpecial` requests — see
     /// [`Self::special_request`].
     #[state]
@@ -646,20 +647,21 @@ impl Default for OldStr {
 
 impl OldStr {
     /// C `REMEMBER_STATE` for a string.
-    fn remember(&mut self, cur: &str) {
+    fn remember(&mut self, cur: impl AsRef<[u8]>) {
         self.0 = Self::of(cur);
     }
 
     /// C `if (strncmp(cur, old, 40)) { strncpy(old, cur, 40); post; }`.
-    fn post_if_new(&mut self, cur: &str) -> bool {
+    fn post_if_new(&mut self, cur: impl AsRef<[u8]>) -> bool {
         let cur = Self::of(cur);
         std::mem::replace(&mut self.0, cur) != cur
     }
 
-    fn of(cur: &str) -> [u8; 40] {
+    fn of(cur: impl AsRef<[u8]>) -> [u8; 40] {
+        let cur = cur.as_ref();
         let mut buf = [0; 40];
         let n = cur.len().min(40);
-        buf[..n].copy_from_slice(&cur.as_bytes()[..n]);
+        buf[..n].copy_from_slice(&cur[..n]);
         buf
     }
 }
@@ -828,6 +830,7 @@ fn read_head(buf: &[u8], count: i32, cap: i32) -> Vec<u8> {
 
 impl Default for AsynRecord {
     fn default() -> Self {
+        let io_intr = Arc::new(IoIntrScan::new());
         Self {
             port: String::new(),
             addr: 0,
@@ -843,16 +846,16 @@ impl Default for AsynRecord {
             i32iv: 0,
             ui32iv: 0,
             f64iv: 0,
-            aout: String::new(),
-            oeos: String::new(),
+            aout: PvString::new(),
+            oeos: PvString::new(),
             bout: Vec::new(),
             omax: 80,
             nowt: 80,
             nawt: 0,
             ofmt: 0,
-            ainp: String::new(),
+            ainp: PvString::new(),
             tinp: String::new(),
-            ieos: String::new(),
+            ieos: PvString::new(),
             binp: Vec::new(),
             imax: 80,
             nrrd: 0,
@@ -916,9 +919,9 @@ impl Default for AsynRecord {
             async_ctx: None,
             trace_name: String::new(),
             band: RecordBand::default(),
-            special_lane: CallbackCell::new(SpecialLane::default()),
+            special_lane: SpecialLane::cell(),
             special_cells: Vec::new(),
-            process_job: Arc::default(),
+            process_job: Arc::new(ProcessJob::new(io_intr.slot().clone())),
             process_cell: None,
             io_pending: false,
             status_dirty: Arc::new(AtomicBool::new(false)),
@@ -928,7 +931,7 @@ impl Default for AsynRecord {
             cancel_scan_owed: false,
             io_alarm: None,
             old_trace_file_id: TraceFile::Errlog.id(),
-            io_intr: Arc::new(IoIntrScan::new()),
+            io_intr,
             old: PvtOld::default(),
             post_marks: 0,
             post_cursor: 0,
@@ -950,13 +953,25 @@ impl Default for AsynRecord {
 /// `queueTimeoutCallbackProcess` read and write (asynRecord.c:808-832,
 /// :919-927). The record writes the plan in place before it queues; the port
 /// thread leaves the outcome for the completion re-entry.
-#[derive(Default)]
 struct ProcessJob {
     request: parking_lot::Mutex<ProcessRequest>,
     outcome: parking_lot::Mutex<Option<IoOutcome>>,
     /// The completion's `epicsCallback`, kept in the record's private structure
     /// as C keeps it in `asynRecPvt` (asynRecord.c:227); set at `add_record`.
     reentry: parking_lot::Mutex<Option<ProcessCallback>>,
+    /// The interrupt value that may land beside the transfer.
+    slot: Arc<Slot>,
+}
+
+impl ProcessJob {
+    fn new(slot: Arc<Slot>) -> Self {
+        Self {
+            request: Default::default(),
+            outcome: Default::default(),
+            reentry: Default::default(),
+            slot,
+        }
+    }
 }
 
 struct ProcessRequest {
@@ -982,7 +997,8 @@ impl Default for ProcessRequest {
 impl CellBody for ProcessJob {
     /// C `asynCallbackProcess`'s `performIO` (asynRecord.c:819-827).
     fn process(&self, port: &mut dyn PortCalls) {
-        let out = run_io_phases(&mut self.request.lock().plan, port);
+        let out = run_io_phases(&mut self.request.lock().plan, port, &self.slot);
+        self.slot.drop_replaced(|sample| out.read_field_of(sample));
         *self.outcome.lock() = Some(out);
     }
 
@@ -1183,7 +1199,7 @@ struct IoOutcome {
     eomr: Option<u16>,
     nord: Option<i32>,
     tinp: Option<String>,
-    ainp: Option<String>,
+    ainp: Option<PvString>,
     binp: Option<Vec<u8>>,
     i32inp: Option<i32>,
     ui32inp: Option<u32>,
@@ -1206,6 +1222,16 @@ struct IoOutcome {
 }
 
 impl IoOutcome {
+    /// Whether the cycle's read wrote the field `sample` is for.
+    fn read_field_of(&self, sample: &IoIntrSample) -> bool {
+        match sample {
+            IoIntrSample::Octet(_) => self.tinp.is_some(),
+            IoIntrSample::Int32(_) => self.i32inp.is_some(),
+            IoIntrSample::UInt32(_) => self.ui32inp.is_some(),
+            IoIntrSample::Float64(_) => self.f64inp.is_some(),
+        }
+    }
+
     /// The outcome of a cycle C's `asynCallbackProcess` entered: the field
     /// writes it makes whatever the transfers then do.
     fn entered(plan: &IoPlan) -> Self {
@@ -1678,7 +1704,7 @@ fn record_read_result(plan: &IoPlan, out: &mut IoOutcome, res: AsynResult<Reques
             out.eomr = Some(eom as u16);
             // NORD is the raw transfer count (C `nord = nbytesTransferred`,
             // asynRecord.c:1627) — independent of the overflow
-            // NUL-truncation below and of UTF-8-lossy expansion.
+            // NUL-truncation below.
             out.nord = Some(nread as i32);
             // C performOctetIO's overflow tests (asynRecord.c:1602-1621) are
             // plain length compares against the IFMT-selected buffer capacity
@@ -1704,13 +1730,14 @@ fn record_read_result(plan: &IoPlan, out: &mut IoOutcome, res: AsynResult<Reques
                 // On overflow C terminates AINP at the buffer end
                 // (`inptr[sizeof(ainp)-1] = '\0'`, :1608) — drop the
                 // final byte so the string leaves room for the
-                // conceptual terminator.
+                // conceptual terminator. A NUL from the device ends it too.
                 let bytes = if overflow {
                     &data[..plan.in_len - 1]
                 } else {
                     &data[..]
                 };
-                out.ainp = Some(String::from_utf8_lossy(bytes).to_string());
+                let text = bytes.split(|&b| b == 0).next().unwrap_or_default();
+                out.ainp = Some(text.into());
             } else {
                 let mut data = data;
                 // Hybrid overflow: C writes the NUL into the BINP buffer itself
@@ -2005,11 +2032,14 @@ fn record_phase_result(
 /// request whose transfers call the driver directly (asynRecord.c:1318-1636),
 /// [`ProcessJob`]'s callback on whichever port. A failed phase reports and the
 /// cycle carries on, as in C.
-fn run_io_phases(plan: &mut IoPlan, port: &mut dyn PortCalls) -> IoOutcome {
+fn run_io_phases(plan: &mut IoPlan, port: &mut dyn PortCalls, slot: &Slot) -> IoOutcome {
     let mut out = IoOutcome::entered(plan);
     for phase in io_phases(plan).iter() {
         let mut op = io_phase_op(plan, phase);
         let res = port.call(&mut op, io_phase_user(plan, phase));
+        if matches!(phase, IoPhase::Read) {
+            slot.read_returned();
+        }
         return_phase_buffer(plan, op);
         record_phase_result(plan, &mut out, phase, res);
     }
@@ -2401,7 +2431,7 @@ impl SpecialRequest {
 /// request the record wrote. The result goes to the record's [`SpecialLane`]
 /// before the cell is released, so a put that reuses the cell never meets it.
 struct SpecialBody {
-    lane: Arc<CallbackCell<SpecialLane>>,
+    lane: Arc<QueueCell<SpecialLane>>,
     request: parking_lot::Mutex<SpecialRequest>,
     /// The result of a request that ran in place, for the put that ran it.
     ran_in_place: parking_lot::Mutex<Option<SpecialDone>>,
@@ -2511,85 +2541,66 @@ fn read_eos(port: &mut dyn PortCalls, user: &SpecialUser) -> (String, String) {
 /// The record half of the `asynCallbackSpecial` requests the record queued on
 /// a blocking port. C's port thread runs each callback whole, record fields
 /// included, in queue order (asynRecord.c:834-899). Here the port half runs on
-/// the port's actor ([`SpecialBody`]), which hands its result over, and one
-/// drain at a time applies the results under the record's hold in that order,
-/// on the record's band: the hold is never taken on the actor thread, since a
-/// record holding it may be waiting on that actor. The drain is a
-/// [`CallbackCell`], so a full band delays it and never drops it.
-#[derive(Default)]
+/// the port's actor ([`SpecialBody`]), which hands its result over, and a run
+/// of this cell applies those waiting, each under the record's hold, on the
+/// record's band: the hold is never taken on the actor thread, since a record
+/// holding it may be waiting on that actor. Being a [`QueueCell`], a full band
+/// delays it and never drops it.
 struct SpecialLane {
-    done: parking_lot::Mutex<SpecialQueue>,
-    /// The record the drainer applies results to, set at `add_record`.
+    /// The results not yet applied, oldest first, each with the band the
+    /// record's `PRIO` selected as it was queued.
+    done: parking_lot::Mutex<std::collections::VecDeque<(SpecialDone, CallbackPriority)>>,
+    /// The record the runs apply results to, set at `add_record`.
     record: parking_lot::Mutex<Option<(epics_base_rs::types::RecordName, AsyncDbHandle)>>,
-    /// Held by a test to stop the drainer before it takes the next result.
+    /// Held by a test to stop a run before it takes the next result.
     #[cfg(test)]
     gate: parking_lot::Mutex<()>,
 }
 
-#[derive(Default)]
-struct SpecialQueue {
-    done: std::collections::VecDeque<SpecialDone>,
-    draining: bool,
-}
-
 impl SpecialLane {
-    /// From the port's actor, as the callback ends: queue the result, and
-    /// request the drain unless one is running.
-    fn complete(
-        lane: &Arc<CallbackCell<Self>>,
-        done: SpecialDone,
-        prio: epics_libcom_rs::runtime::task::CallbackPriority,
-    ) {
-        let mut queue = lane.body().done.lock();
-        queue.done.push_back(done);
-        if std::mem::replace(&mut queue.draining, true) {
-            return;
-        }
-        drop(queue);
-        if epics_libcom_rs::runtime::task::request_cell(prio, lane).is_err() {
-            lane.body().done.lock().draining = false;
-        }
-    }
-
-    fn drain(&self) {
-        let record = self.record.lock().clone();
-        loop {
+    fn cell() -> Arc<QueueCell<Self>> {
+        QueueTurns::cell(Self {
+            done: Default::default(),
+            record: Default::default(),
             #[cfg(test)]
-            let _gate = self.gate.lock();
-            let done = {
-                let mut queue = self.done.lock();
-                match queue.done.pop_front() {
-                    Some(done) => done,
-                    None => {
-                        queue.draining = false;
-                        return;
-                    }
-                }
-            };
-            let Some((name, db)) = &record else {
-                continue;
-            };
-            db.with_record(name, |rec| {
-                if let Some(rec) = rec
-                    .as_any_mut()
-                    .and_then(|any| any.downcast_mut::<AsynRecord>())
-                {
-                    rec.complete_special(done);
-                }
-            });
-        }
+            gate: Default::default(),
+        })
     }
 
-    /// No result is waiting or being applied.
-    #[cfg(test)]
-    fn is_idle(&self) -> bool {
-        !self.done.lock().draining
+    /// From the port's actor, as the callback ends.
+    fn complete(lane: &Arc<QueueCell<Self>>, done: SpecialDone, prio: CallbackPriority) {
+        lane.body().done.lock().push_back((done, prio));
+        let _ = request_cell(prio, lane);
     }
 }
 
-impl CallbackBody for SpecialLane {
-    fn run(&self) {
-        self.drain();
+impl QueueBody for SpecialLane {
+    fn queued(&self) -> usize {
+        self.done.lock().len()
+    }
+
+    fn serve_oldest(&self) -> Option<CallbackPriority> {
+        #[cfg(test)]
+        let _gate = self.gate.lock();
+        let record = self.record.lock().clone();
+        let applied = record.and_then(|(name, db)| {
+            db.with_own(&name, |rec, _| {
+                let (done, next) = {
+                    let mut waiting = self.done.lock();
+                    let (done, _) = waiting.pop_front()?;
+                    (done, waiting.front().map(|&(_, prio)| prio))
+                };
+                rec.as_any_mut()?
+                    .downcast_mut::<AsynRecord>()?
+                    .complete_special(done);
+                next
+            })
+        });
+        // The record is gone, and what was queued for it with it.
+        applied.unwrap_or_else(|| {
+            self.done.lock().clear();
+            None
+        })
     }
 }
 
@@ -3165,8 +3176,8 @@ impl AsynRecord {
     fn get_eos(&mut self, ieos: String, oeos: String) {
         self.old.ieos.remember(&self.ieos);
         self.old.oeos.remember(&self.oeos);
-        self.ieos = ieos;
-        self.oeos = oeos;
+        self.ieos = ieos.into();
+        self.oeos = oeos.into();
         if self.old.ieos.post_if_new(&self.ieos) {
             self.mark([EOS_AT]);
         }
@@ -3232,7 +3243,7 @@ impl AsynRecord {
     #[cfg(test)]
     fn specials_settled(&self) -> bool {
         self.special_cells.iter().all(|s| !s.cell.is_outstanding())
-            && self.special_lane.body().is_idle()
+            && self.special_lane.body().done.lock().is_empty()
     }
 
     fn queue_port_request(&mut self, handle: PortHandle, special: SpecialCell) {
@@ -3539,17 +3550,16 @@ impl AsynRecord {
         self.io_intr.clone()
     }
 
-    /// Publish the record's current interrupt binding — C `registerInterrupts`
-    /// reads PORT / IFACE / ADDR / REASON / UI32MASK straight off `pasynRec`
-    /// every time it registers (asynRecord.c:599-656), so every put that moves
-    /// one of them must reach the registration.
-    ///
-    /// The single owner of that hand-off: `connect_device` (a new port /
-    /// address / drvInfo) and the REASON / IFACE / UI32MASK puts all write
-    /// through it, so a live subscription can never describe a binding the
-    /// record no longer has. A registration refused by the port ("No asynInt32
-    /// interface") lands in ERRS exactly as C's `registerInterrupts` reports it.
-    fn publish_io_intr_binding(&mut self) {
+    /// The end of every change to what the record is registered for: PORT, ADDR,
+    /// DRVINFO, REASON, IFACE, UI32MASK, PCNCT. C `cancelIOInterruptScan`
+    /// (asynRecord.c:794-806) takes the record to Passive; until
+    /// `interruptAccept` it leaves SCAN alone, and the registration C then keeps
+    /// on the old binding follows the new one here. A refusal ends at Passive
+    /// too, as in `scanAdd` (dbScan.c:286-288).
+    fn rebind_io_intr(&mut self) {
+        if self.io_intr.scans() {
+            self.cancel_io_interrupt_scan();
+        }
         let binding = self.device_user.device().map(|entry| IoIntrBinding {
             handle: entry.handle.clone(),
             iface: InterfaceType::from_u16(self.iface),
@@ -3560,6 +3570,7 @@ impl AsynRecord {
         });
         if let Err(refusal) = self.io_intr.rebind(binding) {
             self.report_register_refusal(refusal);
+            self.cancel_io_interrupt_scan();
         }
     }
 
@@ -3590,30 +3601,12 @@ impl AsynRecord {
         )
     }
 
-    /// C `cancelIOInterruptScan` (asynRecord.c:794-806): a put that invalidates
-    /// what the record subscribed to — REASON, IFACE, UI32MASK (:490,:494,:497)
-    /// or a PCNCT=0 detach (:525) — takes the record **off** the I/O Intr scan
-    /// list rather than silently re-registering behind the operator's back:
-    /// `dbPutField(&scanAddr, DBR_LONG, &passiveScan, 1)`. The put is what
-    /// cancels the driver registration (`scanDelete` → `get_ioint_info(1)`).
-    ///
-    /// Both halves run here: the local `set_active(false)` is the registration
-    /// (so the driver stops pushing values the instant the field changes, with
-    /// no window where a stale subscription can fill the sample cell), and the
-    /// SCAN put makes the field itself read back "Passive" as C's does. The put
-    /// re-enters `set_io_intr_scan(false)`, which is idempotent.
-    ///
-    /// C is a no-op when SCAN is not I/O Intr, and so is this.
+    /// Off the scan list: the registration at once, and SCAN once the hold
+    /// drops. C calls `dbPutField` inline under its recursive `dbScanLock`; this
+    /// hold is not recursive, so the put runs on the putting thread before the
+    /// put that reached `special()` returns.
     fn cancel_io_interrupt_scan(&mut self) {
-        if !self.io_intr.is_active() {
-            return;
-        }
         let _ = self.io_intr.set_active(false);
-        // C calls `dbPutField` inline under its recursive `dbScanLock`; this
-        // hold is not recursive, so the put runs on the putting thread as soon
-        // as the hold drops, before the put that reached `special()` returns.
-        // No database (a record built outside an IOC): the registration is
-        // cancelled above; there is no SCAN field to put.
         self.cancel_scan_owed = self.cancel_scan.is_some();
     }
 
@@ -3944,14 +3937,7 @@ impl AsynRecord {
                 // any later exception on the port — a trace change, a dropped
                 // link, an enable — refreshes the readback fields.
                 self.register_exception_callback();
-                // The record now points at a different port / address / reason.
-                // C leaves an I/O Intr registration made against the *previous*
-                // device in place (`connectDevice` calls no `cancelInterrupts`,
-                // asynRecord.c:1142-1321), which keeps firing the old port's
-                // values into the record. Re-point it instead: the registration
-                // follows the binding, which is the invariant `IoIntrScan` holds.
-                // A record not on I/O Intr registers nothing either way.
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
                 Ok(())
             }
             Err(e) => {
@@ -3976,7 +3962,7 @@ impl AsynRecord {
         self.device_user.disconnect();
         self.pcnct = 0;
         self.monitor_status();
-        self.publish_io_intr_binding();
+        self.rebind_io_intr();
         Err(e)
     }
 
@@ -4403,10 +4389,17 @@ impl AsynRecord {
                 Some(out)
             }
         };
-        if let Some(out) = out {
-            self.apply_io_outcome(out);
-        }
+        self.finish_transfer(out.unwrap_or_default());
         ProcessOutcome::complete()
+    }
+
+    /// The end of every cycle [`Slot::begin_cycle`] called a transfer: its
+    /// results, then the interrupt value they did not replace, if one stands.
+    fn finish_transfer(&mut self, out: IoOutcome) {
+        self.apply_io_outcome(out);
+        if let Some(sample) = self.io_intr.slot().end_transfer() {
+            self.apply_io_intr_sample(sample);
+        }
     }
 
     /// The record's process request on `handle`'s port — made by
@@ -4872,8 +4865,7 @@ impl Record for AsynRecord {
                     if post_if_new(self.cnct.into(), &mut self.old.status[19]) {
                         self.mark(STATUS_AT.map(|at| at + 19));
                     }
-                    self.cancel_io_interrupt_scan();
-                    self.publish_io_intr_binding();
+                    self.rebind_io_intr();
                 }
             }
 
@@ -4885,8 +4877,7 @@ impl Record for AsynRecord {
             // (:1328-1360, `has_interface`) — but an I/O Intr registration was
             // made against the *old* interface and must not survive the change.
             "IFACE" => {
-                self.cancel_io_interrupt_scan();
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
             }
 
             // REASON change. C `special()` case asynRecordREASON
@@ -4909,8 +4900,7 @@ impl Record for AsynRecord {
             "REASON" => {
                 self.resolved_reason = self.reason as usize;
                 self.drvinfo.clear();
-                self.cancel_io_interrupt_scan();
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
                 self.monitor_status();
             }
 
@@ -5051,8 +5041,7 @@ impl Record for AsynRecord {
             // :635) as well as a per-transfer one, so an existing registration
             // still carries the old mask and must go.
             "UI32MASK" => {
-                self.cancel_io_interrupt_scan();
-                self.publish_io_intr_binding();
+                self.rebind_io_intr();
             }
 
             _ => {}
@@ -5060,20 +5049,9 @@ impl Record for AsynRecord {
         Ok(())
     }
 
-    /// C `process()` (asynRecord.c:324-372). The body is `Self::process_cycle`;
-    /// this wrapper is C's `done:` label (:369-371), whose `gotValue = 0` is the
-    /// invariant that keeps the interrupt cell honest:
-    ///
-    /// > **An interrupt sample MUST NOT outlive the process cycle it was visible
-    /// > to.** The only cycle that may leave it set is one that returns with
-    /// > `pact = TRUE` — C returns from *inside* the `stateIdle` arm (:349-351)
-    /// > and never reaches `done:`.
-    ///
-    /// Every other arm — the completion re-entry, the `stateNoDevice` refusal,
-    /// the interrupt-driven cycle itself, the inline `performIO`, a failed
-    /// `queueRequest` — falls into `done:` and clears the flag. Enforcing that
-    /// here, at the single exit, is what makes it hold by construction: no arm
-    /// of `process_cycle` can forget to discard a sample it did not consume.
+    /// C `process()` (asynRecord.c:324-372): `process_cycle`, then the
+    /// `monitor()` that every arm but the one returning with `pact = TRUE`
+    /// (:349-351) reaches.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         let outcome = self.process_cycle();
         let went_async = matches!(
@@ -5084,7 +5062,6 @@ impl Record for AsynRecord {
             )
         );
         if !went_async {
-            self.io_intr.clear_sample();
             self.mark_monitor();
         }
         outcome
@@ -5249,9 +5226,7 @@ impl AsynRecord {
         self.post_marks |= bits << HELD_POSTS;
     }
 
-    /// The body of C's `process()` — every arm of its `state` chain. The
-    /// `done:` epilogue that closes the interrupt-cell invariant lives in the
-    /// [`Record::process`] wrapper that calls this.
+    /// The body of C's `process()` — every arm of its `state` chain.
     fn process_cycle(&mut self) -> CaResult<ProcessOutcome> {
         // Completion re-entry of a blocking-port cycle: the port thread left
         // the outcome in the process request and fired the async-record
@@ -5261,7 +5236,7 @@ impl AsynRecord {
         // a completion never re-issues I/O.
         if std::mem::take(&mut self.io_pending) {
             let outcome = self.process_job.outcome.lock().take();
-            self.apply_io_outcome(outcome.unwrap_or_default());
+            self.finish_transfer(outcome.unwrap_or_default());
             return Ok(ProcessOutcome::complete());
         }
 
@@ -5287,8 +5262,8 @@ impl AsynRecord {
         // port to send it to.
         //
         // A record with no port therefore never even *looks* at the interrupt
-        // flag; whatever a driver pushed before the port went away is discarded
-        // by `done:` (the `process` wrapper above), not published. Placing the
+        // flag; what a driver pushed before the port went away was dropped with
+        // the registration ([`IoIntrScan::rebind`]), not published. Placing the
         // interrupt gate above this refusal — which the wave-9 d9xg9 merge did,
         // on a misreading of C's :340-341 as textually-above-means-first — let a
         // portless record publish a stale interrupt value with NO_ALARM and an
@@ -5313,19 +5288,16 @@ impl AsynRecord {
         // unchanged text posts nothing.
         self.reset_error();
 
-        // C `process()`, inside the `stateIdle` arm: "If we got value from
-        // interrupt no need to read" (asynRecord.c:340-341) —
-        // `if (pasynRecPvt->gotValue) goto done`. The cycle a driver interrupt
-        // drove queues nothing: no UCMD/ACMD, no performIO, no queueRequest. It
-        // stores the pushed value, posts its monitors (the framework's field
-        // diffing, C's `monitor()`) and fires FLNK.
-        //
-        // The gate sits below `reset_error` (C's :339 precedes it) and above the
-        // dispatch, because C's `goto done` jumps past the `queueRequest` that
-        // would have run `asynCallbackProcess` at all.
-        if let Some(sample) = self.io_intr.take_sample() {
-            self.apply_io_intr_sample(sample);
-            return Ok(ProcessOutcome::complete());
+        // C's `if (pasynRecPvt->gotValue) goto done` (asynRecord.c:340-341),
+        // below `resetError` and above the dispatch: the pass of an interrupt
+        // queues nothing, not even a pending UCMD or ACMD.
+        match self.io_intr.slot().begin_cycle() {
+            CycleStart::Deliver(sample) => {
+                self.apply_io_intr_sample(sample);
+                return Ok(ProcessOutcome::complete());
+            }
+            CycleStart::Nothing => return Ok(ProcessOutcome::complete()),
+            CycleStart::Transfer => {}
         }
 
         // C asynCallbackProcess (asynRecord.c:819-827) dispatches by priority: a
@@ -5601,10 +5573,10 @@ mod tests {
         use crate::drivers::null_port::NullOctetPort;
         use crate::interrupt::InterruptManager;
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         let port_name = "errs_attach_readback_refused";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(NullOctetPort::new(port_name)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -6183,7 +6155,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct ParamDriver(PortDriverBase);
         impl PortDriver for ParamDriver {
@@ -6208,7 +6180,7 @@ mod tests {
             base.params.create_param("FIRST", ParamType::Int32).unwrap(),
             0
         );
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(ParamDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -6251,7 +6223,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         #[derive(Default)]
         struct Log {
@@ -6334,7 +6306,7 @@ mod tests {
         // is not consulted for a waived request, and must not be needed for one.
         base.init_auto_connect(false);
         base.set_connected(false);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(DeadLineDriver {
                 base,
@@ -6407,7 +6379,7 @@ mod tests {
         // Nor does the EOS put — C keeps it at Low priority with no waiver
         // (asynRecord.c:1296 for the readback half), so IEOS/OEOS stay refused on
         // a down port. Preserving that asymmetry is part of the parity.
-        rec.ieos = "\\r\\n".to_string();
+        rec.ieos = "\\r\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert!(
             log.lock().unwrap().eos_sets.is_empty(),
@@ -6466,7 +6438,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// Logs every `setOption` it is given and refuses the ones it cannot
         /// parse — a real serial driver's answer to "Unknown"
@@ -6518,7 +6490,7 @@ mod tests {
 
         let port_name = "r10_48_unknown_option";
         let sets = Arc::new(Mutex::new(Vec::new()));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(LoggingDriver {
                 base: PortDriverBase::new(
@@ -6595,7 +6567,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TfilDriver(PortDriverBase);
         impl PortDriver for TfilDriver {
@@ -6608,7 +6580,7 @@ mod tests {
         }
 
         let port_name = "r9_51_tfil";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TfilDriver(PortDriverBase::new(
                 port_name,
@@ -7062,7 +7034,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TsizDriver(PortDriverBase);
         impl PortDriver for TsizDriver {
@@ -7075,7 +7047,7 @@ mod tests {
         }
 
         let port_name = "r9_52_tsiz";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TsizDriver(PortDriverBase::new(
                 port_name,
@@ -7138,7 +7110,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -7151,7 +7123,7 @@ mod tests {
         }
 
         let port_name = "refused_tsiz";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -7194,7 +7166,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TestDriver(PortDriverBase);
         impl TestDriver {
@@ -7218,7 +7190,7 @@ mod tests {
         }
 
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(TestDriver::new()), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -7254,7 +7226,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct MdDriver(PortDriverBase);
         impl PortDriver for MdDriver {
@@ -7271,7 +7243,7 @@ mod tests {
             multi_device: true,
             ..PortFlags::default()
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(MdDriver(PortDriverBase::new(
                 port_name,
@@ -7325,7 +7297,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct MdDriver(PortDriverBase);
         impl PortDriver for MdDriver {
@@ -7343,7 +7315,7 @@ mod tests {
             ..PortFlags::default()
         };
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(MdDriver(PortDriverBase::new(
                 port_name,
@@ -7402,7 +7374,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct DpDriver(PortDriverBase);
         impl PortDriver for DpDriver {
@@ -7424,7 +7396,7 @@ mod tests {
                 ..PortFlags::default()
             };
             let interrupts = Arc::new(InterruptManager::new());
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = answered::channel();
             let actor = PortActor::new(
                 Box::new(DpDriver(PortDriverBase::new(
                     port_name,
@@ -7628,7 +7600,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -7642,7 +7614,7 @@ mod tests {
 
         let port_name = "test_trace_info_sync";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -7691,7 +7663,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -7705,7 +7677,7 @@ mod tests {
 
         let port_name = "test_trace_info_live";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -7757,7 +7729,7 @@ mod tests {
     /// input field — ASCII into AINP, Binary/Hybrid into the BINP byte buffer
     /// (`asynRecord.c:1503-1509`) — and the monitor path posts only that field
     /// plus the always-escaped TINP (`asynRecord.c:1012-1018`). Pre-fix Rust
-    /// set AINP (lossy UTF-8), TINP, and BINP on every read regardless of
+    /// set AINP, TINP, and BINP on every read regardless of
     /// IFMT, so a client watching the unselected field saw values and changes
     /// Base never publishes.
     #[test]
@@ -7768,10 +7740,9 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
-        // A non-UTF8 leading byte makes the AINP lossy text observably
-        // different from the raw BINP bytes.
+        // No byte of it may change on the way, UTF-8 or not.
         const PAYLOAD: &[u8] = &[0xFF, b'A', b'B'];
 
         struct OctetDriver(PortDriverBase);
@@ -7795,7 +7766,7 @@ mod tests {
 
         let port_name = "test_ifmt_octet_read";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(OctetDriver(PortDriverBase::new(
                 port_name,
@@ -7817,7 +7788,7 @@ mod tests {
         );
         register_port(port_name, handle, &crate::registry::open_owner()).unwrap();
 
-        // ASCII read: AINP gets the (lossy) text; BINP must stay untouched.
+        // ASCII read: AINP gets the bytes; BINP must stay untouched.
         let mut ascii = AsynRecord::default();
         ascii.port = port_name.to_string();
         let _ = ascii.connect_device();
@@ -7829,7 +7800,7 @@ mod tests {
         ascii.process().unwrap();
         assert_eq!(ascii.errs, "");
         assert_eq!(ascii.nord, PAYLOAD.len() as i32);
-        assert_eq!(ascii.ainp, String::from_utf8_lossy(PAYLOAD));
+        assert_eq!(ascii.ainp.as_bytes(), PAYLOAD);
         assert_eq!(
             ascii.binp,
             b"SENTINEL".to_vec(),
@@ -7845,7 +7816,7 @@ mod tests {
         binary.tmod = TransferMode::Read as u16;
         binary.imax = 256;
         binary.ifmt = ASYN_FMT_BINARY;
-        binary.ainp = "SENTINEL".to_string();
+        binary.ainp = "SENTINEL".into();
         binary.process().unwrap();
         assert_eq!(binary.errs, "");
         assert_eq!(binary.nord, PAYLOAD.len() as i32);
@@ -7869,7 +7840,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct LongDriver(PortDriverBase);
         impl PortDriver for LongDriver {
@@ -7905,7 +7876,7 @@ mod tests {
 
         let port_name = "r17_48_escape_bounds";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(LongDriver(PortDriverBase::new(
                 port_name,
@@ -7950,7 +7921,7 @@ mod tests {
 
         // The EOS readback runs through the same escape with the tighter
         // EOS_SIZE bound: six raw bytes escape to twelve characters, nine fit.
-        rec.ieos = r"\r".to_string();
+        rec.ieos = r"\r".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert_eq!(rec.errs, "");
         assert_eq!(rec.ieos, r"\r\n\r\n\", "IEOS is cut at EOS_SIZE - 1");
@@ -7973,7 +7944,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct FailingOctetDriver(PortDriverBase);
         impl PortDriver for FailingOctetDriver {
@@ -8007,7 +7978,7 @@ mod tests {
 
         let port_name = "test_octet_error_reset";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FailingOctetDriver(PortDriverBase::new(
                 port_name,
@@ -8041,7 +8012,7 @@ mod tests {
         ascii.ifmt = ASYN_FMT_ASCII;
         ascii.nord = 5;
         ascii.eomr = 2;
-        ascii.ainp = "STALE".to_string();
+        ascii.ainp = "STALE".into();
         ascii.tinp = "STALE".to_string();
         ascii.binp = b"KEEP".to_vec();
         ascii.process().unwrap();
@@ -8067,7 +8038,7 @@ mod tests {
         binary.nord = 7;
         binary.eomr = 3;
         binary.binp = b"STALE".to_vec();
-        binary.ainp = "KEEP".to_string();
+        binary.ainp = "KEEP".into();
         binary.tinp = "STALE".to_string();
         binary.process().unwrap();
         assert!(!binary.errs.is_empty(), "read error must set ERRS");
@@ -8088,7 +8059,7 @@ mod tests {
         writer.iface = 0;
         writer.tmod = TransferMode::Write as u16;
         writer.ofmt = ASYN_FMT_ASCII;
-        writer.aout = "hello".to_string();
+        writer.aout = "hello".into();
         writer.nawt = 9;
         writer.process().unwrap();
         assert!(!writer.errs.is_empty(), "write error must set ERRS");
@@ -8116,7 +8087,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         fn boom(what: &str) -> AsynError {
             AsynError::Status {
@@ -8192,7 +8163,7 @@ mod tests {
 
         let port_name = "test_register_errs_text";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(AllFailDriver(PortDriverBase::new(
                 port_name,
@@ -8262,11 +8233,11 @@ mod tests {
         opt.special("LBAUD", true, &Default::default()).unwrap();
         assert_eq!(opt.errs, "Error setting option, opt boom");
 
-        opt.ieos = "\\n".to_string();
+        opt.ieos = "\\n".into();
         opt.special("IEOS", true, &Default::default()).unwrap();
         assert_eq!(opt.errs, "Error setting input eos, ieos boom");
 
-        opt.oeos = "\\r".to_string();
+        opt.oeos = "\\r".into();
         opt.special("OEOS", true, &Default::default()).unwrap();
         assert_eq!(opt.errs, "Error setting output eos, oeos boom");
         // The failed EOS sets fall through to the C `getEos` re-read (R9-47),
@@ -8288,7 +8259,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct ParamPort(PortDriverBase);
         impl PortDriver for ParamPort {
@@ -8322,7 +8293,7 @@ mod tests {
             base.params.set_status(p, 0, AsynStatus::Error).unwrap();
         }
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(ParamPort(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -8389,7 +8360,7 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// A driver whose hardware ignores what it is told: the baud set is
         /// accepted but the line stays at 9600, and both EOS sets are rejected
@@ -8454,7 +8425,7 @@ mod tests {
 
         let port_name = "test_option_eos_reread";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(StubbornDriver(PortDriverBase::new(
                 port_name,
@@ -8495,7 +8466,7 @@ mod tests {
         // The EOS set fails. C reports it, then re-reads BOTH EOS strings and
         // shows the driver's actual terminators — escaped, as `getEos` does
         // with epicsStrSnPrintEscaped.
-        rec.ieos = "\\n".to_string();
+        rec.ieos = "\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert_eq!(rec.errs, "Error setting input eos, ieos boom");
         assert_eq!(rec.ieos, "\\r\\n", "IEOS snaps back to the driver's EOS");
@@ -8520,7 +8491,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// Flush fails; the write and the read that follow it succeed. C's
         /// Write/Read flushes first (:1518-1523), so this is the exact shape
@@ -8558,7 +8529,7 @@ mod tests {
 
         let port_name = "test_flush_failure_discarded";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FlushFailsDriver(PortDriverBase::new(
                 port_name,
@@ -8587,7 +8558,7 @@ mod tests {
         rec.tmod = TransferMode::WriteRead as u16;
         rec.ofmt = ASYN_FMT_ASCII;
         rec.ifmt = ASYN_FMT_ASCII;
-        rec.aout = "CMD".to_string();
+        rec.aout = "CMD".into();
         rec.process().unwrap();
 
         assert_eq!(rec.ainp, "OK", "the write/read after the flush still ran");
@@ -8619,7 +8590,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// One read per status word C distinguishes; the third read carries a
         /// partial transfer so the `%d` count is not trivially zero.
@@ -8665,7 +8636,7 @@ mod tests {
 
         let port_name = "test_octet_read_errs_text";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(StatusDriver {
                 base: PortDriverBase::new(
@@ -8733,7 +8704,7 @@ mod tests {
         use crate::user::AsynUser;
         use epics_base_rs::server::recgbl::alarm_status;
         use epics_base_rs::server::record::{AlarmSeverity, CommonFields};
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// The EOS interpose's output for "device sent `abc`, then nothing
         /// until the timeout": the bytes are in the caller's buffer AND on
@@ -8765,7 +8736,7 @@ mod tests {
 
         let port_name = "test_octet_partial_read";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(PartialThenTimeout(PortDriverBase::new(
                 port_name,
@@ -8845,8 +8816,8 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::mpsc;
 
         /// Counts the transport calls C would make through `pasynCommon`.
         struct CountingDriver {
@@ -8876,7 +8847,7 @@ mod tests {
         let port_name = "test_cnct_transport";
         let connects = Arc::new(AtomicUsize::new(0));
         let disconnects = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(CountingDriver {
                 base: PortDriverBase::new(
@@ -8997,8 +8968,8 @@ mod tests {
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::mpsc;
 
         #[derive(Default)]
         struct Log {
@@ -9082,7 +9053,7 @@ mod tests {
         let port_name = "r14_46_gate_refusal";
         let log = Arc::new(Mutex::new(Log::default()));
         let connects = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(GateDriver {
                 base: PortDriverBase::new(
@@ -9178,7 +9149,7 @@ mod tests {
         entry_handle.set_enable(-1, true).unwrap();
         entry_handle.disconnect_blocking().unwrap();
         log.lock().unwrap().eos_sets.clear();
-        rec.ieos = "\\n".to_string();
+        rec.ieos = "\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert!(
             log.lock().unwrap().eos_sets.is_empty(),
@@ -9230,7 +9201,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use epics_base_rs::server::database::PvDatabase;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct D(PortDriverBase);
         impl PortDriver for D {
@@ -9243,7 +9214,7 @@ mod tests {
         }
 
         let port_name = "as15_P";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(D(PortDriverBase::new(
                 port_name,
@@ -9471,7 +9442,7 @@ mod tests {
 
         rec.iface = InterfaceType::Octet as u16;
         rec.tmod = TransferMode::WriteRead as u16;
-        rec.aout = "hi".to_string();
+        rec.aout = "hi".into();
         let before = gates();
         rec.process().unwrap();
         assert_eq!(gates() - before, 1, "one request for the whole cycle");
@@ -9586,7 +9557,7 @@ mod tests {
             let mut base =
                 PortDriverBase::new(name, 1, flags, InterfaceMask::INT32, InterfaceMask::NONE);
             base.seconds_between_port_connect = Duration::from_millis(20);
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
             let mut actor = PortActor::new(
                 Box::new(Drops {
                     base,
@@ -9739,26 +9710,36 @@ mod tests {
     fn a_syncio_call_queued_before_its_port_drops_fails_at_the_lock_port_deadline() {
         use std::time::{Duration, Instant};
 
-        let mut port = JammedPort::new("syncio_park");
-        let sio = crate::sync_io::SyncIOHandle::from_handle(
-            port.handle.clone(),
-            0,
-            Duration::from_millis(200),
-            crate::interfaces::InterfaceType::Int32,
-        )
-        .unwrap();
-        let (got_tx, got) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let r = sio.read_int32(0);
-            let _ = got_tx.send((started.elapsed(), r));
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        port.release();
-        let (took, r) = got
-            .recv_timeout(Duration::from_secs(6))
-            .expect("the SyncIO read never returned");
-        assert!(r.unwrap_err().is_queue_timeout());
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut attempt = 0;
+        let took = loop {
+            attempt += 1;
+            let mut port = JammedPort::new(&format!("syncio_park_{attempt}"));
+            let sio = crate::sync_io::SyncIOHandle::from_handle(
+                port.handle.clone(),
+                0,
+                Duration::from_millis(200),
+                crate::interfaces::InterfaceType::Int32,
+            )
+            .unwrap();
+            let (got_tx, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let r = sio.read_int32(0);
+                let _ = got_tx.send((started.elapsed(), r));
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            port.release();
+            let (took, r) = got
+                .recv_timeout(Duration::from_secs(6))
+                .expect("the SyncIO read never returned");
+            let err = r.unwrap_err();
+            if err.is_queue_timeout() {
+                break took;
+            }
+            // The port was down before the read was queued.
+            assert!(Instant::now() < deadline, "{err:?}");
+        };
         assert!(took >= crate::user::QUEUE_LOCK_PORT_TIMEOUT, "{took:?}");
     }
 
@@ -9800,7 +9781,7 @@ mod tests {
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
         use epics_base_rs::server::record::{AlarmSeverity, CommonFields};
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// A port that takes `accept` bytes of every write and then reports
         /// `outcome` — the shape of a device whose buffer filled mid-command.
@@ -9835,7 +9816,7 @@ mod tests {
 
         fn writer(port_name: &'static str, accept: usize, fail: bool) -> AsynRecord {
             let interrupts = Arc::new(InterruptManager::new());
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = answered::channel();
             let actor = PortActor::new(
                 Box::new(ShortWriteDriver {
                     base: PortDriverBase::new(
@@ -9867,7 +9848,7 @@ mod tests {
             rec.iface = 0; // asynOctet
             rec.tmod = TransferMode::Write as u16;
             rec.ofmt = ASYN_FMT_ASCII;
-            rec.aout = "hello".to_string(); // nwrite = 5
+            rec.aout = "hello".into(); // nwrite = 5
             rec.nawt = 99; // stale count from a previous cycle
             rec
         }
@@ -9927,7 +9908,7 @@ mod tests {
         use crate::user::AsynUser;
         use epics_base_rs::server::recgbl::alarm_status;
         use epics_base_rs::server::record::{AlarmSeverity, CommonFields};
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         fn boom() -> AsynError {
             AsynError::Status {
@@ -9972,7 +9953,7 @@ mod tests {
 
         let port_name = "test_io_alarm_fail";
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FailDriver(PortDriverBase::new(
                 port_name,
@@ -10017,7 +9998,7 @@ mod tests {
         // only) — only ERRS.
         let mut octet_wr = mk(0, TransferMode::Write);
         octet_wr.ofmt = ASYN_FMT_ASCII;
-        octet_wr.aout = "x".to_string();
+        octet_wr.aout = "x".into();
         octet_wr.process().unwrap();
         let mut c = CommonFields::default();
         octet_wr.check_alarms(&mut c);
@@ -10063,7 +10044,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct FillDriver {
             base: PortDriverBase,
@@ -10094,7 +10075,7 @@ mod tests {
 
         let requested = Arc::new(Mutex::new(None));
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(FillDriver {
                 base: PortDriverBase::new(
@@ -10184,7 +10165,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TimeoutSpy {
             base: PortDriverBase,
@@ -10212,7 +10193,7 @@ mod tests {
 
         let port_name = "test_tmot_zero_to_driver";
         let seen = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TimeoutSpy {
                 base: PortDriverBase::new(
@@ -10259,7 +10240,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TimeoutSpy {
             base: PortDriverBase,
@@ -10285,7 +10266,7 @@ mod tests {
 
         let port_name = "test_tmot_forever_to_driver";
         let seen = Arc::new(Mutex::new(None));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TimeoutSpy {
                 base: PortDriverBase::new(
@@ -10355,7 +10336,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::user::AsynUser;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PhaseLogDriver {
             base: PortDriverBase,
@@ -10395,7 +10376,7 @@ mod tests {
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(PhaseLogDriver {
                 base: PortDriverBase::new(
@@ -10438,7 +10419,7 @@ mod tests {
         rec.tmod = TransferMode::WriteRead as u16;
         rec.ofmt = ASYN_FMT_ASCII;
         rec.ifmt = ASYN_FMT_ASCII;
-        rec.aout = "CMD".to_string();
+        rec.aout = "CMD".into();
         rec.process().unwrap();
 
         assert_eq!(
@@ -10797,12 +10778,16 @@ mod tests {
             (r"\xg", b"g", "g"),
         ] {
             for text in [put, shown] {
-                rec.ieos = text.to_string();
+                rec.ieos = text.into();
                 rec.special("IEOS", true, &Default::default()).unwrap();
-                rec.oeos = text.to_string();
+                rec.oeos = text.into();
                 rec.special("OEOS", true, &Default::default()).unwrap();
                 assert_eq!(rec.errs, "", "{text}");
-                assert_eq!((&*rec.ieos, &*rec.oeos), (shown, shown), "{text}");
+                assert_eq!(
+                    (&rec.ieos, &rec.oeos),
+                    (&shown.into(), &shown.into()),
+                    "{text}"
+                );
                 let user = || AsynUser::new(0);
                 assert_eq!(handle.get_input_eos_blocking(user()).unwrap(), eos);
                 assert_eq!(handle.get_output_eos_blocking(user()).unwrap(), eos);
@@ -10816,7 +10801,7 @@ mod tests {
 
         // ASCII: AOUT is escape-translated, full buffer (no NOWT clamp).
         rec.ofmt = ASYN_FMT_ASCII;
-        rec.aout = "hi\\r\\n".to_string();
+        rec.aout = "hi\\r\\n".into();
         rec.nowt = 2; // would have truncated under the old all-mode clamp
         assert_eq!(
             rec.octet_output_buffer(),
@@ -10835,7 +10820,7 @@ mod tests {
         rec.bout = b"\\x02Q\\x03".to_vec();
         assert_eq!(rec.octet_output_buffer(), b"\x02Q\x03");
         rec.ofmt = ASYN_FMT_ASCII;
-        rec.aout = r"\x02Q\x03".to_string();
+        rec.aout = r"\x02Q\x03".into();
         assert_eq!(rec.octet_output_buffer(), b"\x02Q\x03");
         rec.ofmt = ASYN_FMT_HYBRID;
         // Hybrid stops at an interior NUL (C-string semantics).
@@ -10883,7 +10868,7 @@ mod tests {
         // shortens `\\r\\n` to two bytes, so the bound is measured on the
         // translated payload, exactly as C's `outbuff` bounds it.
         rec.ofmt = ASYN_FMT_ASCII;
-        rec.aout = "ab\\r\\ncdef".to_string();
+        rec.aout = "ab\\r\\ncdef".into();
         assert_eq!(
             rec.octet_output_buffer(),
             vec![b'a', b'b', 0x0D, 0x0A],
@@ -11188,7 +11173,7 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct ReadDriver {
             base: PortDriverBase,
@@ -11212,7 +11197,7 @@ mod tests {
         let val = base.create_param("VAL", ParamType::Int32).unwrap();
         base.set_int32_param(val, 0, value).unwrap();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(ReadDriver { base }), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -11332,8 +11317,8 @@ mod tests {
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
         use epics_base_rs::server::database::PvDatabase;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::Barrier;
-        use tokio::sync::mpsc;
 
         struct BlockingReadDriver {
             base: PortDriverBase,
@@ -11356,7 +11341,7 @@ mod tests {
 
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(BlockingReadDriver {
                 base: PortDriverBase::new(
@@ -11422,6 +11407,45 @@ mod tests {
         assert_eq!(rec.special_cells.len(), 2, "released requests are reused");
     }
 
+    #[epics_base_rs::epics_test]
+    async fn a_run_applies_all_the_special_results_waiting() {
+        use epics_libcom_rs::runtime::task::spawn_background;
+        epics_libcom_rs::runtime::task::background_arm();
+        let db = epics_base_rs::server::database::PvDatabase::new();
+        db.add_record("A", Box::new(AsynRecord::default()))
+            .await
+            .unwrap();
+        let (lane, band) = db
+            .async_handle()
+            .with_own("A", |rec, _| {
+                let rec = rec
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut::<AsynRecord>()
+                    .unwrap();
+                (Arc::clone(&rec.special_lane), rec.band.priority())
+            })
+            .unwrap();
+        let waiting = || {
+            let lane = Arc::clone(&lane);
+            spawn_background(band, async move { lane.body().done.lock().len() })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(band, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for _ in 0..51 {
+            SpecialLane::complete(&lane, SpecialDone::Ran(None, Readback::None), band);
+        }
+        let behind = waiting();
+        drop(release);
+        assert_eq!(behind.await.unwrap(), 0);
+    }
+
     /// Boundary: `AQR` (Abort Queue Request) that loses the race to the port
     /// thread is the C `wasQueued==0` / `callbackActive` case. C `special()`
     /// for `AQR` (asynRecord.c:393-408) calls `cancelRequest`; once the request
@@ -11439,9 +11463,9 @@ mod tests {
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
+        use epics_libcom_rs::runtime::answered;
         use std::sync::Barrier;
         use std::sync::atomic::AtomicBool;
-        use tokio::sync::mpsc;
 
         // A can_block port whose Int32 read parks on a barrier until released,
         // signalling when it has entered the driver so the test can cancel
@@ -11483,7 +11507,7 @@ mod tests {
             release: release.clone(),
         };
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -11572,7 +11596,7 @@ mod tests {
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct TraceDriver(PortDriverBase);
         impl PortDriver for TraceDriver {
@@ -11585,7 +11609,7 @@ mod tests {
         }
 
         let port_name = "test_trace_immediate_post";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TraceDriver(PortDriverBase::new(
                 port_name,
@@ -11701,8 +11725,8 @@ mod tests {
         use epics_base_rs::server::database::filters::{FilteredMonitorEvent, SubscriptionFilter};
         use epics_base_rs::server::recgbl::EventMask;
         use epics_base_rs::types::DbFieldType;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         const WANT: &str = "\
 --
@@ -11756,7 +11780,7 @@ A.TMSK 1
         }
 
         let port_name = "test_trace_oracle_as6";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TraceDriver(PortDriverBase::new(
                 port_name,
@@ -12310,8 +12334,8 @@ A.OEOS
         use crate::trace::{TraceIoMask, TraceManager};
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct TraceDriver(PortDriverBase);
         impl PortDriver for TraceDriver {
@@ -12324,7 +12348,7 @@ A.OEOS
         }
 
         let port_name = "test_trace_post_if_new";
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(
             Box::new(TraceDriver(PortDriverBase::new(
                 port_name,
@@ -12468,8 +12492,8 @@ A.OEOS
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct DownDriver(PortDriverBase);
         impl PortDriver for DownDriver {
@@ -12493,7 +12517,7 @@ A.OEOS
         );
         base.init_connected(false);
         base.init_auto_connect(false);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(DownDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -12590,8 +12614,8 @@ A.OEOS
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct DownDriver(PortDriverBase);
         impl PortDriver for DownDriver {
@@ -12613,7 +12637,7 @@ A.OEOS
         );
         base.init_connected(false);
         base.init_auto_connect(false);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(DownDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -12747,7 +12771,7 @@ A.OEOS
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         /// A serial-shaped port: 19200 baud and an input EOS the driver already
         /// holds (st.cmd's `asynOctetSetInputEos`).
@@ -12787,7 +12811,7 @@ A.OEOS
         base.install_octet_interpose(Box::new(crate::interpose::eos::EosInterpose::default()));
         let mut drv = Serialish(base);
         drv.set_input_eos(&AsynUser::default(), b"\r\n").unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(drv), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -12872,8 +12896,8 @@ A.OEOS
         use crate::user::AsynUser;
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         /// A device stuck on one reading — the case the row is about.
         struct SteadyDevice(PortDriverBase);
@@ -12904,7 +12928,7 @@ A.OEOS
             InterfaceMask::OPTION | InterfaceMask::OCTET,
             InterfaceMask::NONE,
         );
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(SteadyDevice(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -12990,7 +13014,7 @@ A.OEOS
         use crate::port_actor::PortActor;
         use crate::trace::TraceManager;
         use epics_base_rs::server::database::PvDatabase;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13018,7 +13042,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13099,8 +13123,8 @@ A.OEOS
         use epics_base_rs::server::database::PvDatabase;
         use epics_base_rs::server::database::db_access::DbSubscription;
         use epics_base_rs::server::recgbl::EventMask;
+        use epics_libcom_rs::runtime::answered;
         use std::time::Duration;
-        use tokio::sync::mpsc;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13124,7 +13148,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13230,7 +13254,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13255,7 +13279,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13300,7 +13324,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13324,7 +13348,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13382,7 +13406,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13403,7 +13427,7 @@ A.OEOS
             InterfaceMask::OPTION | InterfaceMask::OCTET,
             InterfaceMask::NONE,
         );
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13453,7 +13477,7 @@ A.OEOS
         use crate::port::InterfaceMask;
         use crate::port::{PortDriver, PortDriverBase, PortFlags};
         use crate::port_actor::PortActor;
-        use tokio::sync::mpsc;
+        use epics_libcom_rs::runtime::answered;
 
         struct PlainDriver(PortDriverBase);
         impl PortDriver for PlainDriver {
@@ -13477,7 +13501,7 @@ A.OEOS
             InterfaceMask::NONE,
         );
         base.bind_exception_sink(exceptions.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = answered::channel();
         let actor = PortActor::new(Box::new(PlainDriver(base)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -13783,7 +13807,7 @@ A.OEOS
 
         // asynOctet is implemented, so the EOS put reaches the driver.
         rec.errs = Errs::EMPTY;
-        rec.ieos = "\\n".to_string();
+        rec.ieos = "\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert_ne!(rec.errs, "No asynOctet interface");
     }
@@ -13842,7 +13866,7 @@ A.OEOS
     /// published.
     #[test]
     fn a_process_queue_timeout_reports_the_c_text_and_state_major() {
-        let job = ProcessJob::default();
+        let job = ProcessJob::new(IoIntrScan::new().slot().clone());
         job.unrun(Unrun::TimedOut);
         let out = job.outcome.lock().take().unwrap();
         assert_eq!(out.errs.as_deref(), Some("process queueRequest timeout"));
@@ -14319,7 +14343,7 @@ A.OEOS
                 .unwrap();
             rec.special(field, true, &Default::default()).unwrap();
             assert_eq!(rec.errs, "No asynOctet interface", "{field}");
-            assert_eq!((rec.ieos.as_str(), rec.oeos.as_str()), ("", ""), "{field}");
+            assert!(rec.ieos.is_empty() && rec.oeos.is_empty(), "{field}");
         }
     }
 
@@ -14707,6 +14731,14 @@ A.OEOS
             });
     }
 
+    /// The cycle a wake brings.
+    fn wakes_pass(rec: &mut AsynRecord) {
+        let scan = rec.io_intr_scan();
+        scan.slot().pass_begins();
+        rec.process().unwrap();
+        scan.slot().pass_ends();
+    }
+
     /// R11-46. C's I/O Intr mode: `getIoIntInfo` registers the driver callbacks
     /// (asynRecord.c:582-597), `callbackInterruptInt32` stores the pushed value in
     /// I32INP and sets `gotValue` (:746-749), and `process` skips **all** I/O for
@@ -14750,7 +14782,7 @@ A.OEOS
             .try_recv()
             .expect("C `scanIoRequest` — the callback asks for a process");
 
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.i32inp, 7, "the pushed value, not a read");
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -14799,13 +14831,11 @@ A.OEOS
         assert_eq!(rec.i32inp, 42, "the driver's read, not the interrupt value");
     }
 
-    /// R11-46. C's callback drops its value when the record has not processed the
-    /// previous one: "If gotValue is 1 then the record has not yet processed the
-    /// previous interrupt" — `if (pasynRecPvt->gotValue) return` (asynRecord.c:
-    /// 717-719,739-741,760-762,781-783). The FIRST unprocessed value is kept, not
-    /// the latest.
+    /// C keeps the first value the record has not processed (asynRecord.c:
+    /// 717-719,739-741,760-762,781-783) and so ends a burst on a stale one; the
+    /// record shows the last.
     #[test]
-    fn a_second_interrupt_before_the_record_processes_is_dropped() {
+    fn a_burst_before_the_record_processes_ends_on_its_last_value() {
         use crate::param::ParamValue;
 
         let (rt, _reads) = io_intr_port("r11_46_drop");
@@ -14834,10 +14864,9 @@ A.OEOS
             0,
         );
 
-        rec.process().unwrap();
-        assert_eq!(rec.i32inp, 7, "C keeps the first unprocessed value");
+        wakes_pass(&mut rec);
+        assert_eq!(rec.i32inp, 9);
 
-        // The cell reopens once the record consumed it.
         fire_interrupt(
             &rt,
             0,
@@ -14845,7 +14874,7 @@ A.OEOS
             crate::interfaces::InterfaceType::Int32,
             0,
         );
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.i32inp, 11);
     }
 
@@ -14918,16 +14947,13 @@ A.OEOS
         );
     }
 
-    /// R12-46, the cell invariant. C clears `gotValue` when it (re)registers
-    /// (`getIoIntInfo` cmd == 0, asynRecord.c:589) — "a fresh registration never
-    /// inherits a value left over from a previous one" — and again at `done:`
-    /// (:370) on every cycle that reaches it. So a value pushed under an old
-    /// registration can never be published under a new one.
+    /// C's callback has written I32INP already, so a SCAN put takes no value
+    /// away.
     #[test]
-    fn a_re_armed_scan_does_not_inherit_the_previous_registrations_value() {
+    fn a_scan_put_between_a_value_and_its_pass_keeps_the_value() {
         use crate::param::ParamValue;
 
-        let (rt, _reads) = io_intr_port("r12_46_rearm");
+        let (rt, reads) = io_intr_port("r12_46_rearm");
 
         let mut rec = AsynRecord::default();
         rec.port = "r12_46_rearm".to_string();
@@ -14946,18 +14972,12 @@ A.OEOS
             0,
         );
 
-        // The operator moves SCAN off "I/O Intr" before the record ever
-        // processed that value, then back on: C's cmd==1 cancel followed by a
-        // cmd==0 register, which clears the flag.
         rec.set_io_intr_scan(false);
         rec.set_io_intr_scan(true);
 
-        rec.process().unwrap();
-        assert_eq!(
-            rec.i32inp, 42,
-            "the re-armed scan performed a real read — it did not inherit the 7 \
-             pushed under the previous registration"
-        );
+        wakes_pass(&mut rec);
+        assert_eq!(rec.i32inp, 7);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 
     /// R12-46. The companion boundary: with the port present, the gate still
@@ -14985,7 +15005,7 @@ A.OEOS
             0,
         );
 
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.i32inp, 7, "the interrupt value, not a read");
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -15020,7 +15040,7 @@ A.OEOS
             RegIface::Octet,
             0,
         );
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.tinp, "ab\\n", "C `epicsStrSnPrintEscaped` into TINP");
 
         // Float64 → F64INP.
@@ -15033,7 +15053,7 @@ A.OEOS
         let _wakeups = scan.take_receiver().unwrap();
         rec.set_io_intr_scan(true);
         fire_interrupt(&rt, 0, ParamValue::Float64(2.5), RegIface::Float64, 0);
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.f64inp, 2.5);
 
         // UInt32Digital → UI32INP, and the registration carries UI32MASK.
@@ -15056,18 +15076,18 @@ A.OEOS
             RegIface::UInt32Digital,
             0xF0,
         );
-        rec.process().unwrap();
+        wakes_pass(&mut rec);
         assert_eq!(rec.ui32inp, 0, "no bit of the change is in UI32MASK");
 
         fire_interrupt(
             &rt,
             0,
-            ParamValue::UInt32Digital(0x03),
+            ParamValue::UInt32Digital(0xF3),
             RegIface::UInt32Digital,
             0x03,
         );
-        rec.process().unwrap();
-        assert_eq!(rec.ui32inp, 0x03);
+        wakes_pass(&mut rec);
+        assert_eq!(rec.ui32inp, 0x03, "the bits UI32MASK selects, as a read");
     }
 
     /// R11-46. C `registerInterrupts` refuses the interface the port does not
@@ -15131,11 +15151,12 @@ A.OEOS
     }
 
     /// R11-46. C `cancelIOInterruptScan` (asynRecord.c:794-806): a put that
-    /// invalidates what the record subscribed to — REASON (:490), IFACE (:494),
-    /// UI32MASK (:497) or a PCNCT=0 detach (:525) — takes the record off the I/O
-    /// Intr scan list, which is what cancels the driver registration.
+    /// invalidates what the record subscribed to — PORT, ADDR, DRVINFO (:1318),
+    /// REASON (:490), IFACE (:494), UI32MASK (:497) or a PCNCT=0 detach (:525) —
+    /// takes the record off the I/O Intr scan list, which is what cancels the
+    /// driver registration.
     #[test]
-    fn reason_iface_ui32mask_and_pcnct_puts_cancel_the_io_intr_scan() {
+    fn a_put_that_moves_the_binding_cancels_the_io_intr_scan() {
         use crate::param::ParamValue;
 
         let (rt, reads) = io_intr_port("r11_46_cancel");
@@ -15152,7 +15173,9 @@ A.OEOS
         // it, and an interrupt is only delivered for the reason it subscribed to.
         let mut reason = 0usize;
 
-        for field in ["REASON", "IFACE", "UI32MASK", "PCNCT"] {
+        for field in [
+            "PORT", "ADDR", "DRVINFO", "REASON", "IFACE", "UI32MASK", "PCNCT",
+        ] {
             rec.set_io_intr_scan(true);
             assert!(scan.is_active(), "{field}: armed");
             // Armed, the registration really does gate a cycle — the control the
@@ -15165,7 +15188,7 @@ A.OEOS
                 crate::interfaces::InterfaceType::Int32,
                 0,
             );
-            rec.process().unwrap();
+            wakes_pass(&mut rec);
             assert_eq!(
                 rec.i32inp, 7,
                 "{field}: armed, the interrupt drove the cycle"
@@ -15177,6 +15200,7 @@ A.OEOS
             );
 
             match field {
+                "PORT" | "ADDR" | "DRVINFO" => {}
                 "REASON" => {
                     rec.reason = 3;
                     reason = 3;
@@ -15270,6 +15294,7 @@ A.OEOS
                 .downcast_mut::<AsynRecord>()
                 .unwrap();
             assert!(rec.io_intr.is_active(), "SCAN=I/O Intr armed the record");
+            let _ = rec.io_intr.take_receiver();
             let reader = inst
                 .add_subscriber("SCAN", 0, DbFieldType::Enum, EventMask::VALUE.bits())
                 .unwrap();

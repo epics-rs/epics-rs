@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::error::{AsynError, AsynResult, AsynStatus};
 use crate::interfaces::InterfaceType;
 use crate::manager::PortManager;
-use crate::port_handle::PortHandle;
+use crate::port_handle::{PortHandle, PortLock};
 use crate::request::{RequestOp, RequestResult};
 use crate::services::PortServices;
 use crate::trace::{TraceManager, TraceMask};
@@ -247,6 +247,14 @@ impl SyncIOHandle {
     /// caller's `pasynUser->timeout`; we cannot, by construction).
     pub fn timeout(&self) -> Option<Duration> {
         self.timeout
+    }
+
+    /// C `pasynManager->queueLockPort` on this user, for a driver whose one
+    /// exchange is several calls: until the returned [`PortLock`] drops, this
+    /// thread's calls on the port run in it and every other user waits.
+    /// Refused as a call of this user would be.
+    pub fn queue_lock_port(&self) -> AsynResult<PortLock> {
+        self.port()?.queue_lock_port(self.user(0))
     }
 
     /// `op` under queueLockPort, `traced` printing C's TRACEIO_DEVICE line on
@@ -757,6 +765,82 @@ mod tests {
             "interface asynFloat64Array is not supported by port"
         );
         assert!(connect(InterfaceType::Octet).is_ok());
+    }
+
+    /// C `queueLockPort` … `queueUnlockPort` around several calls
+    /// (asynManager.c:1833-1958): a request queued meanwhile is served after
+    /// the unlock, on a blocking port and on a synchronous one alike.
+    #[test]
+    fn a_locked_port_serves_only_its_holder() {
+        use std::sync::Mutex;
+
+        struct Logged {
+            base: PortDriverBase,
+            log: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl PortDriver for Logged {
+            fn base(&self) -> &PortDriverBase {
+                &self.base
+            }
+            fn base_mut(&mut self) -> &mut PortDriverBase {
+                &mut self.base
+            }
+            fn io_write_octet(&mut self, _user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+                self.log.lock().unwrap().push(data.to_vec());
+                Ok(data.len())
+            }
+        }
+
+        for can_block in [true, false] {
+            let log = Arc::<Mutex<Vec<Vec<u8>>>>::default();
+            let drv = Logged {
+                base: PortDriverBase::new(
+                    "sync_locked",
+                    1,
+                    PortFlags {
+                        can_block,
+                        ..PortFlags::default()
+                    },
+                    InterfaceMask::OCTET,
+                    InterfaceMask::NONE,
+                ),
+                log: Arc::clone(&log),
+            };
+            let (rt, _jh) = create_port_runtime_unclaimed(drv, RuntimeConfig::default())
+                .expect("the port runtime thread must start");
+            let port = rt.port_handle().clone();
+            let sio = SyncIOHandle::from_handle(
+                port.clone(),
+                0,
+                Duration::from_secs(1),
+                InterfaceType::Octet,
+            )
+            .unwrap();
+
+            let lock = sio.queue_lock_port().unwrap();
+            let other = port
+                .try_submit(
+                    RequestOp::OctetWrite {
+                        data: b"other".to_vec(),
+                    },
+                    AsynUser::new(0).with_addr(0),
+                )
+                .unwrap();
+            sio.write_octet(0, b"one").unwrap();
+            sio.write_octet(0, b"two").unwrap();
+            drop(lock);
+            other.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+            assert_eq!(
+                *log.lock().unwrap(),
+                [b"one".to_vec(), b"two".to_vec(), b"other".to_vec()],
+                "can_block {can_block}"
+            );
+
+            port.submit_blocking(RequestOp::SetEnable { yes: false }, AsynUser::default())
+                .unwrap();
+            let refused = sio.queue_lock_port().map(drop).unwrap_err();
+            assert_eq!(refused.status(), AsynStatus::Disabled);
+        }
     }
 
     /// C `asynOctetSyncIO::writeRead` (`asynOctetSyncIO.c:231-276`) is one

@@ -11,15 +11,18 @@
 //! `dbContext` runs it: on the calling thread.
 
 use std::cell::Cell;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::ca_link::StateNotify;
+use super::db_access::GetFailed;
 use super::{PvDatabase, PvDatabaseInner};
-use crate::error::eca::{ECA_EVDISALLOW, eca_message};
+use crate::error::eca::{ECA_EVDISALLOW, ECA_GETFAIL, eca_message};
 use crate::error::{CaError, CaResult};
 use crate::runtime::sync::oneshot;
 use crate::runtime::task::{
@@ -41,6 +44,10 @@ pub type ClientFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 /// reports the put done, with libca's error text when it did not
 /// complete. No timeout: a positioner move completes when it completes.
 pub type PutCompletion = ClientFuture<Result<(), String>>;
+
+/// Called once with the answer of a get or a put callback, as libca calls
+/// the user's.
+pub type AnswerCallback<T> = Box<dyn FnOnce(Result<T, String>) + Send>;
 
 /// A channel's connection state, as libca's connection handler reports it
 /// (`cs_conn` / `cs_prev_conn`).
@@ -80,15 +87,34 @@ pub trait ClientChannel: Send + Sync {
     /// on, one call at a time with theirs and in its place among their
     /// events, as libca calls both from its receive thread: no event after
     /// a change reaches a subscription before the handler hears of it, nor
-    /// the change before the events ahead of it. A connect is reported only
-    /// while its connection holds, with what it found, which the channel's
-    /// own reads may no longer show by the time the handler runs. An
-    /// in-process channel calls it once, `Connected`, on the calling
-    /// thread, as `dbChannelIO` connects (`dbChannelIO.cpp:43-47`).
+    /// the change before the events ahead of it. A connect is reported with
+    /// what it found, which the channel's own reads may no longer show by
+    /// the time the handler runs: a connection that came and went while
+    /// another callback ran is reported up, then down. An in-process channel
+    /// calls it once, `Connected`, on the calling thread, as `dbChannelIO`
+    /// connects (`dbChannelIO.cpp:43-47`).
     fn subscribe_connection(
         &self,
         handler: Box<dyn Fn(Connection) + Send + Sync>,
     ) -> Result<ClientSubscription, String>;
+
+    /// Until the channel connects, as `ca_pend_io` waits for a search: what
+    /// the connect found, `None` when the channel refuses the handler or
+    /// drops it unconnected. A channel that never connects is waited on for
+    /// good; the caller bounds it. This default is for a channel whose
+    /// handlers wait behind no other callback.
+    async fn connected(&self) -> Option<Connect> {
+        let (connects, mut connected) = tokio::sync::watch::channel(None);
+        let handler = self.subscribe_connection(Box::new(move |c| {
+            if let Connection::Connected(connect) = c {
+                connects.send_replace(Some(connect));
+            }
+        }));
+        let Ok(_handler) = handler else {
+            return None;
+        };
+        *connected.wait_for(Option::is_some).await.ok()?
+    }
 
     /// `ca_array_get_callback` of `count` elements of `dbr_type`, issued
     /// when this resolves: a channel with a send queue first waits, without
@@ -145,6 +171,53 @@ pub trait ClientChannel: Send + Sync {
     /// order, its completion then returned for a plain put too.
     async fn put(&self, value: EpicsValue, callback: bool)
     -> Result<Option<PutCompletion>, String>;
+
+    /// [`Self::issue_get`] with its answer given to `done`, which a network
+    /// channel calls where it calls its handler and its subscriptions, in the
+    /// answer's place among everything the circuit delivers: a get that a
+    /// disconnect ends hears of it before the handler does. `Err` is a get
+    /// never sent, and one whose answer comes after the channel dropped is
+    /// answered to nobody; `done` is then not called. This form is of a
+    /// channel with no circuit: it answers in no order among the events.
+    async fn get_callback(
+        &self,
+        dbr_type: u16,
+        count: u32,
+        done: AnswerCallback<Snapshot>,
+    ) -> Result<(), String> {
+        let mut slot = GetSlot::default();
+        match self.issue_get(dbr_type, count, &mut slot).await {
+            IssuedGet::Ready(got) => done(got.take()),
+            IssuedGet::Pending(reply) => answer_when_done(reply, done),
+        }
+        Ok(())
+    }
+
+    /// [`Self::put`] with a callback, its completion given to `done` as
+    /// [`Self::get_callback`]'s answer is.
+    async fn put_callback(
+        &self,
+        value: EpicsValue,
+        done: AnswerCallback<()>,
+    ) -> Result<(), String> {
+        match self.put(value, true).await? {
+            None => done(Ok(())),
+            Some(completion) => answer_when_done(completion, done),
+        }
+        Ok(())
+    }
+}
+
+/// On the caller's executor, or on the background's when it has none.
+fn answer_when_done<T: Send + 'static>(
+    answer: ClientFuture<Result<T, String>>,
+    done: AnswerCallback<T>,
+) {
+    let answer = async move { done(answer.await) };
+    match Reactor::current() {
+        Some(reactor) => drop(reactor.spawn(answer)),
+        None => drop(spawn_background(CallbackPriority::Medium, answer)),
+    }
 }
 
 /// The caller's place for an answer [`ClientChannel::issue_get`] makes on
@@ -185,23 +258,6 @@ impl dyn ClientChannel + '_ {
             IssuedGet::Ready(got) => got.take(),
             IssuedGet::Pending(reply) => reply.await,
         }
-    }
-
-    /// Until the channel connects, as `ca_pend_io` waits for a search: what
-    /// the connect found, `None` when the channel refuses the handler or
-    /// drops it unconnected. A channel that never connects is waited on for
-    /// good; the caller bounds it.
-    pub async fn connected(&self) -> Option<Connect> {
-        let (connects, mut connected) = tokio::sync::watch::channel(None);
-        let handler = self.subscribe_connection(Box::new(move |c| {
-            if let Connection::Connected(connect) = c {
-                connects.send_replace(Some(connect));
-            }
-        }));
-        let Ok(_handler) = handler else {
-            return None;
-        };
-        *connected.wait_for(Option::is_some).await.ok()?
     }
 }
 
@@ -286,10 +342,63 @@ pub struct CaClientContext {
 }
 
 /// libca's default service (`caInstallDefaultService`,
-/// `dbContext.cpp:59-66`): the context of the database whose
-/// [`PvDatabase::ca_link_init`] ran last. C installs its one database once;
-/// here each database's `dbCaLinkInit` installs its own, the latest winning.
-static DEFAULT_SERVICE: std::sync::RwLock<Option<CaClientContext>> = std::sync::RwLock::new(None);
+/// `dbContext.cpp:59-66`), and the work that waits for one.
+struct DefaultService {
+    /// The context of the database whose [`PvDatabase::ca_link_init`] ran
+    /// last. C installs its one database once; here each database's
+    /// `dbCaLinkInit` installs its own, the latest winning.
+    context: Option<CaClientContext>,
+    waiting: Vec<Weak<Mutex<Work>>>,
+}
+
+static DEFAULT_SERVICE: RwLock<DefaultService> = RwLock::new(DefaultService {
+    context: None,
+    waiting: Vec::new(),
+});
+
+impl DefaultService {
+    /// The context work starts on. `None` also while its database is being
+    /// built: a record not yet initialised has no value to monitor.
+    fn serving(&self) -> Option<(CaClientContext, PvDatabase)> {
+        let ctx = self.context.as_ref()?;
+        let db = ctx.db().filter(|db| !db.is_building())?;
+        Some((ctx.clone(), db))
+    }
+}
+
+/// Work on the default service's context, from
+/// [`CaClientContext::on_default_service`]. Dropping it ends the work, begun
+/// or not.
+#[must_use = "dropping it ends the work"]
+pub struct DefaultServiceTask(Arc<Mutex<Work>>);
+
+type Start = Box<dyn FnOnce(&CaClientContext) -> Option<TaskHandle<()>> + Send>;
+
+enum Work {
+    Waiting(Start),
+    Begun(TaskHandle<()>),
+    Ended,
+}
+
+impl Work {
+    fn begin(work: &Mutex<Self>, ctx: &CaClientContext) {
+        let mut work = work.lock().unwrap_or_else(|e| e.into_inner());
+        if let Self::Waiting(start) = std::mem::replace(&mut *work, Self::Ended)
+            && let Some(task) = start(ctx)
+        {
+            *work = Self::Begun(task);
+        }
+    }
+}
+
+impl Drop for DefaultServiceTask {
+    fn drop(&mut self) {
+        let mut work = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Work::Begun(task) = std::mem::replace(&mut *work, Work::Ended) {
+            task.abort();
+        }
+    }
+}
 
 impl PvDatabase {
     /// A new CA client context (`ca_context_create`) records of this
@@ -302,7 +411,26 @@ impl PvDatabase {
     /// [`CaClientContext::create`] makes from now on, and its context is
     /// [`CaClientContext::of_default_service`].
     pub(super) fn install_default_ca_service(&self) {
-        *DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner()) = Some(self.ca_client());
+        let ctx = self.ca_client();
+        let mut service = DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner());
+        service.context = Some(ctx);
+        drop(service);
+        Self::start_on_default_service();
+    }
+
+    /// Start what waits for a default service, if there is one by now: after
+    /// one was installed, and at the end of a build.
+    pub(super) fn start_on_default_service() {
+        let ((ctx, _db), waiting) = {
+            let mut service = DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner());
+            let Some(serving) = service.serving() else {
+                return;
+            };
+            (serving, std::mem::take(&mut service.waiting))
+        };
+        for work in waiting.iter().filter_map(Weak::upgrade) {
+            Work::begin(&work, &ctx);
+        }
     }
 }
 
@@ -323,6 +451,7 @@ impl CaClientContext {
         let db = DEFAULT_SERVICE
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .context
             .as_ref()?
             .db
             .clone();
@@ -338,9 +467,30 @@ impl CaClientContext {
         DEFAULT_SERVICE
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .context
             .as_ref()
             .filter(|ctx| ctx.db.strong_count() > 0)
             .cloned()
+    }
+
+    /// Run `start` on [`Self::of_default_service`]'s context: now, or, when
+    /// no database is installed or the installed one is still being built,
+    /// once one is and its build is over. What waits starts in the order it
+    /// came. `None` when `start` ran and made no task.
+    pub fn on_default_service(
+        start: impl FnOnce(&Self) -> Option<TaskHandle<()>> + Send + 'static,
+    ) -> Option<DefaultServiceTask> {
+        let mut service = DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner());
+        let work = if let Some((ctx, _db)) = service.serving() {
+            drop(service);
+            Arc::new(Mutex::new(Work::Begun(start(&ctx)?)))
+        } else {
+            let work = Arc::new(Mutex::new(Work::Waiting(Box::new(start))));
+            service.waiting.retain(|work| work.strong_count() > 0);
+            service.waiting.push(Arc::downgrade(&work));
+            work
+        };
+        Some(DefaultServiceTask(work))
     }
 
     /// The event context this context's in-process subscriptions deliver
@@ -395,6 +545,19 @@ impl CaClientContext {
         service.create_channel(name.as_bytes(), &self.events).await
     }
 
+    /// Until the program's CA client is installed, which
+    /// [`Self::create_network`] makes no channel without, or can no longer
+    /// come: the database is isolated or gone.
+    pub async fn client_installed(&self) {
+        let changes = self.db().map(|db| db.inner.ca_links.network_changes());
+        let Some(mut changes) = changes else { return };
+        while self.db().is_some_and(|db| db.lacks_ca_client()) {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Run `future` on the reactor the database's CA links run on. `None`
     /// when the database is gone or captured no reactor.
     pub fn spawn<F>(&self, future: F) -> Option<TaskHandle<F::Output>>
@@ -405,6 +568,16 @@ impl CaClientContext {
         let db = self.db()?;
         let bridge = db.inner.link_puts.network()?;
         Some(bridge.spawn(future))
+    }
+
+    /// Run `request`, one to a channel of this context, to its end on the
+    /// calling thread, which waits out the channel's own circuit as libca's
+    /// caller does (`ca_client_context.cpp:798-820`). `None` when the
+    /// database is gone or captured no reactor, `Err` on a thread that cannot
+    /// wait.
+    pub fn on_caller<F: Future>(&self, request: F) -> Option<Result<F::Output, NotBlockable>> {
+        let bridge = self.db()?.inner.link_puts.network()?.clone();
+        Some(in_caller(&bridge, request))
     }
 }
 
@@ -452,19 +625,15 @@ impl InProcessChannel {
 
     /// `dbChannelIO::subscribe` on its context's event context: the first
     /// event is queued, not delivered, and each reaches `callback` as
-    /// `count` elements of `dbr_type`.
+    /// `count` elements of `dbr_type`, or as `ECA_GETFAIL` when it cannot
+    /// be read as those.
     pub fn subscribe(
         &self,
         dbr_type: u16,
         count: u32,
         mask: u16,
-        callback: impl Fn(Snapshot) + Send + Sync + 'static,
+        callback: impl Fn(CaResult<Snapshot>) + Send + Sync + 'static,
     ) -> Result<InProcessSubscription, String> {
-        let callback = move |event: CaResult<Snapshot>| {
-            if let Ok(snapshot) = event {
-                callback(snapshot)
-            }
-        };
         self.chan
             .subscribe(dbr_type, count, mask, Call::Events(Box::new(callback)))
     }
@@ -522,8 +691,8 @@ impl InProcessChannel {
 /// lowest priority above its own thread's. Entries reach their callbacks
 /// one at a time in post order, on that thread or in [`Self::deliver`],
 /// each after the runs of the context's puts on its record going when it
-/// is taken (`Running`). The context's network subscriptions
-/// ([`Self::subscribe_network`]) are delivered apart, on their own thread.
+/// is taken (`Running`). The context's network callbacks
+/// ([`Self::network_callback`]) are called apart, on their own thread.
 /// The threads return when the last clone drops (`db_close_events`).
 #[derive(Clone, Default)]
 pub struct InProcessEvents(Arc<EventsOwner>);
@@ -546,50 +715,31 @@ impl InProcessEvents {
         Ok(())
     }
 
-    /// A network subscription of this context: each event `values` yields
-    /// (`None` once it ends) reaches `callback` on the context's
-    /// `CAC-callback` thread, one at a time with its other network
-    /// callbacks, as libca's receive thread calls them under the context's
-    /// `cbMutex` (`tcpiiu.cpp:498-519`). The thread starts at the highest
-    /// priority below the first network subscriber's, as the receive thread
-    /// is below the context creator's (`tcpiiu.cpp:676-678`). A callback
-    /// that waits holds up the context's network delivery only.
-    pub fn subscribe_network(
+    /// A network callback of this context, called on the context's
+    /// `CAC-callback` thread with each call queued through the returned
+    /// [`NetworkCalls`], one at a time with its other network callbacks, as
+    /// libca's receive threads call them under the context's `cbMutex`
+    /// (`tcpiiu.cpp:498-519`). The thread starts at the highest priority
+    /// below the first network subscriber's, as the receive thread is below
+    /// the context creator's (`tcpiiu.cpp:676-678`). A callback that waits
+    /// holds up the context's network callbacks only.
+    pub fn network_callback<T: Send + 'static>(
         &self,
-        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<CaResult<Snapshot>>> + Send>,
-        callback: Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>,
-    ) -> Result<ClientSubscription, String> {
-        self.subscribe_route(NetworkRoute::Events(NetworkFlow::new(values, callback)))
-    }
-
-    /// [`Self::subscribe_network`] of a subscription whose `values` place
-    /// its reads among its events.
-    pub fn subscribe_network_ordered(
-        &self,
-        values: NetworkValues,
-        callback: Box<dyn Fn(Ordered) + Send + Sync>,
-    ) -> Result<ClientSubscription, String> {
-        self.subscribe_route(NetworkRoute::Ordered(NetworkFlow::new(values, callback)))
-    }
-
-    /// [`Self::subscribe_network`] of a network channel's connection
-    /// handler: each change `changes` yields reaches `handler` there.
-    pub fn subscribe_network_connection(
-        &self,
-        changes: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Connection>> + Send>,
-        handler: Box<dyn Fn(Connection) + Send + Sync>,
-    ) -> Result<ClientSubscription, String> {
-        self.subscribe_route(NetworkRoute::Connection(NetworkFlow::new(changes, handler)))
-    }
-
-    fn subscribe_route(&self, route: NetworkRoute) -> Result<ClientSubscription, String> {
+        callback: Box<dyn Fn(T) + Send + Sync>,
+    ) -> Result<(ClientSubscription, NetworkCalls<T>), String> {
         let events = &self.0.0;
         events.start_network()?;
-        let route = Arc::new(route);
-        events.network.routes.lock().push(Arc::downgrade(&route));
-        // Its first poll is what registers the waker its values wake.
-        events.network.thread.wake();
-        Ok(ClientSubscription::new(NetworkSubscription(route)))
+        let waiting = Arc::new(parking_lot::Mutex::new(Some(Calls::default())));
+        let target = Arc::new(NetworkTarget {
+            waiting: waiting.clone(),
+            callback: Callback::new(callback),
+        });
+        let calls = NetworkCalls {
+            network: events.network.clone(),
+            target: Arc::<NetworkTarget<T>>::downgrade(&target),
+            waiting,
+        };
+        Ok((ClientSubscription::new(NetworkSubscription(target)), calls))
     }
 }
 
@@ -605,7 +755,7 @@ struct EventsOwner(Arc<Events>);
 impl Drop for EventsOwner {
     fn drop(&mut self) {
         self.0.cac_event.stop();
-        self.0.network.thread.stop();
+        self.0.network.stop();
     }
 }
 
@@ -617,15 +767,72 @@ struct Events {
     consumer: parking_lot::Mutex<()>,
     running: Running,
     cac_event: Deliverer,
-    network: Network,
+    network: Arc<Network>,
 }
 
-/// The context's network subscriptions, which only their own thread
-/// delivers.
+/// The context's network calls, which only their own thread makes.
 #[derive(Default)]
 struct Network {
-    routes: parking_lot::Mutex<Vec<Weak<NetworkRoute>>>,
+    queue: parking_lot::Mutex<NetworkQueue>,
     thread: Deliverer,
+}
+
+/// The calls waiting, each circuit's in the order queued. The circuits take
+/// turns of one call, so a circuit waits for none of another's but where a
+/// callback has calls on both: those too are made in the order queued.
+#[derive(Default)]
+struct NetworkQueue {
+    /// The circuits with a call waiting.
+    circuits: BTreeMap<u64, CircuitCalls>,
+    /// The number of the call queued last.
+    queued: u64,
+    /// The circuit whose turn was last.
+    turn: u64,
+    /// The context is gone: no call waits, and none is taken in.
+    ended: bool,
+}
+
+#[derive(Default)]
+struct CircuitCalls {
+    waiting: VecDeque<QueuedCall>,
+    /// The number of the last one that is no update.
+    call: u64,
+}
+
+struct QueuedCall {
+    number: u64,
+    /// The circuit and number of the callback's call before this one, when
+    /// that is on another circuit.
+    after: Option<(u64, u64)>,
+    target: Weak<dyn NetworkTargetCalls>,
+}
+
+impl NetworkQueue {
+    /// The callback whose call is next.
+    fn next(&mut self) -> Option<Weak<dyn NetworkTargetCalls>> {
+        // A call waits only for one queued before it, so the oldest of the
+        // circuits' first calls never waits.
+        let ready = |calls: &CircuitCalls| {
+            calls.waiting.front().is_some_and(|call| {
+                call.after.is_none_or(|(circuit, number)| {
+                    let ahead = (self.circuits.get(&circuit)).and_then(|c| c.waiting.front());
+                    ahead.is_none_or(|ahead| ahead.number > number)
+                })
+            })
+        };
+        let later = (Bound::Excluded(self.turn), Bound::Unbounded);
+        let circuit = (self.circuits.range(later))
+            .chain(self.circuits.range(..=self.turn))
+            .find(|(_, calls)| ready(calls))
+            .map(|(&circuit, _)| circuit)?;
+        self.turn = circuit;
+        let calls = self.circuits.get_mut(&circuit)?;
+        let call = calls.waiting.pop_front();
+        if calls.waiting.is_empty() {
+            self.circuits.remove(&circuit);
+        }
+        call.map(|call| call.target)
+    }
 }
 
 /// One of a context's delivery threads, started by the first subscription
@@ -633,16 +840,19 @@ struct Network {
 #[derive(Default)]
 struct Deliverer {
     starting: parking_lot::Mutex<()>,
-    started: OnceLock<Started>,
-    stop: Arc<AtomicBool>,
+    /// The waker every take the thread delivers parks on: the event chain has
+    /// one `ppendsem`, so a take with any other waker would leave the thread
+    /// asleep on the next post.
+    waker: OnceLock<Waker>,
+    asked: Arc<Asked>,
 }
 
-/// The thread, and the waker every take it delivers parks on: the event
-/// chain has one `ppendsem`, so a take with any other waker would leave the
-/// thread asleep on the next post.
-struct Started {
-    thread: std::thread::Thread,
-    waker: Waker,
+/// What a [`Deliverer`]'s thread is asked for, apart from its park token: a
+/// callback that parks, as `block_on_sync` does, takes that.
+#[derive(Default)]
+struct Asked {
+    pass: AtomicBool,
+    stop: AtomicBool,
 }
 
 impl Deliverer {
@@ -655,45 +865,43 @@ impl Deliverer {
         pass: impl Fn() + Send + 'static,
     ) -> Result<(), String> {
         let _starting = self.starting.lock();
-        if self.started.get().is_some() {
+        if self.waker.get().is_some() {
             return Ok(());
         }
-        let stop = self.stop.clone();
+        let asked = self.asked.clone();
         let handle = spawn_dedicated_thread(
             name.into(),
             ThreadPriority::Custom(priority),
             stack,
             move || {
-                while !stop.load(Ordering::Acquire) {
+                loop {
+                    while !asked.pass.swap(false, Ordering::Acquire) {
+                        std::thread::park();
+                    }
+                    if asked.stop.load(Ordering::Acquire) {
+                        return;
+                    }
                     pass();
-                    std::thread::park();
                 }
             },
         )
         .map_err(|e| format!("{name} thread could not be created: {e}"))?;
-        let thread = handle.thread().clone();
-        let waker = Waker::from(Arc::new(Unpark(thread.clone())));
-        let _ = self.started.set(Started {
-            thread: thread.clone(),
-            waker,
-        });
-        // Its first pass may have run before it had the waker to park on.
-        thread.unpark();
+        let _ = self.waker.set(Waker::from(Arc::new(Ask {
+            asked: self.asked.clone(),
+            thread: handle.thread().clone(),
+        })));
+        self.wake();
         Ok(())
     }
 
-    fn waker(&self) -> Option<&Waker> {
-        self.started.get().map(|started| &started.waker)
-    }
-
     fn wake(&self) {
-        if let Some(started) = self.started.get() {
-            started.thread.unpark();
+        if let Some(waker) = self.waker.get() {
+            waker.wake_by_ref();
         }
     }
 
     fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        self.asked.stop.store(true, Ordering::Release);
         self.wake();
     }
 }
@@ -703,11 +911,20 @@ fn own_priority() -> u32 {
     thread_by_id(current_thread_id()).map_or(ThreadPriority::Medium.value(), |t| t.epics_priority())
 }
 
-struct Unpark(std::thread::Thread);
+/// Asks a [`Deliverer`]'s thread for a pass.
+struct Ask {
+    asked: Arc<Asked>,
+    thread: std::thread::Thread,
+}
 
-impl Wake for Unpark {
+impl Wake for Ask {
     fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.asked.pass.store(true, Ordering::Release);
+        self.thread.unpark();
     }
 }
 
@@ -723,6 +940,19 @@ thread_local! {
     /// drop of a subscription waits and [`InProcessEvents::deliver`] is
     /// refused.
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+thread_local! {
+    static ON_CLIENT_CALLBACK_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread is the one a context calls its network
+/// callbacks on, C `caClientCallbackThreadId`: a request made there never
+/// waits for its circuit, which would hold up every other circuit's
+/// callbacks (`tcpiiu.cpp:1719`). The in-process callbacks' thread waits, as
+/// `dbContext`'s event task does.
+pub fn on_client_callback_thread() -> bool {
+    ON_CLIENT_CALLBACK_THREAD.get()
 }
 
 /// [`IN_CALLBACK`] across one callback, restored on every exit.
@@ -776,13 +1006,14 @@ impl Events {
         self.network
             .thread
             .start("CAC-callback", below, StackSizeClass::Big, move || {
+                ON_CLIENT_CALLBACK_THREAD.set(true);
                 let _delivering = Delivering::enter(&events);
-                events.network.deliver();
+                events.network.make_calls();
             })
     }
 
     fn deliver(&self) {
-        let Some(waker) = self.cac_event.waker() else {
+        let Some(waker) = self.cac_event.waker.get() else {
             return;
         };
         // A thread in a run never waits for the turn: its holder may be
@@ -855,29 +1086,25 @@ fn let_go(context: DeliveryContext) -> Option<Box<dyn Send>> {
 }
 
 impl Network {
-    /// Each value ready now to its callback, the subscriptions in turn.
-    fn deliver(&self) {
-        let Some(waker) = self.thread.waker() else {
-            return;
-        };
-        let mut cx = Context::from_waker(waker);
-        let routes = self.routes();
+    /// Every call waiting, on the network thread.
+    fn make_calls(&self) {
         loop {
-            let mut taken = false;
-            for route in &routes {
-                taken |= route.deliver(&mut cx);
-            }
-            if !taken {
-                break;
+            let next = self.queue.lock().next();
+            let Some(target) = next else { return };
+            if let Some(target) = target.upgrade() {
+                target.call();
             }
         }
     }
 
-    /// The routes whose subscriptions live.
-    fn routes(&self) -> Vec<Arc<NetworkRoute>> {
-        let mut routes = self.routes.lock();
-        routes.retain(|route| route.strong_count() > 0);
-        routes.iter().filter_map(Weak::upgrade).collect()
+    fn stop(&self) {
+        let waiting = {
+            let mut queue = self.queue.lock();
+            queue.ended = true;
+            std::mem::take(&mut queue.circuits)
+        };
+        drop(waiting);
+        self.thread.stop();
     }
 }
 
@@ -1008,7 +1235,6 @@ struct Route {
     record: RecordKey,
     notify: StateNotify,
     count: u32,
-    /// Called with no `Err` event.
     callback: Callback<Call>,
     /// A read failed since the last read's end.
     read_failed: AtomicBool,
@@ -1020,14 +1246,16 @@ impl Route {
             return;
         }
         let read = event.mask() == EventMask::READ;
-        // `callStateNotify`'s `ECA_GETFAIL` reaches no callback here.
         match self.notify.state_notify(event, self.count) {
-            Some(snapshot) if read => self.read(Ordered::Read(snapshot)),
-            Some(snapshot) => self.callback.call(|call| match call {
-                Call::Events(call) => call(Ok(snapshot)),
-                Call::Ordered(call) => call(Ordered::Event(Ok(snapshot))),
-            }),
-            None if read => self.read_failed.store(true, Ordering::Relaxed),
+            Some(Ok(snapshot)) if read => self.read(Ordered::Read(snapshot)),
+            _ if read => self.read_failed.store(true, Ordering::Relaxed),
+            Some(event) => {
+                let event = event.map_err(|GetFailed| CaError::ServerError(ECA_GETFAIL));
+                self.callback.call(|call| match call {
+                    Call::Events(call) => call(event),
+                    Call::Ordered(call) => call(Ordered::Event(event)),
+                })
+            }
             None => {}
         }
     }
@@ -1053,82 +1281,161 @@ impl Route {
 /// The hold of a read's reply: its subscription's route.
 struct ReadDone(Arc<Route>);
 
-/// A network subscription's events, as a stream's `poll_next`.
-pub type NetworkValues = Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<Ordered>> + Send>;
-
-/// One network subscription's way from its values to its callback.
-enum NetworkRoute {
-    Events(NetworkFlow<CaResult<Snapshot>>),
-    Ordered(NetworkFlow<Ordered>),
-    Connection(NetworkFlow<Connection>),
+/// The calls waiting for one network callback, oldest first.
+struct Calls<T> {
+    waiting: VecDeque<T>,
+    newest: Option<Newest>,
 }
 
-impl NetworkRoute {
-    /// Its next value to its callback, if one is there; whether one was.
-    fn deliver(&self, cx: &mut Context<'_>) -> bool {
-        match self {
-            Self::Events(flow) => flow.deliver(cx),
-            Self::Ordered(flow) => flow.deliver(cx),
-            Self::Connection(flow) => flow.deliver(cx),
-        }
-    }
+/// The call queued last, waiting or made.
+#[derive(Clone, Copy)]
+struct Newest {
+    circuit: u64,
+    number: u64,
+    update: bool,
+}
 
-    /// Cancels its callback and ends its values.
-    fn end(&self) {
-        match self {
-            Self::Events(flow) => flow.end(),
-            Self::Ordered(flow) => flow.end(),
-            Self::Connection(flow) => flow.end(),
+impl<T> Default for Calls<T> {
+    fn default() -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            newest: None,
         }
     }
 }
 
-/// A network subscription's values, each a `T`, and its callback of them.
-struct NetworkFlow<T> {
-    /// `None` once they end or the subscription drops.
-    values: parking_lot::Mutex<Option<Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<T>> + Send>>>,
+/// `None` once the subscription dropped.
+type Waiting<T> = parking_lot::Mutex<Option<Calls<T>>>;
+
+/// Queues the calls of a network callback
+/// ([`InProcessEvents::network_callback`]). None is made once the callback's
+/// subscription drops.
+pub struct NetworkCalls<T> {
+    network: Arc<Network>,
+    /// Never upgraded here: a client's receive path must not become the last
+    /// owner of a callback.
+    target: Weak<dyn NetworkTargetCalls>,
+    waiting: Arc<Waiting<T>>,
+}
+
+impl<T> Clone for NetworkCalls<T> {
+    fn clone(&self) -> Self {
+        Self {
+            network: self.network.clone(),
+            target: self.target.clone(),
+            waiting: self.waiting.clone(),
+        }
+    }
+}
+
+impl<T> NetworkCalls<T> {
+    /// The calls waiting past which an update takes the place of the update
+    /// behind it.
+    const UPDATES: usize = 256;
+
+    /// Queue a call for what `circuit` delivered, behind everything queued
+    /// for the context's callbacks on that circuit and behind every call of
+    /// this one. `circuit` is any number of the connection's own.
+    pub fn call(&self, circuit: u64, with: T) {
+        self.queue(circuit, with, false);
+    }
+
+    /// [`Self::call`] with a subscription update. When 256 calls of this
+    /// callback wait and the newest is an update of `circuit` too, behind
+    /// every other callback's [`Self::call`] of that circuit, this one takes
+    /// its place: an update may pass the updates of the context's other
+    /// callbacks, and never an answer or a connection.
+    pub fn update(&self, circuit: u64, with: T) {
+        self.queue(circuit, with, true);
+    }
+
+    /// Whether the callback's subscription dropped.
+    pub fn ended(&self) -> bool {
+        self.waiting.lock().is_none()
+    }
+
+    fn queue(&self, circuit: u64, with: T, update: bool) {
+        let mut queue = self.network.queue.lock();
+        let mut waiting = self.waiting.lock();
+        let Some(calls) = waiting.as_mut() else {
+            return;
+        };
+        if queue.ended {
+            return;
+        }
+        if update
+            && calls.waiting.len() >= Self::UPDATES
+            && calls.newest.is_some_and(|n| {
+                let call = queue.circuits.get(&circuit).map_or(0, |c| c.call);
+                n.update && n.circuit == circuit && n.number > call
+            })
+            && let Some(newest) = calls.waiting.back_mut()
+        {
+            let replaced = std::mem::replace(newest, with);
+            drop((waiting, queue));
+            drop(replaced);
+            return;
+        }
+        let idle = queue.circuits.is_empty();
+        queue.queued += 1;
+        let number = queue.queued;
+        let newest = Newest {
+            circuit,
+            number,
+            update,
+        };
+        let before = calls.newest.replace(newest);
+        calls.waiting.push_back(with);
+        let on_circuit = queue.circuits.entry(circuit).or_default();
+        if !update {
+            on_circuit.call = number;
+        }
+        on_circuit.waiting.push_back(QueuedCall {
+            number,
+            after: before
+                .filter(|before| before.circuit != circuit)
+                .map(|before| (before.circuit, before.number)),
+            target: self.target.clone(),
+        });
+        drop((waiting, queue));
+        if idle {
+            self.network.thread.wake();
+        }
+    }
+}
+
+/// A network callback and the calls waiting for it.
+struct NetworkTarget<T> {
+    waiting: Arc<Waiting<T>>,
     callback: Callback<Box<dyn Fn(T) + Send + Sync>>,
 }
 
-impl<T> NetworkFlow<T> {
-    fn new(
-        values: Box<dyn FnMut(&mut Context<'_>) -> Poll<Option<T>> + Send>,
-        callback: Box<dyn Fn(T) + Send + Sync>,
-    ) -> Self {
-        Self {
-            values: parking_lot::Mutex::new(Some(values)),
-            callback: Callback::new(callback),
-        }
-    }
+/// A [`NetworkTarget`], whatever it is called with.
+trait NetworkTargetCalls: Send + Sync {
+    /// Make its oldest call.
+    fn call(&self);
 
-    fn deliver(&self, cx: &mut Context<'_>) -> bool {
-        let next = {
-            let mut values = self.values.lock();
-            let Some(poll_next) = values.as_mut() else {
-                return false;
-            };
-            let next = poll_next(cx);
-            if let Poll::Ready(None) = next {
-                *values = None;
-            }
-            next
-        };
-        let Poll::Ready(Some(event)) = next else {
-            return false;
-        };
-        self.callback.call(|call| call(event));
-        true
+    /// Cancels its callback and drops its calls.
+    fn end(&self);
+}
+
+impl<T: Send> NetworkTargetCalls for NetworkTarget<T> {
+    fn call(&self) {
+        let next = (self.waiting.lock().as_mut()).and_then(|calls| calls.waiting.pop_front());
+        if let Some(with) = next {
+            self.callback.call(|call| call(with));
+        }
     }
 
     fn end(&self) {
         self.callback.cancel();
-        let values = self.values.lock().take();
-        drop(values);
+        let waiting = self.waiting.lock().take();
+        drop(waiting);
     }
 }
 
-/// Dropping it cancels its callback and ends its values.
-struct NetworkSubscription(Arc<NetworkRoute>);
+/// Dropping it cancels its callback and drops its calls.
+struct NetworkSubscription(Arc<dyn NetworkTargetCalls>);
 
 impl Drop for NetworkSubscription {
     fn drop(&mut self) {
@@ -1509,7 +1816,12 @@ mod tests {
         let running = Arc::new(Running::default());
         let going = Run::start(&running, RECORD);
         let waited = waiting(&running);
-        std::thread::sleep(SETTLE);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        // A wake that finds the waiter: it has read which runs are going.
+        while running.ended.notify_all() == 0 {
+            assert!(std::time::Instant::now() < deadline, "never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let later = Run::start(&running, RECORD);
         assert!(waited.recv_timeout(SETTLE).is_err(), "before the run ends");
         drop(going);
@@ -1528,6 +1840,266 @@ mod tests {
         waiting(&running)
             .recv_timeout(fact_budget::FACT_BUDGET)
             .unwrap();
+    }
+
+    /// What a context's network callbacks were called with, its thread held
+    /// in a callback of another circuit until [`Made::next`].
+    struct Made {
+        events: InProcessEvents,
+        send: mpsc::Sender<(&'static str, usize)>,
+        made: mpsc::Receiver<(&'static str, usize)>,
+        go: Option<mpsc::Sender<()>>,
+        /// Its drop waits for the held callback, so it is behind `go`.
+        _hold: ClientSubscription,
+    }
+
+    impl Made {
+        fn held() -> Self {
+            let events = InProcessEvents::default();
+            let (send, made) = mpsc::channel();
+            let (go, going) = mpsc::channel::<()>();
+            let going = parking_lot::Mutex::new(going);
+            let (held, holding) = mpsc::channel();
+            let hold = move |()| {
+                held.send(()).unwrap();
+                let _ = going.lock().recv();
+            };
+            let (_hold, calls) = events.network_callback(Box::new(hold)).unwrap();
+            calls.call(0, ());
+            holding.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+            Self {
+                events,
+                send,
+                made,
+                go: Some(go),
+                _hold,
+            }
+        }
+
+        fn callback(&self, name: &'static str) -> (ClientSubscription, NetworkCalls<usize>) {
+            let send = self.send.clone();
+            let callback = move |with| send.send((name, with)).unwrap();
+            self.events.network_callback(Box::new(callback)).unwrap()
+        }
+
+        fn take(&self) -> (&'static str, usize) {
+            self.made.recv_timeout(fact_budget::FACT_BUDGET).unwrap()
+        }
+
+        /// The next `n` calls, with those waiting let go.
+        fn next(&mut self, n: usize) -> Vec<(&'static str, usize)> {
+            self.go.take();
+            (0..n).map(|_| self.take()).collect()
+        }
+    }
+
+    /// The calls of one circuit are made in the order it delivered what they
+    /// are for, whichever callback came first.
+    #[test]
+    fn a_circuits_calls_are_made_in_the_order_it_delivered_them() {
+        for b_first in [false, true] {
+            let mut made = Made::held();
+            let (a, b);
+            if b_first {
+                b = made.callback("b");
+                a = made.callback("a");
+            } else {
+                a = made.callback("a");
+                b = made.callback("b");
+            }
+            a.1.update(1, 1);
+            a.1.update(1, 2);
+            b.1.call(1, 3);
+            b.1.update(1, 4);
+            a.1.update(1, 5);
+            assert_eq!(
+                made.next(5),
+                [("a", 1), ("a", 2), ("b", 3), ("b", 4), ("a", 5)]
+            );
+        }
+    }
+
+    /// Two circuits take turns, so neither waits for the other's backlog.
+    #[test]
+    fn circuits_take_turns_of_one_call() {
+        let mut made = Made::held();
+        let (a, b) = (made.callback("a"), made.callback("b"));
+        for n in 0..3 {
+            a.1.update(1, n);
+        }
+        b.1.update(2, 0);
+        b.1.update(2, 1);
+        assert_eq!(
+            made.next(5),
+            [("a", 0), ("b", 0), ("a", 1), ("b", 1), ("a", 2)]
+        );
+    }
+
+    /// A callback that waits holds its own context's calls, no other's.
+    #[test]
+    fn a_waiting_callback_holds_its_own_context_only() {
+        let mut made = Made::held();
+        let own = made.callback("own");
+        own.1.update(1, 1);
+        let send = made.send.clone();
+        let events = InProcessEvents::default();
+        let other = move |with| send.send(("other", with)).unwrap();
+        let other = events.network_callback(Box::new(other)).unwrap();
+        other.1.update(1, 2);
+        assert_eq!(made.take(), ("other", 2));
+        assert_eq!(made.next(1), [("own", 1)]);
+    }
+
+    /// A callback whose channel changed circuits has the old circuit's calls
+    /// first, and the new circuit's others wait behind its own there.
+    #[test]
+    fn a_callbacks_calls_keep_their_order_from_circuit_to_circuit() {
+        let mut made = Made::held();
+        let (a, b, up) = (
+            made.callback("a"),
+            made.callback("b"),
+            made.callback("handler"),
+        );
+        a.1.update(2, 1);
+        a.1.update(2, 2);
+        up.1.call(2, 3);
+        up.1.call(1, 4);
+        b.1.update(1, 5);
+        assert_eq!(
+            made.next(5),
+            [("a", 1), ("a", 2), ("handler", 3), ("handler", 4), ("b", 5)]
+        );
+    }
+
+    /// A dropped subscription's waiting calls are not made and hold up none,
+    /// not on the circuit they wait on nor behind it on the next.
+    #[test]
+    fn a_dropped_subscriptions_waiting_calls_are_not_made() {
+        let mut made = Made::held();
+        let (a, b) = (made.callback("a"), made.callback("b"));
+        a.1.update(1, 1);
+        b.1.update(1, 2);
+        a.1.update(1, 3);
+        a.1.update(2, 4);
+        b.1.update(2, 5);
+        drop(a.0);
+        assert!(a.1.ended());
+        a.1.update(1, 6);
+        a.1.call(1, 7);
+        b.1.update(2, 8);
+        assert_eq!(made.next(3), [("b", 2), ("b", 5), ("b", 8)]);
+    }
+
+    /// Past [`NetworkCalls::UPDATES`] an update takes the place of the newest
+    /// one waiting, so what the circuit delivered before another callback's
+    /// call is still called before it, and each callback's last value comes.
+    #[test]
+    fn an_update_past_the_bound_takes_the_place_of_the_newest() {
+        const BOUND: usize = NetworkCalls::<usize>::UPDATES;
+        let mut made = Made::held();
+        let (a, b) = (made.callback("a"), made.callback("b"));
+        for n in 1..=BOUND {
+            a.1.update(1, n);
+        }
+        b.1.update(1, 0);
+        a.1.update(1, BOUND + 1);
+        a.1.update(1, BOUND + 2);
+        let mut calls = made.next(BOUND + 1);
+        let last = calls.split_off(BOUND - 1);
+        assert!(calls.into_iter().eq((1..BOUND).map(|n| ("a", n))));
+        assert_eq!(last, [("a", BOUND + 2), ("b", 0)]);
+    }
+
+    /// Nor does an update pass another callback's call: a get's answer read
+    /// after the events ahead of it is called before those behind it, so its
+    /// value is not the last one stored.
+    #[test]
+    fn past_the_bound_no_update_passes_another_callbacks_call() {
+        const BOUND: usize = NetworkCalls::<usize>::UPDATES;
+        let mut made = Made::held();
+        let (a, get, other) = (
+            made.callback("a"),
+            made.callback("get"),
+            made.callback("other"),
+        );
+        for n in 1..=BOUND {
+            a.1.update(1, n);
+        }
+        get.1.call(1, 0);
+        a.1.update(1, BOUND + 1);
+        // One on another circuit is passed by none of this one's.
+        other.1.call(2, 0);
+        a.1.update(1, BOUND + 2);
+        let mut calls = made.next(BOUND + 3);
+        assert_eq!(calls.remove(1), ("other", 0), "the circuits take turns");
+        let last = calls.split_off(BOUND);
+        assert!(calls.into_iter().eq((1..=BOUND).map(|n| ("a", n))));
+        assert_eq!(last, [("get", 0), ("a", BOUND + 2)]);
+    }
+
+    /// Only an update of the same circuit is replaced: an outage is called
+    /// however many updates wait, and nothing merges across it.
+    #[test]
+    fn past_the_bound_no_call_and_no_other_circuits_update_is_replaced() {
+        const BOUND: usize = NetworkCalls::<usize>::UPDATES;
+        let mut made = Made::held();
+        let a = made.callback("a");
+        for n in 1..=BOUND {
+            a.1.update(1, n);
+        }
+        a.1.call(1, 1001);
+        a.1.update(1, 1002);
+        a.1.update(2, 1003);
+        a.1.update(2, 1004);
+        let mut calls = made.next(BOUND + 3);
+        let last = calls.split_off(BOUND - 1);
+        assert!(calls.into_iter().eq((1..BOUND).map(|n| ("a", n))));
+        assert_eq!(last, [("a", BOUND), ("a", 1001), ("a", 1002), ("a", 1004)]);
+    }
+
+    /// The calls waiting when the context goes are dropped, and it takes in
+    /// no more.
+    #[test]
+    fn a_dropped_context_makes_no_waiting_call() {
+        let mut made = Made::held();
+        let (a, calls) = made.callback("a");
+        calls.update(1, 1);
+        drop(std::mem::take(&mut made.events));
+        calls.update(1, 2);
+        calls.call(1, 3);
+        assert!(calls.network.queue.lock().circuits.is_empty());
+        let Made { send, made, go, .. } = made;
+        drop((go, send));
+        drop(a);
+        let ended = made.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// A callback that parks takes its thread's park token, and with it no
+    /// pass and no stop the thread was asked for meanwhile.
+    #[test]
+    fn a_deliverer_hears_what_it_is_asked_while_a_callback_parks() {
+        let deliverer = Deliverer::default();
+        let (begin, begun) = mpsc::channel();
+        let asked = Arc::new(std::sync::Barrier::new(2));
+        let pass = {
+            let asked = asked.clone();
+            move || {
+                begin.send(()).unwrap();
+                asked.wait();
+                std::thread::park_timeout(Duration::ZERO);
+            }
+        };
+        let (priority, stack) = (own_priority(), StackSizeClass::Medium);
+        deliverer.start("test", priority, stack, pass).unwrap();
+        let next = || begun.recv_timeout(fact_budget::FACT_BUDGET);
+        assert_eq!(next(), Ok(()));
+        deliverer.wake();
+        asked.wait();
+        assert_eq!(next(), Ok(()), "the wake");
+        deliverer.stop();
+        asked.wait();
+        assert_eq!(next(), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     /// The default service is the database whose `ca_link_init` ran last,
@@ -1561,6 +2133,79 @@ mod tests {
         drop(a);
     }
 
+    /// Work on the default service starts once there is one and its build is
+    /// over, whichever of the two comes last, in the order it came; what was
+    /// dropped before never starts.
+    #[epics_macros_rs::epics_test]
+    async fn work_waits_for_a_built_default_service() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (begun, starts) = std::sync::mpsc::channel();
+        let work = |name: &'static str| {
+            let begun = begun.clone();
+            CaClientContext::on_default_service(move |ctx| {
+                begun.send(name).unwrap();
+                ctx.spawn(std::future::pending())
+            })
+            .expect("work that waits, or its task")
+        };
+        let started = || starts.try_iter().collect::<Vec<_>>();
+
+        let _first = work("first");
+        let replaced = work("replaced");
+        drop(replaced);
+        let _second = work("second");
+        assert_eq!(DEFAULT_SERVICE.read().unwrap().waiting.len(), 2);
+        let db = Arc::new(PvDatabase::new());
+        let build = crate::server::scan::BuildHold::of(&db);
+        assert!(db.ca_link_init());
+        let _during = work("during the build");
+        assert_eq!(started(), [""; 0]);
+        drop(build);
+        assert_eq!(started(), ["first", "second", "during the build"]);
+        let _after = work("after");
+        assert_eq!(started(), ["after"]);
+
+        db.ca_link_shutdown();
+        drop(db);
+        let _late = work("no database");
+        assert_eq!(started(), [""; 0]);
+        let unbuilt = PvDatabase::new();
+        assert!(unbuilt.ca_link_init());
+        assert_eq!(started(), ["no database"]);
+    }
+
+    /// Dropping begun work ends its task, whether it began at once or waited
+    /// and saw a second service installed; work that made none is `None`.
+    #[epics_macros_rs::epics_test]
+    async fn dropped_work_ends_its_task() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let work = || {
+            let (held, ended) = oneshot::channel::<()>();
+            let work = CaClientContext::on_default_service(|ctx| {
+                ctx.spawn(async move {
+                    let _held = held;
+                    std::future::pending().await
+                })
+            });
+            (work.expect("work that waits, or its task"), ended)
+        };
+
+        let waited = work();
+        let [one, other] = [PvDatabase::new(), PvDatabase::new()];
+        assert!(one.ca_link_init());
+        assert!(other.ca_link_init());
+        let at_once = work();
+        assert!(CaClientContext::on_default_service(|_| None).is_none());
+        for (work, ended) in [waited, at_once] {
+            drop(work);
+            assert!(ended.await.is_err());
+        }
+    }
+
     /// A database whose `ca_link_init` refused (no reactor) is not installed.
     #[cfg(tokio_backend)]
     #[test]
@@ -1571,5 +2216,69 @@ mod tests {
         let db = PvDatabase::new();
         assert!(!db.ca_link_init());
         assert!(CaClientContext::create().is_none());
+    }
+
+    /// The wait for a client ends when one is installed, and when none can
+    /// come: the database was isolated or is gone.
+    #[epics_macros_rs::epics_test]
+    async fn the_wait_for_a_client_ends_with_it_or_the_chance_of_it() {
+        use crate::server::database::{LinkRef, LinkSet};
+
+        /// Whether the link set has a client.
+        #[derive(Clone)]
+        struct Client(bool);
+
+        #[async_trait::async_trait]
+        impl LinkSet for Client {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+
+            fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+                self.0.then(|| Arc::new(self.clone()) as _)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl CaClientService for Client {
+            async fn create_channel(
+                &self,
+                _: &[u8],
+                _: &InProcessEvents,
+            ) -> Option<Arc<dyn ClientChannel>> {
+                None
+            }
+        }
+
+        fn ended(wait: std::pin::Pin<&mut impl Future>) -> bool {
+            let mut cx = Context::from_waker(Waker::noop());
+            wait.poll(&mut cx).is_ready()
+        }
+
+        let [installed, isolated, gone] = [(); 3].map(|()| PvDatabase::new());
+        let contexts = [&installed, &isolated, &gone].map(PvDatabase::ca_client);
+        let mut waits = contexts.each_ref().map(|c| Box::pin(c.client_installed()));
+        for wait in &mut waits {
+            assert!(!ended(wait.as_mut()));
+        }
+        installed
+            .register_link_set("ca", Arc::new(Client(false)))
+            .await;
+        assert!(!ended(waits[0].as_mut()), "a link set without a client");
+        installed
+            .register_link_set("ca", Arc::new(Client(true)))
+            .await;
+        isolated.ca_link_isolate();
+        drop(gone);
+        for (wait, end) in waits.iter_mut().zip(["installed", "isolated", "gone"]) {
+            assert!(ended(wait.as_mut()), "{end}");
+        }
+        for ctx in &contexts {
+            assert!(ended(std::pin::pin!(ctx.client_installed())));
+        }
     }
 }

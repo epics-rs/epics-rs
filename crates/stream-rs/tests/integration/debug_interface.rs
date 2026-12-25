@@ -101,7 +101,7 @@ struct RecordType {
 }
 
 impl StreamRecordType for RecordType {
-    fn init_record(&self, _record: &mut dyn Record, common: &mut CommonFields) -> StreamInitArgs {
+    fn init_args(&self, common: &CommonFields) -> StreamInitArgs {
         StreamInitArgs {
             link: common.text.inp().to_string(),
             read_data: Some(self.read),

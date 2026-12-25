@@ -1,13 +1,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use asyn_rs::error::AsynResult;
+use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::param::ParamValue;
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{DrvUserRequest, PortDriverBase, PortFlags};
 use asyn_rs::request::ParamSetValue;
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::cfmt::{self, Bounded, Count, Directive, Sink};
 use epics_libcom_rs::runtime::stdlib::{long_to_int, strtol};
 use epics_libcom_rs::runtime::task::{
     StackSizeClass, StackSpec, ThreadPriority, spawn_dedicated_thread,
@@ -240,122 +241,51 @@ fn parse_attributes_xml(
     Ok(())
 }
 
-/// Parse a C printf-style template with two `%s` and one `%d`-like specifier.
-///
-/// Handles format specifiers like `%s`, `%d`, `%3.3d`, `%04d`, `%06d`, etc.
-/// The C++ original does: `epicsSnprintf(buf, max, template, path, name, number)`.
-fn sprintf_template(template: &[u8], path: &[u8], name: &[u8], number: i32) -> Vec<u8> {
-    let mut result = Vec::with_capacity(template.len() + path.len() + name.len() + 16);
-    let mut bytes = template.iter().copied().peekable();
-    let mut string_arg_idx = 0; // 0 = path, 1 = name
+/// Longer than any path POSIX hosts open: `PATH_MAX` with its NUL.
+const MAX_FULL_FILE_NAME: usize = 4096;
 
-    while let Some(ch) = bytes.next() {
-        if ch == b'%' {
-            // Collect the format specifier
-            let mut spec = Vec::new();
-            // Collect flags, width, precision
-            while let Some(&c) = bytes.peek() {
-                if matches!(c, b's' | b'd' | b'i' | b'o' | b'x' | b'X' | b'%') {
-                    break;
-                }
-                spec.push(c);
-                bytes.next();
+/// C `epicsSnprintf(fullFileName, maxChars, template, path, name, number)`:
+/// the string conversions take `path` and `name` in turn, an integer one
+/// takes `number`, and any other, which C reads an argument it never passed
+/// for, is text. `None` where C's printf fails, and for a name longer than
+/// [`MAX_FULL_FILE_NAME`], which C cuts.
+pub(crate) fn full_file_name(
+    template: &[u8],
+    path: &[u8],
+    name: &[u8],
+    number: i32,
+) -> Option<Vec<u8>> {
+    let mut out = Bounded::new(Vec::new(), MAX_FULL_FILE_NAME);
+    let mut strings = [path, name].into_iter();
+    let mut rest = template;
+    while let Some(at) = rest.iter().position(|&c| c == b'%') {
+        out.put(&rest[..at]);
+        let d = Directive::parse(rest, at);
+        let star = d.width == Count::Arg || d.prec == Count::Arg;
+        let spec = d.spec(|| 0);
+        match d.base.conv {
+            0 => return None,
+            b'%' => out.put(b"%"),
+            b's' if !star => {
+                cfmt::print_str(&mut out, &spec, strings.next().unwrap_or_default());
             }
-            match bytes.next() {
-                Some(b's') => {
-                    let s = if string_arg_idx == 0 { path } else { name };
-                    string_arg_idx += 1;
-                    result.extend_from_slice(s);
-                }
-                Some(b'd' | b'i') => {
-                    // Parse width and precision from spec like "3.3", "04", "06";
-                    // only its digits are read.
-                    let formatted = format_int_spec(&String::from_utf8_lossy(&spec), number);
-                    result.extend_from_slice(formatted.as_bytes());
-                }
-                Some(b'%') => {
-                    result.push(b'%');
-                }
-                Some(c) => {
-                    result.push(b'%');
-                    result.extend_from_slice(&spec);
-                    result.push(c);
-                }
-                None => {
-                    result.push(b'%');
-                    result.extend_from_slice(&spec);
-                }
+            b'd' | b'i' | b'o' | b'u' | b'x' | b'X' if !star => {
+                cfmt::print_int(&mut out, &spec, d.int_arg(number.into()));
             }
-        } else {
-            result.push(ch);
+            _ => out.put(&rest[at..d.end]),
         }
+        rest = &rest[d.end..];
     }
-    result
+    out.put(rest);
+    let len = usize::try_from(out.c_len()).ok()?;
+    (len <= MAX_FULL_FILE_NAME).then_some(out.out)
 }
 
-/// Format an integer with a printf-style width/precision spec.
-///
-/// Emulates C `printf` integer conversion:
-/// - **precision** (`.N`) is the minimum number of digits — the value is
-///   zero-padded on the left to at least that many digits.
-/// - **width** (`N`) is the minimum field width — the (already
-///   precision-padded) string is then padded with spaces on the left
-///   (right-justified) to at least that width.
-/// - the `0` flag, when present and there is no precision, makes the width
-///   pad with zeros instead of spaces (C ignores `0` when a precision is
-///   given for integer conversions).
-///
-/// Examples: `%3.3d` of 7 → `"007"`; `%5.3d` of 42 → `"  042"`;
-/// `%04d` of 7 → `"0007"`; `%5d` of 7 → `"    7"`.
-fn format_int_spec(spec: &str, value: i32) -> String {
-    if spec.is_empty() {
-        return value.to_string();
-    }
-
-    let zero_flag = spec.starts_with('0');
-    // Strip only the leading flag '0' before parsing width digits.
-    let spec_clean = if zero_flag { &spec[1..] } else { spec };
-
-    // Split on '.' into width.precision.
-    let (width_str, prec_str) = if let Some(dot_pos) = spec_clean.find('.') {
-        (&spec_clean[..dot_pos], Some(&spec_clean[dot_pos + 1..]))
-    } else {
-        (spec_clean, None)
-    };
-
-    let width: usize = width_str.parse().unwrap_or(0);
-    let has_precision = prec_str.is_some();
-    let precision: usize = prec_str.and_then(|s| s.parse().ok()).unwrap_or(0);
-
-    // Step 1: render the integer, zero-padded to `precision` digits.
-    let negative = value < 0;
-    let digits = value.unsigned_abs().to_string();
-    let digits = if digits.len() < precision {
-        format!("{}{}", "0".repeat(precision - digits.len()), digits)
-    } else {
-        digits
-    };
-    let body = if negative {
-        format!("-{digits}")
-    } else {
-        digits
-    };
-
-    // Step 2: pad to the field width. C uses zero-padding for the width only
-    // when the `0` flag is set AND no precision was specified.
-    if body.len() >= width {
-        body
-    } else if zero_flag && !has_precision {
-        let pad = width - body.len();
-        if negative {
-            // Keep the sign at the front of zero-padding (C behavior).
-            format!("-{}{}", "0".repeat(pad), &body[1..])
-        } else {
-            format!("{}{}", "0".repeat(pad), body)
-        }
-    } else {
-        format!("{}{}", " ".repeat(width - body.len()), body)
-    }
+pub(crate) fn full_file_name_error(template: &[u8]) -> String {
+    format!(
+        "createFileName: error creating full file name, fileTemplate={}",
+        String::from_utf8_lossy(template)
+    )
 }
 
 /// Write all per-array parameters from an `NDArray` into the parameter library.
@@ -695,25 +625,19 @@ pub(crate) fn trace_write_int32(
 }
 
 /// Base state for asynNDArrayDriver (file handling, attribute mgmt, pool).
-/// The CA monitor tasks feeding the current `EPICS_PV` attribute set.
+/// The CA monitors feeding the current `EPICS_PV` attribute set, begun or
+/// still waiting for the IOC's CA context.
 ///
-/// Dropping this aborts every task it holds, and the only way to install a new
-/// set is to overwrite the field, so a monitor cannot outlive the attribute
+/// Dropping one ends it, and the only way to install a new set is to
+/// overwrite the field, so a monitor cannot outlive the attribute
 /// whose [`crate::attributes::LiveValueCell`] it writes into. Every path that
 /// replaces the attribute list -- a fresh `NDAttributesFile`, a file that
 /// cannot be opened, XML that does not parse -- goes through
 /// `NDArrayDriverBase::clear_attributes`, which replaces both together.
 #[cfg(feature = "ioc")]
 #[derive(Default)]
-pub struct CaMonitorSet(Vec<epics_base_rs::runtime::task::TaskHandle<()>>);
-
-#[cfg(feature = "ioc")]
-impl Drop for CaMonitorSet {
-    fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
-        }
-    }
+pub struct CaMonitorSet {
+    _monitors: Vec<epics_base_rs::server::database::DefaultServiceTask>,
 }
 
 /// The `NDAttributesFile` machinery of C++ `asynNDArrayDriver`: the attribute
@@ -768,35 +692,54 @@ impl DriverAttributes {
         }
     }
 
-    /// Replace the monitor set with one subscription per loaded `EPICS_PV`
-    /// attribute, and return the names left unfed.
+    /// Replace the monitor set with one monitor per loaded `EPICS_PV`
+    /// attribute, and return the names left without one. Those read ahead of
+    /// the IOC's CA context have one that waits for it.
     ///
     /// The assignment to `ca_monitors` is the finalizer: it drops the previous
-    /// set, and dropping aborts it, so re-reading the attributes file cannot
+    /// set, and dropping ends it, so re-reading the attributes file cannot
     /// leave a monitor writing into a cell nothing reads.
     #[cfg(feature = "ioc")]
-    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
-        let mut handles = Vec::new();
+    fn feed_epics_pv_attributes(&mut self, port_base: &PortDriverBase) -> Vec<String> {
+        use epics_base_rs::server::database::CaClientContext;
+        let no_service = CaClientContext::of_default_service().is_none();
+        let mut monitors = Vec::new();
+        let mut waiting = Vec::new();
         let mut unfed = Vec::new();
         for attr in self.list.iter() {
-            let Some(src) = attr.epics_pv_source() else {
+            let Some(src) = attr.epics_pv_source().cloned() else {
                 continue;
             };
-            match epics_base_rs::server::database::CaClientContext::of_default_service()
-                .and_then(|ctx| crate::attributes::spawn_ca_monitor(&ctx, src))
-            {
-                Some(handle) => handles.push(handle),
-                None => unfed.push(attr.name.clone()),
+            let Some(monitor) = CaClientContext::on_default_service(move |ctx| {
+                crate::attributes::spawn_ca_monitor(ctx, &src)
+            }) else {
+                unfed.push(attr.name.clone());
+                continue;
+            };
+            if no_service {
+                waiting.push(attr.name.as_str());
             }
+            monitors.push(monitor);
         }
-        self.ca_monitors = CaMonitorSet(handles);
+        self.ca_monitors = CaMonitorSet {
+            _monitors: monitors,
+        };
+        if !waiting.is_empty() {
+            port_base.trace_print(
+                TraceMask::ERROR,
+                format_args!(
+                    "readNDAttributesFile: EPICS_PV attribute(s) {} are undefined until iocInit\n",
+                    waiting.join(", ")
+                ),
+            );
+        }
         unfed
     }
 
     /// Without the `ioc` feature there is no CA context to build a feeder
     /// from, so every `EPICS_PV` attribute is unfed.
     #[cfg(not(feature = "ioc"))]
-    fn feed_epics_pv_attributes(&mut self) -> Vec<String> {
+    fn feed_epics_pv_attributes(&mut self, _: &PortDriverBase) -> Vec<String> {
         self.list
             .iter()
             .filter(|a| matches!(a.source, NDAttrSource::EpicsPV(_)))
@@ -837,27 +780,17 @@ impl DriverAttributes {
     /// An `EPICS_PV` attribute gets a monitor on the CA context C++
     /// `PVAttribute` creates (`PVAttribute.cpp:47-51`): that of the database
     /// an IOC's `dbCaLinkInit` installed as the default service, so names the
-    /// IOC serves resolve in-process and the rest over CA. A file read before
-    /// any `dbCaLinkInit`, or outside an IOC, has no feeder, so such an
-    /// attribute evaluates `Undefined` until the file is read again and is
-    /// dropped by every file writer — that case keeps a non-OK code rather
-    /// than letting the operator see "Attributes file OK". The rest of the
-    /// file is still loaded, because `PARAM`, `FUNCTION` and `CONST`
-    /// attributes are fed and work; only the status tells the truth about the
-    /// ones that are not. `NDAttributesStatus` is an mbbi with exactly four
-    /// states (NDArrayBase.template:805-822), so `XML_SYNTAX_ERROR` is the
-    /// nearest of C's codes rather than an accurate one.
+    /// IOC serves resolve in-process and the rest over CA. For a file read
+    /// ahead of `iocInit` the monitor waits for it: as in C the file is OK
+    /// and the attribute undefined till then, and a trace line names it.
     ///
-    /// It is the nearest even though C's own vocabulary has a code for "no
-    /// attribute set is in effect": `NDAttributesFileNotFound` is what the
-    /// constructor seeds (C `asynNDArrayDriver.cpp:997`) and what an IOC that
-    /// never loads a file keeps. That is exactly why this case cannot borrow it
-    /// — code 1 is now the value every port carries before anything is loaded,
-    /// so reusing it here would make a file whose `PARAM`/`FUNCTION`/`CONST`
-    /// attributes are live and working indistinguishable from a port that
-    /// loaded nothing at
-    /// all. `write_octet` discards this `Err`, so the mbbi is the operator's
-    /// only signal that the `EPICS_PV` half is dead.
+    /// An attribute nothing can feed, any `EPICS_PV` without the `ioc`
+    /// feature, keeps a non-OK code though the rest of the file is loaded and
+    /// works: `write_octet` discards the `Err`, so the mbbi
+    /// `NDAttributesStatus` is the operator's only signal.
+    /// `XML_SYNTAX_ERROR` is the nearest of its four states
+    /// (NDArrayBase.template:805-822); `NDAttributesFileNotFound` is what a
+    /// port that loaded nothing keeps (C `asynNDArrayDriver.cpp:997`).
     ///
     /// C `readNDAttributesFile`, from the driver or from the `NDAttributesFile`
     /// / `NDAttributesMacros` write rule. The base alone cannot reach the
@@ -962,7 +895,7 @@ impl DriverAttributes {
         }
         // The EPICS_PV attributes kept before a bad one are live in C too: the
         // PVAttribute constructor connects its channel.
-        let unfed = self.feed_epics_pv_attributes();
+        let unfed = self.feed_epics_pv_attributes(port_base);
         match parsed {
             Ok(()) if unfed.is_empty() => {
                 port_base.set_int32_param(params.attributes_status, 0, ATTR_STATUS_OK)?;
@@ -1341,6 +1274,8 @@ pub(crate) fn write_octet_rules(
 /// is set and arrays are still queued; it reads the live count, because the
 /// `NDNumQueuedArrays` parameter lags it (:633-635). The parameter is
 /// stored by the port's updater thread, which the drain branch waits on.
+/// The callbacks of a blocking plugin, which C's driver runs before it can
+/// stop, may still be to come here, so both branches wait for them too.
 pub(crate) fn acquire_busy_rules(
     port_base: &mut PortDriverBase,
     params: &NDArrayDriverParams,
@@ -1348,13 +1283,15 @@ pub(crate) fn acquire_busy_rules(
 ) {
     queued_count_updater(port_base, params.num_queued_arrays, queued);
     let (acquire, busy, wait) = (params.acquire, params.acquire_busy, params.wait_for_plugins);
-    let queued = Arc::clone(queued);
+    let (queued, drained) = (Arc::clone(queued), Arc::clone(queued));
     port_base.set_int32_rule(
         acquire,
         Arc::new(move |base: &mut PortDriverBase, list, value| {
             if value != 0 {
                 base.set_int32_param(busy, list, 1)
-            } else if base.get_int32_param(wait, list).unwrap_or(0) == 0 || queued.get() == 0 {
+            } else if base.get_int32_param(wait, list).unwrap_or(0) == 0
+                || (queued.get() == 0 && queued.callbacks_done())
+            {
                 base.set_int32_param(busy, list, 0)
             } else {
                 Ok(())
@@ -1364,7 +1301,10 @@ pub(crate) fn acquire_busy_rules(
     port_base.set_int32_rule(
         params.num_queued_arrays,
         Arc::new(move |base: &mut PortDriverBase, list, value| {
-            if value == 0 && base.get_int32_param(acquire, list).unwrap_or(0) == 0 {
+            if value == 0
+                && base.get_int32_param(acquire, list).unwrap_or(0) == 0
+                && drained.callbacks_done()
+            {
                 base.set_int32_param(busy, list, 0)
             } else {
                 Ok(())
@@ -1920,14 +1860,19 @@ impl NDArrayDriverBase {
 
         // C parity: an empty FILE_TEMPLATE is passed straight to epicsSnprintf,
         // which yields an empty string. Do NOT fabricate a default template.
-        // sprintf_template handles the empty case correctly (no specifiers).
-        let full = sprintf_template(
-            self.port_base
-                .get_string_param(self.params.file_template, 0)?,
+        let template = self
+            .port_base
+            .get_string_param(self.params.file_template, 0)?;
+        let full = full_file_name(
+            template,
             self.port_base.get_string_param(self.params.file_path, 0)?,
             self.port_base.get_string_param(self.params.file_name, 0)?,
             number,
-        );
+        )
+        .ok_or_else(|| AsynError::Status {
+            status: AsynStatus::Error,
+            message: full_file_name_error(template),
+        })?;
 
         self.port_base
             .set_string_param(self.params.full_file_name, 0, &full)?;
@@ -2600,6 +2545,32 @@ pub(crate) mod tests {
         queued.decrement();
         assert_eq!(settle(p.num_queued_arrays, 0), 0);
         assert_eq!(read(p.acquire_busy), 0);
+
+        // The callbacks of a blocking plugin keep it as a queued array does,
+        // whichever ends last.
+        store(p.acquire, 1);
+        queued.hand_on();
+        store(p.acquire, 0);
+        assert_eq!(read(p.acquire_busy), 1);
+        queued.callbacks_fired();
+        assert_eq!(settle(p.acquire_busy, 0), 0);
+
+        store(p.acquire, 1);
+        queued.hand_on();
+        queued.increment();
+        assert_eq!(settle(p.num_queued_arrays, 1), 1);
+        store(p.acquire, 0);
+        queued.decrement();
+        assert_eq!(settle(p.num_queued_arrays, 0), 0);
+        assert_eq!(read(p.acquire_busy), 1);
+        queued.callbacks_fired();
+        assert_eq!(settle(p.acquire_busy, 0), 0);
+
+        store(p.wait_for_plugins, 0);
+        store(p.acquire, 1);
+        queued.hand_on();
+        store(p.acquire, 0);
+        assert_eq!(read(p.acquire_busy), 0);
     }
 
     /// The updater is created at the constructor's priority, 0 read as Medium
@@ -3055,17 +3026,74 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_format_int_spec_width_vs_precision() {
-        // B10: precision = min digits (zero-pad); width = field (space-pad).
-        assert_eq!(format_int_spec("3.3", 7), "007");
-        assert_eq!(format_int_spec("5.3", 42), "  042");
-        assert_eq!(format_int_spec("04", 7), "0007");
-        assert_eq!(format_int_spec("5", 7), "    7");
-        assert_eq!(format_int_spec("", 7), "7");
-        assert_eq!(format_int_spec("2.5", 12345), "12345");
-        // Negative values keep the sign in front.
-        assert_eq!(format_int_spec("6.3", -4), "  -004");
-        assert_eq!(format_int_spec("05", -4), "-0004");
+    fn a_template_formats_as_c_snprintf() {
+        for (template, number, want) in [
+            ("%s%s_%3.3d.dat", 7, "/d/f_007.dat"),
+            ("%s%s_%5.3d", 42, "/d/f_  042"),
+            ("%s%s_%04d", 7, "/d/f_0007"),
+            ("%s%s_%05d", -4, "/d/f_-0004"),
+            ("%s%s_%6.3d", -4, "/d/f_  -004"),
+            ("%s%s_%-5d|", 7, "/d/f_7    |"),
+            ("%s%s_%+i", 7, "/d/f_+7"),
+            ("%s%s_%04x_%o_%u", 255, "/d/f_00ff_377_255"),
+            ("%s%5s_%d%%", 7, "/d/    f_7%"),
+            ("%.2s|%s|%s|", 7, "/d|f||"),
+            ("", 7, ""),
+            // C reads an argument it never passed.
+            ("%s%s_%*d_%f", 7, "/d/f_%*d_%f"),
+        ] {
+            let full = full_file_name(template.as_bytes(), b"/d/", b"f", number).unwrap();
+            assert_eq!(String::from_utf8(full).unwrap(), want, "{template}");
+        }
+    }
+
+    #[test]
+    fn a_name_no_path_can_be_is_refused() {
+        let len = |template: &str| {
+            full_file_name(template.as_bytes(), b"/d/", b"f", 7).map(|full| full.len())
+        };
+        assert_eq!(len("%s%s_%.4091d"), Some(MAX_FULL_FILE_NAME));
+        for template in [
+            "%s%s_%.4092d",
+            "%s%s_%.70000d",
+            "%s%s_%2147483647d",
+            "%s%s_%999999999999999d",
+            "%s%s_%99999999999999999999999d",
+            "%s%s_%d%",
+        ] {
+            assert_eq!(len(template), None, "{template}");
+        }
+    }
+
+    /// asynNDArrayDriver.cpp:212-215.
+    #[test]
+    fn a_failed_file_name_keeps_file_number_and_full_file_name() {
+        let mut drv = NDArrayDriverBase::new(
+            "TEST",
+            1,
+            1_000_000,
+            ASYN_CANBLOCK,
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        )
+        .unwrap();
+        let p = drv.params;
+        drv.port_base
+            .set_string_param(p.file_template, 0, "%s%s_%999999999999999d")
+            .unwrap();
+        drv.port_base
+            .set_string_param(p.full_file_name, 0, "last")
+            .unwrap();
+        drv.port_base.set_int32_param(p.file_number, 0, 5).unwrap();
+        drv.port_base
+            .set_int32_param(p.auto_increment, 0, 1)
+            .unwrap();
+        drv.create_file_name().unwrap_err();
+        assert_eq!(drv.port_base.get_int32_param(p.file_number, 0).unwrap(), 5);
+        assert_eq!(
+            drv.port_base.get_string_param(p.full_file_name, 0).unwrap(),
+            b"last"
+        );
     }
 
     #[test]
@@ -3333,9 +3361,15 @@ pub(crate) mod tests {
         drv.port_base
             .set_string_param(drv.params.attributes_file, 0, xml)
             .unwrap();
-        // The EPICS_PV attribute parses and is kept, but nothing can feed it,
-        // so the file does not load clean — see the status assertion below.
-        assert!(drv.read_nd_attributes_file().is_err());
+        // Without the `ioc` feature nothing can feed the EPICS_PV attribute:
+        // it is kept, but the file does not load clean.
+        let status = if cfg!(feature = "ioc") {
+            ATTR_STATUS_OK
+        } else {
+            ATTR_STATUS_XML_SYNTAX_ERROR
+        };
+        let loaded = drv.read_nd_attributes_file().is_ok();
+        assert_eq!(loaded, status == ATTR_STATUS_OK);
 
         assert_eq!(drv.attributes().len(), 3);
         let attributes = drv.attributes();
@@ -3353,7 +3387,7 @@ pub(crate) mod tests {
             drv.port_base
                 .get_int32_param(drv.params.attributes_status, 0)
                 .unwrap(),
-            ATTR_STATUS_XML_SYNTAX_ERROR
+            status
         );
     }
 
@@ -3732,11 +3766,11 @@ pub(crate) mod tests {
         assert!(drv.attributes().get("A").is_some());
     }
 
+    #[cfg(not(feature = "ioc"))]
     #[test]
     fn test_epics_pv_attribute_is_not_reported_ok() {
-        // An EPICS_PV attribute evaluates Undefined for the life of the IOC
-        // (no CA feeder exists), so NDAttributesStatus must not read
-        // "Attributes file OK" — that is what made the gap invisible.
+        // Without the `ioc` feature an EPICS_PV attribute evaluates Undefined
+        // for good, so NDAttributesStatus must not read "Attributes file OK".
         let mut drv = NDArrayDriverBase::new(
             "TEST",
             1,
@@ -3842,15 +3876,13 @@ pub(crate) mod tests {
                     ),
                 )
                 .unwrap();
-            // Accepted by the dbrtype table; still refused for having no
-            // feeder, which is the other half of this finding.
-            assert!(
-                !drv.read_nd_attributes_file()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("dbrType"),
-                "{name}"
-            );
+            // Accepted by the dbrtype table; without the `ioc` feature still
+            // refused, for having no feeder.
+            let refused = drv.read_nd_attributes_file().err();
+            assert_eq!(refused.is_none(), cfg!(feature = "ioc"), "{name}");
+            if let Some(refused) = refused {
+                assert!(!refused.to_string().contains("dbrType"), "{name}");
+            }
             assert_eq!(drv.attributes().len(), 1, "{name}");
         }
     }

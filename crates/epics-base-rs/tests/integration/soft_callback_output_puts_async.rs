@@ -204,24 +204,32 @@ async fn a_db_link_puts_synchronously() {
 }
 
 /// A refused `putAsync` (`dbCa.c:529-532`, link down) returns its status:
-/// `dbPutLinkAsync` raises LINK/INVALID and `write_ao` leaves PACT clear.
+/// `dbPutLinkAsync` raises LINK/INVALID and `write_ao` leaves PACT clear. So
+/// does the put of a link still opening, which is sent, with no callback.
 #[epics_macros_rs::epics_test]
-async fn a_refused_put_raises_the_link_alarm_and_stays_idle() {
-    let r = rig(PutAdmission::Refused).await;
-    add_ao(&r.db, "AO_DOWN", "REMOTE:OUT CA", 1.0).await;
+async fn a_put_on_a_link_not_connected_raises_the_link_alarm_and_stays_idle() {
+    for (admission, sent) in [
+        (PutAdmission::Refused, vec![]),
+        (PutAdmission::Opening, vec![(1.0, LinkPutOp::Plain)]),
+    ] {
+        let r = rig(admission).await;
+        add_ao(&r.db, "AO_DOWN", "REMOTE:OUT CA", 1.0).await;
 
-    // aoRecord's process returns write_ao's status (aoRecord.c:110).
-    let mut visited = epics_base_rs::server::database::ProcStack::new();
-    let status =
-        r.db.process_record_with_links("AO_DOWN", &mut visited)
-            .await;
-    assert!(status.is_err(), "{status:?}");
-    r.db.sync_external_link_puts().await;
+        // aoRecord's process returns write_ao's status (aoRecord.c:110).
+        let mut visited = epics_base_rs::server::database::ProcStack::new();
+        let status =
+            r.db.process_record_with_links("AO_DOWN", &mut visited)
+                .await;
+        assert!(status.is_err(), "{admission:?}: {status:?}");
+        assert!(!pact(&r.db, "AO_DOWN"), "{admission:?}");
+        r.release.add_permits(8);
+        r.db.sync_external_link_puts().await;
 
-    assert!(!pact(&r.db, "AO_DOWN"));
-    assert_eq!(
-        alarm(&r.db, "AO_DOWN"),
-        (alarm_status::LINK_ALARM, AlarmSeverity::Invalid)
-    );
-    assert!(r.writes.lock().unwrap().is_empty());
+        assert_eq!(
+            alarm(&r.db, "AO_DOWN"),
+            (alarm_status::LINK_ALARM, AlarmSeverity::Invalid),
+            "{admission:?}"
+        );
+        assert_eq!(*r.writes.lock().unwrap(), sent, "{admission:?}");
+    }
 }

@@ -293,7 +293,7 @@ fn run_system(cmd: impl AsRef<std::ffi::OsStr>) -> CommandOutcome {
         c
     };
     #[cfg(all(unix, not(epics_embedded_target)))]
-    let status = crate::server::key_signals::status(&mut c);
+    let status = crate::runtime::key_signals::status(&mut c);
     #[cfg(not(all(unix, not(epics_embedded_target))))]
     let status = c.status();
     match status {
@@ -571,14 +571,14 @@ mod tests {
             signal(libc::SIGCHLD, libc::SIG_DFL);
             assert_eq!(caught(), 1);
             let panics = std::panic::catch_unwind(|| {
-                let _keys = crate::server::key_signals::Command::begin();
+                let _keys = crate::runtime::key_signals::Command::begin();
                 panic!("while it runs");
             });
             assert!(panics.is_err());
             assert_eq!(caught(), 1);
 
             signal(libc::SIGINT, libc::SIG_DFL);
-            let another = crate::server::key_signals::Command::begin();
+            let another = crate::runtime::key_signals::Command::begin();
             assert!(!failed("exit 0"));
             for signo in ["INT", "QUIT", "PIPE", "TERM"] {
                 let ends = format!("ulimit -c 0; kill -{signo} $$; exit 0");

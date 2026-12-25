@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
 
-use asyn_rs::request::SectionScope;
+use asyn_rs::request::{AnswerHold, SectionScope};
+use epics_libcom_rs::runtime::answered;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::ndarray::NDArray;
 use crate::ndarray_pool::PublishedArray;
@@ -28,6 +30,11 @@ pub struct QueuedArrayCounter {
     /// wake without a change (a spurious `park` return, the start-up wake)
     /// posts nothing, as `epicsEventWait` returns only on a signal.
     signalled: AtomicBool,
+    /// Arrays handed to a blocking plugin whose callbacks have yet to fire.
+    /// They never count as queued: C's sender runs that plugin itself.
+    handed_on: AtomicUsize,
+    /// The end of an acquisition waits for `handed_on` to reach zero.
+    awaited: AtomicBool,
 }
 
 impl QueuedArrayCounter {
@@ -39,6 +46,8 @@ impl QueuedArrayCounter {
             condvar: parking_lot::Condvar::new(),
             updater: OnceLock::new(),
             signalled: AtomicBool::new(false),
+            handed_on: AtomicUsize::new(0),
+            awaited: AtomicBool::new(false),
         }
     }
 
@@ -56,6 +65,29 @@ impl QueuedArrayCounter {
             self.condvar.notify_all();
         }
         self.signal_updater();
+    }
+
+    pub(crate) fn hand_on(&self) {
+        self.handed_on.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn callbacks_fired(&self) {
+        if self.handed_on.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.awaited.swap(false, Ordering::SeqCst)
+        {
+            self.signal_updater();
+        }
+    }
+
+    /// Whether the callbacks of every array handed to a blocking plugin have
+    /// fired; if not, the updater posts once more when the last has.
+    pub(crate) fn callbacks_done(&self) -> bool {
+        if self.handed_on.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        self.awaited.store(true, Ordering::SeqCst);
+        // The last one may have ended before it could see the flag.
+        self.handed_on.load(Ordering::SeqCst) == 0
     }
 
     /// Make `updater` the thread every change unparks. Set once.
@@ -118,32 +150,65 @@ impl Default for QueuedArrayCounter {
     }
 }
 
-/// Array message with optional queued-array counter and completion signal.
-/// When dropped, decrements the counter (if present) — this signals that
-/// the downstream plugin has finished processing the array.
+/// What the end of a frame owes, given back by the drop: once the frame's
+/// callbacks have fired, C's order (NDPluginDriver.cpp:518-522), or when the
+/// frame is lost. No thread waits for it.
+#[derive(Default)]
+pub(crate) enum Receipt {
+    #[default]
+    Nobody,
+    /// The queued-array count that holds the array.
+    Queued(Arc<QueuedArrayCounter>),
+    /// The count of arrays handed to a blocking plugin, and the sender's
+    /// [`Self::answer`].
+    HandedOn(Arc<QueuedArrayCounter>, Option<AnswerHold>),
+    /// The answer of a write the data loop did the work of.
+    Write(AnswerHold),
+}
+
+impl Receipt {
+    /// The answer of the write this frame is work of. C's `writeInt32`
+    /// returns after the blocking plugins below, which run inside it.
+    pub(crate) fn answer(&self) -> Option<&AnswerHold> {
+        match self {
+            Self::HandedOn(_, answer) => answer.as_ref(),
+            Self::Write(answer) => Some(answer),
+            Self::Nobody | Self::Queued(_) => None,
+        }
+    }
+}
+
+impl From<Option<AnswerHold>> for Receipt {
+    fn from(answer: Option<AnswerHold>) -> Self {
+        answer.map_or(Self::Nobody, Self::Write)
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        match self {
+            Self::Queued(counter) => counter.decrement(),
+            Self::HandedOn(counter, _) => counter.callbacks_fired(),
+            Self::Nobody | Self::Write(_) => {}
+        }
+    }
+}
+
+/// An array on its way to a plugin.
 pub struct ArrayMessage {
     pub array: PublishedArray,
-    pub(crate) counter: Option<Arc<QueuedArrayCounter>>,
-    /// When Some, the sender awaits this to confirm downstream processing completed.
-    /// Fired when ArrayMessage is dropped (i.e., after plugin process_array finishes).
-    pub(crate) done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    pub(crate) receipt: Receipt,
+    /// A blocking sender's wait, over once the plugin lets go of the message:
+    /// the frame is processed and handed on. It must not last until the
+    /// callbacks fire, which takes the plugin's port thread, and that thread
+    /// may be waiting for the sender's port.
+    pub(crate) _done: Option<tokio::sync::oneshot::Sender<()>>,
     /// The sender's scope, for a blocking delivery: C runs that consumer on
     /// the sender's thread, inside its lock (NDPluginDriver.cpp:332, :436).
     pub(crate) scope: SectionScope,
     /// The last param change the plugin's port had queued when this array
     /// was queued: every change up to it is applied before the array starts.
     pub(crate) params: u64,
-}
-
-impl Drop for ArrayMessage {
-    fn drop(&mut self) {
-        if let Some(tx) = self.done_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(c) = self.counter.take() {
-            c.decrement();
-        }
-    }
 }
 
 /// Outcome of a `publish` call, mirroring C++ `driverCallback` accounting.
@@ -338,7 +403,7 @@ impl OverflowEpisode {
 /// the plugin's own `ProcessPlugin` re-injection all come through here, so a
 /// queue-full drop is counted the same however the array got to the queue.
 fn try_send_arm(
-    tx: &parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>,
+    tx: &parking_lot::RwLock<answered::Sender<ArrayMessage>>,
     dropped_arrays: &AtomicI32,
     array: PublishedArray,
     ignore_queue_full: bool,
@@ -347,7 +412,7 @@ fn try_send_arm(
     let tx = tx.read();
     match tx.try_reserve() {
         Ok(slot) => enqueue(slot, array, admission),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+        Err(TrySendError::Full(())) => {
             admission.depth_moved.notify_one();
             if !ignore_queue_full {
                 dropped_arrays.fetch_add(1, Ordering::AcqRel);
@@ -355,12 +420,12 @@ fn try_send_arm(
             }
             PublishOutcome::DroppedQueueFull
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => PublishOutcome::ChannelClosed,
+        Err(TrySendError::Closed(())) => PublishOutcome::ChannelClosed,
     }
 }
 
 fn enqueue(
-    slot: tokio::sync::mpsc::Permit<'_, ArrayMessage>,
+    slot: answered::Permit<'_, ArrayMessage>,
     array: PublishedArray,
     admission: &ArrayAdmission,
 ) -> PublishOutcome {
@@ -368,13 +433,16 @@ fn enqueue(
     // (NDPluginDriver.cpp:462), and before the receiver can see it.
     let counter = Arc::clone(array.pool().owner().queued());
     counter.increment();
-    slot.send(ArrayMessage {
+    let sent = slot.send(ArrayMessage {
         array,
-        counter: Some(counter),
-        done_tx: None,
+        receipt: Receipt::Queued(counter),
+        _done: None,
         scope: SectionScope::default(),
         params: admission.params_stamp(),
     });
+    if sent.is_err() {
+        return PublishOutcome::ChannelClosed;
+    }
     admission.depth_moved.notify_one();
     PublishOutcome::Delivered
 }
@@ -418,7 +486,7 @@ pub struct NDArraySender {
     /// gives one replacement the same reach. A plain `Sender` field would
     /// leave every existing clone addressing the old queue, which is a
     /// QueueSize write that moves the readback and nothing else.
-    tx: Arc<parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>>,
+    tx: Arc<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
     port_name: String,
     enabled: Arc<AtomicBool>,
     blocking_mode: Arc<AtomicBool>,
@@ -443,8 +511,13 @@ impl NDArraySender {
     /// - `blocking_callbacks=1`: reliable `send().await` + awaits downstream
     ///   processing completion (explicit opt-in, never drops).
     pub async fn publish(&self, array: impl Into<PublishedArray>) -> PublishOutcome {
-        self.publish_inner(array.into(), SectionScope::current(), AtFullQueue::Drop)
-            .await
+        self.publish_inner(
+            array.into(),
+            SectionScope::current(),
+            None,
+            AtFullQueue::Drop,
+        )
+        .await
     }
 
     /// Publish for the scatter reroute path. Mirrors C++ `NDPluginScatter`'s
@@ -454,36 +527,40 @@ impl NDArraySender {
     /// — so a full-queue consumer that is not the last is skipped without
     /// counting a dropped array.
     pub async fn publish_scatter(&self, array: PublishedArray, is_last: bool) -> PublishOutcome {
-        self.publish_scatter_in(array, is_last, SectionScope::current())
+        self.publish_scatter_in(array, is_last, SectionScope::current(), None)
             .await
     }
 
-    /// [`Self::publish_scatter`] from a section in `scope`.
+    /// [`Self::publish_scatter`] from a section in `scope`, for the write of
+    /// `answer`.
     pub(crate) async fn publish_scatter_in(
         &self,
         array: PublishedArray,
         is_last: bool,
         scope: SectionScope,
+        answer: Option<&AnswerHold>,
     ) -> PublishOutcome {
         let at_full = if is_last {
             AtFullQueue::Drop
         } else {
             AtFullQueue::PassOn
         };
-        self.publish_inner(array, scope, at_full).await
+        self.publish_inner(array, scope, answer, at_full).await
     }
 
     /// [`Self::publish`] that waits for a slot in a full queue.
     pub(crate) async fn publish_waiting(&self, array: PublishedArray) -> PublishOutcome {
-        self.publish_inner(array, SectionScope::default(), AtFullQueue::Wait)
+        self.publish_inner(array, SectionScope::default(), None, AtFullQueue::Wait)
             .await
     }
 
-    /// Shared publish body; a blocking consumer runs in `scope`.
+    /// Shared publish body; a blocking consumer runs in `scope` and holds
+    /// `answer`.
     async fn publish_inner(
         &self,
         array: PublishedArray,
         scope: SectionScope,
+        answer: Option<&AnswerHold>,
         at_full: AtFullQueue,
     ) -> PublishOutcome {
         if !self.enabled.load(Ordering::Acquire) {
@@ -525,11 +602,13 @@ impl NDArraySender {
         // Reliable blocking path: never drops, awaits completion. Nor does it
         // count the array as queued: C runs `processCallbacks` inline
         // (:419-422) and only the trySend arm increments (:446).
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        let counter = Arc::clone(array.pool().owner().queued());
+        counter.hand_on();
         let msg = ArrayMessage {
             array,
-            counter: None,
-            done_tx: Some(done_tx),
+            receipt: Receipt::HandedOn(counter, answer.cloned()),
+            _done: Some(done),
             scope,
             params: self.admission.params_stamp(),
         };
@@ -541,7 +620,6 @@ impl NDArraySender {
             tx.send(msg).await
         };
         if sent.is_err() {
-            // Channel closed — counter was decremented by ArrayMessage::drop
             return PublishOutcome::ChannelClosed;
         }
         let _ = done_rx.await;
@@ -622,7 +700,7 @@ impl NDArraySender {
 
 /// Receiver held by downstream plugin.
 pub struct NDArrayReceiver {
-    rx: tokio::sync::mpsc::Receiver<ArrayMessage>,
+    rx: answered::BoundedReceiver<ArrayMessage>,
     /// The same gate the producers consult, so the consumer end can publish
     /// the parameters that feed it (MinCallbackTime) and observe the drops it
     /// counts. One gate per plugin, shared by every producer — C keeps
@@ -662,8 +740,7 @@ impl NDArrayReceiver {
         self.rx.recv().await.map(|msg| msg.array.array().clone())
     }
 
-    /// Receive the full ArrayMessage (crate-internal). The message's Drop
-    /// will signal completion when the caller is done with it.
+    /// Receive the full message, its [`Receipt`] included.
     pub(crate) async fn recv_msg(&mut self) -> Option<ArrayMessage> {
         self.rx.recv().await
     }
@@ -688,7 +765,7 @@ impl NDArrayReceiver {
 /// the queue open past the last real producer, so the loop holds this and
 /// upgrades it at the moment of wiring.
 pub(crate) struct WeakNDArraySender {
-    tx: std::sync::Weak<parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>>,
+    tx: std::sync::Weak<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
     port_name: String,
     enabled: Arc<AtomicBool>,
     blocking_mode: Arc<AtomicBool>,
@@ -740,7 +817,7 @@ impl NDArraySender {
 /// the new depth on a QueueSize write (`NDPluginDriver.cpp:730-733` -> `:985`)
 /// moves every producer at once.
 pub(crate) struct SelfQueueHandle {
-    tx: std::sync::Weak<parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>>,
+    tx: std::sync::Weak<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
     dropped_arrays: Arc<AtomicI32>,
     /// This producer's own `pasynUserSelf->auxStatus`.
     overflow: OverflowEpisode,
@@ -766,7 +843,7 @@ impl SelfQueueHandle {
         if current.is_closed() {
             return None;
         }
-        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        let (tx, rx) = answered::bounded(capacity.max(1));
         *current = tx;
         // The gate is a property of the plugin, not of the queue in front of
         // it: a QueueSize write must not reset MinCallbackTime's clock.
@@ -820,7 +897,7 @@ impl SelfQueueHandle {
 
 /// Create a matched sender/receiver pair.
 pub fn ndarray_channel(port_name: &str, queue_size: usize) -> (NDArraySender, NDArrayReceiver) {
-    let (tx, rx) = tokio::sync::mpsc::channel(queue_size.max(1));
+    let (tx, rx) = answered::bounded(queue_size.max(1));
     let admission = Arc::new(ArrayAdmission::default());
     (
         NDArraySender {
@@ -843,11 +920,12 @@ pub(crate) async fn publish_each(
     senders: &[NDArraySender],
     array: PublishedArray,
     scope: SectionScope,
+    answer: Option<&AnswerHold>,
 ) -> usize {
     let mut closed = 0;
     for sender in senders {
         if sender
-            .publish_inner(array.clone(), scope, AtFullQueue::Drop)
+            .publish_inner(array.clone(), scope, answer, AtFullQueue::Drop)
             .await
             == PublishOutcome::ChannelClosed
         {
@@ -895,7 +973,7 @@ impl NDArrayOutput {
 
     /// Publish an array to every downstream receiver in turn.
     pub async fn publish(&self, array: impl Into<PublishedArray>) {
-        publish_each(&self.senders, array.into(), SectionScope::current()).await;
+        publish_each(&self.senders, array.into(), SectionScope::current(), None).await;
     }
 
     /// Publish an array to a single downstream receiver by index (for scatter/round-robin).
@@ -949,7 +1027,7 @@ impl ArrayPublisher {
     /// `driverCallback` does (NDPluginDriver.cpp:433-440).
     pub async fn publish(&self, array: impl Into<PublishedArray>) {
         let senders = self.output.lock().senders();
-        publish_each(&senders, array.into(), SectionScope::current()).await;
+        publish_each(&senders, array.into(), SectionScope::current(), None).await;
     }
 }
 
@@ -1244,14 +1322,35 @@ mod tests {
         counter.increment();
         let msg = ArrayMessage {
             array: make_test_array(1),
-            counter: Some(counter.clone()),
-            done_tx: None,
+            receipt: Receipt::Queued(counter.clone()),
+            _done: None,
             scope: SectionScope::default(),
             params: 0,
         };
         assert_eq!(counter.get(), 1);
         drop(msg);
         assert_eq!(counter.get(), 0);
+    }
+
+    /// Arrays handed to a blocking plugin wake the updater for the end of an
+    /// acquisition only, and only when the last one's callbacks have fired.
+    #[test]
+    fn a_handed_on_array_signals_who_waits_for_it() {
+        let counter = QueuedArrayCounter::new();
+        assert!(counter.callbacks_done());
+        counter.hand_on();
+        counter.callbacks_fired();
+        assert!(!counter.take_signal(), "nobody waited");
+
+        counter.hand_on();
+        counter.hand_on();
+        assert_eq!(counter.get(), 0);
+        assert!(!counter.callbacks_done());
+        counter.callbacks_fired();
+        assert!(!counter.take_signal(), "one is still to come");
+        counter.callbacks_fired();
+        assert!(counter.take_signal());
+        assert!(counter.callbacks_done());
     }
 
     /// C's `ignoreQueueFull` (NDPluginDriver.cpp:405, :433-441) for each

@@ -103,12 +103,13 @@ fn set_params_and_notify_allocates_nothing_on_the_posting_thread() {
 
 /// The actor reaches each section's sets before it ends, so every end is
 /// the held one that sends the callbacks on: both requests are counted, and
-/// the sets, built in the `updates` the actor handed back.
+/// the sets, built in the `updates` the actor handed back, and what the
+/// caller keeps for the section.
 #[test]
 fn a_held_callbacks_gate_section_allocates_nothing_on_the_posting_thread() {
     let (runtime, reason, posts, _) = port("enqGate");
     let handle = runtime.port_handle();
-    let mut gate = handle.callbacks_gate();
+    let mut gate = handle.callbacks_gate_keeping::<i32>();
     let mut allocs = 0;
     for i in 1..=2 * N {
         let g = &mut gate;
@@ -123,7 +124,7 @@ fn a_held_callbacks_gate_section_allocates_nothing_on_the_posting_thread() {
         };
         assert_eq!(read, i);
         assert_eq!(posts.load(Ordering::SeqCst), i as usize - 1, "held");
-        let (r, Counts { allocs: ended, .. }) = thread::counted(|| after.end());
+        let (r, Counts { allocs: ended, .. }) = thread::counted(|| after.end_keeping(i));
         r.unwrap();
         // Any queued request runs after the held callbacks.
         handle.read_int32_blocking(reason, 0).unwrap();

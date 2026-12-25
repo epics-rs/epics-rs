@@ -224,7 +224,7 @@ fn channel(row: &str, flags: &BTreeMap<String, String>) -> String {
             .clone(),
     };
     format!(
-        "seqg_rt::SeqChan {{ ch_name: {ch_name}, var: |v| &v.{place}, var_name: {}, \
+        "seqg_rt::SeqChan {{ ch_name: {ch_name}, var: |seqg_v| &seqg_v.{place}, var_name: {}, \
          var_type: seqg_rt::PrimType::{}, count: {}, event_num: {}, ef_id: {ef_id}, \
          monitored: {monitored}, queue_size: {queue_size}, queue_index: {} }},\n",
         literal(&f[2]),

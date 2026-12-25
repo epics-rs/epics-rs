@@ -57,6 +57,7 @@ async fn sigint_ends_a_running_server() {
 /// something else has caught it and nobody answers it: a drain or an
 /// application that has gone.
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods, reason = "a program's own listener")]
 mod a_sigterm {
     use super::*;
 
@@ -255,6 +256,7 @@ async fn a_signal_ends_a_database_server_after_an_ioc() {
 /// One that waits for the signal itself, beside the server, ends as it likes.
 #[cfg(unix)]
 #[tokio::test]
+#[expect(clippy::disallowed_methods, reason = "a program's own listener")]
 async fn a_program_that_takes_the_signal_is_not_ended_by_its_database_server() {
     use epics_base_rs::server::{db_server::announce_serving, ioc_app::IocApplication};
     use tokio::signal::unix::{SignalKind, signal};
@@ -288,6 +290,7 @@ async fn a_program_that_takes_the_signal_is_not_ended_by_its_database_server() {
 /// Once the run has gone SIGINT is the program's alone, and SIGTERM ends the
 /// process unless the caller dropped the run for it.
 #[cfg(unix)]
+#[expect(clippy::disallowed_methods, reason = "a program's own listener")]
 mod once_the_run_has_gone {
     use super::*;
 

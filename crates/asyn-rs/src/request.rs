@@ -1,6 +1,7 @@
 //! Request types for the port actor.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
@@ -158,8 +159,15 @@ impl CellState {
         matches!(self, Self::Queued | Self::ActiveQueued { .. })
     }
 
+    fn callbacks(self) -> u32 {
+        match self {
+            Self::Idle | Self::Queued => 0,
+            Self::Active { callbacks } | Self::ActiveQueued { callbacks } => callbacks,
+        }
+    }
+
     fn runs_a_callback(self) -> bool {
-        matches!(self, Self::Active { .. } | Self::ActiveQueued { .. })
+        self.callbacks() != 0
     }
 
     /// The request leaves the queue and its callback is about to run.
@@ -283,6 +291,20 @@ impl RequestCell {
     /// a request too, and not for a callback of the cell this thread is in,
     /// which C waits on forever.
     pub fn cancel(&self) -> bool {
+        let was_queued = self.unqueue();
+        if InCallback::count(self) == 0 {
+            let mut slot = self.lock();
+            if slot.state.runs_a_callback() {
+                let quiet = slot.quiet;
+                self.went_quiet
+                    .wait_while(&mut slot, |slot| slot.quiet == quiet);
+            }
+        }
+        was_queued
+    }
+
+    /// The part of [`Self::cancel`] that waits for nothing.
+    pub fn unqueue(&self) -> bool {
         let was_queued = {
             let mut slot = self.lock();
             let was_queued = slot.state.is_queued() && self.token.cancel();
@@ -297,15 +319,30 @@ impl RequestCell {
             self.callback(|| self.body.unrun(Unrun::Canceled));
             self.queue.poke();
         }
-        if !InCallback::of(self) {
-            let mut slot = self.lock();
-            if slot.state.runs_a_callback() {
-                let quiet = slot.quiet;
-                self.went_quiet
-                    .wait_while(&mut slot, |slot| slot.quiet == quiet);
-            }
-        }
         was_queued
+    }
+
+    /// Whether a request of the cell waits for its turn: not one that calls
+    /// back.
+    pub fn is_queued(&self) -> bool {
+        self.lock().state.is_queued()
+    }
+
+    /// Give back all the cell has on the port, as its drop does: a request
+    /// still queued, and every block, which
+    /// [`Self::unblock_process_callback`] refuses to end while a request is
+    /// queued. It waits for no callback: `false` when one runs on another
+    /// thread, which can still queue or block for the cell.
+    pub fn give_up(&self) -> bool {
+        self.unqueue();
+        self.end_blocks();
+        self.lock().state.callbacks() == InCallback::count(self)
+    }
+
+    fn end_blocks(&self) {
+        if self.queue.blocks().lock().release(self.block_token) {
+            self.queue.nudge();
+        }
     }
 
     /// C `blockProcessCallback(pasynUser, allDevices)` (asynManager.c:1694-1725)
@@ -406,12 +443,26 @@ impl RequestCell {
         }
     }
 
-    /// On the port's thread, once [`Self::claim`] said [`Claim::Run`].
-    pub(crate) fn run(&self, port: &mut dyn PortCalls) {
-        self.callback(|| {
-            self.body.process(port);
-            self.token.finish();
-        });
+    /// On the port's thread, once [`Self::claim`] said [`Claim::Run`]; the
+    /// callback lasts until [`Self::end`].
+    pub(crate) fn run(&self, port: &mut dyn PortCalls) -> InCallback {
+        let here = InCallback::enter(self);
+        self.body.process(port);
+        self.token.finish();
+        here
+    }
+
+    /// The end of what [`Self::run`] began, once the work `process` left to
+    /// other threads is done ([`AnswerHold`]), on whichever thread that is.
+    pub(crate) fn end(&self, here: InCallback) {
+        Arc::clone(&self.body).done();
+        drop(here);
+        let mut slot = self.lock();
+        slot.state.end_callback();
+        if !slot.state.runs_a_callback() {
+            slot.quiet += 1;
+            self.went_quiet.notify_all();
+        }
     }
 
     /// A request [`Self::claim`] took whose port stopped before running it.
@@ -486,17 +537,9 @@ impl RequestCell {
     /// `unrun`, then `done`, which ends it as C's `processUser` ends before
     /// `callbackIdle` (asynManager.c:935-937).
     fn callback(&self, f: impl FnOnce()) {
-        {
-            let _here = InCallback::enter(self);
-            f();
-            Arc::clone(&self.body).done();
-        }
-        let mut slot = self.lock();
-        slot.state.end_callback();
-        if !slot.state.runs_a_callback() {
-            slot.quiet += 1;
-            self.went_quiet.notify_all();
-        }
+        let here = InCallback::enter(self);
+        f();
+        self.end(here);
     }
 }
 
@@ -506,16 +549,19 @@ thread_local! {
 }
 
 /// This thread is inside a callback of one cell until it drops.
-struct InCallback;
+#[must_use]
+pub(crate) struct InCallback;
 
 impl InCallback {
-    fn enter(cell: &RequestCell) -> Self {
+    pub(crate) fn enter(cell: &RequestCell) -> Self {
         IN_CALLBACK.with(|cells| cells.borrow_mut().push(Self::key(cell)));
         Self
     }
 
-    fn of(cell: &RequestCell) -> bool {
-        IN_CALLBACK.with(|cells| cells.borrow().contains(&Self::key(cell)))
+    /// How many callbacks of `cell` this thread is inside.
+    fn count(cell: &RequestCell) -> u32 {
+        let key = Self::key(cell);
+        IN_CALLBACK.with(|cells| cells.borrow().iter().filter(|c| **c == key).count() as u32)
     }
 
     fn key(cell: &RequestCell) -> usize {
@@ -540,9 +586,7 @@ impl Drop for RequestCell {
     /// (:1245-1246), so the asynUser leaks and the port stays blocked for
     /// good, a `streamReload` included. That defect is not copied.
     fn drop(&mut self) {
-        if self.queue.blocks().lock().release(self.block_token) {
-            self.queue.nudge();
-        }
+        self.end_blocks();
         self.queue.unregister();
     }
 }
@@ -847,6 +891,98 @@ impl QueueTimer {
     }
 }
 
+/// Which params the port's writes have set, for a thread that decides its own
+/// sets under a lock the writes take too and hands them over after it. C
+/// holds the port lock across both, so the set of the later section is the
+/// one that stays; here a write can come between, and an [`AsOf`] set from
+/// before it is dropped where the port would store it. Written on the port's
+/// thread only: of sets still in its queue, each is to reach the clients.
+#[derive(Debug, Default)]
+pub struct ParamWrites {
+    writes: Mutex<Writes>,
+    /// The latest section that recorded a write, stored with `writes` held.
+    latest: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct Writes {
+    /// Sections dated so far.
+    count: u64,
+    /// `(reason, addr)` to the section of the last write that set it.
+    written: HashMap<(usize, i32), u64>,
+}
+
+impl ParamWrites {
+    /// The date of the locked section the caller is in, later than every date
+    /// before.
+    pub fn as_of(self: &Arc<Self>) -> AsOf {
+        let mut writes = self.writes.lock();
+        writes.count += 1;
+        AsOf {
+            at: writes.count,
+            recorded: false,
+            writes: Arc::clone(self),
+        }
+    }
+}
+
+/// When a set was decided, against the writes of its [`ParamWrites`].
+#[derive(Debug, Clone)]
+pub struct AsOf {
+    writes: Arc<ParamWrites>,
+    at: u64,
+    recorded: bool,
+}
+
+impl AsOf {
+    /// Which of its [`ParamWrites`]' sections it is, counted up from 1.
+    pub fn section(&self) -> u64 {
+        self.at
+    }
+
+    /// The same date for sets that are writes themselves: the port records
+    /// each as it stores it.
+    pub fn recorded(self) -> Self {
+        Self {
+            recorded: true,
+            ..self
+        }
+    }
+
+    /// Whether the port, which asks as it comes to a set of this date, stores
+    /// it.
+    pub fn stores(&self, reason: usize, addr: i32) -> bool {
+        let stands = self.stands(reason, addr);
+        if stands && self.recorded {
+            self.record_write([(reason, addr)]);
+        }
+        stands
+    }
+
+    /// A write set `params`, `(reason, addr)` each, in this section.
+    pub fn record_write(&self, params: impl IntoIterator<Item = (usize, i32)>) {
+        let ParamWrites { writes, latest } = &*self.writes;
+        let mut writes = writes.lock();
+        latest.fetch_max(self.at, AtomicOrdering::Release);
+        for param in params {
+            let last = writes.written.entry(param).or_default();
+            *last = self.at.max(*last);
+        }
+    }
+
+    /// Whether no write has set the param since.
+    pub fn stands(&self, reason: usize, addr: i32) -> bool {
+        let ParamWrites { writes, latest } = &*self.writes;
+        let since = |last: &u64| *last > self.at;
+        !since(&latest.load(AtomicOrdering::Acquire))
+            || !writes
+                .lock()
+                .written
+                .get(&(reason, addr))
+                .is_some_and(since)
+    }
+}
+
 /// A param value to set directly in the store (no writeInt32/on_param_change).
 /// Mirrors C ADCore's setIntegerParam/setDoubleParam.
 ///
@@ -867,6 +1003,13 @@ pub enum ParamSetValue {
         reason: usize,
         addr: i32,
         value: ParamValue,
+    },
+    /// [`Self::Value`], dropped if a write has set the param since `as_of`.
+    ValueAsOf {
+        reason: usize,
+        addr: i32,
+        value: ParamValue,
+        as_of: AsOf,
     },
     /// asynUInt32Digital masked set — C `setUIntDigitalParam(reason, value,
     /// mask, interruptMask)`, whose write mask and forced-callback mask a plain
@@ -913,6 +1056,13 @@ pub enum ParamSetValue {
         reason: usize,
         addr: i32,
         value: ParamValue,
+    },
+    /// [`Self::Array`], dropped if a write has set the param since `as_of`.
+    ArrayAsOf {
+        reason: usize,
+        addr: i32,
+        value: ParamValue,
+        as_of: AsOf,
     },
     /// C `callParamCallbacks(addr)` where it stands in the batch.
     Callbacks { addr: i32 },
@@ -992,11 +1142,13 @@ impl ParamSetValue {
     pub fn addr(&self) -> i32 {
         match self {
             Self::Value { addr, .. }
+            | Self::ValueAsOf { addr, .. }
             | Self::UInt32Digital { addr, .. }
             | Self::Status { addr, .. }
             | Self::AlarmStatus { addr, .. }
             | Self::AlarmSeverity { addr, .. }
             | Self::Array { addr, .. }
+            | Self::ArrayAsOf { addr, .. }
             | Self::Callbacks { addr } => *addr,
         }
     }
@@ -1008,11 +1160,12 @@ impl ParamSetValue {
     pub fn list(&self) -> Option<i32> {
         match self {
             Self::Value { addr, .. }
+            | Self::ValueAsOf { addr, .. }
             | Self::UInt32Digital { addr, .. }
             | Self::Status { addr, .. }
             | Self::AlarmStatus { addr, .. }
             | Self::AlarmSeverity { addr, .. } => Some(*addr),
-            Self::Array { .. } | Self::Callbacks { .. } => None,
+            Self::Array { .. } | Self::ArrayAsOf { .. } | Self::Callbacks { .. } => None,
         }
     }
 }
@@ -2075,39 +2228,90 @@ impl Default for CancelToken {
 /// that runs between the sets and the callbacks, as C runs the sets, the
 /// section and `callParamCallbacks` under one lock (NDPluginDriver.cpp:332,
 /// :539).
-#[derive(Clone, Debug)]
-pub enum SectionCallbacks {
-    /// The sets of section `seq`: the actor holds the callbacks while it is
-    /// open, and runs only requests from its scope meanwhile. The number
-    /// wraps, safely: the actor trails its caller only by the sections
-    /// queued between them. A u32 keeps [`RequestOp`] at 64 bytes.
-    Open { sections: Arc<Sections>, seq: u32 },
-    /// From the end of a section whose callbacks the actor holds.
-    Held(Arc<Sections>),
+#[derive(Debug)]
+pub struct SectionCallbacks {
+    sections: Arc<Sections>,
+    /// The section's number. It wraps, safely: the actor trails its caller
+    /// only by the sections queued between them. A u32 keeps [`RequestOp`]
+    /// at 64 bytes.
+    seq: u32,
+    owes: Owes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owes {
+    /// The section's sets, and its callbacks unless it is open still: then
+    /// the actor holds them, and runs only requests from its scope meanwhile.
+    Sets,
+    /// The callbacks the actor holds, from the section's end.
+    Callbacks,
+    /// The section's end owes the rest.
+    Nothing,
+}
+
+/// The last request that owes a section something has run, or never will:
+/// what the caller kept for the section goes.
+impl Drop for SectionCallbacks {
+    fn drop(&mut self) {
+        if self.owes != Owes::Nothing {
+            self.sections.kept.let_go(self.seq);
+        }
+    }
+}
+
+/// One request owes a section's callbacks, so a copy of it owes nothing.
+impl Clone for SectionCallbacks {
+    fn clone(&self) -> Self {
+        Self::new(&self.sections, self.seq, Owes::Nothing)
+    }
 }
 
 impl SectionCallbacks {
+    fn new(sections: &Arc<Sections>, seq: u32, owes: Owes) -> Self {
+        Self {
+            sections: sections.clone(),
+            seq,
+            owes,
+        }
+    }
+
+    /// For the request with section `seq`'s sets.
+    pub(crate) fn of_sets(sections: &Arc<Sections>, seq: u32) -> Self {
+        Self::new(sections, seq, Owes::Sets)
+    }
+
+    /// For the request of section `seq`'s end, whose callbacks the actor
+    /// holds.
+    pub(crate) fn of_end(sections: &Arc<Sections>, seq: u32) -> Self {
+        Self::new(sections, seq, Owes::Callbacks)
+    }
+
+    pub(crate) fn is_end(&self) -> bool {
+        self.owes == Owes::Callbacks
+    }
+
     /// The actor, sets done: record each list the request owes, the
     /// request's first; the scope of the open section that holds them, else
     /// they [`Self::fire`] now.
-    pub(crate) fn owe(&self, addr: i32, updates: &[ParamSetValue]) -> Option<SectionScope> {
-        match self {
-            Self::Open { sections, seq } => {
-                let mut lists = sections.held.lock();
-                lists.push(addr);
-                push_further_lists(addr, updates, &mut lists);
-                sections.hold(*seq)
-            }
-            Self::Held(_) => None,
+    pub(crate) fn owe(&mut self, addr: i32, updates: &[ParamSetValue]) -> Option<SectionScope> {
+        if self.owes != Owes::Sets {
+            return None;
         }
+        let mut lists = self.sections.held.lock();
+        lists.push(addr);
+        push_further_lists(addr, updates, &mut lists);
+        let held = self.sections.hold(self.seq);
+        if held.is_some() {
+            self.owes = Owes::Nothing;
+        }
+        held
     }
 
     /// The actor: post each list owed; the first error. Only the actor takes
     /// this lock, so firing under it waits on no one.
     pub(crate) fn fire(&self, base: &mut PortDriverBase) -> Option<AsynError> {
-        let (Self::Open { sections, .. } | Self::Held(sections)) = self;
         let mut failed = None;
-        for list in sections.held.lock().drain(..) {
+        for list in self.sections.held.lock().drain(..) {
             if let Err(e) = base.call_param_callbacks(list) {
                 failed.get_or_insert(e);
             }
@@ -2115,11 +2319,11 @@ impl SectionCallbacks {
         failed
     }
 
-    /// The actor, sets done: an open section's `updates` go back to its
-    /// caller's gate.
+    /// The actor, sets done: a section's `updates` go back to its caller's
+    /// gate.
     pub(crate) fn give_back(&self, updates: Vec<ParamSetValue>) {
-        if let Self::Open { sections, .. } = self {
-            sections.give_back(updates);
+        if !self.is_end() {
+            self.sections.give_back(updates);
         }
     }
 }
@@ -2128,7 +2332,7 @@ impl SectionCallbacks {
 /// done) and the caller (section ended) comes second fires the callbacks, so
 /// a section that ends before the actor reaches its sets costs no further
 /// request.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Sections {
     /// The open section's number, shifted left once; the low bit is set while
     /// the actor holds its callbacks.
@@ -2140,6 +2344,81 @@ pub struct Sections {
     /// The `updates` of sections the actor has run, cleared, for the
     /// caller's next ones.
     spare: Mutex<Spares>,
+    /// What the caller keeps until a section's callbacks have fired.
+    kept: Arc<dyn LetGo>,
+}
+
+/// What one caller keeps for its sections, each until that section's
+/// callbacks have fired.
+pub(crate) struct Kept<T>(Mutex<KeptList<T>>);
+
+struct KeptList<T> {
+    /// The first section whose callbacks have not fired. It wraps with
+    /// [`SectionCallbacks`]' number.
+    next: u32,
+    list: std::collections::VecDeque<(u32, T)>,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(Mutex::new(KeptList {
+            next: 0,
+            list: Default::default(),
+        }))
+    }
+}
+
+impl<T> Kept<T> {
+    /// The caller, before it ends section `seq`: `it` goes with the
+    /// section's callbacks, at once if the port is gone and took them along.
+    pub(crate) fn keep(&self, seq: u32, it: T) {
+        let mut kept = self.0.lock();
+        if before(seq, kept.next) {
+            drop(kept);
+            drop(it);
+        } else {
+            kept.list.push_back((seq, it));
+        }
+    }
+
+    /// Room for what `n` sections keep.
+    pub(crate) fn reserve(&self, n: usize) {
+        let mut kept = self.0.lock();
+        let more = n.saturating_sub(kept.list.len());
+        kept.list.reserve(more);
+    }
+}
+
+/// Whether section `seq` comes before `next`.
+fn before(seq: u32, next: u32) -> bool {
+    (seq.wrapping_sub(next) as i32) < 0
+}
+
+/// [`Kept`] without its type: what a request can name.
+trait LetGo: Send + Sync {
+    /// Section `seq` and all before it are over.
+    fn let_go(&self, seq: u32);
+}
+
+impl std::fmt::Debug for dyn LetGo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kept")
+    }
+}
+
+impl<T: Send> LetGo for Kept<T> {
+    fn let_go(&self, seq: u32) {
+        let mut kept = self.0.lock();
+        if !before(seq, kept.next) {
+            kept.next = seq.wrapping_add(1);
+        }
+        while let Some(&(first, _)) = kept.list.front()
+            && before(first, kept.next)
+        {
+            let gone = kept.list.pop_front();
+            parking_lot::MutexGuard::unlocked(&mut kept, || drop(gone));
+        }
+    }
 }
 
 /// Every spare is kept, so the list holds as many as the actor has ever
@@ -2155,6 +2434,16 @@ struct Spares {
 }
 
 impl Sections {
+    pub(crate) fn keeping<T: Send + 'static>(kept: Arc<Kept<T>>) -> Self {
+        Self {
+            word: AtomicU64::default(),
+            scope: AtomicU64::default(),
+            held: Mutex::default(),
+            spare: Mutex::default(),
+            kept,
+        }
+    }
+
     /// The actor: the scope of section `seq` while it is open, which leaves
     /// its callbacks to its end. A later section open means `seq` ended.
     fn hold(&self, seq: u32) -> Option<SectionScope> {
@@ -2213,13 +2502,50 @@ impl Sections {
     }
 }
 
+/// The answer of the request a driver call runs for, held back by work the
+/// call leaves to another thread: it goes out once the last copy is dropped,
+/// as C does that work inside the call (NDPluginDriver.cpp:750-762). A caller
+/// in a [`SectionScope`] is not held, since the work may wait for it. From
+/// [`crate::port::PortDriverBase::hold_answer`].
+#[derive(Clone)]
+pub struct AnswerHold(Arc<HeldAnswer>);
+
+struct HeldAnswer(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AnswerHold {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(HeldAnswer(Mutex::new(None))))
+    }
+
+    /// Give up this copy; `answer` runs with the drop of the last one.
+    pub(crate) fn then(self, answer: impl FnOnce() + Send + 'static) {
+        *self.0.0.lock() = Some(Box::new(answer));
+    }
+}
+
+impl std::fmt::Debug for AnswerHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnswerHold")
+    }
+}
+
+impl Drop for HeldAnswer {
+    fn drop(&mut self) {
+        if let Some(answer) = self.0.get_mut().take() {
+            answer();
+        }
+    }
+}
+
 /// The thread of control a request comes from. C's port lock is recursive:
 /// while a section holds it from the sets to its `callParamCallbacks`
 /// (NDPluginDriver.cpp:332, :539), the section's own thread gets in, and so
 /// does every blocking consumer, which its callbacks run on that thread
 /// (:435-436); every other thread waits. A section's scope is the one it
 /// opens in, else a new one, and a delivery carries it to the consumer's
-/// threads, which [`Self::enter`] or [`Self::run`] it.
+/// threads, which [`Self::enter`] or [`Self::run`] it. A thread that does a
+/// port's work ([`crate::port_handle::Serving`]) is in one of its own, and
+/// does a request in the one it came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SectionScope(u64);
 
@@ -2234,6 +2560,11 @@ impl SectionScope {
         Self(SCOPE.with(Cell::get))
     }
 
+    /// A scope no other thread is in.
+    pub(crate) fn unique() -> Self {
+        Self::for_section(Self::default())
+    }
+
     /// The scope of a section opened from `within`: that one, so a section
     /// of a consumer's admits its delivery's requests, else a new one.
     pub(crate) fn for_section(within: Self) -> Self {
@@ -2244,9 +2575,13 @@ impl SectionScope {
         }
     }
 
-    /// Put this thread in `self` until the guard drops.
+    /// Put this thread in `self` until the guard drops; the default, outside
+    /// every section, leaves it in its own.
     pub fn enter(self) -> ScopeGuard {
-        ScopeGuard(SCOPE.with(|scope| scope.replace(self.0)))
+        ScopeGuard(SCOPE.with(|scope| match self {
+            Self(0) => scope.get(),
+            inside => scope.replace(inside.0),
+        }))
     }
 
     /// Poll `fut` in `self`, on whichever thread polls it.
@@ -2283,12 +2618,16 @@ pub(crate) fn push_further_lists(addr: i32, updates: &[ParamSetValue], lists: &m
 
 #[cfg(test)]
 mod tests {
+    fn sections() -> super::Sections {
+        super::Sections::keeping(std::sync::Arc::<super::Kept<()>>::default())
+    }
+
     /// Exactly one of the actor and the caller fires a section's callbacks:
     /// the end after a hold, the actor after an end — and a section the
     /// caller has moved past is ended, never held for the next one.
     #[test]
     fn whichever_of_the_actor_and_the_caller_comes_second_fires() {
-        let sections = super::Sections::default();
+        let sections = sections();
         let open = super::SectionScope(7);
         sections.open(open);
         assert_eq!(sections.hold(0), Some(open), "held in its scope");
@@ -2304,12 +2643,39 @@ mod tests {
     /// The section after number `u32::MAX` is 0.
     #[test]
     fn a_section_number_wraps() {
-        let sections = super::Sections::default();
+        let sections = sections();
         assert!(!sections.end(u32::MAX - 1));
         assert!(sections.hold(u32::MAX).is_some());
         assert!(sections.end(u32::MAX));
         assert!(sections.hold(0).is_some(), "held after the wrap");
         assert!(sections.end(0));
+    }
+
+    /// What is kept goes at its section's number, over the wrap too, and at
+    /// once for a section already let go; an earlier number moves nothing.
+    #[test]
+    fn what_is_kept_goes_at_its_number() {
+        use super::LetGo;
+        let it = std::sync::Arc::new(());
+        let left = || std::sync::Arc::strong_count(&it) - 1;
+        let kept = super::Kept::default();
+        kept.let_go(i32::MAX as u32 - 1);
+        kept.let_go(u32::MAX - 2);
+        for seq in [u32::MAX - 1, u32::MAX, 0, 1] {
+            kept.keep(seq, it.clone());
+        }
+        for (seq, still) in [
+            (u32::MAX - 2, 4),
+            (u32::MAX - 1, 3),
+            (0, 1),
+            (u32::MAX, 1),
+            (1, 0),
+        ] {
+            kept.let_go(seq);
+            assert_eq!(left(), still, "after section {seq}");
+        }
+        kept.keep(1, it.clone());
+        assert_eq!(left(), 0, "kept for a section that is over");
     }
 
     /// A future run in a scope is in it at every poll, and the thread is
@@ -2390,13 +2756,14 @@ mod tests {
 
     impl CellBody for Parked {
         fn process(&self, _: &mut dyn PortCalls) {
-            self.log.lock().push("process");
             let cell = self.cell.get().unwrap().upgrade().unwrap();
             if self.requeue {
                 cell.queue(&crate::user::AsynUser::new(0)).unwrap();
             }
+            self.log.lock().push("process");
             if self.cancel_itself {
                 assert!(!cell.cancel());
+                assert!(cell.give_up());
             } else {
                 let mut let_go = self.let_go.0.lock();
                 self.let_go.1.wait_while(&mut let_go, |go| !*go);
@@ -2422,7 +2789,10 @@ mod tests {
         assert!(matches!(cell.claim(seq), Claim::Run));
         let runner = std::thread::spawn({
             let cell = Arc::clone(&cell);
-            move || cell.run(&mut NoPort)
+            move || {
+                let here = cell.run(&mut NoPort);
+                cell.end(here);
+            }
         });
         while body.log.lock().is_empty() {
             std::thread::yield_now();
@@ -2431,16 +2801,21 @@ mod tests {
     }
 
     /// What a cancel from another thread returned, and the log as it returned,
-    /// with the parked `process` let go only while the cancel is under way.
+    /// with the parked `process` let go only after the cancel has logged
+    /// `begun`.
     fn cancel_while_parked(
         body: &Arc<Parked>,
         cell: &Arc<RequestCell>,
         runner: std::thread::JoinHandle<()>,
+        begun: Option<&'static str>,
     ) -> (bool, Vec<&'static str>) {
         let canceler = std::thread::spawn({
             let (body, cell) = (Arc::clone(body), Arc::clone(cell));
             move || (cell.cancel(), body.log.lock().clone())
         });
+        while begun.is_some_and(|what| !body.log.lock().contains(&what)) {
+            std::thread::yield_now();
+        }
         // absence-window: a cancel that does not wait returns before the let-go.
         std::thread::sleep(std::time::Duration::from_millis(100));
         body.let_go();
@@ -2454,7 +2829,7 @@ mod tests {
     #[test]
     fn a_cancel_returns_after_the_running_callback_and_its_done() {
         let (body, cell, runner) = running(Parked::default());
-        let (was_queued, log) = cancel_while_parked(&body, &cell, runner);
+        let (was_queued, log) = cancel_while_parked(&body, &cell, runner, None);
         assert!(!was_queued);
         assert_eq!(log, ["process", "done"]);
     }
@@ -2467,7 +2842,7 @@ mod tests {
             requeue: true,
             ..Parked::default()
         });
-        let (was_queued, log) = cancel_while_parked(&body, &cell, runner);
+        let (was_queued, log) = cancel_while_parked(&body, &cell, runner, Some("canceled"));
         assert!(was_queued);
         assert_eq!(log, ["process", "canceled", "done", "done"]);
     }
@@ -2481,6 +2856,24 @@ mod tests {
         });
         runner.join().unwrap();
         assert_eq!(*body.log.lock(), ["process", "done"]);
+    }
+
+    /// The request queued beside a block goes with it, and a callback on
+    /// another thread is not waited for.
+    #[test]
+    fn a_give_up_beside_a_running_callback() {
+        let (body, cell, runner) = running(Parked {
+            requeue: true,
+            ..Parked::default()
+        });
+        let blocks = || cell.queue.blocks().lock().count(cell.block_token, false);
+        cell.queue.blocks().lock().block(cell.block_token, false);
+        assert!(!cell.give_up());
+        assert_eq!(*body.log.lock(), ["process", "canceled", "done"]);
+        assert_eq!(blocks(), 0);
+        body.let_go();
+        runner.join().unwrap();
+        assert!(cell.give_up());
     }
 
     /// What a [`Probe`] saw: the callback, the cell's state inside it, and the
@@ -2665,7 +3058,8 @@ mod tests {
         let (_, seq) = queue.pop().unwrap();
         assert!(matches!(cell.claim(seq), Claim::Run));
         assert_eq!(cell.lock().state, CellState::Active { callbacks: 1 });
-        cell.run(&mut NoPort);
+        let here = cell.run(&mut NoPort);
+        cell.end(here);
         assert_eq!(
             body.seen(),
             [
@@ -2679,7 +3073,8 @@ mod tests {
         cell.queue(&crate::user::AsynUser::new(0)).unwrap();
         let (_, seq) = queue.pop().unwrap();
         assert!(matches!(cell.claim(seq), Claim::Run));
-        cell.run(&mut NoPort);
+        let here = cell.run(&mut NoPort);
+        cell.end(here);
         assert_eq!(
             body.seen(),
             [
@@ -2711,7 +3106,8 @@ mod tests {
         );
         assert_eq!(cell.lock().state, CellState::Active { callbacks: 1 });
         // The claimed request's `process` queues once more as it ends.
-        cell.run(&mut NoPort);
+        let here = cell.run(&mut NoPort);
+        cell.end(here);
         assert_eq!(
             body.seen(),
             [

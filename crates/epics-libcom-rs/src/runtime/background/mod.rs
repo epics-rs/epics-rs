@@ -41,11 +41,13 @@ pub mod delayed_timer;
 // rather than restated in the crate above.
 pub mod facility;
 pub mod future_exec;
+pub mod queue_turns;
 pub mod scan_once;
 pub mod timer_sleep;
 
 use std::time::Duration;
 
+pub(crate) use callback_executor::on_worker as on_callback_worker;
 pub use callback_executor::{
     Callback, CallbackBody, CallbackCell, CallbackError, CallbackHandle, CallbackPool,
     CallbackPriority, CallbackQueueStats, DEFAULT_QUEUE_SIZE, DEFAULT_THREADS_PER_PRIORITY,
@@ -56,6 +58,7 @@ pub use future_exec::{
     AbortHandle, DEFAULT_SPAWN_PRIORITY, JoinError, JoinFuture, OnBand, spawn_blocking_offloaded,
     spawn_blocking_on, spawn_future, spawn_future_after,
 };
+pub use queue_turns::{QueueBody, QueueCell, QueueTurns, Turn};
 pub use timer_sleep::{Sleep, TimerInterval};
 
 pub use scan_once::{
@@ -77,8 +80,9 @@ pub struct BackgroundExecutor {
 }
 
 impl BackgroundExecutor {
-    /// Start all three facilities with their C-default sizing, the
-    /// callback bands at C `cbInit` until [`CallbackPool::init`].
+    /// Start all three facilities, the callback bands at C `cbInit` until
+    /// [`CallbackPool::init`]. What the sizing commands leave is read when
+    /// the bands are armed, not here.
     pub fn new() -> Self {
         let callbacks = CallbackPool::new_uninitialized();
         let timer = DelayedTimer::new(callbacks.handle());

@@ -166,6 +166,14 @@ fn fixed() -> Vec<(&'static str, String)> {
             "s\t%#.2/(a)(b?)/X/\t61616161\t1",
             pseudo("X", "n=0 cursor=1", "aaXa"),
         ),
+        // RegexpConverter.cc:239-258 scans what \U put in from its second
+        // byte on, so the & of the match is replaced by the match; \u of an
+        // empty group changes the byte behind it.
+        ("p\t%#/(a&)/\\x1bU1/\t6126", pseudo("\x1bU1", "ok=1", "A&")),
+        (
+            "p\t%#/(x?)b/\\x1bu1z/\t616263",
+            pseudo("\x1bu1z", "ok=1", "azc"),
+        ),
     ]
 }
 
@@ -226,15 +234,25 @@ fn scan_one(format: &[u8], input: &[u8], value: &mut [u8], size: &mut usize) -> 
     c.scan_string(&fmt, CPtr::new(input), value, size)
 }
 
-/// StreamCore hands over the input line's data without the zero tail C's
-/// buffer has; a width past its end still matches 0x00 as the oracle's
-/// `%5/c./` line does in C.
+/// formats.html: "A maximum of width bytes is matched, if specified."
 #[test]
-fn regexp_scan_string_width_past_the_data_reads_zeros() {
-    let mut buf = [0x5a; 4];
-    let mut size = buf.len();
-    assert_eq!(scan_one(b"%5/c./", b"abc", &mut buf, &mut size), 4);
-    assert_eq!((size, buf), (3, [b'c', 0, 0, 0x5a]));
+fn regexp_scan_string_width_past_the_input_ends_with_it() {
+    for (format, input, n, found) in [
+        (&b"%30/[^,]*/"[..], &b"abc"[..], 3, &b"abc"[..]),
+        (b"%3/[^,]*/", b"abc", 3, b"abc"),
+        (b"%2/[^,]*/", b"abc", 2, b"ab"),
+        (b"%30/[^,]*/", b"ab\0c", 4, b"ab\0c"),
+        (b"%30/c$/", b"abc", 3, b"c"),
+        (b"%5/x*/", b"", 0, b""),
+        (b"%5/c./", b"abc", -1, b""),
+    ] {
+        let mut buf = [0x5a; 8];
+        let mut size = buf.len();
+        assert_eq!(scan_one(format, input, &mut buf, &mut size), n);
+        if n >= 0 {
+            assert_eq!(&buf[..size], [found, &[0]].concat());
+        }
+    }
 }
 
 /// C's `size-1` wraps with the + flag and no buffer and copies past it;
@@ -265,4 +283,64 @@ fn regexp_subst_prec_counts_matches() {
 fn regexp_subst_prec_without_plus_replaces_that_match() {
     let line = run("p\t%#.3/a/X/\t613161326133", true);
     assert_eq!(line, pseudo("X", "ok=1", "a1a2X3"));
+}
+
+/// A match put into the substitution is data, whatever put it there.
+#[test]
+fn regexp_subst_reads_no_pattern_in_what_it_put_in() {
+    for (format, subst, input, output) in [
+        (r"%#/.+/\x1bU&/", "\x1bU&", "r&d", "R&D"),
+        (r"%#/.+/\x1bL&/", "\x1bL&", "R&D", "r&d"),
+        (r"%#/.+/\x1bu&/", "\x1bu&", "r&d", "R&d"),
+        (r"%#/.+/\x1bl&/", "\x1bl&", "R&D", "r&D"),
+        (r"%#/<(.*)>/\x1bU1/", "\x1bU1", "<a&b>", "A&B"),
+        (r"%#/<(.*)>/\x1bU1x/", "\x1bU1x", "<>", "x"),
+        (r"%#/<(.*)>/\x1bu1x/", "\x1bu1x", "<>", "x"),
+        (r"%#/<(.*)>/\x1bl1X/", "\x1bl1X", "<>", "X"),
+        (r"%#/<(.*)>/\x1bU1&/", "\x1bU1&", "<a>", "A<a>"),
+        (r"%#/.+/\x1bU&/", "\x1bU&", "a\x1bU&b", "A\x1bU&B"),
+        (r"%#/.+/&/", "&", "a\x1bU&b", "a\x1bU&b"),
+        (
+            r"%#/(.+)/\x1b\x01/",
+            "\x1b\x01",
+            "a\x1b\x01&b",
+            "a\x1b\x01&b",
+        ),
+    ] {
+        let line = run(&format!("p\t{format}\t{}", hex(input.as_bytes())), true);
+        assert_eq!(line, pseudo(subst, "ok=1", output), "{format} {input:?}");
+    }
+}
+
+/// `\K` in a lookahead can start the match behind its end. A group in it is
+/// still a range, and a skip reads only the end.
+#[test]
+fn regexp_match_that_starts_behind_its_end_is_none() {
+    for (format, n, value) in [
+        (r"%/(?=a\K)/", -1, "ZZ"),
+        (r"%+/(?=a\K)/", -1, "ZZ"),
+        (r"%.1/(?=(a)\K)/", 0, "a"),
+        (r"%*.1/(?=(a)\K)/", 1, "ZZ"),
+        (r"%*/(?=a\K)/", 0, "ZZ"),
+        (r"%.1/(x)?(a)/", 1, ""),
+        (r"%/a\K/", 1, ""),
+        (r"%/a\Kb/", 2, "b"),
+    ] {
+        let (mut got, mut size) = (*b"ZZ", 2);
+        let read = scan_one(format.as_bytes(), b"ab", &mut got, &mut size);
+        let got = got.split(|&b| b == 0).next().unwrap();
+        assert_eq!((read, got), (n, value.as_bytes()), "{format}");
+    }
+    for (format, subst, output) in [
+        (r"%#/(?=a\K)/X/", "X", "xaab"),
+        (r"%#/(?=a\K)/&/", "&", "xaab"),
+        (r"%#/(?=(a)\K)/\x1b\x01/", "\x1b\x01", "xaab"),
+        (r"%#+.1/(?=a\K)/X/", "X", "xaab"),
+        (r"%#.2/(?=a\K)/X/", "X", "xaab"),
+        (r"%#/a\K/X/", "X", "xaXab"),
+        (r"%#/a\Kb/X/", "X", "xaaX"),
+    ] {
+        let line = run(&format!("p\t{format}\t{}", hex(b"xaab")), true);
+        assert_eq!(line, pseudo(subst, "ok=1", output), "{format}");
+    }
 }

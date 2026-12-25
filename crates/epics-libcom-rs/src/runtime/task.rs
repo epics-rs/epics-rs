@@ -12,7 +12,9 @@ use tokio::runtime::RuntimeFlavor;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::runtime::background::{CallbackPriority, OnBand};
+use crate::runtime::exit::EndWait;
 use crate::runtime::sync::Sleeper;
+use crate::runtime::turn;
 
 /// A synchronous caller asked to block on an async operation from a thread
 /// where blocking cannot be made sound.
@@ -306,17 +308,41 @@ pub fn block_on_sync<F: Future>(fut: F) -> Result<F::Output, NotBlockable> {
 /// inside the runtime if one is entered: `f` may park the thread, but only
 /// [`block_on_sync`] may enter a runtime in it.
 pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
-    match RuntimeHandle::try_current() {
-        // The flavor alone does not tell a worker from the `block_on` thread,
-        // where `block_in_place` panics inside a `LocalSet`.
-        Ok(handle)
-            if handle.runtime_flavor() != RuntimeFlavor::CurrentThread
-                && tokio::runtime::worker_index().is_some() =>
-        {
-            tokio::task::block_in_place(f)
-        }
-        _ => f(),
+    if on_multi_thread_worker() {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
     }
+}
+
+/// How long [`run_blocking_lock`] waits in place: about what a hand-over
+/// costs.
+#[cfg(tokio_backend)]
+const WAIT_IN_PLACE: Duration = Duration::from_micros(100);
+
+/// Take a lock whose holder may keep it for long, as in [`run_blocking`]. A
+/// wait shorter than a hand-over takes stays on the worker: handing over at
+/// each wait for a lock many tasks share costs more than the tasks do.
+///
+/// `try_lock_for` gives up after the time it is given, `lock` does not.
+#[cfg(tokio_backend)]
+pub(crate) fn run_blocking_lock<G>(
+    try_lock_for: impl FnOnce(Duration) -> Option<G>,
+    lock: impl FnOnce() -> G,
+) -> G {
+    if !on_multi_thread_worker() {
+        return lock();
+    }
+    try_lock_for(WAIT_IN_PLACE).unwrap_or_else(|| tokio::task::block_in_place(lock))
+}
+
+/// Whether the calling thread is a worker with a queue that siblings can take
+/// from. The flavor alone does not tell it from the `block_on` thread, where
+/// `block_in_place` panics inside a `LocalSet`.
+fn on_multi_thread_worker() -> bool {
+    RuntimeHandle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() != RuntimeFlavor::CurrentThread)
+        && tokio::runtime::worker_index().is_some()
 }
 
 /// Whether the calling thread is one no executor runs on: neither a runtime's
@@ -606,7 +632,7 @@ static BACKGROUND: std::sync::OnceLock<crate::runtime::background::BackgroundExe
     std::sync::OnceLock::new();
 
 /// The process-global background executor, initialised on first use.
-fn background() -> &'static crate::runtime::background::BackgroundExecutor {
+pub(super) fn background() -> &'static crate::runtime::background::BackgroundExecutor {
     BACKGROUND.get_or_init(crate::runtime::background::BackgroundExecutor::new)
 }
 
@@ -615,16 +641,22 @@ fn background() -> &'static crate::runtime::background::BackgroundExecutor {
 /// second call before [`background_callback_cleanup`] prints C's warning and
 /// changes nothing (callback.c:292-295). The executor a lazy first use
 /// builds leaves the bands unarmed, refusing requests as C's do before
-/// `callbackInit`.
+/// `callbackInit`. The `scanOnce` ring takes its size here too: C's does in
+/// `scanInit`, later in the same `iocBuild`.
 pub fn background_init() {
-    background().callbacks().init();
+    let exec = background();
+    exec.callbacks().init();
+    exec.scan_once().fix_size();
 }
 
 /// Arm the callback bands if they are in `cbInit`, silently otherwise, for
 /// what needs them where no `iocBuild` has called `callbackInit`. It is not
 /// that call: a later [`background_init`] is still the first.
 pub fn background_arm() {
-    background().callbacks().arm();
+    let exec = background();
+    if exec.callbacks().arm() {
+        exec.scan_once().fix_size();
+    }
 }
 
 /// C `callbackStop` (callback.c:237-260), from `iocShutdown`: the queued
@@ -645,19 +677,22 @@ pub fn background_callback_cleanup() {
     }
 }
 
-/// Has the process-global background executor been built yet?
+/// Have the callback bands been armed yet?
 ///
 /// C's twin is `epicsAtomicGetIntT(&cbState) != cbInit` — the guard
 /// `callbackSetQueueSize` and `callbackParallelThreads` refuse on
-/// (`callback.c:107`, `:162`). Sizing knobs are read once, when the pool
-/// is constructed, so a write after this returns `true` changes nothing
-/// and has to be reported rather than silently accepted.
+/// (`callback.c:107`, `:162`). Sizing knobs are read once, when the bands
+/// are first armed, so a write after this returns `true` changes nothing
+/// and has to be reported rather than silently accepted. A spawned task or a
+/// timer wait builds the executor and leaves this `false`.
 pub fn background_started() -> bool {
-    BACKGROUND.get().is_some()
+    BACKGROUND
+        .get()
+        .is_some_and(|exec| exec.callbacks().is_sized())
 }
 
-/// Queue statistics for all three callback bands, or `None` when the
-/// background executor has not been built yet — C `callbackQueueStatus`
+/// Queue statistics for all three callback bands, or `None` until they are
+/// first armed — C `callbackQueueStatus`
 /// (`callback.c:115-141`), whose `-1` return is exactly this `None` and
 /// is what `callbackQueueShow` turns into its "not initialized, yet"
 /// diagnostic. `reset` puts every band's high-water mark back to the
@@ -672,7 +707,7 @@ pub fn background_callback_stats(
     [crate::runtime::background::CallbackQueueStats;
         crate::runtime::background::NUM_CALLBACK_PRIORITIES],
 > {
-    let exec = BACKGROUND.get()?;
+    let exec = BACKGROUND.get().filter(|_| background_started())?;
     Some(
         crate::runtime::background::CallbackPriority::ALL.map(|p| exec.callbacks().stats(p, reset)),
     )
@@ -727,13 +762,14 @@ pub fn background_scan_once_record(cb: crate::runtime::background::OnceCallback)
     background().scan_once().scan_once_record(cb)
 }
 
-/// Ring statistics for the `scanOnce` facility, or `None` before the
-/// background executor exists — C `scanOnceQueueStatus` (`dbScan.c:734-757`)
+/// Ring statistics for the `scanOnce` facility, or `None` before the bands
+/// are armed or its worker starts — C `scanOnceQueueStatus` (`dbScan.c:734-757`)
 /// and its `if (!onceQ) return -1` guard.
 pub fn background_scan_once_stats(
     reset: bool,
 ) -> Option<crate::runtime::background::ScanOnceQueueStats> {
-    Some(BACKGROUND.get()?.scan_once().stats(reset))
+    let stats = BACKGROUND.get()?.scan_once().stats(reset);
+    (stats.size != 0).then_some(stats)
 }
 
 /// Handle to a task spawned on the process-global background executor —
@@ -853,6 +889,16 @@ pub fn request_cell<B: crate::runtime::background::CallbackBody>(
     background().callbacks().request_cell(priority, cell)
 }
 
+/// [`CallbackPool::drained`] of the process-global pool. One not built yet was
+/// given nothing, and is not built to be asked.
+///
+/// [`CallbackPool::drained`]: crate::runtime::background::CallbackPool::drained
+pub fn callbacks_drained() -> bool {
+    BACKGROUND
+        .get()
+        .is_none_or(|exec| exec.callbacks().drained())
+}
+
 /// Queue `f` on the process-global pool's `priority` band — C
 /// `callbackRequest` (`callback.c:341`). Unlike [`spawn_background`] it takes
 /// one of the band's ring slots: `Err` is `QueueFull`, which the band logs
@@ -862,6 +908,12 @@ pub fn request_callback(
     f: impl FnOnce() + Send + 'static,
 ) -> Result<(), crate::runtime::background::CallbackError> {
     background().callbacks().request(priority, Box::new(f))
+}
+
+/// Whether this is a callback thread, which must not wait for work that
+/// another callback of its band ends.
+pub fn on_callback_thread() -> bool {
+    crate::runtime::background::on_callback_worker()
 }
 
 /// Start `cell` on the process-global delayed-callback timer — C
@@ -1196,7 +1248,9 @@ where
 {
     match RuntimeHandle::try_current() {
         Ok(current) => current.spawn_blocking(f),
-        Err(_) => blocking_runtime().spawn_blocking(f),
+        Err(_) => own_runtime()
+            .expect("the blocking-work runtime starts")
+            .spawn_blocking(f),
     }
 }
 
@@ -1221,16 +1275,23 @@ pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
 /// The runtime [`spawn_blocking`] uses from a thread with none entered, never
 /// one another owner can drop: tokio cancels the jobs still queued on a
 /// runtime when it is dropped, and the thread that queued them outlives it.
+///
+/// Its one worker is for what has to run while every worker of the program's
+/// runtime is in a call, and with them its I/O and time drivers. No task on it
+/// may block. Fails while the process has no descriptor for it.
 #[cfg(tokio_backend)]
-fn blocking_runtime() -> &'static tokio::runtime::Runtime {
-    static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| {
-        ioc_runtime_builder()
-            .worker_threads(1)
-            .thread_name("blockingRt")
-            .build()
-            .expect("the blocking-work runtime starts")
-    })
+pub fn own_runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    use tokio::runtime::Runtime;
+    static OWN: std::sync::Mutex<Option<&'static Runtime>> = std::sync::Mutex::new(None);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(own) = *own {
+        return Ok(own);
+    }
+    let built = ioc_runtime_builder()
+        .worker_threads(1)
+        .thread_name("blockingRt")
+        .build()?;
+    Ok(own.insert(Box::leak(Box::new(built))))
 }
 
 /// RTEMS: the process-global [`offload::BLOCKING`] pool, which needs no
@@ -1554,6 +1615,8 @@ struct FinalStretch {
     deadline: Instant,
     /// Built at the first pending poll, with the waker `pace` is polled with.
     handoff: Option<(Arc<Handoff>, Waker)>,
+    /// See [`turn::poll_due`].
+    put_off: bool,
 }
 
 #[cfg(tokio_backend)]
@@ -1562,6 +1625,7 @@ impl FinalStretch {
         Self {
             deadline,
             handoff: None,
+            put_off: false,
         }
     }
 
@@ -1593,6 +1657,7 @@ impl FinalStretch {
                 return Poll::Pending;
             }
         }
+        std::task::ready!(turn::poll_due(cx, &mut self.put_off));
         // A held `Sleep` stays armed past its wait: neither the wall-clock
         // entry nor the task's waker on `wheel` may wake the task again.
         if let Some((handoff, _)) = &self.handoff {
@@ -1875,15 +1940,11 @@ pub const SIGNIFICANT_DELAY: Duration = Duration::from_micros(1);
 /// expired budget in C decides on state alone; nothing races it. One poll of
 /// `fut` is that same "is the work already done" test, and the `Pending` arm is
 /// C's immediate `ECA_TIMEOUT`.
-async fn poll_once_then_expire<F: Future>(fut: F) -> Result<F::Output, Elapsed> {
-    let mut fut = std::pin::pin!(fut);
-    std::future::poll_fn(move |cx| {
-        Poll::Ready(match fut.as_mut().poll(cx) {
-            Poll::Ready(v) => Ok(v),
-            Poll::Pending => Err(Elapsed(())),
-        })
-    })
-    .await
+async fn poll_once_then_expire<F: Future>(
+    mut fut: std::pin::Pin<&mut F>,
+) -> Result<F::Output, Elapsed> {
+    let done = turn::look(|_| fut.as_mut().poll(&mut Context::from_waker(Waker::noop())));
+    done.await.ok_or(Elapsed(()))
 }
 
 /// Await `fut`, giving up after `duration` — the seam's only bounded wait.
@@ -1911,11 +1972,11 @@ async fn poll_once_then_expire<F: Future>(fut: F) -> Result<F::Output, Elapsed> 
 /// [`sleep`] now picks a timer the calling thread can reach, so the race below
 /// fires wherever it is polled.
 pub async fn timeout<F: Future>(duration: Duration, fut: F) -> Result<F::Output, Elapsed> {
+    let mut fut = std::pin::pin!(fut);
     if duration < SIGNIFICANT_DELAY {
         return poll_once_then_expire(fut).await;
     }
     let mut sleep = std::pin::pin!(sleep(duration));
-    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Ok(v));
@@ -1940,11 +2001,11 @@ pub async fn timeout<F: Future>(duration: Duration, fut: F) -> Result<F::Output,
 /// Raced against [`sleep_until`], the absolute-deadline twin of what
 /// [`timeout`] races against, and one body for the same reason.
 pub async fn timeout_at<F: Future>(deadline: Instant, fut: F) -> Result<F::Output, Elapsed> {
+    let mut fut = std::pin::pin!(fut);
     if deadline.saturating_duration_since(Instant::now()) < SIGNIFICANT_DELAY {
         return poll_once_then_expire(fut).await;
     }
     let mut sleep = std::pin::pin!(sleep_until(deadline));
-    let mut fut = std::pin::pin!(fut);
     std::future::poll_fn(move |cx| {
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Ok(v));
@@ -4222,12 +4283,22 @@ where
 /// Wait for `thread` to end; `None` when it is the calling thread, which is
 /// detached and ends once what it runs returns, as C `epicsThreadMustJoin`
 /// has it. For every join that a handler, a callback or a record can reach:
-/// one that drops its own server or exits the IOC is on such a thread. An
-/// owner that can be started again joins by its [`WorkerLine`].
+/// one that drops its own server or exits the IOC is on such a thread. `None`
+/// too for one the way out passes by, see [`EndWait`]. An owner that can be
+/// started again joins by its [`WorkerLine`].
 pub fn join_unless_current<T>(
     thread: std::thread::JoinHandle<T>,
 ) -> Option<std::thread::Result<T>> {
-    (!is_current(&thread)).then(|| thread.join())
+    if is_current(&thread) {
+        return None;
+    }
+    join_by_the_end(thread)
+}
+
+fn join_by_the_end<T>(thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
+    let what = format!("thread '{}'", thread.thread().name().unwrap_or("?"));
+    let ended = EndWait::new(what).wait(|_| thread.is_finished());
+    ended.then(|| thread.join())
 }
 
 pub(crate) fn is_current<T>(thread: &std::thread::JoinHandle<T>) -> bool {
@@ -4263,9 +4334,13 @@ impl WorkerLine {
     }
 
     /// Wait for `thread`, a worker of this line, to end; `None`, with
-    /// `thread` detached, when a worker of this line asks.
+    /// `thread` detached, when a worker of this line asks or the way out
+    /// passes it by, see [`EndWait`].
     pub fn join<T>(&self, thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
-        (WORKS_IN.get() != self.0).then(|| thread.join())
+        if WORKS_IN.get() == self.0 {
+            return None;
+        }
+        join_by_the_end(thread)
     }
 }
 
@@ -5448,6 +5523,38 @@ mod tests {
             ParkToken::here().is_none(),
             "refused under an entered handle"
         );
+    }
+
+    /// A lock still held after the wait in place is waited for on every kind
+    /// of thread, and one that came free by then hands no worker over.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_long_wait_for_a_lock_is_allowed_on_any_thread() {
+        use tokio::task::{LocalSet, block_in_place, spawn_local};
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let current = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let wait = || run_blocking_lock(|_| None, || "taken");
+        let local = || async move { spawn_local(async move { wait() }).await.unwrap() };
+
+        assert_eq!(wait(), "taken");
+        assert_eq!(multi.block_on(async { wait() }), "taken");
+        let task = multi.spawn(async move { wait() });
+        assert_eq!(multi.block_on(task).unwrap(), "taken");
+        let nested = multi.spawn(async move { block_in_place(wait) });
+        assert_eq!(multi.block_on(nested).unwrap(), "taken");
+        let pooled = multi.spawn_blocking(wait);
+        assert_eq!(multi.block_on(pooled).unwrap(), "taken");
+        assert_eq!(LocalSet::new().block_on(&multi, local()), "taken");
+        assert_eq!(current.block_on(async { wait() }), "taken");
+        assert_eq!(LocalSet::new().block_on(&current, local()), "taken");
+
+        let short = multi.spawn(async { run_blocking_lock(Some, || unreachable!()) });
+        assert_eq!(multi.block_on(short).unwrap(), WAIT_IN_PLACE);
     }
 
     /// Accepted on a plain thread, where `block_on` parks until another
@@ -7313,9 +7420,22 @@ mod tests {
         assert_eq!(r.ok(), Some(7));
     }
 
-    /// [`timeout_at`] carries the same rule against an absolute deadline: a
-    /// loop that re-uses one deadline reaches it already past, which is the
-    /// `pvlist-rs` receive loop's shape.
+    /// A wait holds what it bounds twice, as its argument and pinned: nested
+    /// waits would multiply a third copy.
+    #[test]
+    fn a_wait_holds_its_op_twice() {
+        let op = || async {
+            let held = std::hint::black_box([1u8; 4096]);
+            std::future::pending::<()>().await;
+            std::hint::black_box(&held);
+        };
+        let twice = 2 * std::mem::size_of_val(&op());
+        let least = |wait: usize| assert!(wait < twice + 1024, "{wait} of {twice}");
+        least(std::mem::size_of_val(&timeout(Duration::ZERO, op())));
+        least(std::mem::size_of_val(&timeout_at(Instant::now(), op())));
+    }
+
+    /// [`timeout_at`] carries the same rule against an absolute deadline.
     #[epics_macros_rs::epics_test]
     async fn a_deadline_already_in_the_past_expires_without_racing_the_work() {
         let past = Instant::now() - Duration::from_secs(1);

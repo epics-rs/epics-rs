@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::pv::{PvWrite, forward_at_once};
 use epics_base_rs::types::EpicsValue;
+#[cfg(target_os = "linux")]
+use epics_ca_rs::protocol::{CA_DONT_REPLY, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH};
 use epics_ca_rs::protocol::{
-    CA_DONT_REPLY, CA_MINOR_VERSION, CA_PROTO_ECHO, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
-    CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
+    CA_MINOR_VERSION, CA_PROTO_ECHO, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::server::tcp::ServerConnectionEvent;

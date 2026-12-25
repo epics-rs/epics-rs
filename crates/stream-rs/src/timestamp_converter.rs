@@ -88,7 +88,7 @@ impl StreamFormatConverter for TimestampConverter {
         // C bug not copied: C truncates toward zero, so -1.25 printed as
         // second -1 with fraction .25.
         let mut sec = value.floor() as libc::time_t;
-        let frac = value - sec as f64;
+        let frac = value - value.floor();
         let info = escape_fractions(CPtr::new(fmt.info).cstr());
         crate::debug!(
             b"TimestampConverter::printDouble ",
@@ -447,7 +447,7 @@ fn scantime<'a>(input: CPtr<'a>, format: CPtr<'_>, st: &mut Scan) -> Option<CPtr
                             if century == -1 {
                                 century = (i < 69) as i32;
                             }
-                            st.tm.tm_year = i + century * 100; // 0 = 1900
+                            st.tm.tm_year = i.saturating_add(century * 100); // 0 = 1900
                         } else {
                             // 4 digit year
                             st.tm.tm_year = i - 1900; // 0 = 1900

@@ -77,7 +77,7 @@ fn decode_op_or_reset(
     server: &ServerConn,
     frame: &Frame,
     introspection: Option<&FieldDesc>,
-) -> PvaResult<OpResponse> {
+) -> Result<OpResponse, CircuitFault> {
     decode_op_response(frame, introspection).map_err(|e| fault_circuit(server, e))
 }
 
@@ -86,17 +86,70 @@ fn decode_op_or_reset(
 /// disconnects every channel on the circuit (`clientconn.cpp:176-205`). The
 /// op sees what a dropped circuit shows it, so [`requeue_on_disconnect`]
 /// re-runs it as `GPROp::disconnected` re-queues it (`:380-404`).
-pub(super) fn fault_circuit(server: &ServerConn, why: impl std::fmt::Display) -> PvaError {
+pub(super) fn fault_circuit(server: &ServerConn, why: impl std::fmt::Display) -> CircuitFault {
     tracing::warn!(addr = %server.addr, "{why}; resetting the circuit");
     server.close();
-    PvaError::Disconnected
+    CircuitFault(why.to_string())
+}
+
+/// A reply that faulted its circuit, and why. To an op it is the lost circuit
+/// ([`fault_circuit`]); to [`PutEnd`] it is an answer.
+#[derive(Debug)]
+pub(crate) struct CircuitFault(pub(crate) String);
+
+impl From<CircuitFault> for PvaError {
+    fn from(_: CircuitFault) -> Self {
+        PvaError::Disconnected
+    }
+}
+
+/// How a PUT failed: whether the server answered it says whether it may go
+/// again.
+#[derive(Debug)]
+pub(crate) enum PutEnd {
+    /// No reply came: the circuit was lost, or the put did not go out.
+    NoReply(PvaError),
+    Answered(PutAnswer),
+}
+
+/// The reply that failed a PUT.
+#[derive(Debug)]
+pub(crate) enum PutAnswer {
+    Refused(PvaError),
+    Unreadable(CircuitFault),
+}
+
+/// What the op shows a caller that has no use for the difference: an
+/// unreadable reply as the lost circuit it is to any other op.
+impl From<PutEnd> for PvaError {
+    fn from(end: PutEnd) -> Self {
+        match end {
+            PutEnd::NoReply(e) | PutEnd::Answered(PutAnswer::Refused(e)) => e,
+            PutEnd::Answered(PutAnswer::Unreadable(fault)) => fault.into(),
+        }
+    }
+}
+
+impl From<PutAnswer> for PutEnd {
+    fn from(answer: PutAnswer) -> Self {
+        PutEnd::Answered(answer)
+    }
+}
+
+impl From<PvaError> for PutEnd {
+    fn from(e: PvaError) -> Self {
+        PutEnd::NoReply(e)
+    }
 }
 
 /// GET_FIELD analog: pvxs resets the circuit on a bad GET_FIELD reply
 /// (`clientintrospect.cpp:129-134`) and `InfoOp::disconnected` re-queues the
 /// op (`:100-109`). A non-success `Status` or a NULL type decodes to `Ok`
 /// (no introspection) and stays per-op at the caller.
-fn decode_get_field_or_reset(server: &ServerConn, frame: &Frame) -> PvaResult<GetFieldResponse> {
+fn decode_get_field_or_reset(
+    server: &ServerConn,
+    frame: &Frame,
+) -> Result<GetFieldResponse, CircuitFault> {
     decode_get_field_response(frame).map_err(|e| fault_circuit(server, e))
 }
 
@@ -681,7 +734,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         sid: u32,
         frame: &Frame,
         intro: &Arc<FieldDesc>,
-    ) -> PvaResult<PvaResult<MarkedRead>> {
+    ) -> Result<PvaResult<MarkedRead>, CircuitFault> {
         Ok(get_exec_reply(server, sid, frame, intro)?.map(|d| marked_read(intro, d, server.addr)))
     }
 
@@ -878,7 +931,7 @@ fn get_exec_reply(
     sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
-) -> PvaResult<PvaResult<OpDataResponse>> {
+) -> Result<PvaResult<OpDataResponse>, CircuitFault> {
     accept_op_reply(server, sid, frame, Some(intro), "GET data", |r| match r {
         OpResponse::Data(d) if d.status.is_success() => Ok(Ok(d)),
         OpResponse::Data(d) => Ok(Err(PvaError::RemoteError(d.status))),
@@ -899,7 +952,7 @@ fn accept_op_reply<T>(
     intro: Option<&FieldDesc>,
     expected: impl std::fmt::Display,
     take: impl FnOnce(OpResponse) -> Result<T, Box<OpResponse>>,
-) -> PvaResult<T> {
+) -> Result<T, CircuitFault> {
     match take(decode_op_or_reset(server, frame, intro)?) {
         Ok(t) => {
             server.count_chan_rx(sid, frame);
@@ -1201,7 +1254,7 @@ where
         sid: u32,
         frame: &Frame,
         intro: &FieldDesc,
-    ) -> PvaResult<PvaResult<()>> {
+    ) -> Result<PvaResult<()>, CircuitFault> {
         put_done_reply(server, sid, frame, intro)
     }
 }
@@ -1251,7 +1304,7 @@ trait OneShotOp: Copy {
         sid: u32,
         frame: &Frame,
         intro: &Self::Intro,
-    ) -> PvaResult<PvaResult<Self::Out>>;
+    ) -> Result<PvaResult<Self::Out>, CircuitFault>;
 
     /// Whether an op whose exec succeeded keeps its ioid, router slot and
     /// server op past this attempt instead of destroying them.
@@ -1364,7 +1417,7 @@ fn op_init_reply(
     sid: u32,
     frame: &Frame,
     op: &str,
-) -> PvaResult<PvaResult<Option<FieldDesc>>> {
+) -> Result<PvaResult<Option<FieldDesc>>, CircuitFault> {
     let init = accept_op_reply(
         server,
         sid,
@@ -1394,7 +1447,7 @@ fn put_readback_reply(
     sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
-) -> PvaResult<PvaResult<OpDataResponse>> {
+) -> Result<PvaResult<OpDataResponse>, CircuitFault> {
     accept_op_reply(
         server,
         sid,
@@ -1440,7 +1493,7 @@ fn put_done_reply(
     sid: u32,
     frame: &Frame,
     intro: &FieldDesc,
-) -> PvaResult<PvaResult<()>> {
+) -> Result<PvaResult<()>, CircuitFault> {
     accept_op_reply(server, sid, frame, Some(intro), "PUT done", |r| match r {
         OpResponse::Status(s) if s.status.is_success() => Ok(Ok(())),
         OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
@@ -1987,12 +2040,9 @@ pub async fn op_put_begin(
     op_timeout: Duration,
 ) -> PvaResult<PutOp> {
     requeue_on_disconnect(channel, op_timeout, || {
-        op_put_begin_attempt(
-            channel,
-            request.map(|r| r as &dyn EncodePvRequest),
-            fetch_present,
-            Some(op_timeout),
-        )
+        let request = request.map(|r| r as &dyn EncodePvRequest);
+        let attempt = op_put_begin_attempt(channel, request, fetch_present, Some(op_timeout));
+        async { Ok(attempt.await?) }
     })
     .await
 }
@@ -2005,7 +2055,7 @@ pub(crate) async fn op_put_begin_unbounded(
     channel: &Arc<Channel>,
     request: Option<&crate::pv_request::PvRequestExpr>,
     fetch_present: bool,
-) -> PvaResult<PutOp> {
+) -> Result<PutOp, PutEnd> {
     op_put_begin_attempt(
         channel,
         request.map(|r| r as &dyn EncodePvRequest),
@@ -2023,7 +2073,7 @@ async fn op_put_begin_attempt(
     request: Option<&dyn EncodePvRequest>,
     fetch_present: bool,
     commit_timeout: Option<Duration>,
-) -> PvaResult<PutOp> {
+) -> Result<PutOp, PutEnd> {
     let (server, sid) = channel.ensure_active().await?;
     // `Channel::activate` registers the binding before the channel is
     // active: none is a channel letting its SID go.
@@ -2046,16 +2096,18 @@ async fn op_put_begin_attempt(
     let init_req = codec.build_put_init(sid, ioid, &pv_req);
     server.send_for_channel(sid, init_req).await?;
     ioid_guard.sent();
-    let init_frame = await_reply(&mut stream).await?;
-    let init = op_init_reply(&server, sid, &init_frame, "PUT")?;
-    let intro = Arc::new(ioid_guard.done_on_err(init.and_then(|d| reply_type(d, "PUT")))?);
+    let init_frame = await_put_reply(&server, ioid, &mut stream, None).await?;
+    let init = op_init_reply(&server, sid, &init_frame, "PUT").map_err(PutAnswer::Unreadable)?;
+    let intro = init.and_then(|d| reply_type(d, "PUT"));
+    let intro = Arc::new((ioid_guard.done_on_err(intro)).map_err(PutAnswer::Refused)?);
 
     let present = if fetch_present {
         let get_oput = codec.build_put_get(sid, ioid);
         server.send_for_channel(sid, get_oput).await?;
-        let snap_frame = await_reply(&mut stream).await?;
-        let readback = put_readback_reply(&server, sid, &snap_frame, &intro)?;
-        let d = ioid_guard.done_on_err(readback)?;
+        let snap_frame = await_put_reply(&server, ioid, &mut stream, None).await?;
+        let readback =
+            put_readback_reply(&server, sid, &snap_frame, &intro).map_err(PutAnswer::Unreadable)?;
+        let d = (ioid_guard.done_on_err(readback)).map_err(PutAnswer::Refused)?;
         Some((d.value, d.changed))
     } else {
         None
@@ -2244,9 +2296,15 @@ impl std::fmt::Debug for PutSent {
 impl PutSent {
     /// Await the completion status and destroy the op.
     pub async fn wait(self) -> PvaResult<()> {
+        Ok(self.answer().await?)
+    }
+
+    /// [`Self::wait`], saying of a put that failed whether it was answered.
+    pub(crate) async fn answer(self) -> Result<(), PutEnd> {
         let PutSent {
             server,
             sid,
+            ioid,
             mut stream,
             held,
             intro,
@@ -2254,10 +2312,11 @@ impl PutSent {
             ..
         } = self;
 
-        let done_frame = await_frame_within(&mut stream, op_timeout).await?;
-        let result = put_done_reply(&server, sid, &done_frame, &intro)?;
+        let done_frame = await_put_reply(&server, ioid, &mut stream, op_timeout).await?;
+        let result =
+            put_done_reply(&server, sid, &done_frame, &intro).map_err(PutAnswer::Unreadable)?;
         drop(held);
-        result
+        Ok(result.map_err(PutAnswer::Refused)?)
     }
 }
 
@@ -2275,12 +2334,9 @@ pub async fn op_put_open(
     op_timeout: Duration,
 ) -> PvaResult<PutSession> {
     let op = requeue_on_disconnect(channel, op_timeout, || {
-        op_put_begin_attempt(
-            channel,
-            pv_request.map(|r| r as &dyn EncodePvRequest),
-            false,
-            None,
-        )
+        let request = pv_request.map(|r| r as &dyn EncodePvRequest);
+        let attempt = op_put_begin_attempt(channel, request, false, None);
+        async { Ok(attempt.await?) }
     })
     .await?;
     let PutOp {
@@ -2372,6 +2428,7 @@ impl PutSession {
             .settle()
             .await;
         put_done_reply(&self.server, self.sid, &done, &self.intro)
+            .map_err(PvaError::from)
             .and_then(|r| r)
             .map_err(PutError::Sent)
     }
@@ -2422,9 +2479,9 @@ impl PutSession {
         };
         let stale = self.take_reply().await.map_err(PutError::NotSent)?;
         let read = match kind {
-            Unanswered::Put => {
-                put_done_reply(&self.server, self.sid, stale.frame(), &self.intro).map(drop)
-            }
+            Unanswered::Put => put_done_reply(&self.server, self.sid, stale.frame(), &self.intro)
+                .map(drop)
+                .map_err(PvaError::from),
             Unanswered::Get => self.readback(&stale).map(drop),
         };
         stale.settle().await;
@@ -5104,7 +5161,7 @@ impl RpcOp {
         let reply = await_oneshot_frame(reply_rx)
             .await
             .map_err(RpcError::Sent)?;
-        let result = rpc_reply(&server, sid, &reply).map_err(RpcError::Sent)?;
+        let result = rpc_reply(&server, sid, &reply).map_err(|f| RpcError::Sent(f.into()))?;
         guard.done();
         result.map_err(RpcError::Sent)
     }
@@ -5135,7 +5192,11 @@ impl From<RpcError> for PvaError {
 
 /// The exec reply. The outer error is a reply that faulted the circuit
 /// ([`fault_circuit`]); the inner result is the call's own outcome.
-fn rpc_reply(server: &ServerConn, sid: u32, frame: &Frame) -> PvaResult<PvaResult<RpcReply>> {
+fn rpc_reply(
+    server: &ServerConn,
+    sid: u32,
+    frame: &Frame,
+) -> Result<PvaResult<RpcReply>, CircuitFault> {
     accept_op_reply(server, sid, frame, None, "RPC data", |r| match r {
         // An RPC DATA response carries its own type descriptor, so
         // `response_desc == None` here means the server sent the NULL
@@ -5165,6 +5226,22 @@ async fn await_frame_within(
             .map_err(|_| PvaError::Timeout)?,
         None => await_reply(stream).await,
     }
+}
+
+/// [`await_frame_within`] for a PUT, whose reply counts as its answer when
+/// the circuit's reader could not read it.
+async fn await_put_reply(
+    server: &ServerConn,
+    ioid: u32,
+    stream: &mut mpsc::UnboundedReceiver<Reply>,
+    op_timeout: Option<Duration>,
+) -> Result<super::decode::Frame, PutEnd> {
+    await_frame_within(stream, op_timeout)
+        .await
+        .map_err(|e| match server.unreadable_reply(ioid) {
+            Some(fault) => PutAnswer::Unreadable(fault).into(),
+            None => e.into(),
+        })
 }
 
 /// The next reply, settled behind the monitor frames read before it. The
@@ -5346,7 +5423,7 @@ fn bracketed_numbers(desc: &FieldDesc, text: &[u8]) -> Option<PvaResult<PvField>
 /// The JSON a bare text stands for in a field of type `desc`, split as
 /// [`build_put_value`] splits it; a structure takes none.
 fn text_as_json(desc: &FieldDesc, text: &str) -> PvaResult<PutJson> {
-    let string = |text: &str| Ok(PutJson::String(text.to_string()));
+    let string = |text: &str| Ok(PutJson::String(text.into()));
     let items = |sep, item: &dyn Fn(&str) -> PvaResult<PutJson>| {
         let items: PvaResult<_> = list_items(text, sep).map(item).collect();
         Ok(PutJson::Array(items?))
@@ -5863,7 +5940,7 @@ fn put_target<'a>(intro: &'a FieldDesc, path: &str) -> PvaResult<(usize, &'a Fie
 /// The descriptor at a dotted field path inside `desc`, or `None` when a
 /// segment is missing or a non-structure is traversed. The descriptor
 /// twin of [`value_at_path`].
-fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
+pub(crate) fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
     match parts.split_first() {
         None => Some(desc),
         Some((head, tail)) => {
@@ -5884,7 +5961,8 @@ fn json_scalar_to_value(st: ScalarType, j: &PutJson) -> PvaResult<ScalarValue> {
         PutJson::Number(n) if st == ScalarType::String => {
             Ok(ScalarValue::String(number_as_text(n).into()))
         }
-        PutJson::Number(text) | PutJson::String(text) => parse_to_pod(st, text),
+        PutJson::Number(text) => parse_to_pod(st, text),
+        PutJson::String(text) => parse_to_pod(st, text),
         PutJson::Bool(b) => parse_to_pod(st, b.to_string()),
         _ => Err(PvaError::InvalidValue(format!(
             "cannot assign JSON {j} to a {st:?} field"
@@ -6300,8 +6378,9 @@ fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaR
                 })
             };
             let exact = |value: &PvField| match (value, j) {
-                (PvField::Scalar(held), PutJson::Number(text) | PutJson::String(text)) => {
-                    holds_exactly(held, text)
+                (PvField::Scalar(held), PutJson::Number(text)) => holds_exactly(held, text),
+                (PvField::Scalar(held), PutJson::String(text)) => {
+                    holds_exactly(held, &text.as_str_lossy())
                 }
                 _ => None,
             };
@@ -7313,6 +7392,29 @@ mod tests {
                     assert_eq!(got, want, "{args:?} into {st:?}[]");
                 }
             }
+        }
+
+        /// `jtree_string` (`parseinto.cpp:166-174`) puts the bytes yajl
+        /// decodes, so `\xHH` is one.
+        #[test]
+        fn a_hex_escape_in_json_is_one_byte() {
+            let bytes = || ScalarValue::String(b"\xb0C"[..].into());
+            assert_eq!(
+                put(
+                    FieldDesc::Scalar(ScalarType::String),
+                    &[r#"{"value":"\xb0C"}"#]
+                )
+                .unwrap(),
+                PvField::Scalar(bytes())
+            );
+            assert_eq!(
+                put(
+                    FieldDesc::ScalarArray(ScalarType::String),
+                    &[r#"["\xb0C"]"#]
+                )
+                .unwrap(),
+                PvField::ScalarArray(vec![bytes()])
+            );
         }
 
         /// A JSON number goes into a string as pvxs prints it, if that is the

@@ -7,6 +7,7 @@
 #![cfg(tokio_backend)]
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use epics_base_rs::server::access_security::parse_acf;
@@ -291,8 +292,21 @@ async fn ends_on_the_last_value(pv: &'static str, at: &'static str, member: &str
             .expect("the monitor is open")
     };
     next().await;
-    // More than the window of 2 lets through, so the rest waits.
-    for v in 1..=6 {
+    // The client acknowledges nothing before it goes on, so one more update
+    // spends the window of 2 and the rest waits.
+    let sent = || -> u64 {
+        let peers = ioc._server.report().peers.into_iter();
+        let channels = peers.flat_map(|(_, p)| p.channels_detail);
+        channels.map(|channel| channel.tx).sum()
+    };
+    let first = sent();
+    post(&ioc, 1.0).await;
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while sent() == first {
+        assert!(Instant::now() < deadline, "the second update is not sent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for v in 2..=6 {
         post(&ioc, f64::from(v)).await;
         ioc.db.events_delivered().await;
     }

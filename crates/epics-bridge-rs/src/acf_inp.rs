@@ -164,9 +164,10 @@ pub trait InpClient: Send + Sync + 'static {
 /// load keeps them and the state their updates built. A publication is served
 /// once its inputs hold their first readings ([`PolicyPublisher::served`]);
 /// `changed` runs then (C's `asComputeAllAsg` at the end of `gateAsCa`) and
-/// after each later burst of updates, for whatever holds rights computed from
-/// the policy. Before then updates reach the policy's state but not `changed`,
-/// as `gateAsCa.cc`'s callbacks skip `asComputeAsg` until `ready`.
+/// after each later burst of updates that changed a rule, for whatever holds
+/// rights computed from the policy. Before then updates reach the policy's
+/// state but not `changed`, as `gateAsCa.cc`'s callbacks skip `asComputeAsg`
+/// until `ready`.
 pub fn spawn_inp_watcher(
     reactor: &Reactor,
     feed: PolicyFeed,
@@ -210,10 +211,8 @@ async fn serve_inputs(mut feed: PolicyFeed, client: Arc<dyn InpClient>, changed:
                     break;
                 }
                 batch = updates(&mut served) => {
-                    if let Some(s) = &mut served {
-                        s.deliver(batch);
-                    }
-                    if ready {
+                    let moved = served.as_mut().is_some_and(|s| s.deliver(batch));
+                    if ready && moved {
                         changed();
                     }
                 }
@@ -324,8 +323,10 @@ impl Served {
         self.wait.as_ref().map(|wait| wait.due)
     }
 
-    /// Updates in arrival order, each into every input its channel feeds.
-    fn deliver(&mut self, batch: Vec<(usize, InpEvent)>) {
+    /// Updates in arrival order, each into every input its channel feeds;
+    /// true when any changed a rule.
+    fn deliver(&mut self, batch: Vec<(usize, InpEvent)>) -> bool {
+        let mut changed = false;
         for (channel, event) in batch {
             let channel = &mut self.channels[channel];
             channel.connected = !matches!(event, InpEvent::Disconnected);
@@ -334,16 +335,17 @@ impl Served {
             {
                 wait.awaited -= 1;
             }
-            channel.deliver(&self.config, event);
+            changed |= channel.deliver(&self.config, event);
         }
+        changed
     }
 }
 
 impl InpChannel {
-    fn deliver(&self, config: &AccessSecurityConfig, event: InpEvent) {
-        for (asg, index) in &self.inputs {
-            config.deliver_input(asg, *index, event);
-        }
+    fn deliver(&self, config: &AccessSecurityConfig, event: InpEvent) -> bool {
+        self.inputs.iter().fold(false, |changed, (asg, index)| {
+            config.deliver_input(asg, *index, event) | changed
+        })
     }
 }
 
@@ -624,7 +626,7 @@ mod tests {
     use super::recording::Recording;
     use super::*;
 
-    // RTEMS-EXEC-MODEL-ALLOW(9): checked - these run and pass in the
+    // RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the
     // exec-backend suite (`EPICS_RS_BUILD_EXEC_BACKEND=thread`).
 
     fn watcher(feed: PolicyFeed, client: Arc<Recording>) {
@@ -669,6 +671,58 @@ mod tests {
         client.live_until(&["x", "y"]).await;
         assert_eq!(group.inp_bad(), 0b010, "the republish reset the inputs");
         assert!(group.state().result(0));
+    }
+
+    #[tokio::test]
+    async fn only_updates_that_change_a_rule_are_told() {
+        let cfg = parse_acf(r#"ASG(G) { INPA(x) INPB(y) RULE(1,WRITE) { CALC("A=1") } }"#).unwrap();
+        let publisher = PolicyPublisher::new(Some(Arc::new(cfg.clone())));
+        let client = Recording::new();
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = told.clone();
+        spawn_inp_watcher(
+            &crate::test_reactor(),
+            publisher.subscribe(),
+            client.clone(),
+            move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        let post = |name, value| {
+            client
+                .sink(name)
+                .post(reading(value, AlarmSeverity::NoAlarm))
+        };
+        client.live_until(&["x", "y"]).await;
+        post("x", 1.0);
+        post("y", 0.0);
+        within("the first readings", publisher.served()).await;
+        let mut marks = 0.0;
+        for (what, value, count) in [
+            ("the first readings", 1.0, 1),
+            ("the rule fails", 2.0, 2),
+            ("and still does", 3.0, 2),
+            ("it passes", 1.0, 3),
+        ] {
+            post("x", value);
+            // `y` is in no rule. Its second value is delivered only after the
+            // burst with `x`'s was told.
+            for _ in 0..2 {
+                marks += 1.0;
+                post("y", marks);
+                within("y's delivery", async {
+                    while cfg.asg[b"G".as_slice()].state().value(1) != marks {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+            }
+            assert_eq!(
+                told.load(std::sync::atomic::Ordering::SeqCst),
+                count,
+                "{what}"
+            );
+        }
     }
 
     #[tokio::test]

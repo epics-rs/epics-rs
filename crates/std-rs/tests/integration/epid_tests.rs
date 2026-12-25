@@ -445,7 +445,7 @@ fn test_pid_feedback_off_no_change() {
 
 #[test]
 fn test_pid_mdt_skip() {
-    let mut rec = EpidRecord::default();
+    let mut rec = controlled();
     rec.kp = 1.0;
     rec.ki = 0.0;
     rec.kd = 0.0;
@@ -455,13 +455,13 @@ fn test_pid_mdt_skip() {
     rec.fbop = 1;
     rec.drvh = 200.0;
     rec.drvl = -200.0;
-    rec.mdt = 100.0; // Very long minimum dt
-
-    // Don't sleep — dt will be ~0 which is < mdt=100
+    rec.mdt = 100.0;
     EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert_eq!(rec.oval, 50.0, "the first pass has no dt to compare");
 
-    // Should have skipped — oval unchanged
-    assert_eq!(rec.oval, 0.0, "Should skip when dt < mdt");
+    rec.cval = 40.0;
+    EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert_eq!(rec.oval, 50.0, "Should skip when dt < mdt");
 }
 
 #[test]
@@ -558,14 +558,14 @@ fn test_pid_bumpless_turn_on() {
 /// SAME field as the current `cval`, so `e = cval - pcval` was identically
 /// 0.0 and the sign-detection block degenerated: the output step had a
 /// fixed sign regardless of which way CVAL actually moved. The previous
-/// controlled value is `epid.cvlp` (maintained by `update_monitors`).
+/// controlled value is `epid.pcval` (maintained by `update_monitors`).
 ///
 /// With the fix, a CVAL that moved UP vs a CVAL that moved DOWN must
 /// produce output steps of OPPOSITE sign.
 #[test]
-fn test_maxmin_error_uses_cvlp_previous_value() {
-    // Helper: one MaxMin cycle. cvlp = previous CVAL, cval = current.
-    fn one_cycle(cvlp: f64, cval: f64) -> f64 {
+fn test_maxmin_error_uses_the_previous_value() {
+    // Helper: one MaxMin cycle. pcval = previous CVAL, cval = current.
+    fn one_cycle(pcval: f64, cval: f64) -> f64 {
         let mut rec = controlled();
         rec.fmod = 1; // MaxMin
         rec.kp = 1.0;
@@ -576,7 +576,7 @@ fn test_maxmin_error_uses_cvlp_previous_value() {
         rec.drvl = -1000.0;
         rec.mdt = 0.0;
         rec.oval = 0.0;
-        rec.cvlp = cvlp; // previous controlled value
+        rec.pcval = pcval; // previous controlled value
         rec.cval = cval; // current controlled value
         std::thread::sleep(std::time::Duration::from_millis(5));
         EpidSoftDeviceSupport::do_pid(&mut rec);
@@ -617,7 +617,7 @@ fn test_maxmin_mode() {
     rec.mdt = 0.0;
     rec.oval = 50.0;
 
-    // Set previous cval via cvlp isn't used directly in do_pid,
+    // Set previous cval via pcval isn't used directly in do_pid,
     // but cval at entry is the "previous" and then cval is updated from INP.
     // In the test, cval is already set before do_pid is called.
 
@@ -729,6 +729,8 @@ fn test_multi_output_links_gated_on_fbon_and_compute() {
     fast.drvl = -200.0;
     fast.mdt = 3600.0; // far larger than the elapsed dt → sub-MDT skip
     EpidSoftDeviceSupport::do_pid(&mut fast);
+    assert_eq!(fast.multi_output_links().len(), 1, "the first pass runs");
+    EpidSoftDeviceSupport::do_pid(&mut fast);
     assert!(
         fast.multi_output_links().is_empty(),
         "sub-MDT cycle must not write OUTL (C devEpidSoft.c:125)"
@@ -801,7 +803,7 @@ fn test_maxmin_err_is_cval_delta() {
     rec.drvh = 1000.0;
     rec.drvl = -1000.0;
     rec.mdt = 0.0;
-    rec.cvlp = 100.0; // previous controlled value
+    rec.pcval = 100.0; // previous controlled value
     rec.cval = 130.0; // current controlled value
     rec.err = -999.0; // stale value that must be overwritten
 
@@ -829,7 +831,7 @@ fn test_maxmin_err_zero_on_bumpless_edge() {
     rec.drvh = 1000.0;
     rec.drvl = -1000.0;
     rec.mdt = 0.0;
-    rec.cvlp = 100.0;
+    rec.pcval = 100.0;
     rec.cval = 130.0;
     rec.err = -999.0; // stale
 
@@ -1035,7 +1037,6 @@ fn test_fast_bumpless_edge_seeds_i_from_output_reader() {
     pvt.drvl = -1000.0;
     pvt.val = 100.0;
 
-    // Stale last-commanded output — the `oval` fallback value.
     pvt.oval = 7.0;
     // The output port's actual present value, distinct from oval.
     let reader_value = 42.0;
@@ -1061,36 +1062,35 @@ fn test_fast_bumpless_edge_seeds_i_from_output_reader() {
     );
 }
 
-/// Safety net: when no `output_reader` is wired, the bumpless OFF->ON
-/// edge falls back to the last commanded `OVAL`. C `devEpidFast.c`
-/// always has a real `pfloat64Output->read`; the Rust port keeps the
-/// `oval` fallback for records whose output is not a readable asyn
-/// port. (devEpidFast.c:445-448 reference.)
+/// C ignores the status of the output read and has `I` as it was
+/// (devEpidFast.c:446-448). OVAL is no substitute: with feedback off it is
+/// a P + I + D nobody sent.
 #[test]
-fn test_fast_bumpless_edge_falls_back_to_oval_without_reader() {
-    let mut pvt = EpidFastPvt::default();
-    pvt.callback_interval = 0.001;
-    pvt.num_average = 1;
-    pvt.kp = 1.0;
-    pvt.ki = 1.0;
-    pvt.kd = 0.0;
-    pvt.drvh = 1000.0;
-    pvt.drvl = -1000.0;
-    pvt.val = 100.0;
-    pvt.oval = 7.0; // last commanded output — the fallback
-    assert!(pvt.output_reader.is_none(), "no reader wired");
+fn test_fast_bumpless_edge_keeps_i_when_the_output_cannot_be_read() {
+    use std::sync::{Arc, Mutex};
 
-    pvt.fbon = true;
-    pvt.fbop = false;
-
-    pvt.do_pid(90.0); // e = 10
-
-    // No reader -> I seeded from the oval fallback (7.0).
-    assert!(
-        (pvt.i - 7.0).abs() < 1e-9,
-        "bumpless edge without reader must fall back to oval 7.0, got {}",
-        pvt.i
-    );
+    type Reader = Arc<Mutex<dyn FnMut() -> Option<f64> + Send>>;
+    let failing: Reader = Arc::new(Mutex::new(|| None));
+    let nan: Reader = Arc::new(Mutex::new(|| Some(f64::NAN)));
+    for reader in [None, Some(failing), Some(nan)] {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let sink = written.clone();
+        let mut pvt = EpidFastPvt {
+            callback_interval: 0.001,
+            ki: 1.0,
+            drvh: 1000.0,
+            drvl: -1000.0,
+            val: 10.0,
+            output_reader: reader,
+            output_writer: Some(Arc::new(Mutex::new(move |v| sink.lock().unwrap().push(v)))),
+            ..Default::default()
+        };
+        pvt.do_pid(5.0);
+        pvt.do_pid(5.0);
+        pvt.fbon = true;
+        pvt.do_pid(5.0);
+        assert_eq!(*written.lock().unwrap(), [5.0]);
+    }
 }
 
 /// `set_output_port` wires both the output writer and the bumpless
@@ -1164,7 +1164,7 @@ fn test_fast_set_output_port_wires_reader_from_asyn_port() {
     pvt.drvh = 1000.0;
     pvt.drvl = -1000.0;
     pvt.val = 100.0;
-    pvt.oval = 7.0; // stale fallback — must NOT be used
+    pvt.oval = 7.0;
     pvt.fbon = true;
     pvt.fbop = false;
     // Reader and writer installed by set_output_port.
@@ -1903,9 +1903,10 @@ fn test_bumpless_seed_is_gated_by_mdt() {
     rec.ki = 0.5;
     rec.drvh = 100.0;
     rec.drvl = -100.0;
-    rec.fbon = 1;
-    rec.fbop = 0; // OFF -> ON edge
     rec.mdt = 100.0;
+    pre_process(&mut rec, "Soft Channel");
+    rec.process().unwrap();
+    rec.fbon = 1; // OFF -> ON edge
 
     assert!(pre_process(&mut rec, "Soft Channel").is_empty());
     rec.process().unwrap();

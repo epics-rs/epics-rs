@@ -32,7 +32,7 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector, Resolver};
 use super::login::Login;
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg, RpcOp,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutEnd, PutOp, PutSession, RpcArg, RpcOp,
     SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
     op_rpc_open, op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
@@ -849,6 +849,13 @@ impl PvaClient {
         self.channel_with_forced(pv_name, None).await
     }
 
+    /// [`Channel::is_found`] of the client's channel to `pv_name`; false with
+    /// none.
+    pub(crate) fn is_found(&self, pv_name: &str) -> bool {
+        let channels = self.inner.channels.read();
+        channels.get(pv_name).is_some_and(|e| e.chan.is_found())
+    }
+
     async fn channel_with_forced(
         &self,
         pv_name: &str,
@@ -1059,18 +1066,27 @@ impl PvaClient {
     /// type that implements [`crate::nt::TypedNT`]. Most users get
     /// `T` from `#[derive(NTScalar)]` on their own struct.
     ///
-    /// ```ignore
-    /// // built-in types work without a derive
-    /// let temp: f64 = client.pvget_typed("OVEN:TEMP").await?;
+    /// ```
+    /// # use epics_pva_rs::{client_native::context::PvaClient, error::PvaResult};
+    /// use epics_pva_rs::nt::{Alarm, TimeStamp, derive::NTScalar};
     ///
-    /// // user-defined NT shape
     /// #[derive(NTScalar)]
     /// struct MotorPos {
     ///     value: f64,
     ///     #[nt(meta)] alarm: Alarm,
     ///     #[nt(meta)] timestamp: TimeStamp,
     /// }
+    ///
+    /// # async fn example(client: PvaClient) -> PvaResult<()> {
     /// let pos: MotorPos = client.pvget_typed("MOTOR:VAL").await?;
+    /// // built-in types work without a derive
+    /// let temp: f64 = client.pvget_typed("OVEN:TEMP").await?;
+    /// # Ok(())
+    /// # }
+    /// # use epics_pva_rs::{nt::{self, TypedNT}, pvdata::ScalarType};
+    /// # let standard = nt::NTScalar::new(ScalarType::Double);
+    /// # assert_eq!(MotorPos::descriptor(), standard.build());
+    /// # MotorPos::from_pv_field(&standard.create()).unwrap();
     /// ```
     pub async fn pvget_typed<T: crate::nt::TypedNT>(&self, pv_name: &str) -> PvaResult<T> {
         let ch = self.channel(pv_name).await?;
@@ -1751,6 +1767,17 @@ impl PvaClient {
         request: Option<&crate::pv_request::PvRequestExpr>,
         fetch_present: bool,
     ) -> PvaResult<PutOp> {
+        Ok((self.pvput_begin_or_end(pv_name, request, fetch_present)).await?)
+    }
+
+    /// [`Self::pvput_begin_unbounded`], saying of a put that failed whether it
+    /// was answered.
+    pub(crate) async fn pvput_begin_or_end(
+        &self,
+        pv_name: &str,
+        request: Option<&crate::pv_request::PvRequestExpr>,
+        fetch_present: bool,
+    ) -> Result<PutOp, PutEnd> {
         let ch = self.channel(pv_name).await?;
         crate::client_native::ops_v2::op_put_begin_unbounded(&ch, request, fetch_present).await
     }

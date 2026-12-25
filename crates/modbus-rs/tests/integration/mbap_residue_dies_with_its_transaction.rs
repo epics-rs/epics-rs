@@ -1,5 +1,4 @@
-//! A Modbus/TCP transaction that ends without a reply takes the transport's
-//! partial frame with it.
+//! No byte a Modbus/TCP transport still holds outlives its transaction.
 //!
 //! `MbapAccumulator` lives on the transport, which is created once per port,
 //! so bytes it holds outlive the read that produced them. A PLC that sends
@@ -173,6 +172,25 @@ fn consecutive_clean_polls_each_deliver_their_own_reply() {
     assert_eq!(engine.data()[0], 0x2222);
     assert_eq!(engine.stats.io_errors, 0);
     assert_eq!(engine.stats.read_ok, 2);
+}
+
+/// What a device sends past the end of its reply belongs to no transaction.
+#[test]
+fn bytes_after_a_reply_do_not_reach_the_next_poll() {
+    let mut engine = engine();
+    let mut transport = ChunkedTcpTransport::new();
+
+    let mut padded = reply(1, 0x1111);
+    padded.extend_from_slice(&[0; 3]);
+    transport.push(padded);
+    engine.poll(&mut transport).expect("the padded reply");
+    assert_eq!(engine.data()[0], 0x1111);
+
+    transport.push(reply(2, 0x2222));
+    engine
+        .poll(&mut transport)
+        .expect("the reply after the padded one");
+    assert_eq!(engine.data()[0], 0x2222);
 }
 
 /// A reply split across two link reads still assembles — the behaviour the

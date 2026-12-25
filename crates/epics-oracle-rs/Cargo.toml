@@ -51,3 +51,4 @@ path = "src/bin/oracle_ioc.rs"
 
 [dev-dependencies]
 ctor = { workspace = true }
+fact-budget = { path = "../fact-budget" }

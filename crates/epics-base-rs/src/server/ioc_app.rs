@@ -27,12 +27,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{CaError, CaResult};
+use crate::runtime::exit::{self, EndWait};
 use crate::runtime::net::cas_server_port;
 use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 
 use crate::server::database::PvDatabase;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
+use crate::server::scan::BuildHold;
 use crate::server::shutdown_signal::{
     Application, ApplicationSignals, application_ends, unless_application_ends,
 };
@@ -330,8 +332,10 @@ fn adopt_scan_owner(owner: crate::server::scan::ScanOwner) {
 /// The port's `iocRun` covers C's `scanRun` and `dbRunServers` halves.
 /// `dbCaRun` has no analogue here: the link sets ([`crate::server::database::LinkSet`])
 /// carry no run or pause method, so external links keep running across a
-/// pause — see [`ioc_pause`]. The first run's connect-time CP pass sits
-/// between the two halves, in `run_built`.
+/// pause — see [`ioc_pause`]. The first run's connect-time CP pass, and every
+/// run's wait for the `recDynLink`s named while the IOC was not running, sit
+/// between the two halves in `run_built`, which `iocInit` and the shell's
+/// `iocRun` go through.
 pub fn ioc_run() -> i32 {
     match ioc_run_begin() {
         Some(running) => {
@@ -674,8 +678,8 @@ pub type DynamicDeviceSupportFactory =
 /// An async external link-set installer, registered on an
 /// [`IocApplication`] via [`IocApplication::register_link_type`]
 /// and invoked by [`IocApplication::run`] at C `dbCaLinkInit`, just before
-/// `initHookAfterCaLinkInit` — BEFORE [`PvDatabase::setup_cp_links`] warms
-/// Passive CP holders.
+/// `initHookAfterCaLinkInit` — BEFORE
+/// [`PvDatabase::setup_external_link_opens`] opens the records' links.
 ///
 /// The installer receives the live database, registers its external
 /// [`crate::server::database::LinkSet`] (e.g. the `ca` set from
@@ -686,8 +690,8 @@ pub type DynamicDeviceSupportFactory =
 /// script line after `iocInit` and from the prompt alike.
 /// Registering the link set here — not inside the Phase-3 protocol runner
 /// — is what makes a Passive holder of an external CP/CPP link warm at
-/// iocInit: `setup_cp_links`'s `resolve_external_pv` open path is a no-op
-/// unless the matching link set is already installed.
+/// iocInit: `setup_external_link_opens` opens nothing for a link set not yet
+/// installed.
 /// An async consumer of `initHookAfterInitDatabase`, handed the database,
 /// whose [`PvDatabase::acf`] is the IOC's one ACF cell. See
 /// [`IocApplication::register_after_init_database`].
@@ -848,6 +852,21 @@ pub struct ServerInitArgs {
     pub port: u16,
     pub tcp_port: Option<u16>,
 }
+
+impl ServerInitArgs {
+    /// The port given in code, else the environment's as C `rsrv_init` reads
+    /// it (`caservertask.c:491-499`). For `dbInitServers()` alone: any sooner
+    /// is ahead of the `st.cmd` that may set the variable.
+    pub(crate) fn at_init(port: Option<u16>, tcp_port: Option<u16>) -> Self {
+        Self {
+            port: port.unwrap_or_else(cas_server_port),
+            tcp_port,
+        }
+    }
+}
+
+/// State for the runner, made as `iocInit` begins.
+type HandOver = Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>;
 
 /// What each listed server's [`DbServer::init`](crate::server::db_server::DbServer::init)
 /// produced at `dbInitServers`, and what [`IocApplication::hand_to_runner`]
@@ -1399,8 +1418,6 @@ struct ProtocolStart {
     /// not a runtime thread, so the reactor has to be carried rather than
     /// looked up.
     bridge: crate::runtime::task::BlockingBridge,
-    port: u16,
-    tcp_port: Option<u16>,
     autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,
     runner: ProtocolRunner,
     /// For [`told_to_stop`].
@@ -1432,6 +1449,7 @@ async fn told_to_stop(
     mut starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
 ) -> RunOutcome {
     let signal = signals.told().await;
+    exit::begin();
     tracing::debug!(target: "epics_base_rs::ioc_app", ?signal, "shutting down IOC");
     // From here on the runner has either started or never will.
     starting.close();
@@ -1440,7 +1458,7 @@ async fn told_to_stop(
     };
     let _ = stop.send(());
     if let Ok(gone) = gone.try_recv() {
-        let _ = gone.await;
+        EndWait::new("the IOC's servers").wait_async(gone).await;
     }
     RunOutcome::Served
 }
@@ -1525,7 +1543,8 @@ impl ProtocolServer {
         // A runner already joined is accounted for, and its handle spent.
         if std::mem::replace(&mut self.live, false) {
             self.handle.abort();
-            let _ = (&mut self.handle).await;
+            let ended = &mut self.handle;
+            EndWait::new("the IOC's servers").wait_async(ended).await;
         }
     }
 }
@@ -1562,7 +1581,10 @@ struct IocBuild {
     after_init_database_hooks: Vec<AfterInitDatabaseHook>,
     after_init_hooks: Vec<Box<dyn FnOnce() + Send>>,
     /// [`IocApplication::hand_to_runner`], joined to the inits' state.
-    handed: InitializedServers,
+    handed: Vec<(&'static str, HandOver)>,
+    /// [`IocApplication::port`] and [`IocApplication::tcp_port`].
+    port: Option<u16>,
+    tcp_port: Option<u16>,
     protocol: ProtocolStart,
 }
 
@@ -1580,6 +1602,8 @@ struct BuiltIoc {
     /// [`IocBuild::perform_build`] ran, and only *started* by `dbRunServers()`
     /// in `iocRun` (`:265-267`), which is the runner's.
     servers: InitializedServers,
+    /// What those `init`s were given.
+    server_args: ServerInitArgs,
     /// Carried, not used: everything the runner needs to start.
     protocol: ProtocolStart,
 }
@@ -1927,11 +1951,13 @@ impl BuildSequence {
     /// has none of (`:233-247`) — then `iocBuilt` and
     /// `initHookAfterIocBuilt`, whose observers read `iocBuilt`. A build that
     /// fails before `iocBuilt`, a server init among them, leaves
-    /// `iocBuilding`, as C's does. `server_args` is `None` for the bare
-    /// shell's build, which has no runner to hand a bound server to.
+    /// `iocBuilding`, as C's does. `held` is [`ioc_build`]'s. `server_args`
+    /// is `None` for the bare shell's build, which has no runner to hand a
+    /// bound server to.
     pub(crate) async fn finish(
         mut self,
         db: &Arc<PvDatabase>,
+        held: BuildHold,
         server_args: Option<ServerInitArgs>,
     ) -> CaResult<InitializedServers> {
         self.reach(InitHookState::AfterScanInit);
@@ -1945,7 +1971,7 @@ impl BuildSequence {
         };
         self.reach(InitHookState::AfterCaServerInit);
         set_ioc_state(IocState::Built);
-        db.ioc_built();
+        held.ioc_built();
         self.reach(InitHookState::AfterIocBuilt);
         // Last, as C sets it after `iocBuild_3` returns (`iocInit.c:229`,
         // `:246`).
@@ -2021,7 +2047,7 @@ pub(crate) struct BuildHooks {
 /// [`BuildSequence::finish`].
 ///
 /// `open_links` runs `initDatabase`'s link passes; `err` is the building
-/// thread's stderr.
+/// thread's stderr. The hold returned is the build's from its first step.
 pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     steps: &mut S,
     db: &Arc<PvDatabase>,
@@ -2029,12 +2055,12 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     open_links: bool,
     err: &E,
     hooks: BuildHooks,
-) {
+) -> BuildHold {
+    let held = BuildHold::of(db);
     steps.reach(InitHookState::AfterCallbackInit);
     // Every external link set is registered here, before any record
-    // initialises and before `setup_cp_links` opens a Passive CP holder's
-    // monitor, whose `resolve_external_pv` is a no-op for a link set not yet
-    // installed.
+    // initialises and before `setup_external_link_opens`, which opens nothing
+    // for a link set not yet installed.
     steps.ca_link_init(db, installers).await;
     steps.reach(InitHookState::AfterInitDevSup);
     for hook in hooks.after_init_dev_sup {
@@ -2052,6 +2078,7 @@ pub(crate) async fn ioc_build<S: BuildSteps, E: Fn(&str)>(
     steps.reach(InitHookState::AfterFinishDevSup);
     // Leaves scanning paused (`dbScan.c:199`) until `iocRun`'s `scanRun`.
     scan_init(db).await;
+    held
 }
 
 /// C `iocBuild_2`'s `asInit()` (`iocInit.c:187-191`), after [`ioc_build`]'s
@@ -2105,19 +2132,11 @@ pub(crate) async fn install_link_sets(db: &Arc<PvDatabase>, installers: Vec<Link
 pub(crate) async fn init_links(db: &PvDatabase) {
     // Every stored link has had its `dbInitLink` in the record init pass
     // (`PvDatabase::open_record_links`), so a `Db` link naming a record
-    // this IOC does not have is the `Ca` link these consume.
+    // this IOC does not have is the `Ca` link this consumes. Every non-local
+    // `PV_LINK` reaches `dbCaAddLink` from `dbInitLink` (`dbLink.c:118-128`)
+    // regardless of direction or CP/CPP policy, so a C IOC's first scan
+    // finds an already-connecting channel.
     db.setup_cp_links().await;
-    // Open the rest of the external links at init, as C does. Every
-    // non-local `PV_LINK` reaches `dbCaAddLink` from `dbInitLink`
-    // (`dbLink.c:118-128`) regardless of direction or CP/CPP policy, so a
-    // C IOC's first scan finds an already-connecting channel.
-    // `setup_cp_links` above covers only the CP/CPP subset; without this
-    // pass every other external `INP`/`OUT`/`DOL`/`TSEL`/`SDIS`/`INPA..`
-    // link pays one cold scan cycle to stage its own open. Runs here — the
-    // same init phase, after link parsing and before scan start — and
-    // after `setup_cp_links` so the `Db`→`Ca` rewrite it applies to
-    // non-local CP holders is already visible to the enumeration.
-    db.setup_external_link_opens().await;
 }
 
 /// C `initDatabase` (`iocInit.c:179`), which every `iocBuild` runs: an
@@ -2215,9 +2234,15 @@ pub(crate) async fn run_built(db: &Arc<PvDatabase>) -> bool {
     let Some(running) = ioc_run_begin() else {
         return false;
     };
-    // C `dbCaRun` (`iocInit.c:260`): the CP/CPP links' connect-time
-    // process, after `scanRun` and before the `iocRun` line.
-    db.process_cp_links_on_connect().await;
+    if running.from == IocState::Built {
+        // C `dbCaRun` (`iocInit.c:260`): the CP/CPP links' connect-time
+        // process, after `scanRun` and before the `iocRun` line.
+        db.process_cp_links_on_connect().await;
+    } else {
+        // The links ran through the pause, and the edge's jobs may hang on a
+        // device: C's `iocRun` waits for neither.
+        db.wait_for_starting_rec_dyn_links().await;
+    }
     running.finish();
     true
 }
@@ -2231,7 +2256,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
         return false;
     };
     let err = |line: &str| crate::stderr_println!("{line}");
-    ioc_build(
+    let held = ioc_build(
         &mut build,
         db,
         Vec::new(),
@@ -2241,7 +2266,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
     )
     .await;
     // With no hook and no server init, only `asInit` can stop the build.
-    build_as_init(db, &out, &err) && build.finish(db, None).await.is_ok()
+    build_as_init(db, &out, &err) && build.finish(db, held, None).await.is_ok()
 }
 
 /// The iocsh `iocRun` line, and the run half of `iocInit`: C `iocRun()`, then
@@ -2250,7 +2275,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
 ///
 /// Out of `iocBuilt` with this `run`'s build to consume, that build runs.
 /// Otherwise — out of `iocPaused`, or in a `CaServerBuilder` binary's shell,
-/// which has no [`IocApplication`] build — the plain [`ioc_run`] does.
+/// which has no [`IocApplication`] build — [`run_built`] alone does.
 pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContext) -> bool {
     match take_lifecycle() {
         Some(IocLifecycle::Built(built)) => {
@@ -2260,7 +2285,7 @@ pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContex
         Some(other) => put_lifecycle(other),
         None => {}
     }
-    if ioc_run() != 0 {
+    if !ctx.bridge().block_on(run_built(ctx.db())) {
         return false;
     }
     run_after_ioc_running(ctx.db(), ctx.bridge(), IocInitBy::Line(ctx));
@@ -2367,6 +2392,8 @@ impl IocBuild {
             after_init_database_hooks,
             after_init_hooks,
             handed,
+            port,
+            tcp_port,
             protocol,
         } = self;
 
@@ -2420,13 +2447,17 @@ impl IocBuild {
             hooks.after_init_database.push(Box::new(move || hook(db)));
         }
 
+        let handed: Vec<_> = (handed.into_iter())
+            .map(|(name, state)| (name, state()))
+            .collect();
+
         // C `iocBuild_1`. `IocLifecycle::Armed` is only ever the IOC's first
         // build, so the refusal is unreachable here.
         let Some(mut build) = BuildSequence::begin(&out) else {
             return Err(CaError::InvalidValue(build_refusal()));
         };
 
-        ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await;
+        let held = ioc_build(&mut build, &db, link_set_installers, true, &err, hooks).await;
         if !build_as_init(&db, &out, &err) {
             // `iocBuild_2` returns -1, so `iocBuild` does, so `iocInit()`
             // does — and a non-zero `iocInit()` is REPORTED, not fatal:
@@ -2448,14 +2479,11 @@ impl IocBuild {
         // C `dbInitServers()` (`iocInit.c:222`): each server binds there, so
         // a port it cannot have fails this build and no later `st.cmd` line
         // runs. Started by the runner at `iocRun`.
-        let args = ServerInitArgs {
-            port: protocol.port,
-            tcp_port: protocol.tcp_port,
-        };
+        let server_args = ServerInitArgs::at_init(port, tcp_port);
         // PINI=YES runs in here, before the runner can accept a client, so
         // no `caget` in the IOC's first moments reads a PINI record's UDF.
-        let mut servers = build.finish(&db, Some(args)).await?;
-        for (name, state) in handed.0 {
+        let mut servers = build.finish(&db, held, Some(server_args)).await?;
+        for (name, state) in handed {
             servers.push(name, state);
         }
 
@@ -2471,6 +2499,7 @@ impl IocBuild {
             autosave_startup,
             after_init_hooks,
             servers,
+            server_args,
             protocol,
         })))
     }
@@ -2490,6 +2519,7 @@ impl BuiltIoc {
             autosave_startup,
             after_init_hooks,
             servers,
+            server_args,
             protocol,
         } = self;
 
@@ -2527,16 +2557,14 @@ impl BuiltIoc {
         // a detached task.
         let ProtocolStart {
             bridge,
-            port,
-            tcp_port,
             autosave_config,
             runner,
             starting,
         } = protocol;
         let config = IocRunConfig {
             db,
-            port,
-            tcp_port,
+            port: server_args.port,
+            tcp_port: server_args.tcp_port,
             autosave_config,
             autosave_manager,
             // Retained for the runners that build an `IocRunConfig` by hand
@@ -2606,7 +2634,8 @@ impl BuiltIoc {
 
 /// IOC Application with st.cmd-style startup support.
 pub struct IocApplication {
-    port: u16,
+    /// `None` leaves it to the environment, at `iocInit`.
+    port: Option<u16>,
     /// Optional TCP listen port override. `None` means "share with UDP
     /// discovery port". Set via [`Self::tcp_port`] or the
     /// `EPICS_CAS_SERVER_PORT` env var (resolved at run time).
@@ -2642,15 +2671,13 @@ pub struct IocApplication {
     /// own `iocInit` is the only build, or `run` builds when there is no script.
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
     /// [`Self::hand_to_runner`].
-    handed: InitializedServers,
+    handed: Vec<(&'static str, HandOver)>,
 }
 
 impl IocApplication {
     pub fn new() -> Self {
         Self {
-            // SERVER-side port: caservertask.c:492-499 honours
-            // EPICS_CAS_SERVER_PORT > EPICS_CA_SERVER_PORT > 5064.
-            port: cas_server_port(),
+            port: None,
             tcp_port: None,
             registrations: Registrations::default(),
             acf: None,
@@ -2664,13 +2691,15 @@ impl IocApplication {
             after_init_hooks: Vec::new(),
             after_init_database_hooks: Vec::new(),
             ioc_init_gate: None,
-            handed: InitializedServers::default(),
+            handed: Vec::new(),
         }
     }
 
-    /// Set the UDP discovery port (default: 5064).
+    /// Set the UDP discovery port. When unset it is what
+    /// `EPICS_CAS_SERVER_PORT`, else `EPICS_CA_SERVER_PORT`, says at
+    /// `iocInit`, so a startup script may set either; default 5064.
     pub fn port(mut self, port: u16) -> Self {
-        self.port = port;
+        self.port = Some(port);
         self
     }
 
@@ -2778,15 +2807,15 @@ impl IocApplication {
     ///
     /// The installer is invoked by [`Self::run`] at C `dbCaLinkInit`, just
     /// before `initHookAfterCaLinkInit` — BEFORE
-    /// [`PvDatabase::setup_cp_links`] warms Passive CP holders. It
+    /// [`PvDatabase::setup_external_link_opens`] opens the records' links. It
     /// registers its external [`crate::server::database::LinkSet`] on the
     /// live database and returns any iocsh commands it owns, which [`Self::run`]
     /// registers on the process's command table as it receives them.
     ///
     /// This is the seam that makes external record links resolve by
     /// construction: registering the link set inside the Phase-3 protocol
-    /// runner is too late, because `setup_cp_links`'s `resolve_external_pv`
-    /// warm has already run and found no matching link set, so a Passive
+    /// runner is too late, because `setup_external_link_opens` has already
+    /// run and found no matching link set, so a Passive
     /// holder of an external CP/CPP link never opens its monitor. A
     /// IOC runner wires `epics_ca_rs::calink::calink_link_set_install`
     /// here under `"ca"` so CA links resolve with no further setup.
@@ -2815,8 +2844,27 @@ impl IocApplication {
     /// # Panics
     ///
     /// When `name` already holds state.
-    pub fn hand_to_runner<T: Send + 'static>(mut self, name: &'static str, state: T) -> Self {
-        self.handed.push(name, Box::new(state));
+    pub fn hand_to_runner<T: Send + 'static>(self, name: &'static str, state: T) -> Self {
+        self.hand_to_runner_at_init(name, move || state)
+    }
+
+    /// [`Self::hand_to_runner`] for state that depends on what the startup
+    /// script did: `state` runs as `iocInit` begins, ahead of
+    /// `initHookAtBeginning`, on the IOC's runtime.
+    ///
+    /// # Panics
+    ///
+    /// When `name` already holds state.
+    pub fn hand_to_runner_at_init<T: Send + 'static>(
+        mut self,
+        name: &'static str,
+        state: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
+        assert!(
+            self.handed.iter().all(|&(n, _)| n != name),
+            "'{name}' already holds state for the runner"
+        );
+        (self.handed).push((name, Box::new(move || Box::new(state()))));
         self
     }
 
@@ -3194,18 +3242,10 @@ impl IocApplication {
                 after_init_database_hooks,
                 after_init_hooks,
                 handed,
-                // C parity (`caservertask.c:492-500`): the server-side env var
-                // EPICS_CAS_SERVER_PORT sets `ca_server_port`, and `ca_udp_port =
-                // ca_server_port` — so UDP and TCP bind the same value unless the
-                // Rust-extension `.tcp_port(...)` explicitly splits them. The
-                // `port` field already incorporates the CAS / CA / default
-                // precedence via `cas_server_port()` (see `IocApplication::new`);
-                // `tcp_port` stays `Some(...)` only when the caller explicitly
-                // invoked `.tcp_port(...)`.
+                port,
+                tcp_port,
                 protocol: ProtocolStart {
                     bridge: bridge.clone(),
-                    port,
-                    tcp_port,
                     autosave_config,
                     runner: Box::new(move |config| Box::pin(protocol_runner(config))),
                     starting,
@@ -3473,7 +3513,7 @@ pub(crate) fn wire_subroutine(
             // `subRecord.c:116`, `aSubRecord.c:143`: the status is dropped
             // and nothing is printed, whatever the routine returned.
             let init_fn = init_fn.clone();
-            let _ = instance.call_subroutine(&init_fn);
+            let _ = instance.call_subroutine(&init_fn, None);
         }
     }
     // C resolves SNAM at init only for a record that will USE the resolution:
@@ -3628,28 +3668,9 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
     let mut demote: Vec<(crate::types::RecordName, Option<&'static str>)> = Vec::new();
     for (name, rec_arc) in io_intr_recs {
         let mut inst = rec_arc.write();
-        // Wire poll feedback when the record is on I/O Intr scan, OR when the
-        // device drives processing from its own callback independently of the
-        // SCAN menu (motorRecord statusCallback; asyn readback records, PRs
-        // #60/#208). The device's decision is authoritative — the SCAN check
-        // alone would suppress callbacks for a SCAN="Passive" motor, breaking
-        // the pp(TRUE) dbPutField re-process gate.
-        let independent = inst
-            .device
-            .as_ref()
-            .is_some_and(|d| d.io_intr_scan_independent());
-        let on_io_intr = inst.common.scan == record::ScanType::IoIntr;
-        if !on_io_intr && !independent {
-            continue;
-        }
-        if let Some(dev) = inst.device.as_mut() {
-            dev.bind_interrupt_gate(db.scan_control().interrupt_gate());
-            dev.bind_dev_sup_gate(db.scan_control().dev_sup_gate());
-        }
-        if !on_io_intr {
-            if inst.wire_io_intr_pump() {
-                count += 1;
-            }
+        let pumped = inst.wire_bound_device();
+        if inst.common.scan != record::ScanType::IoIntr {
+            count += usize::from(pumped);
             continue;
         }
         let add = inst.scan_add_io_intr();
@@ -3661,7 +3682,10 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
                     demote.push((name, None));
                 }
             }
-            Err(message) => demote.push((name, message)),
+            Err(message) => {
+                count += usize::from(pumped);
+                demote.push((name, message));
+            }
         }
     }
     for (name, message) in demote {
@@ -3677,7 +3701,8 @@ pub(crate) async fn setup_io_intr(db: Arc<PvDatabase>) -> usize {
 /// PRIO put moves it (`special(SPC_SCAN)`, dbAccess.c:127), so the band
 /// `scanIoRequest` requests (`dbScan.c:616-633`) is always the current one.
 /// Being the record's cell, a wake is never refused for a full band and at
-/// most one run is pending; a run takes every wake queued by then.
+/// most one run is pending; a run takes one wake and requests the next one's,
+/// so a source that is never quiet takes its turn on the band with the others.
 pub(crate) struct IoIntrPump(Arc<crate::runtime::background::CallbackCell<IoIntrPass>>);
 
 impl IoIntrPump {
@@ -3708,6 +3733,7 @@ impl IoIntrPump {
         *cell.body().sources.lock() = Some(IoIntrSources {
             wakes: db.scan_control().io_intr_wakes(intr_rx, direct),
             turns: db.register_io_intr_pump(rec),
+            turn: None,
             waker: wake.clone().into(),
         });
         // C wires I/O Intr only after iocBuild's `callbackInit`; a device-link
@@ -3759,8 +3785,34 @@ impl std::task::Wake for IoIntrWake {
 
 struct IoIntrSources {
     wakes: Arc<crate::server::scan::IoIntrWakes>,
-    turns: crate::runtime::sync::mpsc::UnboundedReceiver<crate::runtime::sync::oneshot::Sender<()>>,
+    turns: crate::runtime::answered::Receiver<crate::runtime::sync::oneshot::Sender<()>>,
+    /// The turn taken from `turns`, and how many of the interrupts queued by
+    /// then are still to be processed before it is answered.
+    turn: Option<(usize, crate::runtime::sync::oneshot::Sender<()>)>,
     waker: std::task::Waker,
+}
+
+impl IoIntrSources {
+    /// Answer the turns no interrupt is queued before, so a first event
+    /// behind one sees what the interrupts before it did.
+    fn serve_turns(&mut self) {
+        let mut cx = std::task::Context::from_waker(&self.waker);
+        loop {
+            match self.turn.take() {
+                Some((0, turn)) => drop(turn.send(())),
+                Some(waiting) => {
+                    self.turn = Some(waiting);
+                    return;
+                }
+                None => match self.turns.poll_recv(&mut cx) {
+                    std::task::Poll::Ready(Some(turn)) => {
+                        self.turn = Some((self.wakes.len(), turn));
+                    }
+                    _ => return,
+                },
+            }
+        }
+    }
 }
 
 /// The body of an [`IoIntrPump`]. Holds its record and database weakly: the
@@ -3803,41 +3855,36 @@ impl IoIntrPass {
 
 impl crate::runtime::background::CallbackBody for IoIntrPass {
     fn run(&self) {
-        use std::task::Poll;
+        use std::task::{Context, Poll};
         let mut sources = self.sources.lock();
-        let Some(waker) = sources.as_ref().map(|src| src.waker.clone()) else {
+        let Some(src) = sources.as_mut() else {
             return;
         };
-        let mut cx = std::task::Context::from_waker(&waker);
-        loop {
-            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            *sources = None;
+            return;
+        }
+        src.serve_turns();
+        if let Poll::Ready(Some(admitted)) =
+            src.wakes.poll_next(&mut Context::from_waker(&src.waker))
+        {
+            self.pump(admitted);
+            if let Some((queued_before, _)) = &mut src.turn {
+                *queued_before -= 1;
+                src.serve_turns();
+            }
+        }
+        match src.wakes.poll_queued(&mut Context::from_waker(&src.waker)) {
+            Poll::Ready(true) => {
+                let waker = src.waker.clone();
+                drop(sources);
+                waker.wake();
+            }
+            Poll::Ready(false) => {
                 *sources = None;
-                return;
+                self.ended.store(true, std::sync::atomic::Ordering::Release);
             }
-            let Some(src) = sources.as_mut() else {
-                return;
-            };
-            // A turn is served after the interrupts queued when it was taken,
-            // so a first event behind them sees what they did.
-            if let Poll::Ready(Some(turn)) = src.turns.poll_recv(&mut cx) {
-                for _ in 0..src.wakes.len() {
-                    let Poll::Ready(Some(admitted)) = src.wakes.poll_next(&mut cx) else {
-                        break;
-                    };
-                    self.pump(admitted);
-                }
-                let _ = turn.send(());
-                continue;
-            }
-            match src.wakes.poll_next(&mut cx) {
-                Poll::Ready(Some(admitted)) => self.pump(admitted),
-                Poll::Ready(None) => {
-                    *sources = None;
-                    self.ended.store(true, std::sync::atomic::Ordering::Release);
-                    return;
-                }
-                Poll::Pending => return,
-            }
+            Poll::Pending => {}
         }
     }
 }
@@ -3846,6 +3893,7 @@ impl crate::runtime::background::CallbackBody for IoIntrPass {
 mod io_intr_scan_add_tests {
     use super::setup_io_intr;
     use crate::server::database::PvDatabase;
+    use crate::server::device_support::DeviceSlot;
     use crate::server::record::ScanType;
     use crate::server::records::ai::AiRecord;
     use std::sync::Arc;
@@ -3916,7 +3964,7 @@ mod io_intr_scan_add_tests {
             let rec = db.get_record("NOINTR").unwrap();
             let mut inst = rec.write();
             inst.common.scan = ScanType::IoIntr;
-            inst.device = Some(Box::new(NoIntrDevice));
+            inst.device = DeviceSlot::Here(Box::new(NoIntrDevice));
         }
         db.update_scan_index(b"NOINTR", ScanType::Passive, ScanType::IoIntr, 0, 0);
 
@@ -3932,11 +3980,94 @@ mod io_intr_scan_add_tests {
                 "device support with no interrupt source must demote SCAN to Passive"
             );
             assert!(
-                inst.device.is_some(),
+                inst.device.here().is_some(),
                 "the demotion must not drop the record's device support"
             );
         }
         assert!(db.records_for_scan(ScanType::IoIntr).await.is_empty());
+    }
+
+    /// A dset that `scanAdd` refuses, whose driver callback processes the
+    /// record itself in every SCAN, or by `scanIoRequest`.
+    struct Refusing {
+        independent: bool,
+        pulses: Option<crate::runtime::sync::mpsc::Receiver<()>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::server::device_support::DeviceSupport for Refusing {
+        fn dtyp(&self) -> &str {
+            "Refusing"
+        }
+        fn io_intr_receiver(&mut self) -> Option<crate::runtime::sync::mpsc::Receiver<()>> {
+            self.pulses.take()
+        }
+        fn io_intr_scan_independent(&self) -> bool {
+            self.independent
+        }
+        fn get_ioint_info(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+            _: &mut crate::server::record::CommonFields,
+            _: crate::server::device_support::IoIntrCmd,
+        ) -> bool {
+            false
+        }
+        fn read(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+        ) -> crate::error::CaResult<crate::server::device_support::DeviceReadOutcome> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::server::device_support::DeviceReadOutcome::computed(
+                crate::server::device_support::DeviceUdf::Defined,
+            ))
+        }
+        fn write(
+            &mut self,
+            _: &mut dyn crate::server::record::Record,
+        ) -> crate::error::CaResult<()> {
+            Ok(())
+        }
+    }
+
+    /// [`setup_io_intr`]'s count for a record loaded on `scan` whose dset
+    /// refuses it, and the SCAN it leaves; a counted one processes on a pulse.
+    async fn refused(scan: ScanType, independent: bool) -> (usize, ScanType) {
+        let (pulse, pulses) = crate::runtime::sync::mpsc::channel(1);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("RF", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        let rec = db.get_record("RF").unwrap();
+        {
+            let mut inst = rec.write();
+            inst.common.dtyp = "Refusing".into();
+            inst.common.scan = scan;
+            inst.device = crate::server::device_support::DeviceSlot::Here(Box::new(Refusing {
+                independent,
+                pulses: Some(pulses),
+                reads: reads.clone(),
+            }));
+        }
+        let wired = setup_io_intr(db.clone()).await;
+        db.scan_control().run();
+        pulse.send(()).await.unwrap();
+        while wired == 1 && reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            crate::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let scan = rec.read().common.scan;
+        (wired, scan)
+    }
+
+    /// C's driver callback asks no `scanAdd`, so its refusal ends only the
+    /// callbacks that go through the list it would have joined.
+    #[epics_macros_rs::epics_test]
+    async fn a_refused_scan_add_keeps_the_devices_own_callback() {
+        let passive = ScanType::Passive;
+        assert_eq!(refused(ScanType::IoIntr, true).await, (1, passive));
+        assert_eq!(refused(ScanType::Passive, true).await, (1, passive));
+        assert_eq!(refused(ScanType::IoIntr, false).await, (0, passive));
     }
 
     /// A device that hands out a pulse receiver and also has a callback under
@@ -4029,7 +4160,7 @@ mod io_intr_scan_add_tests {
         let rec = db.get_record("CB").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "Callback".into();
-        inst.device = Some(Box::new(callback_dev::CallbackDev {
+        inst.device = DeviceSlot::Here(Box::new(callback_dev::CallbackDev {
             seen: seen.clone(),
             pulses,
             posts: Vec::new(),
@@ -4314,7 +4445,7 @@ mod io_intr_scan_add_tests {
             let rec = db.get_record("SP").unwrap();
             let mut inst = rec.write();
             inst.common.dtyp = "InlineStatus".into();
-            inst.device = Some(Box::new(inline_status_dev::InlineStatusDev {
+            inst.device = DeviceSlot::Here(Box::new(inline_status_dev::InlineStatusDev {
                 handle: db.async_handle(),
                 statuses: vec![7, 9],
                 lends,
@@ -4414,10 +4545,12 @@ mod io_intr_pump_tests {
 
     use crate::error::CaResult;
     use crate::runtime::sync::mpsc;
+    use crate::runtime::task::{CallbackPriority, spawn_background};
     use crate::server::database::PvDatabase;
     use crate::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
     use crate::server::ioc_builder::IocBuilder;
     use crate::server::record::{DbLinkType, DevSup, Dset, Record, RecordCell};
+    use crate::types::EpicsValue;
 
     static HELD: DevSup = DevSup {
         name: "devAiPumpHeld",
@@ -4428,8 +4561,9 @@ mod io_intr_pump_tests {
 
     /// Every read reports its start and waits for a release.
     struct Held {
+        name: &'static str,
         intr: Option<mpsc::Receiver<()>>,
-        started: Sender<()>,
+        started: Sender<&'static str>,
         release: Mutex<Receiver<()>>,
     }
 
@@ -4441,7 +4575,7 @@ mod io_intr_pump_tests {
             self.intr.take()
         }
         fn read(&mut self, _record: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-            let _ = self.started.send(());
+            let _ = self.started.send(self.name);
             let _ = self
                 .release
                 .lock()
@@ -4454,12 +4588,36 @@ mod io_intr_pump_tests {
         }
     }
 
+    async fn ioc(devices: Vec<Held>, records: &str) -> Arc<PvDatabase> {
+        let devices = Mutex::new(devices);
+        let (db, _) = IocBuilder::new()
+            .register_device_support("ai", &HELD, move || {
+                Box::new(devices.lock().unwrap().pop().expect("a device a record"))
+            })
+            .db_string(records, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db
+    }
+
+    /// The scan facility running, and past the run it requests of every pump:
+    /// one still queued would take a test's first wake with it.
+    async fn run(db: &PvDatabase) {
+        db.scan_control().run();
+        spawn_background(CallbackPriority::Low, async {})
+            .await
+            .unwrap();
+    }
+
     /// A running IOC whose I/O Intr record `SRC` reads from [`Held`].
     struct Pumped {
         db: Arc<PvDatabase>,
         src: Arc<RecordCell>,
         wake: mpsc::Sender<()>,
-        started: Receiver<()>,
+        started: Receiver<&'static str>,
+        order: Sender<&'static str>,
         release: Sender<()>,
     }
 
@@ -4468,32 +4626,53 @@ mod io_intr_pump_tests {
             let (wake, intr) = mpsc::channel(4);
             let (started_tx, started) = channel();
             let (release, release_rx) = channel();
-            let device = Mutex::new(Some(Held {
+            let order = started_tx.clone();
+            let device = Held {
+                name: "read",
                 intr: Some(intr),
                 started: started_tx,
                 release: Mutex::new(release_rx),
-            }));
-            let (db, _) = IocBuilder::new()
-                .register_device_support("ai", &HELD, move || {
-                    Box::new(device.lock().unwrap().take().expect("one Held record"))
-                })
-                .db_string(
-                    r#"record(ai, "SRC") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }"#,
-                    &HashMap::new(),
-                )
-                .unwrap()
-                .build()
-                .await
-                .unwrap();
+            };
+            let db = ioc(
+                vec![device],
+                r#"record(ai, "SRC") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }"#,
+            )
+            .await;
             let src = db.get_record("SRC").unwrap();
-            db.scan_control().run();
+            run(&db).await;
             Pumped {
                 db,
                 src,
                 wake,
                 started,
+                order,
                 release,
             }
+        }
+
+        /// The band with a read in flight, a callback holding it next, and
+        /// the pass of a further wake behind that; release by dropping.
+        fn pass_waiting(&self) -> Sender<()> {
+            self.wake();
+            self.read_started();
+            self.wake();
+            let (held_tx, held) = channel();
+            let (gate, gate_rx) = channel::<()>();
+            drop(spawn_background(CallbackPriority::Low, async move {
+                held_tx.send(()).unwrap();
+                let _ = gate_rx.recv();
+            }));
+            self.release_two();
+            held.recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the holder runs before the second wake's pass");
+            gate
+        }
+
+        /// Everything queued on the band before this has run.
+        async fn band_drained(&self) {
+            spawn_background(CallbackPriority::Low, async {})
+                .await
+                .unwrap();
         }
 
         fn wake(&self) {
@@ -4573,11 +4752,156 @@ mod io_intr_pump_tests {
         p.drained().await;
         assert_eq!(p.reads_since(), 0);
     }
+
+    /// C puts each request at the end of the ring (dbScan.c:616-633), so a
+    /// source that interrupts faster than its record processes alternates
+    /// with the band's other callbacks.
+    #[epics_macros_rs::epics_test]
+    async fn each_queued_wake_goes_behind_what_the_band_has_queued() {
+        let p = Pumped::running().await;
+        p.wake();
+        p.read_started();
+        p.wake();
+        p.wake();
+        let order = p.order.clone();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            let _ = order.send("other");
+            drop(spawn_background(CallbackPriority::Low, async move {
+                let _ = order.send("last");
+            }));
+        }));
+        for _ in 0..3 {
+            p.release.send(()).unwrap();
+        }
+        let ran: Vec<_> = (0..4)
+            .map(|_| p.started.recv_timeout(fact_budget::FACT_BUDGET).unwrap())
+            .collect();
+        assert_eq!(ran, ["other", "read", "last", "read"]);
+    }
+
+    /// C processes both records of a scan list at each interrupt
+    /// (dbScan.c:961-1024), so the second interrupt's reads follow the
+    /// first's.
+    #[epics_macros_rs::epics_test]
+    async fn two_records_woken_together_are_read_in_the_interrupts_order() {
+        let (started_tx, started) = channel();
+        let device = |name| {
+            let (wake, intr) = mpsc::channel(4);
+            let held = Held {
+                name,
+                intr: Some(intr),
+                started: started_tx.clone(),
+                release: Mutex::new(channel().1),
+            };
+            (wake, held)
+        };
+        let ((a, held_a), (b, held_b)) = (device("a"), device("b"));
+        let db = ioc(
+            vec![held_a, held_b],
+            r#"record(ai, "ONE") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }
+               record(ai, "TWO") { field(DTYP, "PumpHeld") field(INP, "@x") field(SCAN, "I/O Intr") }"#,
+        )
+        .await;
+        run(&db).await;
+        let (gate, gate_rx) = channel::<()>();
+        drop(spawn_background(CallbackPriority::Low, async move {
+            let _ = gate_rx.recv();
+        }));
+        for _ in 0..2 {
+            a.try_send(()).unwrap();
+            b.try_send(()).unwrap();
+        }
+        drop(gate);
+        let read: Vec<_> = (0..4)
+            .map(|_| started.recv_timeout(fact_budget::FACT_BUDGET).unwrap())
+            .collect();
+        assert_eq!(read, ["a", "b", "a", "b"]);
+    }
+
+    /// A turn waits for every wake queued before the pump took it, and for
+    /// none sent later.
+    #[epics_macros_rs::epics_test]
+    async fn a_turn_is_answered_behind_the_wakes_queued_before_it() {
+        let p = Pumped::running().await;
+        p.wake();
+        p.read_started();
+        p.wake();
+        p.wake();
+        let mut turn = p.db.ask_io_intr_turn(&p.src).expect("SRC has a pump");
+        for sent_later in [true, false] {
+            p.release.send(()).unwrap();
+            p.read_started();
+            assert!(turn.try_recv().is_err(), "a wake before the turn is owed");
+            if sent_later {
+                p.wake();
+            }
+        }
+        p.release.send(()).unwrap();
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, turn)
+            .await
+            .expect("the turn does not wait for the later wake")
+            .expect("the pump answers the turn");
+        p.read_started();
+        p.release.send(()).unwrap();
+    }
+
+    /// The device's queue runs empty again and again while the pass requests
+    /// itself: every wake it took is one read.
+    #[epics_macros_rs::epics_test]
+    async fn no_wake_is_lost_or_doubled_as_the_queue_runs_empty() {
+        const WAKES: usize = 4000;
+        let p = Pumped::running().await;
+        for _ in 0..WAKES {
+            p.release.send(()).unwrap();
+        }
+        for n in 0..WAKES {
+            while p.wake.try_send(()).is_err() {
+                std::thread::yield_now();
+            }
+            if n % 8 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        p.drained().await;
+        assert_eq!(p.reads_since(), WAKES);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_record_removed_while_its_pass_waits_is_not_processed() {
+        let p = Pumped::running().await;
+        let gate = p.pass_waiting();
+        assert!(p.db.remove_record("SRC").await);
+        drop(gate);
+        p.band_drained().await;
+        assert_eq!(p.reads_since(), 0);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_record_moved_off_io_intr_while_its_pass_waits_is_not_processed() {
+        let p = Pumped::running().await;
+        let gate = p.pass_waiting();
+        p.db.put_pv("SRC.SCAN", EpicsValue::String("Passive".into()))
+            .await
+            .unwrap();
+        drop(gate);
+        p.band_drained().await;
+        assert_eq!(p.reads_since(), 0);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_pass_waiting_as_the_scan_stops_is_processed() {
+        let p = Pumped::running().await;
+        let gate = p.pass_waiting();
+        p.db.scan_control().stop();
+        drop(gate);
+        p.read_started();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::device_support::DeviceSlot;
     use source_guard::{Comments, production};
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5101,7 +5425,7 @@ mod tests {
             let mut inst = rec.write();
             // Non-soft DTYP so the read stage is eligible to run.
             inst.common.dtyp = "TestReadback".into();
-            inst.device = Some(Box::new(ReadbackDev {
+            inst.device = DeviceSlot::Here(Box::new(ReadbackDev {
                 writes: writes.clone(),
                 readback_val: 0,
             }));
@@ -5375,7 +5699,8 @@ mod lifecycle_tests {
         let db = Arc::new(PvDatabase::new());
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        build.finish(&db, None).await.unwrap();
+        let held = BuildHold::of(&db);
+        build.finish(&db, held, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         let published = Arc::downgrade(&db);
         drop(db);
@@ -5392,11 +5717,11 @@ mod lifecycle_tests {
     /// observers run, as pvxs opens its links from that hook.
     #[epics_macros_rs::epics_test]
     async fn finish_tells_the_link_sets_once_after_initial_process() {
-        use crate::server::database::CountsIocBuilt;
+        use crate::server::database::HearsBuilds;
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let lset = Arc::new(CountsIocBuilt::default());
+        let lset = Arc::new(HearsBuilds::default());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         {
             let (lset, seen) = (Arc::clone(&lset), Arc::clone(&seen));
@@ -5414,15 +5739,16 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin(|line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(&db, Vec::new()).await;
-        build.finish(&db, None).await.unwrap();
+        let held = BuildHold::of(&db);
+        build.finish(&db, held, None).await.unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
             [
-                ("initHookAfterInitialProcess", 0),
-                ("initHookAfterIocBuilt", 1)
+                ("initHookAfterInitialProcess", vec!["building"]),
+                ("initHookAfterIocBuilt", vec!["building", "built"])
             ]
         );
-        assert_eq!(lset.heard(), 1);
+        assert_eq!(lset.heard(), ["building", "built"]);
     }
 
     /// C `asInitCommon` runs `asCaStart` for any IOC (`asDbLib.c:147`), so
@@ -5483,7 +5809,8 @@ mod lifecycle_tests {
         let mut build = BuildSequence::begin_mode(mode, |line| println!("{line}")).expect("void");
         build.reach(InitHookState::AfterCallbackInit);
         build.ca_link_init(db, Vec::new()).await;
-        build.finish(db, None).await.unwrap();
+        let held = BuildHold::of(db);
+        build.finish(db, held, None).await.unwrap();
         assert_eq!(ioc_run(), 0);
         assert_eq!(ioc_shutdown(), 0);
     }

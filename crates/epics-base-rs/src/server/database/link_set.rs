@@ -53,14 +53,15 @@ use std::sync::Arc;
 /// Runs on the record-processing thread with the record held: it MUST NOT
 /// block, allocate or resolve a name. pvxs `pvaScanForward`
 /// (`pvxs/ioc/pvalink_lset.cpp:672-688`): a forward is never deferred and
-/// carries no value; a non-retry link that is not connected triggers
-/// nothing and returns [`LinkForwardRefused`], which the caller raises as
-/// LINK/INVALID "Disconn" (`:677-680`).
+/// carries no value; a non-retry link that is not connected returns
+/// [`LinkForwardRefused`], which the caller raises as LINK/INVALID "Disconn"
+/// (`:677-680`), and triggers nothing unless it is
+/// [`PutAdmission::Opening`].
 pub trait LinkForward: Send + Sync {
     fn scan_forward(&self) -> Result<(), LinkForwardRefused>;
 }
 
-/// The forward was not staged; the source record takes LINK/INVALID.
+/// The link is not connected; the source record takes LINK/INVALID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkForwardRefused;
 
@@ -143,24 +144,60 @@ pub enum LinkPutDone {
     NotIssued,
 }
 
+/// What a put sends: the value, or what it is for each type its target can
+/// have while the link does not know that type.
+#[derive(Debug, PartialEq)]
+pub(crate) enum QueuedValue {
+    Chosen(EpicsValue),
+    ByTarget(Box<PutForms>),
+}
+
+impl QueuedValue {
+    /// Whether C puts this through a link without a type.
+    pub(crate) fn put_untyped(&self) -> bool {
+        match self {
+            Self::Chosen(_) => true,
+            Self::ByTarget(forms) => forms.for_target(None).is_some(),
+        }
+    }
+
+    /// What it is for a target of that type; `None` where C makes no put.
+    pub(crate) fn for_target(self, shape: Option<LinkShape>) -> Option<EpicsValue> {
+        match self {
+            Self::Chosen(value) => Some(value),
+            Self::ByTarget(forms) => forms.for_target(shape).cloned(),
+        }
+    }
+}
+
+impl From<EpicsValue> for QueuedValue {
+    fn from(value: EpicsValue) -> Self {
+        Self::Chosen(value)
+    }
+}
+
 /// The value of a put its link still holds, as `pca->pputNative` does until
 /// `ca_array_put` copies it.
 pub(super) trait HeldValue: Send + Sync {
     /// The value sent by the link's put of that number. One that `waits` with
     /// it holds back the values behind it.
-    fn take(&self, put: u64, waits: bool) -> Option<(EpicsValue, LinkPutOp)>;
+    fn take(&self, put: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)>;
 }
 
 /// The value of a [`LinkSet::put_staged`].
 pub struct StagedValue(Staged);
 
 enum Staged {
-    Given(EpicsValue, LinkPutOp),
+    Given(QueuedValue, LinkPutOp),
     Held(Arc<dyn HeldValue>, u64),
 }
 
 impl StagedValue {
     pub fn new(value: EpicsValue, op: LinkPutOp) -> Self {
+        Self::queued(QueuedValue::Chosen(value), op)
+    }
+
+    pub(super) fn queued(value: QueuedValue, op: LinkPutOp) -> Self {
         Self(Staged::Given(value, op))
     }
 
@@ -169,23 +206,31 @@ impl StagedValue {
     }
 
     /// The newest value put to the link, which later puts no longer replace:
-    /// take it in the step that sends it. `Err` answers a put whose link was
-    /// removed.
-    pub fn take(self) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
-        self.taken(false)
+    /// take it in the step that sends it, in its form for a `target` of that
+    /// type. `Err` answers a put whose link was removed, or that C does not
+    /// make to such a target.
+    pub fn take(
+        self,
+        target: LinkShape,
+    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+        let (value, op) = self.taken(false)?;
+        match value.for_target(Some(target)) {
+            Some(value) => Ok((value, op)),
+            None => Err((LinkPutDone::Callback, Ok(()))),
+        }
     }
 
     /// [`Self::take`] for a put that may wait with its value.
     pub(super) fn take_to_wait(
         self,
-    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+    ) -> Result<(QueuedValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
         self.taken(true)
     }
 
     fn taken(
         self,
         waits: bool,
-    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+    ) -> Result<(QueuedValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
         let taken = match self.0 {
             Staged::Given(value, op) => Some((value, op)),
             Staged::Held(link, put) => link.take(put, waits),
@@ -301,14 +346,11 @@ pub enum PutAdmission {
     /// earlier name `Disconnected` was why an implementation of this trait
     /// answered `is_connected()` alone and admitted every write-denied link.
     Refused,
-    /// The lset has never opened this link, so it cannot answer. C cannot
-    /// reach this state: `dbCaAddLink` opens every CA link at record-init
-    /// time (`dbCa.c` `addAction(pca, CA_CONNECT)`), so by the first
-    /// `dbCaPutLink` the `caLink` always exists. Our lsets open lazily on
-    /// first use instead, so the write is staged and the lset's own
-    /// `put_value` performs the open — dropping it would mean an OUT link
-    /// that never opens and therefore never connects.
-    Unopened,
+    /// The link's channel has a server and no type yet: the write is staged
+    /// and sent once the channel can take it, and the record has the `-1` of
+    /// a link that is down all the same, as [`Self::Refused`]. A server found
+    /// may never give the type.
+    Opening,
 }
 
 /// One external link's report state — the `caLink` fields `dbcar` prints
@@ -475,6 +517,49 @@ impl LinkMetadata {
 pub struct LinkShape {
     pub dbf_type: Option<LinkDbfType>,
     pub element_count: Option<i64>,
+}
+
+/// What a record puts for each type its link's target can have, taken from it
+/// before the link knows that type. The choice stays the record's; only its
+/// moment is the target's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PutForms {
+    /// By [`LinkDbfType`], a target that tells none last: the scalar's and
+    /// the array's.
+    shaped: [[Option<EpicsValue>; 2]; 13],
+    untyped: Option<EpicsValue>,
+}
+
+impl PutForms {
+    /// `ask` is the record's answer for a target of that shape, `None` for a
+    /// link without a type; its `None` is no put.
+    pub fn of(ask: impl Fn(Option<LinkShape>) -> Option<EpicsValue>) -> Self {
+        use LinkDbfType::*;
+        let types = [
+            Char, UChar, Short, UShort, Long, ULong, Int64, UInt64, Float, Double, String, Enum,
+        ];
+        let shaped = |dbf_type| {
+            [1, i64::MAX].map(|n| {
+                ask(Some(LinkShape {
+                    dbf_type,
+                    element_count: Some(n),
+                }))
+            })
+        };
+        Self {
+            shaped: std::array::from_fn(|i| shaped(types.get(i).copied())),
+            untyped: ask(None),
+        }
+    }
+
+    /// What the record puts to a target of `shape`; `None` is no put.
+    pub fn for_target(&self, shape: Option<LinkShape>) -> Option<&EpicsValue> {
+        let Some(shape) = shape else {
+            return self.untyped.as_ref();
+        };
+        let row = shape.dbf_type.map_or(12, |t| t as usize);
+        self.shaped[row][usize::from(shape.element_count.is_some_and(|n| n > 1))].as_ref()
+    }
 }
 
 /// What [`LinkSet::get_cached_enum_string`] answers for a link whose channel
@@ -684,6 +769,9 @@ impl RemoteAlarm {
     }
 }
 
+/// See [`LinkSet::begin_open_pass`].
+pub type OpenPass = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
 /// Pluggable backend for one URL scheme's link operations.
 ///
 /// All methods take `&self` so the implementation must use interior
@@ -836,6 +924,12 @@ pub trait LinkSet: Send + Sync {
         LinkOpen::Lset
     }
 
+    /// One pass opens a database's links from here until the last holder of
+    /// what this returns drops it; every open of the pass holds it.
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        None
+    }
+
     /// C `lset->removeLink` (`dbLink.c:200-211`), from `dbPutFieldLink`'s
     /// `dbRemoveLink` (`dbAccess.c:1167`) and `doCloseLinks`: `holder` no
     /// longer carries `link`, which [`Self::open_link`] opened for it — or, for
@@ -849,11 +943,17 @@ pub trait LinkSet: Send + Sync {
         let _ = (holder, link);
     }
 
-    /// C `initHookAfterIocBuilt` for this lset's database, once: after every
-    /// record's `init_record` passes, and in an `iocBuild` after
-    /// `initialProcess`, as pvxs opens its links' channels from it
-    /// (`pvalink.cpp:66-77`). An lset registered on a built database is told
-    /// at registration. Synchronous, on the building thread.
+    /// A build of this lset's database is under way, begun now or before the
+    /// lset was registered: until [`Self::ioc_built`], what its links receive
+    /// may process no record. An lset that hears neither serves a database no
+    /// build holds. Synchronous, on the building thread.
+    fn ioc_building(&self) {}
+
+    /// The build [`Self::ioc_building`] told of has ended: C
+    /// `initHookAfterIocBuilt`, after every record's `init_record` passes and
+    /// in an `iocBuild` after `initialProcess`, as pvxs opens its links'
+    /// channels from it (`pvalink.cpp:66-77`), or the build's failure.
+    /// Synchronous, on the building thread.
     fn ioc_built(&self) {}
 
     /// Open (subscribe / connect) `name` so later
@@ -1018,8 +1118,29 @@ pub trait LinkSet: Send + Sync {
         value: StagedValue,
     ) -> (LinkPutDone, Result<(), String>) {
         match value.take_to_wait() {
-            Ok((value, op)) => self.put_value_done(link, holder, value, op).await,
+            Ok((QueuedValue::Chosen(value), op)) => {
+                self.put_value_done(link, holder, value, op).await
+            }
+            Ok((QueuedValue::ByTarget(forms), op)) => {
+                self.put_forms_done(link, holder, *forms, op).await
+            }
             Err(removed) => removed,
+        }
+    }
+
+    /// [`Self::put_value_done`] for a put made before the link knew its
+    /// target's type. Default: the form for [`Self::link_shape`] now. A link
+    /// set whose own queue can still hold the put chooses as it sends.
+    async fn put_forms_done(
+        &self,
+        link: LinkRef<'_>,
+        holder: Option<&[u8]>,
+        forms: PutForms,
+        op: LinkPutOp,
+    ) -> (LinkPutDone, Result<(), String>) {
+        match forms.for_target(self.link_shape(link)) {
+            Some(value) => self.put_value_done(link, holder, value.clone(), op).await,
+            None => (LinkPutDone::Callback, Ok(())),
         }
     }
 
@@ -1250,35 +1371,39 @@ impl LinkSetRegistry {
     }
 }
 
-/// A link set that counts what it hears of [`LinkSet::ioc_built`].
+/// A link set that keeps what it hears of its database's builds.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct CountsIocBuilt(std::sync::atomic::AtomicUsize);
+pub(crate) struct HearsBuilds(std::sync::Mutex<Vec<&'static str>>);
 
 #[cfg(test)]
-impl CountsIocBuilt {
-    pub(crate) fn heard(&self) -> usize {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+impl HearsBuilds {
+    pub(crate) fn heard(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().clone()
     }
 }
 
 #[cfg(test)]
 #[async_trait::async_trait]
-impl LinkSet for CountsIocBuilt {
+impl LinkSet for HearsBuilds {
     fn is_connected(&self, _: LinkRef<'_>) -> bool {
         false
     }
     async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
         None
     }
+    fn ioc_building(&self) {
+        self.0.lock().unwrap().push("building");
+    }
     fn ioc_built(&self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.lock().unwrap().push("built");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::scan::BuildHold;
 
     /// Boundaries of `dbCaPutLinkCallback`'s two conversion rows: the scalar
     /// row (one element to a one-element channel) takes the empty string as
@@ -1401,45 +1526,53 @@ mod tests {
         assert_eq!(lset.get_value(link).await, Some(EpicsValue::Long(42)));
     }
 
-    /// A link set registered before the database's `ioc_built` hears it
-    /// there, once: a second `ioc_built` tells no one.
+    /// A link set hears a build that begins and ends while it is registered,
+    /// and nothing of a database no build has begun on.
     #[epics_macros_rs::epics_test]
-    async fn a_link_set_hears_ioc_built_once() {
-        let db = super::super::PvDatabase::new();
-        let lset = Arc::new(CountsIocBuilt::default());
+    async fn a_link_set_hears_each_build_begin_and_end() {
+        let db = Arc::new(super::super::PvDatabase::new());
+        let lset = Arc::new(HearsBuilds::default());
         db.register_link_set("x", lset.clone()).await;
-        assert_eq!(lset.heard(), 0);
-        db.ioc_built();
-        assert_eq!(lset.heard(), 1);
-        db.ioc_built();
-        assert_eq!(lset.heard(), 1);
+        assert!(lset.heard().is_empty());
+        let hold = BuildHold::of(&db);
+        assert_eq!(lset.heard(), ["building"]);
+        drop(hold);
+        assert_eq!(lset.heard(), ["building", "built"]);
     }
 
-    /// A link set registered on a built database hears `ioc_built` at
-    /// registration, and only then.
+    /// One registered during a build hears that it is under way; one
+    /// registered after it hears nothing.
     #[epics_macros_rs::epics_test]
-    async fn a_link_set_registered_on_a_built_database_hears_ioc_built_at_once() {
-        let db = super::super::PvDatabase::new();
-        db.ioc_built();
-        let lset = Arc::new(CountsIocBuilt::default());
-        db.register_link_set("x", lset.clone()).await;
-        assert_eq!(lset.heard(), 1);
-        db.ioc_built();
-        assert_eq!(lset.heard(), 1);
+    async fn a_link_set_registered_during_a_build_hears_it_at_once() {
+        let db = Arc::new(super::super::PvDatabase::new());
+        let hold = BuildHold::of(&db);
+        let during = Arc::new(HearsBuilds::default());
+        db.register_link_set("x", during.clone()).await;
+        assert_eq!(during.heard(), ["building"]);
+        drop(hold);
+        assert_eq!(during.heard(), ["building", "built"]);
+        let after = Arc::new(HearsBuilds::default());
+        db.register_link_set("y", after.clone()).await;
+        assert!(after.heard().is_empty());
     }
 
-    /// The `ca` network half sits behind the database's own `ca` link set,
-    /// and hears `ioc_built` through it, before the transition or after.
+    /// The `ca` network half, which sits behind the database's own `ca` link
+    /// set, hears a build as any other does, and one replaced during a build
+    /// hears that build's end.
     #[epics_macros_rs::epics_test]
-    async fn the_ca_network_half_hears_ioc_built() {
-        let db = super::super::PvDatabase::new();
-        let before = Arc::new(CountsIocBuilt::default());
+    async fn the_ca_network_half_hears_a_build() {
+        let db = Arc::new(super::super::PvDatabase::new());
+        let before = Arc::new(HearsBuilds::default());
         db.register_link_set("ca", before.clone()).await;
-        db.ioc_built();
-        assert_eq!(before.heard(), 1);
-        let after = Arc::new(CountsIocBuilt::default());
-        db.register_link_set("ca", after.clone()).await;
-        assert_eq!((before.heard(), after.heard()), (1, 1));
+        let hold = BuildHold::of(&db);
+        assert_eq!(before.heard(), ["building"]);
+        let during = Arc::new(HearsBuilds::default());
+        db.register_link_set("ca", during.clone()).await;
+        assert_eq!(during.heard(), ["building"]);
+        drop(hold);
+        for lset in [before, during] {
+            assert_eq!(lset.heard(), ["building", "built"]);
+        }
     }
 
     #[test]

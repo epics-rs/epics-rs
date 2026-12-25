@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use crate::error::{DbResult, DbStatus};
 use crate::types::{DbFieldType, EpicsValue, PvString, WallTime};
 
@@ -332,6 +334,8 @@ pub struct Snapshot {
     /// seed 0 (`dbAccess.c:388`) and a `DBR_STRING` conversion keeps its own
     /// seed 6 (`dbConvert.c:778`).
     pub(crate) precision_seeded: bool,
+    /// See [`Self::place`].
+    pub(crate) place: Option<NonZeroU64>,
 }
 
 /// Split `time`'s nanoseconds across `nanoseconds` / `userTag` along
@@ -400,7 +404,16 @@ impl Snapshot {
             user_tag: 0,
             class_name: None,
             precision_seeded: false,
+            place: None,
         }
+    }
+
+    /// Where the read of this value stands among all reads and posts of its
+    /// record or PV, which number themselves under its lock: of two of one
+    /// channel the greater is the newer value, however late it arrives.
+    /// `None` for a value read elsewhere, off the network for one.
+    pub fn place(&self) -> Option<NonZeroU64> {
+        self.place
     }
 
     /// Take `put` as the value, in the type and shape this snapshot has: those

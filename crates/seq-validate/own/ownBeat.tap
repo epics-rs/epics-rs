@@ -1,0 +1,4 @@
+1..3
+ok  1 - a condition that gets sees a variable at the next event
+ok  2 - the state after it sees one
+ok  3 - a condition that gets sees another's put

@@ -1,9 +1,6 @@
 //! An update that reads the channel's options encodes that read itself:
 //! nothing is allocated on the delivering thread beyond the read.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::{DisplayInfo, PropertySupport, Snapshot};
@@ -11,37 +8,8 @@ use epics_base_rs::types::{DBR_GR_DOUBLE, EpicsValue};
 
 use super::monitor::with_live_options;
 
-thread_local! {
-    /// Allocation calls made by this thread, so concurrently running tests
-    /// cannot move each other's count.
-    static ALLOCS: Cell<u64> = const { Cell::new(0) };
-}
-
-struct Counting;
-
-// SAFETY: forwards every call to `System` unchanged; the counter is a
-// const-initialised thread-local `Cell`, which never allocates.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.with(|n| n.set(n.get() + 1));
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.with(|n| n.set(n.get() + 1));
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
 #[global_allocator]
-static ALLOC: Counting = Counting;
-
-/// Allocation calls this thread has made so far.
-pub(super) fn allocs() -> u64 {
-    ALLOCS.with(Cell::get)
-}
+static ALLOC: alloc_count::Counting = alloc_count::Counting;
 
 #[test]
 fn a_gr_update_allocates_nothing_beyond_the_read() {
@@ -64,7 +32,7 @@ fn a_gr_update_allocates_nothing_beyond_the_read_body() {
     let stage = super::DeliveryStage::plain();
     let mut dst = Vec::with_capacity(256);
     let (mut slot, mut log) = (None, None);
-    let before = ALLOCS.with(Cell::get);
+    let window = alloc_count::thread::open();
     let update = with_live_options(
         DBR_GR_DOUBLE,
         std::borrow::Cow::Owned(event),
@@ -78,7 +46,7 @@ fn a_gr_update_allocates_nothing_beyond_the_read_body() {
     delivery
         .encode_dbr_into(&mut dst, DBR_GR_DOUBLE)
         .expect("encodes");
-    let allocs = ALLOCS.with(Cell::get) - before;
+    let allocs = window.close().allocs;
     assert!(
         epics_base_rs::runtime::task::in_test_ioc_thread(),
         "counted off an IOC thread"
@@ -112,9 +80,9 @@ fn frames_staged_between_sends_allocate_nothing_body() {
                 Some(hdr)
             });
         }
-        let batch = drain.take();
+        let mut batch = drain.take();
         assert_eq!(
-            batch.pieces().map(<[u8]>::len).sum::<usize>(),
+            batch.pieces().map(|piece| piece.len()).sum::<usize>(),
             MONITOR_CREDIT * 24
         );
         batch.written();
@@ -122,9 +90,8 @@ fn frames_staged_between_sends_allocate_nothing_body() {
 
     let (outbox, mut drain) = super::outbox::channel();
     send(&outbox, &mut drain);
-    let before = allocs();
-    send(&outbox, &mut drain);
-    assert_eq!(allocs() - before, 0);
+    let ((), counts) = alloc_count::thread::counted(|| send(&outbox, &mut drain));
+    assert_eq!(counts.allocs, 0);
 }
 
 /// A frame larger than a send is sent from the buffer it was built in, which
@@ -150,15 +117,17 @@ fn a_large_frame_allocates_nothing_once_the_buffers_have_their_size_body() {
                 .ok()?;
             Some(hdr)
         });
-        let batch = drain.take();
-        assert_eq!(batch.pieces().map(<[u8]>::len).sum::<usize>(), 24 + PAYLOAD);
+        let mut batch = drain.take();
+        assert_eq!(
+            batch.pieces().map(|piece| piece.len()).sum::<usize>(),
+            24 + PAYLOAD
+        );
         batch.written();
     }
 
     let (outbox, mut drain) = super::outbox::channel();
     send(&outbox, &mut drain);
     send(&outbox, &mut drain);
-    let before = allocs();
-    send(&outbox, &mut drain);
-    assert_eq!(allocs() - before, 0);
+    let ((), counts) = alloc_count::thread::counted(|| send(&outbox, &mut drain));
+    assert_eq!(counts.allocs, 0);
 }

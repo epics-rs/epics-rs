@@ -69,8 +69,14 @@ fn define(slot: u8, ty: Vec<u8>) -> Vec<u8> {
     [vec![0xFD, slot, 0], ty].concat()
 }
 
-/// `{structure[] rows, any[] value}`, whose `rows` binds slot 5 to an array
-/// of a structure of 11111 empty structures.
+/// The slot of an array of a structure of 11111 empty structures.
+const WIDE: u8 = 5;
+
+/// The slot of an array of an empty structure whose id is 2 KiB long.
+const NAMED: u8 = 6;
+
+/// `{structure[] rows, any[] value, structure[] names}`, whose `rows` binds
+/// [`WIDE`] and `names` [`NAMED`].
 fn pv_type() -> Vec<u8> {
     let mut wide = define(0, structure(&[]));
     for slot in 1..5 {
@@ -79,19 +85,23 @@ fn pv_type() -> Vec<u8> {
         members.extend(["1", "2", "3", "4", "5", "6", "7", "8", "9"].map(|n| (n, again.clone())));
         wide = define(slot, structure(&members));
     }
-    let rows = define(5, [vec![0x88], wide].concat());
-    structure(&[("rows", rows), ("value", vec![0x8A])])
+    let rows = define(WIDE, [vec![0x88], wide].concat());
+    let mut named = vec![0x88, 0x80];
+    encode_string_into(&"i".repeat(2 << 10), ORDER, &mut named);
+    named.push(0);
+    let names = define(NAMED, named);
+    structure(&[("rows", rows), ("value", vec![0x8A]), ("names", names)])
 }
 
-/// `n` elements for `value`, each an empty array of slot 5's type, after one
+/// `n` elements for `value`, each an empty array of `slot`'s type, after one
 /// that is a string of `padding` bytes.
-fn elements(n: usize, padding: usize) -> Vec<u8> {
+fn elements(slot: u8, n: usize, padding: usize) -> Vec<u8> {
     let mut f = Vec::new();
     encode_size_into(n as u32 + 1, ORDER, &mut f);
     f.extend_from_slice(&[0x01, 0x60]);
     encode_string_into(&"p".repeat(padding), ORDER, &mut f);
     for _ in 0..n {
-        f.extend_from_slice(&[0x01, 0xFE, 5, 0, 0]);
+        f.extend_from_slice(&[0x01, 0xFE, slot, 0, 0]);
     }
     f
 }
@@ -102,7 +112,7 @@ fn over_the_ceiling() -> [Vec<u8>; 2] {
     let mut nulls = Vec::new();
     encode_size_into(3 << 20, ORDER, &mut nulls);
     nulls.resize(nulls.len() + (3 << 20), 0);
-    [elements(400, 2 << 20), nulls]
+    [elements(NAMED, 125_000, 2 << 20), nulls]
 }
 
 /// The reply to the operation request `payload`, `None` when it wants none.
@@ -126,6 +136,7 @@ fn op_reply(op: Op, payload: &[u8], value: &[u8]) -> Option<(Vec<u8>, bool)> {
             p.extend_from_slice(&pv_type());
             p.push(0);
             p.extend_from_slice(value);
+            p.push(0);
             return Some((p, true));
         }
         _ => return None,
@@ -175,6 +186,7 @@ fn serve(mut sock: TcpStream, op: Op, value: Vec<u8>, seen: UnboundedSender<Outc
                 answered |= last;
                 frame(cmd, &p)
             }
+            Some(Command::Echo) => frame(Command::Echo, &payload),
             _ => continue,
         };
         if sock.write_all(&reply).is_err() {
@@ -256,12 +268,12 @@ async fn reply(op: Op, value: Vec<u8>) -> (Outcome, usize) {
 /// A reply is held to the memory its bytes on the wire allow, through every
 /// pass the client makes over it.
 async fn a_reply_takes_what_its_length_allows(op: Op) {
-    let (outcome, _) = reply(op, elements(1, 0)).await;
+    let (outcome, _) = reply(op, elements(WIDE, 1, 0)).await;
     assert_eq!(outcome, Outcome::Took, "{op:?}: one reference");
 
     // 256 bytes for each received and 1 MiB, in each of two passes.
     for (n, padding, most) in [(17, 0, 4 << 20), (250, 64 << 10, 40 << 20)] {
-        let (outcome, peak) = reply(op, elements(n, padding)).await;
+        let (outcome, peak) = reply(op, elements(WIDE, n, padding)).await;
         println!("{op:?}: {n} references, {outcome:?}, peak {peak}");
         assert!(peak < most, "{op:?}: {n} references took {peak} bytes");
         assert_eq!(outcome, Outcome::ResetTheCircuit, "{op:?}: {n} references");
@@ -347,7 +359,7 @@ fn next_of(sock: &mut TcpStream, cmd: Command) -> Option<Vec<u8>> {
 /// `value` as `value` of a [`pv_type`], sent with its type.
 #[cfg(tokio_backend)]
 fn typed(value: &[u8]) -> Vec<u8> {
-    [&pv_type()[..], &[0], value].concat()
+    [&pv_type()[..], &[0], value, &[0]].concat()
 }
 
 /// What a server does with `message` when `body` is what it carries.
@@ -433,7 +445,7 @@ async fn sent(message: Sent, bodies: Vec<Vec<u8>>) -> Vec<Outcome> {
 #[cfg(tokio_backend)]
 async fn a_message_may_not_pass_the_servers_ceiling(message: Sent) {
     let [types, nulls] = over_the_ceiling();
-    let bodies = [elements(100, 2 << 20), types, nulls].map(|value| match message {
+    let bodies = [elements(WIDE, 100, 2 << 20), types, nulls].map(|value| match message {
         // The elements' type is one the PUT's pvRequest has defined.
         Sent::Put => [&[1, 1 << 1], &value[..]].concat(),
         _ => typed(&value),
@@ -476,8 +488,8 @@ async fn a_type_and_its_value_share_an_allowance(message: Sent) {
         encode_string_into(&"i".repeat(4000), ORDER, &mut long);
         long.push(0);
         // The RPC's INIT has bound the slots of `pv_type`.
-        let mut members = vec![("m", define(6, long))];
-        members.resize(n, ("m", vec![0xFE, 6, 0]));
+        let mut members = vec![("m", define(7, long))];
+        members.resize(n, ("m", vec![0xFE, 7, 0]));
         structure(&members)
     };
     // 4000 bytes n times over in each, of 2 MiB and 1280 bytes for each of n.

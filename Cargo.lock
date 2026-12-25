@@ -49,6 +49,7 @@ dependencies = [
  "jpeg-encoder",
  "libc",
  "lz4_flex",
+ "named-port",
  "own-process",
  "parking_lot",
  "rayon",
@@ -1340,6 +1341,7 @@ version = "0.38.2"
 dependencies = [
  "ctor",
  "epics-base-rs",
+ "epics-pva-rs",
  "own-process",
  "proc-macro-crate",
  "proc-macro2",
@@ -1355,6 +1357,7 @@ dependencies = [
  "ctor",
  "epics-base-rs",
  "epics-ca-rs",
+ "fact-budget",
  "own-process",
  "thiserror 2.0.21",
  "tokio",
@@ -1371,6 +1374,7 @@ dependencies = [
  "epics-ca-rs",
  "epics-libcom-rs",
  "epics-pva-rs",
+ "fact-budget",
  "named-port",
  "optics-rs",
  "own-process",
@@ -1385,6 +1389,7 @@ dependencies = [
 name = "epics-pva-rs"
 version = "0.38.2"
 dependencies = [
+ "alloc-count",
  "arc-swap",
  "bytes",
  "chrono",
@@ -1482,6 +1487,7 @@ dependencies = [
  "named-port",
  "own-process",
  "parking_lot",
+ "raw-ca",
  "record-seam-gate",
  "serde_json",
  "tempfile",
@@ -1499,6 +1505,7 @@ dependencies = [
  "epics-libcom-rs",
  "fact-budget",
  "libc",
+ "memchr",
  "own-process",
  "parking_lot",
  "record-seam-gate",
@@ -2647,6 +2654,7 @@ dependencies = [
 name = "motor-rs"
 version = "0.38.2"
 dependencies = [
+ "alloc-count",
  "asyn-rs",
  "bitflags",
  "criterion",
@@ -3558,6 +3566,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "fact-budget",
+ "named-port",
 ]
 
 [[package]]
@@ -3943,6 +3952,8 @@ dependencies = [
  "ctor",
  "epics-base-rs",
  "epics-ca-rs",
+ "epics-libcom-rs",
+ "fact-budget",
  "own-process",
  "record-seam-gate",
  "tempfile",
@@ -4272,16 +4283,21 @@ dependencies = [
 name = "sscan-rs"
 version = "0.38.2"
 dependencies = [
+ "alloc-count",
+ "async-trait",
  "ctor",
  "epics-base-rs",
  "epics-ca-rs",
  "epics-libcom-rs",
+ "epics-pva-rs",
  "epics-seq-rs",
  "fact-budget",
  "futures-util",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
+ "raw-ca",
  "record-seam-gate",
  "tempfile",
  "tokio",

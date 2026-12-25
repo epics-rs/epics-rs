@@ -171,6 +171,14 @@ impl<T> UnlistedPriorityInheritanceMutex<T> {
     pub fn try_lock(&self) -> Option<PriorityInheritanceMutexGuard<'_, T>> {
         self.0.try_lock()
     }
+
+    #[cfg(tokio_backend)]
+    fn try_lock_for(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<PriorityInheritanceMutexGuard<'_, T>> {
+        self.0.try_lock_for(wait)
+    }
 }
 
 /// `parking_lot::Mutex` has `Debug`; see `PiMutex`'s `Debug` for why every
@@ -179,6 +187,107 @@ impl<T: std::fmt::Debug> std::fmt::Debug for UnlistedPriorityInheritanceMutex<T>
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
+}
+
+/// A mutex whose holder may wait for a record or a reply. A long wait for it
+/// hands the tokio worker over, so that the tasks queued there go on.
+///
+/// It is for the record lock set, `GroupPvDef::atomic_write_lock`, the
+/// sequencer's program lock (`Program::dynamic`), and every lock that is held
+/// across a wait for one of these and waited for on a worker: the callback lock
+/// of a program's PVs, the CA server's send lock, and its monitor gates and
+/// deferred writes, which are held across a wait for the send lock.
+///
+/// Such a lock is never taken from a waker: tokio calls wakers from a worker's
+/// driver too, where handing over panics and loses the worker. And a holder
+/// never waits for a `spawn_blocking`: those who wait for the lock can take up
+/// every thread of the blocking pool.
+pub struct HandOverMutex<M>(M);
+
+impl<M: HandOverLock> HandOverMutex<M> {
+    pub const fn new(mutex: M) -> Self {
+        Self(mutex)
+    }
+
+    #[inline]
+    pub fn lock(&self) -> M::Guard<'_> {
+        match self.try_lock() {
+            Some(guard) => guard,
+            None => self.wait(),
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<M::Guard<'_>> {
+        self.0.try_lock()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait(&self) -> M::Guard<'_> {
+        #[cfg(tokio_backend)]
+        return super::task::run_blocking_lock(|wait| self.0.try_lock_for(wait), || self.0.lock());
+        #[cfg(not(tokio_backend))]
+        self.0.lock()
+    }
+}
+
+impl<M: std::fmt::Debug> std::fmt::Debug for HandOverMutex<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// What a [`HandOverMutex`] can wrap. Sealed: these locks and no others.
+pub trait HandOverLock: sealed::Sealed {
+    type Guard<'a>
+    where
+        Self: 'a;
+
+    fn lock(&self) -> Self::Guard<'_>;
+    fn try_lock(&self) -> Option<Self::Guard<'_>>;
+    /// [`Self::lock`], or `None` once `wait` is over.
+    #[cfg(tokio_backend)]
+    fn try_lock_for(&self, wait: std::time::Duration) -> Option<Self::Guard<'_>>;
+}
+
+macro_rules! hand_over_locks {
+    ($($mutex:ty => $guard:ty;)+) => {$(
+        impl<T> sealed::Sealed for $mutex {}
+
+        impl<T> HandOverLock for $mutex {
+            type Guard<'a>
+                = $guard
+            where
+                Self: 'a;
+
+            #[inline]
+            fn lock(&self) -> Self::Guard<'_> {
+                <$mutex>::lock(self)
+            }
+
+            #[inline]
+            fn try_lock(&self) -> Option<Self::Guard<'_>> {
+                <$mutex>::try_lock(self)
+            }
+
+            #[cfg(tokio_backend)]
+            fn try_lock_for(&self, wait: std::time::Duration) -> Option<Self::Guard<'_>> {
+                <$mutex>::try_lock_for(self, wait)
+            }
+        }
+    )+};
+}
+
+hand_over_locks! {
+    epics_mutex::MovableEpicsMutex<T> => PriorityInheritanceMutexGuard<'a, T>;
+    UnlistedPriorityInheritanceMutex<T> => PriorityInheritanceMutexGuard<'a, T>;
+    parking_lot::Mutex<T> => parking_lot::MutexGuard<'a, T>;
+    parking_lot::ReentrantMutex<T> => parking_lot::ReentrantMutexGuard<'a, T>;
 }
 
 /// Diagnostic — `true` when the PI variant is active in this process.
@@ -411,6 +520,27 @@ mod pi_mutex {
             })
         }
 
+        /// [`Self::lock`], or `None` once `wait` is over. A real-time clock
+        /// set back in between makes the wait longer by as much: POSIX has no
+        /// other clock for this lock.
+        #[cfg(tokio_backend)]
+        pub fn try_lock_for(&self, wait: std::time::Duration) -> Option<PiMutexGuard<'_, T>> {
+            let until = std::time::SystemTime::now() + wait;
+            let until = until.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let until = libc::timespec {
+                tv_sec: until.as_secs() as libc::time_t,
+                tv_nsec: until.subsec_nanos() as _,
+            };
+            // SAFETY: as `try_lock`; the call blocks no longer than `until`.
+            match unsafe { libc::pthread_mutex_timedlock(self.inner.get(), &until) } {
+                0 => Some(PiMutexGuard {
+                    mutex: self,
+                    _not_send: std::marker::PhantomData,
+                }),
+                _ => None,
+            }
+        }
+
         pub fn lock(&self) -> PiMutexGuard<'_, T> {
             unsafe {
                 let r = libc::pthread_mutex_lock(self.inner.get());
@@ -641,6 +771,15 @@ mod epics_mutex {
         /// C `epicsMutexTryLock`.
         pub fn try_lock(&self) -> Option<super::PriorityInheritanceMutexGuard<'_, T>> {
             self.inner.try_lock()
+        }
+
+        /// [`Self::lock`], or `None` once `wait` is over.
+        #[cfg(tokio_backend)]
+        pub(super) fn try_lock_for(
+            &self,
+            wait: std::time::Duration,
+        ) -> Option<super::PriorityInheritanceMutexGuard<'_, T>> {
+            self.inner.try_lock_for(wait)
         }
 
         /// The address `pthread_mutex_init` was called with — the one RTEMS
@@ -1542,7 +1681,14 @@ impl EventWaiter<'_> {
     ///
     /// The announcement is re-made before every poll, so a signaller that
     /// misses it is a signaller whose work the poll that follows sees.
-    pub fn wait_until(&self, mut ready: impl FnMut() -> bool) {
+    pub fn wait_until(&self, ready: impl FnMut() -> bool) {
+        self.wait_until_claimed(ready);
+    }
+
+    /// [`wait_until`](Self::wait_until), answering whether a signal claimed
+    /// this waiter after its last announcement. That claim woke nobody: the
+    /// poll was already letting the waiter go.
+    pub(crate) fn wait_until_claimed(&self, mut ready: impl FnMut() -> bool) -> bool {
         use std::sync::atomic::Ordering;
         loop {
             self.event.state.store(EVENT_SLEEPING, Ordering::SeqCst);
@@ -1551,7 +1697,7 @@ impl EventWaiter<'_> {
             }
             self.sleeper.sleep();
         }
-        self.event.state.store(EVENT_AWAKE, Ordering::SeqCst);
+        self.event.state.swap(EVENT_AWAKE, Ordering::SeqCst) == EVENT_CLAIMED
     }
 
     /// [`wait_until`](Self::wait_until) with a deadline. `true` when `ready`
@@ -1636,6 +1782,54 @@ mod tests {
             }
         }
         panic!("unbalanced braces in pi_mutex");
+    }
+
+    /// The wait for a held [`HandOverMutex`] stops the task that waits, not
+    /// those queued behind it on the same worker.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_wait_for_a_hand_over_mutex_go_on() {
+        fn check<M: HandOverLock + Send + Sync + 'static>(which: &str, mutex: M) {
+            let one = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let mutex = Arc::new(HandOverMutex::new(mutex));
+            let held = mutex.lock();
+            let (behind, ran) = std::sync::mpsc::channel();
+            let waiting = one.spawn({
+                let mutex = mutex.clone();
+                async move {
+                    tokio::spawn(async move { behind.send(()).unwrap() });
+                    drop(mutex.lock());
+                }
+            });
+            assert_eq!(
+                ran.recv_timeout(fact_budget::FACT_BUDGET),
+                Ok(()),
+                "the task behind the wait for a held {which} mutex"
+            );
+            assert!(!waiting.is_finished(), "{which}: excluded");
+            drop(held);
+            one.block_on(waiting).unwrap();
+        }
+        check("unlisted", UnlistedPriorityInheritanceMutex::new(()));
+        check("listed", PriorityInheritanceMutex::new((), CMutex::LockSet));
+        check("parking_lot", parking_lot::Mutex::new(()));
+        check("reentrant", parking_lot::ReentrantMutex::new(()));
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn try_lock_for_gives_up_on_a_held_mutex_only() {
+        let m = PriorityInheritanceMutex::new(5, CMutex::LockSet);
+        let brief = std::time::Duration::from_millis(1);
+        let held = m.try_lock_for(brief).expect("free");
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(m.try_lock_for(brief).is_none()));
+        });
+        drop(held);
+        assert_eq!(*m.try_lock_for(brief).expect("free again"), 5);
     }
 
     /// The creation site C records as `__FILE__`/`__LINE__`, and the two
@@ -2120,6 +2314,27 @@ mod tests {
         assert_eq!(polls, 2, "the forced wake did not release the park");
     }
 
+    /// A claim made under the poll that ends the wait woke nobody; one that
+    /// ended a sleep did, and [`Event::wake`] claims nothing.
+    #[test]
+    fn a_wait_answers_for_a_claim_after_its_last_announcement_only() {
+        let event = Event::new();
+        let waiter = event.waiter();
+        assert!(!waiter.wait_until_claimed(|| true));
+        assert!(waiter.wait_until_claimed(|| event.signal() == Signalled::Claimed));
+        let mut polls = 0usize;
+        assert!(!waiter.wait_until_claimed(|| {
+            polls += 1;
+            polls > 1 || event.signal() != Signalled::Claimed
+        }));
+        assert!(!waiter.wait_until_claimed(|| {
+            event.wake();
+            true
+        }));
+        // Leave no token behind for whatever runs next on this thread.
+        std::thread::park_timeout(std::time::Duration::ZERO);
+    }
+
     /// A starter that panics before its prologue ends drops the signal while
     /// unwinding, so the spawner is released rather than waiting forever.
     #[test]
@@ -2144,23 +2359,31 @@ mod tests {
     }
 
     /// The red side of the test below: a channel's wait sleeps in
-    /// `thread::park` and takes a pending unpark with it.
+    /// `thread::park` and takes a pending unpark with it. A channel that ends
+    /// before the wait sleeps leaves the token, and is waited on again.
     #[test]
     fn a_channel_wait_consumes_the_waiters_unpark_token() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        std::thread::current().unpark();
-        let child = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            drop(tx);
-        });
-        let _ = rx.recv();
-        child.join().unwrap();
-        let t0 = std::time::Instant::now();
-        std::thread::park_timeout(std::time::Duration::from_millis(300));
-        assert!(
-            t0.elapsed() >= std::time::Duration::from_millis(250),
-            "the channel wait left the unpark token"
-        );
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            std::thread::current().unpark();
+            let child = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(tx);
+            });
+            let _ = rx.recv();
+            child.join().unwrap();
+            let t0 = std::time::Instant::now();
+            std::thread::park_timeout(std::time::Duration::from_millis(300));
+            // not-a-wait: how long the park lasted is what is under test
+            if t0.elapsed() >= std::time::Duration::from_millis(250) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the channel wait left the unpark token"
+            );
+        }
     }
 
     /// A spawner waiting on its child's start keeps the unpark meant for the

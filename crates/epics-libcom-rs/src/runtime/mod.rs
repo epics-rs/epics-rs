@@ -19,6 +19,7 @@
 //! can pin its own copy of the predicate to it.
 
 pub mod accept;
+pub mod answered;
 pub mod background;
 pub mod blocking_io;
 pub mod build_info;
@@ -34,6 +35,9 @@ pub mod getopt;
 pub mod interrupt_accept;
 pub mod ioc_role;
 pub mod json_string;
+#[cfg(all(unix, not(epics_embedded_target)))]
+#[doc(hidden)]
+pub mod key_signals;
 pub mod log;
 pub mod log_client;
 pub mod mac_lib;
@@ -45,6 +49,8 @@ pub mod offload;
 pub mod readiness;
 pub mod restart;
 pub mod scanf;
+#[cfg(not(epics_embedded_target))]
+pub mod signal;
 pub mod socket;
 pub mod stdio;
 pub mod stdlib;
@@ -53,6 +59,7 @@ pub mod sync;
 pub mod task;
 pub mod taskwd;
 pub mod time;
+pub mod turn;
 pub mod version;
 pub mod worker_pool;
 

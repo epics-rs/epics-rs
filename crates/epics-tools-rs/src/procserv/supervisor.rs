@@ -210,7 +210,7 @@ struct SupervisorState {
     /// instead of killing the IOC.
     /// `None` if SIGHUP failed to register (PS-50): the daemon runs
     /// without log-reopen-on-HUP rather than aborting startup.
-    sighup: Option<tokio::signal::unix::Signal>,
+    sighup: Option<epics_base_rs::runtime::signal::Signal>,
     /// Last child exit code, returned as procserv's own process exit
     /// status on shutdown. Mirrors C `childExitCode`: updated only on a
     /// normal exit (`WIFEXITED`), so a signal death leaves the prior
@@ -320,7 +320,9 @@ impl SupervisorState {
         // not abort the already-daemonized child (PS-50, sibling of the
         // PS-48 pidfile/log warn-continue policy) — log it and run without
         // log-reopen-on-HUP.
-        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        let sighup = match epics_base_rs::runtime::signal::signal(
+            tokio::signal::unix::SignalKind::hangup(),
+        ) {
             Ok(s) => Some(s),
             Err(e) => {
                 tracing::error!(error = %e, "procserv-rs: unable to register SIGHUP handler; log reopen on HUP disabled");
@@ -1008,7 +1010,7 @@ impl SupervisorState {
         let (inbound_tx, inbound_rx) = mpsc::channel(8);
         let (_incoming_tx, incoming_rx) = mpsc::channel(8);
         let sighup = Some(
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            epics_base_rs::runtime::signal::signal(tokio::signal::unix::SignalKind::hangup())
                 .expect("register SIGHUP in test runtime"),
         );
         Self {

@@ -2,7 +2,7 @@
 //! `epics-seq-rs`. Its escaped lines are five `#include`s; the
 //! [`epics_seq_rs::c`] glob supplies what they declared, `putTime` and
 //! `timeNow` are here in Rust under their C names, and `hsc1Answer.h` is in
-//! [`super::hsc1`].
+//! `snl::hsc1`.
 
 use epics_base_rs::types::WallTime;
 use epics_libcom_rs::runtime::general_time::get_current;

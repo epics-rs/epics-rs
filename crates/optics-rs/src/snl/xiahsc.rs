@@ -1,6 +1,6 @@
 //! `xiahsc.st`, compiled by snc-rs from `build.rs` and run on
 //! `epics-seq-rs`. Its escaped C is four `#include`s, `putTime` and `timeNow`
-//! here in Rust under their C names, `hsc1Answer.h` in [`super::hsc1`], and
+//! here in Rust under their C names, `hsc1Answer.h` in `snl::hsc1`, and
 //! the `communications error` `sprintf` in `idle`.
 
 use epics_base_rs::types::WallTime;

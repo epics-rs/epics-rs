@@ -1937,8 +1937,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_write_file_during_a_single_mode_write_returns() {
-        use crate::test_util::{frame, gated, publish, wait_saved, write_file_returns};
-        use std::io::Read;
+        use crate::test_util::{frame, gated, publish, wait_saved, wait_taken, write_file_returns};
+        use std::os::unix::fs::OpenOptionsExt;
         use std::time::Duration;
         let path = temp_path("single_write_file");
         let made = std::process::Command::new("mkfifo")
@@ -1948,41 +1948,35 @@ mod tests {
         assert!(made.success());
         let (keep, handle, _gate, entered) =
             gated("TIFF_SINGLE_WF", TiffFileProcessor::new(), &path);
-        let (permit, permits) = std::sync::mpsc::channel::<()>();
-        let (read, reads) = std::sync::mpsc::channel();
-        let fifo = path.clone();
-        std::thread::spawn(move || {
-            for () in permits {
-                let mut bytes = Vec::new();
-                let mut file = std::fs::File::open(&fifo).unwrap();
-                file.read_to_end(&mut bytes).unwrap();
-                let _ = read.send(bytes.len());
-            }
-        });
-        permit.send(()).unwrap();
+        let reader = || {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).custom_flags(libc::O_NONBLOCK);
+            open.open(&path).unwrap()
+        };
+        let first = reader();
         publish(&handle, &frame(1));
         wait_saved(&handle, 1);
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)), Ok(1));
-        assert!(reads.recv_timeout(Duration::from_secs(10)).is_ok());
+        drop(first);
 
-        // Frame 2's write waits on the FIFO with the writer held.
+        // Frame 2's write waits for a reader with the writer held.
         publish(&handle, &frame(2));
-        std::thread::sleep(Duration::from_millis(300));
+        wait_taken(&handle, 2);
+        let mut both = None;
         let returned = write_file_returns(&handle, || {
             std::thread::sleep(Duration::from_millis(300));
-            permit.send(()).unwrap();
-            permit.send(()).unwrap();
+            both = Some(reader());
         });
         if !returned {
             // The port is deadlocked; its threads cannot be joined.
-            std::mem::forget((keep, handle, permit));
+            std::mem::forget((keep, handle));
             std::fs::remove_file(&path).ok();
             panic!("WriteFile during a Single-mode write never returned");
         }
         wait_saved(&handle, 2);
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)), Ok(2));
         assert_eq!(entered.recv_timeout(Duration::from_secs(10)), Ok(2));
-        drop(permit);
+        drop(both);
         std::fs::remove_file(&path).ok();
     }
 

@@ -9063,7 +9063,7 @@ mod tests {
         };
         arr.time_stamp = 100.5; // hardware clock, unrelated to epicsTS
         send_array(handle.array_sender(), published(Arc::new(arr)));
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        params_applied(&handle);
 
         assert_eq!(
             port.read_float64_blocking(handle.ndarray_params.timestamp_rbv, 0)

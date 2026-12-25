@@ -2759,12 +2759,24 @@ impl Scene {
         assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
     }
 
-    /// Stopped short of the 11 degrees that are shown.
+    /// Stopped short of the 11 degrees that are shown. A STOP that comes when the
+    /// motor is there already ends nothing: once more.
     async fn stopped_on_the_way(&self) -> Rig {
         let (r, _) = self.on_the_way().await;
-        self.stop(&r).await;
-        r.rests().await;
-        r
+        loop {
+            let mut starts = Stops::starts(&r).await;
+            self.stop(&r).await;
+            r.rests().await;
+            let started = starts.so_far();
+            assert!(started.iter().all(|n| *n == 0), "{started:?} {}", r.shown());
+            if self.at(&r) < 10.9 {
+                return r;
+            }
+            let moving = self.sent_to(&r, 10.0).await;
+            self.at_when_done(&r, moving, 10.0).await;
+            let _moving = self.sent_to(&r, 11.0).await;
+            self.under_way(&r).await;
+        }
     }
 
     /// Stopped again after Put took the motors on. Put drives what is shown.
@@ -3756,19 +3768,34 @@ impl Scene {
         self.settled(&r).await;
     }
 
+    /// On the way to 10.75 degrees; the program will stand in the first pass
+    /// behind that move until the sender is dropped. A late echo of the start can
+    /// make it pass there before.
+    async fn to_be_held_behind_the_move(
+        &self,
+        r: &Rig,
+        hold: &Mutex<Option<Hold>>,
+    ) -> std::sync::mpsc::Sender<()> {
+        let mut go = self.hold(r, hold, "waitForCmndReady");
+        self.request(r, 10.75).await;
+        loop {
+            r.until("on its way, or held before", |r| {
+                self.at(r) > 10.2 || hold.lock().unwrap().is_none()
+            })
+            .await;
+            if self.at(r) > 10.2 {
+                return go;
+            }
+            go = self.hold(r, hold, "waitForCmndReady");
+        }
+    }
+
     /// The program is past the end of the move, in the way to what waits.
     /// `echo` is written there.
     async fn a_stop_behind_the_move(self, echo: &str) {
         let (r, hold) = self.start_held_by(echo).await;
         let e = self.energy(&r, 10.5);
-        let (go, until) = std::sync::mpsc::channel();
-        *hold.lock().unwrap() = Some(Hold {
-            tid: r.tid,
-            state: "waitForCmndReady",
-            until,
-        });
-        self.request(&r, 10.75).await;
-        self.under_way(&r).await;
+        let go = self.to_be_held_behind_the_move(&r, &hold).await;
         r.put(self.prog.e, e).await;
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
@@ -3817,7 +3844,9 @@ impl Scene {
     /// The same before the program is back from the move.
     async fn a_request_behind_a_stop_behind_the_move(self, echo: &str) {
         let (r, hold) = self.start_held_by(echo).await;
-        let go = self.stopped_in("waitForCmndReady", &r, &hold, 10.75).await;
+        let go = self.to_be_held_behind_the_move(&r, &hold).await;
+        r.until("the move over", |_| hold.lock().unwrap().is_none())
+            .await;
         self.stop_all(&r).await;
         let e = self.energy(&r, 10.5);
         r.put(self.prog.e, e).await;
@@ -3830,24 +3859,13 @@ impl Scene {
     /// The same behind the pass that shows an energy which a STOP held.
     async fn a_request_behind_a_stop_behind_a_held_one(self, echo: &str) {
         let (r, hold) = self.start_held_by(echo).await;
-        let back = || {
-            let (go, until) = std::sync::mpsc::channel();
-            *hold.lock().unwrap() = Some(Hold {
-                tid: r.tid,
-                state: "waitForCmndReady",
-                until,
-            });
-            go
-        };
-        let behind_the_move = back();
-        self.request(&r, 10.75).await;
-        self.under_way(&r).await;
+        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
         let (waits, e) = (self.energy(&r, 11.0), self.energy(&r, 10.5));
         r.put(self.prog.e, waits).await;
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop(&r).await;
-        let behind_the_pass = back();
+        let behind_the_pass = self.hold(&r, &hold, "waitForCmndReady");
         drop(behind_the_move);
         r.until("the energy shown", |_| hold.lock().unwrap().is_none())
             .await;
@@ -3860,7 +3878,7 @@ impl Scene {
         self.ends_at(&r, e, 10.5).await;
     }
 
-    /// Put waits 0.1 s for what else is typed: STOP comes in that time.
+    /// Put waits until the program has stood 0.1 s: STOP comes in that time.
     async fn a_stop_behind_a_put(self) {
         let (r, _) = self.start().await;
         r.ready(0.0).await;
@@ -3871,17 +3889,20 @@ impl Scene {
             self.put_to(&r, 10.0).await;
             self.request(&r, 11.0).await;
             r.idle().await;
-            let put = task::Instant::now();
+            let stands = task::Instant::now();
+            r.idle().await;
             r.put(self.prog.put, 1.0).await;
             // not-a-wait: the operator's gap, under test.
             task::sleep(Duration::from_millis(20)).await;
             self.stop(&r).await;
             // not-a-wait: whether the STOP came in that time; if not, once more.
-            in_time = put.elapsed() < Duration::from_millis(60);
+            in_time = stands.elapsed() < Duration::from_millis(90);
             r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
             r.rests().await;
         }
         assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
+        let told = r.s(r.prog.msg1);
+        assert_eq!(told, "Move stopped, new request not done", "{}", r.shown());
         self.stays(&r).await;
         self.put_to(&r, 11.0).await;
     }
@@ -4582,6 +4603,7 @@ cases! {
     kohzu_soft_a_request_behind_a_stop_behind_a_held_one: kohzu_soft().free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
     kohzu_soft_a_stop_in_the_drive: kohzu_soft().free().a_stop_in_the_drive();
     kohzu_soft_a_refusal_and_a_stop_in_the_drive: kohzu_soft().free().a_refusal_and_a_stop_in_the_drive();
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_stop_behind_a_put: kohzu_soft().free().a_stop_behind_a_put();
     kohzu_soft_a_put_in_somebody_else_s_motion_then_a_stop: kohzu_soft().free().a_put_in_somebody_else_s_motion_then_a_stop();
     kohzu_soft_a_stop_put_to_0: kohzu_soft().free().a_stop_put_to_0();

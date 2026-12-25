@@ -120,7 +120,7 @@ char	new_msg[256];
 double	updateRate;			/* delay time between forced updates */
 char	*SNLtaskName;
 short	Io_debug;
-double	ownEff;				/* the last efficiency this program put */
+double	ownTime;			/* time of the last efficiency this program put */
 double	E_time;				/* time of the last put to E_using looked at */
 
 %% #include <stdlib.h>
@@ -166,6 +166,16 @@ void monoEnergy(void)
 	if (E_now == mono) E_time = secs(pvTimeStamp(E_now));
 }
 
+/* Whether an energy was typed after the last change of the monochromator. */
+int typedSince(void)
+{
+	double	typed;
+
+	pvGet(E_now);
+	typed = secs(pvTimeStamp(E_now));
+	return typed != E_time && typed >= secs(pvTimeStamp(Emono));
+}
+
 /* Read the energy; a typed one takes the place of a change of the
  * monochromator made before it and not served yet.
  * C defect fixed: that change was served after it. */
@@ -180,6 +190,13 @@ void typedEnergy(void)
 		if (typed < secs(pvTimeStamp(Emono))) efSet(Emono_mon);
 	}
 	E_time = typed;
+}
+
+void putEfficiency(void)
+{
+	pvPut(dEff);
+	pvGet(eff_now);
+	if (eff_now == dEff) ownTime = secs(pvTimeStamp(eff_now));
 }
 
 /* Serve the last put to the efficiency or the check box.  `box`: the event is
@@ -197,13 +214,12 @@ void efficiency(int box)
 	ticked = secs(pvTimeStamp(box_now));
 	/* C defect fixed: the event of the efficiency put for the check box comes
 	 * after the efClear that was to drop it, and turned the check box off again. */
-	if (eff_now != ownEff && (box ? typed > ticked : typed >= ticked)) {
+	if (typed != ownTime && (box ? typed > ticked : typed >= ticked)) {
 		PVPUT(ArPcntr,0)					/* set efficiency, turn off check box */
-	} else if (box_now && (box || eff_now != ownEff)) {
+	} else if (box_now && (box || typed != ownTime)) {
 		dEff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
 		dEff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
-		ownEff = dEff;
-		pvPut(dEff);
+		putEfficiency();
 	}
 }
 
@@ -262,8 +278,8 @@ ss ionChamber {
 			 * check box and the monochromator after these puts, and with them
 			 * that of a change made meanwhile. */
 			efClear(dEff_mon);
-			ownEff = 1.;
-			PVPUT(dEff,ownEff)				/* assume NaI(Tl) */
+			dEff = 1.;						/* assume NaI(Tl) */
+			putEfficiency();
 			efClear(ArPcntr_mon);
 			PVPUT(ArPcntr,0)
 			PVPUT(flux,0.)
@@ -317,8 +333,10 @@ ss ionChamber {
 			DEBUG_PRINT(2, "monochromator (actual) changed");
 			/* C defect fixed: it cleared Emono_mon behind this put, and stayed
 			 * at the old energy when the monochromator had moved on. */
-			monoEnergy();
-			efClear(E_using_mon);
+			if (!typedSince()) {
+				monoEnergy();
+				efClear(E_using_mon);
+			}
 		} state UpdateDisplay
 
 		when (efTestAndClear(VperA_mon)) {

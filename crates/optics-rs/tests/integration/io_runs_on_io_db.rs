@@ -333,6 +333,71 @@ async fn the_last_of_a_tick_and_an_efficiency_counts() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The same for an efficiency typed at the value it has, which posts no event.
+#[epics_base_rs::epics_test]
+async fn the_last_of_a_tick_and_the_efficiency_it_has_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&two_during(
+        "io:detector",
+        ("io:ArPcntr", 1.0),
+        ("io:efficiency", 1.0),
+    ))
+    .await;
+    let tid = start(&db);
+    assert!(eventually(5, || f64_of(&db, "io:E_using") == 10.0).await);
+    let shown = || (f64_of(&db, "io:ArPcntr"), f64_of(&db, "io:efficiency"));
+    for armed in [1.0, 2.0] {
+        put(&db, "armed", armed).await;
+        put(&db, "io:HePath", armed).await;
+        assert!(eventually(5, || f64_of(&db, "armed") == 0.0).await);
+        if armed == 2.0 {
+            assert!(eventually(5, || shown().1 != 1.0).await, "no efficiency");
+        }
+        // absence-window: nothing changes it afterwards
+        sleep(Duration::from_millis(700)).await;
+        let (box_now, eff) = shown();
+        assert_eq!(
+            (box_now, eff != 1.0),
+            (armed - 1.0, armed == 2.0),
+            "{armed}"
+        );
+    }
+    seq_stop(tid);
+}
+
+/// Of a change of the monochromator and an energy typed at the value it has,
+/// which posts no event, the last counts.
+#[epics_base_rs::epics_test]
+async fn the_last_of_a_mono_change_and_the_energy_it_has_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&two_during(
+        "io:detector",
+        ("mono", 12.0),
+        ("io:E_using", 10.0),
+    ))
+    .await;
+    let tid = start(&db);
+    let shown = || f64_of(&db, "io:E_using");
+    assert!(eventually(5, || shown() == 10.0).await);
+    for (armed, want) in [(1.0, 10.0), (2.0, 12.0)] {
+        put(&db, "mono", 10.0).await;
+        // absence-window: the energy stays at that of the monochromator
+        sleep(Duration::from_millis(300)).await;
+        put(&db, "armed", armed).await;
+        put(&db, "io:HePath", armed).await;
+        assert!(eventually(5, || f64_of(&db, "armed") == 0.0).await);
+        eventually(3, || shown() == want).await;
+        // absence-window: nothing changes it afterwards
+        sleep(Duration::from_millis(700)).await;
+        assert_eq!(shown(), want, "{armed}");
+    }
+    seq_stop(tid);
+}
+
 /// Of a change of the monochromator and a typed energy in one pass the last
 /// counts. `wake` makes the program put to `held`.
 async fn the_last_energy_counts(held: &str, wake: &str) {

@@ -6370,9 +6370,13 @@ mod tests {
     }
 
     /// Once either lock is free, a newer reading or a command may take its
-    /// place in the queue.
+    /// place in the queue. The report is stalled in the growth of the channel,
+    /// which no poller takes from.
     #[test]
     fn a_report_is_queued_before_its_locks_are_let_go() {
+        use std::sync::TryLockError::WouldBlock;
+
+        const ROOM: usize = 32;
         let motor = Arc::new(Mutex::new(crate::sim_motor::SimMotor::new()));
         let mut controller = crate::builder::ControllerBuilder::new();
         let user = TraceUser::Asyn {
@@ -6382,26 +6386,21 @@ mod tests {
         let axis = controller.axis(motor.clone(), user).axis;
         let reporter = axis.status_reporter(&motor).unwrap();
         let poll_loop = controller.build(SCAN, SCAN, 0);
-        let requests = &poll_loop.requests.0;
-        let (read_tx, read) = std::sync::mpsc::channel();
-        let mut queue = requests.lock();
+        let gate = alloc_count::stall::Gate::leaked();
         let driver = std::thread::spawn(move || {
-            reporter.report(|_| {
-                read_tx.send(()).unwrap();
-                Some(MotorStatus::default())
-            })
+            gate.arm_this_thread((ROOM + 1) * size_of::<Sent>());
+            (0..=ROOM).all(|_| reporter.report(|_| Some(MotorStatus::default())))
         });
-        read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
-        while queue.posts.is_empty() && !driver.is_finished() {
-            assert!(motor.try_lock().is_err(), "the axis is free");
-            let controller = poll_loop.controller_poll.lock.try_lock();
-            assert!(controller.is_err(), "the controller is free");
-            drop(queue);
-            std::thread::yield_now();
-            queue = requests.lock();
-        }
-        drop(queue);
+        gate.wait_stalled("no report grew the channel");
+        let axis_held = matches!(motor.try_lock(), Err(WouldBlock));
+        let controller = &poll_loop.controller_poll.lock;
+        let controller_held = matches!(controller.try_lock(), Err(WouldBlock));
+        gate.release();
         assert!(driver.join().unwrap());
+        assert!(
+            axis_held && controller_held,
+            "{axis_held} {controller_held}"
+        );
     }
 
     /// A record's init waits for the commands it queued, which nobody runs

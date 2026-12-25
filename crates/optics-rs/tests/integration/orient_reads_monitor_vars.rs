@@ -12,7 +12,7 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-use epics_seq_rs::{SeqThreadId, seq, seq_stop};
+use epics_seq_rs::{SeqThreadId, seq, seq_idle_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::orient::orient;
 use std::collections::HashMap;
@@ -555,6 +555,19 @@ async fn rise_and_fall(mon: &mut DbSubscription) {
     }
 }
 
+/// Wait until orient has ended its pass. The fall of a busy record does not
+/// say so: checkDone clears them at the end of a drive and goes on to
+/// putAll, which clears them again, a put's not yet seen included.
+async fn pass_ended(running: &Orient) {
+    task::timeout(FACT_BUDGET, async {
+        while seq_idle_state(running.prog) != Some("monitor_all") {
+            task::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("orient did not end its pass");
+}
+
 /// Write H=4 and K=4 for one pass. orient takes two puts together only when
 /// the second is there within 20 ms (orient_st.st:104, SYNC_WAIT_SECS), and
 /// refuses the second pass's drive while the first's runs, so H is posted
@@ -798,7 +811,7 @@ async fn put_all_and_the_drive_completion_clear_the_busy_records() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let (ioc, db, _orient) = boot_sim().await;
+    let (ioc, db, running) = boot_sim().await;
     post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
     let mut k_busy = DbSubscription::subscribe(&db, format!("{P}K_busy"))
         .await
@@ -813,6 +826,7 @@ async fn put_all_and_the_drive_completion_clear_the_busy_records() {
     assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 0.0);
     assert_eq!(f64_of(&ioc, &format!("{P}H_busy")).await, 0.0);
 
+    pass_ended(&running).await;
     put(&db, "K", 4.0).await;
     rise_and_fall(&mut k_busy).await;
     assert_eq!(f64_of(&ioc, &format!("{P}waiting4Mot")).await, 0.0);

@@ -28,6 +28,7 @@ use asyn_rs::runtime::config::RuntimeConfig;
 use asyn_rs::runtime::port::{PortRuntimeHandle, create_port_runtime, port_runtime_unavailable};
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::answered;
 use epics_libcom_rs::runtime::task::{
     MandatoryThread, Period, StackSizeClass, StackSpec, ThreadPriority,
 };
@@ -101,7 +102,7 @@ enum PluginParamMsg {
 /// the channel, so an array stamped with it waits only on changes the data
 /// loop can already receive.
 struct ParamChanges {
-    tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+    tx: answered::UnboundedSender<PluginParamMsg>,
     admission: Arc<crate::plugin::channel::ArrayAdmission>,
     /// The EnableCallbacks and BlockingCallbacks a producer reads as it hands
     /// the plugin an array; its MinCallbackTime is the admission's.
@@ -115,7 +116,7 @@ struct ParamChanges {
 
 impl ParamChanges {
     fn new(
-        tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+        tx: answered::UnboundedSender<PluginParamMsg>,
         admission: Arc<crate::plugin::channel::ArrayAdmission>,
         enabled: Arc<AtomicBool>,
         blocking: Arc<AtomicBool>,
@@ -167,8 +168,8 @@ impl ParamChanges {
 }
 
 /// A port no producer stamps arrays from, with an input that is closed.
-impl From<tokio::sync::mpsc::UnboundedSender<PluginParamMsg>> for ParamChanges {
-    fn from(tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>) -> Self {
+impl From<answered::UnboundedSender<PluginParamMsg>> for ParamChanges {
+    fn from(tx: answered::UnboundedSender<PluginParamMsg>) -> Self {
         let closed = ndarray_channel("", 1).0.downgrade();
         Self::new(tx, Arc::default(), Arc::default(), Arc::default(), closed)
     }
@@ -231,8 +232,8 @@ pub enum ParamUpdate {
     },
     /// C `callParamCallbacks(addr)` where it stands.
     Callbacks { addr: i32 },
-    /// The sets after this one were decided then: a frame's are dropped where
-    /// a write has set the param since, a write's own count as set then.
+    /// The sets after this one were decided then, and are dropped where a
+    /// write has set the param since. [`AsOf::recorded`] for a write's own.
     AsOf(AsOf),
 }
 
@@ -379,9 +380,18 @@ impl ParamUpdate {
         }
     }
 
+    /// [`AsOf::recorded`] for each date of `updates`.
+    fn recorded(updates: Vec<Self>) -> Vec<Self> {
+        let recorded = |update| match update {
+            Self::AsOf(as_of) => Self::AsOf(as_of.recorded()),
+            set => set,
+        };
+        updates.into_iter().map(recorded).collect()
+    }
+
     /// Record that a port write has set `updates`, those before the first date
     /// of theirs in the section `at`.
-    pub(super) fn record_writes<'a>(updates: &'a [Self], mut at: Option<&'a AsOf>) {
+    fn record_writes<'a>(updates: &'a [Self], mut at: Option<&'a AsOf>) {
         for update in updates {
             if let Self::AsOf(as_of) = update {
                 at = Some(as_of);
@@ -1002,31 +1012,48 @@ impl SideParam {
             ParamUpdate::AsOf(_) => return None,
         })
     }
+}
 
-    /// The batch entry that does what [`set_side`] does.
-    fn into_set(self) -> ParamSetValue {
-        match self {
-            Self::Int32 {
+impl From<SideParam> for ParamUpdate {
+    fn from(side: SideParam) -> Self {
+        match side {
+            SideParam::Int32 {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::new(reason, addr, ParamValue::Int32(value)),
-            Self::Float64 {
+            } => Self::Int32 {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::new(reason, addr, ParamValue::Float64(value)),
-            Self::Octet {
+            },
+            SideParam::Float64 {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::new(reason, addr, ParamValue::Octet(octet(&value))),
-            Self::Float64Array {
+            } => Self::Float64 {
                 reason,
                 addr,
                 value,
-            } => ParamSetValue::array(reason, addr, ParamValue::Float64Array(value.into())),
-            Self::Callbacks { addr } => ParamSetValue::callbacks(addr),
+            },
+            SideParam::Octet {
+                reason,
+                addr,
+                value,
+            } => Self::Octet {
+                reason,
+                addr,
+                value,
+            },
+            SideParam::Float64Array {
+                reason,
+                addr,
+                value,
+            } => Self::Float64Array {
+                reason,
+                addr,
+                value,
+            },
+            SideParam::Callbacks { addr } => Self::Callbacks { addr },
         }
     }
 }
@@ -1241,6 +1268,16 @@ pub trait ParamPost {
     /// leaves them to go with the outcome.
     fn set(&mut self, _updates: &mut Vec<ParamUpdate>) {}
 
+    /// The write's outcome sets the param written, `reason`, and `updates`,
+    /// undated ones in its `last` section. A poster on the port's thread, where
+    /// no other set comes before the outcome's, counts them as set now; one
+    /// beside it leaves that to the port, which stores them after what it has
+    /// queued.
+    fn ends_in(&self, reason: usize, updates: &[ParamUpdate], last: &AsOf) {
+        last.record_write([(reason, 0)]);
+        ParamUpdate::record_writes(updates, Some(last));
+    }
+
     /// C `endProcessCallbacks(array, true, true)` from inside the work
     /// (NDPluginFile.cpp:252, :301, :349): `array` is delivered downstream
     /// before this returns, or for a [`WritePort`], whose thread waits for no
@@ -1343,6 +1380,13 @@ impl QueuedPost {
     fn post(&mut self, begin: &[PendingParam], updates: Vec<ParamUpdate>) {
         self.send(begin, updates, |port, sets| {
             port.set_params_and_notify_blocking(0, sets)
+        });
+    }
+
+    /// Store what the last hand-on set and `updates`, which a write set.
+    fn set(&mut self, updates: Vec<ParamUpdate>) {
+        self.send(&[], ParamUpdate::recorded(updates), |port, sets| {
+            port.set_params_blocking(0, sets)
         });
     }
 
@@ -1589,10 +1633,10 @@ impl OffPort {
     /// End the work with `out`. The value the write keeps, which another
     /// port's write may have stored its own over since the work began, and
     /// what `out` sets are stored in the order of the calls, so a plugin calls
-    /// this in the section of its lock that decided `out`, and a later frame's
-    /// sets come after these. The port posts them, prints `out`'s lines and
-    /// answers the write once the work returned.
-    pub fn settle(mut self, mut out: WriteOutcome<i32>) -> SettledWrite {
+    /// this in the section of its lock that decided `out`, `at` where it dates
+    /// them, and a later frame's sets come after these. The port posts them,
+    /// prints `out`'s lines and answers the write once the work returned.
+    pub fn settle(mut self, mut out: WriteOutcome<i32>, at: Option<AsOf>) -> SettledWrite {
         let OffPortWrite {
             reason,
             base,
@@ -1600,17 +1644,14 @@ impl OffPort {
         } = self.write;
         out.verdict = out.verdict.under(base);
         let kept = out.verdict.kept();
-        let handed_on = self.queued.handed_on();
         let addrs = first.into_iter().chain(zero.then_some(0));
-        let sets = ParamUpdate::param_sets(&handed_on)
-            .chain(addrs.map(|addr| ParamSetValue::new(reason, addr, ParamValue::Int32(kept))))
-            .chain(out.side.drain(..).map(SideParam::into_set))
+        let sets = at
+            .map(ParamUpdate::AsOf)
+            .into_iter()
+            .chain(addrs.map(|addr| ParamUpdate::int32_addr(reason, addr, kept)))
+            .chain(out.side.drain(..).map(ParamUpdate::from))
             .collect();
-        if let Some(port) = &self.queued.port
-            && let Err(e) = port.set_params_blocking(0, sets)
-        {
-            epics_libcom_rs::stderr_println!("plugin param post error: {e}");
-        }
+        self.queued.set(sets);
         SettledWrite {
             out,
             handed_on: self.queued.later.unwrap_or_default(),
@@ -1620,17 +1661,14 @@ impl OffPort {
 
 impl ParamPost for OffPort {
     fn post(&mut self, updates: Vec<ParamUpdate>) {
-        ParamUpdate::record_writes(&updates, None);
-        self.queued.post(&[], updates);
+        self.queued.post(&[], ParamUpdate::recorded(updates));
     }
 
     fn set(&mut self, updates: &mut Vec<ParamUpdate>) {
-        ParamUpdate::record_writes(updates, None);
-        self.queued
-            .send(&[], std::mem::take(updates), |port, sets| {
-                port.set_params_blocking(0, sets)
-            });
+        self.queued.set(std::mem::take(updates));
     }
+
+    fn ends_in(&self, _reason: usize, _updates: &[ParamUpdate], _last: &AsOf) {}
 
     fn hand_on(&mut self, array: &Arc<NDArray>) {
         self.queued.hand_on(array);
@@ -1934,7 +1972,7 @@ pub trait NDPluginProcess: Send + Sync + 'static {
         verdict: WriteVerdict<i32>,
         port: OffPort,
     ) -> SettledWrite {
-        port.settle(verdict.into())
+        port.settle(verdict.into(), None)
     }
 
     /// `validate_int32` for a C `writeFloat64` override.
@@ -4381,7 +4419,7 @@ pub struct PluginRuntimeHandle {
     array_sender: NDArraySender,
     array_outputs: Vec<Arc<parking_lot::Mutex<NDArrayOutput>>>,
     port_name: String,
-    param_tx: tokio::sync::mpsc::UnboundedSender<PluginParamMsg>,
+    param_tx: answered::UnboundedSender<PluginParamMsg>,
     pub ndarray_params: NDArrayDriverParams,
     pub plugin_params: PluginBaseParams,
     threads: PluginThreads,
@@ -4610,7 +4648,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
     // B14: unbounded so control-plane param changes (e.g. autosave restoring
     // hundreds of PVs at IOC init) are never silently dropped before the
     // data plane sees them.
-    let (param_tx, param_rx) = tokio::sync::mpsc::unbounded_channel::<PluginParamMsg>();
+    let (param_tx, param_rx) = answered::channel::<PluginParamMsg>();
     let handle_param_tx = param_tx.clone();
     // Array channel (data plane). Made first: the port numbers its changes
     // through the same admission the producers stamp arrays from.
@@ -5176,7 +5214,7 @@ fn plugin_data_loop<P: NDPluginProcess>(
     // sender. Weak, so holding it cannot stop this loop seeing its own
     // shutdown.
     queue_handle: crate::plugin::channel::SelfQueueHandle,
-    mut param_rx: tokio::sync::mpsc::UnboundedReceiver<PluginParamMsg>,
+    mut param_rx: answered::Receiver<PluginParamMsg>,
     plugin_params: PluginBaseParams,
     blocking_callbacks: bool,
     sender_port_name: String,
@@ -6173,7 +6211,7 @@ mod tests {
             verdict: WriteVerdict<i32>,
             port: OffPort,
         ) -> SettledWrite {
-            port.settle(self.judge(reason, addr, value, verdict))
+            port.settle(self.judge(reason, addr, value, verdict), None)
         }
         fn validate_int32(
             &self,
@@ -7091,7 +7129,7 @@ mod tests {
         let served: Arc<parking_lot::Mutex<Option<Arc<NDArray>>>> = Arc::default();
         let driver = |name: &str, array_data| {
             let wiring = test_wiring();
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, _rx) = answered::channel();
             PluginPortDriver::new(
                 name,
                 "Serving",
@@ -8213,7 +8251,7 @@ mod tests {
             }
             let mut state = self.state.lock();
             *state = value;
-            port.settle(verdict.into())
+            port.settle(verdict.into(), None)
         }
     }
 
@@ -8264,6 +8302,127 @@ mod tests {
         assert_eq!(*state.lock(), 1);
     }
 
+    /// SHARED is set by a write of OFF beside the port and by one of ON on its
+    /// thread, each parking before its section.
+    struct SetsShared {
+        off: usize,
+        on: usize,
+        shared: usize,
+        writes: Arc<asyn_rs::request::ParamWrites>,
+        off_parks: Parks,
+        on_parks: Parks,
+        settled: std::sync::mpsc::Sender<()>,
+        made: std::sync::mpsc::Sender<[usize; 3]>,
+    }
+
+    impl NDPluginProcess for SetsShared {
+        const ASYN_FLAGS: PortFlags = ASYN_CANBLOCK;
+        const INTERFACE_MASK: InterfaceMask = InterfaceMask::NONE;
+        const INTERRUPT_MASK: InterfaceMask = InterfaceMask::NONE;
+        fn process_array(&self, _array: &Arc<NDArray>, _pool: &NDArrayPool) -> ProcessResult {
+            ProcessResult::empty()
+        }
+        fn plugin_type(&self) -> &str {
+            "SetsShared"
+        }
+        fn register_params(&mut self, base: &mut PortDriverBase) -> Result<(), AsynError> {
+            let mut int = |name| base.create_param(name, asyn_rs::param::ParamType::Int32);
+            (self.off, self.on, self.shared) = (int("OFF")?, int("ON")?, int("SHARED")?);
+            let _ = self.made.send([self.off, self.on, self.shared]);
+            Ok(())
+        }
+        fn off_port_writes(&self) -> Vec<usize> {
+            vec![self.off]
+        }
+        fn int32_off_port(
+            &self,
+            _reason: usize,
+            addr: i32,
+            value: i32,
+            verdict: WriteVerdict<i32>,
+            port: OffPort,
+        ) -> SettledWrite {
+            self.off_parks.wait();
+            let at = self.writes.as_of();
+            let out = WriteOutcome::from(verdict).set_int32(self.shared, addr, value);
+            let settled = port.settle(out, Some(at));
+            let _ = self.settled.send(());
+            settled
+        }
+        fn validate_int32(
+            &self,
+            reason: usize,
+            addr: i32,
+            value: i32,
+            verdict: WriteVerdict<i32>,
+            port: &mut WritePort<'_>,
+        ) -> WriteOutcome<i32> {
+            if reason != self.on {
+                return verdict.into();
+            }
+            self.on_parks.wait();
+            let sets = vec![ParamUpdate::int32_addr(self.shared, addr, value)];
+            port.ends_in(reason, &sets, &self.writes.as_of());
+            WriteOutcome::from(verdict).set_updates(sets)
+        }
+    }
+
+    /// What a write beside the port set last waits in the port's queue while
+    /// a write on its thread sets the same param later: the later one stays.
+    #[test]
+    fn a_write_on_the_port_outranks_the_queued_end_of_one_beside_it() {
+        let (off_parks, off_runs, off_go) = Parks::new();
+        let (on_parks, on_runs, on_go) = Parks::new();
+        let (settled_tx, settled) = std::sync::mpsc::channel();
+        let (made, params) = std::sync::mpsc::channel();
+        let sets = SetsShared {
+            off: 0,
+            on: 0,
+            shared: 0,
+            writes: Arc::default(),
+            off_parks,
+            on_parks,
+            settled: settled_tx,
+            made,
+        };
+        let (handle, _jh) = create_plugin_runtime(
+            &asyn_rs::asyn_record::claim_port("SETSSHARED").unwrap(),
+            sets,
+            1_000_000,
+            4,
+            0,
+            "",
+            test_wiring(),
+            DEFAULT_PLUGIN_THREADS,
+        );
+        let port = handle.port_runtime().port_handle().clone();
+        let other = runs_per_frame::<false>("SETSOTHER", 1, NDArrayOutput::new(), |_| {});
+        let [off, on, shared] = params.recv().unwrap();
+        let comes = |of: &std::sync::mpsc::Receiver<()>, what: &str| {
+            of.recv_timeout(fact_budget::FACT_BUDGET).expect(what)
+        };
+
+        let beside = Put::start(&port, off, 1);
+        comes(&off_runs, "the work beside the port");
+        // From another port's chain, so it does not wait for the work.
+        let on_port = thread::spawn({
+            let port = port.clone();
+            move || {
+                let _serving = other.port_runtime().port_handle().serve();
+                port.write_int32_blocking(on, 0, 2)
+            }
+        });
+        comes(&on_runs, "the write on the port");
+        off_go.send(()).unwrap();
+        comes(&settled, "the end of the work beside the port");
+        on_go.send(()).unwrap();
+        on_port.join().unwrap().unwrap();
+        beside.answer().0.unwrap();
+
+        assert_eq!(port.read_int32_blocking(shared, 0).unwrap(), 2);
+        assert_eq!(port.read_int32_blocking(off, 0).unwrap(), 1);
+    }
+
     /// Hands an array on inside a write of 7 to STAMP.
     struct HandsOnInWrite {
         stamp: usize,
@@ -8304,7 +8463,7 @@ mod tests {
             mut port: OffPort,
         ) -> SettledWrite {
             self.hand_on(reason, value, &mut port);
-            port.settle(verdict.into())
+            port.settle(verdict.into(), None)
         }
         fn validate_int32(
             &self,
@@ -9205,7 +9364,7 @@ mod tests {
     #[test]
     fn a_generic_pointer_write_is_accepted_and_ignored() {
         let wiring = test_wiring();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "GPWRITE",
             "Passthrough",
@@ -9235,7 +9394,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "BASELINES",
             "Passthrough",
@@ -9323,7 +9482,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "SLOTCHECK",
             "Gathering",
@@ -9379,7 +9538,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = ValidatingProcessor {
             addrs: 2,
             ..Default::default()
@@ -9593,7 +9752,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = Countdown::default();
         let (ids, seen, fired) = (
             processor.ids.clone(),
@@ -9948,7 +10107,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = ArrayFrame {
             flush,
             ..ArrayFrame::default()
@@ -10075,7 +10234,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = answered::channel();
         let processor = ArraySide::default();
         let ids = processor.ids.clone();
         let (mut drv, _, _) = PluginPortDriver::new(
@@ -10264,7 +10423,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = ValidatingProcessor::default();
         let ids = processor.ids.clone();
         let (mut drv, _, _) = PluginPortDriver::new(
@@ -10316,7 +10475,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             port,
             "Refusing",
@@ -10416,7 +10575,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "OCTETNUL",
             "Passthrough",
@@ -10527,7 +10686,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let processor = AddrZeroStatus::<EPILOGUE>::default();
         let ids = processor.ids.clone();
         let (mut drv, _, _) = PluginPortDriver::new(
@@ -10645,7 +10804,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             port,
             "AddrZeroStatus",
@@ -10713,7 +10872,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "ADDRLIST0",
             "Passthrough",
@@ -10752,7 +10911,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "ADDRDONE",
             "Passthrough",
@@ -10797,7 +10956,7 @@ mod tests {
     #[test]
     fn a_refused_plugin_reason_calls_back_the_resolved_list() {
         let wiring = test_wiring();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "ADDRLIST",
             "Passthrough",
@@ -10840,7 +10999,7 @@ mod tests {
             "UP",
             Arc::new(parking_lot::Mutex::new(NDArrayOutput::new())),
         );
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = answered::channel();
         let (mut drv, _, _) = PluginPortDriver::new(
             "FILEPATH",
             "Passthrough",

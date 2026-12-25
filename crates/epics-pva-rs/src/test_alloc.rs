@@ -1,10 +1,11 @@
 //! The unit-test binary's one global allocator, which counts per thread so
 //! concurrently running tests cannot move each other's count. A binary
 //! takes one `#[global_allocator]`, so every allocation-counting test here
-//! reads this one. [`large`] counts the whole process, for a test whose
-//! blocks are too large to come from another.
+//! reads this one, and `alloc_count::stall` works through it. [`large`] counts
+//! the whole process, for a test whose blocks are too large to come from
+//! another.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
@@ -27,26 +28,26 @@ fn resize(from: usize, to: usize) {
 
 struct Counting;
 
-// SAFETY: forwards every call to `System` unchanged; the counters are
+// SAFETY: forwards every call to `alloc_count` unchanged; the counters are
 // const-initialised thread-local `Cell`s, which never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.with(|n| n.set(n.get() + 1));
         large::take(layout.size());
         resize(0, layout.size());
-        unsafe { System.alloc(layout) }
+        unsafe { alloc_count::Counting.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         large::give(layout.size());
         resize(layout.size(), 0);
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { alloc_count::Counting.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.with(|n| n.set(n.get() + 1));
         large::give(layout.size());
         large::take(new_size);
         resize(layout.size(), new_size);
-        unsafe { System.realloc(ptr, layout, new_size) }
+        unsafe { alloc_count::Counting.realloc(ptr, layout, new_size) }
     }
 }
 

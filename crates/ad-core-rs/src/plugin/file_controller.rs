@@ -10,7 +10,7 @@ use crate::ndarray::{NDArray, NDDataType, NDDimension};
 use crate::ndarray_pool::DriverPool;
 
 use super::file_base::{
-    FileIo, FlushStep, FrameFrom, FrameStatus, NDFileMode, NDFileWriter, NDPluginFileBase,
+    FileIo, FlushStep, FrameFrom, FrameStatus, Leave, NDFileMode, NDFileWriter, NDPluginFileBase,
     StreamClose, WriteEnd, attr_file_number, read_file_base,
 };
 use super::runtime::{
@@ -80,10 +80,11 @@ pub struct FileParamIndices {
 /// MUST: a param reads what the latest section of the port lock set it to,
 /// as in C, which sets it there. A frame's sets reach the port after the
 /// lock is let go, so each carries the date of the section that made it
-/// (`push_as_of`), a port write records what it has set, each set with its
-/// section (`record_write`), and the port drops a frame's set older than
-/// that. A write beside the port stores a section's sets before it lets the
-/// lock go (`ParamPost::set`).
+/// (`push_as_of`), what a port write set is recorded, each set with its
+/// section, and the port drops a frame's set older than that. A write beside
+/// the port queues a section's sets before it lets the lock go
+/// (`ParamPost::set`), and the port records them as it stores them, so that
+/// each value reaches the clients (`ParamPost::ends_in`).
 pub struct FilePluginController<W: NDFileWriter> {
     pub file_base: NDPluginFileBase,
     /// C's `fileMutexId`: held for file I/O, which runs with the port lock
@@ -174,9 +175,9 @@ impl<W: NDFileWriter> FileEnd for Mutex<FilePluginController<W>> {
         let (ended, stopped) = stop_capture(&mut port, post);
         // Also one a WriteFile opened outside a capture before the mode moved
         // from Stream.
-        let closed =
-            stopped.and_then(|()| NDPluginFileBase::close_stream_io(&mut PortIo::new(&mut port)));
-        port.push_capture_end(&mut result.param_updates, Some(ended));
+        let closed = stopped
+            .and_then(|()| NDPluginFileBase::close_stream_io(&mut PortIo::new(&mut port, post)));
+        port.push_capture_end(&mut result.param_updates, ended);
         if let Err(e) = closed {
             port.push_error_updates(
                 &mut result.param_updates,
@@ -430,14 +431,6 @@ impl<W: NDFileWriter> FilePluginController<W> {
         };
         *field = value.to_vec();
         self.file_base.as_of().record_write([(reason, 0)]);
-    }
-
-    /// Record that a write of `reason` has set it and `updates`, undated ones
-    /// in the section running now, its last.
-    fn record_write(&self, reason: usize, updates: &[ParamUpdate]) {
-        let last = self.file_base.as_of();
-        last.record_write([(reason, 0)]);
-        ParamUpdate::record_writes(updates, Some(&last));
     }
 
     /// Date the sets pushed from here on with the port lock's section running
@@ -766,15 +759,6 @@ impl<W: NDFileWriter> FilePluginController<W> {
         }
     }
 
-    /// The lock section of `stop_capture`: the capture ended, and the close
-    /// of its stream file claimed under the name it has now.
-    fn claim_stop(&mut self) -> (CaptureEnd, Option<StreamClose>) {
-        let stream = self.file_base.mode() == NDFileMode::Stream;
-        let end = self.end_capture_state(stream);
-        let close = stream.then(|| self.file_base.claim_close()).flatten();
-        (end, close)
-    }
-
     /// Whether a capture has started since `capture`, the one a frame came
     /// in under.
     fn superseded(&self, capture: u64) -> bool {
@@ -896,28 +880,42 @@ impl<W: NDFileWriter> PortLock<Self> for FilePluginController<W> {
 
 /// The file-base step of a port: `base` under the port lock, `io` with it
 /// released and the writer's lock held.
-struct PortIo<'a, P, W>(&'a mut P, PhantomData<fn() -> W>);
+struct PortIo<'a, P, W> {
+    port: &'a mut P,
+    waited_for: bool,
+    writer: PhantomData<fn() -> W>,
+}
 
 impl<'a, P, W> PortIo<'a, P, W> {
-    fn new(port: &'a mut P) -> Self {
-        Self(port, PhantomData)
+    /// The steps of the work `post` posts for.
+    fn new(port: &'a mut P, post: &dyn ParamPost) -> Self {
+        Self {
+            port,
+            waited_for: post.port_waits(),
+            writer: PhantomData,
+        }
     }
 }
 
 impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileIo for PortIo<'_, P, W> {
     fn base(&mut self) -> &mut NDPluginFileBase {
-        &mut self.0.controller().file_base
+        &mut self.port.controller().file_base
+    }
+
+    fn leave(&mut self) -> ADResult<Leave> {
+        let waited_for = self.waited_for;
+        self.base().leave(waited_for)
     }
 
     /// The turn is taken before the port lock is let go, so a close claimed
     /// after a frame's step runs after that step, never inside it.
-    fn io<R>(&mut self, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
-        let c = self.0.controller();
+    fn io<R>(&mut self, _: Leave, f: impl FnOnce(&mut dyn NDFileWriter) -> R) -> R {
+        let c = self.port.controller();
         let writer = Arc::clone(&c.writer);
         c.record(c.file_sets());
         let view = c.view.clone();
         let turn = c.turns.take();
-        self.0.unlocked(move || {
+        self.port.unlocked(move || {
             drop(turn.come());
             let mut writer = writer.lock();
             match &view {
@@ -929,7 +927,7 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileIo for PortIo<'_
     }
 
     fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        self.0.unlocked(f)
+        self.port.unlocked(f)
     }
 }
 
@@ -964,11 +962,8 @@ pub trait FileControl<W> {
         reason: usize,
         value: i32,
         verdict: WriteVerdict<i32>,
-        mut port: OffPort,
-    ) -> SettledWrite {
-        let out = self.write_int32(reason, value, verdict, &mut port);
-        port.settle(out)
-    }
+        port: OffPort,
+    ) -> SettledWrite;
 
     /// The writes `NDPluginFile::writeInt32` acts on (NDPluginFile.cpp:
     /// 808-856), with the file I/O inside the write as C does it; the
@@ -1077,14 +1072,15 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
                         let saved = if c.auto_save {
                             let began = c.file_base.as_of();
                             let array_counter = c.flush_array_counter(post);
-                            let mut posted = c.flush_post(
+                            let lock = &mut PortIo::new(self, post);
+                            let mut posted = lock.port.controller().flush_post(
                                 post,
                                 &mut proc_result.trace,
                                 &mut proc_result.param_updates,
                             );
                             let r;
                             (r, write_end) = NDPluginFileBase::flush_capture_status_io(
-                                &mut PortIo::new(self),
+                                lock,
                                 &latest,
                                 &mut posted,
                             );
@@ -1104,7 +1100,7 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
                             Ok(None)
                         };
                         if !self.controller().superseded(capture) {
-                            end = Some(end_capture(self, &saved, post));
+                            end = end_capture(self, &saved, post);
                         }
                         saved
                     } else {
@@ -1120,10 +1116,13 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
                     proc_result.param_updates.reserve(WRITTEN_FRAME_UPDATES);
                     c.record(&proc_result.param_updates);
                     let (r, close);
-                    (r, write_end, close) =
-                        write_stream_frame(self, array, capture, FrameFrom::Callback, &mut |a| {
-                            post.hand_on(a)
-                        });
+                    (r, write_end, close) = write_stream_frame(
+                        &mut PortIo::new(self, post),
+                        array,
+                        capture,
+                        FrameFrom::Callback,
+                        &mut |a| post.hand_on(a),
+                    );
                     let current = !self.controller().superseded(capture);
                     if current {
                         end = abort_on_writer_abort(self, &r);
@@ -1150,7 +1149,7 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
                         } else {
                             stop_capture(self, post)
                         };
-                        end = Some(ended);
+                        end = ended;
                         let c = self.controller();
                         c.push_as_of(&mut proc_result.param_updates);
                         if let Err(e) = stopped {
@@ -1198,6 +1197,17 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
         store_with(self, reason, out, post)
     }
 
+    fn int32_off_port(
+        &mut self,
+        reason: usize,
+        value: i32,
+        verdict: WriteVerdict<i32>,
+        mut port: OffPort,
+    ) -> SettledWrite {
+        let out = self.write_int32(reason, value, verdict, &mut port);
+        port.settle(out, Some(self.controller().file_base.as_of()))
+    }
+
     fn validate_int32(
         &mut self,
         reason: usize,
@@ -1218,7 +1228,7 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
                 &mut out.verdict;
             *kept = c.capture_active.into();
         }
-        c.record_write(reason, &updates);
+        post.ends_in(reason, &updates, &c.file_base.as_of());
         let out = out.set_updates(updates);
         match out.verdict {
             WriteVerdict::Refuse { .. } => out.print(
@@ -1259,20 +1269,29 @@ fn store_with<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     } else if Some(reason) == p.write_mode {
         // B17: WriteMode transitions are gated through stop_capture so a
         // mode switch mid-capture cannot leave a stream file open.
-        let new_mode = NDFileMode::from_i32(value);
+        let mut mode = NDFileMode::from_i32(value);
         // Again where another port's write started one during the close.
         while (port.controller().capture_active || port.controller().starting.is_some())
-            && new_mode != port.controller().file_base.mode()
+            && mode != port.controller().file_base.mode()
         {
+            post.set(&mut updates);
             let (ended, stopped) = stop_capture(port, post);
-            updates.extend(ended.posts);
             let c = port.controller();
+            if let Some(ended) = ended {
+                updates.extend(ended.posts);
+            } else {
+                mode = c.file_base.mode();
+                out.verdict = WriteVerdict::Refuse {
+                    keep: mode as i32,
+                    message: String::new(),
+                };
+            }
             c.push_as_of(&mut updates);
             if let Err(e) = stopped {
                 c.push_error_updates(&mut updates, &mut out.trace, false, false, &e);
             }
         }
-        port.controller().file_base.set_mode(new_mode);
+        port.controller().file_base.set_mode(mode);
     } else if Some(reason) == p.num_capture {
         // C keeps the int as written: 0 or less ends a Capture on the first
         // frame here and never ends a Stream (NDPluginFile.cpp:756-781).
@@ -1285,7 +1304,7 @@ fn store_with<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     } else {
         return out;
     }
-    port.controller().record_write(reason, &updates);
+    post.ends_in(reason, &updates, &port.controller().file_base.as_of());
     out.set_updates(updates)
 }
 
@@ -1307,11 +1326,11 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     trace: &mut Vec<(TraceMask, String)>,
     post: &mut dyn ParamPost,
 ) -> ADResult<()> {
-    let c = port.controller();
     // One lock section with `begin_capture`: a frame still in its write posts
     // after this put, so it must come back to the new capture's count.
-    let (ended, close) = c.claim_stop();
+    let (ended, close) = claim_stop(port, post)?;
     updates.extend(ended.posts);
+    let c = port.controller();
     // C's freeCaptureBuffer, NumCaptured 0 with it, whatever the start
     // goes on to do (NDPluginFile.cpp:404, :462, :480).
     c.file_base.begin_capture();
@@ -1325,7 +1344,7 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     // C clears NDFullFileName as a capture starts (NDPluginFile.cpp:847).
     c.file_base.clear_full_file_name();
     post.set(updates);
-    let closed = NDPluginFileBase::run_close_io(&mut PortIo::new(port), close);
+    let closed = NDPluginFileBase::run_close_io(&mut PortIo::new(port, post), close);
     let c = port.controller();
     c.push_as_of(updates);
     if let Err(e) = closed {
@@ -1346,7 +1365,7 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         });
         if let Some(array) = unnamed {
             post.set(updates);
-            opened = NDPluginFileBase::open_stream_io(&mut PortIo::new(port), &array);
+            opened = NDPluginFileBase::open_stream_io(&mut PortIo::new(port, post), &array);
             let c = port.controller();
             c.push_as_of(updates);
             c.push_create_file_name_updates(updates);
@@ -1381,6 +1400,21 @@ struct CaptureEnd {
     posts: Vec<ParamUpdate>,
 }
 
+/// The lock section of [`stop_capture`]: the close of its stream file claimed
+/// under the name it has now, and the capture ended.
+fn claim_stop<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
+    port: &mut P,
+    post: &dyn ParamPost,
+) -> ADResult<(CaptureEnd, Option<(Leave, StreamClose)>)> {
+    let stream = port.controller().file_base.mode() == NDFileMode::Stream;
+    let close = if stream {
+        NDPluginFileBase::claim_close(&mut PortIo::new(port, post))?
+    } else {
+        None
+    };
+    Ok((port.controller().end_capture_state(stream), close))
+}
+
 /// Stop capture/stream (single owner of the capture-state transition).
 ///
 /// B8/B17: ends the capture and in Stream mode closes the stream file and
@@ -1391,15 +1425,19 @@ struct CaptureEnd {
 /// NDFileCapture 0 before `doCapture` closes (NDPluginFile.cpp:806, :485),
 /// so a frame that comes in while the close has the lock released finds no
 /// capture to open a file for. A failed close is still reported, with
-/// `Capture_RBV` at 0.
+/// `Capture_RBV` at 0. No [`CaptureEnd`] where the close got no [`Leave`]: the
+/// capture runs on.
 fn stop_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
     post: &mut dyn ParamPost,
-) -> (CaptureEnd, ADResult<()>) {
-    let (mut end, close) = port.controller().claim_stop();
+) -> (Option<CaptureEnd>, ADResult<()>) {
+    let (mut end, close) = match claim_stop(port, post) {
+        Ok(claimed) => claimed,
+        Err(e) => return (None, Err(e)),
+    };
     post.set(&mut end.posts);
-    let closed = NDPluginFileBase::run_close_io(&mut PortIo::new(port), close);
-    (end, closed)
+    let closed = NDPluginFileBase::run_close_io(&mut PortIo::new(port, post), close);
+    (Some(end), closed)
 }
 
 /// C writeFileBase's Stream arm (NDPluginFile.cpp:333-361), which the
@@ -1407,15 +1445,14 @@ fn stop_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
 /// FilePluginClose then ends the stream (attrFileCloseCheck, :359,
 /// :496-519), for the caller to end it.
 fn write_stream_frame<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
-    port: &mut P,
+    lock: &mut PortIo<'_, P, W>,
     array: Arc<NDArray>,
     capture: u64,
     from: FrameFrom,
     hand_on: &mut dyn FnMut(&Arc<NDArray>),
 ) -> (ADResult<()>, WriteEnd, bool) {
-    let c = port.controller();
+    let c = lock.port.controller();
     c.record(write_ok(c.params));
-    let lock = &mut PortIo::new(port);
     let (written, write_end) = match from {
         FrameFrom::Callback => NDPluginFileBase::process_array_status_io(lock, array, hand_on),
         FrameFrom::WriteFile { capturing } => {
@@ -1428,7 +1465,7 @@ fn write_stream_frame<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     // with "NULL TIFF file", leaving the frame uncounted, and JPEG finishes
     // its file twice. Neither defect is copied: the frame's file is closed
     // once, and no stream file is open.
-    let close = write_end.close && !port.controller().superseded(capture);
+    let close = write_end.close && !lock.port.controller().superseded(capture);
     (written, write_end, close)
 }
 
@@ -1440,7 +1477,7 @@ fn close_on_attr<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
     write_end: &mut WriteEnd,
     post: &mut dyn ParamPost,
-) -> (CaptureEnd, ADResult<()>) {
+) -> (Option<CaptureEnd>, ADResult<()>) {
     let (ended, stopped) = stop_capture(port, post);
     (ended, stopped.map_err(|e| write_end.close_failed(e)))
 }
@@ -1453,8 +1490,8 @@ fn end_capture<T, W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
     flushed: &ADResult<T>,
     post: &mut dyn ParamPost,
-) -> CaptureEnd {
-    abort_on_writer_abort(port, flushed).unwrap_or_else(|| stop_capture(port, post).0)
+) -> Option<CaptureEnd> {
+    abort_on_writer_abort(port, flushed).or_else(|| stop_capture(port, post).0)
 }
 
 /// Run `abort_capture` if `written` is a writer abort.
@@ -1496,10 +1533,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     } else {
         value != 0 && [p.write_file, p.read_file].contains(&Some(reason))
     };
-    if reaches_file
-        && post.port_waits()
-        && let Err(err) = c.file_base.refuse_beside_flush("writeInt32")
-    {
+    if reaches_file && let Err(err) = c.file_base.leave(post.port_waits()) {
         let mut out = WriteOutcome::from(zeroed(false));
         c.push_as_of(updates);
         c.push_error_updates(updates, &mut out.trace, false, false, &err);
@@ -1528,12 +1562,10 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
             NDFileMode::Capture => {
                 updates.push(ParamUpdate::AsOf(began));
                 let array_counter = c.flush_array_counter(post);
+                let lock = &mut PortIo::new(port, post);
+                let c = lock.port.controller();
                 let mut posted = c.flush_post(post, &mut trace, updates);
-                let flushed = NDPluginFileBase::flush_capture_status_io(
-                    &mut PortIo::new(port),
-                    &array,
-                    &mut posted,
-                );
+                let flushed = NDPluginFileBase::flush_capture_status_io(lock, &array, &mut posted);
                 drop(posted);
                 port.controller().push_as_of(updates);
                 updates.extend(array_counter.map(|(r, start)| ParamUpdate::int32(r, start)));
@@ -1543,7 +1575,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
                 let capture = c.file_base.capture_id();
                 let capturing = c.capture_active;
                 let (written, mut write_end, close) = write_stream_frame(
-                    port,
+                    &mut PortIo::new(port, post),
                     array,
                     capture,
                     FrameFrom::WriteFile { capturing },
@@ -1551,7 +1583,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
                 );
                 let written = if close {
                     let (ended, stopped) = close_on_attr(port, &mut write_end, post);
-                    updates.extend(ended.posts);
+                    updates.extend(ended.into_iter().flat_map(|e| e.posts));
                     written.and(stopped)
                 } else {
                     written
@@ -1586,11 +1618,15 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         return out;
     }
     if Some(reason) == p.read_file && value != 0 {
-        if let Err(err) = c.file_base.refuse_beside_stream("readFileBase") {
-            let mut out = WriteOutcome::from(zeroed(false));
-            c.push_error_updates(updates, &mut out.trace, true, false, &err);
-            return out;
-        }
+        let refused = c.file_base.refuse_beside_stream("readFileBase");
+        let leave = match refused.and_then(|()| c.file_base.leave(post.port_waits())) {
+            Ok(leave) => leave,
+            Err(err) => {
+                let mut out = WriteOutcome::from(zeroed(false));
+                c.push_error_updates(updates, &mut out.trace, true, false, &err);
+                return out;
+            }
+        };
         let mut ok = vec![ParamUpdate::AsOf(c.file_base.as_of())];
         ok.extend(write_ok(p));
         post.set(&mut ok);
@@ -1599,7 +1635,9 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         let pool = c.pool.current();
         let result = name.and_then(|name| {
             let path = crate::driver::ndarray_driver::os_path(&name);
-            PortIo::new(port).io(|w| read_file_base(w, &path, &layout, pool.pool()).map(Arc::new))
+            PortIo::new(port, post).io(leave, |w| {
+                read_file_base(w, &path, &layout, pool.pool()).map(Arc::new)
+            })
         });
         let c = port.controller();
         let mut out = WriteOutcome::from(zeroed(result.is_ok()));
@@ -1648,7 +1686,7 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     } else {
         post.set(updates);
         let (ended, stopped) = stop_capture(port, post);
-        updates.extend(ended.posts);
+        updates.extend(ended.into_iter().flat_map(|e| e.posts));
         stopped
     };
     if let Err(e) = started {
@@ -1683,9 +1721,8 @@ fn write_single<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         return (Err(e), WriteEnd::failure());
     }
     c.record(c.num_captured_set());
-    NDPluginFileBase::process_array_status_io(&mut PortIo::new(port), array, &mut |a| {
-        post.hand_on(a)
-    })
+    let lock = &mut PortIo::new(port, post);
+    NDPluginFileBase::process_array_status_io(lock, array, &mut |a| post.hand_on(a))
 }
 
 /// The lines C prints for a frame's writeFileBase ([`WriteEnd::printed`]).
@@ -2033,7 +2070,7 @@ mod tests {
         assert!(c.capture_active);
         let (ended, stopped) = stop_capture(&mut c, &mut ());
         stopped.unwrap();
-        updates.extend(ended.posts);
+        updates.extend(ended.unwrap().posts);
         assert!(!c.capture_active);
         // CAPTURE PV updates emitted on each transition.
         assert!(!updates.is_empty());
@@ -2144,7 +2181,7 @@ mod tests {
             "capture state must not latch on a failed close"
         );
         assert!(
-            ended.posts.iter().any(|u| matches!(
+            ended.unwrap().posts.iter().any(|u| matches!(
                 u,
                 ParamUpdate::Int32 {
                     reason: 7,
@@ -5867,6 +5904,75 @@ mod tests {
         assert!(!c.capture_active);
         assert_eq!(side_int(&out, CAPTURE), Some(0));
         assert_eq!(side_int(&out, WRITE_FILE), Some(0));
+    }
+
+    /// Keeps what a write sets before its outcome.
+    #[derive(Default)]
+    struct SetsAhead(Vec<ParamUpdate>);
+
+    impl ParamPost for SetsAhead {
+        fn post(&mut self, updates: Vec<ParamUpdate>) {
+            self.0.extend(updates);
+        }
+        fn set(&mut self, updates: &mut Vec<ParamUpdate>) {
+            self.0.append(updates);
+        }
+        fn hand_on(&mut self, _array: &Arc<NDArray>) {}
+    }
+
+    /// A WriteMode switch that ends a second capture, started during its first
+    /// close, sets that close's error before it lets the lock go again, where
+    /// another write's result may follow.
+    #[test]
+    fn a_write_mode_switch_sets_a_failed_close_before_the_next() {
+        const WRITE_MODE: usize = 5;
+        let (port, log) = streaming(false);
+        let gate = Gate::new();
+        {
+            let mut c = port.lock();
+            c.params.write_mode = Some(WRITE_MODE);
+            let mut writer = c.writer.lock();
+            writer.hold_close = Some(gate.clone());
+            writer.fail_next_close = true;
+        }
+        let switch = {
+            let port = Arc::clone(&port);
+            std::thread::spawn(move || {
+                let mode = NDFileMode::Capture as i32;
+                let verdict = WriteVerdict::Accept(mode);
+                let mut ahead = SetsAhead::default();
+                let c = &mut port.lock();
+                let out = FileControl::write_int32(c, WRITE_MODE, mode, verdict, &mut ahead);
+                (out, ahead.0)
+            })
+        };
+        gate.meet();
+        let ended = port.lock().file_base.capture_id();
+        let start = {
+            let port = Arc::clone(&port);
+            std::thread::spawn(move || capture_write(&port, 1))
+        };
+        drop(until_its_section(&port, "the start never ran", |c| {
+            c.file_base.capture_id() != ended
+        }));
+        gate.meet();
+        let (out, ahead) = switch.join().unwrap();
+        start.join().unwrap();
+
+        let error = |u: &ParamUpdate| {
+            matches!(
+                u,
+                ParamUpdate::Int32 {
+                    reason: WRITE_STATUS,
+                    value: 1,
+                    ..
+                }
+            )
+        };
+        let failed = ahead.iter().any(error);
+        assert!(failed, "log {:?}", *log.lock());
+        assert_eq!(side_int(&out, WRITE_STATUS), None);
+        assert!(!port.lock().capture_active);
     }
 
     /// A stop while a lazy frame claims its open, before the claim is set,

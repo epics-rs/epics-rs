@@ -1349,7 +1349,7 @@ ss xiahsc {
       efClear (hID_mon); 
       efClear (vID_mon); 
       /* recheck every 30 seconds for appropriate ID strings */
-      init_delay = 30;
+      init_delay = error ? 30 : 0;	/* a client can put init again at once */
     } state init
     when (!init && delay(0.1)) {
       PVPUT(hBusy,   MOTOR_IDLE);

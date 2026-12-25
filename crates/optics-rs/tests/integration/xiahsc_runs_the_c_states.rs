@@ -2156,3 +2156,27 @@ async fn a_move_after_a_lost_stop_goes_on() {
     let sent = orders(&rig, from);
     assert_eq!(sent, ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1200 1600"]);
 }
+
+/// 30 s is the pause after an ID that is none. An init that follows another at
+/// once does not begin it: the blades would run on that long.
+#[epics_base_rs::epics_test]
+async fn a_second_init_does_not_hold_the_stop_back() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1_000_000)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    put_hsc(&rig, "init", "1").await;
+    assert!(eventually(|| rig.state() == Some("init")).await);
+    settled(&rig, &[("init", 0.0)]).await;
+    put_hsc(&rig, "init", "1").await;
+    let asked = Instant::now();
+    assert!(eventually(|| orders(&rig, from).iter().any(|c| c == "!ALL K")).await);
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+}

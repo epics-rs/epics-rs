@@ -32,8 +32,9 @@ const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
 
 /// What init sends to the H-1 / V-1 pair.
-const BOOT_SEEN: [&str; 7] = [
-    "!ALL K", "!H-1 R 1", "!H-1 R 2", "!V-1 R 1", "!V-1 R 2", "!H-1 P", "!V-1 P",
+const BOOT_SEEN: [&str; 9] = [
+    "!ALL K", "!H-1 R 1", "!H-1 R 2", "!H-1 R 1", "!V-1 R 1", "!V-1 R 2", "!V-1 R 1", "!H-1 P",
+    "!V-1 P",
 ];
 
 /// H-1 has blades at 1 and 2 (raw 1200 and 1600 against origin 800) and
@@ -560,6 +561,70 @@ async fn an_axis_without_its_origin_waits_for_it() {
     put_hsc(&rig, "l", "3").await;
     h_axis(&rig, 3.0, 2.0).await;
     assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
+}
+
+/// An outer limit that is another when it is asked for again is none.
+#[epics_base_rs::epics_test]
+async fn an_outer_limit_comes_twice_alike() {
+    if rig::rerun() {
+        return;
+    }
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.replies_to("!H-1 R 1", &["%H-1 OK 9000", "%H-1 OK 4800"]);
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    said(&rig, "origin or limits not read").await;
+    settled(&rig, &[("error", 18.0), ("l.LOPR", -1.0)]).await;
+    put_hsc(&rig, "init", "1").await;
+    h_axis(&rig, 1.0, 2.0).await;
+    settled(&rig, &[("l.HOPR", 10.0), ("error", 0.0)]).await;
+}
+
+/// An answer to `R 1` that comes twice is no origin, and a controller set up
+/// with an origin like that has a slit that cannot open. The numbers are shown
+/// while they are what comes, so that a user can tell the two.
+#[epics_base_rs::epics_test]
+async fn an_origin_not_below_the_outer_limit_is_refused() {
+    let Some(&(axis, wrong, shown)) = rig::case_of(&[
+        (
+            "H",
+            "%H-1 OK 4800\r\n%H-1 OK 800",
+            "4800 >= outer limit 4800",
+        ),
+        ("H", "%H-1 OK 5000", "5000 >= outer limit 4800"),
+        ("V", "%V-1 OK 4400", "4400 >= outer limit 4400"),
+    ]) else {
+        return;
+    };
+    let (blade, origin, low, mv) = match axis {
+        "H" => ("l", 800, -2.0, "!H-1 M 2000 1600"),
+        _ => ("b", 400, -1.0, "!V-1 M 400 1600"),
+    };
+    let question = format!("!{axis}-1 R 2");
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to(&question, wrong);
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    let shown = format!("{axis} origin {shown}");
+    said(&rig, &shown).await;
+    let limit = format!("{blade}.LOPR");
+    settled(&rig, &[("error", 18.0), (&limit, -1.0)]).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, blade, "3").await;
+    said(&rig, &format!("{axis} origin or limits not read")).await;
+    settled(&rig, &[(blade, 0.0)]).await;
+    said(&rig, &shown).await;
+    rig.hsc.reply_to(&question, &format!("%{axis}-1 OK"));
+    said(&rig, "origin or limits not read").await;
+    rig.hsc
+        .reply_to(&question, &format!("%{axis}-1 OK {origin}"));
+    said(&rig, "no error").await;
+    settled(&rig, &[("error", 0.0), (&limit, low)]).await;
+    assert_eq!(orders(&rig, n), [""; 0]);
+    put_hsc(&rig, blade, "3").await;
+    sent(&rig, mv).await;
 }
 
 /// A text that answers another question is no origin, and one before the reply
@@ -1912,6 +1977,39 @@ async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
     let missed = || asked() && rig.state() == Some("comm_error");
     assert!(eventually(|| read() || missed()).await);
     rig::run_again_if(!read() || rig.hsc.end_of_stall_was_slow());
+    h_axis(&rig, 1.0, 2.0).await;
+    v_axis(&rig, 1.5, 0.5).await;
+    let limits = [
+        ("l.LOPR", -2.0),
+        ("l.HOPR", 10.0),
+        ("b.LOPR", -1.5),
+        ("b.HOPR", 9.0),
+    ];
+    settled(&rig, &limits).await;
+}
+
+/// Answers come later than a read waits, and a client's stop or init has the
+/// program ask again before they are there. An outer limit is then no origin:
+/// the error would go, and the blades stand 10 mm beside what is shown.
+#[epics_base_rs::epics_test]
+async fn a_late_outer_limit_is_not_the_origin() {
+    let Some(&(id, pv, late)) = rig::case_of(&[
+        ("H-1", "stop", [550, 300, 40]),
+        ("V-1", "stop", [550, 300, 40]),
+        ("H-1", "init", [1700, 300, 40]),
+    ]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        unlike_axes(hsc);
+        hsc.replies_late_to(&format!("!{id} R 1"), &late);
+    };
+    let mut rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    rig.expect_missed_reply();
+    in_comm_error(&rig).await;
+    put_hsc(&rig, pv, "1").await;
+    let read = || v(&rig, "error") == 0.0 && rig.state() != Some("comm_error");
+    assert!(eventually(read).await);
     h_axis(&rig, 1.0, 2.0).await;
     v_axis(&rig, 1.5, 0.5).await;
     let limits = [

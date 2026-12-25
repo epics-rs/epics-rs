@@ -239,6 +239,9 @@ int    got;		/* its last processing gave a text */
 int    texts;
 int    h_missed;	/* an answer to READ_LIMITS did not come, and still may */
 int    v_missed;
+int    h_crossed;	/* the origin just read was not below the outer limit */
+int    v_crossed;
+int    crossed;
 int    kill_due;	/* init has to stop the motors, of all slits on the line */
 double before;
 int    h_valid;
@@ -651,8 +654,12 @@ int    v_valid;
  * An answer that did not come may still come, in front of that to the next
  * question, and the two look alike: the origin would be the outer limit. So
  * one more is asked first, and all is read away until nothing comes.
+ * That is not enough for one that comes later than the reads wait, or twice.
+ * So the outer limit is asked again after the origin, and has to be the same,
+ * and the origin has to be below it. A controller set up otherwise has a slit
+ * that cannot open.
  */
-#define READ_LIMITS(AXIS, ID, OUTER, ORIGIN, LOW, HIGH, CENTER, GAP) {	\
+#define READ_LIMITS(AXIS, NAME, ID, OUTER, ORIGIN, LOW, HIGH, CENTER, GAP) {	\
   count = 0;								\
   WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);				\
   if (AXIS##_missed && got) {						\
@@ -665,8 +672,21 @@ int    v_valid;
   if (sscanf (hsc_response, "%*s %*s %d", &OUTER) == 1) count++;	\
   if (count) WRITE_READ_HSC(ID, HSC1_ORIGIN_POSITION);			\
   if (count && sscanf (hsc_response, "%*s %*s %d", &ORIGIN) == 1) count++;	\
-  AXIS##_missed = (count != 2);						\
   if (count == 2) {							\
+    WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);			\
+    if (sscanf (hsc_response, "%*s %*s %d", &texts) != 1 || texts != OUTER) count = 0;	\
+  }									\
+  crossed = (count == 2 && ORIGIN >= OUTER);				\
+  if (crossed && (!error || error == ERROR_COMM_ERROR)) {		\
+    sprintf (scratch, NAME " origin %d >= outer limit %d", ORIGIN, OUTER);	\
+    PVPUT (error, ERROR_COMM_ERROR);					\
+    PVPUTSTR (errMsg, scratch);						\
+  } else if (AXIS##_crossed && error == ERROR_COMM_ERROR) {		\
+    PVPUTSTR (errMsg, "origin or limits not read");			\
+  }									\
+  AXIS##_crossed = crossed;						\
+  AXIS##_missed = (count != 2 || crossed);				\
+  if (!AXIS##_missed) {							\
     pos_ag = RAW_TO_DIAL(0,     ORIGIN);				\
     pos_bg = RAW_TO_DIAL(OUTER, ORIGIN);				\
     PVPUT (LOW##_lo, pos_ag);   PVPUT (LOW##_hi, pos_bg);		\
@@ -1071,9 +1091,9 @@ ss xiahsc {
     when ( ) {
       if (!hBusy && !vBusy) {	/* the reads may wait: not beside a move */
         if (h_state == TARGET_LOST)
-          READ_LIMITS (h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+          READ_LIMITS (h, "H", hID, hOuterLimit, hOrigin, l, r, h0, width);
         if (v_state == TARGET_LOST)
-          READ_LIMITS (v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+          READ_LIMITS (v, "V", vID, vOuterLimit, vOrigin, b, t, v0, height);
       }
       if (!error && (h_state == TARGET_LOST || v_state == TARGET_LOST))
         REPORT_COMM_ERROR ("origin or limits not read");

@@ -1416,7 +1416,7 @@ impl<const N: usize> Drop for WorkerPool<N> {
     /// drop, and must be dropped *after* the server's connections have been
     /// asked to stop, so the `Stop`s do not queue behind a live connection
     /// forever. A job stuck in its own call holds the drop for as long, as it
-    /// holds pvxs's `Server::stop`.
+    /// holds pvxs's `Server::stop`, until the process ends.
     ///
     /// Dropped by one of its own jobs, as by a put handler with its server's
     /// last handle, the pool detaches that job's set, whose threads leave once
@@ -1452,7 +1452,7 @@ impl<const N: usize> Drop for WorkerPool<N> {
             let _ = tx.send(Assignment::Stop);
         }
         for handle in joins {
-            let _ = handle.join();
+            crate::runtime::task::join_unless_current(handle);
         }
     }
 }

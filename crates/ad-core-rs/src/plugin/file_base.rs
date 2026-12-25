@@ -15,7 +15,7 @@
 //! between it and the checkout at `R3-14-173-g926bb4c8`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::attributes::{NDAttrValue, NDAttribute, NDAttributeList};
@@ -25,6 +25,7 @@ use crate::finalize::Finalize;
 use crate::ndarray::NDArray;
 use crate::ndarray_pool::NDArrayPool;
 use asyn_rs::request::{AsOf, ParamWrites};
+use epics_libcom_rs::runtime::exit::{Closer, Closing};
 
 /// File write modes matching C++ NDFileMode_t.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,19 +275,21 @@ fn invalid_frame(lines: Vec<String>) -> ADError {
 }
 
 /// C `closeFileBase` (NDPluginFile.cpp:83-130): the writer's `closeFile`,
-/// then the temp file renamed to its final name when `rename` names both —
+/// then the temp file `path` renamed to `final_path` when there is one,
 /// whether or not the close succeeded. A failed rename's message replaces the
 /// close's, and C prints only the one left.
 fn close_file_base<W: NDFileWriter + ?Sized>(
     w: &mut W,
-    rename: Option<(&Path, &Path)>,
+    path: &Path,
+    final_path: Option<&Path>,
 ) -> ADResult<()> {
+    let _closing = closing_file(path);
     let closed = w.close_file();
-    let renamed = rename.map_or(Ok(()), |(temp, final_path)| {
-        std::fs::rename(temp, final_path).map_err(|_| {
+    let renamed = final_path.map_or(Ok(()), |final_path| {
+        std::fs::rename(path, final_path).map_err(|_| {
             format!(
                 "Error renaming temporary file {} to {}",
-                temp.display(),
+                path.display(),
                 final_path.display()
             )
         })
@@ -301,6 +304,14 @@ fn close_file_base<W: NDFileWriter + ?Sized>(
         "closeFileBase",
         message,
     ))
+}
+
+/// Of the files that must not be left half closed when the IOC ends.
+pub(crate) static FILES: LazyLock<Closer> = LazyLock::new(|| Closer::new("the data files"));
+
+/// `path` closes, until the drop of what this returns.
+pub fn closing_file(path: &Path) -> Closing {
+    FILES.begin_with(format!("file '{}'", path.display()))
 }
 
 /// Open `path` as the `base` step names it, run `body` against the open
@@ -326,6 +337,7 @@ fn with_open_file<W: NDFileWriter + ?Sized, R>(
     close: impl FnOnce(&mut W) -> ADResult<()>,
 ) -> ADResult<R> {
     let mut open = Finalize::new(writer, |w: &mut W| {
+        let _closing = closing_file(path);
         let _ = w.close_file();
     });
     let value = open.run(|w| {
@@ -555,7 +567,7 @@ fn write_one_file(
             }
             result
         },
-        |w| close_file_base(w, final_path.map(|f| (path, f))),
+        |w| close_file_base(w, path, final_path),
     )
 }
 
@@ -668,13 +680,13 @@ pub struct NDPluginFileBase {
 /// it.
 #[must_use]
 pub(crate) struct StreamClose {
-    rename: Option<(PathBuf, PathBuf)>,
+    path: PathBuf,
+    final_path: Option<PathBuf>,
 }
 
 impl StreamClose {
     fn run(&self, w: &mut dyn NDFileWriter) -> ADResult<()> {
-        let rename = self.rename.as_ref().map(|(t, f)| (&**t, &**f));
-        close_file_base(w, rename)
+        close_file_base(w, &self.path, self.final_path.as_deref())
     }
 }
 
@@ -1495,14 +1507,19 @@ impl NDPluginFileBase {
         }
         // C renames the name the open made, NDFullFileName (:96-117).
         let final_name = &self.full_file_name;
-        let rename = (!self.temp_suffix.is_empty()).then(|| {
+        let final_path = os_path(final_name).into_owned();
+        Some(if self.temp_suffix.is_empty() {
+            StreamClose {
+                path: final_path,
+                final_path: None,
+            }
+        } else {
             let temp = [&final_name[..], &self.temp_suffix].concat();
-            (
-                os_path(&temp).into_owned(),
-                os_path(final_name).into_owned(),
-            )
-        });
-        Some(StreamClose { rename })
+            StreamClose {
+                path: os_path(&temp).into_owned(),
+                final_path: Some(final_path),
+            }
+        })
     }
 
     /// The writer closed the stream file itself ([`ADError::Aborted`]): C

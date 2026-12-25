@@ -1,17 +1,14 @@
 //! The save task's life in an IOC: as long as its protocol runner.
 
 use std::convert::Infallible;
-use std::pin::pin;
-use std::sync::{Arc, Once, OnceLock, Weak};
-use std::task::Context;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
 
 use tokio::sync::watch;
 
 use super::manager::{AutosaveBuilder, AutosaveManager};
 use super::save_set::{SaveSetConfig, SaveStrategy};
-use crate::runtime::task::{ThreadDrive, run_blocking, sleep_background};
-use crate::runtime::time::deadline_from_now;
+use crate::runtime::exit::{self, Closer, EndWait};
+use crate::runtime::task::run_blocking;
 use crate::server::database::PvDatabase;
 
 /// Await `runner` with the save task running: `manager`'s, or else that of a
@@ -21,10 +18,10 @@ use crate::server::database::PvDatabase;
 /// No save starts once `runner` has ended or been dropped, or the exit
 /// callbacks have run. A save under way by then is finished before this
 /// returns, its drop does or the callbacks do, as C's `save_restoreShutdown`
-/// waits for its task (save_restore.c:771-775), but for 10 s at most in all:
-/// C's wait has no bound, so a dead file server keeps its process from ending.
-/// A drop blocks its thread for that wait: a `main` that drops its runner
-/// returns next, and runs no exit callback.
+/// waits for its task (save_restore.c:771-775). A task that hangs in anything
+/// but a save is left within [`exit::CALL_LIMIT`]. A drop blocks its thread for
+/// that wait: a `main` that drops its runner returns next, and runs no exit
+/// callback.
 pub async fn with_autosave<T>(
     db: &Arc<PvDatabase>,
     manager: Option<Arc<AutosaveManager>>,
@@ -75,14 +72,10 @@ pub(crate) struct SaveTask {
     manager: Weak<AutosaveManager>,
     /// Closes once the task has ended.
     over: watch::Receiver<Option<Infallible>>,
-    /// Until when the ways out wait for it, set by the first of them.
-    by: OnceLock<Instant>,
-    left: Once,
+    saver: Closer,
 }
 
 impl SaveTask {
-    const SAVED_WITHIN: Duration = Duration::from_secs(10);
-
     /// Start `manager`'s task, and return whether it runs. `owner` and the exit
     /// callbacks have it before it begins, for a save has to be waited for from
     /// its first moment on.
@@ -92,90 +85,53 @@ impl SaveTask {
         owner: impl FnOnce(Arc<Self>),
     ) -> bool {
         let weak = Arc::downgrade(&manager);
+        let saver = manager.settings().saver().clone();
         manager.start_holding(db, || {
             let (closes, over) = watch::channel(None);
             let task = Arc::new(Self {
                 manager: weak,
                 over,
-                by: OnceLock::new(),
-                left: Once::new(),
+                saver,
             });
             // C's `epicsAtExit(save_restoreShutdown)` (save_restore.c:2354).
             let at_exit = task.clone();
-            crate::runtime::exit::at_exit("save_restore", move || at_exit.stop_blocking());
+            exit::at_exit("save_restore", move || at_exit.stop_blocking());
             owner(task);
             closes
         })
     }
 
-    /// Stop the task: until when to wait for its save under way.
-    fn leave(&self) -> Instant {
+    /// Tell the task to stop: the wait for it, which no time cuts short while
+    /// it saves.
+    fn leave(&self) -> EndWait {
         if let Some(manager) = self.manager.upgrade() {
             manager.shutdown();
         }
-        *self
-            .by
-            .get_or_init(|| deadline_from_now(Self::SAVED_WITHIN))
+        // An IOC may be dropped by a process that goes on.
+        self.saver.end_wait().limited()
     }
 
     async fn stop(&self) {
-        let by = self.leave();
+        let wait = self.leave();
         let mut over = self.over.clone();
-        tokio::select! {
-            biased;
-            _ = over.changed() => {}
-            () = sleep_background(by.saturating_duration_since(Instant::now())) => self.leave_behind(),
-        }
+        wait.wait_async(over.changed()).await;
     }
 
     /// [`Self::stop`] for a caller that cannot await. The task has a thread of
     /// its own, so this may hold up the only one of a runtime.
     fn stop_blocking(&self) {
-        let by = self.leave();
-        let ended = run_blocking(|| {
-            let mut over = self.over.clone();
-            // Past its coop budget a tokio task's poll wakes only through the
-            // scheduler this wait holds up.
-            let mut over = pin!(tokio::task::unconstrained(over.changed()));
-            let drive = ThreadDrive::enter();
-            let mut cx = Context::from_waker(drive.waker());
-            while over.as_mut().poll(&mut cx).is_pending() {
-                if Instant::now() >= by {
-                    return false;
-                }
-                drive.park(Some(by));
-            }
-            true
-        });
-        if !ended {
-            self.leave_behind();
-        }
-    }
-
-    /// Say, once for all ways out, what has not ended in time.
-    fn leave_behind(&self) {
-        self.left.call_once(|| {
-            let sets = self.manager.upgrade().map(|m| m.sets()).unwrap_or_default();
-            let files: Vec<String> = sets
-                .iter()
-                .filter_map(|(set, _)| Some(format!("'{}'", set.unfinished()?.display())))
-                .collect();
-            let late = match &files[..] {
-                [] => "the task has not ended".to_string(),
-                files => format!("the save of {} has not finished", files.join(", ")),
-            };
-            crate::runtime::log::errlog_vprintf(format_args!(
-                "save_restore: {late} within {} s, not waiting for it\n",
-                Self::SAVED_WITHIN.as_secs()
-            ));
-        });
+        let wait = self.leave();
+        run_blocking(|| wait.wait(|_| self.over.has_changed().is_err()));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::runtime::exit::call_at_exits;
+    use crate::runtime::time::deadline_from_now;
     use crate::server::autosave::backup::BackupConfig;
     use crate::server::records::ao::AoRecord;
 
@@ -207,10 +163,10 @@ mod tests {
         let manager = manager.unwrap();
 
         let mut exit = None;
-        let started = SaveTask::start(manager.clone(), db, |task| {
+        let started = SaveTask::start(manager.clone(), db, |_| {
             exit = Some(std::thread::spawn(call_at_exits));
             let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
-            while task.by.get().is_none() {
+            while !*manager.shutdown.borrow() {
                 assert!(Instant::now() < deadline, "no callback stops the task");
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -218,5 +174,29 @@ mod tests {
         assert!(started);
         exit.unwrap().join().unwrap();
         assert!(!dir.path().join("x.sav").exists());
+    }
+
+    /// The exit called on the thread that saves does not wait for the save.
+    #[test]
+    fn a_save_may_end_the_process() {
+        if own_process::is_child() {
+            let (_runs, over) = watch::channel(None);
+            let saver = Closer::new("the save_restore task");
+            let task = SaveTask {
+                manager: Weak::new(),
+                over,
+                saver: saver.clone(),
+            };
+            exit::at_exit("save_restore", move || task.stop_blocking());
+            let _saving = saver.begin_with("save file 'x.sav'");
+            exit::exit(3);
+        }
+        let begun = Instant::now();
+        let output = own_process::Child::of_this_test().output();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        let named = "exit: the save_restore task has not ended, not waiting for it";
+        assert!(stderr.contains(named), "{stderr}");
+        assert!(begun.elapsed() < exit::CALL_LIMIT, "{stderr}");
     }
 }

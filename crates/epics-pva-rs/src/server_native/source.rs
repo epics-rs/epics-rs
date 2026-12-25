@@ -887,17 +887,21 @@ pub struct ChannelControl(Arc<ChannelControlInner>);
 
 struct ChannelControlInner {
     sid: u32,
-    close: mpsc::UnboundedSender<ChannelControl>,
     monitors: Mutex<ChannelMonitors>,
 }
 
 /// What [`ChannelControl::close`] ends at the source's call, ahead of the
-/// connection destroying the channel.
+/// connection destroying the channel, and where that call goes. The control is
+/// what it sends there, so it gives up its sender with the first: a close its
+/// connection never takes is freed with the last sender.
 enum ChannelMonitors {
     /// The channel's monitors.
-    Open(Vec<Weak<dyn SealQueue>>),
+    Open(
+        Vec<Weak<dyn SealQueue>>,
+        mpsc::UnboundedSender<ChannelControl>,
+    ),
     /// Ended by [`ChannelControl::close_when_answered`].
-    Answering,
+    Answering(mpsc::WeakUnboundedSender<ChannelControl>),
     Closed,
 }
 
@@ -907,8 +911,7 @@ impl ChannelControl {
     pub fn new(sid: u32, close: mpsc::UnboundedSender<ChannelControl>) -> Self {
         Self(Arc::new(ChannelControlInner {
             sid,
-            close,
-            monitors: Mutex::new(ChannelMonitors::Open(Vec::new())),
+            monitors: Mutex::new(ChannelMonitors::Open(Vec::new(), close)),
         }))
     }
 
@@ -917,7 +920,7 @@ impl ChannelControl {
     /// drops the monitor with its INIT.
     pub(crate) fn adopt_monitor(&self, queue: Arc<dyn SealQueue>) {
         let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        if let ChannelMonitors::Open(queues) = &mut *monitors {
+        if let ChannelMonitors::Open(queues, _) = &mut *monitors {
             if queues.len() == queues.capacity() {
                 queues.retain(|q| q.strong_count() > 0);
             }
@@ -942,7 +945,7 @@ impl ChannelControl {
     /// after its channel closed is dropped unanswered, and the client gets the
     /// new type on the channel it connects next.
     pub fn close(&self) {
-        self.end(ChannelMonitors::Closed);
+        self.end(false);
     }
 
     /// [`Self::close`], put off until each PUT and RPC running on the channel
@@ -951,35 +954,41 @@ impl ChannelControl {
     /// no new operation; its DESTROY_CHANNEL waits for as long as the source
     /// takes to answer, unless [`Self::close`] is called meanwhile.
     pub fn close_when_answered(&self) {
-        self.end(ChannelMonitors::Answering);
+        self.end(true);
     }
 
-    fn end(&self, to: ChannelMonitors) {
+    fn end(&self, when_answered: bool) {
         let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        match (&*monitors, &to) {
-            (ChannelMonitors::Open(queues), _) => {
+        let close = match &*monitors {
+            ChannelMonitors::Open(queues, close) => {
                 for queue in queues.iter().filter_map(Weak::upgrade) {
                     queue.seal();
                 }
+                Some(close.clone())
             }
-            (ChannelMonitors::Answering, ChannelMonitors::Closed) => {}
+            ChannelMonitors::Answering(close) if !when_answered => close.upgrade(),
             _ => return,
+        };
+        *monitors = match &close {
+            Some(close) if when_answered => ChannelMonitors::Answering(close.downgrade()),
+            _ => ChannelMonitors::Closed,
+        };
+        if let Some(close) = close {
+            let _ = close.send(self.clone());
         }
-        *monitors = to;
-        let _ = self.0.close.send(self.clone());
     }
 
     /// Whether the source ended the channel, by [`Self::close`] or
     /// [`Self::close_when_answered`]: its DESTROY_CHANNEL is due or sent.
     pub(crate) fn is_closed(&self) -> bool {
         let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        !matches!(*monitors, ChannelMonitors::Open(_))
+        !matches!(*monitors, ChannelMonitors::Open(..))
     }
 
     /// Whether the channel's DESTROY_CHANNEL waits for its answers.
     pub(crate) fn is_answering(&self) -> bool {
         let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(*monitors, ChannelMonitors::Answering)
+        matches!(*monitors, ChannelMonitors::Answering(_))
     }
 
     /// Whether an operation's error reaches the client, which takes it as the
@@ -987,8 +996,8 @@ impl ChannelControl {
     /// error is of a PUT or RPC that ran, and would run again.
     pub(crate) fn tells_error(&self, ran: bool) -> bool {
         match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
-            ChannelMonitors::Open(_) => true,
-            ChannelMonitors::Answering => ran,
+            ChannelMonitors::Open(..) => true,
+            ChannelMonitors::Answering(_) => ran,
             ChannelMonitors::Closed => false,
         }
     }
@@ -4220,6 +4229,23 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
 mod tests {
     use super::*;
     use crate::server_native::shared_pv::{MonitorRing, SquashTail};
+
+    /// A close its connection never takes is freed with the queue it is in,
+    /// so it must not hold that queue open.
+    #[test]
+    fn a_queued_close_does_not_hold_its_queue_open() {
+        use mpsc::error::TryRecvError::Disconnected;
+
+        for close in [ChannelControl::close, ChannelControl::close_when_answered] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let channel = ChannelControl::new(1, tx.clone());
+            close(&channel);
+            let queued = rx.try_recv().expect("the close");
+            assert!(queued == channel);
+            drop((channel, tx));
+            assert_eq!(rx.try_recv().err(), Some(Disconnected));
+        }
+    }
 
     /// Closing a stream fed by a subscription keeps the seed and what was
     /// queued, and takes nothing posted after it.

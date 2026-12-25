@@ -5203,7 +5203,6 @@ impl Drop for TxBudgetCloseGuard {
 /// down.
 #[derive(Clone)]
 struct SrvTx {
-    tx: tokio::sync::mpsc::Sender<Outbound>,
     budget: TxBudget,
     /// Held by the one reply that is encoded and not yet in `budget`.
     replies: Arc<tokio::sync::Semaphore>,
@@ -5301,10 +5300,13 @@ const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 #[derive(Clone)]
 enum TxSink {
     /// The writer's `rx`, whose push wakes the writer.
-    Writer,
+    Writer(tokio::sync::mpsc::Sender<Outbound>),
     /// The [`HostQueue`]: the producer is a subscriber the writer is
     /// polling right now, and the writer takes the frame when that poll
     /// returns.
+    ///
+    /// Without a sender of `rx`: the subscriber is itself an entry of it,
+    /// and one stored as the writer ends is freed with the last sender.
     Hosted(Arc<OpEndState>),
 }
 
@@ -5354,11 +5356,10 @@ impl SrvTx {
         let host = Arc::new(HostQueue::new(updates));
         (
             Self {
-                tx,
                 budget: budget.clone(),
                 replies: Arc::new(tokio::sync::Semaphore::new(1)),
                 host: host.clone(),
-                sink: TxSink::Writer,
+                sink: TxSink::Writer(tx),
                 bufs: Arc::default(),
                 updates: Arc::default(),
             },
@@ -5382,8 +5383,9 @@ impl SrvTx {
     /// The subscriber rides `rx` with the reply and the writer adopts it as
     /// it takes the reply, so nothing the subscriber emits (a subscribe-time
     /// CMD_MESSAGE, an access-denied FINISH) can reach the wire ahead of it.
-    /// With the writer gone the subscriber is dropped unstarted, which runs
-    /// its finish guard as an end would.
+    /// With the writer gone the subscriber is dropped unstarted, at the
+    /// latest with the connection's last sender of `rx`, which runs its
+    /// finish guard as an end would.
     ///
     /// `make` gets the writer handle the subscriber must emit through. Its
     /// frames bypass `rx`: a push there would wake the writer task from
@@ -5396,20 +5398,30 @@ impl SrvTx {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let end = Arc::new(OpEndState::hosted(self.host.clone()));
-        let (task, ret) = make(SrvTx {
-            sink: TxSink::Hosted(end.clone()),
-            ..self.clone()
-        });
-        let task = Box::pin(UntilEnd::new(Box::pin(task), end.clone()));
-        let subscriber = HostedSubscriber {
-            task: Box::pin(Contained(Some(task))),
-            end: end.clone(),
-        };
+        let (subscriber, ret) = self.hosted(make);
+        let end = OpEnd(subscriber.end.clone());
         if let Ok(slot) = self.reserve_rx(frame.len()).await {
             slot.send(frame.into(), |queued| Outbound::Hosting(queued, subscriber));
         }
-        (OpEnd(end), ret)
+        (end, ret)
+    }
+
+    fn hosted<F, R>(&self, make: impl FnOnce(SrvTx) -> (F, R)) -> (HostedSubscriber, R)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let end = Arc::new(OpEndState::hosted(self.host.clone()));
+        let (task, ret) = make(SrvTx {
+            budget: self.budget.clone(),
+            replies: self.replies.clone(),
+            host: self.host.clone(),
+            sink: TxSink::Hosted(end.clone()),
+            bufs: self.bufs.clone(),
+            updates: self.updates.clone(),
+        });
+        let task = Box::pin(UntilEnd::new(Box::pin(task), end.clone()));
+        let task = Box::pin(Contained(Some(task)));
+        (HostedSubscriber { task, end }, ret)
     }
 
     /// Take both bounds for a frame of `len` bytes up front and hand back
@@ -5457,7 +5469,7 @@ impl SrvTx {
     /// frame, and more only while nobody waits behind it.
     fn has_turn(&self) -> bool {
         match &self.sink {
-            TxSink::Writer => true,
+            TxSink::Writer(_) => true,
             TxSink::Hosted(end) => {
                 !end.sent.load(Ordering::Relaxed) || self.host.lock().goes_on(end.seat.get())
             }
@@ -5488,17 +5500,27 @@ impl SrvTx {
         ReplyTurn(permit.expect("a connection's reply turn is never closed"))
     }
 
+    /// The sender of `rx`, which a hosted producer has none of.
+    fn rx_sender(&self) -> Option<&tokio::sync::mpsc::Sender<Outbound>> {
+        match &self.sink {
+            TxSink::Writer(tx) => Some(tx),
+            TxSink::Hosted(_) => None,
+        }
+    }
+
     /// Both bounds for a `len`-byte entry in `rx`: the bytes, then a slot.
     async fn reserve_rx(&self, len: usize) -> Result<RxSlot<'_>, ()> {
+        let tx = self.rx_sender().ok_or(())?;
         let bytes = self.budget.acquire(len).await?;
-        let permit = self.tx.reserve().await.map_err(|_closed| ())?;
+        let permit = tx.reserve().await.map_err(|_closed| ())?;
         Ok(RxSlot { bytes, permit })
     }
 
     /// [`Self::reserve_rx`], if neither bound has to be waited for.
     fn reserve_rx_now(&self, len: usize) -> Option<RxSlot<'_>> {
+        let tx = self.rx_sender()?;
         let bytes = self.budget.acquire_now(len)?;
-        let permit = self.tx.try_reserve().ok()?;
+        let permit = tx.try_reserve().ok()?;
         Some(RxSlot { bytes, permit })
     }
 
@@ -5515,7 +5537,7 @@ impl SrvTx {
     }
 
     fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.rx_sender().is_none_or(|tx| tx.is_closed())
     }
 
     /// Resolves once the writer task's receiver is gone.
@@ -5524,7 +5546,9 @@ impl SrvTx {
     /// when someone asks; the read loop parks for minutes at a time and
     /// needs to be woken by the answer, not to poll for it.
     async fn closed(&self) {
-        self.tx.closed().await
+        if let Some(tx) = self.rx_sender() {
+            tx.closed().await
+        }
     }
 }
 
@@ -10980,7 +11004,8 @@ impl TestRx {
         tx: &SrvTx,
     ) -> Self {
         let (adopt, adopted) = tokio::sync::mpsc::unbounded_channel();
-        crate::test_reactor().spawn(subscribers.run(adopted, tx.tx.downgrade()));
+        let out = tx.rx_sender().expect("the writer's handle").downgrade();
+        crate::test_reactor().spawn(subscribers.run(adopted, out));
         Self { rx, adopt }
     }
 
@@ -28496,6 +28521,46 @@ mod hosted_subscriber_tests {
         let mut frame = vec![0u8; super::WRITER_COALESCE_BYTES / 8];
         frame[0] = b'r';
         assert_eq!(longest_rx_run(frame).await, 8);
+    }
+
+    /// A subscriber handed over as the writer ends is dropped, wherever its
+    /// INIT reply is by then: not reserved yet, reserved and not stored, or
+    /// stored.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_handed_over_as_the_writer_ends_is_dropped() {
+        use super::{Outbound, SrvTx, WriterQueues};
+
+        for ends_at in ["before", "reserved", "stored"] {
+            let (tx, rx, _budget, subscribers) = SrvTx::channel(1, 4096);
+            let mut writer = Some(WriterQueues::new(rx, subscribers));
+            let subscription = Arc::new(());
+            let held = subscription.clone();
+            let subscriber = move |tx: SrvTx| {
+                let task = async move {
+                    let _held = (tx, held);
+                    std::future::pending::<()>().await
+                };
+                (task, ())
+            };
+            let end = if ends_at == "reserved" {
+                let (subscriber, ()) = tx.hosted(subscriber);
+                let end = super::OpEnd(subscriber.end.clone());
+                let slot = tx.reserve_rx_now(0).expect("room for the INIT reply");
+                drop(writer.take());
+                slot.send(Vec::new().into(), |reply| {
+                    Outbound::Hosting(reply, subscriber)
+                });
+                end
+            } else {
+                if ends_at == "before" {
+                    drop(writer.take());
+                }
+                tx.send_hosting(Vec::new(), subscriber).await.0
+            };
+            drop(writer);
+            drop((end, tx));
+            assert_eq!(Arc::strong_count(&subscription), 1, "{ends_at}");
+        }
     }
 
     /// One hosted subscriber for each of `frames`, with that many frames of

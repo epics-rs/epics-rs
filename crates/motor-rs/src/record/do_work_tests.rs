@@ -6933,6 +6933,18 @@ fn a_refused_load_of_a_new_resolution_is_made_again() {
     assert_eq!(axis.rec.stat.dmov, 1);
 }
 
+#[test]
+fn a_new_resolution_put_in_a_comm_alarm_waits_for_its_end() {
+    let mut axis = Axis::new();
+    assert_eq!(axis.stopped(0.0), []);
+    axis.put("MRES", EpicsValue::Double(0.02));
+    axis.rec.internal.comm_alarm = true;
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.rec.stat.dmov, 1);
+    axis.rec.internal.comm_alarm = false;
+    assert_eq!(axis.pass(), [Load(0.0)]);
+}
+
 /// The place is loaded once the port takes it; until then nothing changes.
 #[test]
 fn a_refused_load_of_a_new_resolution_leaves_the_target_as_it_is() {

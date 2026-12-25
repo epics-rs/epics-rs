@@ -1254,7 +1254,13 @@ impl Record for MotorRecord {
         self.alarm_sub(common);
         // No later alarm displaces an INVALID one: a COMM_ALARM nsta here
         // is the stat this pass commits.
-        self.internal.comm_alarm = common.nsta == COMM_ALARM;
+        let refused = std::mem::replace(&mut self.internal.comm_alarm, common.nsta == COMM_ALARM);
+        // The place owed to a new MRES waited for this, and no status need come.
+        if refused && !self.internal.comm_alarm && self.internal.other_counts.is_some() {
+            if let Some(port) = &self.port {
+                port.force_poll();
+            }
+        }
         if self.refusal_shows() {
             rec_gbl_set_sevr(common, COMM_ALARM, AlarmSeverity::Invalid);
         }

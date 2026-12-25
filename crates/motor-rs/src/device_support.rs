@@ -984,7 +984,7 @@ impl CommandPort {
 
     /// Ask the poller to poll now on this record's behalf; a missing axis,
     /// card or signal has no poller.
-    fn force_poll(&self) {
+    pub(crate) fn force_poll(&self) {
         if let Ok((axis, record)) = self.axis() {
             axis.motor_cmd_tx.force_poll(Some(record));
         }

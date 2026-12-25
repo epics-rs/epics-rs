@@ -68,14 +68,15 @@ impl MotorRecord {
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.
     pub(crate) fn effects_to_actions(&mut self, effects: &mut ProcessEffects) -> DeviceActions {
         let commands = self.transaction(effects.commands.clone(), true);
-        if commands == Err(BuildError::Queue) {
+        let load = effects.commands.iter().any(is_load);
+        if commands == Err(BuildError::Queue) || load && commands == Err(BuildError::CommAlarm) {
             self.internal.refused.extend_from_slice(&effects.commands);
             self.unload_refused();
             if self.end_refused(&effects.commands) {
                 if self.give_up_waiting_target() {
                     self.mark_missed_target();
                 }
-            } else if self.at_rest() && effects.commands.iter().any(is_load) {
+            } else if self.at_rest() && load {
                 // Of the place: what waited for its answer goes on.
                 let rest = self.check_completion();
                 effects.commands = rest.commands;

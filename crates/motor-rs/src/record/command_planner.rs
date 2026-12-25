@@ -1852,7 +1852,9 @@ impl MotorRecord {
         };
         let unread = self.use_relative_moves() && self.readback_fails();
         let refused = self.internal.load_refused();
-        if counts.loading.is_some() || refused || !self.at_rest() || unread {
+        let sent = counts.loading.is_some() || refused;
+        let down = self.stat.msta.contains(MstaFlags::COMM_ERR) || self.comm_alarm_refuses();
+        if sent || !self.at_rest() || unread || down {
             return false;
         }
         let place = self.stands_at();
@@ -2481,10 +2483,16 @@ impl MotorRecord {
     /// the record in COMM_ALARM (devMotorAsyn.c:530-532).
     fn can_get_info(&self) -> bool {
         self.port.as_ref().is_none_or(|port| port.builds())
-            && self.device_state.as_ref().is_some_and(|state| {
-                !self.internal.comm_alarm
-                    || state.lock().is_ok_and(|ds| !ds.refuses_in_comm_alarm())
-            })
+            && self.device_state.is_some()
+            && !self.comm_alarm_refuses()
+    }
+
+    fn comm_alarm_refuses(&self) -> bool {
+        self.internal.comm_alarm
+            && self
+                .device_state
+                .as_ref()
+                .is_some_and(|state| !state.lock().is_ok_and(|ds| !ds.refuses_in_comm_alarm()))
     }
 
     /// C's STUP GET_INFO, both sites (1821-1830, 2550-2559): STUP goes BUSY

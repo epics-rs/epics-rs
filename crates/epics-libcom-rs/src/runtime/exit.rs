@@ -1125,7 +1125,8 @@ mod tests {
         let says = Says::default();
         ends_when_asked("first", Duration::ZERO, &says);
         ends_when_asked("second", LEAST / 2, &says);
-        (0..40).for_each(|_| ends_when_asked("stuck", forever, &says));
+        // Not many: by what each is woken too late, "second" has less time.
+        (0..10).for_each(|_| ends_when_asked("stuck", forever, &says));
         // Another thread's callbacks leave these their time.
         at_exit("others", || {
             let others = thread::spawn(|| {
@@ -1143,7 +1144,7 @@ mod tests {
         let took = begun.elapsed();
 
         let mut order = vec!["last", "last ended", "slow", "files"];
-        order.extend(["stuck"; 40]);
+        order.extend(["stuck"; 10]);
         order.extend(["second", "second ended", "first", "first ended"]);
         order.push("slow ended");
         assert_eq!(*says.lock().unwrap(), order);

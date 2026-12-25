@@ -1260,7 +1260,11 @@ fn any_resolution(seed: u64, orders: usize) {
                     ("SPMG 1".into(), !done && (retries == 0 || outside))
                 }
                 8 => ("SPMG 3".into(), in_set),
-                9 => ("SET 1".into(), !done),
+                9 => {
+                    // The next pass, in SET mode, drops a target due in it.
+                    let due = rec.internal.asked.is_some() && rec.ctrl.spmg == SpmgMode::GO;
+                    ("SET 1".into(), !done || due)
+                }
                 10 => ("SET 0".into(), false),
                 11 | 12 if rests && rec.internal.in_flight != InFlight::Nothing => {
                     // A position the controller refuses is given up.

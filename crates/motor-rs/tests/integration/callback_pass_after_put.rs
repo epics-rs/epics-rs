@@ -15,8 +15,9 @@ use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{Record, ScanType};
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 use motor_rs::MotorRecord;
 use motor_rs::device_state::{
     AxisSubscribers, MotorDset, RecordId, SharedDeviceState, StampedStatus,
@@ -41,7 +42,7 @@ struct Rig {
     io_intr: mpsc::Receiver<()>,
     /// The settle delay's pulse.
     delay_pulse: mpsc::Receiver<()>,
-    _poll_cmd_rx: mpsc::Receiver<motor_rs::poll_loop::PollCommand>,
+    polls: mpsc::Receiver<motor_rs::poll_loop::PollCommand>,
     motor_cmd_rx: answered::Receiver<ToAxis>,
     state: SharedDeviceState,
 }
@@ -100,7 +101,7 @@ impl Rig {
             .unwrap();
         rec.put_field("RTRY", EpicsValue::Short(rtry)).unwrap();
         rec.put_field("DLY", EpicsValue::Double(dly)).unwrap();
-        let (poll_cmd_tx, _poll_cmd_rx) = mpsc::channel(16);
+        let (poll_cmd_tx, polls) = mpsc::channel(16);
         let (motor_cmd_tx, motor_cmd_rx) = answered::channel();
         let mut dev = MotorDeviceSupport::new(
             trace,
@@ -139,7 +140,7 @@ impl Rig {
             record,
             io_intr,
             delay_pulse,
-            _poll_cmd_rx,
+            polls,
             motor_cmd_rx,
             state,
         };
@@ -486,6 +487,53 @@ async fn a_put_after_the_settle_delay_expires_moves_on_the_expiry_pass() {
     rig.pass().await;
     let (moves, fields) = rig.outcome();
     assert_in_flight(10, &moves, 20000.0, &fields);
+}
+
+/// The move that ended short shows its DMOV 1 before the one for the same
+/// target starts. That one is the record's own pass to start: motordevCom and
+/// devMotorSim hide no status from a move just sent, and one read ahead of it
+/// shows the axis at rest.
+#[tokio::test]
+async fn a_target_put_again_in_the_settle_delay_starts_with_no_status() {
+    for user in [controller(), model1(), motor_sim()] {
+        let case = format!("{user:?}");
+        let mut rig = Rig::build(user, 0, 0.1, false).await;
+        let mut dmov = {
+            let record = rig.db.get_record("M1").unwrap();
+            let mut record = record.write();
+            record
+                .add_subscriber("DMOV", 1, DbFieldType::Short, EventMask::VALUE.bits())
+                .unwrap()
+        };
+        rig.put_val(10.0).await;
+        let mv = rig.commands().into_iter().find(|c| c.is_move()).unwrap();
+        rig.post(at(4000.0));
+        rig.move_done(&mv);
+        rig.serve_pulses().await;
+        medium_band_drained();
+        assert_eq!(rig.field("MIP"), EpicsValue::UShort(0x420), "{case}");
+        rig.put_val(10.0).await;
+        tokio::time::timeout(fact_budget::FACT_BUDGET, rig.delay_pulse.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        rig.pass().await;
+        rig.commands();
+        while rig.polls.try_recv().is_ok() {}
+        rig.post(at(4000.0));
+        rig.serve_pulses().await;
+        for shown in [0, 1, 0] {
+            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, dmov.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: no DMOV {shown}"))
+                .unwrap();
+            let value = event.value().as_value().cloned().unwrap();
+            assert_eq!(value, EpicsValue::Short(shown), "{case}");
+        }
+        let (moves, fields) = rig.outcome();
+        assert_in_flight(0, &moves, 10000.0, &fields);
+        assert!(rig.polls.try_recv().is_err(), "{case}");
+    }
 }
 
 /// Whether the settle delay's expiry asked for a pass, and MIP after one: C's

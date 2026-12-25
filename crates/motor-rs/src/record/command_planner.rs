@@ -2266,21 +2266,30 @@ impl MotorRecord {
         }
     }
 
-    /// The settle delay ends. The target it was for, put again in it, is served
-    /// if the axis is there or is `retried` to it.
+    /// The settle delay ends. The target it was for, put again in it, is no
+    /// newer one: it is served if the axis is there or is `retried` to it, and
+    /// else waits for that move to end.
     pub(super) fn judge_put(&mut self, retried: bool) -> bool {
         let Sent { to, phase } = self.internal.sent;
         let judged = matches!(phase, Phase::Rested | Phase::Paused | Phase::GivenUp);
         let near = (to - self.pos.drbv).abs() < self.retry.rdbd;
-        let waits = self.internal.asked.get();
-        let served = matches!(waits, Some(Order::Target { dial, held: false, .. }) if dial == to)
-            && to == self.internal.ldvl
-            && judged
-            && (near || retried);
+        let Some(Order::Target {
+            dial,
+            held: false,
+            again,
+            ..
+        }) = self.internal.asked.get()
+        else {
+            return false;
+        };
+        if !judged || dial != to || to != self.internal.ldvl {
+            return false;
+        }
+        let served = near || retried;
         if served {
             self.serve_target(to);
         }
-        served
+        served || again
     }
 
     /// The end of a motion. The target it was sent to, put again ahead of that,

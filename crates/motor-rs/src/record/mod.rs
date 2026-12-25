@@ -969,6 +969,10 @@ impl Record for MotorRecord {
         if !effects.process_exit {
             self.push_readback_link_write(&mut outcome.actions);
         }
+        if std::mem::take(&mut self.internal.next_pass) {
+            let now = std::time::Duration::ZERO;
+            outcome.actions.push(ProcessAction::ReprocessAfter(now));
+        }
         Ok(outcome)
     }
 

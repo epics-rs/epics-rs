@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use asyn_rs::port_handle::{PortHandle, WeakPortHandle};
 use epics_libcom_rs::runtime::exit::{CALL_LIMIT, at_exit};
 use epics_libcom_rs::runtime::time::{deadline_after, deadline_from_now};
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
@@ -34,6 +35,7 @@ const DROP_LIMIT: Duration = Duration::from_secs(1);
 /// A running plugin. Every handle is weak, so the registry keeps none alive.
 struct Plugin {
     port: String,
+    handle: WeakPortHandle,
     data_loop: WeakUnboundedSender<PluginParamMsg>,
     input: WeakNDArraySender,
     wiring: Weak<WiringRegistry>,
@@ -41,16 +43,16 @@ struct Plugin {
 }
 
 impl Plugin {
-    /// Whether it cannot end before this thread returns: its data loop's, one
-    /// of its callback threads, or its port's while that closes its file. They
-    /// are told by their names.
+    /// Whether it cannot end before this thread returns: its data loop's or
+    /// one of its callback threads, told by their names, or one in a request
+    /// of its port that closes its file.
     fn waits_for_this_thread(&self) -> bool {
         let port = &*self.port;
-        thread::current().name().is_some_and(|name| {
-            name == port && FILES.on_this_thread()
-                || name.strip_prefix("plugin-data-") == Some(port)
-                || (name.strip_prefix(port)).is_some_and(|rest| rest.starts_with("_Plugin_"))
-        })
+        self.handle.waits_for_this_thread() && FILES.on_this_thread()
+            || thread::current().name().is_some_and(|name| {
+                name.strip_prefix("plugin-data-") == Some(port)
+                    || (name.strip_prefix(port)).is_some_and(|rest| rest.starts_with("_Plugin_"))
+            })
     }
 }
 
@@ -100,6 +102,7 @@ pub(super) async fn begun() {
 /// Every plugin registers the callback, and the first one run ends them all:
 /// exit callbacks run last first, so that is before any plugin's port stops.
 pub(super) fn register(
+    handle: &PortHandle,
     data_loop: &UnboundedSender<PluginParamMsg>,
     input: &NDArraySender,
     wiring: &Arc<WiringRegistry>,
@@ -110,6 +113,7 @@ pub(super) fn register(
         plugins.retain(|p| p.data_loop.strong_count() > 0);
         plugins.push(Plugin {
             port: input.port_name().to_string(),
+            handle: handle.downgrade(),
             data_loop: data_loop.downgrade(),
             input: input.downgrade(),
             wiring: Arc::downgrade(wiring),
@@ -457,6 +461,23 @@ mod tests {
             params: &mut WritePort<'_>,
         ) -> WriteOutcome<i32> {
             self.ctrl.lock().write_int32(reason, value, verdict, params)
+        }
+
+        fn off_port_writes(&self) -> Vec<usize> {
+            self.ctrl.lock().off_port_writes()
+        }
+
+        fn int32_off_port(
+            &self,
+            reason: usize,
+            _addr: i32,
+            value: i32,
+            verdict: WriteVerdict<i32>,
+            port: OffPort,
+        ) -> SettledWrite {
+            self.ctrl
+                .lock()
+                .int32_off_port(reason, value, verdict, port)
         }
 
         fn validate_octet(
@@ -877,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn a_close_on_the_port_s_thread_may_end_the_process() {
+    fn a_close_in_a_put_may_end_the_process() {
         ends_the_process_from_its_close("END_PORT", STREAM, |plugin| {
             let capture = plugin.handle.ndarray_params.capture;
             plugin.put(capture, 1).unwrap();

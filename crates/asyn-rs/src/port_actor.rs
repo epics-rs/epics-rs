@@ -300,7 +300,7 @@ pub(crate) struct PortEnd {
 impl PortEnd {
     /// The wait of this thread for the driver to be gone.
     pub(crate) fn wait(&self) -> EndWait {
-        (self.closer.end_wait()).for_itself(current_actor() == Some(self.id))
+        (self.closer.end_wait()).for_itself(crate::port_handle::waits_for_this_thread(self.id))
     }
 }
 

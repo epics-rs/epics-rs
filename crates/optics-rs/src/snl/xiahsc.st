@@ -286,7 +286,7 @@ int    v_valid;
 #define SILENT_LOCATES               3	/* in a row, then the axis is lost */
 #define MOVE_TIMEOUT               (5 * 60.0)
 #define MOVE_HESITATION              0.1
-#define ERROR_RECONNECT_INTERVAL   (10 * 60.0)
+#define ERROR_RECONNECT_INTERVAL   30.0
 
 #define STEPS_PER_mm    400
 
@@ -614,14 +614,17 @@ int    v_valid;
   SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
 }
 
-/* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
+/*
+ * Send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came. An
+ * order that could not be written stays asked, and is sent later.
+ */
 #define SEND_MOVE(AXIS, ID, ORIGIN, LOW, HIGH, CENTER, GAP) {		\
   if (!STOP_SEEN) {							\
     pos_a = DIAL_TO_RAW (pos_ag, ORIGIN);				\
     pos_b = DIAL_TO_RAW (pos_bg, ORIGIN);				\
     sprintf (scratch, "M %d %d", pos_a, pos_b);				\
     WRITE_HSC(TMOD_WRITE, ID, scratch);					\
-    ENTER (AXIS, TARGET_SENT, LOW, HIGH, CENTER, GAP);			\
+    if (!failed) ENTER (AXIS, TARGET_SENT, LOW, HIGH, CENTER, GAP);	\
     epicsThreadSleep(.1); /* wait for move to begin */			\
   }									\
 }
@@ -743,14 +746,20 @@ ss xiahsc {
   }
 
   /*
-   * _any_ communications errors will land us here
+   * _any_ communications errors will land us here, and we try again until it
+   * works. An axis that was read before is asked for its position only: a move
+   * that goes on is not stopped. If nothing is known of either axis, the port
+   * may never have worked, and all is set up anew.
    */
   state comm_error {
-    when (init || delay(ERROR_RECONNECT_INTERVAL)) { 
+    when (init || (delay (ERROR_RECONNECT_INTERVAL)
+                   && h_state == TARGET_LOST && v_state == TARGET_LOST)) {
       DEBUG_PRINT2 (20, "comm_error: init=%d  s_sevr=%d", init, s_sevr)
       init_delay = 1.0;
       PVPUT (init, 1);
     } state init
+    when (STOP_SEEN) { failed = 0; } state idle
+    when (delay (ERROR_RECONNECT_INTERVAL)) { failed = 0; } state get_readback_positions
   }
 
 /*  */
@@ -785,41 +794,41 @@ ss xiahsc {
       /*
        * verify that the ID strings look OK
        */
-      error = 0;
+      count = 0;
       if (!strcmp (hID, vID)) { 
         PVPUTSTR (errMsg, "H & V IDs must be different");
-        error++;
+        count++;
       }
       if (sscanf (hID, "XIAHSC-%c-%d%s", &myChar, &numWords, scratch) != 2) { 
         if (sscanf (hID, "%c-%d%s", &myChar, &numWords, scratch) != 2) { 
 	  PVPUTSTR (errMsg, "H ID not a valid HSC ID");
-          error++;
+          count++;
         }
       }
       if (sscanf (vID, "XIAHSC-%c-%d%s", &myChar, &numWords, scratch) != 2) { 
         if (sscanf (vID, "%c-%d%s", &myChar, &numWords, scratch) != 2) { 
           PVPUTSTR (errMsg, "V ID not a valid HSC ID");
-          error++;
+          count++;
         }
       }
       if (!strlen (hID)) { 
         PVPUTSTR (errMsg, "define H ID string");
-        error++;
+        count++;
       }
       if (!strlen (vID)) { 
         PVPUTSTR (errMsg, "define V ID string");
-        error++;
+        count++;
       }
       /*
        * could also try to use each ID string
        */
-      if (error) { 
+      if (count) { 
         PVPUT (error, ERROR_BAD_ID);
       } else { 
         PVPUT (init, 0);
-        PVPUTSTR (errMsg, "no error");
+        /* a communications error ends when the positions are read */
+        if (error != ERROR_COMM_ERROR) PVPUTSTR (errMsg, "no error");
       }
-      pvPut (error);
       efClear (hID_mon); 
       efClear (vID_mon); 
       /* recheck every 30 seconds for appropriate ID strings */
@@ -828,7 +837,7 @@ ss xiahsc {
     when (!init && delay(0.1)) {   /* start slit initialization */
       PVPUT(hBusy,   MOTOR_IDLE);
       PVPUT(vBusy,   MOTOR_IDLE);
-      PVPUT(error,   NO_ERROR);
+      if (error != ERROR_COMM_ERROR) PVPUT(error, NO_ERROR);
       /*
        * serial port configuration
        */
@@ -916,6 +925,7 @@ ss xiahsc {
         VOID_ORDERS (h, l, r, h0, width);
         VOID_ORDERS (v, b, t, v0, height);
         WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT)  
+        if (failed) PVPUT (init, 1);	/* init sends it until it is written */
         epicsThreadSleep(.1); /* wait for it to happen */
         PVPUT(locate, 1);  /* update the positions from the controller */
       }
@@ -930,14 +940,16 @@ ss xiahsc {
       voided = putTime (pvTimeStamp (calibrate));
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
       epicsThreadSleep(.1);  /* wait for it to happen */
-      /* one asked meanwhile is done too, and only the record's time shows it */
-      pvGet (calibrate);
-      if (calibrate) voided = putTime (pvTimeStamp (calibrate));
-      PVPUT (calibrate, CALIBRATE_DONE);	/* OK, we're done here */
-      /* what was asked before is in the old coordinates */
-      VOID_ORDERS (h, l, r, h0, width);
-      VOID_ORDERS (v, b, t, v0, height);
-      PVPUT(locate, 1);  /* update the positions from the controller */
+      if (!failed) {		/* else it is still to be sent */
+        /* one asked meanwhile is done too, and only the record's time shows it */
+        pvGet (calibrate);
+        if (calibrate) voided = putTime (pvTimeStamp (calibrate));
+        PVPUT (calibrate, CALIBRATE_DONE);	/* OK, we're done here */
+        /* what was asked before is in the old coordinates */
+        VOID_ORDERS (h, l, r, h0, width);
+        VOID_ORDERS (v, b, t, v0, height);
+        PVPUT(locate, 1);  /* update the positions from the controller */
+      }
     } state idle
 
     /*
@@ -1050,7 +1062,8 @@ ss xiahsc {
       	    if (pos_bg != l_RB) { PVPUT (l_RB, pos_bg) };
       	  }
       	  h0_old = (r_old-l_old)/2; width_old = l_old+r_old;
-	  if (hBusy) PVPUT (hBusy, MOTOR_IDLE);
+	  /* an order that waits to be sent keeps it busy */
+	  if (hBusy && h_state != TARGET_ASKED) PVPUT (hBusy, MOTOR_IDLE);
       	  h_silent = 0;
       	  /*
 	   * also, update width and center readbacks
@@ -1097,7 +1110,8 @@ ss xiahsc {
       	    if (pos_bg != t_RB) { PVPUT (t_RB, pos_bg) };
       	  }
       	  v0_old = (t_old-b_old)/2; height_old = t_old+b_old;
-	  if (vBusy) PVPUT (vBusy, MOTOR_IDLE);
+	  /* an order that waits to be sent keeps it busy */
+	  if (vBusy && v_state != TARGET_ASKED) PVPUT (vBusy, MOTOR_IDLE);
       	  v_silent = 0;
       	  /*
 	   * also, update height and center readbacks
@@ -1121,7 +1135,7 @@ ss xiahsc {
 
       if (h_silent >= SILENT_LOCATES) LOSE (h, hBusy, l, r, h0, width);
       if (v_silent >= SILENT_LOCATES) LOSE (v, vBusy, b, t, v0, height);
-      if (error == ERROR_COMM_ERROR
+      if (error == ERROR_COMM_ERROR && !failed
       &&  h_state > TARGET_STALE && v_state > TARGET_STALE) {
         PVPUT (error, NO_ERROR);
         PVPUTSTR (errMsg, "no error");

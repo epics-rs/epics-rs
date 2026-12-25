@@ -265,7 +265,9 @@ pub async fn start_at_site<V: ProgramVars>(
     for (pv, v) in pre {
         put(&db, pv, v).await;
     }
-    watch_errors(&db).await;
+    if !hsc.is_off() {
+        watch_errors(&db).await;
+    }
     let task = seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, &db).expect("program starts");
     Rig {
         db,

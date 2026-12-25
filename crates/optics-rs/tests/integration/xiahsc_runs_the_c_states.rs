@@ -636,7 +636,7 @@ async fn an_idle_program_polls_every_five_seconds() {
 
 /// A silent controller times the H read out. SEVR is then MAJOR, so the V
 /// write is skipped, and idle reports error 18 and waits in comm_error.
-/// Only `init` brings it back, through a full init.
+/// `init` ends the wait, through a full init.
 #[epics_base_rs::epics_test]
 async fn a_read_timeout_is_a_communications_error_until_init() {
     if rig::rerun() {
@@ -1662,4 +1662,94 @@ async fn a_stop_is_sent_once_with_the_record_behind() {
             "{by} ms: {orders:?}"
         );
     }
+}
+
+/// The program is in comm_error, and says so.
+async fn in_comm_error(rig: &Rig) {
+    let there = || rig.state() == Some("comm_error") && v(rig, "error") == 18.0;
+    assert!(
+        eventually(there).await,
+        "{:?} {}",
+        rig.state(),
+        v(rig, "error")
+    );
+    let said = || s(rig, "errMsg").starts_with("communications error");
+    assert!(eventually(said).await, "{}", s(rig, "errMsg"));
+}
+
+/// Every value posted since `posts` began.
+fn all_of(posts: &mut DbSubscription) -> Vec<f64> {
+    let post = || posts.try_recv_event().ok();
+    std::iter::from_fn(post)
+        .filter_map(|post| post.value().as_value().and_then(|v| v.to_f64()))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dead {
+    AtTheStart,
+    InAMove,
+    BeforeAPut,
+    BeforeAStop,
+}
+
+/// A dead port is error 18 until it is back, and then the program goes on
+/// without help: it knows both axes, a move is neither killed nor sent again,
+/// and what a client put meanwhile is done.
+#[epics_base_rs::epics_test]
+async fn a_dead_port_is_tried_until_it_is_back() {
+    use Dead::*;
+    let Some(&dead) = rig::case_of(&[AtTheStart, InAMove, BeforeAPut, BeforeAStop]) else {
+        return;
+    };
+    let mut rig = if dead == AtTheStart {
+        let setup = |hsc: &Hsc1| {
+            h1(hsc);
+            hsc.power_off();
+        };
+        rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await
+    } else {
+        boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1_000_000)).await
+    };
+    let from = rig.hsc.seen().len();
+    if matches!(dead, InAMove | BeforeAStop) {
+        put_hsc(&rig, "l", "1.5").await;
+        settled(&rig, &[("hBusy", 1.0)]).await;
+        assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    }
+    rig.expect_missed_reply();
+    rig.hsc.power_off();
+    in_comm_error(&rig).await;
+    let mut errors = DbSubscription::subscribe(&rig.db, "T:hsc1:error")
+        .await
+        .unwrap();
+    let mut want = vec!["!H-1 M 1400 1600"];
+    let mut l = 1.5;
+    match dead {
+        AtTheStart => {
+            // The next try fails too.
+            assert!(eventually(|| rig.state() == Some("init")).await);
+            in_comm_error(&rig).await;
+            want = vec!["!ALL K"];
+            l = 1.0;
+        }
+        InAMove => settled(&rig, &[("hBusy", 1.0)]).await,
+        BeforeAPut => put_hsc(&rig, "l", "1.5").await,
+        BeforeAStop => {
+            put_hsc(&rig, "t", "1").await;
+            put_hsc(&rig, "stop", "1").await;
+            settled(&rig, &[("stop", 0.0)]).await;
+            want.push("!ALL K");
+        }
+    }
+    rig.hsc.set("H-1", |m| (m.busy_polls, m.busy_left) = (0, 0));
+    assert_eq!(all_of(&mut errors).iter().find(|e| **e != 18.0), None);
+    rig.hsc.power_on();
+    assert!(eventually(|| rig.hsc.connected()).await);
+    settled(&rig, &[("error", 0.0)]).await;
+    h_axis(&rig, l, 2.0).await;
+    v_axis(&rig, 0.0, 0.0).await;
+    settled(&rig, &[("l.LOPR", -2.0), ("init", 0.0)]).await;
+    quiet().await;
+    assert_eq!(orders(&rig, from), want);
 }

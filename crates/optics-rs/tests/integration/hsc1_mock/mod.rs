@@ -17,9 +17,11 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use named_port::HeldPort;
 
 /// The exit status of a child whose run `rig::rerun` repeats.
 pub const MISSED_REPLY: i32 = 75;
@@ -40,7 +42,7 @@ pub struct Module {
     pub csw: i32,
     /// `P` inquiries answered `BUSY;` after the next `M`.
     pub busy_polls: u32,
-    busy_left: u32,
+    pub busy_left: u32,
     /// `P` replies repeat the command letter after the id.
     pub echo: bool,
 }
@@ -83,6 +85,7 @@ struct State {
     behind: Option<(String, Behind, Duration)>,
     seen: Vec<String>,
     silent: bool,
+    off: bool,
     link: Option<TcpStream>,
     /// Unasked lines sent before a client connected.
     held: Vec<String>,
@@ -91,14 +94,15 @@ struct State {
 #[derive(Clone)]
 pub struct Hsc1 {
     state: Arc<Mutex<State>>,
-    port: u16,
+    // leased: no other test takes the number while the power is off
+    port: Arc<HeldPort>,
 }
 
 impl Hsc1 {
-    /// Modules `ids`, each [`Module::new`], listening on a free local port.
+    /// Modules `ids`, each [`Module::new`], listening on a local port.
     pub fn start(ids: &[&str]) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port = Arc::new(HeldPort::tcp());
+        let listener = TcpListener::bind(("127.0.0.1", port.port)).unwrap();
         let state = Arc::new(Mutex::new(State {
             modules: ids
                 .iter()
@@ -107,20 +111,58 @@ impl Hsc1 {
             ..State::default()
         }));
         let hsc = Hsc1 { state, port };
-        let served = hsc.clone();
+        hsc.listen(listener);
+        hsc
+    }
+
+    fn listen(&self, listener: TcpListener) {
+        let served = self.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
+                if served.state.lock().unwrap().off {
+                    return;
+                }
                 let served = served.clone();
                 std::thread::spawn(move || served.serve(stream));
             }
         });
-        hsc
+    }
+
+    /// Drop the connection and refuse new ones: the port is free on return.
+    pub fn power_off(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.off = true;
+            if let Some(link) = st.link.take() {
+                let _ = link.shutdown(Shutdown::Both);
+            }
+        }
+        // Wakes the accept, which ends; the port refuses once it has.
+        while TcpStream::connect(("127.0.0.1", self.port.port)).is_ok() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// Listen on the same port again.
+    pub fn power_on(&self) {
+        let listener = TcpListener::bind(("127.0.0.1", self.port.port)).unwrap();
+        self.state.lock().unwrap().off = false;
+        self.listen(listener);
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.state.lock().unwrap().off
+    }
+
+    /// The IOC's port is connected.
+    pub fn connected(&self) -> bool {
+        self.state.lock().unwrap().link.is_some()
     }
 
     /// `host:port` for `drvAsynIPPortConfigure`.
     pub fn host_info(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
+        format!("127.0.0.1:{}", self.port.port)
     }
 
     pub fn set(&self, id: &str, f: impl FnOnce(&mut Module)) {
@@ -202,6 +244,9 @@ impl Hsc1 {
         let mut out = stream.try_clone().unwrap();
         {
             let mut st = self.state.lock().unwrap();
+            if st.off {
+                return;
+            }
             for line in std::mem::take(&mut st.held) {
                 let _ = out.write_all(format!("{line}\r\n").as_bytes());
             }

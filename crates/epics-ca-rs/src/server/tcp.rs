@@ -6605,18 +6605,27 @@ async fn next_event_step(
             Poll::Ready(None) => true,
             Poll::Pending => false,
         };
-        if turn_over
-            && !leaving
-            && let Poll::Ready(wake) = wake.as_mut().poll(cx)
-        {
-            return Poll::Ready(EventStep::Walk(wake));
+        // A leaving client is still told what was destroyed before; rights
+        // that keep changing would hold up its end.
+        let mut walk = |cx: &mut std::task::Context<'_>| match wake.as_mut().poll(cx) {
+            Poll::Ready(wake) if wake.destroyed || !leaving => Some(EventStep::Walk(wake)),
+            _ => None,
+        };
+        if turn_over && let Some(step) = walk(cx) {
+            return Poll::Ready(step);
         }
-        match oldest(cx) {
-            Poll::Pending if leaving => Poll::Ready(EventStep::Control(None)),
-            // The rest of the turn was of cancelled monitors, or is withheld by now.
-            Poll::Pending if !turn_over => wake.as_mut().poll(cx).map(EventStep::Walk),
-            step => step,
+        let step = oldest(cx);
+        if step.is_ready() {
+            return step;
         }
+        // The rest of the turn was of cancelled monitors, or is withheld by now.
+        if !turn_over && let Some(step) = walk(cx) {
+            return Poll::Ready(step);
+        }
+        if leaving {
+            return Poll::Ready(EventStep::Control(None));
+        }
+        Poll::Pending
     })
     .await
 }
@@ -20824,15 +20833,32 @@ mod access_change_tests {
         outbox: Outbox,
         drain: &mut crate::server::outbox::OutboxDrain,
     ) -> Vec<u16> {
+        let changes = table_changes(db.pv_destroyed_events(), access);
+        let (waits, sent) = run_event_thread(state, changes, sink, outbox, drain, false);
+        assert!(waits, "the event thread ended after {sent:?}");
+        sent
+    }
+
+    /// Runs the event thread of `state`'s circuit, the client `leaving` or not,
+    /// and returns whether it waits and the commands it sent.
+    fn run_event_thread(
+        state: ClientState,
+        changes: TableChanges,
+        sink: impl EventSink,
+        outbox: Outbox,
+        drain: &mut crate::server::outbox::OutboxDrain,
+        leaving: bool,
+    ) -> (bool, Vec<u16>) {
         use std::future::Future;
         let events = state.event_user();
         let table = ClientTable {
             client: Arc::new(tokio::sync::Mutex::new(state)),
-            changes: table_changes(db.pv_destroyed_events(), access),
+            changes,
             outbox,
             peer: PEER.parse().unwrap(),
         };
-        let (_task_tx, task_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (task_tx, task_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _task_tx = (!leaving).then_some(task_tx);
         let task = std::pin::pin!(tokio::task::unconstrained(run_event_task(
             events,
             task_rx,
@@ -20847,13 +20873,12 @@ mod access_change_tests {
             .iter()
             .map(|frame| u16::from_be_bytes([frame[0], frame[1]]))
             .collect();
-        assert!(waits, "the event thread ended after {sent:?}");
-        sent
+        (waits, sent)
     }
 
     /// Rights that change during each walk of the channel table leave the
     /// event thread its queue between two walks.
-    // RTEMS-EXEC-MODEL-ALLOW(7): all seven run and pass under
+    // RTEMS-EXEC-MODEL-ALLOW(8): all eight run and pass under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
     #[tokio::test]
     async fn rights_that_keep_changing_leave_the_event_thread_its_queue() {
@@ -21154,6 +21179,35 @@ mod access_change_tests {
                 CA_PROTO_ACCESS_RIGHTS,
             ],
         );
+    }
+
+    /// A client that leaves is told of the PV that went before, and rights that
+    /// keep changing do not hold up its end.
+    #[tokio::test]
+    async fn a_leaving_client_is_told_of_a_pv_that_went_before() {
+        for (gone, told) in [
+            (false, vec![]),
+            (true, vec![CA_PROTO_ACCESS_RIGHTS, CA_PROTO_SERVER_DISCONN]),
+        ] {
+            let db = Arc::new(PvDatabase::new());
+            let (_acf, mut state, outbox, mut drain, _) = open(&db).await;
+            open_another(&mut state, &db, &outbox, &mut drain, "AR:MOVES").await;
+
+            let (access_tx, access) = broadcast::channel(4);
+            access_tx.send(()).unwrap();
+            turn_over_at_each_walk(&db, "AR:MOVES", move |_| {
+                access_tx.send(()).unwrap();
+            });
+            let changes = table_changes(db.pv_destroyed_events(), access);
+            if gone {
+                db.remove_simple_pv("AR:LIVE").await.expect("was there");
+            }
+            let sink = Shared(outbox.clone());
+            assert_eq!(
+                run_event_thread(state, changes, sink, outbox, &mut drain, true),
+                (false, told),
+            );
+        }
     }
 
     /// One wake answers all that was told before it, more than the channel

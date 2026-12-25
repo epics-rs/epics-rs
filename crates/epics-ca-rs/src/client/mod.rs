@@ -3193,6 +3193,13 @@ impl CaChannel {
         self.with_installed(|s| Ok(s.element_count))
     }
 
+    /// The native type and count a put issued now would go out for, and the
+    /// rights it would meet: the state [`Self::put_link`] issues from, which
+    /// is ahead of the connection events still to be delivered.
+    pub(crate) fn put_target(&self) -> CaResult<(DbFieldType, u32, AccessRights)> {
+        self.with_snapshot(|s| Ok((s.native_type, s.element_count, s.access_rights)))
+    }
+
     /// `ca_array_get` of the native type under `ca_pend_io(timeout)`: an
     /// answer not in by then gives `CaError::Timeout`. Every awaitable get
     /// takes its bound; [`Self::get_callback`] is the one without.
@@ -4358,6 +4365,13 @@ impl CaChannel {
     #[cfg(test)]
     pub(crate) fn conn_view(&self) -> &state::ConnEventsView {
         &self.conn_tx
+    }
+
+    /// Takes the snapshot back, as a lost circuit does ahead of what it
+    /// tells the channel's receivers.
+    #[cfg(test)]
+    pub(crate) fn unpublish(&self) {
+        self.snapshots.remove(&self.cid);
     }
 
     /// Publishes a DOUBLE scalar's snapshot, as its connect does ahead of

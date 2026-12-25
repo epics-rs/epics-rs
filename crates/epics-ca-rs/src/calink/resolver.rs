@@ -342,7 +342,7 @@ struct LinkConnState {
     /// C `pca->hasWriteAccess` (`dbCa.c:832`, `:1028`) — the write half of
     /// the same rights event, kept to see it change
     /// ([`Self::note_access_rights`]). A put asks
-    /// [`CaLink::has_write_access`].
+    /// [`CaChannel::put_target`].
     ///
     /// `true` at rest for the same reason as `read_access` above.
     write_access: AtomicBool,
@@ -537,16 +537,16 @@ impl CaLink {
     /// [`Self::value`]'s question; an OUT link never caches one.
     ///
     /// Asked of the channel, whose state moves in its circuit's order.
-    /// `run_link`'s copy moves when that task runs, which can be after a
-    /// record another link's later event processed has put to this one.
+    /// `run_link`'s copy moves when that task runs. A put asks
+    /// `CaChannel::put_target` instead.
     pub fn is_connected(&self) -> bool {
         self.channel.conn_fold().connected
     }
 
-    /// The channel's write right — `dbCaPutLinkCallback`'s second operand
-    /// (`dbCa.c:529`). Separate from [`Self::is_connected`] because C tests
-    /// them separately and a write-denied link is still connected: it keeps
-    /// serving values to `dbCaGetLink`, which does not consult this.
+    /// The write right the channel's receivers have been told of, for the
+    /// link's report. Separate from [`Self::is_connected`] because a
+    /// write-denied link is still connected: it keeps serving values to
+    /// `dbCaGetLink`.
     pub fn has_write_access(&self) -> bool {
         self.channel.conn_fold().write
     }
@@ -677,12 +677,10 @@ impl CaLink {
 
     /// C `getDBFtype` / `getElements` (`dbCa.c:666`, `:633`): the channel's
     /// own type and count, set at connect (`dbCa.c:862-864`), not the CTRL
-    /// reply [`Self::link_metadata`] waits on.
+    /// reply [`Self::link_metadata`] waits on. Known as soon as a put is
+    /// admitted: the owning record picks by it what it puts.
     pub fn link_shape(&self) -> Option<LinkShape> {
-        if !self.is_connected() {
-            return None;
-        }
-        let (native, count) = channel_native(&self.channel)?;
+        let (native, count, _) = self.channel.put_target().ok()?;
         Some(LinkShape {
             dbf_type: Some(native.into()),
             element_count: Some(i64::from(count)),
@@ -1465,7 +1463,10 @@ impl LinkSet for CaLinkResolver {
 
     /// C `dbCaPutLinkCallback`'s `if (!pca->isConnected || !pca->hasWriteAccess)
     /// return -1;` (`dbCa.c:529-532`), answered from the links map and the
-    /// channel's state. No I/O — the database asks this on the
+    /// state the put would be issued from. The connection events told to the
+    /// channel's receivers are behind it: channels that connect together are
+    /// told in turn, and a record that the first one's value processes may put
+    /// to the last one. No I/O — the database asks this on the
     /// record-processing thread, inside the record's advisory write gate.
     ///
     /// BOTH of C's operands are tested here, not just the first. A
@@ -1482,7 +1483,9 @@ impl LinkSet for CaLinkResolver {
     /// refuses its puts until it connects.
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
         match self.cached_link(link) {
-            Some(link) if link.is_connected() && link.has_write_access() => PutAdmission::Connected,
+            Some(link) if link.channel.put_target().is_ok_and(|(.., r)| r.write) => {
+                PutAdmission::Connected
+            }
             _ => PutAdmission::Refused,
         }
     }
@@ -2093,13 +2096,12 @@ mod tests {
         assert_eq!(tasks(), before, "the removed link's open started a task");
     }
 
-    /// A put is admitted from the channel's connect on, before the link's
-    /// task has run: a record that a later event of the circuit processes
-    /// finds its `OUT` connected, as every `connectionCallback` before that
-    /// event has set `isConnected` (`dbCa.c:832`), and the type with it
-    /// (`:862`): a record that picks what it puts by the target's type has it.
+    /// A put is admitted, and its target's type known, by the state it would
+    /// be issued from, whatever the channel's receivers have been told: from
+    /// the connect on, though another channel's value processes the record
+    /// first, and no longer once the circuit is lost.
     #[epics_base_rs::epics_test]
-    async fn a_put_is_admitted_before_the_links_task_runs() {
+    async fn a_put_is_admitted_by_the_state_it_is_issued_from() {
         use crate::channel::AccessRights;
         let db = PvDatabase::new();
         db.add_record(
@@ -2123,21 +2125,7 @@ mod tests {
         ] {
             let rights = AccessRights { read: true, write };
             opened.channel.publish_double(rights);
-            opened
-                .channel
-                .conn_view()
-                .lane()
-                .announce(|s| s.connected(rights, Some(DbFieldType::Double), 1));
-            let sent = || {
-                let fold = opened.channel.conn_fold();
-                fold.connected && fold.write == write
-            };
-            let deadline =
-                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-            while !sent() {
-                assert!(std::time::Instant::now() < deadline, "never sent");
-                task::sleep(std::time::Duration::from_millis(1)).await;
-            }
+            assert!(!opened.is_connected(), "told of the connect");
             assert_eq!(resolver.put_admission(link), admission, "write {write}");
             assert_eq!(
                 resolver.link_shape(link),
@@ -2147,6 +2135,24 @@ mod tests {
                 })
             );
         }
+
+        let rights = AccessRights {
+            read: true,
+            write: true,
+        };
+        opened.channel.publish_double(rights);
+        let lane = opened.channel.conn_view().lane();
+        lane.announce(|s| s.connected(rights, Some(DbFieldType::Double), 1));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !opened.is_connected() {
+            assert!(std::time::Instant::now() < deadline, "never told");
+            task::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(resolver.put_admission(link), PutAdmission::Connected);
+        opened.channel.unpublish();
+        assert!(opened.is_connected(), "told of the loss");
+        assert_eq!(resolver.put_admission(link), PutAdmission::Refused);
+        assert_eq!(resolver.link_shape(link), None);
         assert!(!opened.connected.is_set(), "the link's task ran");
     }
 

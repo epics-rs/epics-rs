@@ -2724,18 +2724,28 @@ mod tests {
         let timeout = Duration::from_millis(300);
         let user = AsynUser::new(0).with_timeout(timeout);
         let mut buf = [0u8; 32];
-        let before = TAKEN.load(Ordering::SeqCst);
-        let start = std::time::Instant::now();
-        let res = drv.io_read_octet(&user, &mut buf);
-        let elapsed = start.elapsed();
-        let during = TAKEN.load(Ordering::SeqCst) - before;
+        // A read that no signal reached is made again.
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut reads = Vec::new();
+        let reached = loop {
+            let before = TAKEN.load(Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            let res = drv.io_read_octet(&user, &mut buf);
+            reads.push((start.elapsed(), res));
+            let reached = TAKEN.load(Ordering::SeqCst) != before;
+            if reached || std::time::Instant::now() >= deadline {
+                break reached;
+            }
+        };
         done.store(true, Ordering::SeqCst);
         kicker.join().unwrap();
 
-        let err = res.unwrap_err();
-        assert_eq!(err.status(), AsynStatus::Timeout, "got {err:?}");
-        assert!(elapsed >= timeout, "a 300 ms read ended after {elapsed:?}");
-        assert!(during >= 1, "no signal reached the read");
+        for (elapsed, res) in reads {
+            let err = res.unwrap_err();
+            assert_eq!(err.status(), AsynStatus::Timeout, "got {err:?}");
+            assert!(elapsed >= timeout, "a 300 ms read ended after {elapsed:?}");
+        }
+        assert!(reached, "no signal reached the read");
     }
 
     #[test]

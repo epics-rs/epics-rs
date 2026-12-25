@@ -131,13 +131,28 @@ async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
 
     // (a) caget a scalar from each record — search over UDP (blocking
     //     responder) then READ_NOTIFY over TCP (blocking per-client thread).
-    let (_ft, ao_val) = client.caget("E2E:AO").await.expect("caget E2E:AO");
+    let connect = async |pv| {
+        let ch = client.create_channel(pv);
+        ch.wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("channel connects to the blocking server");
+        ch
+    };
+    let ch = connect("E2E:AO").await;
+    let (_ft, ao_val) = ch
+        .get_with_timeout(fact_budget::FACT_BUDGET)
+        .await
+        .expect("caget E2E:AO");
     assert_eq!(
         ao_val,
         EpicsValue::Double(1.5),
         "caget reads the seeded ao VAL over the blocking front-end (search port {udp_port}, tcp port {tcp_port})"
     );
-    let (_lft, lo_val) = client.caget("E2E:LO").await.expect("caget E2E:LO");
+    let (_lft, lo_val) = connect("E2E:LO")
+        .await
+        .get_with_timeout(fact_budget::FACT_BUDGET)
+        .await
+        .expect("caget E2E:LO");
     assert_eq!(
         lo_val,
         EpicsValue::Long(7),
@@ -149,10 +164,6 @@ async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
     //     client thread processes the record and posts a monitor event → the
     //     subscription circuit's event-task thread delivers it → the client
     //     monitor receives it. All server-side steps run on park_on std::threads.
-    let ch = client.create_channel("E2E:AO");
-    ch.wait_connected(fact_budget::FACT_BUDGET)
-        .await
-        .expect("channel connects to the blocking server");
     let mut monitor = ch.subscribe().await.expect("subscribe");
 
     let initial = monitor
@@ -166,7 +177,9 @@ async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
         "camonitor delivers the initial value on subscribe"
     );
 
-    client.caput("E2E:AO", "2.5").await.expect("caput E2E:AO");
+    ch.put_nowait(&EpicsValue::Double(2.5))
+        .await
+        .expect("caput E2E:AO");
 
     let update = monitor
         .recv()
@@ -185,11 +198,11 @@ async fn blocking_rtems_server_serves_real_ca_client_end_to_end() {
     //     re-entry, no task::spawn. A returned Ok means the server sent the
     //     completion reply; caget then confirms the value committed.
     client
-        .caput_callback("E2E:AO", "3.5", 5.0)
+        .caput_callback("E2E:AO", "3.5", fact_budget::FACT_BUDGET.as_secs_f64())
         .await
         .expect("WRITE_NOTIFY completes");
-    let (_aft, after) = client
-        .caget("E2E:AO")
+    let (_aft, after) = ch
+        .get_with_timeout(fact_budget::FACT_BUDGET)
         .await
         .expect("caget after WRITE_NOTIFY");
     assert_eq!(

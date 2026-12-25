@@ -1,0 +1,11 @@
+1..10
+ok  1 - program variables
+ok  2 - program variables
+ok  3 - program variables
+ok  4 - program variables
+ok  5 - program variables
+ok  6 - variables of a state and of a state set
+ok  7 - variables of a block: 44 88
+ok  8 - an element of an assigned array
+ok  9 - members of a C struct, an array of C
+ok 10 - a function and its parameters: 67

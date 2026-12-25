@@ -20,6 +20,7 @@ use std::time::{Instant, SystemTime};
 use epics_libcom_rs::SharedArray;
 use epics_libcom_rs::runtime::answered;
 use epics_libcom_rs::runtime::background::facility::contain;
+use epics_libcom_rs::runtime::exit::{Closer, Closing, EndWait};
 use epics_libcom_rs::runtime::task::{StackSizeClass, ThreadPriority, block_on_thread_loop};
 use epics_libcom_rs::runtime::worker_pool::{SetLease, Worker, WorkerPool, WorkerRole};
 use tokio::sync::{mpsc, oneshot};
@@ -288,6 +289,20 @@ impl Drop for ActorScope {
 /// plain `std::thread`, a tokio worker).
 pub(crate) fn current_actor() -> Option<ActorId> {
     CURRENT_ACTOR.with(|cur| cur.get())
+}
+
+/// What the end of the process asks of a port, without keeping it reachable.
+pub(crate) struct PortEnd {
+    id: ActorId,
+    /// The driver's own shutdown and its drop.
+    closer: Closer,
+}
+
+impl PortEnd {
+    /// The wait of this thread for the driver to be gone.
+    pub(crate) fn wait(&self) -> EndWait {
+        (self.closer.end_wait()).for_itself(crate::port_handle::waits_for_this_thread(self.id))
+    }
 }
 
 /// The port taken by a thread that is not its own, as C's callers take it:
@@ -1904,6 +1919,7 @@ pub(crate) struct PortActor {
     helpers: Option<WorkerPool<1>>,
     /// Theirs is the port thread's.
     pub(crate) priority: ThreadPriority,
+    closer: Closer,
 }
 
 /// A cell still queued when the actor goes runs its body as refused: a cell
@@ -1948,6 +1964,7 @@ impl PortActor {
         let cells = Arc::new(CellQueue::for_port(flags.can_block, flags.multi_device));
         let input_eos = InputEos::of(&*driver);
         let lend = Lend::new(Arc::clone(&driver.base().port_name), Arc::clone(&cells));
+        let closer = Closer::new(format!("port '{}'", driver.base().port_name));
         let mut actor = Self {
             id: ActorId::new(),
             driver,
@@ -1966,11 +1983,19 @@ impl PortActor {
             left: None,
             helpers: None,
             priority: ThreadPriority::Medium,
+            closer,
         };
         // A step deferred while the driver was built, before it had an actor,
         // runs here: no request may see it pending.
         actor.run_deferred();
         actor
+    }
+
+    pub(crate) fn end(&self) -> PortEnd {
+        PortEnd {
+            id: self.id,
+            closer: self.closer.clone(),
+        }
     }
 
     /// This actor's [`ActorLink`]. Hand it to every [`PortHandle`] built
@@ -2097,7 +2122,8 @@ impl PortActor {
     }
 
     /// Run the actor loop with a dedicated shutdown channel.
-    /// Calls `shutdown()` on the driver before returning.
+    /// Calls `shutdown()` on the driver and drops it before returning. Say
+    /// that it is gone before dropping the [`Closing`].
     ///
     /// A port stops for exactly two reasons, and dropping a
     /// [`PortRuntimeHandle`](crate::runtime::port::PortRuntimeHandle) is
@@ -2121,7 +2147,7 @@ impl PortActor {
     /// `runtime::port::StopRequest`), so no request or connect the actor
     /// reaches after that gets past its gate; the `stop.sent()` checks below
     /// only make the actor leave promptly, whatever the traffic.
-    pub fn run_with_shutdown(self, shutdown_rx: mpsc::Receiver<()>) {
+    pub fn run_with_shutdown(self, shutdown_rx: mpsc::Receiver<()>) -> Closing {
         // Publish our identity for the whole life of the actor thread: every
         // `PortDriver` method we dispatch below runs on this thread, so a
         // driver that calls back into its own port through a `PortHandle` can
@@ -2135,6 +2161,7 @@ impl PortActor {
             .enable_time()
             .build()
             .unwrap();
+        let closer = self.closer.clone();
         let lend = Arc::clone(&self.lend);
         let mut actor = Box::new(self);
         let mut actor = block_on_thread_loop(&rt, async move {
@@ -2207,7 +2234,10 @@ impl PortActor {
             }
             actor
         });
+        let closing = closer.begin();
         let _ = actor.driver.shutdown();
+        drop(actor);
+        closing
     }
 
     /// C `portConnectTimerCallback` + `portConnectProcessCallback`

@@ -7,6 +7,7 @@
 mod common;
 mod passes;
 
+mod a_controller_says_goodbye_over_its_ip_port;
 mod a_put_of_out_moves_the_lock_set;
 mod a_refused_move_completes_past_a_full_band;
 mod axis_from_out_link;

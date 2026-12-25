@@ -980,6 +980,7 @@ fn connect_event(
             server_addr,
             priority,
             writer: writer.clone(),
+            claim: None,
             applied,
         })),
         Err(_) => TransportEvent::ChannelRefused(Box::new(super::types::ChannelRefused {
@@ -2649,16 +2650,25 @@ fn process_command(
                 return;
             };
             let claim = Claim::for_minor(conn.writer.io.server_minor());
-            // Ahead of the claim, so ahead of any frame its server answers.
+            let mut frame = Some(claim.frame(cid, pv_name.as_bytes(), set_up));
+            // Ahead of the claim, so ahead of any frame its server answers;
+            // the coordinator sends a claim that connects its channel, so
+            // that nothing asked of the channel is ahead of it.
             if let Claim::Connects(access) = claim {
                 let native = (set_up.type_code, set_up.count);
                 // Nothing is read for the channel before its claim is sent.
                 let _ = send_owing(event_tx, |applied| {
-                    connect_event(cid, None, native, access, circuit, &conn.writer, applied)
+                    let mut event =
+                        connect_event(cid, None, native, access, circuit, &conn.writer, applied);
+                    if let TransportEvent::ChannelCreated(created) = &mut event {
+                        created.claim = frame.take();
+                    }
+                    event
                 });
             }
-            let frame = claim.frame(cid, pv_name.as_bytes(), set_up);
-            send_frame(connections, circuit, frame);
+            if let Some(frame) = frame {
+                send_frame(connections, circuit, frame);
+            }
         }
         TransportCommand::SubscriptionUpdate {
             sid,
@@ -2696,30 +2706,15 @@ fn process_command(
                 return;
             }
             let peer_minor = circuit.server_minor();
-            let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
-            hdr.postsize = 16;
-            hdr.data_type = data_type;
-            hdr.cid = sid;
-            hdr.available = subid;
-            // C parity (`comQueSend.cpp:285`): extended form for
-            // `nElem >= 0xffff`. Same boundary as READ_NOTIFY above.
-            if count >= 0xFFFF {
-                if hdr.set_payload_size(16, count, peer_minor).is_err() {
-                    epics_libcom_rs::stderr_println!(
-                        "CA: {server_addr}: dropping EVENT_ADD for sid {sid}: \
-                         extended header needed but peer speaks CA minor \
-                         {peer_minor} (< 9) — ECA_BADCOUNT"
-                    );
-                    return;
-                }
-            } else {
-                hdr.count = count as u16;
-            }
-
-            let mut mask_payload = [0u8; 16];
-            mask_payload[12..14].copy_from_slice(&mask.to_be_bytes());
-
-            let frame = [&hdr.to_bytes_extended()[..], &mask_payload[..]].concat();
+            let Some(frame) = event_add_frame(sid, data_type, count, subid, mask, peer_minor)
+            else {
+                epics_libcom_rs::stderr_println!(
+                    "CA: {server_addr}: dropping EVENT_ADD for sid {sid}: \
+                     extended header needed but peer speaks CA minor \
+                     {peer_minor} (< 9) — ECA_BADCOUNT"
+                );
+                return;
+            };
             send_frame(connections, (server_addr, priority), frame);
         }
         TransportCommand::Unsubscribe {
@@ -2842,6 +2837,31 @@ fn read_notify_frame(
         hdr.count = count as u16;
     }
     Some(hdr.to_bytes_extended().to_vec())
+}
+
+/// A `CA_PROTO_EVENT_ADD`, its header extended as [`read_notify_frame`]'s;
+/// `None` when the peer predates that form.
+pub(super) fn event_add_frame(
+    sid: u32,
+    data_type: u16,
+    count: u32,
+    subid: u32,
+    mask: u16,
+    peer_minor: u16,
+) -> Option<Vec<u8>> {
+    let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+    hdr.postsize = 16;
+    hdr.data_type = data_type;
+    hdr.cid = sid;
+    hdr.available = subid;
+    if count >= 0xFFFF {
+        hdr.set_payload_size(16, count, peer_minor).ok()?;
+    } else {
+        hdr.count = count as u16;
+    }
+    let mut mask_payload = [0u8; 16];
+    mask_payload[12..14].copy_from_slice(&mask.to_be_bytes());
+    Some([&hdr.to_bytes_extended()[..], &mask_payload[..]].concat())
 }
 
 /// Whether `circuit` still holds `key`. A sid names a channel only on the
@@ -5264,6 +5284,43 @@ mod circuit_bound_command_tests {
             ],
             "B's own commands go out on B"
         );
+    }
+
+    /// Sent with the connect, for the coordinator to queue ahead of whatever
+    /// the connected channel is asked; a refused channel is asked nothing.
+    #[tokio::test]
+    async fn a_claim_that_connects_goes_with_its_connect() {
+        let (server_addr, priority) = key();
+        for (minor, type_code, with_the_connect) in [(1, 6, true), (1, 99, false), (2, 6, false)] {
+            let (mut connections, io, mut frames) = established();
+            io.set_server_minor(minor);
+            let (event_tx, mut events) = answered::channel();
+            let create = TransportCommand::CreateChannel {
+                cid: 1,
+                pv_name: "X".into(),
+                server_addr,
+                priority,
+                set_up: ReplySetUp {
+                    minor,
+                    sid: 7,
+                    type_code,
+                    count: 1,
+                },
+            };
+            process_command(create, &mut connections, &event_tx);
+            let carried = match events.try_recv() {
+                Ok(TransportEvent::ChannelCreated(created)) => created.claim,
+                _ => None,
+            };
+            let sent = frames.try_recv().ok();
+            assert_eq!(
+                (carried.is_some(), sent.is_some()),
+                (with_the_connect, !with_the_connect),
+                "minor {minor}, type {type_code}"
+            );
+            let claim = carried.or(sent).unwrap();
+            assert_eq!(claim[..2], CA_PROTO_CREATE_CHAN.to_be_bytes());
+        }
     }
 
     /// Both pumps of a circuit report its death, and the second report can be

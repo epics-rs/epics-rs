@@ -3,7 +3,9 @@
 //! `$OUT_DIR/<stem>.rs`. `pvSync.st` and `raceCommon.st` are included by
 //! others, `race.st` is commented out of the Makefile, and `skeleton.st`
 //! is a template; none of them is built. Nor is a program snc-rs does not
-//! translate yet.
+//! translate yet. `own/` holds this crate's programs, each with the TAP it
+//! must print: C's `seqMain` prints it too, but where the program is for a
+//! defect C's run-time has.
 //!
 //! It also derives this crate's own `exec_backend` / `tokio_backend` cfg, as
 //! `std-rs`'s build script explains: the CA-remote cases need a CA server,
@@ -40,6 +42,7 @@ fn main() {
     for program in seq_validate_programs() {
         epics_seq_rs::snc::build::compile(format!("validate/{program}.st"));
     }
+    epics_seq_rs::snc::build::compile_dir("own");
 }
 
 fn seq_validate_programs() -> &'static [&'static str] {

@@ -3004,6 +3004,7 @@ impl PvDatabase {
                 retired.push(link);
             }
             self.bind_forwards(&inst);
+            self.settle_closes(&inst);
         }
         drop((retired, removed, opens));
         converted
@@ -3305,41 +3306,83 @@ impl PvDatabase {
         });
     }
 
-    /// C `doCloseLinks` over every record (`iocInit.c:665-704`), from
-    /// `iocShutdown` before `initHookAfterCloseLinks`: under each record's
-    /// hold its CA and JSON links are removed ([`Self::remove_link`]), its
-    /// dsxt device is closed, and a record either
-    /// touched is left PACT, so nothing processes it again. A DB link whose
-    /// target is not here, or whose CA view was opened, is such a CA link,
-    /// and an `isolated` build's DB links are removed too (`iocInit.c:680`);
-    /// the lock sets are not split, as C's `dbDbRemoveLink` splits them
-    /// (`dbDbLink.c:141`).
-    pub(crate) fn close_links(&self, isolated: bool) {
+    /// Whether C `doCloseLinks` removes `link` (`iocInit.c:679-684`): a CA or
+    /// a JSON link. A DB link whose target is not here, or whose CA view was
+    /// opened, is such a CA link, and an `isolated` build's DB links are
+    /// removed too.
+    fn closes_link(&self, isolated: bool, link: &crate::server::record::ParsedLink) -> bool {
         use crate::server::record::{DbLinkType, ParsedLink};
-        let cells: Vec<Arc<super::RecordCell>> =
-            self.inner.records.read().values().cloned().collect();
-        for rec in cells {
-            // An `epicsExit` from inside a record's processing reaches here
-            // on the thread that is processing it. C locks that record again
-            // and closes it; this port cannot alias the frame's borrow, so
-            // the record is left as it is.
-            let Some(mut inst) = rec.try_write() else {
-                continue;
-            };
-            // Dropped after the hold.
-            let removed = self.remove_links(&mut inst, |link| match link {
-                ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
-                link => matches!(
-                    link.link_type_after_init(),
-                    DbLinkType::CaLink | DbLinkType::JsonLink
-                ),
-            });
-            if inst.close_device() || !removed.is_empty() {
-                inst.enter_pact();
-            }
-            drop(inst);
-            drop(removed);
+        match link {
+            ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
+            link => matches!(
+                link.link_type_after_init(),
+                DbLinkType::CaLink | DbLinkType::JsonLink
+            ),
         }
+    }
+
+    /// [`RecordCell::closes`] once `instance`'s links or its dset changed,
+    /// under its hold.
+    fn settle_closes(&self, instance: &crate::server::record::RecordInstance) {
+        let Some(cell) = instance.cell() else {
+            return;
+        };
+        cell.settle_closes(|isolated| {
+            instance.closes_device()
+                || crate::server::record::declared_fields(instance.record.record_type())
+                    .filter(|desc| crate::types::link_class_of(desc).is_some())
+                    .filter_map(|desc| instance.stored_link(desc.name))
+                    .any(|link| self.closes_link(isolated, link))
+        });
+    }
+
+    /// C `doCloseLinks` over every record (`iocInit.c:665-704`), from
+    /// `iocShutdown` before `initHookAfterCloseLinks`. As C it waits for no
+    /// record that has nothing to close; one held past the way out's bound is
+    /// named and left as it is.
+    pub(crate) fn close_links(&self, isolated: bool) {
+        let mut open: Vec<Arc<super::RecordCell>> =
+            self.inner.records.read().values().cloned().collect();
+        crate::runtime::exit::EndWait::new("the records").wait(|what| {
+            open.retain(|rec| !self.close_links_of(rec, isolated));
+            let Some(held) = open.iter().find(|rec| rec.closes(isolated)) else {
+                return true;
+            };
+            // The rest of a lock set is held with the record a call is in.
+            let mut names: Vec<_> = open
+                .iter()
+                .filter(|rec| rec.in_use())
+                .map(|rec| rec.name().to_string())
+                .collect();
+            if names.is_empty() {
+                names.push(held.name().to_string());
+            }
+            *what = format!("a call of record '{}'", names.join("', '")).into();
+            false
+        });
+    }
+
+    /// C `doCloseLinks`' pass over one record, under its hold: its CA and
+    /// JSON links are removed ([`Self::remove_link`]), its dsxt device is
+    /// closed, and a record either touched is left PACT, so nothing processes
+    /// it again. The lock sets are not split, as C's `dbDbRemoveLink` splits
+    /// them (`dbDbLink.c:141`). False while another thread holds the record.
+    fn close_links_of(&self, rec: &RecordCell, isolated: bool) -> bool {
+        // An `epicsExit` from inside a record's processing reaches here on
+        // the thread that is processing it. C locks that record again and
+        // closes it; this port cannot alias the frame's borrow, so the record
+        // is left as it is.
+        let Some(mut inst) = rec.try_write() else {
+            return rec.busy_on_this_thread();
+        };
+        // Dropped after the hold.
+        let removed = self.remove_links(&mut inst, |link| self.closes_link(isolated, link));
+        if inst.close_device() || !removed.is_empty() {
+            inst.enter_pact();
+        }
+        drop(inst);
+        drop(removed);
+        true
     }
 
     /// [`Self::remove_link`] of each link of `instance` that `closes` picks,
@@ -6930,6 +6973,7 @@ impl LinkChange {
         instance: &mut crate::server::record::RecordInstance,
     ) {
         self._unbound = db.open_put_link(instance, self.field);
+        db.settle_closes(instance);
     }
 
     /// The old link's queued puts dropped, and the CP edge and the connect
@@ -10805,6 +10849,63 @@ mod one_link_per_field {
         db.post_property("R", post).unwrap();
         db.put_pv_static("R.INPC", r#"{pva:"C"}"#).await.unwrap();
         assert_eq!(lset.calls(), (vec![], vec![]));
+    }
+
+    /// What `doCloseLinks` asks a record without its lock is what its links
+    /// and its dset are, whichever way they came: `[iocShutdown, an isolated
+    /// one]`.
+    #[epics_macros_rs::epics_test]
+    async fn what_closes_follows_each_change() {
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", |db| async move {
+                db.register_link_set("pva", Arc::new(Ledger::default()))
+                    .await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "X") {}
+                record(calc, "N") {field(INPA, "1")}
+                record(calc, "R") {field(INPA, "X")}
+                record(calc, "C") {field(FLNK, "ELSEWHERE.PROC CA")}
+                record(calc, "J") {field(INPL, {pva:"A"})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let closes = |name: &str| {
+            let rec = db.get_record(name).unwrap();
+            [false, true].map(|isolated| rec.closes(isolated))
+        };
+        assert_eq!(closes("X"), [true, true], "its device support");
+        assert_eq!(closes("N"), [false, false]);
+        assert_eq!(closes("R"), [false, true]);
+        assert_eq!(closes("C"), [true, true]);
+        assert_eq!(closes("J"), [true, true]);
+
+        let text = |link: &str| EpicsValue::String(link.into());
+        let steps = [
+            (r#"{pva:"B"}"#, [true, true]),
+            ("X", [false, true]),
+            ("1", [false, false]),
+        ];
+        for (link, wanted) in steps {
+            db.put_pv_no_process("R.INPA", text(link)).await.unwrap();
+            assert_eq!(closes("R"), wanted, "a put of {link}");
+        }
+        for (link, wanted) in steps {
+            let post = crate::server::device_support::PropertyPost {
+                writes: vec![("INPA".into(), text(link))],
+                post_field: "VAL".into(),
+            };
+            db.post_property("R", post).unwrap();
+            assert_eq!(closes("R"), wanted, "a post of {link}");
+        }
+        for (link, wanted) in steps {
+            db.put_pv_static("R.INPA", link).await.unwrap();
+            assert_eq!(closes("R"), wanted, "a static set of {link}");
+        }
     }
 
     /// A link its lset left undefined refuses a put and a record's own post

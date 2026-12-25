@@ -954,6 +954,7 @@ mod tests {
         let (db, mut q) = circuit().await;
         let b = q.pv("b", "B");
         let resetter = db.clone();
+        let started = std::time::Instant::now();
         let reset = crate::runtime::task::spawn_background(
             crate::runtime::task::CallbackPriority::Medium,
             async move {
@@ -961,7 +962,6 @@ mod tests {
                 release(&resetter).await;
             },
         );
-        let started = std::time::Instant::now();
         assert_eq!(b.put_sync(EpicsValue::Short(1)).await, Ok(()));
         assert!(started.elapsed() >= Duration::from_millis(300));
         let _ = reset.await;

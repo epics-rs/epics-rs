@@ -36,10 +36,16 @@ The rules that shape:
   constant) is left unqualified. It resolves through `use super::*` to
   the companion, whose own items shadow the [`c`] glob. Generated names
   start with `seqg_`, as in C. User identifiers keep their SNL spelling,
-  which is why the lints in the `allow` above are off. SNL statement
+  which is why the lints in the `allow` above are off. One that is a Rust
+  keyword is written raw, `r#type`, and `self`, `Self`, `super`, `crate`
+  and `_`, which cannot be, as `seqg_id_self`, as is an event flag, a
+  function, a program or a C name called `None`, `Some`, `Ok` or `Err`; a
+  companion uses the same spelling. A block's variable or a parameter `x`
+  is `seqg_local_x`: C lets it hide an event flag, the program or a C
+  name, and Rust lets no `let` hide a constant or a static. SNL statement
   shapes come from upstream, so `clippy::all` is off as well.
 - Tables. They are `static`s. [`SeqChan::var`] is a non-capturing
-  closure, `|v| &v.x`, which stands in for C's `offsetof`.
+  closure, `|seqg_v| &seqg_v.x`, which stands in for C's `offsetof`.
   [`SeqProgram::validate`] is the check `seq` makes before it starts a
   program.
 - Signatures. The functions match [`EventFn`], [`ActionFn`], [`SsFn`]
@@ -63,24 +69,30 @@ The rules that shape:
   element is `a.at(i)` (`a.at(i).at(j)`), with the subscript emitted
   `as usize`; a `string`'s character is `s.at(i)` the same way, a
   `c_char`. A compound assignment or increment is
-  `x.modify(|v| *v += e)`. Every operand is evaluated before a lock is
-  taken, so `x = x + 1` is a `get` followed by a `set`, and `x += y`
-  reads `y` first. No code holds two variable locks at once.
-- Pointers. A [`Ptr`] points into a variable's cell, as C's points into
-  its memory, so it sees later writes and keeps the cell alive. Where C
-  converts a value to a pointer type (an assignment, an initializer, a
-  `return`, an SNL function's argument), `&x` is `x.ptr()`
-  (`a.at(i).ptr()`) and an array or a `string` decays with
+  `x.modify(|seqg_v| *seqg_v += e)`. Every operand is evaluated before a
+  lock is taken, so `x = x + 1` is a `get` followed by a `set`, and
+  `x += y` reads `y` first. No code holds two variable locks at once.
+- Pointers. A [`Ptr`] points into a variable's cell, as C's points
+  into its memory, so it sees later writes and keeps the cell alive.
+  Where C converts a value to a pointer type (an assignment, an
+  initializer, a `return`, an SNL function's argument), `&x` is
+  `x.ptr()` (`a.at(i).ptr()`) and an array or a `string` decays with
   `Ptr::from(&a)`; a call without a prototype passes them as places
-  (see Calls). `*p` and `p[i]` are places: `p.get()`, `p.set(e)`,
+  (see Calls). A foreign value there is converted by `Ptr::from` too:
+  its Rust type tells whether it is a text, a pointer or [`Null`]. Two
+  conversions of one `&str` are two texts, so their pointers differ.
+  `*p` and `p[i]` are places: `p.get()`, `p.set(e)`,
   `p.offset(i).get()`. `p + n` is `p.offset(n)`, `p - q` is
-  `p.diff(&q)`, and `==` compares addresses, an array's or a `string`'s
-  too, as C's decay makes it. A read or write through null, outside the
-  variable, or into a literal panics where C's is undefined. A
-  `void *` is a `Ptr<c_void>`: C's conversion to it is `p.erase()` and
-  from it `v.cast::<T>()`, which panics unless `T` is the type it was
-  made from. snc-rs refuses `*v` and arithmetic on it, as ISO C does,
-  and a cast of an integer to a pointer, which has no cell to point to.
+  `p.diff(&q)`, and `==` compares addresses, an array's or a
+  `string`'s too, as C's decay makes it. Two different texts or
+  pointers of a `?:` are made the pointer that C gives it, `Ptr::from`
+  of each; two references or literals of one Rust type stay as they
+  are. A read or write through null, outside the variable, or into a
+  literal panics where C's is undefined. A `void *` is a
+  `Ptr<c_void>`: C's conversion to it is `p.erase()` and from it
+  `v.cast::<T>()`, which panics unless `T` is the type it was made
+  from. snc-rs refuses `*v` and arithmetic on it, as ISO C does, and a
+  cast of an integer to a pointer, which has no cell to point to.
 - C semantics. A value assigned to, or passed as, a numeric of another
   type is emitted `as _`. An operator on a foreign value or member,
   whose C type snc-rs does not know, is an [`arith`] call
@@ -89,8 +101,22 @@ The rules that shape:
   take two of one type as they are, structs and pointers too. With a
   `double` the foreign operand is cast `as f64`. A C truth value is spelled out as `!= 0` or
   `== 0`. Source parentheses and empty statements are dropped.
+- `NULL`. The companion's item of that name, or [`Null`] if it has none:
+  null as a pointer, 0 as an integer. A companion function called with it
+  takes a [`Null`], or an `impl Into<Ptr<T>>`, a [`c::CSrc`] or a
+  [`c::CDst`] where other callers pass a pointer.
 - Literals. A string literal is a `&str`, or `&b"..."[..]` when it is
   not UTF-8.
+- Arrays in braces. A foreign value where an array in a brace list starts
+  is that array or its first element. It is an element, cast to C's type,
+  if with an array the list would hold too much: `int m[2][2] = {RED, 1,
+  2, 3}`. Elsewhere its Rust type tells: for `int m[2][2] = {ROW, 3}` an
+  `[i32; 2]` or an `i32`, for a `string` or a character array a
+  [`c::CSrc`] or a number (`c::InitList`); an enum's constant needs a cast
+  there, `{(int)RED, 3}`.
+- `true` and `false` are Rust's, 1 and 0 where C reads a number. A
+  companion's function gets these names as `bool`s, any other truth value
+  (`!0`, `x > 1`) as C's `int`.
 - Calls. A run-time call is `seqg_env.<snake_case>(...)`, with every
   argument snc fills in written out. A foreign call passes each argument
   by C's decay rule, since snc-rs sees no prototype: an array or `&x`
@@ -100,8 +126,8 @@ The rules that shape:
   [`c::CSrc`] and takes its argument by the same rule. A destination is
   a [`c::CDst`]. A [`c`] function's `char *` parameter that it returns
   or keeps a pointer into (`strchr`, `strstr`, `epicsStrtok_r`) is
-  passed a [`CharPtr`] value by the Pointers rule, so C's null constant
-  is `CharPtr::default()`. A foreign call's
+  passed a [`CharPtr`] value by the Pointers rule, so a constant 0 is
+  `CharPtr::default()`. A foreign call's
   result is cast `as _` where it is used (an assignment or `pvPut`
   target, an initializer, a typed `seqg_env` parameter), which makes
   C's implicit conversion explicit, so a companion function returns its
@@ -197,20 +223,22 @@ refuses SNL code that assigns an element of a global.
 A foreign `struct`, `union`, `enum` or `typename` is the companion type
 of C's name, its tag dropped (`struct struct_t` is `struct_t`), and is
 `Clone` and [`Zeroed`] as every variable's type is; a struct or union
-that `?:` selects is also [`arith::AsIs`]. A struct has a
-`pub` field per C member: `s.a` is the place `s.field(|v| &mut v.a)`, a
+that `?:` selects is also [`arith::AsIs`]. A struct has a `pub` field
+per C member: `s.a` is the place `s.field(|seqg_v| &mut seqg_v.a)`, a
 [`Field`], which `&s.a` points into and whose array decays to a pointer
 along the member, and `p->a` is the same place through the [`Ptr`]. A
 union keeps C's shared storage in a [`UnionBytes`] with a pair of
 accessors per member, `a()` and `set_a(x)`, so `u.a` is
-`u.view(|v| v.a(), |v, x| v.set_a(x))`, a [`View`], and one member
-reads back the bytes another wrote. A pointer member read over another
-member's write panics, where C's is undefined. A union member has no
-address, so snc-rs refuses `&u.a`. snc-rs knows a union only by an SNL
-declaration that names one; any other foreign aggregate is taken to be
-a struct. An enum is its integer type and a constant per enumerator. A
-brace initializer is `T::from` a tuple of its shape (`{1, {0.1}}` is
-`(1, (0.1,))`), which converts each member as C's initialization does.
+`u.view(|seqg_v| seqg_v.a(), |seqg_v, seqg_x| seqg_v.set_a(seqg_x))`,
+a [`View`], and one
+member reads back the bytes another wrote. A pointer member read over
+another member's write panics, where C's is undefined. A union member
+has no address, so snc-rs refuses `&u.a`. snc-rs knows a union only by
+an SNL declaration that names one; any other foreign aggregate is taken
+to be a struct. An enum is its integer type and a constant per
+enumerator. A brace initializer is `T::from` a tuple of its shape (`{1,
+{0.1}}` is `(1, (0.1,))`), which converts each member as C's
+initialization does.
 
 When a fragment has no arm, the build fails with that text, so a
 changed upstream `.st` cannot compile against a stale companion. A
@@ -274,7 +302,9 @@ buffer and its meta data. It takes `varLock` under `sp->lock` (the
 1. The program registry (`seq_cmd.c` `globals.lock`), held across a
    traversal's callback.
 2. [`pvt::Program::dynamic`]: `sp->lock`. A channel's `DbChan` lives in
-   it, read and replaced only under it, so there is no channel lock.
+   it, replaced only under it, so there is no channel lock. What the
+   queries (`seqShow`, `seqChanShow`, `seqcar`, `seqQueueShow`,
+   `seq_gather_stats`) show of it they read without it, as C does.
 3. [`pvt::Chan::var_lock`]: `varLock`, around the meta data and the
    channel's variable cells.
 4. A [`SeqVar`] cell. Two cells of one channel (the buffer and a `+s`
@@ -282,23 +312,49 @@ buffer and its meta data. It takes `varLock` under `sp->lock` (the
 
 These are leaves, under which nothing is taken: an `Sscb`'s `mask`,
 `get_req`, `put_req`, `told`, `meta`, `time_entered` and `wakeup_time`,
-a `SeqQueue`, a [`pvt::SeqEvent`], and the pv layer's own locks.
+a `SeqQueue`, a [`pvt::SeqEvent`], a [`pvt::SyncSem`], and the pv
+layer's own locks.
+
+A `SeqQueue` and the flag synced to it change under one hold of
+`dynamic`, so an element in the queue has its flag set until the program
+clears it. C flushes and clears in two steps.
 
 Where C relocks `sp->lock`, the callee takes the caller's hold instead:
 `ss_wakeup` takes only the masks, `ef_set_locked` and
 `ss_read_buffer_selective` take the `ProgDyn`, and the connection
-handler has a locked form of `seq_camonitor`. No seq lock is held
-across `PvVar::destroy` or a blocking wait. The pv layer never runs a
-callback inside a request call, so a caller may hold `dynamic` across
-one, as C's connection handler holds `sp->lock` across
-`pvVarMonitorOn`.
+handler turns the monitor under its own hold. No seq lock is held
+across the making of a channel, `PvVar::destroy`, a blocking wait, or a
+get or put, which on an in-process pv may answer inside the call: the CA
+client's threads take `dynamic`, so nothing waits for them under it. The
+connection handler alone makes a request under `dynamic`,
+`PvVar::monitor_on`, as C's does under `sp->lock`. A monitor's first
+event never comes inside that call, and on the client's callback thread
+it does not wait; on an in-process channel it takes the record's lock.
+So `dynamic` comes before a record's lock, and nothing that may run
+under a record's lock takes `dynamic`.
+
+An event wakes every state set that waits for it, as in C, and no wake
+is ever left out: a condition may read more than the channel the event
+is on. What a `SYNC` get or put in a condition may itself have brought
+comes late, or the condition would ask again at once, without end: the
+request's answer, whatever else comes during the call, and after it a
+monitor event of the channel put. These wake after a pause that doubles
+from 1 ms to 100 ms and starts again when a state is entered or the
+conditions make no `SYNC` call; a get that an in-process pv answered
+inside the call wakes 1 ms after the last pass over the conditions. An
+answer given inside the call wakes whether or not a condition names the
+variable. Any other event wakes at once, also one that comes during a
+call in an action or an entry or exit block. C asks without end in
+process, and over CA its `SYNC` wait takes these wakes away. Under `+s`
+a get wakes its own state set too; in C it wakes nobody.
 
 # Modules
 
 One module per C file: `seq.rs` `seq_main.c`, `task.rs` `seq_task.c`,
 `ca.rs` `seq_ca.c`, `state_set.rs` `seq_if.c`, `queue.rs`
 `seq_queue.c`, `mac.rs` `seq_mac.c`, `prog.rs` `seq_prog.c`, `cmd.rs`
-`seq_cmd.c`, `qry.rs` `seq_qry.c`, `pv.rs` `pvCa.c`. [`ChanCell`]
+`seq_cmd.c`, `qry.rs` `seq_qry.c`, `pv.rs` `pvCa.c`. [`pvt::SyncSem`]
+is C's `syncSem` with the pause of a late wake, [`ChanCell`]
 carries the value transfer and [`c`] the `printf` family, where a null
 `%s` prints `(null)`, as glibc does. What one module calls in another
 is public and reached through [`pvt`]. `snc` is C `src/snc` and the cpp

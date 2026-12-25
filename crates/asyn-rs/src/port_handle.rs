@@ -189,6 +189,8 @@ fn guard_reentrant(actor: ActorId, port_name: &str, what: &str) -> AsynResult<bo
 thread_local! {
     /// The ports whose driver this thread holds through a [`DriverHold`].
     static HELD: std::cell::RefCell<Vec<ActorId>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The ports that wait for the work this thread does [`off_port`].
+    static LEFT: std::cell::RefCell<Vec<ActorId>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The port this thread is [`Serving`].
     static SERVES: Cell<Option<ActorId>> = const { Cell::new(None) };
     /// The ports this thread is inside a [`ForbidBlocking`] scope for.
@@ -222,6 +224,30 @@ impl Serving {
 impl Drop for Serving {
     fn drop(&mut self) {
         SERVES.with(|serves| serves.set(self.outer));
+    }
+}
+
+/// Whether the port of `actor` cannot end before this thread returns: its own
+/// thread, one that holds it, or one in work it left and has yet to end.
+pub(crate) fn waits_for_this_thread(actor: ActorId) -> bool {
+    crate::port_actor::current_actor() == Some(actor)
+        || HELD.with(|held| held.borrow().contains(&actor))
+        || LEFT.with(|left| left.borrow().contains(&actor))
+}
+
+/// Counts its port in [`LEFT`] while alive.
+struct Left;
+
+impl Left {
+    fn enter(port: ActorId) -> Self {
+        LEFT.with(|left| left.borrow_mut().push(port));
+        Self
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        LEFT.with(|left| left.borrow_mut().pop());
     }
 }
 
@@ -341,6 +367,7 @@ pub(crate) fn off_port<R>(lend: &Lend, work: impl FnOnce() -> R) -> AsynResult<R
     HELD.with(|held| held.borrow_mut().remove(at));
     let scope = scope_of_caller(true);
     let _serving = Serving::of(served_port().unwrap_or(port), scope);
+    let _left = Left::enter(port);
     let done = work();
     lend.take_again(scope, answer)?;
     HELD.with(|held| held.borrow_mut().insert(at, port));
@@ -537,6 +564,12 @@ impl WeakPortHandle {
     /// ([`crate::port::PortDriverBase::sync_connection_edge`]).
     pub(crate) fn wake(&self) {
         self.cells.nudge();
+    }
+
+    /// Whether the port cannot end before this thread returns: the port's own
+    /// thread, or one that is in a request of it.
+    pub fn waits_for_this_thread(&self) -> bool {
+        waits_for_this_thread(self.actor)
     }
 
     /// The handle, or `None` once the last [`PortHandle`] has dropped.
@@ -2824,11 +2857,11 @@ mod tests {
         handle.queue_request(&cell, &AsynUser::new(0)).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("blocked"));
 
-        let other = handle.clone();
+        let other = handle
+            .try_submit(RequestOp::Int32Read, AsynUser::new(0))
+            .unwrap();
         std::thread::spawn(move || {
-            other
-                .submit_blocking(RequestOp::Int32Read, AsynUser::new(0))
-                .unwrap();
+            other.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
             tx.send("other").unwrap();
         });
         assert!(
@@ -2976,15 +3009,7 @@ mod tests {
         handle
             .submit_blocking(RequestOp::BlockProcess { all_devices: true }, as_t(t))
             .unwrap();
-        let waiter = handle.clone();
-        let (tx, ran) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            waiter
-                .submit_blocking(RequestOp::Int32Read, as_t(t))
-                .unwrap();
-            tx.send(()).unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(200));
+        let read = handle.try_submit(RequestOp::Int32Read, as_t(t)).unwrap();
         assert_eq!(
             handle
                 .submit_blocking(RequestOp::BlockProcess { all_devices: true }, as_t(t))
@@ -3002,7 +3027,7 @@ mod tests {
         // Released, both run in queue order; T's read leaves T the holder.
         cell.unblock_process_callback(true).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("other"));
-        ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        read.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
         handle
             .submit_blocking(RequestOp::UnblockProcess { all_devices: true }, as_t(t))
             .unwrap();

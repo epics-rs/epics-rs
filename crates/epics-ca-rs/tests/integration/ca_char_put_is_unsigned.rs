@@ -30,7 +30,6 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use epics_base_rs::runtime::task::block_on_sync;
 use epics_base_rs::server::database::PvDatabase;
@@ -64,9 +63,6 @@ const UNSIGNED: [i32; 2] = [200, 201];
 /// What sign-extension would store instead (`putCharLong`, unreachable from CA).
 const SIGNED: [i32; 2] = [-56, -55];
 
-/// How long a read waits before the circuit is declared silent.
-const READ_TIMEOUT: Duration = Duration::from_millis(2000);
-
 /// Which driver a script ran against — only used to label assertion failures.
 #[derive(Clone, Copy, Debug)]
 enum Loops {
@@ -94,7 +90,8 @@ struct Raw {
 impl Raw {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
-        sock.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("timeout");
         Self { sock }
     }
 

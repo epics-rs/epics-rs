@@ -469,7 +469,7 @@ fn a_file_put_that_fails_says_so_to_code_that_has_the_driver() {
     for (name, make) in ways {
         let port = Port::new(name, false);
         port.files(NDFileMode::Single, false);
-        port.frame().join().unwrap();
+        port.settled(port.frame());
         let p = port.ctrl.lock().params;
         port.put_octet(p.file_name, "refused");
 

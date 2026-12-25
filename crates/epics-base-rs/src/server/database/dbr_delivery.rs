@@ -351,6 +351,17 @@ enum Body<'a> {
     Read(&'a mut Snapshot),
 }
 
+impl Update<'_> {
+    /// [`Snapshot::place`](crate::server::snapshot::Snapshot::place) of the
+    /// value.
+    pub(super) fn place(&self) -> Option<std::num::NonZeroU64> {
+        match &self.body {
+            Body::Log(_) => self.log.place(),
+            Body::Read(read) => read.place,
+        }
+    }
+}
+
 /// The scalar a log carries by value.
 fn scalar(value: LogValue<'_>) -> Option<EpicsValue> {
     match value {

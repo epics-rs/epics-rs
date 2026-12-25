@@ -9,32 +9,51 @@
 
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, LazyLock, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use asyn_rs::port_handle::{PortHandle, WeakPortHandle};
 use epics_libcom_rs::runtime::answered::{UnboundedSender, WeakUnboundedSender};
-use epics_libcom_rs::runtime::exit::at_exit;
-use epics_libcom_rs::runtime::time::deadline_from_now;
+use epics_libcom_rs::runtime::exit::{CALL_LIMIT, at_exit};
+use epics_libcom_rs::runtime::time::{deadline_after, deadline_from_now};
 use tokio::sync::watch;
 
 use super::PluginParamMsg;
 use crate::plugin::channel::{NDArraySender, WeakNDArraySender};
+use crate::plugin::file_base::FILES;
 use crate::plugin::wiring::WiringRegistry;
 
 /// How long the plugins may go on with the frames queued before the end.
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
-/// How long past [`DRAIN_LIMIT`] the exit waits for the files to close.
+/// How long past [`DRAIN_LIMIT`] the exit waits for a plugin that writes to
+/// its file. One that closes it is waited for to its end.
 const CLOSE_LIMIT: Duration = Duration::from_secs(20);
 /// How long past [`DRAIN_LIMIT`] a plugin that writes no file has to say what
-/// it drops.
+/// it drops, and a plugin whose file has closed to say that it is over.
 const DROP_LIMIT: Duration = Duration::from_secs(1);
 
 /// A running plugin. Every handle is weak, so the registry keeps none alive.
 struct Plugin {
     port: String,
+    handle: WeakPortHandle,
     data_loop: WeakUnboundedSender<PluginParamMsg>,
     input: WeakNDArraySender,
     wiring: Weak<WiringRegistry>,
     writes_files: bool,
+}
+
+impl Plugin {
+    /// Whether it cannot end before this thread returns: its data loop's or
+    /// one of its callback threads, told by their names, or one in a request
+    /// of its port that closes its file.
+    fn waits_for_this_thread(&self) -> bool {
+        let port = &*self.port;
+        self.handle.waits_for_this_thread() && FILES.on_this_thread()
+            || thread::current().name().is_some_and(|name| {
+                name.strip_prefix("plugin-data-") == Some(port)
+                    || (name.strip_prefix(port)).is_some_and(|rest| rest.starts_with("_Plugin_"))
+            })
+    }
 }
 
 /// How far the exit has come with a plugin.
@@ -83,6 +102,7 @@ pub(super) async fn begun() {
 /// Every plugin registers the callback, and the first one run ends them all:
 /// exit callbacks run last first, so that is before any plugin's port stops.
 pub(super) fn register(
+    handle: &PortHandle,
     data_loop: &UnboundedSender<PluginParamMsg>,
     input: &NDArraySender,
     wiring: &Arc<WiringRegistry>,
@@ -93,6 +113,7 @@ pub(super) fn register(
         plugins.retain(|p| p.data_loop.strong_count() > 0);
         plugins.push(Plugin {
             port: input.port_name().to_string(),
+            handle: handle.downgrade(),
             data_loop: data_loop.downgrade(),
             input: input.downgrade(),
             wiring: Arc::downgrade(wiring),
@@ -109,10 +130,16 @@ fn end_plugins(drain: Duration, close: Duration) {
     let begun = Instant::now();
     let drain_until = deadline_from_now(drain);
     let say_until = deadline_from_now(drain + DROP_LIMIT);
-    let close_until = deadline_from_now(drain + close);
+    let mut close_until = deadline_from_now(drain + close);
+    let mut say_at = drain_until;
     let plugins = std::mem::take(&mut *PLUGINS.lock());
     let plugins = that_reach_a_file(plugins);
     let mut stages = vec![Stage::Waiting; plugins.len()];
+    // One that calls the exit itself is left as it is.
+    let calls = plugins.iter().position(Plugin::waits_for_this_thread);
+    if let Some(calls) = calls {
+        stages[calls] = Stage::Over;
+    }
     let (exit, over) = channel();
     let end = |plugin: usize, stages: &mut [Stage]| {
         stages[plugin] = Stage::Ending;
@@ -136,28 +163,43 @@ fn end_plugins(drain: Duration, close: Duration) {
             }
         }
         let waiting = stages.contains(&Stage::Waiting);
-        let mut at_work = (plugins.iter().zip(&stages))
+        let at_work: Vec<_> = (plugins.iter().zip(&stages))
             .filter(|&(_, &stage)| stage != Stage::Over)
             .map(|(plugin, _)| plugin)
-            .peekable();
-        let until = if waiting {
-            drain_until
-        } else if at_work.peek().is_none() {
-            return;
-        } else if at_work.any(|plugin| plugin.writes_files) {
-            close_until
-        } else {
-            say_until
-        };
-        match over.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            .collect();
+        if at_work.is_empty() {
+            break;
+        }
+        let writes_files = at_work.iter().any(|plugin| plugin.writes_files);
+        let now = Instant::now();
+        if FILES.under_way() {
+            close_until = close_until.max(deadline_after(now, 2 * DROP_LIMIT));
+        }
+        let last = if writes_files { close_until } else { say_until };
+        if now >= say_at {
+            say_at = deadline_after(now, CALL_LIMIT);
+            if !FILES.say() {
+                let ports: Vec<_> = at_work.iter().map(|plugin| &*plugin.port).collect();
+                epics_libcom_rs::stderr_println!(
+                    "exit: waiting for {}, {} s at most",
+                    ports.join(", "),
+                    last.saturating_duration_since(now)
+                        .as_millis()
+                        .div_ceil(1000)
+                );
+            }
+        }
+        let until = if waiting { drain_until } else { last };
+        let look = until.min(deadline_after(now, DROP_LIMIT));
+        match over.recv_timeout(look.saturating_duration_since(now)) {
             Ok(plugin) => stages[plugin] = Stage::Over,
-            Err(_) if waiting => {}
+            Err(_) if waiting || Instant::now() < until => {}
             Err(_) => break,
         }
     }
     let after = begun.elapsed().as_secs();
-    for (plugin, stage) in plugins.iter().zip(stages) {
-        if stage == Stage::Over {
+    for (nr, (plugin, stage)) in plugins.iter().zip(stages).enumerate() {
+        if stage == Stage::Over && calls != Some(nr) {
             continue;
         }
         let (work, loss) = if plugin.writes_files {
@@ -261,13 +303,12 @@ fn above(plugin: usize, stages: &[Stage], feeds: &[Feed]) -> Vec<bool> {
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, mpsc};
-    use std::thread;
 
     use asyn_rs::interfaces::InterfaceMask;
     use asyn_rs::port::{PortDriverBase, PortFlags};
     use asyn_rs::request::RequestOp;
     use asyn_rs::user::AsynUser;
-    use epics_libcom_rs::runtime::exit::call_at_exits;
+    use epics_libcom_rs::runtime::exit::{call_at_exits, exit};
     use fact_budget::FACT_BUDGET;
     use parking_lot::{Condvar, Mutex, MutexGuard};
 
@@ -300,6 +341,8 @@ mod tests {
         /// The write of a frame of this id or a later one waits.
         stuck_from: Option<i32>,
         waiting: bool,
+        /// A close ends the process with status 3.
+        close_exits: bool,
     }
 
     impl Disk {
@@ -379,6 +422,9 @@ mod tests {
         }
 
         fn close_file(&mut self) -> ADResult<()> {
+            if self.disk.state.lock().close_exits {
+                exit(3);
+            }
             self.disk.log("close");
             Ok(())
         }
@@ -415,6 +461,23 @@ mod tests {
             params: &mut WritePort<'_>,
         ) -> WriteOutcome<i32> {
             self.ctrl.lock().write_int32(reason, value, verdict, params)
+        }
+
+        fn off_port_writes(&self) -> Vec<usize> {
+            self.ctrl.lock().off_port_writes()
+        }
+
+        fn int32_off_port(
+            &self,
+            reason: usize,
+            _addr: i32,
+            value: i32,
+            verdict: WriteVerdict<i32>,
+            port: OffPort,
+        ) -> SettledWrite {
+            self.ctrl
+                .lock()
+                .int32_off_port(reason, value, verdict, port)
         }
 
         fn validate_octet(
@@ -790,6 +853,60 @@ mod tests {
             s.done == ["open", "1", "close"]
         });
         assert_eq!(stuck.done(), ["open"]);
+    }
+
+    /// `close` ends the process from the plugin's own close: it is named and
+    /// not waited for, and the file of another plugin takes its frames.
+    fn ends_the_process_from_its_close(port: &str, mode: i32, close: fn(&Plugin)) {
+        if !own_process::is_child() {
+            let begun = Instant::now();
+            let output = own_process::Child::of_this_test().output();
+            let [stdout, stderr] =
+                [output.stdout, output.stderr].map(|out| String::from_utf8(out).unwrap());
+            assert_eq!(output.status.code(), Some(3), "{stderr}");
+            assert!(
+                stderr.contains(&format!("{port}: still at work on its file 0 s after")),
+                "{stderr}"
+            );
+            let frames = ["open", "1", "2", "3", "4", "close"];
+            assert!(stdout.contains(&format!("{frames:?}")), "{stdout}{stderr}");
+            assert!(begun.elapsed() < DRAIN_LIMIT, "{stderr}");
+            return;
+        }
+        let (disk, other) = (Arc::<Disk>::default(), Disk::stuck());
+        let written = Arc::clone(&other);
+        at_exit("the other file", move || println!("{:?}", written.done()));
+        let queued = Arc::clone(&other);
+        let _other = Plugin::stream_stuck_on_its_first_frame("END_OTHER", &other);
+        let plugin = Plugin::new(port, &disk, mode == STREAM, mode);
+        disk.state.lock().close_exits = true;
+        at_exit("frees the other file", move || queued.free());
+        close(&plugin);
+        loop {
+            thread::park();
+        }
+    }
+
+    #[test]
+    fn a_close_on_the_data_loop_may_end_the_process() {
+        ends_the_process_from_its_close("END_LOOP", SINGLE, |plugin| {
+            let auto_save = plugin.handle.ndarray_params.auto_save;
+            plugin.put(auto_save, 1).unwrap();
+            plugin.settle();
+            plugin.publish(1);
+        });
+    }
+
+    #[test]
+    fn a_close_in_a_put_may_end_the_process() {
+        ends_the_process_from_its_close("END_PORT", STREAM, |plugin| {
+            let capture = plugin.handle.ndarray_params.capture;
+            plugin.put(capture, 1).unwrap();
+            plugin.settle();
+            plugin.publish(1);
+            plugin.settle();
+            let _ = plugin.put(capture, 0);
+        });
     }
 
     #[test]

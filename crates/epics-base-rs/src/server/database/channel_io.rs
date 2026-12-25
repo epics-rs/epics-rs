@@ -137,7 +137,11 @@ impl DbAccessChannel {
         .ok()?;
         let mut buf = Vec::new();
         encode_dbr_into(&mut buf, dbr_type, &snapshot).ok()?;
-        decode_counted(dbr_type, buf, snapshot.value.count(), count)
+        let mut got = decode_counted(dbr_type, buf, snapshot.value.count(), count);
+        if let Some(got) = &mut got {
+            got.place = snapshot.place;
+        }
+        got
     }
 
     /// C `dbChannel_put` (`db_access.c:833`), a `dbPutField`: the put

@@ -18,8 +18,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use tokio::sync::Semaphore;
-use tokio::sync::mpsc::{self, error::SendError};
+use tokio::sync::mpsc::{
+    self,
+    error::{SendError, TryRecvError, TrySendError},
+};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
 use super::task::ThreadDrive;
 
@@ -43,12 +46,29 @@ impl<T> Receiver<T> {
         self.rx.poll_recv(cx)
     }
 
-    pub fn try_recv(&mut self) -> Result<T, mpsc::error::TryRecvError> {
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         self.rx.try_recv()
+    }
+
+    /// # Panics
+    ///
+    /// Inside an async runtime.
+    pub fn blocking_recv(&mut self) -> Option<T> {
+        self.rx.blocking_recv()
     }
 
     pub fn is_empty(&self) -> bool {
         self.rx.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rx.len()
+    }
+
+    /// Refuses every later send; what was accepted before is still received,
+    /// then `None`.
+    pub fn close(&mut self) {
+        self.rx.close();
     }
 
     /// Refuses every later send and takes the next message accepted before;
@@ -83,7 +103,10 @@ impl<T> Drop for Receiver<T> {
 /// [`channel`] with room for `room` messages not taken yet.
 pub fn bounded<T>(room: usize) -> (Sender<T>, BoundedReceiver<T>) {
     let (tx, rx) = channel();
-    let room = Arc::new(Semaphore::new(room));
+    let room = Arc::new(Room {
+        free: Semaphore::new(room),
+        size: room,
+    });
     let receiver = BoundedReceiver {
         room: Arc::clone(&room),
         rx,
@@ -91,10 +114,17 @@ pub fn bounded<T>(room: usize) -> (Sender<T>, BoundedReceiver<T>) {
     (Sender { tx, room }, receiver)
 }
 
+/// What a [`bounded`] channel has room for. A message uses up its permit; the
+/// receiver makes it again as it takes the message.
+struct Room {
+    free: Semaphore,
+    size: usize,
+}
+
 /// The sending half of a [`bounded`] channel.
 pub struct Sender<T> {
     tx: mpsc::UnboundedSender<T>,
-    room: Arc<Semaphore>,
+    room: Arc<Room>,
 }
 
 impl<T> Clone for Sender<T> {
@@ -109,38 +139,118 @@ impl<T> Clone for Sender<T> {
 impl<T> Sender<T> {
     /// Waits for room; the message comes back once the receiver has ended.
     pub async fn send(&self, message: T) -> Result<(), SendError<T>> {
-        match self.room.acquire().await {
-            // The receiver makes it again as it takes the message.
-            Ok(room) => room.forget(),
-            Err(_) => return Err(SendError(message)),
+        match self.reserve().await {
+            Ok(permit) => permit.send(message),
+            Err(_) => Err(SendError(message)),
         }
-        self.tx.send(message)
+    }
+
+    /// Waits for room for one message.
+    pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>> {
+        match self.room.free.acquire().await {
+            Ok(room) => Ok(Permit { tx: &self.tx, room }),
+            Err(_) => Err(SendError(())),
+        }
+    }
+
+    pub fn try_reserve(&self) -> Result<Permit<'_, T>, TrySendError<()>> {
+        match self.room.free.try_acquire() {
+            Ok(room) => Ok(Permit { tx: &self.tx, room }),
+            Err(TryAcquireError::NoPermits) => Err(TrySendError::Full(())),
+            Err(TryAcquireError::Closed) => Err(TrySendError::Closed(())),
+        }
     }
 
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
+
+    /// The room left.
+    pub fn capacity(&self) -> usize {
+        self.room.free.available_permits()
+    }
+
+    pub fn max_capacity(&self) -> usize {
+        self.room.size
+    }
+}
+
+/// Room for one message in a [`bounded`] channel, given back if it is dropped.
+/// It holds up no end of the receiver, which refuses the message then.
+pub struct Permit<'a, T> {
+    tx: &'a mpsc::UnboundedSender<T>,
+    room: SemaphorePermit<'a>,
+}
+
+impl<T> Permit<'_, T> {
+    pub fn send(self, message: T) -> Result<(), SendError<T>> {
+        self.room.forget();
+        self.tx.send(message)
+    }
 }
 
 /// The receiving half of a [`bounded`] channel.
 pub struct BoundedReceiver<T> {
-    room: Arc<Semaphore>,
+    room: Arc<Room>,
     rx: Receiver<T>,
 }
 
 impl<T> BoundedReceiver<T> {
     pub async fn recv(&mut self) -> Option<T> {
         let message = self.rx.recv().await;
+        self.taken(message)
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        let message = self.rx.try_recv()?;
+        self.room.free.add_permits(1);
+        Ok(message)
+    }
+
+    /// # Panics
+    ///
+    /// Inside an async runtime.
+    pub fn blocking_recv(&mut self) -> Option<T> {
+        let message = self.rx.blocking_recv();
+        self.taken(message)
+    }
+
+    fn taken(&self, message: Option<T>) -> Option<T> {
         if message.is_some() {
-            self.room.add_permits(1);
+            self.room.free.add_permits(1);
         }
         message
+    }
+
+    /// Refuses every later send, one that waits for room or holds a
+    /// [`Permit`] too; what was accepted before is still received, then
+    /// `None`.
+    pub fn close(&mut self) {
+        self.room.free.close();
+        self.rx.close();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rx.len()
+    }
+
+    /// The room left.
+    pub fn capacity(&self) -> usize {
+        self.room.free.available_permits()
+    }
+
+    pub fn max_capacity(&self) -> usize {
+        self.room.size
     }
 }
 
 impl<T> Drop for BoundedReceiver<T> {
     fn drop(&mut self) {
-        self.room.close();
+        self.close();
     }
 }
 
@@ -176,5 +286,46 @@ mod tests {
         drop(rx);
         assert_eq!(poll(given_room), Poll::Ready(Err(SendError(2))));
         assert_eq!(poll(without), Poll::Ready(Err(SendError(3))));
+    }
+
+    #[test]
+    fn a_permit_takes_room_until_it_is_dropped() {
+        let (tx, rx) = bounded::<i32>(1);
+        let permit = tx.try_reserve().unwrap();
+        assert_eq!((tx.capacity(), rx.capacity(), tx.max_capacity()), (0, 0, 1));
+        assert_eq!(tx.try_reserve().err(), Some(TrySendError::Full(())));
+        drop(permit);
+        assert_eq!((tx.capacity(), rx.max_capacity()), (1, 1));
+    }
+
+    #[test]
+    fn every_way_to_take_a_message_makes_room() {
+        let (tx, mut rx) = bounded(1);
+        let send = |message| tx.try_reserve().unwrap().send(message).unwrap();
+        send(1);
+        assert_eq!((rx.len(), rx.is_empty()), (1, false));
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        send(2);
+        assert_eq!(rx.blocking_recv(), Some(2));
+        send(3);
+        assert_eq!(poll(std::pin::pin!(rx.recv())), Poll::Ready(Some(3)));
+        assert_eq!(rx.capacity(), 1);
+    }
+
+    /// The end waits for no holder of a permit.
+    #[test]
+    fn a_closed_channel_gives_what_it_accepted_and_refuses_a_permits_message() {
+        let (tx, mut rx) = bounded(3);
+        let (accepted, late, dropped) = (tx.try_reserve(), tx.try_reserve(), tx.try_reserve());
+        accepted.unwrap().send(1).unwrap();
+        rx.close();
+        assert!(tx.is_closed());
+        assert_eq!(tx.try_reserve().err(), Some(TrySendError::Closed(())));
+        assert_eq!(late.unwrap().send(2), Err(SendError(2)));
+        assert_eq!(rx.blocking_recv(), Some(1));
+        assert_eq!(rx.blocking_recv(), None);
+        drop(rx);
+        assert_eq!(dropped.unwrap().send(3), Err(SendError(3)));
     }
 }

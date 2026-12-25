@@ -121,10 +121,6 @@ impl MotorRecord {
         }
         let undone = self.undo_loads(commands);
         let place = !undone && refused(is_load);
-        if place {
-            // The pass ends that load, not only a STUP.
-            self.internal.stup_ack = false;
-        }
         if refused(|c| matches!(c, MotorCommand::Stop { .. })) {
             self.drop_button_behind_stop();
         }

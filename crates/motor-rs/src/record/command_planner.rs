@@ -2661,6 +2661,8 @@ impl MotorRecord {
         match &event {
             Some(MotorEvent::UserWrite(cmd_src)) => self.serve_put(*cmd_src),
             Some(MotorEvent::DeviceUpdate(status)) => {
+                let awaited = self.internal.in_flight == InFlight::Load
+                    || self.stat.mip.contains(MipFlags::DELAY_ACK);
                 self.process_motor_info(status);
                 // C 1345: the callback acknowledging a BUSY STUP skips
                 // the motor-stopped branch — it is the GET_INFO
@@ -2668,9 +2670,10 @@ impl MotorRecord {
                 // already ran via process_motor_info (poll-time NTM
                 // lives in check_completion's still-moving path, which
                 // C also runs: the gate only covers the stopped case),
-                // and the next poll evaluates completion.
+                // and the next poll evaluates completion. The answer to a
+                // load or to a delay's own GET_INFO is that poll.
                 let ended = self.end_refused(&refused);
-                let answered = self.internal.stup_ack && self.stat.movn == 0;
+                let answered = self.internal.stup_ack && self.stat.movn == 0 && !awaited;
                 if ended || answered {
                     let mut effects = ProcessEffects::default();
                     self.recompute_lvio_during_motion();

@@ -9587,3 +9587,43 @@ fn a_stop_waits_for_no_load_of_the_place() {
         }
     }
 }
+
+#[test]
+fn a_status_that_answers_a_get_info_answers_a_load_too() {
+    for waits in ["the place", "a position", "a delay", "the end of a move"] {
+        let mut axis = Axis::to_five();
+        if waits == "a delay" {
+            axis.write("DLY", 0.5);
+        }
+        if waits != "the end of a move" {
+            assert_eq!(axis.stopped(5.0), []);
+        }
+        if waits == "a delay" {
+            let id = axis.rec.next_delay_id - 1;
+            axis.state.lock().unwrap().expired_delay_id = Some(id);
+            assert_eq!(axis.pass(), []);
+        }
+        let (sent, raw) = if waits == "a position" {
+            axis.set("SET", 1);
+            assert_eq!(axis.pass(), []);
+            axis.write("DVAL", 7.0);
+            (Load(7.0), 700.0)
+        } else {
+            axis.write("MRES", 0.02);
+            (Load(5.0), 250.0)
+        };
+        let first = if waits == "the end of a move" {
+            counts(&mut axis, 500.0, false)
+        } else {
+            axis.pass()
+        };
+        assert_eq!(first, [sent], "{waits}");
+        if waits != "a position" {
+            axis.set("STUP", 1);
+            assert_eq!(axis.pass(), []);
+        }
+        assert_eq!((axis.rec.stat.dmov, axis.rec.stat.stup), (0, 2), "{waits}");
+        assert_eq!(counts(&mut axis, raw, false), []);
+        assert_eq!((axis.rec.stat.dmov, axis.rec.stat.stup), (1, 0), "{waits}");
+    }
+}

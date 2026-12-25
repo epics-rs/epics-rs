@@ -3343,6 +3343,8 @@ where
             }
         }
     };
+    // Its gets end with the circuit, not with the time the writer has left.
+    drop(std::mem::take(&mut state.parked_reads));
     writer.stop().await;
 
     // Cleanup: cancel all subscriptions. PR #592 dbServerStats —
@@ -8997,6 +8999,8 @@ pub(crate) struct ParkedRead {
 struct ParkedSlot {
     token: u64,
     read: Arc<ParkedRead>,
+    /// Keeps the read asked for; a record's needs none.
+    _asker: Option<epics_base_rs::server::pv::ReadAsker>,
     /// Sends the read, where that could not be done at once.
     sender: Option<epics_base_rs::runtime::task::TaskAbortHandle>,
     /// The result, held while an earlier read of the channel is still
@@ -9005,7 +9009,10 @@ struct ParkedSlot {
 }
 
 /// A parked read leaves by being answered, by its channel's retirement or
-/// with the circuit; each drops it, and this stops its sender on all three.
+/// with the circuit; each drops it, off every lock, and with it all that is
+/// kept for the read elsewhere: its sender stops here, and its
+/// [`ReadAsker`](epics_base_rs::server::pv::ReadAsker) takes it out of the
+/// line it waits in.
 #[cfg(tokio_backend)]
 impl Drop for ParkedSlot {
     fn drop(&mut self) {
@@ -9172,9 +9179,18 @@ impl ParkedReads {
     ) {
         let token = self.next_token;
         self.next_token += 1;
-        let pv = match &read.target {
-            ChannelTarget::SimplePv(pv) => Some(pv.clone()),
-            ChannelTarget::RecordField { .. } => None,
+        let parked = Arc::downgrade(&self.parked);
+        let settle = move |result: CaResult<epics_base_rs::server::snapshot::Snapshot>| {
+            if let Some(parked) = parked.upgrade() {
+                parked.settle(sid, token, result.map(Some));
+            }
+        };
+        let (pv, asker) = match &read.target {
+            ChannelTarget::SimplePv(pv) => {
+                let (done, asker) = epics_base_rs::server::pv::ReadDone::new(settle);
+                (Some((pv.clone(), done)), Some(asker))
+            }
+            ChannelTarget::RecordField { .. } => (None, None),
         };
         let (dbr_type, refresh) = (read.read.hdr.data_type, read.refresh);
         self.parked
@@ -9185,24 +9201,19 @@ impl ParkedReads {
             .push_back(ParkedSlot {
                 token,
                 read,
+                _asker: asker,
                 sender: None,
                 settled: None,
             });
-        let Some(pv) = pv else {
+        let Some((pv, done)) = pv else {
             // A record answers at once: `answer` reads it.
             return self.parked.settle(sid, token, Ok(None));
         };
-        let parked = Arc::downgrade(&self.parked);
-        let settle = move |result: CaResult<epics_base_rs::server::snapshot::Snapshot>| {
-            if let Some(parked) = parked.upgrade() {
-                parked.settle(sid, token, result.map(Some));
-            }
-        };
         let fetch = async move {
             if refresh {
-                pv.refresh_with(dbr_type, settle).await
+                pv.refresh_with(dbr_type, done).await
             } else {
-                pv.read_with(dbr_type, settle).await
+                pv.read_with(dbr_type, done).await
             }
         };
         let mut sending = Box::pin(
@@ -16025,7 +16036,7 @@ mod destroyed_channel_teardown_tests {
     /// A database holding one pending PV, `AR4:pending`, and one ready one,
     /// `AR4:val`; the pending PV is handed back to ready it.
     #[cfg(tokio_backend)]
-    async fn parked_read_db() -> (
+    pub(super) async fn parked_read_db() -> (
         Arc<PvDatabase>,
         Arc<epics_base_rs::server::pv::ProcessVariable>,
     ) {
@@ -16049,7 +16060,7 @@ mod destroyed_channel_teardown_tests {
     /// Ready `pv` with [`ready_snapshot`], its held writes sent from the
     /// test's runtime.
     #[cfg(tokio_backend)]
-    fn ready(pv: &epics_base_rs::server::pv::ProcessVariable) {
+    pub(super) fn ready(pv: &epics_base_rs::server::pv::ProcessVariable) {
         let reactor = epics_base_rs::runtime::task::Reactor::current().expect("a runtime");
         pv.make_ready(ready_snapshot(), &reactor);
     }
@@ -17916,6 +17927,94 @@ mod destroyed_channel_teardown_tests {
         ready(&pending);
         assert_eq!(next_read_notify_ioids(&mut drain).await, [2]);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    /// The places its reads left.
+    #[cfg(tokio_backend)]
+    #[derive(Default)]
+    pub(super) struct Line(pub(super) parking_lot::Mutex<Vec<u64>>);
+
+    #[cfg(tokio_backend)]
+    impl epics_base_rs::server::pv::ReadLine for Line {
+        fn leave(&self, place: u64) {
+            self.0.lock().push(place);
+        }
+    }
+
+    /// The reads of `pv` that are sent, none answered.
+    #[cfg(tokio_backend)]
+    pub(super) fn sent_reads(
+        pv: &epics_base_rs::server::pv::ProcessVariable,
+    ) -> Arc<parking_lot::Mutex<Vec<epics_base_rs::server::pv::ReadDone>>> {
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let reads = sent.clone();
+        pv.set_read_forward(Arc::new(move |_, done| {
+            reads.lock().push(done);
+            Box::pin(std::future::ready(()))
+        }));
+        sent
+    }
+
+    #[cfg(tokio_backend)]
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while !holds() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    /// However a channel ends, its GET leaves the line it waits in upstream,
+    /// and one still on its way there has no line to wait in once it comes.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_get_upstream_ends_with_its_channel() {
+        #[derive(Clone, Copy, Debug)]
+        enum End {
+            Clear,
+            HangUp,
+            PvRemoved,
+        }
+
+        for end in [End::Clear, End::HangUp, End::PvRemoved] {
+            let (db, pv) = parked_read_db().await;
+            ready(&pv);
+            let sent = sent_reads(&pv);
+            let peer: SocketAddr = "127.0.0.1:55309".parse().unwrap();
+            let (mut client, _conn_rx, _acf_tx, circuit) = spawn_server(db.clone(), peer);
+            let opening = [version_frame(), create_chan_frame(1, "AR4:pending")].concat();
+            client.write_all(&opening).await.expect("sent");
+            let sid = read_create_chan_sid(&mut client, fact_budget::FACT_BUDGET).await;
+            let gets = [read_notify_frame(sid, 1), read_notify_frame(sid, 2)].concat();
+            client.write_all(&gets).await.expect("sent");
+            until("both are sent", || sent.lock().len() == 2).await;
+            let line = Arc::new(Line::default());
+            let waits = |get: usize| sent.lock()[get].waits_in(&line, get as u64);
+            assert!(waits(0));
+
+            let mut client = Some(client);
+            match end {
+                End::Clear => {
+                    let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+                    clear.cid = sid;
+                    clear.available = 1;
+                    let client = client.as_mut().expect("it stays");
+                    client.write_all(&clear.to_bytes()).await.expect("sent");
+                }
+                End::HangUp => drop(client.take()),
+                End::PvRemoved => {
+                    assert!(db.remove_simple_pv("AR4:pending").await.is_some());
+                }
+            }
+            let left = format!("{end:?}: the get leaves its line");
+            until(&left, || *line.0.lock() == [0]).await;
+            let ended = format!("{end:?}: the get on its way ends");
+            until(&ended, || !waits(1)).await;
+            drop(client);
+            let _ = circuit.await;
+        }
     }
 
     /// C's `delete vc` drops the reads it finds waiting (gatePv.cc:599). The
@@ -23228,6 +23327,39 @@ mod circuit_writer_tests {
             .expect("handle_client does not panic")
             .expect("a hang-up ends the circuit cleanly");
         assert_eq!(value(), EpicsValue::Double(3.0));
+    }
+
+    /// The gets of a peer that hung up end with its circuit, not with the time
+    /// the writer has left for what the peer no longer takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_get_upstream_does_not_wait_for_the_writer_to_give_up() {
+        use super::destroyed_channel_teardown_tests::{Line, parked_read_db, ready, sent_reads};
+        let (db, pv) = parked_read_db().await;
+        ready(&pv);
+        let sent = sent_reads(&pv);
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        let mut c = circuit(db.clone(), 1024);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        let create =
+            super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "AR4:pending");
+        c.client
+            .write_all(&create)
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        let get = read_notify(sid, 1, 1);
+        c.client.write_all(&get).await.expect("write READ_NOTIFY");
+        settled().await;
+        let line = Arc::new(Line::default());
+        assert!(sent.lock()[0].waits_in(&line, 0));
+
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        settled().await;
+        c.client.shutdown().await.expect("hang up");
+        settled().await;
+        assert_eq!(*line.0.lock(), [0]);
+        assert!(!c.server.is_finished(), "the writer still has its time");
+        let _ = c.server.await;
     }
 
     /// A put may end the server, as one to a gateway's quit PV does. The

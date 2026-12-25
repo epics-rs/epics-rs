@@ -64,7 +64,7 @@ use epics_base_rs::server::pv::{
     WriteHook,
 };
 #[cfg(tokio_backend)]
-use epics_base_rs::server::pv::{PvSubscription, ReadDone, ReadForward};
+use epics_base_rs::server::pv::{PvSubscription, ReadDone, ReadForward, ReadLine};
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
 use epics_base_rs::server::snapshot::{DbrClass, EnumInfo, Snapshot};
@@ -824,16 +824,57 @@ struct ReadAnswer {
 #[cfg(tokio_backend)]
 #[derive(Default)]
 struct Answers {
-    waiting: std::collections::VecDeque<ReadAnswer>,
+    /// In the order they arrived.
+    waiting: std::collections::BTreeMap<u64, ReadAnswer>,
+    /// The place of the next one.
+    next: u64,
+    /// The place of the last one, if only the PV asks for it.
+    unasked: Option<u64>,
     task: Option<std::task::Waker>,
     /// The task is gone: an answer is dropped, which answers its read.
     closed: bool,
 }
 
+/// Only answers that are asked for wait here: an answer leaves with its
+/// asker, and one whose asker is gone is dropped on arrival. A `cached` PV
+/// itself asks for the last one, or each get after a client's own put would
+/// go upstream until one is answered in time.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct AnswerLine {
+    cached: bool,
+    answers: parking_lot::Mutex<Answers>,
+}
+
+#[cfg(tokio_backend)]
+impl AnswerLine {
+    /// Whether `answer`, the last one, is kept though its asker is gone.
+    fn keeps(&self, answer: &ReadAnswer) -> bool {
+        self.cached && answer.reply.is_ok()
+    }
+}
+
+#[cfg(tokio_backend)]
+impl ReadLine for AnswerLine {
+    fn leave(&self, place: u64) {
+        let mut answers = self.answers.lock();
+        if let Some((last, answer)) = answers.waiting.last_key_value()
+            && *last == place
+            && self.keeps(answer)
+        {
+            answers.unasked = Some(place);
+            return;
+        }
+        let left = answers.waiting.remove(&place);
+        drop(answers);
+        drop(left);
+    }
+}
+
 /// The answers of a PV's reads.
 #[cfg(tokio_backend)]
 #[derive(Default)]
-struct Reads(Arc<parking_lot::Mutex<Answers>>);
+struct Reads(Arc<AnswerLine>);
 
 #[cfg(tokio_backend)]
 impl Reads {
@@ -842,10 +883,13 @@ impl Reads {
     /// the answer shows, where C forwards it too (gateVc.cc:1361-1369). A
     /// `cached` PV's brings what its value monitor does, to be stored.
     fn through(channel: Arc<CaChannel>, cached: bool) -> (ReadForward, Self) {
-        let reads = Self::default();
-        let queue = reads.0.clone();
+        let reads = Self(Arc::new(AnswerLine {
+            cached,
+            answers: Default::default(),
+        }));
+        let line = reads.0.clone();
         let forward: ReadForward = Arc::new(move |dbr_type, done| {
-            let (channel, queue) = (channel.clone(), queue.clone());
+            let (channel, line) = (channel.clone(), line.clone());
             Box::pin(async move {
                 let native = match channel.native_field_type() {
                     Ok(native) => native,
@@ -862,15 +906,22 @@ impl Reads {
                         reply,
                         done,
                     };
-                    let mut answers = queue.lock();
-                    if answers.closed {
+                    let mut answers = line.answers.lock();
+                    let place = answers.next;
+                    let asked = answer.done.waits_in(&line, place);
+                    if answers.closed || !(asked || line.keeps(&answer)) {
                         // The read is answered as this drops, off the lock.
                         drop(answers);
                         return drop(answer);
                     }
-                    answers.waiting.push_back(answer);
+                    let unasked = (!asked).then_some(place);
+                    let older = std::mem::replace(&mut answers.unasked, unasked)
+                        .and_then(|older| answers.waiting.remove(&older));
+                    answers.next += 1;
+                    answers.waiting.insert(place, answer);
                     let task = answers.task.take();
                     drop(answers);
+                    drop(older);
                     if let Some(task) = task {
                         task.wake();
                     }
@@ -883,12 +934,12 @@ impl Reads {
         (forward, reads)
     }
 
-    /// The turn of the next answer, woken for or not: its sender may have
-    /// yet to wake the task.
-    fn peek(&self, due: &mut Due) -> Option<Turn> {
-        let mut answers = self.0.lock();
-        if let Some(answer) = answers.waiting.front() {
-            return Some(Turn::At(answer.arrival));
+    /// The turn and the place of the next answer, woken for or not: its
+    /// sender may have yet to wake the task.
+    fn peek(&self, due: &mut Due) -> Option<(Turn, u64)> {
+        let mut answers = self.0.answers.lock();
+        if let Some((place, answer)) = answers.waiting.first_key_value() {
+            return Some((Turn::At(answer.arrival), *place));
         }
         if answers.task.is_none() {
             answers.task = Some(due.waker(Wait::Read));
@@ -896,12 +947,13 @@ impl Reads {
         None
     }
 
-    fn take(&self) -> Option<ReadAnswer> {
-        self.0.lock().waiting.pop_front()
+    /// The answer at `place`, unless its asker left since.
+    fn take(&self, place: u64) -> Option<ReadAnswer> {
+        self.0.answers.lock().waiting.remove(&place)
     }
 
-    fn take_all(&self) -> std::collections::VecDeque<ReadAnswer> {
-        std::mem::take(&mut self.0.lock().waiting)
+    fn take_all(&self) -> impl Iterator<Item = ReadAnswer> + use<> {
+        std::mem::take(&mut self.0.answers.lock().waiting).into_values()
     }
 
     /// Drop the answers that came in the life that ended, off the lock.
@@ -913,7 +965,7 @@ impl Reads {
 #[cfg(tokio_backend)]
 impl Drop for Reads {
     fn drop(&mut self) {
-        self.0.lock().closed = true;
+        self.0.answers.lock().closed = true;
         self.end_life();
     }
 }
@@ -1551,7 +1603,8 @@ impl Monitor {
 #[derive(Clone, Copy)]
 enum Arriving {
     Event(Monitor),
-    Read,
+    /// The answer at this place.
+    Read(u64),
 }
 
 /// One task per upstream PV — C `gatePvData` on its one callback thread:
@@ -1774,16 +1827,22 @@ impl PvTask {
     /// `Connected` is sent, and lets it be read before it wakes the monitors,
     /// whose first deliveries these are, and may answer a read meanwhile.
     fn next_arrived(&mut self, due: &mut Due) -> Option<Input> {
-        let mut arriving = self.first_taken(due)?;
-        if due.look(match arriving {
-            Arriving::Event(monitor) => self.follower(monitor).took_first(),
-            Arriving::Read => true,
-        }) {
-            arriving = self.first_taken(due)?;
-        }
-        let monitor = match arriving {
-            Arriving::Event(monitor) => monitor,
-            Arriving::Read => return self.reads.take().map(Input::Read),
+        let monitor = loop {
+            let mut arriving = self.first_taken(due)?;
+            if due.look(match arriving {
+                Arriving::Event(monitor) => self.follower(monitor).took_first(),
+                Arriving::Read(_) => true,
+            }) {
+                arriving = self.first_taken(due)?;
+            }
+            match arriving {
+                Arriving::Event(monitor) => break monitor,
+                Arriving::Read(place) => {
+                    if let Some(answer) = self.reads.take(place) {
+                        return Some(Input::Read(answer));
+                    }
+                }
+            }
         };
         let (event, first) = self.follower(monitor).next()?;
         Some(match monitor {
@@ -1803,10 +1862,10 @@ impl PvTask {
                 first = Some((turn, Arriving::Event(monitor)));
             }
         }
-        if let Some(turn) = self.reads.peek(due)
+        if let Some((turn, place)) = self.reads.peek(due)
             && first.is_none_or(|(least, _)| turn < least)
         {
-            return Some(Arriving::Read);
+            return Some(Arriving::Read(place));
         }
         first.map(|(_, arriving)| arriving)
     }
@@ -14216,6 +14275,16 @@ ASG(NewGroup) {
                 })
             }
 
+            /// The gateway's own upstream channel: a new one may find the
+            /// gateway itself.
+            fn channel(&self, name: &str) -> Arc<CaChannel> {
+                let channel = self
+                    .mgr
+                    .slots
+                    .live(name.as_bytes(), |sub| sub.channel.clone());
+                channel.flatten().expect("a channel upstream")
+            }
+
             async fn client(&self) -> Client {
                 let at = (std::net::Ipv4Addr::LOCALHOST, self.tcp_port);
                 let tcp = tokio::net::TcpStream::connect(at).await.expect("connects");
@@ -14447,18 +14516,119 @@ ASG(NewGroup) {
             let (forward, reads) = Reads::through(channel, false);
             let pv = ProcessVariable::new("P", EpicsValue::Double(0.0));
             pv.set_read_forward(forward);
+            let (done, _asker) = ReadDone::new(|_| ());
             Arc::new(pv)
-                .read_with(epics_base_rs::types::DBR_DOUBLE, |_| ())
+                .read_with(epics_base_rs::types::DBR_DOUBLE, done)
                 .await;
-            let answered = || !reads.0.lock().waiting.is_empty();
+            let answered = || !reads.0.answers.lock().waiting.is_empty();
             until("the upstream answers", answered).await;
-            let answer = reads.take().expect("an answer");
-
             let mut due = Due::new();
+            let (_, place) = reads.peek(&mut due).expect("an answer");
+            let answer = reads.take(place).expect("it waits still");
+
             assert!(reads.peek(&mut due).is_none());
             assert!(reads.peek(&mut due).is_none());
-            reads.0.lock().waiting.push_back(answer);
+            reads.0.answers.lock().waiting.insert(place, answer);
             assert!(reads.peek(&mut due).is_some());
+        }
+
+        /// The answers that wait for a PV's task are those of the channels
+        /// that live: a cleared one's leave, so do those of a client that
+        /// goes, and one still on its way is dropped on arrival. With a cache
+        /// the PV has the last one yet.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_answer_waits_no_longer_than_its_channel_lives() {
+            answers_end_with_their_channels(CacheMode::NoCache).await;
+        }
+
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_cached_pv_keeps_one_answer_nobody_waits_for() {
+            answers_end_with_their_channels(CacheMode::Cached).await;
+        }
+
+        async fn answers_end_with_their_channels(mode: CacheMode) {
+            const GETS: u32 = 20;
+            let Some(mut gateway) = Gateway::start_in(mode).await else {
+                return;
+            };
+            let cached = mode == CacheMode::Cached;
+            // Nothing takes these.
+            let (forward, reads) = Reads::through(gateway.channel("A"), cached);
+            let shadow = gateway.shadow.find_pv("A").expect("shadow PV");
+            if cached {
+                shadow.set_read_refresh(forward);
+            } else {
+                shadow.set_read_forward(forward);
+            }
+            let waiting = || reads.0.answers.lock().waiting.len();
+            let clear = |sid| request(CA_PROTO_CLEAR_CHANNEL, sid, 1).to_bytes().to_vec();
+            let kept = usize::from(cached);
+
+            let mut client = gateway.client().await;
+            let mut other = gateway.client().await;
+            let others = other.channel("A").await;
+            other.send([put(others, 2.0), get(others, 1)]).await;
+            until("the other's answer", || waiting() == 1).await;
+
+            for leaves in [false, true] {
+                let sid = client.channel("A").await;
+                client.send([put(sid, 2.0)]).await;
+                for ioid in 1..=GETS {
+                    client.send([get(sid, ioid)]).await;
+                }
+                until("every answer", || waiting() == 1 + GETS as usize).await;
+                if leaves {
+                    client = gateway.client().await;
+                } else {
+                    client.send([clear(sid)]).await;
+                }
+                until("they leave", || waiting() == 1 + kept).await;
+            }
+
+            gateway.a.hold(true);
+            let sid = client.channel("A").await;
+            client.send([put(sid, 2.0), get(sid, 1)]).await;
+            let on_its_way = gateway.a.asked().await;
+            client.send([clear(sid)]).await;
+            while client.message().await.0.cmmd != CA_PROTO_CLEAR_CHANNEL {}
+            gateway.a.answer(on_its_way);
+            gateway.a.hold(false);
+            other.send([get(others, 2)]).await;
+            until("the other's next answer", || {
+                reads.0.answers.lock().next == 2 * GETS as u64 + 2 + kept as u64
+            })
+            .await;
+            assert_eq!(waiting(), 2, "it came to nobody");
+        }
+
+        /// An asker that leaves between the look at its answer and the taking
+        /// of it holds up nothing that arrived behind it.
+        #[cfg(tokio_backend)]
+        #[tokio::test]
+        async fn an_answer_that_leaves_takes_only_its_own_place() {
+            let Some(gateway) = Gateway::start().await else {
+                return;
+            };
+            let (forward, reads) = Reads::through(gateway.channel("A"), false);
+            let pv = Arc::new(ProcessVariable::new("P", EpicsValue::Double(0.0)));
+            pv.set_read_forward(forward);
+            let mut askers = Vec::new();
+            for _ in 0..2 {
+                let (done, asker) = ReadDone::new(|_| ());
+                askers.push(asker);
+                let read = pv.clone().read_with(epics_base_rs::types::DBR_DOUBLE, done);
+                read.await;
+            }
+            until("both answers", || reads.0.answers.lock().waiting.len() == 2).await;
+            let mut due = Due::new();
+            let (first_turn, first) = reads.peek(&mut due).expect("the first");
+            drop(askers.remove(0));
+            assert!(reads.take(first).is_none(), "nobody asks for it");
+            let (turn, next) = reads.peek(&mut due).expect("the second");
+            assert!(turn > first_turn);
+            assert!(reads.take(next).is_some());
         }
 
         /// An answer the shadow PV cannot hold is an error to the client that
@@ -14492,7 +14662,9 @@ ASG(NewGroup) {
             let task = tokio::spawn(async move { task.run(events_rx).await });
 
             let (told, answer) = tokio::sync::oneshot::channel();
-            let done = |read: Result<Snapshot, _>| drop(told.send(read.map(|read| read.value)));
+            let (done, _asker) = ReadDone::new(|read: Result<Snapshot, _>| {
+                drop(told.send(read.map(|read| read.value)))
+            });
             let read = pv
                 .clone()
                 .refresh_with(epics_base_rs::types::DBR_DOUBLE, done);
@@ -15000,11 +15172,36 @@ ASG(NewGroup) {
                 let done = gateway.a.asked().await;
                 drop(client);
                 gateway.a.answer(done);
+                gateway.a.hold(false);
+                let mut other = gateway.client().await;
+                let sid = other.channel("A").await;
+                other.send([put(sid, 3.0), get(sid, 1)]).await;
+                assert_eq!(other.told().await, reply(1, 3.0));
+            }
+
+            /// A get cleared before its answer still tells the shadow PV what
+            /// the put left: the client's next get needs no other.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_cleared_get_still_brings_the_put_s_value() {
+                let Some((mut gateway, _puts)) = start().await else {
+                    return;
+                };
+                gateway.a.hold(true);
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
                 let shadow = gateway.shadow.find_pv("A").expect("shadow PV");
-                until("the shadow PV has the answer", || {
-                    shadow.snapshot().value == EpicsValue::Double(2.0)
-                })
-                .await;
+                let mark = shadow.mark_write().expect("a refreshed PV");
+                client.send([put(sid, 2.0), get(sid, 1)]).await;
+                let done = gateway.a.asked().await;
+                let clear = request(CA_PROTO_CLEAR_CHANNEL, sid, 1);
+                client.send([clear.to_bytes().to_vec()]).await;
+                while client.message().await.0.cmmd != CA_PROTO_CLEAR_CHANNEL {}
+                gateway.a.answer(done);
+                until("it is known", || shadow.shows(mark)).await;
+                let sid = client.channel("A").await;
+                client.send([get(sid, 2)]).await;
+                assert_eq!(client.told().await, reply(2, 2.0));
             }
 
             /// The monitors have the put's value from its event alone, once,

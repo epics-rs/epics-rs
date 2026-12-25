@@ -1759,6 +1759,8 @@ async fn put_once<C: PutClient>(
             .next(&sending.op)
             .map(Next::init);
         let Some(init) = init else {
+            // Its place would hold the circuit's other puts back.
+            *claimed = None;
             // An end resolves `ended`.
             tokio::select! {
                 _ = state.changed() => {}

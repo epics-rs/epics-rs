@@ -600,6 +600,28 @@ async fn a_put_that_replaces_another_in_part_goes_out_whole_beside_it() {
     assert_eq!(data.fields, 0b1010, "value and c");
 }
 
+/// The channel still waits for a reply, so the put stays when its link goes.
+#[epics_macros_rs::epics_test]
+async fn a_put_left_with_nothing_to_send_gives_its_place_back() {
+    let mut bench = up(2, NEVER).await;
+    let mut waited = bench.start(A);
+    for step in [Step::Init, Step::Get] {
+        bench.step(step, [(A, &mut waited)]).await;
+    }
+    waited.run();
+    bench.server.read_of([(A, Step::Data)]).await;
+    let link = new_link();
+    let mut left = bench
+        .hand_over(A, Writer::Link(link), "b", five(ProcMode::Pp, false), false)
+        .unwrap();
+    bench.links[A].detach(link.serial(), &crate::test_reactor());
+    left.run();
+    let b = bench.start(B).let_go();
+    let circuits = bench.finish_each([None, Some(Step::Init)]).await;
+    assert_eq!(circuits, [0, 0], "held back until its circuit was given up");
+    done(b).await;
+}
+
 /// B's own request goes out in its place, its end right behind it, though
 /// nobody waits for either.
 #[epics_macros_rs::epics_test]

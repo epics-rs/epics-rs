@@ -16,7 +16,7 @@ use std::future::Future;
 use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::ca_link::StateNotify;
@@ -342,10 +342,63 @@ pub struct CaClientContext {
 }
 
 /// libca's default service (`caInstallDefaultService`,
-/// `dbContext.cpp:59-66`): the context of the database whose
-/// [`PvDatabase::ca_link_init`] ran last. C installs its one database once;
-/// here each database's `dbCaLinkInit` installs its own, the latest winning.
-static DEFAULT_SERVICE: std::sync::RwLock<Option<CaClientContext>> = std::sync::RwLock::new(None);
+/// `dbContext.cpp:59-66`), and the work that waits for one.
+struct DefaultService {
+    /// The context of the database whose [`PvDatabase::ca_link_init`] ran
+    /// last. C installs its one database once; here each database's
+    /// `dbCaLinkInit` installs its own, the latest winning.
+    context: Option<CaClientContext>,
+    waiting: Vec<Weak<Mutex<Work>>>,
+}
+
+static DEFAULT_SERVICE: RwLock<DefaultService> = RwLock::new(DefaultService {
+    context: None,
+    waiting: Vec::new(),
+});
+
+impl DefaultService {
+    /// The context work starts on. `None` also while its database is being
+    /// built: a record not yet initialised has no value to monitor.
+    fn serving(&self) -> Option<(CaClientContext, PvDatabase)> {
+        let ctx = self.context.as_ref()?;
+        let db = ctx.db().filter(|db| !db.is_building())?;
+        Some((ctx.clone(), db))
+    }
+}
+
+/// Work on the default service's context, from
+/// [`CaClientContext::on_default_service`]. Dropping it ends the work, begun
+/// or not.
+#[must_use = "dropping it ends the work"]
+pub struct DefaultServiceTask(Arc<Mutex<Work>>);
+
+type Start = Box<dyn FnOnce(&CaClientContext) -> Option<TaskHandle<()>> + Send>;
+
+enum Work {
+    Waiting(Start),
+    Begun(TaskHandle<()>),
+    Ended,
+}
+
+impl Work {
+    fn begin(work: &Mutex<Self>, ctx: &CaClientContext) {
+        let mut work = work.lock().unwrap_or_else(|e| e.into_inner());
+        if let Self::Waiting(start) = std::mem::replace(&mut *work, Self::Ended)
+            && let Some(task) = start(ctx)
+        {
+            *work = Self::Begun(task);
+        }
+    }
+}
+
+impl Drop for DefaultServiceTask {
+    fn drop(&mut self) {
+        let mut work = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Work::Begun(task) = std::mem::replace(&mut *work, Work::Ended) {
+            task.abort();
+        }
+    }
+}
 
 impl PvDatabase {
     /// A new CA client context (`ca_context_create`) records of this
@@ -358,7 +411,26 @@ impl PvDatabase {
     /// [`CaClientContext::create`] makes from now on, and its context is
     /// [`CaClientContext::of_default_service`].
     pub(super) fn install_default_ca_service(&self) {
-        *DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner()) = Some(self.ca_client());
+        let ctx = self.ca_client();
+        let mut service = DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner());
+        service.context = Some(ctx);
+        drop(service);
+        Self::start_on_default_service();
+    }
+
+    /// Start what waits for a default service, if there is one by now: after
+    /// one was installed, and at the end of a build.
+    pub(super) fn start_on_default_service() {
+        let ((ctx, _db), waiting) = {
+            let mut service = DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner());
+            let Some(serving) = service.serving() else {
+                return;
+            };
+            (serving, std::mem::take(&mut service.waiting))
+        };
+        for work in waiting.iter().filter_map(Weak::upgrade) {
+            Work::begin(&work, &ctx);
+        }
     }
 }
 
@@ -379,6 +451,7 @@ impl CaClientContext {
         let db = DEFAULT_SERVICE
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .context
             .as_ref()?
             .db
             .clone();
@@ -394,9 +467,30 @@ impl CaClientContext {
         DEFAULT_SERVICE
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .context
             .as_ref()
             .filter(|ctx| ctx.db.strong_count() > 0)
             .cloned()
+    }
+
+    /// Run `start` on [`Self::of_default_service`]'s context: now, or, when
+    /// no database is installed or the installed one is still being built,
+    /// once one is and its build is over. What waits starts in the order it
+    /// came. `None` when `start` ran and made no task.
+    pub fn on_default_service(
+        start: impl FnOnce(&Self) -> Option<TaskHandle<()>> + Send + 'static,
+    ) -> Option<DefaultServiceTask> {
+        let mut service = DEFAULT_SERVICE.write().unwrap_or_else(|e| e.into_inner());
+        let work = if let Some((ctx, _db)) = service.serving() {
+            drop(service);
+            Arc::new(Mutex::new(Work::Begun(start(&ctx)?)))
+        } else {
+            let work = Arc::new(Mutex::new(Work::Waiting(Box::new(start))));
+            service.waiting.retain(|work| work.strong_count() > 0);
+            service.waiting.push(Arc::downgrade(&work));
+            work
+        };
+        Some(DefaultServiceTask(work))
     }
 
     /// The event context this context's in-process subscriptions deliver
@@ -449,6 +543,19 @@ impl CaClientContext {
     pub async fn create_network(&self, name: &str) -> Option<Arc<dyn ClientChannel>> {
         let service = self.db()?.inner.ca_links.client_service()?;
         service.create_channel(name.as_bytes(), &self.events).await
+    }
+
+    /// Until the program's CA client is installed, which
+    /// [`Self::create_network`] makes no channel without, or can no longer
+    /// come: the database is isolated or gone.
+    pub async fn client_installed(&self) {
+        let changes = self.db().map(|db| db.inner.ca_links.network_changes());
+        let Some(mut changes) = changes else { return };
+        while self.db().is_some_and(|db| db.lacks_ca_client()) {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Run `future` on the reactor the database's CA links run on. `None`
@@ -1709,7 +1816,12 @@ mod tests {
         let running = Arc::new(Running::default());
         let going = Run::start(&running, RECORD);
         let waited = waiting(&running);
-        std::thread::sleep(SETTLE);
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        // A wake that finds the waiter: it has read which runs are going.
+        while running.ended.notify_all() == 0 {
+            assert!(std::time::Instant::now() < deadline, "never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let later = Run::start(&running, RECORD);
         assert!(waited.recv_timeout(SETTLE).is_err(), "before the run ends");
         drop(going);
@@ -2021,6 +2133,79 @@ mod tests {
         drop(a);
     }
 
+    /// Work on the default service starts once there is one and its build is
+    /// over, whichever of the two comes last, in the order it came; what was
+    /// dropped before never starts.
+    #[epics_macros_rs::epics_test]
+    async fn work_waits_for_a_built_default_service() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (begun, starts) = std::sync::mpsc::channel();
+        let work = |name: &'static str| {
+            let begun = begun.clone();
+            CaClientContext::on_default_service(move |ctx| {
+                begun.send(name).unwrap();
+                ctx.spawn(std::future::pending())
+            })
+            .expect("work that waits, or its task")
+        };
+        let started = || starts.try_iter().collect::<Vec<_>>();
+
+        let _first = work("first");
+        let replaced = work("replaced");
+        drop(replaced);
+        let _second = work("second");
+        assert_eq!(DEFAULT_SERVICE.read().unwrap().waiting.len(), 2);
+        let db = Arc::new(PvDatabase::new());
+        let build = crate::server::scan::BuildHold::of(&db);
+        assert!(db.ca_link_init());
+        let _during = work("during the build");
+        assert_eq!(started(), [""; 0]);
+        drop(build);
+        assert_eq!(started(), ["first", "second", "during the build"]);
+        let _after = work("after");
+        assert_eq!(started(), ["after"]);
+
+        db.ca_link_shutdown();
+        drop(db);
+        let _late = work("no database");
+        assert_eq!(started(), [""; 0]);
+        let unbuilt = PvDatabase::new();
+        assert!(unbuilt.ca_link_init());
+        assert_eq!(started(), ["no database"]);
+    }
+
+    /// Dropping begun work ends its task, whether it began at once or waited
+    /// and saw a second service installed; work that made none is `None`.
+    #[epics_macros_rs::epics_test]
+    async fn dropped_work_ends_its_task() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let work = || {
+            let (held, ended) = oneshot::channel::<()>();
+            let work = CaClientContext::on_default_service(|ctx| {
+                ctx.spawn(async move {
+                    let _held = held;
+                    std::future::pending().await
+                })
+            });
+            (work.expect("work that waits, or its task"), ended)
+        };
+
+        let waited = work();
+        let [one, other] = [PvDatabase::new(), PvDatabase::new()];
+        assert!(one.ca_link_init());
+        assert!(other.ca_link_init());
+        let at_once = work();
+        assert!(CaClientContext::on_default_service(|_| None).is_none());
+        for (work, ended) in [waited, at_once] {
+            drop(work);
+            assert!(ended.await.is_err());
+        }
+    }
+
     /// A database whose `ca_link_init` refused (no reactor) is not installed.
     #[cfg(tokio_backend)]
     #[test]
@@ -2031,5 +2216,69 @@ mod tests {
         let db = PvDatabase::new();
         assert!(!db.ca_link_init());
         assert!(CaClientContext::create().is_none());
+    }
+
+    /// The wait for a client ends when one is installed, and when none can
+    /// come: the database was isolated or is gone.
+    #[epics_macros_rs::epics_test]
+    async fn the_wait_for_a_client_ends_with_it_or_the_chance_of_it() {
+        use crate::server::database::{LinkRef, LinkSet};
+
+        /// Whether the link set has a client.
+        #[derive(Clone)]
+        struct Client(bool);
+
+        #[async_trait::async_trait]
+        impl LinkSet for Client {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                false
+            }
+
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+
+            fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+                self.0.then(|| Arc::new(self.clone()) as _)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl CaClientService for Client {
+            async fn create_channel(
+                &self,
+                _: &[u8],
+                _: &InProcessEvents,
+            ) -> Option<Arc<dyn ClientChannel>> {
+                None
+            }
+        }
+
+        fn ended(wait: std::pin::Pin<&mut impl Future>) -> bool {
+            let mut cx = Context::from_waker(Waker::noop());
+            wait.poll(&mut cx).is_ready()
+        }
+
+        let [installed, isolated, gone] = [(); 3].map(|()| PvDatabase::new());
+        let contexts = [&installed, &isolated, &gone].map(PvDatabase::ca_client);
+        let mut waits = contexts.each_ref().map(|c| Box::pin(c.client_installed()));
+        for wait in &mut waits {
+            assert!(!ended(wait.as_mut()));
+        }
+        installed
+            .register_link_set("ca", Arc::new(Client(false)))
+            .await;
+        assert!(!ended(waits[0].as_mut()), "a link set without a client");
+        installed
+            .register_link_set("ca", Arc::new(Client(true)))
+            .await;
+        isolated.ca_link_isolate();
+        drop(gone);
+        for (wait, end) in waits.iter_mut().zip(["installed", "isolated", "gone"]) {
+            assert!(ended(wait.as_mut()), "{end}");
+        }
+        for ctx in &contexts {
+            assert!(ended(std::pin::pin!(ctx.client_installed())));
+        }
     }
 }

@@ -24,10 +24,9 @@ use epics_libcom_rs::cfmt::CFloat;
 use crate::c::CSrc;
 use crate::prog::{seq_find_state_set, seq_traverse_prog};
 use crate::program::ProgOptions;
-use crate::pv::{put_value, pv_size_n, pv_time_get_current_double};
+use crate::pv::{PvEventType, put_value, pv_size_n, pv_time_get_current_double};
 use crate::pvt::{ProgInstance, Program};
 use crate::seq::SeqThreadId;
-use crate::state_set::StateSet;
 use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG, PvType};
 use crate::var::ProgramVars;
 
@@ -318,15 +317,14 @@ impl<V: ProgramVars> Program<V> {
             .map_or(0, |def| pv_size_n(def.var_type.get_type(), def.count))
     }
 
-    /// `seqShow`'s report on this instance and every state set, whose
-    /// `pv_get_complete` / `pv_put_complete` it calls (`seq_qry.c:96-106`).
-    pub fn show(self: &Arc<Self>) {
+    /// `seqShow`'s report on this instance and every state set.
+    pub fn show(&self) {
         self.show_with(&pv_time_get_current_double)
     }
 
     /// [`Self::show`] reading the time from `now`. The user variables'
     /// length is `size_of::<V>()`, the Rust block's.
-    fn show_with(self: &Arc<Self>, now: &dyn Fn() -> f64) {
+    fn show_with(&self, now: &dyn Fn() -> f64) {
         let table = self.table;
         let opt = |bit| i32::from(table.options.test(bit));
         let reent = table.vars.reentrant();
@@ -363,7 +361,7 @@ impl<V: ProgramVars> Program<V> {
         }
         pr!("\n");
 
-        for (index, ss) in self.ss.iter().enumerate() {
+        for (nss, ss) in self.ss.iter().enumerate() {
             pr!("  State Set: \"{}\"\n", ss.def.ss_name);
             let tid = ss.thread_id.get().copied();
             if let Some(tid) = tid {
@@ -400,21 +398,25 @@ impl<V: ProgramVars> Program<V> {
                 CFloat(*ss.wakeup_time.lock() - time_now)
             );
 
-            let st = StateSet {
-                prog: self.clone(),
-                index,
+            // Read here, not through pvGetComplete and pvPutComplete, which
+            // copy the shared value in under `+s` and set a disconnected
+            // channel's pvStatus.
+            let in_progress = |evt| {
+                for ch in (0..self.chans.len()).map(|n| ChId(n as u32)) {
+                    let (assigned, pending) = {
+                        let d = self.dynamic.lock();
+                        (d.dbch(ch).is_some(), d.pending(ch, nss, evt).is_some())
+                    };
+                    if safe || assigned {
+                        pr!("{}", i32::from(pending));
+                    }
+                }
             };
-            let listed = |&ch: &ChId| safe || st.pv_assigned(ch);
-            let chans = || (0..self.chans.len() as u32).map(ChId).filter(listed);
             pr!("  Get in progress = [");
-            for ch in chans() {
-                pr!("{}", i32::from(!st.pv_get_complete(ch)));
-            }
+            in_progress(PvEventType::Get);
             pr!("]\n");
             pr!("  Put in progress = [");
-            for ch in chans() {
-                pr!("{}", i32::from(!st.pv_put_complete(ch, 1, false, None)));
-            }
+            in_progress(PvEventType::Put);
             pr!("]\n");
 
             if safe {
@@ -522,19 +524,13 @@ impl<V: ProgramVars> Program<V> {
             }
 
             if db.is_some() {
-                // `metaPtr(ch, ss)`.
-                let meta = if self.table.vars.safe() {
-                    sscb.meta[n].lock().clone()
-                } else {
-                    ch.var_lock.lock().clone()
-                };
+                let meta = self.meta(ss, ChId(n as u32));
                 pr!("  Status = {}\n", meta.status as i32);
                 pr!("  Severity = {}\n", meta.severity as i32);
-                let message = &meta.message;
-                let message = if message.is_null() {
+                let message = if meta.message.is_null() {
                     Vec::new()
                 } else {
-                    message.to_c_vec()
+                    meta.message.to_c_vec()
                 };
                 pr!("  Message = ");
                 pr_padded(&message, 0);
@@ -619,7 +615,10 @@ mod tests {
     use crate::prog::{seq_add_prog, seq_del_prog};
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, ProgDyn, PvMeta, PvReq, SeqEvent, Sscb, VarBlock};
+    use crate::pvt::{
+        Chan, ProgDyn, PvFailure, PvMeta, ReqState, SeqEvent, Sscb, SyncSem, Told, VarBlock,
+    };
+    use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
     use crate::var::{ChanCell, ElemKind};
 
@@ -766,6 +765,7 @@ mod tests {
             message: message.map_or_else(crate::types::CharPtr::default, |m| {
                 crate::types::CharPtr::from_bytes(m.as_bytes())
             }),
+            ..PvMeta::zeroed()
         }
     }
 
@@ -811,10 +811,11 @@ mod tests {
                     mask: Mutex::new(&[]),
                     time_entered: Mutex::new(0.0),
                     wakeup_time: Mutex::new(f64::INFINITY),
-                    sync_sem: SeqEvent::default(),
+                    sync_sem: SyncSem::default(),
                     dead: SeqEvent::default(),
-                    get_req: (0..n).map(|_| Mutex::new(None)).collect(),
-                    put_req: (0..n).map(|_| Mutex::new(None)).collect(),
+                    get_req: (0..n).map(|_| Mutex::default()).collect(),
+                    put_req: (0..n).map(|_| Mutex::default()).collect(),
+                    told: (0..n).map(|_| Mutex::default()).collect(),
                     meta: (0..n).map(|_| Mutex::new(disconnected())).collect(),
                     dirty: (0..n).map(|_| AtomicBool::new(false)).collect(),
                 })
@@ -1035,9 +1036,9 @@ mod tests {
         let in_progress = |vars| {
             let prog = instance(leak(table("qryReq", vars, three_chans(), &["ss"])));
             assigned(&prog);
-            let ss = &prog.ss[0];
-            *ss.get_req[1].lock() = Some(Arc::new(PvReq { ch: ChId(1), ss: 0 }));
-            *ss.put_req[2].lock() = Some(Arc::new(PvReq { ch: ChId(2), ss: 0 }));
+            for (ch, evt) in [(1, PvEventType::Get), (2, PvEventType::Put)] {
+                prog.dynamic.lock().begin_req(ChId(ch), 0, evt);
+            }
             let prog = Arc::new(prog);
             let out = capture(b"", || prog.show_with(&|| 0.0));
             out.lines()
@@ -1053,6 +1054,49 @@ mod tests {
             in_progress(VarModel::Safe),
             ["  Get in progress = [010]", "  Put in progress = [001]"]
         );
+    }
+
+    #[test]
+    fn show_leaves_a_requests_outcome_to_the_program() {
+        for vars in [VarModel::Reentrant, VarModel::Safe] {
+            let prog = instance(leak(table("qryEnd", vars, three_chans(), &["ss"])));
+            assigned(&prog);
+            let prog = Arc::new(prog);
+            let slots = [&prog.ss[0].get_req[1], &prog.ss[0].put_req[1]];
+            for slot in slots {
+                *slot.lock() = ReqState::Failed(PvFailure::disconnected());
+            }
+            let out = capture(b"", || prog.show_with(&|| 0.0));
+            for slot in slots {
+                assert!(matches!(*slot.lock(), ReqState::Failed(_)), "{out}");
+            }
+        }
+    }
+
+    /// `Fixed` has no `store` and no `copy_from`, so a value copied into the
+    /// state set panics.
+    #[test]
+    fn show_leaves_a_safe_program_s_state_sets_as_they_are() {
+        let prog = instance(leak(table(
+            "qryKeep",
+            VarModel::Safe,
+            three_chans(),
+            &["ss1", "ss2"],
+        )));
+        assigned(&prog);
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                *own.lock() = meta(PvStat::High, PvSevr::Minor, Some("own"));
+                ss.dirty[n].store(true, Ordering::Relaxed);
+            }
+        }
+        capture(b"", || prog.show());
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                assert_eq!(own.lock().status, PvStat::High, "channel {n}");
+                assert!(ss.dirty[n].load(Ordering::Relaxed), "channel {n}");
+            }
+        }
     }
 
     fn chan_program(prog_name: &'static str, tid: u64) -> Running {
@@ -1182,7 +1226,8 @@ mod tests {
             ..Vars::zeroed()
         });
         *prog.ss[0].meta[1].lock() = meta(PvStat::High, PvSevr::Minor, Some("ss"));
-        let out = capture(b"", || prog.chan_show(0, Some("ioc:c")));
+        let show = || capture(b"", || prog.chan_show(0, Some("ioc:c")));
+        let out = show();
         assert!(
             out.contains(
                 "  Value = 7\n  Assigned to \"ioc:c\"\n  Connected\n  Monitored\n  \
@@ -1190,6 +1235,13 @@ mod tests {
             ),
             "{out}"
         );
+        *prog.ss[0].told[1].lock() = Some(Told {
+            failure: PvFailure::disconnected(),
+            values: 0,
+        });
+        let out = show();
+        let told = "  Status = -2\n  Severity = -1\n  Message = disconnected\n";
+        assert!(out.contains(told), "{out}");
     }
 
     #[test]

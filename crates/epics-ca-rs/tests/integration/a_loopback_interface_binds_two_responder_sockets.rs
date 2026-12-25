@@ -89,25 +89,33 @@ fn search_datagram(pv: &str) -> Vec<u8> {
     d
 }
 
-/// One searcher's replies to a search sent to 127.0.0.1:`port`.
-async fn replies_to_one_search(port: u16) -> usize {
+/// One searcher's replies to a search sent to 127.0.0.1:`port`, and the
+/// sockets of other processes there, one of which may have taken the search.
+async fn replies_to_one_search(port: u16) -> (usize, Vec<String>) {
     tokio::task::spawn_blocking(move || {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         s.send_to(&search_datagram("LOOP:A"), ("127.0.0.1", port))
             .unwrap();
+        let mut buf = [0u8; 2048];
+        let budget = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while s.recv(&mut buf).is_err() {
+            let (_, foreign) = holders_on(port);
+            if !foreign.is_empty() || Instant::now() >= budget {
+                return (0, foreign);
+            }
+        }
         let (mut n, until) = (
-            0,
+            1,
             epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_millis(1500)),
         );
-        let mut buf = [0u8; 2048];
         while Instant::now() < until {
             if s.recv(&mut buf).is_ok() {
                 n += 1;
             }
         }
-        n
+        (n, holders_on(port).1)
     })
     .await
     .unwrap()
@@ -141,10 +149,9 @@ async fn a_loopback_interface_has_two_responder_sockets_and_one_reply() {
         let run = tokio::spawn(async move {
             let _ = server.run().await;
         });
-        let replies = replies_to_one_search(port).await;
+        let (replies, foreign) = replies_to_one_search(port).await;
         run.abort();
         let _ = run.await;
-        let (_, foreign) = holders_on(port);
         if !foreign.is_empty() {
             last = foreign;
             continue;

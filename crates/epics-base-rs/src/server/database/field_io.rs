@@ -774,8 +774,9 @@ impl PutTail {
 
 /// The write hold for a put carrying `link`. C reads DTYP under the record's
 /// lock (`dbAccess.c:1128`), where the port prepared the new dset before this
-/// hold; a DTYP that moved in between drops the hold and rebuilds once, and a
-/// second move is refused under the hold before anything moves.
+/// hold; a DTYP that moved in between, or a device that came back, drops the
+/// hold and rebuilds once, and a second move is refused under the hold before
+/// anything moves.
 fn hold_for_link<'r>(
     db: &PvDatabase,
     rec: &'r crate::server::record::RecordCell,
@@ -783,7 +784,7 @@ fn hold_for_link<'r>(
 ) -> crate::server::record::RecordMut<'r> {
     let instance = rec.write();
     match link {
-        Some(link) if link.device_dtyp_moved(&instance) => {
+        Some(link) if link.device_moved(&instance) => {
             drop(instance);
             link.ask_add_record(db, rec);
             rec.write()
@@ -1037,16 +1038,37 @@ fn linconv_special(
     use crate::server::record::{Special, declared_field};
     const MENU_CONVERT_LINEAR: i16 = 2;
 
-    let linconv = declared_field(instance.record.record_type(), field)
-        .is_some_and(|desc| desc.special == Special::LinConv);
+    if declared_field(instance.record.record_type(), field)
+        .is_none_or(|desc| desc.special != Special::LinConv)
+    {
+        return Ok(());
+    }
     let linear = matches!(
         instance.record.get_field("LINR"),
         Some(EpicsValue::Short(MENU_CONVERT_LINEAR))
     );
-    if !linconv || !linear {
+    // a put to LINR may be the one that makes it LINEAR
+    if (linear || field == "LINR")
+        && let Some(to) = instance.device.lent()
+        && crate::server::record::dev_sup_of(
+            instance.record.record_type(),
+            instance.common.dtyp.as_str(),
+        )
+        .is_some_and(|row| row.has_special_linconv())
+    {
+        return Err(CaError::SpecialRefused {
+            field: field.to_string(),
+            status: to.refusal(),
+        });
+    }
+    if !linear {
         return Ok(());
     }
-    let Some(device) = instance.device.as_mut().filter(|d| d.has_special_linconv()) else {
+    let Some(device) = instance
+        .device
+        .here_mut()
+        .filter(|d| d.has_special_linconv())
+    else {
         return Ok(());
     };
     let record = &mut *instance.record;
@@ -1108,8 +1130,12 @@ fn linconv_special(
 /// outstanding, and the cycle-ordering patch that contained the damage
 /// (a caller-declared `RestartOwner`) promised a cycle two frames before
 /// `write_db_link_value` decides whether one runs.
-fn special_before_put(instance: &mut crate::server::record::RecordInstance, field: &str) {
+fn special_before_put(
+    instance: &mut crate::server::record::RecordInstance,
+    field: &str,
+) -> CaResult<()> {
     if field == "SIMM" {
+        instance.gate_simm_put()?;
         instance.rec_gbl_save_simm();
     }
     if pact_park_field(&*instance.record, field)
@@ -1119,6 +1145,7 @@ fn special_before_put(instance: &mut crate::server::record::RecordInstance, fiel
         instance.common.rpro = 0;
         let _ = instance.leave_pact();
     }
+    Ok(())
 }
 
 /// Is `field` one C marks `special(SPC_MOD)` for this record's PACT park?
@@ -2523,14 +2550,39 @@ impl PvDatabase {
 
     /// Get the current value of a PV or record field.
     /// Uses resolve_field for records (3-level priority).
+    ///
+    /// A long string's `VAL` comes as the record stores it, its chars;
+    /// [`DbChannel`](super::db_access::DbChannel) and
+    /// [`AsyncDbHandle::db_get`](super::AsyncDbHandle::db_get) read it as the
+    /// type asked for.
     pub fn get_pv(&self, name: impl AsRef<[u8]>) -> CaResult<EpicsValue> {
-        let name = name.as_ref();
+        self.read_pv(name.as_ref()).map(|(value, _)| value)
+    }
+
+    /// [`Self::get_pv`] as `dbGet` reads the field before its conversion
+    /// ([`FieldAddr::dbget_source`](crate::server::record::record_instance::FieldAddr::dbget_source)).
+    pub(crate) fn get_pv_source(&self, name: &[u8]) -> CaResult<EpicsValue> {
+        let (value, addr) = self.read_pv(name)?;
+        Ok(match addr {
+            Some(addr) => addr.dbget_source(value),
+            None => value,
+        })
+    }
+
+    /// The value of `name`, and its address where a record holds it.
+    fn read_pv(
+        &self,
+        name: &[u8],
+    ) -> CaResult<(
+        EpicsValue,
+        Option<crate::server::record::record_instance::FieldAddr>,
+    )> {
         let (base, field) = super::parse_pv_name(name);
 
         // Check simple PVs first (exact match)
         let simple = self.simple_pv_bytes(name);
         if let Some(pv) = simple {
-            return Ok(pv.get());
+            return Ok((pv.get(), None));
         }
 
         // Records — alias-aware via `get_record` (epics-base PR #336).
@@ -2539,7 +2591,8 @@ impl PvDatabase {
             // Resolved from the cell's settled declaration, before the hold.
             let addr = crate::server::record::record_instance::FieldAddr::resolve_in(&rec, &field);
             let instance = rec.read();
-            return self.read_resolved_field_at(&instance, &field, name, addr);
+            let value = self.read_resolved_field_at(&instance, &field, name, addr)?;
+            return Ok((value, Some(addr)));
         }
 
         Err(CaError::ChannelNotFound(
@@ -3441,7 +3494,8 @@ impl PvDatabase {
                 }
             })
             .and_then(|()| instance.special(field, false))
-            .and_then(|()| linconv_special(&mut instance, field, false, &mut burst));
+            .and_then(|()| linconv_special(&mut instance, field, false, &mut burst))
+            .and_then(|()| special_before_put(&mut instance, field));
         if let Err(e) = pass0 {
             set_refused_processes(&mut via, rec, &instance, field);
             let link_scan = take_link_scan(&mut instance, &mut via);
@@ -3450,7 +3504,6 @@ impl PvDatabase {
             self.apply_common_put_result(name, link_scan);
             return Err(e);
         }
-        special_before_put(&mut instance, field);
 
         let pre = instance.pre_put_at(field, at);
         let old_nord = array_nord_before_put(&instance, field);

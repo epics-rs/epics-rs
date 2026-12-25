@@ -1,0 +1,3 @@
+record(longout,"ownPutPollPassive") {}
+record(longout,"ownPutPollScanned") { field(SCAN,"10 second") }
+record(calcout,"ownPutPollSlow") { field(CALC,"A") field(ODLY,"0.2") }

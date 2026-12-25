@@ -175,7 +175,7 @@ if [[ ! -f "$DEST/.ready" || ! -f "$DEST/.fork-version" ||
     git -C "$DEST" fetch -q --depth 1 "$LIBC_GIT" "$LIBC_REV"
     git -C "$DEST" checkout -q FETCH_HEAD
     rm -rf "$DEST/.git"
-    sed -n 's/^version = "\(.*\)"/\1/p' "$DEST/Cargo.toml" | head -1 > "$DEST/.fork-version"
+    sed -n '/^version = "\(.*\)"/{s//\1/p;q;}' "$DEST/Cargo.toml" > "$DEST/.fork-version"
     sed -E -i "s/^version = \"[0-9.]+\"/version = \"$STD_LIBC_VER\"/" "$DEST/Cargo.toml"
     if [[ "$STD_STAT_SPELLING" == st_atime ]]; then
         relabel_newlib_stat "$DEST/src/unix/newlib/mod.rs"

@@ -123,6 +123,7 @@ mod tests {
                 status: PvStat::Ok,
                 severity: PvSevr::None,
                 message: crate::types::CharPtr::default(),
+                ..PvMeta::zeroed()
             },
         }
     }

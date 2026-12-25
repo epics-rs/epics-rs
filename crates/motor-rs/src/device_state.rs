@@ -882,7 +882,9 @@ pub(crate) mod passes {
     use super::*;
     use epics_base_rs::error::CaResult;
     use epics_base_rs::server::database::PvDatabase;
-    use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
+    use epics_base_rs::server::device_support::{
+        DeviceReadOutcome, DeviceSlot, DeviceSupport, DeviceUdf,
+    };
     use epics_base_rs::server::record::{Record, ScanType};
     use epics_base_rs::server::records::ai::AiRecord;
 
@@ -958,7 +960,7 @@ pub(crate) mod passes {
             let rec = db.get_record(NAME).unwrap();
             let mut inst = rec.write();
             inst.common.dtyp = "readsMailbox".into();
-            inst.device = Some(Box::new(ReadsMailbox(mailbox, read.clone())));
+            inst.device = DeviceSlot::Here(Box::new(ReadsMailbox(mailbox, read.clone())));
         }
         if finished {
             db.scan_control().finish_dev_sup();

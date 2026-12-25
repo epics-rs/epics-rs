@@ -13,14 +13,14 @@ use ad_core_rs::memory::{checked_product, try_reserve, try_with_capacity, try_ze
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
-use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter};
+use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter, closing_file};
 use ad_core_rs::plugin::file_controller::{
     FileControl, FileEnd, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{
-    NDPluginProcess, ParamChangeResult, ParamChangeValue, ParamPost, ParamUpdate, PluginAttributes,
-    PluginParamSnapshot, PluginPool, PortPost, ProcessResult, WriteOutcome, WritePort,
-    WriteVerdict,
+    NDPluginProcess, OffPort, ParamChangeResult, ParamChangeValue, ParamPost, ParamUpdate,
+    PluginAttributes, PluginParamSnapshot, PluginPool, PortPost, ProcessResult, SettledWrite,
+    WriteOutcome, WritePort, WriteVerdict,
 };
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::PortDriverBase;
@@ -4567,6 +4567,7 @@ impl Hdf5Writer {
     /// failed (NDFileHDF5.cpp:1543-1552, :1603-1613): `lines`, then one more
     /// if the file did not close cleanly, and the capture dropped.
     fn close_failed(&mut self, mut lines: Vec<String>, failure: &ADError) -> ADError {
+        let _closing = self.current_path.as_deref().map(closing_file);
         if self.end_file(Ending::Aborted).is_err() {
             lines.push("NDFileHDF5::writeFile ERROR: File did not close cleanly.\n".into());
         }
@@ -6733,8 +6734,12 @@ impl NDPluginProcess for Hdf5FileProcessor {
         // reports.
         result.trace.splice(0..0, lines);
 
+        // The port thread takes `ctrl`, so it is let go before a wait for a
+        // put or a flush that has the writer.
+        let writer = Arc::clone(&ctrl.writer);
+        drop(ctrl);
         let flushed = {
-            let w = ctrl.writer.lock();
+            let w = writer.lock();
             w.is_swmr_active()
                 .then(|| flush_sets(&w, self.hdf5_params.swmr_cb_counter, None))
         };
@@ -6931,6 +6936,24 @@ impl NDPluginProcess for Hdf5FileProcessor {
             self.store(&mut ctrl, reason, &kept, None, params);
         }
         self.end_put(put, out)
+    }
+
+    fn off_port_writes(&self) -> Vec<usize> {
+        self.ctrl.lock().off_port_writes()
+    }
+
+    fn int32_off_port(
+        &self,
+        reason: usize,
+        _addr: i32,
+        value: i32,
+        verdict: WriteVerdict<i32>,
+        mut port: OffPort,
+    ) -> SettledWrite {
+        let put = PutPosts::begin(&self.open_posts);
+        let mut ctrl = self.ctrl.lock();
+        let out = ctrl.write_int32(reason, value, verdict, &mut port);
+        port.settle(self.end_put(put, out))
     }
 
     fn validate_float64(
@@ -9084,10 +9107,19 @@ mod tests {
                 });
                 held.recv().unwrap();
                 beside.wait();
-                // The other one takes the port lock and waits for the writer.
+                // The other one decides its step beside the open.
+                let decided = || {
+                    let c = proc.ctrl.lock();
+                    let latest = c.latest_array.as_ref().map(|a| a.unique_id);
+                    if restart {
+                        latest == Some(1)
+                    } else {
+                        !c.capture_active
+                    }
+                };
                 let deadline =
                     epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-                while proc.ctrl.try_lock().is_some() {
+                while !decided() {
                     assert!(std::time::Instant::now() < deadline, "restart {restart}");
                     std::thread::yield_now();
                 }

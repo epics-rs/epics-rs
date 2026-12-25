@@ -124,13 +124,15 @@
 //! components of the DB-link graph over the records the database currently
 //! has. No path may leave a link field written and the partition unchanged.
 //!
-//! **Owner.** [`PvDatabase::relink_lock_sets`] is the only mutator of the
-//! partition after [`PvDatabase::build_lock_sets`], and it is private:
-//! nothing outside this module can call it. The only way to reach it is to
-//! hold a [`LockSetEdit`], whose destructor calls it — so a link-field
-//! write that does not relink is not something a caller can forget to do,
-//! it is something they cannot express. Every exit path of the write body
-//! (`?`, an early `return`, a panic unwind) drops the token and relinks.
+//! **Owner.** [`PvDatabase::relink_lock_sets`], with
+//! [`PvDatabase::join_lock_sets`] for a lock partner gained, is the only
+//! mutator of the partition after [`PvDatabase::build_lock_sets`], and it is
+//! private: nothing outside this module can call it. The only way for a link
+//! write to reach it is to hold a [`LockSetEdit`], whose destructor calls
+//! it — so a link-field write that does not relink is not something a
+//! caller can forget to do, it is something they cannot express. Every exit
+//! path of the write body (`?`, an early `return`, a panic unwind) drops
+//! the token and relinks.
 //!
 //! **A link put is C's pair.** `dbPutFieldLink` splits the record's set from
 //! the field's old target and then merges it with the new one
@@ -144,7 +146,7 @@
 //! calls.
 //!
 //! A change C has no verb for — a record added, removed or re-aliased after
-//! `iocInit`, or a device's lock partners — re-derives the affected
+//! `iocInit`, or a lock partner its device drops — re-derives the affected
 //! component from the live link text and re-partitions it
 //! ([`Registry::repartition`]). Its set ids follow C's rules: the component
 //! holding the seed keeps its id, a component that splits off takes a set
@@ -2352,6 +2354,13 @@ impl RecordLockRegistry {
             .cloned()
             .unwrap_or_default()
     }
+
+    fn every_partner(&self) -> HashMap<RecordName, Vec<RecordName>> {
+        self.partners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 impl PvDatabase {
@@ -2359,9 +2368,10 @@ impl PvDatabase {
     /// `dbLockSetMerge` every DB link performs as it is opened
     /// (`iocInit.c:178-179`, `dbDbLink.c:110`).
     ///
-    /// Called once from `ioc_init`, which is why `dbLockShowLocked` on a
-    /// loaded-but-not-initialised IOC reports `0` and `0` exactly as C's does:
-    /// before this runs no record has a set.
+    /// Called where `iocInit` calls C's, ahead of the first `init_record`,
+    /// which is why `dbLockShowLocked` on a loaded-but-not-initialised IOC
+    /// reports `0` and `0` exactly as C's does: before this runs no record
+    /// has a set (`lock_sets_built`).
     ///
     /// C merges incrementally because it cannot afford to recompute; the
     /// result is the same either way, because `dbLockSetSplit` is itself a
@@ -2408,7 +2418,16 @@ impl PvDatabase {
         // Held until every cell is stored: a thread in a set with a cell not
         // yet moved would go on to wait for `unbuilt` under it.
         let _into = hold_sorted(&next.every_set());
+        #[cfg(test)]
+        tests::graph_read(self);
         let mut registry = self.inner.record_locks.lock();
+        // Read again under the lock that publishes: a partner declared since
+        // the edges were read found no sets to join.
+        for (record, partners) in self.inner.record_locks.every_partner() {
+            for partner in partners {
+                next.merge(&record, &partner);
+            }
+        }
         for (name, lr) in registry.of_record.drain() {
             // A name that is no record keeps no cell; its locker re-checks.
             if let Some(cell) = next.of_record.get_mut(&name) {
@@ -2419,6 +2438,12 @@ impl PvDatabase {
             }
         }
         *registry = next;
+    }
+
+    /// C's `precord->lset != NULL`, which `dbLockInitRecords` makes true of
+    /// every record at once.
+    pub(crate) fn lock_sets_built(&self) -> bool {
+        self.inner.record_locks.lock().built()
     }
 
     /// Owe an `iocInit`: put every record there is, and every one to come,
@@ -2539,11 +2564,12 @@ impl PvDatabase {
     /// second set taken under it is an ABBA with a record redirecting back.
     ///
     /// Before [`Self::build_lock_sets`] this only records the edges, which
-    /// the build merges. After it the seed's component is re-derived from
-    /// the link graph, a partner dropped since the last call split off
-    /// unless something else still joins it. That relink takes the sets in
-    /// id order, so the caller holds none: the device declares its partners
-    /// between the holds of an [`InitHold`](super::InitHold).
+    /// the build merges. After it a partner gained merges its set with the
+    /// record's, and for one dropped since the last call the seed's component
+    /// is re-derived from the link graph, which splits it off unless
+    /// something else still joins it. Either takes the sets in id order, so
+    /// the caller holds none: the device declares its partners between the
+    /// holds of an [`InitHold`](super::InitHold).
     pub(crate) fn set_lock_partners(
         &self,
         record: impl AsRef<[u8]>,
@@ -2558,23 +2584,31 @@ impl PvDatabase {
             .map(|name| self.resolve_alias(&name).unwrap_or(name))
             .filter(|name| *name != canonical)
             .collect();
-        let edit = self.inner.record_locks.lock().built().then(|| LockSetEdit {
-            db: self,
-            record: canonical.clone(),
-            scope: RelinkScope::Partners,
-        });
-        #[cfg(debug_assertions)]
-        assert!(
-            edit.is_none() || SETS_HELD.with(std::cell::Cell::get) == 0,
-            "lock partners declared under a hold"
-        );
-        self.inner
+        let before = self
+            .inner
             .record_locks
             .partners
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(canonical, partners);
-        drop(edit);
+            .insert(canonical.clone(), partners.clone())
+            .unwrap_or_default();
+        if !self.lock_sets_built() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        assert!(
+            SETS_HELD.with(std::cell::Cell::get) == 0,
+            "lock partners declared under a hold"
+        );
+        if before.iter().any(|name| !partners.contains(name)) {
+            self.relink_lock_sets(&canonical, &RelinkScope::PartnerDropped);
+            return;
+        }
+        // One declared before too: another thread's declaration of it may
+        // still be waiting for the sets.
+        for partner in &partners {
+            self.join_lock_sets(&canonical, partner);
+        }
     }
 
     /// C's `lockSetsActive` and `lockSetsFree` as `dblsr("*", n)` and
@@ -2737,9 +2771,10 @@ impl PvDatabase {
     /// in and re-partitions every set that component touches
     /// ([`Registry::repartition`]). See the module doc.
     ///
-    /// Private, and reachable only by dropping a [`LockSetEdit`]. A change of
-    /// membership re-partitions from its [`MembershipHold`], which already
-    /// holds every set.
+    /// Private, and reached by dropping a [`LockSetEdit`] or a lock partner;
+    /// one gained is [`Self::join_lock_sets`]'s. A change of membership
+    /// re-partitions from its [`MembershipHold`], which already holds every
+    /// set.
     ///
     /// The sets are the records' data locks, so the region is taken before
     /// it is read and held while it is re-partitioned — C's `dbPutFieldLink`
@@ -2811,6 +2846,8 @@ impl PvDatabase {
                     .collect(),
                 _ => Vec::new(),
             };
+            #[cfg(test)]
+            tests::graph_read(self);
             let mut registry = self.inner.record_locks.lock();
             if registry.revision != revision {
                 drop(registry);
@@ -2839,7 +2876,7 @@ impl PvDatabase {
                     new_target.as_deref(),
                     &adjacency,
                 ),
-                RelinkScope::Partners => registry.repartition(record, &adjacency, &region),
+                RelinkScope::PartnerDropped => registry.repartition(record, &adjacency, &region),
                 RelinkScope::Post(_) => {
                     for (field, is_link) in posted {
                         registry.link_removed(record, field);
@@ -2849,6 +2886,48 @@ impl PvDatabase {
                     }
                     registry.repartition(record, &adjacency, &region)
                 }
+            }
+            return;
+        }
+    }
+
+    /// [`Self::relink_lock_sets`] for a lock partner gained. No set can split,
+    /// so like C's `dbLockSetMerge` it reads no link, and the smaller set
+    /// moves: every stream record comes here at its init, and all may end in
+    /// one set.
+    fn join_lock_sets(&self, record: &[u8], partner: &[u8]) {
+        loop {
+            // A record that comes later finds the declaration when its
+            // [`MembershipHold`] settles.
+            if self.get_record_no_resolve(partner).is_none() {
+                return;
+            }
+            let sets = |registry: &Registry| {
+                Some([
+                    registry.real_set_of(record)?,
+                    registry.set_of_registered(partner)?,
+                ])
+            };
+            let Some(pair) = sets(&self.inner.record_locks.lock()) else {
+                return;
+            };
+            // One shared set too: a link put may be splitting it, on a graph
+            // it read before this declaration.
+            let _held = hold_sorted(&pair);
+            let mut registry = self.inner.record_locks.lock();
+            let still = sets(&registry)
+                .is_some_and(|now| now.iter().zip(&pair).all(|(a, b)| std::ptr::eq(*a, *b)));
+            if !still {
+                continue;
+            }
+            if std::ptr::eq(pair[0], pair[1]) {
+                return;
+            }
+            let size = |set: Set| registry.active[&set.id].members.len();
+            if size(pair[0]) < size(pair[1]) {
+                registry.merge(partner, record);
+            } else {
+                registry.merge(record, partner);
             }
             return;
         }
@@ -2877,6 +2956,8 @@ impl PvDatabase {
         names: &[RecordName],
         without: Option<(&[u8], &str)>,
     ) -> Adjacency {
+        #[cfg(test)]
+        tests::LINKS_READ_OF.with(|read| read.set(read.get() + names.len()));
         let mut adjacency: Adjacency = names
             .iter()
             .map(|name| (name.clone(), DbLinks::default()))
@@ -3124,8 +3205,9 @@ enum RelinkScope {
         field: String,
         old_target: Option<RecordName>,
     },
-    /// The seed's lock partners were declared, with no set held.
-    Partners,
+    /// The seed's device declared its lock partners without one it had, with
+    /// no set held.
+    PartnerDropped,
     /// The seed's own post stored these link fields at once, holding what a
     /// put of each would hold. No put of C stores more than one.
     Post(Vec<&'static str>),
@@ -3657,6 +3739,44 @@ mod tests {
         /// names and reading their sets.
         pub(super) static AFTER_RESOLVE: std::cell::Cell<Option<fn(&PvDatabase)>> =
             const { std::cell::Cell::new(None) };
+        /// Runs once in this thread's next relink or build, between reading
+        /// the link graph and locking the registry to apply it.
+        static GRAPH_READ: std::cell::Cell<Option<Box<dyn FnOnce(&PvDatabase)>>> =
+            const { std::cell::Cell::new(None) };
+        /// The records whose links this thread has read for a relink.
+        pub(super) static LINKS_READ_OF: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn graph_read(db: &PvDatabase) {
+        if let Some(step) = GRAPH_READ.take() {
+            step(db);
+        }
+    }
+
+    /// Declare `partner` as `record`'s on another thread once `apply`, a
+    /// relink or a build, has read the graph. `apply` goes on when that
+    /// thread has declared it or waits for the set `partner` was behind.
+    fn declared_while_applying(
+        db: &PvDatabase,
+        record: &'static str,
+        partner: &'static str,
+        apply: impl FnOnce(),
+    ) {
+        let set = db.lock_record_of(partner.as_bytes()).set();
+        let (tx, declaring) = std::sync::mpsc::channel();
+        GRAPH_READ.set(Some(Box::new(move |db| {
+            let db = db.clone();
+            let thread = std::thread::spawn(move || {
+                db.set_lock_partners(record, [RecordName::from(partner)]);
+            });
+            while !thread.is_finished() && !waited_for(set) {
+                std::thread::yield_now();
+            }
+            tx.send(thread).unwrap();
+        })));
+        apply();
+        declaring.recv().unwrap().join().unwrap();
     }
 
     /// A link put's merge of `second`'s set into `first`'s.
@@ -5011,6 +5131,137 @@ mod tests {
         assert_eq!(old.many_holds.load(Ordering::Relaxed), 0);
     }
 
+    /// Boundary: a declaration after the build that gains a partner, repeats
+    /// the list, names no record yet and drops one, against the partition a
+    /// build finds for the same declarations.
+    #[test]
+    fn partners_declared_after_the_build_are_those_a_build_would_join() {
+        let db = loading();
+        add_linking(&db, "DP:HEAD", "DP:TAIL");
+        for name in ["DP:TAIL", "DP:S", "DP:U"] {
+            add_ao(&db, name).unwrap();
+        }
+        db.build_lock_sets();
+        let locks = &db.inner.record_locks;
+        let id = |name: &str| locks.set_id_of(name.as_bytes());
+        let declare = |names: &[&str]| {
+            db.set_lock_partners("DP:S", names.iter().map(|name| RecordName::from(*name)))
+        };
+        let head = id("DP:HEAD");
+        let links_read = LINKS_READ_OF.get();
+
+        declare(&["DP:TAIL"]);
+        assert_eq!(id("DP:S"), head, "the smaller set moves");
+        assert_eq!(id("DP:HEAD"), head);
+        assert_ne!(id("DP:U"), head);
+
+        let revision = locks.built_revision();
+        declare(&["DP:TAIL"]);
+        declare(&["DP:TAIL", "DP:HEAD"]);
+        declare(&["DP:TAIL", "DP:HEAD", "DP:LATE"]);
+        assert_eq!(locks.built_revision(), revision, "nothing moved");
+        assert_eq!(LINKS_READ_OF.get(), links_read, "no set can split");
+        assert_eq!(id("DP:LATE"), None);
+        add_ao(&db, "DP:LATE").unwrap();
+        assert_eq!(id("DP:LATE"), id("DP:S"));
+
+        declare(&["DP:U"]);
+        assert_eq!(id("DP:U"), id("DP:S"));
+        assert_eq!(id("DP:TAIL"), id("DP:HEAD"));
+        assert_ne!(id("DP:HEAD"), id("DP:S"));
+        assert_ne!(id("DP:LATE"), id("DP:S"));
+    }
+
+    /// Boundary: a partner's set that moves while a declaration waits for it.
+    #[test]
+    fn a_partner_whose_set_moves_during_the_wait_is_joined_where_it_went() {
+        let db = loading();
+        for name in ["MP:A", "MP:B", "MP:C1", "MP:C2"] {
+            add_ao(&db, name).unwrap();
+        }
+        db.build_lock_sets();
+        db.set_lock_partners("MP:C1", [RecordName::from("MP:C2")]);
+        let set = |name: &str| db.lock_record_of(name.as_bytes()).set();
+        let old = set("MP:B");
+        std::thread::scope(|s| {
+            let held = [set("MP:C1"), old].map(|set| set.acquire());
+            let declaring = s.spawn(|| db.set_lock_partners("MP:A", [RecordName::from("MP:B")]));
+            while waiting(old) < 1 {
+                std::thread::yield_now();
+            }
+            db.inner.record_locks.lock().merge(b"MP:C1", b"MP:B");
+            drop(held);
+            declaring.join().unwrap();
+        });
+        assert!(std::ptr::eq(set("MP:A"), set("MP:C1")));
+        assert!(std::ptr::eq(set("MP:B"), set("MP:C1")));
+        assert!(!old.is_locked());
+    }
+
+    /// Boundary: a link put that splits two records' set has read the graph
+    /// when one declares the other its partner.
+    #[test]
+    fn a_partner_declared_while_a_link_put_splits_its_set_is_joined() {
+        use crate::types::EpicsValue;
+
+        let db = loading();
+        add_ao(&db, "SP:P").unwrap();
+        add_linking(&db, "SP:S", "SP:P");
+        db.build_lock_sets();
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert_eq!(id("SP:S"), id("SP:P"));
+        declared_while_applying(&db, "SP:S", "SP:P", || {
+            let none = EpicsValue::String("".into());
+            ready(db.put_record_field_from_ca("SP:S", "FLNK", none)).unwrap();
+        });
+        assert_eq!(id("SP:S"), id("SP:P"));
+    }
+
+    /// Boundary: the build has read the graph when a partner is declared.
+    #[test]
+    fn a_partner_declared_during_the_build_is_joined() {
+        let db = loading();
+        for name in ["BD:S", "BD:P"] {
+            add_ao(&db, name).unwrap();
+        }
+        declared_while_applying(&db, "BD:S", "BD:P", || db.build_lock_sets());
+        let id = |name: &str| db.inner.record_locks.set_id_of(name.as_bytes());
+        assert!(id("BD:S").is_some());
+        assert_eq!(id("BD:S"), id("BD:P"));
+        assert_eq!(db.lock_set_report().active.len(), 1);
+    }
+
+    /// Boundary: a second declaration of a partner the first still waits for.
+    #[test]
+    fn a_partner_declared_twice_is_joined_when_the_second_returns() {
+        let db = loading();
+        for name in ["TD:S", "TD:P"] {
+            add_ao(&db, name).unwrap();
+        }
+        db.build_lock_sets();
+        let set = |name: &str| db.lock_record_of(name.as_bytes()).set();
+        let sets = [set("TD:S"), set("TD:P")];
+        let waiting = || sets.iter().map(|set| waiting(set)).sum::<usize>();
+        std::thread::scope(|s| {
+            let held = sets[1].acquire();
+            let declare = || db.set_lock_partners("TD:S", [RecordName::from("TD:P")]);
+            let first = s.spawn(declare);
+            while waiting() < 1 {
+                std::thread::yield_now();
+            }
+            let second = s.spawn(declare);
+            while waiting() < 2 && !second.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(!second.is_finished(), "answered before the sets are one");
+            drop(held);
+            for declaring in [first, second] {
+                declaring.join().unwrap();
+            }
+        });
+        assert!(std::ptr::eq(set("TD:S"), set("TD:P")));
+    }
+
     /// Boundary: a link put and a value put that come while the build is at
     /// work wait for it, and then work on the partition it published.
     #[test]
@@ -5752,7 +6003,10 @@ mod tests {
         merge(&db, b"OL:BAD", b"OL:GOOD");
         let landed = Arc::new(AtomicUsize::new(0));
         for (cell, panics) in [(&bad, true), (&good, false)] {
-            cell.write().device = Some(Box::new(Lands(landed.clone(), panics)));
+            cell.write().device = crate::server::device_support::DeviceSlot::Here(Box::new(Lands(
+                landed.clone(),
+                panics,
+            )));
         }
         owe_fresh_hold(&bad);
         owe_fresh_hold(&good);

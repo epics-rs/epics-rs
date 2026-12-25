@@ -902,3 +902,66 @@ async fn a_rewrite_to_the_same_target_still_splits_and_merges() {
     );
     assert_eq!(db.lock_set_report().free, 2);
 }
+
+/// `$` is taken on a `DBF_STRING` alone (`dbChannel.c:486-503`), and an array
+/// field's type is its FTVL's: the last one stored before `iocInit` decides
+/// whether the reader shares the array's set, as C `dblsr` shows for the
+/// STRING ones, or reads it over CA.
+#[epics_macros_rs::epics_test]
+async fn a_long_string_link_joins_by_the_last_loaded_element_type() {
+    let mut wrong = Vec::new();
+    for (rtype, selector, field) in [
+        ("waveform", "FTVL", "VAL"),
+        ("aai", "FTVL", "VAL"),
+        ("aao", "FTVL", "VAL"),
+        ("subArray", "FTVL", "VAL"),
+        ("aSub", "FTA", "A"),
+        ("aSub", "FTVA", "VALA"),
+    ] {
+        for types in [
+            &["STRING"][..],
+            &["CHAR"],
+            &["CHAR", "STRING"],
+            &["STRING", "CHAR"],
+        ] {
+            let array: String = types
+                .iter()
+                .map(|t| format!("record({rtype}, \"arr\") {{ field({selector}, \"{t}\") }}\n"))
+                .collect();
+            let reader = format!("record(stringin, \"rd\") {{ field(INP, \"arr.{field}$\") }}\n");
+            let db = ioc(&(array + &reader)).await;
+            let sets = partition(&db).0;
+            if (sets.len() == 1) != types.ends_with(&["STRING"]) {
+                wrong.push(format!("{rtype}.{field} {types:?}: {sets:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same for a type a restore stores ahead of `init_record`, as autosave's
+/// first pass does.
+#[epics_macros_rs::epics_test]
+async fn a_long_string_link_joins_by_the_restored_element_type() {
+    use epics_base_rs::server::records::stringin::StringinRecord;
+    use epics_base_rs::server::records::waveform::WaveformRecord;
+    use epics_base_rs::types::DbFieldType;
+    for (loaded, restored) in [(DbFieldType::Char, "STRING"), (DbFieldType::String, "CHAR")] {
+        let db = PvDatabase::new();
+        db.begin_load().unwrap();
+        db.add_record("arr", Box::new(WaveformRecord::new(4, loaded)))
+            .await
+            .unwrap();
+        db.add_record("rd", Box::new(StringinRecord::new("")))
+            .await
+            .unwrap();
+        db.put_pv_static("rd.INP", "arr.VAL$").await.unwrap();
+        db.put_pv_static("arr.FTVL", restored).await.unwrap();
+        db.ioc_init().await;
+        assert_eq!(
+            partition(&db).0.len() == 1,
+            restored == "STRING",
+            "{restored}"
+        );
+    }
+}

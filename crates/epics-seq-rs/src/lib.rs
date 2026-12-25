@@ -17,6 +17,8 @@ mod ca;
 mod cmd;
 #[cfg(feature = "runtime")]
 mod mac;
+#[cfg(feature = "runtime")]
+mod null;
 #[cfg(all(test, feature = "runtime"))]
 mod own_errlog;
 #[cfg(feature = "runtime")]
@@ -39,6 +41,8 @@ pub mod snc;
 #[cfg(feature = "runtime")]
 mod state_set;
 #[cfg(feature = "runtime")]
+mod sync_sem;
+#[cfg(feature = "runtime")]
 mod task;
 #[cfg(feature = "runtime")]
 pub mod types;
@@ -47,6 +51,8 @@ pub mod var;
 
 #[cfg(feature = "runtime")]
 pub use cmd::{RegisteredProgram, seq_register_sequencer_commands, seq_register_sequencer_program};
+#[cfg(feature = "runtime")]
+pub use null::Null;
 #[cfg(feature = "runtime")]
 pub use program::*;
 #[cfg(feature = "runtime")]

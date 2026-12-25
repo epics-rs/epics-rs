@@ -413,10 +413,11 @@ async fn main() -> ExitCode {
     // we're done"): its ECA_TIMEOUT diagnostic names the single PV, and the
     // put phase never starts.
     let names = [pv_name.clone()];
-    let ch = match epics_ca_rs::cli::connect_pvs(&client, &names, priority, timeout).await {
-        Ok(mut channels) => channels.remove(0),
-        Err(e) => e.exit(),
-    };
+    let ch =
+        match epics_ca_rs::cli::connect_pvs_preemptive(&client, &names, priority, timeout).await {
+            Ok(mut channels) => channels.remove(0),
+            Err(e) => e.exit(),
+        };
 
     // The channel's native field type drives how the value to WRITE is
     // encoded (C `ca_field_type`, caput.c:143) — it must stay the real

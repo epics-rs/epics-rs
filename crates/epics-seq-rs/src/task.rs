@@ -10,10 +10,14 @@ use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::runtime::task::{MandatoryThread, StackSizeClass, StackSpec, ThreadPriority};
 use epics_base_rs::runtime::taskwd::{CheckIn, taskwd_insert};
 use epics_base_rs::types::EpicsValue;
+use parking_lot::Mutex;
 
 use crate::program::{ProgOptions, StateOptions};
-use crate::pv::pv_time_get_current_double;
-use crate::pvt::{ProgDyn, Program, PvMeta, seq_add_prog, seq_del_prog, seq_find_prog};
+use crate::pv::{PvEventType, pv_time_get_current_double};
+use crate::pvt::{
+    ProgDyn, Program, PvMeta, ReqState, SeqEvent, Sscb, Told, seq_add_prog, seq_del_prog,
+    seq_find_prog,
+};
 use crate::seq::SeqThreadId;
 use crate::state_set::StateSet;
 use crate::types::{ChId, EfId, NOEVFLAG, PvStat, bit_test};
@@ -27,6 +31,35 @@ pub enum BufSrc<'a> {
     /// State set `ss`'s view of the channel's variable: its own copy
     /// under `+s`, the shared buffer itself otherwise.
     StateSet(usize),
+}
+
+impl<V> Sscb<V> {
+    /// Whether the current mask has `event_num`, or it is 0.
+    pub(crate) fn waits_for(&self, event_num: u32) -> bool {
+        let mask = self.mask.lock();
+        // An empty mask is C's NULL one, before the first state.
+        event_num == 0 || (!mask.is_empty() && bit_test(&mask, event_num))
+    }
+
+    /// `ss->getReq[ch]` / `ss->putReq[ch]`.
+    pub(crate) fn req_slot(&self, ev: PvEventType, ch: ChId) -> &Mutex<ReqState> {
+        match ev {
+            PvEventType::Get => &self.get_req[ch.index()],
+            PvEventType::Put | PvEventType::Monitor => &self.put_req[ch.index()],
+        }
+    }
+
+    /// The state set makes its next request of kind `ev` on `ch`, a put
+    /// without completion included: what was told of `ch` ends.
+    pub(crate) fn next_req(&self, _: &ProgDyn, ev: PvEventType, ch: ChId) {
+        let other = match ev {
+            PvEventType::Get => PvEventType::Put,
+            PvEventType::Put | PvEventType::Monitor => PvEventType::Get,
+        };
+        self.req_slot(other, ch).lock().outdate();
+        *self.req_slot(ev, ch).lock() = ReqState::Idle;
+        *self.told[ch.index()].lock() = None;
+    }
 }
 
 impl<V: ProgramVars> Program<V> {
@@ -131,7 +164,7 @@ impl<V: ProgramVars> Program<V> {
             if pini.as_mut().poll(&mut cx).is_ready() {
                 return true;
             }
-            self.ss[0].sync_sem.wait();
+            self.ss[0].sync_sem.wait_timeout(f64::INFINITY);
         }
     }
 
@@ -166,7 +199,7 @@ impl<V: ProgramVars> Program<V> {
             }
             self.pv_sys.flush();
             // A `when` is tested at least once in a state just entered.
-            ss.sync_sem.signal();
+            ss.sync_sem.enter();
             let mut now = pv_time_get_current_double();
             if prev != Some(cur) || !st.options.test(StateOptions::NORESETTIMERS) {
                 *ss.time_entered.lock() = now;
@@ -176,7 +209,7 @@ impl<V: ProgramVars> Program<V> {
             let mut next = 0;
             loop {
                 let timeout = *ss.wakeup_time.lock() - now;
-                self.sync_wait(nss, timeout);
+                self.gate.block(nss, || ss.sync_sem.wait_timeout(timeout));
                 ss.idle_state.store(-1, Ordering::Release);
                 if self.die.load(Ordering::Acquire) {
                     break 'run;
@@ -221,16 +254,15 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// `epicsEventWaitWithTimeout` on state set `nss`'s `syncSem`, a block
+    /// `epicsEventWaitWithTimeout` of state set `nss` on `event`, a block
     /// point of [`Program::gate`] when it sleeps and a pass when it finds
-    /// `syncSem` raised or has no time to wait.
-    pub(crate) fn sync_wait(&self, nss: usize, timeout: f64) -> bool {
-        let sem = &self.ss[nss].sync_sem;
-        if sem.try_wait() {
+    /// `event` raised or has no time to wait.
+    pub(crate) fn event_wait(&self, nss: usize, event: &SeqEvent, timeout: f64) -> bool {
+        if event.try_wait() {
             self.gate.pass(nss);
             true
         } else if timeout > 0.0 {
-            self.gate.block(nss, || sem.wait_timeout(timeout))
+            self.gate.block(nss, || event.wait_timeout(timeout))
         } else {
             self.gate.pass(nss);
             false
@@ -250,13 +282,28 @@ impl<V: ProgramVars> Program<V> {
     ///
     /// [`Sscb`]: crate::pvt::Sscb
     pub fn ss_wakeup(&self, event_num: u32) {
-        for ss in self.ss.iter() {
-            let mask = ss.mask.lock();
-            // An empty mask is C's NULL one, before the first state.
-            if event_num == 0 || (!mask.is_empty() && bit_test(&mask, event_num)) {
-                ss.sync_sem.signal();
-            }
+        for ss in self.ss.iter().filter(|ss| ss.waits_for(event_num)) {
+            ss.sync_sem.signal();
         }
+    }
+
+    /// `metaPtr(ch, ss)`, the state set's copy in safe mode, else the shared
+    /// buffer's, under the failure told state set `ss` since.
+    pub fn meta(&self, ss: usize, ch: ChId) -> PvMeta {
+        let sscb = &self.ss[ss];
+        let mut meta = if self.table.vars.safe() {
+            sscb.meta[ch.index()].lock().clone()
+        } else {
+            self.chans[ch.index()].var_lock.lock().clone()
+        };
+        if let Some(Told { failure, values }) = &*sscb.told[ch.index()].lock()
+            && *values >= meta.values
+        {
+            meta.status = failure.status;
+            meta.severity = failure.severity;
+            meta.message = failure.message.clone();
+        }
+        meta
     }
 
     /// `ss_read_buffer`: copy channel `ch`'s shared value and meta into
@@ -315,7 +362,10 @@ impl<V: ProgramVars> Program<V> {
         // Only `seq_ca.c` passes meta, for an assigned channel, where C's
         // `ch->dbch && meta` holds.
         if let Some(meta) = meta {
-            *shared_meta = meta;
+            *shared_meta = PvMeta {
+                values: shared_meta.values + 1,
+                ..meta
+            };
         }
         if dirtify && self.table.vars.safe() {
             for ss in self.ss.iter() {
@@ -378,6 +428,7 @@ mod tests {
             status: PvStat::Hihi,
             severity: PvSevr::Major,
             message: crate::types::CharPtr::default(),
+            ..PvMeta::zeroed()
         }
     }
 
@@ -612,7 +663,7 @@ mod tests {
             std::thread::spawn(move || {
                 epics_base_rs::runtime::task::test_block_on(async move {
                     let db = PvDatabase::new();
-                    for name in ["d1:n", "d2:n", "d3:n", "d4:n", "d5:n", "d6:n"] {
+                    for name in ["d1:n", "d2:n", "d3:n", "d4:n", "d5:n", "d6:n", "d7:n"] {
                         db.add_record(
                             name,
                             Box::new(epics_base_rs::server::records::ao::AoRecord::new(1.5)),
@@ -620,6 +671,12 @@ mod tests {
                         .await
                         .unwrap();
                     }
+                    db.add_record(
+                        "d7:busy",
+                        Box::new(epics_base_rs::server::records::busy::BusyRecord::default()),
+                    )
+                    .await
+                    .unwrap();
                     db.mark_pini_done();
                     tx.send(db).unwrap();
                     std::future::pending::<()>().await
@@ -845,6 +902,87 @@ mod tests {
         run_one_state("d5:n", event, action);
         assert_eq!(PUT_THEN_CLEAR.load(Ordering::SeqCst), 2);
         assert!(SEEN_AFTER_CLEAR.load(Ordering::SeqCst));
+    }
+
+    static ENTERED: AtomicU32 = AtomicU32::new(0);
+    static CALLED: parking_lot::Mutex<Option<(std::time::Instant, i32)>> =
+        parking_lot::Mutex::new(None);
+    static READ_AFTER: parking_lot::Mutex<[Vec<std::time::Duration>; 3]> =
+        parking_lot::Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+
+    /// Another client's value that comes during a `SYNC` put in an action,
+    /// an exit or an entry block: the first test of the next conditions
+    /// reads it, and does not wait for the shortest pause.
+    #[test]
+    fn what_comes_during_a_put_outside_the_conditions_is_read_at_once() {
+        fn put_in(ss: &StateSet<Vars>, block: u32) {
+            let entered = ENTERED.load(Ordering::SeqCst);
+            if entered % 3 != block {
+                return;
+            }
+            let value = entered as i32 + 100;
+            let prog = Arc::clone(&ss.prog);
+            let other = std::thread::spawn(move || {
+                until(|| served_db().get_pv("d7:busy").unwrap() == EpicsValue::Enum(1));
+                post_from_another_client("d7:n", value.into());
+                until(|| prog.var().n.get() == value);
+                post_from_another_client("d7:busy", 0.0);
+            });
+            // The record completes a put of 1 when another sets it back.
+            ss.var().w.set([1.0, 0.0, 0.0, 0.0]);
+            let put = ss.pv_put_tmo(W, crate::types::CompType::Sync, 60.0);
+            assert_eq!(put, PvStat::Ok);
+            other.join().unwrap();
+            *CALLED.lock() = Some((std::time::Instant::now(), value));
+        }
+        fn event(ss: &StateSet<Vars>, _: &mut usize, _: &mut usize) -> bool {
+            if let Some((at, value)) = CALLED.lock().take() {
+                let after = at.elapsed();
+                assert_eq!(ss.var().n.get(), value);
+                let sem = &ss.prog.ss[0].sync_sem;
+                sem.signal_monitor(W);
+                assert_eq!(sem.due(), crate::sync_sem::Due::Now, "no condition put it");
+                let block = ENTERED.load(Ordering::SeqCst) % 3;
+                READ_AFTER.lock()[block as usize].push(after);
+                ENTERED.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        }
+        fn action(ss: &StateSet<Vars>, _: usize, _: &mut usize) {
+            if ENTERED.load(Ordering::SeqCst) == 60 {
+                ss.prog.die.store(true, Ordering::Release);
+            }
+            put_in(ss, 0);
+        }
+        let base = program(
+            vec![chan(Some("d7:n"), true), w_chan(Some("d7:busy"))],
+            VarModel::Reentrant,
+            "",
+            1,
+        );
+        let states = Box::leak(Box::new([crate::program::SeqState {
+            state_name: "s",
+            action_func: action,
+            event_func: event,
+            entry_func: Some(|ss| put_in(ss, 2)),
+            exit_func: Some(|ss| put_in(ss, 1)),
+            event_mask: base.ss[0].states[0].event_mask,
+            options: StateOptions::new(StateOptions::DOENTRYFROMSELF | StateOptions::DOEXITTOSELF),
+        }]));
+        let ss = Box::leak(Box::new([crate::program::SeqSs {
+            ss_name: "ss",
+            states,
+        }]));
+        let table = Box::leak(Box::new(crate::program::SeqProgram { ss, ..base }));
+        build_on(table, served_db()).sequencer("t");
+        for (block, after) in ["action", "exit", "entry"].iter().zip(&*READ_AFTER.lock()) {
+            assert_eq!(after.len(), 20, "{block}");
+            let soonest = after.iter().min().unwrap();
+            assert!(
+                *soonest < std::time::Duration::from_millis(1),
+                "{block}: {after:?}"
+            );
+        }
     }
 
     /// A one-state program `s` named `prog_name` with `event_func` and

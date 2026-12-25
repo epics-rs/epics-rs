@@ -1627,7 +1627,7 @@ impl PvDatabase {
             value = char_image_after_hold(instance, &target.field);
             render = None;
         } else {
-            value = self.read_field_through_link(&instance, &target.field, at.put.field());
+            value = self.read_field_through_link(&instance, &target.field, at);
             alarm = db_link_alarm(db, at, &instance);
             // A `$` source is a `DBF_CHAR` array, which renders with nothing
             // of the record's; a string renders as itself.
@@ -1680,11 +1680,10 @@ impl PvDatabase {
             .chain
             .as_deref()
             .map(|chain| (chain, instance.log_head()));
-        let addr = at.put.field();
-        let value = if addr.char_view() {
+        let value = if at.put.field().char_view() {
             char_image_after_hold(instance, &target.field)
         } else {
-            self.read_field_through_link(&instance, &target.field, addr)
+            self.read_field_through_link(&instance, &target.field, at)
         };
         let value = match filter {
             Some((chain, head)) => value.map(|v| filter_read(chain, head, v)),
@@ -1702,13 +1701,17 @@ impl PvDatabase {
         &self,
         instance: &crate::server::record::RecordInstance,
         field: &str,
-        addr: crate::server::record::record_instance::FieldAddr,
+        at: &crate::server::record::record_instance::ResolvedTarget,
     ) -> Option<EpicsValue> {
+        let addr = at.put.field();
+        // printf's `cvt_dbaddr` keeps `SPC_DBADDR`: `dbGet` counts its LEN,
+        // and one element of an empty one is `S_db_onlyOne`. A copy in a
+        // filtered link's log is one element.
+        let counts_len =
+            || addr.is_dbaddr() && !at.chain.as_ref().is_some_and(|chain| chain.holds_copy());
         match self.read_field_at(instance, field, addr) {
-            // printf's `cvt_dbaddr` keeps `SPC_DBADDR`: `dbGet` counts its
-            // LEN, and one element of an empty one is `S_db_onlyOne`.
             Some(EpicsValue::CharArray(b))
-                if addr.is_long_string() && !(b.is_empty() && addr.is_dbaddr()) =>
+                if addr.is_long_string() && !(b.is_empty() && counts_len()) =>
             {
                 Some(super::char_view::long_string_field_text(
                     EpicsValue::CharArray(b),
@@ -2122,7 +2125,7 @@ impl PvDatabase {
     /// The elements of a long string's `text` where `dbGet` runs its array
     /// convert on them (`dbAccess.c:982-1021`): it counts `LEN`
     /// (`get_array_info`), and `cvt_dbaddr` allows one. `None` where one
-    /// element converts as a scalar.
+    /// element converts as a scalar, as the copy in a filtered link's log is.
     fn long_string_elements(
         &self,
         held: Option<&crate::server::database::SetGuard>,
@@ -2131,14 +2134,17 @@ impl PvDatabase {
         text: &PvString,
     ) -> Option<EpicsValue> {
         let at = self.long_string_addr(link)?;
-        if n_request == 1 && !at.put.field().is_dbaddr() {
+        if (n_request == 1 && !at.put.field().is_dbaddr())
+            || at.chain.as_ref().is_some_and(|chain| chain.holds_copy())
+        {
             return None;
         }
         let source = match held {
             Some(set) => at.rec.read_in(set),
             None => at.rec.read(),
         };
-        match super::char_view::long_string_len(&*source) {
+        let field = at.put.field().desc.map_or("VAL", |d| d.name);
+        match super::char_view::long_string_len(&*source.record, field) {
             0 => Some(EpicsValue::StringArray(Vec::new().into())),
             1 => None,
             _ => Some(EpicsValue::StringArray(vec![text.clone()].into())),
@@ -2179,7 +2185,7 @@ impl PvDatabase {
         value: EpicsValue,
     ) -> Option<EpicsValue> {
         let value = element_0(value)?;
-        if let Some(s) = crate::server::record::cvt_st_e_input(&value) {
+        if let Some(s) = crate::server::record::cvt_st_e_input(&value, None) {
             let crate::server::record::ParsedLink::Db(db) = link else {
                 return None;
             };
@@ -2998,6 +3004,7 @@ impl PvDatabase {
                 retired.push(link);
             }
             self.bind_forwards(&inst);
+            self.settle_closes(&inst);
         }
         drop((retired, removed, opens));
         converted
@@ -3299,41 +3306,83 @@ impl PvDatabase {
         });
     }
 
-    /// C `doCloseLinks` over every record (`iocInit.c:665-704`), from
-    /// `iocShutdown` before `initHookAfterCloseLinks`: under each record's
-    /// hold its CA and JSON links are removed ([`Self::remove_link`]), its
-    /// dsxt device is closed, and a record either
-    /// touched is left PACT, so nothing processes it again. A DB link whose
-    /// target is not here, or whose CA view was opened, is such a CA link,
-    /// and an `isolated` build's DB links are removed too (`iocInit.c:680`);
-    /// the lock sets are not split, as C's `dbDbRemoveLink` splits them
-    /// (`dbDbLink.c:141`).
-    pub(crate) fn close_links(&self, isolated: bool) {
+    /// Whether C `doCloseLinks` removes `link` (`iocInit.c:679-684`): a CA or
+    /// a JSON link. A DB link whose target is not here, or whose CA view was
+    /// opened, is such a CA link, and an `isolated` build's DB links are
+    /// removed too.
+    fn closes_link(&self, isolated: bool, link: &crate::server::record::ParsedLink) -> bool {
         use crate::server::record::{DbLinkType, ParsedLink};
-        let cells: Vec<Arc<super::RecordCell>> =
-            self.inner.records.read().values().cloned().collect();
-        for rec in cells {
-            // An `epicsExit` from inside a record's processing reaches here
-            // on the thread that is processing it. C locks that record again
-            // and closes it; this port cannot alias the frame's borrow, so
-            // the record is left as it is.
-            let Some(mut inst) = rec.try_write() else {
-                continue;
-            };
-            // Dropped after the hold.
-            let removed = self.remove_links(&mut inst, |link| match link {
-                ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
-                link => matches!(
-                    link.link_type_after_init(),
-                    DbLinkType::CaLink | DbLinkType::JsonLink
-                ),
-            });
-            if inst.close_device() || !removed.is_empty() {
-                inst.enter_pact();
-            }
-            drop(inst);
-            drop(removed);
+        match link {
+            ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
+            link => matches!(
+                link.link_type_after_init(),
+                DbLinkType::CaLink | DbLinkType::JsonLink
+            ),
         }
+    }
+
+    /// [`RecordCell::closes`] once `instance`'s links or its dset changed,
+    /// under its hold.
+    fn settle_closes(&self, instance: &crate::server::record::RecordInstance) {
+        let Some(cell) = instance.cell() else {
+            return;
+        };
+        cell.settle_closes(|isolated| {
+            instance.closes_device()
+                || crate::server::record::declared_fields(instance.record.record_type())
+                    .filter(|desc| crate::types::link_class_of(desc).is_some())
+                    .filter_map(|desc| instance.stored_link(desc.name))
+                    .any(|link| self.closes_link(isolated, link))
+        });
+    }
+
+    /// C `doCloseLinks` over every record (`iocInit.c:665-704`), from
+    /// `iocShutdown` before `initHookAfterCloseLinks`. As C it waits for no
+    /// record that has nothing to close; one held past the way out's bound is
+    /// named and left as it is.
+    pub(crate) fn close_links(&self, isolated: bool) {
+        let mut open: Vec<Arc<super::RecordCell>> =
+            self.inner.records.read().values().cloned().collect();
+        crate::runtime::exit::EndWait::new("the records").wait(|what| {
+            open.retain(|rec| !self.close_links_of(rec, isolated));
+            let Some(held) = open.iter().find(|rec| rec.closes(isolated)) else {
+                return true;
+            };
+            // The rest of a lock set is held with the record a call is in.
+            let mut names: Vec<_> = open
+                .iter()
+                .filter(|rec| rec.in_use())
+                .map(|rec| rec.name().to_string())
+                .collect();
+            if names.is_empty() {
+                names.push(held.name().to_string());
+            }
+            *what = format!("a call of record '{}'", names.join("', '")).into();
+            false
+        });
+    }
+
+    /// C `doCloseLinks`' pass over one record, under its hold: its CA and
+    /// JSON links are removed ([`Self::remove_link`]), its dsxt device is
+    /// closed, and a record either touched is left PACT, so nothing processes
+    /// it again. The lock sets are not split, as C's `dbDbRemoveLink` splits
+    /// them (`dbDbLink.c:141`). False while another thread holds the record.
+    fn close_links_of(&self, rec: &RecordCell, isolated: bool) -> bool {
+        // An `epicsExit` from inside a record's processing reaches here on
+        // the thread that is processing it. C locks that record again and
+        // closes it; this port cannot alias the frame's borrow, so the record
+        // is left as it is.
+        let Some(mut inst) = rec.try_write() else {
+            return rec.busy_on_this_thread();
+        };
+        // Dropped after the hold.
+        let removed = self.remove_links(&mut inst, |link| self.closes_link(isolated, link));
+        if inst.close_device() || !removed.is_empty() {
+            inst.enter_pact();
+        }
+        drop(inst);
+        drop(removed);
+        true
     }
 
     /// [`Self::remove_link`] of each link of `instance` that `closes` picks,
@@ -4017,9 +4066,11 @@ impl PvDatabase {
             LinkTarget::LocalNotRecord => return None,
             LinkTarget::External => return self.external_link_metadata(db.external()),
         };
-        let no_elements = match self.db_link_answer(db) {
-            crate::server::record::DbLinkAnswer::Local(at) => at.final_no_elements,
-            _ => record.no_elements(&target.field).unwrap_or(1),
+        let (no_elements, field_type) = match self.db_link_answer(db) {
+            crate::server::record::DbLinkAnswer::Local(at) => {
+                (at.final_no_elements, at.final_field_type)
+            }
+            _ => (record.no_elements(&target.field).unwrap_or(1), None),
         };
         // C `dbGet(paddr, DBR_DOUBLE, &buffer, &option, ...)` under the
         // target's lock (`dbDbLink.c:252-256` between `dbScanLock` /
@@ -4048,7 +4099,9 @@ impl PvDatabase {
             // (`dbDbLink.c:157-162`). A local DB link is always connected
             // (`dbDbIsConnected` returns TRUE unconditionally,
             // `dbDbLink.c:146-149`), so these are never `None` here.
-            dbf_type: Some(field_type_to_link_dbf(snapshot.value.db_field_type())),
+            dbf_type: Some(field_type_to_link_dbf(
+                field_type.unwrap_or_else(|| snapshot.value.db_field_type()),
+            )),
             element_count: Some(i64::from(no_elements)),
             graphic_limits: Some(snapshot.graphic_limits().unwrap_or((0.0, 0.0))),
             control_limits: Some(snapshot.control_limits().unwrap_or((0.0, 0.0))),
@@ -6921,6 +6974,7 @@ impl LinkChange {
         instance: &mut crate::server::record::RecordInstance,
     ) {
         self._unbound = db.open_put_link(instance, self.field);
+        db.settle_closes(instance);
     }
 
     /// The old link's queued puts dropped, and the CP edge and the connect
@@ -7862,6 +7916,25 @@ mod link_metadata_tests {
         assert_eq!(meta.graphic_limits, Some((-10.0, 10.0)));
         assert_eq!(meta.units.as_deref(), Some("mm"));
         assert_eq!(meta.precision, Some(3));
+    }
+
+    /// `dbDbGetDBFtype` is `cvt_dbaddr`'s type: a long string's is
+    /// `DBF_STRING`, its `$` view's `DBF_CHAR`.
+    #[epics_macros_rs::epics_test]
+    async fn db_link_to_a_long_string_reports_the_type_of_its_address() {
+        let db = PvDatabase::new();
+        let lso = crate::server::records::lso::LsoRecord::default();
+        db.add_record("LS", Box::new(lso)).await.unwrap();
+        for (link, dbf) in [
+            ("LS", crate::server::database::LinkDbfType::String),
+            ("LS.OVAL", crate::server::database::LinkDbfType::String),
+            ("LS.VAL$", crate::server::database::LinkDbfType::Char),
+        ] {
+            let meta = db
+                .link_metadata(&parse_link_v2(link), &mut Default::default())
+                .unwrap();
+            assert_eq!(meta.dbf_type, Some(dbf), "{link}");
+        }
     }
 
     /// BOUNDARY: db link -> field whose record type has NO slots at all.
@@ -10777,6 +10850,63 @@ mod one_link_per_field {
         db.post_property("R", post).unwrap();
         db.put_pv_static("R.INPC", r#"{pva:"C"}"#).await.unwrap();
         assert_eq!(lset.calls(), (vec![], vec![]));
+    }
+
+    /// What `doCloseLinks` asks a record without its lock is what its links
+    /// and its dset are, whichever way they came: `[iocShutdown, an isolated
+    /// one]`.
+    #[epics_macros_rs::epics_test]
+    async fn what_closes_follows_each_change() {
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", |db| async move {
+                db.register_link_set("pva", Arc::new(Ledger::default()))
+                    .await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ai, "X") {}
+                record(calc, "N") {field(INPA, "1")}
+                record(calc, "R") {field(INPA, "X")}
+                record(calc, "C") {field(FLNK, "ELSEWHERE.PROC CA")}
+                record(calc, "J") {field(INPL, {pva:"A"})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let closes = |name: &str| {
+            let rec = db.get_record(name).unwrap();
+            [false, true].map(|isolated| rec.closes(isolated))
+        };
+        assert_eq!(closes("X"), [true, true], "its device support");
+        assert_eq!(closes("N"), [false, false]);
+        assert_eq!(closes("R"), [false, true]);
+        assert_eq!(closes("C"), [true, true]);
+        assert_eq!(closes("J"), [true, true]);
+
+        let text = |link: &str| EpicsValue::String(link.into());
+        let steps = [
+            (r#"{pva:"B"}"#, [true, true]),
+            ("X", [false, true]),
+            ("1", [false, false]),
+        ];
+        for (link, wanted) in steps {
+            db.put_pv_no_process("R.INPA", text(link)).await.unwrap();
+            assert_eq!(closes("R"), wanted, "a put of {link}");
+        }
+        for (link, wanted) in steps {
+            let post = crate::server::device_support::PropertyPost {
+                writes: vec![("INPA".into(), text(link))],
+                post_field: "VAL".into(),
+            };
+            db.post_property("R", post).unwrap();
+            assert_eq!(closes("R"), wanted, "a post of {link}");
+        }
+        for (link, wanted) in steps {
+            db.put_pv_static("R.INPA", link).await.unwrap();
+            assert_eq!(closes("R"), wanted, "a static set of {link}");
+        }
     }
 
     /// A link its lset left undefined refuses a put and a record's own post

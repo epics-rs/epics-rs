@@ -12,6 +12,7 @@ use tokio::runtime::RuntimeFlavor;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::runtime::background::{CallbackPriority, OnBand};
+use crate::runtime::exit::EndWait;
 use crate::runtime::sync::Sleeper;
 use crate::runtime::turn;
 
@@ -1217,7 +1218,9 @@ where
 {
     match RuntimeHandle::try_current() {
         Ok(current) => current.spawn_blocking(f),
-        Err(_) => blocking_runtime().spawn_blocking(f),
+        Err(_) => own_runtime()
+            .expect("the blocking-work runtime starts")
+            .spawn_blocking(f),
     }
 }
 
@@ -1242,16 +1245,23 @@ pub fn ioc_runtime_builder() -> tokio::runtime::Builder {
 /// The runtime [`spawn_blocking`] uses from a thread with none entered, never
 /// one another owner can drop: tokio cancels the jobs still queued on a
 /// runtime when it is dropped, and the thread that queued them outlives it.
+///
+/// Its one worker is for what has to run while every worker of the program's
+/// runtime is in a call, and with them its I/O and time drivers. No task on it
+/// may block. Fails while the process has no descriptor for it.
 #[cfg(tokio_backend)]
-fn blocking_runtime() -> &'static tokio::runtime::Runtime {
-    static OWN: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    OWN.get_or_init(|| {
-        ioc_runtime_builder()
-            .worker_threads(1)
-            .thread_name("blockingRt")
-            .build()
-            .expect("the blocking-work runtime starts")
-    })
+pub fn own_runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    use tokio::runtime::Runtime;
+    static OWN: std::sync::Mutex<Option<&'static Runtime>> = std::sync::Mutex::new(None);
+    let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(own) = *own {
+        return Ok(own);
+    }
+    let built = ioc_runtime_builder()
+        .worker_threads(1)
+        .thread_name("blockingRt")
+        .build()?;
+    Ok(own.insert(Box::leak(Box::new(built))))
 }
 
 /// RTEMS: the process-global [`offload::BLOCKING`] pool, which needs no
@@ -4243,12 +4253,22 @@ where
 /// Wait for `thread` to end; `None` when it is the calling thread, which is
 /// detached and ends once what it runs returns, as C `epicsThreadMustJoin`
 /// has it. For every join that a handler, a callback or a record can reach:
-/// one that drops its own server or exits the IOC is on such a thread. An
-/// owner that can be started again joins by its [`WorkerLine`].
+/// one that drops its own server or exits the IOC is on such a thread. `None`
+/// too for one the way out passes by, see [`EndWait`]. An owner that can be
+/// started again joins by its [`WorkerLine`].
 pub fn join_unless_current<T>(
     thread: std::thread::JoinHandle<T>,
 ) -> Option<std::thread::Result<T>> {
-    (!is_current(&thread)).then(|| thread.join())
+    if is_current(&thread) {
+        return None;
+    }
+    join_by_the_end(thread)
+}
+
+fn join_by_the_end<T>(thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
+    let what = format!("thread '{}'", thread.thread().name().unwrap_or("?"));
+    let ended = EndWait::new(what).wait(|_| thread.is_finished());
+    ended.then(|| thread.join())
 }
 
 pub(crate) fn is_current<T>(thread: &std::thread::JoinHandle<T>) -> bool {
@@ -4284,9 +4304,13 @@ impl WorkerLine {
     }
 
     /// Wait for `thread`, a worker of this line, to end; `None`, with
-    /// `thread` detached, when a worker of this line asks.
+    /// `thread` detached, when a worker of this line asks or the way out
+    /// passes it by, see [`EndWait`].
     pub fn join<T>(&self, thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
-        (WORKS_IN.get() != self.0).then(|| thread.join())
+        if WORKS_IN.get() == self.0 {
+            return None;
+        }
+        join_by_the_end(thread)
     }
 }
 

@@ -40,6 +40,22 @@ sit beside it (std-rs keeps `seqPVmacros.h` in `src/snl`). Cargo reruns the
 script when the directory, a program or an included file changes.
 `compile` takes one file; a `.stt` skips cpp, as in the EPICS build.
 
+cpp defines what the EPICS build and its C compiler define for the target the
+crate is built for, on Linux, macOS, Windows and RTEMS: `linux`, `UNIX`,
+`darwin`, `__linux__`, `__APPLE__`, `_WIN32`, `__rtems__`, `__x86_64__`,
+`__arm__`, `_X86_64_`, … The names that say which compiler it is
+(`__GNUC__`, `_MSC_VER`) and the ones a BSP adds are not defined. What a
+module's Makefile puts in `USR_CPPFLAGS` and `USR_INCLUDES` goes through
+`Build`:
+
+```rust
+epics_seq_rs::snc::build::Build::new()
+    .define("GAIN", "2.5")
+    .define("SIMULATE", None)
+    .include("include")
+    .compile_dir("src/snl");
+```
+
 Programs compile with snc's default options, and `option` lines inside a
 program apply as in C. A program snc refuses fails the build with snc's
 diagnostics; warnings of one that compiles become cargo warnings.

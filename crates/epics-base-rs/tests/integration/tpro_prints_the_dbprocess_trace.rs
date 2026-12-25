@@ -29,17 +29,25 @@ use std::collections::HashMap;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 
-/// This test run again in a child whose stdout is not captured, and the
-/// `dbProcess` lines it printed.
-fn trace_of(test: &str) -> Vec<String> {
+/// This test run again in a child whose stdout is not captured, and what it
+/// printed.
+fn stdout_of(test: &str) -> String {
     let out = own_process::Child::new(test).output();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout)
-        .unwrap()
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The `dbProcess` lines [`stdout_of`] `test` holds.
+fn trace_of(test: &str) -> Vec<String> {
+    trace_in(&stdout_of(test))
+}
+
+fn trace_in(stdout: &str) -> Vec<String> {
+    stdout
         .lines()
         .filter(|l| l.contains(": dbProcess"))
         .map(str::to_string)
@@ -97,19 +105,26 @@ record(longout, "Z") { field(OUT, "L.PROC") }
 #[epics_macros_rs::epics_test]
 async fn a_pini_record_and_a_scanned_one_print_their_dbprocess_lines() {
     if !own_process::is_child() {
-        let trace = trace_of(
+        let stdout = stdout_of(
             "tpro_prints_the_dbprocess_trace::a_pini_record_and_a_scanned_one_print_their_dbprocess_lines",
         );
-        assert_eq!(trace.len(), 2, "{trace:?}");
-        assert_eq!(uncontexted(&trace[0]), "dbProcess of 'PY'");
-        assert_eq!(trace[1], "scan-1: dbProcess of 'SC'");
+        let passes = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("SC ran "))
+            .expect("the child counts SC's passes")
+            .parse()
+            .unwrap();
+        let trace = trace_in(&stdout);
+        let (py, sc) = trace.split_first().expect("nothing traced");
+        assert_eq!(uncontexted(py), "dbProcess of 'PY'");
+        assert_eq!(sc, vec!["scan-1: dbProcess of 'SC'"; passes]);
         return;
     }
     let (db, _) = IocBuilder::new()
         .db_string(
             r#"
 record(ai, "PY") { field(PINI, "YES") field(TPRO, "1") }
-record(ai, "SC") { field(SCAN, "1 second") field(TPRO, "1") }
+record(calc, "SC") { field(SCAN, "1 second") field(TPRO, "1") field(CALC, "VAL+1") }
 "#,
             &HashMap::new(),
         )
@@ -118,8 +133,14 @@ record(ai, "SC") { field(SCAN, "1 second") field(TPRO, "1") }
         .await
         .unwrap();
     let owner = epics_base_rs::server::scan::ScanOwner::start(db.clone());
-    epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(1500)).await;
+    let sc_ran = || db.get_pv("SC").unwrap().to_f64().unwrap();
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while sc_ran() == 0.0 {
+        assert!(std::time::Instant::now() < deadline, "SC never scanned");
+        epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(50)).await;
+    }
     drop(owner);
+    println!("\nSC ran {}", sc_ran());
 }
 
 /// The trace is the lock set's (`dbAccess.c:519-526`, `:620-621`): a TPRO

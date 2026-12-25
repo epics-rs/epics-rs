@@ -100,7 +100,7 @@ impl SscanRecord {
     /// PV, else `recDynLinkGet`. `None` leaves C's target untouched.
     fn input_get1(&mut self, own: OwnFrame<'_>, li: usize, ty: DbFieldType) -> Option<f64> {
         if self.lpvt[li].local.is_some() {
-            let value = self.db_get(own, li, ty, 1)?.value;
+            let value = self.db_get_value(own, li, ty, 1)?;
             return value.first_element().unwrap_or(value).to_f64();
         }
         self.link_get1(li)
@@ -121,7 +121,7 @@ impl SscanRecord {
             .map(<[f64]>::to_vec)
             .unwrap_or_default();
         }
-        match self.db_get(own, li, ty, n).map(|s| s.value) {
+        match self.db_get_value(own, li, ty, n) {
             Some(EpicsValue::DoubleArray(v)) => v.iter().copied().collect(),
             Some(EpicsValue::FloatArray(v)) => v.iter().map(|x| f64::from(*x)).collect(),
             Some(v) => v.to_f64().into_iter().collect(),

@@ -229,7 +229,11 @@ impl Round<'_> {
         {
             let mut circuit = self.server.monitored(&all(s)).await;
             circuit.segment(self.sides[s].frames.drain(..));
-            circuit.close();
+            if requests > 0 {
+                circuit.cut();
+            } else {
+                circuit.close();
+            }
         }
         let mut raced = Vec::new();
         for _ in 0..requests {

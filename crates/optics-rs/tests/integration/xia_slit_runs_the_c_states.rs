@@ -873,12 +873,15 @@ async fn read_again(rig: &Rig) {
 
 /// Ask for a locate until `read`: an axis is not asked again before its late
 /// answer must have come.
+///
+/// The program takes the next locate before the replies to the last one, so
+/// puts that come as fast as it reads keep it from them.
 async fn locate_until(rig: &Rig, read: impl Fn() -> bool) {
     let start = Instant::now();
     while !read() {
         assert!(start.elapsed() < FACT_BUDGET, "{:?}", s(rig, "errMsg"));
         put_hsc(rig, "locate", "1").await;
-        ms(500).await;
+        ms(1000).await;
         rig::exit_if_reply_missed();
     }
 }

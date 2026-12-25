@@ -19,6 +19,7 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{SeqThreadId, seq, seq_stop};
+use fact_budget::FACT_BUDGET;
 use optics_rs::snl::flex_combined_motion::flexCombinedMotion;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -167,13 +168,12 @@ fn near(got: f64, want: f64) -> bool {
 
 /// Wait until `pv` reads `want`; panic after 10 s.
 async fn reaches(ioc: &PvDatabase, pv: &str, want: f64) {
-    for _ in 0..1000 {
-        if near(f64_of(ioc, pv), want) {
-            return;
-        }
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    while !near(f64_of(ioc, pv), want) {
+        let got = f64_of(ioc, pv);
+        assert!(task::Instant::now() < deadline, "{pv} = {got}, C {want}");
         task::sleep(Duration::from_millis(10)).await;
     }
-    panic!("{pv} = {}, C {want}", f64_of(ioc, pv));
 }
 
 /// `pv` reads `want` now and for the next half second.
@@ -536,7 +536,7 @@ async fn rounds_with_a_coarse_axis_that_stays_are_counted() {
 /// A stop reaches the coarse axis; then stop and busy are reset.
 async fn stops_the_coarse_axis(f: &Flex, coarse_stop: &mut DbSubscription) {
     loop {
-        let v = task::timeout(Duration::from_secs(10), coarse_stop.recv_f64())
+        let v = task::timeout(FACT_BUDGET, coarse_stop.recv_f64())
             .await
             .expect("no coarse STOP put")
             .unwrap();
@@ -564,7 +564,7 @@ async fn stands(f: &Flex) {
 /// A put with callback is answered.
 async fn ends(put: ProcessCompletion) {
     if let Some(callback) = put.into_handle() {
-        let answer = task::timeout(Duration::from_secs(10), callback).await;
+        let answer = task::timeout(FACT_BUDGET, callback).await;
         answer.expect("the put callback is not answered").unwrap();
     }
 }

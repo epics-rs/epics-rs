@@ -355,12 +355,17 @@ impl std::future::Future for WriteEnd {
 struct WriteIo {
     /// The requests not yet sent. Only [`ProcessVariable::forward_write`]
     /// and [`ProcessVariable::read_with`] add, and only the PV's sender
-    /// ([`WriteIo::send_held`]) and [`ProcessVariable::destroy`] take, each
-    /// under this lock.
+    /// ([`WriteIo::send_held`]), [`ProcessVariable::destroy`] and a read's
+    /// [`ReadAsker`] take, each under this lock.
     held: parking_lot::Mutex<Held>,
     /// `pendWio`: one per [`WriteDone`] not yet posted, added only under
     /// `held`.
     in_flight: std::sync::atomic::AtomicUsize,
+    /// How many [`WriteMark`]s were given out: a read sent after a look at
+    /// this is behind what those tell of.
+    marked: std::sync::atomic::AtomicUsize,
+    /// How many of `marked` the stored value is known to be behind.
+    shown: std::sync::atomic::AtomicUsize,
     /// `ioBlockedList`, signalled only by the last of an IO's post and its
     /// [`WriteEnd`].
     unblocked: tokio::sync::watch::Sender<()>,
@@ -386,7 +391,10 @@ enum Serving {
 /// one of the two holds.
 #[derive(Default)]
 struct Held {
-    requests: std::collections::VecDeque<HeldRequest>,
+    /// By their places in the line.
+    requests: std::collections::BTreeMap<u64, HeldRequest>,
+    /// The place of the next one.
+    next: u64,
     /// `nrWio.count()`: how many of `requests` are writes.
     writes: usize,
     /// The sender of the held requests still runs.
@@ -414,18 +422,33 @@ impl Held {
 
     fn push(&mut self, request: HeldRequest) {
         self.writes += usize::from(matches!(request, HeldRequest::Write(_)));
-        self.requests.push_back(request);
+        self.requests.insert(self.next, request);
+        self.next += 1;
+    }
+
+    /// Hold `read` in the line of `io`, unless nobody asks for it any more.
+    fn push_read(&mut self, read: HeldRead, io: &Arc<WriteIo>) {
+        if read.read.done.waits_in(io, self.next) {
+            self.push(HeldRequest::Read(read));
+        }
     }
 
     fn pop(&mut self) -> Option<HeldRequest> {
-        let request = self.requests.pop_front()?;
+        let (_, request) = self.requests.pop_first()?;
         self.writes -= usize::from(matches!(request, HeldRequest::Write(_)));
         Some(request)
     }
 
-    fn take(&mut self) -> std::collections::VecDeque<HeldRequest> {
+    fn take(&mut self) -> std::collections::BTreeMap<u64, HeldRequest> {
         self.writes = 0;
         std::mem::take(&mut self.requests)
+    }
+}
+
+impl ReadLine for WriteIo {
+    fn leave(&self, place: u64) {
+        let left = self.held.lock().requests.remove(&place);
+        drop(left);
     }
 }
 
@@ -546,57 +569,152 @@ pub type ReadForward = Arc<dyn Fn(u16, ReadDone) -> ReadSent + Send + Sync>;
 /// The future a [`ReadForward`] returns.
 pub type ReadSent = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// The answer owed to one read of a PV ([`ProcessVariable::read_with`]).
-/// Dropped without one, it answers [`CaError::Disconnected`]; the PV's own
-/// destruction alone leaves it unanswered.
-pub struct ReadDone(Option<Box<dyn FnOnce(Result<Snapshot, CaError>) + Send>>);
+/// Something a client knows of its write to a PV, which the PV's stored value
+/// may not show yet ([`ProcessVariable::mark_write`]). A later mark is the
+/// greater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WriteMark(usize);
+
+/// The answer owed to one read of a PV ([`ProcessVariable::read_with`]), as
+/// whoever is to give it holds it. Dropped without one, it answers
+/// [`CaError::Disconnected`]; the PV's own destruction alone leaves it
+/// unanswered. A read whose [`ReadAsker`] is gone has nobody to answer, but
+/// its value still tells the PV what it shows
+/// ([`ProcessVariable::refresh_with`]).
+pub struct ReadDone {
+    owed: Arc<ReadOwed>,
+    refreshes: Option<Refresh>,
+}
+
+/// What a value read anew is behind: the first `behind` of `writes.marked`.
+struct Refresh {
+    writes: Arc<WriteIo>,
+    behind: usize,
+}
+
+/// The asker's end of a read. A read lives no longer than this: dropped, it
+/// takes the read out of the line it waits in, sent or not, and what has yet
+/// to come of it is dropped on arrival. The caller holds no lock.
+#[must_use = "dropping it takes the read back"]
+pub struct ReadAsker(Arc<ReadOwed>);
+
+/// A line that reads wait in, each at a place of its own.
+pub trait ReadLine: Send + Sync {
+    /// Nobody asks for the read at `place` any more: let go of all that is
+    /// kept for it. It may have left the line.
+    fn leave(&self, place: u64);
+}
+
+/// `None` once the read is answered or taken back. Lock order: a
+/// [`ReadLine`]'s lock, then this one, under which no other is taken.
+struct ReadOwed(parking_lot::Mutex<Option<Owed>>);
+
+struct Owed {
+    done: Box<dyn FnOnce(Result<Snapshot, CaError>) + Send>,
+    line: Option<(std::sync::Weak<dyn ReadLine>, u64)>,
+}
+
+impl ReadOwed {
+    fn end(&self) -> Option<Owed> {
+        self.0.lock().take()
+    }
+}
 
 impl ReadDone {
-    fn new(done: impl FnOnce(Result<Snapshot, CaError>) + Send + 'static) -> Self {
-        Self(Some(Box::new(done)))
+    /// A read that `done` is to be called for, and the end its asker keeps.
+    pub fn new(done: impl FnOnce(Result<Snapshot, CaError>) + Send + 'static) -> (Self, ReadAsker) {
+        let owed = Arc::new(ReadOwed(parking_lot::Mutex::new(Some(Owed {
+            done: Box::new(done),
+            line: None,
+        }))));
+        let done = Self {
+            owed: owed.clone(),
+            refreshes: None,
+        };
+        (done, ReadAsker(owed))
     }
 
+    /// The answer as a future, which is the read's asker.
     fn to_wait_for() -> (
         Self,
-        crate::runtime::sync::oneshot::Receiver<Result<Snapshot, CaError>>,
+        impl std::future::Future<Output = Result<Snapshot, CaError>> + Send + 'static,
     ) {
-        let (done, answered) = crate::runtime::sync::oneshot::channel();
-        let done = Self::new(move |result| {
-            let _ = done.send(result);
+        let (answer, answered) = crate::runtime::sync::oneshot::channel();
+        let (done, asker) = Self::new(move |result| {
+            let _ = answer.send(result);
         });
+        let answered = async move {
+            let _asker = asker;
+            answered.await.unwrap_or(Err(CaError::Disconnected))
+        };
         (done, answered)
     }
 
     /// Answer the read, on this thread: a CA server appends the reply to the
     /// client's send buffer here, so the caller holds no lock of a record or
     /// of a PV.
-    pub fn answer(mut self, result: Result<Snapshot, CaError>) {
+    pub fn answer(self, result: Result<Snapshot, CaError>) {
+        if let (Ok(_), Some(refresh)) = (&result, &self.refreshes) {
+            let shown = &refresh.writes.shown;
+            shown.fetch_max(refresh.behind, Ordering::SeqCst);
+        }
         self.complete(result);
     }
 
-    fn complete(&mut self, result: Result<Snapshot, CaError>) {
-        if let Some(done) = self.0.take() {
-            done(result);
+    fn complete(&self, result: Result<Snapshot, CaError>) {
+        if let Some(owed) = self.owed.end() {
+            (owed.done)(result);
         }
     }
 
-    fn leave_unanswered(mut self) {
-        self.0 = None;
+    /// The read is about to wait at `place` in `line`, whose lock the caller
+    /// holds until it does, so that an asker who leaves meanwhile finds it
+    /// there. `false`, if the asker has left.
+    pub fn waits_in<L: ReadLine + 'static>(&self, line: &Arc<L>, place: u64) -> bool {
+        match &mut *self.owed.0.lock() {
+            Some(owed) => {
+                owed.line = Some((Arc::downgrade(line) as _, place));
+                true
+            }
+            None => false,
+        }
     }
 
-    /// The same answer owed, `map` applied to it first.
-    fn mapped(
-        mut self,
+    fn is_asked_for(&self) -> bool {
+        self.owed.0.lock().is_some()
+    }
+
+    fn leave_unanswered(self) {
+        drop(self.owed.end());
+    }
+
+    /// Have `map` applied to the answer first.
+    fn map(
+        &self,
         map: impl FnOnce(Result<Snapshot, CaError>) -> Result<Snapshot, CaError> + Send + 'static,
-    ) -> Self {
-        let done = self.0.take();
-        Self(done.map(|done| Box::new(move |result| done(map(result))) as _))
+    ) {
+        let mut state = self.owed.0.lock();
+        *state = state.take().map(|Owed { done, line }| Owed {
+            done: Box::new(move |result| done(map(result))),
+            line,
+        });
     }
 }
 
 impl Drop for ReadDone {
     fn drop(&mut self) {
         self.complete(Err(CaError::Disconnected));
+    }
+}
+
+impl Drop for ReadAsker {
+    fn drop(&mut self) {
+        if let Some(Owed { line, .. }) = self.0.end()
+            && let Some((line, place)) = line
+            && let Some(line) = line.upgrade()
+        {
+            line.leave(place);
+        }
     }
 }
 
@@ -1488,6 +1606,9 @@ pub struct ProcessVariable {
     /// the optional `Arc` without an `.await`, then awaits the hook
     /// outside any lock. See [`ReadHook`].
     read_source: parking_lot::RwLock<Option<ReadSource>>,
+    /// Fetches the stored value anew for a client whose own write it may not
+    /// show yet. See [`Self::set_read_refresh`].
+    read_refresh: parking_lot::RwLock<Option<ReadForward>>,
     /// Optional hook told of every channel and monitor a server opens on
     /// this PV. See [`AttachHook`].
     attach_hook: parking_lot::RwLock<Option<AttachHook>>,
@@ -1537,8 +1658,11 @@ struct DeferredRead {
 }
 
 impl DeferredRead {
-    fn send(self) -> ReadSent {
-        (self.forward)(self.dbr_type, self.done)
+    /// Send it, if it is asked for still.
+    async fn send(self) {
+        if self.done.is_asked_for() {
+            (self.forward)(self.dbr_type, self.done).await;
+        }
     }
 }
 
@@ -1624,12 +1748,15 @@ impl ProcessVariable {
             write_hook: parking_lot::RwLock::new(None),
             access_hook: parking_lot::RwLock::new(None),
             read_source: parking_lot::RwLock::new(None),
+            read_refresh: parking_lot::RwLock::new(None),
             attach_hook: parking_lot::RwLock::new(None),
             serving: std::sync::atomic::AtomicU8::new(Serving::Value as u8),
             ready_wake: tokio::sync::Notify::new(),
             writes: Arc::new(WriteIo {
                 held: parking_lot::Mutex::new(Held::default()),
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
+                marked: std::sync::atomic::AtomicUsize::new(0),
+                shown: std::sync::atomic::AtomicUsize::new(0),
                 unblocked: tokio::sync::watch::Sender::new(()),
             }),
         }
@@ -1996,6 +2123,34 @@ impl ProcessVariable {
         *self.read_source.write() = Some(ReadSource::Forward(forward));
     }
 
+    /// Give a PV that answers reads with its stored value, which follows its
+    /// source, a way to read that source: `refresh` stores what it reads
+    /// before it answers the [`ReadDone`]. A client's write goes to the source
+    /// and comes back as an update, so a read behind it that must show it or
+    /// something newer goes through [`Self::refresh_with`] first. Only a
+    /// server that can answer a read later asks.
+    pub fn set_read_refresh(&self, refresh: ReadForward) {
+        *self.read_refresh.write() = Some(refresh);
+    }
+
+    /// Mark what the source did for a client's write, for a server to call
+    /// each time before the client can act on it: once this PV took the write,
+    /// and as its put callback is answered, since the source answers it ahead
+    /// of the updates for what the write set going. Only a refresh sent from
+    /// here on is known to show it. `None` for a PV without
+    /// [`Self::set_read_refresh`].
+    pub fn mark_write(&self) -> Option<WriteMark> {
+        self.read_refresh.read().as_ref()?;
+        Some(WriteMark(
+            self.writes.marked.fetch_add(1, Ordering::SeqCst) + 1,
+        ))
+    }
+
+    /// Whether the stored value is known to be behind what `mark` tells of.
+    pub fn shows(&self, mark: WriteMark) -> bool {
+        self.writes.shown.load(Ordering::SeqCst) >= mark.0
+    }
+
     fn read_source(&self) -> Option<ReadSource> {
         self.read_source.read().clone()
     }
@@ -2012,7 +2167,7 @@ impl ProcessVariable {
                 let sent = forward(dbr_type, done);
                 Box::pin(async move {
                     sent.await;
-                    answered.await.unwrap_or(Err(CaError::Disconnected))
+                    answered.await
                 })
             }),
         })
@@ -2150,7 +2305,7 @@ impl ProcessVariable {
             Some(ReadSource::Forward(forward)) => {
                 let (done, answered) = ReadDone::to_wait_for();
                 self.forward_read(forward, dbr_type, done).await;
-                answered.await.unwrap_or(Err(CaError::Disconnected))?
+                answered.await?
             }
         };
         self.apply_metadata(&mut snap);
@@ -2161,24 +2316,20 @@ impl ProcessVariable {
     /// with a [`ReadForward`] by the task that posts this PV's events, in the
     /// place the value has among them, so `done` must neither block nor wait.
     /// It is called once, or never if the PV is destroyed before the read is
-    /// sent. The future resolves when the read is sent; dropped before, it
-    /// takes the read back, which answers [`CaError::Disconnected`].
+    /// sent or its [`ReadAsker`] is dropped, which takes the read back
+    /// wherever it is. The future resolves when the read is sent; dropped
+    /// before, it answers [`CaError::Disconnected`].
     ///
     /// Reads whose futures are first polled one after the other are sent in
     /// that order, behind the writes this PV took before them.
-    pub async fn read_with(
-        self: Arc<Self>,
-        dbr_type: u16,
-        done: impl FnOnce(Result<Snapshot, CaError>) + Send + 'static,
-    ) {
-        let done = ReadDone::new(done);
+    pub async fn read_with(self: Arc<Self>, dbr_type: u16, done: ReadDone) {
         let source = match self.until_readable().await {
             Ok(Some(source)) => source,
             Ok(None) => return done.answer(Ok(self.snapshot())),
             Err(e) => return done.answer(Err(e)),
         };
         let pv = self.clone();
-        let done = done.mapped(move |result| {
+        done.map(move |result| {
             result.map(|mut snap| {
                 pv.apply_metadata(&mut snap);
                 snap
@@ -2187,6 +2338,22 @@ impl ProcessVariable {
         match source {
             ReadSource::Fetch(hook) => done.answer(hook(dbr_type).await),
             ReadSource::Forward(forward) => self.forward_read(forward, dbr_type, done).await,
+        }
+    }
+
+    /// Read this PV's source anew ([`Self::set_read_refresh`]), behind every
+    /// write it took so far: once `done` has a value, [`Self::snapshot`] shows
+    /// all that was marked before ([`Self::mark_write`]) or something newer.
+    /// `done` is called and the future resolves as in [`Self::read_with`].
+    pub async fn refresh_with(self: Arc<Self>, dbr_type: u16, mut done: ReadDone) {
+        done.refreshes = Some(Refresh {
+            behind: self.writes.marked.load(Ordering::SeqCst),
+            writes: self.writes.clone(),
+        });
+        let refresh = self.read_refresh.read().clone();
+        match refresh {
+            Some(refresh) => self.forward_read(refresh, dbr_type, done).await,
+            None => done.answer(Ok(self.snapshot())),
         }
     }
 
@@ -2201,7 +2368,7 @@ impl ProcessVariable {
             let mut held = self.writes.held.lock();
             if !self.is_destroyed() && held.holds(self.serving()) {
                 let (sent, sending) = crate::runtime::sync::oneshot::channel();
-                held.push(HeldRequest::Read(HeldRead { read, sent }));
+                held.push_read(HeldRead { read, sent }, &self.writes);
                 Ok(sending)
             } else {
                 Err(read)
@@ -2708,7 +2875,7 @@ impl ProcessVariable {
         // would ask for a client's send lock under the registration gate,
         // which a thread takes inside a record's lock.
         let held = self.writes.held.lock().take();
-        for request in held {
+        for request in held.into_values() {
             match request {
                 HeldRequest::Write(write) => write.cancel(&self.writes),
                 HeldRequest::Read(held) => held.read.done.leave_unanswered(),
@@ -2766,6 +2933,10 @@ impl ProcessVariable {
         fill(fresh.write_hook.get_mut(), self.write_hook());
         fill(fresh.access_hook.get_mut(), self.access_hook());
         fill(fresh.read_source.get_mut(), self.read_source());
+        fill(
+            fresh.read_refresh.get_mut(),
+            self.read_refresh.read().clone(),
+        );
         fill(fresh.attach_hook.get_mut(), self.attach_hook.read().clone());
         let old = self.metadata.read().clone();
         let own = fresh.metadata.get_mut();
@@ -4647,16 +4818,34 @@ mod pending_tests {
 
     type Answers = Arc<parking_lot::Mutex<Vec<Result<EpicsValue, CaError>>>>;
 
+    /// A read's asker, and the answers it got.
+    struct Asked {
+        answers: Answers,
+        asker: ReadAsker,
+    }
+
+    impl Asked {
+        fn new() -> (ReadDone, Self) {
+            let answers = Answers::default();
+            let answered = answers.clone();
+            let (done, asker) = ReadDone::new(move |result| {
+                answered.lock().push(result.map(|snapshot| snapshot.value));
+            });
+            (done, Self { answers, asker })
+        }
+
+        fn lock(&self) -> parking_lot::MutexGuard<'_, Vec<Result<EpicsValue, CaError>>> {
+            self.answers.lock()
+        }
+    }
+
     /// Read `pv` as a server does, polled once; the answers it gets, and the
     /// future where the read is held.
-    async fn read_now(pv: &Arc<ProcessVariable>) -> (Answers, Option<ReadSent>) {
-        let answers = Answers::default();
-        let answered = answers.clone();
-        let mut read: ReadSent = Box::pin(pv.clone().read_with(DBR_TIME_DOUBLE, move |result| {
-            answered.lock().push(result.map(|snapshot| snapshot.value));
-        }));
+    async fn read_now(pv: &Arc<ProcessVariable>) -> (Asked, Option<ReadSent>) {
+        let (done, asked) = Asked::new();
+        let mut read: ReadSent = Box::pin(pv.clone().read_with(DBR_TIME_DOUBLE, done));
         let held = poll_once(std::pin::Pin::new(&mut read)).await.is_pending();
-        (answers, held.then_some(read))
+        (asked, held.then_some(read))
     }
 
     /// A client's read shows the write it made first, so a PV that holds the
@@ -4718,7 +4907,7 @@ mod pending_tests {
         let held = held.expect("held");
         assert!(pv.destroy());
         assert!(read.lock().is_empty(), "answered under the gate");
-        assert_eq!(Arc::strong_count(&read), 1, "its answer is let go");
+        assert_eq!(Arc::strong_count(&read.answers), 1, "its answer is let go");
         held.await;
         assert!(sent.lock().is_empty() && read.lock().is_empty());
     }
@@ -4765,6 +4954,144 @@ mod pending_tests {
         assert!(matches!(left.lock()[..], [Err(CaError::Disconnected)]));
     }
 
+    /// A held read leaves its line with its asker, and lets go of all it
+    /// kept, though its future lives on and the PV never readies.
+    #[epics_macros_rs::epics_test]
+    async fn a_held_read_leaves_the_line_with_its_asker() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (forward_read, owed) = reads_into(&sent);
+        pv.set_read_forward(forward_read);
+        let (left, held) = read_now(&pv).await;
+        let (stays, _its_future) = read_now(&pv).await;
+        drop(left.asker);
+        assert_eq!(pv.writes.held.lock().requests.len(), 1);
+        assert_eq!(Arc::strong_count(&left.answers), 1);
+        assert!(left.answers.lock().is_empty(), "nobody is left to tell");
+        held.expect("held").await;
+
+        pv.make_ready(first(1.0), &reactor());
+        sender_done(&pv).await;
+        assert_eq!(*sent.lock(), [(0, false)]);
+        owed.lock().pop().expect("sent").answer(Ok(first(2.0)));
+        assert_eq!(stays.lock().len(), 1);
+    }
+
+    /// Its asker gone, a read is not sent, and one that was has nobody to be
+    /// answered to and no line to wait in; its value is known to be behind the
+    /// writes before it all the same.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_ends_with_its_asker_wherever_it_is() {
+        #[derive(Default)]
+        struct Line(parking_lot::Mutex<Vec<u64>>);
+        impl ReadLine for Line {
+            fn leave(&self, place: u64) {
+                self.0.lock().push(place);
+            }
+        }
+
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(0.0)));
+        let sent = Sent::default();
+        let (refresh, owed) = reads_into(&sent);
+        pv.set_read_refresh(refresh);
+        let (done, asked) = Asked::new();
+        drop(asked.asker);
+        pv.clone().refresh_with(DBR_TIME_DOUBLE, done).await;
+        assert!(sent.lock().is_empty(), "sent for nobody");
+
+        started(forward_write_now(&pv, forward(&sent, 1, true), true));
+        let line = Arc::new(Line::default());
+        for waits in [true, false] {
+            let write = pv.mark_write().expect("it can be asked");
+            let (asked, _) = refresh_now(&pv).await;
+            let done = owed.lock().pop().expect("sent");
+            assert!(!waits || done.waits_in(&line, 7));
+            drop(asked.asker);
+            assert_eq!(*line.0.lock(), [7]);
+            assert!(!done.waits_in(&line, 8));
+            assert!(!pv.shows(write));
+            done.answer(Ok(first(1.0)));
+            assert!(asked.answers.lock().is_empty());
+            assert!(pv.shows(write));
+        }
+
+        let (asked, _) = refresh_now(&pv).await;
+        let done = owed.lock().pop().expect("sent");
+        assert!(done.waits_in(&line, 9));
+        done.answer(Ok(first(1.0)));
+        assert_eq!(asked.answers.lock().len(), 1);
+        drop(asked.asker);
+        assert_eq!(*line.0.lock(), [7], "an answered read waits nowhere");
+    }
+
+    /// Refresh `pv` as a server does, polled once; the answers, and the future
+    /// where the read is held.
+    async fn refresh_now(pv: &Arc<ProcessVariable>) -> (Asked, Option<ReadSent>) {
+        let (done, asked) = Asked::new();
+        let mut read: ReadSent = Box::pin(pv.clone().refresh_with(DBR_TIME_DOUBLE, done));
+        let held = poll_once(std::pin::Pin::new(&mut read)).await.is_pending();
+        (asked, held.then_some(read))
+    }
+
+    /// The stored value is known to be behind a write once a refresh sent
+    /// after it is answered, and not by one that fails or was sent before it.
+    #[epics_macros_rs::epics_test]
+    async fn a_write_is_shown_by_the_refresh_sent_behind_it() {
+        let pv = Arc::new(ProcessVariable::new("P:source", EpicsValue::Double(0.0)));
+        let sent = Sent::default();
+        started(forward_write_now(&pv, forward(&sent, 1, true), false));
+        assert!(pv.mark_write().is_none(), "there is no way to ask");
+
+        let (refresh, owed) = reads_into(&sent);
+        pv.set_read_refresh(refresh);
+        let first_write = pv.mark_write().expect("it can be asked");
+        let (failed, _) = refresh_now(&pv).await;
+        drop(owed.lock().pop());
+        assert!(matches!(failed.lock()[..], [Err(CaError::Disconnected)]));
+        assert!(!pv.shows(first_write));
+
+        let (early, _) = refresh_now(&pv).await;
+        started(forward_write_now(&pv, forward(&sent, 2, true), true));
+        let second_write = pv.mark_write().expect("it can be asked");
+        let (late, _) = refresh_now(&pv).await;
+        let [first_answer, second_answer]: [ReadDone; 2] = std::mem::take(&mut *owed.lock())
+            .try_into()
+            .ok()
+            .expect("two");
+        first_answer.answer(Ok(first(1.0)));
+        assert!(matches!(early.lock()[..], [Ok(EpicsValue::Double(1.0))]));
+        assert!(pv.shows(first_write) && !pv.shows(second_write));
+        second_answer.answer(Ok(first(2.0)));
+        assert!(matches!(late.lock()[..], [Ok(EpicsValue::Double(2.0))]));
+        assert!(pv.shows(second_write));
+
+        let its_end = pv.mark_write().expect("it can be asked");
+        assert!(its_end > second_write && !pv.shows(its_end));
+        let _asked = refresh_now(&pv).await;
+        owed.lock().pop().expect("sent").answer(Ok(first(3.0)));
+        assert!(pv.shows(its_end));
+    }
+
+    /// The refresh behind a write that a pending PV holds is held with it.
+    #[epics_macros_rs::epics_test]
+    async fn a_refresh_is_sent_behind_the_writes_held_before_it() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (refresh, owed) = reads_into(&sent);
+        pv.set_read_refresh(refresh);
+        started(forward_write_now(&pv, forward(&sent, 1, true), false)).expect("held");
+        let held_write = pv.mark_write().expect("it can be asked");
+        let (answers, held) = refresh_now(&pv).await;
+        pv.make_ready(first(1.0), &reactor());
+        sender_done(&pv).await;
+        held.expect("held").await;
+        assert_eq!(*sent.lock(), [(1, false), (0, false)]);
+        assert!(!pv.shows(held_write), "the refresh is still out");
+        owed.lock().pop().expect("sent").answer(Ok(first(2.0)));
+        assert_eq!(answers.lock().len(), 1);
+        assert!(pv.shows(held_write));
+    }
+
     /// Held reads take no write's place: a pending PV with one more read than
     /// `MAX_SIMUL_WRITE_IO` still holds a write.
     #[epics_macros_rs::epics_test]
@@ -4774,10 +5101,16 @@ mod pending_tests {
         pv.set_read_forward(reads_into(&sent).0);
         let mut reads = Vec::new();
         for _ in 0..=MAX_SIMUL_WRITE_IO {
-            reads.push(read_now(&pv).await.1.expect("held"));
+            reads.push(read_now(&pv).await);
         }
         started(forward_write_now(&pv, forward(&sent, 1, true), false)).expect("held");
-        assert_eq!(pv.writes.held.lock().writes, 1);
+        let count = || {
+            let held = pv.writes.held.lock();
+            (held.requests.len(), held.writes)
+        };
+        assert_eq!(count(), (reads.len() + 1, 1));
+        reads.clear();
+        assert_eq!(count(), (1, 1));
     }
 
     /// `forward_pending` has the read hook answer a parked GET, with its

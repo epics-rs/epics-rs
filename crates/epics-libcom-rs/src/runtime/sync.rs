@@ -411,6 +411,27 @@ mod pi_mutex {
             })
         }
 
+        /// [`Self::lock`], or `None` once `wait` is over. A real-time clock
+        /// set back in between makes the wait longer by as much: POSIX has no
+        /// other clock for this lock.
+        #[cfg(target_os = "linux")]
+        pub fn try_lock_for(&self, wait: std::time::Duration) -> Option<PiMutexGuard<'_, T>> {
+            let until = std::time::SystemTime::now() + wait;
+            let until = until.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let until = libc::timespec {
+                tv_sec: until.as_secs() as libc::time_t,
+                tv_nsec: until.subsec_nanos() as _,
+            };
+            // SAFETY: as `try_lock`; the call blocks no longer than `until`.
+            match unsafe { libc::pthread_mutex_timedlock(self.inner.get(), &until) } {
+                0 => Some(PiMutexGuard {
+                    mutex: self,
+                    _not_send: std::marker::PhantomData,
+                }),
+                _ => None,
+            }
+        }
+
         pub fn lock(&self) -> PiMutexGuard<'_, T> {
             unsafe {
                 let r = libc::pthread_mutex_lock(self.inner.get());
@@ -641,6 +662,15 @@ mod epics_mutex {
         /// C `epicsMutexTryLock`.
         pub fn try_lock(&self) -> Option<super::PriorityInheritanceMutexGuard<'_, T>> {
             self.inner.try_lock()
+        }
+
+        /// [`Self::lock`], or `None` once `wait` is over.
+        #[cfg(not(target_os = "rtems"))]
+        pub fn try_lock_for(
+            &self,
+            wait: std::time::Duration,
+        ) -> Option<super::PriorityInheritanceMutexGuard<'_, T>> {
+            self.inner.try_lock_for(wait)
         }
 
         /// The address `pthread_mutex_init` was called with — the one RTEMS
@@ -1643,6 +1673,19 @@ mod tests {
             }
         }
         panic!("unbalanced braces in pi_mutex");
+    }
+
+    #[cfg(not(target_os = "rtems"))]
+    #[test]
+    fn try_lock_for_gives_up_on_a_held_mutex_only() {
+        let m = PriorityInheritanceMutex::new(5, CMutex::LockSet);
+        let brief = std::time::Duration::from_millis(1);
+        let held = m.try_lock_for(brief).expect("free");
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(m.try_lock_for(brief).is_none()));
+        });
+        drop(held);
+        assert_eq!(*m.try_lock_for(brief).expect("free again"), 5);
     }
 
     /// The creation site C records as `__FILE__`/`__LINE__`, and the two

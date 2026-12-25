@@ -1255,6 +1255,12 @@ impl LockSet {
             next: AtomicPtr::new(std::ptr::null_mut()),
         };
         let _linked = Linked::new(&taker);
+        #[cfg(tokio_backend)]
+        let guard = crate::runtime::task::run_blocking_lock(
+            |wait| self.lock.try_lock_for(wait),
+            || self.lock.lock(),
+        );
+        #[cfg(not(tokio_backend))]
         let guard = self.lock.lock();
         taker.taking.store(std::ptr::null_mut(), Ordering::Release);
         guard
@@ -6318,5 +6324,40 @@ mod tests {
             "the frame released the set"
         );
         drop(hold);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_get_of_a_held_record_go_on() {
+        use crate::server::records::ai::AiRecord;
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let db = PvDatabase::new();
+        for (name, value) in [("HO:HELD", 1.0), ("HO:FREE", 2.0)] {
+            ready(db.add_record(name, Box::new(AiRecord::new(value)))).expect("add_record");
+        }
+        db.build_lock_sets();
+        let get = |name: &'static str| {
+            let db = db.clone();
+            move || db.get_pv(name).unwrap().to_f64()
+        };
+        let (free, held) = (get("HO:FREE"), get("HO:HELD"));
+
+        let holding = db.lock_record("HO:HELD");
+        let (answers, answered) = std::sync::mpsc::channel();
+        let waiting = one.spawn(async move {
+            tokio::spawn(async move { answers.send(free()).unwrap() });
+            held()
+        });
+        assert_eq!(
+            answered.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(Some(2.0)),
+            "the task behind the waiting get ran while the record was held"
+        );
+        assert!(!waiting.is_finished());
+        drop(holding);
+        assert_eq!(one.block_on(waiting).unwrap(), Some(1.0));
     }
 }

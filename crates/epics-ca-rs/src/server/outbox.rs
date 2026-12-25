@@ -275,7 +275,19 @@ impl Shared {
             !epics_base_rs::server::database::registration_gate_held(),
             "the send lock is asked for under the registration gate"
         );
-        self.staged.lock()
+        match self.staged.try_lock() {
+            Some(staged) => staged,
+            None => self.wait_for_send_lock(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_for_send_lock(&self) -> parking_lot::MutexGuard<'_, Staged> {
+        epics_base_rs::runtime::task::run_blocking_lock(
+            |wait| self.staged.try_lock_for(wait),
+            || self.staged.lock(),
+        )
     }
 
     /// End the circuit. The connection loop to wake once `staged` is unlocked.
@@ -1544,5 +1556,34 @@ mod tests {
         outbox.push(vec![9, 9, 9]);
         let mut reserve = Box::pin(outbox.reserve());
         assert!(futures_util::poll!(reserve.as_mut()).is_ready());
+    }
+
+    /// A producer waits out whoever holds the send buffer, a get of a held
+    /// record at the longest, without keeping its worker.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_waiting_producer_go_on() {
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (outbox, _drain) = channel();
+        let held = outbox.hold_send_buffer();
+        let (runs, ran) = std::sync::mpsc::channel();
+        let waiting = one.spawn({
+            let outbox = outbox.clone();
+            async move {
+                tokio::spawn(async move { runs.send(()).unwrap() });
+                outbox.flush();
+            }
+        });
+        assert_eq!(
+            ran.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(()),
+            "the task behind the waiting producer ran while the buffer was held"
+        );
+        assert!(!waiting.is_finished());
+        drop(held);
+        one.block_on(waiting).unwrap();
     }
 }

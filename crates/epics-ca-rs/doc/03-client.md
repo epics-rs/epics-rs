@@ -249,10 +249,12 @@ The search engine combines several layered policies:
    sends the next round at once.
 5. **Lost circuit** — the first answer for any channel lost with a
    circuit puts the others lost with it back on the first rung
-   (`LinkSets::found` → `SearchRequest::Seek`), which paces them. The
+   (`LinkSets::found` → `SearchRequest::Seek`), and the rung sends them
+   at once, up to `MAX_TRIES_PER_FRAME` datagrams, and paces the rest. The
    group is the circuit that was lost, not the address that answers, and
    its first answer uses it up. Those a CP/CPP link's set awaits go to
-   the head of the rung's line, ahead of names nobody may have. The others
+   the head of the rung's line, ahead of names nobody may have: the set
+   waits 1 s, which paced rounds outlast over a long round trip. The others
    on the first rung and governed ones keep their places.
 6. **Boost** — an answer to a search in the ring, or on the last early
    rung or the recall rung before it, puts the ring's searches in the

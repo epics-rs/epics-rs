@@ -835,6 +835,18 @@ impl EarlyRung {
         }
     }
 
+    /// Expire now, in datagrams enough for `bytes` of searches, none over
+    /// `longest`, whose server is known to answer. The round under way is not
+    /// rated: names nobody has would put the rung back to one datagram.
+    fn burst(&mut self, bytes: usize, longest: usize, now: Instant) {
+        // A datagram is full when the next search does not fit.
+        let filled = (MAX_UDP_SEND - CaHeader::SIZE).saturating_sub(longest);
+        let frames = bytes.div_ceil(filled.max(1)) as f64;
+        self.frames_per_try = self.frames_per_try.max(frames).min(MAX_TRIES_PER_FRAME);
+        self.search_attempts = 0;
+        self.next_expiry = now;
+    }
+
     /// C `searchTimer::expire`'s congestion control
     /// (`searchTimer.cpp:209-238`): a round answered in full doubles the
     /// frames per try up to the threshold and creeps past it; any loss halves
@@ -1103,13 +1115,7 @@ impl SearchEngineState {
         }
     }
 
-    /// [`Self::install_early`], at the list's head.
-    fn install_ahead(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
-        let slot = self.line_up_ahead(rung, cid, now);
-        self.rungs[rung].restart_if_answered(now);
-        slot
-    }
-
+    /// [`Self::line_up`], at the list's head.
     fn line_up_ahead(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
         self.head_key -= 1;
         let key = self.head_key;
@@ -1315,8 +1321,9 @@ impl SearchEngineState {
 
     /// The server of these channels answers: they go to the first rung as in
     /// [`Self::search_anew`], the awaited ones to its head, ahead of names
-    /// nobody may have, and those of them silent on [`SOUGHT_RUNGS`] go to
-    /// `unanswered`.
+    /// nobody may have, and out at once ([`EarlyRung::burst`]): a link set
+    /// waits a second, which paced rounds outlast over a long round trip.
+    /// The awaited ones silent on [`SOUGHT_RUNGS`] go to `unanswered`.
     fn seek(&mut self, Ask { awaited, rest }: Ask, now: Instant) {
         let period = rung_period(0, &self.rtte, self.tick);
         for cid in &awaited {
@@ -1324,6 +1331,7 @@ impl SearchEngineState {
                 p.sought = p.slot != Slot::Governed;
             }
         }
+        let (mut bytes, mut longest) = (0, 0);
         let rest = rest.into_iter().map(|cid| (cid, false));
         let awaited = awaited.into_iter().rev().map(|cid| (cid, true));
         for (cid, ahead) in rest.chain(awaited) {
@@ -1331,6 +1339,7 @@ impl SearchEngineState {
                 continue;
             };
             let slot = p.slot;
+            let search = p.search_payload.len();
             let lined_up = matches!(slot, Slot::EarlyReq { rung: 0, .. });
             if !(slot.is_past_the_first_rung() || ahead && lined_up) {
                 continue;
@@ -1340,16 +1349,21 @@ impl SearchEngineState {
                 .last_attempt
                 .is_some_and(|at| now.saturating_duration_since(at) < period);
             self.delist(cid, slot);
-            let slot = if lined_up {
-                self.line_up_ahead(0, cid, now)
-            } else if under_way {
+            let slot = if under_way && !lined_up {
                 self.wait_on(1, cid, now)
-            } else if ahead {
-                self.install_ahead(0, cid, now)
             } else {
-                self.install_early(0, cid, now)
+                bytes += search;
+                longest = longest.max(search);
+                if ahead {
+                    self.line_up_ahead(0, cid, now)
+                } else {
+                    self.line_up(0, cid, now)
+                }
             };
             self.relisted(cid, slot);
+        }
+        if bytes > 0 {
+            self.rungs[0].burst(bytes, longest, now);
         }
     }
 
@@ -4219,14 +4233,12 @@ mod tests {
         handle_request(state, SearchRequest::Seek(Ask { awaited, rest }), now);
     }
 
-    /// The names of a server that is back leave the ring for the first rung,
-    /// the awaited ones ahead, each round as soon as the last is answered;
-    /// those beside them keep their places.
-    #[test]
-    fn sought_names_go_out_at_once_and_paced() {
+    /// An engine whose ring holds `cids`, and a moment by which no search of
+    /// theirs is under way.
+    fn ring_of(cids: std::ops::Range<u32>) -> (SearchEngineState, Instant) {
         let t0 = Instant::now();
         let mut state = engine(t0);
-        for cid in 0..200 {
+        for cid in cids {
             schedule(&mut state, cid, SearchReason::Reconnect, t0);
         }
         let mut later = t0;
@@ -4234,6 +4246,18 @@ mod tests {
             state.expire_due(due);
             later = deadline_after(due, state.tick);
         }
+        (state, later)
+    }
+
+    fn sizes(frames: &[Vec<u8>]) -> Vec<usize> {
+        frames.iter().map(|frame| searches(frame).1.len()).collect()
+    }
+
+    /// The names of a server that is back leave the ring and go out in one
+    /// round, the awaited ones ahead; those beside them keep their places.
+    #[test]
+    fn sought_names_go_out_at_once() {
+        let (mut state, later) = ring_of(0..200);
         let ring = |state: &SearchEngineState| -> Vec<Slot> {
             (100..200).map(|cid| state.pending[&cid].slot).collect()
         };
@@ -4241,18 +4265,84 @@ mod tests {
         assert!(before.iter().all(|slot| matches!(slot, Slot::Bucket(_))));
         let cids: Vec<u32> = (0..100).collect();
         seek(&mut state, &cids[90..], &cids[..90], later);
-        let mut rounds: Vec<Vec<u32>> = Vec::new();
-        while let Some(due) = state.next_due() {
-            assert!(due <= later);
-            let frames = state.expire_due(later);
-            rounds.push(frames.iter().flat_map(|frame| searches(frame).1).collect());
-            later = deadline_after(later, Duration::from_millis(1));
-            answer(&mut state, &frames, later);
-        }
-        let sizes: Vec<usize> = rounds.iter().map(Vec::len).collect();
-        assert_eq!(sizes, [42, 58]);
-        assert_eq!(rounds.concat(), [&cids[90..], &cids[..90]].concat());
+        assert_eq!(state.next_due(), Some(later));
+        let frames = state.expire_due(later);
+        assert_eq!(sizes(&frames), [42, 42, 16]);
+        let sent: Vec<u32> = frames.iter().flat_map(|frame| searches(frame).1).collect();
+        assert_eq!(sent, [&cids[90..], &cids[..90]].concat());
+        answer(&mut state, &frames, later);
+        assert_eq!(state.next_due(), None);
         assert!(ring(&state) == before);
+    }
+
+    /// One round trip finds as many names as `MAX_TRIES_PER_FRAME` datagrams
+    /// hold, and the rest are paced from there.
+    #[test]
+    fn a_burst_of_sought_names_ends_at_the_most_frames_per_try() {
+        for (n, datagrams) in [(1, 1), (42, 1), (43, 2), (1_000, 24), (4_000, 64)] {
+            let (mut state, later) = ring_of(0..n);
+            seek(&mut state, &(0..n).collect::<Vec<_>>(), &[], later);
+            let frames = state.expire_due(later);
+            assert_eq!(frames.len(), datagrams, "{n} names");
+            let left = n as usize - sizes(&frames).iter().sum::<usize>();
+            assert_eq!(left > 0, datagrams == 64, "{left} of {n} left");
+            assert!(left == 0 || state.next_due() > Some(later));
+        }
+    }
+
+    /// A name too long to share a datagram with its like still goes out with
+    /// the others.
+    #[test]
+    fn sought_names_of_any_length_go_out_in_one_round() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in 0..60 {
+            let request = SearchRequest::Schedule {
+                cid,
+                pv_name: format!("{cid:0>530}").into(),
+                reason: SearchReason::Link,
+            };
+            handle_request(&mut state, request, t0);
+        }
+        seek(&mut state, &(0..60).collect::<Vec<_>>(), &[], t0);
+        assert_eq!(sizes(&state.expire_due(t0)), [1; 60]);
+    }
+
+    /// Names nobody has, whose unanswered rounds hold the first rung to one
+    /// datagram, neither slow a burst nor are searched more often for it.
+    #[test]
+    fn absent_names_beside_a_burst_neither_slow_it_nor_are_sent_more() {
+        let searched = |sought: std::ops::Range<u32>| {
+            let (mut state, later) = ring_of(0..1_000);
+            for cid in 1_000..1_050 {
+                schedule(&mut state, cid, SearchReason::Initial, later);
+            }
+            let mut times = 0;
+            let mut count = |frames: &[Vec<u8>]| {
+                let absent = |frame: &Vec<u8>| searches(frame).1.contains(&1_000);
+                times += frames.iter().filter(|frame| absent(frame)).count();
+            };
+            count(&state.expire_due(later));
+            let later = deadline_after(later, Duration::from_millis(1));
+            seek(&mut state, &sought.clone().collect::<Vec<_>>(), &[], later);
+            let frames = state.expire_due(later);
+            count(&frames);
+            let mut found = 0;
+            for (seq, cids) in frames.iter().map(|frame| searches(frame)) {
+                for cid in cids.into_iter().filter(|cid| sought.contains(cid)) {
+                    state.take_found(cid, Answers::Datagram(seq), later);
+                    found += 1;
+                }
+            }
+            assert_eq!(found, sought.len());
+            while let Some(due) = state.next_due() {
+                count(&state.expire_due(due));
+            }
+            times
+        };
+        let undisturbed = searched(0..0);
+        assert_eq!(searched(0..1), undisturbed);
+        assert_eq!(searched(0..1_000), undisturbed);
     }
 
     /// Awaited names go ahead of a line of names nobody has, those of them in
@@ -4345,8 +4435,7 @@ mod tests {
         let rungs: Duration = (0..SOUGHT_RUNGS)
             .map(|rung| rung_period(rung, &state.rtte, state.tick))
             .sum();
-        let first = deadline_after(t0, rung_period(0, &state.rtte, state.tick));
-        assert_eq!(at, deadline_after(first, rungs));
+        assert_eq!(at, deadline_after(t0, rungs));
     }
 
     #[test]

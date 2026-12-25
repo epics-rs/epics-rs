@@ -82,6 +82,9 @@ struct State {
     replies: HashMap<String, String>,
     /// The command whose next reply comes late, and by how much.
     late: Option<(String, Duration)>,
+    /// The port wrote that command and has not read since.
+    late_asked: bool,
+    late_in_time: bool,
     /// The next command with this start finds the record behind.
     behind: Option<(String, Behind, Duration)>,
     /// The next command with this start is not written.
@@ -257,10 +260,20 @@ impl Hsc1 {
         st.replies.insert(cmd.to_string(), reply.to_string());
     }
 
-    /// The IOC's port read a text.
-    pub fn was_read(&self) {
-        let unread = &mut self.state.lock().unwrap().unread;
-        *unread = unread.saturating_sub(1);
+    /// A read of the IOC's port is over.
+    pub fn read_ended(&self, got_a_text: bool) {
+        let mut st = self.state.lock().unwrap();
+        let of_late = std::mem::take(&mut st.late_asked);
+        if got_a_text {
+            st.unread = st.unread.saturating_sub(1);
+            st.late_in_time |= of_late;
+        }
+    }
+
+    /// The read for the late reply got it: on a starved machine a read ends
+    /// long after its 250 ms, and takes what came meanwhile.
+    pub fn late_reply_was_in_time(&self) -> bool {
+        self.state.lock().unwrap().late_in_time
     }
 
     /// The IOC's port has read every reply.
@@ -302,6 +315,7 @@ impl Hsc1 {
     pub fn write_behind<T>(&self, cmd: &[u8], write: impl FnOnce() -> T) -> T {
         let behind = {
             let mut st = self.state.lock().unwrap();
+            st.late_asked = matches!(&st.late, Some((of, _)) if of.as_bytes() == cmd);
             let met = |(of, ..): &mut (String, Behind, Duration)| cmd.starts_with(of.as_bytes());
             st.behind.take_if(met)
         };

@@ -205,9 +205,7 @@ impl OctetInterpose for Slowed {
         next: &mut dyn OctetNext,
     ) -> OctetReadResult {
         let read = next.read(user, buf);
-        if read.nbytes_transferred > 0 {
-            self.0.was_read();
-        }
+        self.0.read_ended(read.nbytes_transferred > 0);
         read
     }
 

@@ -892,7 +892,11 @@ async fn a_late_answer_is_none_to_the_next_question() {
     };
     let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
     rig.expect_missed_reply();
-    settled(&rig, &[("error", 18.0)]).await;
+    let missed = || {
+        rig::run_again_if(rig.hsc.late_reply_was_in_time());
+        v(&rig, "error") == 18.0
+    };
+    assert!(eventually(missed).await, "no error");
     not_read(&rig, if question.starts_with("!H") { "h" } else { "v" });
     read_again(&rig).await;
     h_at(&rig, 1.0, 2.0).await;

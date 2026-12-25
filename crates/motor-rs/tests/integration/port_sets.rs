@@ -18,6 +18,8 @@ use motor_rs::controller_port::{BASE_PARAMS, ControllerParams, index};
 use motor_rs::devices::{register_axis, register_controller_port};
 use motor_rs::trace::TraceUser;
 
+use crate::common::startup_pass_ended;
+
 /// A controller parameter of the driver's own, at address 0.
 #[derive(Default)]
 struct Own;
@@ -359,12 +361,13 @@ fn a_pass_blocked_on_a_deferred_move_release_polls_after_its_done_0() {
         entered,
         release: Mutex::new(release),
     });
+    let polls = Arc::<AtomicI32>::default();
     let mut controller = ControllerBuilder::new();
     let mut wake = None;
     for (addr, motor) in [
         (1, releaser),
         (2, Pi::new(Arc::default(), Vec::new())),
-        (3, Pi::new(Arc::default(), Vec::new())),
+        (3, Pi::new(polls.clone(), Vec::new())),
     ] {
         let ControllerAxis { axis, poll_cmd_tx } = controller.axis(
             Arc::new(Mutex::new(motor)),
@@ -378,6 +381,7 @@ fn a_pass_blocked_on_a_deferred_move_release_polls_after_its_done_0() {
     }
     let period = Duration::from_secs(3600);
     rt.spawn(controller.build(period, period, 0).start());
+    rt.block_on(startup_pass_ended());
     let done = |addr| {
         port.read_int32_blocking(index::STATUS, addr)
             .is_ok_and(|word| word & 0x2 != 0)
@@ -408,12 +412,17 @@ fn a_pass_blocked_on_a_deferred_move_release_polls_after_its_done_0() {
             },
         )
         .unwrap();
+    // The poller takes what the writes above queued ahead of this poll, so
+    // it does not wait for the lock with that during the release.
+    let wake = wake.unwrap();
+    let before = polls.load(Ordering::SeqCst);
+    wake.try_send(PollCommand::ForcePoll(None)).unwrap();
+    assert!(eventually(|| polls.load(Ordering::SeqCst) > before));
     let writer = {
         let port = port.clone();
         std::thread::spawn(move || port.write_int32_blocking(index::DEFER_MOVES, 1, 0))
     };
     entered_rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
-    let wake = wake.unwrap();
     wake.try_send(PollCommand::ForcePoll(None)).unwrap();
     // The poller goes from taking the command to the controller lock with
     // no await between, so a free slot means the pass is bound for the lock

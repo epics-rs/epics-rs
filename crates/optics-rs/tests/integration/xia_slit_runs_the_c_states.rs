@@ -806,10 +806,16 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
         IDS,
     )
     .await;
-    booted(&rig).await;
     let (last, init) = BOOT_SEEN.split_last().unwrap();
     let again = ["!H-1 R 1", "!H-1 R 2", "!V-1 R 1", "!V-1 R 2"];
-    assert_eq!(rig.hsc.seen(), [init, &again, &[*last]].concat());
+    let all = [init, &again, &[*last]].concat();
+    assert!(
+        eventually(|| rig.hsc.seen() == all).await,
+        "init sent {:?}",
+        rig.hsc.seen()
+    );
+    quiet().await;
+    assert_eq!(rig.hsc.seen(), all);
     settled(
         &rig,
         &[
@@ -821,6 +827,39 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
     )
     .await;
     said(&rig, "communications error").await;
+}
+
+/// A reply that comes after its read timed out is not taken for the reply to
+/// the next command. Here each later read of V-1 would get the reply before
+/// its own: the outer limit for the origin, which puts the blades and their
+/// limits off by millimetres with error 0.
+///
+/// C defect fixed: C took it.
+#[epics_base_rs::epics_test]
+async fn a_late_reply_is_none_to_the_next_read() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.set("V-1", |m| (m.a, m.b) = (800, 1200));
+        hsc.reply_late_to("!V-1 R 5");
+    };
+    let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    v_at(&rig, 2.0, 1.0).await;
+    settled(
+        &rig,
+        &[
+            ("vOuterLimitLI", 4400.0),
+            ("vOriginLI", 400.0),
+            ("b.LOPR", -1.0),
+            ("b.HOPR", 10.0),
+            ("error", 0.0),
+        ],
+    )
+    .await;
+    put_hsc(&rig, "b", "3").await;
+    v_at(&rig, 3.0, 1.0).await;
 }
 
 /// One reply after the error clears it through the reply's `if (error)`.

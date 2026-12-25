@@ -66,6 +66,8 @@ struct State {
     modules: Vec<(String, Module)>,
     /// Exact command text → the reply sent in place of the module's.
     replies: HashMap<String, String>,
+    /// The command whose next reply comes late.
+    late: Option<String>,
     seen: Vec<String>,
     silent: bool,
     link: Option<TcpStream>,
@@ -125,6 +127,12 @@ impl Hsc1 {
         st.replies.insert(cmd.to_string(), reply.to_string());
     }
 
+    /// Give the next reply to `cmd` 320 ms late: the 250 ms read for it is
+    /// over, a read begun after that is not.
+    pub fn reply_late_to(&self, cmd: &str) {
+        self.state.lock().unwrap().late = Some(cmd.to_string());
+    }
+
     /// Stop answering (`true`), or answer again.
     pub fn set_silent(&self, silent: bool) {
         self.state.lock().unwrap().silent = silent;
@@ -181,13 +189,22 @@ impl Hsc1 {
                 let cmd = String::from_utf8_lossy(&cmd)
                     .trim_start_matches('\n')
                     .to_string();
-                for reply in self.answer(&cmd) {
+                let replies = self.answer(&cmd);
+                if self.is_late(&cmd) {
+                    std::thread::sleep(Duration::from_millis(320));
+                }
+                for reply in replies {
                     if out.write_all(format!("{reply}\r\n").as_bytes()).is_err() {
                         return;
                     }
                 }
             }
         }
+    }
+
+    fn is_late(&self, cmd: &str) -> bool {
+        let late = &mut self.state.lock().unwrap().late;
+        late.take_if(|of| of == cmd).is_some()
     }
 
     fn answer(&self, cmd: &str) -> Vec<String> {

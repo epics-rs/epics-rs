@@ -505,7 +505,11 @@ string  hsc_response;
         DEBUG_PRINT3(10,"\nWAIT_HSC_RESPONSE: <%s> -> NORD=%d  TINP=%s",hsc_command,s_nord,s_tinp); \
     }                                                                           \
     /* a read timeout posts an emptied AINP, so hsc_timeout misses it */       \
-    if (!hsc_response[0]) ++hsc_silent_reads;                                   \
+    if (!hsc_response[0])                                                       \
+    {                                                                           \
+        ++hsc_silent_reads;                                                     \
+        READ_HSC();     /* a late reply is none to the next command */          \
+    }                                                                           \
 }
 #define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)                             \
 {                                                                       \

@@ -35,6 +35,8 @@ const OTHER: &str = "OTHER";
 const OPENED: f64 = -1.0;
 /// The last put to `FILL` in [`Server::past_the_bound`].
 const LAST: f64 = 2.0;
+/// The put to `FILL` behind everything before it is made again.
+const REPEAT: f64 = 3.0;
 
 /// A write as the server read it: its channel, whether it asks for a
 /// completion, and the first element.
@@ -264,9 +266,11 @@ impl Server {
             }
             assert!(pause < Duration::from_secs(2), "no put to {FILL} waits");
             self.held.store(false, Ordering::SeqCst);
+            db.sync_external_link_puts().await;
+            put(db, FILL, fill(REPEAT)).await;
             until("all is read", || {
                 let writes = self.writes.lock();
-                writes.iter().any(|(n, _, v)| n == FILL && *v == LAST)
+                writes.iter().any(|(n, _, v)| n == FILL && *v == REPEAT)
             })
             .await;
             self.writes.lock().clear();
@@ -515,17 +519,20 @@ fn completion_puts_through_one_link_are_read_in_the_order_made() {
             // A put the next one displaced, before the link took it, is complete.
             let mut made: Vec<(f64, oneshot::Receiver<()>)> = Vec::new();
             let deadline = deadline_from_now(FACT_BUDGET);
-            let mut value = 0.0;
+            let (mut value, mut complete) = (0.0, 0);
+            let displaced = db.external_link_puts_coalesced();
             while made.len() < 10 {
                 assert!(Instant::now() < deadline, "{} puts wait", made.len());
                 value += 1.0;
                 let put = db.put_link_notify("LINK_", "OUT", EpicsValue::Double(value));
                 made.push((value, put.await.expect("the record")));
                 sleep(Duration::from_millis(5)).await;
+                let waiting = made.len();
                 made.retain_mut(|(_, done)| matches!(done.try_recv(), Err(TryRecvError::Empty)));
+                complete += waiting - made.len();
             }
-            let unread = made.iter_mut().all(|(_, done)| done.try_recv().is_err());
-            assert!(unread, "a put completes unread");
+            let displaced = db.external_link_puts_coalesced() - displaced;
+            assert!(complete <= displaced as usize, "a put completes unread");
             made
         };
         let made = server.past_the_bound(&db, puts).await;

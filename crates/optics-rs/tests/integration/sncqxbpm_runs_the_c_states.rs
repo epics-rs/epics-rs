@@ -14,24 +14,37 @@ mod qxbpm_mock;
 
 use asyn_rs::asyn_record::AsynRecord;
 use asyn_rs::drivers::ip_port::DrvAsynIPPort;
+use asyn_rs::error::AsynResult;
+use asyn_rs::interpose::{OctetInterpose, OctetNext, OctetReadResult};
+use asyn_rs::port::PortDriver;
 use asyn_rs::registry::{claim_port, open_owner};
 use asyn_rs::runtime::{PortRuntimeHandle, RuntimeConfig, create_port_runtime};
+use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbChannel;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-use epics_seq_rs::{SeqThreadId, seq, seq_stop};
+use epics_libcom_rs::runtime::time::deadline_from_now;
+use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
+use fact_budget::FACT_BUDGET;
 use optics_rs::snl::qxbpm::sncqxbpm;
 use qxbpm_mock::Qxbpm;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const QXBPM_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/qxbpm.db");
 const CURRALL: &str = ":READ0:CURRALL?";
+
+/// `T:readings` counts the readings posted: `current:ok` is each one's last
+/// put.
+const READINGS_DB: &str = r#"
+record(bo, "T:current:ok") { field(FLNK, "T:readings") }
+record(calc, "T:readings") { field(INPA, "T:readings") field(CALC, "A+1") }
+"#;
 
 /// The IOC, the mock and the running program. The program is stopped
 /// before the port goes.
@@ -41,6 +54,37 @@ struct Ioc {
     _scan: ScanOwner,
     bpm: Qxbpm,
     _port: PortRuntimeHandle,
+}
+
+/// The port with the mock behind it, which serves each command inside its
+/// write: on a thread of its own it would answer after the asyn record's
+/// 0.25 s on a busy machine, and the program then waits 30 s in comm_error.
+struct Served(Qxbpm);
+
+impl OctetInterpose for Served {
+    fn read(
+        &mut self,
+        user: &AsynUser,
+        buf: &mut [u8],
+        next: &mut dyn OctetNext,
+    ) -> OctetReadResult {
+        next.read(user, buf)
+    }
+
+    fn write(
+        &mut self,
+        user: &mut AsynUser,
+        data: &[u8],
+        next: &mut dyn OctetNext,
+    ) -> AsynResult<usize> {
+        let written = next.write(user, data)?;
+        self.0.serve_next();
+        Ok(written)
+    }
+
+    fn flush(&mut self, user: &mut AsynUser, next: &mut dyn OctetNext) -> AsynResult<()> {
+        next.flush(user)
+    }
 }
 
 impl Drop for Ioc {
@@ -58,7 +102,9 @@ async fn boot() -> Ioc {
     bpm.set_raw([1000, 2000, 3000, 4000]);
     // drvAsynIPPortConfigure(name, host, 0, 0, 0)
     let claim = claim_port(&name).unwrap();
-    let driver = DrvAsynIPPort::new_configured(&name, &bpm.host_info(), false, false).unwrap();
+    let mut driver = DrvAsynIPPort::new_configured(&name, &bpm.host_info(), false, false).unwrap();
+    let served = Box::new(Served(bpm.clone()));
+    driver.base_mut().interpose_octet.install(-1, served);
     let (port, _jh) = create_port_runtime(&claim, driver, RuntimeConfig::default()).unwrap();
     claim
         .publish(port.port_handle().clone(), &open_owner())
@@ -74,6 +120,8 @@ async fn boot() -> Ioc {
             QXBPM_DB,
             &HashMap::from([("P".to_string(), "T:".to_string())]),
         )
+        .unwrap()
+        .db_string(READINGS_DB, &HashMap::new())
         .unwrap()
         .build()
         .await
@@ -106,7 +154,7 @@ async fn boot_with_defaults() -> Ioc {
     let ioc = boot_enabled().await;
     put(&ioc, "T:set_defaults", EpicsValue::Double(1.0)).await;
     wait_for(&ioc, "T:set_defaults.RVAL", 0.0).await;
-    reads(&ioc, 2).await;
+    readings(&ioc).await;
     ioc
 }
 
@@ -121,6 +169,10 @@ async fn put(ioc: &Ioc, pv: &str, v: EpicsValue) {
 
 fn f64_of(ioc: &Ioc, pv: &str) -> f64 {
     ioc.db.get_pv(pv).unwrap().to_f64().unwrap()
+}
+
+fn time_of(ioc: &Ioc, record: &str) -> SystemTime {
+    ioc.db.get_record(record).unwrap().read().common.time.into()
 }
 
 fn string_of(ioc: &Ioc, pv: &str) -> String {
@@ -139,31 +191,39 @@ fn assert_near(ioc: &Ioc, pv: &str, want: f64) {
     );
 }
 
-/// Up to 20 s, the longest being set_offsets' sweep of about 7 s.
-async fn wait_for(ioc: &Ioc, pv: &str, want: f64) {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(20));
-    while f64_of(ioc, pv) != want && Instant::now() < deadline {
+async fn eventually(probe: impl Fn() -> bool) -> bool {
+    let deadline = deadline_from_now(FACT_BUDGET);
+    while !probe() {
+        if Instant::now() >= deadline {
+            return false;
+        }
         task::sleep(Duration::from_millis(20)).await;
     }
+    true
+}
+
+async fn wait_for(ioc: &Ioc, pv: &str, want: f64) {
+    eventually(|| f64_of(ioc, pv) == want).await;
     assert_eq!(f64_of(ioc, pv), want, "{pv}");
 }
 
-fn read_count(ioc: &Ioc) -> usize {
-    ioc.bpm.seen().iter().filter(|c| *c == CURRALL).count()
+/// Wait for two more readings to be posted: the program reads in one state
+/// set, so the second began after this call, with every put before it seen.
+async fn readings(ioc: &Ioc) {
+    let before = f64_of(ioc, "T:readings");
+    assert!(
+        eventually(|| f64_of(ioc, "T:readings") >= before + 2.0).await,
+        "{before} readings, then {}",
+        f64_of(ioc, "T:readings")
+    );
 }
 
-/// Wait for `n` more CURRALL reads. The program reads in one state set,
-/// so the second has gone out only once the first's posts are done.
-async fn reads(ioc: &Ioc, n: usize) {
-    let want = read_count(ioc) + n;
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
-    while read_count(ioc) < want && Instant::now() < deadline {
-        task::sleep(Duration::from_millis(20)).await;
-    }
+/// Wait for the mock to have served `command` since the last clear.
+async fn served(ioc: &Ioc, command: &str) {
     assert!(
-        read_count(ioc) >= want,
-        "{} reads, want {want}",
-        read_count(ioc)
+        eventually(|| ioc.bpm.seen().iter().any(|c| c == command)).await,
+        "no {command}: {:?}",
+        ioc.bpm.seen()
     );
 }
 
@@ -179,15 +239,12 @@ fn commands(ioc: &Ioc) -> Vec<String> {
     out
 }
 
-/// Wait until [`commands`] is `want`, then for two more reads, and check
+/// Wait until [`commands`] is `want`, then for the [`readings`], and check
 /// nothing followed.
 async fn expect_commands(ioc: &Ioc, want: &[&str]) {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(10));
-    while commands(ioc) != want && Instant::now() < deadline {
-        task::sleep(Duration::from_millis(20)).await;
-    }
+    eventually(|| commands(ioc) == want).await;
     assert_eq!(commands(ioc), want);
-    reads(ioc, 2).await;
+    readings(ioc).await;
     assert_eq!(commands(ioc), want);
 }
 
@@ -297,14 +354,16 @@ async fn the_threshold_sets_low_and_ok() {
         (4001, 1.0, 0.0),
     ] {
         put(&ioc, "T:current:low:raw", EpicsValue::Long(threshold)).await;
-        reads(&ioc, 2).await;
+        readings(&ioc).await;
         assert_eq!(f64_of(&ioc, "T:current:low.RVAL"), low, "{threshold}");
         assert_eq!(f64_of(&ioc, "T:current:ok.RVAL"), ok, "{threshold}");
     }
 }
 
 /// A gain past the six ranges sends no range and leaves the currents as
-/// they were; gain 3 sends range 4 and reads with its trims.
+/// they were; gain 3 sends range 4 and reads with its trims. The program
+/// takes a changed gain before a changed buflen, whose command shows that it
+/// did.
 #[epics_base_rs::epics_test]
 async fn an_out_of_range_gain_sends_nothing() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -313,7 +372,8 @@ async fn an_out_of_range_gain_sends_nothing() {
     let ioc = boot_with_defaults().await;
     ioc.bpm.clear_seen();
     put(&ioc, "T:gain", EpicsValue::Enum(9)).await;
-    expect_commands(&ioc, &[]).await;
+    put(&ioc, "T:buflen", EpicsValue::Long(31)).await;
+    expect_commands(&ioc, &[":CONF0:WDWCURR 31"]).await;
     assert_near(&ioc, "T:current:a", 3.5e-10);
     assert_near(&ioc, "T:current:b", 7e-10);
     assert_near(&ioc, "T:current:total", 3.5e-9);
@@ -364,10 +424,7 @@ async fn a_comm_error_holds_until_init_reads_again() {
     ioc.bpm.set_silent(true);
     wait_for(&ioc, "T:error.RVAL", 2.0).await;
     // idle puts errMsg after error (sncqxbpm.st:429-433).
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(20));
-    while string_of(&ioc, "T:errMsg") != "communications error: 2" && Instant::now() < deadline {
-        task::sleep(Duration::from_millis(20)).await;
-    }
+    eventually(|| string_of(&ioc, "T:errMsg") == "communications error: 2").await;
     let error = DbChannel::new(&ioc.db, "T:error");
     assert_eq!(error.get_string().await, "comm error");
     assert_eq!(string_of(&ioc, "T:errMsg"), "communications error: 2");
@@ -391,16 +448,20 @@ async fn a_comm_error_holds_until_init_reads_again() {
 }
 
 /// A reply short of four counts, an empty one or the prefix alone leaves
-/// the reading as it was and raises no error; a full one updates it.
+/// the reading as it was and raises no error; a full one updates it. The
+/// command for a new buflen goes out once the program is done with the reply.
 #[epics_base_rs::epics_test]
 async fn a_short_reply_leaves_the_reading() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let ioc = boot_with_defaults().await;
-    for reply in [">5 6", "", ">"] {
+    for (reply, buflen) in [(">5 6", 31), ("", 32), (">", 33)] {
         ioc.bpm.set_reply(Some(reply));
-        reads(&ioc, 3).await;
+        ioc.bpm.clear_seen();
+        served(&ioc, CURRALL).await;
+        put(&ioc, "T:buflen", EpicsValue::Long(buflen)).await;
+        served(&ioc, &format!(":CONF0:WDWCURR {buflen}")).await;
         for (pv, want) in [
             ("T:current:a:raw", 1000.0),
             ("T:current:b:raw", 2000.0),
@@ -415,23 +476,24 @@ async fn a_short_reply_leaves_the_reading() {
     }
     ioc.bpm.set_reply(None);
     ioc.bpm.set_raw([5, 6, 7, 8]);
-    reads(&ioc, 2).await;
+    readings(&ioc).await;
     assert_eq!(f64_of(&ioc, "T:current:a:raw"), 5.0);
     assert_eq!(f64_of(&ioc, "T:current:d:raw"), 8.0);
 }
 
 /// set_offsets steps through the six ranges, stores each one's offsets from
-/// the reading and puts the gain back.
+/// the reading and puts the gain back. RANG follows the gain_mon event flag,
+/// so two gains put within one read cycle send one RANG, as in C: each
+/// range's second offset, put between two gains, is held until its RANG is
+/// out. The first one comes `settling` after its gain.
 #[epics_base_rs::epics_test]
 async fn set_offsets_reads_each_gain_and_restores_it() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
+    const SETTLING: f64 = 0.1;
     let ioc = boot_enabled().await;
-    // RANG follows the gain_mon event flag, so two gains put within one read
-    // cycle send one RANG, as in C. macOS runners stretched a read cycle past
-    // 0.1 s; a 1 s settling outlasts it.
-    put(&ioc, "T:settling", EpicsValue::Double(1.0)).await;
+    put(&ioc, "T:settling", EpicsValue::Double(SETTLING)).await;
     put(&ioc, "T:gain", EpicsValue::Enum(2)).await;
     expect_commands(
         &ioc,
@@ -444,7 +506,24 @@ async fn set_offsets_reads_each_gain_and_restores_it() {
     )
     .await;
     ioc.bpm.clear_seen();
+    let held: Vec<_> = (1..=6)
+        .map(|r| ioc.db.lock_record(format!("T:r{r}:B2")))
+        .collect();
     put(&ioc, "T:set_offsets", EpicsValue::Double(1.0)).await;
+    for (r, offsets) in (1..=6).zip(held) {
+        served(&ioc, &format!(":CONF0:CURR:RANG {r}")).await;
+        let offset = format!("T:r{r}:A2");
+        wait_for(&ioc, &offset, 1000.0).await;
+        let settled = time_of(&ioc, &offset).duration_since(time_of(&ioc, "T:gain"));
+        // The clock of the records may be slewed meanwhile.
+        assert!(
+            settled
+                .as_ref()
+                .is_ok_and(|s| s.as_secs_f64() > 0.9 * SETTLING),
+            "{offset} after {settled:?}"
+        );
+        drop(offsets);
+    }
     wait_for(&ioc, "T:set_offsets.RVAL", 0.0).await;
     let ranges: Vec<String> = (1..=6)
         .chain([3])
@@ -472,7 +551,8 @@ async fn disabling_stops_the_commands_and_enabling_inits() {
     }
     let ioc = boot_enabled().await;
     put(&ioc, "T:enable", EpicsValue::Double(0.0)).await;
-    task::sleep(Duration::from_secs(1)).await;
+    assert!(eventually(|| seq_current_state(ioc.prog) == Some("disable")).await);
+    wait_for(&ioc, "T:asyn.PACT", 0.0).await;
     ioc.bpm.clear_seen();
     task::sleep(Duration::from_secs(2)).await;
     assert!(ioc.bpm.seen().is_empty(), "{:?}", ioc.bpm.seen());

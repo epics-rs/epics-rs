@@ -41,6 +41,8 @@ struct Channel {
 #[derive(Default)]
 pub struct Circuit {
     socket: Option<TcpStream>,
+    /// How many it was before this one.
+    ended: u32,
     /// By cid, which is the sid too. A name may have several.
     channels: BTreeMap<u32, Channel>,
     /// Its IOC takes no request.
@@ -148,12 +150,17 @@ impl Server {
 
     fn serve(&self, mut socket: TcpStream, ioc: usize, ports: [u16; 2]) {
         let mut head = [0u8; CaHeader::SIZE];
+        // `Circuit::ended` when its channels were made.
+        let mut nth = None;
         while socket.read_exact(&mut head).is_ok() {
             let req = CaHeader::from_bytes(&head).expect("a request header");
             let mut body = vec![0u8; req.postsize.into()];
             socket.read_exact(&mut body).expect("the request's body");
             let circuit = self.circuits[ioc].lock().unwrap();
             let mut circuit = self.resumed.wait_while(circuit, |c| c.stalled).unwrap();
+            if nth.is_some_and(|nth| nth != circuit.ended) {
+                continue;
+            }
             let mut reply = CaHeader::new(req.cmmd);
             let mut frames = Vec::new();
             match req.cmmd {
@@ -196,6 +203,7 @@ impl Server {
                         frames.extend(circuit.event(name, value));
                     }
                     circuit.socket = Some(socket.try_clone().expect("the circuit"));
+                    nth = Some(circuit.ended);
                 }
                 CA_PROTO_EVENT_ADD => {
                     assert!(is_time(req.data_type));
@@ -412,11 +420,25 @@ impl Circuit {
         socket.write_all(&bytes).expect("the circuit is up");
     }
 
-    /// Ends the circuit behind what it was sent.
+    /// Ends the circuit behind what it was sent. What the client still sends
+    /// is read until it ends its half: a request left unread resets the
+    /// circuit, and on Windows a reset takes what the client has not read.
     pub fn close(&mut self) {
+        self.end(Shutdown::Write);
+    }
+
+    /// Ends the circuit both ways, so a request behind it fails to be sent.
+    /// The client must have read what the circuit was sent; see
+    /// [`Self::close`].
+    pub fn cut(&mut self) {
+        self.end(Shutdown::Both);
+    }
+
+    fn end(&mut self, how: Shutdown) {
+        self.ended += 1;
         self.channels.values_mut().for_each(Channel::end);
         let socket = self.socket.take().expect("a circuit");
-        socket.shutdown(Shutdown::Both).expect("the circuit is up");
+        socket.shutdown(how).expect("the circuit is up");
     }
 }
 

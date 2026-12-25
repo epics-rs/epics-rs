@@ -1784,6 +1784,13 @@ async fn a_command_that_was_not_written_is_sent_later() {
         ("!H-1 K", &[M, "!H-1 K", BACK], &[0.0], 1.0, 2.0),
         ("!ALL K", &[M, "!ALL K"], &[0.0], 1.5, 2.0),
         ("!ALL 0 I", &["!ALL 0 I"], &[], 0.0, 0.0),
+        (
+            "!ALL 0 I",
+            &["!ALL 0 I", "!H-1 M 800 1400"],
+            &[1.0, 0.0],
+            0.0,
+            1.5,
+        ),
     ]) else {
         return;
     };
@@ -1808,7 +1815,13 @@ async fn a_command_that_was_not_written_is_sent_later() {
         }
         "!H-1 K" => put_hsc(&rig, "l", "1").await,
         "!ALL K" => put_hsc(&rig, "stop", "1").await,
-        _ => put_hsc(&rig, "calib", "1").await,
+        _ => {
+            put_hsc(&rig, "calib", "1").await;
+            if want.len() > 1 {
+                assert!(eventually(|| rig.hsc.has_refused()).await);
+                put_hsc(&rig, "r", "1.5").await;
+            }
+        }
     }
     // A stop is sent again at once.
     if refused != "!ALL K" {
@@ -1828,6 +1841,44 @@ async fn a_command_that_was_not_written_is_sent_later() {
     quiet().await;
     assert_eq!(sent(), want);
     assert_eq!(all_of(&mut posts), busy, "hBusy");
+}
+
+/// Where the blades are stopped is not made their zero by what was asked before.
+#[epics_base_rs::epics_test]
+async fn a_stop_drops_a_calibration_that_was_not_written() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig.expect_missed_reply();
+    rig.hsc.refuse("!ALL 0 I");
+    put_hsc(&rig, "calib", "1").await;
+    in_comm_error(&rig).await;
+    settled(&rig, &[("calib", 1.0)]).await;
+    rig.expect_replies().await;
+    put_hsc(&rig, "stop", "1").await;
+    settled(&rig, &[("stop", 0.0), ("calib", 0.0), ("error", 0.0)]).await;
+    quiet().await;
+    h_axis(&rig, 1.0, 2.0).await;
+    let mut seen = rig.hsc.seen().split_off(from);
+    seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
+    assert_eq!(seen, ["!ALL K"]);
+}
+
+/// The calibration is still being written when the client takes it back.
+#[epics_base_rs::epics_test]
+async fn a_put_after_a_calibration_taken_back_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "calib", "1").await;
+    assert!(eventually(|| rig.hsc.seen()[from..].iter().any(|c| c == "!ALL 0 I")).await);
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "calib", "0").await;
+    sent(&rig, "!H-1 M 1400 800").await;
 }
 
 /// Answers that a stalled line kept back come in front of the answer to the

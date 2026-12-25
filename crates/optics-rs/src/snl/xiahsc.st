@@ -224,6 +224,7 @@ double cut;
 double wrote;         double made;	/* the times of our own write and of a monitor */
 double ours;
 double voided;
+double zero_at;
 double center;        double gap;
 int    refused;       int    seen;
 int    init_delay;
@@ -566,9 +567,10 @@ int    v_valid;
  * was asked until then, is void. A later put waits for the next position. One
  * that is dated in the future was made before the clock was set back.
  */
+#define IS_VOID(AT) ((AT) <= voided || (AT) > timeNow ())
 #define VOID(VAR) {							\
   TAKE (VAR);								\
-  if (VAR##_at <= voided || VAR##_at > timeNow ()) VAR##_at = 0;	\
+  if (IS_VOID (VAR##_at)) VAR##_at = 0;					\
 }
 #define VOID_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_LOST) {					\
@@ -963,6 +965,10 @@ ss xiahsc {
         /* nothing asked before the stop is sent after it */
         VOID_ORDERS (h, l, r, h0, width);
         VOID_ORDERS (v, b, t, v0, height);
+        if (calibrate) {
+          pvGet (calibrate);	/* a second one over a 1 posts nothing */
+          if (IS_VOID (putTime (pvTimeStamp (calibrate)))) PVPUT (calibrate, CALIBRATE_DONE);
+        }
         KILL_ALL();
         if (kill_due) PVPUT (init, 1);	/* init sends it until it is written */
         PVPUT(locate, 1);  /* update the positions from the controller */
@@ -975,10 +981,11 @@ ss xiahsc {
        * ASSUME the user has closed the slits down
        * all the way.
        */
-      voided = putTime (pvTimeStamp (calibrate));
+      zero_at = putTime (pvTimeStamp (calibrate));	/* a client may take it back */
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
       epicsThreadSleep(.1);  /* wait for it to happen */
       if (!failed) {		/* else it is still to be sent */
+        voided = zero_at;
         /* one asked meanwhile is done too, and only the record's time shows it */
         pvGet (calibrate);
         if (calibrate) voided = putTime (pvTimeStamp (calibrate));

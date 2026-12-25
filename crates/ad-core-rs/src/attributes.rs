@@ -627,11 +627,9 @@ impl PvAttrDbrType {
 /// `evaluate()` returns whatever was last written into the shared
 /// [`LiveValueCell`]. The writer is `spawn_ca_monitor`, started by
 /// `NDArrayDriverBase` for every `EPICS_PV` attribute on the CA context of the
-/// IOC whose `dbCaLinkInit` installed its database as the default service. A
-/// file read with no such IOC leaves the cell at `Undefined`, and
-/// `NDArrayDriverBase` reports that through `ND_ATTRIBUTES_STATUS` rather than
-/// letting the file read back as loaded.
-#[derive(Debug)]
+/// IOC whose `dbCaLinkInit` installed its database as the default service, or
+/// once there is one: `Undefined` till then. A clone shares the cell.
+#[derive(Clone, Debug)]
 pub struct EpicsPvAttributeSource {
     /// The PV name this attribute monitors (the XML `source`).
     pub pv_name: String,
@@ -691,7 +689,12 @@ pub fn spawn_ca_monitor(
         // C prints through an asynUser on no port, which reads the global
         // trace mask (PVAttribute.cpp:23-27).
         let trace = asyn_rs::services::PortServices::global().trace().clone();
-        let Some(channel) = ctx.create_channel(&pv_name).await else {
+        let mut channel = ctx.create_channel(&pv_name).await;
+        if channel.is_none() {
+            ctx.client_installed().await;
+            channel = ctx.create_channel(&pv_name).await;
+        }
+        let Some(channel) = channel else {
             return;
         };
         // `%p` of the channel; an address, so the future stays `Send`.

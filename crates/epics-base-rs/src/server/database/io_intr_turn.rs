@@ -19,7 +19,7 @@ pub(crate) fn owed_sweeps(record: &Arc<RecordCell>) -> Option<Arc<Outstanding>> 
         return None;
     }
     inst.device
-        .as_ref()?
+        .here()?
         .edge_sweeps()
         .filter(|sweeps| !sweeps.is_clear())
 }

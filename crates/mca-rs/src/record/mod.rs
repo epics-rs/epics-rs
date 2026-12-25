@@ -699,8 +699,12 @@ impl McaRecord {
     #[inline(always)]
     fn put_ftvl(&mut self, name: &'static str, value: EpicsValue) -> CaResult<()> {
         let index = as_i16(name, &value)?;
-        self.ftvl = Ftype::from_index(index)
+        let ftvl = Ftype::from_index(index)
             .ok_or_else(|| CaError::TypeMismatch(format!("FTVL: no menuFtype {index}")))?;
+        if std::mem::replace(&mut self.ftvl, ftvl) != ftvl {
+            self.val = ftvl.zeroed(self.val.count() as usize);
+            self.bg = ftvl.zeroed(self.bg.count() as usize);
+        }
         Ok(())
     }
 

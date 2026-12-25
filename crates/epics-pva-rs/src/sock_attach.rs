@@ -2,17 +2,24 @@
 //! every pvxs event loop, client and `pvxinfo -D` runs before its first
 //! socket: the IPv6 probe, whose lines print then.
 
+use std::ffi::OsString;
 use std::io;
 use std::net::Ipv6Addr;
 
 use crate::pvxs_log::{self, Level, SOCK};
 
-/// pvxs `evsocket::canIPv6` (`evhelper.cpp:696-726`), probed once:
-/// `PVXS_ENABLE_IPV6=NO` disables it, otherwise a UDP socket must bind
-/// `[::1]`.
+/// pvxs `evsocket::canIPv6` (`evhelper.cpp:696-726`), probed once for each
+/// value of `PVXS_ENABLE_IPV6`, which a startup script may set: `NO` disables
+/// it, otherwise a UDP socket must bind `[::1]`.
 pub fn can_ipv6() -> bool {
-    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CAN.get_or_init(probe_ipv6)
+    static PROBED: parking_lot::Mutex<Option<(Option<OsString>, bool)>> =
+        parking_lot::Mutex::new(None);
+    let setting = epics_base_rs::runtime::env::get("PVXS_ENABLE_IPV6");
+    let mut probed = PROBED.lock();
+    match &*probed {
+        Some((probed_with, can)) if *probed_with == setting => *can,
+        _ => probed.insert((setting, probe_ipv6())).1,
+    }
 }
 
 /// `init_canIPv6` itself, its lines on `pvxs.sock`.
@@ -52,5 +59,24 @@ pub(crate) fn probe_ipv6() -> bool {
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epics_base_rs::runtime::env;
+
+    #[test]
+    fn ipv6_follows_the_variable_as_a_script_sets_it() {
+        if own_process::rerun_with_env(&[("PVXS_ENABLE_IPV6", None::<&str>)]) {
+            return;
+        }
+        let here = can_ipv6();
+        assert_eq!(here, probe_ipv6());
+        env::set("PVXS_ENABLE_IPV6", "NO");
+        assert!(!can_ipv6());
+        env::unset("PVXS_ENABLE_IPV6");
+        assert_eq!(can_ipv6(), here);
     }
 }

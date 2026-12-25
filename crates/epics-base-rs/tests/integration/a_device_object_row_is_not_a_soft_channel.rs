@@ -70,7 +70,7 @@ async fn the_row_decides_whether_a_soft_spelling_is_served_by_an_object() {
     let state = |name: &str| {
         let rec = db.get_record(name).unwrap();
         let inst = rec.read();
-        (inst.device.is_some(), inst.common.dtyp.soft())
+        (inst.device.here().is_some(), inst.common.dtyp.soft())
     };
     assert_eq!(state("WO"), (true, None));
     assert_eq!(state("WR"), (false, Some(SoftDtyp::Raw)));

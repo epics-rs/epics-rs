@@ -2285,12 +2285,22 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             .await
             .unwrap();
         }
+        // The steps of an sseq put from callbacks, behind its first pass.
+        let sequence_ended = async || {
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while db.get_record("OT:S").unwrap().read().is_processing() {
+                assert!(std::time::Instant::now() < deadline, "OT:S never ends");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
         for (rec, alarms) in PASSES {
             db.process_record(rec).await.unwrap();
             let rec = db.get_record(rec).unwrap();
             let common = &rec.read().common;
             assert_eq!(common.stat == LINK_ALARM, alarms, "{}", rec.read().name);
         }
+        sequence_ended().await;
         db.sync_external_link_puts().await;
         for (pv, (_, (desc, initial))) in pvs.iter().zip(&targets) {
             pv.open(desc.clone(), initial.clone()).unwrap();
@@ -2318,6 +2328,7 @@ record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
             let rec = db.get_record(rec).unwrap();
             assert_ne!(rec.read().common.stat, LINK_ALARM, "{}", rec.read().name);
         }
+        sequence_ended().await;
         db.sync_external_link_puts().await;
         for (_, link) in &links {
             link.put_landed().await;

@@ -81,6 +81,8 @@ mod put_answers;
 pub mod reactor;
 #[cfg(test)]
 mod read_race;
+#[cfg(test)]
+mod reply_order;
 pub mod search;
 #[cfg(test)]
 mod stopped_client;

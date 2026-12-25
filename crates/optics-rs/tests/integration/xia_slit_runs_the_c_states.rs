@@ -837,7 +837,7 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
 /// C defect fixed: C took it.
 #[epics_base_rs::epics_test]
 async fn a_late_reply_is_none_to_the_next_read() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let setup = |hsc: &Hsc1| {
@@ -845,7 +845,8 @@ async fn a_late_reply_is_none_to_the_next_read() {
         hsc.set("V-1", |m| (m.a, m.b) = (800, 1200));
         hsc.reply_late_to("!V-1 R 5");
     };
-    let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    rig.expect_missed_reply();
     v_at(&rig, 2.0, 1.0).await;
     settled(
         &rig,

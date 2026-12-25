@@ -29,12 +29,9 @@ use epics_libcom_rs::runtime::time::deadline_from_now;
 use epics_seq_rs::{ProgramVars, SeqProgram, SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 
-use super::hsc1_mock::Hsc1;
+use super::hsc1_mock::{Hsc1, MISSED_REPLY};
 
 const DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/");
-
-/// The exit status of a child whose run [`rerun`] repeats.
-const MISSED_REPLY: i32 = 75;
 
 /// This process is a child of [`rerun`].
 static REPEATED: AtomicBool = AtomicBool::new(false);

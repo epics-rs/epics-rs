@@ -19,7 +19,10 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The exit status of a child whose run `rig::rerun` repeats.
+pub const MISSED_REPLY: i32 = 75;
 
 #[derive(Clone, Copy)]
 pub struct Module {
@@ -128,7 +131,8 @@ impl Hsc1 {
     }
 
     /// Give the next reply to `cmd` 320 ms late: the 250 ms read for it is
-    /// over, a read begun after that is not.
+    /// over, a read begun after that is not. A child that was too slow for
+    /// that is run again.
     pub fn reply_late_to(&self, cmd: &str) {
         self.state.lock().unwrap().late = Some(cmd.to_string());
     }
@@ -191,7 +195,12 @@ impl Hsc1 {
                     .to_string();
                 let replies = self.answer(&cmd);
                 if self.is_late(&cmd) {
+                    let asked = Instant::now();
                     std::thread::sleep(Duration::from_millis(320));
+                    // not-a-wait: whether this reply still falls into the second read
+                    if asked.elapsed() > Duration::from_millis(400) {
+                        std::process::exit(MISSED_REPLY);
+                    }
                 }
                 for reply in replies {
                     if out.write_all(format!("{reply}\r\n").as_bytes()).is_err() {

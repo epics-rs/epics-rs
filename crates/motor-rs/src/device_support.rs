@@ -901,6 +901,12 @@ impl CommandPort {
             // Fails only once the poller has ended, a state C's port queue
             // cannot be in, so there is no C line to print.
             Ok((axis, record)) => {
+                let loads = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
+                if commands.iter().any(loads)
+                    && let Ok(mut ds) = self.device_state.lock()
+                {
+                    ds.load_queued();
+                }
                 let batch = CommandBatch {
                     trace: self.trace.clone(),
                     record: Some(record),

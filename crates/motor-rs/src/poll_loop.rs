@@ -1651,11 +1651,11 @@ impl Axis {
                 continue;
             }
             // devMotorSim's GET_INFO only sets needUpdate (devMotorSim.c
-            // build_trans): no driver call, no process.
+            // build_trans): no driver call.
             if let (MotorCommand::Poll, Some(record)) = (command, batch.record)
                 && batch.trace.is_motor_interface()
             {
-                records.get_info(record);
+                self.pulses.extend(records.get_info(record));
                 continue;
             }
             // C asks at `queueRequest`, and lets the axis's requests wait in
@@ -1762,6 +1762,11 @@ impl Axis {
                 },
                 &mut |held, write| {
                     self.take_posts(held);
+                    if let (MotorCommand::SetPosition { .. }, Some(record)) =
+                        (command, batch.record)
+                    {
+                        records.load_ran(record);
+                    }
                     self.post_writes(write, sender);
                 },
             );
@@ -7788,6 +7793,99 @@ mod tests {
             "the change reached the record in its pass"
         );
         assert!(script.lock().unwrap().0.is_empty());
+    }
+
+    /// A poll may overtake a load the record has queued.
+    #[test]
+    fn the_first_poll_after_a_load_answers_it() {
+        use epics_base_rs::server::device_support::DeviceSupport;
+        let script = vec![Some(at(1.0)), Some(at(2.0))];
+        let (mut poll_loop, _, mut support) = interface_task(MotorStatus::default(), script);
+        let state = support.device_state().clone();
+        let read = || state.lock().unwrap().update_values();
+        let load = || vec![MotorCommand::SetPosition { position: 2.0 }];
+        let commands = crate::device_state::DeviceActions {
+            commands: load(),
+            ..Default::default()
+        };
+        state.lock().unwrap().hand_over(commands, None);
+        support
+            .write(&mut crate::record::MotorRecord::new())
+            .unwrap();
+        assert!(now(poll_loop.timed_pass()).is_some());
+        assert_eq!(poll_loop.axes[0].last_status(), at(1.0));
+        assert_eq!(read(), None);
+        let batch = ToAxis::from(interface_batch(load()));
+        now(poll_loop.execute(0, 0, batch, Instant::now()));
+        assert!(now(poll_loop.timed_pass()).is_some());
+        assert_eq!(read(), Some(at(2.0)));
+    }
+
+    /// The record's pass that sends `commands`, a load, and its batch.
+    fn load_batch(
+        support: &mut crate::device_support::MotorDeviceSupport,
+        commands: &[MotorCommand],
+    ) -> ToAxis {
+        use epics_base_rs::server::device_support::DeviceSupport;
+        let actions = crate::device_state::DeviceActions {
+            commands: commands.to_vec(),
+            ..Default::default()
+        };
+        let state = support.device_state().clone();
+        state.lock().unwrap().hand_over(actions, None);
+        support
+            .write(&mut crate::record::MotorRecord::new())
+            .unwrap();
+        ToAxis::from(interface_batch(commands.to_vec()))
+    }
+
+    /// The load's write posts what waits first.
+    #[test]
+    fn a_report_made_before_a_load_does_not_answer_it() {
+        let (mut poll_loop, _, mut support) = interface_task(MotorStatus::default(), vec![]);
+        let state = support.device_state().clone();
+        let read = || state.lock().unwrap().update_values();
+        let load = [MotorCommand::SetPosition { position: 1.0 }];
+        for reported in [None, Some(at(1.0))] {
+            let batch = load_batch(&mut support, &load);
+            let place = &poll_loop.axes[0].places[0];
+            if let Some(status) = reported.clone() {
+                let report = ToAxis::Report(status);
+                assert!(place.0.requests.send(&place.downgrade(), report));
+            }
+            now(poll_loop.execute(0, 0, batch, Instant::now()));
+            assert_eq!(read().is_some(), reported.is_none());
+        }
+    }
+
+    /// No post answers a load that changes no count.
+    #[test]
+    fn a_load_that_changes_no_count_is_answered() {
+        use epics_base_rs::server::device_support::DeviceSupport;
+        for ahead in [None, Some(at(3.0))] {
+            let (mut poll_loop, _, mut support) = interface_task(MotorStatus::default(), vec![]);
+            let state = support.device_state().clone();
+            let mut io_intr = support.io_intr_receiver().unwrap();
+            let load = [
+                MotorCommand::SetPosition { position: 1.0 },
+                MotorCommand::Poll,
+            ];
+            for loads in ["a new count", "the same"] {
+                let batch = load_batch(&mut support, &load);
+                if let Some(status) = ahead.clone() {
+                    poll_loop.axes[0].publish(status);
+                    poll_loop.axes[0].publish(at(1.0));
+                }
+                now(poll_loop.execute(0, 0, batch, Instant::now()));
+                assert!(io_intr.try_recv().is_ok(), "{loads}, {ahead:?}");
+                assert!(io_intr.try_recv().is_err(), "{loads}, {ahead:?}: one pass");
+                let read = state.lock().unwrap().update_values();
+                assert_eq!(read.map(|status| status.position()), Some(1.0));
+                let poll = ToAxis::from(interface_batch(vec![MotorCommand::Poll]));
+                now(poll_loop.execute(0, 0, poll, Instant::now()));
+                assert!(io_intr.try_recv().is_err(), "{loads}: a GET_INFO alone");
+            }
+        }
     }
 
     /// HOMR from rest on the high limit: motorAxisHome's done=0 callback

@@ -89,6 +89,10 @@ pub struct MotorDeviceState {
     /// The `seq` [`Self::update_values`] last took: `needUpdate` is
     /// `latest_status` past it.
     consumed_seq: u64,
+    /// The last stamp from before the record's latest position load, every
+    /// one while that load is queued: what a post up to it counts in is not
+    /// what the record counts in now.
+    before_load: u64,
     /// `consumed_seq` when motordevCom's last `motor_callback` pass ended: a
     /// post read past it was read off the band, as C's put reads the
     /// callback's copy, and its own pass reads nothing new
@@ -617,7 +621,7 @@ impl MotorDeviceState {
     /// caller must pulse io_intr.
     fn motor_sim_callback(&mut self, status: &StampedStatus) -> bool {
         self.copy_post(status);
-        self.callbacks.accepting
+        self.callbacks.accepting && self.need_update()
     }
 
     /// C `build_trans` queuing a move-class command (devMotorAsyn.c:547,
@@ -625,6 +629,24 @@ impl MotorDeviceState {
     pub fn move_queued(&mut self) {
         if !self.callbacks.dset.is_drvset() {
             self.callbacks.move_request_pending += 1;
+        }
+    }
+
+    /// A position load is queued. motordevCom and devMotorSim copy every
+    /// post, one from before the load runs too (motordevCom.cc:541-548,
+    /// devMotorSim.c:126-129); devMotorAsyn reads none while a move is
+    /// pending.
+    pub(crate) fn load_queued(&mut self) {
+        if self.callbacks.dset.is_drvset() {
+            self.before_load = u64::MAX;
+        }
+    }
+
+    /// The queued load ran: the next post answers it.
+    fn load_ran(&mut self) {
+        if self.callbacks.dset.is_drvset() {
+            let seen = self.latest_status.as_ref().map_or(0, |s| s.seq);
+            self.before_load = self.stamps.after(seen);
         }
     }
 
@@ -692,6 +714,17 @@ impl MotorDeviceState {
     /// lost with DMOV 0. The record runs do_work on that pass.
     pub fn get_info(&mut self) {
         self.latest_status = Some(self.stamp(self.callbacks.status.clone()));
+    }
+
+    /// The GET_INFO behind a position load. True when the caller must pulse
+    /// io_intr: no post answered the load.
+    ///
+    /// C defect, not copied: nothing processes the record for a load that
+    /// changes no count, which leaves DMOV 0 (devMotorSim.c:285).
+    fn answer_load(&mut self) -> bool {
+        let unanswered = self.consumed_seq < self.before_load && !self.need_update();
+        self.get_info();
+        unanswered && self.callbacks.accepting && self.need_update()
     }
 
     /// The settle delay expired, for the next pass to read. True when the
@@ -777,12 +810,10 @@ impl MotorDeviceState {
         if self.nothing_new {
             return None;
         }
-        let stamped = self
-            .latest_status
-            .as_ref()
-            .filter(|s| s.seq != self.consumed_seq)?;
-        self.consumed_seq = stamped.seq;
-        Some(stamped.status.clone())
+        let stamped = self.unread()?;
+        let (seq, status) = (stamped.seq, stamped.status.clone());
+        self.consumed_seq = seq;
+        Some(status)
     }
 
     /// Whether motordevCom's `motor_callback` for the post stamped `seq`
@@ -810,9 +841,13 @@ impl MotorDeviceState {
     }
 
     fn need_update(&self) -> bool {
+        self.unread().is_some()
+    }
+
+    fn unread(&self) -> Option<&StampedStatus> {
         self.latest_status
             .as_ref()
-            .is_some_and(|s| s.seq != self.consumed_seq)
+            .filter(|s| s.seq != self.consumed_seq && s.seq > self.before_load)
     }
 
     /// `status` under a new stamp from the record's list.
@@ -1103,15 +1138,29 @@ impl AxisSubscribers {
         }
     }
 
-    /// `record`'s GET_INFO on a devMotorSim axis ([`MotorDeviceState::get_info`]).
-    pub(crate) fn get_info(&self, record: RecordId) {
+    /// `record`'s GET_INFO on a devMotorSim axis ([`MotorDeviceState::get_info`])
+    /// and the pulse it owes.
+    pub(crate) fn get_info(&self, record: RecordId) -> Pulses {
+        let subscribed = self.lock();
+        let answers =
+            |bound: &&Bound| (bound.device_state.lock()).is_ok_and(|mut ds| ds.answer_load());
+        let bound = subscribed.records.get(record).filter(answers);
+        bound
+            .map(|bound| bound.io_intr.clone())
+            .into_iter()
+            .collect()
+    }
+
+    /// `record`'s position load ran and its post is still to come
+    /// ([`MotorDeviceState::load_ran`]).
+    pub(crate) fn load_ran(&self, record: RecordId) {
         let subscribed = self.lock();
         if let Some(mut ds) = subscribed
             .records
             .get(record)
             .and_then(|bound| bound.device_state.lock().ok())
         {
-            ds.get_info();
+            ds.load_ran();
         }
     }
 
@@ -1489,6 +1538,26 @@ mod tests {
             "nothing pending"
         );
         assert_eq!(read(&mut ds), Some(6.0));
+    }
+
+    #[test]
+    fn a_post_from_before_a_load_runs_is_not_read() {
+        for dset in [MotorDset::MotordevCom, MotorDset::DevMotorSim] {
+            let axis = AxisSubscribers::new();
+            let state = accepting();
+            state.lock().unwrap().set_dset(dset);
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let record = axis.attach(state.clone(), tx, Arc::default());
+            let read = || read(&mut state.lock().unwrap());
+            axis.post(at(1.0));
+            state.lock().unwrap().load_queued();
+            assert_eq!(read(), None, "{dset:?}: posted ahead of the pass");
+            assert!(axis.post(at(2.0)).is_empty(), "{dset:?}");
+            axis.load_ran(record);
+            assert_eq!(read(), None, "{dset:?}: posted ahead of the load");
+            axis.post(at(3.0));
+            assert_eq!(read(), Some(3.0), "{dset:?}");
+        }
     }
 
     /// A status older than the last move says nothing about it.

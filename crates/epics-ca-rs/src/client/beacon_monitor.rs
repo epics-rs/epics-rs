@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::sync::mpsc;
 use tokio::net::UdpSocket;
 
@@ -288,7 +289,7 @@ pub(crate) async fn bind_beacon_socket() -> std::io::Result<UdpSocket> {
 /// that stored member.
 pub(crate) async fn run_beacon_monitor(
     socket: UdpSocket,
-    coord_tx: mpsc::UnboundedSender<CoordRequest>,
+    coord_tx: answered::UnboundedSender<CoordRequest>,
     control_rx: mpsc::UnboundedReceiver<BeaconControl>,
     repeater_port: u16,
 ) {
@@ -314,7 +315,7 @@ pub(crate) async fn run_beacon_monitor(
 #[allow(dead_code)]
 pub(crate) async fn run_beacon_monitor_with_verifier(
     socket: UdpSocket,
-    coord_tx: mpsc::UnboundedSender<CoordRequest>,
+    coord_tx: answered::UnboundedSender<CoordRequest>,
     control_rx: mpsc::UnboundedReceiver<BeaconControl>,
     repeater_port: u16,
     verifier: std::sync::Arc<crate::server::signed_beacon::SignedBeaconVerifier>,
@@ -324,7 +325,7 @@ pub(crate) async fn run_beacon_monitor_with_verifier(
 
 async fn run_beacon_monitor_inner(
     socket: UdpSocket,
-    coord_tx: mpsc::UnboundedSender<CoordRequest>,
+    coord_tx: answered::UnboundedSender<CoordRequest>,
     mut control_rx: mpsc::UnboundedReceiver<BeaconControl>,
     repeater_port: u16,
     #[cfg(feature = "cap-tokens")] verifier: Option<
@@ -746,7 +747,7 @@ fn apply_reset_server(servers: &mut HashMap<SocketAddr, BeaconState>, circuit_ad
 fn handle_beacon(
     hdr: CaHeader,
     servers: &mut HashMap<SocketAddr, BeaconState>,
-    coord_tx: &mpsc::UnboundedSender<CoordRequest>,
+    coord_tx: &answered::UnboundedSender<CoordRequest>,
     ignored_servers: &std::collections::HashSet<Ipv4Addr>,
 ) {
     // count = server TCP port (CA v4.1+), data_type = protocol version.
@@ -1065,7 +1066,7 @@ mod repeater_registration_tests {
             .expect("bind fake repeater on INADDR_ANY");
         let port = repeater.local_addr().unwrap().port();
 
-        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
+        let (coord_tx, _coord_rx) = answered::channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let monitor = tokio::spawn(run_beacon_monitor(
             bind_beacon_socket().await.unwrap(),
@@ -1101,7 +1102,7 @@ mod repeater_registration_tests {
         // one too, and starvation slows the barrier rather than defeating it.
         // Sources are told apart by port, which is what the repeater itself
         // keys on (C `identicalPort`, `repeater.cpp:418`).
-        let (pacer_coord_tx, _pacer_coord_rx) = mpsc::unbounded_channel();
+        let (pacer_coord_tx, _pacer_coord_rx) = answered::channel();
         let (_pacer_ctrl_tx, pacer_ctrl_rx) = mpsc::unbounded_channel();
         let pacer = tokio::spawn(run_beacon_monitor(
             bind_beacon_socket().await.unwrap(),
@@ -1174,7 +1175,7 @@ mod repeater_registration_tests {
             .expect("bind fake repeater on INADDR_ANY");
         let port = repeater.local_addr().unwrap().port();
 
-        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
+        let (coord_tx, _coord_rx) = answered::channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let monitor = tokio::spawn(run_beacon_monitor(
             bind_beacon_socket().await.unwrap(),
@@ -1250,7 +1251,7 @@ mod tests {
     #[test]
     fn duplicate_beacon_does_not_double_fire_anomaly() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
         hdr.count = 5064;
@@ -1288,7 +1289,7 @@ mod tests {
     #[test]
     fn sub_50ms_restart_via_id_mismatch_still_fires_anomaly() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
         hdr.count = 5064;
@@ -1438,7 +1439,7 @@ mod tests {
     #[test]
     fn sub_period_beacon_fires_the_short_period_band() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
 
         let server: SocketAddr = "127.0.0.1:5064".parse().unwrap();
         servers.insert(
@@ -1508,7 +1509,7 @@ mod tests {
                     count: 10,
                 },
             );
-            let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+            let (tx, mut rx) = answered::channel::<CoordRequest>();
             let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
             hdr.count = 5064;
             hdr.available = u32::from_be_bytes([127, 0, 0, 1]);
@@ -1562,7 +1563,7 @@ mod tests {
         // need full virtual time to drive 11 beacons across 30+ s.
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
         let server: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
         hdr.count = 5064;
@@ -1622,7 +1623,7 @@ mod tests {
     #[test]
     fn steady_cadence_monotonic_ids_does_not_fire_spurious_anomaly() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
         let server: SocketAddr = "127.0.0.1:5064".parse().unwrap();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
@@ -1675,7 +1676,7 @@ mod tests {
     #[test]
     fn id_mismatch_emits_anomaly_beacon_arrival() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
         hdr.count = 5064;
@@ -1716,7 +1717,7 @@ mod tests {
     #[test]
     fn first_sighting_does_not_emit_beacon_arrival() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
         hdr.count = 5064;
@@ -1754,7 +1755,7 @@ mod tests {
     #[test]
     fn small_forward_advance_is_dropped_not_classified() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
         let server: SocketAddr = "127.0.0.1:5064".parse().unwrap();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
@@ -1818,7 +1819,7 @@ mod tests {
     #[test]
     fn small_backwards_advance_is_dropped() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
 
         let mut hdr = CaHeader::new(CA_PROTO_RSRV_IS_UP);
         hdr.count = 5064;
@@ -1843,7 +1844,7 @@ mod tests {
     /// its bound, and a server that goes on beaconing stays known through it.
     #[test]
     fn a_beacon_flood_stays_within_the_table() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
         let nobody = std::collections::HashSet::new();
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
         let mut live = CaHeader::new(CA_PROTO_RSRV_IS_UP);
@@ -1927,7 +1928,7 @@ mod tests {
     #[test]
     fn reset_on_connect_breaks_the_short_period_cascade_after_reconnect() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
         let server: SocketAddr = "127.0.0.1:5064".parse().unwrap();
 
         // Pre-existing steady state: 15-s EMA, 1000 beacons in,
@@ -2009,7 +2010,7 @@ mod tests {
     #[test]
     fn peer_connect_ramp_up_fires_the_short_period_band() {
         let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
-        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let (tx, mut rx) = answered::channel::<CoordRequest>();
         let server: SocketAddr = "127.0.0.1:5064".parse().unwrap();
 
         // Existing long-lived client: 1000 beacons in, EMA at 15 s,

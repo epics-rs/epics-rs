@@ -19,6 +19,7 @@ parking_lot = "0.12"
 libc = "0.2"
 
 [dev-dependencies]
+alloc-count = { path = "../alloc-count" }
 ctor = { workspace = true }
 record-seam-gate = { path = "../../tools/record-seam-gate" }
 fact-budget = { path = "../fact-budget" }

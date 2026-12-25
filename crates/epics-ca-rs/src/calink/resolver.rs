@@ -1164,9 +1164,9 @@ async fn run_string_monitor(
     hold(monitor, &pv_name).await;
 }
 
-/// Keep `monitor` subscribed until the task is dropped. A subscribe that
-/// failed is `dbCaTask`'s `ca_add_array_event` failure (`dbCa.c:1230-1233`):
-/// the link stays without a value.
+/// Keep `monitor` subscribed until the task is dropped: over every reconnect,
+/// and while a circuit cannot carry it. What fails is a name no server is asked
+/// for, or the client's end.
 async fn hold(monitor: CaResult<CallbackMonitor>, pv_name: &RecordName) {
     match monitor {
         Ok(_monitor) => std::future::pending().await,

@@ -29,7 +29,7 @@ fn named_record() -> MotorRecord {
     rec.timing.ntm = 1;
 
     let (poll_cmd_tx, poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-    let (motor_cmd_tx, motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (motor_cmd_tx, motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
     std::mem::forget((poll_cmd_rx, motor_cmd_rx));
     let mut dev = MotorDeviceSupport::new(
         Default::default(),

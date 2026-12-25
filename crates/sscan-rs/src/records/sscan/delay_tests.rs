@@ -2,7 +2,7 @@
 //! timer restarts it (`timer.cpp:65-126`), so re-requesting the delay N times
 //! leaves one pending expiry, not N: the heap does not grow with the requests.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -17,20 +17,21 @@ thread_local! {
 
 struct Counting;
 
-// SAFETY: forwards every call to `System` unchanged; the counter is a
-// const-initialised thread-local `Cell`, which never allocates.
+// SAFETY: forwards every call to `alloc_count` unchanged, whose `stall` works
+// through this; the counter is a const-initialised thread-local `Cell`, which
+// never allocates.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         LIVE.with(|n| n.set(n.get() + layout.size() as isize));
-        unsafe { System.alloc(layout) }
+        unsafe { alloc_count::Counting.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.with(|n| n.set(n.get() - layout.size() as isize));
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { alloc_count::Counting.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         LIVE.with(|n| n.set(n.get() + new_size as isize - layout.size() as isize));
-        unsafe { System.realloc(ptr, layout, new_size) }
+        unsafe { alloc_count::Counting.realloc(ptr, layout, new_size) }
     }
 }
 

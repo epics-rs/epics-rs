@@ -11,6 +11,8 @@ use std::thread::Thread;
 use std::time::Duration;
 
 use asyn_rs::request::{AnswerHold, SectionScope};
+use epics_libcom_rs::runtime::answered;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::ndarray::NDArray;
 use crate::ndarray_pool::PublishedArray;
@@ -401,7 +403,7 @@ impl OverflowEpisode {
 /// the plugin's own `ProcessPlugin` re-injection all come through here, so a
 /// queue-full drop is counted the same however the array got to the queue.
 fn try_send_arm(
-    tx: &parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>,
+    tx: &parking_lot::RwLock<answered::Sender<ArrayMessage>>,
     dropped_arrays: &AtomicI32,
     array: PublishedArray,
     ignore_queue_full: bool,
@@ -410,7 +412,7 @@ fn try_send_arm(
     let tx = tx.read();
     match tx.try_reserve() {
         Ok(slot) => enqueue(slot, array, admission),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+        Err(TrySendError::Full(())) => {
             admission.depth_moved.notify_one();
             if !ignore_queue_full {
                 dropped_arrays.fetch_add(1, Ordering::AcqRel);
@@ -418,12 +420,12 @@ fn try_send_arm(
             }
             PublishOutcome::DroppedQueueFull
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => PublishOutcome::ChannelClosed,
+        Err(TrySendError::Closed(())) => PublishOutcome::ChannelClosed,
     }
 }
 
 fn enqueue(
-    slot: tokio::sync::mpsc::Permit<'_, ArrayMessage>,
+    slot: answered::Permit<'_, ArrayMessage>,
     array: PublishedArray,
     admission: &ArrayAdmission,
 ) -> PublishOutcome {
@@ -431,13 +433,16 @@ fn enqueue(
     // (NDPluginDriver.cpp:462), and before the receiver can see it.
     let counter = Arc::clone(array.pool().owner().queued());
     counter.increment();
-    slot.send(ArrayMessage {
+    let sent = slot.send(ArrayMessage {
         array,
         receipt: Receipt::Queued(counter),
         _done: None,
         scope: SectionScope::default(),
         params: admission.params_stamp(),
     });
+    if sent.is_err() {
+        return PublishOutcome::ChannelClosed;
+    }
     admission.depth_moved.notify_one();
     PublishOutcome::Delivered
 }
@@ -481,7 +486,7 @@ pub struct NDArraySender {
     /// gives one replacement the same reach. A plain `Sender` field would
     /// leave every existing clone addressing the old queue, which is a
     /// QueueSize write that moves the readback and nothing else.
-    tx: Arc<parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>>,
+    tx: Arc<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
     port_name: String,
     enabled: Arc<AtomicBool>,
     blocking_mode: Arc<AtomicBool>,
@@ -695,7 +700,7 @@ impl NDArraySender {
 
 /// Receiver held by downstream plugin.
 pub struct NDArrayReceiver {
-    rx: tokio::sync::mpsc::Receiver<ArrayMessage>,
+    rx: answered::BoundedReceiver<ArrayMessage>,
     /// The same gate the producers consult, so the consumer end can publish
     /// the parameters that feed it (MinCallbackTime) and observe the drops it
     /// counts. One gate per plugin, shared by every producer — C keeps
@@ -760,7 +765,7 @@ impl NDArrayReceiver {
 /// the queue open past the last real producer, so the loop holds this and
 /// upgrades it at the moment of wiring.
 pub(crate) struct WeakNDArraySender {
-    tx: std::sync::Weak<parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>>,
+    tx: std::sync::Weak<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
     port_name: String,
     enabled: Arc<AtomicBool>,
     blocking_mode: Arc<AtomicBool>,
@@ -812,7 +817,7 @@ impl NDArraySender {
 /// the new depth on a QueueSize write (`NDPluginDriver.cpp:730-733` -> `:985`)
 /// moves every producer at once.
 pub(crate) struct SelfQueueHandle {
-    tx: std::sync::Weak<parking_lot::RwLock<tokio::sync::mpsc::Sender<ArrayMessage>>>,
+    tx: std::sync::Weak<parking_lot::RwLock<answered::Sender<ArrayMessage>>>,
     dropped_arrays: Arc<AtomicI32>,
     /// This producer's own `pasynUserSelf->auxStatus`.
     overflow: OverflowEpisode,
@@ -838,7 +843,7 @@ impl SelfQueueHandle {
         if current.is_closed() {
             return None;
         }
-        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        let (tx, rx) = answered::bounded(capacity.max(1));
         *current = tx;
         // The gate is a property of the plugin, not of the queue in front of
         // it: a QueueSize write must not reset MinCallbackTime's clock.
@@ -892,7 +897,7 @@ impl SelfQueueHandle {
 
 /// Create a matched sender/receiver pair.
 pub fn ndarray_channel(port_name: &str, queue_size: usize) -> (NDArraySender, NDArrayReceiver) {
-    let (tx, rx) = tokio::sync::mpsc::channel(queue_size.max(1));
+    let (tx, rx) = answered::bounded(queue_size.max(1));
     let admission = Arc::new(ArrayAdmission::default());
     (
         NDArraySender {

@@ -1389,6 +1389,7 @@ dependencies = [
 name = "epics-pva-rs"
 version = "0.38.2"
 dependencies = [
+ "alloc-count",
  "arc-swap",
  "bytes",
  "chrono",
@@ -2653,6 +2654,7 @@ dependencies = [
 name = "motor-rs"
 version = "0.38.2"
 dependencies = [
+ "alloc-count",
  "asyn-rs",
  "bitflags",
  "criterion",
@@ -4281,6 +4283,7 @@ dependencies = [
 name = "sscan-rs"
 version = "0.38.2"
 dependencies = [
+ "alloc-count",
  "async-trait",
  "ctor",
  "epics-base-rs",

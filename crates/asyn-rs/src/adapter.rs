@@ -6777,7 +6777,7 @@ mod tests {
             .build()
             .unwrap();
         let _guard = rt.enter();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(TestPort::new()), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -6930,7 +6930,7 @@ mod tests {
             }
             return;
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(TestPort::registering(InterfaceMask::DRV_USER)), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -7037,7 +7037,7 @@ mod tests {
         use epics_base_rs::server::records::waveform::WaveformRecord;
         use epics_base_rs::types::DbFieldType;
 
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(TestPort::new()), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -7075,7 +7075,7 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(TestPort::new()), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -7122,7 +7122,7 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(TestPort::new()), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -7172,7 +7172,7 @@ mod tests {
             "asynFloat32Array",
             "asynFloat64Array",
         ] {
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, _rx) = epics_libcom_rs::runtime::answered::channel();
             let handle = PortHandle::new(
                 tx,
                 "p".into(),
@@ -7226,7 +7226,7 @@ mod tests {
         if own_process::rerun_with_env::<&str>(&[]) {
             return;
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(TestPort::new()), rx);
         let actor_link = actor.link();
         std::thread::spawn(actor.registered());
@@ -7461,7 +7461,7 @@ mod tests {
         // No submit happens here, so the channels need no actor.
         let mk_handle = |name: &str| {
             let interrupts = Arc::new(InterruptManager::new());
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, _rx) = epics_libcom_rs::runtime::answered::channel();
             (
                 PortHandle::new(
                     tx,
@@ -7497,7 +7497,7 @@ mod tests {
         // The polled read applies the nbits mask + sign-extend before the
         // value is used (C processCallbackInput, devAsynInt32.c:485-488).
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = epics_libcom_rs::runtime::answered::channel();
         let handle = PortHandle::new(
             tx,
             "p".into(),
@@ -7534,7 +7534,7 @@ mod tests {
         use epics_base_rs::server::records::longin::LonginRecord;
 
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = epics_libcom_rs::runtime::answered::channel();
         let handle = PortHandle::new(
             tx,
             "p".into(),
@@ -7592,7 +7592,7 @@ mod tests {
         use crate::param::ParamValue;
 
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = epics_libcom_rs::runtime::answered::channel();
         let handle = PortHandle::new(
             tx,
             "p".into(),
@@ -7774,7 +7774,7 @@ mod tests {
     fn make_bounded_adapter(low: i32, high: i32, iface: &str) -> AsynDeviceSupport {
         let driver = BoundedPort::new(low, high);
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -7909,7 +7909,7 @@ mod tests {
         scan: ScanType,
         interrupts: Arc<InterruptManager>,
     ) -> AsynDeviceSupport {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -7995,7 +7995,7 @@ mod tests {
         driver.base.params.set_int32(0, 0, value).unwrap();
         driver.base.params.set_status(0, 0, status).unwrap();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -8028,7 +8028,7 @@ mod tests {
     fn make_average_adapter(iface: &str) -> AsynDeviceSupport {
         let driver = TestPort::new();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -8099,7 +8099,7 @@ mod tests {
     fn make_timeseries_adapter(iface: &str) -> AsynDeviceSupport {
         let driver = TestPort::new();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -8516,7 +8516,7 @@ mod tests {
 
         let driver = TestPort::new();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -8571,7 +8571,7 @@ mod tests {
     fn make_uint32_io_intr_adapter(mask: u32) -> AsynDeviceSupport {
         let driver = TestPort::new();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -9770,7 +9770,7 @@ mod tests {
         let driver = EnumPort { base };
 
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -11198,7 +11198,7 @@ mod tests {
             base.create_param("VAL", ParamType::Int32).unwrap();
             let driver = CapPort { base, cap };
             let interrupts = Arc::new(InterruptManager::new());
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
             let actor = PortActor::new(Box::new(driver), rx);
             let actor_link = actor.link();
             std::thread::Builder::new()
@@ -12011,7 +12011,7 @@ mod tests {
                 binds: Arc::clone(&binds),
             };
             let interrupts = Arc::new(InterruptManager::new());
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
             let actor = PortActor::new(Box::new(driver), rx);
             let actor_link = actor.link();
             std::thread::Builder::new()
@@ -12487,7 +12487,7 @@ mod tests {
             InterfaceMask::NONE,
         );
         base.create_param("VAL", param).unwrap();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(DrawPort { base }), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -12573,7 +12573,7 @@ mod tests {
         // Build an asynInt32Array adapter on the readback (output) path.
         let driver = TestPort::new();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -12660,7 +12660,7 @@ mod tests {
         let fw = base.create_param("FW", ParamType::Octet).unwrap();
         base.params.set_string(fw, 0, text).unwrap();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(TestPort { base }), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -13351,7 +13351,7 @@ mod tests {
 
         let driver = F64Port::new();
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -13814,7 +13814,7 @@ mod tests {
             fail,
         };
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(port), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -14114,7 +14114,7 @@ mod tests {
             writes: writes.clone(),
         };
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(port), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -14383,7 +14383,7 @@ mod tests {
             reply: reply.to_vec(),
         };
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(Box::new(port), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -14589,7 +14589,7 @@ mod tests {
         }
 
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = epics_libcom_rs::runtime::answered::channel();
         let actor = PortActor::new(
             Box::new(PartialThenTimeout(PortDriverBase::new(
                 "octet_partial",

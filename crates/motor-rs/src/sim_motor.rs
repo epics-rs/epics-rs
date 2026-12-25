@@ -687,7 +687,7 @@ mod tests {
         use epics_base_rs::runtime::time::deadline_from_now;
 
         let motor = Arc::new(Mutex::new(SimMotor::new()));
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = epics_base_rs::runtime::answered::channel();
         let axis = crate::device_support::MotorAxis::new(
             crate::trace::TraceUser::Asyn {
                 port: "SIMTASK".into(),

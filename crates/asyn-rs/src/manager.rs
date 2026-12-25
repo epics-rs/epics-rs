@@ -889,7 +889,7 @@ mod tests {
         // must block manager registration too — the registry is the
         // process-wide authority on port names, matching C
         // asynManager::registerPort.
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = epics_libcom_rs::runtime::answered::channel();
         // Stands in for a port published by another creator; no actor loop
         // runs behind it, so its `ActorId` is never current on any thread.
         let ext = crate::port_handle::PortHandle::new(

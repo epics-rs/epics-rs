@@ -1,5 +1,6 @@
 use asyn_rs::interfaces::motor::MotorStatus;
 use asyn_rs::trace::TraceMask;
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{
     CallbackPriority, StackSizeClass, ThreadPriority, background_arm, spawn_dedicated_thread,
@@ -12,7 +13,7 @@ use epics_libcom_rs::runtime::background::facility::contain;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::controller_port::WriteValue;
@@ -203,7 +204,7 @@ impl CallbackBody for Deliver {
 #[derive(Clone, Default)]
 pub(crate) struct CallbackThread(Arc<OnceLock<Weak<CallbackQueue>>>);
 
-struct CallbackQueue(mpsc::Sender<Waiting>);
+struct CallbackQueue(answered::UnboundedSender<Waiting>);
 
 /// A record on the queue, which it keeps open until its pass has run: that
 /// pass asks for the next.
@@ -220,13 +221,13 @@ impl std::fmt::Debug for CallbackThread {
 
 impl CallbackThread {
     pub(crate) fn start(&self) -> std::io::Result<StartedCallbacks> {
-        let (queue, records) = mpsc::channel::<Waiting>();
+        let (queue, mut records) = answered::channel::<Waiting>();
         let thread = spawn_dedicated_thread(
             "motorCallback".into(),
             ThreadPriority::Low,
             StackSizeClass::Medium,
             move || {
-                for waiting in records {
+                while let Some(waiting) = records.blocking_recv() {
                     let _ = contain(AssertUnwindSafe(|| waiting.record.body().run()));
                 }
             },
@@ -1882,7 +1883,7 @@ mod tests {
         const REQUESTS: u64 = 1000;
         let state = accepting();
         let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-        let (motor_cmd_tx, _motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (motor_cmd_tx, _motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
         let mut dev = MotorDeviceSupport::new(
             Default::default(),
             Duration::from_secs(1),

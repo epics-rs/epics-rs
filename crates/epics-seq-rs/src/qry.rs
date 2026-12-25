@@ -25,7 +25,7 @@ use crate::c::CSrc;
 use crate::prog::{seq_find_state_set, seq_traverse_prog};
 use crate::program::ProgOptions;
 use crate::pv::{PvEventType, put_value, pv_size_n, pv_time_get_current_double};
-use crate::pvt::{ProgInstance, Program};
+use crate::pvt::{DbView, ProgInstance, Program};
 use crate::seq::SeqThreadId;
 use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG, PvType};
 use crate::var::ProgramVars;
@@ -293,18 +293,9 @@ pub fn seq_queue_show(tid: Option<SeqThreadId>) {
     }
 }
 
-/// What the queries read of a channel's `dbch`, which C reads unlocked.
-struct DbView {
-    db_name: String,
-    connected: bool,
-}
-
 impl<V: ProgramVars> Program<V> {
     fn db_view(&self, n: usize) -> Option<DbView> {
-        self.dynamic.lock().dbch(ChId(n as u32)).map(|d| DbView {
-            db_name: d.db_name.clone(),
-            connected: d.connected(),
-        })
+        self.dynamic.view().db(ChId(n as u32))
     }
 
     /// `seqQueueElemSize` of queue `nq`: `seq_main.c` creates it with
@@ -338,13 +329,16 @@ impl<V: ProgramVars> Program<V> {
             pr!("  queue array address = {:p}\n", self.queues.as_ptr());
         }
         pr!("  number of channels = {}\n", self.chans.len());
-        let (assign_count, connect_count, monitor_count) = {
-            let d = self.dynamic.lock();
-            (d.assign_count(), d.connect_count(), d.monitor_count())
-        };
-        pr!("  number of channels assigned = {assign_count}\n");
-        pr!("  number of channels connected = {connect_count}\n");
-        pr!("  number of channels monitored = {monitor_count}\n");
+        let view = self.dynamic.view();
+        pr!("  number of channels assigned = {}\n", view.assign_count());
+        pr!(
+            "  number of channels connected = {}\n",
+            view.connect_count()
+        );
+        pr!(
+            "  number of channels monitored = {}\n",
+            view.monitor_count()
+        );
         pr!(
             "  options: async={}, debug={}, newef={}, reent={}, conn={}\n",
             opt(ProgOptions::ASYNC),
@@ -403,11 +397,9 @@ impl<V: ProgramVars> Program<V> {
             // channel's pvStatus.
             let in_progress = |evt| {
                 for ch in (0..self.chans.len()).map(|n| ChId(n as u32)) {
-                    let (assigned, pending) = {
-                        let d = self.dynamic.lock();
-                        (d.dbch(ch).is_some(), d.pending(ch, nss, evt).is_some())
-                    };
-                    if safe || assigned {
+                    let db = view.db(ch);
+                    if safe || db.is_some() {
+                        let pending = db.is_some_and(|db| db.pending(nss, evt));
                         pr!("{}", i32::from(pending));
                     }
                 }
@@ -516,7 +508,7 @@ impl<V: ProgramVars> Program<V> {
             } else {
                 pr!("  Not monitored\n");
             }
-            let synced_to = self.dynamic.lock().synced_to[n];
+            let synced_to = self.dynamic.view().synced_to(ChId(n as u32));
             if synced_to != NOEVFLAG {
                 pr!("  Sync'ed to event flag {}\n", synced_to.0);
             } else {
@@ -616,7 +608,8 @@ mod tests {
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
     use crate::pvt::{
-        Chan, ProgDyn, PvFailure, PvMeta, ReqState, SeqEvent, Sscb, SyncSem, Told, VarBlock,
+        Chan, Dynamic, ProgDyn, PvFailure, PvMeta, ReqState, SeqEvent, Sscb, SyncSem, Told,
+        VarBlock,
     };
     use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
@@ -821,11 +814,11 @@ mod tests {
                 })
                 .collect(),
             macros: SeqMacros(Vec::new()),
-            dynamic: Mutex::new(ProgDyn::new(
+            dynamic: Dynamic::new(ProgDyn::new(
                 n,
                 Box::new([0]),
                 vec![Vec::new(); 3].into(),
-                vec![NOEVFLAG; n].into(),
+                &vec![NOEVFLAG; n],
             )),
             die: AtomicBool::new(false),
             ready: SeqEvent::default(),
@@ -850,7 +843,7 @@ mod tests {
         let mut d = prog.dynamic.lock();
         d.set_connected(ChId(1), true);
         d.set_got_monitor(ChId(1), true);
-        d.synced_to[1] = EfId(2);
+        d.sync(ChId(1), EfId(2));
         *prog.chans[1].var_lock.lock() = meta(PvStat::Ok, PvSevr::None, None);
     }
 
@@ -1280,6 +1273,32 @@ mod tests {
         let mut stats = SeqStats::default();
         assert_eq!(capture(b"", || stats = seq_gather_stats()), "");
         assert_eq!((stats.n_progs, stats.n_chans, stats.n_conn), (2, 2, 1));
+    }
+
+    /// Whoever holds the program's lock may be waiting for the thread that
+    /// asks, a record's routine or a task of the CA client's reactor.
+    #[test]
+    fn the_queries_answer_while_the_programs_lock_is_held() {
+        const TID: SeqThreadId = SeqThreadId(0xc7);
+        let _registry = REGISTRY.lock();
+        let running = chan_program("qryHeld", TID.0);
+        let mut d = running.0.dynamic.lock();
+        d.begin_req(ChId(1), 0, PvEventType::Get);
+        drop(d);
+        let queries: [(fn(), &str); 5] = [
+            (|| seq_show(Some(TID)), "channels connected = 1"),
+            (|| seq_chan_show(Some(TID), None), "ioc:c"),
+            (|| seqcar(2), "connected to PV \"ioc:c\""),
+            (|| seq_queue_show(Some(TID)), "Number of queues"),
+            (|| pr!("{}", seq_gather_stats().n_conn), "1"),
+        ];
+        let _held = running.0.dynamic.lock();
+        for (query, shows) in queries {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(capture(b"\n\n", query)));
+            let out = rx.recv_timeout(fact_budget::FACT_BUDGET).expect(shows);
+            assert!(out.contains(shows), "{out}");
+        }
     }
 
     #[test]

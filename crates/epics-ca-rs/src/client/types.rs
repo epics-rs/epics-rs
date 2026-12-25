@@ -12,7 +12,7 @@ use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 use crate::channel::AccessRights;
 use crate::client::callbacks::{CallbackLane, LaneQueue};
 use crate::client::state::ChannelState;
-use crate::client::subscription::SubscriptionSink;
+use crate::client::subscription::{Begun, SubscriptionSink};
 use crate::protocol::{ECA_ALLOCMEM, ECA_NORDACCESS, ECA_NOWTACCESS, ECA_PUTFAIL};
 
 // --- Virtual-circuit identity ---
@@ -2154,7 +2154,7 @@ impl CircuitIo {
     }
 
     /// The wait of [`Self::take`], for a request queued by other means: a
-    /// subscription, which the coordinator sends, and which no cap refuses.
+    /// subscription, which no cap refuses.
     pub(crate) async fn send_backlog_drained(self: &Arc<Self>) -> Result<(), Refused> {
         if never_waits() {
             return Ok(());
@@ -2496,30 +2496,19 @@ impl std::fmt::Debug for Unregistered {
     }
 }
 
-// --- cid allocator ---
+// --- ids a caller takes ---
 
-/// `cid` allocator with a live-set. Unlike `ioid`/`subid` — whose
-/// owning tables are reachable where they are allocated — the cid is
-/// minted in [`super::CaClient::create_channel`], which is synchronous
-/// and uses the cid immediately (search schedule + lifecycle handle),
-/// so it cannot be allocated inside the coordinator. This shared
-/// allocator therefore owns the live-set directly: [`Self::allocate`]
-/// reserves an id, skipping any cid still live after a 2^32 wrap, and
-/// the coordinator calls [`Self::release`] at its single channel-
-/// removal site (`CoordRequest::DropChannel`).
-///
-/// Invariant: the live-set mirrors the coordinator's `channels` map
-/// keyed by cid — reserved at `create_channel`, released at
-/// `DropChannel`. Disconnect keeps a channel's entry (it will
-/// reconnect), and `DropChannel` is the one and only place a cid leaves
-/// `channels`, so the two views never disagree on which cids are live.
+/// Ids taken by the task that asks, whose requests carry them before the
+/// coordinator hears of them: cids by [`super::CaClient::create_channel`],
+/// subscription ids by [`Subids::take`]. The live set lives here, so that an
+/// id still in use is skipped once the counter has wrapped.
 #[derive(Clone)]
-pub(crate) struct CidAllocator {
+pub(crate) struct IdAllocator {
     next: Arc<AtomicU32>,
     live: Arc<DashMap<u32, ()>>,
 }
 
-impl CidAllocator {
+impl IdAllocator {
     pub(crate) fn new() -> Self {
         Self {
             next: Arc::new(AtomicU32::new(1)),
@@ -2527,21 +2516,22 @@ impl CidAllocator {
         }
     }
 
-    /// Reserve a fresh non-zero cid not currently live. The monotonic
+    /// Reserve a fresh non-zero id not currently live. The monotonic
     /// counter guarantees two concurrent allocations never receive the
     /// same value, so the probe only has to guard against a prior-wrap
     /// survivor; the subsequent insert records the reservation for
     /// future probes and for [`Self::release`].
     pub(crate) fn allocate(&self) -> u32 {
-        let cid = crate::channel::alloc_nonzero_probe(&self.next, |v| self.live.contains_key(&v));
-        self.live.insert(cid, ());
-        cid
+        let id = crate::channel::alloc_nonzero_probe(&self.next, |v| self.live.contains_key(&v));
+        self.live.insert(id, ());
+        id
     }
 
-    /// Release a cid at channel teardown (`DropChannel`). Idempotent —
-    /// a missing entry (already released) is a no-op.
-    pub(crate) fn release(&self, cid: u32) {
-        self.live.remove(&cid);
+    /// Release an id: a cid as `DropChannel` takes it out of the
+    /// coordinator's `channels`, a subscription's as its [`Subid`] drops.
+    /// Idempotent — a missing entry (already released) is a no-op.
+    pub(crate) fn release(&self, id: u32) {
+        self.live.remove(&id);
     }
 
     /// Test-only view of the current live-set size.
@@ -2550,11 +2540,80 @@ impl CidAllocator {
         self.live.len()
     }
 
-    /// Test-only: seed the next-cid counter to drive the wrap path
+    /// Test-only: seed the next-id counter to drive the wrap path
     /// deterministically.
     #[cfg(test)]
     pub(crate) fn seed_next(&self, v: u32) {
         self.next.store(v, Ordering::Relaxed);
+    }
+}
+
+/// The ids of a client's subscriptions, while the client runs.
+#[derive(Clone)]
+pub(crate) struct Subids {
+    ids: IdAllocator,
+    ended: Arc<AtomicBool>,
+    begun: Begun,
+}
+
+impl Subids {
+    pub(crate) fn new() -> Self {
+        Self {
+            ids: IdAllocator::new(),
+            ended: Arc::new(AtomicBool::new(false)),
+            begun: Begun::default(),
+        }
+    }
+
+    pub(crate) fn begun(&self) -> &Begun {
+        &self.begun
+    }
+
+    pub(crate) fn take(&self) -> CaResult<Subid> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(CaError::Shutdown);
+        }
+        Ok(Subid {
+            id: self.ids.allocate(),
+            of: self.ids.clone(),
+        })
+    }
+
+    /// No subscription begins once its client ends, also before the
+    /// coordinator has read that it does.
+    pub(crate) fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_len(&self) -> usize {
+        self.ids.live_len()
+    }
+}
+
+/// A subscription's id, no other's until this is dropped.
+pub(crate) struct Subid {
+    id: u32,
+    of: IdAllocator,
+}
+
+impl Subid {
+    pub(crate) fn get(&self) -> u32 {
+        self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(id: u32) -> Self {
+        Self {
+            id,
+            of: IdAllocator::new(),
+        }
+    }
+}
+
+impl Drop for Subid {
+    fn drop(&mut self) {
+        self.of.release(self.id);
     }
 }
 
@@ -3525,8 +3584,8 @@ mod id_alloc_tests {
     }
 
     #[test]
-    fn cid_allocator_reserves_distinct_and_releases() {
-        let a = CidAllocator::new();
+    fn id_allocator_reserves_distinct_and_releases() {
+        let a = IdAllocator::new();
         let c1 = a.allocate();
         let c2 = a.allocate();
         assert_ne!(c1, c2);
@@ -3540,8 +3599,8 @@ mod id_alloc_tests {
     }
 
     #[test]
-    fn cid_allocator_skips_live_cid_on_wrap() {
-        let a = CidAllocator::new();
+    fn id_allocator_skips_live_id_on_wrap() {
+        let a = IdAllocator::new();
         let live = a.allocate();
         // Force the counter to wrap back onto the still-live cid.
         a.seed_next(live);
@@ -3554,8 +3613,8 @@ mod id_alloc_tests {
     }
 
     #[test]
-    fn cid_allocator_reuses_released_cid_only_after_release() {
-        let a = CidAllocator::new();
+    fn id_allocator_reuses_released_id_only_after_release() {
+        let a = IdAllocator::new();
         let c1 = a.allocate();
         a.release(c1);
         // After release the id is free; a wrap onto it may reuse it.
@@ -3864,6 +3923,8 @@ pub(crate) struct ChannelCreated {
     pub(crate) priority: u8,
     /// The circuit the channel is now installed on.
     pub(crate) writer: DirectServerWriter,
+    /// Below CA 4.2, the claim the channel connects on, not sent yet.
+    pub(crate) claim: Option<Vec<u8>>,
     pub(crate) applied: Applied,
 }
 

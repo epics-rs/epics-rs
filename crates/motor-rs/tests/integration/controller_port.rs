@@ -14,6 +14,7 @@ use asyn_rs::port::PortDriver;
 use asyn_rs::port::PortDriverBase;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::answered;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use motor_rs::controller_port::{
@@ -157,11 +158,11 @@ struct Axis {
     calls: Arc<Mutex<VecDeque<MotorCommand>>>,
     polls: mpsc::Receiver<PollCommand>,
     // Held so the port's posts to the poller find it open.
-    _commands: mpsc::UnboundedReceiver<motor_rs::poll_loop::ToAxis>,
+    _commands: answered::Receiver<motor_rs::poll_loop::ToAxis>,
 }
 
 fn axis(port: &str, addr: i32) -> Axis {
-    let (motor_tx, commands) = mpsc::unbounded_channel();
+    let (motor_tx, commands) = answered::channel();
     let (poll_tx, polls) = mpsc::channel(1);
     let recorder = Recorder::default();
     let calls = recorder.0.clone();
@@ -1466,7 +1467,7 @@ impl AxisReport for AxisLine {
 fn the_controller_report_runs_the_driver_then_each_axis_then_the_base() {
     register_controller_port(&open_owner(), "CPREPORT", 3, ()).unwrap();
     for addr in [0, 2] {
-        let (motor_tx, _) = mpsc::unbounded_channel();
+        let (motor_tx, _) = answered::channel();
         let (poll_tx, _) = mpsc::channel(1);
         let axis = MotorAxis::new(
             TraceUser::Asyn {
@@ -2060,7 +2061,7 @@ fn a_driver_write_overlapping_a_record_move_does_not_deadlock() {
     let port = register_controller_port(&open_owner(), name, 1, servo).unwrap();
     let reason = BASE_PARAMS.len();
     let (poll_tx, poll) = mpsc::channel(4);
-    let (motor_tx, commands) = mpsc::unbounded_channel();
+    let (motor_tx, commands) = answered::channel();
     let user = TraceUser::Asyn {
         port: name.into(),
         addr: 0,

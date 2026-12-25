@@ -16,6 +16,7 @@ use asyn_rs::port::{InterfaceMask, PortDriverBase};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::answered;
 use motor_rs::controller_port::{AxisUser, ControllerParams, ParamWrite, index};
 use motor_rs::device_state::AxisSubscribers;
 use motor_rs::device_support::MotorAxis;
@@ -77,7 +78,7 @@ fn run_from(
     commands: Vec<MotorCommand>,
 ) -> (Vec<f64>, Vec<(f64, f64)>) {
     let (_poll_tx, poll) = mpsc::channel(4);
-    let (tx, commands_rx) = mpsc::unbounded_channel();
+    let (tx, commands_rx) = answered::channel();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let speeds = Arc::new(Mutex::new(Vec::new()));
     let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Axis(seen.clone(), speeds.clone())));
@@ -132,7 +133,7 @@ fn controller_with(port: &str, params: impl ControllerParams) -> (TraceUser, Por
         port: port.into(),
         addr: 0,
     };
-    let (motor_tx, _) = mpsc::unbounded_channel();
+    let (motor_tx, _) = answered::channel();
     let (poll_tx, _) = mpsc::channel(1);
     register_axis(MotorAxis::new(
         user.clone(),

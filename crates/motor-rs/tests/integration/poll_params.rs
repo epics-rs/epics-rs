@@ -15,6 +15,7 @@ use asyn_rs::port::InterfaceMask;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::answered;
 use motor_rs::builder::{AxisSetup, MotorBuilder};
 use motor_rs::controller_port::{
     AxisUser, ControllerParams, FinishedWrite, ParamDelta, ParamWrite, WriteHook, WriteOutcome,
@@ -132,7 +133,7 @@ fn a_poll_sets_the_axis_status_in_the_controller_ports_params() {
 #[test]
 fn a_new_axis_sets_what_the_asyn_motor_axis_constructor_does() {
     let port = register_controller_port(&open_owner(), "axisCtorParams", 2, ()).unwrap();
-    let (motor_tx, _) = mpsc::unbounded_channel();
+    let (motor_tx, _) = answered::channel();
     let (poll_tx, _) = mpsc::channel(1);
     register_axis(MotorAxis::new(
         TraceUser::Asyn {
@@ -204,7 +205,7 @@ fn a_records_get_info_polls_and_posts_an_unchanged_status() {
 
     let polls = Arc::new(Mutex::new(0));
     let (_poll_tx, poll) = mpsc::channel(4);
-    let (tx, commands) = mpsc::unbounded_channel();
+    let (tx, commands) = answered::channel();
     let subscribers = AxisSubscribers::new();
     let trace = Arc::new(MotorTrace::with_user(TraceUser::Model2 {
         port: "getInfoPoll".into(),

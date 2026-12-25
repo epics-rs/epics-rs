@@ -302,7 +302,9 @@ buffer and its meta data. It takes `varLock` under `sp->lock` (the
 1. The program registry (`seq_cmd.c` `globals.lock`), held across a
    traversal's callback.
 2. [`pvt::Program::dynamic`]: `sp->lock`. A channel's `DbChan` lives in
-   it, read and replaced only under it, so there is no channel lock.
+   it, replaced only under it, so there is no channel lock. What the
+   queries (`seqShow`, `seqChanShow`, `seqcar`, `seqQueueShow`,
+   `seq_gather_stats`) show of it they read without it, as C does.
 3. [`pvt::Chan::var_lock`]: `varLock`, around the meta data and the
    channel's variable cells.
 4. A [`SeqVar`] cell. Two cells of one channel (the buffer and a `+s`
@@ -321,10 +323,15 @@ Where C relocks `sp->lock`, the callee takes the caller's hold instead:
 `ss_wakeup` takes only the masks, `ef_set_locked` and
 `ss_read_buffer_selective` take the `ProgDyn`, and the connection
 handler turns the monitor under its own hold. No seq lock is held
-across `PvVar::destroy`, a blocking wait, or a get or put, which on an
-in-process pv may answer inside the call. A monitor's first event never
-comes inside `pvVarMonitorOn`, so the connection handler holds
-`dynamic` across it, as C's holds `sp->lock`.
+across the making of a channel, `PvVar::destroy`, a blocking wait, or a
+get or put, which on an in-process pv may answer inside the call: the CA
+client's threads take `dynamic`, so nothing waits for them under it. The
+connection handler alone makes a request under `dynamic`,
+`PvVar::monitor_on`, as C's does under `sp->lock`. A monitor's first
+event never comes inside that call, and on the client's callback thread
+it does not wait; on an in-process channel it takes the record's lock.
+So `dynamic` comes before a record's lock, and nothing that may run
+under a record's lock takes `dynamic`.
 
 An event wakes every state set that waits for it, as in C, and no wake
 is ever left out: a condition may read more than the channel the event

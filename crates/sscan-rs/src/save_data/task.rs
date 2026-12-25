@@ -856,6 +856,10 @@ fn save_data_task(
     if task.init().is_err() {
         epics_base_rs::stdout_println!("saveData: Unable to configure saveDataTask");
         let _ = done.send(());
+        // Dropped alone, the queue keeps a question still being sent, and its
+        // asker waits: `TASK` outlives the task.
+        task.rx.close();
+        while task.rx.blocking_recv().is_some() {}
         return;
     }
     debug!(1, "saveDataTask waiting for messages\n");
@@ -3425,6 +3429,47 @@ mod tests {
 
         let refused = one.block_on(async { tokio::spawn(async move { requests() }).await });
         assert!(refused.unwrap_err().is_panic());
+    }
+
+    /// The task gives up while a question is counted into its queue and not
+    /// stored: the asker is stalled in the allocation of the queue's second
+    /// block.
+    #[epics_base_rs::epics_test]
+    async fn a_question_sent_as_the_task_gives_up_is_refused() {
+        use epics_base_rs::runtime::sync::oneshot;
+        use epics_base_rs::server::ioc_builder::IocBuilder;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        const BLOCK: usize = 32;
+        let (db, _) = IocBuilder::new().build().await.unwrap();
+        let (tx, rx) = mpsc::channel(MAX_MSG);
+        let ca = Ca {
+            ctx: db.ca_client(),
+            bridge: BlockingBridge::capture(),
+            tx: tx.clone(),
+        };
+        let (done, ran) = oneshot::channel();
+        std::thread::spawn(move || {
+            let gate = alloc_count::stall::Gate::leaked();
+            let (reply, answer) = std::sync::mpsc::channel();
+            let asker = tx.clone();
+            std::thread::spawn(move || {
+                for _ in 0..BLOCK {
+                    assert!(send(&asker, Msg::Priority(0)));
+                }
+                gate.arm_this_thread(BLOCK * size_of::<Msg>());
+                send(&asker, Msg::Info(None, reply));
+            });
+            gate.wait_stalled("no question grew the queue");
+            std::thread::spawn(move || {
+                let (configured, _) = std::sync::mpsc::channel();
+                save_data_task(ca, "no such.req".into(), PvString::new(), rx, configured);
+            });
+            alloc_count::stall::wait_for(|| tx.is_closed(), "the task never gave up");
+            gate.release();
+            let _ = done.send(answer.recv_timeout(fact_budget::FACT_BUDGET));
+        });
+        assert_eq!(ran.await, Ok(Err(RecvTimeoutError::Disconnected)));
     }
 
     /// The task thread drops a monitor whose value waits for room in the

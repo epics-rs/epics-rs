@@ -205,7 +205,7 @@ fn init_reads_the_cached_status_and_a_lost_controller_prints_nothing() {
     rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
     let lines = traced_by(port, || {
         let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-        let (motor_cmd_tx, _motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (motor_cmd_tx, _motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
         let mut dev = MotorDeviceSupport::new(
             Arc::new(MotorTrace::new(port, 0)),
             std::time::Duration::from_secs(1),
@@ -719,6 +719,7 @@ impl AsynMotor for Quiet {
 /// move, closed-loop and GET_INFO writes on a `user` axis of `port`.
 fn async_callback_lines(port: &str, user: TraceUser) -> Vec<String> {
     use asyn_rs::trace::TraceMask;
+    use epics_base_rs::runtime::answered;
     use motor_rs::device_state::AxisSubscribers;
     use motor_rs::poll_loop::{CommandBatch, MotorPollLoop, PollerInbox};
     use std::time::Duration;
@@ -729,7 +730,7 @@ fn async_callback_lines(port: &str, user: TraceUser) -> Vec<String> {
         .set_trace_mask(Some(port), TraceMask::FLOW);
     let lines = traced_by(port, || {
         let (_poll_tx, poll) = mpsc::channel(4);
-        let (tx, commands) = mpsc::unbounded_channel();
+        let (tx, commands) = answered::channel();
         let mut poll_loop = MotorPollLoop::new(
             PollerInbox { poll, commands },
             Arc::new(Mutex::new(Quiet)),
@@ -822,6 +823,7 @@ fn each_record_write_prints_async_callbacks_flow_line() {
 /// `pmsg=<address>`.
 fn build_trans_lines(port: &str) -> Vec<String> {
     use asyn_rs::trace::TraceMask;
+    use epics_base_rs::runtime::answered;
     use epics_base_rs::server::device_support::DeviceSupport;
     use epics_base_rs::server::record::Record;
     use epics_base_rs::types::EpicsValue;
@@ -837,7 +839,7 @@ fn build_trans_lines(port: &str) -> Vec<String> {
         let trace = MotorTrace::new(port, 0);
         trace.set_record("TL:m1");
         let (poll_tx, _polls) = mpsc::channel(4);
-        let (motor_tx, _commands) = mpsc::unbounded_channel();
+        let (motor_tx, _commands) = answered::channel();
         let mut support = MotorDeviceSupport::new(
             Arc::new(trace),
             Duration::ZERO,
@@ -942,7 +944,7 @@ fn a_write_the_subclass_takes_itself_prints_no_base_line() {
     let port = "traceLinesOwnGain";
     let handle =
         motor_rs::devices::register_controller_port(&open_owner(), port, 1, OwnGainParams).unwrap();
-    let (motor_tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+    let (motor_tx, _commands) = epics_base_rs::runtime::answered::channel();
     let (poll_tx, _polls) = tokio::sync::mpsc::channel(1);
     motor_rs::devices::register_axis(motor_rs::device_support::MotorAxis::new(
         TraceUser::Asyn {

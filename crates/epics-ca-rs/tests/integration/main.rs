@@ -9,6 +9,7 @@ mod a_build_without_tls_refuses_a_tls_setup;
 mod a_builder_reads_the_environment_at_build;
 mod a_c_repeater_finds_a_live_client_alive;
 mod a_ca_forward_link_processes_the_remote_record;
+mod a_ca_link_is_asked_again_at_each_connect;
 mod a_ca_link_rides_the_db_link_priority;
 mod a_ca_link_waits_on_its_put_callback;
 mod a_cancelled_subscribe_is_cancelled_on_the_server;

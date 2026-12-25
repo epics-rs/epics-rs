@@ -252,7 +252,7 @@ impl ChannelInner {
             .connected(self.access_rights, self.last_native, self.element_count);
     }
 
-    fn publish(&self, snapshots: &ChannelSnapshots, rights: Option<AccessRights>) {
+    pub fn publish(&self, snapshots: &ChannelSnapshots, rights: Option<AccessRights>) {
         if self.state().is_installed() {
             if let Some(mut snap) = snapshots.get_mut(&self.cid) {
                 snap.state = self.state();

@@ -1,10 +1,5 @@
-//! A subscribe cancelled before it hands back its `MonitorHandle` is
-//! cancelled on the server once its first event arrives.
-//!
-//! With no handle there is no drop to send the `Unsubscribe`; the closed
-//! consumer channel is all the coordinator has. It used to keep the
-//! subscription and log "monitor dropped (consumer handle closed)" for every
-//! event the server went on sending.
+//! A `MonitorHandle` dropped before the client's task has seen its subscribe
+//! leaves nothing on the server, whose EVENT_ADD is already on its way.
 
 #![cfg(tokio_backend)]
 #![cfg(all(feature = "client-core", not(epics_embedded_target)))]
@@ -49,12 +44,12 @@ async fn a_cancelled_subscribe_is_cancelled_on_the_server() {
         .await
         .expect("connect");
 
-    // One poll sends the subscribe; on this current-thread runtime the
-    // coordinator cannot reply before the future is dropped.
+    // One poll queues the EVENT_ADD; on this current-thread runtime the
+    // coordinator does not run before the handle is dropped.
     {
         let mut sub = std::pin::pin!(ch.subscribe());
         let first = std::future::poll_fn(|cx| Poll::Ready(sub.as_mut().poll(cx))).await;
-        assert!(first.is_pending());
+        assert!(matches!(first, Poll::Ready(Ok(_))));
     }
 
     // Its EVENT_ADD went out first, so once this one's initial value is in,

@@ -6,6 +6,7 @@
 //! C's does (a `SYNC` get or put, `pvAssign`), so generated functions are
 //! plain synchronous Rust.
 
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -13,11 +14,11 @@ use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::types::WallTime;
 use epics_libcom_rs::cfmt::CFloat;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 
 use crate::c::CSrc;
 use crate::program::ProgOptions;
-use crate::pv::{PvEventType, PvVar, pv_time_get_current_double};
+use crate::pv::{NO_CONTEXT, NewChannel, PvEventType, PvVar, pv_time_get_current_double};
 use crate::pvt::{
     BufSrc, Chan, DbChan, ProgDyn, Program, PvFailure, PvMeta, PvReq, QueueElem, ReqState,
     SeqQueue, Sscb, Told,
@@ -288,7 +289,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// hold of `dynamic` that tells. C waits on `syncSem`, which takes the
     /// events that come meanwhile, a stop's included, from the conditions
     /// tested before the call, and starts `tmo` again after each.
-    fn wait_ended(&self, req: &Arc<PvReq>, tmo: f64) -> MutexGuard<'_, ProgDyn> {
+    fn wait_ended(&self, req: &Arc<PvReq>, tmo: f64) -> impl DerefMut<Target = ProgDyn> {
         let d = self.prog.dynamic.lock();
         if !d.is_pending(req) {
             // The answer came inside the call: `syncSem` keeps its signal,
@@ -449,7 +450,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// of it is the channel's state, as in C. Neither leaves the failure told
     /// that is past; one of a request that failed later, or of a refused put
     /// without completion, stays told.
-    fn tell_end(&self, d: MutexGuard<'_, ProgDyn>, ev: PvEventType, ch: ChId) {
+    fn tell_end(&self, d: impl DerefMut<Target = ProgDyn>, ev: PvEventType, ch: ChId) {
         let end = self.req_slot(ev, ch).lock().clone();
         let copy = match end {
             ReqState::Failed(failure) => {
@@ -490,7 +491,7 @@ impl<V: ProgramVars> StateSet<V> {
     /// under the hold of `dynamic` that emptied it, or an element put in
     /// between would lose its flag.
     fn clear_emptied_flag(&self, d: &mut ProgDyn, ch: ChId, queue: &SeqQueue) {
-        let ef = d.synced_to[ch.index()];
+        let ef = d.synced_to(ch);
         if ef != NOEVFLAG && queue.is_empty() {
             bit_clear(&mut d.ev_flags, ef.0);
         }
@@ -524,7 +525,7 @@ impl<V: ProgramVars> StateSet<V> {
             self.prog
                 .ss_write_buffer(ch, BufSrc::StateSet(self.index), None, dirtify);
         }
-        let ef = d.synced_to[ch.index()];
+        let ef = d.synced_to(ch);
         if ef != NOEVFLAG {
             self.prog.ef_set_locked(&mut d, ef);
         }
@@ -856,6 +857,8 @@ impl<V: ProgramVars> StateSet<V> {
     pub fn pv_assign(&self, ch: ChId, name: impl CSrc) -> PvStat {
         let name = String::from_utf8_lossy(&text_or_empty(name)).into_owned();
         let chan = self.chan(ch);
+        // Made with no lock held: it may wait for the CA client.
+        let created = (!name.is_empty()).then(|| NewChannel::create(&self.prog.pv_sys, &name));
         let mut d = self.prog.dynamic.lock();
         // The new pv takes the old one's place under one hold, so no other
         // state set finds the variable unassigned. C destroys the old one
@@ -876,27 +879,30 @@ impl<V: ProgramVars> StateSet<V> {
             self.prog.request_ended(req);
         }
         let mut status = PvStat::Ok;
-        if !name.is_empty() {
-            // C reuses a replaced channel's dbCount and meta data and
-            // callocs a new one's.
-            if old.is_none() {
-                chan.db_count.store(0, Ordering::Relaxed);
-                let mut meta = chan.var_lock.lock();
-                let values = meta.values;
-                *meta = PvMeta {
-                    values,
-                    ..PvMeta::zeroed()
-                };
+        match created {
+            None => {}
+            Some(Ok(new)) => {
+                // C reuses a replaced channel's dbCount and meta data and
+                // callocs a new one's.
+                if old.is_none() {
+                    chan.db_count.store(0, Ordering::Relaxed);
+                    let mut meta = chan.var_lock.lock();
+                    let values = meta.values;
+                    *meta = PvMeta {
+                        values,
+                        ..PvMeta::zeroed()
+                    };
+                }
+                let binding = d.assign_dbch(ch, name.clone());
+                self.prog.pv_var_store(&mut d, ch, &name, new, binding);
             }
-            let binding = d.assign_dbch(ch, name.clone());
-            if let Err((failed, mess)) = self.prog.pv_var_create(&mut d, ch, &name, binding) {
+            Some(Err(failed)) => {
                 // C frees the channel and leaves ch->dbch pointing at it.
-                d.drop_uncreated_dbch(ch);
                 status = failed;
                 errlog_sev_vprintf(
                     ErrlogSevEnum::Fatal,
                     format_args!(
-                        "pvAssign(var {}, pv {name}): pvVarCreate() failure: {mess}\n",
+                        "pvAssign(var {}, pv {name}): pvVarCreate() failure: {NO_CONTEXT}\n",
                         chan.def.var_name
                     ),
                 );
@@ -1109,22 +1115,9 @@ impl<V: ProgramVars> StateSet<V> {
             ef.0,
             self.prog.table.num_ev_flags
         );
-        let mut guard = self.prog.dynamic.lock();
-        let d = &mut *guard;
+        let mut d = self.prog.dynamic.lock();
         for n in 0..length {
-            let this = ch.offset(n.into());
-            let old = d.synced_to[this.index()];
-            if old == ef {
-                continue;
-            }
-            if old != NOEVFLAG {
-                d.synced_chans[old.0 as usize].retain(|&c| c != this);
-            }
-            d.synced_to[this.index()] = ef;
-            if ef != NOEVFLAG {
-                // C pushes onto the head of its list.
-                d.synced_chans[ef.0 as usize].insert(0, this);
-            }
+            d.sync(ch.offset(n.into()), ef);
         }
     }
 

@@ -2816,6 +2816,15 @@ impl CircuitWriter {
         outbox.make_room(self.flushed(outbox)).await
     }
 
+    /// Start the time the writer has left: once its peer sends nothing more,
+    /// one that reads nothing either must not hold up the requests that are
+    /// still served.
+    fn limit(&mut self) {
+        if let CircuitWriter::Running(writer) = self {
+            writer.open = None;
+        }
+    }
+
     /// The error the writer stopped on; pending while it runs.
     async fn failed(&mut self) -> std::io::Error {
         let error = match self {
@@ -2847,8 +2856,7 @@ impl CircuitWriter {
 }
 
 /// `error` again, for a caller after the first: `io::Error` is not `Clone`.
-#[cfg(tokio_backend)]
-fn copy_error(error: &std::io::Error) -> std::io::Error {
+pub(crate) fn copy_error(error: &std::io::Error) -> std::io::Error {
     match error.raw_os_error() {
         Some(code) => std::io::Error::from_raw_os_error(code),
         None => std::io::Error::new(error.kind(), error.to_string()),
@@ -2869,7 +2877,9 @@ impl PostponedRequest {
     /// The held request's signal; never, with none held.
     async fn signalled(held: &mut Option<Self>) {
         match held {
-            Some(held) => held.blocked.signalled().await,
+            // The client loop builds this future at every turn, so it stays
+            // small while nothing is held.
+            Some(held) => Box::pin(held.blocked.signalled()).await,
             None => std::future::pending().await,
         }
     }
@@ -3023,8 +3033,23 @@ where
     // signals (pcas `ioBlockedList`). Monitors, replies and the other arms
     // keep running meanwhile, as pcas keeps sending to a blocked client.
     let mut postponed: Option<PostponedRequest> = None;
+    // How the circuit ends, once nothing more is read from it. What was read is
+    // served first, as C `camessage` finishes the buffer it received whatever
+    // `cas_send_bs_msg` met: `camsgtask` looks at `disconnect` after it. With
+    // no request held here, every whole one is served.
+    let mut over: Option<CaResult<CircuitEnd>> = None;
     let loop_result: CaResult<CircuitEnd> = 'client_loop: {
         loop {
+            // pcas deletes a request that its PV postponed with the client.
+            let serving = postponed
+                .as_ref()
+                .is_some_and(|held| !matches!(held.blocked, Blocked::Pv(_)));
+            if let Some(end) = over.take_if(|_| !serving) {
+                break 'client_loop end;
+            }
+            if over.is_some() {
+                writer.limit();
+            }
             // A postponed client's bytes wait in the buffer, which takes only
             // what it has room for: pcas stops reading once its in-buffer is
             // full (`casStreamOS::recvCB`), so sending on cannot overflow it.
@@ -3034,6 +3059,12 @@ where
             };
             // Bound read with inactivity timeout so a fully-silent half-open
             // connection eventually gets cleaned up even if OS keepalive failed.
+            // A client whose put waits for the one before it is not idle, and
+            // that wait has a limit of its own.
+            let cap = match &postponed {
+                Some(held) if matches!(held.blocked, Blocked::PutNotify(..)) => None,
+                _ => inactivity,
+            };
             let read = tokio::select! {
                 biased;
                 // Raced against the socket read: an idle client learns of a
@@ -3056,16 +3087,10 @@ where
                             &conn_reactor,
                         );
                     }
-                    // A re-push failure must still pass through teardown.
-                    if access && let Err(e) = reeval_access_rights(&mut state, &outbox) {
-                        break 'client_loop Err(e);
+                    if access {
+                        reeval_access_rights(&mut state, &outbox);
                     }
-                    if let Err(e) = writer.flushed(&outbox).await {
-                        if is_peer_disconnect(e.kind()) {
-                            break 'client_loop Ok(CircuitEnd::PeerClosed);
-                        }
-                        break 'client_loop Err(e.into());
-                    }
+                    note_loss(&mut over, writer.flushed(&outbox).await);
                     continue;
                 }
                 // A parked GET's fetch settled. Ahead of the socket read, so a
@@ -3073,26 +3098,14 @@ where
                 settled = state.parked_reads.next_settled() => {
                     let sid = settled.sid;
                     for (read, result) in state.parked_reads.settle(settled) {
-                        match writer.make_room(&outbox).await {
-                            Ok(()) => {}
-                            Err(e) if is_peer_disconnect(e.kind()) => {
-                                break 'client_loop Ok(CircuitEnd::PeerClosed);
-                            }
-                            Err(e) => break 'client_loop Err(e.into()),
-                        }
+                        note_loss(&mut over, writer.make_room(&outbox).await);
                         if let Err(e) = answer_parked_read(&state, &outbox, sid, &read, result) {
                             let _ = writer.flushed(&outbox).await;
                             print_forcing_disconnect(peer);
                             break 'client_loop Err(e);
                         }
                     }
-                    match writer.flushed(&outbox).await {
-                        Ok(()) => {}
-                        Err(e) if is_peer_disconnect(e.kind()) => {
-                            break 'client_loop Ok(CircuitEnd::PeerClosed);
-                        }
-                        Err(e) => break 'client_loop Err(e.into()),
-                    }
+                    note_loss(&mut over, writer.flushed(&outbox).await);
                     continue;
                 }
                 // The postponing PV ended an IO: serve the held request again
@@ -3110,13 +3123,13 @@ where
                     );
                     None
                 }
-                read = read_with_optional_timeout(&mut reader, &mut buf[..room], inactivity, &activity), if room > 0 => {
+                read = read_with_optional_timeout(&mut reader, &mut buf[..room], cap, &activity), if room > 0 && over.is_none() => {
                     match read {
                         Ok(Ok(n)) => Some(n),
-                        Ok(Err(e)) if is_peer_disconnect(e.kind()) => {
-                            break 'client_loop Ok(CircuitEnd::PeerClosed);
+                        Ok(Err(e)) => {
+                            note_loss(&mut over, Err(e));
+                            continue;
                         }
-                        Ok(Err(e)) => break 'client_loop Err(e.into()),
                         Err(idle) => {
                             // Inactivity timeout — close the connection.
                             tracing::warn!(
@@ -3132,11 +3145,9 @@ where
                 // The writer stopped on a socket error while this loop was idle
                 // on the read, writing what a spawned monitor / put-notify task
                 // flushed.
-                e = writer.failed() => {
-                    if is_peer_disconnect(e.kind()) {
-                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                    }
-                    break 'client_loop Err(e.into());
+                e = writer.failed(), if over.is_none() => {
+                    note_loss(&mut over, Err(e));
+                    continue;
                 }
                 // Pending until the runtime has looked at the sockets once.
                 () = tokio::task::yield_now(), if requests_turn => {
@@ -3147,7 +3158,8 @@ where
             if let Some(n) = read {
                 requests_turn = false;
                 if n == 0 {
-                    break 'client_loop Ok(CircuitEnd::PeerClosed);
+                    over = Some(Ok(CircuitEnd::PeerClosed));
+                    continue;
                 }
 
                 // Chaos: optional stall + simulated read drop. Compiles to a
@@ -3183,13 +3195,7 @@ where
             // two hand-maintained lists that drift.
             let mut parsed_any = false;
             loop {
-                match writer.make_room(&outbox).await {
-                    Ok(()) => {}
-                    Err(e) if is_peer_disconnect(e.kind()) => {
-                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                    }
-                    Err(e) => break 'client_loop Err(e.into()),
-                }
+                note_loss(&mut over, writer.make_room(&outbox).await);
                 // Only the signalled arm gets here with a request held, and
                 // only after its sweep has retired what was destroyed.
                 let (hdr, payload, resume) = match postponed.take() {
@@ -3306,13 +3312,7 @@ where
                 // CA-over-TLS counts post-decrypt plaintext since the rustls
                 // layer wraps the writer externally — matches what the
                 // comment on ServerStats::bytes_out already documents.
-                match writer.flushed(&outbox).await {
-                    Ok(()) => {}
-                    Err(e) if is_peer_disconnect(e.kind()) => {
-                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                    }
-                    Err(e) => break 'client_loop Err(e.into()),
-                }
+                note_loss(&mut over, writer.flushed(&outbox).await);
             }
             // C `camsgtask.c:47`, which it gets to with every byte it received
             // served: a request that must wait is waited for inside the batch.
@@ -3365,6 +3365,18 @@ where
     };
     state.audit("disconnect", "", "", result);
     loop_result.map(drop)
+}
+
+/// The first error of a circuit's socket is how the circuit will end.
+#[cfg(tokio_backend)]
+#[inline]
+fn note_loss(over: &mut Option<CaResult<CircuitEnd>>, io: std::io::Result<()>) {
+    if let Err(e) = io {
+        over.get_or_insert_with(|| match is_peer_disconnect(e.kind()) {
+            true => Ok(CircuitEnd::PeerClosed),
+            false => Err(e.into()),
+        });
+    }
 }
 
 /// Why a circuit ended, when not on an error.
@@ -3929,7 +3941,7 @@ pub(crate) async fn dispatch_message(
             let claimed = payload[..end].to_vec();
             if state.update_identity(|id| id.hostname.claim(claimed.clone())) {
                 // Re-evaluate access rights for all existing channels.
-                reeval_access_rights(state, writer)?;
+                reeval_access_rights(state, writer);
             } else {
                 let claimed = String::from_utf8_lossy(&claimed);
                 tracing::debug!(
@@ -3993,7 +4005,7 @@ pub(crate) async fn dispatch_message(
             };
             state.update_identity(|id| id.user = user);
             // Re-evaluate access rights for all existing channels
-            reeval_access_rights(state, writer)?;
+            reeval_access_rights(state, writer);
         }
 
         CA_PROTO_CREATE_CHAN => {
@@ -6542,7 +6554,7 @@ pub(crate) enum EventTaskControl {
     /// frames are staged. A request a destruction postponed runs again only
     /// after this, so its reply follows the `CA_PROTO_SERVER_DISCONN`: pcas
     /// drains the `channelDestroyEvent`s queued with the canceled IO before
-    /// the IO's wakeup fires. Dropped unanswered if the peer is gone.
+    /// the IO's wakeup fires.
     Sweep(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -6655,9 +6667,8 @@ pub(crate) trait ChannelTable {
     /// letting go.
     async fn retire(&mut self, post: impl FnOnce(Vec<RetiredChannel>));
     /// With the table held, re-evaluate every channel's rights
-    /// ([`reeval_access_rights`]) and stage what moved. `false` reports the
-    /// peer gone.
-    async fn reevaluate_access(&mut self) -> bool;
+    /// ([`reeval_access_rights`]) and stage what moved.
+    async fn reevaluate_access(&mut self);
 }
 
 /// Why a circuit's channel table is walked.
@@ -6735,9 +6746,9 @@ impl ChannelTable for ClientTable {
         post(retire_destroyed_channels(&mut client, self.peer, None));
     }
 
-    async fn reevaluate_access(&mut self) -> bool {
+    async fn reevaluate_access(&mut self) {
         let mut client = self.client.lock().await;
-        reeval_access_rights(&mut client, &self.outbox).is_ok()
+        reeval_access_rights(&mut client, &self.outbox);
     }
 }
 
@@ -6788,9 +6799,7 @@ impl ChannelTable for DestroyedCids {
                 .collect(),
         );
     }
-    async fn reevaluate_access(&mut self) -> bool {
-        true
-    }
+    async fn reevaluate_access(&mut self) {}
 }
 
 /// Retire every channel the database destroyed on this circuit. With the
@@ -6822,10 +6831,13 @@ async fn retire_destroyed(
 /// under `SEND_LOCK`, which the dispatch thread appends its replies to as
 /// well, so the order of the two writers' frames is the order they were
 /// staged in.
+///
+/// Nothing here reports a lost connection: C `cas_send_bs_msg` returns
+/// nothing, and `event_task` outlives the peer.
 pub(crate) trait EventSink {
     /// C `cas_copy_in_header` + `cas_commit_msg`: append one complete frame,
     /// first sending what is buffered when the frame does not fit.
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()>;
+    fn stage(&mut self, frame: PooledFrame);
     /// C `cas_copy_in_header` … `cas_commit_msg` with the payload converted in
     /// between, as [`FrameSink::frame_with`]. This default builds the frame
     /// apart and stages the copy.
@@ -6834,34 +6846,26 @@ pub(crate) trait EventSink {
         hdr_len: usize,
         len_hint: usize,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
-    ) -> std::io::Result<()> {
+    ) {
         let mut frame = Vec::with_capacity(len_hint);
         FrameBuf::build_at_end(&mut frame, hdr_len, build);
-        if frame.is_empty() {
-            return Ok(());
+        if !frame.is_empty() {
+            self.stage(frame.into());
         }
-        self.stage(frame.into())
     }
     /// C `cas_send_bs_msg`: put everything staged on the wire.
-    fn send(&mut self) -> std::io::Result<()>;
+    fn send(&mut self);
 }
 
 /// [`run_event_task`]'s [`FrameSink`]: a monitor update is built straight into
 /// the client's send buffer and any other frame staged as it is sealed, so
 /// the event thread's frames join the one ordered reply stream the dispatch
 /// thread stages into, in build order.
-struct StageNow<'a, S: EventSink> {
-    sink: std::cell::RefCell<&'a mut S>,
-    /// A stage failed: the peer is gone and later frames are dropped.
-    gone: std::cell::Cell<bool>,
-}
+struct StageNow<'a, S: EventSink>(std::cell::RefCell<&'a mut S>);
 
 impl<'a, S: EventSink> StageNow<'a, S> {
     fn new(sink: &'a mut S) -> Self {
-        Self {
-            sink: std::cell::RefCell::new(sink),
-            gone: std::cell::Cell::new(false),
-        }
+        Self(std::cell::RefCell::new(sink))
     }
 }
 
@@ -6873,31 +6877,23 @@ impl<S: EventSink> FrameSink for StageNow<'_, S> {
         _credit: crate::server::outbox::Credit,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) {
-        if self.gone.get() {
-            return;
-        }
-        let staged = self.sink.borrow_mut().stage_with(hdr_len, len_hint, build);
-        if staged.is_err() {
-            self.gone.set(true);
-        }
+        self.0.borrow_mut().stage_with(hdr_len, len_hint, build);
     }
 
     // The socket, not credit, bounds this thread.
     fn push_with(&self, frame: impl Into<PooledFrame>, _credit: crate::server::outbox::Credit) {
-        if !self.gone.get() && self.sink.borrow_mut().stage(frame.into()).is_err() {
-            self.gone.set(true);
-        }
+        self.0.borrow_mut().stage(frame.into());
     }
 }
 
 /// [`run_event_task`]'s one exit path for staged frames: whatever ends the
-/// task — clean disconnect, a failed stage, the future dropped — what is
-/// staged still goes out, as it did when every frame was written at once.
+/// task — the end of the circuit, the future dropped — what is staged still
+/// goes out, as it did when every frame was written at once.
 struct FlushOnExit<S: EventSink>(S);
 
 impl<S: EventSink> Drop for FlushOnExit<S> {
     fn drop(&mut self) {
-        let _ = self.0.send();
+        self.0.send();
     }
 }
 
@@ -6926,9 +6922,10 @@ impl<S: EventSink> Drop for FlushOnExit<S> {
 /// owes, and an access change's `CA_PROTO_ACCESS_RIGHTS` is staged here.
 ///
 /// Frames are staged into the client's send buffer and sent at the end of a
-/// drained queue, or once nothing more is ready (see [`EventSink`]); on the
-/// first error (peer gone) the thread exits. It returns when the control sender is dropped (clean disconnect) so
-/// the dispatch thread can join it.
+/// drained queue, or once nothing more is ready (see [`EventSink`]). It ends
+/// only when the dispatch thread drops the control sender, so that a request
+/// received before the connection was lost still finds its put-callback
+/// answered here and its channel's retirement made.
 pub(crate) async fn run_event_task(
     events: Arc<epics_base_rs::server::event_queue::EventUser>,
     mut control: tokio::sync::mpsc::UnboundedReceiver<EventTaskControl>,
@@ -6952,18 +6949,17 @@ pub(crate) async fn run_event_task(
         let step = {
             let next = next_event_step(&events, &mut table, &mut turn, &mut control, &mut slot);
             let mut next = std::pin::pin!(next);
-            std::future::poll_fn(|cx| match next.as_mut().poll(cx) {
-                std::task::Poll::Pending => match sink.0.send() {
-                    Ok(()) => std::task::Poll::Pending,
-                    Err(_) => std::task::Poll::Ready(None),
-                },
-                ready => ready.map(Some),
+            std::future::poll_fn(|cx| {
+                let step = next.as_mut().poll(cx);
+                if step.is_pending() {
+                    sink.0.send();
+                }
+                step
             })
             .await
         };
-        let Some(step) = step else { break };
         match step {
-            // Dispatch thread dropped the control sender: clean disconnect.
+            // The dispatch thread dropped the control sender.
             EventStep::Control(None) => break,
             EventStep::Control(Some(EventTaskControl::Sweep(ack))) => {
                 retire_destroyed(&mut table, &mut control, &events).await;
@@ -6975,8 +6971,9 @@ pub(crate) async fn run_event_task(
                 }
                 // C `rsrv_extra_labor` sends what it framed itself
                 // (`cas_send_bs_msg`): the task may not wait for a long time.
-                if access && (!table.reevaluate_access().await || sink.0.send().is_err()) {
-                    break;
+                if access {
+                    table.reevaluate_access().await;
+                    sink.0.send();
                 }
                 turn = Some(events.turn());
             }
@@ -6988,13 +6985,10 @@ pub(crate) async fn run_event_task(
                 let Some(CircuitEvent::Event { context, event, .. }) = &slot else {
                     unreachable!("a delivered step leaves its event in the slot")
                 };
-                let step = match context.downcast_ref::<CircuitMonitor>() {
-                    Some(m) if m.stage.is_identity() => Some(deliver_update(
-                        m,
-                        Cow::Borrowed(event),
-                        &mut sink.0,
-                        minor.get(),
-                    )),
+                let delivered = match context.downcast_ref::<CircuitMonitor>() {
+                    Some(m) if m.stage.is_identity() => {
+                        deliver_update(m, Cow::Borrowed(event), &mut sink.0, minor.get())
+                    }
                     Some(_) => {
                         let Some(CircuitEvent::Event { context, event, .. }) = slot.take() else {
                             unreachable!()
@@ -7002,27 +6996,15 @@ pub(crate) async fn run_event_task(
                         let m = context
                             .downcast_ref::<CircuitMonitor>()
                             .expect("downcast above");
-                        Some(deliver_update(
-                            m,
-                            Cow::Owned(event),
-                            &mut sink.0,
-                            minor.get(),
-                        ))
+                        deliver_update(m, Cow::Owned(event), &mut sink.0, minor.get())
                     }
-                    None => None,
+                    None => false,
                 };
                 slot = None;
-                let Some(step) = step else { continue };
-                match step {
-                    // Cancelled mid-flight: the frame is dropped. C runs no
-                    // callback for it, so it sends nothing either.
-                    None => {}
-                    Some(DeliverStep::Delivered) => {
-                        if !remaining && sink.0.send().is_err() {
-                            break;
-                        }
-                    }
-                    Some(DeliverStep::PeerGone) => break,
+                // Cancelled mid-flight, the frame is dropped: C runs no
+                // callback for it, so it sends nothing either.
+                if delivered && !remaining {
+                    sink.0.send();
                 }
             }
             EventStep::Reply => {
@@ -7035,9 +7017,6 @@ pub(crate) async fn run_event_task(
                 // successor its hold releases stages behind it.
                 let to = StageNow::new(&mut sink.0);
                 stage_reply(frame, hold, &to, minor.get());
-                if to.gone.get() {
-                    break;
-                }
             }
         }
     }
@@ -7115,9 +7094,9 @@ fn set_monitor_active(
 /// changed rights or not.
 ///
 /// [`MonitorGate::take_owed`]: crate::server::outbox::MonitorGate::take_owed
-fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()> {
+fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) {
     if state.channels.is_empty() {
-        return Ok(());
+        return;
     }
     let chan_info: Vec<(u32, u32, Arc<ChannelRights>)> = state
         .channels
@@ -7189,7 +7168,6 @@ fn reeval_access_rights(state: &mut ClientState, writer: &Outbox) -> CaResult<()
             }
         }
     }
-    Ok(())
 }
 
 /// Which C function frames a WRITE_NOTIFY reply. A count a pre-V49 client
@@ -9023,13 +9001,13 @@ fn answer_parked_read(
 }
 
 /// One queued update of `m`, framed into the send buffer under its gate:
-/// `None` when EVENT_CANCEL confirmed it while in flight.
+/// `false` when EVENT_CANCEL confirmed it while in flight.
 fn deliver_update(
     m: &CircuitMonitor,
     event: std::borrow::Cow<'_, epics_base_rs::server::pv::MonitorEvent>,
     sink: &mut impl EventSink,
     client_minor: u16,
-) -> Option<DeliverStep> {
+) -> bool {
     // Read before the gate, which a cancel can hold this thread
     // in; `None` is a failed get, framed inside it.
     let mut read = None;
@@ -9050,65 +9028,54 @@ fn deliver_update(
     // every log still queued for a cancelled subscription
     // (`user_sub == NULL` under LOCKEVQUE), so dropping it is the
     // C answer, not an approximation of one.
-    m.gate.deliver(|last| {
-        // C `db_event_get_field`: one subscription update committed
-        // this cycle (PCAS `subscriptionEventsPosted`), counted
-        // before the read-access gate.
-        if let Some(ref s) = m.stats {
-            s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
-        }
-        let to = StageNow::new(sink);
-        let denied = m.read_denied();
-        if denied {
-            send_denied_event(m, &to, client_minor, last);
-        } else if let Some(update) = source {
-            let sent = super::monitor::send_event(
-                m.refusal_channel(),
-                m.data_type,
-                m.data_count,
-                m.sub_id,
-                update,
-                &to,
-                crate::server::outbox::Credit::none(),
-                &m.stage,
-                client_minor,
-                &m.req_hdr,
-            );
-            if sent {
-                *last = LastSent::Update;
-            }
-        } else {
-            *last = LastSent::Update;
-            send_get_fail_event(
-                &to,
-                m.refusal_channel(),
-                m.data_type,
-                m.data_count,
-                m.sub_id,
-                m.reply(client_minor),
-            );
-        }
-        if to.gone.get() {
-            return DeliverStep::PeerGone;
-        }
-        // Frame written (PCAS `subscriptionEventsProcessed`).
-        if !denied {
+    m.gate
+        .deliver(|last| {
+            // C `db_event_get_field`: one subscription update committed
+            // this cycle (PCAS `subscriptionEventsPosted`), counted
+            // before the read-access gate.
             if let Some(ref s) = m.stats {
-                s.subscription_events_processed
-                    .fetch_add(1, Ordering::Relaxed);
+                s.subscription_events_posted.fetch_add(1, Ordering::Relaxed);
             }
-        }
-        DeliverStep::Delivered
-    })
-}
-
-/// What one gated monitor delivery decided, so the decision can leave the
-/// gate's critical section.
-enum DeliverStep {
-    /// The frame went out, or was suppressed by the read-access gate.
-    Delivered,
-    /// The socket write failed; the client is gone.
-    PeerGone,
+            let to = StageNow::new(sink);
+            let denied = m.read_denied();
+            if denied {
+                send_denied_event(m, &to, client_minor, last);
+            } else if let Some(update) = source {
+                let sent = super::monitor::send_event(
+                    m.refusal_channel(),
+                    m.data_type,
+                    m.data_count,
+                    m.sub_id,
+                    update,
+                    &to,
+                    crate::server::outbox::Credit::none(),
+                    &m.stage,
+                    client_minor,
+                    &m.req_hdr,
+                );
+                if sent {
+                    *last = LastSent::Update;
+                }
+            } else {
+                *last = LastSent::Update;
+                send_get_fail_event(
+                    &to,
+                    m.refusal_channel(),
+                    m.data_type,
+                    m.data_count,
+                    m.sub_id,
+                    m.reply(client_minor),
+                );
+            }
+            // Frame written (PCAS `subscriptionEventsProcessed`).
+            if !denied {
+                if let Some(ref s) = m.stats {
+                    s.subscription_events_processed
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+        .is_some()
 }
 
 /// C `claim_ciu_action`'s answer to a channel it cannot make
@@ -9623,13 +9590,10 @@ fn answer_pcas_refusal(
 struct Collected(Vec<u8>);
 
 impl EventSink for Collected {
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+    fn stage(&mut self, frame: PooledFrame) {
         self.0.extend_from_slice(&frame);
-        Ok(())
     }
-    fn send(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    fn send(&mut self) {}
 }
 
 /// [`answer_pcas_refusal`]'s frames, written to `writer`.
@@ -10296,16 +10260,15 @@ mod put_answer_order_tests {
 
     /// What the event task asked of its sink, with each staged frame's
     /// command and `available` and whether the put-callback behind it was
-    /// still held then; stages fail once `refuse` is set.
+    /// still held then.
     #[derive(Clone, Default)]
     struct Staged {
         log: std::sync::Arc<std::sync::Mutex<Vec<(u16, u32, bool)>>>,
         successor: Option<tokio::sync::watch::Receiver<()>>,
-        refuse: bool,
     }
 
     impl super::EventSink for Staged {
-        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        fn stage(&mut self, frame: PooledFrame) {
             let held = self
                 .successor
                 .as_ref()
@@ -10315,14 +10278,8 @@ mod put_answer_order_tests {
                 u32::from_be_bytes(frame[12..16].try_into().unwrap()),
                 held,
             ));
-            if self.refuse {
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            Ok(())
         }
-        fn send(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+        fn send(&mut self) {}
     }
 
     /// Hand `write` to the blocking driver's event task, with `destroyed` the
@@ -10349,26 +10306,6 @@ mod put_answer_order_tests {
             .is_ready();
         drop(ctl_tx);
         ended
-    }
-
-    /// A completion whose stage is refused ends the event task: `settle`'s
-    /// commit reports the peer gone, though the sink's sends still succeed.
-    #[test]
-    fn a_refused_completion_stage_ends_the_event_task() {
-        let (write, tx) = deferred(0x1111);
-        tx.send(()).unwrap();
-        let sink = Staged {
-            refuse: true,
-            ..Staged::default()
-        };
-        assert!(
-            settle_on_event_task(write, sink.clone(), super::DestroyedCids::default()),
-            "the control sender is still held, so only the refused stage can end it"
-        );
-        assert_eq!(
-            *sink.log.lock().unwrap(),
-            [(CA_PROTO_WRITE_NOTIFY, 0x1111, false)]
-        );
     }
 
     /// A put-callback on a channel the database destroyed is answered ahead
@@ -17455,13 +17392,10 @@ mod destroyed_channel_teardown_tests {
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         struct Frames(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
         impl EventSink for Frames {
-            fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
+            fn stage(&mut self, bytes: PooledFrame) {
                 let _ = self.0.send(bytes.to_vec());
-                Ok(())
             }
-            fn send(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            fn send(&mut self) {}
         }
         let mut task = std::pin::pin!(run_event_task(
             user.clone(),
@@ -17506,15 +17440,13 @@ mod destroyed_channel_teardown_tests {
     struct Record(tokio::sync::mpsc::UnboundedSender<Op>);
 
     impl EventSink for Record {
-        fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
+        fn stage(&mut self, bytes: PooledFrame) {
             let _ = self
                 .0
                 .send(Op::Stage(u16::from_be_bytes([bytes[0], bytes[1]])));
-            Ok(())
         }
-        fn send(&mut self) -> std::io::Result<()> {
+        fn send(&mut self) {
             let _ = self.0.send(Op::Send);
-            Ok(())
         }
     }
 
@@ -17998,13 +17930,10 @@ mod destroyed_channel_teardown_tests {
         #[derive(Default)]
         struct Commands(Vec<u16>);
         impl EventSink for &mut Commands {
-            fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
+            fn stage(&mut self, bytes: PooledFrame) {
                 self.0.push(u16::from_be_bytes([bytes[0], bytes[1]]));
-                Ok(())
             }
-            fn send(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+            fn send(&mut self) {}
         }
 
         let destroyed = DestroyedCids::default();
@@ -19674,7 +19603,7 @@ mod access_change_walk_tests {
 
         // Revoke: AR 0, then one post, delivered as `no_read_access_event`.
         state.update_identity(|id| id.user = UserIdentity::Claimed("nobody".into()));
-        reeval_access_rights(&mut state, &outbox).unwrap();
+        reeval_access_rights(&mut state, &outbox);
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
         assert_eq!(access_rights(&out[0]), (0x1234, 0));
@@ -19686,7 +19615,7 @@ mod access_change_walk_tests {
 
         // Restore: AR 3, then the current value.
         state.update_identity(|id| id.user = UserIdentity::Claimed("ops".into()));
-        reeval_access_rights(&mut state, &outbox).unwrap();
+        reeval_access_rights(&mut state, &outbox);
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
         assert_eq!(access_rights(&out[0]), (0x1234, 3));
@@ -19776,7 +19705,7 @@ mod access_change_walk_tests {
         );
 
         state.update_identity(|id| id.user = UserIdentity::Claimed("nobody".into()));
-        reeval_access_rights(&mut state, &outbox).unwrap();
+        reeval_access_rights(&mut state, &outbox);
         wire.extend(frames(&mut drain));
         assert!(futures_util::poll!(delivery.as_mut()).is_ready());
         wire.extend(frames(&mut drain));
@@ -19901,7 +19830,7 @@ mod access_change_walk_tests {
         }
 
         fn look(&mut self) -> Vec<Told> {
-            reeval_access_rights(&mut self.state, &self.outbox).unwrap();
+            reeval_access_rights(&mut self.state, &self.outbox);
             self.told()
         }
 
@@ -20703,13 +20632,10 @@ mod access_change_tests {
     struct Shared(Outbox);
 
     impl EventSink for Shared {
-        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        fn stage(&mut self, frame: PooledFrame) {
             self.0.push(frame);
-            Ok(())
         }
-        fn send(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+        fn send(&mut self) {}
     }
 
     /// An access change that lands with monitor updates queued is sent
@@ -20916,7 +20842,7 @@ mod access_change_tests {
     struct Posting(Shared, Arc<PvDatabase>, usize);
 
     impl EventSink for Posting {
-        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        fn stage(&mut self, frame: PooledFrame) {
             if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes() && self.2 > 0 {
                 self.2 -= 1;
                 self.1
@@ -20925,10 +20851,10 @@ mod access_change_tests {
                     .set(EpicsValue::Double(self.2 as f64))
                     .expect("a value of the PV's type");
             }
-            self.0.stage(frame)
+            self.0.stage(frame);
         }
-        fn send(&mut self) -> std::io::Result<()> {
-            self.0.send()
+        fn send(&mut self) {
+            self.0.send();
         }
     }
 
@@ -21014,7 +20940,7 @@ mod access_change_tests {
             answer: Option<CaHeader>,
         }
         impl EventSink for Withholding {
-            fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+            fn stage(&mut self, frame: PooledFrame) {
                 assert!(!frame.ends_with(&HELD.to_be_bytes()), "withheld");
                 if frame.ends_with(&QUEUED.to_be_bytes())
                     && let Some(answer) = self.answer.take()
@@ -21032,10 +20958,10 @@ mod access_change_tests {
                     }
                     .push(answer.to_bytes().to_vec());
                 }
-                self.sink.stage(frame)
+                self.sink.stage(frame);
             }
-            fn send(&mut self) -> std::io::Result<()> {
-                self.sink.send()
+            fn send(&mut self) {
+                self.sink.send();
             }
         }
         let db = Arc::new(PvDatabase::new());
@@ -21096,7 +21022,7 @@ mod access_change_tests {
             answer: Option<CaHeader>,
         }
         impl EventSink for Answering {
-            fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+            fn stage(&mut self, frame: PooledFrame) {
                 if frame[..2] == CA_PROTO_EVENT_ADD.to_be_bytes()
                     && let Some(answer) = self.answer.take()
                 {
@@ -21106,10 +21032,10 @@ mod access_change_tests {
                     }
                     .push(answer.to_bytes().to_vec());
                 }
-                self.sink.stage(frame)
+                self.sink.stage(frame);
             }
-            fn send(&mut self) -> std::io::Result<()> {
-                self.sink.send()
+            fn send(&mut self) {
+                self.sink.send();
             }
         }
         let db = Arc::new(PvDatabase::new());
@@ -22497,6 +22423,48 @@ mod circuit_writer_tests {
             c.stats.bytes_out.load(Ordering::Relaxed),
             c.client.received as u64
         );
+    }
+
+    /// The puts of a peer that hung up are performed though it takes no more
+    /// answers, and its circuit ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_held_for_a_peer_that_stopped_reading_is_performed() {
+        use super::postponed_put_resume_tests::AsyncOnce;
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        let busy = AsyncOnce {
+            val: 0.0,
+            pending: true,
+        };
+        db.add_record("BUSY", Box::new(busy)).await.expect("add");
+        let mut c = circuit(db.clone(), 1024);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        c.client
+            .write_all(&super::non_graceful_disconnect_teardown_tests::create_chan_frame(2, "BUSY"))
+            .await
+            .expect("write CREATE_CHAN");
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        for n in 1..=3 {
+            c.client
+                .write_all(&write_notify_frame(sid, n, f64::from(n)))
+                .await
+                .expect("write WRITE_NOTIFY");
+        }
+        settled().await;
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        settled().await;
+        c.client.shutdown().await.expect("hang up");
+        settled().await;
+
+        let value = || db.get_pv("BUSY").expect("the record");
+        assert_eq!(value(), EpicsValue::Double(1.0));
+        db.complete_async_record("BUSY").await.expect("it is busy");
+        tokio::time::timeout(FACT_BUDGET, c.server)
+            .await
+            .expect("the circuit ends though its peer reads nothing more")
+            .expect("handle_client does not panic")
+            .expect("a hang-up ends the circuit cleanly");
+        assert_eq!(value(), EpicsValue::Double(3.0));
     }
 
     /// A put may end the server, as one to a gateway's quit PV does. The

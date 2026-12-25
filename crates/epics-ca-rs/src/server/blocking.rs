@@ -162,7 +162,7 @@ use crate::server::send::RetryTransient;
 use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
     Blocked, CircuitActivity, CircuitSearches, ClientState, ClientTable, Dispatched,
-    EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery,
+    EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery, copy_error,
     dispatch_message, finish_write, is_peer_disconnect, log_circuit, on_event_add, on_event_cancel,
     on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
     serve_write_head, start_reply_owner, table_changes,
@@ -1315,7 +1315,9 @@ fn is_read_timeout(kind: std::io::ErrorKind) -> bool {
 pub(crate) struct SendBuf<W = TcpStream> {
     sock: Arc<W>,
     activity: Arc<CircuitActivity>,
-    staged: OutboxDrain,
+    /// The error of the send that failed, once one has. The drain went with
+    /// it, so what is staged afterwards is discarded.
+    staged: std::io::Result<OutboxDrain>,
 }
 
 /// A circuit write that reports what went out to the circuit's
@@ -1345,48 +1347,59 @@ where
         Self {
             sock,
             activity,
-            staged,
+            staged: Ok(staged),
         }
     }
 
     /// C `cas_send_bs_msg`: everything staged, in order. Wrapped in
     /// [`crate::server::send::RetryTransient`] so an `EINTR` or an `ENOBUFS`
     /// retries the unsent remainder instead of ending the client, which is
-    /// what C's send loop does under the same `SEND_LOCK`. The buffer is
-    /// emptied on failure too: C resets `send.stk` once the circuit is gone.
-    fn send(&mut self) -> std::io::Result<()> {
-        let batch = self.staged.take();
+    /// what C's send loop does under the same `SEND_LOCK`. A failure is told
+    /// to nobody: it ends the sending, and what was received is served.
+    fn send(&mut self) {
+        let Ok(drain) = &mut self.staged else { return };
+        let batch = drain.take();
         let mut wire = RetryTransient(MarkingWrites {
             sock: &*self.sock,
             activity: &self.activity,
         });
-        for piece in batch.pieces() {
-            wire.write_all(piece)?;
+        let sent = batch.pieces().try_for_each(|piece| wire.write_all(piece));
+        match sent {
+            Ok(()) => batch.written(),
+            Err(e) => {
+                drop(batch);
+                self.staged = Err(e);
+            }
         }
-        batch.written();
-        Ok(())
+    }
+
+    /// C `client->disconnect`: how the circuit ends, once a send failed.
+    fn lost(&self) -> Option<CaResult<()>> {
+        let error = self.staged.as_ref().err()?;
+        Some(match is_peer_disconnect(error.kind()) {
+            true => Ok(()),
+            false => Err(CaError::Io(copy_error(error))),
+        })
     }
 }
 
 /// Send everything both writers have staged.
-fn send_staged<W>(send_lock: &Mutex<SendBuf<W>>) -> std::io::Result<()>
+fn send_staged<W>(send_lock: &Mutex<SendBuf<W>>)
 where
     for<'a> &'a W: Write,
 {
-    send_lock.lock().expect("CA send-lock poisoned").send()
+    send_lock.lock().expect("CA send-lock poisoned").send();
 }
 
 /// C `cas_copy_in_header`'s flush (`caserverio.c:280-286`): a frame that does
 /// not fit sends what is buffered first, so the thread that stages it waits
 /// for the socket rather than growing the buffer.
-fn make_room<W>(outbox: &Outbox, send_lock: &Mutex<SendBuf<W>>, len: usize) -> std::io::Result<()>
+fn make_room<W>(outbox: &Outbox, send_lock: &Mutex<SendBuf<W>>, len: usize)
 where
     for<'a> &'a W: Write,
 {
-    if outbox.fits(len) {
-        Ok(())
-    } else {
-        send_staged(send_lock)
+    if !outbox.fits(len) {
+        send_staged(send_lock);
     }
 }
 
@@ -1400,10 +1413,9 @@ impl<W> super::tcp::EventSink for EventSendBuf<W>
 where
     for<'a> &'a W: Write,
 {
-    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
-        make_room(&self.outbox, &self.send_lock, frame.len())?;
+    fn stage(&mut self, frame: PooledFrame) {
+        make_room(&self.outbox, &self.send_lock, frame.len());
         self.outbox.push(frame);
-        Ok(())
     }
 
     fn stage_with(
@@ -1411,15 +1423,14 @@ where
         hdr_len: usize,
         len_hint: usize,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
-    ) -> std::io::Result<()> {
-        make_room(&self.outbox, &self.send_lock, len_hint)?;
+    ) {
+        make_room(&self.outbox, &self.send_lock, len_hint);
         self.outbox
             .frame_with(hdr_len, len_hint, Credit::none(), build);
-        Ok(())
     }
 
-    fn send(&mut self) -> std::io::Result<()> {
-        send_staged(&self.send_lock)
+    fn send(&mut self) {
+        send_staged(&self.send_lock);
     }
 }
 
@@ -1589,7 +1600,11 @@ fn handle_client_blocking(
         let mut hdr = CaHeader::new(CA_PROTO_VERSION);
         hdr.count = CA_MINOR_VERSION;
         outbox.push(hdr.to_bytes().to_vec());
-        send_staged(&send_lock).map_err(CaError::Io)?;
+        let mut greeting = send_lock.lock().expect("CA send-lock poisoned");
+        greeting.send();
+        if let Some(end) = greeting.lost() {
+            return end;
+        }
     }
 
     // The CAS-event monitor thread — the analogue of C `event_task`
@@ -1663,7 +1678,7 @@ fn handle_client_blocking(
         loop {
             // C `camsgtask.c:47`.
             if pause::paused() {
-                let _ = send_staged(&send_lock);
+                send_staged(&send_lock);
                 break;
             }
             // C `camsgtask.c:52-67`: before blocking in `recv`, flush accumulated
@@ -1674,12 +1689,17 @@ fn handle_client_blocking(
             // bottom is gone — a single request/response still flushes here on the
             // next iteration (the client is then idle, so FIONREAD == 0), while a
             // pipelined burst coalesces into one write.
+            //
+            // Nor does a lost client end before that: C `camsgtask` looks at
+            // `disconnect` between any two receives and drops the rest.
             match blocking_io::pending_bytes(reader) {
-                Ok(0) | Err(_) => match send_staged(&send_lock) {
-                    Ok(()) => {}
-                    Err(ref e) if is_peer_disconnect(e.kind()) => break,
-                    Err(e) => return Err(CaError::Io(e)),
-                },
+                Ok(0) | Err(_) => {
+                    let mut send = send_lock.lock().expect("CA send-lock poisoned");
+                    send.send();
+                    if let Some(end) = send.lost() {
+                        return end;
+                    }
+                }
                 Ok(_) => { /* more bytes pending: hold to coalesce pipelined replies */ }
             }
 
@@ -1742,11 +1762,10 @@ fn handle_client_blocking(
                     // The answers in the queue wait for the event thread, which
                     // takes the client lock to retire a channel.
                     drop(guard);
-                    match park.block_on(outbox.make_room(async { send_staged(&send_lock) })) {
-                        Ok(()) => {}
-                        Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
-                        Err(e) => return Err(CaError::Io(e)),
-                    }
+                    let _ = park.block_on(outbox.make_room(async {
+                        send_staged(&send_lock);
+                        Ok(())
+                    }));
                     guard = lock_client(&client, &park);
                 }
                 let c = &mut *guard;
@@ -1764,7 +1783,7 @@ fn handle_client_blocking(
                         if let Some(err) = error {
                             report_gate_error(&outbox, c, peer, &err);
                         }
-                        let _ = send_staged(&send_lock);
+                        send_staged(&send_lock);
                         print_forcing_disconnect(peer);
                         return Err(reason);
                     }
@@ -1861,7 +1880,7 @@ fn handle_client_blocking(
                         match dispatched {
                             Dispatched::Done => break Ok(()),
                             Dispatched::Postponed(blocked) => {
-                                let _ = send_staged(&send_lock);
+                                send_staged(&send_lock);
                                 postponed = Some(blocked);
                             }
                         }
@@ -1871,7 +1890,7 @@ fn handle_client_blocking(
                     // Ship anything an earlier handler in this burst (or this
                     // handler's own error frame) queued, then end the circuit
                     // (C RSRV_ERROR).
-                    let _ = send_staged(&send_lock);
+                    send_staged(&send_lock);
                     print_forcing_disconnect(peer);
                     return Err(e);
                 }

@@ -310,7 +310,7 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
 }
 
 /// updatePsuedo echoes each motor's VAL and DMOV as it is posted, with no
-/// command pass (hrCtl.st:1705-1728).
+/// command pass (hrCtl.st:1704-1727).
 #[epics_base_rs::epics_test]
 async fn the_cmd_and_dmov_echoes_follow_the_motor_monitors() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -593,7 +593,7 @@ fn trace_of() -> Vec<String> {
 }
 
 /// With hrCtlDebug set, an opMode change prints C's lines: each state's
-/// entry block and the clauses it takes (hrCtl.st:965-973, :1362-1427,
+/// entry block and the clauses it takes (hrCtl.st:965-973, :1362-1426,
 /// :803-884). The new limits raise Moving, where C kept the old ones.
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {

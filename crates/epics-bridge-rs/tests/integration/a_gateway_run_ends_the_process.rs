@@ -111,8 +111,11 @@ async fn program(how: &str) {
                 ended = &mut run => panic!("{ended:?}"),
                 () = caught() => {}
             }
-            let mut terminate = signal(SignalKind::terminate()).unwrap();
-            let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+            #[expect(clippy::disallowed_methods, reason = "a program's own listeners")]
+            let (mut terminate, mut interrupt) = (
+                signal(SignalKind::terminate()).unwrap(),
+                signal(SignalKind::interrupt()).unwrap(),
+            );
             println!("{READY}");
             tokio::select! {
                 ended = run => panic!("{ended:?}"),

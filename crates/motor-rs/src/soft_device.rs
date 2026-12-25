@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
@@ -15,9 +14,7 @@ use epics_base_rs::server::database::{AsyncDbHandle, DeviceDoneSource, HeldInsta
 use epics_base_rs::server::device_support::{
     DeviceInitOutcome, DevicePost, DeviceSupport, IoIntrAction, WriteStart,
 };
-use epics_base_rs::server::rec_dyn_link::{
-    CaType, Io, LinkEvent, LinkHost, LinkSpec, RINGBUFF_PUT_ERROR, RecDynLink,
-};
+use epics_base_rs::server::rec_dyn_link::{CaType, Io, LinkEvent, LinkHost, LinkSpec, RecDynLink};
 use epics_base_rs::server::recgbl::{EventMask, alarm_status};
 use epics_base_rs::server::record::{CommonFields, ParsedLink, Record, ScanType, parse_link_v2};
 use epics_base_rs::types::c_cast::{f64_to_i16, f64_to_i32};
@@ -30,9 +27,6 @@ use crate::fields::m;
 use crate::flags::{MipFlags, MotorCommand, MstaFlags};
 use crate::record::MotorRecord;
 use crate::trace::MotorTrace;
-
-/// How long a link refused by a full `recDynLink` queue waits.
-const ADD_RETRY: Duration = Duration::from_millis(100);
 
 /// C `soft_private.dinp_value`.
 #[derive(Clone, Copy, PartialEq)]
@@ -54,7 +48,6 @@ enum Input {
 enum Event {
     /// The device layer accepts callbacks: C's `soft_motor_task` after iocInit.
     Open,
-    Add(Input),
     Link(Input, u64, LinkEvent),
     /// `callbackRequest(&ptr->callback)`.
     Callback,
@@ -184,17 +177,10 @@ impl SoftMotor {
             monitor_callback: Some(()),
         };
         let callbacks = self.requester();
-        let deliver = {
-            let callbacks = callbacks.clone();
-            Arc::new(move |generation, event| {
-                request(&callbacks, Event::Link(input, generation, event))
-            })
-        };
-        if self.links[input as usize].add(host, &name, spec, deliver) == RINGBUFF_PUT_ERROR {
-            handle.spawn_callback_after(CallbackPriority::Medium, ADD_RETRY, async move {
-                request(&callbacks, Event::Add(input))
-            });
-        }
+        let deliver = Arc::new(move |generation, event| {
+            request(&callbacks, Event::Link(input, generation, event))
+        });
+        self.links[input as usize].add(host, &name, spec, deliver);
     }
 
     /// Whether `event` is what `input`'s monitor starts with, of a PV that
@@ -359,7 +345,6 @@ impl DeviceSupport for SoftMotor {
                     }
                 }
             }
-            Event::Add(input) => self.add(rec, input),
             Event::Link(input, generation, event) => {
                 let blank = self.starts_undefined(input, &event);
                 let link = &mut self.links[input as usize];

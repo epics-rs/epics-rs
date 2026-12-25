@@ -498,6 +498,16 @@ impl StoredSpeeds {
     }
 }
 
+/// What went out and no status knows of yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InFlight {
+    #[default]
+    Nothing,
+    Load,
+    /// A command that can set the axis going.
+    Motion,
+}
+
 impl MotorCommand {
     /// devMotorAsyn's `commandIsMove` (devMotorAsyn.c:686-691): a command
     /// whose completion processes the record, counted in
@@ -514,9 +524,14 @@ impl MotorCommand {
         )
     }
 
-    /// A move that begins a motion of the record's; a new jog speed does not.
-    pub(crate) fn starts_motion(&self) -> bool {
-        self.is_move() && !matches!(self, Self::JogVelocity { .. })
+    /// What is on its way with it; a new jog speed begins no motion.
+    pub(crate) fn in_flight(&self) -> InFlight {
+        match self {
+            Self::SetPosition { .. } => InFlight::Load,
+            Self::JogVelocity { .. } => InFlight::Nothing,
+            _ if self.is_move() => InFlight::Motion,
+            _ => InFlight::Nothing,
+        }
     }
 
     /// A command whose answer the record waits for. A put that `special()`

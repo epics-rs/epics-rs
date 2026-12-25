@@ -10,8 +10,10 @@ struct Stage {
     to: Option<f64>,
     /// The controller has begun what it was sent, and no status has said so.
     begun: bool,
-    /// The place a load replaced.
-    before: f64,
+    /// The MRES the controller counts in.
+    counts: f64,
+    /// The place and the MRES a load replaced.
+    before: (f64, f64),
     moves: Vec<f64>,
     loads: Vec<f64>,
     /// Loads of another number than the axis stood at.
@@ -34,7 +36,8 @@ impl Stage {
             place: 0.0,
             to: None,
             begun: false,
-            before: 0.0,
+            counts: 0.01,
+            before: (0.0, 0.01),
             moves: Vec::new(),
             loads: Vec::new(),
             shifts: Vec::new(),
@@ -59,14 +62,20 @@ impl Stage {
         }
     }
 
+    /// Where a place is by the MRES of the record.
+    fn seen(&self, place: f64) -> f64 {
+        place * (self.axis.rec.conv.mres / self.counts)
+    }
+
     fn step(&mut self, word: &str, value: f64) {
         if matches!(word, "half" | "end" | "poll") && std::mem::take(&mut self.begun) {
             self.step("poll", 0.0);
         }
+        let seen = self.seen(self.place);
         let axis = &mut self.axis;
         let sent = match word {
             "SET" | "FOFF" | "RTRY" => return axis.set(word, value as i16),
-            "BDST" | "DLY" | "BVEL" | "RDBD" => return axis.write(word, value),
+            "BDST" | "DLY" | "BVEL" | "RDBD" | "DHLM" | "DLLM" => return axis.write(word, value),
             "LOOP" => return axis.close_the_loop(),
             "LOOPOFF" => return axis.set("OMSL", 0),
             "VAL" | "DVAL" => {
@@ -79,6 +88,17 @@ impl Stage {
             }
             "SPMG" | "STOP" | "JOGF" | "JOGR" | "DIR" | "STUP" => {
                 axis.set(word, value as i16);
+                axis.pass()
+            }
+            // In SET mode the record takes the counts for the new ones.
+            "MRES" => {
+                axis.write("MRES", value);
+                if axis.rec.conv.set != 0 {
+                    let recount = |(place, counts): (f64, f64)| (place * (value / counts), value);
+                    self.to = self.to.map(|to| recount((to, self.counts)).0);
+                    self.before = recount(self.before);
+                    (self.place, self.counts) = recount((self.place, self.counts));
+                }
                 axis.pass()
             }
             "dol" => {
@@ -101,7 +121,14 @@ impl Stage {
                 self.to = None;
                 self.begun = false;
                 self.place = value;
-                axis.stopped(value)
+                let seen = self.seen(value);
+                self.axis.stopped(seen)
+            }
+            // Something other than the record drives it.
+            "away" => {
+                self.place += value;
+                let seen = self.seen(self.place);
+                self.axis.moving(seen)
             }
             "half" => {
                 if let Some(to) = self.to {
@@ -111,11 +138,12 @@ impl Stage {
             }
             "end" => {
                 self.place = self.to.take().unwrap_or(self.place);
-                axis.stopped(self.place)
+                let seen = self.seen(self.place);
+                self.axis.stopped(seen)
             }
             "poll" => match self.to {
-                Some(_) => axis.moving(self.place),
-                None => axis.stopped(self.place),
+                Some(_) => axis.moving(seen),
+                None => axis.stopped(seen),
             },
             "delay" => {
                 let expired = axis.rec.next_delay_id.wrapping_sub(1);
@@ -137,9 +165,10 @@ impl Stage {
                 axis.stopped(self.place)
             }
             "refuse" => {
-                let load = std::mem::replace(&mut self.place, self.before);
-                axis.refuse(&[load]);
-                axis.stopped(self.before)
+                axis.refuse(&[seen]);
+                (self.place, self.counts) = self.before;
+                let seen = self.seen(self.place);
+                self.axis.stopped(seen)
             }
             "settle" => return self.settle(),
             // A readback link at the place of the axis, then one in error.
@@ -170,9 +199,11 @@ impl Stage {
     }
 
     fn take(&mut self, sent: &[Sent]) {
+        let mres = self.axis.rec.conv.mres;
         for command in sent {
             match *command {
                 Move(dial) => {
+                    let dial = dial * (self.counts / mres);
                     self.moves.push(dial);
                     self.to = Some(dial);
                     self.begun = true;
@@ -193,7 +224,8 @@ impl Stage {
                     if !near(dial, self.place) {
                         self.shifts.push(dial);
                     }
-                    self.before = std::mem::replace(&mut self.place, dial);
+                    self.before = (self.place, self.counts);
+                    (self.place, self.counts) = (dial, mres);
                 }
                 Home => panic!("a home"),
             }
@@ -1059,7 +1091,7 @@ fn any_order(seed: u64, orders: usize) {
                 }
                 16 if draw(2) == 0 => {
                     let spmg = stage.axis.rec.ctrl.spmg;
-                    let loads = stage.axis.rec.internal.in_flight;
+                    let loads = stage.axis.rec.internal.in_flight != InFlight::Nothing;
                     if spmg != SpmgMode::STOP {
                         live.clear();
                     }
@@ -1113,6 +1145,119 @@ fn any_order(seed: u64, orders: usize) {
         assert!(near(stage.place, place), "{} {orders}", stage.place);
         stage.go_on("DVAL 31;settle");
         assert!(near(stage.place, 31.0), "{orders}");
+    }
+}
+
+/// The same with the number shown, new resolutions and refused loads among the
+/// orders.
+#[test]
+fn a_put_is_served_beside_new_resolutions() {
+    any_resolution(0x5be0_cd19_137e_2179, 6000);
+}
+
+fn any_resolution(seed: u64, orders: usize) {
+    let mut draw = random(seed);
+    for _ in 0..orders {
+        let retries = draw(2) * 99;
+        let mut stage = Stage::run(&format!("DHLM 1000;DLLM -1000;RTRY {retries};settle"));
+        // VAL names another dial once the load that set OFF is refused.
+        let (mut want, mut named, mut waits) = (Nothing, None, false);
+        for _ in 0..8 {
+            let rec = &stage.axis.rec;
+            let (pos, conv) = (&rec.pos, &rec.conv);
+            let in_set = conv.set != 0;
+            let rests = stage.to.is_none();
+            let done = rests && rec.stat.dmov == 1;
+            let loads = rests && rec.internal.in_flight == InFlight::Load;
+            waits &= loads;
+            let (order, ends) = match draw(18) {
+                0..=4 => {
+                    let dial = [pos.dval, pos.dval, -4.0, 3.0, 7.0][draw(5)];
+                    // The readback tells the place a new resolution loads.
+                    let there = rec.internal.loads.is_empty() && near(dial, stage.place);
+                    waits = loads && !there;
+                    let slows = rec.stat.mip.contains(MipFlags::STOP) && rec.stat.dmov == 0;
+                    want = match in_set {
+                        true => Position(dial),
+                        // As in C.
+                        false if slows => Nothing,
+                        false => Target(dial),
+                    };
+                    named = None;
+                    // VAL would move OFF in SET mode.
+                    let order = match draw(if in_set { 2 } else { 3 }) {
+                        0 => format!("DVAL {dial}"),
+                        1 => format!("RVAL {:.0}", dial / conv.mres),
+                        _ => {
+                            let val = dial_to_user(dial, conv.dir, pos.off);
+                            named = Some(val);
+                            format!("VAL {val}")
+                        }
+                    };
+                    (order, false)
+                }
+                5 | 6 => {
+                    if in_set {
+                        want = Nothing;
+                    }
+                    (format!("MRES {}", [0.01, 0.005, 0.002][draw(3)]), false)
+                }
+                7 => {
+                    // As in C, a Pause ends a motion from outside for good.
+                    let outside = rests && rec.stat.movn != 0;
+                    ("SPMG 1".into(), !done && (retries == 0 || outside))
+                }
+                8 => ("SPMG 3".into(), in_set),
+                9 => ("SET 1".into(), !done),
+                10 => ("SET 0".into(), false),
+                11 | 12 if rests && rec.internal.in_flight != InFlight::Nothing => {
+                    // A position the controller refuses is given up.
+                    if matches!(want, Position(at) if near(at, stage.place)) {
+                        want = Nothing;
+                    }
+                    ("refuse".into(), false)
+                }
+                14 => {
+                    want = Nothing;
+                    ("STOP 1".into(), false)
+                }
+                // A move whose end no status has told yet would be served by it.
+                17 if loads && rec.internal.sent.phase != crate::fields::Phase::Running => {
+                    if !(waits && matches!(want, Target(_))) {
+                        want = Nothing;
+                    }
+                    ("away 3".into(), false)
+                }
+                13 if !rests => (format!("at {}", stage.place + 0.5), retries == 0),
+                order => (["half", "end", "scan"][order % 3].into(), false),
+            };
+            stage.go_on(&order);
+            if ends && let Target(_) = want {
+                want = Nothing;
+            }
+        }
+        if stage.axis.rec.conv.set == 0 || draw(2) == 0 {
+            stage.go_on("SET 0;SPMG 3;settle");
+        } else {
+            stage.go_on("SPMG 3;settle;SET 0;settle");
+            if let Target(_) = want {
+                want = Nothing;
+            }
+        }
+        let orders = stage.orders.join(";");
+        let (rec, place) = (&stage.axis.rec, stage.place);
+        assert_eq!(stage.counts, rec.conv.mres, "{orders}");
+        assert!(near(rec.pos.drbv, place), "{place}: {orders}");
+        assert_eq!(
+            (rec.stat.dmov, rec.stat.mip),
+            (1, MipFlags::empty()),
+            "{orders}"
+        );
+        if let Target(dial) | Position(dial) = want {
+            let dial = named.map_or(dial, |val| user_to_dial(val, rec.conv.dir, rec.pos.off));
+            assert!(near(place, dial), "{want:?} {place}: {orders}");
+            assert!(near(rec.pos.dval, dial), "{want:?}: {orders}");
+        }
     }
 }
 

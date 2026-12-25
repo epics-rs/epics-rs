@@ -2238,10 +2238,9 @@ fn test_val_parked_during_backlash_final_leg_replays_at_once() {
 }
 
 #[test]
-fn test_home_write_at_the_readback_does_not_move_after_home() {
-    // C: a VAL put during a home enters the move block (2241); too_small
-    // (within a step of DRBV) adopts it into the lasts (2345-2347), so at
-    // home done val == lval and postProcess syncs VAL to the readback.
+fn test_home_write_at_the_readback_moves_after_home() {
+    // C's too_small (2309-2347) takes it as reached, though the axis only
+    // passes by, and goes to no such number after the home.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.limits.dhlm = 100.0;
@@ -2259,17 +2258,10 @@ fn test_home_write_at_the_readback_does_not_move_after_home() {
     rec.pos.dval = 20.0;
     let e = rec.plan_motion(CommandSource::Val);
     assert_eq!(e.commands, []);
-    assert_eq!(rec.internal.lval, 20.0, "too_small adopts the write");
     rec.process_motor_info(&status_at(0.0, false));
     let e = rec.check_completion();
-    assert!(
-        !e.commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
-        "{:?}",
-        e.commands
-    );
-    assert_eq!(rec.pos.val, 0.0);
+    assert!(moves_to(&e, 2000.0), "{:?}", e.commands);
+    assert_eq!(rec.pos.val, 20.0);
 }
 
 #[test]

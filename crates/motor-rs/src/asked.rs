@@ -18,8 +18,15 @@ pub(crate) enum Drive {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Order {
-    /// To go to.
-    Target { dial: f64, from: Drive },
+    /// To go to. `at_rest`: put with MOVN 0, where C starts the move at once,
+    /// and no motion has been sent since. `held`: put under a Pause, for Go to
+    /// serve, which may send a home or a jog first.
+    Target {
+        dial: f64,
+        from: Drive,
+        at_rest: bool,
+        held: bool,
+    },
     /// VAL put in SET mode with a variable offset: it names the position that
     /// waits, else the place, and no command goes out for it.
     Name { val: f64, waits: Option<Position> },
@@ -112,6 +119,12 @@ impl Asked {
         }
     }
 
+    pub(crate) fn motion_sent(&mut self) {
+        if let Some(Order::Target { at_rest, .. }) = &mut self.order {
+            *at_rest = false;
+        }
+    }
+
     pub(crate) fn end(&mut self) {
         *self = Self::default();
     }
@@ -140,12 +153,25 @@ mod tests {
             waits: None,
         };
         for (order, admitted) in [
-            (Order::Target { dial: 2.0, from }, Some(1.0)),
+            (
+                Order::Target {
+                    dial: 2.0,
+                    from,
+                    at_rest: true,
+                    held: false,
+                },
+                Some(1.0),
+            ),
             (Order::Position(position), None),
             (name, None),
         ] {
             let mut asked = Asked::default();
-            asked.put(Order::Target { dial: 1.0, from });
+            asked.put(Order::Target {
+                dial: 1.0,
+                from,
+                at_rest: true,
+                held: false,
+            });
             asked.admit(Some(1.0));
             asked.put(order);
             assert_eq!(asked.admitted(), admitted, "{order:?}");

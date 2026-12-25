@@ -87,7 +87,11 @@ impl MotorRecord {
             }
         } else if commands.is_ok() {
             let sent = |test: fn(&MotorCommand) -> bool| effects.commands.iter().any(test);
-            self.internal.in_flight |= sent(MotorCommand::starts_motion);
+            let new = effects.commands.iter().map(MotorCommand::in_flight).max();
+            self.internal.in_flight = self.internal.in_flight.max(new.unwrap_or_default());
+            if new == Some(InFlight::Motion) {
+                self.internal.asked.motion_sent();
+            }
             if sent(MotorCommand::acts_on_axis) {
                 self.internal.refusal_stands = false;
             }
@@ -131,7 +135,7 @@ impl MotorRecord {
             && !place
             && self.stat.dmov == 0
             && (mip.is_empty() && self.internal.pp != 0 || mip.contains(MipFlags::DELAY_ACK));
-        let begun = refused(|c| c.starts_motion() && !is_load(c));
+        let begun = refused(|c| c.in_flight() == InFlight::Motion);
         let ends = self.at_rest() && (waits || undone || begun);
         if ends {
             self.end_where_the_axis_rests();
@@ -217,6 +221,15 @@ impl MotorRecord {
     /// The controller has come to count in the record's resolution. MRES keeps
     /// the raw limits, a limit sent before that does not.
     pub(super) fn count_as_shown(&mut self) {
+        // What was sent ends at the count it was sent with.
+        let recount = self.conv.mres / self.sent_in().mres;
+        let sent = self.internal.sent;
+        if sent.phase == Phase::Running || sent.is_rested() {
+            self.internal.sent.to *= recount;
+        }
+        for load in &mut self.internal.loads {
+            load.to *= recount;
+        }
         let counts = self.internal.other_counts.take();
         if counts.is_some_and(|c| c.limits) {
             self.set_dial_limit(true);
@@ -236,7 +249,7 @@ impl MotorRecord {
     /// devMotorAsyn `update_values`' copy of the driver status into RMP,
     /// REP, MSTA and RVEL (devMotorAsyn.c:449-476).
     fn store_status(&mut self, status: &asyn_rs::interfaces::motor::MotorStatus) {
-        self.internal.in_flight = false;
+        self.internal.in_flight = InFlight::Nothing;
         if let Some(counts) = &mut self.internal.other_counts
             && let Some(now) = counts.loading.take()
         {
@@ -431,7 +444,12 @@ impl MotorRecord {
 
     /// MOVN is 0 too between a command and the first status after it.
     pub(super) fn at_rest(&self) -> bool {
-        self.stat.movn == 0 && !self.internal.in_flight
+        self.stat.movn == 0 && self.internal.in_flight == InFlight::Nothing
+    }
+
+    /// The same beside a load on its way.
+    pub(super) fn stands(&self) -> bool {
+        self.stat.movn == 0 && self.internal.in_flight != InFlight::Motion
     }
 
     pub(super) fn resolution(&self) -> Resolution {

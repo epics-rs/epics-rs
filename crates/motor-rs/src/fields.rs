@@ -646,9 +646,7 @@ pub struct InternalFields {
     /// The last value DOL gave since the loop is closed that an axis can have:
     /// in SET mode the same one is no order again.
     pub(crate) dol_seen: Option<f64>,
-    /// A command that can set the axis going, or a position, went out, and no
-    /// status knows of it yet.
-    pub(crate) in_flight: bool,
+    pub(crate) in_flight: InFlight,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until

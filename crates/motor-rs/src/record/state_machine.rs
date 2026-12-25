@@ -66,9 +66,10 @@ impl MotorRecord {
                 self.mark(m::MIP);
                 self.internal.pp = 0;
             }
+            self.show_running();
             return BlockExit::DoWork;
         }
-        self.internal.sent.rest();
+        self.end_running();
         if self.load_place(effects) {
             return BlockExit::ProcessExit;
         }
@@ -130,7 +131,20 @@ impl MotorRecord {
         if self.stat.mip.intersects(homes) {
             return self.store_end(effects);
         }
-        self.beside_position(|rec| rec.store_end(effects))
+        let waits = self.internal.asked.get();
+        if !matches!(waits, Some(Order::Target { at_rest: true, .. })) {
+            return self.beside_position(|rec| rec.store_end(effects));
+        }
+        // An order since the axis stands, which the end of its last motion does
+        // not take away.
+        let asked = self.internal.asked.set_aside();
+        let (val, dval, rval) = (self.pos.val, self.pos.dval, self.pos.rval);
+        self.pos.dval = self.internal.ldvl;
+        let leg = self.store_end(effects);
+        self.internal.asked = asked;
+        (self.pos.val, self.pos.dval) = (val, dval);
+        self.set_rval(rval);
+        leg
     }
 
     fn store_end(&mut self, effects: &mut ProcessEffects) -> bool {
@@ -413,6 +427,7 @@ impl MotorRecord {
         if self.stat.mip.is_empty() || !self.limit_stopped() {
             return false;
         }
+        self.end_dwell();
         self.stat.mip = MipFlags::empty();
         self.mark(m::MIP);
         self.end_short(End::LimitSwitch);
@@ -435,7 +450,13 @@ impl MotorRecord {
     fn evaluate_position_error(&mut self, effects: &mut ProcessEffects) {
         // C's DIFF does not know a newer target put on this very pass yet.
         let known = self.pos.dval;
-        let newer = self.newer_target_admitted();
+        // An In-Position retry sends nothing, and ahead of one a Pause holds
+        // back Go may send a home or a jog.
+        let retried = self.can_accept_command()
+            && !self.stop_or_mode_put()
+            && self.retry.rcnt < self.retry.rtry
+            && self.retry.rmod != RetryMode::IN_POSITION;
+        let newer = self.newer_target_admitted() && !self.judge_put(retried);
         if newer {
             self.leave_for_newer_target();
         } else {

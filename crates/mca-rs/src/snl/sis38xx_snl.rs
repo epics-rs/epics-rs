@@ -1,6 +1,7 @@
 //! `SIS38XX_SNL.st`, compiled by snc-rs from `build.rs` and run on
 //! `epics-seq-rs`. Its escaped lines are three `#include`s, supplied by the
-//! [`epics_seq_rs::c`] glob, our `secs`, and the lock of Acquiring's record.
+//! [`epics_seq_rs::c`] glob, our `secs`, and the locks of the records of
+//! Acquiring and DoReadAll.
 
 use epics_libcom_rs::runtime::general_time::epics_epoch;
 use epics_libcom_rs::walltime::WallTime;
@@ -15,6 +16,11 @@ macro_rules! seqg_escaped {
     ($env:ident, r#"dbScanLockGuard held(acquiringName);"#) => {
         let db = $env.database();
         let record = db.get_record(&$env.var().acquiringName.get().to_c_vec());
+        let _held = record.map(|record| db.lock_instance(&record));
+    };
+    ($env:ident, r#"dbScanLockGuard held(readArraysName);"#) => {
+        let db = $env.database();
+        let record = db.get_record(&$env.var().readArraysName.get().to_c_vec());
         let _held = record.map(|record| db.lock_instance(&record));
     };
 }

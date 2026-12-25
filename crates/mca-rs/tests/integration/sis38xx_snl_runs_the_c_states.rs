@@ -240,6 +240,74 @@ async fn do_read_all_reads_every_array_and_resets() {
     assert_eq!(reads(db), [2.0, 2.0]);
 }
 
+/// DoReadAll set to Read again while the arrays are read, in the read of the
+/// first and of the last one.
+#[epics_base_rs::epics_test]
+async fn a_read_asked_for_in_the_reads_is_done_too() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const AGAIN: &str = r#"
+record(calc, "$(P)$(R)1:reads") { field(FLNK, "$(P)in1") }
+record(calc, "$(P)$(R)2:reads") { field(FLNK, "$(P)in2") }
+record(ao, "$(P)arm") { }
+record(calcout, "$(P)in1") {
+  field(INPA, "$(P)arm") field(CALC, "A=1") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)DoReadAll PP") field(FLNK, "$(P)off1")
+}
+record(calcout, "$(P)off1") {
+  field(INPA, "$(P)arm") field(CALC, "A=1") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "0") field(OUT, "$(P)arm")
+}
+record(calcout, "$(P)in2") {
+  field(INPA, "$(P)arm") field(CALC, "A=2") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "1") field(OUT, "$(P)DoReadAll PP") field(FLNK, "$(P)off2")
+}
+record(calcout, "$(P)off2") {
+  field(INPA, "$(P)arm") field(CALC, "A=2") field(OOPT, "When Non-zero")
+  field(DOPT, "Use OCAL") field(OCAL, "0") field(OUT, "$(P)arm")
+}
+"#;
+    let ioc = boot_with("2", AGAIN).await;
+    let db = &ioc.db;
+    assert!(eventually(|| value(db, "SIS:Acquiring.UDF") == 0.0).await);
+
+    for arm in [1, 2] {
+        let before = reads(db)[0];
+        put(db, "SIS:arm", "VAL", arm).await;
+        put(db, "SIS:DoReadAll", "VAL", 1).await;
+        assert!(eventually(|| value(db, "SIS:DoReadAll") == 0.0).await);
+        // absence-window: it is read twice, not without end
+        task::sleep(Duration::from_millis(300)).await;
+        assert_eq!(value(db, "SIS:arm"), 0.0);
+        assert_eq!(reads(db), [before + 2.0; 2], "again in read {arm}");
+    }
+}
+
+/// SIS38XX.template asks for a read at its scan rate while Acquiring is set:
+/// with reads that last longer there is always one to do.
+#[epics_base_rs::epics_test]
+async fn reads_asked_for_without_a_pause_let_the_run_end() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const SCANNED: &str = r#"
+record(calc, "$(P)$(R)2:reads") { field(FLNK, "$(P)scanned") }
+record(calcout, "$(P)scanned") {
+  field(INPA, "$(P)Acquiring") field(CALC, "A") field(OOPT, "When Non-zero")
+  field(OUT, "$(P)DoReadAll PP")
+}
+"#;
+    let ioc = boot_with("2", SCANNED).await;
+    let db = &ioc.db;
+    assert!(eventually(|| value(db, "SIS:Acquiring.UDF") == 0.0).await);
+    put(db, "SIS:HardwareAcquiring", "VAL", 1).await;
+    put(db, "SIS:Acquiring", "VAL", 1).await;
+    put(db, "SIS:DoReadAll", "VAL", 1).await;
+    put(db, "SIS:HardwareAcquiring", "VAL", 0).await;
+    assert!(eventually(|| value(db, "SIS:Acquiring") == 0.0).await);
+}
+
 /// With an array record missing the program waits for it, so it never
 /// sets SNL_Connected and answers neither trigger.
 #[epics_base_rs::epics_test]

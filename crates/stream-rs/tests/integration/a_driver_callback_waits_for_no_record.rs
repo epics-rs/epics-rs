@@ -49,7 +49,8 @@ pub(super) const PORT: &str = "DEV";
 /// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
 /// finding the connection closed, `AGAIN` before one a new connection made as it
 /// is read, `LATE` before one that is there for a read which has time. After an asynInt32 write of 7 or 8 the next
-/// read finds it closed, and after 8 a connect fails once.
+/// read finds it closed, and after 8 a connect fails once. The piece `LONG` is
+/// 96 MiB of `x`, as much as each read takes.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -57,6 +58,7 @@ struct Dev {
     base: PortDriverBase,
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
+    long: usize,
     read_time: Arc<Mutex<Duration>>,
     reads: Arc<AtomicUsize>,
     refuses: bool,
@@ -132,6 +134,14 @@ impl PortDriver for Dev {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let time = user.timeout.unwrap_or_default();
         *self.read_time.lock().unwrap() = time;
+        if self.pieces.front().is_some_and(|piece| piece == b"LONG") {
+            if self.long < 96 << 20 {
+                buf.fill(b'x');
+                self.long += buf.len();
+                return OctetReadResult::ok(buf.len(), EomReason::empty());
+            }
+            self.pieces.pop_front();
+        }
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
             if let Some(last) = piece.strip_suffix(b"EOF") {
@@ -285,6 +295,7 @@ pub(super) async fn ioc_on(
         base,
         called_back: false,
         pieces: VecDeque::new(),
+        long: 0,
         read_time: read_time.clone(),
         reads: reads.clone(),
         refuses: false,

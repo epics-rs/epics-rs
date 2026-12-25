@@ -6293,10 +6293,11 @@ mod tests {
         assert_eq!(*posts.lock(), [(1, 81), (0, 80), (0, 82)]);
     }
 
-    /// What a port does for a request from a held section's scope gets into
-    /// the port that section holds, as C's one thread does with its recursive
-    /// lock: the callbacks fired at a section's end or with its sets, and the
-    /// driver call of a write. What it does for any other request waits.
+    /// What a port does for a request is in that request's scope, as C does it
+    /// on one thread: the callbacks fired at a section's end or with its sets,
+    /// and the driver call of a write. Whatever the scope, that work gets into
+    /// another port a section holds; a thread that does no port's work waits
+    /// ([`PortActor::section_admits`]).
     #[test]
     fn a_ports_work_runs_in_its_requests_scope() {
         let upstream = make_handle(TestDriver::new());
@@ -6312,7 +6313,10 @@ mod tests {
         let (read_tx, read) = std::sync::mpsc::channel();
         let reads = {
             let upstream = upstream.clone();
-            move || read_tx.send(upstream.read_int32_blocking(0, 0)).unwrap()
+            move || {
+                let read = upstream.read_int32_blocking(0, 0).unwrap();
+                read_tx.send((SectionScope::current(), read)).unwrap();
+            }
         };
         let _sub = base
             .interrupts
@@ -6325,7 +6329,6 @@ mod tests {
         let next = |what: &str| {
             read.recv_timeout(fact_budget::FACT_BUDGET)
                 .unwrap_or_else(|e| panic!("{what}: {e}"))
-                .unwrap()
         };
 
         let mut upstream_gate = upstream.callbacks_gate();
@@ -6340,7 +6343,7 @@ mod tests {
             .unwrap();
         read_in(&downstream, &section, 0).unwrap();
         section.end().unwrap();
-        assert_eq!(next("fired at the end"), 1);
+        assert_eq!(next("fired at the end"), (held.scope(), 1));
 
         let (go, hold) = hold_actor(&downstream);
         gate.open(0, None, vec![set_val(0, 2)], held.scope())
@@ -6349,7 +6352,7 @@ mod tests {
             .unwrap();
         go.send(()).unwrap();
         hold.join().unwrap().unwrap();
-        assert_eq!(next("fired with the sets"), 1);
+        assert_eq!(next("fired with the sets"), (held.scope(), 1));
 
         {
             let _in = held.scope().enter();
@@ -6360,18 +6363,31 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(next("a driver call"), 1);
+        assert_eq!(next("a driver call"), (held.scope(), 1));
 
         gate.open(0, None, vec![set_val(0, 3)], SectionScope::default())
             .unwrap()
             .end()
             .unwrap();
+        let (scope, read) = next("fired for another section");
+        assert_ne!(scope, held.scope());
+        assert_eq!(read, 1);
+
+        let mut outside = upstream
+            .try_submit(RequestOp::Int32Read, AsynUser::new(0))
+            .unwrap();
         {
             let _in = held.scope().enter();
             upstream.write_int32_blocking(0, 0, 2).unwrap();
         }
+        assert!(
+            std::pin::Pin::new(&mut outside)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         held.end().unwrap();
-        assert_eq!(next("from outside"), 2);
+        let read = outside.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!(read.int_val, Some(2));
     }
 
     /// A section dropped without its end still ends it.

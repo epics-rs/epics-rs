@@ -43,6 +43,7 @@ int coarse_sent;
 int coarse_limited;
 double set_point_time;
 double stop_time;
+char* stopName;
 
 /* */
 PV(int,     debug_flag,      "{P}{M}:debug.VAL",         Monitor);
@@ -66,7 +67,7 @@ PV(double,  upper_limit,     "{P}{M}:upperLimit.VAL",    Monitor);
 PV(double,  home_pos,        "{P}{M}:homePos.VAL",       Monitor);
 PV(double,  lower_limit,     "{P}{M}:lowerLimit.VAL",    Monitor);
 PV(short,   stop,            "{P}{M}:stop.VAL",          EvQueue);
-PV(short,   stop_put,        "{P}{M}:stop.VAL",          NoMon);
+PV(short,   stop_put,        "{P}{M}:stop",              NoMon);
 /*PV(short,   reset_busy_put,  "{P}{M}:resetBusy.PROC",    NoMon);*/
 PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
 
@@ -88,7 +89,8 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
         printf("\n");                           \
     }
 
-/* A stop pressed since the last call, at stop_time. A 0 releases the button. */
+/* A stop pressed since the last call, at stop_time. A 0 releases the button, and
+** the press of stop_time itself has been served by resetStopRecord. */
 int stopPressed(void)
 {
   int pressed;
@@ -96,13 +98,31 @@ int stopPressed(void)
   pressed = 0;
   while (pvGetQ(stop))
   {
-    if (stop)
+    if (stop && secs(pvTimeStamp(stop)) != stop_time)
     {
       pressed = 1;
       stop_time = secs(pvTimeStamp(stop));
     }
   }
   return pressed;
+}
+
+/* Put the stop record back to 0. A press on a stop that still stands at 1 posts
+** nothing: its time is read from the record, and none comes between the get and
+** the put; in another IOC it cannot be held off.
+** C defect fixed: C knew the first press only, and served a set point put
+** between the two. */
+void resetStopRecord(void)
+{
+  stopPressed();
+  {
+    %{dbScanLockGuard held(stopName);}%
+    pvGet(stop_put, SYNC);
+    if (stop_put)
+      stop_time = secs(pvTimeStamp(stop_put));
+    stop_put = 0;
+    pvPut(stop_put);
+  }
 }
 
 ss combinedMotionMain
@@ -123,9 +143,8 @@ ss combinedMotionMain
       efClear(set_point_mon);
       /* C defect fixed: C left stop at 1 where it was pressed before, and no
       ** press posts it then, and busy at 1 for the set point it ignores. */
-      stopPressed();
-      if (stop)
-        PVPUT(stop_put, 0);
+      stopName = pvName(stop_put);
+      resetStopRecord();
       if (!efTest(set_point_mon))
       {
         busy_put = 0;
@@ -358,11 +377,8 @@ ss combinedMotionMain
     {
       /* C defect fixed: C clears stop_mon after its put, and forgets a stop
       ** pressed in between. */
-      stopPressed();
       /* reset the stop PV -- this should not be necessary */
-      /*PVPUT(stop_put, 0);*/
-      stop_put = 0;
-      pvPut(stop_put, SYNC);
+      resetStopRecord();
     } state resetBusy
   }
 

@@ -18,7 +18,7 @@ use epics_base_rs::server::record::ProcessCompletion;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-use epics_seq_rs::{SeqThreadId, seq, seq_stop};
+use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::flex_combined_motion::flexCombinedMotion;
 use std::collections::HashMap;
@@ -172,6 +172,15 @@ async fn reaches(ioc: &PvDatabase, pv: &str, want: f64) {
     while !near(f64_of(ioc, pv), want) {
         let got = f64_of(ioc, pv);
         assert!(task::Instant::now() < deadline, "{pv} = {got}, C {want}");
+        task::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait until `pv` is past `want`.
+async fn beyond(ioc: &PvDatabase, pv: &str, want: f64) {
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    while f64_of(ioc, pv) <= want {
+        assert!(task::Instant::now() < deadline, "{pv} <= {want}");
         task::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -872,6 +881,154 @@ async fn a_stop_voids_the_set_point_before_it_only() {
     seq_stop(f.tid);
 }
 
+/// Send the stage 100 on: return with the coarse axis at speed, or with the fine one on its
+/// way home before that.
+async fn on_the_way(f: &Flex, mode: f64, homes: bool) {
+    let at = f64_of(&f.ioc, "X:cap:pos");
+    if homes {
+        put(&f.ioc, "X:fm.VELO", 1000.0).await;
+        command(f, at + 9.0).await;
+        done(f).await;
+        put(&f.ioc, "X:fm.VELO", 6.0).await;
+    }
+    put(&f.ioc, "X:flex:mode", mode).await;
+    command(f, at + 100.0).await;
+    if homes {
+        reaches(&f.ioc, "X:fm.DMOV", 0.0).await;
+    } else {
+        beyond(&f.ioc, "X:cap:pos", at + 20.0).await;
+    }
+}
+
+/// So does a press on a stop that still stands, which posts nothing: the coarse axis slows
+/// down, or the fine one goes home, for the first press.
+///
+/// C defect fixed: C counted the first press only, and served the set point.
+#[epics_base_rs::epics_test]
+async fn a_second_stop_voids_the_set_point_before_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(&[("X:flex:mode", 0.0)], FOLLOW).await;
+    command(&f, 0.0).await;
+    done(&f).await;
+    for (mode, homes) in [(0.0, true), (0.0, false), (1.0, false), (2.0, false)] {
+        on_the_way(&f, mode, homes).await;
+        let sent = f64_of(&f.ioc, "X:cm.VAL");
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        put(&f.ioc, "X:flex:setPoint", sent - 300.0).await;
+        assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 1.0, "served already");
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        stands(&f).await;
+        let at = f64_of(&f.ioc, "X:cap:pos");
+        assert!(at > sent - 101.0, "mode {mode}, home {homes}: at {at}");
+
+        on_the_way(&f, mode, homes).await;
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 1.0, "served already");
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        put(&f.ioc, "X:flex:setPoint", at + 40.0).await;
+        stands(&f).await;
+        let now = f64_of(&f.ioc, "X:cap:pos");
+        assert!(
+            (now - at - 40.0).abs() < 0.1,
+            "mode {mode}, home {homes}: {at} to {now}"
+        );
+    }
+    seq_stop(f.tid);
+}
+
+/// A CA put on this thread, which may hold the record's lock.
+fn put_now(f: &Flex, pv: &str, v: f64) {
+    let v = EpicsValue::Double(v);
+    let held = f.ioc.lock_for_put(pv, "VAL", &v);
+    let put = f
+        .ioc
+        .put_record_field_from_ca_no_notify_already_locked(held, v);
+    put.unwrap();
+}
+
+/// Press stop, and make `puts` with the program in resetStop, before it gets at the record;
+/// then press once more as it does.
+fn press_in_the_reset(f: &Flex, puts: &[(&str, f64)], once_more: bool) {
+    std::thread::scope(|threads| {
+        let stop = f.ioc.get_record("X:flex:stop").unwrap();
+        let held = f.ioc.lock_instance(&stop);
+        put_now(f, "X:flex:stop", 1.0);
+        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        while seq_current_state(f.tid) != Some("resetStop") {
+            assert!(std::time::Instant::now() < deadline, "no resetStop");
+            std::thread::yield_now();
+        }
+        for (pv, v) in puts {
+            put_now(f, pv, *v);
+        }
+        if once_more {
+            threads.spawn(|| put_now(f, "X:flex:stop", 1.0));
+        }
+        drop(held);
+    });
+}
+
+/// The reset takes the presses made before it, and no other: one that comes as the program
+/// takes the record back is served or voids what was put before it.
+#[epics_base_rs::epics_test]
+async fn a_stop_pressed_as_the_reset_comes_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:flex:mode", 0.0)]).await;
+    command(&f, 0.0).await;
+    done(&f).await;
+    let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
+        .await
+        .unwrap();
+    ones(&mut coarse_stop);
+    let (far, press) = (("X:flex:setPoint", -60.0), ("X:flex:stop", 1.0));
+
+    press_in_the_reset(&f, &[far, press], false);
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0, "pressed again");
+    assert_eq!(ones(&mut coarse_stop), 1);
+
+    press_in_the_reset(&f, &[far, ("X:flex:stop", 0.0), press], false);
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0, "released and pressed");
+    assert_eq!(ones(&mut coarse_stop), 1, "one press is served twice");
+
+    press_in_the_reset(&f, &[press, ("X:flex:setPoint", 5.0)], false);
+    reaches(&f.ioc, "X:fm.VAL", 5.0).await;
+    stands(&f).await;
+
+    for round in 0..20 {
+        press_in_the_reset(&f, &[far], true);
+        stands(&f).await;
+        assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0, "round {round}");
+    }
+    seq_stop(f.tid);
+}
+
+/// Neither does the program's start lose a press on a stop that has stood at 1 since before
+/// it.
+#[epics_base_rs::epics_test]
+async fn a_stop_pressed_as_the_program_starts_counts() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:flex:mode", 0.0), ("X:flex:stop", 1.0)]).await;
+    while seq_current_state(f.tid) != Some("idle") {
+        put_now(&f, "X:flex:setPoint", -60.0);
+        put_now(&f, "X:flex:stop", 1.0);
+    }
+    stands(&f).await;
+    let at = f64_of(&f.ioc, "X:cm.RBV");
+    assert!(at > -30.0, "went to {at}");
+    command(&f, 5.0).await;
+    reaches(&f.ioc, "X:fm.VAL", 5.0).await;
+    stands(&f).await;
+    seq_stop(f.tid);
+}
+
 /// A coarse move past its soft limit is refused, whatever the mode: it is
 /// asked for once, and the next set point is taken.
 ///
@@ -955,39 +1112,29 @@ async fn a_stop_in_idle_stops_the_coarse_axis() {
     seq_stop(f.tid);
 }
 
-/// The program's own reset of stop, held in its put while `X:holding` is 1.
-const HELD_RESET: &str = r#"
-record(bo, "X:flex:stop") { field(FLNK, "X:held") }
-record(calcout, "X:held") {
-    field(INPA, "X:flex:stop") field(INPB, "X:holding") field(CALC, "!A&&B")
-    field(OOPT, "When Non-zero") field(OUT, "X:hold PP")
-}
-record(bo, "X:holding") {}
-record(busy, "X:hold") {}
-"#;
-
-/// A stop pressed while the program resets the last one is served too, and
-/// the reset itself is not taken for one.
+/// A stop pressed as soon as the program has reset the last one is served
+/// too, and the reset itself is not taken for one.
 ///
 /// C defect fixed: resetStop cleared the event after its put (`:241`), which
 /// left stop at 1, where pressing it again posts nothing.
 #[epics_base_rs::epics_test]
-async fn a_stop_pressed_during_the_reset_is_served() {
+async fn a_stop_pressed_after_the_reset_is_served() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_with(&[], HELD_RESET).await;
+    let f = boot(&[]).await;
     let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
         .await
         .unwrap();
     command(&f, 0.0).await;
     done(&f).await;
-    put(&f.ioc, "X:holding", 1.0).await;
-    put(&f.ioc, "X:flex:stop", 1.0).await;
-    reaches(&f.ioc, "X:hold", 1.0).await;
-    put(&f.ioc, "X:holding", 0.0).await;
-    put(&f.ioc, "X:flex:stop", 1.0).await;
-    put(&f.ioc, "X:hold", 0.0).await;
+    put_now(&f, "X:flex:stop", 1.0);
+    let deadline = std::time::Instant::now() + FACT_BUDGET;
+    while f64_of(&f.ioc, "X:flex:stop") != 0.0 {
+        assert!(std::time::Instant::now() < deadline, "no reset");
+        std::thread::yield_now();
+    }
+    put_now(&f, "X:flex:stop", 1.0);
     reaches(&f.ioc, "X:flex:stop", 0.0).await;
     holds(&f.ioc, "X:flex:stop", 0.0).await;
     let mut stops = 0;

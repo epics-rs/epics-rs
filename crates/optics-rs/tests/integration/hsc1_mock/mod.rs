@@ -86,11 +86,82 @@ struct State {
     /// The next command with this start is not written.
     refused: Option<String>,
     seen: Vec<String>,
+    /// Texts the module sent and the IOC's port did not read.
+    unread: usize,
     silent: bool,
     off: bool,
     link: Option<TcpStream>,
     /// Unasked lines sent before a client connected.
     held: Vec<String>,
+}
+
+impl State {
+    fn replies_to(&mut self, cmd: &str) -> Vec<String> {
+        if self.silent {
+            return Vec::new();
+        }
+        if let Some(reply) = self.replies.get(cmd) {
+            return vec![reply.clone()];
+        }
+        let Some((id, op)) = cmd.strip_prefix('!').and_then(|c| c.split_once(' ')) else {
+            return Vec::new();
+        };
+        let words: Vec<&str> = op.split_whitespace().collect();
+        let mut out = Vec::new();
+        for (mid, m) in self.modules.iter_mut() {
+            if id != "ALL" && id != mid {
+                continue;
+            }
+            let p = if m.echo { "P " } else { "" };
+            let reply = match words.as_slice() {
+                ["K"] => {
+                    m.busy_left = 0;
+                    "OK;".to_string()
+                }
+                ["P"] if m.busy_left > 0 => {
+                    m.busy_left -= 1;
+                    format!("{p}BUSY;")
+                }
+                ["P"] => format!("{p}{} {} DONE;", m.a, m.b),
+                ["M", a, b] => match (a.parse(), b.parse()) {
+                    (Ok(a), Ok(b)) => {
+                        (m.a, m.b) = (a, b);
+                        m.busy_left = m.busy_polls;
+                        "OK;".to_string()
+                    }
+                    _ => "ERROR; 8".to_string(),
+                },
+                ["R", n] => match *n {
+                    "1" => format!("OK {}", m.outer),
+                    "2" => format!("OK {}", m.origin),
+                    "3" => format!("OK {}", m.a),
+                    "4" => format!("OK {}", m.b),
+                    "5" => format!("OK {}", m.step_delay),
+                    "6" => format!("OK {}", m.backlash),
+                    "7" => format!("OK {}", m.csw),
+                    _ => "ERROR; 5".to_string(),
+                },
+                ["W", n, v] => match (*n, v.parse()) {
+                    ("1", Ok(v)) => {
+                        m.outer = v;
+                        "OK;".to_string()
+                    }
+                    ("2", Ok(v)) => {
+                        m.origin = v;
+                        "OK;".to_string()
+                    }
+                    _ => "ERROR; 5".to_string(),
+                },
+                ["0", "I"] => {
+                    (m.a, m.b) = (m.origin, m.origin);
+                    "OK;".to_string()
+                }
+                _ => "ERROR; 1".to_string(),
+            };
+            out.push(format!("%{mid} {reply}"));
+        }
+        out
+    }
 }
 
 #[derive(Clone)]
@@ -182,6 +253,17 @@ impl Hsc1 {
     pub fn reply_to(&self, cmd: &str, reply: &str) {
         let mut st = self.state.lock().unwrap();
         st.replies.insert(cmd.to_string(), reply.to_string());
+    }
+
+    /// The IOC's port read a text.
+    pub fn was_read(&self) {
+        let unread = &mut self.state.lock().unwrap().unread;
+        *unread = unread.saturating_sub(1);
+    }
+
+    /// The IOC's port has read every reply.
+    pub fn all_read(&self) -> bool {
+        self.state.lock().unwrap().unread == 0
     }
 
     /// Give the next reply to `cmd` 320 ms late: the 250 ms read for it is
@@ -318,70 +400,9 @@ impl Hsc1 {
     fn answer(&self, cmd: &str) -> Vec<String> {
         let mut st = self.state.lock().unwrap();
         st.seen.push(cmd.to_string());
-        if st.silent {
-            return Vec::new();
-        }
-        if let Some(reply) = st.replies.get(cmd) {
-            return vec![reply.clone()];
-        }
-        let Some((id, op)) = cmd.strip_prefix('!').and_then(|c| c.split_once(' ')) else {
-            return Vec::new();
-        };
-        let words: Vec<&str> = op.split_whitespace().collect();
-        let mut out = Vec::new();
-        for (mid, m) in st.modules.iter_mut() {
-            if id != "ALL" && id != mid {
-                continue;
-            }
-            let p = if m.echo { "P " } else { "" };
-            let reply = match words.as_slice() {
-                ["K"] => {
-                    m.busy_left = 0;
-                    "OK;".to_string()
-                }
-                ["P"] if m.busy_left > 0 => {
-                    m.busy_left -= 1;
-                    format!("{p}BUSY;")
-                }
-                ["P"] => format!("{p}{} {} DONE;", m.a, m.b),
-                ["M", a, b] => match (a.parse(), b.parse()) {
-                    (Ok(a), Ok(b)) => {
-                        (m.a, m.b) = (a, b);
-                        m.busy_left = m.busy_polls;
-                        "OK;".to_string()
-                    }
-                    _ => "ERROR; 8".to_string(),
-                },
-                ["R", n] => match *n {
-                    "1" => format!("OK {}", m.outer),
-                    "2" => format!("OK {}", m.origin),
-                    "3" => format!("OK {}", m.a),
-                    "4" => format!("OK {}", m.b),
-                    "5" => format!("OK {}", m.step_delay),
-                    "6" => format!("OK {}", m.backlash),
-                    "7" => format!("OK {}", m.csw),
-                    _ => "ERROR; 5".to_string(),
-                },
-                ["W", n, v] => match (*n, v.parse()) {
-                    ("1", Ok(v)) => {
-                        m.outer = v;
-                        "OK;".to_string()
-                    }
-                    ("2", Ok(v)) => {
-                        m.origin = v;
-                        "OK;".to_string()
-                    }
-                    _ => "ERROR; 5".to_string(),
-                },
-                ["0", "I"] => {
-                    (m.a, m.b) = (m.origin, m.origin);
-                    "OK;".to_string()
-                }
-                _ => "ERROR; 1".to_string(),
-            };
-            out.push(format!("%{mid} {reply}"));
-        }
-        out
+        let replies = st.replies_to(cmd);
+        st.unread += replies.iter().flat_map(|r| r.split("\r\n")).count();
+        replies
     }
 }
 

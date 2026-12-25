@@ -643,9 +643,6 @@ async fn a_read_timeout_is_a_communications_error_until_init() {
         return;
     }
     let mut rig = boot(|_| {}).await;
-    // The program's response wait (15 x 0.02 s) outlasts its own 0.25 s TMOT
-    // by only 50 ms, in C too; a shorter TMOT makes SEVR land first.
-    put(&rig.db, "T:asyn.TMOT", "0.05").await;
     rig.silence();
     put_hsc(&rig, "locate", "1").await;
     assert!(eventually(|| v(&rig, "error") == 18.0).await);
@@ -1797,6 +1794,7 @@ async fn a_command_that_was_not_written_is_sent_later() {
     // A stop is sent again at once.
     if refused != "!ALL K" {
         in_comm_error(&rig).await;
+        rig.expect_replies().await;
     }
     let sent = || {
         let mut seen = rig.hsc.seen().split_off(from);

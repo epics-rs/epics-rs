@@ -134,9 +134,16 @@ impl Rig {
         self.hsc.set_silent(true);
     }
 
+    /// Undo [`Self::expect_missed_reply`].
+    pub async fn expect_replies(&mut self) {
+        // The same message again would not be posted.
+        put(&self.db, "T:hsc1:errMsg", "").await;
+        watch_errors(&self.db).await;
+    }
+
     /// Undo [`Self::silence`].
     pub async fn answer(&mut self) {
-        watch_errors(&self.db).await;
+        self.expect_replies().await;
         self.hsc.set_silent(false);
     }
 
@@ -178,7 +185,16 @@ pub fn exit_if_reply_missed() {
     }
 }
 
-/// The port as [`Hsc1::record_behind`] slows it.
+/// Run the child again if the start missed a reply that the test needs.
+pub fn run_again_if(missed: bool) {
+    if missed {
+        let repeated = REPEATED.load(Ordering::Relaxed);
+        assert!(repeated, "a reply was missed, and only a child runs again");
+        std::process::exit(MISSED_REPLY);
+    }
+}
+
+/// The port as [`Hsc1::record_behind`] slows it. It counts the texts read.
 struct Slowed(Hsc1);
 
 impl OctetInterpose for Slowed {
@@ -188,7 +204,11 @@ impl OctetInterpose for Slowed {
         buf: &mut [u8],
         next: &mut dyn OctetNext,
     ) -> OctetReadResult {
-        next.read(user, buf)
+        let read = next.read(user, buf);
+        if read.nbytes_transferred > 0 {
+            self.0.was_read();
+        }
+        read
     }
 
     fn write(

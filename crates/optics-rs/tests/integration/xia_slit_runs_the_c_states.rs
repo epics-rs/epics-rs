@@ -60,6 +60,9 @@ async fn booted(rig: &Rig) {
         rig.hsc.seen()
     );
     quiet().await;
+    // What is still in the line would be read as the reply to the test's own
+    // first command.
+    rig::run_again_if(!rig.hsc.all_read());
 }
 
 /// The program on H-1 / V-1 ([`h1`], then `setup`) after init has loaded
@@ -1984,8 +1987,8 @@ async fn each_move_is_busy_once() {
 
     rig.hsc.set("H-1", |m| m.busy_polls = 1000);
     put_hsc(&rig, "l", "2").await;
+    sent(&rig, "!H-1 M 1600 1600").await;
     settled(&rig, &[("hBusy", 1.0)]).await;
-    quiet().await;
     rig.hsc.set("H-1", |m| m.a = 1500);
     put_hsc(&rig, "stop", "1").await;
     h_at(&rig, 1.75, 2.0).await;

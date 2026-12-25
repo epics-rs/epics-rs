@@ -548,6 +548,7 @@ int willViolateLimit;
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, 0, 0); \
 	ASK(ASKED_E, E, E_mon, 0, 0)
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
+#define TWEAKED	0
 #define TYPED	(LATTICE_TYPED + efTest(yOffset_mon))
 /* C defect: a refused value stayed shown. A motor record in motion, with a new
  * target waiting, drops a put of the one it was sent to last. */

@@ -31,8 +31,9 @@
  * Put is taken by the drive, for all that was typed before it. C defect: a pass
  * for an older value drove that value, and cleared Put, with a newer one typed.
  *
- * A stop is never followed by a move of its own: a request, or a Put, that
- * waited for a move which ended elsewhere is not sent until somebody asks again.
+ * A stop is never followed by a move of its own: a request, a tweak or a Put
+ * that waited for a move which ended elsewhere is not sent until somebody asks
+ * again.
  *
  * Moving stays 1 as long as a move or a typed setpoint is open, and no longer.
  * C defect: the program's own puts, of E's limits for a new lattice, set it
@@ -44,7 +45,8 @@
  * A program defines
  *	DONE	no move and no typed setpoint is open
  *	REQUESTS	ASK of every setpoint, the one that wins last
- *	TYPED	what else is typed for Put and not looked at yet
+ *	TWEAKED	tweaks that were pressed and still wait
+ *	TYPED	what else is typed for Put and not looked at yet, with these
  *	MOTORS_DONE	AT_REST of every motor
  *	MOTORS_LOST	LOST of any motor
  *	STOPS_LOST	STOP_LOST of every motor
@@ -189,7 +191,7 @@ double	own;
 
 /* Between two passes: a hold ends with the request it was for. Moving is read
  * first, so a request that raised it is seen. */
-#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked) held = 0; if (!putVals) putPass = NO_PUT
+#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked && !(TWEAKED)) held = 0; if (!putVals) putPass = NO_PUT
 #define MOVING_ENDS	(movingNow && DONE && !asked && !putVals)
 #define TAKE(VAR)	asked = 0; VAR = wanted
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
@@ -257,8 +259,8 @@ int	putPass;
 	((sent & (MOTOR)) && pvGet(CMD) == pvStatOK && CMD != TARGET)
 #define HOLD_REQUESTS(ANY_STRAYED) \
 	REQUESTS; \
-	if ((asked || putVals) && (refused || limitStop != NO_LIMIT || ANY_STRAYED)) { \
-		held = (asked != 0); \
+	if ((asked || TWEAKED || putVals) && (refused || limitStop != NO_LIMIT || ANY_STRAYED)) { \
+		held = (asked || TWEAKED); \
 		TAKE_PUT; \
 		if (!refused && limitStop == NO_LIMIT) { \
 			sprintf(seqMsg1, "Move stopped, new request not done"); \

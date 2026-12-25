@@ -2272,6 +2272,81 @@ impl Scene {
         self.put_to(&r, 11.0).await;
     }
 
+    /// In the move to 11 degrees the energy of `from` is typed, unless it is the
+    /// one already, and then tweaked to that of 10.6. `step` is in `unit`s to
+    /// the keV.
+    async fn tweaked_on_the_way(&self, from: f64, step: &str, unit: f64, up: &str) -> (Rig, f64) {
+        let (r, _) = self.start().await;
+        let e = self.energy(&r, 10.6);
+        r.put(step, (e - self.energy(&r, from)) * unit).await;
+        let _moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        if from != 11.0 {
+            self.request(&r, from).await;
+        }
+        r.put(up, 1.0).await;
+        (r, e)
+    }
+
+    async fn a_tweak_in_a_move(self, step: &str, unit: f64, up: &str) {
+        let (r, e) = self.tweaked_on_the_way(11.0, step, unit, up).await;
+        r.until("the tweak done", |r| {
+            r.f(up) == 0.0 && (self.at(r) - 10.6).abs() < 1e-3
+        })
+        .await;
+        self.ends_at(&r, e, 10.6).await;
+    }
+
+    /// The tweak is shown and told, and not done until Put or a new press.
+    async fn a_stop_with_a_tweak_waiting(self, from: f64, step: &str, unit: f64, up: &str) {
+        let (r, e) = self.tweaked_on_the_way(from, step, unit, up).await;
+        self.stop(&r).await;
+        r.until("the tweak taken", |r| r.f(up) == 0.0).await;
+        r.rests().await;
+        let shown = r.shown();
+        assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-6, "not {e}: {shown}");
+        assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
+        assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
+        assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
+        assert!(self.at(&r) < 10.5, "{shown}");
+        self.stays(&r).await;
+        self.put_to(&r, 10.6).await;
+        r.rests().await;
+        r.put(up, 1.0).await;
+        r.until("a new press done", |r| {
+            r.f(up) == 0.0
+                && r.f(r.prog.e) > e * (1.0 + 1e-6)
+                && (self.at(r) - r.f(r.prog.theta)).abs() < 1e-3
+        })
+        .await;
+    }
+
+    /// What else the program looks at, set in the move, moves no motor after
+    /// the stop.
+    async fn a_stop_with_a_setting_waiting(self, pv: &str, by: f64) {
+        let (r, _) = self.on_the_way().await;
+        r.put(pv, r.f(pv) + by).await;
+        self.stop(&r).await;
+        r.rests().await;
+        r.idle().await;
+        assert!(self.at(&r) < 10.5, "{}", r.shown());
+        self.stays(&r).await;
+    }
+
+    async fn a_stop_with_a_world_tweak_waiting(self) {
+        let (r, _) = self.start().await;
+        r.put("M:HR1_worldTweakAI", 2_000.0).await;
+        let _moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        r.put("M:HR1_worldIncBO", 1.0).await;
+        self.stop(&r).await;
+        r.until("the tweak taken", |r| r.f("M:HR1_worldIncBO") == 0.0)
+            .await;
+        r.rests().await;
+        assert!(self.at(&r) < 10.5, "{}", r.shown());
+        self.stays(&r).await;
+    }
+
     async fn put_callback(&self, r: &Rig, degrees: f64) -> PutCallback {
         self.put_e_callback(r, self.energy(r, degrees)).await
     }
@@ -2964,6 +3039,12 @@ cases! {
     kohzu_a_stop_with_no_request: kohzu().free().a_stop_with_no_request();
     kohzu_a_request_after_the_stop: kohzu().free().a_request_after_the_stop();
     kohzu_a_put_before_the_stop: kohzu().free().a_put_before_the_stop();
+    kohzu_a_tweak_in_a_move: kohzu().free().a_tweak_in_a_move("M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+    kohzu_a_stop_with_a_tweak_waiting: kohzu().free().a_stop_with_a_tweak_waiting(11.0, "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+    kohzu_a_stop_with_a_tweak_on_a_new_energy: kohzu().free().a_stop_with_a_tweak_waiting(10.8, "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+    kohzu_a_stop_with_an_offset_waiting: kohzu().free().a_stop_with_a_setting_waiting("M:Kohzu_yOffsetAO", 0.1);
+    kohzu_a_stop_with_a_lattice_waiting: kohzu().free().a_stop_with_a_setting_waiting("M:BraggAAO", 0.01);
+    kohzu_a_stop_with_a_soft_limit_waiting: kohzu().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
     kohzu_a_put_callback_in_a_move: kohzu().free().a_put_callback_in_a_move();
     kohzu_a_put_callback_over_a_stop: kohzu().free().a_put_callback_over_a_stop();
     kohzu_a_switch_met_with_a_request_waiting: kohzu().a_switch_met_with_a_request_waiting();
@@ -3011,6 +3092,9 @@ cases! {
     kohzu_soft_a_stop_with_no_request: kohzu_soft().free().a_stop_with_no_request();
     kohzu_soft_a_request_after_the_stop: kohzu_soft().free().a_request_after_the_stop();
     kohzu_soft_a_put_before_the_stop: kohzu_soft().free().a_put_before_the_stop();
+    kohzu_soft_a_stop_with_an_offset_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:m:yOffset", 0.1);
+    kohzu_soft_a_stop_with_a_lattice_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:m:A", 0.01);
+    kohzu_soft_a_stop_with_a_soft_limit_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_callback_in_a_move: kohzu_soft().free().a_put_callback_in_a_move();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
@@ -3059,6 +3143,13 @@ cases! {
     ml_mono_a_stop_with_no_request: ml_mono().free().a_stop_with_no_request();
     ml_mono_a_request_after_the_stop: ml_mono().free().a_request_after_the_stop();
     ml_mono_a_put_before_the_stop: ml_mono().free().a_put_before_the_stop();
+    ml_mono_a_tweak_in_a_move: ml_mono().free().a_tweak_in_a_move("M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+    ml_mono_a_stop_with_a_tweak_waiting: ml_mono().free().a_stop_with_a_tweak_waiting(11.0, "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+    ml_mono_a_stop_with_a_tweak_on_a_new_energy: ml_mono().free().a_stop_with_a_tweak_waiting(10.8, "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+    ml_mono_a_stop_with_an_offset_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:ml_mono_yOffset", 0.1);
+    ml_mono_a_stop_with_a_lattice_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:ml_monoD", 0.1);
+    ml_mono_a_stop_with_a_soft_limit_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
+    ml_mono_a_stop_with_a_soft_limit_of_theta2_waiting: ml_mono().free().a_stop_with_a_setting_waiting("M:th2.HLM", -5.0);
     ml_mono_a_put_callback_in_a_move: ml_mono().free().a_put_callback_in_a_move();
     ml_mono_a_put_callback_over_a_stop: ml_mono().free().a_put_callback_over_a_stop();
     ml_mono_a_switch_met_with_a_request_waiting: ml_mono().a_switch_met_with_a_request_waiting();
@@ -3101,6 +3192,18 @@ cases! {
     hr_a_stop_with_no_request: hr().free().a_stop_with_no_request();
     hr_a_request_after_the_stop: hr().free().a_request_after_the_stop();
     hr_a_put_before_the_stop: hr().free().a_put_before_the_stop();
+    hr_a_tweak_in_a_move: hr().free().a_tweak_in_a_move("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    hr_a_stop_with_a_tweak_waiting: hr().free().a_stop_with_a_tweak_waiting(11.0, "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    hr_a_stop_with_a_tweak_on_a_new_energy: hr().free().a_stop_with_a_tweak_waiting(10.8, "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    hr_a_stop_with_a_world_tweak_waiting: hr().free().a_stop_with_a_world_tweak_waiting();
+    hr_a_stop_with_a_phi_offset_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_phi1OffAO", 0.01);
+    hr_a_stop_with_a_world_offset_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_worldOffAO", 2_000.0);
+    hr_a_stop_with_a_lattice_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_A1AO", 0.01);
+    hr_a_stop_with_a_soft_limit_waiting: hr().free().a_stop_with_a_setting_waiting("M:p1.HLM", -1_000.0);
+    hr_a_stop_with_a_theta_limit_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_thetaMax", -5.0);
+    hr_a_stop_with_a_geometry_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_GeomMO", 1.0);
+    hr_a_stop_with_a_crystal_mode_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_Mode2MO", 1.0);
+    hr_a_stop_with_set_waiting: hr().free().a_stop_with_a_setting_waiting("M:HR1_UseSetBO", 1.0);
     hr_a_put_callback_in_a_move: hr().free().a_put_callback_in_a_move();
     hr_a_put_callback_over_a_stop: hr().free().a_put_callback_over_a_stop();
     hr_a_switch_met_with_a_request_waiting: hr().a_switch_met_with_a_request_waiting();

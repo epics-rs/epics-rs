@@ -856,6 +856,10 @@ fn save_data_task(
     if task.init().is_err() {
         epics_base_rs::stdout_println!("saveData: Unable to configure saveDataTask");
         let _ = done.send(());
+        // Dropped alone, the queue keeps a question still being sent, and its
+        // asker waits: `TASK` outlives the task.
+        task.rx.close();
+        while task.rx.blocking_recv().is_some() {}
         return;
     }
     debug!(1, "saveDataTask waiting for messages\n");
@@ -3427,6 +3431,47 @@ mod tests {
         assert!(refused.unwrap_err().is_panic());
     }
 
+    /// The task gives up while a question is counted into its queue and not
+    /// stored: the asker is stalled in the allocation of the queue's second
+    /// block.
+    #[epics_base_rs::epics_test]
+    async fn a_question_sent_as_the_task_gives_up_is_refused() {
+        use epics_base_rs::runtime::sync::oneshot;
+        use epics_base_rs::server::ioc_builder::IocBuilder;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        const BLOCK: usize = 32;
+        let (db, _) = IocBuilder::new().build().await.unwrap();
+        let (tx, rx) = mpsc::channel(MAX_MSG);
+        let ca = Ca {
+            ctx: db.ca_client(),
+            bridge: BlockingBridge::capture(),
+            tx: tx.clone(),
+        };
+        let (done, ran) = oneshot::channel();
+        std::thread::spawn(move || {
+            let gate = alloc_count::stall::Gate::leaked();
+            let (reply, answer) = std::sync::mpsc::channel();
+            let asker = tx.clone();
+            std::thread::spawn(move || {
+                for _ in 0..BLOCK {
+                    assert!(send(&asker, Msg::Priority(0)));
+                }
+                gate.arm_this_thread(BLOCK * size_of::<Msg>());
+                send(&asker, Msg::Info(None, reply));
+            });
+            gate.wait_stalled("no question grew the queue");
+            std::thread::spawn(move || {
+                let (configured, _) = std::sync::mpsc::channel();
+                save_data_task(ca, "no such.req".into(), PvString::new(), rx, configured);
+            });
+            alloc_count::stall::wait_for(|| tx.is_closed(), "the task never gave up");
+            gate.release();
+            let _ = done.send(answer.recv_timeout(fact_budget::FACT_BUDGET));
+        });
+        assert_eq!(ran.await, Ok(Err(RecvTimeoutError::Disconnected)));
+    }
+
     /// The task thread drops a monitor whose value waits for room in the
     /// queue only that thread reads, as `updateScan` clears `.CPT` under
     /// `saveData_MessagePolicy` 0; the drop returns. C's
@@ -4365,35 +4410,44 @@ mod tests {
         (saved, all)
     }
 
-    /// The runs of `nested` have the same files with the records of each of
-    /// `lost` away, before any step up to `last` and for any number of them.
+    /// The runs of `nested` have the same files with the records of `lost`
+    /// away, before any step up to `last` and for any number of them.
     fn a_break_changes_no_file(
         t: &mut Task,
         nested: &Nested,
         last: usize,
-        lost: &[&[usize]],
-        breaks: &[(usize, Option<usize>)],
+        lost: &[usize],
+        (late, again): (usize, Option<usize>),
     ) -> std::collections::BTreeMap<String, Vec<u8>> {
         let (whole, _) = nested_scans_with_a_break(t, nested, (0, 0, 0, None), &[]);
         let steps = &nested.steps;
         for from in 0..=last {
-            let cases = breaks
-                .iter()
-                .flat_map(|b| lost.iter().map(move |o| (b, *o)));
-            for (&(late, again), lost) in cases {
-                for hidden in 0.. {
-                    let at = (from, late, hidden, again);
-                    let (saved, all) = nested_scans_with_a_break(t, nested, at, lost);
-                    let names: Vec<_> = saved.keys().collect();
-                    assert!(whole == saved, "{steps:?} {at:?} {lost:?}: {names:?}");
-                    assert_eq!(t.nb_scan_running, 0, "{steps:?} {at:?} {lost:?}");
-                    if !all {
-                        break;
-                    }
+            for hidden in 0.. {
+                let at = (from, late, hidden, again);
+                let (saved, all) = nested_scans_with_a_break(t, nested, at, lost);
+                let names: Vec<_> = saved.keys().collect();
+                assert!(whole == saved, "{steps:?} {at:?} {lost:?}: {names:?}");
+                assert_eq!(t.nb_scan_running, 0, "{steps:?} {at:?} {lost:?}");
+                if !all {
+                    break;
                 }
             }
         }
         whole
+    }
+
+    /// `run` with each of `lost` and each of `breaks`, on a task thread each:
+    /// the limit of one is no limit of them all.
+    async fn with_each_break(
+        lost: &[&'static [usize]],
+        breaks: &[(usize, Option<usize>)],
+        run: impl Fn(&mut Task, &[usize], (usize, Option<usize>)) + Copy + Send + 'static,
+    ) {
+        for &at in breaks {
+            for &lost in lost {
+                on_task_thread(move |t| run(t, lost, at)).await;
+            }
+        }
     }
 
     /// Nested scans whose records are lost, before any step and for any number
@@ -4401,8 +4455,8 @@ mod tests {
     /// they return in.
     async fn a_break_takes_no_scan_out_of_the_one_around_it(
         levels: usize,
-        lost: &'static [&'static [usize]],
-        breaks: &'static [(usize, Option<usize>)],
+        lost: &[&'static [usize]],
+        breaks: &[(usize, Option<usize>)],
     ) {
         fn nested(s: usize, levels: usize, inside: usize, steps: &mut Vec<(usize, i16)>) {
             if s < levels {
@@ -4413,7 +4467,7 @@ mod tests {
                 }
             }
         }
-        on_task_thread(move |t| {
+        with_each_break(lost, breaks, move |t, lost, at| {
             if levels == 3 {
                 let mut core = t.scans[1].clone();
                 core.name = "core".into();
@@ -4435,7 +4489,7 @@ mod tests {
                     npts,
                     points,
                 };
-                let whole = a_break_changes_no_file(t, &nested, last, lost, breaks);
+                let whole = a_break_changes_no_file(t, &nested, last, lost, at);
                 let names: Vec<_> = whole.keys().collect();
                 assert_eq!(names, ["t_0001.mda", "t_0001_01.mda"]);
             }
@@ -4448,7 +4502,9 @@ mod tests {
     /// [`a_break_changes_no_file`] of two scans, the outer one's runs being
     /// others than of a full number of points with an inner run each.
     async fn a_break_changes_no_file_of(steps: &'static [(usize, i16)], npts: i64, points: i16) {
-        on_task_thread(move |t| {
+        let lost: &[&[usize]] = &[&[0, 1], &[1, 0], &[0], &[1]];
+        let breaks = [(0, None), (1, None), (0, Some(0)), (0, Some(1))];
+        with_each_break(lost, &breaks, move |t, lost, at| {
             t.has_records();
             let steps = steps.to_vec();
             let last = steps.len();
@@ -4457,9 +4513,7 @@ mod tests {
                 npts,
                 points,
             };
-            let lost: &[&[usize]] = &[&[0, 1], &[1, 0], &[0], &[1]];
-            let breaks = [(0, None), (1, None), (0, Some(0)), (0, Some(1))];
-            a_break_changes_no_file(t, &nested, last, lost, &breaks);
+            a_break_changes_no_file(t, &nested, last, lost, at);
         })
         .await;
     }

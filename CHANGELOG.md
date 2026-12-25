@@ -78,6 +78,7 @@ Puts
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
 - stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
+- stream: a record's `@init` runs after every reconnect of its port, before the record sends or reads anything else. An I/O Intr record never got one, as in C, and a put or scan cut a running one off. Look at `@init` handlers that write a start value or reset the device: one that makes the device drop the link is sent twice for one outage. A connection that a record's own output opens again runs none for that record, as in C.
 
 Sequencer programs
 
@@ -155,12 +156,14 @@ Command lines
 - std: `EpidFastPvt` gains `held` and `held_for`.
 - scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
+- ad-core: `FileIo::io` takes a `Leave`, which the new `FileIo::leave` gives. Ask for it before a step changes anything: it is refused to a put that another port's work makes behind the plugin's own flush.
 - ad-core: `ADError` gains `OutOfMemory`.
 - ad-plugins: `Hdf5Writer::flush_swmr` returns an `ADResult`, and the fields `total_runtime` and `total_bytes` are removed.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
 - mqtt: `MqttConfig::parse_broker_url` returns a `MqttResult`, and `MqttError` gains `InvalidBrokerUrl`.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
 - stream: `StreamRecordType::init_record` runs once and returns nothing; the `StreamInitArgs` come from the new `init_args`, which does not get the record. `StreamCoreHooks` gains `put_off`, `StreamCoreLock::dispatch` returns an `isize`, and `core::Dispatch` and `core::Resume` are removed.
+- stream: `StreamCoreLock::timer_callback` and `exec_callback` take the `RunId` of the run whose timer or command ended, from `StreamCore::run_id`. `core::Entry` gains `AsyncConnect` and `AsyncDisconnect`.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
 
 ### Fixed
@@ -243,6 +246,17 @@ Command lines
 - stream: a `Separator` of `\0`, `\?` or `,\0` ends with the input; every read of the array was INVALID with "18446744073709551615 bytes surplus input". `%B\x00\xff` no longer runs without end.
 - stream: an `&` in the text that `\U`, `\L`, `\u` or `\l` of a `%#/…/…/` converts stays an `&`; it was replaced by the match, and a reply with ESC U in it could grow without end.
 - stream: a `#` after a variable in a quoted string, as in `"\$1#"`, is text; it began a comment. Several blanks there still become one, as in C, with a message at the load.
+- stream: input that comes while a record is held, by its `FLNK` chain, a put or a reload, is kept and read in order, up to 1 MiB for each record, some 9000 short lines. What does not fit is lost with one INVALID and one message, and the line it cuts is skipped.
+- stream: a protocol starts only after the record has shown how the last one ended. A reload, `iocPause` or `SCAN` change between the two sent an output twice, as in C, or gave a value the last run's alarm.
+- stream: a message that only `ReadTimeout` ends does end while the port is busy with other records, or while its record still processes the last one. 0.38.2 kept it and added the next message to it, without an alarm.
+- stream: an I/O Intr record without `InTerminator` ends its lines at the terminator of its port. It took one that another record's read had set for itself: a line was then torn in two, or a "34" and a later "78" were read as 3478. What comes in a read without a terminator is a line of its own, as in C.
+- stream: the first bytes of a new connection are not added to a line that the last one cut, nor input to a piece from before other input that no `in` took: a "1" and a later "8" were read as 18.
+- stream: a request the port refuses, as when it is disabled or disconnected, ends the protocol with an alarm. In its middle the record stayed active for good, and in an `@init` `iocInit` never ended.
+- stream: an output to a port the record polls, or that has just answered it, is sent: it was refused as "already queued" or ran into `WriteTimeout`, as in C.
+- stream: after a read that a disabled or disconnected port refused, the port has its own input terminator again. Records of a protocol without `InTerminator` timed out from then on.
+- stream: `exec` runs its line in the iocsh shell; every one ended its protocol with an error. `streamReload` and `streamReloadSub` work as `SNAM` of a sub or aSub record.
+- stream: an I/O Intr record with an `@init` handler takes input again after a `streamReload`, and a reload ends an `@init` that never ends.
+- stream: no reply ends the thread of its port, and with it every record there: a `TIME` before 1990 or a checksum behind a `%#/…/…/` that makes the line longer did.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
 - mqtt: a message of any size from the broker is taken. One over 10 KiB, or one that took longer than the keep-alive to arrive, ended the connection, and a retained one did so again after every reconnect. The connection is also kept while a message to the broker that is longer than the system's send buffer goes into it, however long that takes.
 - mqtt: a broker that goes silent without closing the connection is noticed also while puts go on, two and a half keep-alives after its last sign: the connected PV went on showing 1 and the puts were lost without a word. Puts already handed over then fail with the `onFailCb` error line and are not sent again, as in C.
@@ -270,6 +284,7 @@ Command lines
 - snc-rs: programs that C's snc takes and rustc refused build: names that are Rust keywords (`type`, `match`, `self`), a local or parameter named like an event flag or the program, a `?:` between two kinds of text or in front of a longer expression, `NULL` without a definition of its own, and a companion's text or pointer where C wants a pointer.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
 - optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
+- optics `pf4`: a mono step, a blade or an operator's energy that comes at the start, or as a bank is switched on, while the program writes its own values counts; it was forgotten until the next change, as in C.
 - optics `filterDrive`: a `FilterMaskSetpoint` put while the program runs is carried out, also in its first seconds or while another PV was away; it was dropped.
 - optics `orient`: a `caput -c` to `H`, `K`, `L` or an angle returns also when the matrix is bad; it hung, as in C, and the busy records stayed on.
 - optics `orient`: a good A0 typed after a failed one is taken; only writing the lattice again helped. A failed A0 shows nine zeros, where C shows the identity. When it comes good in Auto the mode goes to Manual, so no motor moves before you set Auto again.
@@ -376,6 +391,7 @@ Command lines
 - areaDetector drivers: a start or stop that arrives as a run ends takes effect; it was lost, so Acquire stood at 0 with images still coming, or at 1 with the detector at rest.
 - areaDetector: a put to Acquire with callback ends after its exposure and, with `WaitForPlugins`, after the plugins have posted the values of its frames; it ended early, or never, when the next acquisition started close behind the last.
 - areaDetector plugins: a put with callback whose work the plugin does itself (`ProcessPlugin`, a reset, `ReadFile`, `QueueSize`, `NumThreads`, a circular buffer's soft trigger, a file write) ends when that work is done and posted, also by the blocking plugins below, as in C; a client that waited for it read the old values.
+- areaDetector file plugins: a blocking plugin below that puts `WriteMode`, `Capture`, `WriteFile` or `ReadFile` back on the plugin above it no longer stops both for good while a stream start waits. While a capture is written, `WriteFile`, `ReadFile` and a stream start from there are refused with an error and a line, `WriteMode` and `Capture` 0 only where they would close the stream that waits.
 - areaDetector file plugins: a slow file that a put writes no longer holds up the frames of the source, and a callback may read or write the plugin's port meanwhile; both ports hung.
 - areaDetector: a callback of a blocking plugin that reads the plugin's source during a frame gets its value; both ports hung.
 - areaDetector: a restart or another put to ROI, ROIStat, Process, Codec, CircularBuff, FFT, TimeSeries, Pos or AttrPlot keeps its value when a frame is processed at that moment; the frame set the older one again, so a restarted acquisition read 0 while it ran.
@@ -410,11 +426,13 @@ Command lines
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Database: `AsyncDbHandle::db_get_addr` and its `DbGetAddr`, which reads the value of one name again and again, without its metadata.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
+- Database: `SubroutineContext::pend`, with which a subroutine leaves its record active until its work is done, as C's `pact = TRUE` does, and `AsyncDbHandle::iocsh_cmd`.
 - Device support: `AsyncDbHandle::db_get_value`, C's `dbGet` without options. It takes the value alone, so it may read a field whose link leads back to the calling record.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - asyn: `PortDriverBase::leave_port`, with which a driver does the slow work of a write beside its port, `hold_answer`, with which the write is answered when work it left to another thread is done, and `PortHandle::serve`, which marks a thread that works for a port.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
+- stream: for a bus of your own, `StreamBusInterface::read_more_request`, which asks for the rest of a message that has begun, `Client::input_ends` and `Client::async_disconnect_callback`; `DriverCallback::holding` counts the input a callback keeps.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
@@ -426,6 +444,7 @@ Command lines
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
+- libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue` and `PortHandle::own_input_eos`, the terminator a port has when nobody holds it.
 
 ### Performance
 

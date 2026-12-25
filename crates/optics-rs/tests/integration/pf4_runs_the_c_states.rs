@@ -13,7 +13,7 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-use epics_seq_rs::{SeqThreadId, SeqVar, seq, seq_stop};
+use epics_seq_rs::{SeqThreadId, SeqVar, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
 use std::cell::Cell;
@@ -485,6 +485,111 @@ record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
     seq_stop(tid);
 }
 
+/// A bank saved on. A put to `E:local` is held while `PF:hold` is 1;
+/// `PF:puts` counts them.
+const HELD_LOCAL: &str = r#"
+record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
+record(ao, "PF:pf:E:local") { field(FLNK, "PF:held") }
+record(fanout, "PF:held") { field(LNK1, "PF:hold") field(LNK2, "PF:puts") }
+record(busy, "PF:hold") { field(VAL, "1") }
+record(calc, "PF:puts") { field(INPA, "PF:puts NPP") field(CALC, "A+1") }
+"#;
+
+/// The records with [`HELD_LOCAL`], and bank A's program held in the put to
+/// `E:local` of its `init`.
+async fn held_in_init() -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
+    let (ioc, scan) = pf4_ioc(IocBuilder::new(), HW, HELD_LOCAL).await;
+    let tid = start(&ioc, "A");
+    let puts = async || f64_of(&ioc, "PF:puts").await;
+    assert_eq!(once(puts, 1.0).await, 1.0);
+    (ioc, scan, tid)
+}
+
+async fn put_all(ioc: &PvDatabase, puts: &[(&str, EpicsValue)]) {
+    for (pv, v) in puts {
+        ioc.put_record_field_from_ca_no_notify(pv, "VAL", v.clone())
+            .await
+            .unwrap();
+    }
+}
+
+const RELEASE: (&str, EpicsValue) = ("PF:hold", EpicsValue::Enum(0));
+
+/// C defect fixed: a mono step that came while `init` put the energy of
+/// before it was forgotten, and the bank stayed there until the next one.
+#[epics_base_rs::epics_test]
+async fn a_mono_step_while_the_program_starts_is_followed() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = held_in_init().await;
+    put_all(&ioc, &[("PF:mono", EpicsValue::Double(12.0)), RELEASE]).await;
+    let read = async || energy(&ioc).await;
+    assert_eq!(once(read, (1.0, 12.0)).await, (1.0, 12.0));
+    seq_stop(tid);
+}
+
+/// As a mono step, a blade moved in that time: C moved it back.
+#[epics_base_rs::epics_test]
+async fn a_hardware_bit_while_the_program_starts_is_shown() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = held_in_init().await;
+    put_all(&ioc, &[("PF:A1", EpicsValue::Enum(1)), RELEASE]).await;
+    let read = async || {
+        settle().await;
+        let shown = f64_of(&ioc, "PF:pf:displayBit1A").await;
+        (f64_of(&ioc, "PF:A1").await, shown)
+    };
+    assert_eq!(once(read, (1.0, 1.0)).await, (1.0, 1.0));
+    seq_stop(tid);
+}
+
+/// As a mono step, an energy an operator types in that time.
+#[epics_base_rs::epics_test]
+async fn an_operators_energy_while_the_program_starts_stays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = held_in_init().await;
+    put_all(
+        &ioc,
+        &[("PF:pf:E:local", EpicsValue::Double(20.0)), RELEASE],
+    )
+    .await;
+    let read = async || energy(&ioc).await;
+    assert_eq!(once(read, (0.0, 20.0)).await, (0.0, 20.0));
+    seq_stop(tid);
+}
+
+/// `bankOff` follows the mono as `init` does when the bank is switched on.
+#[epics_base_rs::epics_test]
+async fn an_operators_energy_while_the_bank_goes_on_stays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = held_in_init().await;
+    put_all(&ioc, &[RELEASE, ("PF:hold", EpicsValue::Enum(1))]).await;
+    let bank = async |on| put_all(&ioc, &[("PF:pf:bankA", EpicsValue::Enum(on))]).await;
+    let off = async || {
+        bank(0).await;
+        seq_current_state(tid) == Some("bankOff")
+    };
+    assert!(once(off, true).await);
+    bank(1).await;
+    let puts = async || f64_of(&ioc, "PF:puts").await;
+    assert_eq!(once(puts, 2.0).await, 2.0);
+    put_all(
+        &ioc,
+        &[("PF:pf:E:local", EpicsValue::Double(20.0)), RELEASE],
+    )
+    .await;
+    let read = async || energy(&ioc).await;
+    assert_eq!(once(read, (0.0, 20.0)).await, (0.0, 20.0));
+    seq_stop(tid);
+}
+
 /// The two banks of a PF4 share `E:local` and `useMono`: neither takes the
 /// other's put for an operator's, also when it comes in `filterPos`'s 0.2 s
 /// sleep.
@@ -568,15 +673,21 @@ record(bo, "PF:A4") { field(VAL, "0") field(PINI, "YES") }
 record(ao, "PF:mono") { field(VAL, "10") }
 "#;
 
-/// Holds bank A's program; its bank control's posts from here on.
+/// Bank A's control in a `calc`, whose monitor queues every value: that of an
+/// mbbo's VAL reads the field when it delivers, so 3, 2, 1 may come as a 1.
+const BANKCTL: &str = r#"
+record(mbbo, "PF:pf:bankA") { field(FLNK, "PF:bankctl") }
+record(calc, "PF:bankctl") { field(INPA, "PF:pf:bankA NPP") field(CALC, "A") }
+"#;
+
+/// Holds bank A's program; its [`BANKCTL`]'s posts from here on.
 async fn hold(ioc: &Arc<PvDatabase>) -> DbSubscription {
-    let bankctl = DbSubscription::subscribe(ioc, "PF:pf:bankA").await.unwrap();
     let (_, bits) = bank();
     let pos = numInArray(16, &bits, 1) as u16;
     put(ioc, "PF:pf:fPosA", EpicsValue::Enum(pos)).await;
     let held = async || f64_of(ioc, "PF:A1").await;
     assert_eq!(once(held, 1.0).await, 1.0);
-    bankctl
+    DbSubscription::subscribe(ioc, "PF:bankctl").await.unwrap()
 }
 
 /// Bank A's program goes on, and has looked at all that was put before.
@@ -614,7 +725,7 @@ async fn a_look_between_the_other_banks_two_puts_follows_the_mono() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_on(HELD, "").await;
+    let f = boot_on(HELD, BANKCTL).await;
     let mut bankctl = hold(&f.ioc).await;
     show(&f.ioc, 10.001).await;
     local(&f.ioc, 10.001).await;
@@ -634,7 +745,7 @@ async fn an_energy_shown_before_the_switch_to_the_mono_follows_it() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_on(HELD, "").await;
+    let f = boot_on(HELD, BANKCTL).await;
     local(&f.ioc, 20.0).await;
     let read = async || energy(&f.ioc).await;
     assert_eq!(once(read, (0.0, 20.0)).await, (0.0, 20.0));
@@ -652,7 +763,7 @@ async fn an_energy_shown_before_the_switch_to_the_mono_follows_it() {
 /// While bank A's program is held come mono steps, put by the other bank's,
 /// and an operator's energies. The last of the operator's stays.
 async fn an_operators_energy_among(steps: &[(bool, f64)], want: f64) {
-    let f = boot_on(HELD, "").await;
+    let f = boot_on(HELD, BANKCTL).await;
     let mut bankctl = hold(&f.ioc).await;
     for &(mono, kev) in steps {
         if mono {
@@ -701,7 +812,7 @@ async fn a_full_queue_of_energies_follows_the_mono() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_on(HELD, "").await;
+    let f = boot_on(HELD, BANKCTL).await;
     let mut bankctl = hold(&f.ioc).await;
     let kev = |n: i32| 10.0 + f64::from(n) * 0.001;
     for n in 1..=150 {
@@ -723,8 +834,16 @@ async fn an_operators_energy_may_be_the_monos_last() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_with(BANK_B).await;
+    let count = r#"
+record(ao, "PF:pf:E:local") { field(FLNK, "PF:puts") }
+record(calc, "PF:puts") { field(INPA, "PF:puts NPP") field(CALC, "A+1") }
+"#;
+    let f = boot_with(&(BANK_B.to_string() + count)).await;
+    let puts = async || f64_of(&f.ioc, "PF:puts").await;
+    let before = puts().await;
     let b = start(&f.ioc, "B");
+    // `init` puts E:local whatever an operator has typed, in C as here.
+    assert!(once(async || puts().await > before, true).await);
     let read = async || energy(&f.ioc).await;
     put(&f.ioc, "PF:mono", EpicsValue::Double(10.001)).await;
     assert_eq!(once(read, (1.0, 10.001)).await, (1.0, 10.001));
@@ -823,7 +942,7 @@ record(bo, "PF:B2") { field(VAL, "0") field(PINI, "YES") }
 record(bo, "PF:B3") { field(VAL, "0") field(PINI, "YES") }
 record(bo, "PF:B4") { field(VAL, "0") field(PINI, "YES") }
 "#;
-    let f = boot_with(&(extra.to_string() + &saved_on("B"))).await;
+    let f = boot_with(&(extra.to_string() + BANKCTL + &saved_on("B"))).await;
     let b = start(&f.ioc, "B");
     let ioc = &f.ioc;
     let set = async |pv: &str, val| {
@@ -842,7 +961,7 @@ record(bo, "PF:B4") { field(VAL, "0") field(PINI, "YES") }
     put(ioc, "PF:mono", EpicsValue::Double(10.001)).await;
     is("PF:pf:displayEnergy", 10.001).await;
     put(ioc, "PF:mono", EpicsValue::Double(10.002)).await;
-    let mut bank_a = DbSubscription::subscribe(ioc, "PF:pf:bankA").await.unwrap();
+    let mut bank_a = DbSubscription::subscribe(ioc, "PF:bankctl").await.unwrap();
     let mut bank_b = DbSubscription::subscribe(ioc, "PF:pf:bankB").await.unwrap();
     set("PF:B1", 0).await;
     // Bank B's program looks at the mono next.

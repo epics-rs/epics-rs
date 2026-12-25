@@ -55,6 +55,39 @@ fn a_checksum_ends_with_the_original_input() {
     run(&[
         ("end_checksum", "E7", "149\n", vec![1], 0),
         ("end_checksum", "E7", "14\n", vec![1], 3),
+        ("end_checksum_strict", "E10", "149\n", vec![1], 3),
+        ("end_checksum_value", "E11", "149\n", vec![], 3),
+    ]);
+}
+
+/// A line made longer puts what follows before the original input's start.
+#[test]
+fn a_checksum_starts_with_the_original_input() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    run(&[
+        ("start_checksum", "S1", "x12", vec![], 3),
+        ("start_checksum_range", "S2", "x12", vec![], 3),
+        ("start_checksum_default", "S3", "x12", vec![12], 0),
+        ("start_checksum_at", "S4", "00x12", vec![12], 0),
+        ("start_checksum_near", "S5", "00x12", vec![], 3),
+    ]);
+}
+
+/// `%<sum>` checks the reply as it came: one that a rewrite moved ahead of
+/// its first byte matches nothing.
+#[test]
+fn a_checksum_finds_its_place_behind_a_rewrite() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    run(&[
+        ("sum_longer", "S1", "ab195", vec![12345], 0),
+        ("sum_longer", "S1", "ab196", vec![12345], 3),
+        ("sum_shorter", "S2", "abcdef085", vec![7], 0),
+        ("sum_before", "S3", "a0975", vec![], 3),
+        ("sum_before", "S3", "0005", vec![5], 0),
     ]);
 }
 

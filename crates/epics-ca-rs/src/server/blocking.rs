@@ -139,6 +139,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::blocking_io;
 use epics_base_rs::runtime::socket::{AcceptWaker, server_listener};
 use epics_base_rs::runtime::task::{
@@ -148,7 +149,6 @@ use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, Work
 use epics_base_rs::server::database::PvDatabase;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use tokio::sync::mpsc;
 
 use crate::protocol::{
     CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_READ,
@@ -1441,7 +1441,7 @@ fn resume_after<'a>(
     guard: tokio::sync::MutexGuard<'a, ClientState>,
     client: &'a tokio::sync::Mutex<ClientState>,
     mut blocked: Blocked,
-    ev_tx: &mpsc::UnboundedSender<EventTaskControl>,
+    ev_tx: &answered::UnboundedSender<EventTaskControl>,
     park: &ParkToken,
 ) -> (tokio::sync::MutexGuard<'a, ClientState>, Resume) {
     drop(guard);
@@ -1610,7 +1610,7 @@ fn handle_client_blocking(
     // gone out, so a client could be accepted, handshake, and then be closed in
     // silence — and it is gone rather than handled: admission moved up to the
     // accept loop's one `acquire`, which refuses *before* any of this runs.
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EventTaskControl>();
+    let (ev_tx, ev_rx) = answered::channel::<EventTaskControl>();
     let sink = EventSendBuf {
         outbox: outbox.clone(),
         send_lock: send_lock.clone(),
@@ -1673,12 +1673,14 @@ fn handle_client_blocking(
             // next iteration (the client is then idle, so FIONREAD == 0), while a
             // pipelined burst coalesces into one write.
             match blocking_io::pending_bytes(reader) {
-                Ok(0) | Err(_) => match send_staged(&send_lock) {
+                // More bytes pending: hold to coalesce pipelined replies, up to
+                // a send.
+                Ok(1..) if outbox.has_room() => {}
+                _ => match send_staged(&send_lock) {
                     Ok(()) => {}
                     Err(ref e) if is_peer_disconnect(e.kind()) => break,
                     Err(e) => return Err(CaError::Io(e)),
                 },
-                Ok(_) => { /* more bytes pending: hold to coalesce pipelined replies */ }
             }
 
             let n = match RetryTransient(reader).read(&mut buf) {
@@ -1736,7 +1738,10 @@ fn handle_client_blocking(
             // `casClientMutex` across its input (`casStrmClient.cc:117`).
             let mut guard = lock_client(&client, &park);
             loop {
-                if !outbox.has_room() {
+                let next = accumulated.next_message(guard.client_minor_version());
+                // For a message that is there, not behind the last one: what a
+                // batch leaves staged goes out once the pause is looked for.
+                if !matches!(next, Gate::NeedMore) && !outbox.has_room() {
                     // The answers in the queue wait for the event thread, which
                     // takes the client lock to retire a channel.
                     drop(guard);
@@ -1748,7 +1753,7 @@ fn handle_client_blocking(
                     guard = lock_client(&client, &park);
                 }
                 let c = &mut *guard;
-                let (hdr, payload) = match accumulated.next_message(c.client_minor_version()) {
+                let (hdr, payload) = match next {
                     Gate::NeedMore => break,
                     Gate::Deliver { hdr, payload } => (hdr, payload),
                     Gate::Refuse(err) => {
@@ -2680,10 +2685,14 @@ mod tests {
     fn read_one_frame(sock: &mut TcpStream) -> Vec<u8> {
         let mut hdr = [0u8; CaHeader::SIZE];
         sock.read_exact(&mut hdr).expect("read frame header");
-        // Peer minor is our own request minor; extended-form is not exercised
-        // by these small scalar frames.
-        let postsize = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let mut postsize = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
         let mut frame = hdr.to_vec();
+        if postsize == 0xFFFF {
+            let mut sizes = [0u8; 8];
+            sock.read_exact(&mut sizes).expect("read extended header");
+            postsize = u32::from_be_bytes(sizes[..4].try_into().unwrap()) as usize;
+            frame.extend_from_slice(&sizes);
+        }
         if postsize > 0 {
             let mut body = vec![0u8; postsize];
             sock.read_exact(&mut body).expect("read frame body");
@@ -7182,6 +7191,50 @@ mod tests {
             peeked.as_ref().is_err_and(|e| is_read_timeout(e.kind())),
             "a cleared channel must deliver no further monitor update, got {peeked:?}"
         );
+
+        server.shutdown();
+        accept.join().unwrap().unwrap();
+    }
+
+    /// C looks for the pause before it sends (`camsgtask.c:47`), so a client
+    /// with an answer from before it has its next request served.
+    #[test]
+    fn a_pause_while_an_answer_goes_out_waits_for_the_next_request() {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        use fact_budget::FACT_BUDGET;
+        // More than the buffers of both sockets hold: it is being sent until
+        // it is read.
+        const COUNT: u32 = 1 << 21;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        pause::follow_ioc();
+        let db = seed_db(&[(
+            "BLK:BIG",
+            EpicsValue::DoubleArray(vec![1.0; COUNT as usize].into()),
+        )]);
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
+        let addr = server.local_addr().unwrap();
+        let srv = server.clone();
+        let accept = thread::spawn(move || srv.serve());
+        let (mut c, sid) = connected_client(addr, "BLK:BIG");
+        c.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+
+        let mut get = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        get.data_type = epics_base_rs::types::DBR_DOUBLE;
+        get.cid = sid;
+        get.set_payload_size(0, COUNT, CA_MINOR_VERSION).unwrap();
+        c.write_all(&get.to_bytes_extended()).unwrap();
+        let mut header = [0; 24];
+        c.read_exact(&mut header).expect("the answer");
+
+        init_hook_announce(InitHookState::AfterCaServerPaused);
+        let mut values = vec![0; COUNT as usize * size_of::<f64>()];
+        c.read_exact(&mut values).expect("its values");
+        c.write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
+            .unwrap();
+        read_until_cmmd(&mut c, CA_PROTO_ECHO);
+        assert_eq!(c.read(&mut [0]).expect("the end"), 0);
 
         server.shutdown();
         accept.join().unwrap().unwrap();

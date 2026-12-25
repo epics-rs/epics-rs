@@ -217,10 +217,11 @@ The search engine combines several layered policies:
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
    `searchTimer::expire` does. The searches of item 5 count for neither.
-   A search that leaves a round unanswered, because its channel is
-   cancelled or searched elsewhere, takes its counts along (`Round`), as in
-   libca's `moveChannels`: the rest of the round is rated without it. One
-   whose channel the reply to an earlier search finds counts as lost.
+   A search taken out of a round unanswered, because its channel is
+   cancelled or searched elsewhere, is as if never sent in it (`Round`):
+   the rest alone rate the round and end it. libca does so only for a
+   channel that changes its timer (`moveChannels`). A paced one whose
+   channel the reply to an earlier search finds counts as lost.
    A reply that completes a fully answered round expires its rung at once
    when cids are still waiting.
 3. **Bucket ring** — a search still unanswered on the last rung moves to
@@ -256,12 +257,19 @@ The search engine combines several layered policies:
    circuit puts the others lost with it back on the first rung
    (`LinkSets::found` → `SearchRequest::Seek`), and the rung sends each
    once without pacing it, beside its own `frames_per_try` datagrams, up
-   to `MAX_TRIES_PER_FRAME` a round in all. The group is the circuit that
-   was lost, not the address that answers, and its first answer uses it
-   up. Their `Place` in the rung's line is ahead of names nobody may
-   have, and those a CP/CPP link's set awaits go first, of several
-   circuits in the order they were answered: the set waits 1 s,
-   which paced rounds outlast over a long round trip. Those sent less than a
+   to `MAX_TRIES_PER_FRAME` a round in all. Rungs due together send a
+   round each, and IOCs that restart one after another draw up to two
+   within 32 ms. The group is the circuit that was lost, not the address
+   that answers, and its first answer uses it up. Their `Place` in the
+   rung's line is ahead of names nobody may have, and those a CP/CPP
+   link's set awaits go first, of several circuits in the order they were
+   answered. The set waits 1 s and 0.25 ms for each CA link of the client
+   at most, which paced rounds outlast over a long round trip, so these
+   are not paced on the first three rungs (`SOUGHT_RUNGS`). The second and
+   the third ask again once no lower rung waits for a search that is not
+   paced, if one round takes them all; what the third leaves counts as
+   unanswered. More than a round takes are paced and count as unanswered
+   at once (`may_ask_again`). Those sent less than a
    round trip ago go to the head of the second rung's line instead, which
    waits until they have had one; those in the first rung's round and
    governed ones stay where they are. The first answer for a link of one

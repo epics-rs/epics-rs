@@ -206,7 +206,11 @@ or opened in one pass of links, are not once one of them is answered
 (`RequestLine::push_owed`): each is sent once in datagrams beside those
 of the first rung's `frames_per_try`, or of the second's if it was sent less
 than a round trip ago, 64 a round with them, and changes no rating; only
-`expire` ends a round.
+`expire` ends a round. Those a link's record waits for are sent this way on
+each of the first three rungs, on the second and third only if one round
+takes them all (`may_ask_again`). The 64 bound one rung's round: two rungs
+due together send 65 to 67, IOCs restarting one after another draw up to
+128 within 32 ms.
 
 A search still unanswered on the last rung at a tick moves to a fixed
 `N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each

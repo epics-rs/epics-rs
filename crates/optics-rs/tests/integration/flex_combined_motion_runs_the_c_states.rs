@@ -36,6 +36,11 @@ record(motor, "X:cm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)cm,0)"
 record(ao, "X:cap:pos") { }
 "#;
 
+/// The sensor sees where the two axes have taken the stage.
+const FOLLOW: &str = r#"
+record(calcout, "X:place") { field(INPA, "X:cm.RBV CP") field(INPB, "X:fm.RBV CP") field(CALC, "A+B") field(OUT, "X:cap:pos PP") }
+"#;
+
 /// The template, with its combined soft motor ahead of the program's records.
 fn program_records() -> String {
     std::fs::read_to_string(FLEX_DB).unwrap()
@@ -506,6 +511,178 @@ fn ones(sub: &mut DbSubscription) -> usize {
         n += usize::from(v == Some(1.0));
     }
     n
+}
+
+/// A set point put with callback, as a CA client's `caput -c`.
+async fn asked(f: &Flex, sp: f64) -> ProcessCompletion {
+    let sp = EpicsValue::Double(sp);
+    let put = f.ioc.put_record_field_from_ca("X:flex:setPoint", "VAL", sp);
+    put.await.unwrap()
+}
+
+/// The callback of a set point's put comes when its move has ended, busy is
+/// 1 until then, and the same set point again, which moves nothing, ends too.
+///
+/// C defect fixed: the put holds the busy record until busy is 0, and C's
+/// reset of busy waited behind that put.
+#[epics_base_rs::epics_test]
+async fn a_set_points_put_callback_ends_with_its_move() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(&[], FOLLOW).await;
+    for mode in [0.0, 1.0, 2.0, 3.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        command(&f, 1.0).await;
+        done(&f).await;
+        let mut busy = DbSubscription::subscribe(&f.ioc, "X:flex:busy")
+            .await
+            .unwrap();
+        ones(&mut busy);
+        // Beyond the fine range in the modes that move the coarse axis.
+        let sp = if mode == 3.0 { 4.0 } else { 14.0 };
+        let moved = asked(&f, sp).await;
+        assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 1.0, "mode {mode}");
+        ends(moved).await;
+        assert_eq!(ones(&mut busy), 1, "mode {mode}");
+        assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 0.0, "mode {mode}");
+        for (pv, want) in [("X:cm.DMOV", 1.0), ("X:fm.DMOV", 1.0)] {
+            assert_eq!(f64_of(&f.ioc, pv), want, "mode {mode}: {pv}");
+        }
+        let place = f64_of(&f.ioc, "X:cm.RBV") + f64_of(&f.ioc, "X:fm.RBV");
+        assert!((place - sp).abs() < 0.05, "mode {mode}: at {place}");
+        ends(asked(&f, sp).await).await;
+        assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 0.0, "mode {mode}");
+        // Fine mode begins with the coarse axis at 0.
+        command(&f, 1.0).await;
+        done(&f).await;
+    }
+    seq_stop(f.tid);
+}
+
+/// The callback comes as well where the move does not reach the set point:
+/// after a stop, with a coarse move the motor refuses, with a set point that
+/// is limited to the fine range.
+#[epics_base_rs::epics_test]
+async fn a_set_points_put_callback_ends_with_a_move_that_falls_short() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:cm.DHLM", 100.0), ("X:cm.DLLM", -100.0)]).await;
+    command(&f, 1.0).await;
+    done(&f).await;
+    for mode in [0.0, 1.0, 2.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        let stopped = asked(&f, 60.0 + mode).await;
+        coarse_moving(&f).await;
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        ends(stopped).await;
+        stands(&f).await;
+        ends(asked(&f, 1000.0 + mode).await).await;
+        stands(&f).await;
+    }
+    put(&f.ioc, "X:flex:mode", 3.0).await;
+    ends(asked(&f, 50.0).await).await;
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 10.0);
+    seq_stop(f.tid);
+}
+
+/// A set point put with callback during the move of another is served after
+/// it, and both puts end.
+#[epics_base_rs::epics_test]
+async fn a_second_set_points_put_callback_ends_with_its_own_move() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(&[], FOLLOW).await;
+    for mode in [0.0, 1.0, 2.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        command(&f, 1.0).await;
+        done(&f).await;
+        let first = asked(&f, 14.0).await;
+        coarse_moving(&f).await;
+        let second = asked(&f, 28.0).await;
+        ends(first).await;
+        ends(second).await;
+        assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 0.0, "mode {mode}");
+        let place = f64_of(&f.ioc, "X:cm.RBV") + f64_of(&f.ioc, "X:fm.RBV");
+        assert!((place - 28.0).abs() < 0.05, "mode {mode}: at {place}");
+    }
+    seq_stop(f.tid);
+}
+
+/// A set point put with callback while the program is down is not served
+/// when it starts, and its put ends.
+#[epics_base_rs::epics_test]
+async fn a_set_points_put_callback_from_before_the_start_ends() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let mut f = boot(&[]).await;
+    command(&f, 0.0).await;
+    done(&f).await;
+    seq_stop(f.tid);
+    let unserved = asked(&f, 4.0).await;
+    f.tid = seq(
+        &flexCombinedMotion,
+        "P=X:,M=flex,C=cap,FM=fm,CM=cm",
+        0,
+        &f.ioc,
+    )
+    .expect("flexCombinedMotion starts");
+    ends(unserved).await;
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 0.0);
+    command(&f, 2.0).await;
+    done(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 2.0);
+    seq_stop(f.tid);
+}
+
+/// The puts with callback of a CA client, while another sees busy at 1.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_ca_clients_put_callback_ends_with_its_move() {
+    let Some(port) = crate::guarded_motor::rerun() else {
+        return;
+    };
+    let f = boot_with(&[], FOLLOW).await;
+    let server = epics_ca_rs::server::CaServerBuilder::serving(f.ioc.clone(), None, None)
+        .port(port)
+        .tcp_port(0)
+        .build()
+        .await
+        .unwrap();
+    let serving = tokio::spawn(async move { server.run().await });
+    let client = epics_ca_rs::client::CaClient::new().await.unwrap();
+    let watcher = epics_ca_rs::client::CaClient::new().await.unwrap();
+    command(&f, 1.0).await;
+    done(&f).await;
+    for mode in [0.0, 1.0, 2.0, 3.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        for sp in ["-14", "14", "14"] {
+            let mut moved = std::pin::pin!(client.caput_callback("X:flex:setPoint", sp, 10.0));
+            let mut seen = 0;
+            loop {
+                tokio::select! {
+                    ended = &mut moved => {
+                        ended.unwrap_or_else(|e| panic!("mode {mode}, {sp}: {e:?}"));
+                        break;
+                    }
+                    busy = watcher.caget("X:flex:busy") => {
+                        seen += usize::from(busy.unwrap().1.to_f64() == Some(1.0));
+                    }
+                }
+            }
+            let (_, busy) = watcher.caget("X:flex:busy").await.unwrap();
+            assert_eq!(busy.to_f64(), Some(0.0), "mode {mode}, {sp}");
+            let coarse = mode != 3.0 && sp == "-14";
+            assert!(seen > 0 || !coarse, "mode {mode}, {sp}: busy was never 1");
+        }
+    }
+    serving.abort();
+    seq_stop(f.tid);
 }
 
 /// A stop ends a coarse move at once, and the program makes no further one,

@@ -126,7 +126,10 @@ ss combinedMotionMain
       if (stop)
         PVPUT(stop_put, 0);
       if (!efTest(set_point_mon))
-        PVPUT(busy_put, 0);
+      {
+        busy_put = 0;
+        pvPut(busy_put);
+      }
     } state idle
   }
 
@@ -444,10 +447,15 @@ ss combinedMotionMain
     {
       /* Process the reset-busy calcout */
       /*PVPUT(reset_busy_put, 1);*/
-      /* Reset the busy record. C defect fixed: not under a set point that
-      ** has come during this move, whose busy it is. */
+      /* Reset the busy record. C defects fixed: not under a set point that
+      ** has come during this move, whose busy it is, and with a put that does
+      ** not wait: a set point put with callback holds the record until busy
+      ** is 0. */
       if (!efTest(set_point_mon))
-        PVPUT(busy_put, 0);
+      {
+        busy_put = 0;
+        pvPut(busy_put);
+      }
       
       DEBUG_PRINT(3, "resetBusy -> idle\n");
     } state idle

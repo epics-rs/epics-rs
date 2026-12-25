@@ -9,7 +9,7 @@ use epics_base_rs::error::{CaError, CaResult, DbResult};
 use epics_base_rs::server::device_support::Dpvt;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{
-    FieldDesc, ProcessAction, ProcessActions, ProcessOutcome, Record, ReturnPact,
+    FieldDesc, ProcessAction, ProcessActions, ProcessOutcome, Record,
 };
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue};
 
@@ -42,11 +42,7 @@ impl Chained {
     fn put_out(&self, value: f64) -> ProcessAction {
         let (link_field, value) = ("OUT", EpicsValue::Double(value));
         if self.failing {
-            ProcessAction::WriteDbLinkOrReturn {
-                link_field,
-                value,
-                pact: ReturnPact::Clear,
-            }
+            ProcessAction::WriteDbLinkOrReturn { link_field, value }
         } else {
             ProcessAction::WriteDbLink { link_field, value }
         }

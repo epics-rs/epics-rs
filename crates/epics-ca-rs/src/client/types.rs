@@ -41,6 +41,9 @@ pub(crate) const SEND_BACKLOG_WAIT_ABOVE: usize = 0x58000;
 /// How far the wait drains the queue: C `comQueSend::flushBlockThreshold`.
 pub(crate) const SEND_BACKLOG_RESUME_AT: usize = 16 * crate::protocol::COM_BUF_SIZE;
 
+/// The queue a circuit's writer drains.
+type WriteTx = mpsc::UnboundedSender<Vec<u8>>;
+
 /// Cloneable write handle for an established virtual circuit.
 ///
 /// Each channel's snapshot carries the one of the circuit it was created
@@ -52,7 +55,7 @@ pub(crate) const SEND_BACKLOG_RESUME_AT: usize = 16 * crate::protocol::COM_BUF_S
 pub(crate) struct DirectServerWriter {
     /// Private, so a frame reaches the circuit only through
     /// [`Self::send_frame`], which counts it.
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    write_tx: WriteTx,
     /// The circuit's own IO table: a request sent through this writer
     /// registers here, so its answer and its disconnect come from the
     /// circuit that carries it.
@@ -60,7 +63,7 @@ pub(crate) struct DirectServerWriter {
 }
 
 impl DirectServerWriter {
-    pub(crate) fn new(write_tx: mpsc::UnboundedSender<Vec<u8>>, io: Arc<CircuitIo>) -> Self {
+    pub(crate) fn new(write_tx: WriteTx, io: Arc<CircuitIo>) -> Self {
         Self { write_tx, io }
     }
 
@@ -74,21 +77,7 @@ impl DirectServerWriter {
     /// counts each of them once.
     #[inline]
     pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
-        self.io.send.queued(frame.len());
-        self.send_counted(frame)
-    }
-
-    /// [`Self::send_frame`] for a frame the backlog counts already. Out of
-    /// line, or the channel's `send` is a call for every put.
-    #[inline(never)]
-    fn send_counted(&self, frame: Vec<u8>) -> CaResult<()> {
-        let len = frame.len();
-        if self.write_tx.send(frame).is_err() {
-            // Nothing will drain it: the writer that would has ended.
-            self.io.send.uncount(&[len]);
-            return Err(CaError::Disconnected);
-        }
-        Ok(())
+        self.io.send.send_frame(&self.write_tx, frame)
     }
 
     /// The client is done with the circuit: admit no further request, and
@@ -161,7 +150,7 @@ impl SendBacklog {
             while self.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_RESUME_AT
                 && let Some((_, waiting)) = gate.line.waiting.pop_first()
             {
-                waiting.queue(&gate.holds, &mut told);
+                waiting.queue(self, &gate.holds, &mut told);
             }
         }
         for sent in told {
@@ -183,6 +172,26 @@ impl SendBacklog {
         SEND_BACKLOG_WAIT_ABOVE
             .saturating_add(largest)
             .saturating_mul(2)
+    }
+
+    /// [`DirectServerWriter::send_frame`], on the circuit's `write_tx`.
+    #[inline]
+    fn send_frame(&self, write_tx: &WriteTx, frame: Vec<u8>) -> CaResult<()> {
+        self.queued(frame.len());
+        self.send_counted(write_tx, frame)
+    }
+
+    /// [`Self::send_frame`] for a frame counted already. Out of line, or the
+    /// channel's `send` is a call for every put.
+    #[inline(never)]
+    fn send_counted(&self, write_tx: &WriteTx, frame: Vec<u8>) -> CaResult<()> {
+        let len = frame.len();
+        if write_tx.send(frame).is_err() {
+            // Nothing will drain it: the writer that would has ended.
+            self.uncount(&[len]);
+            return Err(CaError::Disconnected);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -313,9 +322,10 @@ enum Request {
     Late(Box<dyn FnOnce(&Admission<'_>) + Send>),
 }
 
-/// One frame a request in the line queues in its turn.
+/// One frame a request in the line queues in its turn, on the line's own
+/// circuit: it holds no [`DirectServerWriter`], which holds that circuit.
 struct Act {
-    writer: DirectServerWriter,
+    write_tx: WriteTx,
     cid: u32,
     frame: Vec<u8>,
     /// The [`HeldPlace`] its channel holds behind `frame`, and whom to tell.
@@ -324,12 +334,19 @@ struct Act {
 
 impl Waiting {
     /// `told` is told once the admission is released.
-    fn queue(self, holds: &RefCell<Holds>, told: &mut Vec<oneshot::Sender<()>>) {
+    fn queue(
+        self,
+        send: &SendBacklog,
+        holds: &RefCell<Holds>,
+        told: &mut Vec<oneshot::Sender<()>>,
+    ) {
         let admission = Admission { holds, line: None };
         let queued = match self.request {
             Request::Made(acts) => {
                 let some = !acts.is_empty();
-                let sent = acts.into_iter().map(|act| act.queue(&admission, told));
+                let sent = acts
+                    .into_iter()
+                    .map(|act| act.queue(send, &admission, told));
                 some & sent.fold(true, |all, sent| all & sent)
             }
             Request::Late(enqueue) => {
@@ -345,11 +362,18 @@ impl Waiting {
 }
 
 impl Act {
-    fn queue(self, admission: &Admission<'_>, told: &mut Vec<oneshot::Sender<()>>) -> bool {
+    fn queue(
+        self,
+        send: &SendBacklog,
+        admission: &Admission<'_>,
+        told: &mut Vec<oneshot::Sender<()>>,
+    ) -> bool {
         match self.place {
-            None => admission.send(&self.writer, self.cid, self.frame).is_ok(),
+            None => admission
+                .send_in_turn(send, &self.write_tx, self.cid, self.frame)
+                .is_ok(),
             Some((token, placed)) => {
-                let sent = self.writer.send_frame(self.frame).is_ok();
+                let sent = send.send_frame(&self.write_tx, self.frame).is_ok();
                 if sent {
                     admission.holds.borrow_mut().place(self.cid, token);
                     told.push(placed);
@@ -434,20 +458,30 @@ impl Admission<'_> {
     fn send_behind(&self, writer: &DirectServerWriter, cid: u32, frame: Vec<u8>) -> CaResult<()> {
         if let Some(line) = self.line {
             line.borrow_mut().push(Act {
-                writer: writer.clone(),
+                write_tx: writer.write_tx.clone(),
                 cid,
                 frame,
                 place: None,
             });
             return Ok(());
         }
+        self.send_in_turn(&writer.io.send, &writer.write_tx, cid, frame)
+    }
+
+    fn send_in_turn(
+        &self,
+        send: &SendBacklog,
+        write_tx: &WriteTx,
+        cid: u32,
+        frame: Vec<u8>,
+    ) -> CaResult<()> {
         match self.holds.borrow_mut().channels.get_mut(&cid) {
             Some(held) => {
-                writer.io.send.queued(frame.len());
+                send.queued(frame.len());
                 held.push_back(Held::Frame(frame));
                 Ok(())
             }
-            None => writer.send_frame(frame),
+            None => send.send_frame(write_tx, frame),
         }
     }
 
@@ -473,7 +507,7 @@ impl Admission<'_> {
         if let Some(line) = self.line {
             let (placed, reached) = oneshot::channel();
             line.borrow_mut().push(Act {
-                writer: writer.clone(),
+                write_tx: writer.write_tx.clone(),
                 cid,
                 frame: read,
                 place: Some((token, placed)),
@@ -563,7 +597,7 @@ impl HeldPlace {
             }
         }
         while let Some(Held::Frame(frame)) = held.front_mut() {
-            let _ = self.writer.send_counted(std::mem::take(frame));
+            let _ = send.send_counted(&self.writer.write_tx, std::mem::take(frame));
             held.pop_front();
         }
         if held.is_empty() {

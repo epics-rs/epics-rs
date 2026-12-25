@@ -178,9 +178,9 @@ async fn main() -> CaResult<()> {
     let holder_for_config = holder.clone();
     let holder_for_report = holder.clone();
 
-    // The server port comes from `IocApplication::new()`, which resolves
-    // EPICS_CAS_SERVER_PORT / EPICS_CA_SERVER_PORT through C
-    // `envGetInetPortConfigParam` (`runtime::net::cas_server_port`).
+    // `iocInit` takes the server port from EPICS_CAS_SERVER_PORT /
+    // EPICS_CA_SERVER_PORT through C `envGetInetPortConfigParam`
+    // (`runtime::net::cas_server_port`).
     let mut app = IocApplication::new();
     let (asyn_name, asyn_factory) = asyn_rs::asyn_record::asyn_record_factory();
     app = app.register_record_type(asyn_name, move || asyn_factory());

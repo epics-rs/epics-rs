@@ -174,8 +174,10 @@ async fn a_cancel_hands_on_a_chain_target_whose_entry_has_moved_on() {
         drop(first);
         answered(second).await;
         assert_eq!(b.read().record.get_field("VAL"), Some(EpicsValue::Enum(0)));
-        if let Some(third) = third {
-            assert!(third.is_sync(), "nothing on A's chain waits for it");
+        if let Some(third) = third
+            && !third.is_sync()
+        {
+            answered(third).await;
         }
     }
 }

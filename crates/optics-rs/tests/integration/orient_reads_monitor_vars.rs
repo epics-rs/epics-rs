@@ -13,6 +13,7 @@ use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{SeqThreadId, seq, seq_stop};
+use fact_budget::FACT_BUDGET;
 use optics_rs::snl::orient::orient;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -900,6 +901,22 @@ async fn a_singular_user_a0_fails() {
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
 }
 
+/// A user's A0 that can be inverted is good, also after one that could not.
+#[epics_base_rs::epics_test]
+async fn a_good_user_a0_ends_a_failed_one() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot().await;
+    let a0_11 = f64_of(&ioc, &format!("{P}A0_11")).await;
+    put(&db, "A0_11", 0.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    put(&db, "A0_11", a0_11).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 1.0).await;
+    put(&db, "H", 4.0).await;
+    wait_near(&ioc, &format!("{P}TTH"), 24.3414).await;
+}
+
 /// A user's OMTX element is checked against the secondary reflection of
 /// the last calc_OMTX; one that fails sends newOMTX to manual
 /// (orient_st.st:721-747, :977-979).
@@ -1113,7 +1130,7 @@ async fn a_drive_a_motor_refuses_at_once_is_done() {
         post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
         put(&db, "H", 4.0).await;
         for want in [1.0, 0.0] {
-            while task::timeout(fact_budget::FACT_BUDGET, waiting.recv_f64())
+            while task::timeout(FACT_BUDGET, waiting.recv_f64())
                 .await
                 .unwrap_or_else(|_| panic!("waiting4motTTH did not go to {want}"))
                 .unwrap()
@@ -1137,7 +1154,8 @@ async fn a_drive_a_motor_refuses_at_once_is_done() {
 }
 
 /// a=0 live gives calc_A0 a NaN matrix, which invertArray's
-/// `fabs(det) > SMALL` refuses, so A0 fails and is left identity.
+/// `fabs(det) > SMALL` refuses, so A0 fails. It is shown as zeros, which
+/// orient's clause for a written A0 refuses too when the puts come back.
 #[epics_base_rs::epics_test]
 async fn a_zero_a_live_fails_a0() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1146,7 +1164,65 @@ async fn a_zero_a_live_fails_a0() {
     let (ioc, db, _orient) = boot().await;
     put(&db, "a", 0.0).await;
     wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
-    assert_eq!(f64_of(&ioc, &format!("{P}A0_11")).await, 1.0);
+    assert_eq!(f64_of(&ioc, &format!("{P}A0_11")).await, 0.0);
+    assert!(put_completes(&db, "L", 1.0, FACT_BUDGET).await);
+    assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 2.0);
+}
+
+/// A user types an A0 after a failed lattice, one element after the other:
+/// it is good with the last one and not with the first, whatever it holds.
+#[epics_base_rs::epics_test]
+async fn an_a0_typed_after_a_failed_one_is_good_when_it_is_whole() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot().await;
+    put(&db, "a", 0.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    for (element, k) in [("A0_11", 4.0), ("A0_22", 5.0)] {
+        put(&db, element, 2.0).await;
+        assert!(put_completes(&db, "K", k, FACT_BUDGET).await);
+        assert_eq!(
+            f64_of(&ioc, &format!("{P}A0_state")).await,
+            2.0,
+            "{element}"
+        );
+    }
+    put(&db, "A0_33", 2.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 1.0).await;
+}
+
+/// An A0 that comes good after a failed one may stand half typed: in Auto no
+/// motor moves to its angles, and Auto is the user's to set again.
+#[epics_base_rs::epics_test]
+async fn an_a0_that_comes_good_moves_no_motor_by_itself() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot_sim().await;
+    let mut k_busy = DbSubscription::subscribe(&db, format!("{P}K_busy"))
+        .await
+        .unwrap();
+    post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
+    put_h4_k4(&db).await;
+    rise_and_fall(&mut k_busy).await;
+    let sent = f64_of(&ioc, "X:m:tth.VAL").await;
+    let a0_11 = f64_of(&ioc, &format!("{P}A0_11")).await;
+    put(&db, "A0_11", 0.0).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    put(&db, "A0_11", 1.1 * a0_11).await;
+    wait_for_msg(&ioc, "New A0 is good; motPut_Auto now Manual").await;
+    wait_for(&ioc, &format!("{P}Alert"), 1.0).await;
+    put(&db, "K", 4.0).await;
+    rise_and_fall(&mut k_busy).await;
+    let angle = f64_of(&ioc, &format!("{P}TTH")).await;
+    assert!((angle - sent).abs() > 1.0, "TTH {angle}, was {sent}");
+    assert_eq!(f64_of(&ioc, "X:m:tth.VAL").await, sent);
+    assert_eq!(f64_of(&ioc, &format!("{P}motPut_Auto")).await, 0.0);
+
+    post(&db, &[(format!("{P}motPut_Auto"), EpicsValue::Enum(1))]);
+    put(&db, "K", 4.0).await;
+    wait_near(&ioc, "X:m:tth.VAL", angle).await;
 }
 
 /// The four RBV connect monitors raise motRBV_mon (orient_st.st:155-158),
@@ -1179,4 +1255,65 @@ async fn standing_readbacks_convert_when_the_matrices_go_good() {
     let _orient = start(&ioc, "phi");
     wait_for_msg(&ioc, "Successful OMTX calc").await;
     wait_near(&ioc, &format!("{P}H_RBV"), 4.0).await;
+}
+
+/// `caput -c` of `{P}field`: has its completion come within `budget`?
+async fn put_completes(db: &PvDatabase, field: &str, v: f64, budget: Duration) -> bool {
+    use std::future::IntoFuture;
+    let done = db
+        .put_record_field_from_ca(format!("{P}{field}"), "VAL", EpicsValue::Double(v))
+        .await
+        .unwrap();
+    match done.into_handle() {
+        None => true,
+        Some(rx) => task::timeout(budget, rx.into_future()).await.is_ok(),
+    }
+}
+
+/// Live with a bad matrix, a put of an HKL, of a trial angle or of the cell
+/// moves nothing and completes.
+#[epics_base_rs::epics_test]
+async fn a_live_put_with_a_bad_matrix_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot().await;
+    post(&db, &[(format!("{P}K2"), EpicsValue::Double(0.0))]);
+    post(&db, &[(format!("{P}OMTX_Calc"), EpicsValue::Enum(1))]);
+    wait_for(&ioc, &format!("{P}OMTX_state"), 2.0).await;
+    for (field, v) in [("H", 4.0), ("TTH", 4.0), ("a", 0.0), ("L", 1.0)] {
+        assert!(put_completes(&db, field, v, FACT_BUDGET).await, "{field}");
+        assert_eq!(f64_of(&ioc, &format!("{P}Busy")).await, 0.0, "{field}");
+    }
+    assert_eq!(f64_of(&ioc, &format!("{P}A0_state")).await, 2.0);
+}
+
+/// In init's retry loop, the state orient.db's zero cell leaves it in, a put
+/// completes with the next retry; a "Move" stands until orient is live.
+#[epics_base_rs::epics_test]
+async fn a_put_before_the_matrices_are_good_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot_with(&[]).await;
+    wait_for(&ioc, &format!("{P}A0_state"), 2.0).await;
+    for (field, v) in [("H", 4.0), ("PHI", 4.0), ("a", 5.431)] {
+        assert!(put_completes(&db, field, v, FACT_BUDGET).await, "{field}");
+    }
+    // absence-window: the retries that ended the puts above come each second.
+    let two_retries = Duration::from_millis(2500);
+    assert!(!put_completes(&db, "motPut", 1.0, two_retries).await);
+}
+
+/// The puts enter_monitor_all drops at the end of its delay complete then:
+/// the motors' connect monitors take orient through newMotors to putAll.
+#[epics_base_rs::epics_test]
+async fn a_put_dropped_at_going_live_completes() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, db, _orient) = boot_with(&good_inputs()).await;
+    wait_for_msg(&ioc, "Successful OMTX calc").await;
+    assert!(put_completes(&db, "H", 4.0, FACT_BUDGET).await);
+    wait_live(&ioc).await;
 }

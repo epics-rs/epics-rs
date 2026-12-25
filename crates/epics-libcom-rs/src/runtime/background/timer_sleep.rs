@@ -518,16 +518,23 @@ mod tests {
         let th_long = timer.handle();
         let tx_long = tx.clone();
         let long = std::thread::spawn(move || {
-            drive(sleep(&th_long, Duration::from_millis(150)), || false).unwrap();
+            // not-a-wait: a deadline that never comes; `expire_all` fires it.
+            drive(sleep(&th_long, Duration::MAX), || false).unwrap();
             tx_long.send("long").unwrap();
         });
         let th_short = timer.handle();
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while th_short.scheduled_count() == 0 {
+            assert!(Instant::now() < deadline, "the long sleep never armed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let short = std::thread::spawn(move || {
             drive(sleep(&th_short, Duration::from_millis(30)), || false).unwrap();
             tx.send("short").unwrap();
         });
 
         assert_eq!(rx.recv_timeout(T).unwrap(), "short");
+        timer.handle().expire_all();
         assert_eq!(rx.recv_timeout(T).unwrap(), "long");
         long.join().unwrap();
         short.join().unwrap();

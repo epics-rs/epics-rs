@@ -50,9 +50,8 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    # A cold Unix build (macos-arm64 17-24 min on fork runs, whose ci/*
-    # branches never restore a cache) plus the Test step's 30 min cap, so a
-    # hang still ends at that cap rather than here.
+    # A cold Linux build plus the Test step's 30 min cap, so a hang still ends
+    # at that cap rather than here. The other cells set both limits.
     timeout-minutes: ${{ matrix.timeout || 60 }}
     strategy:
       # One platform failing must not cancel the others — each cell
@@ -66,11 +65,17 @@ jobs:
             os: ubuntu-24.04-arm
           - name: macos-arm64
             os: macos-latest
+            # A cold build takes 17-24 min.
+            timeout: 80
+            # nextest took 27.5-29.5 min (#288, #298, #302).
+            test_timeout: 45
           - name: macos-x86_64
             os: macos-15-intel
             # Cold cache: build 24 min + nextest 14 min (fork run
             # 39797956905). No cache is saved until one run passes.
             timeout: 95
+            # nextest ran 29 min 44 s (job 159489194698).
+            test_timeout: 45
           # Build ~20 min, then nextest ran 13927 of 17023 tests in 25 min
           # before the 45 min default cancelled the job (run 39710144196).
           - name: windows-x86_64
@@ -155,7 +160,7 @@ jobs:
       # reads epics-base sources directly and this job provisions none.
       # Below the job timeout, so a hang fails this step and the job log is
       # kept; `--status-level slow` is what prints the SLOW line naming a
-      # stuck test (profile.ci stops at `retry`). Unix cells take 12-25 min; Windows sets its own.
+      # stuck test (profile.ci stops at `retry`). Cells that take longer set their own.
       - name: Test (nextest)
         timeout-minutes: ${{ matrix.test_timeout || 30 }}
         run: cargo nextest run --workspace --exclude epics-oracle-rs --profile ci --status-level slow

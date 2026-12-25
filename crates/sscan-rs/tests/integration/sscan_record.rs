@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::sleep;
+use epics_base_rs::runtime::task::{sleep, timeout};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -361,13 +361,17 @@ async fn two_posts_of_one_field_in_one_pass_arrive_in_order() {
     let db = ioc(ONE_D).await;
     connected(&db, "S", &["P1NV", "D01NV", "T1NV"]).await;
     let mut faze = DbSubscription::subscribe(&db, "S.FAZE").await.unwrap();
-    sleep(Duration::from_millis(50)).await;
-    drain(&mut faze);
-    start(&db, "S").await;
-    finished(&db, "S").await;
-    sleep(Duration::from_millis(50)).await;
-    let seen = drain(&mut faze);
-    assert_eq!(seen[..2], [1.0, 4.0], "FAZE events: {seen:?}");
+    // P1NV is 0 before P1's read link is up: the first scan may wait for it.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        start(&db, "S").await;
+        seen.clear();
+        while seen.last() != Some(&0.0) {
+            let event = timeout(fact_budget::FACT_BUDGET, faze.recv_f64()).await;
+            seen.push(event.expect("a FAZE event").expect("the monitor"));
+        }
+    }
+    assert!(seen.starts_with(&[1.0, 4.0]), "FAZE events: {seen:?}");
 }
 
 /// Centre of mass moves every valid positioner to its own centre. C's
@@ -596,6 +600,35 @@ record(sscan, "S") {
     finished(&db, "S").await;
     assert_eq!(arr(&db, "S.P1RA", 3), [1.0, 2.0, 3.0]);
     assert_eq!(arr(&db, "S.D01DA", 3), [2.5, 2.5, 2.5]);
+}
+
+/// `dbGet(.., DBR_FLOAT, ..)` of an lso is the number its text spells; one
+/// that fails, or finds a `LEN` of 0, leaves the detector's last value.
+#[epics_base_rs::epics_test]
+async fn a_local_long_string_detector_takes_the_number_in_its_text() {
+    let db = ioc(r#"record(lso, "NUM") { field(SIZV, "60") }
+record(lso, "NEW") { field(SIZV, "60") }
+record(sscan, "S") {
+  field(MPTS, "10")
+  field(NPTS, "2")
+  field(D01PV, "NUM")
+  field(D02PV, "NEW")
+  field(R1PV, "NUM")
+}"#)
+    .await;
+    connected(&db, "S", &["D01NV", "D02NV", "R1NV"]).await;
+    put(&db, "NUM", EpicsValue::String("44.5".into())).await;
+    start(&db, "S").await;
+    finished(&db, "S").await;
+    assert_eq!(arr(&db, "S.D01DA", 2), [44.5, 44.5]);
+    assert_eq!(arr(&db, "S.D02DA", 2), [0.0, 0.0]);
+    assert_eq!(arr(&db, "S.P1RA", 2), [44.5, 44.5]);
+    put(&db, "NUM", EpicsValue::String("ON".into())).await;
+    put(&db, "NEW", EpicsValue::String("7".into())).await;
+    start(&db, "S").await;
+    finished(&db, "S").await;
+    assert_eq!(arr(&db, "S.D01DA", 2), [44.5, 44.5]);
+    assert_eq!(arr(&db, "S.D02DA", 2), [7.0, 7.0]);
 }
 
 /// Whether a `S:special:connect` line in `errlog` says `what`.

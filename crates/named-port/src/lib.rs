@@ -17,12 +17,13 @@
 //!
 //! Every number this crate hands out is a [`HeldPort`]: a number from
 //! [`DRAWN`] leased to that value alone, across every process of the user,
-//! until it drops. The lease is an exclusive lock on the number's file in one
-//! directory under [`std::env::temp_dir`], so it outlives the subject's
-//! sockets and its restarts, and the OS releases it when the holder dies. No
-//! `bind(0)` or `connect()` is handed a number in [`DRAWN`], so the only other
-//! takers are programs that bind one by name, another user's tests among
-//! them, and the draw skips a number a probe bind finds held.
+//! until it drops. The lease is an exclusive lock on the number's file in the
+//! user's one lease directory, `/tmp/named-port-leases-<uid>` (Windows: under
+//! [`std::env::temp_dir`]), so it outlives the subject's sockets and its
+//! restarts, and the OS releases it when the holder dies. No `bind(0)` or
+//! `connect()` is handed a number in [`DRAWN`], so the only other takers are
+//! programs that bind one by name, another user's tests among them, and the
+//! draw skips a number a probe bind finds held.
 //!
 //! The lease is not a socket: the subject binds its number with whatever
 //! options it sets. A test that needs a refusal takes a hold that binds one
@@ -61,7 +62,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use epics_libcom_rs::net::port_held;
 use epics_libcom_rs::runtime::socket::{Readiness, poll_ready};
@@ -221,15 +222,23 @@ fn probe_bind(ty: Type, port: u16) -> io::Result<()> {
 
 /// Where every process of this user keeps its leases, one file a number.
 ///
-/// Per user, as the temp dir already is on macOS and Windows: on unix the
-/// draw makes it 0700, so one another user made refuses this one's files.
+/// On unix not under `TMPDIR`: two runs that set one each would lease one
+/// number twice. Per user, as the temp dir already is on Windows: the draw
+/// makes it 0700, so one another user made refuses this one's files.
 fn lease_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os(tests::LEASE_DIR) {
+        return dir.into();
+    }
     #[cfg(unix)]
     // SAFETY: getuid cannot fail.
-    let name = format!("named-port-leases-{}", unsafe { libc::getuid() });
+    let (temp, name) = (
+        "/tmp",
+        format!("named-port-leases-{}", unsafe { libc::getuid() }),
+    );
     #[cfg(not(unix))]
-    let name = "named-port-leases";
-    std::env::temp_dir().join(name)
+    let (temp, name) = (std::env::temp_dir(), "named-port-leases");
+    Path::new(&temp).join(name)
 }
 
 /// An exclusive lock on a number's file, released when it drops.
@@ -789,22 +798,16 @@ mod tests {
     #[test]
     fn an_unusable_lease_dir_panics_naming_it() {
         use std::os::unix::fs::PermissionsExt;
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir(LEASE_DIR) else {
             return;
-        }
+        };
         // SAFETY: geteuid cannot fail.
         if unsafe { libc::geteuid() } == 0 {
             return; // root writes a 0500 directory; nothing to check there.
         }
-        let base = std::env::temp_dir().join(format!("named-port-unusable-{}", std::process::id()));
-        let dir = base.join(lease_dir().file_name().unwrap());
-        std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o500)).unwrap();
-        // SAFETY: the child runs this test alone, and nothing else reads TMPDIR.
-        unsafe { own_process::set_in_own_process("TMPDIR", &base) };
         let caught = epics_libcom_rs::runtime::background::facility::contain(HeldPort::tcp);
-        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
-        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o700)).unwrap();
         let text = *caught.err().unwrap().downcast::<String>().unwrap();
         assert!(text.contains(&dir.display().to_string()), "{text}");
     }
@@ -815,20 +818,16 @@ mod tests {
     #[test]
     fn a_draw_makes_the_lease_dir_this_users_alone() {
         use std::os::unix::fs::PermissionsExt;
-        if own_process::rerun_with_env::<&str>(&[]) {
+        let Some(dir) = own_process::rerun_in_temp_dir(LEASE_DIR) else {
             return;
-        }
-        let base = std::env::temp_dir().join(format!("named-port-mode-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        // SAFETY: the child runs this test alone, and nothing else reads TMPDIR.
-        unsafe { own_process::set_in_own_process("TMPDIR", &base) };
+        };
+        std::fs::remove_dir(&dir).unwrap();
         let mode = || std::fs::metadata(lease_dir()).unwrap().permissions().mode() & 0o777;
         drop(HeldPort::tcp());
         let made = mode();
         std::fs::set_permissions(lease_dir(), PermissionsExt::from_mode(0o775)).unwrap();
         drop(HeldPort::tcp());
         let found = mode();
-        std::fs::remove_dir_all(&base).unwrap();
         assert_eq!((made, found), (0o700, 0o700), "{made:o} {found:o}");
     }
 
@@ -966,12 +965,33 @@ mod tests {
         assert_eq!(&buf[..n], b"held");
     }
 
-    /// Reruns the calling test in a child whose temp dir, and so its lease
-    /// directory, no other draw shares: a number it releases stays free until
-    /// it leases it again. `true` in the parent, which returns.
+    /// A process on another temp dir is refused the number too, or two runs
+    /// with a `TMPDIR` each would give one number to two subjects.
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_holds_for_a_process_on_another_temp_dir() {
+        let Some([port]) = rerun_holding_ports([HeldPort::tcp], |_| Vec::new()) else {
+            return;
+        };
+        let temp = std::env::temp_dir().join(format!("named-port-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        // SAFETY: the child runs this test alone, and nothing else reads TMPDIR.
+        unsafe { own_process::set_in_own_process("TMPDIR", &temp) };
+        // Makes the lease directory, wherever this process looks for it.
+        drop(HeldPort::tcp());
+        let lease = try_lease(port);
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert!(lease.is_none(), "{port} leased by two processes");
+    }
+
+    /// Names the lease directory of a test that needs one of its own.
+    pub(super) const LEASE_DIR: &str = "NAMED_PORT_LEASE_DIR";
+
+    /// Reruns the calling test in a child whose lease directory no other draw
+    /// shares: a number it releases stays free until it leases it again.
+    /// `true` in the parent, which returns.
     fn in_a_private_lease_dir() -> bool {
-        let var = if cfg!(windows) { "TMP" } else { "TMPDIR" };
-        own_process::rerun_in_temp_dir(var).is_none()
+        own_process::rerun_in_temp_dir(LEASE_DIR).is_none()
     }
 
     /// A lease ends with its holder's process, however that ends.

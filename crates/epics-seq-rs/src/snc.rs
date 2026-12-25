@@ -25,6 +25,7 @@ pub mod rust_out;
 pub mod seq_prim_types;
 mod snl;
 pub mod sym_table;
+mod target;
 pub mod type_check;
 pub mod types;
 pub mod var_types;

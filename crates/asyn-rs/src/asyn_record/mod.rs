@@ -9710,26 +9710,36 @@ mod tests {
     fn a_syncio_call_queued_before_its_port_drops_fails_at_the_lock_port_deadline() {
         use std::time::{Duration, Instant};
 
-        let mut port = JammedPort::new("syncio_park");
-        let sio = crate::sync_io::SyncIOHandle::from_handle(
-            port.handle.clone(),
-            0,
-            Duration::from_millis(200),
-            crate::interfaces::InterfaceType::Int32,
-        )
-        .unwrap();
-        let (got_tx, got) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let r = sio.read_int32(0);
-            let _ = got_tx.send((started.elapsed(), r));
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        port.release();
-        let (took, r) = got
-            .recv_timeout(Duration::from_secs(6))
-            .expect("the SyncIO read never returned");
-        assert!(r.unwrap_err().is_queue_timeout());
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut attempt = 0;
+        let took = loop {
+            attempt += 1;
+            let mut port = JammedPort::new(&format!("syncio_park_{attempt}"));
+            let sio = crate::sync_io::SyncIOHandle::from_handle(
+                port.handle.clone(),
+                0,
+                Duration::from_millis(200),
+                crate::interfaces::InterfaceType::Int32,
+            )
+            .unwrap();
+            let (got_tx, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let r = sio.read_int32(0);
+                let _ = got_tx.send((started.elapsed(), r));
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            port.release();
+            let (took, r) = got
+                .recv_timeout(Duration::from_secs(6))
+                .expect("the SyncIO read never returned");
+            let err = r.unwrap_err();
+            if err.is_queue_timeout() {
+                break took;
+            }
+            // The port was down before the read was queued.
+            assert!(Instant::now() < deadline, "{err:?}");
+        };
         assert!(took >= crate::user::QUEUE_LOCK_PORT_TIMEOUT, "{took:?}");
     }
 

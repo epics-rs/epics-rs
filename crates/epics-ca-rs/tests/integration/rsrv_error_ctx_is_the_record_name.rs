@@ -14,7 +14,6 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
 
 use epics_base_rs::server::records::longout::LongoutRecord;
 use epics_ca_rs::protocol::{
@@ -49,7 +48,8 @@ fn frames_until_eof(sock: &mut TcpStream) -> Vec<(CaHeader, Vec<u8>)> {
 /// Open `pv` and send `request` on it; return `(status, ctx)` of the error.
 fn refuse(port: u16, pv: &str, request: impl Fn(u32) -> Vec<u8>) -> (u32, String) {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+        .unwrap();
     let mut version = CaHeader::new(CA_PROTO_VERSION);
     version.count = CA_MINOR_VERSION;
     let name = pad_string(pv);

@@ -1,0 +1,2 @@
+record(calc,"ownBeatBeat") { field(SCAN,".2 second") field(CALC,"7") field(MDEL,"-1") }
+record(longout,"ownBeatPolled") {}

@@ -655,11 +655,6 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
 #[cfg(tokio_backend)]
 struct Stopping;
 
-/// Signals this close together are one request: `timeout` signals its child
-/// and then the child's group.
-#[cfg(tokio_backend)]
-const ONE_REQUEST: Duration = Duration::from_secs(1);
-
 /// See [`GatewayServer::shutdown_handle`].
 #[cfg(tokio_backend)]
 #[derive(Clone)]
@@ -1364,7 +1359,9 @@ impl GatewayServer {
                 if run.recv_timeout(shutdown_signal::TAKES_UP).is_err() {
                     return;
                 }
-                if let Err(RecvTimeoutError::Timeout) = run.recv_timeout(ONE_REQUEST) {
+                if let Err(RecvTimeoutError::Timeout) =
+                    run.recv_timeout(shutdown_signal::ONE_REQUEST)
+                {
                     shutdown_signal::restore_default_action();
                     let _ = run.recv();
                 }
@@ -4951,18 +4948,19 @@ mod tests {
         // which goes on opening descriptors of its own.
         let _repeater =
             std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, repeater)).unwrap();
-        // The first gateway opens what the process keeps for good.
-        drop(gateway_under(".* ALLOW\n", None, false).await);
+        let start_failed = async |mut gw: GatewayServer| {
+            gw.config.preload_path = Some("no such file".into());
+            gw.run().await.expect_err("an unreadable preload file");
+        };
+        // The first gateway to run opens what the process keeps for good.
+        start_failed(gateway_under(".* ALLOW\n", None, false).await).await;
         for ended in ["dropped", "start failed", "stopped", "cancelled"] {
             let before = open_fd_count();
-            let mut gw = gateway_under(".* ALLOW\n", None, false).await;
+            let gw = gateway_under(".* ALLOW\n", None, false).await;
             let client = Arc::downgrade(gw.upstream.client());
             match ended {
                 "dropped" => drop(gw),
-                "start failed" => {
-                    gw.config.preload_path = Some("no such file".into());
-                    gw.run().await.expect_err("an unreadable preload file");
-                }
+                "start failed" => start_failed(gw).await,
                 _ => {
                     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
                     let stop = gw.shutdown_handle();

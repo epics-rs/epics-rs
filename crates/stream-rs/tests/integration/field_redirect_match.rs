@@ -6,6 +6,7 @@
 
 use crate::redirect;
 
+use epics_base_rs::server::database::char_view::long_string_field_text;
 use epics_base_rs::types::EpicsValue;
 use redirect::{REPLIES, get, ioc, process};
 
@@ -76,5 +77,33 @@ record(ao, "h") { field(DTYP, "stream") field(OUT, "@redirect.proto get_time R")
         // TIME written as unix seconds, read back the same
         process(&db, "g").await;
         assert_eq!(process(&db, "h").await, ["1000000000.5"]);
+    });
+}
+
+/// The put side: `dbPutField` into an lso's VAL stores the scanned value's
+/// text, as any `DBF_STRING` field takes it.
+#[test]
+fn a_scanned_value_lands_in_a_long_string_as_its_text() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    REPLIES
+        .lock()
+        .extend([("L1", "hello"), ("L2", "-42"), ("L3", "2.5"), ("L4", "TWO")]);
+    epics_base_rs::runtime::task::test_block_on(async {
+        let db = ioc(r#"
+record(lso, "ls") { field(SIZV, "60") }
+record(ao, "s") { field(DTYP, "stream") field(OUT, "@redirect.proto put_ls_text R") }
+record(ao, "d") { field(DTYP, "stream") field(OUT, "@redirect.proto put_ls_long R") }
+record(ao, "f") { field(DTYP, "stream") field(OUT, "@redirect.proto put_ls_double R") }
+record(ao, "e") { field(DTYP, "stream") field(OUT, "@redirect.proto put_ls_enum R") }
+"#)
+        .await;
+        for (record, text) in [("s", "hello"), ("d", "-42"), ("f", "2.500000"), ("e", "2")] {
+            process(&db, record).await;
+            let stored = long_string_field_text(get(&db, "ls")).text_g();
+            assert_eq!(stored, text, "{record}");
+            assert_eq!(f(get(&db, "ls.LEN")), text.len() as f64 + 1.0, "{record}");
+        }
     });
 }

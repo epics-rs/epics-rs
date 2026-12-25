@@ -145,6 +145,13 @@ pub trait SubscriptionFilter: Send + Sync + 'static {
         None
     }
 
+    /// Whether the log leaves the filter with data of its own in place of the
+    /// field's (C `dbfl_has_copy`), whose elements `dbGet` counts as the log
+    /// has them and never as the record's `get_array_info` does.
+    fn holds_copy(&self) -> bool {
+        false
+    }
+
     /// C's `channelRegisterPost` stage: the filter runs on the log the
     /// event task reads, off the record lock (`dbEvent.c:984-985`), not on
     /// the post (`dbEvent.c:901,923`).
@@ -176,6 +183,8 @@ pub struct FilterChain {
     /// `dbEvent.c:760-770`), a PV that keeps its one element as a scalar
     /// included.
     array_channel: bool,
+    /// [`Self::holds_copy`] of the whole chain this is a half of.
+    copied: bool,
 }
 
 /// The filters in registration order, owned: how a monitor being built takes
@@ -221,6 +230,7 @@ impl FilterChain {
         Self {
             filters,
             array_channel: no_elements > 1,
+            copied: self.copied,
         }
     }
 
@@ -282,11 +292,20 @@ impl FilterChain {
     /// read (`dbEvent.c:901,923` and `:984-985`).
     pub fn split(&self) -> (Self, Self) {
         let (post, pre) = self.filters.iter().cloned().partition(|f| f.post_chain());
+        let copied = self.holds_copy();
         let half = |filters| Self {
             filters,
             array_channel: self.array_channel,
+            copied,
         };
         (half(pre), half(post))
+    }
+
+    /// Whether a log that passed the channel's filters holds a copy
+    /// ([`SubscriptionFilter::holds_copy`]), for a [`Self::split`] half those
+    /// of the other half included.
+    pub fn holds_copy(&self) -> bool {
+        self.copied || self.filters.iter().any(|f| f.holds_copy())
     }
 
     /// Iterate over the filters in registration order.

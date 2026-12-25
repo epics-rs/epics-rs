@@ -618,7 +618,9 @@ pub struct FieldDesc {
     /// `mbbo.VAL` from `SDEF` — so the `.dbd` declaration is a placeholder
     /// carrying only the selector's default. [`Self::dbf_type`] is therefore
     /// NOT what such a field is served as; the record's stored variant is this
-    /// port's `cvt_dbaddr` answer, and it wins.
+    /// port's `cvt_dbaddr` answer, and it wins. The variant follows a load of
+    /// the selector at once: the lock sets, built ahead of `init_record`, ask
+    /// it whether a `$` link is a database link.
     ///
     /// A `special(SPC_DBADDR)` field whose type is nevertheless FIXED
     /// (`compress.VAL` is always a double array, `histogram.VAL` always
@@ -2206,12 +2208,11 @@ pub enum ProcessAction {
 
     /// A [`Self::WriteDbLink`] whose failure is C's `if (status) return
     /// status;`: `process()` returns the put's status there, and the cycle
-    /// runs no further action, alarm commit, monitor or forward link. `pact`
-    /// is what the C `process()` had done to PACT by then.
+    /// runs no further action, alarm commit, monitor or forward link. PACT is
+    /// released, as on every return that is no wait.
     WriteDbLinkOrReturn {
         link_field: &'static str,
         value: EpicsValue,
-        pact: ReturnPact,
     },
 
     /// C `dbPutField(&addr, ...)` over a driver's own PV list, from inside
@@ -2462,17 +2463,6 @@ pub enum ProcessAction {
         prefix: &'static str,
         suffix: &'static str,
     },
-}
-
-/// PACT where a C `process()` returns a failed put's status
-/// ([`ProcessAction::WriteDbLinkOrReturn`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReturnPact {
-    /// Set, and nothing clears it (`tableRecord.c:574-576`, `:1001-1004`).
-    Held,
-    /// Never set: the return comes ahead of `pact = TRUE`
-    /// (`scanparmRecord.c:206`, `:219`).
-    Clear,
 }
 
 /// Where a C `process()` calls `recGblGetTimeStamp` for its cycle

@@ -1,0 +1,21 @@
+1..20
+ok  1 - a string in braces
+ok  2 - a string too short for its text
+ok  3 - a character array in braces
+ok  4 - a text as long as the array
+ok  5 - rows of unsigned characters
+ok  6 - an array of strings
+ok  7 - each string in braces
+ok  8 - nested braces
+ok  9 - no inner braces
+ok 10 - characters
+ok 11 - characters of two rows
+ok 12 - rows of characters and a text
+ok 13 - a row in braces beside characters
+ok 14 - rows in braces at two depths
+ok 15 - a run-time constant
+ok 16 - a string for each PV
+ok 17 - a block's
+ok 18 - a type of the companion's own
+ok 19 - rows of its own type
+ok 20 - its own type for each PV

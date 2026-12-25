@@ -68,9 +68,18 @@ async fn a_null_move_completes_on_its_put_pass() {
             .put_record_field_from_ca("NM:M", "VAL", EpicsValue::Double(0.5))
             .await
             .unwrap();
-        assert!(!done.is_async(), "the put-notify completes on the put pass");
+        assert!(
+            !db.get_record("NM:M").unwrap().read().has_notify(),
+            "the put-notify completes on the put pass"
+        );
         assert_eq!(num(&db, "NM:M.DMOV"), 1.0);
         assert_eq!(num(&db, "NM:M.MOVN"), 0.0);
+        if let Some(answer) = done.into_handle() {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, answer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
     let _ = poll_cmd_tx
         .send(motor_rs::poll_loop::PollCommand::Shutdown)

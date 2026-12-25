@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::snc::driver::{Exit, Snc};
 use crate::snc::gen_ss_code::{gen_funcdef, gen_ss_code};
 use crate::snc::gen_tables::gen_tables;
-use crate::snc::rust_out::{self, Expr, Field, Fn, Item, Stmt, Struct};
+use crate::snc::rust_out::{self, Expr, Field, Fn, Item, Stmt, Struct, ident, item_ident};
 use crate::snc::seq_prim_types::PrimType;
 use crate::snc::types::{
     Ast, Multiplicity, Node, NodeId, NodeTag, Program, VarChan, VarId, VarListId, child,
@@ -73,7 +73,7 @@ pub fn generate_code(snc: &mut Snc, ast: &Ast, prg: &Program) -> Result<(), Exit
         Item::Blank,
         Item::Use {
             public: true,
-            path: format!("seqg::{{{name}, {name}Registrar}}"),
+            path: format!("seqg::{{{}, {name}Registrar}}", item_ident(name)),
         },
     ];
     snc.gen_code(format_args!("{}", rust_out::print(&items)));
@@ -96,7 +96,7 @@ fn gen_init_reg(prog_name: &str) -> Vec<Item> {
                 )),
                 Stmt::Expr(Expr::call(
                     "seqg_rt::seq_register_sequencer_program",
-                    vec![Expr::unary("&", Expr::atom(prog_name))],
+                    vec![Expr::unary("&", Expr::atom(item_ident(prog_name)))],
                 )),
             ],
         }),
@@ -135,6 +135,30 @@ fn push_line_comment(out: &mut Vec<Item>, snc: &Snc, ep: &Node) {
 
 pub(crate) fn vars(ast: &Ast, list: Option<VarListId>) -> impl Iterator<Item = VarId> + '_ {
     std::iter::successors(list.and_then(|l| ast[l].first), |&vp| ast[vp].next)
+}
+
+/// Whether `vp` holds a value of its own, unlike an event flag, a function
+/// or a name of the escaped C.
+pub(crate) fn is_storage(ast: &Ast, vp: VarId) -> bool {
+    !matches!(
+        ast[ast[vp].type_].kind,
+        TypeKind::None | TypeKind::EvFlag | TypeKind::Function { .. }
+    )
+}
+
+/// How generated code spells the name of `vp`: a field of `seqg_vars`, an
+/// item, or a `let` or parameter. Rust lets none of the last hide a
+/// constant or a static, as C does, so they have a spelling of their own.
+pub(crate) fn var_ident(ast: &Ast, vp: VarId) -> String {
+    let var = &ast[vp];
+    let name = var.name.as_deref().unwrap_or_default();
+    if !is_storage(ast, vp) {
+        return item_ident(name);
+    }
+    match ast[var.scope.expect("variable has a scope")].tag {
+        NodeTag::DProg | NodeTag::DSs | NodeTag::DState => ident(name),
+        _ => format!("seqg_local_{name}"),
+    }
 }
 
 /// The `seqg_rt` type of a `typename` that seq's run time defines,
@@ -184,10 +208,10 @@ pub(crate) fn value_type(ast: &Ast, t: crate::snc::types::TypeId) -> Result<Stri
             name,
         } => match rt_typename(name) {
             Some(r) => format!("seqg_rt::{r}"),
-            None => name.to_string(),
+            None => ident(name),
         },
         // the companion's type of C's name, its tag dropped
-        TypeKind::Foreign { name, .. } => name.to_string(),
+        TypeKind::Foreign { name, .. } => ident(name),
         TypeKind::Struct { name, .. } => return Err(format!("struct {name}")),
         k => return Err(k.tag_name().into()),
     })
@@ -290,7 +314,7 @@ fn gen_global_defns(snc: &mut Snc, ast: &Ast, prg: &Program, first: Option<NodeI
                     out.push(Item::Const(rust_out::Const {
                         public: false,
                         is_static: false,
-                        name: var.name.as_deref().unwrap_or_default().into(),
+                        name: var_ident(ast, vp),
                         ty: "seqg_rt::EfId".into(),
                         expr: Expr::call("seqg_rt::EfId", vec![Expr::Atom(ef.index.to_string())]),
                     }));
@@ -317,7 +341,7 @@ fn var_fields(snc: &mut Snc, ast: &Ast, list: impl Iterator<Item = VarId>) -> Ve
         Field {
             comments: line_comment(snc, decl).into_iter().collect(),
             public: true,
-            name: var.name.as_deref().unwrap_or_default().into(),
+            name: var_ident(ast, vp),
             ty: gen_var_decl(snc, ast, vp),
         }
     })
@@ -727,10 +751,10 @@ seqg_escaped!(r#\"static int f(void) {\"#, r#\"return 1;\"#, r#\"}\"#);
 const e: seqg_rt::EfId = seqg_rt::EfId(1);
 
 // t.st:5
-fn twice(_seqg_env: &seqg_rt::StateSet<seqg_vars>, n: i32) -> i32 {
-    let n = seqg_rt::SeqVar::new(n);
+fn twice(_seqg_env: &seqg_rt::StateSet<seqg_vars>, seqg_local_n: i32) -> i32 {
+    let seqg_local_n = seqg_rt::SeqVar::new(seqg_local_n);
     // t.st:6
-    return (n.get() as f64 * 2.5) as i32;
+    return (seqg_local_n.get() as f64 * 2.5) as i32;
 }
 
 // t.st:8
@@ -740,11 +764,11 @@ fn fun(seqg_env: &seqg_rt::StateSet<seqg_vars>) {
 }
 
 // t.st:11
-fn put(seqg_env: &seqg_rt::StateSet<seqg_vars>, v: f64) {
+fn put(seqg_env: &seqg_rt::StateSet<seqg_vars>, seqg_local_v: f64) {
     let seqg_var = seqg_env.var();
-    let v = seqg_rt::SeqVar::new(v);
+    let seqg_local_v = seqg_rt::SeqVar::new(seqg_local_v);
     // t.st:12
-    seqg_var.x.set(v.get() as i32);
+    seqg_var.x.set(seqg_local_v.get() as i32);
 }
 "
         );

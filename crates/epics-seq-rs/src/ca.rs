@@ -15,10 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::server::snapshot::Snapshot;
-use parking_lot::Mutex;
 
 use crate::pv::{NO_CONTEXT, PvEvent, PvEventType, PvVar, pv_time_get_current_double};
-use crate::pvt::{ProgDyn, Program, PvMeta, PvReq, QueueElem};
+use crate::pvt::{DbChan, ProgDyn, Program, PvFailure, PvMeta, PvReq, QueueElem, ReqState};
 use crate::task::BufSrc;
 use crate::types::{ChId, CharPtr, NOEVFLAG, PvSevr, PvStat};
 use crate::var::ProgramVars;
@@ -32,11 +31,11 @@ impl<V: ProgramVars> Program<V> {
             // Held across the create, so a network pv's connection handler,
             // which runs only after it returns, finds the pv stored.
             let mut d = self.dynamic.lock();
-            let Some(name) = d.dbch(ch).map(|dbch| dbch.db_name.clone()) else {
+            let named = d.dbch(ch).map(|dbch| (dbch.db_name.clone(), dbch.binding));
+            let Some((name, binding)) = named else {
                 continue;
             };
-            let created = self.pv_var_create(&mut d, ch, &name, |d, pvid| d.set_pvid(ch, pvid));
-            if let Err((_, message)) = created {
+            if let Err((_, message)) = self.pv_var_create(&mut d, ch, &name, binding) {
                 errlog_sev_vprintf(
                     ErrlogSevEnum::Fatal,
                     format_args!(
@@ -138,118 +137,145 @@ impl<V: ProgramVars> Program<V> {
         self.pv_sys.flush();
     }
 
-    /// `seq_camonitor`: turn channel `ch`'s monitor on or off. Takes
-    /// `dynamic`, so the caller must not hold it; the connection handler,
-    /// which does, uses its own locked form.
-    pub fn seq_camonitor(self: &Arc<Self>, ch: ChId, on: bool) -> PvStat {
-        let pvid = camonitor_begin(&mut self.dynamic.lock(), ch, on);
-        match pvid {
-            Some(pvid) => self.camonitor_call(ch, &pvid, on),
-            None => PvStat::Ok,
+    /// `seq_camonitor`: turn channel `ch`'s monitor to
+    /// [`Self::monitor_wanted`]. A monitor-off waits for the pv's callback,
+    /// which takes `dynamic`, so the caller holds no lock and the call is
+    /// made without one. One thread at a time makes the calls: another, or a
+    /// connection change, leaves its wish to that one, which looks again
+    /// after each call. An error carries the pv that refused.
+    pub fn seq_camonitor(self: &Arc<Self>, ch: ChId) -> Result<(), (PvStat, Arc<PvVar>)> {
+        loop {
+            let Some(turn) = self.monitor_turn(&mut self.dynamic.lock(), ch) else {
+                return Ok(());
+            };
+            let status = self.camonitor_call(ch, &turn);
+            let d = &mut *self.dynamic.lock();
+            if !d.end_monitor_turn(ch, turn.binding) {
+                // The pv that took its place was turned as it connected.
+                return Ok(());
+            }
+            if status != PvStat::Ok {
+                self.camonitor_failure(ch, &turn);
+                return Err((status, turn.pvid));
+            }
+            if self.monitor_wanted(d, ch) == turn.on {
+                return Ok(());
+            }
         }
     }
 
-    /// [`Self::seq_camonitor`] holding `dynamic` (`d`), which the pv layer
-    /// allows: it runs no callback inside the call, and a monitor-off waits
-    /// only for this pv's callback, which is the one calling.
-    fn seq_camonitor_locked(self: &Arc<Self>, d: &mut ProgDyn, ch: ChId, on: bool) -> PvStat {
-        match camonitor_begin(d, ch, on) {
-            Some(pvid) => self.camonitor_call(ch, &pvid, on),
-            None => PvStat::Ok,
-        }
+    /// Whether channel `ch`'s monitor has to be on.
+    fn monitor_wanted(&self, d: &ProgDyn, ch: ChId) -> bool {
+        d.dbch(ch).is_some_and(DbChan::connected)
+            && self.chans[ch.index()].monitored.load(Ordering::Relaxed)
+    }
+
+    /// The call that turns channel `ch`'s monitor as wanted, `None` when it
+    /// is so or a call is being made. Its [`ProgDyn::end_monitor_turn`] is
+    /// the caller's.
+    fn monitor_turn(&self, d: &mut ProgDyn, ch: ChId) -> Option<MonitorTurn> {
+        let on = self.monitor_wanted(d, ch);
+        let dbch = d.dbch(ch).filter(|dbch| !dbch.turning())?;
+        let (pvid, binding) = (dbch.pvid.clone()?, dbch.binding);
+        (pvid.monitor_is_on() != on).then(|| {
+            d.begin_monitor_turn(ch);
+            MonitorTurn { pvid, binding, on }
+        })
     }
 
     /// `pvVarMonitorOn` / `pvVarMonitorOff` for `seq_camonitor`.
-    fn camonitor_call(self: &Arc<Self>, ch: ChId, pvid: &PvVar, on: bool) -> PvStat {
-        let def = self.chans[ch.index()].def;
-        let status = if on {
-            let prog = Arc::downgrade(self);
-            let pv = pvid.name().to_string();
-            let failing = AtomicBool::new(false);
-            pvid.monitor_on(def.var_type.get_type(), def.count, move |ev| {
-                let Some(prog) = prog.upgrade() else { return };
-                let fails = ev.value.is_none();
-                // C says nothing, and the program sees no value change.
-                if !failing.swap(fails, Ordering::Relaxed) && fails {
-                    errlog_sev_vprintf(
-                        ErrlogSevEnum::Minor,
-                        format_args!(
-                            "monitor event for variable '{}' (pv '{pv}'): {}\n",
-                            def.var_name,
-                            ev.message.unwrap_or("(null)")
-                        ),
-                    );
-                }
-                prog.seq_mon_handler(ch, ev)
-            })
-        } else {
-            pvid.monitor_off()
-        };
-        if status != PvStat::Ok {
-            errlog_sev_vprintf(
-                ErrlogSevEnum::Fatal,
-                format_args!(
-                    "seq_camonitor: pvVarMonitor{}(var '{}', pv '{}') failure: {}\n",
-                    if on { "On" } else { "Off" },
-                    def.var_name,
-                    pvid.name(),
-                    pvid.message().as_deref().unwrap_or("(null)")
-                ),
-            );
+    fn camonitor_call(self: &Arc<Self>, ch: ChId, turn: &MonitorTurn) -> PvStat {
+        if !turn.on {
+            return turn.pvid.monitor_off();
         }
-        status
+        let def = self.chans[ch.index()].def;
+        let (prog, binding) = (Arc::downgrade(self), turn.binding);
+        let get_type = def.var_type.get_type();
+        let pv = turn.pvid.name().to_string();
+        let failing = AtomicBool::new(false);
+        turn.pvid.monitor_on(get_type, def.count, move |ev| {
+            let Some(prog) = prog.upgrade() else { return };
+            let fails = ev.value.is_none();
+            // C says nothing, and the program sees no value change.
+            if !failing.swap(fails, Ordering::Relaxed) && fails {
+                errlog_sev_vprintf(
+                    ErrlogSevEnum::Minor,
+                    format_args!(
+                        "monitor event for variable '{}' (pv '{pv}'): {}\n",
+                        def.var_name,
+                        ev.message.unwrap_or("(null)")
+                    ),
+                );
+            }
+            prog.seq_mon_handler(ch, binding, ev)
+        })
     }
 
-    /// `pvVarCreate` for channel `ch` with `seq_conn_handler` as its
-    /// connection callback: what `seq_connect` and `pvAssign` call, holding
-    /// `dynamic` as `d`. `store` puts the pv in `ch`'s slot; an in-process
-    /// pv is then connected here, under that hold, as
-    /// `dbChannelIO::initiateConnect` runs `seq_conn_handler` inside
-    /// `ca_create_channel` under the recursive `sp->lock`. A failure
-    /// carries what C's `pvVarGetMess` would then return.
+    fn camonitor_failure(&self, ch: ChId, turn: &MonitorTurn) {
+        errlog_sev_vprintf(
+            ErrlogSevEnum::Fatal,
+            format_args!(
+                "seq_camonitor: pvVarMonitor{}(var '{}', pv '{}') failure: {}\n",
+                if turn.on { "On" } else { "Off" },
+                self.chans[ch.index()].def.var_name,
+                turn.pvid.name(),
+                turn.pvid.message().as_deref().unwrap_or("(null)")
+            ),
+        );
+    }
+
+    /// `pvVarCreate` of `name` for channel `ch`, assigned as `binding`, with
+    /// `seq_conn_handler` as its connection callback: what `seq_connect` and
+    /// `pvAssign` call, holding `dynamic` as `d`. An in-process pv is
+    /// connected here, under that hold, as `dbChannelIO::initiateConnect`
+    /// runs `seq_conn_handler` inside `ca_create_channel` under the
+    /// recursive `sp->lock`. A failure carries what C's `pvVarGetMess`
+    /// would then return.
     pub fn pv_var_create(
         self: &Arc<Self>,
         d: &mut ProgDyn,
         ch: ChId,
         name: &str,
-        store: impl FnOnce(&mut ProgDyn, Arc<PvVar>),
+        binding: u64,
     ) -> Result<(), (PvStat, &'static str)> {
         let prog = Arc::downgrade(self);
         let pvid = PvVar::create(&self.pv_sys, name, move |connect| {
             if let Some(prog) = prog.upgrade() {
-                prog.seq_conn_handler(ch, connect)
+                prog.seq_conn_handler(ch, binding, connect)
             }
         })
         .map_err(|status| (status, NO_CONTEXT))?;
         let in_process = pvid.in_process().then(|| pvid.count());
-        store(d, Arc::new(pvid));
-        if in_process.is_some() && self.conn_change(d, ch, in_process) {
+        d.set_pvid(ch, Arc::new(pvid));
+        if in_process.is_some() {
+            self.conn_change(d, ch, in_process);
             self.ss_wakeup(0);
         }
         Ok(())
     }
 
-    /// `seq_conn_handler`, with the element count of the connect it
-    /// reports, `None` for a disconnect.
-    fn seq_conn_handler(self: &Arc<Self>, ch: ChId, connect: Option<u32>) {
-        if self.conn_change(&mut self.dynamic.lock(), ch, connect) {
-            // Every state set: the connect and monitor counts act as
-            // monitored anonymous channels in when-conditions.
-            self.ss_wakeup(0);
+    /// `seq_conn_handler` of the pv assigned as `binding`, with the element
+    /// count of the connect it reports, `None` for a disconnect.
+    pub(crate) fn seq_conn_handler(self: &Arc<Self>, ch: ChId, binding: u64, connect: Option<u32>) {
+        let d = &mut *self.dynamic.lock();
+        if !d.is_bound(ch, binding) {
+            return;
         }
+        self.conn_change(d, ch, connect);
+        // Every state set: the connect and monitor counts act as monitored
+        // anonymous channels in when-conditions.
+        self.ss_wakeup(0);
     }
 
-    /// The `sp->lock` half of `seq_conn_handler`: false, waking nobody, when
-    /// the channel is anonymous.
-    fn conn_change(self: &Arc<Self>, d: &mut ProgDyn, ch: ChId, connect: Option<u32>) -> bool {
+    /// The `sp->lock` half of `seq_conn_handler`.
+    fn conn_change(self: &Arc<Self>, d: &mut ProgDyn, ch: ChId, connect: Option<u32>) {
         let connected = connect.is_some();
-        let n = ch.index();
-        let chan = &self.chans[n];
-        let Some(changed) = d.set_connected(ch, connected) else {
-            return false;
+        let chan = &self.chans[ch.index()];
+        let changed = d.set_connected(ch, connected);
+        let Some(dbch) = d.dbch(ch) else {
+            return;
         };
-        if !changed {
-            let dbch = d.dbch(ch).expect("set_connected found the channel");
+        if changed == Some(false) {
             let args = if connected {
                 format_args!(
                     "seq_conn_handler: var '{}', pv '{}': connect event but already connected\n",
@@ -262,27 +288,28 @@ impl<V: ProgramVars> Program<V> {
                 )
             };
             errlog_sev_vprintf(ErrlogSevEnum::Minor, args);
-            return true;
+            return;
         }
-        let monitored = chan.monitored.load(Ordering::Relaxed);
         if let Some(db_count) = connect {
             self.signal_if_ready(d);
             chan.db_count
                 .store(chan.def.count.min(db_count), Ordering::Relaxed);
-            if monitored {
-                self.seq_camonitor_locked(d, ch, true);
+        }
+        // Holding `dynamic`, which the pv layer allows here: it runs no
+        // callback inside the call, and a monitor-off waits only for this
+        // pv's callback, which is the one calling.
+        if let Some(turn) = self.monitor_turn(d, ch) {
+            if self.camonitor_call(ch, &turn) != PvStat::Ok {
+                self.camonitor_failure(ch, &turn);
             }
-        } else {
-            if monitored {
-                self.seq_camonitor_locked(d, ch, false);
-            }
+            d.end_monitor_turn(ch, turn.binding);
+        }
+        if !connected {
+            d.set_got_monitor(ch, false);
             for ss in &self.ss {
-                *ss.get_req[n].lock() = None;
-                *ss.put_req[n].lock() = None;
                 ss.sync_sem.signal();
             }
         }
-        true
     }
 
     /// Signal `ready` when every channel is connected and every monitored
@@ -293,24 +320,23 @@ impl<V: ProgramVars> Program<V> {
         }
     }
 
-    /// `seq_get_handler`: a get completed; ignored unless `req` is still
-    /// its state set's pending get on the channel.
-    pub fn seq_get_handler(&self, req: &Arc<PvReq>, ev: PvEvent<'_>) {
-        if is_pending(&self.ss[req.ss].get_req[req.ch.index()], req) {
-            self.proc_db_events(&mut self.dynamic.lock(), req.ch, Some(req), &ev);
-        }
-    }
-
-    /// `seq_put_handler`: as [`Self::seq_get_handler`], for a put.
-    pub fn seq_put_handler(&self, req: &Arc<PvReq>, ev: PvEvent<'_>) {
-        if is_pending(&self.ss[req.ss].put_req[req.ch.index()], req) {
-            self.proc_db_events(&mut self.dynamic.lock(), req.ch, Some(req), &ev);
-        }
-    }
-
-    /// `seq_mon_handler`, under one hold of `dynamic` where C takes it twice.
-    fn seq_mon_handler(&self, ch: ChId, ev: PvEvent<'_>) {
+    /// `seq_get_handler` and `seq_put_handler`: `req` completed; ignored
+    /// unless it is still pending, seen under the hold that takes the
+    /// answer in.
+    pub fn seq_req_handler(&self, req: &Arc<PvReq>, ev: PvEvent<'_>) {
         let d = &mut *self.dynamic.lock();
+        if d.is_pending(req) {
+            self.proc_db_events(d, req.ch, Some(req), &ev);
+        }
+    }
+
+    /// `seq_mon_handler` of the pv assigned as `binding`, under one hold of
+    /// `dynamic` where C takes it twice.
+    pub(crate) fn seq_mon_handler(&self, ch: ChId, binding: u64, ev: PvEvent<'_>) {
+        let d = &mut *self.dynamic.lock();
+        if !d.is_bound(ch, binding) {
+            return;
+        }
         self.proc_db_events(d, ch, None, &ev);
         if d.set_got_monitor(ch, true) == Some(true) {
             self.signal_if_ready(d);
@@ -332,11 +358,14 @@ impl<V: ProgramVars> Program<V> {
             return;
         };
         let def = self.chans[n].def;
-        if def.queue_size > 0 && ev.evt == PvEventType::Monitor {
-            if let Some(value) = ev.value {
+        let is_monitor = ev.evt == PvEventType::Monitor;
+        if let Some(value) = ev.value {
+            let mut meta = value_meta(value, CharPtr::default());
+            let queued = def.queue_size > 0 && is_monitor;
+            if queued {
                 let elem = QueueElem {
                     value: value.value.clone(),
-                    meta: value_meta(value, CharPtr::default()),
+                    meta: meta.clone(),
                 };
                 if self.queues[def.queue_index as usize].put(elem) {
                     errlog_sev_vprintf(
@@ -349,64 +378,95 @@ impl<V: ProgramVars> Program<V> {
                     );
                 }
             }
-        } else if let Some(value) = ev.value {
-            let mut meta = value_meta(value, CharPtr::default());
-            if meta.severity != PvSevr::None {
-                let message = dbch.pvid.as_ref().and_then(|pvid| pvid.message());
-                let message = message.as_deref().unwrap_or("unknown");
-                meta.message = CharPtr::from_bytes(message.as_bytes());
-            }
-            self.ss_write_buffer(
-                ch,
-                BufSrc::Pv(&value.value),
-                Some(meta),
-                ev.evt == PvEventType::Monitor,
-            );
-        }
-        match (ev.evt, req) {
-            (PvEventType::Put, Some(req)) => self.request_done(&self.ss[req.ss].put_req[n], req),
-            (PvEventType::Get, Some(req)) => {
-                self.request_done(&self.ss[req.ss].get_req[n], req);
-                // Under `+s` a get's effect is local to its state set.
-                if !self.table.vars.safe() {
-                    self.ss_wakeup(def.event_num);
+            if !queued || dbch.orders_reports() {
+                if meta.severity != PvSevr::None {
+                    let message = dbch.pvid.as_ref().and_then(|pvid| pvid.message());
+                    let message = message.as_deref().unwrap_or("unknown");
+                    meta.message = CharPtr::from_bytes(message.as_bytes());
+                }
+                let mut newest = &value.value;
+                if let Some((newer, its)) = d.newer_report(ch, ev.evt, value, &meta) {
+                    newest = newer;
+                    meta = its.clone();
+                }
+                if !queued {
+                    self.ss_write_buffer(ch, BufSrc::Pv(newest), Some(meta), is_monitor);
                 }
             }
-            _ => self.ss_wakeup(def.event_num),
         }
-        let ef = d.synced_to[n];
-        if ef != NOEVFLAG {
-            self.ef_set_locked(d, ef);
+        if let Some(req) = req {
+            self.request_done(d, req, failure(ev));
         }
-    }
-
-    /// Clear `slot` and wake its state set. Only while `req` is still the
-    /// pending one: a cancel and a new request may have come in since the
-    /// handler checked, and C's unconditional clear would lose the new one.
-    fn request_done(&self, slot: &Mutex<Option<Arc<PvReq>>>, req: &Arc<PvReq>) {
-        {
-            let mut pending = slot.lock();
-            if pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, req)) {
-                *pending = None;
+        let changes_value = match ev.evt {
+            PvEventType::Monitor => true,
+            // Under `+s` a get's effect is local to its state set.
+            PvEventType::Get => !self.table.vars.safe(),
+            PvEventType::Put => false,
+        };
+        let ef = Some(d.synced_to[n]).filter(|&ef| ef != NOEVFLAG);
+        let newly_set = ef.is_some_and(|ef| !self.set_flag(d, ef));
+        let awaited = req.filter(|req| req.awaited.load(Ordering::Relaxed));
+        for (nss, ss) in self.ss.iter().enumerate() {
+            let sees_flag = ef.is_some_and(|ef| ss.waits_for(ef.0));
+            if awaited.is_some_and(|req| req.ss == nss) {
+                let named = if ev.evt == PvEventType::Get {
+                    sees_flag || ss.waits_for(def.event_num)
+                } else {
+                    newly_set && sees_flag
+                };
+                if named {
+                    ss.sync_sem.signal_answer(false);
+                }
+            } else if sees_flag || changes_value && ss.waits_for(def.event_num) {
+                match ev.evt {
+                    PvEventType::Monitor => ss.sync_sem.signal_monitor(ch),
+                    PvEventType::Get | PvEventType::Put => ss.sync_sem.signal(),
+                }
             }
         }
-        self.ss[req.ss].sync_sem.signal();
+    }
+
+    /// The pending `req` completed: its state set's slot keeps how.
+    fn request_done(&self, d: &mut ProgDyn, req: &Arc<PvReq>, failure: Option<PvFailure>) {
+        d.end_req(req);
+        *self.ss[req.ss].req_slot(req.evt, req.ch).lock() =
+            failure.map_or(ReqState::Answered, ReqState::Failed);
+        self.request_ended(req);
+    }
+
+    /// `req` was taken out, under the caller's hold of `dynamic`: wake the
+    /// `SYNC` call that waits for it, else its state set.
+    pub fn request_ended(&self, req: &PvReq) {
+        if req.awaited.load(Ordering::Relaxed) {
+            req.ended.signal();
+        } else {
+            self.ss[req.ss].sync_sem.signal();
+        }
     }
 }
 
-/// The `sp->lock` half of `seq_camonitor`: clear `gotMonitor`, and return
-/// the pv unless its monitor is already as asked.
-fn camonitor_begin(d: &mut ProgDyn, ch: ChId, on: bool) -> Option<Arc<PvVar>> {
-    let pvid = d
-        .dbch(ch)
-        .and_then(|dbch| dbch.pvid.clone())
-        .expect("seq_camonitor: the channel has no pv");
-    d.set_got_monitor(ch, false);
-    (pvid.monitor_is_on() != on).then_some(pvid)
+/// What the completion `ev` says of its request, which C does not look at.
+/// It may tell of the lost circuit before the connection handler does.
+fn failure(ev: &PvEvent<'_>) -> Option<PvFailure> {
+    match ev.status {
+        PvStat::Ok => None,
+        PvStat::Disconn => Some(PvFailure::disconnected()),
+        status => Some(PvFailure {
+            status,
+            severity: ev.severity,
+            message: ev
+                .message
+                .map_or_else(CharPtr::default, |m| CharPtr::from_bytes(m.as_bytes())),
+            past: false,
+        }),
+    }
 }
 
-fn is_pending(slot: &Mutex<Option<Arc<PvReq>>>, req: &Arc<PvReq>) -> bool {
-    slot.lock().as_ref().is_some_and(|p| Arc::ptr_eq(p, req))
+/// A `pvVarMonitorOn` or `pvVarMonitorOff` to make of a channel's pv.
+struct MonitorTurn {
+    pvid: Arc<PvVar>,
+    binding: u64,
+    on: bool,
 }
 
 /// `pv_stamp`, `pv_status` and `pv_severity` of `value`.
@@ -416,6 +476,7 @@ fn value_meta(value: &Snapshot, message: CharPtr) -> PvMeta {
         status: alarm_status(value.alarm.status),
         severity: alarm_severity(value.alarm.severity),
         message,
+        ..PvMeta::zeroed()
     }
 }
 
@@ -472,13 +533,14 @@ mod tests {
 
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::types::{EpicsValue, WallTime};
+    use parking_lot::Mutex;
 
     use super::*;
     use crate::program::{
         ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
     };
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, SeqEvent, SeqMacros, Sscb, VarBlock};
+    use crate::pvt::{Chan, SeqEvent, SeqMacros, Sscb, SyncSem, VarBlock};
     use crate::queue::SeqQueue;
     use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvType, bit_test};
@@ -562,11 +624,8 @@ mod tests {
             status: PvStat::Ok,
             severity: PvSevr::None,
             message: CharPtr::default(),
+            ..PvMeta::zeroed()
         }
-    }
-
-    fn reqs() -> Box<[Mutex<Option<Arc<PvReq>>>]> {
-        Box::new([Mutex::new(None)])
     }
 
     /// [`prog_of`] a plain table.
@@ -596,10 +655,11 @@ mod tests {
             mask: Mutex::new(&[0]),
             time_entered: Mutex::new(0.0),
             wakeup_time: Mutex::new(0.0),
-            sync_sem: SeqEvent::default(),
+            sync_sem: SyncSem::default(),
             dead: SeqEvent::default(),
-            get_req: reqs(),
-            put_req: reqs(),
+            get_req: Box::new([Mutex::default()]),
+            put_req: Box::new([Mutex::default()]),
+            told: Box::new([Mutex::default()]),
             meta: Box::new([Mutex::new(meta())]),
             dirty: Box::new([AtomicBool::new(false)]),
         });
@@ -634,7 +694,7 @@ mod tests {
 
     /// A connect of `count` elements; `None`, a disconnect.
     fn conn(p: &Arc<Program<Vars>>, count: Option<u32>) {
-        assert!(p.conn_change(&mut p.dynamic.lock(), X, count));
+        p.conn_change(&mut p.dynamic.lock(), X, count);
     }
 
     fn counts(p: &Program<Vars>) -> (u32, u32) {
@@ -648,6 +708,10 @@ mod tests {
             .dbch(X)
             .and_then(|dbch| dbch.pvid.clone())
             .unwrap()
+    }
+
+    fn binding(p: &Program<Vars>) -> u64 {
+        p.dynamic.lock().dbch(X).unwrap().binding
     }
 
     fn first_event(p: &Program<Vars>) {
@@ -680,17 +744,11 @@ mod tests {
     /// `evt` on `x`: a get or put as state set 0's pending request.
     fn deliver(p: &Program<Vars>, evt: PvEventType, value: Option<&Snapshot>) {
         let ev = pv_event(evt, value);
-        let req = Arc::new(PvReq { ch: X, ss: 0 });
-        match evt {
-            PvEventType::Get => {
-                *p.ss[0].get_req[0].lock() = Some(req.clone());
-                p.seq_get_handler(&req, ev);
-            }
-            PvEventType::Put => {
-                *p.ss[0].put_req[0].lock() = Some(req.clone());
-                p.seq_put_handler(&req, ev);
-            }
-            PvEventType::Monitor => p.seq_mon_handler(X, ev),
+        if evt == PvEventType::Monitor {
+            p.seq_mon_handler(X, binding(p), ev);
+        } else {
+            let req = p.dynamic.lock().begin_req(X, 0, evt);
+            p.seq_req_handler(&req, ev);
         }
     }
 
@@ -730,26 +788,26 @@ mod tests {
     #[test]
     fn a_connection_change_of_an_anonymous_channel_wakes_nobody() {
         let p = prog(false);
+        let binding = binding(&p);
         drop(p.dynamic.lock().unassign_dbch(X));
-        p.seq_conn_handler(X, Some(1));
-        p.seq_conn_handler(X, None);
+        p.seq_conn_handler(X, binding, Some(1));
+        p.seq_conn_handler(X, binding, None);
         for ss in &p.ss {
             assert!(!ss.sync_sem.wait_timeout(0.0));
         }
     }
 
     #[test]
-    fn a_disconnect_ends_every_state_sets_pending_requests() {
+    fn a_disconnect_leaves_the_pending_requests_to_their_circuit() {
         let p = prog(false);
         conn(&p, Some(1));
         p.ready.wait_timeout(0.0);
-        for (ss, slot) in [(0, &p.ss[0].get_req[0]), (1, &p.ss[1].put_req[0])] {
-            *slot.lock() = Some(Arc::new(PvReq { ch: X, ss }));
-        }
+        let reqs = [(0, PvEventType::Get), (1, PvEventType::Put)]
+            .map(|(ss, evt)| p.dynamic.lock().begin_req(X, ss, evt));
         conn(&p, None);
         assert_eq!(counts(&p), (0, 0));
-        for ss in &p.ss {
-            assert!(ss.get_req[0].lock().is_none() && ss.put_req[0].lock().is_none());
+        for (ss, req) in p.ss.iter().zip(&reqs) {
+            assert!(p.dynamic.lock().is_pending(req));
             assert!(ss.sync_sem.wait_timeout(0.0));
         }
         conn(&p, None);
@@ -782,47 +840,119 @@ mod tests {
         assert!(p.ready.wait_timeout(0.0));
     }
 
-    #[test]
-    fn monitor_on_again_counts_the_next_event_once() {
-        let p = prog(true);
-        conn(&p, Some(1));
-        first_event(&p);
-        assert_eq!(p.seq_camonitor(X, true), PvStat::Ok);
-        assert!(pvid(&p).monitor_is_on());
-        assert_eq!(counts(&p), (1, 0));
-        first_event(&p);
-        assert_eq!(counts(&p), (1, 1), "C counts it twice");
-        assert_eq!(p.seq_camonitor(X, false), PvStat::Ok);
-        assert_eq!(counts(&p), (1, 0));
+    fn turn(p: &Arc<Program<Vars>>, on: bool) {
+        p.chans[0].monitored.store(on, Ordering::Relaxed);
+        assert!(p.seq_camonitor(X).is_ok());
     }
 
     #[test]
-    fn a_completion_for_a_replaced_request_leaves_the_new_one() {
+    fn a_monitor_call_turns_the_pv_s_monitor_and_counts_its_first_event_again() {
+        let p = prog(true);
+        conn(&p, Some(1));
+        first_event(&p);
+        turn(&p, true);
+        assert!(pvid(&p).monitor_is_on());
+        assert_eq!(counts(&p), (1, 1), "it is on");
+        turn(&p, false);
+        assert!(!pvid(&p).monitor_is_on());
+        assert_eq!(counts(&p), (1, 0));
+        turn(&p, true);
+        assert_eq!(counts(&p), (1, 0));
+        first_event(&p);
+        assert_eq!(counts(&p), (1, 1), "C counts it twice");
+    }
+
+    #[test]
+    fn a_disconnected_channel_s_monitor_goes_on_at_the_connect() {
         let p = prog(false);
-        let old = Arc::new(PvReq { ch: X, ss: 0 });
-        let new = Arc::new(PvReq { ch: X, ss: 0 });
-        let slot = &p.ss[0].get_req[0];
-        *slot.lock() = Some(new.clone());
-        p.request_done(slot, &old);
-        assert!(slot.lock().as_ref().is_some_and(|r| Arc::ptr_eq(r, &new)));
-        p.request_done(slot, &new);
-        assert!(slot.lock().is_none());
+        turn(&p, true);
+        assert!(!pvid(&p).monitor_is_on());
+        conn(&p, Some(1));
+        assert!(pvid(&p).monitor_is_on());
+        conn(&p, None);
+        assert!(!pvid(&p).monitor_is_on());
+        turn(&p, false);
+        conn(&p, Some(1));
+        assert!(!pvid(&p).monitor_is_on());
+    }
+
+    /// Two calls at a time could reach the pv in the wrong order.
+    #[test]
+    fn one_thread_at_a_time_turns_a_monitor() {
+        let p = prog(true);
+        p.dynamic.lock().set_connected(X, true);
+        let on = p.monitor_turn(&mut p.dynamic.lock(), X).unwrap();
+        assert!(on.on);
+        turn(&p, false);
+        conn(&p, None);
+        assert_eq!(p.camonitor_call(X, &on), PvStat::Ok);
+        assert!(p.monitor_turn(&mut p.dynamic.lock(), X).is_none());
+        assert!(p.dynamic.lock().end_monitor_turn(X, on.binding));
+        let off = p.monitor_turn(&mut p.dynamic.lock(), X).unwrap();
+        assert!(!off.on);
+    }
+
+    #[test]
+    fn a_replaced_pv_s_events_are_dropped() {
+        let p = prog(false);
+        let old = binding(&p);
+        drop(p.dynamic.lock().unassign_dbch(X));
+        let new = p.dynamic.lock().assign_dbch(X, "X".into());
+        let v = value(2.5, 0);
+        for (binding, taken) in [(old, false), (new, true)] {
+            p.seq_conn_handler(X, binding, Some(1));
+            assert_eq!(p.dynamic.lock().connect_count(), taken as u32);
+            assert_eq!(p.ss[1].sync_sem.wait_timeout(0.0), taken);
+            p.seq_mon_handler(X, binding, pv_event(PvEventType::Monitor, Some(&v)));
+            assert_eq!(p.dynamic.lock().got_monitor_count(), taken as u32);
+            assert_eq!(p.var().x.get(), if taken { 2.5 } else { 0.0 });
+        }
+        assert!(p.dynamic.lock().end_monitor_turn(X, new));
+        assert!(!p.dynamic.lock().end_monitor_turn(X, old));
+    }
+
+    #[test]
+    fn a_completion_leaves_its_outcome_in_its_own_slot() {
+        for evt in [PvEventType::Get, PvEventType::Put] {
+            for status in [PvStat::Ok, PvStat::Disconn, PvStat::WriteAccess] {
+                let p = prog(false);
+                let req = p.dynamic.lock().begin_req(X, 1, evt);
+                let ev = PvEvent {
+                    status,
+                    ..pv_event(evt, None)
+                };
+                p.seq_req_handler(&req, ev);
+                assert!(!p.dynamic.lock().is_pending(&req));
+                let told = match &*p.ss[1].req_slot(evt, X).lock() {
+                    ReqState::Answered => PvStat::Ok,
+                    ReqState::Failed(failure) => failure.status,
+                    ReqState::Idle | ReqState::Replaced(_) => panic!("no outcome"),
+                };
+                assert_eq!(told, status, "{evt:?}");
+                let others = [
+                    &p.ss[1].get_req[0],
+                    &p.ss[1].put_req[0],
+                    &p.ss[0].get_req[0],
+                    &p.ss[0].put_req[0],
+                ];
+                let idle = |s: &&&Mutex<ReqState>| matches!(*s.lock(), ReqState::Idle);
+                assert_eq!(others.iter().filter(idle).count(), 3);
+            }
+        }
     }
 
     #[test]
     fn a_completion_of_a_request_no_longer_pending_is_dropped() {
-        let p = prog(false);
-        let old = Arc::new(PvReq { ch: X, ss: 0 });
-        let new = Arc::new(PvReq { ch: X, ss: 0 });
-        *p.ss[0].get_req[0].lock() = Some(new.clone());
-        *p.ss[0].put_req[0].lock() = Some(new.clone());
         let v = value(2.5, 0);
-        p.seq_get_handler(&old, pv_event(PvEventType::Get, Some(&v)));
-        p.seq_put_handler(&old, pv_event(PvEventType::Put, None));
-        assert_eq!(p.var().x.get(), 0.0);
-        assert!(!p.ss[0].sync_sem.wait_timeout(0.0));
-        for slot in [&p.ss[0].get_req[0], &p.ss[0].put_req[0]] {
-            assert!(slot.lock().as_ref().is_some_and(|r| Arc::ptr_eq(r, &new)));
+        for (evt, value) in [(PvEventType::Get, Some(&v)), (PvEventType::Put, None)] {
+            let p = prog(false);
+            let old = p.dynamic.lock().begin_req(X, 0, evt);
+            assert!(p.dynamic.lock().end_req(&old));
+            let new = p.dynamic.lock().begin_req(X, 0, evt);
+            p.seq_req_handler(&old, pv_event(evt, value));
+            assert_eq!(p.var().x.get(), 0.0);
+            assert!(!p.ss[0].sync_sem.wait_timeout(0.0));
+            assert!(p.dynamic.lock().is_pending(&new));
         }
     }
 
@@ -933,9 +1063,8 @@ mod tests {
     #[test]
     fn a_create_without_a_context_fails_with_the_reason() {
         let p = prog(false);
-        let created = p.pv_var_create(&mut p.dynamic.lock(), X, "X", |_, _| {
-            panic!("stored without a reactor")
-        });
+        let binding = binding(&p);
+        let created = p.pv_var_create(&mut p.dynamic.lock(), X, "X", binding);
         let Err((status, message)) = created else {
             panic!("created without a reactor");
         };

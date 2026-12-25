@@ -1,0 +1,15 @@
+1..14
+ok  1 - a row too many
+ok  2 - a row too long
+ok  3 - too many in inner braces
+ok  4 - a text too many
+ok  5 - a text after the last character
+ok  6 - a string too many
+ok  7 - an empty list
+ok  8 - empty rows
+ok  9 - foreign empty rows
+ok 10 - empty texts
+ok 11 - structs with an array
+ok 12 - rows of them
+ok 13 - one of them too many
+ok 14 - a character in braces

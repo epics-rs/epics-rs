@@ -8,6 +8,30 @@
 //! or carries a comment. The printer also owns precedence: it inserts the
 //! parentheses Rust needs, so a tree cannot print as a different parse.
 
+/// How Rust spells the SNL or C name `name`: a keyword raw, and the names
+/// that cannot be raw behind the prefix SNL reserves.
+pub fn ident(name: &str) -> String {
+    match name {
+        "self" | "Self" | "super" | "crate" | "_" => format!("seqg_id_{name}"),
+        "abstract" | "as" | "async" | "await" | "become" | "box" | "break" | "const"
+        | "continue" | "do" | "dyn" | "else" | "enum" | "extern" | "false" | "final" | "fn"
+        | "for" | "gen" | "if" | "impl" | "in" | "let" | "loop" | "macro" | "match" | "mod"
+        | "move" | "mut" | "override" | "priv" | "pub" | "ref" | "return" | "static" | "struct"
+        | "trait" | "true" | "try" | "type" | "typeof" | "unsafe" | "unsized" | "use"
+        | "virtual" | "where" | "while" | "yield" => format!("r#{name}"),
+        _ => name.to_owned(),
+    }
+}
+
+/// [`ident`] for a name that is an item of the generated module, where it
+/// would hide the prelude's.
+pub fn item_ident(name: &str) -> String {
+    match name {
+        "None" | "Some" | "Ok" | "Err" => format!("seqg_id_{name}"),
+        _ => ident(name),
+    }
+}
+
 /// A module-level item, or a line between items.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -508,10 +532,17 @@ fn operand(e: &Expr, paren: bool, ind: usize) -> String {
     }
 }
 
+/// The operand a longer expression begins with, in parentheses if it binds
+/// weaker than `min`. So is a block-like one: at the start of a statement
+/// Rust ends the statement behind its `}`.
+fn first(e: &Expr, min: u8, ind: usize) -> String {
+    operand(e, prec(e) < min || is_block_like(e), ind)
+}
+
 /// The receiver of a method call or field access, a callee, an indexed
 /// base.
 fn postfix_base(e: &Expr, ind: usize) -> String {
-    operand(e, prec(e) < 15 || is_block_like(e), ind)
+    first(e, 15, ind)
 }
 
 /// An expression starting mid-line on a line indented `ind`.
@@ -555,17 +586,16 @@ fn expr(e: &Expr, ind: usize) -> String {
         }
         Expr::Binary(lhs, op, rhs) => {
             let p = binop_prec(op);
-            let lhs_paren = prec(lhs) < p
-                || (p == 5 && prec(lhs) == 5)
-                || (matches!(*op, "<" | "<<") && ends_with_cast(lhs));
-            format!(
-                "{} {op} {}",
-                operand(lhs, lhs_paren, ind),
-                operand(rhs, prec(rhs) <= p, ind)
-            )
+            let lhs = if matches!(*op, "<" | "<<") && ends_with_cast(lhs) {
+                operand(lhs, true, ind)
+            } else {
+                // `a < b < c` does not parse
+                first(lhs, if p == 5 { 6 } else { p }, ind)
+            };
+            format!("{lhs} {op} {}", operand(rhs, prec(rhs) <= p, ind))
         }
-        Expr::Assign(lhs, op, rhs) => format!("{} {op} {}", expr(lhs, ind), expr(rhs, ind)),
-        Expr::Cast(x, ty) => format!("{} as {ty}", operand(x, prec(x) < 14, ind)),
+        Expr::Assign(lhs, op, rhs) => format!("{} {op} {}", first(lhs, 2, ind), expr(rhs, ind)),
+        Expr::Cast(x, ty) => format!("{} as {ty}", first(x, 14, ind)),
         Expr::Paren(x) => format!("({})", expr(x, ind)),
         Expr::Closure(params, body) => format!("|{params}| {}", expr(body, ind)),
         Expr::Block(stmts) => block(stmts, ind),
@@ -679,6 +709,36 @@ mod tests {
         assert_eq!(expr(&Expr::unary("-", a("-1")), 0), "-(-1)");
         assert_eq!(expr(&sum.method("abs", vec![]), 0), "(a + b).abs()");
         assert_eq!(expr(&Expr::unary("!", a("x")).cast("u8"), 0), "!x as u8");
+    }
+
+    #[test]
+    fn a_block_that_a_longer_expression_begins_with_is_in_parentheses() {
+        let cond = || {
+            Expr::If(
+                Box::new(a("c")),
+                vec![Stmt::Tail(a("1"))],
+                Some(Box::new(Expr::Block(vec![Stmt::Tail(a("2"))]))),
+            )
+        };
+        let text = |e: Expr| expr(&e, 0).split_whitespace().collect::<Vec<_>>().join(" ");
+        const COND: &str = "if c { 1 } else { 2 }";
+        assert_eq!(text(cond()), COND);
+        for (e, rest) in [
+            (Expr::binary(cond(), "+", a("b")), " + b"),
+            (Expr::binary(cond(), "==", a("b")), " == b"),
+            (cond().cast("f64"), " as f64"),
+            (cond().method("max", vec![a("b")]), ".max(b)"),
+            (
+                Expr::binary(Expr::binary(cond(), "*", a("b")), "-", a("d")),
+                " * b - d",
+            ),
+        ] {
+            assert_eq!(text(e), format!("({COND}){rest}"));
+        }
+        assert_eq!(
+            text(Expr::binary(a("b"), "+", cond())),
+            format!("b + {COND}")
+        );
     }
 
     #[test]

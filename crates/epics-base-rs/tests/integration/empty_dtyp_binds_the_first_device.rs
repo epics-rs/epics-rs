@@ -78,13 +78,13 @@ async fn a_record_with_no_dtyp_gets_the_first_device_of_its_type() {
 
     let p = db.get_record("P").unwrap();
     let p = p.read();
-    assert!(p.device.is_some(), "no dset bound for an empty DTYP");
+    assert!(p.device.here().is_some(), "no dset bound for an empty DTYP");
     assert_eq!(p.common.dtyp.soft(), None);
     assert_eq!(made.load(Ordering::SeqCst), 1);
 
     // devSoft is ai's first device, so its empty DTYP is Soft Channel.
     let a = db.get_record("A").unwrap();
     let a = a.read();
-    assert!(a.device.is_none());
+    assert!(a.device.is_empty());
     assert_eq!(a.common.dtyp.soft(), Some(SoftDtyp::Plain));
 }

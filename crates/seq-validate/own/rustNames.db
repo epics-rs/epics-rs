@@ -1,0 +1,3 @@
+record(ao, "rustNames:type") { field(MDEL, "-1") }
+record(longout, "rustNames:ref0") {}
+record(longout, "rustNames:ref1") {}

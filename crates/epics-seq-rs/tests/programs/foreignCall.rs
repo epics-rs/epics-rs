@@ -134,7 +134,7 @@ mod seqg {
     static seqg_chans: [seqg_rt::SeqChan<seqg_vars>; 2] = [
         seqg_rt::SeqChan {
             ch_name: Some("{P}execState"),
-            var: |v| &v.execState,
+            var: |seqg_v| &seqg_v.execState,
             var_name: "execState",
             var_type: seqg_rt::PrimType::Int,
             count: 1,
@@ -146,7 +146,7 @@ mod seqg {
         },
         seqg_rt::SeqChan {
             ch_name: Some("{P}abort"),
-            var: |v| &v.abort,
+            var: |seqg_v| &seqg_v.abort,
             var_name: "abort",
             var_type: seqg_rt::PrimType::Int,
             count: 1,

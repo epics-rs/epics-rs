@@ -65,6 +65,9 @@ struct StageTransform {
     long_string_mode: LongStringMode,
     text: Option<TextStep>,
     st_e: Option<EnumSource>,
+    /// The channel's filters put a copy in the log
+    /// ([`FilterChain::holds_copy`](crate::server::database::filters::FilterChain::holds_copy)).
+    copied: bool,
 }
 
 /// The record a `DBF_STRING` field's `DBR_ENUM` read converts against:
@@ -106,12 +109,15 @@ impl EnumSource {
 
     /// `value` as `dbGet` reads it for `DBR_ENUM`: the state index
     /// [`cvt_st_e`](crate::server::record::cvt_st_e) answers for one string,
-    /// `Err` where it fails, after printing C's line.
-    fn read(&self, value: &mut EpicsValue) -> Result<(), GetFailed> {
-        let Some(s) = crate::server::record::cvt_st_e_input(value) else {
+    /// `Err` where it fails, after printing C's line. `long_string` is
+    /// [`DeliveryStage::prepare`]'s count.
+    fn read(&self, value: &mut EpicsValue, long_string: Option<usize>) -> Result<(), GetFailed> {
+        let Some(s) = crate::server::record::cvt_st_e_input(value, long_string) else {
             return Ok(());
         };
-        let index = crate::server::record::cvt_st_e(&*self.record.read().record, s);
+        let inst = self.record.read();
+        let index = crate::server::record::cvt_st_e(&*inst.record, s);
+        drop(inst);
         match index {
             Ok(i) => {
                 *value = EpicsValue::Enum(i);
@@ -171,6 +177,7 @@ impl DeliveryStage {
                     .and_then(|target| route.read(target))
                     .map_or(TextStep::Refused, TextStep::Read)
             });
+        let copied = post.holds_copy();
         let post = crate::server::database::db_access::PostStage::new(post, dollar)
             .map(std::sync::Arc::new);
         let st_e = EnumSource::of(target, long_string_mode, data_type);
@@ -184,6 +191,7 @@ impl DeliveryStage {
                 long_string_mode,
                 text,
                 st_e,
+                copied,
             })
         });
         Self {
@@ -223,19 +231,20 @@ impl DeliveryStage {
     }
 
     /// `event` as sent for a `requested_count` request, `None` where the post
-    /// chain drops it. The caller has answered [`Self::refuses`].
+    /// chain drops it, and the elements `dbGet` counts of a long string. The
+    /// caller has answered [`Self::refuses`].
     fn prepare(
         &self,
         event: crate::server::pv::MonitorEvent,
         requested_count: u32,
-    ) -> Option<crate::server::pv::MonitorEvent> {
+    ) -> Option<(crate::server::pv::MonitorEvent, Option<usize>)> {
         let Some(transform) = &self.transform else {
-            return Some(event);
+            return Some((event, None));
         };
         // An autosize request reads the field's own count, which a log the
         // filters grew (`ts`) is cut to.
         let n_request = self.item_count(requested_count) as usize;
-        let mut event = Self::convert(transform, event, n_request)?;
+        let (mut event, long_string) = Self::convert(transform, event, n_request)?;
         if let Some(TextStep::Read(read)) = transform.text {
             let text = event.replace_value(crate::types::EpicsValue::Long(0));
             event.replace_value(read.get(
@@ -243,7 +252,7 @@ impl DeliveryStage {
                 n_request,
             ));
         }
-        Some(event)
+        Some((event, long_string))
     }
 
     /// [`Self::prepare`] before the text read: the post chain and the
@@ -252,11 +261,12 @@ impl DeliveryStage {
         transform: &StageTransform,
         event: crate::server::pv::MonitorEvent,
         n_request: usize,
-    ) -> Option<crate::server::pv::MonitorEvent> {
+    ) -> Option<(crate::server::pv::MonitorEvent, Option<usize>)> {
         let mut event = match &transform.post {
             // A `$` view's read is already `dbGet`'s for this request.
             Some(post) if post.reads_chars() => {
-                return post.read_request(event, transform.dbr, n_request);
+                let event = post.read_request(event, transform.dbr, n_request)?;
+                return Some((event, None));
             }
             Some(post) => {
                 let mut event = post.read(event)?;
@@ -269,11 +279,23 @@ impl DeliveryStage {
             }
             None => event,
         };
-        if transform.long_string_mode == LongStringMode::NativeString {
-            let value = event.replace_value(crate::types::EpicsValue::Long(0));
-            event.replace_value(apply_native_long_string(value));
+        if transform.long_string_mode != LongStringMode::NativeString {
+            return Some((event, None));
         }
-        Some(event)
+        let value = event.replace_value(crate::types::EpicsValue::Long(0));
+        // The chars are `LEN` elements, but a copy is the one string.
+        let (value, count) = match transform.copied {
+            true => (
+                crate::server::database::char_view::long_string_field_text(value),
+                1,
+            ),
+            false => {
+                let count = value.count() as usize;
+                (apply_native_long_string(value), count)
+            }
+        };
+        event.replace_value(value);
+        Some((event, Some(count)))
     }
 
     /// [`Self::prepare`] for a snapshot no queue carried: a read, or a single
@@ -294,14 +316,11 @@ impl DeliveryStage {
             snapshot,
             crate::server::recgbl::EventMask::from_bits(mask),
         );
-        let log = self.prepare(log, requested_count)?;
+        let (log, long_string) = self.prepare(log, requested_count)?;
         log.write_log_over(snapshot);
-        Some(
-            transform
-                .st_e
-                .as_ref()
-                .map_or(Ok(()), |source| source.read(&mut snapshot.value)),
-        )
+        Some(transform.st_e.as_ref().map_or(Ok(()), |source| {
+            source.read(&mut snapshot.value, long_string)
+        }))
     }
 }
 
@@ -330,6 +349,17 @@ enum Body<'a> {
     /// the count and the encode; `None` when the log's value is boxed.
     Log(Option<EpicsValue>),
     Read(&'a mut Snapshot),
+}
+
+impl Update<'_> {
+    /// [`Snapshot::place`](crate::server::snapshot::Snapshot::place) of the
+    /// value.
+    pub(super) fn place(&self) -> Option<std::num::NonZeroU64> {
+        match &self.body {
+            Body::Log(_) => self.log.place(),
+            Body::Read(read) => read.place,
+        }
+    }
 }
 
 /// The scalar a log carries by value.
@@ -392,9 +422,8 @@ impl<'a> Update<'a> {
                 })
             }
             Body::Log(_) => {
-                let log = log.insert(Cow::Owned(
-                    stage.prepare(posted.into_owned(), requested_count)?,
-                ));
+                let (sent, _) = stage.prepare(posted.into_owned(), requested_count)?;
+                let log = log.insert(Cow::Owned(sent));
                 let body = Ok(Body::Log(scalar(log.value())));
                 Some(Delivery { log, body })
             }

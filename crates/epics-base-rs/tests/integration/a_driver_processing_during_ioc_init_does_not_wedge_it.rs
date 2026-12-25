@@ -1,8 +1,7 @@
-//! `iocInit` builds the lock sets while a driver's thread, started by its
-//! `init_record`, already processes records and puts to them. C does not hold
-//! such a thread back (`dbProcess`, `dbPutField`), and its `dbLockInitRecords`
-//! has run by then (`iocInit.c:178-179`); here the sets are built after the
-//! device inits, so the build has to stand beside it.
+//! `iocInit` goes on initialising records while a driver's thread, started by
+//! its `init_record`, already processes them and puts to them. C does not hold
+//! such a thread back (`dbProcess`, `dbPutField`): `dbLockInitRecords` has run
+//! by then (`iocInit.c:178-179`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

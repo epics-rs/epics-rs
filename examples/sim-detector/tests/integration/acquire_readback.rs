@@ -27,7 +27,7 @@ use sim_detector::create_sim_detector;
 
 use asyn_rs::adapter::{AsynDeviceSupport, AsynLink};
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::device_support::DeviceSupport;
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::ScanType;
 use epics_base_rs::server::records::bo::BoRecord;
 use epics_base_rs::types::EpicsValue;
@@ -95,18 +95,15 @@ async fn acquire_bo_returns_to_zero_after_single() {
         let rec = db.get_record("Acquire").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "asynInt32".into();
-        inst.device = Some(Box::new(ads));
+        inst.device = DeviceSlot::Here(Box::new(ads));
     }
 
-    // Replicate setup_io_intr: take the device, grab the receiver, put it
-    // back, and spawn the consumer that drives process_record_readback.
+    // Replicate setup_io_intr: grab the device's receiver, and spawn the
+    // consumer that drives process_record_readback.
     let rec_arc = db.get_record("Acquire").unwrap();
     let intr_rx = {
         let mut inst = rec_arc.write();
-        let mut dev = inst.device.take().unwrap();
-        let r = dev.io_intr_receiver();
-        inst.device = Some(dev);
-        r
+        inst.device.here_mut().unwrap().io_intr_receiver()
     };
     let mut intr_rx = intr_rx.expect("asyn:READBACK receiver");
     let db2 = db.clone();

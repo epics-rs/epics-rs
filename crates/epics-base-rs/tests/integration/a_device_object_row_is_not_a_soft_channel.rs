@@ -100,7 +100,7 @@ async fn the_row_decides_whether_a_soft_spelling_is_served_by_an_object() {
     let state = |name: &str| {
         let rec = db.get_record(name).unwrap();
         let inst = rec.read();
-        (inst.device.is_some(), inst.common.dtyp.soft())
+        (inst.device.here().is_some(), inst.common.dtyp.soft())
     };
     assert_eq!(state("WO"), (true, None));
     assert_eq!(state("WR"), (false, Some(SoftDtyp::Raw)));
@@ -135,7 +135,7 @@ async fn a_dynamic_factory_serves_the_soft_spelling_it_lists() {
     let object = |name: &str| {
         let rec = db.get_record(name).unwrap();
         let inst = rec.read();
-        inst.device.as_ref().map(|dev| dev.dtyp().to_string())
+        inst.device.here().map(|dev| dev.dtyp().to_string())
     };
     assert_eq!(object("WO").as_deref(), Some("devWfProbe"));
     assert_eq!(object("A"), None, "base's own soft row stays base's");
@@ -159,7 +159,7 @@ async fn a_choice_is_served_by_the_factory_of_its_record_type() {
     let object = |name: &str| {
         let rec = db.get_record(name).unwrap();
         let inst = rec.read();
-        inst.device.as_ref().map(|dev| dev.dtyp().to_string())
+        inst.device.here().map(|dev| dev.dtyp().to_string())
     };
     assert_eq!(object("W").as_deref(), Some("devWfNamed"));
     assert_eq!(object("I").as_deref(), Some("devAaiNamed"));

@@ -13,7 +13,9 @@ use crate::server::database::filters::db_channel_create;
 use crate::server::database::filters::sync::DbState;
 use crate::server::database::{DbNameParts, DbNode, parse_pv_name};
 use crate::server::db_loader;
+use crate::server::record::record_instance::FieldAddr;
 use crate::server::record::{Base, FieldDeclaration, FieldDesc, Special, served_element_size};
+use crate::types::codec::cap_dbr_strings;
 use crate::types::{DbFieldType, DbfCode, EpicsValue, RecordName};
 use epics_libcom_rs::cfmt::CFloat;
 use std::sync::{Arc, Mutex};
@@ -859,7 +861,7 @@ fn native_readback_lines(dbr: DbfCode, val: &EpicsValue) -> Vec<String> {
     // A `DBR_STRING` element is `getStringString`'s 39-byte copy
     // (`dbConvert.c:141-143`) whatever the field's size.
     match val.get_convert(target) {
-        Ok(v) => printbuffer_block(label, dbr, &crate::types::codec::cap_dbr_strings(v)),
+        Ok(v) => printbuffer_block(label, dbr, &cap_dbr_strings(v)),
         Err(_) => printbuffer_lines(label, 1, None),
     }
 }
@@ -935,7 +937,7 @@ fn dbgf_lines(addr: &DbAddr, val: &EpicsValue) -> Vec<String> {
     let inst = addr.rec.read();
     let (_, dbr) = addr.types(Some(val));
     if dbr == DbfCode::String {
-        return native_readback_lines(dbr, &long_string_value(&inst, val));
+        return native_readback_lines(dbr, &long_string_value(&*inst.record, &addr.field, val));
     }
     if dbr != DbfCode::Enum {
         return native_readback_lines(dbr, val);
@@ -1242,13 +1244,17 @@ impl DbAddr {
 }
 
 /// A char-buffered `DBF_STRING` (lsi/lso/printf VAL) read as `DBR_STRING`
-/// with one element requested: `get_array_info`'s `LEN` decides between no
+/// with one element requested: `get_array_info`'s count decides between no
 /// element and the one string (`dbAccess.c:963-1003`), which is the whole
 /// buffer to its NUL.
-fn long_string_value(inst: &crate::server::record::RecordInstance, val: &EpicsValue) -> EpicsValue {
+fn long_string_value(
+    record: &dyn crate::server::record::Record,
+    field: &str,
+    val: &EpicsValue,
+) -> EpicsValue {
     match val {
         EpicsValue::CharArray(b) | EpicsValue::UCharArray(b) => {
-            if long_string_len(inst) == 0 {
+            if long_string_len(record, field) == 0 {
                 EpicsValue::StringArray(Vec::new().into())
             } else {
                 let text = crate::server::database::char_view::long_string_field_bytes(b);
@@ -1933,10 +1939,11 @@ fn dbpr_choice_text(
 /// never mentioned has no text on either side of that line and prints its
 /// type — `CONSTANT` for every soft device support — with nothing after it.
 ///
-/// `ioc_is_running` is this port's twin of "the text has been consumed".
-/// `dbpr` is the only reader that can observe a link before that point:
-/// `dbgf` and its siblings refuse to run pre-`iocInit`, and no CA or PVA
-/// client can be connected yet — which is why [`crate::server::record::RecordInstance::resolve_field`]
+/// `lock_sets_built` is this port's twin of "the text has been consumed":
+/// `prepareLinks` runs directly before `dbLockInitRecords`
+/// (`iocInit.c:175-178`). `dbpr` is the only reader that can observe a link
+/// before that point: `dbgf` and its siblings refuse to run then, and no CA
+/// or PVA client can be connected yet — which is why [`crate::server::record::RecordInstance::resolve_field`]
 /// renders unconditionally and the raw text is re-read here instead.
 ///
 /// Measured on `bin/linux-x86_64/softIoc` (EPICS 7.0.10), `dbpr X 1`:
@@ -1974,9 +1981,9 @@ fn render_dbpr_link(
     link: Arc<crate::server::record::ParsedLink>,
     raw: &crate::types::PvString,
     rendered: &[u8],
-    running: bool,
+    prepared: bool,
 ) -> Vec<u8> {
-    if !running && !raw.is_empty() {
+    if !prepared && !raw.is_empty() {
         return [b"LINK ", raw.as_bytes()].concat();
     }
     let link = ctx.db().held_view(Arc::unwrap_or_clone(link));
@@ -2151,16 +2158,13 @@ fn dbpr_private_pointers(
         (_, "DSET") if inst.common.dtyp.is_detached() => None,
         (_, "DSET") => match crate::server::record::dev_sup_of(rtype, inst.common.dtyp.as_str()) {
             Some(row) => Some(std::ptr::from_ref(&row.dset) as usize),
-            None => inst.device.as_ref().map(|dev| {
-                std::ptr::from_ref::<dyn crate::server::device_support::DeviceSupport>(&**dev)
-                    .cast::<u8>() as usize
-            }),
+            None => inst.device_address(),
         },
         // `dpvt` of a soft dset, which this port runs in the record:
         // `devAiSoft` writes its own address (`devAiSoft.c:88`), so a set one
         // is the devSup row's dset, and a SoftCallback dset's devPvt prints
         // where it lives.
-        (_, "DPVT") if inst.device.is_none() && inst.common.dtyp.soft().is_some() => {
+        (_, "DPVT") if inst.device.is_empty() && inst.common.dtyp.soft().is_some() => {
             let row = crate::server::record::dev_sup_of(rtype, inst.common.dtyp.as_str())?;
             match &inst.dpvt {
                 // `devEpidSoftCallback` keeps its trigger in `pact`, not `dpvt`.
@@ -2174,11 +2178,8 @@ fn dbpr_private_pointers(
                 }
             }
         }
-        (_, "DPVT") if inst.device.as_ref().is_some_and(|dev| dev.holds_dpvt()) => {
-            inst.device.as_ref().map(|dev| {
-                std::ptr::from_ref::<dyn crate::server::device_support::DeviceSupport>(&**dev)
-                    .cast::<u8>() as usize
-            })
+        (_, "DPVT") if inst.device.here().is_some_and(|dev| dev.holds_dpvt()) => {
+            inst.device_address()
         }
         (_, "LSET") => held.lset,
         (_, "ASP") => held.asp,
@@ -2363,14 +2364,14 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
         }
         drop(inst);
 
-        let running = ctx.db().ioc_is_running();
+        let prepared = ctx.db().lock_sets_built();
         let fields = rows
             .into_iter()
             .map(|(name, text, link)| match link {
                 None => (name, text),
                 // C's `PN_LINK` is set by `add_record`, so it is never seen
                 // before `iocInit`.
-                Some((_, _, LinkShape::Pn)) if running => {
+                Some((_, _, LinkShape::Pn)) if prepared => {
                     (name, [&b"PN_LINK "[..], &text].concat())
                 }
                 Some((_, Some(link), LinkShape::Unadded)) => {
@@ -2378,7 +2379,7 @@ pub(super) fn dbpr_report(ctx: &CommandContext, name: &[u8], level: i32) -> bool
                     (name, [link_type.as_bytes(), b" ", &text].concat())
                 }
                 Some((raw, Some(link), _)) => {
-                    let text = render_dbpr_link(ctx, link, &raw, &text, running);
+                    let text = render_dbpr_link(ctx, link, &raw, &text, prepared);
                     (name, text)
                 }
                 Some((_, None, _)) => (name, text),
@@ -2685,15 +2686,15 @@ fn dbtgf_option_lines(
 /// The `<cmd> only works after iocInit` gate five commands share —
 /// `dbgf` (`dbTest.c:366-368`), `dbpf` (`:408-410`), `dbtr` (`:476-478`),
 /// `dbtgf` (`:520-522`) and `dbtpf` (`:621-623`). C tests
-/// `addr.precord->lset == NULL`, the field `iocInit` fills; the port's
-/// twin is the database's own init phase.
+/// `addr.precord->lset == NULL`, which `iocInit` fills before the first
+/// `init_record`, so a device's init may run them.
 ///
 /// `dbpr` deliberately has NO such gate in C and must not gain one here:
 /// measured on `softIoc` R7.0.10-146, `dbpr "R:SRC"` before `iocInit`
 /// prints the record's fields, while `dbgf` and `dbpf` on the same name in
 /// the same session print the refusal.
 fn dbt_requires_ioc_init(ctx: &CommandContext, cmd: &str) -> bool {
-    if ctx.db().ioc_is_running() {
+    if ctx.db().lock_sets_built() {
         return true;
     }
     ctx.println(&format!("{cmd} only works after iocInit"));
@@ -2747,6 +2748,15 @@ fn cmd_dbtgf() -> CommandDef {
                 .channel_snapshot_for_field(&addr.rec, &addr.field, false);
             let inst = addr.rec.read();
             let (class, native) = addr.types(snap.as_ref().map(|s| &s.value));
+            let at = FieldAddr::resolve_in(&addr.rec, &addr.field);
+            let long_string = snap
+                .as_ref()
+                .filter(|_| at.is_long_string())
+                .map(|snap| snap.value.count() as usize);
+            let snap = snap.map(|mut snap| {
+                snap.value = at.dbget_source(snap.value);
+                snap
+            });
 
             for line in dbtgf_option_lines(&inst, class, snap.as_ref()) {
                 ctx.println(&line);
@@ -2799,7 +2809,7 @@ fn cmd_dbtgf() -> CommandDef {
                     .then(|| dbtgf_string_elements(&snap))
                     .flatten();
                 let st_e = (target == crate::types::DbFieldType::Enum)
-                    .then(|| crate::server::record::cvt_st_e_input(&snap.value))
+                    .then(|| crate::server::record::cvt_st_e_input(&snap.value, long_string))
                     .flatten();
                 let lines = match (float_string, st_e) {
                     (Some(elements), _) => printbuffer_lines(dbr, elements.len(), Some(&elements)),
@@ -2811,7 +2821,7 @@ fn cmd_dbtgf() -> CommandDef {
                         }
                     },
                     (None, None) => match snap.value.get_convert(target) {
-                        Ok(v) => printbuffer_block(dbr, target.dbf_code(), &v),
+                        Ok(v) => printbuffer_block(dbr, target.dbf_code(), &cap_dbr_strings(v)),
                         Err(_) => printbuffer_lines(dbr, 1, None),
                     },
                 };
@@ -2972,7 +2982,7 @@ fn cmd_dbtpf() -> CommandDef {
                             field_addr_types(fd, Some(&snap.value)).1
                         });
                         let value = if dbr == DbfCode::String {
-                            long_string_value(&inst, &snap.value)
+                            long_string_value(&*inst.record, field, &snap.value)
                         } else {
                             snap.value.clone()
                         };
@@ -4176,9 +4186,11 @@ async fn dbtpn_lines(
                     let first = view.get(crate::types::DbFieldType::String, 1)?;
                     string_elements(&first)?.into_iter().next()
                 }
-                None => Some(dbr_string_text(
-                    db.channel_snapshot_for_field(&rec, &field, false)?,
-                )),
+                None => {
+                    let mut snap = db.channel_snapshot_for_field(&rec, &field, false)?;
+                    snap.value = FieldAddr::resolve_in(&rec, &field).dbget_source(snap.value);
+                    Some(dbr_string_text(snap))
+                }
             });
         match rendered {
             Some(text) => lines.push(format!("dbtpn:getCallback value {text}")),
@@ -4227,7 +4239,8 @@ fn dbr_string_text(mut snap: crate::server::snapshot::Snapshot) -> String {
 
 /// The elements of `value` read as `DBR_STRING`.
 fn string_elements(value: &EpicsValue) -> Option<Vec<String>> {
-    match value.get_convert(crate::types::DbFieldType::String) {
+    let text = value.get_convert(crate::types::DbFieldType::String);
+    match text.map(cap_dbr_strings) {
         Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
         Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
         _ => None,
@@ -12624,6 +12637,41 @@ record(ai, "ACB") { field(DTYP, "Async Soft Channel") field(INP, "SRC") }"#,
         assert_eq!(rec.read().common.text.inp(), "@st1");
     }
 
+    /// A device out for its init when the new dset is prepared says nothing
+    /// about the DTYP it serves: once it is back the put prepares again.
+    #[test]
+    fn a_device_link_put_prepared_while_the_device_was_out_is_prepared_again() {
+        use crate::server::builtin_devices::DbStateDeviceSupport;
+        use crate::server::device_support::{DeviceSlot, LentTo};
+
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            r#"record(bi, "DS") { field(DTYP, "Db State") field(INP, "@st1") }"#,
+        )
+        .expect("db must load");
+        ctx.block_on(db.ioc_init());
+        let rec = db.get_record("DS").unwrap();
+        let text = crate::types::EpicsValue::String("@st2".into());
+        let mut link = crate::server::record::PreparedCommonLink::for_put("INP", &text).unwrap();
+
+        let here = Box::new(DbStateDeviceSupport::new("@st1", ""));
+        rec.write().device = DeviceSlot::Here(here);
+        let dev = rec.write().device.lend(LentTo::Init).unwrap();
+        link.ask_add_record(&db, &rec);
+        assert!(!link.device_moved(&rec.read()));
+        let put = rec.write().gate_device_link_put(&mut link);
+        assert!(
+            matches!(put, Err(crate::error::CaError::SpecialRefused { .. })),
+            "{put:?}"
+        );
+
+        rec.write().device.give_back(dev);
+        assert!(link.device_moved(&rec.read()));
+        link.ask_add_record(&db, &rec);
+        assert!(!link.device_moved(&rec.read()));
+    }
+
     /// `dbpr <rec> 4`'s `DSET` row on one record of every `softIoc.dbd`
     /// record type, against `softIoc` R7.0.10-146 (8f5015b66): NULL exactly
     /// on the ten types with no `device()` line.
@@ -13974,6 +14022,66 @@ record(ai, "SIM:C") { field(VAL, "1") }
                 "dbtpn:getCallback value 1.500000",
                 "dbtpnCallback: success record=R:BO",
             ]
+        );
+    }
+
+    /// An `lsi` or `lso` `VAL` never set has no element, and one set is a
+    /// single `DBF_STRING` to every request type.
+    #[test]
+    fn dbtgf_and_dbtpn_read_a_long_string_as_one_string() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(lso, \"L:NEW\") { field(SIZV, \"60\") } \
+             record(lso, \"L:NUM\") { field(SIZV, \"60\") } \
+             record(lso, \"L:TXT\") { field(SIZV, \"60\") } \
+             record(lsi, \"L:ENV\") { field(SIZV, \"60\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+        for (pv, text) in [("L:NUM", "44.5"), ("L:TXT", "ON")] {
+            ctx.block_on(db.put_pv(pv, EpicsValue::String(text.into())))
+                .unwrap();
+        }
+        let long = "y".repeat(50);
+        let rows = |pv: &str| -> Vec<String> {
+            let out = run_cmd(&ctx, "dbtgf", &[pv]);
+            let rows = out.lines().filter(|l| l.starts_with("DBF_")).skip(1);
+            rows.map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        assert_eq!(rows("L:NEW"), ["(empty)"; 12], "nothing was put");
+        let mut num = vec!["\"44.5\"", "44 = 0x2c = ','"];
+        num.extend(["44 = 0x2c"; 7]);
+        num.extend(["44.5", "44.5", "44"]);
+        assert_eq!(rows("L:NUM"), num);
+        let mut txt = vec!["\"ON\""];
+        txt.extend(["failed."; 11]);
+        assert_eq!(rows("L:TXT"), txt);
+        // devEnviron counts no NUL, so this is one element for `cvt_st_e`.
+        {
+            let rec = db.get_record("L:ENV").unwrap();
+            let mut inst = rec.write();
+            let lsi = inst.record.as_any_mut().unwrap();
+            lsi.downcast_mut::<crate::server::records::lsi::LsiRecord>()
+                .unwrap()
+                .read_environ(Some(b"7"));
+        }
+        let mut env = vec!["\"7\"", "7 = 0x7"];
+        env.extend(["7 = 0x7"; 7]);
+        env.extend(["7", "7", "failed."]);
+        assert_eq!(rows("L:ENV"), env);
+
+        let value = |pv: &[u8]| ctx.block_on(dbtpn_lines(&db, pv, None)).remove(0);
+        assert_eq!(value(b"L:NEW"), "dbtpn:getCallback value ");
+        assert_eq!(value(b"L:NUM"), "dbtpn:getCallback value 44.5");
+        assert_eq!(value(b"L:TXT"), "dbtpn:getCallback value ON");
+        let put = EpicsValue::CharArray(long.clone().into_bytes().into());
+        ctx.block_on(db.put_pv("L:TXT.VAL$", put)).unwrap();
+        assert_eq!(rows("L:TXT")[0], format!("\"{}\"", &long[..39]));
+        assert_eq!(
+            value(b"L:TXT"),
+            format!("dbtpn:getCallback value {}", &long[..39])
         );
     }
 
@@ -16217,12 +16325,16 @@ Total 3 records, 2 aliases
         let (_, failed) = run_cmd_outcome(&ctx, "iocInit", &[]);
         assert!(!failed, "a void IOC builds and runs");
 
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        let per = db.get_record("PER").unwrap().read().record.get_field("VAL");
-        assert!(
-            matches!(per, Some(EpicsValue::Double(v)) if v >= 5.0),
-            "a running IOC ticks .1 second: {per:?}"
-        );
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut per = None;
+        while !matches!(per, Some(EpicsValue::Double(v)) if v >= 5.0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a running IOC ticks .1 second: {per:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            per = db.get_record("PER").unwrap().read().record.get_field("VAL");
+        }
         assert_eq!(crate::server::ioc_app::ioc_shutdown(), 0);
     }
 

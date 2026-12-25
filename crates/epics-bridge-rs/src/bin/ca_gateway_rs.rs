@@ -20,6 +20,8 @@ use std::process::ExitCode;
 use clap::Parser;
 
 #[cfg(tokio_backend)]
+use epics_base_rs::runtime::exit::CALL_LIMIT;
+#[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, exit_if_received, recv};
@@ -329,10 +331,6 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
     Ok(Some(cfg))
 }
 
-/// How long a gateway's runtime may take to end what the gateway left on it.
-#[cfg(tokio_backend)]
-const TEARDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Runs one gateway on a runtime of its own: a gateway leaves its CA server's
 /// tasks running, and with them the port the next one of a supervisor binds.
 #[cfg(tokio_backend)]
@@ -359,7 +357,7 @@ fn run_once(config: GatewayConfig, workers: NonZeroUsize) -> Result<RunEnd, Stri
             .await
             .map_err(|e| format!("runtime error: {e}"))
     });
-    runtime.shutdown_timeout(TEARDOWN_BOUND);
+    runtime.shutdown_timeout(CALL_LIMIT);
     end
 }
 
@@ -431,7 +429,7 @@ fn until_signalled(gateways: impl Future<Output = ExitCode>) -> ExitCode {
         main.shutdown_background();
         return ExitCode::SUCCESS;
     };
-    main.shutdown_timeout(TEARDOWN_BOUND);
+    main.shutdown_timeout(CALL_LIMIT);
     code
 }
 

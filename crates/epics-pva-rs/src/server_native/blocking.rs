@@ -2886,24 +2886,24 @@ pub(super) mod tests {
 
             h.client.0.shutdown(Shutdown::Write).expect("half-close");
             let mut conn = h.conn.take().expect("connection task present");
-            if stalled {
-                assert!(
-                    // not-a-wait: how long a connection that cut them is given to end.
-                    tokio::time::timeout(Duration::from_millis(200), &mut conn)
-                        .await
-                        .is_err(),
-                    "the connection ended with frames unsent"
-                );
-                h.conn = Some(conn);
+            let cut_by = if stalled {
+                Duration::from_millis(200)
             } else {
-                let _ = tokio::time::timeout(RETIRE_BOUND, conn)
-                    .await
-                    .expect("the socket took every frame");
-            }
+                RETIRE_BOUND
+            };
+            // not-a-wait: how long a connection that cut them is given to end.
+            let ended = tokio::time::timeout(cut_by, &mut conn).await.is_ok();
+            assert!(ended || stalled, "the socket took every frame");
+            // A macOS socket that refused may grow after that and take every frame.
+            assert!(
+                !ended || !stalled || cfg!(target_os = "macos"),
+                "the connection ended with frames unsent"
+            );
             h.client.0.read_exact(&mut vec![0; held]).expect("the fill");
             assert!(h.client.read_until(Command::Echo) == echo);
             assert_eq!(h.client.read_until(Command::DestroyChannel), ids);
-            if stalled {
+            if !ended {
+                h.conn = Some(conn);
                 let _ = h.wait_retired(RETIRE_BOUND).await;
             }
         }
@@ -3190,14 +3190,14 @@ pub(super) mod tests {
     #[cfg(exec_backend)]
     fn reads_before_the_next_task(sent: Vec<u8>, per_read: usize) -> usize {
         use epics_base_rs::runtime::background::{CallbackPool, CallbackPriority, spawn_future};
-        use epics_base_rs::runtime::task::{block_on_sync, yield_now};
+        use epics_base_rs::runtime::task::block_on_sync;
         use epics_base_rs::runtime::turn;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::watch;
 
         struct Peer {
             sent: Cursor<Vec<u8>>,
             per_read: usize,
-            reads: Arc<AtomicUsize>,
+            reads: watch::Sender<usize>,
         }
         impl tokio::io::AsyncRead for Peer {
             fn poll_read(
@@ -3206,7 +3206,7 @@ pub(super) mod tests {
                 buf: &mut tokio::io::ReadBuf<'_>,
             ) -> Poll<std::io::Result<()>> {
                 turn::poll(cx, |_| {
-                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    self.reads.send_modify(|reads| *reads += 1);
                     let most = self.per_read.min(buf.remaining());
                     let read = self.sent.read(buf.initialize_unfilled_to(most))?;
                     buf.advance(read);
@@ -3217,8 +3217,7 @@ pub(super) mod tests {
 
         const BAND: CallbackPriority = CallbackPriority::Medium;
         let all = sent.len().div_ceil(per_read);
-        let reads = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&reads);
+        let (reads, mut seen) = watch::channel(0);
         let init = ConnInit {
             peer_entry: PeerEntry::new(false),
             x509_identity: None,
@@ -3230,6 +3229,17 @@ pub(super) mod tests {
             claims: Arc::new(Claims::new(test_source())),
         };
         let pool = CallbackPool::with_config(16, 1);
+        // First on the worker, and asleep until a read wakes it. It must not
+        // yield in a loop: its thread is above those a connection waits for.
+        let next = spawn_future(&pool.handle(), BAND, async move {
+            let (mut read, mut most) = (0, 0);
+            while seen.changed().await.is_ok() {
+                let now = *seen.borrow_and_update();
+                most = most.max(now - read);
+                read = now;
+            }
+            (read, most)
+        });
         let connection = spawn_future(
             &pool.handle(),
             BAND,
@@ -3249,19 +3259,6 @@ pub(super) mod tests {
                 init,
             ),
         );
-        let next = spawn_future(&pool.handle(), BAND, async move {
-            let (mut before, mut most) = (0, 0);
-            loop {
-                let open = Arc::strong_count(&seen) > 1;
-                let now = seen.load(Ordering::Relaxed);
-                most = most.max(now - before);
-                before = now;
-                if !open {
-                    return (now, most);
-                }
-                yield_now().await;
-            }
-        });
         let (read, most) = block_on_sync(next).unwrap().expect("next task");
         let ended = block_on_sync(connection).unwrap().expect("connection");
         assert!(read >= all, "{read} of {all} reads: {ended:?}");

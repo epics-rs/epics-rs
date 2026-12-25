@@ -174,8 +174,7 @@ struct ClientState {
     minor:              CircuitMinor,        // read as each frame is built
     event_user:         Arc<EventUser>,      // the circuit's event queue, C client->evuser
     parked_reads:       ParkedReads,         // GETs that could not answer at once
-    write_notify_queue: Option<WriteNotifyQueue>,  // put-callback completion owner
-    circuit_monitors:   Option<CircuitMonitors>,   // monitor consumer
+    circuit_monitors:   Option<CircuitMonitors>,   // consumer of monitor updates and put-callback answers
     left_writes:        Arc<LeftWrites>,     // writes that outlive their channel
     // ... audit log, counters, capability-token verifier
 }
@@ -278,8 +277,8 @@ When the read loop ends, `CircuitEnd` or the error says why:
 2. `cancel_all_subscriptions` drops every `ChannelMonitor`; its
    `ProducerRow` removes the subscriber from the PV or record, so no
    `EventSink` outlives the circuit
-3. Drop the put-callback completion owner (`write_notify_queue`) and
-   the monitor consumer (`circuit_monitors`); each drop aborts its task.
+3. Drop the circuit's event consumer (`circuit_monitors`), which aborts
+   its task and drops the answers still queued.
    A write that has not ended goes to `left_writes`, which logs its result
 4. Audit `disconnect` with the reason
 
@@ -312,18 +311,19 @@ schedule a move and complete later), `serve_write_head` returns
 `WriteHeadOutcome::AsyncPending` instead of replying, so a slow record
 does not block the per-client read loop or freeze the monitors on that
 connection. `finish_write` hands the pending put to
-`hand_off_write_completion`, which gives it to the circuit's single
-completion owner: on the async server, the queue
-`ClientState::write_notify_queue` starts on first use
-(`run_write_notify_queue`); on the blocking backend, the event thread
-via `EventTaskControl::WriteComplete`. One owner per circuit keeps two
-completions on the wire in completion order, as C's FIFO does.
+`hand_off_write_completion`, which watches for its end. The thread that
+ends the put queues its place on the circuit's `EventUser`
+(`OwedAnswer`), and the circuit's event consumer, the task of
+`circuit_monitors` or the blocking backend's event thread, builds the
+answer at its turn, as C's `putNotifyQue` and `event_task` do. A put that
+ends in its own pass is answered straight on the outbox only while no
+answer is queued (`PutAnswers`), so answers leave in the order they were
+given.
 
-Every reply goes through `finish_write_notify`, which also closes the
-put's trap-write guard. `CompletionRoute` picks where it lands: a
-record's reply is staged behind the monitor updates the put posted
-(`EventUser::post_reply`, C `camessage.c:1342-1346`); a simple PV's
-goes straight to the outbox, as pcas answers on the stream.
+`CompletionRoute` picks the place: a record's answer goes behind the
+monitor updates the put posted (`EventUser::post_reply`, C
+`camessage.c:1342-1346`); a simple PV's goes ahead of the queued updates
+(`EventUser::post_io_reply`), as pcas empties its `ioQue` first.
 
 ## UDP search responder (`udp.rs`)
 

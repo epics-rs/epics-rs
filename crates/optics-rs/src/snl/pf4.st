@@ -27,11 +27,18 @@ option -w;
 #include "seqPVmacros.h"
 
 %%#include "chantler.h"
+%%static epicsMutex energyPuts;
 
 #define IDLE_WAIT   (0.10)
-#define PVPUT_WAIT  (0.01)
 #define ENERGY_WAIT (1.50)
 #define FILTER_WAIT (0.20)
+#define ENERGY_QUEUE 100
+
+/* EvFlag, with every event queued for pvGetQ */
+#define EvQueue(_VAR_) ; \
+	monitor _VAR_; \
+	evflag _VAR_##_mon; \
+	syncq _VAR_ to _VAR_##_mon ENERGY_QUEUE
 
 
 /*****************************************************************************
@@ -47,14 +54,15 @@ PV(int,displayBit1,"{P}{H}displayBit1{B}",NoMon);		/* filter display bit0 */
 PV(int,displayBit2,"{P}{H}displayBit2{B}",NoMon);		/* filter display bit1 */
 PV(int,displayBit3,"{P}{H}displayBit3{B}",NoMon);		/* filter display bit2 */
 PV(int,displayBit4,"{P}{H}displayBit4{B}",NoMon);		/* filter display bit3 */
-PV(double,displayEnergy,"{P}{H}displayEnergy",NoMon);	/* monochromator energy */
+PV(double,displayEnergy,"{P}{H}displayEnergy",EvQueue);	/* monochromator energy */
 
 
 /*****************************************************************************
  ***                                Common PVs                             ***
  *****************************************************************************/
 PV(int,selectenergy,"{P}{H}useMono",EvFlag);    /* energy select */
-PV(double,localenergy,"{P}{H}E:local",EvFlag);  /* local energy */
+PV(int,useMono,"{P}{H}useMono",NoMon);	/* selectenergy as it is now */
+PV(double,localenergy,"{P}{H}E:local",EvQueue); /* local energy */
 
 /* combined thickness (and units) of selected filters, by material, mm */
 PV(double,filterAl,"{P}{H}filterAl",NoMon);
@@ -134,6 +142,100 @@ short pos;
 #define LEGAL_POS(p) ((p) >= 0 && (p) < 16)
 double energytimeout;
 
+/* C defect fixed: C clears localenergy_mon a moment after its own put to
+** E:local, and an echo that comes later was taken for an operator's change,
+** which switches useMono off. The two banks' programs also share E:local, so
+** a put of the other one comes at any time. A program puts the mono's energy
+** to displayEnergy and then to E:local, under one lock for all of the IOC, so
+** the programs' E:locals come in the order displayEnergy has shown them:
+** judgeLocal() pairs off as many as it can, and the rest are an operator's. */
+#define SHOW_MONO(_FOLLOW_) { \
+	%{epicsGuard<epicsMutex> puts(energyPuts);}% \
+	PVPUT(displayEnergy,monoenergy); \
+	pvGet(useMono,SYNC); \
+	if (_FOLLOW_) PVPUT(localenergy,displayEnergy); \
+}
+/* The operator's energy again if a mono's has come after it. C clears
+** selectenergy_mon here, and with it an operator's switch back to the mono. */
+#define KEEP_LOCAL { \
+	%{epicsGuard<epicsMutex> puts(energyPuts);}% \
+	PVPUT(selectenergy,0); \
+	pvGet(localenergy,SYNC); \
+	pvGet(displayEnergy,SYNC); \
+	if (SAME(localenergy,displayEnergy)) PVPUT(localenergy,typedEnergy); \
+}
+#define SAME(a,b) ((a) == (b) || ((a) != (a) && (b) != (b)))
+
+short  heard;                   /* there were E:locals to judge, */
+short  typed;                   /* an operator's among them; */
+double typedEnergy;             /* the last of these */
+short  missed;                  /* a queue may have lost an event */
+double shown[ENERGY_QUEUE];     /* displayEnergy: the last one judged, */
+int    nShown;                  /* and those since */
+/* The best way to pair the E:locals so far, the last pair with shown[i]: a
+** NOT_PAIRED for each E:local left over, the last of them in left[i], and 1
+** for each shown energy passed over between two pairs. */
+int    cost[ENERGY_QUEUE];
+double left[ENERGY_QUEUE];
+#define NOT_PAIRED 1000
+#define NO_WAY     (ENERGY_QUEUE * NOT_PAIRED)
+
+void takeShown(void)
+{
+	while (pvGetQ(displayEnergy)) {
+		if (nShown == ENERGY_QUEUE) {
+			missed = 1;
+			nShown = 0;
+		}
+		shown[nShown] = displayEnergy;
+		cost[nShown] = nShown ? NO_WAY : 0;
+		nShown++;
+	}
+}
+
+void judgeLocal(void)
+{
+	int    i, best, n;
+	double bestLeft;
+
+	n = 0;
+	missed = 0;
+	efClear(localenergy_mon);
+	efClear(displayEnergy_mon);
+	takeShown();
+	while (pvGetQ(localenergy)) {
+		takeShown();
+		n++;
+		best = NO_WAY;
+		for (i = 0; i < nShown; i++) {
+			if (cost[i] <= best) {
+				best = cost[i];
+				bestLeft = left[i];
+			} else if (SAME(localenergy,shown[i])) {
+				cost[i] = best++;
+				left[i] = bestLeft;
+			} else best++;
+			if (!SAME(localenergy,shown[i])) {
+				cost[i] += NOT_PAIRED;
+				left[i] = localenergy;
+			}
+		}
+	}
+	best = NO_WAY;
+	for (i = 0; i < nShown; i++) {
+		if (cost[i] <= best) {
+			best = cost[i];
+			typedEnergy = left[i];
+		} else if (i < nShown-1) best++;
+	}
+	heard = n > 0;
+	typed = best >= NOT_PAIRED && !missed && n < ENERGY_QUEUE;
+	/* All but the last have had their E:local. */
+	shown[0] = shown[nShown-1];
+	nShown = 1;
+	cost[0] = 0;
+}
+
 %{
 static double TiAbsorptionLength(double);
 static double GlassAbsorptionLength(double);
@@ -164,7 +266,7 @@ ss pf4
             pvGet(b4,SYNC); PVPUT(displayBit4, b4);
             pvGet(filpos,SYNC);
             pvGet(bankctl,SYNC);
-            pvGet(monoenergy,SYNC); PVPUT(displayEnergy, monoenergy);
+            pvGet(monoenergy,SYNC);
             pvGet(debug_flag,SYNC);
 
             pvGet(f1,SYNC);
@@ -177,7 +279,9 @@ ss pf4
             pvGet(z3,SYNC);
             pvGet(z4,SYNC);
 
-            PVPUT(localenergy, monoenergy);
+            SHOW_MONO(1)
+            shown[0] = displayEnergy;
+            nShown = 1;
 
             efClear(b1_mon);
             efClear(b2_mon);
@@ -197,8 +301,8 @@ ss pf4
             efClear(filpos_mon);
             efClear(bankctl_mon);
             efClear(selectenergy_mon);
-            efClear(localenergy_mon);
             efClear(monoenergy_mon);
+            judgeLocal();
             efClear(debug_flag_mon);
             DEBUG_PRINT(2,"init complete");
 
@@ -315,7 +419,6 @@ ss pf4
             else if( bankctl == 3 )
             {
                 pvGet(localenergy,SYNC);
-                efClear(localenergy_mon);
                 RecalcFilters(localenergy,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
 
                 /* set button names to transmission factors */
@@ -352,15 +455,42 @@ ss pf4
         {
             pvGet(selectenergy,SYNC);
             pvGet(localenergy,SYNC);
-            pvGet(monoenergy,SYNC); PVPUT(displayEnergy, monoenergy);
+            pvGet(monoenergy,SYNC); SHOW_MONO(useMono)
 
-            efClear(localenergy_mon);
+            judgeLocal();
 
             sprintf(msg,"filter bank switched on (%d)",bankctl);
             DEBUG_PRINT(2,msg);
         } state recalcBank
 
-        when( delay(IDLE_WAIT) ) {} state bankOff
+        when( delay(IDLE_WAIT) ) { judgeLocal(); } state bankOff
+    }
+
+    state localEnergy
+    {
+        /* An operator's. A switch to the monochromator not yet carried out
+        ** goes before it. */
+        when( typed && selectenergy && !efTest(selectenergy_mon) )
+        {
+            KEEP_LOCAL
+
+            sprintf(msg,"local energy changed to %f",localenergy);
+            DEBUG_PRINT(2,msg);
+        } state recalcBank
+
+        when( heard && !selectenergy )
+        {
+            sprintf(msg,"local energy changed to %f",localenergy);
+            DEBUG_PRINT(2,msg);
+        } state recalcBank
+
+        /* E:local follows the monochromator */
+        when( heard )
+        {
+            energytimeout = ENERGY_WAIT;
+        } state idle
+
+        when() {} state idle
     }
 
     state idle
@@ -372,25 +502,19 @@ ss pf4
             DEBUG_PRINT(1,msg);
         } state idle
 
-        /* Local energy change */
-        when( efTestAndClear(localenergy_mon) )
+        /* Local or displayed energy change */
+        when( efTest(localenergy_mon) || efTest(displayEnergy_mon) )
         {
-            PVPUT(selectenergy,0);
-            epicsThreadSleep(PVPUT_WAIT);
-            efClear(selectenergy_mon);
-
-            sprintf(msg,"local energy changed to %f",localenergy);
-            DEBUG_PRINT(2,msg);
-        } state recalcBank
+            judgeLocal();
+        } state localEnergy
 
         /* Energy select (local/monochromator) change */
         when( efTestAndClear(selectenergy_mon) )
         {
             if( selectenergy )
             {
-                PVPUT(localenergy, monoenergy);
-                epicsThreadSleep(PVPUT_WAIT);
-                efClear(localenergy_mon);
+                judgeLocal();
+                SHOW_MONO(useMono)
 
                 bankctl = (bankctl) ? 3 : 0;
                 pvPut(bankctl,SYNC);
@@ -402,11 +526,8 @@ ss pf4
 
         /* Monochromator energy change */
         when (efTestAndClear(monoenergy_mon)) {
-            PVPUT(displayEnergy,monoenergy);
+            SHOW_MONO(useMono)
             if (selectenergy) {
-				PVPUT(localenergy,monoenergy);
-            	epicsThreadSleep(PVPUT_WAIT);
-            	efClear(localenergy_mon);
 	            energytimeout = ENERGY_WAIT;
 	            sprintf(msg,"monochromator energy changed to %f",monoenergy);
 	            DEBUG_PRINT(2,msg);

@@ -1662,10 +1662,10 @@ mod tests {
 
     /// Run `wait` on this thread while another sends it `SIGUSR2` every 20 ms
     /// through a handler without `SA_RESTART`, so each signal reaches the wait
-    /// as `EINTR`. Returns `wait`'s result and how many signals the handler
-    /// took while it ran.
+    /// as `EINTR`. `wait` runs again until the handler took a signal during
+    /// one of its runs. Returns how long each run took, and its result.
     #[cfg(unix)]
-    fn interrupted<R>(wait: impl FnOnce() -> R) -> (R, u32) {
+    fn interrupted<R>(mut wait: impl FnMut() -> R) -> Vec<(Duration, R)> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -1692,12 +1692,22 @@ mod tests {
                 }
             })
         };
-        let before = TAKEN.load(Ordering::SeqCst);
-        let out = wait();
-        let during = TAKEN.load(Ordering::SeqCst) - before;
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let mut runs = Vec::new();
+        let reached = loop {
+            let before = TAKEN.load(Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            let out = wait();
+            runs.push((start.elapsed(), out));
+            let reached = TAKEN.load(Ordering::SeqCst) != before;
+            if reached || std::time::Instant::now() >= deadline {
+                break reached;
+            }
+        };
         done.store(true, Ordering::SeqCst);
         kicker.join().unwrap();
-        (out, during)
+        assert!(reached, "no signal reached the wait");
+        runs
     }
 
     /// A signal does not end a wait: it lasts the whole timeout.
@@ -1709,13 +1719,12 @@ mod tests {
         let _accepted = listener.accept().unwrap();
 
         let timeout = Duration::from_millis(300);
-        let start = std::time::Instant::now();
-        let (ready, signals) =
-            interrupted(|| poll_ready(&client, Readiness::Readable, Some(timeout)));
-        let elapsed = start.elapsed();
-        assert!(matches!(ready, Ok(false)), "got {ready:?}");
-        assert!(elapsed >= timeout, "a 300 ms wait ended after {elapsed:?}");
-        assert!(signals >= 1, "no signal reached the wait");
+        for (elapsed, ready) in
+            interrupted(|| poll_ready(&client, Readiness::Readable, Some(timeout)))
+        {
+            assert!(matches!(ready, Ok(false)), "got {ready:?}");
+            assert!(elapsed >= timeout, "a 300 ms wait ended after {elapsed:?}");
+        }
     }
 
     /// Unix only: `WSAPoll` may end a 1 ms wait at the next clock tick (386 us
@@ -2271,20 +2280,18 @@ mod tests {
         }
 
         let timeout = Duration::from_secs(1);
-        let start = std::time::Instant::now();
-        let (err, signals) =
-            interrupted(|| tcp_connect(addr, None, SocketOptions::default(), timeout).unwrap_err());
-        let elapsed = start.elapsed();
-
-        match &err {
-            TcpConnectError::Deferred { in_progress, cause } => {
-                assert_eq!(in_progress.raw_os_error(), Some(libc::EINPROGRESS));
-                assert_eq!(cause.kind(), io::ErrorKind::TimedOut, "got {cause:?}");
+        for (elapsed, err) in
+            interrupted(|| tcp_connect(addr, None, SocketOptions::default(), timeout).unwrap_err())
+        {
+            match &err {
+                TcpConnectError::Deferred { in_progress, cause } => {
+                    assert_eq!(in_progress.raw_os_error(), Some(libc::EINPROGRESS));
+                    assert_eq!(cause.kind(), io::ErrorKind::TimedOut, "got {cause:?}");
+                }
+                other => panic!("expected Deferred, got {other:?}"),
             }
-            other => panic!("expected Deferred, got {other:?}"),
+            assert!(elapsed >= timeout, "a 1 s connect ended after {elapsed:?}");
         }
-        assert!(elapsed >= timeout, "a 1 s connect ended after {elapsed:?}");
-        assert!(signals >= 1, "no signal reached the connect");
     }
 
     /// connect() failing outright is C's `sockerrmsg` with no poll behind it

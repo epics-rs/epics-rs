@@ -266,19 +266,9 @@ async fn a_waveform_callbacks_copy_is_posted_by_its_pass() {
 /// its own alarm and time (devAsynXXXArray.cpp:414-421).
 #[epics_base_rs::epics_test]
 async fn a_pass_stores_the_newest_callback_whole() {
-    let (db, handle) = ioc(
-        "rs0Newest",
-        ParamType::Int32Array,
-        r#"record(waveform, "RS0:REC") {
-            field(DTYP, "asynInt32ArrayIn") field(INP, "@asyn(PORT,0)P")
-            field(SCAN, "I/O Intr") field(FTVL, "LONG") field(NELM, "4")
-            field(TSE, "-2")
-        }"#,
-    )
-    .await;
     let at = |n: i32| SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + n as u64);
     let major = AlarmSeverity::Major as u16;
-    let fire = |n: i32, aux_status, alarm_severity| {
+    let fire = |handle: &PortHandle, n: i32, aux_status, alarm_severity| {
         handle.interrupts().notify(InterruptValue {
             reason: 0,
             addr: 0,
@@ -292,27 +282,41 @@ async fn a_pass_stores_the_newest_callback_whole() {
         })
     };
     let ok = AsynStatus::Success;
-    for (posts, held, sevr) in [
+    // An IOC each: a case's later passes would post into the next one's reader.
+    for (port, posts, held, sevr) in [
         (
+            "rs0NewestGood",
             [(1, ok, major), (2, ok, 0), (3, ok, 0)],
             3,
             AlarmSeverity::NoAlarm,
         ),
         (
+            "rs0NewestAlarm",
             [(4, ok, 0), (5, ok, 0), (6, ok, major)],
             6,
             AlarmSeverity::Major,
         ),
         (
+            "rs0NewestFailed",
             [(7, ok, 0), (8, ok, 0), (9, AsynStatus::Error, 0)],
             8,
             AlarmSeverity::Invalid,
         ),
     ] {
+        let (db, handle) = ioc(
+            port,
+            ParamType::Int32Array,
+            r#"record(waveform, "RS0:REC") {
+                field(DTYP, "asynInt32ArrayIn") field(INP, "@asyn(PORT,0)P")
+                field(SCAN, "I/O Intr") field(FTVL, "LONG") field(NELM, "4")
+                field(TSE, "-2")
+            }"#,
+        )
+        .await;
         let mut reader = subscribe(&db);
         let band = hold_band();
         for (n, aux, alarm) in posts {
-            fire(n, aux, alarm);
+            fire(&handle, n, aux, alarm);
         }
         drop(band);
         block_until_posted(&mut reader);
@@ -324,8 +328,6 @@ async fn a_pass_stores_the_newest_callback_whole() {
         );
         assert_eq!(inst.common.sevr, sevr);
         assert_eq!(SystemTime::from(inst.common.time), at(posts[2].0));
-        drop(inst);
-        drop(hold_band());
     }
 }
 

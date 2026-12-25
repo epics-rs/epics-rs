@@ -196,9 +196,10 @@ fn hold_band() -> mpsc::Sender<()> {
 async fn a_put_ahead_of_a_waiting_callback_is_written_at_once() {
     let (db, port, writes, names) = ioc("ARROWN", false).await;
     let band = hold_band();
+    let mut passes = Vec::new();
     for (reason, name) in names.iter().enumerate() {
         driver_update(&port, reason, 5);
-        put(&db, name, 7).await;
+        passes.push(start(&db, name, 7).await);
     }
     let written: Vec<_> = (0..names.len()).map(|reason| (reason, vec![7])).collect();
     assert_eq!(
@@ -208,6 +209,9 @@ async fn a_put_ahead_of_a_waiting_callback_is_written_at_once() {
     );
 
     drop(band);
+    for pass in passes {
+        ended(pass).await;
+    }
     drop(hold_band());
     all_hold(&db, &names, 7).await;
     for reason in 0..names.len() {

@@ -12,7 +12,7 @@ use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::device_support::DeviceSupport;
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::record::{AlarmSeverity, ScanType};
 use epics_base_rs::server::records::ao::AoRecord;
@@ -67,7 +67,7 @@ async fn a_disconnected_blocking_port_raises_comm_on_a_write() {
         let mut inst = cell.write();
         inst.common.dtyp = "asynInt32".into();
         inst.common.udf = 0;
-        inst.device = Some(Box::new(ads));
+        inst.device = DeviceSlot::Here(Box::new(ads));
     }
     let _ = db
         .put_record_field_from_ca_no_notify("A:AO", "VAL", EpicsValue::Double(1.0))

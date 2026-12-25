@@ -292,12 +292,10 @@ fn be_the_ioc() -> ! {
     let script = std::env::var(SCRIPT).expect(SCRIPT);
 
     // Exactly what `#[epics_main]` expands to.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
+    let runtime = epics_base_rs::runtime::task::ioc_runtime_builder()
         .build()
         .expect("failed to build tokio runtime");
-
-    let outcome = runtime.block_on(async move {
+    let outcome = epics_base_rs::runtime::exit::run_main(runtime, async move {
         let handle = epics_base_rs::runtime::task::runtime_handle();
         let reactor = handle.clone();
         let app = epics_ca_rs::server::ioc_app::IocApplication::new();
@@ -328,10 +326,6 @@ fn be_the_ioc() -> ! {
             })
             .await
     });
-
-    // `#[epics_main]`'s runtime is a temporary dropped when `main`'s tail
-    // expression ends, i.e. here.
-    drop(runtime);
 
     match outcome {
         Ok(()) => std::process::exit(0),

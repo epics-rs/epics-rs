@@ -127,6 +127,12 @@ impl SubscriptionFilter for TimestampFilter {
         }
     }
 
+    /// `generate` copies the field into its log (`ts.c:141-157`), and every
+    /// other mode replaces the value (`replace_fl_value`).
+    fn holds_copy(&self) -> bool {
+        true
+    }
+
     /// `channelRegisterPost`'s probe type (`ts.c:350-362`).
     fn log_type(&self) -> Option<crate::types::DbFieldType> {
         use crate::types::DbFieldType;

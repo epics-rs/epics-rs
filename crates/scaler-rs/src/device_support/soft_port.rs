@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::log::errlog_printf;
-use epics_base_rs::server::database::{AsyncDbHandle, DbAddr, PvDatabase};
+use epics_base_rs::server::database::{AsyncDbHandle, DbAddr, DbGetAddr, PvDatabase};
 use epics_base_rs::server::ioc_app::{InitHookState, init_hook_register};
 use epics_base_rs::server::iocsh::registry::{
     ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome,
@@ -113,6 +113,8 @@ impl PvInputs {
 /// A [`CountSource`] reading a port's input PVs.
 pub struct PvCounts {
     inputs: Arc<PvInputs>,
+    /// The inputs as they are read, made at the first read.
+    reads: Vec<DbGetAddr>,
     /// The zeros of the arms made so far, not yet handed to the scaler.
     zeros: Vec<(Arc<DbAddr>, EpicsValue)>,
 }
@@ -127,11 +129,14 @@ impl CountSource for PvCounts {
         scaler: Option<&RecordName>,
     ) -> CaResult<()> {
         let (db, addrs) = self.inputs.connected()?;
-        for ((count, name), addr) in counts.iter_mut().zip(&self.inputs.names).zip(addrs) {
+        if self.reads.is_empty() {
+            (self.reads).extend(self.inputs.names.iter().map(|name| db.db_get_addr(name)));
+        }
+        for ((count, read), addr) in counts.iter_mut().zip(&mut self.reads).zip(addrs) {
             if scaler == Some(&addr.record) {
                 continue;
             }
-            match db.db_get(name, DbFieldType::Long, 1, None).map(|s| s.value) {
+            match read.get(DbFieldType::Long, 1, None) {
                 Some(EpicsValue::Long(v)) => *count = v as u32,
                 Some(EpicsValue::LongArray(a)) if !a.is_empty() => *count = a[0] as u32,
                 _ => {}
@@ -191,6 +196,7 @@ impl SoftScalerPorts {
         });
         let source = PvCounts {
             inputs: Arc::clone(&inputs),
+            reads: Vec::new(),
             zeros: Vec::new(),
         };
         let driver = SoftScalerDriver::with_source(max_chans, source);

@@ -210,20 +210,33 @@ async fn r9_65_odly_fetches_dol_at_delay_end_not_delay_start() {
         "the delay-start cycle writes no output"
     );
 
-    // Source moves during the delay window.
-    db.put_pv_and_post("W_SRC", EpicsValue::Double(8.0))
-        .await
-        .unwrap();
-    monitor_lands().await;
+    // A delay that ends before the source's monitor has landed is run again
+    // with another value.
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    let mut moved = 8.0;
+    loop {
+        // Source moves during the delay window.
+        db.put_pv_and_post("W_SRC", EpicsValue::Double(moved))
+            .await
+            .unwrap();
+        monitor_lands().await;
 
-    // Continuation (watchdog cycle) = C's execOutput: fetch DOL, then write.
-    let mut v2 = epics_base_rs::server::database::ProcStack::new();
-    db.process_record_continuation("W", &mut v2).await.unwrap();
-    settle(&db, "W_TGT", 8.0).await;
-    assert_eq!(
-        field(&db, "W", "DOLD").await,
-        Some(8.0),
-        "the delay-END fetch sees the value the source holds NOW (8), not the \
-         one it held when the delay started (5)"
-    );
+        // Continuation (watchdog cycle) = C's execOutput: fetch DOL, then write.
+        let mut v2 = epics_base_rs::server::database::ProcStack::new();
+        db.process_record_continuation("W", &mut v2).await.unwrap();
+        let fetched = field(&db, "W", "DOLD").await;
+        if fetched == Some(moved) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delay-END fetch sees the value the source holds NOW ({moved}), \
+             not the one it held when the delay started: {fetched:?}"
+        );
+        // A step of 1 would reach the 99 a DOL never fetched leaves in DOLD.
+        moved += 100.0;
+        let mut v1 = epics_base_rs::server::database::ProcStack::new();
+        db.process_record_with_links("W", &mut v1).await.unwrap();
+    }
+    settle(&db, "W_TGT", moved).await;
 }

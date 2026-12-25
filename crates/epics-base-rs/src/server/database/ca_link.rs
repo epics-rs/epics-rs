@@ -1675,13 +1675,17 @@ impl StateNotify {
         let Some(update) = update else {
             return (self.db.strong_count() > 0).then_some(Err(GetFailed));
         };
+        let place = update.place();
         let mut log = None;
         let delivery = update.prepare(&self.stage, count, &mut log)?;
         let mut buf = Vec::new();
-        let got = delivery
+        let mut got = delivery
             .encode_dbr_into(&mut buf, self.dbr_type)
             .ok()
             .and_then(|()| decode_counted(self.dbr_type, buf, delivery.count(), count));
+        if let Some(got) = &mut got {
+            got.place = place;
+        }
         Some(got.ok_or(GetFailed))
     }
 }

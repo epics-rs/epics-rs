@@ -106,9 +106,7 @@ pub struct MqttDriver {
 /// needs nothing from the caller. Ours needs the event-loop task to be
 /// scheduled and to get its param updates into the port actor's inbox, and the
 /// actor is this very thread; a full inbox would therefore never drain. So the
-/// wait is bounded, and it sits under asyn's five-second
-/// `PORT_EXIT_STOP_TIMEOUT` so the driver reports its own failure rather than
-/// being cut off mid-wait by the port-level one.
+/// wait is bounded here: the end of the process cuts no driver's teardown.
 pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// C parity (MQ4): `~MqttClient` disconnects (mqttClient.cpp:37-41). The port

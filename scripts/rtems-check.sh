@@ -317,6 +317,17 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 METADATA="$(cargo metadata --no-deps --offline --format-version 1)"
 
+# Not `printf | grep -q`: grep ends at the match, and pipefail takes the SIGPIPE
+# printf gets for a miss.
+listed() {
+    local want=$1 name
+    shift
+    for name; do
+        [[ "$name" == "$want" ]] && return 0
+    done
+    return 1
+}
+
 CLASSIFIED=("${BINS[@]}" "${HOST_ONLY[@]}")
 present=()
 unclassified=()
@@ -325,7 +336,7 @@ for crate in "${CRATES[@]}"; do
         [[ -n "$bin" ]] || continue
         pair="$crate:$bin"
         present+=("$pair")
-        printf '%s\n' "${CLASSIFIED[@]}" | grep -qx "$pair" || unclassified+=("$pair")
+        listed "$pair" "${CLASSIFIED[@]}" || unclassified+=("$pair")
     done < <(jq -r --arg c "$crate" \
         '.packages[] | select(.name == $c) | .targets[]
          | select(any(.kind[]; . == "bin")) | .name' <<<"$METADATA")
@@ -346,7 +357,7 @@ fi
 # looked full.
 stale=()
 for pair in "${CLASSIFIED[@]}"; do
-    printf '%s\n' "${present[@]}" | grep -qx "$pair" || stale+=("$pair")
+    listed "$pair" "${present[@]}" || stale+=("$pair")
 done
 
 if [[ ${#stale[@]} -gt 0 ]]; then

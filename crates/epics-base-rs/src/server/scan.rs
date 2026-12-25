@@ -2058,7 +2058,7 @@ impl Drop for ScanOwner {
         if let Some(join) = self.join.take()
             && !ON_SCAN_THREAD.get()
         {
-            let _ = join.join();
+            let _ = crate::runtime::task::join_unless_current(join);
         }
     }
 }

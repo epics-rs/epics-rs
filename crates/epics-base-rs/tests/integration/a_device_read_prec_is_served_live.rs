@@ -4,7 +4,7 @@
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport};
+use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::types::EpicsValue;
@@ -41,7 +41,7 @@ async fn a_prec_its_device_writes_in_the_cycle_is_served() {
         let rec = db.get_record("AI").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(WritesPrec));
+        inst.device = DeviceSlot::Here(Box::new(WritesPrec));
     }
     assert_eq!(served_precision(&db), Some(0));
     db.process_record("AI").await.unwrap();

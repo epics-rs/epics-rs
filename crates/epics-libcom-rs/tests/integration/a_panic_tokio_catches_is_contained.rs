@@ -7,6 +7,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use epics_libcom_rs::runtime::log::{errlog_add_listener, errlog_flush, install_panic_hook};
 use epics_libcom_rs::runtime::task::{Reactor, TaskHandle};
@@ -100,6 +101,9 @@ fn a_panic_tokio_catches_is_contained() {
 fn a_destructor_panic_during_a_task_unwind_is_announced() {
     if own_process::is_child() {
         install_panic_hook();
+        // The worker is behind when the process ends.
+        // not-a-wait: the late worker is the case.
+        errlog_add_listener(|_| std::thread::sleep(Duration::from_millis(200)));
         struct PanicsInDrop;
         impl Drop for PanicsInDrop {
             fn drop(&mut self) {

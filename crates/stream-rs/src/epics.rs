@@ -1223,10 +1223,11 @@ impl StreamHooks {
         let nelem = addr.no_elements as usize;
         // The frame for another record's field too: it is how a dbGet that
         // waits for that record serves the reads owed to this one.
-        let snap = (self.shared.slot)
-            .with_own(|rec, own| db.db_get(&name, dbr, nelem, Some(own.of(&*rec))))
-            .unwrap_or_else(|| db.db_get(&name, dbr, nelem, None));
-        let Some(snap) = snap else {
+        let mut addr = db.db_get_addr(&name);
+        let value = (self.shared.slot)
+            .with_own(|rec, own| addr.get(dbr, nelem, Some(own.of(&*rec))))
+            .unwrap_or_else(|| addr.get(dbr, nelem, None));
+        let Some(value) = value else {
             stream_error(&cmsg!(format!(
                 "{}: dbGet({record}.{field}, {}) failed\n",
                 core.name(),
@@ -1237,12 +1238,12 @@ impl StreamHooks {
         debug!(format!(
             "Stream::formatValue({}): got {} elements\n",
             core.name(),
-            snap.value.count()
+            value.count()
         ));
 
         // terminate CHAR array as string
         if char_string {
-            let bytes = match &snap.value {
+            let bytes = match &value {
                 EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => a.to_vec(),
                 EpicsValue::Char(b) | EpicsValue::UChar(b) => vec![*b],
                 _ => Vec::new(),
@@ -1250,7 +1251,7 @@ impl StreamHooks {
             let end = bytes.len().min(nelem.saturating_sub(1));
             return core.print_value_string(format, &bytes[..end]);
         }
-        match &snap.value {
+        match &value {
             EpicsValue::ULong(v) => core.print_value_long(format, *v as i64),
             EpicsValue::ULongArray(a) => a.iter().all(|&v| core.print_value_long(format, v as i64)),
             EpicsValue::Long(v) => core.print_value_long(format, *v as i64),

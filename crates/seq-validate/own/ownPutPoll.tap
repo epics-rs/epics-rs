@@ -1,0 +1,8 @@
+1..7
+ok 1 - a condition that puts a field sees a variable
+ok 2 - a condition that puts a scanned record sees one
+ok 3 - a condition that puts a passive record sees one
+ok 4 - the field is not put without end
+ok 5 - nor the scanned record
+ok 6 - nor the passive one
+ok 7 - a record that answers later is put once

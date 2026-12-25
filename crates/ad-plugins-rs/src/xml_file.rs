@@ -9,9 +9,10 @@
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
+
+use crate::named_file::{self, LIMIT, read_to_limit};
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -62,11 +63,10 @@ fn open(name: &[u8]) -> io::Result<Vec<u8>> {
             let Some(path) = path(strip(name, prefixes)) else {
                 continue;
             };
-            match File::open(path) {
-                Ok(mut file) => {
-                    let mut raw = Vec::new();
-                    file.read_to_end(&mut raw)?;
-                    return if gzip { inflate(raw) } else { Ok(raw) };
+            match named_file::open(path) {
+                Ok(file) => {
+                    let raw = named_file::read(file)?;
+                    return if gzip { inflate(raw, LIMIT) } else { Ok(raw) };
                 }
                 Err(e) => {
                     first_error.get_or_insert(e);
@@ -339,7 +339,8 @@ fn path(name: &[u8]) -> Option<&Path> {
 /// (`gzread.c` `gz_look`, `gz_decomp`): contents that do not start with the
 /// gzip magic as they are; otherwise each gzip member in turn up to the
 /// first bytes that do not start one, a truncated member up to where it ends.
-fn inflate(raw: Vec<u8>) -> io::Result<Vec<u8>> {
+/// More than `limit` bytes fail it.
+fn inflate(raw: Vec<u8>, limit: u64) -> io::Result<Vec<u8>> {
     if !raw.starts_with(&GZIP_MAGIC) {
         return Ok(raw);
     }
@@ -347,8 +348,8 @@ fn inflate(raw: Vec<u8>) -> io::Result<Vec<u8>> {
     let mut rest = raw.as_slice();
     while rest.starts_with(&GZIP_MAGIC) {
         let mut member = flate2::bufread::GzDecoder::new(rest);
-        match member.read_to_end(&mut xml) {
-            Ok(_) => rest = member.into_inner(),
+        match read_to_limit(&mut member, limit, &mut xml) {
+            Ok(()) => rest = member.into_inner(),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e),
         }
@@ -358,10 +359,10 @@ fn inflate(raw: Vec<u8>) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind::{NotFound, Unsupported};
+    use std::io::ErrorKind::{FileTooLarge, NotFound, Unsupported};
     use std::io::Write;
 
-    use super::{canonic_path, read, read_external, windows_path};
+    use super::{canonic_path, inflate, read, read_external, windows_path};
 
     fn gz(text: &[u8]) -> Vec<u8> {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -404,6 +405,30 @@ mod tests {
         assert_eq!(read_bytes(&member[..2]).unwrap(), b"");
         let second_cut = [member.clone(), member[..member.len() - 8].to_vec()].concat();
         assert_eq!(read_bytes(&second_cut).unwrap(), b"<a/><a/>");
+    }
+
+    #[test]
+    fn the_members_together_inflate_up_to_the_limit() {
+        let two = |last: &[u8]| [gz(b"<a>x"), gz(last)].concat();
+        assert_eq!(inflate(two(b"</a>"), 8).unwrap(), b"<a>x</a>");
+        for (last, cut) in [(&b"y</a>"[..], 0), (&[b'y'; 1 << 16], 8)] {
+            let mut raw = two(last);
+            raw.truncate(raw.len() - cut);
+            assert_eq!(inflate(raw, 8).unwrap_err().kind(), FileTooLarge);
+        }
+    }
+
+    /// Neither a FIFO nor a device is opened, whatever it would give.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_of_no_regular_file_is_refused() {
+        use crate::test_util::with_irregular_files;
+        with_irregular_files(b"<a/>", |path| {
+            for read in [read, read_external] {
+                let error = read(path).unwrap_err();
+                assert_eq!(error.to_string(), "not a regular file", "{path:?}");
+            }
+        });
     }
 
     #[test]

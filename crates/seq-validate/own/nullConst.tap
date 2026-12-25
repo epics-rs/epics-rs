@@ -1,0 +1,25 @@
+1..24
+ok  1 - initializers
+ok  2 - elements of arrays
+ok  3 - an argument of a C function
+ok  4 - an integer
+ok  5 - a result of one
+ok  6 - of the C library
+ok  7 - an SNL function
+ok  8 - (null) (null) 0 last
+ok  9 - other than NULL
+ok 10 - NULL again
+ok 11 - pointers of other types
+ok 12 - integers
+ok 13 - NULL itself
+ok 14 - a condition
+ok 15 - if
+ok 16 - loops
+ok 17 - a ?: of texts
+ok 18 - a ?: of others
+ok 19 - members
+ok 20 - assigned to members
+ok 21 - a C variable
+ok 22 - assigned to one
+ok 23 - names of channels
+ok 24 - completion flags

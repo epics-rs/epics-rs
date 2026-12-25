@@ -26,7 +26,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::sync::oneshot;
 use epics_base_rs::server::snapshot::DbrClass;
 use epics_base_rs::types::EpicsValue;
-#[cfg(feature = "experimental-rust-tls")]
+#[cfg(all(target_os = "linux", feature = "experimental-rust-tls"))]
 use epics_ca_rs::client::CaClientConfig;
 use epics_ca_rs::client::{CaChannel, CaClient, DbrType};
 use epics_ca_rs::protocol::{

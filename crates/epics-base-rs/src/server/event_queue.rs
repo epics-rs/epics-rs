@@ -1346,6 +1346,9 @@ struct QueChain {
     /// C `putNotifyQue`, the extra labor `event_task` runs: frames owed to
     /// the circuit in the order they were posted.
     replies: std::collections::VecDeque<OwedReply>,
+    /// The consumer has taken a reply and not come back for its next event:
+    /// the frame may not be staged for the wire yet.
+    staging: bool,
     /// [`EventUser::close_replies`] ran: the consumer is gone, and a frame
     /// posted now could only wait forever.
     closed: bool,
@@ -1371,6 +1374,12 @@ impl OwedReply {
 }
 
 impl QueChain {
+    fn take_reply(&mut self) -> Option<CircuitEvent> {
+        let reply = self.replies.pop_front()?;
+        self.staging = true;
+        Some(reply.into_event())
+    }
+
     /// Every entry the front reply waits for has left its queue.
     fn reply_due(&self) -> bool {
         self.replies.front().is_some_and(|reply| {
@@ -1406,6 +1415,7 @@ impl EventUser {
                     reading: 0,
                     draining: false,
                     replies: std::collections::VecDeque::new(),
+                    staging: false,
                     closed: false,
                 },
                 CMutex::EvUserLock,
@@ -1516,8 +1526,9 @@ impl EventUser {
         freed: &mut Vec<DeliveryContext>,
     ) -> (std::task::Poll<()>, Option<std::task::Waker>) {
         let mut chain = self.ques.lock();
+        chain.staging = false;
         if chain.reply_due() {
-            *out = chain.replies.pop_front().map(OwedReply::into_event);
+            *out = chain.take_reply();
             return (std::task::Poll::Ready(()), None);
         }
         let displaced = loop {
@@ -1543,8 +1554,8 @@ impl EventUser {
         };
         // Nothing listed is left. An entry a reply still waits for is
         // withheld by EVENTS_OFF, which C's extra labor does not wait on.
-        if let Some(reply) = chain.replies.pop_front() {
-            *out = Some(reply.into_event());
+        if let Some(reply) = chain.take_reply() {
+            *out = Some(reply);
             return (std::task::Poll::Ready(()), displaced);
         }
         (std::task::Poll::Pending, displaced)
@@ -1562,13 +1573,8 @@ impl EventUser {
     ///
     /// After [`Self::close_replies`] the frame and `hold` are dropped here.
     pub fn post_reply(&self, frame: Vec<u8>, hold: Option<ReplyHold>) {
-        {
-            let mut chain = self.ques.lock();
-            if chain.closed {
-                drop(chain);
-                return;
-            }
-            let ahead = chain
+        self.queue_reply(frame, hold, |chain| {
+            chain
                 .ques
                 .iter()
                 .enumerate()
@@ -1576,7 +1582,38 @@ impl EventUser {
                     let q = que.lock();
                     (q.used > 0).then(|| (at, q.taken + q.used as u64))
                 })
-                .collect();
+                .collect()
+        });
+    }
+
+    /// pcas `casEventSys::addToEventQueue` for an asynchronous I/O's
+    /// completion: [`Self::post_reply`], but ahead of the monitor updates
+    /// queued now, since `casEventSys::process` empties `ioQue` before
+    /// `eventLogQue`. Replies still leave in the order they were posted.
+    pub fn post_io_reply(&self, frame: Vec<u8>, hold: Option<ReplyHold>) {
+        self.queue_reply(frame, hold, |_| Vec::new());
+    }
+
+    /// A posted reply has not reached the consumer's send buffer yet. A frame
+    /// put on the wire past this queue now could overtake it.
+    pub fn owes_reply(&self) -> bool {
+        let chain = self.ques.lock();
+        chain.staging || !chain.replies.is_empty()
+    }
+
+    fn queue_reply(
+        &self,
+        frame: Vec<u8>,
+        hold: Option<ReplyHold>,
+        ahead: impl FnOnce(&QueChain) -> Vec<(usize, u64)>,
+    ) {
+        {
+            let mut chain = self.ques.lock();
+            if chain.closed {
+                drop(chain);
+                return;
+            }
+            let ahead = ahead(&chain);
             chain.replies.push_back(OwedReply { frame, hold, ahead });
         }
         // After the chain lock: a consumer polling meanwhile parked under it.
@@ -3683,6 +3720,40 @@ mod tests {
         assert_eq!(circuit_reply(&user), [1]);
         assert_eq!(circuit_event(&user), (1, 10));
         assert!(circuit_now(&user).is_pending());
+    }
+
+    /// An I/O's completion passes the entries queued before it, but no reply:
+    /// one that waits for its entries holds the completion behind it too.
+    #[epics_macros_rs::epics_test]
+    async fn an_io_reply_passes_entries_but_no_reply() {
+        let user = EventUser::new();
+        let (a, _ra) = attach(&user, 1, LogKind::Val);
+        a.post(ev(10));
+        user.post_io_reply(vec![1], None);
+        assert_eq!(circuit_reply(&user), [1]);
+        user.post_reply(vec![2], None);
+        user.post_io_reply(vec![3], None);
+        assert_eq!(circuit_event(&user), (1, 10));
+        assert_eq!(circuit_reply(&user), [2]);
+        assert_eq!(circuit_reply(&user), [3]);
+        assert!(circuit_now(&user).is_pending());
+    }
+
+    /// A reply is owed from its post until the consumer comes back for its
+    /// next event, which is when it has staged the one it took.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_is_owed_until_the_consumer_comes_back() {
+        let user = EventUser::new();
+        assert!(!user.owes_reply());
+        user.post_reply(vec![1], None);
+        assert!(user.owes_reply());
+        assert_eq!(circuit_reply(&user), [1]);
+        assert!(user.owes_reply(), "taken, not staged");
+        assert!(circuit_now(&user).is_pending());
+        assert!(!user.owes_reply());
+        user.post_reply(vec![2], None);
+        user.close_replies();
+        assert!(!user.owes_reply(), "a closed circuit owes nothing");
     }
 
     /// Boundary: entries queued at the post. The reply goes out after them

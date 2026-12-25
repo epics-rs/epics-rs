@@ -70,16 +70,15 @@ record(ao, "OUT") {
     let (busy, is_busy) = std::sync::mpsc::channel();
     let hold = spawn_blocking_background(CallbackPriority::Low, move |_| {
         busy.send(()).unwrap();
-        let _ = held.recv_timeout(Duration::from_secs(30));
+        let _ = held.recv();
     });
-    is_busy.recv_timeout(Duration::from_secs(10)).unwrap();
+    is_busy.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
 
     db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::Double(4.0))
         .await
         .unwrap();
     let out = db.get_record("OUT").unwrap();
-    // Well inside the hold, which a wait on the low band would outlast.
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(5));
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while out.read().is_processing() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

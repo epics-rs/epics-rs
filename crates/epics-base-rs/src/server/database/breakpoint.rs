@@ -1368,12 +1368,16 @@ mod tests {
         };
 
         assert_eq!(rx.recv().expect("entered"), "entered");
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while table.lock().sets[0].stopped_at.is_none() {
+            assert!(std::time::Instant::now() < deadline, "never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_millis(250)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout),
             "the breakpoint holds the thread until dbc"
         );
-        assert!(table.lock().sets[0].stopped_at.is_some());
 
         assert_eq!(
             table.cont(&db, None).expect("dbc"),

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::{DeviceDoneSource, PvDatabase};
-use epics_base_rs::server::device_support::{DeviceAlarm, DeviceSupport, WriteStart};
+use epics_base_rs::server::device_support::{DeviceAlarm, DeviceSlot, DeviceSupport, WriteStart};
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::record::{AlarmSeverity, Record};
 use epics_base_rs::server::records::ao::AoRecord;
@@ -82,7 +82,7 @@ async fn build_with(fails: bool, reports: Option<u16>, async_write: bool) -> PvD
     let mut inst = rec.write();
     inst.common.dtyp = "AsyncDev".into();
     inst.common.udf = 0;
-    inst.device = Some(Box::new(AsyncDevice {
+    inst.device = DeviceSlot::Here(Box::new(AsyncDevice {
         fails: Arc::new(AtomicBool::new(fails)),
         reports,
         async_write,

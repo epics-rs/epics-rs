@@ -13,7 +13,7 @@ use std::time::Duration;
 use asyn_rs::interfaces::motor::MotorStatus;
 use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
-use epics_base_rs::server::device_support::DeviceSupport;
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::{Record, ScanType};
 use epics_base_rs::types::EpicsValue;
 use motor_rs::MotorRecord;
@@ -121,7 +121,7 @@ impl Rig {
             let arc = db.get_record("M1").unwrap();
             let mut inst = arc.write();
             inst.common.dtyp = "simMotor".into();
-            inst.device = Some(Box::new(dev));
+            inst.device = DeviceSlot::Here(Box::new(dev));
         }
         // The poller's startup post, before the gate.
         assert!(axis.post(at(0.0)).is_empty());

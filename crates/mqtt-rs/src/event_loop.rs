@@ -946,6 +946,9 @@ async fn paho_connect(host: String) -> io::Result<tokio::net::TcpStream> {
     };
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).map_err(dispatch)?;
     socket.set_nonblocking(true).map_err(dispatch)?;
+    // Nagle would hold the last piece of a message back until the broker
+    // acknowledges the one before.
+    socket.set_tcp_nodelay(true).map_err(dispatch)?;
     if let Err(e) = socket.connect(&addr.into())
         && !connect_pending(&e)
     {
@@ -3852,6 +3855,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_last_piece_of_a_message_waits_for_no_ack() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        assert!(paho_connect(host).await.unwrap().nodelay().unwrap());
+    }
+
+    #[tokio::test]
     async fn the_socket_gets_a_long_message_in_pieces() {
         use tokio::io::AsyncWriteExt;
 
@@ -4548,6 +4558,8 @@ mod tests {
         const CONNACK: [u8; 8] = [0x20, 0x06, 0x00, 0x00, 0x03, 0x21, 0x00, 0x01];
         const FAIL: &str = "MqttDriver::onFailCb: MQTT Operation error: 'Error: \n'";
         let port = BrokerPort::new();
+        // A boot connect that is refused would wait for the release below.
+        let listener = port.listen();
         let path = std::env::temp_dir().join(format!("mqkeep-{}.log", std::process::id()));
         let (runtime, ev, publish) = spawn_traced_loop::<ReleasedTimer<1>, QueueCount>(
             "MQKEEP",
@@ -4567,7 +4579,6 @@ mod tests {
             (topic, [0x40, 0x02, body[2 + len], body[3 + len]])
         }
 
-        let listener = port.listen();
         let mut sock = accept_connect(&listener).await;
         sock.write_all(&CONNACK).await.unwrap();
         for topic in ["dev/a", "dev/b", "dev/c"] {

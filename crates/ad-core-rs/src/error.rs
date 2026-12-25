@@ -18,6 +18,11 @@ pub enum ADError {
     #[error("pool exhausted: {0} bytes requested, {1} bytes limit")]
     PoolExhausted(usize, usize),
 
+    /// The system refused the memory, or no size can say it: `0` is the
+    /// bytes asked for, as a product.
+    #[error("no memory for {0} bytes")]
+    OutOfMemory(String),
+
     #[error("unsupported conversion: {0}")]
     UnsupportedConversion(String),
 

@@ -8,7 +8,7 @@
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::database::{DeviceDoneSource, ProcStack, PvDatabase};
 use epics_base_rs::server::device_support::{
-    DeviceAlarm, DeviceReadOutcome, DeviceSupport, ReadStart,
+    DeviceAlarm, DeviceReadOutcome, DeviceSlot, DeviceSupport, ReadStart,
 };
 use epics_base_rs::server::recgbl::alarm_status;
 use epics_base_rs::server::record::{AlarmSeverity, Record};
@@ -76,7 +76,7 @@ async fn process_once(
         inst.record.put_field("RVAL", EpicsValue::Long(7)).unwrap();
         inst.common.dtyp = "Failing".into();
         inst.common.udf = 0;
-        inst.device = Some(Box::new(Failing { fails, reports }));
+        inst.device = DeviceSlot::Here(Box::new(Failing { fails, reports }));
     }
     let mut visited = ProcStack::new();
     let _ = db.process_record_with_links("AI", &mut visited).await;

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::server::device_support::DeviceSlot;
 use crate::server::ioc_builder::IocBuilder;
 use crate::server::recgbl::EventMask;
 use crate::server::record::record_instance::CyclePlan;
@@ -762,7 +763,7 @@ async fn observe(sc: &Scenario, general: bool) -> (Vec<String>, String) {
             inst.plan_forced_general = general;
             if sc.device {
                 inst.common.dtyp = "CountDev".into();
-                inst.device = Some(Box::new(CountDev(0)));
+                inst.device = DeviceSlot::Here(Box::new(CountDev(0)));
             }
         }
         let own: Vec<&str> = inst.record.field_list().iter().map(|f| f.name).collect();

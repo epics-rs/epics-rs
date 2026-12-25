@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asyn_rs::interfaces::motor::AsynMotor;
-use epics_base_rs::server::device_support::DeviceSupport;
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
 use tokio::sync::mpsc;
@@ -523,7 +523,7 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
         let rec = db.get_record("M").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "simMotor".into();
-        inst.device = Some(Box::new(dev));
+        inst.device = DeviceSlot::Here(Box::new(dev));
     }
     let poll_handle = tokio::spawn(setup.poll_loop.start());
     crate::common::startup_pass_ended().await;

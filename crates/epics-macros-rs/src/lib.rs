@@ -159,7 +159,8 @@ impl Parse for MainArgs {
 /// Marks an `async fn main()` as an EPICS IOC entry point.
 ///
 /// Builds the IOC runtime (`epics_base_rs::runtime::task::ioc_runtime_builder`)
-/// without requiring the downstream crate to depend on tokio directly.
+/// without requiring the downstream crate to depend on tokio directly, and
+/// runs it with `epics_base_rs::runtime::exit::run_main`.
 ///
 /// # Restrictions
 /// - Must be applied to `async fn main()` — no generics, no arguments.
@@ -211,11 +212,11 @@ pub fn epics_main(attr: TokenStream, item: TokenStream) -> TokenStream {
     quote! {
         #(#attrs)*
         #vis fn main() #ret {
-            #base::runtime::task::ioc_runtime_builder()
+            let runtime = #base::runtime::task::ioc_runtime_builder()
                 #workers
                 .build()
-                .expect("failed to build tokio runtime")
-                .block_on(async move #body)
+                .expect("failed to build tokio runtime");
+            #base::runtime::exit::run_main(runtime, async move #body)
         }
     }
     .into()

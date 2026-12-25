@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::ProcStack;
-use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
+use epics_base_rs::server::device_support::{
+    DeviceReadOutcome, DeviceSlot, DeviceSupport, DeviceUdf,
+};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::{EpicsValue, WallTime};
@@ -63,7 +65,7 @@ async fn readbacks(rtype: &str, fields: &str) -> Vec<(WallTime, WallTime, u64)> 
         let rec = db.get_record("OUT").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(Updates(0)));
+        inst.device = DeviceSlot::Here(Box::new(Updates(0)));
     }
     let mut seen = Vec::new();
     for _ in 0..3 {

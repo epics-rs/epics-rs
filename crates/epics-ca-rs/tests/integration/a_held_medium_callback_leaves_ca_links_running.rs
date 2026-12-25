@@ -34,7 +34,7 @@ const DOWNSTREAM_DB: &str = concat!(
     "record(ao, \"DOWN:AO\") { field(OUT, \"UP:OUT CA\") }\n",
 );
 
-const T: Duration = Duration::from_secs(5);
+const T: Duration = fact_budget::FACT_BUDGET;
 const POLL: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
@@ -150,7 +150,7 @@ fn a_held_medium_callback_leaves_ca_links_running() {
 
     put(&upstream, "UP:IN", 7.25);
     put(&downstream, "DOWN:AO", 3.5);
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(2 * T);
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(T);
     let monitored = reaches(&downstream, "DOWN:AI", 7.25, deadline);
     let written = reaches(&upstream, "UP:OUT", 3.5, deadline);
     let _ = answered.send(());

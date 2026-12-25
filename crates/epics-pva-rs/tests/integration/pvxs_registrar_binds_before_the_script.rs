@@ -38,7 +38,7 @@ fn dbsr(level: u32) -> Vec<String> {
 }
 
 /// The layers `dbsr` lists.
-fn db_servers() -> Vec<String> {
+pub(crate) fn db_servers() -> Vec<String> {
     dbsr(0)
         .into_iter()
         .filter(|l| l.starts_with("Server '"))
@@ -46,7 +46,7 @@ fn db_servers() -> Vec<String> {
 }
 
 /// Loopback only, no beacons, both ports from the kernel.
-const PVAS_ENV: [(&str, Option<&str>); 6] = [
+pub(crate) const PVAS_ENV: [(&str, Option<&str>); 6] = [
     ("EPICS_PVAS_INTF_ADDR_LIST", Some("127.0.0.1")),
     ("EPICS_PVAS_AUTO_BEACON_ADDR_LIST", Some("NO")),
     ("EPICS_PVAS_BEACON_ADDR_LIST", Some("")),

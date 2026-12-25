@@ -198,16 +198,16 @@ impl SscanRecord {
     /// now, with no link.
     fn lookup_local(&mut self, own: OwnFrame<'_>, i: usize) -> bool {
         let pv = self.pvn[i].as_bytes();
-        let addr = self.handle.as_ref().and_then(|h| {
-            Some(LocalAddr {
+        self.lpvt[i].local = self.handle.as_ref().and_then(|h| {
+            Some(LocalPv {
                 no_elements: h.name_to_addr(pv)? as usize,
                 is_string: h
                     .name_to_dbaddr(pv, Some(own.of(self)))
                     .is_some_and(|a| a.field_type == DbfCode::String),
+                addr: h.db_get_addr(pv),
             })
         });
-        self.lpvt[i].local = addr;
-        if addr.is_none() {
+        if self.lpvt[i].local.is_none() {
             return false;
         }
         // C defect, not copied: C `lookupPV` leaves the link of an earlier
@@ -220,8 +220,26 @@ impl SscanRecord {
     }
 
     /// C `dbGet(puserPvt->pAddr, ty, .., &nRequest = n)` on local link `li`.
-    /// Of a `DBF_STRING` field, the elements C's conversion loop writes: up
-    /// to the first of the `n` that is no number.
+    pub(crate) fn db_get_value(
+        &mut self,
+        own: OwnFrame<'_>,
+        li: usize,
+        ty: DbFieldType,
+        n: usize,
+    ) -> Option<EpicsValue> {
+        if self.lpvt[li].local.as_ref()?.is_string {
+            return self.db_get(own, li, ty, n).map(|s| s.value);
+        }
+        // Out of the record, which the read borrows.
+        let mut local = self.lpvt[li].local.take()?;
+        let value = local.addr.get(ty, n, Some(own.of(self)));
+        self.lpvt[li].local = Some(local);
+        value
+    }
+
+    /// [`Self::db_get_value`] with the field's metadata, C's `options`. Of a
+    /// `DBF_STRING` field, the elements C's conversion loop writes: up to the
+    /// first of the `n` that is no number.
     pub(crate) fn db_get(
         &self,
         own: OwnFrame<'_>,
@@ -232,15 +250,13 @@ impl SscanRecord {
         let handle = self.handle.as_ref()?;
         let pv = self.pvn[li % NUM_PVS].as_bytes();
         let get = |ty| handle.db_get(pv, ty, n, Some(own.of(self)));
-        let addr = self.lpvt[li].local?;
-        if !addr.is_string {
+        let local = self.lpvt[li].local.as_ref()?;
+        if !local.is_string {
             return get(ty);
         }
         let mut snap = get(DbFieldType::String)?;
-        // One element is read by itself: `db_get` gives a long string's
-        // characters.
         let text = match std::mem::replace(&mut snap.value, EpicsValue::Double(0.0)) {
-            EpicsValue::StringArray(a) if addr.no_elements > 1 => a,
+            EpicsValue::StringArray(a) if local.no_elements > 1 => a,
             _ => Vec::from_iter(handle.get_dbr_string(pv, Some(own.of(self)))).into(),
         };
         let row = NumericField::of(ty)?;
@@ -257,10 +273,10 @@ impl SscanRecord {
 
     /// `recDynLinkGetNelem`, or `pAddr->no_elements` for a local PV.
     fn nelem(&self, li: usize) -> usize {
-        self.lpvt[li]
-            .local
-            .map(|a| a.no_elements)
-            .unwrap_or_else(|| self.links[li].nelem().unwrap_or(1))
+        match &self.lpvt[li].local {
+            Some(pv) => pv.no_elements,
+            None => self.links[li].nelem().unwrap_or(1),
+        }
     }
 
     /// C `lookupPV`: open the link(s) of PV name `i`.
@@ -685,8 +701,9 @@ mod tests {
     use std::time::Duration;
 
     use epics_base_rs::server::ioc_builder::IocBuilder;
+    use epics_base_rs::types::{DbFieldType, EpicsValue};
 
-    use super::super::{PvString, SscanRecord, T1_OUT, with_sscan};
+    use super::super::{D1_IN, PvString, R1_IN, SscanRecord, T1_OUT, with_sscan};
     use crate::rec_dyn_link::LinkEvent;
 
     /// C's `special` logs "Waiting..." and only then tests
@@ -821,5 +838,56 @@ mod tests {
                 "SNAN:posMonCallback: recDynLinkGet returned -1, pvIndex=0, cv=-nan",
             ]
         );
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_local_input_keeps_its_size_its_type_and_its_address() {
+        let (name, factory) = crate::sscan_record_factory();
+        let (db, _) = IocBuilder::new()
+            .register_record_type(name, factory)
+            .db_string(
+                "record(waveform, \"NUM\") { field(NELM, \"2\") field(FTVL, \"DOUBLE\") }\n\
+                 record(waveform, \"STR\") { field(NELM, \"3\") field(FTVL, \"STRING\") }\n\
+                 record(sscan, \"S\") {}\n",
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let h = db.async_handle();
+        let numbers = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
+        let texts = |v: &[&str]| EpicsValue::StringArray(v.iter().map(|s| (*s).into()).collect());
+        db.put_pv("NUM", numbers(&[1.5, 2.5])).await.unwrap();
+        db.put_pv("STR", texts(&["3", "4", "x"])).await.unwrap();
+        std::thread::spawn(move || {
+            with_sscan(&h, "S", |s: &mut SscanRecord, own| {
+                for (li, pv) in [(R1_IN, b"NUM"), (D1_IN, b"STR")] {
+                    s.pvn[li] = PvString::from_bytes(pv);
+                    s.lookup_pv(own, li);
+                }
+                let ty = DbFieldType::Double;
+                for _ in 0..2 {
+                    assert_eq!(
+                        s.db_get_value(own, R1_IN, ty, 2),
+                        Some(numbers(&[1.5, 2.5]))
+                    );
+                    let read = s.db_get_value(own, D1_IN, ty, 3);
+                    assert_eq!(read, Some(numbers(&[3.0, 4.0])));
+                    for (li, size, is_string) in [(R1_IN, 2, false), (D1_IN, 3, true)] {
+                        let local = s.lpvt[li].local.as_ref().unwrap();
+                        assert_eq!((local.no_elements, local.is_string), (size, is_string));
+                    }
+                }
+                let kept = |li: usize| s.lpvt[li].local.as_ref().unwrap().addr.clone();
+                let own = Some(own.of(s));
+                let read = kept(R1_IN).get(ty, 2, own);
+                assert_eq!(read, Some(numbers(&[1.5, 2.5])));
+                let read = kept(D1_IN).get(DbFieldType::String, 3, own);
+                assert_eq!(read, Some(texts(&["3", "4", "x"])));
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

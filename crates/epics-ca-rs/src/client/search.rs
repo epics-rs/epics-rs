@@ -1319,10 +1319,10 @@ impl SearchEngineState {
         }
     }
 
-    /// The server of these channels answers: they go to the first rung as in
-    /// [`Self::search_anew`], the awaited ones to its head, ahead of names
-    /// nobody may have, and out at once ([`EarlyRung::burst`]): a link set
-    /// waits a second, which paced rounds outlast over a long round trip.
+    /// The server of these channels answers: they go to the head of the first
+    /// rung's line, ahead of names nobody may have, and out at once
+    /// ([`EarlyRung::burst`]). The awaited ones go first: a link set waits a
+    /// second, which paced rounds outlast over a long round trip.
     /// The awaited ones silent on [`SOUGHT_RUNGS`] go to `unanswered`.
     fn seek(&mut self, Ask { awaited, rest }: Ask, now: Instant) {
         let period = rung_period(0, &self.rtte, self.tick);
@@ -1332,16 +1332,14 @@ impl SearchEngineState {
             }
         }
         let (mut bytes, mut longest) = (0, 0);
-        let rest = rest.into_iter().map(|cid| (cid, false));
-        let awaited = awaited.into_iter().rev().map(|cid| (cid, true));
-        for (cid, ahead) in rest.chain(awaited) {
+        for cid in awaited.into_iter().chain(rest).rev() {
             let Some(p) = self.pending.get(&cid) else {
                 continue;
             };
             let slot = p.slot;
             let search = p.search_payload.len();
             let lined_up = matches!(slot, Slot::EarlyReq { rung: 0, .. });
-            if !(slot.is_past_the_first_rung() || ahead && lined_up) {
+            if !(slot.is_past_the_first_rung() || lined_up) {
                 continue;
             }
             // Sent within the last period, its reply may be on the way.
@@ -1354,11 +1352,7 @@ impl SearchEngineState {
             } else {
                 bytes += search;
                 longest = longest.max(search);
-                if ahead {
-                    self.line_up_ahead(0, cid, now)
-                } else {
-                    self.line_up(0, cid, now)
-                }
+                self.line_up_ahead(0, cid, now)
             };
             self.relisted(cid, slot);
         }
@@ -4345,10 +4339,10 @@ mod tests {
         assert_eq!(searched(0..1_000), undisturbed);
     }
 
-    /// Awaited names go ahead of a line of names nobody has, those of them in
-    /// it already too, in the order they are given.
+    /// Sought names go ahead of a line of names nobody has, those of them in
+    /// it already too, in the order they are given, the awaited ones first.
     #[test]
-    fn awaited_names_go_ahead_of_the_first_rungs_line() {
+    fn sought_names_go_ahead_of_the_first_rungs_line() {
         let t0 = Instant::now();
         let mut state = engine(t0);
         for cid in 0..200 {
@@ -4358,26 +4352,25 @@ mod tests {
         schedule(&mut state, 200, SearchReason::Link, t0);
         schedule(&mut state, 201, SearchReason::Link, t0);
         // 1 is sent, 150 is not.
-        seek(&mut state, &[200, 1, 150, 201], &[199], t0);
+        seek(&mut state, &[200, 1, 150, 201], &[199, 2, 120], t0);
         let due = state.next_due().unwrap();
         let sent = searches(&state.expire_due(due)[0]).1;
-        assert_eq!(sent[..4], [200, 150, 201, 42]);
+        assert_eq!(sent[..6], [200, 150, 201, 199, 120, 42]);
     }
 
-    /// One that is asked again while it waits on the first rung keeps its
-    /// place, and a governed one stays governed.
+    /// A name whose first search is under way keeps its place, and a governed
+    /// one stays governed.
     #[test]
-    fn a_name_on_the_first_rung_or_governed_is_left_there() {
+    fn a_name_just_sent_or_governed_is_left_there() {
         let t0 = Instant::now();
         let mut state = engine(t0);
         schedule(&mut state, 1, SearchReason::Initial, t0);
         assert_eq!(state.expire_due(t0).len(), 1);
-        schedule(&mut state, 2, SearchReason::Link, t0);
-        schedule(&mut state, 3, SearchReason::Undialable, t0);
-        let slots = |state: &SearchEngineState| [1, 2, 3].map(|cid| state.pending[&cid].slot);
+        schedule(&mut state, 2, SearchReason::Undialable, t0);
+        let slots = |state: &SearchEngineState| [1, 2].map(|cid| state.pending[&cid].slot);
         let before = slots(&state);
-        seek(&mut state, &[1, 3], &[2], t0);
-        seek(&mut state, &[], &[1, 2, 3], t0);
+        seek(&mut state, &[1, 2], &[], t0);
+        seek(&mut state, &[], &[1, 2], t0);
         assert_eq!(slots(&state), before);
     }
 

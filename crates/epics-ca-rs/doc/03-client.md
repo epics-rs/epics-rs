@@ -252,10 +252,10 @@ The search engine combines several layered policies:
    (`LinkSets::found` → `SearchRequest::Seek`), and the rung sends them
    at once, up to `MAX_TRIES_PER_FRAME` datagrams, and paces the rest. The
    group is the circuit that was lost, not the address that answers, and
-   its first answer uses it up. Those a CP/CPP link's set awaits go to
-   the head of the rung's line, ahead of names nobody may have: the set
-   waits 1 s, which paced rounds outlast over a long round trip. The others
-   on the first rung and governed ones keep their places.
+   its first answer uses it up. They go to the head of the rung's line,
+   ahead of names nobody may have, and those a CP/CPP link's set awaits
+   go first: the set waits 1 s, which paced rounds outlast over a long
+   round trip. Those just sent and governed ones keep their places.
 6. **Boost** — an answer to a search in the ring, or on the last early
    rung or the recall rung before it, puts the ring's searches in the
    recall rung's line once (`SearchEngineState::boost_ring`), as libca's

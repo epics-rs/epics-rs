@@ -154,7 +154,7 @@ pub enum LinkPutDone {
 
 /// What a put sends: the value, or what it is for each type its target can
 /// have while the link does not know that type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum QueuedValue {
     Chosen(EpicsValue),
     ByTarget(Box<PutForms>),
@@ -213,10 +213,11 @@ impl StagedValue {
         Self(Staged::Held(link, put))
     }
 
-    /// The newest value put to the link, which later puts no longer replace:
-    /// take it in the step that sends it, in its form for a `target` of that
-    /// type. `Err` answers a put whose link was removed, or that C does not
-    /// make to such a target.
+    /// The newest value put to the link at this put's place, which later puts
+    /// no longer replace: take it in the step that sends it, in its form for a
+    /// `target` of that type. `Err` answers a put whose link was removed or
+    /// which a later put replaced, and one that C does not make to such a
+    /// target.
     pub fn take(
         self,
         target: LinkShape,
@@ -244,7 +245,8 @@ impl StagedValue {
             Staged::Held(link, put) => link.take(put, waits),
         };
         taken.ok_or_else(|| {
-            let reason = "external link put dropped: the link was removed before it was sent";
+            let reason = "external link put dropped: \
+                          its link was removed or put to again before it was sent";
             (LinkPutDone::NotIssued, Err(reason.to_string()))
         })
     }

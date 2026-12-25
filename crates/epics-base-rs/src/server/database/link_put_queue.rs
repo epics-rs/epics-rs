@@ -35,10 +35,12 @@
 //!   (`if (pca->newOutNative) pca->nNoWrite++;`, `dbCa.c:582-583`; the
 //!   string twin at `:548-549`). There is therefore no "queue full" state
 //!   in C to match — the bound is one pending value per link, times the
-//!   number of links, and that is the bound here too.
+//!   number of links, and that is the bound here too, but for a forward to a
+//!   `PROC`, which has two ([`LinkPutQueue::stage_put`]).
 //! * **The link is enqueued at most once.** `addAction`'s `callAdd` gate
 //!   (`dbCa.c:135`) appends the `caLink` to `workList` only when it carries
 //!   no pending action; a put on an already-queued link just ORs the bit.
+//!   Here a forward is enqueued again behind a later value.
 //! * **The returned status is the *staging* status, never the network
 //!   status.** `dbCaPutLinkCallback` returns the conversion status (or the
 //!   `-1` refusal); the outcome of the wire write is reported only through

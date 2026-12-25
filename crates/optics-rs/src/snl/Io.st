@@ -117,6 +117,7 @@ char	new_msg[256];
 double	updateRate;			/* delay time between forced updates */
 char	*SNLtaskName;
 short	Io_debug;
+double	ownEff;				/* the last efficiency this program put */
 
 %% #include <stdlib.h>
 %% #include <math.h>
@@ -192,15 +193,21 @@ ss ionChamber {
 			PVPUT(HePath,0.)				/* assume no air or He paths */
 			PVPUT(airPath,0.)
 			PVPUT(Be,0.)
-			PVPUT(dEff,1.)					/* assume NaI(Tl) */
+			/* C defect fixed: it cleared the events of the efficiency, the
+			 * check box and the monochromator after these puts, and with them
+			 * that of a change made meanwhile. */
+			efClear(dEff_mon);
+			ownEff = 1.;
+			PVPUT(dEff,ownEff)				/* assume NaI(Tl) */
+			efClear(ArPcntr_mon);
 			PVPUT(ArPcntr,0)
 			PVPUT(flux,0.)
 			PVPUT(ionPhotons,0.)
 			PVPUT(ionAbs,1.)
 			PVPUT(detector,0.)
 
-			PVPUT(E_using,Emono);
 			efClear(Emono_mon);
+			PVPUT(E_using,Emono);
 			efClear(E_using_mon);
 			efClear(VperA_mon);
 			efClear(cnt_mon);
@@ -220,8 +227,6 @@ ss ionChamber {
 			efClear(HePath_mon);
 			efClear(airPath_mon);
 			efClear(Be_mon);
-			efClear(dEff_mon);
-			efClear(ArPcntr_mon);
 
 			DEBUG_PRINT(1, "init complete");
 		} state UpdateDisplay				/* update display */
@@ -245,10 +250,10 @@ ss ionChamber {
 
 		when (efTestAndClear(Emono_mon)) {
 			DEBUG_PRINT(2, "monochromator (actual) changed");
-			pvGet(Emono);
+			/* C defect fixed: it cleared Emono_mon behind this put, and stayed
+			 * at the old energy when the monochromator had moved on. */
 			PVPUT(E_using,Emono);
 			efClear(E_using_mon);
-			efClear(Emono_mon);
 		} state UpdateDisplay
 
 		when (efTestAndClear(VperA_mon)) {
@@ -259,23 +264,21 @@ ss ionChamber {
 		} state UpdateDisplay
 
 		when (efTestAndClear(ArPcntr_mon)) {
-			pvGet(ArPcntr);
-			efClear(ArPcntr_mon);
 			if (ArPcntr) {
 				dEff = 1. - exp( -(4*CMperINCH) * absArPhoto(E_using) );	/* photo-electric part of Argon */
 				dEff *= exp( -(.005*CMperINCH) * absorb(_BERYLLIUM_,E_using) );	/* window on detector */
+				ownEff = dEff;
 				pvPut(dEff);
-				efClear(dEff_mon);
 			}
 			sprintf(new_msg, "changed, ArPcntr=%d,  set dEff = %g", ArPcntr,dEff);
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
 		when (efTestAndClear(dEff_mon)) {
-			pvGet(dEff);
-			PVPUT(ArPcntr,0)										/* set efficiency, turn off check box */
-			efClear(ArPcntr_mon);
-			efClear(dEff_mon);
+			/* C defect fixed: the event of the efficiency put for the check box
+			 * comes after the efClear that was to drop it, and turned the check
+			 * box off again. */
+			if (dEff != ownEff) PVPUT(ArPcntr,0)					/* set efficiency, turn off check box */
 			sprintf(new_msg, "changed, dEff=%g", dEff);
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay

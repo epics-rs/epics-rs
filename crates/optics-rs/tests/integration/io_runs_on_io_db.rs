@@ -59,6 +59,11 @@ impl Record for Scaler {
 }
 
 async fn ioc() -> Arc<PvDatabase> {
+    ioc_with("").await
+}
+
+/// The IOC on Io.db with the records `extra`.
+async fn ioc_with(extra: &str) -> Arc<PvDatabase> {
     let db = std::fs::read_to_string(format!("{}/Io.db", optics_rs::OPTICS_DB_DIR)).unwrap();
     let macros: HashMap<String, String> = [("P".to_string(), "io:".to_string())].into();
     let (db, _) = IocBuilder::new()
@@ -66,8 +71,13 @@ async fn ioc() -> Arc<PvDatabase> {
         .register_record_type("ao", || Box::new(AoRecord::default()))
         .register_record_type("bo", || Box::new(BoRecord::default()))
         .register_record_type("mbbo", || Box::new(MbboRecord::default()))
+        .register_subroutine("linger", |_| {
+            // not-a-wait: the program's put, held until it has heard what the put led to
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(0)
+        })
         .db_string(
-            &format!("{db}\nrecord(scaler, \"sc1\") {{}}\nrecord(ao, \"mono\") {{ field(VAL, \"10\") }}\n"),
+            &format!("{db}\nrecord(scaler, \"sc1\") {{}}\nrecord(ao, \"mono\") {{ field(VAL, \"10\") }}\n{extra}"),
             &macros,
         )
         .unwrap()
@@ -141,5 +151,114 @@ async fn debug_lines_name_the_program() {
         .await
         .unwrap();
     sleep(Duration::from_millis(1000)).await;
+    seq_stop(tid);
+}
+
+fn f64_of(db: &PvDatabase, pv: &str) -> f64 {
+    db.get_pv(pv).unwrap().to_f64().unwrap()
+}
+
+async fn put(db: &PvDatabase, pv: &str, v: f64) {
+    db.put_record_field_from_ca_no_notify(pv, "VAL", EpicsValue::Double(v))
+        .await
+        .unwrap();
+}
+
+/// While `when` holds in a pass of `after`, `to` is put into `into` before the
+/// program's put of `after` returns, and the program has heard of it by then.
+fn put_during(after: &str, when: &str, into: &str, to: u32) -> String {
+    format!(
+        r#"
+record(ao, "io:{after}") {{ field(FLNK, "other") }}
+record(ao, "armed") {{}}
+record(calcout, "other") {{
+    field(INPA, "io:{after}") field(INPB, "armed") field(CALC, "B&&{when}")
+    field(OOPT, "When Non-zero") field(DOPT, "Use OCAL") field(OCAL, "{to}")
+    field(OUT, "{into} PP") field(FLNK, "slow")
+}}
+record(sub, "slow") {{ field(SNAM, "linger") }}
+"#
+    )
+}
+
+fn start(db: &Arc<PvDatabase>) -> epics_seq_rs::SeqThreadId {
+    seq(&Io, "P=io:,MONO=mono,VSC=sc1", 0, db).expect("Io starts")
+}
+
+/// The last thing the program puts is the energy the start took over.
+#[epics_base_rs::epics_test]
+async fn an_energy_that_changes_during_the_start_is_followed() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&put_during("E_using", "A=10", "mono", 12)).await;
+    put(&db, "io:E_using", 10.0).await;
+    put(&db, "armed", 1.0).await;
+    let tid = start(&db);
+    let ok = eventually(5, || f64_of(&db, "io:E_using") == 12.0).await;
+    let got = f64_of(&db, "io:E_using");
+    seq_stop(tid);
+    assert_eq!(f64_of(&db, "mono"), 12.0);
+    assert!(ok, "mono at 12, E_using {got}");
+}
+
+#[epics_base_rs::epics_test]
+async fn an_energy_that_changes_while_one_is_taken_is_followed() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&put_during("E_using", "A=11", "mono", 12)).await;
+    let tid = start(&db);
+    assert!(eventually(5, || f64_of(&db, "io:E_using") == 10.0).await);
+    put(&db, "io:E_using", 11.0).await;
+    put(&db, "armed", 1.0).await;
+    put(&db, "mono", 11.0).await;
+    let ok = eventually(5, || f64_of(&db, "io:E_using") == 12.0).await;
+    let got = f64_of(&db, "io:E_using");
+    seq_stop(tid);
+    assert_eq!(f64_of(&db, "mono"), 12.0);
+    assert!(ok, "mono at 12, E_using {got}");
+}
+
+/// A box ticked while the program starts gets its efficiency.
+#[epics_base_rs::epics_test]
+async fn a_tick_during_the_start_is_served() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&put_during("detector", "1", "io:ArPcntr", 1)).await;
+    put(&db, "armed", 1.0).await;
+    let tid = start(&db);
+    let served = || f64_of(&db, "io:ArPcntr") == 1.0 && f64_of(&db, "io:efficiency") != 1.0;
+    let ok = eventually(5, served).await;
+    let got = (f64_of(&db, "io:ArPcntr"), f64_of(&db, "io:efficiency"));
+    seq_stop(tid);
+    assert!(ok, "tick and efficiency: {got:?}");
+}
+
+/// The efficiency the program puts for a tick leaves the box ticked; one that
+/// is typed takes the tick off.
+#[epics_base_rs::epics_test]
+async fn only_a_typed_efficiency_takes_the_tick_off() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc().await;
+    let tid = start(&db);
+    assert!(eventually(5, || f64_of(&db, "io:E_using") == 10.0).await);
+    for typed in [0.25, 0.5] {
+        put(&db, "io:ArPcntr", 1.0).await;
+        let set = || ![0.25, 0.5, 1.0].contains(&f64_of(&db, "io:efficiency"));
+        assert!(eventually(5, set).await, "no efficiency for the tick");
+        // absence-window: the program puts nothing for its own efficiency
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(f64_of(&db, "io:ArPcntr"), 1.0, "its own efficiency");
+        put(&db, "io:efficiency", typed).await;
+        assert!(
+            eventually(5, || f64_of(&db, "io:ArPcntr") == 0.0).await,
+            "{typed} typed over the program's"
+        );
+        assert_eq!(f64_of(&db, "io:efficiency"), typed);
+    }
     seq_stop(tid);
 }

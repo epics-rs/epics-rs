@@ -2076,3 +2076,83 @@ async fn a_start_that_is_tried_again_kills_nothing() {
     assert_eq!(orders(&rig, 0), vec!["!ALL K"; kills], "{seen:?}");
     assert_eq!(seen[0], "!ALL K", "{seen:?}");
 }
+
+/// The network cuts the connection, and the port has not noticed when a stop is
+/// written into it, or it is dead for longer. The axis that still moves when it
+/// is back is stopped then, and that one alone.
+///
+/// C defect fixed: C took what was written for sent, and the blades ran on.
+#[epics_base_rs::epics_test]
+async fn a_stop_on_a_dead_connection_is_sent_again() {
+    let Some(&(by, long)) = rig::case_of(&[("stop", false), ("init", false), ("stop", true)])
+    else {
+        return;
+    };
+    let mut rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1_000_000)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.expect_missed_reply();
+    if by == "init" {
+        put_hsc(&rig, "init", "1").await;
+        assert!(eventually(|| rig.state() == Some("init")).await);
+        settled(&rig, &[("init", 0.0)]).await;
+    } else {
+        let polls = rig.hsc.seen().len();
+        assert!(eventually(|| rig.hsc.seen()[polls..].iter().any(|c| c == "!V-1 P")).await);
+    }
+    if long {
+        rig.hsc.lose("!ALL K");
+    } else {
+        rig.hsc.power_off();
+        rig.hsc.power_on();
+    }
+    if by == "stop" {
+        put_hsc(&rig, "stop", "1").await;
+        settled(&rig, &[("stop", 0.0)]).await;
+    }
+    if long {
+        assert!(eventually(|| rig.hsc.has_lost()).await);
+        rig.hsc.power_off();
+        in_comm_error(&rig).await;
+        rig.hsc.power_on();
+    }
+    assert!(eventually(|| rig.hsc.connected()).await);
+    let back = Instant::now();
+    let stopped = || orders(&rig, from).iter().any(|c| c.ends_with(" K"));
+    assert!(eventually(stopped).await, "{:?}", rig.hsc.seen());
+    assert!(
+        back.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        back.elapsed()
+    );
+    settled(&rig, &[("error", 0.0), ("hBusy", 0.0), ("lRB", 1.5)]).await;
+    let sent = orders(&rig, from);
+    assert_eq!(sent[0], "!H-1 M 1400 1600");
+    // The port may have noticed before the stop was written.
+    assert!(
+        sent[1..] == ["!H-1 K"] || (!long && sent[1..] == ["!ALL K"]),
+        "{sent:?}"
+    );
+}
+
+/// A move asked after a lost stop is not stopped by it.
+#[epics_base_rs::epics_test]
+async fn a_move_after_a_lost_stop_goes_on() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 8)).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    rig.hsc.lose("!ALL K");
+    put_hsc(&rig, "stop", "1").await;
+    settled(&rig, &[("stop", 0.0)]).await;
+    put_hsc(&rig, "l", "1").await;
+    settled(&rig, &[("lRB", 1.0), ("hBusy", 0.0)]).await;
+    // The first move's own stop, and none for the second, which runs on for 2 s.
+    let sent = orders(&rig, from);
+    assert_eq!(sent, ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1200 1600"]);
+}

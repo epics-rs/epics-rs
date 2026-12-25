@@ -242,6 +242,9 @@ int    v_missed;
 int    h_crossed;	/* the origin just read was not below the outer limit */
 int    v_crossed;
 int    crossed;
+double h_killed;	/* when h was stopped last, or 0 when it stood or */
+double v_killed;	/* was sent a move since */
+double lost_at;		/* when comm_error was entered */
 int    kill_due;	/* init has to stop the motors, of all slits on the line */
 double before;
 int    h_valid;
@@ -294,6 +297,15 @@ int    v_valid;
 #define MOVE_TIMEOUT               (5 * 60.0)
 #define MOVE_HESITATION              0.1
 #define ERROR_RECONNECT_INTERVAL   30.0
+/* the look after a stop re-enters comm_error, and that starts its delay anew */
+#define RECONNECT_DUE  (delay (ERROR_RECONNECT_INTERVAL)			\
+                        || lost_at + ERROR_RECONNECT_INTERVAL < timeNow ()	\
+                        || lost_at > timeNow ())
+#define KILL_TIME                  0.5	/* until a stopped axis stands */
+#define KILL_POLL_INTERVAL         1.0	/* for an axis that has not answered since */
+/* as long as a move can take: a controller that is off keeps no line busy */
+#define KILL_LOOK  ((h_killed && h_killed + MOVE_TIMEOUT > timeNow ())	\
+                    || (v_killed && v_killed + MOVE_TIMEOUT > timeNow ()))
 
 #define STEPS_PER_mm    400
 
@@ -373,7 +385,30 @@ int    v_valid;
 #define KILL_ALL()  {							\
   WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);			\
   kill_due = failed;							\
+  if (!failed) h_killed = v_killed = timeNow ();			\
   epicsThreadSleep(.1); /* wait for it to happen */			\
+}
+
+/*
+ * The axis still moves. A stop that went into a connection that had just died
+ * counts as written and is lost: then this axis alone is stopped again.
+ */
+#define STILL_MOVES(AXIS, ID)  {					\
+  if (AXIS##_killed && (AXIS##_killed + KILL_TIME < timeNow ()		\
+                        || AXIS##_killed > timeNow ())) {		\
+    WRITE_HSC (TMOD_WRITE, ID, HSC1_KILL_MOVEMENT);			\
+    if (!failed) AXIS##_killed = timeNow ();				\
+  }									\
+}
+
+/* The same for an axis whose position is not asked for. */
+#define LOOK_AFTER_KILL(AXIS, ID)  {					\
+  if (AXIS##_killed) {							\
+    WRITE_READ_HSC (ID, HSC1_POSITION_INQUIRY);				\
+    if (strstr (hsc_response, "BUSY;")) {				\
+      STILL_MOVES (AXIS, ID);						\
+    } else if (got) AXIS##_killed = 0;					\
+  }									\
 }
 
 #define S_PORT_CONFIG(BAUD, DBIT, SBIT, PRTY, FCTL)   { \
@@ -643,7 +678,10 @@ int    v_valid;
     pos_b = DIAL_TO_RAW (pos_bg, ORIGIN);				\
     sprintf (scratch, "M %d %d", pos_a, pos_b);				\
     WRITE_HSC(TMOD_WRITE, ID, scratch);					\
-    if (!failed) ENTER (AXIS, TARGET_SENT, LOW, HIGH, CENTER, GAP);	\
+    if (!failed) {							\
+      AXIS##_killed = 0;						\
+      ENTER (AXIS, TARGET_SENT, LOW, HIGH, CENTER, GAP);		\
+    }									\
     epicsThreadSleep(.1); /* wait for move to begin */			\
   }									\
 }
@@ -801,6 +839,7 @@ ss xiahsc {
    * for a client, not each time we try again, and init is not put then.
    */
   state comm_error {
+    entry { lost_at = timeNow (); }
     when (init) {
       DEBUG_PRINT2 (20, "comm_error: init=%d  s_sevr=%d", init, s_sevr)
       init_delay = 1.0;
@@ -808,16 +847,20 @@ ss xiahsc {
     } state init
     /* an event of stop may be our own 0: a stop owed before it is sent first */
     when ((STOP_SEEN && kill_due)
-          || (delay (ERROR_RECONNECT_INTERVAL)
+          || (RECONNECT_DUE
               && h_state == TARGET_LOST && v_state == TARGET_LOST)) {
       init_delay = 1.0;
     } state init
     when (STOP_SEEN && !kill_due) { failed = 0; } state idle
     /* not both axes: the time may end between the two looks at it */
-    when (delay (ERROR_RECONNECT_INTERVAL)
+    when (RECONNECT_DUE
           && (h_state != TARGET_LOST || v_state != TARGET_LOST)) {
       failed = 0;
     } state get_readback_positions
+    when (KILL_LOOK && delay (KILL_POLL_INTERVAL)) {
+      failed = 0;  LOOK_AFTER_KILL (h, hID);
+      failed = 0;  LOOK_AFTER_KILL (v, vID);
+    } state comm_error
   }
 
 /*  */
@@ -1095,6 +1138,8 @@ ss xiahsc {
         if (v_state == TARGET_LOST)
           READ_LIMITS (v, "V", vID, vOuterLimit, vOrigin, b, t, v0, height);
       }
+      if (h_state == TARGET_LOST) LOOK_AFTER_KILL (h, hID);
+      if (v_state == TARGET_LOST) LOOK_AFTER_KILL (v, vID);
       if (!error && (h_state == TARGET_LOST || v_state == TARGET_LOST))
         REPORT_COMM_ERROR ("origin or limits not read");
 
@@ -1128,6 +1173,7 @@ ss xiahsc {
       	  }
       	  h0_old = (r_old-l_old)/2; width_old = l_old+r_old;
       	  h_silent = 0;
+      	  h_killed = 0;
       	  /*
 	   * also, update width and center readbacks
 	   */
@@ -1142,6 +1188,7 @@ ss xiahsc {
 	    if (!strcmp (scratch, "BUSY;")) {
 	      h_silent = 0;
 	      if (!hBusy) PVPUT (hBusy, MOTOR_BUSY);
+	      STILL_MOVES (h, hID);
 	    } else {
       	      DEBUG_PRINT1(20, "could not understand %s", hsc_response);
 	    }
@@ -1176,6 +1223,7 @@ ss xiahsc {
       	  }
       	  v0_old = (t_old-b_old)/2; height_old = t_old+b_old;
       	  v_silent = 0;
+      	  v_killed = 0;
       	  /*
 	   * also, update height and center readbacks
 	   */
@@ -1190,6 +1238,7 @@ ss xiahsc {
 	    if (!strcmp (scratch, "BUSY;")) {
 	      v_silent = 0;
 	      if (!vBusy) PVPUT (vBusy, MOTOR_BUSY);
+	      STILL_MOVES (v, vID);
 	    } else {
       	      DEBUG_PRINT1(20, "could not understand %s", hsc_response);
 	    }

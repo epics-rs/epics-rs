@@ -21,6 +21,7 @@
 //! "unknown, keep reading".
 
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use parking_lot::RwLock;
 
@@ -133,6 +134,8 @@ pub struct DriverCallback {
     pub(crate) kind: DriverCallbackKind,
     /// The bytes it takes while it waits.
     pub(crate) size: usize,
+    /// When the driver called back, if it has waited since.
+    pub(crate) called: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +192,7 @@ impl DriverCallback {
             kind,
             size: size_of::<Self>() + size_of_val(&step),
             step: Box::new(step),
+            called: None,
         }
     }
 
@@ -317,6 +321,11 @@ pub trait StreamBusInterface: Send + Sync {
     }
     fn supports_async_read(&self) -> bool {
         false
+    }
+    /// The bus's own terminator as the client's last input came, whatever its
+    /// user had set; empty for none.
+    fn input_terminator(&self) -> Arc<[u8]> {
+        Arc::default()
     }
     /// Implement when `supports_event` returns true.
     fn accept_event(&self, _mask: u64, _replytimeout_ms: u64) -> bool {
@@ -449,6 +458,9 @@ pub fn find(
 pub trait ClientBus {
     fn bus_supports_event(&self) -> bool;
     fn bus_supports_async_read(&self) -> bool;
+    fn bus_input_terminator(&self) -> Arc<[u8]> {
+        Arc::default()
+    }
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool;
     /// `busRelease`: release the bus, handing it back to drop.
     fn bus_release(&mut self) -> Released;
@@ -483,6 +495,10 @@ impl ClientBus for Option<Arc<BusInterface>> {
     }
     fn bus_supports_async_read(&self) -> bool {
         self.as_ref().is_some_and(|b| b.bus.supports_async_read())
+    }
+    fn bus_input_terminator(&self) -> Arc<[u8]> {
+        self.as_ref()
+            .map_or_else(Arc::default, |b| b.bus.input_terminator())
     }
     fn bus_accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool {
         self.as_ref()

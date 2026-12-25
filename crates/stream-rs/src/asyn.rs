@@ -172,6 +172,8 @@ struct State {
     input_buffer: StreamBuffer,
     /// [`Input::port_ends`] of the last one the client took.
     port_ends: bool,
+    /// The last [`Input::port_eos`] the client took.
+    port_eos: Arc<[u8]>,
     event_mask: u64,
     received_event: u64,
     /// The waits so far, of every run, and how the last one stands.
@@ -344,6 +346,8 @@ struct Input {
     end: bool,
     /// The port has a terminator of its own, and the client none.
     port_ends: bool,
+    /// The port's own terminator as the input came, where it was asked.
+    port_eos: Option<Vec<u8>>,
     /// The terminator the port cut off, which the stream looks for: the
     /// input's next, once `buffer` is taken.
     terminator: Option<Vec<u8>>,
@@ -405,6 +409,7 @@ impl Inner {
                 expected_length: 0,
                 input_buffer: StreamBuffer::new(),
                 port_ends: false,
+                port_eos: Arc::default(),
                 event_mask: 0,
                 received_event: 0,
                 waits: 0,
@@ -1817,6 +1822,7 @@ impl Inner {
             received: data.len(),
             end: value.eom_reason.contains(EomReason::END),
             port_ends: false,
+            port_eos: None,
             terminator: None,
             awaited: None,
             _landing: landing,
@@ -1839,14 +1845,15 @@ impl Inner {
                 if cut_off {
                     // Just handle eos as normal end condition.
                     input.end = true;
-                } else if let (Some(deveos), Some(own)) = (deveos(), own)
-                    && let Some(rest) = before_eos(data, &deveos, &own)
+                } else if let (Some(deveos), Some(own)) = (deveos(), &own)
+                    && let Some(rest) = before_eos(data, &deveos, own)
                 {
                     // Terminator neither cut off nor set by stream: cut it
                     // off now.
                     input.received = rest.len();
                     input.end = true;
                 }
+                input.port_eos = own;
             }
         }
         let input = DriverCallback::input(
@@ -1882,6 +1889,11 @@ impl Inner {
             // else the run queued is not, though C forgets that too.
             let mut state = self.state.lock();
             state.port_ends = input.port_ends;
+            if let Some(eos) = input.port_eos.take()
+                && *state.port_eos != *eos
+            {
+                state.port_eos = eos.into();
+            }
             let awaited = state.wait != Wait::Closed && state.io_action.is_read();
             if awaited {
                 state.io_action = IoAction::None;
@@ -2418,6 +2430,9 @@ impl StreamBusInterface for AsynDriverInterface {
     }
     fn supports_async_read(&self) -> bool {
         self.0.supports_async_read()
+    }
+    fn input_terminator(&self) -> Arc<[u8]> {
+        self.0.state.lock().port_eos.clone()
     }
     fn accept_event(&self, mask: u64, replytimeout_ms: u64) -> bool {
         self.0.accept_event(mask, replytimeout_ms)

@@ -35,7 +35,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
@@ -95,7 +95,7 @@ pub const S_DEV_BAD_INIT_RET: i64 = (514 << 16) | 11;
 pub const S_DEV_NO_DEVICE: i64 = (503 << 16) | 18;
 
 /// `MAX_STRING_SIZE`: a DBF_STRING element's bytes.
-const MAX_STRING_SIZE: usize = 40;
+pub(crate) const MAX_STRING_SIZE: usize = 40;
 
 /// More flags: 0x00FFFFFF used by StreamCore
 const VALUE_RECEIVED: u64 = 0x0200000;
@@ -310,6 +310,12 @@ impl StreamIo<'_> {
         n
     }
 
+    /// Whether the input goes on with a value of `format`: up to `most` are
+    /// scanned and let go, a string into `size` bytes.
+    pub fn skip_values(&self, format: &Format<'_>, most: usize, size: usize) -> bool {
+        self.core.skip_values(format.priv_, most, size)
+    }
+
     fn illegal_scan(&self, format: &Format<'_>) -> i64 {
         stream_error(&cmsg!(format!(
             "INTERNAL ERROR ({}): Illegal format type {}\n",
@@ -352,6 +358,18 @@ pub trait StreamRecordType: Send + Sync + 'static {
     /// What C's `initRecord` passes `streamInitRecord`, on every
     /// `streamReload` too: it cannot change the record.
     fn init_args(&self, common: &CommonFields) -> StreamInitArgs;
+
+    /// Whether `read_data` would take the input, scanned like there and let
+    /// go: nothing is changed. The default is for one that takes any value, a
+    /// string of up to 39 bytes.
+    fn takes_input(
+        &self,
+        io: &StreamIo<'_>,
+        _record: &mut dyn Record,
+        format: &Format<'_>,
+    ) -> bool {
+        io.skip_values(format, 1, MAX_STRING_SIZE)
+    }
 
     /// Whether the dset's I/O entry writes (`streamWrite`); else it reads.
     fn is_output(&self) -> bool;
@@ -490,7 +508,7 @@ impl RecordSlot {
 
 /// What the input of a bus driver kept while the record is held may take, in
 /// bytes. The one that reaches it is kept whole.
-const INBOX_SIZE: usize = 1 << 20;
+const INBOX_SIZE: usize = crate::core::INPUT_SIZE;
 
 /// What came of an `@init` run.
 enum InitEnd {
@@ -606,6 +624,21 @@ impl Waiting {
         last
     }
 
+    /// The last of them did not run at once: whether there is one.
+    fn begins_to_wait(&mut self) -> bool {
+        if self.callbacks.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        for callback in self.callbacks.iter_mut().rev() {
+            if callback.called.is_some() {
+                break;
+            }
+            callback.called = Some(now);
+        }
+        true
+    }
+
     /// Whether input that comes next is lost: no room is left, or the start
     /// of it may be in a gap still to be read.
     fn loses_input(&self) -> bool {
@@ -668,9 +701,8 @@ impl DriverGate for Shared {
             db.land_or_owe(&self.name);
         }
         let prio = self.band.priority();
-        if !self.inbox.lock().waiting.callbacks.is_empty()
-            && !db.request_callback(prio, &self.inbox_callback)
-        {
+        let waits = self.inbox.lock().waiting.begins_to_wait();
+        if waits && !db.request_callback(prio, &self.inbox_callback) {
             // an `@init` run of iocInit's may wait for it before the bands
             // are up
             background_arm();
@@ -757,6 +789,7 @@ impl Shared {
             match lock.dispatch_driver(&mut callback) {
                 Some(false) => left -= 1,
                 unfinished => {
+                    callback.called.get_or_insert_with(Instant::now);
                     self.inbox.lock().waiting.push_front(callback);
                     if unfinished.is_none() {
                         return;
@@ -2237,6 +2270,39 @@ impl StreamCoreHooks for StreamHooks {
             self.current_value_length.get()
         ));
         ValueMatch::Matched
+    }
+
+    fn takes_value(
+        &self,
+        core: &StreamCore<Self>,
+        format: &StreamFormat,
+        fieldaddress: Option<&DbAddr>,
+    ) -> bool {
+        if let Some(addr) = fieldaddress {
+            let elements = addr.no_elements as usize;
+            let chars = matches!(addr.field_type, DbfCode::Char | DbfCode::UChar);
+            let (most, size) = if chars && format.type_ == STRING_FORMAT {
+                (elements.min(1), elements)
+            } else {
+                (elements, MAX_STRING_SIZE)
+            };
+            return core.skip_values(format, most, size);
+        }
+        let Some(record_type) = self.shared.record_type.get() else {
+            return false;
+        };
+        let fmt = Format {
+            type_: Dbf::of(format.type_),
+            priv_: format,
+        };
+        self.current_value_length.set(0);
+        let io = StreamIo { core };
+        let takes = self
+            .with_record(|record, _| record_type.takes_input(&io, record, &fmt))
+            .unwrap_or(false);
+        core.consumed_input
+            .set(core.consumed_input.get() + self.current_value_length.get() as usize);
+        takes
     }
 
     fn link_put_done(&self, core: &StreamCore<Self>, put: PutShown, status: i32) -> bool {

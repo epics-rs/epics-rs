@@ -32,12 +32,13 @@
 //! The record layer keeps C's list of all streams (`first` / `next`): only
 //! its reports and reload walk it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use epics_libcom_rs::cfmt::CFloat;
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
@@ -200,6 +201,17 @@ pub trait StreamCoreHooks: Send + Sized + 'static {
         format: &StreamFormat,
         fieldaddress: Option<&Self::FieldAddress>,
     ) -> ValueMatch<Self::LinkPut>;
+    /// Whether [`Self::match_value`] would take the input, consumed like
+    /// there: nothing else is changed. The default is for one that takes any
+    /// value of `format`.
+    fn takes_value(
+        &self,
+        core: &StreamCore<Self>,
+        format: &StreamFormat,
+        _fieldaddress: Option<&Self::FieldAddress>,
+    ) -> bool {
+        core.skip_values(format, 1, 40)
+    }
     /// The rest of a matchValue that ended in [`ValueMatch::Put`], given the
     /// put's `status` ([`Entry::LinkPut`]): whether the value matched.
     fn link_put_done(&self, core: &StreamCore<Self>, put: Self::LinkPut, status: i32) -> bool;
@@ -284,10 +296,67 @@ pub enum Entry<'a> {
 /// `ended_input` of [`StreamCore`].
 #[derive(Default)]
 struct KeptInput {
+    /// Input was lost before it.
+    lost: bool,
     buffer: StreamBuffer,
     status: Option<StreamIoStatus>,
     ended: usize,
 }
+
+impl KeptInput {
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.buffer.capacity()
+    }
+}
+
+/// The input behind the one in `input_buffer`, in order.
+#[derive(Default)]
+struct InputBehind {
+    inputs: VecDeque<KeptInput>,
+    size: usize,
+    /// No more is kept until half of it is taken.
+    full: bool,
+}
+
+impl InputBehind {
+    fn push_back(&mut self, input: KeptInput) {
+        self.size += input.size();
+        self.inputs.push_back(input);
+    }
+
+    fn pop_back(&mut self) -> Option<KeptInput> {
+        let last = self.inputs.pop_back()?;
+        self.size -= last.size();
+        Some(last)
+    }
+
+    fn pop_front(&mut self) -> Option<KeptInput> {
+        let next = self.inputs.pop_front()?;
+        self.size -= next.size();
+        Some(next)
+    }
+
+    /// Whether it is full now, behind an input of `before` bytes, and whether
+    /// it was before.
+    fn fills(&mut self, before: usize) -> (bool, bool) {
+        let was = self.full;
+        self.full = self.is_full(before);
+        (self.full, was)
+    }
+
+    fn is_full(&self, before: usize) -> bool {
+        let limit = if self.full {
+            INPUT_SIZE / 2
+        } else {
+            INPUT_SIZE
+        };
+        before + self.size >= limit
+    }
+}
+
+/// What the input kept for a record may take, in bytes. The line that reaches
+/// it is kept whole.
+pub(crate) const INPUT_SIZE: usize = 1 << 20;
 
 /// A line whose rest is skipped up to its end.
 struct CutLine {
@@ -295,6 +364,37 @@ struct CutLine {
     line: StreamBuffer,
     /// None of it was lost, `MaxInput` tells its end too.
     counted: bool,
+    /// When the last of it came, or of what was lost with it.
+    heard: Instant,
+}
+
+impl CutLine {
+    fn new(line: StreamBuffer, counted: bool, heard: Instant) -> Self {
+        CutLine {
+            line,
+            counted,
+            heard,
+        }
+    }
+}
+
+/// Where the line that begins at `from` ends, if it has come whole.
+fn line_end(
+    buffer: &StreamBuffer,
+    from: usize,
+    terminator: &[u8],
+    longest: usize,
+) -> Option<usize> {
+    let end = if terminator.is_empty() {
+        -1
+    } else {
+        buffer.find(terminator, from as isize)
+    };
+    if end >= 0 && end as usize - from <= longest {
+        Some(end as usize + terminator.len())
+    } else {
+        (buffer.length() - from >= longest).then(|| from + longest)
+    }
 }
 
 /// The run an [`Entry`] belongs to: the one in progress when it was made,
@@ -406,18 +506,45 @@ struct Suspension<P> {
 /// Where a matchInput goes back to once it is done.
 #[derive(Clone, Copy)]
 enum MatchCaller {
-    /// readCallback: `line` bytes of the input are the line, with its
-    /// terminator.
+    /// readCallback.
     Read {
         status: StreamIoStatus,
         /// What it was as the input came.
         arrived: StreamIoStatus,
-        line: usize,
         command_start: usize,
     },
     /// finishProtocol, reparsing the input for a `@mismatch` handler that
     /// starts with `in`.
     Reparse,
+}
+
+/// The first bytes of the input.
+#[derive(Clone, Copy, Default)]
+struct Line {
+    text: usize,
+    /// With its terminator.
+    line: usize,
+}
+
+/// What of the first bytes of the input is one input.
+#[derive(Clone, Copy, Default)]
+struct OneInput {
+    whole: Line,
+    /// The first line of several in it: it alone is the input when they do
+    /// not match together.
+    first: Option<Line>,
+    /// The compare that a try of its match got to ([`Matching::Unsure`]).
+    unsure: Option<usize>,
+}
+
+/// The last command that began in [`OneInput::first`]: from there that line
+/// alone goes on, unless a value would be taken twice.
+#[derive(Clone, Copy, Default)]
+struct Step {
+    at: usize,
+    consumed: usize,
+    /// A value was taken since.
+    taken: bool,
 }
 
 /// What an input came to.
@@ -434,6 +561,14 @@ enum Taken {
 /// What a matchInput came to.
 enum Matching<P> {
     Done(bool),
+    /// It matches but for the bytes behind `consumed_input`.
+    Surplus,
+    /// The compare at `at` depends on the values that a dry one has not put.
+    /// One that has put them stops there too, for the rest to be tried.
+    Unsure {
+        at: usize,
+        delta: isize,
+    },
     /// The format at `format` waits for `put`, `delta` there.
     Put {
         format: usize,
@@ -639,7 +774,15 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
     /// One step of a bus driver's callback on the core, whether another is
     /// left; `None`, and none run, with the run suspended.
     pub(crate) fn dispatch_driver(&self, driver: &mut bus::DriverCallback) -> Option<bool> {
-        self.entered(|core| (!core.suspended()).then(|| driver.run()))
+        self.entered(|core| {
+            if core.suspended() {
+                return None;
+            }
+            core.driver_called.set(driver.called);
+            let left = driver.run();
+            core.driver_called.set(None);
+            Some(left)
+        })
     }
 
     /// `MutexLock lock(this)`
@@ -921,14 +1064,25 @@ pub struct StreamCore<H: StreamCoreHooks> {
     /// The bytes at the end of `input_buffer` that a new connection has made a
     /// whole input: what comes by it takes their place.
     ended_input: Cell<usize>,
-    /// What came behind each loss of input no `in` has met: none of these
-    /// while one waits.
-    losses: RefCell<VecDeque<KeptInput>>,
+    /// What came behind that input, each after a loss or whole by itself: none
+    /// of these while an `in` waits.
+    behind: RefCell<InputBehind>,
     /// The line whose rest is skipped.
     cut_line: RefCell<Option<CutLine>>,
+    /// When the bus's driver made the callback that runs.
+    driver_called: Cell<Option<Instant>>,
     pub output_line: RefCell<StreamBuffer>,
     pub input_buffer: RefCell<StreamBuffer>,
     pub input_line: RefCell<StreamBuffer>,
+    /// A format has rewritten `input_line`.
+    rewritten: Cell<bool>,
+    /// What `input_line` is of the input.
+    one: Cell<OneInput>,
+    step: Cell<Step>,
+    /// The input line for all that is left in `input_buffer`, so that taking
+    /// line by line off it does not copy it each time. [`Self::input_mut`]
+    /// drops it.
+    rest_line: RefCell<Option<StreamBuffer>>,
     pub consumed_input: Cell<usize>,
     /// The protocol starts so far.
     runs: Cell<u64>,
@@ -1007,11 +1161,16 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             last_error_time: Cell::new(0),
             unparsed_input: Cell::new(None),
             ended_input: Cell::new(0),
-            losses: RefCell::default(),
+            behind: RefCell::default(),
             cut_line: RefCell::new(None),
+            driver_called: Cell::new(None),
             output_line: RefCell::new(StreamBuffer::new()),
             input_buffer: RefCell::new(StreamBuffer::new()),
             input_line: RefCell::new(StreamBuffer::new()),
+            rewritten: Cell::new(false),
+            one: Cell::default(),
+            step: Cell::new(Step::default()),
+            rest_line: RefCell::default(),
             consumed_input: Cell::new(0),
             runs: Cell::new(0),
             owner,
@@ -1552,7 +1711,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             StartMode::StartInit => false,
             StartMode::StartAsync => {
                 self.running()
-                    || (self.unparsed_input.get().is_none() && self.losses.borrow().is_empty())
+                    || (self.unparsed_input.get().is_none()
+                        && self.behind.borrow().inputs.is_empty())
             }
             StartMode::StartNormal => !self.on_init.borrow().reads_over,
         }
@@ -1861,6 +2021,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         );
                         *self.code.borrow_mut() = handler;
                         self.command_index.set(1);
+                        self.one.set(OneInput::default());
                         if let Some(matches) = self.match_input(MatchCaller::Reparse) {
                             self.reparse_done(matches);
                         }
@@ -2414,6 +2575,24 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         !self.in_terminator.borrow().is_set() && self.max_input.get() == 0
     }
 
+    /// No output of the record has asked for the input that comes.
+    fn unasked(&self) -> bool {
+        self.has(ASYNC_MODE) || !self.running()
+    }
+
+    /// The bus's own terminator, where it ends the lines of the input for want
+    /// of a protocol that tells their end.
+    fn bus_terminator(&self) -> Option<Arc<[u8]>> {
+        if !self.unasked()
+            || !self.timeout_ends_input()
+            || self.in_terminator_defined.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let terminator = self.bus().bus_input_terminator();
+        (!terminator.is_empty()).then_some(terminator)
+    }
+
     /// The connection is a new one. A line begun is dropped, unless its end is
     /// not for a terminator to tell. True for an `in` that waits with one: its
     /// read is to time out.
@@ -2425,8 +2604,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if self.active_command.get() == IN {
             return self.input_buffer.borrow().is_set();
         }
-        self.behind_losses(|| {
-            if self.timeout_ends_input()
+        self.at_last_input(|| {
+            if self.timeout_ends_input() && self.unasked() && self.is_whole() {
+                // what comes by the new connection does not go on with it
+            } else if self.timeout_ends_input()
                 || self.unparsed_input.get() == Some(StreamIoStatus::StreamIoEnd)
             {
                 self.end_begun_line();
@@ -2435,6 +2616,16 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
         });
         false
+    }
+
+    /// The input kept needs no timeout to end, nor has it a new connection.
+    fn is_whole(&self) -> bool {
+        use StreamIoStatus::{StreamIoEnd, StreamIoTimeout};
+        self.ended_input.get() == 0
+            && matches!(
+                self.unparsed_input.get(),
+                Some(StreamIoEnd | StreamIoTimeout)
+            )
     }
 
     fn end_begun_line(&self) {
@@ -2456,7 +2647,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
         let whole = self.whole_lines(&self.input_buffer.borrow());
         let begun = StreamBuffer::from_bytes(&self.input_buffer.borrow().bytes()[whole..]);
-        self.input_buffer.borrow_mut().truncate(whole as isize);
+        self.input_mut().truncate(whole as isize);
         self.keep_input(status);
         begun.is_set().then_some(begun)
     }
@@ -2465,11 +2656,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// skipped now.
     fn cut_begun_line(&self) -> bool {
         if self.cut_line.borrow().is_none() && !self.timeout_ends_input() {
-            let begun = self.behind_losses(|| self.drop_begun_line());
-            self.cut_line.replace(begun.map(|line| CutLine {
-                line,
-                counted: true,
-            }));
+            let begun = self.at_last_input(|| self.drop_begun_line());
+            self.cut_line
+                .replace(begun.map(|line| CutLine::new(line, true, self.came())));
         }
         self.cut_line.borrow().is_some()
     }
@@ -2485,10 +2674,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let Some(rest) = self.behind_cut_line(status, ReadInput::Bytes(input)) else {
             return;
         };
+        if self.timeout_ends_input() {
+            return;
+        }
         let rest = StreamBuffer::from_bytes(rest.bytes());
         let begun = &rest.bytes()[self.whole_lines(&rest)..];
         if matches!(status, StreamIoSuccess | StreamIoTimeout) && !begun.is_empty() {
-            self.behind_losses(|| {
+            self.at_last_input(|| {
                 self.append_input(begun.len() as isize, begun);
                 self.keep_input(status);
             });
@@ -2506,16 +2698,20 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     fn input_lost(&self) {
         stream_error(&cmsg!(
             self.name(),
-            b": Input lost, too much came while the record was locked\n"
+            b": Input lost, too much came before the record read it\n"
         ));
         let accepted = self.has(ACCEPT_INPUT);
         if !self.skip_cut_line() && !accepted {
             return;
         }
         if accepted {
-            let mut losses = self.losses.borrow_mut();
-            if losses.back().is_none_or(|last| last.status.is_some()) {
-                losses.push_back(KeptInput::default());
+            let mut behind = self.behind.borrow_mut();
+            let last = behind.inputs.back();
+            if last.is_none_or(|last| last.status.is_some()) {
+                behind.push_back(KeptInput {
+                    lost: true,
+                    ..KeptInput::default()
+                });
             }
         }
         if self.active_command.get() == IN {
@@ -2525,46 +2721,91 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// Whether what comes next is skipped up to the end of its line.
     fn skip_cut_line(&self) -> bool {
-        let skips = (self.has(ACCEPT_INPUT) || self.cut_begun_line()) && !self.timeout_ends_input();
+        let skips = if self.timeout_ends_input() {
+            self.has(ACCEPT_INPUT) && self.bus_terminator().is_some()
+        } else {
+            self.has(ACCEPT_INPUT) || self.cut_begun_line()
+        };
         if skips {
-            self.cut_line.replace(Some(CutLine {
-                line: StreamBuffer::new(),
-                counted: false,
-            }));
+            self.cut_line
+                .replace(Some(CutLine::new(StreamBuffer::new(), false, self.came())));
         }
         skips
+    }
+
+    /// The last `size` bytes of the input went on with its last line: takes
+    /// off what is behind the end of that, if they have it.
+    fn take_behind_open_line(&self, size: usize) -> Option<StreamBuffer> {
+        let terminator = self.bus_terminator()?;
+        let rest = {
+            let input = self.input_buffer.borrow();
+            let from = (input.length() - size).saturating_sub(terminator.len() - 1);
+            let end = usize::try_from(input.find(&terminator, from as isize)).ok()?;
+            let rest = StreamBuffer::from_bytes(&input.bytes()[end + terminator.len()..]);
+            drop(input);
+            self.input_mut().truncate(end as isize);
+            rest
+        };
+        self.keep_input(StreamIoStatus::StreamIoEnd);
+        rest.is_set().then_some(rest)
+    }
+
+    /// `input` is lost, with the begin of the line it leaves open.
+    fn lose_input(&self, status: StreamIoStatus, input: &[u8]) {
+        let input = StreamBuffer::from_bytes(input);
+        let begun = &input.bytes()[self.whole_lines(&input)..];
+        let cuts = status == StreamIoStatus::StreamIoSuccess
+            && !begun.is_empty()
+            && self.bus_terminator().is_some();
+        self.cut_line.replace(
+            cuts.then(|| CutLine::new(StreamBuffer::from_bytes(begun), false, self.came())),
+        );
     }
 
     /// The run ends with the loss its `in` found, and what came behind that is
     /// the input.
     fn meet_loss(&self) {
-        let mut losses = self.losses.take();
+        let mut behind = self.behind.take();
         self.finish_protocol(ProtocolResult::Fault);
-        self.swap_input(&mut losses.pop_front().unwrap_or_default());
-        self.losses.replace(losses);
+        self.swap_input(&mut behind.pop_front().unwrap_or_default());
+        self.behind.replace(behind);
     }
 
-    /// `f` with what came behind the last loss as the input.
-    fn behind_losses<R>(&self, f: impl FnOnce() -> R) -> R {
-        let last = self.losses.borrow_mut().pop_back();
+    /// The input is used up: whether there is one behind it, no loss between.
+    fn next_input(&self) -> bool {
+        let mut behind = self.behind.borrow_mut();
+        if behind.inputs.front().is_none_or(|next| next.lost) {
+            return false;
+        }
+        let next = behind.pop_front();
+        drop(behind);
+        self.swap_input(&mut next.unwrap_or_default());
+        true
+    }
+
+    /// `f` with the last of what waits as the input.
+    fn at_last_input<R>(&self, f: impl FnOnce() -> R) -> R {
+        let last = self.behind.borrow_mut().pop_back();
         let Some(mut last) = last else {
             return f();
         };
         self.swap_input(&mut last);
         let done = f();
         self.swap_input(&mut last);
-        self.losses.borrow_mut().push_back(last);
+        self.behind.borrow_mut().push_back(last);
         done
     }
 
     fn swap_input(&self, kept: &mut KeptInput) {
-        std::mem::swap(&mut *self.input_buffer.borrow_mut(), &mut kept.buffer);
+        std::mem::swap(&mut *self.input_mut(), &mut kept.buffer);
         kept.status = self.unparsed_input.replace(kept.status);
         kept.ended = self.ended_input.replace(kept.ended);
     }
 
     /// What of `input` is behind the line a loss has cut; `None` when that
-    /// line is all there is to tell of it.
+    /// line is all there is to tell of it. Where a timeout ends the input it
+    /// ends that line too, or a device that sends no terminator is not heard
+    /// again.
     fn behind_cut_line<'a>(
         &self,
         status: StreamIoStatus,
@@ -2572,28 +2813,49 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     ) -> Option<ReadInput<'a>> {
         use StreamIoStatus::{StreamIoEnd, StreamIoSuccess};
         let mut cut_line = self.cut_line.borrow_mut();
-        let Some(CutLine { line, counted }) = cut_line.as_mut() else {
+        let Some(CutLine {
+            line,
+            counted,
+            heard,
+        }) = cut_line.as_mut()
+        else {
             return Some(input);
         };
+        let terminator = self.line_terminator();
+        let silence = self.came().saturating_duration_since(*heard).as_millis() as u64;
+        if self.timeout_ends_input() && (terminator.is_empty() || silence > self.read_timeout.get())
+        {
+            *cut_line = None;
+            return Some(input);
+        }
         let input = input.bytes();
         let before = line.length();
         line.append(input);
         let longest = self.longest_line();
         let end = if *counted {
-            self.line_end(line, 0, longest)
+            line_end(line, 0, &terminator, longest)
         } else {
             let full = (line.length() >= longest).then_some(line.length());
-            self.line_end(line, 0, usize::MAX).or(full)
+            line_end(line, 0, &terminator, usize::MAX).or(full)
         };
         let rest = end.map_or(&[][..], |end| &input[end - before..]);
         if end.is_some() || status == StreamIoEnd {
             *cut_line = None;
-        } else if longest == usize::MAX {
-            let split = self.in_terminator.borrow().length() - 1;
-            line.remove_front(line.length().saturating_sub(split));
+        } else {
+            *heard = self.came();
+            if longest == usize::MAX {
+                let split = terminator.len() - 1;
+                line.remove_front(line.length().saturating_sub(split));
+            }
         }
         (!rest.is_empty() || !matches!(status, StreamIoSuccess | StreamIoEnd))
             .then_some(ReadInput::Bytes(rest))
+    }
+
+    /// When the input came that is being read, which may have waited for the
+    /// record since.
+    fn came(&self) -> Instant {
+        self.driver_called.get().unwrap_or_else(Instant::now)
     }
 
     fn longest_line(&self) -> usize {
@@ -2603,25 +2865,22 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
-    /// Where the line that begins at `from` ends, if it has come whole.
-    fn line_end(&self, buffer: &StreamBuffer, from: usize, longest: usize) -> Option<usize> {
-        let terminator = self.in_terminator.borrow();
-        let end = if terminator.is_set() {
-            buffer.find(terminator.bytes(), from as isize)
+    /// What ends a line of the input, the protocol's or else the bus's; empty
+    /// for none.
+    fn line_terminator(&self) -> Arc<[u8]> {
+        let own = self.in_terminator.borrow();
+        if own.is_set() {
+            own.bytes().into()
         } else {
-            -1
-        };
-        if end >= 0 && end as usize - from <= longest {
-            Some(end as usize + terminator.length())
-        } else {
-            (buffer.length() - from >= longest).then(|| from + longest)
+            self.bus_terminator().unwrap_or_default()
         }
     }
 
     /// The length of the lines in `buffer` that have come whole.
     fn whole_lines(&self, buffer: &StreamBuffer) -> usize {
+        let (terminator, longest) = (self.line_terminator(), self.longest_line());
         let mut whole = 0;
-        while let Some(end) = self.line_end(buffer, whole, self.longest_line()) {
+        while let Some(end) = line_end(buffer, whole, &terminator, longest) {
             whole = end;
         }
         whole
@@ -2629,12 +2888,19 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// No `in` gets what is in the input buffer.
     fn drop_input(&self) {
-        self.losses.borrow_mut().clear();
+        self.behind.take();
         self.clear_input();
     }
 
+    /// The one way to change `input_buffer` but for a line [taken off
+    /// it](Self::match_done).
+    fn input_mut(&self) -> RefMut<'_, StreamBuffer> {
+        self.rest_line.replace(None);
+        self.input_buffer.borrow_mut()
+    }
+
     fn clear_input(&self) {
-        self.input_buffer.borrow_mut().clear();
+        self.input_mut().clear();
         self.unparsed_input.set(None);
         self.ended_input.set(0);
     }
@@ -2644,8 +2910,14 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.set_flags(ACCEPT_INPUT);
         let mut expected_input = self.max_input.get() as isize;
         let mut begun = false;
-        while let Some(status) = self.unparsed_input.get() {
+        loop {
             // handle early input
+            let Some(status) = self.unparsed_input.get() else {
+                if self.next_input() {
+                    continue;
+                }
+                break;
+            };
             debug!(
                 format!("StreamCore::evalIn({}): early input: ", self.name()),
                 self.input_buffer.borrow().expand(),
@@ -2662,7 +2934,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 Taken::Restart => {}
             }
         }
-        if !self.losses.borrow().is_empty() {
+        if !self.behind.borrow().inputs.is_empty() {
             self.meet_loss();
             return Ok(());
         }
@@ -2809,10 +3081,35 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if self.active_command.get() != IN {
             // early input, stop here and wait for in command
             // -- Should we limit size of inputBuffer? --
-            self.behind_losses(|| {
+            let bounded = size > 0 && self.timeout_ends_input() && self.unasked();
+            let open = self.at_last_input(|| self.unparsed_input.get()) == Some(StreamIoSuccess);
+            let before = self.input_buffer.borrow().length();
+            if bounded && !open {
+                let (full, was) = self.behind.borrow_mut().fills(before);
+                if full {
+                    if !was {
+                        self.input_lost();
+                    }
+                    self.lose_input(arrived, input);
+                    return Taken::Done;
+                }
+                if self.at_last_input(|| self.is_whole()) {
+                    self.behind.borrow_mut().push_back(KeptInput::default());
+                }
+            }
+            self.at_last_input(|| {
                 self.append_input(size, input);
                 self.keep_input(arrived);
             });
+            if bounded
+                && open
+                && self.behind.borrow().is_full(before)
+                && let Some(rest) = self.at_last_input(|| self.take_behind_open_line(input.len()))
+            {
+                self.behind.borrow_mut().full = true;
+                self.input_lost();
+                self.lose_input(arrived, rest.bytes());
+            }
             return Taken::Done;
         }
         self.append_input(size, input);
@@ -2928,9 +3225,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
         }
 
-        self.input_line
-            .borrow_mut()
-            .set(&self.input_buffer.borrow().bytes()[..end as usize]);
+        self.set_one_input(Line {
+            text: end as usize,
+            line: end as usize + termlen,
+        });
         debug!(
             format!("StreamCore::readCallback({}) input line: \"", self.name()),
             self.input_line.borrow().expand(),
@@ -2939,7 +3237,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let caller = MatchCaller::Read {
             status,
             arrived,
-            line: end as usize + termlen,
             command_start,
         };
         match self.match_input(caller) {
@@ -2948,10 +3245,123 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
+    /// `whole` is the next input, or what of it is ([`Self::try_input`]).
+    fn set_one_input(&self, whole: Line) {
+        let first = self.bus_terminator().and_then(|terminator| {
+            let text = usize::try_from(self.input_buffer.borrow().find(&terminator, 0)).ok()?;
+            let line = text + terminator.len();
+            (line <= whole.text).then_some(Line { text, line })
+        });
+        self.set_input_line(whole.text);
+        self.one.set(OneInput {
+            whole,
+            first,
+            unsure: None,
+        });
+        if first.is_some() {
+            self.rewritten.set(false);
+            self.consumed_input.set(0);
+            let one = self.try_input(self.command_index.get(), 0);
+            self.go_on_with(one);
+        }
+    }
+
+    /// What of [`Self::one`], matched up to the command at `at`, is one
+    /// input: its lines, as far as they match together, else the first of
+    /// them. Nothing is done with the values that are still to come.
+    fn try_input(&self, at: usize, delta: isize) -> OneInput {
+        let one = self.one.get();
+        let (flags, consumed) = (self.flags.get(), self.consumed_input.get());
+        let rewritten = (self.rewritten.get()).then(|| self.input_line.borrow().clone());
+        let code = self.code.borrow().clone();
+        let mut c = CPtr::at_offset(code.bytes(), at);
+        let matching = self.match_input_from(&mut c, code.field_addresses(), delta, None, true);
+        let tried = match matching {
+            Matching::Done(true) => Some(OneInput {
+                unsure: None,
+                ..one
+            }),
+            Matching::Unsure { at, .. } => Some(OneInput {
+                unsure: Some(at),
+                ..one
+            }),
+            // a line rewritten before this try goes on as it is: its match
+            // comes to the same end
+            Matching::Surplus => self.before_surplus(one).map(|before| match rewritten {
+                None => before,
+                Some(_) => OneInput {
+                    unsure: None,
+                    ..one
+                },
+            }),
+            _ => None,
+        };
+        self.flags.set(flags);
+        self.consumed_input.set(consumed);
+        if let Some(line) = rewritten {
+            self.input_line.replace(line);
+        } else if self.rewritten.replace(false) {
+            self.set_input_line(one.whole.text);
+        }
+        tried.unwrap_or(OneInput {
+            whole: one.first.unwrap_or(one.whole),
+            ..OneInput::default()
+        })
+    }
+
+    /// `one` is the input from here on, if what is matched is all its own.
+    fn go_on_with(&self, one: OneInput) -> bool {
+        let text = one.whole.text;
+        if text != self.one.get().whole.text {
+            if self.rewritten.get() || self.consumed_input.get() > text {
+                return false;
+            }
+            self.change_input_line(text);
+        }
+        self.one.set(one);
+        true
+    }
+
+    /// The first of several lines is the input after all. Its match goes on
+    /// at the command returned.
+    fn go_on_with_first(&self) -> Option<usize> {
+        let whole = self.one.get().first?;
+        self.change_input_line(whole.text);
+        self.one.set(OneInput {
+            whole,
+            ..OneInput::default()
+        });
+        let step = self.step.get();
+        self.consumed_input.set(step.consumed);
+        (!step.taken).then_some(step.at)
+    }
+
+    /// Another part of the same input is the input line.
+    fn change_input_line(&self, text: usize) {
+        if !self.rewritten.replace(false) {
+            let mut rest = self.rest_line.borrow_mut();
+            rest.get_or_insert_with(|| self.input_line.take());
+        }
+        self.set_input_line(text);
+    }
+
+    /// The first `text` bytes of the input are the input line.
+    fn set_input_line(&self, text: usize) {
+        let input = self.input_buffer.borrow();
+        let (input, mut line) = (&input.bytes()[..text], self.input_line.borrow_mut());
+        let mut rest = self.rest_line.borrow_mut();
+        if let Some(rest) = rest.take_if(|rest| rest.length() == text) {
+            debug_assert_eq!(input, rest.bytes());
+            *line = rest;
+        } else {
+            line.set(input);
+        }
+    }
+
     /// `StreamBuffer::append`: a negative size deletes from the end.
     fn append_input(&self, size: isize, input: &[u8]) {
-        {
-            let mut buffer = self.input_buffer.borrow_mut();
+        if size != 0 {
+            let mut buffer = self.input_mut();
             let len = buffer.length();
             if size > 0 {
                 let ended = self.ended_input.take();
@@ -2974,22 +3384,49 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// matchInput's `caller`, after it.
     fn match_done(&self, caller: MatchCaller, matches: bool) -> Taken {
-        match caller {
-            MatchCaller::Read {
-                status,
-                arrived,
-                line,
-                command_start,
-            } => {
-                self.input_buffer.borrow_mut().remove_front(line);
-                self.keep_input(arrived);
-                self.read_done(status, command_start, matches)
-            }
-            MatchCaller::Reparse => {
-                self.reparse_done(matches);
-                Taken::Done
-            }
+        let MatchCaller::Read {
+            status,
+            arrived,
+            command_start,
+        } = caller
+        else {
+            self.reparse_done(matches);
+            return Taken::Done;
+        };
+        let line = self.one.get().whole.line;
+        self.input_buffer.borrow_mut().remove_front(line);
+        if let Some(rest) = &mut *self.rest_line.borrow_mut() {
+            rest.remove_front(line);
         }
+        self.keep_input(arrived);
+        self.read_done(status, command_start, matches)
+    }
+
+    /// The match of `one` ended before its end: what it took, where the
+    /// bus's terminator is what it ended at.
+    fn before_surplus(&self, one: OneInput) -> Option<OneInput> {
+        let first = one.first?;
+        let terminator = self.bus_terminator()?;
+        let terminator = &terminator[..];
+        let (line, input) = (self.input_line.borrow(), self.input_buffer.borrow());
+        let input = &input.bytes()[..one.whole.text];
+        let consumed = self.consumed_input.get();
+        let surplus = &line.bytes()[consumed..];
+        let taken = if !self.rewritten.get() {
+            &input[..consumed]
+        } else {
+            input.strip_suffix(surplus)?
+        };
+        let (text, line) = if surplus.starts_with(terminator) {
+            (taken.len(), taken.len() + terminator.len())
+        } else {
+            (taken.strip_suffix(terminator)?.len(), taken.len())
+        };
+        Some(OneInput {
+            whole: Line { text, line },
+            first: Some(first).filter(|first| first.line < line),
+            unsure: None,
+        })
     }
 
     /// readCallback after matchInput, the line taken off the input.
@@ -3059,27 +3496,53 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// put the format there waits for, with its status.
     fn match_input_at(
         &self,
-        at: usize,
-        delta: isize,
-        put: Option<(H::LinkPut, i32)>,
+        mut at: usize,
+        mut delta: isize,
+        mut put: Option<(H::LinkPut, i32)>,
         caller: MatchCaller,
     ) -> Option<bool> {
         let code = self.code.borrow().clone();
-        let mut c = CPtr::at_offset(code.bytes(), at);
-        match self.match_input_from(&mut c, code.field_addresses(), delta, put) {
-            Matching::Done(matches) => {
+        loop {
+            let mut c = CPtr::at_offset(code.bytes(), at);
+            let fields = code.field_addresses();
+            let matching = self.match_input_from(&mut c, fields, delta, put.take(), false);
+            match matching {
+                Matching::Done(true) => {
+                    self.command_index.set(c.offset());
+                    return Some(true);
+                }
+                Matching::Put { format, delta, put } => {
+                    self.run_state.replace(RunState::Suspended(Suspension {
+                        format,
+                        delta,
+                        caller,
+                        put,
+                    }));
+                    return None;
+                }
+                Matching::Unsure {
+                    at: compare,
+                    delta: changed,
+                } => {
+                    if self.go_on_with(self.try_input(compare, changed)) {
+                        (at, delta) = (compare, changed);
+                        continue;
+                    }
+                }
+                Matching::Surplus => {
+                    if let Some(before) = self.before_surplus(self.one.get()) {
+                        self.one.set(before);
+                        self.command_index.set(c.offset());
+                        return Some(true);
+                    }
+                }
+                Matching::Done(false) => {}
+            }
+            let Some(step) = self.go_on_with_first() else {
                 self.command_index.set(c.offset());
-                Some(matches)
-            }
-            Matching::Put { format, delta, put } => {
-                self.run_state.replace(RunState::Suspended(Suspension {
-                    format,
-                    delta,
-                    caller,
-                    put,
-                }));
-                None
-            }
+                return Some(false);
+            };
+            (at, delta) = (step, 0);
         }
     }
 
@@ -3102,15 +3565,31 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
+    /// matchInput itself. A `dry` one only finds whether, and how far, the
+    /// line matches.
     fn match_input_from(
         &self,
         c: &mut CPtr<'_>,
         fields: &[H::FieldAddress],
         mut delta: isize,
         mut put: Option<(H::LinkPut, i32)>,
+        dry: bool,
     ) -> Matching<H::LinkPut> {
+        // a value was not put
+        let mut skipped = false;
+        let first = self.one.get().first.filter(|_| !dry);
         loop {
             let at = c.offset();
+            if let Some(first) = first {
+                let consumed = self.consumed_input.get();
+                if consumed <= first.text && !self.rewritten.get() {
+                    self.step.set(Step {
+                        at,
+                        consumed,
+                        taken: false,
+                    });
+                }
+            }
             let mut command = c.peek();
             c.advance(1);
             if command == codes::EOS {
@@ -3184,6 +3663,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                 let mut line = self.input_line.borrow_mut();
                                 let size = line.length() as isize;
                                 let mut cursor = self.consumed_input.get();
+                                self.rewritten.set(true);
                                 let consumed = conv.scan_pseudo(&fmt, &mut line, &mut cursor);
                                 self.consumed_input.set(cursor);
                                 delta += line.length() as isize - size; // track length changes
@@ -3198,7 +3678,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                     Some(mut cursor) => {
                                         let consumed = conv.scan_pseudo(
                                             &fmt,
-                                            &mut self.input_buffer.borrow_mut(),
+                                            &mut self.input_mut(),
                                             &mut cursor,
                                         );
                                         self.consumed_input
@@ -3237,6 +3717,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         continue;
                     }
                     if fmt.flags & COMPARE_FLAG != 0 {
+                        if skipped || !dry && self.one.get().unsure == Some(at) {
+                            return Matching::Unsure { at, delta };
+                        }
                         self.output_line.borrow_mut().clear();
                         self.clear_flags(SEPARATOR);
                         if !self
@@ -3244,6 +3727,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                             .format_value(self, &fmt, field.map(|(_, address)| address))
                         {
                             match field {
+                                _ if dry => {}
                                 Some((field_name, _)) => stream_error(&cmsg!(
                                     self.name(),
                                     b": Cannot format variable \"",
@@ -3307,11 +3791,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         Some((put, status)) => self.hooks.link_put_done(self, put, status),
                         None => {
                             self.clear_flags(SEPARATOR);
-                            match self.hooks.match_value(
-                                self,
-                                &fmt,
-                                field.map(|(_, address)| address),
-                            ) {
+                            let address = field.map(|(_, address)| address);
+                            if dry {
+                                if self.hooks.takes_value(self, &fmt, address) {
+                                    skipped = true;
+                                    continue;
+                                }
+                                return Matching::Done(false);
+                            }
+                            match self.hooks.match_value(self, &fmt, address) {
                                 ValueMatch::Matched => true,
                                 ValueMatch::Failed => false,
                                 ValueMatch::Put(put) => {
@@ -3348,6 +3836,12 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                             }
                         }
                         return Matching::Done(false);
+                    }
+                    if first.is_some() {
+                        self.step.set(Step {
+                            taken: true,
+                            ..self.step.get()
+                        });
                     }
                     // matchValue() has already removed consumed bytes from inputBuffer
                 }
@@ -3497,7 +3991,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     ));
                 }
             }
-            return Matching::Done(false);
+            return Matching::Surplus;
         }
         Matching::Done(true)
     }
@@ -3711,6 +4205,32 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
         self.set_flags(GOT_VALUE);
         consumed
+    }
+
+    /// Whether the input line goes on with a value of `format`: up to `most`
+    /// are taken off it and let go. A string has to fit in `size` bytes, as in
+    /// [`Self::scan_value_string`].
+    pub fn skip_values(&self, format: &StreamFormat, most: usize, size: usize) -> bool {
+        let strings = format.type_ == STRING_FORMAT;
+        let mut string = vec![0; if strings { size } else { 0 }];
+        let mut skip = || {
+            let consumed = match format.type_ {
+                UNSIGNED_FORMAT | SIGNED_FORMAT | ENUM_FORMAT => {
+                    self.scan_value_long(format, &mut 0)
+                }
+                DOUBLE_FORMAT => self.scan_value_double(format, &mut 0.0),
+                STRING_FORMAT => {
+                    let mut size = string.len();
+                    self.scan_value_string(format, &mut string, &mut size)
+                }
+                _ => -1,
+            };
+            let consumed = usize::try_from(consumed).ok()?;
+            self.consumed_input
+                .set(self.consumed_input.get() + consumed);
+            Some(())
+        };
+        (0..most).map_while(|_| skip()).count() > 0
     }
 
     /// `scanValue(fmt, char*, size)`: `value` holds at most `value.len()`

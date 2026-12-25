@@ -19,15 +19,12 @@ monitor c;
 int other;
 assign other to "ownPauseOther";
 monitor other;
+evflag flagsBusy;
 evflag tick;
-int tickSeen;
-assign tickSeen to "ownPauseTickSeen";
-monitor tickSeen;
-int otherSeen;
-assign otherSeen to "ownPauseOtherSeen";
-monitor otherSeen;
-evflag flagTested;
-evflag otherTested;
+evflag ticksDone;
+evflag eventsBusy;
+evflag otherUnseen;
+evflag othersDone;
 
 entry {
     seq_test_init(3);
@@ -35,9 +32,10 @@ entry {
 
 /* Each test of the conditions of `flags`, `events` and `delays` brings the
  * next one, by the monitor event of their put; after some they are a tenth of
- * a second apart. What else comes meanwhile is seen at once: of 50 events,
- * each a hundredth of a second after the one before was seen, more than 5 of
- * the last 40 are seen within 0.05 s, however slow the machine. */
+ * a second apart. What else comes in between is seen at once: of 50 events,
+ * each raised when that put has returned, more than 5 of the last 40 are seen
+ * within 0.05 s, however long the puts take. A flag that is not cleared is
+ * set again: in C the wait of a put takes the wake-up of what comes in it. */
 ss ticks {
     int events = 0;
     int soon = 0;
@@ -48,24 +46,29 @@ ss ticks {
     state next {
         when (soon > 5 || events == 50) {
             testOk(soon > 5, "another state set's event flag");
-            efSet(flagTested);
+            efSet(ticksDone);
         } state done
-        when (events < 50 && delay(0.01)) {
+        when (!efTest(flagsBusy)) {
             events = events + 1;
             efSet(tick);
         } state raised
+        when (delay(0.01)) {
+            efSet(flagsBusy);
+        } state next
     }
     state raised {
-        when (tickSeen == events) {
-            if (events > 10)
-                soon = soon + 1;
-        } state next
         when (delay(0.05)) {
-        } state late
+            if (events > 10 && !efTest(tick))
+                soon = soon + 1;
+        } state seen
     }
-    state late {
-        when (tickSeen == events) {
+    state seen {
+        when (!efTest(tick)) {
+            efSet(flagsBusy);
         } state next
+        when (delay(0.01)) {
+            efSet(tick);
+        } state seen
     }
     state done {
         when (delay(60)) {
@@ -76,14 +79,13 @@ ss ticks {
 ss flags {
     state start {
         when (pvConnectCount() == pvAssignCount()) {
-        } state putting
+        } state testing
     }
-    state putting {
-        int n = 0;
-        when (efTestAndClear(tick) && (n = n + 1, tickSeen = n, pvPut(tickSeen)) != pvStatOK) {
-        } state putting
-        when (pvPut(a, SYNC) != pvStatOK) {
-        } state putting
+    state testing {
+        when (efTestAndClear(tick) && FALSE) {
+        } state testing
+        when (pvPut(a, SYNC) != pvStatOK || (efTestAndClear(flagsBusy) && FALSE)) {
+        } state testing
     }
 }
 
@@ -92,30 +94,37 @@ ss others {
     int soon = 0;
     state start {
         when (pvConnectCount() == pvAssignCount()) {
+            efSet(otherUnseen);
         } state next
     }
     state next {
-        when (efTest(flagTested) && (soon > 5 || events == 50)) {
+        when (efTest(ticksDone) && (soon > 5 || events == 50)) {
             testOk(soon > 5, "another channel's event");
-            efSet(otherTested);
+            efSet(othersDone);
         } state done
-        when (events < 50 && delay(0.01)) {
+        when (events < 50 && !efTest(eventsBusy)) {
             events = events + 1;
             other = events;
             pvPut(other);
         } state raised
+        when (delay(0.01)) {
+            efSet(eventsBusy);
+        } state next
     }
     state raised {
-        when (otherSeen == events) {
-            if (events > 10)
-                soon = soon + 1;
-        } state next
         when (delay(0.05)) {
-        } state late
+            if (events > 10 && !efTest(otherUnseen))
+                soon = soon + 1;
+        } state seen
     }
-    state late {
-        when (otherSeen == events) {
+    state seen {
+        when (!efTest(otherUnseen)) {
+            efSet(otherUnseen);
+            efSet(eventsBusy);
         } state next
+        when (delay(0.01)) {
+            efSet(otherUnseen);
+        } state seen
     }
     state done {
         when (delay(60)) {
@@ -126,33 +135,37 @@ ss others {
 ss events {
     state start {
         when (pvConnectCount() == pvAssignCount()) {
-        } state putting
+        } state testing
     }
-    state putting {
+    state testing {
         int last = 0;
-        when (other != last && (last = other, otherSeen = last, pvPut(otherSeen)) != pvStatOK) {
-        } state putting
-        when (pvPut(b, SYNC) != pvStatOK) {
-        } state putting
+        when (other != last && (last = other, efTestAndClear(otherUnseen), FALSE)) {
+        } state testing
+        when (pvPut(b, SYNC) != pvStatOK || (efTestAndClear(eventsBusy) && FALSE)) {
+        } state testing
     }
 }
+
+/* `end` becomes the first of its steps of 0.04 s that is still to come. */
+#define skip(steps) end = end + (delay(end + (steps - 1) * 0.04) ? steps * 0.04 : 0)
 
 ss delays {
     state start {
         when (pvConnectCount() == pvAssignCount()) {
-        } state putting
+        } state testing
     }
-    state putting {
+    state testing {
+        int ends = 0;
         int soon = 0;
-        double next = 1;
-        when (efTest(otherTested) && (soon > 5 || delay(5))) {
+        double end = 1;
+        when (efTest(othersDone) && (soon > 5 || ends >= 50)) {
             testOk(soon > 5, "the end of a delay");
         } exit
-        when (delay(next) && (soon = soon + !delay(next + 0.05),
-            next = next + (delay(next + 0.1) ? 0.1 : 0.03)) < 0) {
-        } state putting
-        when (pvPut(c, SYNC) != pvStatOK) {
-        } state putting
+        when (delay(end) && (ends = ends + 1, soon = soon + !delay(end + 0.05), FALSE)) {
+        } state testing
+        when (pvPut(c, SYNC) != pvStatOK
+            || (skip(16), skip(8), skip(4), skip(2), skip(1), delay(end), FALSE)) {
+        } state testing
     }
 }
 

@@ -324,6 +324,9 @@ struct Room {
     size: usize,
 }
 
+/// Only a caller's waker can panic in here, and it leaves the semaphore whole.
+impl RefUnwindSafe for Room {}
+
 /// The sending half of a [`bounded`] channel.
 pub struct Sender<T> {
     tx: UnboundedSender<T>,
@@ -695,5 +698,38 @@ mod tests {
         assert_eq!(rx.blocking_recv(), None);
         drop(rx);
         assert_eq!(dropped.unwrap().send(3), Err(SendError(3)));
+    }
+
+    /// As with tokio's channel, whose place these ends take.
+    #[test]
+    fn a_panic_may_unwind_past_the_ends_of_a_bounded_channel() {
+        use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
+
+        struct Panics;
+
+        impl Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("the waker's");
+            }
+        }
+
+        fn unwinds<E: UnwindSafe + RefUnwindSafe>(_: &E) {}
+
+        let (tx, mut rx) = bounded(1);
+        unwinds(&tx);
+        unwinds(&rx);
+        let waker = Waker::from(Arc::new(Panics));
+        let cx = &mut Context::from_waker(&waker);
+        assert_eq!(std::pin::pin!(rx.recv()).poll(cx), Poll::Pending);
+        let permit = AssertUnwindSafe(tx.try_reserve().unwrap());
+        assert!(catch_unwind(|| { permit }.0.send(1)).is_err());
+        assert_eq!((rx.len(), rx.capacity()), (1, 0));
+
+        let mut second = std::pin::pin!(tx.send(2));
+        assert_eq!(second.as_mut().poll(cx), Poll::Pending);
+        assert!(catch_unwind(AssertUnwindSafe(|| rx.try_recv())).is_err());
+        assert_eq!(poll(second), Poll::Ready(Ok(())));
+        assert_eq!(rx.try_recv(), Ok(2));
+        assert_eq!(rx.capacity(), 1);
     }
 }

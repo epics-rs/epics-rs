@@ -2215,6 +2215,191 @@ async fn a_move_the_controller_refuses_ends() {
     v_at(&rig, 0.0, 0.0).await;
 }
 
+/// What the port did not write is written later: a stop of all before any move,
+/// the move of a client unless a stop comes meanwhile. A kill goes before such
+/// a move: half of the command may have got through.
+///
+/// C defect fixed: C took it as sent.
+#[epics_base_rs::epics_test]
+async fn a_command_that_was_not_written_is_sent_later() {
+    const M: &str = "!H-1 M 1400 1600";
+    const BACK: &str = "!H-1 M 1300 1600";
+    const NO: (&str, &str) = ("", "");
+    // refused, put that sends it, put before the next poll, sent then, l
+    let Some(&(refused, first, next, want, l)) = rig::case_of(&[
+        ("!H-1 M", ("l", "1.5"), NO, &["!H-1 K", M] as &[&str], 1.5),
+        ("!H-1 M", ("l", "1.5"), ("stop", "1"), &["!ALL K"], 1.0),
+        ("!H-1 K", ("l", "1.25"), NO, &[M, "!H-1 K", BACK], 1.25),
+        (
+            "!ALL K",
+            ("stop", "1"),
+            ("l", "1.25"),
+            &["!ALL K", BACK],
+            1.25,
+        ),
+        ("!ALL K", ("hID", ""), NO, &["!ALL K"], 1.0),
+        ("!ALL K", NO, NO, &["!ALL K"], 1.0),
+        ("!ALL 0 I", ("calib", "1"), NO, &["!ALL 0 I"], 0.0),
+        (
+            "!ALL 0 I",
+            ("calib", "1"),
+            ("l", "1.5"),
+            &["!ALL 0 I", "!H-1 M 1400 800"],
+            1.5,
+        ),
+        ("!ALL 0 I", ("calib", "1"), ("stop", "1"), &["!ALL K"], 1.0),
+    ]) else {
+        return;
+    };
+    let at_start = first == NO;
+    let rig = boot(|hsc| {
+        if at_start {
+            hsc.refuse(refused);
+        }
+    })
+    .await;
+    let from = if at_start { 0 } else { rig.hsc.seen().len() };
+    if refused == "!H-1 K" {
+        rig.hsc.set("H-1", |m| m.busy_polls = 1_000_000);
+        put_hsc(&rig, "l", "1.5").await;
+        settled(&rig, &[("hBusy", 1.0)]).await;
+        assert!(eventually(|| orders(&rig, from).len() == 1).await);
+        rig.hsc.set("H-1", |m| m.busy_polls = 0);
+    }
+    if !at_start {
+        let held = (next != NO).then(|| rig.hold("locate"));
+        rig.hsc.refuse(refused);
+        put_hsc(&rig, first.0, first.1).await;
+        assert!(eventually(|| rig.hsc.has_refused()).await);
+        if next != NO {
+            put_hsc(&rig, next.0, next.1).await;
+        }
+        drop(held);
+    }
+    let sent = || {
+        let mut seen = rig.hsc.seen().split_off(from);
+        seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
+        seen
+    };
+    let all = eventually(|| sent().len() >= want.len()).await;
+    assert!(all, "{:?}", sent());
+    if first.0 != "hID" {
+        settled(&rig, &[("lRB", l), ("l", l), ("error", 0.0)]).await;
+    }
+    let done = ["hBusy", "h_Busy", "stop", "calib"].map(|pv| (pv, 0.0));
+    settled(&rig, &done).await;
+    quiet().await;
+    assert_eq!(sent(), want);
+}
+
+/// A stop on a dead port is the first thing written when the port is back. A
+/// calibration is not kept: the blades may have been moved by then.
+///
+/// C defect fixed: C took both as sent.
+#[epics_base_rs::epics_test]
+async fn a_stop_on_a_dead_port_is_sent_when_it_is_back() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    rig.expect_missed_reply();
+    rig.hsc.power_off();
+    locate_until(&rig, || v(&rig, "error") == 18.0).await;
+    put_hsc(&rig, "stop", "1").await;
+    put_hsc(&rig, "calib", "1").await;
+    settled(&rig, &[("stop", 0.0), ("calib", 0.0), ("error", 18.0)]).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.power_on();
+    read_again(&rig).await;
+    put_hsc(&rig, "l", "1.5").await;
+    h_at(&rig, 1.5, 2.0).await;
+    let mut seen = rig.hsc.seen().split_off(from);
+    assert_eq!(seen[0], "!ALL K");
+    seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
+    assert_eq!(seen, ["!ALL K", "!H-1 M 1400 1600"]);
+}
+
+/// One asked before the port was tried again brings the owed stop on.
+#[epics_base_rs::epics_test]
+async fn a_calibration_asked_when_the_port_is_back_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    rig.expect_missed_reply();
+    rig.hsc.power_off();
+    locate_until(&rig, || v(&rig, "error") == 18.0).await;
+    put_hsc(&rig, "stop", "1").await;
+    put_hsc(&rig, "calib", "1").await;
+    settled(&rig, &[("stop", 0.0), ("calib", 0.0), ("error", 18.0)]).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.power_on();
+    assert!(eventually(|| rig.hsc.connected()).await);
+    put_hsc(&rig, "calib", "1").await;
+    settled(&rig, &[("calib", 0.0)]).await;
+    assert!(eventually(|| rig.hsc.seen().len() >= from + 2).await);
+    assert_eq!(rig.hsc.seen()[from..from + 2], ["!ALL K", "!ALL 0 I"]);
+}
+
+/// A calibration dropped on a dead port keeps none back that the port takes.
+#[epics_base_rs::epics_test]
+async fn a_calibration_after_a_dropped_one_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    rig.silence();
+    locate_until(&rig, || v(&rig, "error") == 18.0).await;
+    let from = rig.hsc.seen().len();
+    let calibrations = || {
+        let seen = rig.hsc.seen();
+        seen[from..].iter().filter(|c| *c == "!ALL 0 I").count()
+    };
+    rig.hsc.refuse("!ALL 0 I");
+    put_hsc(&rig, "calib", "1").await;
+    assert!(eventually(|| rig.hsc.has_refused()).await);
+    settled(&rig, &[("calib", 0.0), ("error", 18.0)]).await;
+    // A late reply leaves one axis not lost yet, and then it is sent.
+    rig::run_again_if(calibrations() != 0);
+    put_hsc(&rig, "calib", "1").await;
+    settled(&rig, &[("calib", 0.0)]).await;
+    assert!(eventually(|| calibrations() == 1).await);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_calibration_after_a_withdrawn_one_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    rig.hsc.refuse("!ALL 0 I");
+    put_hsc(&rig, "calib", "1").await;
+    assert!(eventually(|| rig.hsc.has_refused()).await);
+    put_hsc(&rig, "calib", "0").await;
+    rig.silence();
+    locate_until(&rig, || v(&rig, "error") == 18.0).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "calib", "1").await;
+    settled(&rig, &[("calib", 0.0)]).await;
+    let sent = || rig.hsc.seen()[from..].iter().any(|c| c == "!ALL 0 I");
+    assert!(eventually(sent).await);
+}
+
+/// The calibration is still being written when the client takes it back.
+#[epics_base_rs::epics_test]
+async fn a_put_after_a_calibration_taken_back_is_sent() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "calib", "1").await;
+    assert!(eventually(|| rig.hsc.seen()[from..].iter().any(|c| c == "!ALL 0 I")).await);
+    put_hsc(&rig, "l", "1.5").await;
+    put_hsc(&rig, "calib", "0").await;
+    sent(&rig, "!H-1 M 1400 800").await;
+}
+
 /// A stop leaves the axis short of its target, which then is where it is.
 #[epics_base_rs::epics_test]
 async fn a_stopped_move_ends_where_it_is() {

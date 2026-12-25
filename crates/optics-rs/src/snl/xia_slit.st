@@ -199,6 +199,7 @@ PV(short,s_port,"{S}.PORT",NoMon);          /* Asyn port name */
 PV(short,s_tmod,"{S}.TMOD",NoMon);          /* Transfer mode */
 PV(short,s_scan,"{S}.SCAN",NoMon);          /* Scan */
 PV(short,s_nrrd,"{S}.NRRD",NoMon);          /* Requested return length */
+PV(int,s_nawt,"{S}.NAWT",NoMon);            /* Length written */
 
 PV(short,s_proc,"{S}.PROC",NoMon);          /* Processing */
 
@@ -420,6 +421,7 @@ double  made;
 double  ours;
 double  first;
 double  voided;
+double  zero_at;            /* the calibration tried and not done, or 0 */
 /*
 long    l_raw;
 long    r_raw;
@@ -478,6 +480,8 @@ int     ainp_fifo_write;
 int     ainp_fifo_read;
 int     hsc_silent_reads;   /* questions without any text for an answer */
 int     asking;             /* the questions to this axis were answered yet */
+int     written;            /* the port wrote the last command */
+int     kill_due;           /* a stop of all is still to be written */
 int     denied;             /* the last one was, with an ERROR */
 int     got;                /* the last processing of the record gave a text */
 int     texts;
@@ -521,6 +525,7 @@ string  hsc_response;
     got = !pvSeverity(s_answer)                             \
           && putTime(pvTimeStamp(s_answer)) != before;      \
 }
+/* A command that the port could not write is no alarm of the asyn record. */
 #define WRITE_HSC(MODE, HSC_ID,HSC_COMMAND)             \
 {                                                       \
     sprintf(hsc_command, "!%s %s",HSC_ID,HSC_COMMAND);  \
@@ -530,6 +535,34 @@ string  hsc_response;
     PVPUTSTR(s_ieos,  IEOS);                            \
     PVPUTSTR(s_oeos,  OEOS);                            \
     PROCESS_HSC(PVPUTSTR(s_aout,  hsc_command));        \
+    pvGet(s_nawt);                                      \
+    written = !pvSeverity(s_answer)                     \
+              && s_nawt >= strlen(hsc_command);         \
+}
+/* The one place that stops every axis: due until the port wrote it. */
+#define KILL_ALL()                                      \
+{                                                       \
+    WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);   \
+    kill_due = !written;                                \
+    epicsThreadSleep(.1);   /* wait for record to process */    \
+}
+#define CALIBRATED()                                    \
+{                                                       \
+    zero_at = 0;                                        \
+    PVPUT(calibrate, CALIBRATE_DONE);                   \
+}
+/* a new request is tried at once, and a failed one with a locate */
+#define ZERO_TRIED  (zero_at == putTime(pvTimeStamp(calibrate)))
+/* what goes to every axis before a position is asked or a move is sent */
+#define ALL_DUE     (kill_due || calibrate)
+/* neither axis answers: only the idle poll tries again */
+#define BOTH_LOST   (h_state == TARGET_LOST && v_state == TARGET_LOST)
+/* no answer to a locate either: the next one tries again */
+#define NOT_LOCATED()       \
+{                           \
+    ++h_silent;             \
+    ++v_silent;             \
+    PVPUT(locate, 0);       \
 }
 /* A text that is not the answer is a late one, or of the other axis: it is
 ** read away. After a question without an answer the next one could get that
@@ -699,8 +732,15 @@ string  hsc_response;
 #define TARGET_STALE    (1)     /* the next position read is the target: puts wait */
 #define TARGET_READ     (2)     /* as read back */
 #define TARGET_ASKED    (3)     /* taken from a client, not sent */
-#define TARGET_SENT     (4)     /* sent, the end of the move not seen */
-#define TARGET_BESIDE   (5)     /* sent, and one position beside it was read */
+#define TARGET_UNSENT   (4)     /* not written: sent again when the axis answers */
+#define TARGET_SENT     (5)     /* sent, the end of the move not seen */
+#define TARGET_BESIDE   (6)     /* sent, and one position beside it was read */
+
+/* a move is to be sent, and nothing is due before it */
+#define SEND_DUE(AXIS)                                                      \
+    ((AXIS##_state == TARGET_ASKED                                          \
+      || (AXIS##_state == TARGET_UNSENT && !AXIS##_silent))                 \
+     && !ALL_DUE && ainp_fifo_read == ainp_fifo_write)
 
 #define PUT_SEEN(LOW,HIGH,CENTER,GAP)                       \
     (efTest(LOW##_event_mon) || efTest(HIGH##_event_mon)    \
@@ -931,7 +971,8 @@ string  hsc_response;
 /* Killed or calibrated at the time "voided": what was read or sent, and what
 ** was asked until then, is void. A later put waits for the next position. One
 ** that is dated in the future was made before the clock was set back. */
-#define VOID(AT)    { if (AT <= voided || AT > timeNow()) AT = 0; }
+#define IS_VOID(AT) ((AT) <= voided || (AT) > timeNow())
+#define VOID(AT)    { if (IS_VOID(AT)) AT = 0; }
 #define VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP)         \
 {                                                   \
     VOID(LOW##_at);                                 \
@@ -966,7 +1007,7 @@ string  hsc_response;
          || (AXIS##_state == TARGET_STALE && AXIS##_again))         \
     &&  !arrived)                                                   \
         ENTER(AXIS,TARGET_BESIDE,LOW,HIGH,CENTER,GAP)               \
-    else                                                            \
+    else if (AXIS##_state != TARGET_UNSENT)                         \
     {                                                               \
         PVPUT(AXIS_BUSY, MOTOR_IDLE);                               \
         if (AXIS##_state != TARGET_LOST                             \
@@ -1044,17 +1085,28 @@ string  hsc_response;
     if (AXIS##_state < TARGET_ASKED)                                        \
         BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
 }
-/* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */
-#define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)   \
-{                                                       \
-    if (!STOP_SEEN)                                     \
-    {                                                   \
-        pos_a = DIAL_TO_RAW(pos_ag, ORIGIN);            \
-        pos_b = DIAL_TO_RAW(pos_bg, ORIGIN);            \
-        sprintf(scratch, "M %d %d", pos_a, pos_b);      \
-        WRITE_HSC(TMOD_WRITE, ID, scratch);             \
-        ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP);    \
-    }                                                   \
+/* Send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came. If the
+** port did not write the move, or the kill before it, both are sent again. */
+#define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)       \
+{                                                           \
+    if (!STOP_SEEN)                                         \
+    {                                                       \
+        if (written)                                        \
+        {                                                   \
+            pos_a = DIAL_TO_RAW(pos_ag, ORIGIN);            \
+            pos_b = DIAL_TO_RAW(pos_bg, ORIGIN);            \
+            sprintf(scratch, "M %d %d", pos_a, pos_b);      \
+            WRITE_HSC(TMOD_WRITE, ID, scratch);             \
+        }                                                   \
+        if (written)                                        \
+            ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP)     \
+        else                                                \
+        {                                                   \
+            ++AXIS##_silent;                                \
+            ENTER(AXIS,TARGET_UNSENT,LOW,HIGH,CENTER,GAP);  \
+            PVPUT(locate, 1);                               \
+        }                                                   \
+    }                                                       \
 }
 /* not all questions to the axis were answered */
 #define UNREAD(AXIS)    (AXIS##_state == TARGET_LOST || AXIS##_missed)
@@ -1199,6 +1251,7 @@ ss xiahsc {
       efClear (vOrient_mon);
     } state init
     when (init && delay(init_delay)) { 
+      if (kill_due) KILL_ALL();
       /*
        * verify that the ID strings look OK
        */
@@ -1277,7 +1330,7 @@ ss xiahsc {
       DROP_ALL(v, b, t, v0, height);
       ENTER(h, TARGET_LOST, l, r, h0, width);
       ENTER(v, TARGET_LOST, b, t, v0, height);
-      PVPUT(calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
+      CALIBRATED();	/* don't reset pos. to zero */
 
       efClear (hID_mon);
       efClear (vID_mon);
@@ -1288,8 +1341,7 @@ ss xiahsc {
        * Now, everything is initialized
        * stop all the motors and ask where are we
        */
-      WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-      epicsThreadSleep(.1);	/* wait for record to process */
+      KILL_ALL();
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_POSITION_INQUIRY);
       epicsThreadSleep(.1);	/* wait for record to process */
       ainp_fifo_read = 0;	/* next FIFO position to store input */
@@ -1359,8 +1411,7 @@ ss xiahsc {
     when (efTest (hID_mon)     || efTest (vID_mon)
     ||    efTest (hOrient_mon) || efTest (vOrient_mon)) {
       /* init may wait for a good ID, and takes no stop */
-      WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-      epicsThreadSleep(.1);
+      KILL_ALL();
       PVPUT(hBusy, MOTOR_IDLE);  PVPUT(h_BusyOff, 0);
       PVPUT(vBusy, MOTOR_IDLE);  PVPUT(v_BusyOff, 0);
     } state init
@@ -1385,45 +1436,71 @@ ss xiahsc {
         /* nothing asked before the stop is sent after it */
         VOID_ORDERS(h, l, r, h0, width);
         VOID_ORDERS(v, b, t, v0, height);
-        WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-        epicsThreadSleep(.1);
+        if (calibrate) {
+          pvGet(calibrate,SYNC);	/* a second one over a 1 posts nothing */
+          if (IS_VOID(putTime(pvTimeStamp(calibrate)))) CALIBRATED();
+        }
+        KILL_ALL();
         ainp_fifo_read = ainp_fifo_write = 0;	/* positions before the stop */
         PVPUT(locate, 1);
       }
     } state idle
 
-    when (calibrate) {
+    when (kill_due && (locate || (calibrate && !ZERO_TRIED))) {
+      if (calibrate) zero_at = putTime(pvTimeStamp(calibrate));
+      KILL_ALL();
+      if (kill_due) {
+        NOT_LOCATED();
+      } else {
+        zero_at = 0;
+      }
+    } state idle
+
+    /* where the blades are when the controller is back, nobody can say */
+    when (calibrate && ZERO_TRIED && BOTH_LOST) {
+      CALIBRATED();
+      REPORT_COMM_ERROR("communications error");
+    } state idle
+
+    when (calibrate && !kill_due && (locate || !ZERO_TRIED)) {
       /*
        * user requested a device calibration
        * ASSUME the user has closed the slits down
        * all the way.
        */
-      voided = putTime(pvTimeStamp(calibrate));
+      zero_at = putTime(pvTimeStamp(calibrate)); /* a client may take it back */
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
       epicsThreadSleep(.1);		/* wait for record to process */
-      ainp_fifo_read = ainp_fifo_write = 0;
-      /* one asked meanwhile is done too, and only the record's time shows it */
-      pvGet(calibrate,SYNC);
-      if (calibrate) voided = putTime(pvTimeStamp(calibrate));
-      PVPUT(calibrate, CALIBRATE_DONE);	/* OK, we're done here */
-      /* what was asked before is in the old coordinates */
-      VOID_ORDERS(h, l, r, h0, width);
-      VOID_ORDERS(v, b, t, v0, height);
-      PVPUT(locate, 1);	/* update with new controller positions */
+      if (!written) {
+        NOT_LOCATED();
+      } else {
+        ainp_fifo_read = ainp_fifo_write = 0;
+        voided = zero_at;
+        /* one asked meanwhile is done too, and only the record's time shows it */
+        pvGet(calibrate,SYNC);
+        if (calibrate) voided = putTime(pvTimeStamp(calibrate));
+        CALIBRATED();	/* OK, we're done here */
+        /* what was asked before is in the old coordinates */
+        VOID_ORDERS(h, l, r, h0, width);
+        VOID_ORDERS(v, b, t, v0, height);
+        PVPUT(locate, 1);	/* update with new controller positions */
+      }
     } state idle
 
     /*
      * target value has changed
      */
-    when ((ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
-    ||    (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE)) {
+    when (!calibrate	/* one still owed voids what is taken before it */
+    &&    ((ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
+    ||     (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE))) {
       DEBUG_PRINT(2,"efTest() -> premove");
     } state premove
 
     /*
      * send a MOVE command to HSC
      */
-    when (h_state == TARGET_ASKED && ainp_fifo_read == ainp_fifo_write) {
+    when (SEND_DUE(h)) {
+      written = 1;
       if (hBusy) { 		/* allow an active move to be interrupted */
         DEBUG_PRINT(2,"H target asked and hBusy");
         WRITE_HSC (TMOD_WRITE, hID, HSC1_KILL_MOVEMENT);
@@ -1450,7 +1527,8 @@ ss xiahsc {
       SEND_MOVE(h, hID, hOrigin, l, r, h0, width);
     } state idle
 
-    when (v_state == TARGET_ASKED && ainp_fifo_read == ainp_fifo_write) {
+    when (SEND_DUE(v)) {
+      written = 1;
       if (vBusy) {  		/* allow an active move to be interrupted */
         WRITE_HSC (TMOD_WRITE, vID, HSC1_KILL_MOVEMENT);
         epicsThreadSleep(.5);		/* wait for it to happen */
@@ -1533,7 +1611,8 @@ ss xiahsc {
     /*
      * things to do in the background ...
      */
-    when ((hBusy || vBusy || ANSWER_DUE(h) || ANSWER_DUE(v))
+    when ((hBusy || vBusy || ANSWER_DUE(h) || ANSWER_DUE(v)
+           || (ALL_DUE && !BOTH_LOST))
     &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */
     } state idle

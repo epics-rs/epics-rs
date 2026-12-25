@@ -3432,7 +3432,7 @@ impl Scene {
 
     /// hrCtl's setpoints, also theta 2 and the world offset W, typed in a move
     /// end as they do when each is typed at rest.
-    async fn as_typed_at_rest(self, crystals: f64, orders: &[&str]) {
+    async fn orders_typed_at_rest(self, crystals: f64, orders: &[&str]) {
         let (r, _) = self.start().await;
         let ends = |r: &Rig| -> Vec<f64> {
             let world = r.f("M:HR1_worldOffAO") / self.degree;
@@ -3700,6 +3700,7 @@ impl Scene {
             // not-a-wait: the operator's gap, under test.
             task::sleep(Duration::from_millis(20)).await;
             self.stop(&r).await;
+            // not-a-wait: whether the STOP came in that time; if not, once more.
             in_time = put.elapsed() < Duration::from_millis(60);
             r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
             r.rests().await;
@@ -4260,11 +4261,11 @@ cases! {
     hr_a_start_with_old_setpoints_then_an_energy: hr().free().a_start_with_old_setpoints('E');
     hr_a_start_with_old_setpoints_then_a_lambda: hr().free().a_start_with_old_setpoints('L');
     hr_a_start_with_old_setpoints_then_a_theta: hr().free().a_start_with_old_setpoints('T');
-    hr_two_as_typed_at_rest: hr().free().as_typed_at_rest(1.0, &["ET", "TE", "T2", "2T", "E2", "2E", "L2", "2L"]);
-    hr_the_world_as_typed_at_rest: hr().free().as_typed_at_rest(1.0, &["EW", "WE", "TW", "WT", "2W", "W2"]);
-    hr_more_as_typed_at_rest: hr().free().as_typed_at_rest(1.0, &["ETW2", "2TE", "TE2", "E2T", "W2ET", "T2L"]);
-    hr_crystal_1_as_typed_at_rest: hr().free().as_typed_at_rest(0.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
-    hr_crystal_2_as_typed_at_rest: hr().free().as_typed_at_rest(2.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
+    hr_two_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["ET", "TE", "T2", "2T", "E2", "2E", "L2", "2L"]);
+    hr_the_world_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["EW", "WE", "TW", "WT", "2W", "W2"]);
+    hr_more_as_typed_at_rest: hr().free().orders_typed_at_rest(1.0, &["ETW2", "2TE", "TE2", "E2T", "W2ET", "T2L"]);
+    hr_crystal_1_as_typed_at_rest: hr().free().orders_typed_at_rest(0.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
+    hr_crystal_2_as_typed_at_rest: hr().free().orders_typed_at_rest(2.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
 
     kohzu_a_stop_in_somebody_else_s_motion: kohzu().free().a_stop_in_somebody_else_s_motion();
     kohzu_soft_a_stop_in_somebody_else_s_motion: kohzu_soft().free().a_stop_in_somebody_else_s_motion();

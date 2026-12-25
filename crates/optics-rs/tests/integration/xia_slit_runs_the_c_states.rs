@@ -28,7 +28,7 @@ use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Hsc1, Module};
 use optics_rs::snl::xia_slit::xia_slit;
-use rig::{Rig, eventually, loaded, posted, posted_at, put_hsc, quiet, s, said, settled, v};
+use rig::{Rig, eventually, loaded, posted, posted_at, put, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -1448,6 +1448,31 @@ async fn a_put_repeated_after_a_stop_is_kept_beside_a_new_one() {
     }
 }
 
+/// After a stop on the way of `r`, a put that leaves `l` where it stands asks
+/// for nothing, also when another one was made in between.
+#[epics_base_rs::epics_test]
+async fn a_put_back_to_the_start_after_a_stop_moves_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for _ in 0..3 {
+        put_hsc(&rig, "r", "2").await;
+        h_at(&rig, 1.0, 2.0).await;
+        rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+        put_hsc(&rig, "r", "3").await;
+        assert!(eventually(|| rig.hsc.module("H-1").b == 2000).await);
+        rig.hsc.set("H-1", |m| (m.b, m.busy_polls) = (1800, 0));
+        let from = rig.hsc.seen().len();
+        for (pv, to) in [("stop", "1"), ("l", "2"), ("l", "1")] {
+            put_hsc(&rig, pv, to).await;
+        }
+        quiet().await;
+        h_at(&rig, 1.0, 2.5).await;
+        assert_eq!(orders(&rig, from), ["!ALL K"]);
+    }
+}
+
 /// Two puts that a stop voids are both asked again by the same puts after it.
 #[epics_base_rs::epics_test]
 async fn two_puts_repeated_after_a_stop_are_taken() {
@@ -2099,9 +2124,162 @@ async fn a_slit_move_stops_at_the_drive_limits_of_its_blades() {
     assert_eq!(orders(&rig, from), moves);
 }
 
-/// A record already at its limit posts nothing for a value past it, and the
-/// program waits for that post: a client's put made meanwhile is a put like
-/// any other.
+/// The puts of a client just before and just after the program's own write of a
+/// target at its limit: the last one wins, also when it is of the value that
+/// the program writes and leaves no monitor of its own. `T:before` and
+/// `T:after` make the puts within the program's write, so nothing can be read
+/// between them. The program waits for all its write processes, so that must
+/// not be the busy record.
+#[epics_base_rs::epics_test]
+async fn the_last_put_around_our_write_of_the_drive_limit_wins() {
+    if rig::rerun() {
+        return;
+    }
+    let site = r#"record(transform, "T:before") {
+  field(DISA, "1")
+  field(OUTA, "T:hsc1:l PP") field(OUTB, "T:hsc1:l PP")
+  field(C, "1") field(OUTC, "T:before.DISA")
+}
+record(transform, "T:after") {
+  field(DISA, "1")
+  field(OUTA, "T:hsc1:l PP")
+  field(C, "1") field(OUTC, "T:after.DISA")
+}"#;
+    let rig = boot_at_site(site, |_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
+    put_hsc(&rig, "l_event.FLNK", "").await;
+    put_hsc(&rig, "load_l.SDIS", "T:before PP").await;
+    put_hsc(&rig, "load_l.FLNK", "T:after").await;
+    for (before, after, last) in [
+        (Some(("-1", "-1")), None, -1.0),
+        (None, Some("-1"), -1.0),
+        (Some(("-1", "0.25")), None, 0.25),
+        (Some(("-1", "-1")), Some("0.25"), 0.25),
+        (Some(("-1", "1")), None, 1.0),
+        (Some(("-1", "-1")), Some("1"), 1.0),
+        (Some(("1", "-1")), None, -1.0),
+        (Some(("1", "-1")), Some("1"), 1.0),
+    ] {
+        put_hsc(&rig, "l", "0.5").await;
+        put_hsc(&rig, "r", "2").await;
+        h_at(&rig, 0.5, 2.0).await;
+        quiet().await;
+        if let Some((first, second)) = before {
+            put(&rig.db, "T:before.A", first).await;
+            put(&rig.db, "T:before.B", second).await;
+            put(&rig.db, "T:before.DISA", "0").await;
+        }
+        if let Some(value) = after {
+            put(&rig.db, "T:after.A", value).await;
+            put(&rig.db, "T:after.DISA", "0").await;
+        }
+        put_hsc(&rig, "width", "7").await;
+        settled(&rig, &[("rRB", 4.25)]).await;
+        quiet().await;
+        let l = (v(&rig, "l"), v(&rig, "lRB"));
+        assert_eq!(l, (last, last), "{before:?}, ours, {after:?}");
+    }
+}
+
+/// A blade is read past its limit, and a client asks for the limit just before
+/// the program writes that value itself: the blade goes there.
+#[epics_base_rs::epics_test]
+async fn a_put_of_the_drive_limit_just_before_our_write_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let site = r#"record(transform, "T:before") {
+  field(DISA, "1")
+  field(A, "1.5") field(OUTA, "T:hsc1:l PP")
+  field(C, "1") field(OUTC, "T:before.DISA")
+}"#;
+    let rig = boot_at_site(site, |_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1.5").await;
+    put_hsc(&rig, "l_event.FLNK", "").await;
+    put_hsc(&rig, "load_l.SDIS", "T:before PP").await;
+    put(&rig.db, "T:before.DISA", "0").await;
+    locate_at(&rig, 3.0, 2.0).await;
+    h_at(&rig, 1.5, 2.0).await;
+}
+
+/// The same with a stop between the client's put and the program's own write:
+/// the put is older than the stop, so nothing moves.
+#[epics_base_rs::epics_test]
+async fn a_put_and_a_stop_just_before_our_write_of_the_drive_limit_move_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let site = r#"record(transform, "T:before") {
+  field(DISA, "1")
+  field(A, "1.5") field(OUTA, "T:hsc1:l PP")
+  field(B, "1") field(OUTB, "T:hsc1:stop PP")
+  field(C, "1") field(OUTC, "T:before.DISA")
+}"#;
+    let rig = boot_at_site(site, |_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1.5").await;
+    put_hsc(&rig, "l_event.FLNK", "").await;
+    put_hsc(&rig, "load_l.SDIS", "T:before PP").await;
+    put(&rig.db, "T:before.DISA", "0").await;
+    let from = rig.hsc.seen().len();
+    locate_at(&rig, 3.0, 2.0).await;
+    settled(&rig, &[("l", 1.5), ("lRB", 3.0), ("stop", 0.0)]).await;
+    quiet().await;
+    assert_eq!(v(&rig, "lRB"), 3.0);
+    assert!(orders(&rig, from).iter().all(|o| !o.contains(" M ")));
+}
+
+/// A client's put lands while an order for another target is taken: the record
+/// holds what it made of the target already, so the program must not
+/// write it again over the put. `T:put` makes the put when the order is refused.
+#[epics_base_rs::epics_test]
+async fn a_put_of_the_drive_limit_during_another_order_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let site = r#"record(transform, "T:put") {
+  field(DISA, "1")
+  field(A, "1.5") field(OUTA, "T:hsc1:l PP")
+  field(C, "1") field(OUTC, "T:put.DISA")
+}"#;
+    let rig = boot_at_site(site, |_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1.5").await;
+    put_hsc(&rig, "l_event.FLNK", "").await;
+    locate_at(&rig, 3.0, 2.0).await;
+    settled(&rig, &[("l", 1.5), ("lRB", 3.0), ("width", 5.0)]).await;
+    quiet().await;
+    put_hsc(&rig, "error.FLNK", "T:put").await;
+    put(&rig.db, "T:put.DISA", "0").await;
+    put_hsc(&rig, "width", "1000").await;
+    h_at(&rig, 1.5, 2.0).await;
+}
+
+/// A slit put during a move, back to where a blade stood past its limit: that
+/// is not where it stands any more.
+#[epics_base_rs::epics_test]
+async fn a_slit_put_during_a_move_stops_at_the_drive_limit() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1.5").await;
+    locate_at(&rig, 3.0, 2.0).await;
+    settled(&rig, &[("lRB", 3.0), ("rRB", 2.0), ("width", 5.0)]).await;
+    quiet().await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 3);
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1").await;
+    settled(&rig, &[("h_Busy", 1.0)]).await;
+    assert!(eventually(|| orders(&rig, from) == ["!H-1 M 1200 1600"]).await);
+    put_hsc(&rig, "h0", "-0.5").await;
+    put_hsc(&rig, "width", "5").await;
+    settled(&rig, &[("lRB", 1.5), ("rRB", 2.0), ("h_Busy", 0.0)]).await;
+    quiet().await;
+    settled(&rig, &[("l", 1.5), ("lRB", 1.5), ("width", 3.5)]).await;
+}
+
+/// A record already at its limit posts nothing for a value past it. A client's
+/// put made just after that is a put like any other.
 #[epics_base_rs::epics_test]
 async fn a_put_while_a_target_past_its_limit_is_shown_is_taken() {
     if rig::rerun() {
@@ -2124,6 +2302,34 @@ async fn a_put_while_a_target_past_its_limit_is_shown_is_taken() {
     quiet().await;
     let orders = orders(&rig, from);
     assert!(!orders.iter().any(|c| c.contains(" M -400 ")), "{orders:?}");
+}
+
+/// A record at its limit posts nothing when the program writes a value past
+/// it. The last of a client's two puts made then is the client's, also when
+/// it is the value of the limit.
+#[epics_base_rs::epics_test]
+async fn the_last_put_to_a_record_at_its_limit_wins() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
+    put_hsc(&rig, "l", "0.5").await;
+    h_at(&rig, 0.5, 2.0).await;
+    put_hsc(&rig, "l", "1").await;
+    h_at(&rig, 1.0, 2.0).await;
+    for (width, last, right) in [("7", "1", 4.0), ("9", "9", 6.0)] {
+        quiet().await;
+        put_hsc(&rig, "width", width).await;
+        ms(50).await;
+        put_hsc(&rig, "l", "-1").await;
+        ms(20).await;
+        put_hsc(&rig, "l", last).await;
+        settled(&rig, &[("rRB", right)]).await;
+        quiet().await;
+        h_at(&rig, 1.0, right).await;
+    }
 }
 
 /// The program disables an event only within its own load, which no client's

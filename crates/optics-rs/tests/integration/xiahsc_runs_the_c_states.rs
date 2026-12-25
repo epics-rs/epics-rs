@@ -1280,7 +1280,7 @@ async fn a_slit_move_stops_at_the_drive_limits_of_its_blades() {
 }
 
 /// A blade past its record's DRVH stays, also when the other one is asked to
-/// move.
+/// move. Of two puts to it while a new position is shown the last one wins.
 #[epics_base_rs::epics_test]
 async fn a_position_past_the_drive_limit_moves_nothing() {
     if rig::rerun() {
@@ -1289,20 +1289,56 @@ async fn a_position_past_the_drive_limit_moves_nothing() {
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "l.DRVH", "1.5").await;
     let from = rig.hsc.seen().len();
+    let mut shown_at = vec![];
     for _ in 0..2 {
         locate_at(&rig, 3.0, 2.0).await;
         settled(&rig, &[("l", 1.5), ("lRB", 3.0), ("width", 5.0)]).await;
         quiet().await;
+        let l = rig.db.get_record("T:hsc1:l").unwrap();
+        shown_at.push(l.read().common.time);
     }
     assert_eq!(orders(&rig, from), [""; 0]);
+    assert_eq!(shown_at[0], shown_at[1], "l was written again");
     put_hsc(&rig, "r", "2.5").await;
     settled(&rig, &[("rRB", 2.5), ("width", 5.5), ("hBusy", 0.0)]).await;
     assert_eq!(orders(&rig, from), ["!H-1 M 2000 1800"]);
+    quiet().await;
+    locate_at(&rig, 3.5, 2.5).await;
+    settled(&rig, &[("lRB", 3.5)]).await;
+    ms(20).await;
+    put_hsc(&rig, "l", "1").await;
+    ms(20).await;
+    put_hsc(&rig, "l", "1.5").await;
+    quiet().await;
+    h_axis(&rig, 1.5, 2.5).await;
 }
 
-/// A record already at its limit posts nothing for a value past it, and the
-/// program waits for that post: a client's put made meanwhile is a put like
-/// any other.
+/// A slit put during a move, back to where a blade stood past its limit: that
+/// is not where it stands any more.
+#[epics_base_rs::epics_test]
+async fn a_slit_put_during_a_move_stops_at_the_drive_limit() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1.5").await;
+    locate_at(&rig, 3.0, 2.0).await;
+    settled(&rig, &[("lRB", 3.0), ("rRB", 2.0), ("width", 5.0)]).await;
+    quiet().await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 3);
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1").await;
+    settled(&rig, &[("hBusy", 1.0)]).await;
+    assert!(eventually(|| orders(&rig, from) == ["!H-1 M 1200 1600"]).await);
+    put_hsc(&rig, "h0", "-0.5").await;
+    put_hsc(&rig, "width", "5").await;
+    settled(&rig, &[("lRB", 1.5), ("rRB", 2.0), ("hBusy", 0.0)]).await;
+    quiet().await;
+    settled(&rig, &[("l", 1.5), ("lRB", 1.5), ("width", 3.5)]).await;
+}
+
+/// A record already at its limit posts nothing for a value past it. A client's
+/// put made just after that is a put like any other.
 #[epics_base_rs::epics_test]
 async fn a_put_while_a_target_past_its_limit_is_shown_is_taken() {
     if rig::rerun() {
@@ -1325,6 +1361,66 @@ async fn a_put_while_a_target_past_its_limit_is_shown_is_taken() {
     quiet().await;
     let orders = orders(&rig, from);
     assert!(!orders.iter().any(|c| c.contains(" M -400 ")), "{orders:?}");
+}
+
+/// A record at its limit posts nothing when the program writes a value past
+/// it. The last of a client's two puts made then is the client's, also when
+/// it is the value of the limit.
+#[epics_base_rs::epics_test]
+async fn the_last_put_to_a_record_at_its_limit_wins() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
+    put_hsc(&rig, "l", "0.5").await;
+    h_axis(&rig, 0.5, 2.0).await;
+    put_hsc(&rig, "l", "1").await;
+    h_axis(&rig, 1.0, 2.0).await;
+    for (width, last, right) in [("7", "1", 4.0), ("9", "9", 6.0)] {
+        quiet().await;
+        put_hsc(&rig, "width", width).await;
+        ms(50).await;
+        put_hsc(&rig, "l", "-1").await;
+        ms(20).await;
+        put_hsc(&rig, "l", last).await;
+        settled(&rig, &[("rRB", right)]).await;
+        quiet().await;
+        h_axis(&rig, 1.0, right).await;
+    }
+}
+
+/// A client's put made right behind the program's own write of a target at its
+/// limit: `T:after` makes it from a callback that the target's processing asks
+/// for.
+#[epics_base_rs::epics_test]
+async fn a_put_right_behind_our_write_of_the_drive_limit_wins() {
+    if rig::rerun() {
+        return;
+    }
+    let site = r#"record(seq, "T:after") {
+  field(DISA, "1")
+  field(LNK1, "T:hsc1:l PP")
+  field(DO2, "1") field(LNK2, "T:after.DISA")
+}"#;
+    let rig = rig::start_at_site(&xiahsc, "xiahsc.db", site, HV, h1, IDS).await;
+    booted(&rig).await;
+    put_hsc(&rig, "l.DRVH", "1").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
+    put_hsc(&rig, "l.FLNK", "T:after").await;
+    for last in [0.25, -1.0, 1.0, -1.0, 0.25, -1.0, 0.25] {
+        put_hsc(&rig, "l", "0.5").await;
+        put_hsc(&rig, "r", "2").await;
+        h_axis(&rig, 0.5, 2.0).await;
+        quiet().await;
+        put(&rig.db, "T:after.DO1", &last.to_string()).await;
+        put(&rig.db, "T:after.DISA", "0").await;
+        put_hsc(&rig, "width", "7").await;
+        settled(&rig, &[("rRB", 4.25)]).await;
+        quiet().await;
+        h_axis(&rig, last, 4.25).await;
+    }
 }
 
 /// The program with init's first read sent and no position read yet.

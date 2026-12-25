@@ -1251,6 +1251,22 @@ async fn a_bad_id_ends_the_moves() {
     v_axis(&rig, 0.0, 1.0).await;
 }
 
+/// The busy record ends when all four readbacks show where the slit is.
+#[epics_base_rs::epics_test]
+async fn a_move_ends_when_its_slit_is_shown() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (put, shown) in [
+        ("l", [("widthRB", 3.5), ("h0RB", 0.25), ("hBusy", 0.0)]),
+        ("t", [("heightRB", 1.5), ("v0RB", 0.75), ("vBusy", 0.0)]),
+    ] {
+        let order = async || put_hsc(&rig, put, "1.5").await;
+        rig::shown_in_turn(&rig, order, &shown).await;
+    }
+}
+
 /// An axis that answers no position is given up after three locates, and
 /// its origin and limits are read again before it is used.
 #[epics_base_rs::epics_test]
@@ -1261,9 +1277,10 @@ async fn an_axis_without_a_position_is_read_again() {
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;
     put_hsc(&rig, "l", "1.5").await;
     settled(&rig, &[("hBusy", 1.0)]).await;
-    rig.hsc.reply_to("!H-1 P", "%H-1 P ERROR; 5");
+    // A client that waits for the end of the move looks at error then.
+    let order = async || rig.hsc.reply_to("!H-1 P", "%H-1 P ERROR; 5");
+    rig::shown_in_turn(&rig, order, &[("error", 18.0), ("hBusy", 0.0)]).await;
     said(&rig, "position not read").await;
-    settled(&rig, &[("error", 18.0), ("hBusy", 0.0)]).await;
     rig.hsc.set("H-1", |m| (m.origin, m.outer) = (1000, 5000));
     rig.hsc.reply_to("!H-1 P", "%H-1 P 1400 1600 DONE;");
     h_axis(&rig, 1.0, 1.5).await;

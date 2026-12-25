@@ -924,8 +924,8 @@ string  hsc_response;
 #define LOSE(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)        \
 {                                                       \
     AXIS##_silent = 0;                                  \
-    PVPUT(AXIS_BUSY, MOTOR_IDLE);                       \
     REPORT_COMM_ERROR("communications error");          \
+    PVPUT(AXIS_BUSY, MOTOR_IDLE);                       \
     ENTER(AXIS,TARGET_LOST,LOW,HIGH,CENTER,GAP);        \
 }
 /* Killed or calibrated at the time "voided": what was read or sent, and what

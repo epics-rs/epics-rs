@@ -29,7 +29,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{EpicsValue, WallTime};
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use epics_seq_rs::{ProgramVars, SeqProgram, SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
@@ -383,13 +383,33 @@ pub async fn said(rig: &Rig, msg: &str) {
 }
 
 /// Wait until `value` is among the posts, of a value the program may change
-/// again before a poll can see it.
-pub async fn posted(posts: &mut DbSubscription, value: f64) {
-    let mut seen = || {
-        std::iter::from_fn(|| posts.try_recv_event().ok())
-            .any(|post| post.value().as_value().and_then(|v| v.to_f64()) == Some(value))
+/// again before a poll can see it. Returns the record's time of it.
+pub async fn posted(posts: &mut DbSubscription, value: f64) -> WallTime {
+    let mut at = None;
+    let seen = || {
+        at = std::iter::from_fn(|| posts.try_recv_event().ok())
+            .find(|post| post.value().as_value().and_then(|v| v.to_f64()) == Some(value))
+            .map(|post| post.time());
+        at.is_some()
     };
-    assert!(eventually(&mut seen).await, "no post of {value}");
+    assert!(eventually(seen).await, "no post of {value}");
+    at.unwrap()
+}
+
+/// Do `order` and wait until these records show these values. None may show its
+/// own before the record in front of it does.
+pub async fn shown_in_turn(rig: &Rig, order: impl AsyncFnOnce(), shown: &[(&str, f64)]) {
+    let mut posts = Vec::new();
+    for (name, _) in shown {
+        let name = format!("T:hsc1:{name}");
+        posts.push(DbSubscription::subscribe(&rig.db, &name).await.unwrap());
+    }
+    order().await;
+    let mut times = Vec::new();
+    for (posts, (_, value)) in posts.iter_mut().zip(shown) {
+        times.push(posted(posts, *value).await);
+    }
+    assert!(times.is_sorted(), "{shown:?} at {times:?}");
 }
 
 /// Wait for the post of `value` itself, for a test that acts at that moment: a

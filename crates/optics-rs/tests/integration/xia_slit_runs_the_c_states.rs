@@ -785,8 +785,10 @@ async fn a_comm_error_releases_a_moving_axis() {
     }
     let mut rig = boot(|_| {}).await;
     rig.silence();
-    put_hsc(&rig, "l", "1.5").await;
-    sent(&rig, "!H-1 M ").await;
+    // A client that waits for the end of the move looks at error then.
+    let ends = [("error", 18.0), ("hBusy", 0.0), ("h_Busy", 0.0)];
+    let order = async || put_hsc(&rig, "l", "1.5").await;
+    rig::shown_in_turn(&rig, order, &ends).await;
     let state = || {
         (
             ["error", "hBusy", "h_Busy"].map(|pv| v(&rig, pv)),

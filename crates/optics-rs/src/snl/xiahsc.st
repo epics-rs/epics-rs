@@ -674,8 +674,8 @@ int    v_valid;
 #define LOSE(AXIS, AXIS_BUSY, LOW, HIGH, CENTER, GAP) {			\
   AXIS##_silent = 0;							\
   ENTER (AXIS, TARGET_LOST, LOW, HIGH, CENTER, GAP);			\
-  if (AXIS_BUSY) PVPUT (AXIS_BUSY, MOTOR_IDLE);				\
   REPORT_COMM_ERROR ("position not read");				\
+  if (AXIS_BUSY) PVPUT (AXIS_BUSY, MOTOR_IDLE);				\
 }
 
 
@@ -1066,14 +1066,14 @@ ss xiahsc {
       	    if (pos_bg != l_RB) { PVPUT (l_RB, pos_bg) };
       	  }
       	  h0_old = (r_old-l_old)/2; width_old = l_old+r_old;
-	  /* an order that waits to be sent keeps it busy */
-	  if (hBusy && h_state != TARGET_ASKED) PVPUT (hBusy, MOTOR_IDLE);
       	  h_silent = 0;
       	  /*
 	   * also, update width and center readbacks
 	   */
       	  PVPUT (width_RB, width_old);
       	  PVPUT (h0_RB, h0_old);
+	  /* an order that waits to be sent keeps it busy */
+	  if (hBusy && h_state != TARGET_ASKED) PVPUT (hBusy, MOTOR_IDLE);
       	  TARGETS_READ (h, l, r, h0, width);
       	} else
       	  if (sscanf (hsc_response, "%*s %*s %s", scratch) == 1) {
@@ -1114,14 +1114,14 @@ ss xiahsc {
       	    if (pos_bg != t_RB) { PVPUT (t_RB, pos_bg) };
       	  }
       	  v0_old = (t_old-b_old)/2; height_old = t_old+b_old;
-	  /* an order that waits to be sent keeps it busy */
-	  if (vBusy && v_state != TARGET_ASKED) PVPUT (vBusy, MOTOR_IDLE);
       	  v_silent = 0;
       	  /*
 	   * also, update height and center readbacks
 	   */
       	  PVPUT (height_RB, height_old);
       	  PVPUT (v0_RB, v0_old);
+	  /* an order that waits to be sent keeps it busy */
+	  if (vBusy && v_state != TARGET_ASKED) PVPUT (vBusy, MOTOR_IDLE);
       	  TARGETS_READ (v, b, t, v0, height);
       	} else
       	  if (sscanf (hsc_response, "%*s %*s %s", scratch) == 1) {

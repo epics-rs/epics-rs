@@ -206,17 +206,18 @@ The search engine combines several layered policies:
    (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
    32 ms, and each timed reply (`take_found`) updates it.
 2. **Frames per try** — a rung's expiry packs its waiting cids into at
-   most `frames_per_try` datagrams, or as many as `RequestLine::floor`
-   needs, and leaves the rest in line. The floor is worked out afresh
-   at each expiry from the cids then in line: enough, at the rung's
-   current period, to send each within `RING_SPILL_WINDOW` (15) ticks
-   of joining the rung, whatever the round-trip estimate does; a cid
-   leaves a rung's line only when sent.
+   most `frames_per_try` datagrams, those of item 5 beside them, or as
+   many as `RequestLine::floor` needs, and leaves the rest in line. The
+   floor is worked out afresh at each expiry from the cids then in line:
+   enough, at the rung's current period, to send each within
+   `RING_SPILL_WINDOW` (15) ticks of joining the rung, whatever the
+   round-trip estimate does; a cid leaves a rung's line only when sent.
    `rate_last_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
-   `searchTimer::expire` does. A reply that completes a fully answered
+   `searchTimer::expire` does. The searches of item 5 count for neither.
+   A reply that completes a fully answered
    round expires its rung at once when cids are still waiting.
 3. **Bucket ring** — a search still unanswered on the last rung moves to
    the current bucket of a ring of
@@ -249,13 +250,16 @@ The search engine combines several layered policies:
    sends the next round at once.
 5. **Lost circuit** — the first answer for any channel lost with a
    circuit puts the others lost with it back on the first rung
-   (`LinkSets::found` → `SearchRequest::Seek`), and the rung sends them
-   at once, up to `MAX_TRIES_PER_FRAME` datagrams, and paces the rest. The
-   group is the circuit that was lost, not the address that answers, and
-   its first answer uses it up. They go to the head of the rung's line,
-   ahead of names nobody may have, and those a CP/CPP link's set awaits
-   go first: the set waits 1 s, which paced rounds outlast over a long
-   round trip. Those just sent and governed ones keep their places.
+   (`LinkSets::found` → `SearchRequest::Seek`), and the rung sends each
+   once without pacing it, beside its own `frames_per_try` datagrams, up
+   to `MAX_TRIES_PER_FRAME` a round in all. The group is the circuit that
+   was lost, not the address that answers, and its first answer uses it
+   up. Their `Place` in the rung's line is ahead of names nobody may
+   have, and those a CP/CPP link's set awaits go first, of several
+   circuits in the order they were answered: the set waits 1 s,
+   which paced rounds outlast over a long round trip. Those just sent and
+   governed ones keep their places. The first answer for a link of one
+   opening pass asks for the pass's other links the same way.
 6. **Boost** — an answer to a search in the ring, or on the last early
    rung or the recall rung before it, puts the ring's searches in the
    recall rung's line once (`SearchEngineState::boost_ring`), as libca's

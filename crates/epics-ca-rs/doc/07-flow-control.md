@@ -200,9 +200,11 @@ congestion threshold, then raises it by `1 / frames_per_try` a round
 while below 64; any loss halves the threshold and restarts
 from one datagram (`EarlyRung::rate_last_round`). A burst of new
 channels, or of the ring's searches a beacon anomaly or an answer sends to
-the recall rung, is paced this way. The channels lost with one circuit
-start at the `frames_per_try` that holds them all, at most 64
-(`EarlyRung::burst`): their server has just answered.
+the recall rung, is paced this way. The channels lost with a circuit,
+or opened in one pass of links, are not once one of them is answered
+(`RequestLine::push_owed`): each is sent once in datagrams beside those
+of the rung's `frames_per_try`, 64 a round with them, and changes no
+rating; only `expire` ends a round.
 
 A search still unanswered on the last rung at a tick moves to a fixed
 `N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each

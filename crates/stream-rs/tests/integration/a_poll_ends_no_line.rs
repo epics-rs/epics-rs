@@ -3,6 +3,7 @@
 //! nothing when it has begun none. C ends an empty line there.
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
@@ -13,6 +14,9 @@ use super::the_end_of_init_brings_io_intr_back::{RECORDS, input, polls, takes_in
 
 const ASK: &str = r#"
 record(stringin, "ASK") { field(DTYP, "stream") field(INP, "@p.proto ask DEV 0") }
+record(calc, "N") { field(FLNK, "BEFORE") }
+record(stringin, "BEFORE") { field(INP, "LAST") field(FLNK, "LAST") }
+record(stringin, "LAST") { field(INP, "REC") }
 "#;
 
 /// `ASK` sends `out`, with whose pieces the device answers, and `REC` hears
@@ -61,15 +65,60 @@ fn behind_a_whole_line() {
     });
 }
 
+/// The rest of a line whose first half came in `ASK`'s read is in the device
+/// until `REC` reads.
+fn halves(timeouts: &str) {
+    with_ioc(b"\n", timeouts, "POK\\nE10|0|3\\nE11\\n", async |ioc| {
+        asked(ioc, "0", "OK");
+        ioc.until("BEFORE", "E1003").await;
+        let rec = ["N", "REC", "REC.SEVR"].map(|pv| ioc.get(pv));
+        assert_eq!(rec, ["3", "E11", "0"]);
+    });
+}
+
 #[test]
 fn behind_the_half_of_a_line_whose_rest_comes() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    with_ioc(b"\n", "", "POK\\nE10|03\\nE11\\n", async |ioc| {
-        asked(ioc, "0", "OK");
-        // the read timeout ends `E10`, as in C
-        polled(ioc, "4", "E11").await;
+    halves("");
+}
+
+#[test]
+fn behind_the_half_of_a_line_with_an_in_terminator() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    halves("InTerminator = LF; PollPeriod = 3600000; ReadTimeout = 20;");
+}
+
+#[test]
+fn behind_the_half_of_a_line_with_the_next_poll_far_away() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    halves("PollPeriod = 3600000; ReadTimeout = 20;");
+}
+
+#[test]
+fn that_a_port_locked_by_another_record_does_not_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "PollPeriod = 5; ReadTimeout = 20;
+        p { in '%39[ -~]'; } ask { out 'X'; wait 3600000; }";
+    test_block_on(async {
+        let ioc = ioc(protocol, &format!("{RECORDS}{ASK}"), true, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        let eos = RequestOp::SetInputEos { eos: b"\n".into() };
+        ioc.port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+        ioc.put("ASK", "PROC", "1");
+        wait_until("the wait", || ioc.report("ASK", "active command=wait "));
+        let sent = Instant::now();
+        ioc.driver(|port| input(port, "E10"));
+        ioc.until("N", "1").await;
+        assert!(sent.elapsed() >= Duration::from_millis(20));
+        assert_eq!(ioc.get("REC"), "E10");
     });
 }
 
@@ -119,13 +168,16 @@ fn of_a_record_alone_without_a_terminator() {
     });
 }
 
-/// Lines the driver calls back, with polls every `period` ms.
+/// Lines without the port's terminator that the driver calls back, with polls
+/// every `period` ms: each ends no sooner than `ReadTimeout` after it.
 fn lines_end_after_the_read_timeout(period: u32) {
     let timeouts = format!("PollPeriod = {period}; ReadTimeout = 20;");
-    with_ioc(b"", &timeouts, "", async |ioc| {
+    with_ioc(b"\n", &timeouts, "", async |ioc| {
         for (cycles, text) in [("1", "ABC"), ("2", "DEF"), ("3", "GH")] {
+            let sent = Instant::now();
             ioc.driver(move |port| input(port, text));
             ioc.until("N", cycles).await;
+            assert!(sent.elapsed() >= Duration::from_millis(20));
             assert_eq!(ioc.get("REC"), text);
         }
     });

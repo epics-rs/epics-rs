@@ -137,6 +137,9 @@ enum Wait {
     Open(Option<Instant>),
     /// The `timer` is, which goes off then.
     Timed(Instant),
+    /// As well, for the rest of a line that came in a read the run did not
+    /// ask for: its next may be the first to find that rest.
+    Unread(Instant),
 }
 
 /// Whether [`Inner::write_output`] is at the port. The connection it makes is
@@ -662,7 +665,7 @@ impl Inner {
                 IoAction::AsyncRead => {
                     // silently try again later
                     let reply_timeout = secs(state.reply_timeout_ms);
-                    self.start_timer(&mut state, reply_timeout);
+                    self.start_timer(&mut state, reply_timeout, Wait::Timed);
                 }
                 IoAction::AsyncReadMore => self.poll_later(&mut state),
                 _ => {
@@ -1197,18 +1200,23 @@ impl Inner {
     ///
     /// An interface no `iocBuild` ran for arms bands still in `cbInit`, or
     /// the expiry would be refused.
-    fn start_timer(&self, state: &mut State, timeout: f64) {
+    fn start_timer(&self, state: &mut State, timeout: f64, wait: fn(Instant) -> Wait) {
         let delay = duration_from_secs(timeout + thread_sleep_quantum() * 0.5);
-        state.wait = Wait::Timed(deadline_from_now(delay));
+        self.start_timer_at(state, deadline_from_now(delay), wait);
+    }
+
+    fn start_timer_at(&self, state: &mut State, due: Instant, wait: fn(Instant) -> Wait) {
+        state.wait = wait(due);
+        let delay = due.saturating_duration_since(Instant::now());
         background_arm();
         start_cell_background(CallbackPriority::Low, delay, &self.timer);
     }
 
     /// The rest of a line is to come within `ReadTimeout`, whatever the port
     /// does in that time.
-    fn line_begun(&self, state: &mut State) {
+    fn line_begun(&self, state: &mut State, wait: fn(Instant) -> Wait) {
         state.io_action = IoAction::AsyncReadMore;
-        self.start_timer(state, secs(state.read_timeout_ms));
+        self.start_timer(state, secs(state.read_timeout_ms), wait);
     }
 
     /// `cancelTimer()`, `wanted` still so: held by the client, so an expiry
@@ -1370,7 +1378,7 @@ impl Inner {
             bytes_to_read = buffersize;
         }
         let mut timeout = match stands {
-            Wait::Open(Some(due)) | Wait::Timed(due) => secs_until(due),
+            Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due) => secs_until(due),
             _ if poll => 0.0,
             _ => secs(reply_timeout_ms),
         };
@@ -1659,10 +1667,13 @@ impl Inner {
                  bytesToRead={bytes_to_read}\n",
                 self.client_name
             ));
-            timeout = if drains {
-                0.0
-            } else {
-                secs(read_timeout_ms) - silent
+            let left = secs(read_timeout_ms) - silent;
+            timeout = match self.state.lock().stands(wait) {
+                _ if drains => 0.0,
+                Wait::Open(Some(due)) | Wait::Timed(due) | Wait::Unread(due) => {
+                    left.min(secs_until(due))
+                }
+                _ => left,
             };
             wait_for_reply = false;
         }
@@ -1924,7 +1935,7 @@ impl Inner {
         };
         if read_more != 0 {
             // wait for more input
-            self.line_begun(&mut self.state.lock());
+            self.line_begun(&mut self.state.lock(), Wait::Unread);
         }
         debug!(format!(
             "AsynDriverInterface::asynReadHandler({}) readMore={read_more}, ioAction={} \n",
@@ -1942,7 +1953,7 @@ impl Inner {
                 state.event_mask = mask;
                 state.open(IoAction::ReceiveEvent);
                 if replytimeout_ms != 0 {
-                    self.start_timer(&mut state, secs(replytimeout_ms));
+                    self.start_timer(&mut state, secs(replytimeout_ms), Wait::Timed);
                 }
                 return true;
             }
@@ -1998,7 +2009,21 @@ impl Inner {
     fn timer_expired(self: &Arc<Self>) {
         let (io_action, connected) = {
             let mut state = self.state.lock();
-            if !matches!(state.wait, Wait::Timed(_)) {
+            if let Wait::Unread(due) = state.wait
+                && state.connected
+            {
+                state.wait = Wait::Open(Some(due));
+                let queue_timeout = Duration::from_millis(state.read_timeout_ms.max(1));
+                drop(state);
+                if self
+                    .queue_request(QueuePriority::High, queue_timeout)
+                    .is_err()
+                {
+                    self.poll_later(&mut self.state.lock());
+                }
+                return;
+            }
+            if !matches!(state.wait, Wait::Timed(_) | Wait::Unread(_)) {
                 // Timeout of async poll crossed with parasitic input
                 return;
             }
@@ -2147,14 +2172,15 @@ impl Inner {
     /// The next poll is the timer's, and so is the end of a line begun, unless
     /// the wait has become another.
     fn poll_later(&self, state: &mut State) {
-        let timeout = match (state.wait, state.io_action) {
+        match (state.wait, state.io_action) {
             (Wait::Open(_), IoAction::AsyncRead) if state.reply_timeout_ms != 0 => {
-                secs(state.reply_timeout_ms)
+                self.start_timer(state, secs(state.reply_timeout_ms), Wait::Timed);
             }
-            (Wait::Open(Some(due)), IoAction::AsyncReadMore) => secs_until(due),
-            _ => return,
-        };
-        self.start_timer(state, timeout);
+            (Wait::Open(Some(due)), IoAction::AsyncReadMore) => {
+                self.start_timer_at(state, due, Wait::Timed);
+            }
+            _ => {}
+        }
     }
 
     /// The port does not run the read the `wait`th wait asked for: an
@@ -2417,7 +2443,7 @@ impl StreamBusInterface for AsynDriverInterface {
             IoAction::AsyncReadMore,
             |state| {
                 if timeout_ends && !state.port_ends {
-                    self.0.line_begun(state);
+                    self.0.line_begun(state, Wait::Timed);
                 } else {
                     let due = deadline_from_now(Duration::from_millis(readtimeout_ms));
                     state.wait = Wait::Open(Some(due));

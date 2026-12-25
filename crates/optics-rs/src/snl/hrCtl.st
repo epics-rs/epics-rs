@@ -738,8 +738,8 @@ short	tuned;
 	 STOP_LOST(LS_PHI2, phi2MotStop))
 #define STOPS_TOLD	(efTest(phi1Stop_mon) || efTest(phi2Stop_mon))
 #define HEAR_STOPS \
-	HEAR_STOP(LS_PHI1, phi1StopTold, phi1MotStop, phi1MotCmd, phi1MotCmdMon, phi1MotDesired, phi1MotRested); \
-	HEAR_STOP(LS_PHI2, phi2StopTold, phi2MotStop, phi2MotCmd, phi2MotCmdMon, phi2MotDesired, phi2MotRested)
+	HEAR_STOP(LS_PHI1, phi1StopTold, phi1MotStop, phi1MotCmd, phi1MotCmdMon, phi1MotDesired, phi1MotWas, phi1MotRested); \
+	HEAR_STOP(LS_PHI2, phi2StopTold, phi2MotStop, phi2MotCmd, phi2MotCmdMon, phi2MotDesired, phi2MotWas, phi2MotRested)
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
 #define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
 	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)

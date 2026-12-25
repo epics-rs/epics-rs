@@ -1715,7 +1715,7 @@ impl Scene {
     }
 
     /// `target`, a setpoint of the motors, can hold the program in calcMovements,
-    /// and `put1` in the drive, behind the motors' puts.
+    /// `put1` in the drive, behind the motors' puts, and a motor behind its own.
     async fn start_held_by(&self, target: &str) -> (Rig, Arc<Mutex<Option<Hold>>>) {
         let hold = Arc::<Mutex<Option<Hold>>>::default();
         let held = hold.clone();
@@ -1728,7 +1728,13 @@ impl Scene {
             }
             Ok(0)
         });
-        let rtyp = if target == self.put1() { "bo" } else { "ao" };
+        let rtyp = if target == self.put1() {
+            "bo"
+        } else if self.prog.motors.contains(&target) {
+            "motor"
+        } else {
+            "ao"
+        };
         let records = format!(
             "record({rtyp}, \"{target}\") {{ field(FLNK, \"M:hold\") }}\n\
              record(sub, \"M:hold\") {{ field(SNAM, \"hold\") }}\n"
@@ -4057,8 +4063,13 @@ impl Scene {
     }
 
     /// Put, and STOP of the last motor while the program is held in the drive,
-    /// longer each time until it has heard of it there.
-    async fn pressed_in_the_drive(&self, r: &Rig, hold: &Mutex<Option<Hold>>, degrees: f64) {
+    /// longer each time until it has heard of it there. The STOPs of each motor.
+    async fn pressed_in_the_drive(
+        &self,
+        r: &Rig,
+        hold: &Mutex<Option<Hold>>,
+        degrees: f64,
+    ) -> Vec<usize> {
         let mut hearing = Duration::from_millis(40);
         loop {
             assert!(hearing < Duration::from_secs(4), "{}", r.shown());
@@ -4080,9 +4091,7 @@ impl Scene {
             drop(go);
             r.rests().await;
             if r.s(self.prog.msg1) == "Move stopped, new request not done" {
-                let mut pressed = vec![0; self.prog.motors.len()];
-                *pressed.last_mut().unwrap() = 1;
-                return assert_eq!(stops.so_far(), pressed, "{}", r.shown());
+                return stops.so_far();
             }
         }
     }
@@ -4093,20 +4102,23 @@ impl Scene {
         let (r, hold) = self.start_held_by(&self.put1()).await;
         r.ready(0.0).await;
         let there = self.crawls(&r).await;
-        self.pressed_in_the_drive(&r, &hold, 11.0).await;
+        let mut pressed = vec![0; there.len()];
+        *pressed.last_mut().unwrap() = 1;
+        assert_eq!(self.pressed_in_the_drive(&r, &hold, 11.0).await, pressed);
         self.assert_held_in(&r, self.energy(&r, 11.0), 0.0);
         self.assert_only_this_one_stopped(&r, there.len() - 1, &there);
         self.stays(&r).await;
         self.put_to(&r, 11.0).await;
     }
 
-    /// The motors are sent where they stand: no STOP is left over that would hit
-    /// the next move.
+    /// The motors are sent where they stand: no STOP hits the next move, and the
+    /// others get none.
     async fn a_stop_in_a_drive_to_where_it_stands(self) {
         let (r, hold) = self.start_held_by(&self.put1()).await;
         r.ready(0.0).await;
         self.crawls(&r).await;
-        self.pressed_in_the_drive(&r, &hold, 10.0).await;
+        let told = self.pressed_in_the_drive(&r, &hold, 10.0).await;
+        assert_eq!(told.iter().filter(|&&n| n > 0).count(), 1, "{told:?}");
         let mut stops = Stops::of(&r).await;
         self.request(&r, 11.0).await;
         r.idle().await;
@@ -4114,14 +4126,142 @@ impl Scene {
         assert_eq!(stops.so_far(), vec![0; self.prog.motors.len()]);
     }
 
-    /// The motor that is sent last.
+    /// The motors that are sent last, in their order.
+    fn sent_last_two(&self) -> [usize; 2] {
+        if std::ptr::eq(self.prog, &HR) {
+            [1, 0]
+        } else {
+            let n = self.prog.motors.len();
+            [n - 2, n - 1]
+        }
+    }
+
     #[cfg(tokio_backend)]
     fn sent_last(&self) -> usize {
-        if std::ptr::eq(self.prog, &HR) {
-            0
+        self.sent_last_two()[1]
+    }
+
+    /// The motors were sent to 11 degrees and are there, but the one that is sent
+    /// last: it was turned by hand to its place at 10. Where they were sent.
+    async fn one_slipped(&self, r: &Rig) -> Vec<f64> {
+        let there = self.crawls(r).await;
+        let here = r.of_motors("RBV");
+        self.request(r, 11.0).await;
+        r.idle().await;
+        self.put_to(r, 11.0).await;
+        let [_, last] = self.sent_last_two();
+        let m = self.prog.motors[last];
+        let way = here[last] - there[last];
+        r.encoder_goes(m, way / r.f(&format!("{m}.MRES")));
+        let slipped = |rbv: f64| (rbv - here[last]).abs() < 1e-3 * way.abs();
+        r.until("it slipped", |r| slipped(r.of_motors("RBV")[last]))
+            .await;
+        // The speeds of the next move come from the readback the program has.
+        let told = match self.prog.e {
+            "M:BraggEAO" => "M:KohzuZRdbkAI",
+            "M:m:E.VAL" => "M:m:ZRdbk",
+            "M:ml_monoE" => "M:ml_monoZRdbk",
+            _ => "",
+        };
+        if told.is_empty() {
+            // hrCtl shows none at rest, but a limit, which is told behind it.
+            let (hlm, shown) = (format!("{m}.HLM"), "M:HR1_Theta1AO.DRVH");
+            let before = r.f(shown);
+            r.put(&hlm, 2.0 * there[last]).await;
+            r.until("the limit shown", |r| r.f(shown) != before).await;
+            r.idle().await;
         } else {
-            self.prog.motors.len() - 1
+            r.until("the program told", |r| slipped(r.f(told))).await;
         }
+        let shown = r.shown();
+        for (val, there) in r.of_motors("VAL").iter().zip(&there) {
+            assert!((val / there - 1.0).abs() < 1e-9, "{val} {there} {shown}");
+        }
+        there
+    }
+
+    /// The press ended the move of the motor that slipped, by one more STOP, and
+    /// the others got none.
+    fn assert_stopped_where_it_slipped(&self, r: &Rig, there: &[f64], stops: &mut Stops) {
+        let [_, last] = self.sent_last_two();
+        self.assert_told_of_the_stop(r, 1.0);
+        self.assert_only_this_one_stopped(r, last, there);
+        let mut told = vec![0; there.len()];
+        told[last] = 2;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
+    }
+
+    /// Put sends the motor that slipped to the VAL it has, and STOP is pressed
+    /// just before.
+    async fn a_stop_ahead_of_the_val_it_has(self) {
+        let [before, last] = self.sent_last_two().map(|i| self.prog.motors[i]);
+        let (r, hold) = self.start_held_by(before).await;
+        let there = self.one_slipped(&r).await;
+        let mut stops = Stops::of(&r).await;
+        let go = self.hold(&r, &hold, "move");
+        r.put(self.prog.put, 1.0).await;
+        r.until("the motor before it sent", |_| {
+            hold.lock().unwrap().is_none()
+        })
+        .await;
+        r.put(&format!("{last}.STOP"), 1.0).await;
+        // not-a-wait: the way of the event to the program, which is held.
+        task::sleep(Duration::from_millis(300)).await;
+        drop(go);
+        r.rests().await;
+        self.assert_stopped_where_it_slipped(&r, &there, &mut stops);
+        self.put_to(&r, 11.0).await;
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_of_the_val_on_a_line(
+        &self,
+        ports: [u16; 2],
+        line_is: impl Fn(&SlowLine),
+        hearing: Duration,
+        next: f64,
+    ) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let there = self.one_slipped(&r).await;
+        let mut stops = Stops::of(&r).await;
+        line_is(&line);
+        line.keep_from_put(there.len());
+        r.put(self.prog.put, 1.0).await;
+        line.keeps().await;
+        let last = self.sent_last();
+        r.put(&format!("{}.STOP", self.prog.motors[last]), 1.0)
+            .await;
+        // not-a-wait: the way of the event to the program.
+        task::sleep(hearing).await;
+        line.pass_on();
+        r.rests().await;
+        self.assert_stopped_where_it_slipped(&r, &there, &mut stops);
+        if next == 11.0 {
+            self.put_to(&r, next).await;
+        } else {
+            let moving = self.sent_to(&r, next).await;
+            self.at_when_done(&r, moving, next).await;
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_of_the_val_in_the_drive(self, ports: [u16; 2]) {
+        self.a_stop_ahead_of_the_val_on_a_line(ports, |_| {}, 2 * LAG, 11.0)
+            .await;
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_of_the_val_told_late(self, ports: [u16; 2]) {
+        self.a_stop_ahead_of_the_val_on_a_line(ports, SlowLine::events_late, Duration::ZERO, 11.0)
+            .await;
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_of_the_val_then_another(self, ports: [u16; 2]) {
+        self.a_stop_ahead_of_the_val_on_a_line(ports, SlowLine::events_late, Duration::ZERO, 11.5)
+            .await;
     }
 
     /// STOP is pressed on the motor that is sent last while its setpoint is on
@@ -4254,7 +4394,7 @@ impl Scene {
     }
 
     /// The motors are sent where they stand, with STOP pressed ahead of that: no
-    /// STOP is left over that would hit the next move.
+    /// STOP hits the next move, and the others get none.
     #[cfg(tokio_backend)]
     async fn a_stop_ahead_to_where_it_stands(self, ports: [u16; 2]) {
         let line = SlowLine::lay(ports).await;
@@ -4273,9 +4413,9 @@ impl Scene {
         r.rests().await;
         let moving = self.sent_to(&r, 11.0).await;
         self.at_when_done(&r, moving, 11.0).await;
-        let mut told = vec![0; self.prog.motors.len()];
-        told[last] = 1;
-        assert_eq!(stops.so_far(), told, "{}", r.shown());
+        let mut others = stops.so_far();
+        others.remove(last);
+        assert_eq!(others, vec![0; others.len()], "{}", r.shown());
     }
 
     /// The press belongs to the move before the one in which it is told.
@@ -4939,6 +5079,7 @@ cases! {
     kohzu_a_stop_behind_a_put: kohzu().free().a_stop_behind_a_put();
     kohzu_a_put_in_somebody_else_s_motion_then_a_stop: kohzu().free().a_put_in_somebody_else_s_motion_then_a_stop();
     kohzu_a_stop_put_to_0: kohzu().free().a_stop_put_to_0();
+    kohzu_a_stop_ahead_of_the_val_it_has: kohzu().free().a_stop_ahead_of_the_val_it_has();
 
     kohzu_soft_a_stop_while_it_settles: kohzu_soft().free().a_stop_while_it_settles('E');
     kohzu_soft_a_stop_while_it_settles_with_a_lambda: kohzu_soft().free().a_stop_while_it_settles('L');
@@ -4957,6 +5098,7 @@ cases! {
     kohzu_soft_a_stop_behind_a_put: kohzu_soft().free().a_stop_behind_a_put();
     kohzu_soft_a_put_in_somebody_else_s_motion_then_a_stop: kohzu_soft().free().a_put_in_somebody_else_s_motion_then_a_stop();
     kohzu_soft_a_stop_put_to_0: kohzu_soft().free().a_stop_put_to_0();
+    kohzu_soft_a_stop_ahead_of_the_val_it_has: kohzu_soft().free().a_stop_ahead_of_the_val_it_has();
 
     ml_mono_a_stop_while_it_settles: ml_mono().free().a_stop_while_it_settles('E');
     ml_mono_a_stop_while_it_settles_with_a_lambda: ml_mono().free().a_stop_while_it_settles('L');
@@ -4974,6 +5116,7 @@ cases! {
     ml_mono_a_stop_behind_a_put: ml_mono().free().a_stop_behind_a_put();
     ml_mono_a_put_in_somebody_else_s_motion_then_a_stop: ml_mono().free().a_put_in_somebody_else_s_motion_then_a_stop();
     ml_mono_a_stop_put_to_0: ml_mono().free().a_stop_put_to_0();
+    ml_mono_a_stop_ahead_of_the_val_it_has: ml_mono().free().a_stop_ahead_of_the_val_it_has();
 
     hr_a_stop_while_it_settles: hr().free().a_stop_while_it_settles('E');
     hr_a_stop_while_it_settles_with_a_lambda: hr().free().a_stop_while_it_settles('L');
@@ -4988,6 +5131,7 @@ cases! {
     hr_a_stop_behind_a_put: hr().free().a_stop_behind_a_put();
     hr_a_put_in_somebody_else_s_motion_then_a_stop: hr().free().a_put_in_somebody_else_s_motion_then_a_stop();
     hr_a_stop_put_to_0: hr().free().a_stop_put_to_0();
+    hr_a_stop_ahead_of_the_val_it_has: hr().free().a_stop_ahead_of_the_val_it_has();
     hr_a_refusal_and_a_stop_on_the_way: hr().free().a_refusal_and_a_stop_on_the_way();
     kohzu_a_readback_in_the_showing: kohzu().free().a_readback_in_the_showing("M:KohzuZRdbkAI");
     kohzu_soft_a_readback_in_the_showing: kohzu_soft().free().a_readback_in_the_showing("M:m:ZRdbk");
@@ -5057,6 +5201,9 @@ remote_cases! {
     kohzu_a_stop_ahead_of_ours_ends_theirs: kohzu().free(), a_stop_ahead_of_ours_ends_theirs;
     kohzu_a_stop_behind_its_setpoint: kohzu().free(), a_stop_behind_its_setpoint;
     kohzu_a_stop_ahead_to_where_it_stands: kohzu().free(), a_stop_ahead_to_where_it_stands;
+    kohzu_a_stop_ahead_of_the_val_in_the_drive: kohzu().free(), a_stop_ahead_of_the_val_in_the_drive;
+    kohzu_a_stop_ahead_of_the_val_told_late: kohzu().free(), a_stop_ahead_of_the_val_told_late;
+    kohzu_a_stop_ahead_of_the_val_then_another: kohzu().free(), a_stop_ahead_of_the_val_then_another;
     kohzu_a_stop_told_in_the_next_move: kohzu().free(), a_stop_told_in_the_next_move;
     kohzu_soft_a_stop_ahead_in_the_drive: kohzu_soft().free(), a_stop_ahead_in_the_drive;
     kohzu_soft_a_stop_ahead_told_behind_the_drive: kohzu_soft().free(), a_stop_ahead_told_behind_the_drive;
@@ -5065,6 +5212,9 @@ remote_cases! {
     kohzu_soft_a_stop_ahead_of_ours_ends_theirs: kohzu_soft().free(), a_stop_ahead_of_ours_ends_theirs;
     kohzu_soft_a_stop_behind_its_setpoint: kohzu_soft().free(), a_stop_behind_its_setpoint;
     kohzu_soft_a_stop_ahead_to_where_it_stands: kohzu_soft().free(), a_stop_ahead_to_where_it_stands;
+    kohzu_soft_a_stop_ahead_of_the_val_in_the_drive: kohzu_soft().free(), a_stop_ahead_of_the_val_in_the_drive;
+    kohzu_soft_a_stop_ahead_of_the_val_told_late: kohzu_soft().free(), a_stop_ahead_of_the_val_told_late;
+    kohzu_soft_a_stop_ahead_of_the_val_then_another: kohzu_soft().free(), a_stop_ahead_of_the_val_then_another;
     kohzu_soft_a_stop_told_in_the_next_move: kohzu_soft().free(), a_stop_told_in_the_next_move;
     ml_mono_a_stop_ahead_in_the_drive: ml_mono().free(), a_stop_ahead_in_the_drive;
     ml_mono_a_stop_ahead_told_behind_the_drive: ml_mono().free(), a_stop_ahead_told_behind_the_drive;
@@ -5073,6 +5223,9 @@ remote_cases! {
     ml_mono_a_stop_ahead_of_ours_ends_theirs: ml_mono().free(), a_stop_ahead_of_ours_ends_theirs;
     ml_mono_a_stop_behind_its_setpoint: ml_mono().free(), a_stop_behind_its_setpoint;
     ml_mono_a_stop_ahead_to_where_it_stands: ml_mono().free(), a_stop_ahead_to_where_it_stands;
+    ml_mono_a_stop_ahead_of_the_val_in_the_drive: ml_mono().free(), a_stop_ahead_of_the_val_in_the_drive;
+    ml_mono_a_stop_ahead_of_the_val_told_late: ml_mono().free(), a_stop_ahead_of_the_val_told_late;
+    ml_mono_a_stop_ahead_of_the_val_then_another: ml_mono().free(), a_stop_ahead_of_the_val_then_another;
     ml_mono_a_stop_told_in_the_next_move: ml_mono().free(), a_stop_told_in_the_next_move;
     hr_a_stop_ahead_in_the_drive: hr().free(), a_stop_ahead_in_the_drive;
     hr_a_stop_ahead_told_behind_the_drive: hr().free(), a_stop_ahead_told_behind_the_drive;
@@ -5081,6 +5234,9 @@ remote_cases! {
     hr_a_stop_ahead_of_ours_ends_theirs: hr().free(), a_stop_ahead_of_ours_ends_theirs;
     hr_a_stop_behind_its_setpoint: hr().free(), a_stop_behind_its_setpoint;
     hr_a_stop_ahead_to_where_it_stands: hr().free(), a_stop_ahead_to_where_it_stands;
+    hr_a_stop_ahead_of_the_val_in_the_drive: hr().free(), a_stop_ahead_of_the_val_in_the_drive;
+    hr_a_stop_ahead_of_the_val_told_late: hr().free(), a_stop_ahead_of_the_val_told_late;
+    hr_a_stop_ahead_of_the_val_then_another: hr().free(), a_stop_ahead_of_the_val_then_another;
     hr_a_stop_told_in_the_next_move: hr().free(), a_stop_told_in_the_next_move;
 
     kohzu_a_stop_that_finds_no_line: kohzu().slow_last(), a_stop_that_finds_no_line;

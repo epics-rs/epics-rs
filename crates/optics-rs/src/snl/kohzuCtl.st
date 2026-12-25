@@ -652,9 +652,9 @@ int willViolateLimit;
 	 STOP_LOST(LS_Z, zStop))
 #define STOPS_TOLD	(efTest(thetaStop_mon) || efTest(yStop_mon) || efTest(zStop_mon))
 #define HEAR_STOPS \
-	HEAR_STOP(LS_THETA, thetaStopTold, thetaMotStop, thetaMotCmd, thetaMotCmdMon, thetaMotDesired, thetaMotRested); \
-	HEAR_STOP(LS_Y, yStopTold, yStop, yMotCmd, yMotCmdMon, yMotDesired, yMotRested); \
-	HEAR_STOP(LS_Z, zStopTold, zStop, zMotCmd, zMotCmdMon, zMotDesired, zMotRested)
+	HEAR_STOP(LS_THETA, thetaStopTold, thetaMotStop, thetaMotCmd, thetaMotCmdMon, thetaMotDesired, thetaMotWas, thetaMotRested); \
+	HEAR_STOP(LS_Y, yStopTold, yStop, yMotCmd, yMotCmdMon, yMotDesired, yMotWas, yMotRested); \
+	HEAR_STOP(LS_Z, zStopTold, zStop, zMotCmd, zMotCmdMon, zMotDesired, zMotWas, zMotRested)
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_Y, yHls, yLls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \

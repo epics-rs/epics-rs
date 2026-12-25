@@ -608,9 +608,9 @@ double temp;
 	 STOP_LOST(LS_Z, zStop))
 #define STOPS_TOLD	(efTest(thetaStop_mon) || efTest(theta2Stop_mon) || efTest(zStop_mon))
 #define HEAR_STOPS \
-	HEAR_STOP(LS_THETA, thetaStopTold, thetaMotStop, thetaMotCmd, thetaMotCmdMon, thetaMotDesired, thetaMotRested); \
-	HEAR_STOP(LS_THETA2, theta2StopTold, theta2MotStop, theta2MotCmd, theta2MotCmdMon, theta2MotDesired, theta2MotRested); \
-	HEAR_STOP(LS_Z, zStopTold, zStop, zMotCmd, zMotCmdMon, zMotDesired, zMotRested)
+	HEAR_STOP(LS_THETA, thetaStopTold, thetaMotStop, thetaMotCmd, thetaMotCmdMon, thetaMotDesired, thetaMotWas, thetaMotRested); \
+	HEAR_STOP(LS_THETA2, theta2StopTold, theta2MotStop, theta2MotCmd, theta2MotCmdMon, theta2MotDesired, theta2MotWas, theta2MotRested); \
+	HEAR_STOP(LS_Z, zStopTold, zStop, zMotCmd, zMotCmdMon, zMotDesired, zMotWas, zMotRested)
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \

@@ -3226,51 +3226,64 @@ where
             // two hand-maintained lists that drift.
             let mut parsed_any = false;
             loop {
-                match writer.make_room(&outbox).await {
-                    Ok(()) => {}
-                    Err(e) if is_peer_disconnect(e.kind()) => {
-                        break 'client_loop Ok(CircuitEnd::PeerClosed);
-                    }
-                    Err(e) => break 'client_loop Err(e.into()),
-                }
                 // Only the signalled arm gets here with a request held, and
                 // only after its sweep has retired what was destroyed.
-                let (hdr, payload, resume) = match postponed.take() {
-                    Some(held) => (held.hdr, held.payload, held.blocked.into_resume()),
-                    None => match accumulated.next_message(state.client_minor_version()) {
-                        Gate::NeedMore => break,
-                        Gate::Deliver { hdr, payload } => (hdr, payload, Resume::Dispatch),
-                        Gate::Refuse(err) => {
-                            // C `RSRV_OK`: the peer keeps every channel and
-                            // subscription it holds; only this message is lost.
-                            parsed_any = true;
+                let (mut next, resume) = match postponed.take() {
+                    Some(held) => {
+                        let (hdr, payload) = (held.hdr, held.payload);
+                        (Gate::Deliver { hdr, payload }, held.blocked.into_resume())
+                    }
+                    None => {
+                        let next = accumulated.next_message(state.client_minor_version());
+                        (next, Resume::Dispatch)
+                    }
+                };
+                // For a message that is there, not behind the last one: what a
+                // batch leaves staged goes out once the pause is looked for.
+                if !outbox.has_room() && !matches!(next, Gate::NeedMore) {
+                    // Moved aside, or every message is stored in the task for
+                    // the few that wait.
+                    let waiting = next;
+                    match writer.make_room(&outbox).await {
+                        Ok(()) => next = waiting,
+                        Err(e) if is_peer_disconnect(e.kind()) => {
+                            break 'client_loop Ok(CircuitEnd::PeerClosed);
+                        }
+                        Err(e) => break 'client_loop Err(e.into()),
+                    }
+                }
+                let (hdr, payload) = match next {
+                    Gate::NeedMore => break,
+                    Gate::Deliver { hdr, payload } => (hdr, payload),
+                    Gate::Refuse(err) => {
+                        // C `RSRV_OK`: the peer keeps every channel and
+                        // subscription it holds; only this message is lost.
+                        parsed_any = true;
+                        report_gate_error(&outbox, &state, peer, &err);
+                        continue;
+                    }
+                    Gate::TearDown { error, reason } => {
+                        // C `RSRV_ERROR`: send what C sends, then close.
+                        if let Some(err) = error {
                             report_gate_error(&outbox, &state, peer, &err);
-                            let _ = writer.flushed(&outbox).await;
-                            continue;
                         }
-                        Gate::TearDown { error, reason } => {
-                            // C `RSRV_ERROR`: send what C sends, then close.
-                            if let Some(err) = error {
-                                report_gate_error(&outbox, &state, peer, &err);
-                            }
-                            let _ = writer.flushed(&outbox).await;
-                            print_forcing_disconnect(peer);
-                            break 'client_loop Err(reason);
-                        }
-                        Gate::Discard => {
-                            // The rate policy dropped it. The cursor is already
-                            // past the message, so this is just the next one.
-                            parsed_any = true;
-                            continue;
-                        }
-                        Gate::RateLimited { strikes } => {
-                            log_circuit(
-                                &state.peer,
-                                format_args!("rate limit: {strikes} messages discarded in a row"),
-                            );
-                            break 'client_loop Ok(CircuitEnd::RateLimited);
-                        }
-                    },
+                        let _ = writer.flushed(&outbox).await;
+                        print_forcing_disconnect(peer);
+                        break 'client_loop Err(reason);
+                    }
+                    Gate::Discard => {
+                        // The rate policy dropped it. The cursor is already
+                        // past the message, so this is just the next one.
+                        parsed_any = true;
+                        continue;
+                    }
+                    Gate::RateLimited { strikes } => {
+                        log_circuit(
+                            &state.peer,
+                            format_args!("rate limit: {strikes} messages discarded in a row"),
+                        );
+                        break 'client_loop Ok(CircuitEnd::RateLimited);
+                    }
                 };
                 parsed_any = true;
 
@@ -3328,6 +3341,11 @@ where
                 }
             }
 
+            // C `camsgtask.c:47`, which it gets to with every byte it received
+            // served: a request that must wait is waited for inside the batch.
+            // Taken before the answers go out, as there: a client that sees one
+            // before the pause has its next request served.
+            let paused = postponed.is_none() && pause::paused();
             if parsed_any {
                 // Batched flush: dispatch_message pushed all responses for
                 // this read iteration into the outbox without touching the
@@ -3357,9 +3375,7 @@ where
                     Err(e) => break 'client_loop Err(e.into()),
                 }
             }
-            // C `camsgtask.c:47`, which it gets to with every byte it received
-            // served: a request that must wait is waited for inside the batch.
-            if postponed.is_none() && pause::paused() {
+            if paused {
                 break 'client_loop Ok(CircuitEnd::Paused);
             }
         }
@@ -22587,6 +22603,50 @@ mod circuit_writer_tests {
         let value = |name: &str| db.get_pv(name).expect("the PV");
         assert_eq!(value("aud:rec"), EpicsValue::Double(2.0));
         assert_eq!(value("aud:side"), EpicsValue::Double(7.0));
+    }
+
+    /// C looks for the pause before it sends (`camsgtask.c:47`), so a client
+    /// with an answer from before it has its next request served.
+    #[tokio::test]
+    async fn a_pause_while_an_answer_goes_out_waits_for_the_next_request() {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        pause::follow_ioc();
+        let mut circuits = Vec::new();
+        // Less than a send, and more.
+        for count in [64, 4096] {
+            let db = Arc::new(PvDatabase::new());
+            db.add_pv("PV", EpicsValue::DoubleArray(vec![1.0; count].into()))
+                .await
+                .expect("add pv");
+            // The answer outgrows the pipe: it is being sent until it is read.
+            let mut c = circuit(db, 64);
+            let [sid] = connected(&mut c, ["PV"]).await;
+            c.client
+                .write_all(&read_notify(sid, count as u32, 1))
+                .await
+                .expect("request");
+            let mut header = [0; CaHeader::SIZE];
+            c.client.read_exact(&mut header).await.expect("the answer");
+            circuits.push((count, c));
+        }
+
+        init_hook_announce(InitHookState::AfterCaServerPaused);
+        for (count, mut c) in circuits {
+            let mut values = vec![0; count * size_of::<f64>()];
+            c.client.read_exact(&mut values).await.expect("its values");
+            c.client
+                .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("behind {count} values: {e}"));
+            answer(&mut c, CA_PROTO_ECHO).await;
+            assert_eq!(
+                result_before(&mut c.audit, "disconnect", "caput").await,
+                Some("paused".into())
+            );
+        }
     }
 
     /// A refused message is part of what was received, body and all, so a

@@ -955,4 +955,28 @@ mod tests {
         assert_eq!(d.set_got_monitor(ChId(0), true), None);
         assert_eq!(counts(&d), [3, 2, 1, 1]);
     }
+
+    /// A channel's events come on the reactor and take the program's lock.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_wait_for_the_program_go_on() {
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let program = Arc::new(Dynamic::new(dynamic()));
+        let held = program.lock();
+        let (behind, ran) = std::sync::mpsc::channel();
+        let waiting = one.spawn({
+            let program = program.clone();
+            async move {
+                tokio::spawn(async move { behind.send(()).unwrap() });
+                counts(&program.lock())
+            }
+        });
+        assert_eq!(ran.recv_timeout(fact_budget::FACT_BUDGET), Ok(()));
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert_eq!(one.block_on(waiting).unwrap(), [3, 2, 1, 1]);
+    }
 }

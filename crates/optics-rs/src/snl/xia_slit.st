@@ -147,6 +147,11 @@ option -w;  /* Suppress SNC warnings */
 #define COMM_ERROR_LOCATES  (3)     /* in a row, then an axis is lost */
 #define STRANGE_TEXTS       (10)    /* in a row, then there is no answer */
 #define LATE_ANSWER         (5.0)   /* seconds until a late one has come */
+#define KILL_TIME           (0.5)   /* seconds until a stopped axis stands */
+#define KILL_POLL_INTERVAL  (1)     /* for an axis that has not answered since */
+/* as long as a move can take: a controller that is off keeps no line busy */
+#define KILL_LOOK   ((h_killed && h_killed + MOVE_TIMEOUT > timeNow())      \
+                     || (v_killed && v_killed + MOVE_TIMEOUT > timeNow()))
 #define TIMEOUT_TICKS       (30)    /*15*/   /* wait up to 0.5 (was 0.25) seconds */
 
 /* HSC memory write commands (WR) */
@@ -482,6 +487,8 @@ int     hsc_silent_reads;   /* questions without any text for an answer */
 int     asking;             /* the questions to this axis were answered yet */
 int     written;            /* the port wrote the last command */
 int     kill_due;           /* a stop of all is still to be written */
+double  h_killed;           /* when h was stopped last, or 0 when it stood or */
+double  v_killed;           /* was sent a move since */
 int     denied;             /* the last one was, with an ERROR */
 int     got;                /* the last processing of the record gave a text */
 int     texts;
@@ -550,7 +557,19 @@ string  hsc_response;
 {                                                       \
     WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);   \
     kill_due = !written;                                \
+    if (written) h_killed = v_killed = timeNow();       \
     epicsThreadSleep(.1);   /* wait for record to process */    \
+}
+/* The axis still moves. A stop that went into a connection that had just died
+** counts as written and is lost: then this axis alone is stopped again. */
+#define STILL_MOVES(AXIS,ID)                                \
+{                                                           \
+    if (AXIS##_killed && (AXIS##_killed + KILL_TIME < timeNow() \
+                          || AXIS##_killed > timeNow()))    \
+    {                                                       \
+        WRITE_HSC(TMOD_WRITE, ID, HSC1_KILL_MOVEMENT);      \
+        if (written) AXIS##_killed = timeNow();             \
+    }                                                       \
 }
 #define CALIBRATED()                                    \
 {                                                       \
@@ -561,7 +580,7 @@ string  hsc_response;
 #define ZERO_TRIED  (zero_at == putTime(pvTimeStamp(calibrate)))
 /* what goes to every axis before a position is asked or a move is sent */
 #define ALL_DUE     (kill_due || calibrate)
-/* neither axis answers: only the idle poll tries again */
+/* neither axis answers: the idle poll tries again, and after a stop its own */
 #define BOTH_LOST   (h_state == TARGET_LOST && v_state == TARGET_LOST)
 /* no answer to a locate either: the next one tries again */
 #define NOT_LOCATED()       \
@@ -1108,7 +1127,10 @@ string  hsc_response;
             WRITE_HSC(TMOD_WRITE, ID, scratch);             \
         }                                                   \
         if (written)                                        \
-            ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP)     \
+        {                                                   \
+            AXIS##_killed = 0;                              \
+            ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP);    \
+        }                                                   \
         else                                                \
         {                                                   \
             ++AXIS##_silent;                                \
@@ -1484,7 +1506,8 @@ ss xiahsc {
       }
     } state idle
 
-    when (kill_due && (locate || (calibrate && !ZERO_TRIED))) {
+    when (kill_due && (locate || delay (KILL_POLL_INTERVAL)
+                       || (calibrate && !ZERO_TRIED))) {
       if (calibrate) zero_at = putTime(pvTimeStamp(calibrate));
       KILL_ALL();
       if (kill_due) {
@@ -1605,7 +1628,8 @@ ss xiahsc {
     /*
      * user can request device to resend coordinates
      */
-    when (locate) { 	/* poll the generic serial port for input */
+    when (locate
+    ||    (KILL_LOOK && delay (KILL_POLL_INTERVAL))) { 	/* poll the generic serial port for input */
       /*
        * users have requested some mention of the associated serial port name
        * reset here in case some curious user changed it
@@ -1728,11 +1752,13 @@ ss xiahsc {
         PVPUT(hBusy,   MOTOR_BUSY);
         if (h_state == TARGET_BESIDE)
           ENTER(h, TARGET_SENT, l, r, h0, width);
+        STILL_MOVES(h, hID);
       } else if (!strcmp(id, vID)) {
         v_silent = 0;
         PVPUT(vBusy,   MOTOR_BUSY);
         if (v_state == TARGET_BESIDE)
           ENTER(v, TARGET_SENT, b, t, v0, height);
+        STILL_MOVES(v, vID);
       }
       REST_ERROR();
     } state idle
@@ -1770,6 +1796,7 @@ ss xiahsc {
       /* horizontal */
       if (!strcmp(id, hID)) { 
         h_silent = 0;
+        h_killed = 0;
         if (h_state != TARGET_LOST) {
           if (h_state == TARGET_STALE) TAKE_ALL(h, l, r, h0, width);
           pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
@@ -1796,6 +1823,7 @@ ss xiahsc {
       /* vertical */
       if (!strcmp(id, vID)) { 
         v_silent = 0;
+        v_killed = 0;
         if (v_state != TARGET_LOST) {
           if (v_state == TARGET_STALE) TAKE_ALL(v, b, t, v0, height);
           pos_ag = RAW_TO_DIAL(pos_a, vOrigin);

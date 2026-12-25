@@ -104,6 +104,8 @@ struct State {
     behind: Option<(String, Behind, Duration)>,
     /// The next command with this start is not written.
     refused: Option<String>,
+    /// The next command with this start does not arrive.
+    lost: Option<String>,
     seen: Vec<String>,
     seen_at: Vec<Instant>,
     /// Texts the module sent and the IOC's port did not read.
@@ -356,6 +358,17 @@ impl Hsc1 {
         self.state.lock().unwrap().refused = Some(cmd.to_string());
     }
 
+    /// Lose the asyn record's next write that starts with `cmd`, as one into a
+    /// connection that has just died: it counts as written.
+    pub fn lose(&self, cmd: &str) {
+        self.state.lock().unwrap().lost = Some(cmd.to_string());
+    }
+
+    /// A command has met what [`Self::lose`] set.
+    pub fn has_lost(&self) -> bool {
+        self.state.lock().unwrap().lost.is_none()
+    }
+
     /// A command has met what [`Self::refuse`] set.
     pub fn has_refused(&self) -> bool {
         self.state.lock().unwrap().refused.is_none()
@@ -498,6 +511,9 @@ impl Hsc1 {
     /// What to send at `cmd`, and whether slowly.
     fn answer(&self, cmd: &str) -> (Vec<String>, bool) {
         let mut st = self.state.lock().unwrap();
+        if st.lost.take_if(|of| cmd.starts_with(&**of)).is_some() {
+            return (Vec::new(), false);
+        }
         st.seen.push(cmd.to_string());
         st.seen_at.push(Instant::now());
         let replies = st.replies_to(cmd);

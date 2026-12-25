@@ -968,9 +968,9 @@ fn press_in_the_reset(f: &Flex, puts: &[(&str, f64)], once_more: bool) {
         let stop = f.ioc.get_record("X:flex:stop").unwrap();
         let held = f.ioc.lock_instance(&stop);
         put_now(f, "X:flex:stop", 1.0);
-        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        let deadline = task::deadline_from_now(FACT_BUDGET);
         while seq_current_state(f.tid) != Some("resetStop") {
-            assert!(std::time::Instant::now() < deadline, "no resetStop");
+            assert!(task::Instant::now() < deadline, "no resetStop");
             std::thread::yield_now();
         }
         for (pv, v) in puts {
@@ -1142,9 +1142,9 @@ async fn a_stop_pressed_after_the_reset_is_served() {
     command(&f, 0.0).await;
     done(&f).await;
     put_now(&f, "X:flex:stop", 1.0);
-    let deadline = std::time::Instant::now() + FACT_BUDGET;
+    let deadline = task::deadline_from_now(FACT_BUDGET);
     while f64_of(&f.ioc, "X:flex:stop") != 0.0 {
-        assert!(std::time::Instant::now() < deadline, "no reset");
+        assert!(task::Instant::now() < deadline, "no reset");
         std::thread::yield_now();
     }
     put_now(&f, "X:flex:stop", 1.0);

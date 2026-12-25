@@ -4,6 +4,7 @@
 //! the allocation of a larger buffer; until it is done it is not begun, and
 //! holds up nobody.
 
+use std::future::pending;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 
@@ -146,12 +147,16 @@ fn when_the_receiver_takes_what_is_left() {
     assert!(accepted < SENDS, "no send came after the end");
 }
 
-/// The end is on the worker that dropped the task.
+/// The end is on the worker that dropped the task. It never receives, so the
+/// questions are still in the queue.
 #[epics_macros_rs::epics_test]
 async fn when_the_receivers_task_is_aborted() {
-    let (tx, mut rx) = answered::channel();
-    let task = BlockingBridge::capture().spawn(async move { while rx.recv().await.is_some() {} });
+    let (tx, rx) = answered::channel();
     let asked = ask(&tx);
+    let task = BlockingBridge::capture().spawn(async move {
+        let _rx = rx;
+        pending::<()>().await;
+    });
     let answered = std::thread::spawn(move || asked.all_answered(&tx));
     task.abort();
     task.await.unwrap_err();

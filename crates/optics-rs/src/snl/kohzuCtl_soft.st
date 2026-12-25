@@ -591,9 +591,15 @@ int	atRdbk;
 	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
 	FIRST(FOR_SETPOINT, asked, PASS, \
 	FIRST(FOR_OFFSET, efTest(yOffset_mon), PASS, PUT_NOW)))
+/* A motor record refuses what is outside its limits, be it by the rounding of
+ * hc/E, and tells what it had again, as if that had just been typed. */
+#define LO_OF(WHAT)	(WHAT == ASKED_E ? ELo : WHAT == ASKED_LAMBDA ? lambdaLo : thetaLo)
+#define HI_OF(WHAT)	(WHAT == ASKED_E ? EHi : WHAT == ASKED_LAMBDA ? lambdaHi : thetaHi)
+#define TAKEN(WHAT, X)	CLAMPED(X, LO_OF(WHAT), HI_OF(WHAT))
 /* C defect: a refused value stayed shown. A motor record in motion, with a new
  * target waiting, drops a put of the one it was sent to last. */
-#define BACK_TO(PREV)	(PREV*(1 + 2.3e-16))
+#define BACK_TO(WHAT, PREV) \
+	(PREV*(1 + (PREV*(1 + 2.3e-16) > HI_OF(WHAT) ? -2.3e-16 : 2.3e-16)))
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16

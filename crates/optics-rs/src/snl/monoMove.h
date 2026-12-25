@@ -65,7 +65,8 @@
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its targets lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
- *	BACK_TO(PREV)	PREV as its record takes it
+ *	TAKEN(WHAT, X)	X as the record of that setpoint takes it
+ *	BACK_TO(WHAT, PREV)	PREV so that its record goes back to it
  */
 
 /* The motors a move was sent to, by their low bit of LS_BITS. */
@@ -206,7 +207,7 @@ double	toldAt[KINDS];
 	}
 
 #define GIVE(WHAT, VAR, X) \
-	VAR = X; \
+	VAR = TAKEN(WHAT, X); \
 	if (!WAITS(WHAT)) { \
 		pvPut(VAR); \
 	}
@@ -216,7 +217,7 @@ double	toldAt[KINDS];
 double	shown;
 #define SHOW(WHAT, VAR, X) \
 	shown = VAR; \
-	VAR = X; \
+	VAR = TAKEN(WHAT, X); \
 	if (SAME(VAR, shown) || fabs(VAR - shown) < 1e-12*fabs(shown)) { \
 		VAR = shown; \
 	} else if (!WAITS(WHAT)) { \
@@ -270,7 +271,7 @@ int	fresh;
 		if (typedAt[WHAT] == AN_ECHO) { \
 			VAR = typed[WHAT]; \
 		} else { \
-			VAR = BACK_TO(VAR); \
+			VAR = TAKEN(WHAT, BACK_TO(WHAT, VAR)); \
 			pvPut(VAR); \
 		} \
 		typedAt[WHAT] = 0; \
@@ -382,9 +383,9 @@ int	button;	/* the tweak that is served */
 	prev_zMotDesired = zMotDesired
 #define COMMAND_IGNORED \
 	REQUESTS; \
-	GIVE(ASKED_E, E, BACK_TO(prev_E)); \
-	GIVE(ASKED_THETA, theta, BACK_TO(prev_theta)); \
-	GIVE(ASKED_LAMBDA, lambda, BACK_TO(prev_lambda)); \
+	GIVE(ASKED_E, E, BACK_TO(ASKED_E, prev_E)); \
+	GIVE(ASKED_THETA, theta, BACK_TO(ASKED_THETA, prev_theta)); \
+	GIVE(ASKED_LAMBDA, lambda, BACK_TO(ASKED_LAMBDA, prev_lambda)); \
 	thetaMotDesired = prev_thetaMotDesired; \
 	pvPut(thetaMotDesired); \
 	yMotDesired = prev_yMotDesired; \

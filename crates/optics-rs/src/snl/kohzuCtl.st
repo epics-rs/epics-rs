@@ -622,7 +622,8 @@ int willViolateLimit;
 	FIRST(FOR_SETPOINT, asked, PASS, \
 	TWEAKS_AFTER(PASS, \
 	FIRST(FOR_OFFSET, efTest(yOffset_mon), PASS, PUT_NOW))))
-#define BACK_TO(PREV)	PREV
+#define TAKEN(WHAT, X)	X
+#define BACK_TO(WHAT, PREV)	PREV
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
 	SHOW(ASKED_LAMBDA, lambda, D*sin(theta/radConv)); \

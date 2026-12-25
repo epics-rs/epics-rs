@@ -1308,6 +1308,83 @@ impl Scene {
         self.drawn_in(&r, by).await;
     }
 
+    /// Theta's motor gets a limit at which the energy that belongs to it gives a
+    /// wavelength one rounding past the wavelength's own limit: that record
+    /// refuses it and tells what it had. That energy.
+    async fn an_energy_whose_wavelength_is_refused(&self, r: &Rig, limit: &str, at: f64) -> f64 {
+        r.put(&format!("M:th.{limit}"), at).await;
+        r.until("the new limit", |r| {
+            r.f(&format!("M:m:Theta.{limit}")) == at
+        })
+        .await;
+        r.idle().await;
+        let e = r.f(match limit {
+            "LLM" => "M:m:E.HLM",
+            _ => "M:m:E.LLM",
+        });
+        let lambda = 12.3984244 / e;
+        let (lo, hi) = (r.f("M:m:Lambda.LLM"), r.f("M:m:Lambda.HLM"));
+        assert!(lambda < lo || lambda > hi, "{lo} {lambda} {hi}");
+        e
+    }
+
+    async fn an_energy_at_its_limit(self, limit: &str, at: f64) {
+        let (r, _) = self.start().await;
+        let e = self
+            .an_energy_whose_wavelength_is_refused(&r, limit, at)
+            .await;
+        let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
+            .await
+            .unwrap();
+        r.put(self.prog.e, e).await;
+        while moving.recv_f64().await != Some(1.0) {}
+        self.at_when_done(&r, moving, at).await;
+        self.stays(&r).await;
+        self.there(&r, at);
+        assert_eq!(r.f(self.prog.e), e, "{}", r.shown());
+    }
+
+    /// Its angle is the limit, or one rounding past it: nothing moves by it.
+    async fn an_energy_at_its_limit_after_a_stop(self, limit: &str, at: f64) {
+        let r = self.stopped_on_the_way().await;
+        let e = self
+            .an_energy_whose_wavelength_is_refused(&r, limit, at)
+            .await;
+        let mut starts = Stops::starts(&r).await;
+        r.put(self.prog.e, e).await;
+        r.until("the refusal", |r| r.s(r.prog.msg2) == "Command ignored")
+            .await;
+        self.stays(&r).await;
+        let started = starts.so_far();
+        assert!(started.iter().all(|n| *n == 0), "{started:?} {}", r.shown());
+    }
+
+    /// The setpoints that a refused energy leaves are the last ones that went,
+    /// also when those are a limit by now or lie outside it.
+    async fn a_refused_energy_goes_back_to_a_limit(self, stands_at: f64, highest: f64) {
+        let (r, _) = self.start().await;
+        let e = self
+            .an_energy_whose_wavelength_is_refused(&r, "HLM", stands_at)
+            .await;
+        let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
+            .await
+            .unwrap();
+        r.put(self.prog.e, e).await;
+        while moving.recv_f64().await != Some(1.0) {}
+        self.at_when_done(&r, moving, stands_at).await;
+        r.put("M:th.HLM", highest).await;
+        let refused = self
+            .an_energy_whose_wavelength_is_refused(&r, "LLM", 9.1)
+            .await;
+        r.put(self.prog.e, refused).await;
+        r.until("the refusal", |r| r.s(r.prog.msg2) == "Command ignored")
+            .await;
+        self.stays(&r).await;
+        let (shown, limit) = (r.f(self.prog.e), r.f("M:m:E.LLM"));
+        assert!((shown / limit - 1.0).abs() < 1e-12, "{limit} {}", r.shown());
+        assert_ne!(r.s(r.prog.msg2), "Command ignored", "{}", r.shown());
+    }
+
     /// A motor record, here the energy's, keeps a setpoint outside new limits.
     async fn a_typed_energy_past_a_new_limit(self) {
         let (r, _) = self.start().await;
@@ -4457,6 +4534,13 @@ cases! {
 
     kohzu_a_z_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
     kohzu_a_y_limit_drawn_in: kohzu().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
+    kohzu_soft_an_energy_at_its_highest: kohzu_soft().free().an_energy_at_its_limit("LLM", 8.7548);
+    kohzu_soft_an_energy_at_its_lowest: kohzu_soft().free().an_energy_at_its_limit("HLM", 17.2134);
+    kohzu_soft_an_energy_at_its_highest_after_a_stop: kohzu_soft().free().an_energy_at_its_limit_after_a_stop("LLM", 9.1);
+    kohzu_soft_an_energy_at_its_lowest_after_a_stop: kohzu_soft().free().an_energy_at_its_limit_after_a_stop("HLM", 12.1);
+    kohzu_soft_a_refused_energy_at_a_limit: kohzu_soft().free().a_refused_energy_goes_back_to_a_limit(17.2134, 17.2134);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_refused_energy_past_a_limit: kohzu_soft().free().a_refused_energy_goes_back_to_a_limit(17.2134, 16.0);
     kohzu_soft_a_z_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
     kohzu_soft_a_y_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
     ml_mono_a_z_limit_drawn_in: ml_mono().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");

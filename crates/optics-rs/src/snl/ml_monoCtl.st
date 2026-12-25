@@ -567,7 +567,8 @@ double temp;
 	ASK(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, EReq, E_mon, ELo, EHi); \
 	THE_LAST_COUNTS
-#define BACK_TO(PREV)	PREV
+#define TAKEN(WHAT, X)	X
+#define BACK_TO(WHAT, PREV)	PREV
 #define LATTICE_TYPED	(efTest(Order_mon) || efTest(D_mon))
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
 #define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+thTweakInc+thTweakDec)

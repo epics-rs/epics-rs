@@ -624,7 +624,8 @@ double  theta2LoMot;
 #define BY_ENERGY(WHAT)	(BEATS(ASKED_E, WHAT) || BEATS(ASKED_LAMBDA, WHAT))
 #define BY_ANGLE(WHAT)	((opMode == 0 && BEATS(ASKED_THETA, WHAT)) || \
 	(opMode == 2 && BEATS(ASKED_THETA2, WHAT)))
-#define BACK_TO(PREV)	PREV
+#define TAKEN(WHAT, X)	X
+#define BACK_TO(WHAT, PREV)	PREV
 #define PHI_LIMITS_TYPED	(efTest(phi1MotHiLim_mon) || efTest(phi1MotLoLim_mon) || \
 	efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon))
 #define LATTICE_TYPED	(efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) || \

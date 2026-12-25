@@ -319,7 +319,7 @@ test-group = 'ioc_unthrottled'
 # 240 s deadline, so a hang fails with the program's report rather than a
 # bare SIGTERM. Sets no test group, so first-match leaves those alone.
 [[profile.default.overrides]]
-filter = 'package(seq-validate) & (test(=ioc::pv_get_async) | test(=ioc::pv_get_complete))'
+filter = 'package(seq-validate) & (test(=validate::ioc::pv_get_async) | test(=validate::ioc::pv_get_complete))'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # A cold `cargo check` of the generated crates and what they depend on: 30 s

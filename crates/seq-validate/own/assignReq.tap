@@ -1,0 +1,8 @@
+1..7
+ok  1 - pvPut(x, ASYNC)==pvStatOK
+ok  2 - pvAssign(x, "assignReqFast")==pvStatOK
+ok  3 - pvPut(x, ASYNC)==pvStatOK
+ok  4 - pvPut(x, SYNC, 10.0)==pvStatOK
+ok  5 - pvGet(x, SYNC, 10.0)==pvStatOK
+ok  6 - x==2
+ok  7 - pvPut(synced, SYNC, 1000.0)==pvStatDISCONN

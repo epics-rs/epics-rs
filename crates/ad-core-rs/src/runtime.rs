@@ -26,7 +26,7 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-use epics_libcom_rs::runtime::answered;
+use epics_libcom_rs::runtime::sync::mpsc;
 pub use epics_libcom_rs::runtime::task::{StackSizeClass, ThreadPriority};
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -66,7 +66,7 @@ impl fmt::Display for TryRecvError {
 impl std::error::Error for TryRecvError {}
 
 /// Cloneable sender side of an acquisition command channel.
-pub struct CommandSender<T>(answered::Sender<T>);
+pub struct CommandSender<T>(mpsc::Sender<T>);
 
 impl<T> Clone for CommandSender<T> {
     fn clone(&self) -> Self {
@@ -90,7 +90,7 @@ impl<T> CommandSender<T> {
 }
 
 /// Receiver side of an acquisition command channel.
-pub struct CommandReceiver<T>(answered::BoundedReceiver<T>);
+pub struct CommandReceiver<T>(mpsc::Receiver<T>);
 
 impl<T> CommandReceiver<T> {
     /// Await the next command. Returns `None` when all senders have been dropped.
@@ -109,7 +109,7 @@ impl<T> CommandReceiver<T> {
 
 /// Create a bounded acquisition command channel.
 pub fn command_channel<T>(capacity: usize) -> (CommandSender<T>, CommandReceiver<T>) {
-    let (tx, rx) = answered::bounded(capacity.max(1));
+    let (tx, rx) = mpsc::channel(capacity.max(1));
     (CommandSender(tx), CommandReceiver(rx))
 }
 

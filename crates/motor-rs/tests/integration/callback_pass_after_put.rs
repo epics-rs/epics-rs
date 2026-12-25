@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use asyn_rs::interfaces::motor::MotorStatus;
-use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::{Record, ScanType};
@@ -24,7 +24,6 @@ use motor_rs::device_support::MotorDeviceSupport;
 use motor_rs::flags::{MotorCommand, MstaFlags};
 use motor_rs::poll_loop::ToAxis;
 use motor_rs::trace::{MotorTrace, TraceUser};
-use tokio::sync::mpsc;
 
 /// The retries a stale pass would spend: with some left it retries the
 /// move, with none it ends it.
@@ -39,7 +38,7 @@ struct Rig {
     /// The settle delay's pulse.
     delay_pulse: mpsc::Receiver<()>,
     _poll_cmd_rx: mpsc::Receiver<motor_rs::poll_loop::PollCommand>,
-    motor_cmd_rx: answered::Receiver<ToAxis>,
+    motor_cmd_rx: mpsc::UnboundedReceiver<ToAxis>,
     state: SharedDeviceState,
 }
 
@@ -98,7 +97,7 @@ impl Rig {
         rec.put_field("RTRY", EpicsValue::Short(rtry)).unwrap();
         rec.put_field("DLY", EpicsValue::Double(dly)).unwrap();
         let (poll_cmd_tx, _poll_cmd_rx) = mpsc::channel(16);
-        let (motor_cmd_tx, motor_cmd_rx) = answered::channel();
+        let (motor_cmd_tx, motor_cmd_rx) = mpsc::unbounded_channel();
         let mut dev = MotorDeviceSupport::new(
             trace,
             Duration::from_secs(1),

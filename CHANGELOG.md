@@ -397,7 +397,7 @@ Command lines
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - asyn: `PortDriverBase::leave_port`, with which a driver does the slow work of a write beside its port, `hold_answer`, with which the write is answered when work it left to another thread is done, and `PortHandle::serve`, which marks a thread that works for a port.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
-- stream: for a bus of your own, `StreamBusInterface::read_more_request`, which ends a message that has begun, `Client::input_ends` and `Client::async_disconnect_callback`; `DriverCallback::holding` counts the input a callback keeps.
+- stream: for a bus of your own, `StreamBusInterface::read_more_request`, which asks for the rest of a message that has begun, `Client::input_ends` and `Client::async_disconnect_callback`; `DriverCallback::holding` counts the input a callback keeps.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.

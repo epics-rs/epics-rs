@@ -152,6 +152,13 @@ fn a_loss_in_the_records_own_chain() {
     });
 }
 
+fn whole(text: &str) -> InterruptValue {
+    InterruptValue {
+        eom_reason: EomReason::END,
+        ..octet(text)
+    }
+}
+
 /// C asks for a poll there, and the line goes on with the next one.
 #[test]
 fn before_the_end_of_a_line_that_only_a_timeout_ends() {
@@ -162,10 +169,6 @@ fn before_the_end_of_a_line_that_only_a_timeout_ends() {
         let protocol = "Terminator = ''; PollPeriod = 100000; p { in \"%d\"; }";
         let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
         wait_until("the I/O Intr run", || polls(&ioc));
-        let whole = |text| InterruptValue {
-            eom_reason: EomReason::END,
-            ..octet(text)
-        };
         let band = LowBand::queue().wait();
         driver(&ioc, move |port| {
             port.interrupts().notify(whole("12"));
@@ -193,10 +196,7 @@ fn before_the_end_of_a_line_the_port_has_no_read_for() {
         driver(&ioc, Ioc::port_idle);
         let band = LowBand::queue().wait();
         driver(&ioc, |port| {
-            port.interrupts().notify(InterruptValue {
-                eom_reason: EomReason::END,
-                ..octet("12")
-            });
+            port.interrupts().notify(whole("12"));
             input(port, "34");
         });
         for op in [
@@ -213,11 +213,189 @@ fn before_the_end_of_a_line_the_port_has_no_read_for() {
     });
 }
 
+const NO_END: &str = "Terminator = ''";
+const LF: &str = "Terminator = LF";
+/// The port's own.
+const PORTS_LF: &str = "Separator = ''";
+
+/// `REC` begins a line with 34, its last cycle's `SLOW` at the port, which
+/// goes on at the sender's word and has `rest` to read.
+async fn begun_behind_slow(ends: &str, read_timeout: u32, rest: &str) -> (Ioc, Sender<()>) {
+    let protocol =
+        format!("{ends}; PollPeriod = 100000; ReadTimeout = {read_timeout}; p {{ in \"%d\"; }}");
+    let ioc = ioc(&protocol, RECORDS, true, |_| {}).await;
+    wait_until("the I/O Intr run", || polls(&ioc));
+    driver(&ioc, Ioc::port_idle);
+    if ends == PORTS_LF {
+        let eos = RequestOp::SetInputEos { eos: b"\n".into() };
+        ioc.port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+    }
+    let data = format!("P{rest}").into_bytes();
+    let write = RequestOp::OctetWrite { data };
+    ioc.port.submit_blocking(write, AsynUser::new(0)).unwrap();
+    let (go, waits) = channel();
+    *ioc.go.lock().unwrap() = Some(waits);
+    let band = LowBand::queue().wait();
+    let line = if ends == LF { "12\n" } else { "12" };
+    driver(&ioc, move |port| {
+        port.interrupts().notify(whole(line));
+        input(port, "34");
+    });
+    drop(band);
+    wait_until("SLOW", || ioc.go.lock().unwrap().is_none());
+    (ioc, go)
+}
+
+/// `begun_behind_slow`, the read for the rest asked for.
+async fn asked_behind_slow(ends: &str, read_timeout: u32, rest: &str) -> (Ioc, Sender<()>) {
+    let (ioc, go) = begun_behind_slow(ends, read_timeout, rest).await;
+    ioc.until("N", "1").await;
+    wait_until("the next run", || polls(&ioc));
+    (ioc, go)
+}
+
+#[test]
+fn before_the_end_of_a_line_while_the_port_is_busy() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, _go) = begun_behind_slow(NO_END, 100, "TIMEOUT").await;
+        ioc.until("REC", "34").await;
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// The port's read takes none of the time that went by before it.
+fn before_a_line_begun_that_waited(ends: &'static str) {
+    test_block_on(async {
+        let (ioc, go) = asked_behind_slow(ends, 100_000, "TIMEOUT").await;
+        timers_due(Duration::from_millis(100));
+        go.send(()).unwrap();
+        driver(&ioc, Ioc::port_idle);
+        let time = *ioc.read_time.lock().unwrap();
+        assert!(time < Duration::from_millis(99_950), "{time:?}");
+        assert!(!time.is_zero());
+    });
+}
+
+#[test]
+fn before_a_line_begun_that_waited_for_the_port() {
+    if !crate::common::ran_in_own_process() {
+        before_a_line_begun_that_waited(NO_END);
+    }
+}
+
+#[test]
+fn before_a_terminated_line_begun_that_waited_for_the_port() {
+    if !crate::common::ran_in_own_process() {
+        before_a_line_begun_that_waited(LF);
+    }
+}
+
+/// The `rest` is what the port reads when it goes on, though it was busy for
+/// longer than a `read_timeout` of 20 ms.
+fn before_the_end_that_the_port_has(ends: &str, read_timeout: u32, rest: &str) {
+    test_block_on(async {
+        let (ioc, go) = asked_behind_slow(ends, read_timeout, rest).await;
+        timers_due(Duration::from_millis(100));
+        go.send(()).unwrap();
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "3456");
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+#[test]
+fn before_the_end_of_a_line_that_comes_while_the_port_reads() {
+    if !crate::common::ran_in_own_process() {
+        before_the_end_that_the_port_has(LF, 100_000, "LATE56\n");
+    }
+}
+
+#[test]
+fn before_the_end_of_a_line_that_waits_in_a_busy_port() {
+    if !crate::common::ran_in_own_process() {
+        before_the_end_that_the_port_has(LF, 20, "56\n");
+    }
+}
+
+#[test]
+fn before_the_end_of_a_line_that_the_port_ends() {
+    if !crate::common::ran_in_own_process() {
+        before_the_end_that_the_port_has(PORTS_LF, 20, "56\n");
+    }
+}
+
+/// The port layer that looks for the terminator waits for each piece as long
+/// as for the first.
+#[test]
+fn before_the_end_of_a_line_that_comes_in_pieces() {
+    if !crate::common::ran_in_own_process() {
+        before_the_end_that_the_port_has(LF, 100_000, "5|TIMEOUT|6\n");
+    }
+}
+
+/// The time the port waited for more counts, too.
+#[test]
+fn before_a_line_that_comes_to_a_halt() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = asked_behind_slow(LF, 100_000, "5|TIMEOUT|TIMEOUT").await;
+        timers_due(Duration::from_millis(100));
+        go.send(()).unwrap();
+        driver(&ioc, Ioc::port_idle);
+        let time = *ioc.read_time.lock().unwrap();
+        assert!(time < Duration::from_secs(50), "{time:?}");
+    });
+}
+
+/// Or every later message is cut at a wrong place, for good.
+#[test]
+fn before_the_rest_of_a_message_of_a_set_length_is_lost() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ends = "Terminator = ''; MaxInput = 3";
+        let (ioc, go) = asked_behind_slow(ends, 20, "TIMEOUT").await;
+        go.send(()).unwrap();
+        driver(&ioc, Ioc::port_idle);
+        timers_due(Duration::from_millis(100));
+        driver(&ioc, |port| input(port, "567"));
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "567");
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// Nobody else reads the rest of a line only a timeout ends.
+#[test]
+fn before_the_rest_of_a_line_that_only_a_timeout_ends() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = asked_behind_slow(NO_END, 100_000, "LATE56").await;
+        go.send(()).unwrap();
+        driver(&ioc, Ioc::port_idle);
+        driver(&ioc, |port| port.interrupts().notify(whole("78")));
+        ioc.until("N", "2").await;
+        assert_eq!(ioc.get("REC"), "345678");
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
 /// `REC` begins the line of its next cycle, whose rest is `read` by the port
 /// or comes by itself after the port's read ended at once.
-async fn before_a_line_begun(read: bool) {
-    let protocol = "Terminator = LF; PollPeriod = 100000; ReadTimeout = 100000; p { in \"%d\"; }";
-    let ioc = ioc(protocol, RECORDS, true, |_| {}).await;
+async fn before_a_line_begun(read: bool, read_timeout: u32, value: &str) {
+    let protocol = format!(
+        "Terminator = LF; PollPeriod = 100000; ReadTimeout = {read_timeout}; p {{ in \"%d\"; }}"
+    );
+    let ioc = ioc(&protocol, RECORDS, true, |_| {}).await;
     wait_until("the I/O Intr run", || polls(&ioc));
     driver(&ioc, Ioc::port_idle);
     if read {
@@ -233,22 +411,30 @@ async fn before_a_line_begun(read: bool) {
         timers_due(Duration::from_millis(100));
         driver(&ioc, |port| input(port, "3\n"));
     }
-    ioc.until("REC", "23").await;
     ioc.until("N", "2").await;
+    assert_eq!(ioc.get("REC"), value);
     assert_eq!(ioc.get("AL"), "0");
 }
 
 #[test]
 fn before_the_rest_of_a_line_comes_by_itself() {
     if !crate::common::ran_in_own_process() {
-        test_block_on(before_a_line_begun(false));
+        test_block_on(before_a_line_begun(false, 100_000, "23"));
+    }
+}
+
+/// The start of a line is lost with its end, whatever ends it.
+#[test]
+fn before_the_rest_of_a_line_comes_after_the_read_timeout() {
+    if !crate::common::ran_in_own_process() {
+        test_block_on(before_a_line_begun(false, 20, "3"));
     }
 }
 
 #[test]
 fn before_the_rest_of_a_line_is_read() {
     if !crate::common::ran_in_own_process() {
-        test_block_on(before_a_line_begun(true));
+        test_block_on(before_a_line_begun(true, 100_000, "23"));
     }
 }
 

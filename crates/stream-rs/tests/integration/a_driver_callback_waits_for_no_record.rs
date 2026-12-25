@@ -49,7 +49,7 @@ pub(super) const PORT: &str = "DEV";
 /// `TIMEOUT` is a read's timeout, `SILENCE` one that comes when the read's time
 /// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
 /// finding the connection closed, `AGAIN` before one a new connection made as it
-/// is read. After an asynInt32 write of 7 or 8 the next
+/// is read, `LATE` before one that is there for a read which has time. After an asynInt32 write of 7 or 8 the next
 /// read finds it closed, and after 8 a connect fails once.
 struct Dev {
     db: Arc<PvDatabase>,
@@ -58,6 +58,7 @@ struct Dev {
     base: PortDriverBase,
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
+    read_time: Arc<Mutex<Duration>>,
     reads: Arc<AtomicUsize>,
     refuses: bool,
     reply: &'static [u8],
@@ -130,6 +131,8 @@ impl PortDriver for Dev {
     }
     fn read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        let time = user.timeout.unwrap_or_default();
+        *self.read_time.lock().unwrap() = time;
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
             if let Some(last) = piece.strip_suffix(b"EOF") {
@@ -142,10 +145,15 @@ impl PortDriver for Dev {
                 self.base.set_connected(true);
                 rest
             });
+            let piece = match piece.strip_prefix(b"LATE") {
+                Some(_) if time.is_zero() => b"TIMEOUT",
+                Some(late) => late,
+                None => piece,
+            };
             let status = match piece {
                 b"SILENCE" => {
                     let (_quiet, input) = channel::<()>();
-                    let _ = input.recv_timeout(user.timeout.unwrap_or_default());
+                    let _ = input.recv_timeout(time);
                     AsynStatus::Timeout
                 }
                 b"TIMEOUT" => AsynStatus::Timeout,
@@ -229,6 +237,8 @@ pub(super) struct Ioc {
     pub(super) db: Arc<PvDatabase>,
     pub(super) port: PortHandle,
     pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
+    /// What the last read had.
+    pub(super) read_time: Arc<Mutex<Duration>>,
     pub(super) reads: Arc<AtomicUsize>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
@@ -267,6 +277,7 @@ pub(super) async fn ioc_on(
     base.install_octet_interpose(Box::new(EosInterpose::default()));
     let db = Arc::new(PvDatabase::new());
     let go = Arc::new(Mutex::new(None));
+    let read_time = Arc::new(Mutex::new(Duration::ZERO));
     let reads = Arc::new(AtomicUsize::new(0));
     let dev = Dev {
         db: db.clone(),
@@ -275,6 +286,7 @@ pub(super) async fn ioc_on(
         base,
         called_back: false,
         pieces: VecDeque::new(),
+        read_time: read_time.clone(),
         reads: reads.clone(),
         refuses: false,
         reply: b"",
@@ -309,6 +321,7 @@ pub(super) async fn ioc_on(
         db,
         port,
         go,
+        read_time,
         reads,
         writes,
     }

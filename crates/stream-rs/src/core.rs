@@ -2678,7 +2678,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             let (bus, poll_period) = (self.bus(), self.poll_period.get());
             let read_timeout = self.read_timeout.get();
             return accepted(if begun {
-                bus.bus_read_more_request(poll_period, read_timeout, expected_input)
+                let timeout_ends = self.timeout_ends_input();
+                bus.bus_read_more_request(poll_period, read_timeout, expected_input, timeout_ends)
             } else {
                 bus.bus_read_request(poll_period, read_timeout, expected_input, true)
             });

@@ -478,10 +478,11 @@ int     ainp_fifo_write;
 int     ainp_fifo_read;
 int     hsc_silent_reads;   /* questions without any text for an answer */
 int     asking;             /* the questions to this axis were answered yet */
+int     denied;             /* the last one was, with an ERROR */
 int     got;                /* the last processing of the record gave a text */
 int     texts;
 double  before;
-double  h_missed;           /* when a question to h had no answer, or 0 */
+double  h_missed;           /* when h did not answer all questions, or 0 */
 double  v_missed;
 string  ainp_fifo[FIFO_SIZE];
 string  scratch;
@@ -532,11 +533,13 @@ string  hsc_response;
 }
 /* A text that is not the answer is a late one, or of the other axis: it is
 ** read away. After a question without an answer the next one could get that
-** answer, so the axis is asked nothing more now.
+** answer, so the axis is asked nothing more now. An ERROR is no value, and no
+** answer is to come after it.
 ** C defect fixed: C took any text for the answer. */
 #define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)                                 \
 {                                                                           \
     strcpy(hsc_response, "");                                               \
+    denied = 0;                                                             \
     if (asking)                                                             \
     {                                                                       \
         WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);                    \
@@ -544,15 +547,16 @@ string  hsc_response;
         for (texts = 1; got && !isAnswer(hsc_command, s_answer); texts++)   \
         {                                                                   \
             DEBUG_PRINT2(10,"<%s> dropped %s",hsc_command,s_answer);        \
+            if (isRefusal(hsc_command, s_answer)) denied = 1;               \
             got = 0;                                                        \
-            if (texts < STRANGE_TEXTS)                                      \
+            if (!denied && texts < STRANGE_TEXTS)                           \
             {                                                               \
                 PVPUT(s_tmod, TMOD_READ);                                   \
                 PROCESS_HSC(PVPUT(s_proc, 1));                              \
             }                                                               \
         }                                                                   \
-        if (got) strcpy(hsc_response, s_answer);                            \
-        else     asking = 0;                                                \
+        if (got)          strcpy(hsc_response, s_answer);                   \
+        else if (!denied) asking = 0;                                       \
         DEBUG_PRINT2(10,"<%s> -> <%s>",hsc_command,hsc_response);           \
     }                                                                       \
 }
@@ -629,50 +633,46 @@ string  hsc_response;
         PVPUT(s_fctl,  FCTL);                   \
     }                                           \
 }
+/* What the controller does not tell is 0, not the value of a module that had
+** the axis before. */
 #define READ_HSC_CSW(ID,CSW,SP,SL,SB,SE,SK,SA,ST)           \
 {                                                           \
     WRITE_READ_HSC(ID,HSC1_RD_CONTROL_WORD);                \
-    if( sscanf(hsc_response,"%*s %*s %d",&CSW) == 1 )       \
-    {                                                       \
-        DEBUG_PRINT2(10,"%s cntrl word data %d",ID,CSW);    \
-        PVPUT(SP, (HSC1_CSW_PWRLVL & CSW) );                \
-        PVPUT(SL,((HSC1_CSW_LIMITS & CSW)?1:0) );           \
-        PVPUT(SB,((HSC1_CSW_BANNER & CSW)?1:0) );           \
-        PVPUT(SE,((HSC1_CSW_ECHO   & CSW)?1:0) );           \
-        PVPUT(SK,((HSC1_CSW_LOCK   & CSW)?1:0) );           \
-        PVPUT(SA,((HSC1_CSW_ALIAS  & CSW)?1:0) );           \
-        PVPUT(ST,((HSC1_CSW_TEXT   & CSW)?1:0) );           \
-    }                                                       \
-    else                                                    \
+    if( sscanf(hsc_response,"%*s %*s %d",&CSW) != 1 )       \
     {                                                       \
         DEBUG_PRINT1(1,"%s cntrl word format error",ID);    \
+        CSW = 0;                                            \
     }                                                       \
+    DEBUG_PRINT2(10,"%s cntrl word data %d",ID,CSW);        \
+    PVPUT(SP, (HSC1_CSW_PWRLVL & CSW) );                    \
+    PVPUT(SL,((HSC1_CSW_LIMITS & CSW)?1:0) );               \
+    PVPUT(SB,((HSC1_CSW_BANNER & CSW)?1:0) );               \
+    PVPUT(SE,((HSC1_CSW_ECHO   & CSW)?1:0) );               \
+    PVPUT(SK,((HSC1_CSW_LOCK   & CSW)?1:0) );               \
+    PVPUT(SA,((HSC1_CSW_ALIAS  & CSW)?1:0) );               \
+    PVPUT(ST,((HSC1_CSW_TEXT   & CSW)?1:0) );               \
 }
 #define READ_HSC_BACKLASH(ID,BL)                         \
 {                                                        \
     WRITE_READ_HSC(ID,HSC1_RD_GEAR_BACKLASH);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&BL) == 1)      \
-    {                                                    \
-        DEBUG_PRINT2(10,"%s backlash %d",ID,BL);         \
-        pvPut(BL,SYNC);                                  \
-    }                                                    \
-    else                                                 \
+    if (sscanf(hsc_response,"%*s %*s %d",&BL) != 1)      \
     {                                                    \
         DEBUG_PRINT1(1,"%s backlash format error",ID);   \
+        BL = 0;                                          \
     }                                                    \
+    DEBUG_PRINT2(10,"%s backlash %d",ID,BL);             \
+    pvPut(BL,SYNC);                                      \
 }
 #define READ_HSC_STEPDELAY(ID,SD)                           \
 {                                                           \
     WRITE_READ_HSC(ID,HSC1_RD_MOTOR_STEP_DELAY);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&SD) == 1)         \
-    {                                                       \
-        DEBUG_PRINT2(10,"%s step delay %d",ID,SD);          \
-        pvPut(SD,SYNC);                                     \
-    }                                                       \
-    else                                                    \
+    if (sscanf(hsc_response,"%*s %*s %d",&SD) != 1)         \
     {                                                       \
         DEBUG_PRINT1(1,"%s step delay format error",ID);    \
+        SD = 0;                                             \
     }                                                       \
+    DEBUG_PRINT2(10,"%s step delay %d",ID,SD);              \
+    pvPut(SD,SYNC);                                         \
 }
 
 #define MIN(A,B,C)              {if ((A)<(B)) {(C)=(A);} else {(C)=(B);}}
@@ -1056,9 +1056,11 @@ string  hsc_response;
         ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP);    \
     }                                                   \
 }
-/* not read, and the answer to the last question is not to come any more */
-#define UNREAD(AXIS)                                        \
-    (AXIS##_state == TARGET_LOST                            \
+/* not all questions to the axis were answered */
+#define UNREAD(AXIS)    (AXIS##_state == TARGET_LOST || AXIS##_missed)
+/* and the answer to the last one is not to come any more */
+#define RETRY_DUE(AXIS)                                     \
+    (UNREAD(AXIS)                                           \
      && (AXIS##_missed + LATE_ANSWER < timeNow()            \
          || AXIS##_missed > timeNow()))
 /* Read the outer limit and the origin of an axis. Without both neither its
@@ -1091,7 +1093,7 @@ string  hsc_response;
     }                                                                       \
     else                                                                    \
     {                                                                       \
-        AXIS##_missed = timeNow();                                          \
+        asking = 0;                                                         \
         DEBUG_PRINT1(5, "Could not read outer limit and origin of %s", ID); \
     }                                                                       \
 }
@@ -1290,23 +1292,33 @@ ss xiahsc {
          What to do when each of these fails?
        */
       hsc_silent_reads = 0;
-      if (UNREAD(h)) {
+      /* The program works without the parameters it only shows: they are read
+      ** after the limits, and one without an answer is no error. */
+      if (RETRY_DUE(h)) {
         asking = 1;
+        if (h_state == TARGET_LOST) {
+          READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+        }
         READ_HSC_STEPDELAY(hID,hStepDelay);
         READ_HSC_BACKLASH(hID,hGearBacklash);
         READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
-        READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+        h_missed = (asking && h_state != TARGET_LOST) ? 0 : timeNow();
       }
-      if (UNREAD(v)) {
+      if (RETRY_DUE(v)) {
         asking = 1;
+        if (v_state == TARGET_LOST) {
+          READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+        }
         READ_HSC_CSW(vID,vCSW,vStPwr,vStLmts,vStBan,vStEcho,vStLock,vStAlias,vStText);
         READ_HSC_BACKLASH(vID,vGearBacklash);
         READ_HSC_STEPDELAY(vID,vStepDelay);
-        READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+        v_missed = (asking && v_state != TARGET_LOST) ? 0 : timeNow();
       }
 
-      if (hsc_silent_reads) REPORT_COMM_ERROR("communications error");
-      if (h_state == TARGET_LOST || v_state == TARGET_LOST) REST_ERROR();
+      if (h_state == TARGET_LOST || v_state == TARGET_LOST) {
+        if (hsc_silent_reads) REPORT_COMM_ERROR("communications error");
+        REST_ERROR();
+      }
       PVPUT(locate, 1);  /* update the positions from the controller */
 
     } state idle
@@ -1448,7 +1460,7 @@ ss xiahsc {
      * an axis that was not read is, before its position: a read may wait, so
      * not beside a move
      */
-    when (locate && !hBusy && !vBusy && (UNREAD(h) || UNREAD(v))) {
+    when (locate && !hBusy && !vBusy && (RETRY_DUE(h) || RETRY_DUE(v))) {
     } state init_limits
 
     /*

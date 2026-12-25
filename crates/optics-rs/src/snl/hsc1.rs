@@ -54,6 +54,20 @@ pub(super) fn isAnswer(out: impl CSrc, input: impl CSrc) -> c_int {
     })
 }
 
+/// `isRefusal`: `input` refuses a command to the axis of the command `out`.
+#[allow(non_snake_case)]
+pub(super) fn isRefusal(out: impl CSrc, input: impl CSrc) -> c_int {
+    let (out, input) = (out.to_c_vec(), input.to_c_vec());
+    let id = out.iter().position(|&c| c == b' ').unwrap_or(out.len());
+    let word = SeqVar::new(SeqString::new());
+    c_int::from(
+        validateResponse(&out[..], &input[..]) != 0
+            && input.get(id) == Some(&b' ')
+            && sscanf(&input[..], "%*s %39s", &[&word]) == 1
+            && strcmp(&word, "ERROR;") == 0,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +117,24 @@ mod tests {
         ] {
             assert_eq!(isAnswer("!H-1 P", reply), p, "P {reply:?}");
             assert_eq!(isAnswer("!H-1 R 2", reply), r, "R {reply:?}");
+        }
+    }
+
+    /// The C text of `isRefusal`, glibc-run on each row.
+    #[test]
+    fn is_refusal_takes_an_error_of_the_axis() {
+        for (reply, refusal) in [
+            ("%H-1 ERROR; 5", 1),
+            ("%H-1 ERROR;", 1),
+            ("%H-1 ERROR 5", 0),
+            ("%H-1 OK 5", 0),
+            ("%H-1 P 900 1300 DONE;", 0),
+            ("%H-1", 0),
+            ("", 0),
+            ("%V-1 ERROR; 5", 0),
+            ("%H-12 ERROR; 5", 0),
+        ] {
+            assert_eq!(isRefusal("!H-1 R 5", reply), refusal, "{reply:?}");
         }
     }
 }

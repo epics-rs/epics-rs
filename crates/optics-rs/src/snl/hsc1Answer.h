@@ -51,4 +51,13 @@ int isAnswer(char *out, char *in)
 	return n == 3 || (sscanf(in, "%*s %*s %39s", word) == 1 && !strcmp(word, "BUSY;"));
 }
 
+/* "in" refuses a command to the axis of "out": "%id ERROR; n" */
+int isRefusal(char *out, char *in)
+{
+	char word[40];
+
+	return validateResponse(out, in) && in[strcspn(out, " ")] == ' '
+	       && sscanf(in, "%*s %39s", word) == 1 && !strcmp(word, "ERROR;");
+}
+
 }%

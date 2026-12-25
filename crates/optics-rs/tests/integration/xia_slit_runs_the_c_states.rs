@@ -35,8 +35,8 @@ const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
 
 /// What init sends to the H-1 / V-1 pair.
 const BOOT_SEEN: [&str; 13] = [
-    "!ALL K", "!ALL P", "!H-1 R 5", "!H-1 R 6", "!H-1 R 7", "!H-1 R 1", "!H-1 R 2", "!V-1 R 7",
-    "!V-1 R 6", "!V-1 R 5", "!V-1 R 1", "!V-1 R 2", "!ALL P",
+    "!ALL K", "!ALL P", "!H-1 R 1", "!H-1 R 2", "!H-1 R 5", "!H-1 R 6", "!H-1 R 7", "!V-1 R 1",
+    "!V-1 R 2", "!V-1 R 7", "!V-1 R 6", "!V-1 R 5", "!ALL P",
 ];
 
 /// H-1 has blades at 1 and 2 (raw 1200 and 1600 against origin 800) and
@@ -823,7 +823,7 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
         IDS,
     )
     .await;
-    let all = ["!ALL K", "!ALL P", "!H-1 R 5", "!V-1 R 7", "!ALL P"];
+    let all = ["!ALL K", "!ALL P", "!H-1 R 1", "!V-1 R 1", "!ALL P"];
     init_sent(&rig, all.len()).await;
     assert_eq!(rig.hsc.seen(), all);
     settled(
@@ -854,11 +854,16 @@ fn not_read(rig: &Rig, axis: &str) {
     }
 }
 
-/// Ask for a locate until the axes that were not read are: an axis is not
-/// asked again before its late answer must have come.
+/// Ask for a locate until the axes that were not read are.
 async fn read_again(rig: &Rig) {
+    locate_until(rig, || v(rig, "error") == 0.0).await;
+}
+
+/// Ask for a locate until `read`: an axis is not asked again before its late
+/// answer must have come.
+async fn locate_until(rig: &Rig, read: impl Fn() -> bool) {
     let start = Instant::now();
-    while v(rig, "error") != 0.0 {
+    while !read() {
         assert!(start.elapsed() < FACT_BUDGET, "{:?}", s(rig, "errMsg"));
         put_hsc(rig, "locate", "1").await;
         ms(500).await;
@@ -874,20 +879,21 @@ async fn read_again(rig: &Rig) {
 /// C defect fixed: C took it.
 #[epics_base_rs::epics_test]
 async fn a_late_answer_is_none_to_the_next_question() {
-    let Some(&(question, late)) = rig::case_of(&[
-        ("!H-1 R 5", 700),
-        ("!H-1 R 1", 320),
-        ("!H-1 R 1", 700),
-        ("!H-1 R 2", 700),
-        ("!V-1 R 5", 320),
-        ("!V-1 R 1", 1500),
+    // The replies after a late one are late too. An axis works without R 5.
+    let Some(&(question, late, lost)) = rig::case_of(&[
+        ("!H-1 R 5", 700, None),
+        ("!H-1 R 1", 320, Some("h")),
+        ("!H-1 R 1", 700, Some("h")),
+        ("!H-1 R 2", 700, Some("h")),
+        ("!V-1 R 5", 320, None),
+        ("!V-1 R 1", 1500, Some("v")),
     ]) else {
         return;
     };
     let setup = |hsc: &Hsc1| {
         h1(hsc);
         hsc.set("H-1", |m| m.step_delay = 3);
-        hsc.set("V-1", |m| (m.a, m.b) = (800, 1200));
+        hsc.set("V-1", |m| (m.a, m.b, m.step_delay) = (800, 1200, 4));
         hsc.reply_late_to(question, late);
     };
     let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
@@ -896,15 +902,22 @@ async fn a_late_answer_is_none_to_the_next_question() {
         rig::run_again_if(rig.hsc.late_reply_was_in_time());
         v(&rig, "error") == 18.0
     };
-    assert!(eventually(missed).await, "no error");
-    not_read(&rig, if question.starts_with("!H") { "h" } else { "v" });
-    read_again(&rig).await;
+    if let Some(axis) = lost {
+        assert!(eventually(missed).await, "no error");
+        not_read(&rig, axis);
+    } else {
+        assert!(eventually(|| missed() || v(&rig, "bRB") != 0.0).await);
+    }
+    // One that does without R 5 shows no error.
+    let delays = || [v(&rig, "hStepDelayLI"), v(&rig, "vStepDelayLI")];
+    locate_until(&rig, || v(&rig, "error") == 0.0 && delays() == [3.0, 4.0]).await;
     h_at(&rig, 1.0, 2.0).await;
     v_at(&rig, 2.0, 1.0).await;
     settled(
         &rig,
         &[
             ("hStepDelayLI", 3.0),
+            ("vStepDelayLI", 4.0),
             ("hOuterLimitLI", 4800.0),
             ("hOriginLI", 800.0),
             ("l.LOPR", -2.0),
@@ -991,6 +1004,104 @@ async fn a_limit_or_an_origin_is_taken_from_its_own_answer_only() {
         ],
     )
     .await;
+}
+
+/// A controller that refuses a parameter of the program's displays leaves the
+/// axis its limits, its moves and the other parameters.
+#[epics_base_rs::epics_test]
+async fn a_refused_parameter_leaves_the_axis_its_moves() {
+    let Some(&refused) = rig::case_of(&["R 5", "R 6", "R 7"]) else {
+        return;
+    };
+    let set = |m: &mut Module| (m.csw, m.step_delay, m.backlash) = (2, 3, 25);
+    let rig = boot(|hsc| {
+        for id in HV {
+            hsc.set(id, set);
+            hsc.reply_to(&format!("!{id} {refused}"), &format!("%{id} ERROR; 5"));
+        }
+    })
+    .await;
+    assert_eq!(rig.hsc.seen(), BOOT_SEEN);
+    h_at(&rig, 1.0, 2.0).await;
+    for axis in ["h", "v"] {
+        for (cmd, li, value) in [
+            ("R 5", "StepDelayLI", 3.0),
+            ("R 6", "GearBacklashLI", 25.0),
+            ("R 7", "StatPwrMI", 2.0),
+        ] {
+            let want = if cmd == refused { 0.0 } else { value };
+            assert_eq!(v(&rig, &format!("{axis}{li}")), want, "{axis} {cmd}");
+        }
+    }
+    put_hsc(&rig, "l", "3").await;
+    h_at(&rig, 3.0, 2.0).await;
+    put_hsc(&rig, "b", "3").await;
+    v_at(&rig, 3.0, 0.0).await;
+    let moves = ["!H-1 M 2000 1600", "!V-1 M 400 1600"];
+    assert_eq!(orders(&rig, BOOT_SEEN.len()), moves);
+    assert_eq!(v(&rig, "error"), 0.0);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_new_module_does_not_show_the_parameters_of_the_one_before() {
+    let Some(&reply) = rig::case_of(&["%H-2 ERROR; 5", ""]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.set("H-1", |m| {
+            (m.csw, m.step_delay, m.backlash) = (2, 3, 25);
+        });
+        hsc.set("H-2", |m| {
+            (m.outer, m.origin, m.a, m.b) = (4800, 800, 1600, 2000);
+        });
+        for question in ["R 5", "R 6", "R 7"] {
+            hsc.reply_to(&format!("!H-2 {question}"), reply);
+        }
+    };
+    let ids = ["H-1", "H-2", "V-1"];
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", &ids, setup, IDS).await;
+    h_at(&rig, 1.0, 2.0).await;
+    let shown = |step_delay, backlash, power| {
+        [
+            ("hStepDelayLI", step_delay),
+            ("hGearBacklashLI", backlash),
+            ("hStatPwrMI", power),
+        ]
+    };
+    settled(&rig, &shown(3.0, 25.0, 2.0)).await;
+    if reply.is_empty() {
+        rig.expect_missed_reply();
+    }
+    put_hsc(&rig, "hID", "H-2").await;
+    h_at(&rig, 2.0, 3.0).await;
+    settled(&rig, &shown(0.0, 0.0, 0.0)).await;
+    assert_eq!(v(&rig, "error"), 0.0);
+}
+
+/// A parameter that is not answered at the start leaves the axis its moves
+/// too, and is asked for again.
+#[epics_base_rs::epics_test]
+async fn a_parameter_without_an_answer_is_asked_for_again() {
+    if rig::rerun() {
+        return;
+    }
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.set("H-1", |m| m.step_delay = 3);
+        hsc.reply_to("!H-1 R 5", "");
+    };
+    let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    h_at(&rig, 1.0, 2.0).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "3").await;
+    h_at(&rig, 3.0, 2.0).await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 2000 1600"]);
+    assert_eq!((v(&rig, "error"), v(&rig, "hStepDelayLI")), (0.0, 0.0));
+    rig.hsc.reply_to("!H-1 R 5", "%H-1 OK 3");
+    locate_until(&rig, || v(&rig, "hStepDelayLI") == 3.0).await;
+    h_at(&rig, 3.0, 2.0).await;
+    assert_eq!(v(&rig, "error"), 0.0);
 }
 
 /// One reply after the error clears it through the reply's `if (error)`.

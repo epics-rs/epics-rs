@@ -155,6 +155,7 @@ Command lines
 - std: `EpidFastPvt` gains `held` and `held_for`.
 - scaler: `CountSource::sample` takes the scaler that reads, if one does. `SoftScalerPorts::deliveries` is removed: the inputs are read when the scaler reads.
 - ad-core: `FrameStatus::Ok` carries the `AsOf` at which the frame's close began, and `FlushStep::Frame` an `as_of`; its file name, number and path fields are in the new `FlushStep::Opening`. `ParamUpdate` gains `AsOf`, and `From<ParamUpdate> for SideParam` is replaced by `SideParam::of`, which returns an `Option`.
+- ad-core: `FileIo::io` takes a `Leave`, which the new `FileIo::leave` gives. Ask for it before a step changes anything: it is refused to a put that another port's work makes behind the plugin's own flush.
 - ad-core: `ADError` gains `OutOfMemory`.
 - ad-plugins: `Hdf5Writer::flush_swmr` returns an `ADResult`, and the fields `total_runtime` and `total_bytes` are removed.
 - ad-core: `NDPluginFileBase::create_file_name` and `open_file_name` return an `ADResult`: a template that makes no name is an error.
@@ -270,6 +271,7 @@ Command lines
 - snc-rs: programs that C's snc takes and rustc refused build: names that are Rust keywords (`type`, `match`, `self`), a local or parameter named like an event flag or the program, a `?:` between two kinds of text or in front of a longer expression, `NULL` without a definition of its own, and a companion's text or pointer where C wants a pointer.
 - motor: a soft motor whose `DINP` and `RINP` are on another IOC ends at the last position that IOC sent. It could hear that the move was done before that position came, and kept the old one in `VAL`.
 - optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
+- optics `pf4`: a mono step, a blade or an operator's energy that comes at the start, or as a bank is switched off, while the program writes its own values counts; it was forgotten until the next change, as in C.
 - optics `filterDrive`: a `FilterMaskSetpoint` put while the program runs is carried out, also in its first seconds or while another PV was away; it was dropped.
 - optics `orient`: a `caput -c` to `H`, `K`, `L` or an angle returns also when the matrix is bad; it hung, as in C, and the busy records stayed on.
 - optics `orient`: a good A0 typed after a failed one is taken; only writing the lattice again helped. A failed A0 shows nine zeros, where C shows the identity. When it comes good in Auto the mode goes to Manual, so no motor moves before you set Auto again.
@@ -376,6 +378,7 @@ Command lines
 - areaDetector drivers: a start or stop that arrives as a run ends takes effect; it was lost, so Acquire stood at 0 with images still coming, or at 1 with the detector at rest.
 - areaDetector: a put to Acquire with callback ends after its exposure and, with `WaitForPlugins`, after the plugins have posted the values of its frames; it ended early, or never, when the next acquisition started close behind the last.
 - areaDetector plugins: a put with callback whose work the plugin does itself (`ProcessPlugin`, a reset, `ReadFile`, `QueueSize`, `NumThreads`, a circular buffer's soft trigger, a file write) ends when that work is done and posted, also by the blocking plugins below, as in C; a client that waited for it read the old values.
+- areaDetector file plugins: a blocking plugin below that puts `WriteMode`, `Capture`, `WriteFile` or `ReadFile` back on the plugin above it no longer stops both for good while a stream start waits; the put is refused with an error and a line.
 - areaDetector file plugins: a slow file that a put writes no longer holds up the frames of the source, and a callback may read or write the plugin's port meanwhile; both ports hung.
 - areaDetector: a callback of a blocking plugin that reads the plugin's source during a frame gets its value; both ports hung.
 - areaDetector: a restart or another put to ROI, ROIStat, Process, Codec, CircularBuff, FFT, TimeSeries, Pos or AttrPlot keeps its value when a frame is processed at that moment; the frame set the older one again, so a restarted acquisition read 0 while it ran.

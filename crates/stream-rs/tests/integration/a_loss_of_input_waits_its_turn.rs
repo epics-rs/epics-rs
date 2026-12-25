@@ -446,6 +446,34 @@ fn in_an_init_before_a_run_that_does_not_listen_yet() {
     an_init_before_a_run("QHELLO|", "out \"X\";", "10 10");
 }
 
+/// The lost line ends while the run behind the `@init` waits for an event: the
+/// next one is whole.
+#[test]
+fn in_an_init_before_a_run_that_waits_for_an_event() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "ReplyTimeout = 100000;
+        p { @init { out \"B\"; in \"HELLO\"; } event(4) 100000; in \"%d\"; }";
+    with_ioc(protocol, async |ioc| {
+        waits_in(ioc, "AcceptEvent");
+        // it still hears a piece that no read of its own has asked for
+        ioc.db_put("REC", "SCAN", "Passive");
+        go_on(ioc);
+        shows(ioc, "03");
+        let (_go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        ioc.driver(reconnect);
+        ioc.in_a_read();
+        ioc.put("REC", "PROC", "1");
+        held(ioc, |port| too_much(port, "HELL", "4\n"));
+        go_on(ioc);
+        waits_in(ioc, "AcceptInput");
+        give(ioc, "7\n");
+        shows(ioc, "03 70");
+    });
+}
+
 fn an_init_before_a_run(asks: &str, first: &str, cycles: &str) {
     let protocol = format!(
         "ReplyTimeout = 100000; ReadTimeout = 100000;

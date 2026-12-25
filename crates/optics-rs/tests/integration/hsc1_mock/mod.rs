@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use named_port::HeldPort;
 
@@ -74,6 +74,15 @@ pub enum Behind {
     ToEnd,
 }
 
+/// [`Hsc1::stall`].
+struct Stall {
+    of: String,
+    from: String,
+    until: String,
+    /// The replies kept back, from the one to `from` on.
+    kept: Vec<String>,
+}
+
 #[derive(Default)]
 struct State {
     modules: Vec<(String, Module)>,
@@ -85,6 +94,10 @@ struct State {
     /// The port wrote that command and has not read since.
     late_asked: bool,
     late_in_time: bool,
+    stall: Option<Stall>,
+    stall_is_over: bool,
+    /// The texts of a stall that is over came too far apart for one.
+    end_of_stall_was_slow: bool,
     /// The next command with this start finds the record behind.
     behind: Option<(String, Behind, Duration)>,
     /// The next command with this start is not written.
@@ -287,6 +300,26 @@ impl Hsc1 {
         self.state.lock().unwrap().late = Some((cmd.to_string(), Duration::from_millis(ms)));
     }
 
+    /// Keep the reply to the command with the start `from` and all that follow
+    /// to commands with the start `of` ("!" for the line, "!H-1" for a module)
+    /// back until one with the start `until` comes after it. Then they come,
+    /// that to `until` the last, and from there on each text takes 50 ms: more
+    /// than a program needs from an answer to the flush of its next question.
+    pub fn stall(&self, of: &str, from: &str, until: &str) {
+        self.state.lock().unwrap().stall = Some(Stall {
+            of: of.to_string(),
+            from: from.to_string(),
+            until: until.to_string(),
+            kept: Vec::new(),
+        });
+    }
+
+    /// On a starved machine the texts at the end of a stall can come as far
+    /// apart as if the line stalled again.
+    pub fn end_of_stall_was_slow(&self) -> bool {
+        self.state.lock().unwrap().end_of_stall_was_slow
+    }
+
     /// Have the asyn record `ms` behind with the next command that starts with
     /// `cmd`. The reply is in time.
     pub fn record_behind(&self, cmd: &str, when: Behind, ms: u64) {
@@ -389,18 +422,31 @@ impl Hsc1 {
                 let cmd = String::from_utf8_lossy(&cmd)
                     .trim_start_matches('\n')
                     .to_string();
-                let replies = self.answer(&cmd);
+                let (replies, slowly) = self.answer(&cmd);
                 if let Some(by) = self.lateness(&cmd) {
                     // not-a-wait: the lateness under test
                     std::thread::sleep(by);
                 }
+                let mut last: Option<Instant> = None;
                 for reply in replies {
+                    if slowly {
+                        self.take_time(last);
+                    }
                     if out.write_all(format!("{reply}\r\n").as_bytes()).is_err() {
                         return;
                     }
+                    last = Some(Instant::now());
                 }
             }
         }
+    }
+
+    /// The time a reply takes after a stall; `last` is when the one before went.
+    fn take_time(&self, last: Option<Instant>) {
+        // not-a-wait: the time to a reply
+        std::thread::sleep(Duration::from_millis(50));
+        let slow = last.is_some_and(|l| l.elapsed() > Duration::from_millis(150));
+        self.state.lock().unwrap().end_of_stall_was_slow |= slow;
     }
 
     fn lateness(&self, cmd: &str) -> Option<Duration> {
@@ -408,12 +454,25 @@ impl Hsc1 {
         late.take_if(|(of, _)| of == cmd).map(|(_, by)| by)
     }
 
-    fn answer(&self, cmd: &str) -> Vec<String> {
+    /// What to send at `cmd`, and whether slowly.
+    fn answer(&self, cmd: &str) -> (Vec<String>, bool) {
         let mut st = self.state.lock().unwrap();
         st.seen.push(cmd.to_string());
         let replies = st.replies_to(cmd);
         st.unread += replies.iter().flat_map(|r| r.split("\r\n")).count();
-        replies
+        let Some(stall) = &mut st.stall else {
+            return (replies, st.stall_is_over);
+        };
+        let began = !stall.kept.is_empty();
+        if !cmd.starts_with(if began { &stall.of } else { &stall.from }) {
+            return (replies, false);
+        }
+        stall.kept.extend(replies);
+        if began && cmd.starts_with(&stall.until) {
+            st.stall_is_over = true;
+            return (st.stall.take().unwrap().kept, true);
+        }
+        (Vec::new(), false)
     }
 }
 

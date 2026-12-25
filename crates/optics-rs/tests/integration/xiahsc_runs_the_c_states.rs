@@ -1827,3 +1827,45 @@ async fn a_command_that_was_not_written_is_sent_later() {
     assert_eq!(sent(), want);
     assert_eq!(all_of(&mut posts), busy, "hBusy");
 }
+
+/// Answers that a stalled line kept back come in front of the answer to the
+/// next question. All of them are read away before the limits are taken.
+#[epics_base_rs::epics_test]
+async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
+    let Some(&(of, from, to, by)) = rig::case_of(&[
+        ("!", "!H-1 R", "!H-1 R", "itself"),
+        ("!", "!H-1 R 2", "!H-1 R", "itself"),
+        ("!", "!V-1 R", "!V-1 R", "itself"),
+        ("!", "!V-1 R 2", "!V-1 R", "itself"),
+        ("!H-1", "!H-1 R", "!H-1 R", "init"),
+        ("!V-1", "!V-1 R", "!V-1 R", "init"),
+        ("!V-1", "!V-1 R 2", "!V-1 R", "init"),
+    ]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        unlike_axes(hsc);
+        hsc.stall(of, from, to);
+    };
+    let mut rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    rig.expect_missed_reply();
+    in_comm_error(&rig).await;
+    let n = rig.hsc.seen().len();
+    if by == "init" {
+        put_hsc(&rig, "init", "1").await;
+    }
+    let read = || v(&rig, "error") == 0.0;
+    let asked = || rig.hsc.seen()[n..].iter().any(|c| c.contains(" R "));
+    let missed = || asked() && rig.state() == Some("comm_error");
+    assert!(eventually(|| read() || missed()).await);
+    rig::run_again_if(!read() || rig.hsc.end_of_stall_was_slow());
+    h_axis(&rig, 1.0, 2.0).await;
+    v_axis(&rig, 1.5, 0.5).await;
+    let limits = [
+        ("l.LOPR", -2.0),
+        ("l.HOPR", 10.0),
+        ("b.LOPR", -1.5),
+        ("b.HOPR", 9.0),
+    ];
+    settled(&rig, &limits).await;
+}

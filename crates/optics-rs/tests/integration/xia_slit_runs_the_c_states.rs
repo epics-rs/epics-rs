@@ -1104,6 +1104,81 @@ async fn a_parameter_without_an_answer_is_asked_for_again() {
     assert_eq!(v(&rig, "error"), 0.0);
 }
 
+/// Answers that a stalled line kept back come in front of the answer to the
+/// next question. All of them are read away before the limits are taken.
+#[epics_base_rs::epics_test]
+async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
+    let Some(&(from, to)) = rig::case_of(&[
+        ("!H-1 R", "!H-1 R"),
+        ("!H-1 R 2", "!H-1 R"),
+        ("!V-1 R", "!V-1 R"),
+        ("!V-1 R 2", "!V-1 R"),
+    ]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.set("V-1", |m| {
+            (m.outer, m.origin, m.a, m.b) = (4200, 600, 1000, 1400);
+        });
+        hsc.stall("!", from, to);
+    };
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    rig.expect_missed_reply();
+    assert!(eventually(|| v(&rig, "error") == 18.0).await);
+    // not-a-wait: the time after which a question is asked again
+    ms(5500).await;
+    read_again(&rig).await;
+    rig::run_again_if(rig.hsc.end_of_stall_was_slow());
+    h_at(&rig, 1.0, 2.0).await;
+    v_at(&rig, 2.0, 1.0).await;
+    settled(
+        &rig,
+        &[
+            ("hOuterLimitLI", 4800.0),
+            ("hOriginLI", 800.0),
+            ("l.LOPR", -2.0),
+            ("l.HOPR", 10.0),
+            ("vOuterLimitLI", 4200.0),
+            ("vOriginLI", 600.0),
+            ("b.LOPR", -1.5),
+            ("b.HOPR", 9.0),
+            ("error", 0.0),
+        ],
+    )
+    .await;
+}
+
+/// A late ERROR is no refusal of the question asked before the limits.
+#[epics_base_rs::epics_test]
+async fn a_late_error_leaves_an_axis_its_limits() {
+    if rig::rerun() {
+        return;
+    }
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to("!H-1 R 5", "%H-1 ERROR; 5");
+        hsc.stall("!H-1", "!H-1 R 5", "!H-1 R");
+    };
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    rig.expect_missed_reply();
+    h_at(&rig, 1.0, 2.0).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "init", "1").await;
+    let asked = |c: &str| rig.hsc.seen()[from..].iter().any(|seen| seen == c);
+    assert!(eventually(|| asked("!V-1 R 5")).await);
+    // A missed answer does it too, but not each time.
+    let left = !asked("!H-1 R 2");
+    if left {
+        epics_base_rs::stderr_println!("no R 2: {:?}", rig.hsc.seen());
+    }
+    rig::run_again_if(left || rig.hsc.end_of_stall_was_slow());
+    read_again(&rig).await;
+    h_at(&rig, 1.0, 2.0).await;
+    let limits = [("hOuterLimitLI", 4800.0), ("hOriginLI", 800.0)];
+    settled(&rig, &limits).await;
+}
+
 /// One reply after the error clears it through the reply's `if (error)`.
 #[epics_base_rs::epics_test]
 async fn one_reply_clears_a_comm_error() {

@@ -236,6 +236,8 @@ string hsc_response;
 int    failed;		/* severity of our last command: 0 if it was written */
 int    got;		/* its last processing gave a text */
 int    texts;
+int    h_missed;	/* an answer to READ_LIMITS did not come, and still may */
+int    v_missed;
 double before;
 int    h_valid;
 int    v_valid;
@@ -636,13 +638,24 @@ int    v_valid;
 /*
  * Read the outer limit and the origin of an axis. Without them neither its
  * position nor its limits are known.
+ * An answer that did not come may still come, in front of that to the next
+ * question, and the two look alike: the origin would be the outer limit. So
+ * one more is asked first, and all is read away until nothing comes.
  */
 #define READ_LIMITS(AXIS, ID, OUTER, ORIGIN, LOW, HIGH, CENTER, GAP) {	\
   count = 0;								\
   WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);				\
+  if (AXIS##_missed && got) {						\
+    for (texts = 1; got && texts < STRANGE_TEXTS; texts++) {		\
+      s_proc = 1;  PROCESS (s_proc, TMOD_READ);				\
+    }									\
+    if (got) strcpy (hsc_response, "");					\
+    else WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);			\
+  }									\
   if (sscanf (hsc_response, "%*s %*s %d", &OUTER) == 1) count++;	\
   if (count) WRITE_READ_HSC(ID, HSC1_ORIGIN_POSITION);			\
   if (count && sscanf (hsc_response, "%*s %*s %d", &ORIGIN) == 1) count++;	\
+  AXIS##_missed = (count != 2);						\
   if (count == 2) {							\
     pos_ag = RAW_TO_DIAL(0,     ORIGIN);				\
     pos_bg = RAW_TO_DIAL(OUTER, ORIGIN);				\

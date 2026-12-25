@@ -1063,6 +1063,24 @@ string  hsc_response;
     (UNREAD(AXIS)                                           \
      && (AXIS##_missed + LATE_ANSWER < timeNow()            \
          || AXIS##_missed > timeNow()))
+/* An answer that did not come may still come, in front of that to the next
+** question, and the answers to R 1, 2, 5, 6 and 7 look alike: then each value
+** would be that of the question before. So one more is asked first, and all is
+** read away until nothing comes. An ERROR may be a late one too. */
+#define EMPTY_LINE(AXIS,ID)                                                 \
+{                                                                           \
+    if (AXIS##_missed)                                                      \
+    {                                                                       \
+        WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                     \
+        if (denied) got = 1;                                                \
+        for (texts = 1; got && texts < STRANGE_TEXTS; texts++)              \
+        {                                                                   \
+            PVPUT(s_tmod, TMOD_READ);                                       \
+            PROCESS_HSC(PVPUT(s_proc, 1));                                  \
+        }                                                                   \
+        if (got) asking = 0;                                                \
+    }                                                                       \
+}
 /* Read the outer limit and the origin of an axis. Without both neither its
 ** position nor its limits are known, and neither changes. */
 #define READ_LIMITS(AXIS,ID,OUTER,ORIGIN,LOW,HIGH,CENTER,GAP)               \
@@ -1296,6 +1314,7 @@ ss xiahsc {
       ** after the limits, and one without an answer is no error. */
       if (RETRY_DUE(h)) {
         asking = 1;
+        EMPTY_LINE(h, hID);
         if (h_state == TARGET_LOST) {
           READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
         }
@@ -1306,6 +1325,7 @@ ss xiahsc {
       }
       if (RETRY_DUE(v)) {
         asking = 1;
+        EMPTY_LINE(v, vID);
         if (v_state == TARGET_LOST) {
           READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
         }

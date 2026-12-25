@@ -61,6 +61,7 @@ Start and stop
 - optics `filterDrive`: an IOC start leaves the blades where they are; C drives them to the saved `FilterMaskSetpoint`. To have that, put the setpoint after `iocInit`, once `Message` reads `OK`: one put before the program runs counts as saved.
 - optics `xia_slit`, `xiahsc`: `stop` goes back to 0 at once and drops every put made before it. Wait for `hBusy` and `vBusy` to be 0 for the end of a move.
 - optics `xia_slit`, `xiahsc`: a slit whose origin or limits were not read does not move and shows error 18; it was moved by default ones. With one module and a dummy `vID`, `xia_slit` shows error 18 all the time, and H still moves.
+- optics `xia_slit`, `xiahsc`: a controller whose origin is at or above its outer limit is refused with error 18 and a message with both numbers; its slit moved before, but could not open. Set the right one in the controller, then put 1 to `init`.
 
 Autosave
 
@@ -303,9 +304,11 @@ Command lines
 - std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
 - std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
 - optics `xia_slit`, `xiahsc`: a put made while the slit moves, is read or was just stopped is no longer lost, and in `xiahsc` two axes put together both move.
-- optics `xia_slit`, `xiahsc`: a late reply of the controller no longer gives an axis a wrong origin or limit, with every later move off by it and `error` 0.
+- optics `xia_slit`, `xiahsc`: a late or doubled reply of the controller no longer gives an axis a wrong origin or limit, with every later move off by it and `error` 0.
 - optics `xia_slit`: the busy records end when a move is stopped or refused.
 - optics `xia_slit`, `xiahsc`: a stop, move or calibration that the port could not write is no longer taken as sent with `error` 0. It goes out when the port is back, a stop first, or is dropped with `error` 18.
+- optics `xia_slit`, `xiahsc`: a stop lost with a dying connection is sent again to a slit that still moves, for up to 5 minutes, and no stop waits 30 s behind an `init` that was put again.
+- optics `xia_slit`, `xiahsc`: a client that goes on putting `locate` no longer holds a move back, or fills the program's queue until it shows `error` 18 with the blades still moving.
 - optics `xiahsc`: a move, stop or calibration is no longer lost or sent twice while the asyn record is still busy. After a communications error it keeps `error` 18 and tries again every 30 s, also with a port that was dead at the start; it took 10 minutes, or for good.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
 - optics: a table record whose motors are on another IOC checks their limits also at the first move after a start or an outage; it moved past them.

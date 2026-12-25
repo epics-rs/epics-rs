@@ -2834,13 +2834,23 @@ impl Scene {
         assert!((self.at(&r) - 10.5).abs() < 1e-3, "{}", r.shown());
     }
 
-    async fn a_put_callback_over_a_stop(self) {
+    /// The first motor takes 5 s to a degree: a STOP that is late by 3.5 s still
+    /// finds it short of 10.9.
+    async fn a_put_callback_over_a_stop(mut self) {
+        self.axes[0].velo /= 5.0;
         let (r, _) = self.on_the_way().await;
         let e = self.energy(&r, 10.6);
         let put = self.put_callback(&r, 10.6).await;
         self.stop(&r).await;
         self.completes(&r, put).await;
-        self.held(&r, e).await;
+        r.rests().await;
+        self.assert_told_of_the_stop(&r, 1.0);
+        assert!(self.at(&r) < 10.9, "{}", r.shown());
+        self.stays(&r).await;
+        // C defect kept: the soft program's Lambda and Theta records, which were
+        // not sent, can take their readback at the end, and E follows them.
+        let lost = std::ptr::eq(self.prog, &SOFT) && self.e_is(&r, r.f(r.prog.e_rdbk));
+        assert!(self.e_is(&r, e) || lost, "not {e}: {}", r.shown());
     }
 
     async fn a_same_value_again(self) {

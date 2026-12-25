@@ -2746,7 +2746,7 @@ impl PortDriverBase {
                 addr,
                 ref as_of,
                 ..
-            } if !as_of.stands(reason, addr) => Ok(()),
+            } if !as_of.stores(reason, addr) => Ok(()),
             P::Value {
                 reason,
                 addr,
@@ -4274,6 +4274,43 @@ pub(crate) mod tests {
         // A record of an earlier section takes nothing back.
         before.record_write([(written, 0)]);
         assert_eq!(set(written, 0, &before), 0);
+    }
+
+    /// A write's own sets are writes once the port stores them: each of those
+    /// in its queue is stored, and an older one that comes after is not.
+    #[test]
+    fn a_recorded_set_is_a_write_from_when_the_port_stores_it() {
+        use crate::request::{AsOf, ParamSetValue, ParamWrites};
+        let mut base = PortDriverBase::new(
+            "recorded",
+            1,
+            PortFlags::default(),
+            InterfaceMask::NONE,
+            InterfaceMask::NONE,
+        );
+        let count = base.create_param("COUNT", ParamType::Int32).unwrap();
+        let writes = Arc::new(ParamWrites::default());
+        let (before, first, frame) = (writes.as_of(), writes.as_of().recorded(), writes.as_of());
+        let second = writes.as_of().recorded();
+        let mut set = |value, as_of: &AsOf| {
+            base.set_param(&ParamSetValue::ValueAsOf {
+                reason: count,
+                addr: 0,
+                value: ParamValue::Int32(value),
+                as_of: as_of.clone(),
+            })
+            .unwrap();
+            base.get_int32_param(count, 0).unwrap()
+        };
+
+        assert_eq!(set(1, &frame), 1);
+        assert_eq!(set(2, &before), 2, "a plain date is no write");
+        assert_eq!(set(3, &first), 3);
+        assert_eq!(set(4, &before), 3);
+        assert_eq!(set(5, &frame), 5, "decided after the first");
+        assert_eq!(set(6, &second), 6);
+        assert_eq!(set(7, &frame), 6);
+        assert_eq!(set(8, &first), 6);
     }
 
     /// A dated array post follows the same rule as a dated set.

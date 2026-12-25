@@ -80,10 +80,11 @@ pub struct FileParamIndices {
 /// MUST: a param reads what the latest section of the port lock set it to,
 /// as in C, which sets it there. A frame's sets reach the port after the
 /// lock is let go, so each carries the date of the section that made it
-/// (`push_as_of`), a port write records what it has set, each set with its
-/// section (`record_write`), and the port drops a frame's set older than
-/// that. A write beside the port stores a section's sets before it lets the
-/// lock go (`ParamPost::set`).
+/// (`push_as_of`), what a port write set is recorded, each set with its
+/// section, and the port drops a frame's set older than that. A write beside
+/// the port queues a section's sets before it lets the lock go
+/// (`ParamPost::set`), and the port records them as it stores them, so that
+/// each value reaches the clients (`ParamPost::ends_in`).
 pub struct FilePluginController<W: NDFileWriter> {
     pub file_base: NDPluginFileBase,
     /// C's `fileMutexId`: held for file I/O, which runs with the port lock
@@ -430,14 +431,6 @@ impl<W: NDFileWriter> FilePluginController<W> {
         };
         *field = value.to_vec();
         self.file_base.as_of().record_write([(reason, 0)]);
-    }
-
-    /// Record that a write of `reason` has set it and `updates`, undated ones
-    /// in the section running now, its last.
-    fn record_write(&self, reason: usize, updates: &[ParamUpdate]) {
-        let last = self.file_base.as_of();
-        last.record_write([(reason, 0)]);
-        ParamUpdate::record_writes(updates, Some(&last));
     }
 
     /// Date the sets pushed from here on with the port lock's section running
@@ -964,11 +957,8 @@ pub trait FileControl<W> {
         reason: usize,
         value: i32,
         verdict: WriteVerdict<i32>,
-        mut port: OffPort,
-    ) -> SettledWrite {
-        let out = self.write_int32(reason, value, verdict, &mut port);
-        port.settle(out)
-    }
+        port: OffPort,
+    ) -> SettledWrite;
 
     /// The writes `NDPluginFile::writeInt32` acts on (NDPluginFile.cpp:
     /// 808-856), with the file I/O inside the write as C does it; the
@@ -1198,6 +1188,17 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
         store_with(self, reason, out, post)
     }
 
+    fn int32_off_port(
+        &mut self,
+        reason: usize,
+        value: i32,
+        verdict: WriteVerdict<i32>,
+        mut port: OffPort,
+    ) -> SettledWrite {
+        let out = self.write_int32(reason, value, verdict, &mut port);
+        port.settle(out, Some(self.controller().file_base.as_of()))
+    }
+
     fn validate_int32(
         &mut self,
         reason: usize,
@@ -1218,7 +1219,7 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
                 &mut out.verdict;
             *kept = c.capture_active.into();
         }
-        c.record_write(reason, &updates);
+        post.ends_in(reason, &updates, &c.file_base.as_of());
         let out = out.set_updates(updates);
         match out.verdict {
             WriteVerdict::Refuse { .. } => out.print(
@@ -1264,6 +1265,7 @@ fn store_with<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         while (port.controller().capture_active || port.controller().starting.is_some())
             && new_mode != port.controller().file_base.mode()
         {
+            post.set(&mut updates);
             let (ended, stopped) = stop_capture(port, post);
             updates.extend(ended.posts);
             let c = port.controller();
@@ -1285,7 +1287,7 @@ fn store_with<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     } else {
         return out;
     }
-    port.controller().record_write(reason, &updates);
+    post.ends_in(reason, &updates, &port.controller().file_base.as_of());
     out.set_updates(updates)
 }
 
@@ -5867,6 +5869,75 @@ mod tests {
         assert!(!c.capture_active);
         assert_eq!(side_int(&out, CAPTURE), Some(0));
         assert_eq!(side_int(&out, WRITE_FILE), Some(0));
+    }
+
+    /// Keeps what a write sets before its outcome.
+    #[derive(Default)]
+    struct SetsAhead(Vec<ParamUpdate>);
+
+    impl ParamPost for SetsAhead {
+        fn post(&mut self, updates: Vec<ParamUpdate>) {
+            self.0.extend(updates);
+        }
+        fn set(&mut self, updates: &mut Vec<ParamUpdate>) {
+            self.0.append(updates);
+        }
+        fn hand_on(&mut self, _array: &Arc<NDArray>) {}
+    }
+
+    /// A WriteMode switch that ends a second capture, started during its first
+    /// close, sets that close's error before it lets the lock go again, where
+    /// another write's result may follow.
+    #[test]
+    fn a_write_mode_switch_sets_a_failed_close_before_the_next() {
+        const WRITE_MODE: usize = 5;
+        let (port, log) = streaming(false);
+        let gate = Gate::new();
+        {
+            let mut c = port.lock();
+            c.params.write_mode = Some(WRITE_MODE);
+            let mut writer = c.writer.lock();
+            writer.hold_close = Some(gate.clone());
+            writer.fail_next_close = true;
+        }
+        let switch = {
+            let port = Arc::clone(&port);
+            std::thread::spawn(move || {
+                let mode = NDFileMode::Capture as i32;
+                let verdict = WriteVerdict::Accept(mode);
+                let mut ahead = SetsAhead::default();
+                let c = &mut port.lock();
+                let out = FileControl::write_int32(c, WRITE_MODE, mode, verdict, &mut ahead);
+                (out, ahead.0)
+            })
+        };
+        gate.meet();
+        let ended = port.lock().file_base.capture_id();
+        let start = {
+            let port = Arc::clone(&port);
+            std::thread::spawn(move || capture_write(&port, 1))
+        };
+        drop(until_its_section(&port, "the start never ran", |c| {
+            c.file_base.capture_id() != ended
+        }));
+        gate.meet();
+        let (out, ahead) = switch.join().unwrap();
+        start.join().unwrap();
+
+        let error = |u: &ParamUpdate| {
+            matches!(
+                u,
+                ParamUpdate::Int32 {
+                    reason: WRITE_STATUS,
+                    value: 1,
+                    ..
+                }
+            )
+        };
+        let failed = ahead.iter().any(error);
+        assert!(failed, "log {:?}", *log.lock());
+        assert_eq!(side_int(&out, WRITE_STATUS), None);
+        assert!(!port.lock().capture_active);
     }
 
     /// A stop while a lazy frame claims its open, before the claim is set,

@@ -380,19 +380,17 @@ fn a_link_put_again_keeps_its_place_and_sends_its_newest_value() {
 
             stage(&db, &puts).await;
             let read = server.reads(&newest(&puts)).await;
-            for (i, (name, _, value)) in read.iter().enumerate() {
-                for (n, before) in (1..)
-                    .map(f64::from)
-                    .zip(&puts)
-                    .take_while(|(n, _)| n < value)
-                {
-                    let sent = |put: &Put| put.0 == *before && put.2 >= n;
-                    assert!(
-                        read[..=i].iter().any(sent),
-                        "{name} {value} of {puts:?}: {read:?}"
-                    );
-                }
+            let mut taken = HashMap::new();
+            let mut places = Vec::new();
+            for (name, _, value) in &read {
+                let before = taken.insert(name, *value).unwrap_or(0.0);
+                let unsent = |(n, put): &(i32, &&str)| *put == name && f64::from(*n) > before;
+                places.extend((1..).zip(&puts).find(unsent).map(|(n, _)| n));
             }
+            assert!(
+                places.len() == read.len() && places.is_sorted_by(|a, b| a < b),
+                "{puts:?}: {read:?} at {places:?}"
+            );
         }
     });
 }

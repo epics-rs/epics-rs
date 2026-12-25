@@ -408,6 +408,7 @@ double  phi2MotCmd;
 assign  phi2MotCmd to "{P}{M_PHI2}";
 
 double  phi1MotWas;
+double  phi1MotRested;
 double  phi1MotCmdMon;
 assign  phi1MotCmdMon to "{P}{M_PHI1}";
 monitor phi1MotCmdMon;
@@ -415,6 +416,7 @@ evflag  phi1MotCmdMon_mon;
 sync    phi1MotCmdMon phi1MotCmdMon_mon;
 
 double  phi2MotWas;
+double  phi2MotRested;
 double  phi2MotCmdMon;
 assign  phi2MotCmdMon to "{P}{M_PHI2}";
 monitor phi2MotCmdMon;
@@ -734,7 +736,9 @@ short	tuned;
 	(STOP_LOST(LS_PHI1, phi1MotStop) || \
 	 STOP_LOST(LS_PHI2, phi2MotStop))
 #define STOPS_TOLD	(efTest(phi1Stop_mon) || efTest(phi2Stop_mon))
-#define HEAR_STOPS	HEAR_STOP(LS_PHI1, phi1StopTold); HEAR_STOP(LS_PHI2, phi2StopTold)
+#define HEAR_STOPS \
+	HEAR_STOP(LS_PHI1, phi1StopTold, phi1MotStop, phi1MotCmd, phi1MotCmdMon, phi1MotDesired, phi1MotRested); \
+	HEAR_STOP(LS_PHI2, phi2StopTold, phi2MotStop, phi2MotCmd, phi2MotCmdMon, phi2MotDesired, phi2MotRested)
 #define LS_CLOSED	(LS_BITS(LS_PHI1, phi1Hls, phi1Lls) | LS_BITS(LS_PHI2, phi2Hls, phi2Lls))
 #define READ_MOTORS	READ_MOTOR(LS_PHI1, phi1Rests, phi1MotRdbk, phi1Hls, phi1Lls); \
 	READ_MOTOR(LS_PHI2, phi2Rests, phi2MotRdbk, phi2Hls, phi2Lls)
@@ -1521,16 +1525,14 @@ ss hr_Ctl
 			}
 			WITHIN(phi1MotDesired, phi1MotHiLim, phi1MotLoLim, "Phi 1 will exceed soft limits");
 			if ((opMode == 1) || (opMode == 2)) {
-				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotCmdMon, phi2MotWas, PUT_PHI(phi2MotCmd, phi2Rests));
+				DRIVE(LS_PHI2, phi2MotCmd, phi2MotDesired, phi2MotCmdMon, phi2MotWas, phi2Rests, phi2MotRested, PUT_PHI(phi2MotCmd, phi2Rests));
 			}
-			DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotCmdMon, phi1MotWas, PUT_PHI(phi1MotCmd, phi1Rests));
+			DRIVE(LS_PHI1, phi1MotCmd, phi1MotDesired, phi1MotCmdMon, phi1MotWas, phi1Rests, phi1MotRested, PUT_PHI(phi1MotCmd, phi1Rests));
 			TAKE_PUT;
 			HEAR_STOPS;
-			if (refused || pressed) {
+			if (refused) {
 				RECALL(LS_PHI1, phi1MotStop);
 				RECALL(LS_PHI2, phi2MotStop);
-			}
-			if (refused) {
 				MOVE_REFUSED;
 			} else if (pressed) {
 				TELL_STOPPED;
@@ -1552,6 +1554,10 @@ ss hr_Ctl
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:updateRdbk: entry\n");
 		}
+		when (PRESSED_ON_THE_WAY) {
+			HEAR_ON_THE_WAY;
+		} state updateRdbk
+
 		when (LS_STARTED) {
 			LS_START;
 		} state updateRdbk
@@ -1622,6 +1628,9 @@ ss hr_Ctl
 	}
 
 	state updateRdbkAfterDelay {
+		when (PRESSED_ON_THE_WAY) {
+		} state updateRdbk
+
 		when (delay(.1)) {
 		} state updateRdbk
 	}

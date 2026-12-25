@@ -1,15 +1,15 @@
 //! A line between a CA client and a server on this host, on which what the
-//! server says takes [`LAG`] to arrive.
+//! server says takes [`LAG`] to arrive, and what the client says if asked for.
 
 use epics_base_rs::error::eca::ECA_GETFAIL;
 use epics_base_rs::runtime::task::deadline_from_now;
 use epics_ca_rs::protocol::{
     CA_PROTO_CREATE_CHAN, CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
-    CA_PROTO_SERVER_DISCONN, CA_PROTO_WRITE, CaHeader,
+    CA_PROTO_SERVER_DISCONN, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
@@ -19,9 +19,11 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 /// More than any pass of a program takes.
-const LAG: Duration = Duration::from_millis(200);
+pub const LAG: Duration = Duration::from_millis(200);
 /// More than a program asks between its puts and its look at the motors.
-const EVENT_LAG: Duration = Duration::from_secs(2);
+pub const EVENT_LAG: Duration = Duration::from_secs(2);
+/// More than a short move takes, with every read at its end.
+const MOVE_LAG: Duration = Duration::from_secs(6);
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 pub struct SlowLine {
@@ -34,7 +36,11 @@ struct Fault {
     /// While any is named, reads fail and these are not found.
     lost: watch::Sender<Vec<String>>,
     refused: watch::Sender<usize>,
-    events_late: AtomicBool,
+    events_lag: OnceLock<Duration>,
+    /// What the client says takes [`LAG`] too.
+    both_ways: AtomicBool,
+    /// The puts until the one from which on what the client says is kept.
+    keep_in: watch::Sender<Option<usize>>,
     ends_at_a_put: AtomicBool,
     /// Nothing the client says arrives any more.
     ended: watch::Sender<bool>,
@@ -75,7 +81,31 @@ impl SlowLine {
 
     /// What a monitor says arrives long after what a read behind it says.
     pub fn events_late(&self) {
-        self.fault.events_late.store(true, Ordering::Relaxed);
+        self.fault.events_lag.set(EVENT_LAG).unwrap();
+    }
+
+    /// What a monitor says of one move arrives in the next.
+    pub fn events_behind_a_move(&self) {
+        self.fault.events_lag.set(MOVE_LAG).unwrap();
+    }
+
+    pub fn both_ways(&self) {
+        self.fault.both_ways.store(true, Ordering::Relaxed);
+    }
+
+    /// From its `n`th put on, what the client says is kept.
+    pub fn keep_from_put(&self, n: usize) {
+        self.fault.keep_in.send_replace(Some(n));
+    }
+
+    /// Waits until that put is made.
+    pub async fn keeps(&self) {
+        let mut keep_in = self.fault.keep_in.subscribe();
+        keep_in.wait_for(|n| *n == Some(0)).await.unwrap();
+    }
+
+    pub fn pass_on(&self) {
+        self.fault.keep_in.send_replace(None);
     }
 
     pub fn mend(&self) {
@@ -203,8 +233,24 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
             });
         }
     };
+    let (early, asked) = mpsc::unbounded_channel();
+    let (passed, mut asks) = mpsc::unbounded_channel::<Said>();
+    let listen = async {
+        let hear = async {
+            let early = early;
+            while let Some((_, said)) = message(&mut from_client).await {
+                let both_ways = fault.both_ways.load(Ordering::Relaxed);
+                let lag = if both_ways { LAG } else { Duration::ZERO };
+                let _ = early.send((deadline_from_now(lag), said));
+            }
+        };
+        tokio::join!(hear, lag(asked, passed));
+        std::future::pending::<()>().await
+    };
+    let mut keep_in = fault.keep_in.subscribe();
     let ask = async {
-        while let Some((header, said)) = message(&mut from_client).await {
+        while let Some(said) = asks.recv().await {
+            let header = CaHeader::from_bytes(&said).unwrap();
             if header.cmmd == CA_PROTO_READ_NOTIFY && !fault.lost.borrow().is_empty() {
                 let mut refusal = header;
                 refusal.postsize = 0;
@@ -216,6 +262,16 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
             if header.cmmd == CA_PROTO_CREATE_CHAN {
                 channels.lock().unwrap().push((header.cid, named(&said)));
             }
+            if matches!(header.cmmd, CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY) {
+                fault.keep_in.send_if_modified(|n| match n {
+                    Some(n) if *n > 0 => {
+                        *n -= 1;
+                        true
+                    }
+                    _ => false,
+                });
+            }
+            let _ = keep_in.wait_for(|n| *n != Some(0)).await;
             match header.cmmd {
                 CA_PROTO_WRITE => _ = fault.reads.send_replace(0),
                 CA_PROTO_READ_NOTIFY => fault.reads.send_modify(|n| *n += 1),
@@ -234,12 +290,12 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
     };
     let hear = async {
         while let Some((header, said)) = message(&mut from_server).await {
-            let _ =
-                if header.cmmd == CA_PROTO_EVENT_ADD && fault.events_late.load(Ordering::Relaxed) {
-                    later.send((deadline_from_now(EVENT_LAG), said))
-                } else {
-                    late.send((deadline_from_now(LAG), said))
-                };
+            let _ = match fault.events_lag.get() {
+                Some(&lag) if header.cmmd == CA_PROTO_EVENT_ADD => {
+                    later.send((deadline_from_now(lag), said))
+                }
+                _ => late.send((deadline_from_now(LAG), said)),
+            };
         }
     };
     let tell = async {
@@ -251,6 +307,7 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
     };
     tokio::select! {
         _ = give_up => {}
+        () = listen => {}
         _ = ask => {}
         _ = hear => {}
         _ = lag(answers, now.clone()) => {}

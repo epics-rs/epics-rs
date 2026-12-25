@@ -39,6 +39,10 @@
  * that waited when STOP was pressed on a motor, or for a move which ended
  * elsewhere, is not sent until somebody asks again.
  *
+ * STOP ends the motion of its motor also when it was pressed while the setpoint
+ * was on the way there. C defect: the motor, still at rest, had nothing to end,
+ * and then went.
+ *
  * Moving stays 1 as long as a move or a typed setpoint is open, and no longer.
  * C defect: the program's own puts, of E's limits for a new lattice, set it
  * until the next move, and a new soft limit cleared it with a setpoint open.
@@ -69,7 +73,7 @@ int	sent;
 
 /* One of them did not take it or may not; the ones after it are not sent. */
 int	refused;
-#define MOVE_BEGINS	sent = 0; refused = 0; stopping = 0; PASS_ENDS
+#define MOVE_BEGINS	sent = 0; refused = 0; stopping = 0; atRest = 0; PASS_ENDS
 #define REFUSE(TEXT) \
 	refused = 1; \
 	sprintf(seqMsg1, TEXT)
@@ -84,12 +88,14 @@ int	refused;
 		REFUSE(TEXT); \
 	}
 
-/* WAS is where the motor was sent before, by the monitor MON. PUT puts CMD, and
+/* WAS is where the motor was sent before, by the monitor MON, and RESTED when it
+ * was read at rest behind that, before PUT reads RESTS again. PUT puts CMD, and
  * to a motor in motion without completion: its IOC keeps a put with completion
  * waiting behind another client's, and would start the motor after a STOP. */
-#define DRIVE(MOTOR, CMD, TARGET, MON, WAS, PUT) \
+#define DRIVE(MOTOR, CMD, TARGET, MON, WAS, RESTS, RESTED, PUT) \
 	if (!refused) { \
 		WAS = MON; \
+		RESTED = STAMP(RESTS); \
 		CMD = TARGET; \
 		if (PUT == pvStatOK) { \
 			sent = sent | (MOTOR); \
@@ -116,7 +122,9 @@ int	stopping;
 #define RECALL(MOTOR, STOP) \
 	if (sent & (MOTOR)) { \
 		pressed = pressed | (MOTOR); \
-		STOP_MOTOR(MOTOR, STOP); \
+		if (!(stopping & (MOTOR))) { \
+			STOP_MOTOR(MOTOR, STOP); \
+		} \
 	}
 #define STOP_LOST(MOTOR, STOP) \
 	((stopping & (MOTOR)) && pvConnected(STOP) && pvGetComplete(STOP) && STOP == UNANSWERED)
@@ -178,7 +186,8 @@ int	kind;
 #define PASS_ENDS	typedAt[serving] = 0; serving = 0
 #define AN_ECHO	1	/* older than all that is typed */
 %%static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }
-#define ARRIVED(VAR)	(2 + monoMove_seconds(pvTimeStamp(VAR)))
+#define STAMP(VAR)	monoMove_seconds(pvTimeStamp(VAR))
+#define ARRIVED(VAR)	(2 + STAMP(VAR))
 
 /* What the events told last, and when it was typed: a motor record tells a value
  * again, with a new time, when it turns towards it, and a limit that draws one
@@ -407,9 +416,27 @@ int	button;	/* the tweak that is served */
  * and what is typed after it is done. So what waits is read before the presses:
  * one that is older than what was typed is told before it. */
 int	pressed;
-#define HEAR_STOP(MOTOR, TOLD) \
+
+/* The motor's IOC says whether a press came before the setpoint of the move: it
+ * tells of STOP with the time at which the record was processed last, and of the
+ * setpoint with that of its own processing. A MON that is neither the setpoint
+ * nor older than the press is where a motor was stopped, by this press in this
+ * move or before it in somebody else's; CMD, read behind the put, tells which. */
+#define AHEAD(TOLD, CMD, MON, TARGET) \
+	((MON == TARGET) == (STAMP(TOLD) < STAMP(MON)) \
+	|| (MON != TARGET && pvGet(CMD) == pvStatOK && CMD == TARGET))
+
+/* The first press of a move that is told ends the motion of its motor, if need
+ * be by a STOP of the program's own, which goes behind the setpoint on the same
+ * circuit. One from before RESTED, told late, was for the move before. */
+int	sentAgain;
+#define HEAR_STOP(MOTOR, TOLD, STOP, CMD, MON, TARGET, RESTED) \
 	while (pvGetQ(TOLD)) { \
-		if (TOLD) { \
+		if (TOLD && (!(sent & (MOTOR)) || STAMP(TOLD) >= RESTED)) { \
+			if ((sent & ~pressed & ~stopping & (MOTOR)) && !atRest && AHEAD(TOLD, CMD, MON, TARGET)) { \
+				STOP_MOTOR(MOTOR, STOP); \
+				sentAgain = 1; \
+			} \
 			pressed = pressed | (MOTOR); \
 			if (!looks) stopped = stopped | IN_THE_START; \
 		} \
@@ -448,6 +475,16 @@ int	lost;
 		pressed = 0; \
 	} \
 	waited = (waited & WAITING)
+
+/* On the way of the motors. A press that reached its motor there is told of at
+ * the end, if something waits. */
+#define PRESSED_ON_THE_WAY	(sent && !atRest && STOPS_TOLD)
+#define HEAR_ON_THE_WAY \
+	sentAgain = 0; \
+	HEAR_STOPS; \
+	if (sentAgain) { \
+		TELL_STOPPED; \
+	}
 
 /* The motor did not end where it was sent, and was not left there either: its
  * SPMG or another client, or a STOP whose event was lost with the line. */
@@ -512,7 +549,7 @@ int	limitStop;
 #define LS_HIT(MOTOR)	(limitStop != LIMIT_STOPPING && (LS_CLOSED & ~lsSeen & LS_BITS(MOTOR, 1, 1)))
 #define LS_STOP		lsMet = LS_CLOSED & ~lsSeen; limitStop = LIMIT_STOPPING
 
-#define LS_COMMANDED	lsSeen = LS_CLOSED & ~(LS_AHEAD & 3*sent); limitStop = NO_LIMIT; atRest = 0
+#define LS_COMMANDED	lsSeen = LS_CLOSED & ~(LS_AHEAD & 3*sent); limitStop = NO_LIMIT
 #define LS_MOVING	lsSeen = lsSeen & LS_CLOSED
 
 #define LS_STARTED	(atRest && !MOTORS_DONE)

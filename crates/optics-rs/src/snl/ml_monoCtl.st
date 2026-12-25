@@ -340,6 +340,7 @@ double  zMotCmd;
 assign  zMotCmd to "{P}{M_Z}";
 
 double  thetaMotWas;
+double  thetaMotRested;
 double  thetaMotCmdMon;
 assign  thetaMotCmdMon to "{P}{M_THETA}";
 monitor thetaMotCmdMon;
@@ -347,6 +348,7 @@ evflag  thetaMotCmdMon_mon;
 sync    thetaMotCmdMon thetaMotCmdMon_mon;
 
 double  theta2MotWas;
+double  theta2MotRested;
 double  theta2MotCmdMon;
 assign  theta2MotCmdMon to "{P}{M_THETA2}";
 monitor theta2MotCmdMon;
@@ -354,6 +356,7 @@ evflag  theta2MotCmdMon_mon;
 sync    theta2MotCmdMon theta2MotCmdMon_mon;
 
 double  zMotWas;
+double  zMotRested;
 double  zMotCmdMon;
 assign  zMotCmdMon to "{P}{M_Z}";
 monitor zMotCmdMon;
@@ -603,7 +606,10 @@ double temp;
 	 STOP_LOST(LS_THETA2, theta2MotStop) || \
 	 STOP_LOST(LS_Z, zStop))
 #define STOPS_TOLD	(efTest(thetaStop_mon) || efTest(theta2Stop_mon) || efTest(zStop_mon))
-#define HEAR_STOPS	HEAR_STOP(LS_THETA, thetaStopTold); HEAR_STOP(LS_THETA2, theta2StopTold); HEAR_STOP(LS_Z, zStopTold)
+#define HEAR_STOPS \
+	HEAR_STOP(LS_THETA, thetaStopTold, thetaMotStop, thetaMotCmd, thetaMotCmdMon, thetaMotDesired, thetaMotRested); \
+	HEAR_STOP(LS_THETA2, theta2StopTold, theta2MotStop, theta2MotCmd, theta2MotCmdMon, theta2MotDesired, theta2MotRested); \
+	HEAR_STOP(LS_Z, zStopTold, zStop, zMotCmd, zMotCmdMon, zMotDesired, zMotRested)
 #define LS_CLOSED	(LS_BITS(LS_THETA, thetaHls, thetaLls) \
 	| LS_BITS(LS_THETA2, theta2Hls, theta2Lls) | LS_BITS(LS_Z, zHls, zLls))
 #define READ_MOTORS	READ_MOTOR(LS_THETA, thetaRests, thetaMotRdbk, thetaHls, thetaLls); \
@@ -1214,20 +1220,18 @@ state move_ml_mono {
 				WITHIN(zMotDesired, zMotHiLim, zMotLoLim, "Z will exceed soft limits");
 			}
 		}
-		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas, pvPut(thetaMotCmd));
-		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotCmdMon, theta2MotWas, pvPut(theta2MotCmd));
+		DRIVE(LS_THETA, thetaMotCmd, thetaMotDesired, thetaMotCmdMon, thetaMotWas, thetaRests, thetaMotRested, pvPut(thetaMotCmd));
+		DRIVE(LS_THETA2, theta2MotCmd, theta2MotDesired, theta2MotCmdMon, theta2MotWas, theta2Rests, theta2MotRested, pvPut(theta2MotCmd));
 		if (ccMode == MODE_NORMAL) {
-			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, pvPut(zMotCmd));
+			DRIVE(LS_Z, zMotCmd, zMotDesired, zMotCmdMon, zMotWas, zRests, zMotRested, pvPut(zMotCmd));
 		}
 		TAKE_PUT;
 		LOOK_FOR_LOST(MOTORS_LOST);
 		HEAR_STOPS;
-		if (refused || pressed) {
+		if (refused) {
 			RECALL(LS_THETA, thetaMotStop);
 			RECALL(LS_THETA2, theta2MotStop);
 			RECALL(LS_Z, zStop);
-		}
-		if (refused) {
 			MOVE_REFUSED;
 		} else if (pressed) {
 			TELL_STOPPED;
@@ -1263,6 +1267,10 @@ state updateRdbk {
 		opAlert = 1;
 		pvPut(opAlert);
 	} state waitForCmndEnter
+
+	when (PRESSED_ON_THE_WAY) {
+		HEAR_ON_THE_WAY;
+	} state updateRdbk
 
 	when (LS_STARTED) {
 		LS_START;

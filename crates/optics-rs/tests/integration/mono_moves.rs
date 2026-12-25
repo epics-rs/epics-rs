@@ -2,7 +2,7 @@
 //! program runs in, or on a CA server of their own.
 
 #[cfg(tokio_backend)]
-use super::slow_line::SlowLine;
+use super::slow_line::{EVENT_LAG, LAG, SlowLine};
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task;
@@ -1548,8 +1548,22 @@ impl Scene {
 
     async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
         r.rests().await;
+        self.assert_held_in(r, e, mode);
+        assert!(self.at(r) < 10.9, "{}", r.shown());
+        self.stays(r).await;
+    }
+
+    fn assert_held_in(&self, r: &Rig, e: f64, mode: f64) {
+        assert!(self.e_is(r, e), "not {e}: {}", r.shown());
+        self.assert_told_of_the_stop(r, mode);
+    }
+
+    fn e_is(&self, r: &Rig, e: f64) -> bool {
+        (r.f(r.prog.e) / e - 1.0).abs() < 1e-5
+    }
+
+    fn assert_told_of_the_stop(&self, r: &Rig, mode: f64) {
         let shown = r.shown();
-        assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-5, "not {e}: {shown}");
         assert_eq!(r.f(r.prog.mode), mode, "{shown}");
         assert_eq!(r.f(r.prog.put), 0.0, "{shown}");
         assert_eq!(
@@ -1559,8 +1573,6 @@ impl Scene {
         );
         assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
-        assert!(self.at(r) < 10.9, "{shown}");
-        self.stays(r).await;
     }
 
     async fn a_request_in_a_move(self) {
@@ -3929,43 +3941,278 @@ impl Scene {
         self.put_to(&r, 11.8).await;
     }
 
-    /// Pressed while the motors are sent, on a motor that may not be under way:
-    /// the others stop too, once the program has heard of it.
-    async fn a_stop_in_the_drive(self) {
-        let (r, hold) = self.start_held_by(&self.put1()).await;
-        r.ready(0.0).await;
-        let last = format!("{}.STOP", self.prog.motors.last().unwrap());
-        let mut heard = false;
+    /// From 10 to 11 degrees takes every motor 5 s from now on; where it is there.
+    async fn crawls(&self, r: &Rig) -> Vec<f64> {
+        let go = async |degrees: f64| {
+            self.request(r, degrees).await;
+            r.idle().await;
+            self.put_to(r, degrees).await;
+            r.of_motors("VAL")
+        };
+        let there = go(11.0).await;
+        let here = go(10.0).await;
+        for ((m, there), here) in self.prog.motors.iter().zip(&there).zip(here) {
+            let way = (there - here).abs();
+            assert!(way > 0.0, "{m}: {}", r.shown());
+            r.put(&format!("{m}.VELO"), way / 5.0).await;
+        }
+        there
+    }
+
+    /// Motor `i` was stopped on its way, and the others are `there`.
+    fn assert_only_this_one_stopped(&self, r: &Rig, i: usize, there: &[f64]) {
+        let shown = r.shown();
+        for (k, (rbv, there)) in r.of_motors("RBV").iter().zip(there).enumerate() {
+            let way = 5.0 * r.speeds()[k];
+            let off = (rbv - there).abs() / way;
+            assert_eq!(off > 0.1, k == i, "motor {k}, {off} of its way: {shown}");
+        }
+    }
+
+    /// Put, and STOP of the last motor while the program is held in the drive,
+    /// longer each time until it has heard of it there.
+    async fn pressed_in_the_drive(&self, r: &Rig, hold: &Mutex<Option<Hold>>, degrees: f64) {
         let mut hearing = Duration::from_millis(40);
-        while !heard {
-            assert!(hearing < Duration::from_secs(2), "{}", r.shown());
-            self.request(&r, 10.0).await;
+        loop {
+            assert!(hearing < Duration::from_secs(4), "{}", r.shown());
+            self.request(r, 10.0).await;
             r.idle().await;
-            self.put_to(&r, 10.0).await;
-            self.request(&r, 11.0).await;
+            self.put_to(r, 10.0).await;
+            self.request(r, degrees).await;
             r.idle().await;
-            let (go, until) = std::sync::mpsc::channel();
-            *hold.lock().unwrap() = Some(Hold {
-                tid: r.tid,
-                state: "move",
-                until,
-            });
+            let mut stops = Stops::of(r).await;
+            let go = self.hold(r, hold, "move");
             r.put(self.prog.put, 1.0).await;
             r.until("the motors sent", |_| hold.lock().unwrap().is_none())
                 .await;
-            r.put(&last, 1.0).await;
+            r.put(&format!("{}.STOP", self.prog.motors.last().unwrap()), 1.0)
+                .await;
             // not-a-wait: the way of the event to the program, longer each time.
             task::sleep(hearing).await;
             hearing *= 4;
             drop(go);
             r.rests().await;
-            heard = r.s(self.prog.msg1) == "Move stopped, new request not done";
+            if r.s(self.prog.msg1) == "Move stopped, new request not done" {
+                let mut pressed = vec![0; self.prog.motors.len()];
+                *pressed.last_mut().unwrap() = 1;
+                return assert_eq!(stops.so_far(), pressed, "{}", r.shown());
+            }
         }
-        assert_eq!(r.f(self.prog.mode), 0.0, "{}", r.shown());
-        assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
-        assert!(self.at(&r) < 10.9, "{}", r.shown());
+    }
+
+    /// Pressed on a motor that has taken its setpoint: it stops by that, and the
+    /// others go on, as in C.
+    async fn a_stop_in_the_drive(self) {
+        let (r, hold) = self.start_held_by(&self.put1()).await;
+        r.ready(0.0).await;
+        let there = self.crawls(&r).await;
+        self.pressed_in_the_drive(&r, &hold, 11.0).await;
+        self.assert_held_in(&r, self.energy(&r, 11.0), 0.0);
+        self.assert_only_this_one_stopped(&r, there.len() - 1, &there);
         self.stays(&r).await;
         self.put_to(&r, 11.0).await;
+    }
+
+    /// The motors are sent where they stand: no STOP is left over that would hit
+    /// the next move.
+    async fn a_stop_in_a_drive_to_where_it_stands(self) {
+        let (r, hold) = self.start_held_by(&self.put1()).await;
+        r.ready(0.0).await;
+        self.crawls(&r).await;
+        self.pressed_in_the_drive(&r, &hold, 10.0).await;
+        let mut stops = Stops::of(&r).await;
+        self.request(&r, 11.0).await;
+        r.idle().await;
+        self.put_to(&r, 11.0).await;
+        assert_eq!(stops.so_far(), vec![0; self.prog.motors.len()]);
+    }
+
+    /// The motor that is sent last.
+    #[cfg(tokio_backend)]
+    fn sent_last(&self) -> usize {
+        if std::ptr::eq(self.prog, &HR) {
+            0
+        } else {
+            self.prog.motors.len() - 1
+        }
+    }
+
+    /// STOP is pressed on the motor that is sent last while its setpoint is on
+    /// the way to it: it gets one more behind that, and the others go on.
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_of_its_setpoint(
+        &self,
+        ports: [u16; 2],
+        line_is: impl Fn(&SlowLine),
+        hearing: Duration,
+        typed_behind: Option<f64>,
+    ) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let there = self.crawls(&r).await;
+        let mut stops = Stops::of(&r).await;
+        line_is(&line);
+        let last = self.sent_last();
+        line.keep_from_put(self.prog.motors.len());
+        self.request(&r, 11.0).await;
+        line.keeps().await;
+        r.put(&format!("{}.STOP", self.prog.motors[last]), 1.0)
+            .await;
+        if let Some(degrees) = typed_behind {
+            self.request(&r, degrees).await;
+        }
+        // not-a-wait: the way of the event to the program.
+        task::sleep(hearing).await;
+        line.pass_on();
+        r.rests().await;
+        let shown = typed_behind.unwrap_or(11.0);
+        self.assert_held_in(&r, self.energy(&r, shown), 1.0);
+        self.assert_only_this_one_stopped(&r, last, &there);
+        let mut told = vec![0; self.prog.motors.len()];
+        told[last] = 2;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
+        self.stays(&r).await;
+        self.put_to(&r, shown).await;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
+    }
+
+    /// The program hears of it while it is in the drive, if the drive waits for
+    /// answers.
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_in_the_drive(self, ports: [u16; 2]) {
+        self.a_stop_ahead_of_its_setpoint(ports, |_| {}, 2 * LAG, None)
+            .await;
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_told_behind_the_drive(self, ports: [u16; 2]) {
+        self.a_stop_ahead_of_its_setpoint(ports, SlowLine::events_late, Duration::ZERO, None)
+            .await;
+    }
+
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_on_a_far_line(self, ports: [u16; 2]) {
+        self.a_stop_ahead_of_its_setpoint(ports, SlowLine::both_ways, Duration::ZERO, None)
+            .await;
+    }
+
+    /// A value typed right behind the press waits for Put as well.
+    #[cfg(tokio_backend)]
+    async fn a_request_behind_a_stop_ahead(self, ports: [u16; 2]) {
+        self.a_stop_ahead_of_its_setpoint(ports, SlowLine::events_late, Duration::ZERO, Some(11.5))
+            .await;
+    }
+
+    /// The press ends what somebody else had the motor do, and the setpoint of
+    /// the program comes behind it.
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_of_ours_ends_theirs(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let there = self.crawls(&r).await;
+        let mut stops = Stops::of(&r).await;
+        line.events_late();
+        let last = self.sent_last();
+        let of_last = |field: &str| format!("{}.{field}", self.prog.motors[last]);
+        line.keep_from_put(self.prog.motors.len());
+        self.request(&r, 11.0).await;
+        line.keeps().await;
+        let half = (r.f(&of_last("VAL")) + there[last]) / 2.0;
+        r.put(&of_last("VAL"), half).await;
+        r.until("theirs under way", |r| r.f(&of_last("DMOV")) == 0.0)
+            .await;
+        r.put(&of_last("STOP"), 1.0).await;
+        r.until("theirs ended", |r| r.f(&of_last("DMOV")) == 1.0)
+            .await;
+        // not-a-wait: STOP and the VAL it set back are told before ours arrives.
+        task::sleep(EVENT_LAG).await;
+        line.pass_on();
+        r.rests().await;
+        self.assert_held_in(&r, self.energy(&r, 11.0), 1.0);
+        self.assert_only_this_one_stopped(&r, last, &there);
+        let mut told = vec![0; self.prog.motors.len()];
+        told[last] = 2;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
+        self.stays(&r).await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    /// The motor has taken its setpoint and stops by the press itself: it gets
+    /// no other, and nothing is told, as nothing waits.
+    #[cfg(tokio_backend)]
+    async fn a_stop_behind_its_setpoint(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        let there = self.crawls(&r).await;
+        let mut stops = Stops::of(&r).await;
+        line.events_late();
+        let last = self.sent_last();
+        let of_last = |field: &str| format!("{}.{field}", self.prog.motors[last]);
+        let said = r.s(self.prog.msg1);
+        let _moving = self.sent_to(&r, 11.0).await;
+        r.until("the last one under way", |r| r.f(&of_last("DMOV")) == 0.0)
+            .await;
+        r.put(&of_last("STOP"), 1.0).await;
+        r.rests().await;
+        self.assert_only_this_one_stopped(&r, last, &there);
+        let mut told = vec![0; self.prog.motors.len()];
+        told[last] = 1;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
+        assert_eq!(r.s(self.prog.msg1), said, "{}", r.shown());
+        self.put_to(&r, 11.0).await;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
+    }
+
+    /// The motors are sent where they stand, with STOP pressed ahead of that: no
+    /// STOP is left over that would hit the next move.
+    #[cfg(tokio_backend)]
+    async fn a_stop_ahead_to_where_it_stands(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        self.crawls(&r).await;
+        let mut stops = Stops::of(&r).await;
+        line.events_late();
+        let last = self.sent_last();
+        line.keep_from_put(self.prog.motors.len());
+        r.put(self.prog.put, 1.0).await;
+        line.keeps().await;
+        r.put(&format!("{}.STOP", self.prog.motors[last]), 1.0)
+            .await;
+        line.pass_on();
+        r.rests().await;
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        let mut told = vec![0; self.prog.motors.len()];
+        told[last] = 1;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
+    }
+
+    /// The press belongs to the move before the one in which it is told.
+    #[cfg(tokio_backend)]
+    async fn a_stop_told_in_the_next_move(self, ports: [u16; 2]) {
+        let line = SlowLine::lay(ports).await;
+        let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
+        self.auto(&r).await;
+        self.crawls(&r).await;
+        let mut stops = Stops::of(&r).await;
+        line.events_behind_a_move();
+        let last = self.sent_last();
+        let of_last = |field: &str| format!("{}.{field}", self.prog.motors[last]);
+        let moving = self.sent_to(&r, 10.05).await;
+        r.until("the last one under way", |r| r.f(&of_last("DMOV")) == 0.0)
+            .await;
+        r.put(&of_last("STOP"), 1.0).await;
+        let mut moving = moving;
+        while moving.recv_f64().await != Some(0.0) {}
+        let moving = self.sent_to(&r, 11.0).await;
+        self.at_when_done(&r, moving, 11.0).await;
+        let mut told = vec![0; self.prog.motors.len()];
+        told[last] = 1;
+        assert_eq!(stops.so_far(), told, "{}", r.shown());
     }
 
     /// STOP is pressed on another motor than the one that refuses, which is told.
@@ -4593,6 +4840,7 @@ cases! {
     kohzu_a_request_behind_a_stop_behind_the_move: kohzu().free().a_request_behind_a_stop_behind_the_move("M:KohzuThetaCmdAO");
     kohzu_a_request_behind_a_stop_behind_a_held_one: kohzu().free().a_request_behind_a_stop_behind_a_held_one("M:KohzuThetaCmdAO");
     kohzu_a_stop_in_the_drive: kohzu().free().a_stop_in_the_drive();
+    kohzu_a_stop_in_a_drive_to_where_it_stands: kohzu().free().a_stop_in_a_drive_to_where_it_stands();
     kohzu_a_refusal_and_a_stop_in_the_drive: kohzu().free().a_refusal_and_a_stop_in_the_drive();
     kohzu_a_stop_behind_a_put: kohzu().free().a_stop_behind_a_put();
     kohzu_a_put_in_somebody_else_s_motion_then_a_stop: kohzu().free().a_put_in_somebody_else_s_motion_then_a_stop();
@@ -4609,6 +4857,7 @@ cases! {
     kohzu_soft_a_request_behind_a_stop_behind_the_move: kohzu_soft().free().a_request_behind_a_stop_behind_the_move("M:m:ThetaCmd");
     kohzu_soft_a_request_behind_a_stop_behind_a_held_one: kohzu_soft().free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
     kohzu_soft_a_stop_in_the_drive: kohzu_soft().free().a_stop_in_the_drive();
+    kohzu_soft_a_stop_in_a_drive_to_where_it_stands: kohzu_soft().free().a_stop_in_a_drive_to_where_it_stands();
     kohzu_soft_a_refusal_and_a_stop_in_the_drive: kohzu_soft().free().a_refusal_and_a_stop_in_the_drive();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_stop_behind_a_put: kohzu_soft().free().a_stop_behind_a_put();
@@ -4626,6 +4875,7 @@ cases! {
     ml_mono_a_request_behind_a_stop_behind_the_move: ml_mono().free().a_request_behind_a_stop_behind_the_move("M:ml_monoThetaCmd");
     ml_mono_a_request_behind_a_stop_behind_a_held_one: ml_mono().free().a_request_behind_a_stop_behind_a_held_one("M:ml_monoThetaCmd");
     ml_mono_a_stop_in_the_drive: ml_mono().free().a_stop_in_the_drive();
+    ml_mono_a_stop_in_a_drive_to_where_it_stands: ml_mono().free().a_stop_in_a_drive_to_where_it_stands();
     ml_mono_a_refusal_and_a_stop_in_the_drive: ml_mono().free().a_refusal_and_a_stop_in_the_drive();
     ml_mono_a_stop_behind_a_put: ml_mono().free().a_stop_behind_a_put();
     ml_mono_a_put_in_somebody_else_s_motion_then_a_stop: ml_mono().free().a_put_in_somebody_else_s_motion_then_a_stop();
@@ -4705,6 +4955,39 @@ remote_cases! {
     kohzu_two_stops_in_the_drive: kohzu().free(), two_stops_in_the_drive;
     kohzu_soft_two_stops_in_the_drive: kohzu_soft().free(), two_stops_in_the_drive;
     ml_mono_two_stops_in_the_drive: ml_mono().free(), two_stops_in_the_drive;
+
+    kohzu_a_stop_ahead_in_the_drive: kohzu().free(), a_stop_ahead_in_the_drive;
+    kohzu_a_stop_ahead_told_behind_the_drive: kohzu().free(), a_stop_ahead_told_behind_the_drive;
+    kohzu_a_stop_ahead_on_a_far_line: kohzu().free(), a_stop_ahead_on_a_far_line;
+    kohzu_a_request_behind_a_stop_ahead: kohzu().free(), a_request_behind_a_stop_ahead;
+    kohzu_a_stop_ahead_of_ours_ends_theirs: kohzu().free(), a_stop_ahead_of_ours_ends_theirs;
+    kohzu_a_stop_behind_its_setpoint: kohzu().free(), a_stop_behind_its_setpoint;
+    kohzu_a_stop_ahead_to_where_it_stands: kohzu().free(), a_stop_ahead_to_where_it_stands;
+    kohzu_a_stop_told_in_the_next_move: kohzu().free(), a_stop_told_in_the_next_move;
+    kohzu_soft_a_stop_ahead_in_the_drive: kohzu_soft().free(), a_stop_ahead_in_the_drive;
+    kohzu_soft_a_stop_ahead_told_behind_the_drive: kohzu_soft().free(), a_stop_ahead_told_behind_the_drive;
+    kohzu_soft_a_stop_ahead_on_a_far_line: kohzu_soft().free(), a_stop_ahead_on_a_far_line;
+    kohzu_soft_a_request_behind_a_stop_ahead: kohzu_soft().free(), a_request_behind_a_stop_ahead;
+    kohzu_soft_a_stop_ahead_of_ours_ends_theirs: kohzu_soft().free(), a_stop_ahead_of_ours_ends_theirs;
+    kohzu_soft_a_stop_behind_its_setpoint: kohzu_soft().free(), a_stop_behind_its_setpoint;
+    kohzu_soft_a_stop_ahead_to_where_it_stands: kohzu_soft().free(), a_stop_ahead_to_where_it_stands;
+    kohzu_soft_a_stop_told_in_the_next_move: kohzu_soft().free(), a_stop_told_in_the_next_move;
+    ml_mono_a_stop_ahead_in_the_drive: ml_mono().free(), a_stop_ahead_in_the_drive;
+    ml_mono_a_stop_ahead_told_behind_the_drive: ml_mono().free(), a_stop_ahead_told_behind_the_drive;
+    ml_mono_a_stop_ahead_on_a_far_line: ml_mono().free(), a_stop_ahead_on_a_far_line;
+    ml_mono_a_request_behind_a_stop_ahead: ml_mono().free(), a_request_behind_a_stop_ahead;
+    ml_mono_a_stop_ahead_of_ours_ends_theirs: ml_mono().free(), a_stop_ahead_of_ours_ends_theirs;
+    ml_mono_a_stop_behind_its_setpoint: ml_mono().free(), a_stop_behind_its_setpoint;
+    ml_mono_a_stop_ahead_to_where_it_stands: ml_mono().free(), a_stop_ahead_to_where_it_stands;
+    ml_mono_a_stop_told_in_the_next_move: ml_mono().free(), a_stop_told_in_the_next_move;
+    hr_a_stop_ahead_in_the_drive: hr().free(), a_stop_ahead_in_the_drive;
+    hr_a_stop_ahead_told_behind_the_drive: hr().free(), a_stop_ahead_told_behind_the_drive;
+    hr_a_stop_ahead_on_a_far_line: hr().free(), a_stop_ahead_on_a_far_line;
+    hr_a_request_behind_a_stop_ahead: hr().free(), a_request_behind_a_stop_ahead;
+    hr_a_stop_ahead_of_ours_ends_theirs: hr().free(), a_stop_ahead_of_ours_ends_theirs;
+    hr_a_stop_behind_its_setpoint: hr().free(), a_stop_behind_its_setpoint;
+    hr_a_stop_ahead_to_where_it_stands: hr().free(), a_stop_ahead_to_where_it_stands;
+    hr_a_stop_told_in_the_next_move: hr().free(), a_stop_told_in_the_next_move;
 
     kohzu_a_stop_that_finds_no_line: kohzu().slow_last(), a_stop_that_finds_no_line;
     kohzu_a_stop_too_late: kohzu().slow_last(), a_stop_too_late;

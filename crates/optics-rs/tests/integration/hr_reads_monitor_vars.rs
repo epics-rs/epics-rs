@@ -170,7 +170,7 @@ async fn idle(db: &PvDatabase, ack: &str, msg1: &str) {
 }
 
 /// Run `posts` once the sequencer waits for a command again: OperAck sends
-/// it through waitForCmndReady (hrCtl.st:877-944), whose `opAck = 0` is near
+/// it through waitForCmndReady (hrCtl.st:881-948), whose `opAck = 0` is near
 /// its end. Its puts are queued, so no record lock can hold it inside.
 async fn post_after_enter(db: &PvDatabase, posts: impl FnOnce(&PvDatabase)) {
     idle(db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
@@ -241,7 +241,7 @@ async fn wait_string(ioc: &PvDatabase, pv: &str, want: &str) {
 }
 
 /// A motor soft-limit change, UseSet=Set and UseSet=Use each run C's
-/// phiLimits (hrCtl.st:954-963, :1021-1030): Set zeroes the drive limits,
+/// phiLimits (hrCtl.st:958-967, :1021-1030): Set zeroes the drive limits,
 /// Use derives them again from the motor HLM/LLM.
 #[epics_base_rs::epics_test]
 async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
@@ -257,7 +257,7 @@ async fn use_set_zeroes_the_drive_limits_and_use_restores_them() {
             db.put_record_field_from_ca(rec, field, v).await.unwrap();
         }
     };
-    // phi1Hi = phi1MotHiLim*uR2D + phi1Off + worldOff*uR2D (hrCtl.st:568).
+    // phi1Hi = phi1MotHiLim*uR2D + phi1Off + worldOff*uR2D (hrCtl.st:570).
     let want = 1e6 * UR2D
         + f64_of(&ioc, "H:HR1_phi1OffAO").await
         + f64_of(&ioc, "H:HR1_worldOffAO").await * UR2D;
@@ -310,7 +310,7 @@ async fn set_mode_takes_e_as_its_own_limit_put_clamped_it() {
 }
 
 /// updatePsuedo echoes each motor's VAL and DMOV as it is posted, with no
-/// command pass (hrCtl.st:1785-1804).
+/// command pass (hrCtl.st:1794-1813).
 #[epics_base_rs::epics_test]
 async fn the_cmd_and_dmov_echoes_follow_the_motor_monitors() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -345,7 +345,7 @@ async fn put_process(ioc: &PvDatabase, pv: &str, v: f64) {
 }
 
 /// calcMovements' phi1MotDesired for `theta1`, with opMode 0
-/// (hrCtl.st:1439, :1469).
+/// (hrCtl.st:1443, :1469).
 async fn desired(ioc: &PvDatabase, theta1: f64) -> f64 {
     let off = f64_of(ioc, "H:HR1_phi1OffAO").await + f64_of(ioc, "H:HR1_worldOffAO").await * UR2D;
     (theta1 - off) / UR2D
@@ -593,7 +593,7 @@ fn trace_of() -> Vec<String> {
 }
 
 /// With hrCtlDebug set, an opMode change prints C's lines: each state's
-/// entry block and the clauses it takes (hrCtl.st:1032-1040, :1429-1493,
+/// entry block and the clauses it takes (hrCtl.st:1036-1044, :1429-1493,
 /// :857-944). The new limits raise Moving, where C kept the old ones.
 #[epics_base_rs::epics_test]
 async fn debug_prints_c_lines() {

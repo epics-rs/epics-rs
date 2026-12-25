@@ -2180,3 +2180,21 @@ async fn a_second_init_does_not_hold_the_stop_back() {
         asked.elapsed()
     );
 }
+
+/// A client that asks for the positions over and over does not hold a move back.
+#[epics_base_rs::epics_test]
+async fn a_client_that_goes_on_locating_does_not_hold_a_move_back() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "1.5").await;
+    let asked = Instant::now();
+    while orders(&rig, from).is_empty() && asked.elapsed() < Duration::from_secs(5) {
+        put_hsc(&rig, "locate", "1").await;
+        // not-a-wait: the pace of the client, less than MOVE_HESITATION
+        task::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(orders(&rig, from), ["!H-1 M 1400 1600"]);
+}

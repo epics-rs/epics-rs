@@ -1104,7 +1104,8 @@ ss xiahsc {
       PVPUT (locate, 1);		/* expect a readback */
     } state idle
 
-    when (locate) {
+    /* not while a move waits: each pass would begin its hesitation anew */
+    when (locate && h_state != TARGET_ASKED && v_state != TARGET_ASKED) {
       /*
        * user can request device to resend coordinates
        */

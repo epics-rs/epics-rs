@@ -717,6 +717,10 @@ impl Due {
         due != 0
     }
 
+    fn waker(&self, wait: Wait) -> std::task::Waker {
+        self.wakers[wait.waker()].clone()
+    }
+
     fn poll<T>(
         &mut self,
         wait: Wait,
@@ -814,9 +818,9 @@ struct ReadAnswer {
     done: ReadDone,
 }
 
-/// What upstream answered and the [`PvTask`] has yet to take, in arrival
-/// order. Every shadow PV has one, and few are ever read through it: unlike
-/// a tokio channel it holds no block before its first answer.
+/// What upstream answered and the [`PvTask`] has yet to take. No answer may
+/// look absent here, or a later event overtakes it: a tokio channel looks
+/// empty once its reader's budget is spent, or behind a send not yet over.
 #[cfg(tokio_backend)]
 #[derive(Default)]
 struct Answers {
@@ -829,10 +833,7 @@ struct Answers {
 /// The answers of a PV's reads.
 #[cfg(tokio_backend)]
 #[derive(Default)]
-struct Reads {
-    answers: Arc<parking_lot::Mutex<Answers>>,
-    polled: bool,
-}
+struct Reads(Arc<parking_lot::Mutex<Answers>>);
 
 #[cfg(tokio_backend)]
 impl Reads {
@@ -842,7 +843,7 @@ impl Reads {
     /// `cached` PV's brings what its value monitor does, to be stored.
     fn through(channel: Arc<CaChannel>, cached: bool) -> (ReadForward, Self) {
         let reads = Self::default();
-        let queue = reads.answers.clone();
+        let queue = reads.0.clone();
         let forward: ReadForward = Arc::new(move |dbr_type, done| {
             let (channel, queue) = (channel.clone(), queue.clone());
             Box::pin(async move {
@@ -882,40 +883,37 @@ impl Reads {
         (forward, reads)
     }
 
-    /// The turn of the next answer.
-    fn peek(&mut self, due: &mut Due) -> Option<Turn> {
-        let fresh = !std::mem::replace(&mut self.polled, true);
-        let next = due.poll(Wait::Read, fresh, |cx| {
-            let mut answers = self.answers.lock();
-            if let Some(answer) = answers.waiting.front() {
-                return Poll::Ready(Turn::At(answer.arrival));
-            }
-            answers.task = Some(cx.waker().clone());
-            Poll::Pending
-        });
-        let Poll::Ready(turn) = next else {
-            return None;
-        };
-        self.polled = false;
-        Some(turn)
+    /// The turn of the next answer, woken for or not: its sender may have
+    /// yet to wake the task.
+    fn peek(&self, due: &mut Due) -> Option<Turn> {
+        let mut answers = self.0.lock();
+        if let Some(answer) = answers.waiting.front() {
+            return Some(Turn::At(answer.arrival));
+        }
+        if answers.task.is_none() {
+            answers.task = Some(due.waker(Wait::Read));
+        }
+        None
     }
 
-    fn take(&mut self) -> Option<ReadAnswer> {
-        self.answers.lock().waiting.pop_front()
+    fn take(&self) -> Option<ReadAnswer> {
+        self.0.lock().waiting.pop_front()
+    }
+
+    fn take_all(&self) -> std::collections::VecDeque<ReadAnswer> {
+        std::mem::take(&mut self.0.lock().waiting)
     }
 
     /// Drop the answers that came in the life that ended, off the lock.
-    fn end_life(&mut self) {
-        let ended = std::mem::take(&mut self.answers.lock().waiting);
-        drop(ended);
-        self.polled = false;
+    fn end_life(&self) {
+        drop(self.take_all());
     }
 }
 
 #[cfg(tokio_backend)]
 impl Drop for Reads {
     fn drop(&mut self) {
-        self.answers.lock().closed = true;
+        self.0.lock().closed = true;
         self.end_life();
     }
 }
@@ -1881,9 +1879,17 @@ impl PvTask {
     /// the name answers does-not-exist, C's `pverDoesNotExistHere` (`:622`).
     /// Every upstream monitor goes with it, as `death` unmonitors
     /// (`:658-661`).
+    ///
+    /// A get upstream answered before it went is answered still, as C runs
+    /// that `getTimeCB` before this `connectCB`, and pcas sends its reply
+    /// ahead of the channel's end and drops the events queued there
+    /// (casEventSys.cc:95-160).
     async fn death(&mut self) {
         if let ShadowLife::Dead(_) = self.life {
             return;
+        }
+        for answer in self.reads.take_all() {
+            self.read_answered(answer).await;
         }
         self.entry.write().await.death();
         self.shadow.withdraw(&self.db);
@@ -9154,6 +9160,103 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
+    /// A task that comes late finds behind its monitor's `Disconnected` what
+    /// the next connection sent already: the PV of the life that ended is
+    /// never fed it.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_connections_value_reaches_no_pv_of_the_life_before_it() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let server = CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .build()
+            .await
+            .expect("CA server");
+        let upstream = server.database().clone();
+        let _upstream = tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+
+        async fn told(monitor: &mut MonitorHandle, value: f64) {
+            let told = async {
+                loop {
+                    let event = monitor.recv().await.expect("the monitor lives");
+                    if event.is_ok_and(|event| event.value == EpicsValue::Double(value)) {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(fact_budget::FACT_BUDGET, told)
+                .await
+                .expect("the monitor is told the value");
+        }
+
+        let name = "BR3:late";
+        let serve = |value| upstream.add_pv(name, EpicsValue::Double(value));
+        serve(1.0).await.expect("the upstream PV");
+        let channel = Arc::new(mgr.client.create_channel(name));
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("upstream connects");
+        let monitor = channel.subscribe().await.expect("the value monitor");
+        let mut probe = channel.subscribe().await.expect("a monitor behind it");
+        told(&mut probe, 1.0).await;
+        let (events, events_rx) = broadcast::channel(8);
+        let first = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)))
+            .expect("the first life's PV");
+        let mut task = played_task(
+            Arc::downgrade(&channel),
+            name,
+            cache.clone(),
+            db.clone(),
+            ShadowLife::Alive(0, first.clone()),
+            Follower::new(true, Some(monitor), None),
+            Follower::new(false, None, None),
+        )
+        .await;
+        task.opened_as = connected_as(&channel).await;
+
+        upstream.remove_simple_pv(name).await.expect("was served");
+        serve(9.0).await.expect("the upstream PV again");
+        told(&mut probe, 9.0).await;
+        for event in [
+            ConnectionEvent::Disconnected,
+            ConnectionEvent::Connected,
+            ConnectionEvent::AccessRightsChanged {
+                read: true,
+                write: true,
+            },
+        ] {
+            events.send(event).expect("the task's receiver");
+        }
+
+        let task = tokio::spawn(async move { task.run(events_rx).await });
+        until("the next life shows the value", || {
+            db.find_pv(name).is_some_and(|pv| {
+                !pv.is_pending() && pv.snapshot().value == EpicsValue::Double(9.0)
+            })
+        })
+        .await;
+        assert_ne!(first.snapshot().value, EpicsValue::Double(9.0));
+        task.abort();
+        mgr.shutdown().await;
+    }
+
     /// A pending revival's property event readies it as well, as C
     /// `propEventCB` `vcAdd`s on a revival's initial event (gatePv.cc:1580-
     /// 1602), with the metadata it carries in place first. Only the
@@ -14052,7 +14155,7 @@ ASG(NewGroup) {
             upstream: Arc<PvDatabase>,
             shadow: Arc<PvDatabase>,
             tcp_port: u16,
-            _mgr: UpstreamManager,
+            mgr: UpstreamManager,
         }
 
         impl Gateway {
@@ -14108,7 +14211,7 @@ ASG(NewGroup) {
                     upstream,
                     shadow,
                     tcp_port,
-                    _mgr: mgr,
+                    mgr,
                 })
             }
 
@@ -14293,6 +14396,70 @@ ASG(NewGroup) {
             }
         }
 
+        /// More answers arrive at once than its budget lets a task take in one
+        /// turn, and an event behind them: it overtakes none.
+        #[cfg(tokio_backend)]
+        #[tokio::test]
+        async fn a_burst_of_answers_goes_out_before_the_event_behind_it() {
+            const GETS: u32 = 300;
+            let Some(mut gateway) = Gateway::start().await else {
+                return;
+            };
+            let mut client = gateway.client().await;
+            let sid = client.channel("A").await;
+            client.send([monitor(sid, 1)]).await;
+            gateway.a.monitored(true).await;
+            gateway.a.post(2.0);
+            while client.told().await != Told::Event(2.0) {}
+            gateway.a.hold(true);
+            for value in 2..12 {
+                let value = f64::from(value);
+                client
+                    .send([(0..GETS).flat_map(|i| get(sid, i)).collect()])
+                    .await;
+                let mut asked = Vec::new();
+                for _ in 0..GETS {
+                    asked.push(gateway.a.asked().await);
+                }
+                for done in asked {
+                    gateway.a.answer(done);
+                }
+                gateway.a.post(value + 1.0);
+                for i in 0..GETS {
+                    assert_eq!(client.told().await, reply(i, value));
+                }
+                assert_eq!(client.told().await, Told::Event(value + 1.0));
+            }
+        }
+
+        /// An answer counts from its place in the queue on: its sender wakes the
+        /// task only after it has let go of that, and may come to it late.
+        #[cfg(tokio_backend)]
+        #[tokio::test]
+        async fn an_answer_is_seen_before_its_sender_wakes_the_task() {
+            let Some(gateway) = Gateway::start().await else {
+                return;
+            };
+            let channel = Arc::new(gateway.mgr.client.create_channel("A"));
+            let connected = channel.wait_connected(fact_budget::FACT_BUDGET).await;
+            connected.expect("connects upstream");
+            let (forward, reads) = Reads::through(channel, false);
+            let pv = ProcessVariable::new("P", EpicsValue::Double(0.0));
+            pv.set_read_forward(forward);
+            Arc::new(pv)
+                .read_with(epics_base_rs::types::DBR_DOUBLE, |_| ())
+                .await;
+            let answered = || !reads.0.lock().waiting.is_empty();
+            until("the upstream answers", answered).await;
+            let answer = reads.take().expect("an answer");
+
+            let mut due = Due::new();
+            assert!(reads.peek(&mut due).is_none());
+            assert!(reads.peek(&mut due).is_none());
+            reads.0.lock().waiting.push_back(answer);
+            assert!(reads.peek(&mut due).is_some());
+        }
+
         /// A get right behind a put on its circuit shows what was put.
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread")]
@@ -14409,8 +14576,8 @@ ASG(NewGroup) {
             assert_eq!(waiting.told().await, reply(1, 2.0));
         }
 
-        /// The upstream PV goes with a get out, or right behind its answer:
-        /// the client's channel goes, and its others live.
+        /// The upstream PV goes with a get out: the client's channel goes, and
+        /// its others live. Or right behind its answer: that is told first.
         #[cfg(tokio_backend)]
         #[tokio::test(flavor = "multi_thread")]
         async fn an_upstream_gone_with_a_get_out_ends_the_channel() {
@@ -14431,7 +14598,59 @@ ASG(NewGroup) {
             let done = gateway.b.asked().await;
             gateway.b.answer(done);
             gateway.upstream.remove_simple_pv("B").await.expect("B");
-            client.gone_after(reply(2, 1.0)).await;
+            assert_eq!(client.told().await, reply(2, 1.0));
+            assert_eq!(client.told().await, Told::Gone);
+        }
+
+        /// A PV's task that comes late finds its upstream gone behind answers
+        /// and events: the client is told of each answer before its channel
+        /// goes. Events still queued go with the channel, as with pcas.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn what_arrived_before_the_upstream_went_is_told_first() {
+            let Some(mut gateway) = Gateway::start().await else {
+                return;
+            };
+            let channel = gateway.mgr.slots.live(b"A", |sub| sub.channel.clone());
+            let channel = channel.flatten().expect("its channel");
+            let mut connection = channel.connection_events();
+            let entry = gateway.mgr.cache.read().await.get("A").expect("its entry");
+            let mut client = gateway.client().await;
+            let sid = client.channel("A").await;
+            client.send([monitor(sid, 1)]).await;
+            gateway.a.monitored(true).await;
+            gateway.a.post(1.5);
+            while client.told().await != Told::Event(1.5) {}
+            let mut probe = channel.subscribe().await.expect("a monitor");
+            gateway.a.hold(true);
+            client.send([get(sid, 1), get(sid, 2)]).await;
+            let (first, second) = (gateway.a.asked().await, gateway.a.asked().await);
+
+            let busy = entry.read().await;
+            gateway.a.answer(first);
+            gateway.a.post(2.0);
+            gateway.a.answer(second);
+            gateway.a.post(3.0);
+            bounded("the last event arrives", async {
+                while probe.recv().await.expect("lives").expect("an event").value
+                    != EpicsValue::Double(3.0)
+                {}
+            })
+            .await;
+            gateway.upstream.remove_simple_pv("A").await.expect("A");
+            bounded("the channel goes", async {
+                while connection.recv().await != Ok(ConnectionEvent::Disconnected) {}
+            })
+            .await;
+            drop(busy);
+
+            for expected in [reply(1, 1.5), reply(2, 2.0), Told::Gone] {
+                let mut told = client.told().await;
+                while matches!(told, Told::Event(_)) {
+                    told = client.told().await;
+                }
+                assert_eq!(told, expected);
+            }
         }
 
         /// A client that asks for arrays and reads none holds up neither the

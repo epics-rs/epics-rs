@@ -957,6 +957,31 @@ record(calcout, "TEST:fem:user") { field(CALC, "5") field(OUT, "TEST:fem01gainid
     seq_stop(task);
 }
 
+/// `gainidx` refuses the index of a bit set from outside, and takes the next.
+#[tokio::test]
+async fn femto_shows_the_index_after_one_that_was_refused() {
+    let Some(server) = femto_ioc_holding_index_8().await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    femto_ends_on(&server, 8, "the start").await;
+    let disable = async |on: u8| {
+        server
+            .database()
+            .put_record_field_from_ca("TEST:fem01gainidx", "DISP", EpicsValue::UChar(on))
+            .await
+            .unwrap()
+    };
+    disable(1).await;
+    ca_put(&server, "TEST:fem:bit0", EpicsValue::Long(1)).await;
+    let gain = EpicsValue::Double(1e4);
+    assert!(eventually(async || server.get("TEST:fem01gain").await.unwrap() == gain).await);
+    disable(0).await;
+    ca_put(&server, "TEST:fem:bit1", EpicsValue::Long(1)).await;
+    femto_ends_on(&server, 11, "bit1 after the refusal").await;
+    seq_stop(task);
+}
+
 /// The request comes some 10 us later each round, so in one of them between
 /// the program's look at the 99 and its put of the index it goes back to.
 #[tokio::test]

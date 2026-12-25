@@ -55,7 +55,7 @@ char* SNLtaskName;
 /* C defect fixed: C put its own index over whatever gainidx held, so also over
    a request it had yet to take. showIdx(), the one place that writes gainidx,
    goes only over the value the program has seen last, and holds the record
-   between that look and its put; in another IOC it cannot be held. */
+   from that look to the next; in another IOC it cannot be held. */
 int idxSeen;
 char *idxName;
 
@@ -65,9 +65,10 @@ void showIdx(int idx)
     pvGet(idxNow,SYNC);
     if( idxNow == idxSeen )
     {
-        idxSeen = idx;
         idxNow = idx;
         pvPut(idxNow);
+        pvGet(idxNow,SYNC);   /* pvPut is OK when it is refused */
+        idxSeen = idxNow;
     }
 }
 

@@ -139,6 +139,7 @@ use std::time::Duration;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::blocking_io;
 use epics_base_rs::runtime::socket::{AcceptWaker, server_listener};
 use epics_base_rs::runtime::task::{
@@ -148,7 +149,6 @@ use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, Work
 use epics_base_rs::server::database::PvDatabase;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use tokio::sync::mpsc;
 
 use crate::protocol::{
     CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_READ,
@@ -1441,7 +1441,7 @@ fn resume_after<'a>(
     guard: tokio::sync::MutexGuard<'a, ClientState>,
     client: &'a tokio::sync::Mutex<ClientState>,
     mut blocked: Blocked,
-    ev_tx: &mpsc::UnboundedSender<EventTaskControl>,
+    ev_tx: &answered::UnboundedSender<EventTaskControl>,
     park: &ParkToken,
 ) -> (tokio::sync::MutexGuard<'a, ClientState>, Resume) {
     drop(guard);
@@ -1610,7 +1610,7 @@ fn handle_client_blocking(
     // gone out, so a client could be accepted, handshake, and then be closed in
     // silence — and it is gone rather than handled: admission moved up to the
     // accept loop's one `acquire`, which refuses *before* any of this runs.
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EventTaskControl>();
+    let (ev_tx, ev_rx) = answered::channel::<EventTaskControl>();
     let sink = EventSendBuf {
         outbox: outbox.clone(),
         send_lock: send_lock.clone(),

@@ -13,9 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use asyn_rs::port_handle::{PortHandle, WeakPortHandle};
+use epics_libcom_rs::runtime::answered::{UnboundedSender, WeakUnboundedSender};
 use epics_libcom_rs::runtime::exit::{CALL_LIMIT, at_exit};
 use epics_libcom_rs::runtime::time::{deadline_after, deadline_from_now};
-use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
 use tokio::sync::watch;
 
 use super::PluginParamMsg;

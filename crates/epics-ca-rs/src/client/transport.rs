@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
+use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -98,7 +99,7 @@ fn fail_read(
     claim: Option<ReadClaim>,
     eca_status: u32,
     io: &CircuitIo,
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    event_tx: &answered::UnboundedSender<TransportEvent>,
     fence: &std::sync::Arc<super::types::DeliveryFence>,
 ) {
     match claim {
@@ -136,7 +137,7 @@ fn fail_read(
 fn deliver_update(
     io: &CircuitIo,
     fence: &std::sync::Arc<super::types::DeliveryFence>,
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    event_tx: &answered::UnboundedSender<TransportEvent>,
     subid: u32,
     deliver: impl FnOnce(&super::subscription::SubscriptionSink) -> MonitorDeliveryOutcome,
 ) {
@@ -190,7 +191,7 @@ fn answer_write(
 /// Send the event `make` builds and read on only once the coordinator has
 /// applied it, so nothing read after it is delivered before it.
 async fn send_applied(
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    event_tx: &answered::UnboundedSender<TransportEvent>,
     make: impl FnOnce(super::types::Applied) -> TransportEvent,
 ) {
     send_owing(event_tx, make).wait().await;
@@ -198,7 +199,7 @@ async fn send_applied(
 
 /// Send the event `make` builds, owing the wait for its application.
 fn send_owing(
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    event_tx: &answered::UnboundedSender<TransportEvent>,
     make: impl FnOnce(super::types::Applied) -> TransportEvent,
 ) -> super::types::Applying {
     let (applied, applying) = super::types::applying();
@@ -1966,7 +1967,7 @@ type DeadCircuit = (CircuitKey, std::sync::Arc<CircuitIo>);
 pub(super) mod close {
     use super::{
         CircuitIo, CircuitKey, DeadCircuit, DialError, DialedCircuit, ServerConnection,
-        TransportEvent, mpsc, rides,
+        TransportEvent, answered, mpsc, rides,
     };
     use epics_base_rs::runtime::background::facility::{contain, contain_future};
     use epics_base_rs::runtime::task::{Reactor, TaskHandle};
@@ -2066,7 +2067,7 @@ pub(super) mod close {
     /// fails a closed circuit's IO after the disconnect exception, as
     /// `destroyIIU` does; the [`Owner`] fails it however the circuit ended.
     pub(super) struct Report {
-        event_tx: mpsc::UnboundedSender<TransportEvent>,
+        event_tx: answered::UnboundedSender<TransportEvent>,
         key: CircuitKey,
         io: Arc<CircuitIo>,
         end: parking_lot::Mutex<End>,
@@ -2074,7 +2075,7 @@ pub(super) mod close {
 
     impl Report {
         pub(super) fn new(
-            event_tx: mpsc::UnboundedSender<TransportEvent>,
+            event_tx: answered::UnboundedSender<TransportEvent>,
             key: CircuitKey,
             io: Arc<CircuitIo>,
         ) -> Arc<Self> {
@@ -2319,7 +2320,7 @@ pub(super) mod close {
 pub(crate) async fn run_transport_manager(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut command_rx: mpsc::UnboundedReceiver<TransportCommand>,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    event_tx: answered::UnboundedSender<TransportEvent>,
     // The client's callback lane, where what each circuit reads is
     // delivered.
     lane: super::callbacks::CallbackLane,
@@ -2571,7 +2572,7 @@ pub(crate) async fn run_transport_manager(
 /// Name the circuit a CreateChannel rides, ahead of its CREATE_CHAN frame, so
 /// the coordinator reads it before any reply to it.
 fn note_create_queued(
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    event_tx: &answered::UnboundedSender<TransportEvent>,
     cmd: &TransportCommand,
     io: &std::sync::Arc<CircuitIo>,
 ) {
@@ -2634,7 +2635,7 @@ fn cmd_circuit_key(cmd: &TransportCommand) -> Option<CircuitKey> {
 fn process_command(
     cmd: TransportCommand,
     connections: &mut close::Circuits,
-    event_tx: &mpsc::UnboundedSender<TransportEvent>,
+    event_tx: &answered::UnboundedSender<TransportEvent>,
 ) {
     match cmd {
         TransportCommand::CreateChannel {
@@ -3026,7 +3027,7 @@ mod dial_hold {
 async fn connect_server(
     server_addr: SocketAddr,
     priority: u8,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    event_tx: answered::UnboundedSender<TransportEvent>,
     io: std::sync::Arc<CircuitIo>,
     // The circuit's one close, which [`close::dial`] ends if this fails.
     report: std::sync::Arc<close::Report>,
@@ -3301,7 +3302,7 @@ impl UnresponsiveGate {
     /// C's `if (!unresponsiveCircuit)` guard (`tcpiiu.cpp:906`).
     fn mark_unresponsive(
         &self,
-        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        event_tx: &answered::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
     ) -> (UnresponsiveMark, Option<super::types::Applying>) {
@@ -3316,7 +3317,7 @@ impl UnresponsiveGate {
     fn mark(
         &self,
         state: &mut Liveness,
-        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        event_tx: &answered::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
     ) -> (UnresponsiveMark, Option<super::types::Applying>) {
@@ -3352,7 +3353,7 @@ impl UnresponsiveGate {
     /// (`tcpSendWatchdog.cpp:48-50`).
     fn send_timeout(
         &self,
-        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        event_tx: &answered::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
         watchdog_tx: &mpsc::UnboundedSender<WatchdogNotice>,
@@ -3434,7 +3435,7 @@ impl UnresponsiveGate {
     /// (`tcpiiu.cpp:867`).
     fn mark_responsive(
         &self,
-        event_tx: &mpsc::UnboundedSender<TransportEvent>,
+        event_tx: &answered::UnboundedSender<TransportEvent>,
         server_addr: SocketAddr,
         priority: u8,
     ) -> Option<super::types::Applying> {
@@ -3510,7 +3511,7 @@ pub(super) enum WatchdogNotice {
 /// `write_loop`'s answers to [`send_on_circuit`].
 struct CircuitSendWatch {
     circuit: CircuitKey,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    event_tx: answered::UnboundedSender<TransportEvent>,
     unresponsive: std::sync::Arc<UnresponsiveGate>,
     watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
     /// The chunk being sent has reported its stall.
@@ -3520,7 +3521,7 @@ struct CircuitSendWatch {
 impl CircuitSendWatch {
     fn new(
         circuit: CircuitKey,
-        event_tx: mpsc::UnboundedSender<TransportEvent>,
+        event_tx: answered::UnboundedSender<TransportEvent>,
         unresponsive: std::sync::Arc<UnresponsiveGate>,
         watchdog_tx: mpsc::UnboundedSender<WatchdogNotice>,
     ) -> Self {
@@ -3688,7 +3689,7 @@ fn regrow(buf: &mut BytesMut, room: usize) -> bool {
 /// server exceptions its gate folded since it last admitted a read.
 struct RaiseFolded<'a> {
     exceptions: &'a std::sync::Arc<super::types::ExceptionGate>,
-    event_tx: &'a mpsc::UnboundedSender<TransportEvent>,
+    event_tx: &'a answered::UnboundedSender<TransportEvent>,
     fence: &'a std::sync::Arc<super::types::DeliveryFence>,
 }
 
@@ -3711,7 +3712,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     server_addr: SocketAddr,
     priority: u8,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    event_tx: answered::UnboundedSender<TransportEvent>,
     // The circuit's send side and tables, which each channel created on it
     // is handed whole.
     writer: DirectServerWriter,
@@ -4701,11 +4702,11 @@ mod read_barrier {
 /// whether or not the test reads its events.
 #[cfg(test)]
 pub(super) fn applied_events() -> (
-    mpsc::UnboundedSender<TransportEvent>,
-    mpsc::UnboundedReceiver<TransportEvent>,
+    answered::UnboundedSender<TransportEvent>,
+    answered::Receiver<TransportEvent>,
 ) {
-    let (event_tx, mut raw) = mpsc::unbounded_channel::<TransportEvent>();
-    let (applied_tx, applied_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut raw) = answered::channel::<TransportEvent>();
+    let (applied_tx, applied_rx) = answered::channel();
     epics_base_rs::runtime::task::Reactor::current()
         .expect("the test enters a reactor")
         .spawn(async move {
@@ -4744,11 +4745,11 @@ mod read_loop_tests {
     fn spawn_read_loop(
         io: std::sync::Arc<crate::client::types::CircuitIo>,
     ) -> (
-        tokio::io::DuplexStream,                 // server end of pipe
-        mpsc::UnboundedReceiver<TransportEvent>, // events emitted
-        mpsc::UnboundedReceiver<Vec<u8>>,        // frames the loop wrote
-        mpsc::UnboundedSender<WatchdogNotice>,   // watchdog inbox sender
-        tokio::task::JoinHandle<()>,             // the loop task
+        tokio::io::DuplexStream,               // server end of pipe
+        answered::Receiver<TransportEvent>,    // events emitted
+        mpsc::UnboundedReceiver<Vec<u8>>,      // frames the loop wrote
+        mpsc::UnboundedSender<WatchdogNotice>, // watchdog inbox sender
+        tokio::task::JoinHandle<()>,           // the loop task
     ) {
         let (server_end, client_end) = tokio::io::duplex(8192);
         let (event_tx, event_rx) = super::applied_events();
@@ -5114,7 +5115,7 @@ mod server_connection_drop_tests {
             _read_task: read_task,
             _write_task: write_task,
             close: close::Report::new(
-                mpsc::unbounded_channel().0,
+                answered::channel().0,
                 ("127.0.0.1:5064".parse().unwrap(), 0),
                 io,
             ),
@@ -5182,7 +5183,7 @@ mod circuit_bound_command_tests {
             .expect("the test driver enters an executor");
         let (write_tx, frames) = mpsc::unbounded_channel();
         let io = CircuitIo::new();
-        let report = close::Report::new(mpsc::unbounded_channel().0, key(), io.clone());
+        let report = close::Report::new(answered::channel().0, key(), io.clone());
         let dialed = DialedCircuit {
             writer: DirectServerWriter::new(write_tx, io.clone()),
             #[cfg(ca_beacon_monitor)]
@@ -5254,7 +5255,7 @@ mod circuit_bound_command_tests {
     #[tokio::test]
     async fn a_command_of_a_dead_circuit_is_not_sent_on_its_successor() {
         let (mut connections, b_io, mut frames_b) = established();
-        let (event_tx, _events) = mpsc::unbounded_channel();
+        let (event_tx, _events) = answered::channel();
 
         for cmd in commands(&CircuitIo::new()) {
             process_command(cmd, &mut connections, &event_tx);
@@ -5293,7 +5294,7 @@ mod circuit_bound_command_tests {
         for (minor, type_code, with_the_connect) in [(1, 6, true), (1, 99, false), (2, 6, false)] {
             let (mut connections, io, mut frames) = established();
             io.set_server_minor(minor);
-            let (event_tx, mut events) = mpsc::unbounded_channel();
+            let (event_tx, mut events) = answered::channel();
             let create = TransportCommand::CreateChannel {
                 cid: 1,
                 pv_name: "X".into(),
@@ -5343,10 +5344,7 @@ mod circuit_bound_command_tests {
 
     /// Every close `events` carries until its last sender, the circuit's
     /// report, is gone.
-    async fn closes(
-        mut events: mpsc::UnboundedReceiver<TransportEvent>,
-        io: &Arc<CircuitIo>,
-    ) -> usize {
+    async fn closes(mut events: answered::Receiver<TransportEvent>, io: &Arc<CircuitIo>) -> usize {
         let mut closes = 0;
         let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             while let Some(ev) = events.recv().await {
@@ -5370,7 +5368,7 @@ mod circuit_bound_command_tests {
         read: R,
     ) -> (
         close::Circuits,
-        mpsc::UnboundedReceiver<TransportEvent>,
+        answered::Receiver<TransportEvent>,
         mpsc::UnboundedReceiver<DeadCircuit>,
     )
     where
@@ -5380,7 +5378,7 @@ mod circuit_bound_command_tests {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the test driver enters an executor");
         let (dead_tx, dead_rx) = mpsc::unbounded_channel();
-        let (event_tx, events) = mpsc::unbounded_channel();
+        let (event_tx, events) = answered::channel();
         let report = close::Report::new(event_tx, key(), writer.io.clone());
         let dialed = DialedCircuit {
             writer,
@@ -5557,7 +5555,7 @@ mod circuit_bound_command_tests {
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the test driver enters an executor");
         let io = CircuitIo::new();
-        let (event_tx, events) = mpsc::unbounded_channel();
+        let (event_tx, events) = answered::channel();
         let connections = Arc::new(parking_lot::Mutex::new(close::Circuits::new()));
         let retire = RetireOnDrop {
             connections: connections.clone(),
@@ -5613,7 +5611,7 @@ mod circuit_bound_command_tests {
             (true, DialError::Local, crate::client::types::Resume::Govern),
         ] {
             let io = CircuitIo::new();
-            let (event_tx, events) = mpsc::unbounded_channel();
+            let (event_tx, events) = answered::channel();
             let report = close::Report::new(event_tx, key(), io.clone());
             let dialed = close::dial(report, async move {
                 if panics {
@@ -5628,7 +5626,7 @@ mod circuit_bound_command_tests {
         }
 
         let io = CircuitIo::new();
-        let (event_tx, events) = mpsc::unbounded_channel();
+        let (event_tx, events) = answered::channel();
         let report = close::Report::new(event_tx, key(), io.clone());
         let mut dial = Box::pin(close::dial(report, std::future::pending()));
         assert!(futures_util::poll!(dial.as_mut()).is_pending());
@@ -5645,7 +5643,7 @@ mod circuit_bound_command_tests {
     #[tokio::test]
     async fn a_close_no_coordinator_takes_fails_its_circuits_io() {
         let io = CircuitIo::new();
-        let report = close::Report::new(mpsc::unbounded_channel().0, key(), io.clone());
+        let report = close::Report::new(answered::channel().0, key(), io.clone());
         let dialed = close::dial(report, async { Err(DialError::Server) }).await;
         assert!(dialed.is_err());
         assert!(!io.is_open());
@@ -5656,7 +5654,7 @@ mod circuit_bound_command_tests {
     #[tokio::test]
     async fn a_close_left_unread_fails_its_circuits_io() {
         let io = CircuitIo::new();
-        let (event_tx, events) = mpsc::unbounded_channel();
+        let (event_tx, events) = answered::channel();
         let report = close::Report::new(event_tx, key(), io.clone());
         assert!(
             close::dial(report, async { Err(DialError::Server) })
@@ -5691,7 +5689,7 @@ async fn drain_or_event(
     remaining: std::time::Duration,
     client: &mut tokio::io::DuplexStream,
     body: &[u8],
-    event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
+    event_rx: &mut answered::Receiver<TransportEvent>,
 ) -> Option<Seen> {
     use tokio::io::AsyncWriteExt;
     tokio::time::timeout(remaining, async {
@@ -5714,7 +5712,7 @@ async fn drain_or_event(
 fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
     reader: R,
     io: std::sync::Arc<CircuitIo>,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    event_tx: answered::UnboundedSender<TransportEvent>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let (write_tx, _) = mpsc::unbounded_channel();
     let (_, beacon_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
@@ -5736,7 +5734,7 @@ fn test_read_loop<R: AsyncRead + Unpin + Send + 'static>(
 #[cfg(test)]
 pub(super) fn spawn_reader(
     io: std::sync::Arc<CircuitIo>,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    event_tx: answered::UnboundedSender<TransportEvent>,
 ) -> (
     tokio::io::DuplexStream,
     epics_base_rs::runtime::task::TaskHandle<()>,
@@ -5780,7 +5778,7 @@ impl AsyncRead for RetiringReader {
 #[cfg(test)]
 pub(super) fn spawn_retiring_circuit(
     io: std::sync::Arc<CircuitIo>,
-    event_tx: mpsc::UnboundedSender<TransportEvent>,
+    event_tx: answered::UnboundedSender<TransportEvent>,
     frame: Vec<u8>,
 ) {
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("reactor");
@@ -5849,7 +5847,7 @@ mod close_order_tests {
     async fn a_circuits_close_follows_what_its_reader_delivered() {
         let io = CircuitIo::new();
         let sub = super::super::subscription::install_for_test(&io, 4);
-        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = answered::channel();
         spawn_retiring_circuit(io.clone(), event_tx, monitor_frame(4, ECA_NORMAL, 1.0));
         let mut seen = Vec::new();
         // The close holds the last sender, so the stream ends once it is sent.
@@ -6019,8 +6017,8 @@ mod recv_body_limit_tests {
     /// A data circuit's `read_loop` over `reader`, and its events.
     fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
         reader: R,
-    ) -> mpsc::UnboundedReceiver<TransportEvent> {
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+    ) -> answered::Receiver<TransportEvent> {
+        let (event_tx, event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         tokio::spawn(async move {
@@ -6116,7 +6114,7 @@ mod recv_body_limit_tests {
     /// only a reader still reading can absorb.
     async fn announced_body_keeps_the_circuit_reading(huge: u32) {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
@@ -6170,7 +6168,7 @@ mod recv_body_limit_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn body_larger_than_max_frame_body_bytes_is_delivered() {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -6257,7 +6255,7 @@ mod split_read_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn monitor_frames_split_across_reads_arrive_whole() {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(997);
@@ -6341,13 +6339,13 @@ mod malformed_header_close_tests {
 
     fn loop_inputs() -> (
         SocketAddr,
-        mpsc::UnboundedReceiver<TransportEvent>,
-        mpsc::UnboundedSender<TransportEvent>,
+        answered::Receiver<TransportEvent>,
+        answered::UnboundedSender<TransportEvent>,
         mpsc::UnboundedSender<Vec<u8>>,
         mpsc::UnboundedReceiver<WatchdogNotice>,
     ) {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         (server_addr, event_rx, event_tx, write_tx, ba_rx)
@@ -6519,7 +6517,7 @@ mod error_echo_dispatch_tests {
     /// merely slow reaction `Quiet`.
     async fn verdict_on_error_body(body: &[u8]) -> Verdict {
         let server_addr: SocketAddr = "127.0.0.1:65001".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
@@ -6633,7 +6631,7 @@ mod error_echo_dispatch_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn r8_16_error_echoing_event_add_reaches_the_subscription() {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
@@ -6713,7 +6711,7 @@ mod error_echo_dispatch_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn r8_16_error_echoing_read_notify_still_uninstalls_the_io() {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
@@ -6802,7 +6800,7 @@ mod error_echo_dispatch_tests {
     /// which runs the subscriber's handler (`oldSubscription.cpp:80-92`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn error_echoing_a_recovery_re_read_reaches_its_subscription() {
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
@@ -6861,7 +6859,7 @@ mod error_echo_dispatch_tests {
         use crate::protocol::ECA_DISCONN;
         use epics_base_rs::error::CaError;
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, _event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, _event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
@@ -6974,12 +6972,12 @@ mod flow_control_tests {
         busy: Arc<AtomicBool>,
         evaluated: mpsc::UnboundedReceiver<()>,
         release: std::sync::mpsc::Sender<()>,
-        _events: mpsc::UnboundedReceiver<TransportEvent>,
+        _events: answered::Receiver<TransportEvent>,
         task: tokio::task::JoinHandle<()>,
     }
 
     fn harness() -> Harness {
-        let (event_tx, _events) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, _events) = answered::channel::<TransportEvent>();
         let (write_tx, writes) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let busy = Arc::new(AtomicBool::new(false));
@@ -7268,7 +7266,7 @@ mod recv_watchdog_tests {
     #[tokio::test(start_paused = true)]
     async fn r6_16_echo_timeout_marks_unresponsive_and_keeps_socket() {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
@@ -7409,7 +7407,7 @@ mod recv_watchdog_tests {
     #[tokio::test(start_paused = true)]
     async fn r6_16_socket_eof_still_closes() {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (client_io, server_io) = tokio::io::duplex(256);
@@ -7444,10 +7442,10 @@ mod recv_watchdog_tests {
     ) -> (
         u32,
         tokio::io::DuplexStream,
-        mpsc::UnboundedReceiver<TransportEvent>,
+        answered::Receiver<TransportEvent>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let in_flight = super::super::types::InFlightOps::new();
@@ -7467,7 +7465,7 @@ mod recv_watchdog_tests {
         (ioid, client_io, event_rx, loop_handle)
     }
 
-    async fn await_barrier(event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>) {
+    async fn await_barrier(event_rx: &mut answered::Receiver<TransportEvent>) {
         loop {
             let ev = tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv())
                 .await
@@ -7759,7 +7757,7 @@ mod circuit_send_tests {
     #[epics_macros_rs::epics_test]
     async fn a_batch_reaches_the_socket_without_a_later_write_to_push_it() {
         let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let io = crate::client::types::CircuitIo::new();
         let write_tx = DirectServerWriter::new(write_tx, io.clone());
@@ -7865,7 +7863,7 @@ mod circuit_send_tests {
             io.clone(),
             CircuitSendWatch::new(
                 ("127.0.0.1:5064".parse().unwrap(), 0),
-                mpsc::unbounded_channel().0,
+                answered::channel().0,
                 Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
@@ -7920,7 +7918,7 @@ mod circuit_send_tests {
             io.clone(),
             CircuitSendWatch::new(
                 ("127.0.0.1:5064".parse().unwrap(), 0),
-                mpsc::unbounded_channel().0,
+                answered::channel().0,
                 Arc::new(UnresponsiveGate::new(io.clone())),
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
@@ -8054,7 +8052,7 @@ mod write_loop_timeout_tests {
     #[tokio::test(start_paused = true)]
     async fn r2_40_send_stall_marks_unresponsive_and_keeps_socket() {
         let server_addr = test_addr();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let io = crate::client::types::CircuitIo::new();
         let write_tx = DirectServerWriter::new(write_tx, io.clone());
@@ -8124,7 +8122,7 @@ mod write_loop_timeout_tests {
     #[tokio::test(start_paused = true)]
     async fn a_stalled_send_reports_the_circuit_unresponsive_once() {
         let server_addr = test_addr();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let io = crate::client::types::CircuitIo::new();
         let write_tx = DirectServerWriter::new(write_tx, io.clone());
@@ -8175,7 +8173,7 @@ mod write_loop_timeout_tests {
     #[tokio::test(start_paused = true)]
     async fn r2_40_resume_sends_each_byte_once_across_stall() {
         let server_addr = test_addr();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let io = crate::client::types::CircuitIo::new();
         let write_tx = DirectServerWriter::new(write_tx, io.clone());
@@ -8248,7 +8246,7 @@ mod write_loop_timeout_tests {
     #[tokio::test(start_paused = true)]
     async fn r2_40_send_stall_defers_while_recv_busy() {
         let server_addr = test_addr();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let io = crate::client::types::CircuitIo::new();
         let write_tx = DirectServerWriter::new(write_tx, io.clone());
@@ -8344,7 +8342,7 @@ mod write_loop_timeout_tests {
             io.clone(),
             CircuitSendWatch::new(
                 (test_addr(), 0),
-                mpsc::unbounded_channel().0,
+                answered::channel().0,
                 Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
@@ -8431,7 +8429,7 @@ mod write_loop_timeout_tests {
             io.clone(),
             CircuitSendWatch::new(
                 (test_addr(), 0),
-                mpsc::unbounded_channel().0,
+                answered::channel().0,
                 Arc::new(UnresponsiveGate::new(io)),
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
@@ -8460,7 +8458,7 @@ mod write_loop_timeout_tests {
             let gate = Arc::new(UnresponsiveGate::new(io.clone()));
             let watch = CircuitSendWatch::new(
                 (test_addr(), 0),
-                mpsc::unbounded_channel().0,
+                answered::channel().0,
                 gate,
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             );
@@ -8710,7 +8708,7 @@ mod connect_deadline_tests {
     async fn tcp_connect_has_no_application_level_deadline() {
         let (addr, _listener, _filler) = syn_blackhole();
 
-        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = answered::channel();
         let identity = Arc::new(parking_lot::RwLock::new(
             crate::client::types::ClientIdentity::from_os(),
         ));
@@ -9373,10 +9371,10 @@ mod priority_circuit_tests {
     #[cfg(tokio_backend)]
     fn spawn_manager() -> (
         mpsc::UnboundedSender<TransportCommand>,
-        mpsc::UnboundedReceiver<TransportEvent>,
+        answered::Receiver<TransportEvent>,
     ) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = answered::channel();
         let identity = test_identity();
         #[cfg(not(feature = "experimental-rust-tls"))]
         tokio::spawn(run_transport_manager(
@@ -9470,7 +9468,7 @@ mod priority_circuit_tests {
     // Only the gated async circuit tests use this.
     #[cfg(tokio_backend)]
     async fn created_writers(
-        event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
+        event_rx: &mut answered::Receiver<TransportEvent>,
         n: usize,
     ) -> HashMap<u8, DirectServerWriter> {
         let deadline = epics_libcom_rs::runtime::task::deadline_from_now(Duration::from_secs(5));
@@ -9719,7 +9717,7 @@ mod circuit_retirement_tests {
     }
 
     /// Wait until create `cid` is queued on its circuit's dial.
-    async fn queued(event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>, cid: u32) {
+    async fn queued(event_rx: &mut answered::Receiver<TransportEvent>, cid: u32) {
         loop {
             match timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
                 Ok(Some(TransportEvent::CreateQueued { cid: c, .. })) if c == cid => return,
@@ -9731,10 +9729,10 @@ mod circuit_retirement_tests {
 
     fn spawn_manager() -> (
         mpsc::UnboundedSender<TransportCommand>,
-        mpsc::UnboundedReceiver<TransportEvent>,
+        answered::Receiver<TransportEvent>,
     ) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = answered::channel();
         let identity = Arc::new(parking_lot::RwLock::new(
             crate::client::types::ClientIdentity::from_os(),
         ));
@@ -9824,7 +9822,7 @@ mod circuit_retirement_tests {
     #[cfg(tokio_backend)]
     async fn observe_establish_close_retire(
         cmd_tx: mpsc::UnboundedSender<TransportCommand>,
-        event_rx: &mut mpsc::UnboundedReceiver<TransportEvent>,
+        event_rx: &mut answered::Receiver<TransportEvent>,
         kill: std::sync::mpsc::Sender<()>,
     ) -> (bool, usize, bool) {
         let mut established = false;
@@ -10701,16 +10699,16 @@ mod reply_fence_tests {
         sub: InstalledForTest,
         thread: CallbackThread,
         gate: Arc<UnresponsiveGate>,
-        event_tx: mpsc::UnboundedSender<TransportEvent>,
+        event_tx: answered::UnboundedSender<TransportEvent>,
     }
 
     /// A read loop on a circuit of a client with its own callback thread,
     /// subscription `SUBID` installed on it, and what it hands on.
-    fn circuit() -> (Circuit, mpsc::UnboundedReceiver<TransportEvent>) {
+    fn circuit() -> (Circuit, answered::Receiver<TransportEvent>) {
         let reactor =
             epics_base_rs::runtime::task::Reactor::current().expect("the test enters a reactor");
         let thread = CallbackThread::start(&reactor).expect("lane");
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, _write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (_ba_tx, ba_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let io = CircuitIo::on_lane(thread.lane(), crate::protocol::CA_UKN_MINOR_VERSION);
@@ -10765,7 +10763,7 @@ mod reply_fence_tests {
         /// delivery released behind it.
         fn apply(
             &self,
-            mut event_rx: mpsc::UnboundedReceiver<TransportEvent>,
+            mut event_rx: answered::Receiver<TransportEvent>,
         ) -> mpsc::UnboundedReceiver<Raised> {
             let (raised_tx, raised_rx) = mpsc::unbounded_channel();
             let lane = self.thread.lane().clone();
@@ -11212,12 +11210,12 @@ mod reply_circuit_isolation_tests {
 
     struct Loop {
         peer: tokio::io::DuplexStream,
-        events: mpsc::UnboundedReceiver<TransportEvent>,
+        events: answered::Receiver<TransportEvent>,
         task: tokio::task::JoinHandle<()>,
     }
 
     fn spawn_loop(io: Arc<CircuitIo>) -> Loop {
-        let (event_tx, events) = mpsc::unbounded_channel();
+        let (event_tx, events) = answered::channel();
         let (write_tx, _write_rx) = mpsc::unbounded_channel();
         let (_beacon_tx, beacon_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let (peer, client_end) = tokio::io::duplex(4096);
@@ -11433,8 +11431,8 @@ mod send_timeout_watchdog_tests {
     struct Circuit {
         io: Arc<CircuitIo>,
         gate: Arc<UnresponsiveGate>,
-        event_tx: mpsc::UnboundedSender<TransportEvent>,
-        events: mpsc::UnboundedReceiver<TransportEvent>,
+        event_tx: answered::UnboundedSender<TransportEvent>,
+        events: answered::Receiver<TransportEvent>,
         notice_tx: mpsc::UnboundedSender<WatchdogNotice>,
         /// The probes `read_loop` queued for `write_loop`.
         writes: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -11471,7 +11469,7 @@ mod send_timeout_watchdog_tests {
         /// first turn finds what the send side did there.
         fn start_after(
             watchdog: CircuitWatchdog,
-            before: impl FnOnce(&Arc<UnresponsiveGate>, &mpsc::UnboundedSender<TransportEvent>),
+            before: impl FnOnce(&Arc<UnresponsiveGate>, &answered::UnboundedSender<TransportEvent>),
         ) -> (Self, tokio::io::DuplexStream) {
             let io = CircuitIo::with_minor(CA_MINOR_VERSION);
             let (server_end, client_end) = tokio::io::duplex(8192);
@@ -11965,7 +11963,7 @@ mod send_timeout_watchdog_tests {
         const CHUNKS: usize = 16;
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the test driver enters an executor");
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (event_tx, mut event_rx) = answered::channel::<TransportEvent>();
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
         let io = CircuitIo::with_minor(CA_MINOR_VERSION);

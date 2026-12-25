@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asyn_rs::interfaces::motor::{AsynMotor, Model1Motor, PortSets};
+use epics_base_rs::runtime::answered;
 use epics_base_rs::server::record::Record;
 use tokio::sync::mpsc;
 
@@ -244,7 +245,7 @@ enum AxisList {
     /// Before the poller starts.
     Pending(Vec<Axis>),
     /// The running poller's.
-    Running(mpsc::UnboundedSender<Joining>),
+    Running(answered::UnboundedSender<Joining>),
 }
 
 impl Default for ControllerAxes {
@@ -530,14 +531,8 @@ impl ControllerAxes {
     }
 
     /// The axes so far, and the channel later ones join the poller by.
-    fn start(
-        &self,
-    ) -> (
-        Vec<Axis>,
-        mpsc::UnboundedReceiver<Joining>,
-        SharedControllerPoll,
-    ) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn start(&self) -> (Vec<Axis>, answered::Receiver<Joining>, SharedControllerPoll) {
+        let (tx, rx) = answered::channel();
         let mut axes = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let poll = axes.poll.clone();
         match std::mem::replace(&mut axes.list, AxisList::Running(tx)) {
@@ -1077,6 +1072,64 @@ mod tests {
         // The idle passes never end: the hour's would stop at the woken pass
         // and its forced fast poll, and a late observer sees more than four.
         assert!(idle >= 4, "{idle} passes on the new idle period");
+    }
+
+    /// The poller ends while the send of an add is under way: it is stalled in
+    /// the growth of the channel, which the poller, held at its driver, has
+    /// left full.
+    #[test]
+    fn an_add_sent_as_the_poller_ends_is_refused() {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError, sync_channel};
+
+        const ROOM: usize = 32;
+        let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Named("A", Arc::default())));
+        let mut controller = ControllerBuilder::new();
+        let user = TraceUser::Model2 {
+            port: "P".into(),
+            addr: 0,
+        };
+        let first = controller.axis(motor.clone(), user);
+        let axes = controller.axes();
+        let idle = Duration::from_secs(60);
+        let controller = controller.build(idle, idle, 0);
+        let in_driver = motor.lock().unwrap();
+        let _running = controller.start();
+        let AxisList::Running(poller) = &axes.0.lock().unwrap().list else {
+            panic!("the poller runs");
+        };
+        let poller = poller.clone();
+
+        let gate = alloc_count::stall::Gate::leaked();
+        let adds = {
+            let (poller, motor) = (poller.clone(), motor.clone());
+            std::thread::spawn(move || {
+                gate.arm_this_thread((ROOM + 1) * size_of::<Joining>());
+                let mut adds = Vec::new();
+                loop {
+                    let (joined, taken) = sync_channel(1);
+                    let motor = motor.clone();
+                    let join = Join::Callback { motor };
+                    let _ = poller.send(Joining { join, joined });
+                    let refused = taken.try_recv() == Err(TryRecvError::Disconnected);
+                    adds.push(taken);
+                    if refused {
+                        return adds;
+                    }
+                }
+            })
+        };
+        gate.wait_stalled("no add grew the channel");
+        first
+            .poll_cmd_tx
+            .blocking_send(PollCommand::Shutdown)
+            .unwrap();
+        drop(in_driver);
+        alloc_count::stall::wait_for(|| poller.is_closed(), "the poller never ended");
+        gate.release();
+        for (n, taken) in adds.join().unwrap().into_iter().enumerate() {
+            let ended = taken.recv_timeout(fact_budget::FACT_BUDGET);
+            assert_ne!(ended, Err(RecvTimeoutError::Timeout), "add {n}");
+        }
     }
 
     /// An add the poller never took fails, and a later add of the same motor

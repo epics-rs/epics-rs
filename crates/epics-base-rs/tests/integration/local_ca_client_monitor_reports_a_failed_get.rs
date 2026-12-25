@@ -65,16 +65,15 @@ async fn ioc() -> Arc<PvDatabase> {
 #[epics_macros_rs::epics_test]
 async fn an_event_that_does_not_convert_is_a_failed_get() {
     let db = ioc().await;
-    let (events, _subs) = monitored(&db, "S").await;
-    for (n, mut events) in events.into_iter().enumerate() {
-        assert_eq!(
-            next(&mut events).await,
-            Err(ECA_GETFAIL),
-            "the first of {n}"
-        );
-        for (text, event) in [("5.5", Ok(5.5)), ("x", Err(ECA_GETFAIL)), ("6", Ok(6.0))] {
-            put(&db, "S", EpicsValue::String(text.into())).await;
-            assert_eq!(next(&mut events).await, event, "{text} to {n}");
+    let (mut events, _subs) = monitored(&db, "S").await;
+    for (n, events) in events.iter_mut().enumerate() {
+        assert_eq!(next(events).await, Err(ECA_GETFAIL), "the first of {n}");
+    }
+    // A string is read at delivery, so a put waits until both had the last.
+    for (text, event) in [("5.5", Ok(5.5)), ("x", Err(ECA_GETFAIL)), ("6", Ok(6.0))] {
+        put(&db, "S", EpicsValue::String(text.into())).await;
+        for (n, events) in events.iter_mut().enumerate() {
+            assert_eq!(next(events).await, event, "{text} to {n}");
         }
     }
 }

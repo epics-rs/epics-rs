@@ -169,7 +169,7 @@ pub struct AutosaveManager {
     /// Serialises [`Self::add_set`]: the lookup by request file and the
     /// push of a new set are one step, across the build's awaits.
     adding: tokio::sync::Mutex<()>,
-    shutdown: watch::Sender<bool>,
+    pub(super) shutdown: watch::Sender<bool>,
     global_macros: HashMap<String, String>,
     /// The manager's own latest SR_recentlyStr event; see [`SaveSet::recent`].
     recent: Mutex<Option<(std::time::Instant, String)>>,

@@ -1,0 +1,12 @@
+1..11
+ok  1 - a get that sets a flag
+ok  2 - a put that sets a flag
+ok  3 - a put that is monitored
+ok  4 - a get of the value there
+ok  5 - a put past the limit
+ok  6 - a NaN put
+ok  7 - a NaN got
+ok  8 - a get's flag, tested before it
+ok  9 - a put's flag, tested before it
+ok 10 - a get's value, tested before it
+ok 11 - a get's alarm, tested before it

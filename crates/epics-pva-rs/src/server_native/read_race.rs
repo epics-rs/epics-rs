@@ -61,13 +61,14 @@ impl AsyncRead for RacedRead {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let race = this.reads.lock().race.take();
+        let race = {
+            let mut reads = this.reads.lock();
+            // Ahead of the read, for a race set during it.
+            reads.waker = Some(cx.waker().clone());
+            reads.race.take()
+        };
         let Some(race) = race else {
-            let read = Pin::new(&mut this.inner).poll_read(cx, buf);
-            if read.is_pending() {
-                this.reads.lock().waker = Some(cx.waker().clone());
-            }
-            return read;
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
         };
         tokio::task::block_in_place(|| {
             race();
@@ -182,7 +183,7 @@ impl Client {
 
     /// Run `race` where the connection's loop has polled its other arms and
     /// is about to read, then let it read what `race` sent.
-    fn race(&self, race: impl FnOnce(Client) + Send + 'static) {
+    pub(super) fn race(&self, race: impl FnOnce(Client) + Send + 'static) {
         let racer = Client {
             stream: self.stream.try_clone().expect("clone"),
             sid: self.sid,

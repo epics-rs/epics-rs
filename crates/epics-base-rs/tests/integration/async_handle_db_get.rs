@@ -11,9 +11,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::{DbGetAddr, PvDatabase};
+use epics_base_rs::server::db_loader::create_record;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::AlarmSeverity;
+use epics_base_rs::server::pv::ProcessVariable;
+use epics_base_rs::server::record::dbd_generated::DB_COMMON_FIELDS;
+use epics_base_rs::server::record::{AlarmSeverity, declared_fields};
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue};
 
@@ -609,4 +612,332 @@ async fn name_to_dbaddr_types_an_mbbo_val_held_elsewhere_by_its_states() {
         .await
         .unwrap();
     assert_eq!(typed_while_held(&db, "MO.VAL"), DbfCode::Enum);
+}
+
+/// Every base record type; `record(TYPE, "T:TYPE") {}`.
+const TYPES: [&str; 33] = [
+    "aai",
+    "aao",
+    "aSub",
+    "ai",
+    "ao",
+    "bi",
+    "bo",
+    "calc",
+    "calcout",
+    "compress",
+    "dfanout",
+    "event",
+    "fanout",
+    "histogram",
+    "int64in",
+    "int64out",
+    "longin",
+    "longout",
+    "lsi",
+    "lso",
+    "mbbi",
+    "mbbiDirect",
+    "mbbo",
+    "mbboDirect",
+    "permissive",
+    "printf",
+    "sel",
+    "seq",
+    "stringin",
+    "stringout",
+    "sub",
+    "subArray",
+    "waveform",
+];
+
+/// The text of `read` without its [`Snapshot::place`], which no two reads of
+/// one record share.
+fn but_its_place(read: &Option<Snapshot>) -> String {
+    let place = read.as_ref().and_then(Snapshot::place);
+    format!("{read:?}").replace(&format!("place: {place:?}"), "")
+}
+
+/// Of every field of every record type, plain and `$`, from outside the
+/// record and from inside: the value `db_get` serves, or its refusal.
+#[epics_macros_rs::epics_test]
+async fn an_address_gives_the_value_db_get_does() {
+    let text: String = (TYPES.iter())
+        .map(|t| format!("record({t}, \"T:{t}\") {{ field(DESC, \"d\") }}\n"))
+        .collect();
+    let (db, _) = IocBuilder::new()
+        .db_string(&text, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    db.ioc_init().await;
+    let h = db.async_handle();
+    let (mut read, mut refused) = (0, 0);
+    for ty in TYPES {
+        let own = format!("T:{ty}");
+        let record = db.get_record(&own).unwrap();
+        let fields = declared_fields(ty).chain(DB_COMMON_FIELDS).map(|f| f.name);
+        for field in fields.chain(["RTYP", "NOSUCH"]) {
+            for name in [format!("{own}.{field}"), format!("{own}.{field}$")] {
+                let mut addr = h.db_get_addr(&name);
+                let served = (!name.ends_with('$') && field != "RTYP")
+                    .then(|| db.channel_snapshot_for_field(&record, field, false));
+                for (dbr, count) in [
+                    (DbFieldType::String, 1),
+                    (DbFieldType::Char, 40),
+                    (DbFieldType::Enum, 1),
+                    (DbFieldType::Long, 1),
+                    (DbFieldType::Double, 40),
+                ] {
+                    let by_name = h.db_get(&name, dbr, count, None);
+                    // Not the stored value converted: the text of a long
+                    // string, and one string as DBR_ENUM.
+                    let long_string =
+                        ["lsi", "lso", "printf"].contains(&ty) && ["VAL", "OVAL"].contains(&field);
+                    let one_string = match served.as_ref().map(Option::as_ref) {
+                        Some(Some(snap)) => match &snap.value {
+                            EpicsValue::String(_) => true,
+                            EpicsValue::StringArray(a) => a.len() == 1,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    let converts = dbr != DbFieldType::String
+                        && !long_string
+                        && !(one_string && dbr == DbFieldType::Enum);
+                    if let Some(served) = served.as_ref().filter(|_| converts) {
+                        let as_dbr = served.clone().and_then(|mut snap| {
+                            snap.value = snap.value.get_convert(dbr).ok()?;
+                            snap.value.truncate(count);
+                            Some(snap)
+                        });
+                        assert_eq!(
+                            but_its_place(&by_name),
+                            but_its_place(&as_dbr),
+                            "{name} {dbr:?}"
+                        );
+                    }
+                    let by_name = by_name.map(|s| s.value);
+                    let by_addr = addr.get(dbr, count, None);
+                    // As text: a NaN is not equal to itself.
+                    assert_eq!(
+                        format!("{by_addr:?}"),
+                        format!("{by_name:?}"),
+                        "{name} {dbr:?}"
+                    );
+                    let inside = h.with_own(&own, |rec, own| {
+                        let own = own.of(&*rec);
+                        let by_name = h.db_get(&name, dbr, count, Some(own));
+                        (addr.get(dbr, count, Some(own)), by_name.map(|s| s.value))
+                    });
+                    let (by_addr, by_own_name) = inside.unwrap();
+                    assert_eq!(
+                        format!("{by_addr:?}"),
+                        format!("{by_own_name:?}"),
+                        "{name} {dbr:?} from inside"
+                    );
+                    *(if by_name.is_some() {
+                        &mut read
+                    } else {
+                        &mut refused
+                    }) += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        read > 5000 && refused > 1000,
+        "{read} read, {refused} refused"
+    );
+}
+
+/// One read of `addr`, and what `name` reads now.
+fn both(db: &PvDatabase, addr: &mut DbGetAddr, name: &str) -> [Option<EpicsValue>; 2] {
+    let by_name = db.async_handle().db_get(name, DbFieldType::Double, 1, None);
+    [
+        addr.get(DbFieldType::Double, 1, None),
+        by_name.map(|s| s.value),
+    ]
+}
+
+const fn read(v: f64) -> [Option<EpicsValue>; 2] {
+    [Some(EpicsValue::Double(v)), Some(EpicsValue::Double(v))]
+}
+
+async fn add_ai(db: &PvDatabase, name: &str, val: f64) {
+    let mut ai = create_record("ai").unwrap();
+    ai.put_field("VAL", EpicsValue::Double(val)).unwrap();
+    db.add_record(name, ai).await.unwrap();
+}
+
+/// Each read answers for what the name means then, through a record or an
+/// alias that comes, goes or is replaced between two reads.
+#[epics_macros_rs::epics_test]
+async fn an_address_follows_its_name() {
+    let db = ioc().await;
+    for name in ["LATER.VAL", "LATER:ALIAS"] {
+        let mut addr = db.async_handle().db_get_addr(name);
+        assert_eq!(both(&db, &mut addr, name), [None, None]);
+        add_ai(&db, "LATER", 1.0).await;
+        if name == "LATER:ALIAS" {
+            assert_eq!(both(&db, &mut addr, name), [None, None]);
+            db.add_alias(name, "LATER").await.unwrap();
+        }
+        assert_eq!(both(&db, &mut addr, name), read(1.0));
+        db.put_pv("LATER", EpicsValue::Double(2.0)).await.unwrap();
+        assert_eq!(both(&db, &mut addr, name), read(2.0));
+        assert!(db.remove_record("LATER").await);
+        assert_eq!(both(&db, &mut addr, name), [None, None]);
+        add_ai(&db, "LATER", 3.0).await;
+        if name == "LATER.VAL" {
+            assert_eq!(both(&db, &mut addr, name), read(3.0));
+        }
+        let [by_addr, by_name] = both(&db, &mut addr, name);
+        assert_eq!(by_addr, by_name);
+        assert!(db.remove_record("LATER").await);
+    }
+}
+
+/// The name a simple PV's first, then a record's, then a simple PV's again.
+#[epics_macros_rs::epics_test]
+async fn an_address_reads_a_simple_pv_of_its_name() {
+    let db = ioc().await;
+    let mut addr = db.async_handle().db_get_addr("PV");
+    db.add_pv("PV", EpicsValue::Double(8.0)).await.unwrap();
+    assert_eq!(both(&db, &mut addr, "PV"), read(8.0));
+    db.put_pv("PV", EpicsValue::Double(9.0)).await.unwrap();
+    assert_eq!(both(&db, &mut addr, "PV"), read(9.0));
+    db.remove_simple_pv("PV").await.unwrap();
+    assert_eq!(both(&db, &mut addr, "PV"), [None, None]);
+    add_ai(&db, "PV", 1.0).await;
+    assert_eq!(both(&db, &mut addr, "PV"), read(1.0));
+    assert!(db.remove_record("PV").await);
+    db.add_pv("PV", EpicsValue::Double(2.0)).await.unwrap();
+    assert_eq!(both(&db, &mut addr, "PV"), read(2.0));
+}
+
+/// A PV reopened under its name is there at every moment, so no read fails.
+#[epics_macros_rs::epics_test]
+async fn a_reopened_pv_is_read_at_every_moment() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const REOPENS: i32 = 20_000;
+    let db = ioc().await;
+    db.add_pv("PV", EpicsValue::Long(0)).await.unwrap();
+    let done = AtomicBool::new(false);
+    let failed = |get: &mut dyn FnMut() -> bool| {
+        let mut failed = 0u32;
+        while !done.load(Ordering::Acquire) {
+            failed += u32::from(!get());
+        }
+        failed
+    };
+    let h = db.async_handle();
+    std::thread::scope(|s| {
+        let by_address = s.spawn(|| {
+            let mut addr = h.db_get_addr("PV");
+            failed(&mut || addr.get(DbFieldType::Long, 1, None).is_some())
+        });
+        let by_name =
+            s.spawn(|| failed(&mut || h.db_get("PV", DbFieldType::Long, 1, None).is_some()));
+        let as_text = s.spawn(|| failed(&mut || h.get_dbr_string("PV", None).is_some()));
+        for i in 1..=REOPENS {
+            let pv = ProcessVariable::new("PV", EpicsValue::Long(i));
+            db.reopen_simple_pv(pv).unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let failed = [by_address, by_name, as_text].map(|t| t.join().unwrap());
+        assert_eq!(failed, [0; 3], "by address, by name, as text");
+    });
+}
+
+/// An address that has read does not hold the record, which a removal frees.
+#[epics_macros_rs::epics_test]
+async fn an_address_does_not_hold_its_record() {
+    let db = ioc().await;
+    let mut addr = db.async_handle().db_get_addr("AI");
+    let record = db.get_record("AI").unwrap();
+    let holders = Arc::strong_count(&record);
+    assert_eq!(
+        addr.get(DbFieldType::Double, 1, None),
+        Some(EpicsValue::Double(1.5))
+    );
+    assert_eq!(Arc::strong_count(&record), holders);
+}
+
+/// The set held elsewhere: the holder serves the read at its release.
+#[epics_macros_rs::epics_test]
+async fn an_address_reads_a_record_held_elsewhere_at_the_holders_release() {
+    let db = ioc().await;
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let h = db.async_handle();
+    let mut addr = h.db_get_addr("AI.VAL");
+    assert_eq!(both(&db, &mut addr, "AI.VAL"), read(1.5));
+    let holder = std::thread::spawn(move || {
+        h.with_record("AI", |rec| {
+            held_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            rec.put_field("VAL", EpicsValue::Double(7.5)).unwrap();
+        });
+    });
+    held_rx.recv().unwrap();
+    let (got_tx, got_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        got_tx.send(addr.get(DbFieldType::Double, 1, None)).unwrap();
+    });
+    // absence-window: the read answers only at the release.
+    let early = got_rx.recv_timeout(std::time::Duration::from_millis(100));
+    assert!(early.is_err(), "answered while held: {early:?}");
+    go_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(got_rx.recv().unwrap(), Some(EpicsValue::Double(7.5)));
+    reader.join().unwrap();
+}
+
+/// C's `dbGet` without options reads the record it names and no other: `C.A`
+/// has its metadata from `H`, which this caller holds without lending it.
+#[epics_macros_rs::epics_test]
+async fn db_get_value_leaves_the_link_target_alone() {
+    let db = ioc().await;
+    db.put_pv("C.A", EpicsValue::Double(2.6)).await.unwrap();
+    let h = db.async_handle();
+    let from_h = |name, ty, count| {
+        h.with_own("H", |_, _| h.db_get_value(name, ty, count, None))
+            .flatten()
+    };
+    let got = from_h("C.A", DbFieldType::Long, 1);
+    assert_eq!(got, Some(EpicsValue::Long(2)));
+    let got = from_h("S.VAL$", DbFieldType::Char, 3);
+    assert_eq!(got, Some(EpicsValue::CharArray(b"ab\0".to_vec().into())));
+    assert_eq!(from_h("S.VAL", DbFieldType::Long, 1), None);
+}
+
+#[epics_macros_rs::epics_test]
+async fn db_get_value_is_the_value_db_get_serves() {
+    let db = ioc().await;
+    let h = db.async_handle();
+    for (name, ty, count) in [
+        ("AI.VAL", DbFieldType::Float, 1),
+        ("AI.VAL", DbFieldType::String, 1),
+        ("M.VAL", DbFieldType::Short, 1),
+        ("M.VAL", DbFieldType::String, 1),
+        ("W.VAL", DbFieldType::Double, 2),
+        ("W.VAL", DbFieldType::Double, 8),
+        ("AI.RTYP", DbFieldType::String, 1),
+        ("NOSUCH.VAL", DbFieldType::Double, 1),
+    ] {
+        let want = h.db_get(name, ty, count, None).map(|s| s.value);
+        assert_eq!(h.db_get_value(name, ty, count, None), want, "{name}");
+    }
+    let own = |name, ty| {
+        h.with_own("AI", |rec, own| {
+            h.db_get_value(name, ty, 1, Some(own.of(&*rec)))
+        })
+        .flatten()
+    };
+    assert_eq!(
+        own("AI.VAL", DbFieldType::Double),
+        Some(EpicsValue::Double(1.5))
+    );
 }

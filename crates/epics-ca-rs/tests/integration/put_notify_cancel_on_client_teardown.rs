@@ -65,9 +65,6 @@ const IOID_A: u32 = 0x0000_1111;
 const IOID_B: u32 = 0x0000_2222;
 const IOID_C: u32 = 0x0000_3333;
 const RACE_ROUNDS: u32 = 400;
-/// Long enough that a completion which is coming at all has landed; the
-/// failing shape never completes, so this is the whole cost of a red run.
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Raw {
     sock: TcpStream,
@@ -77,7 +74,8 @@ struct Raw {
 impl Raw {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
-        sock.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("timeout");
         Self {
             sock,
             pending: VecDeque::new(),
@@ -441,7 +439,7 @@ fn assert_a_queued_clients_leaving_writes_nothing(
 ) {
     assert_a_queued_put_callback_is_dropped(addr, db, |b, _sid| {
         drop(b);
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(READ_TIMEOUT);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while stats.disconnects_total.load(Ordering::Acquire) == 0 {
             assert!(Instant::now() < deadline, "B's circuit was never torn down");
             thread::sleep(Duration::from_millis(1));

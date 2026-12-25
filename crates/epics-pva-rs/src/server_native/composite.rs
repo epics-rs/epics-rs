@@ -29,7 +29,7 @@ use epics_base_rs::types::RecordName;
 
 use super::source::{
     AccessChecked, ChannelInvalidator, ChannelOwner, ChannelSource, DynSource, MonitorStream,
-    OpError, RawMonitorEvent,
+    OpError, PutStarted, RawMonitorEvent,
 };
 
 /// Every source has been handed every invalidator: both are added under the
@@ -756,6 +756,29 @@ impl ChannelSource for CompositeSource {
                         .await
                 }
                 None => Err(OpError::failed(format!("no source serves '{name}'"))),
+            }
+        }
+    }
+
+    fn start_put_delta_checked(
+        &self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        changed: crate::proto::BitSet,
+        delta: &PvField,
+        ctx: crate::server_native::source::ChannelContext,
+    ) -> impl std::future::Future<Output = PutStarted> + Send {
+        let name = checked.pv_name().clone();
+        let this = self.snapshot();
+        async move {
+            match Self::resolve_checked(this, &name, &ctx).await {
+                Some((src, inner_checked)) => {
+                    src.start_put_delta_checked(inner_checked, desc, changed, delta, ctx)
+                        .await
+                }
+                None => {
+                    PutStarted::Ended(Err(OpError::failed(format!("no source serves '{name}'"))))
+                }
             }
         }
     }

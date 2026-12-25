@@ -602,6 +602,35 @@ record(sscan, "S") {
     assert_eq!(arr(&db, "S.D01DA", 3), [2.5, 2.5, 2.5]);
 }
 
+/// `dbGet(.., DBR_FLOAT, ..)` of an lso is the number its text spells; one
+/// that fails, or finds a `LEN` of 0, leaves the detector's last value.
+#[epics_base_rs::epics_test]
+async fn a_local_long_string_detector_takes_the_number_in_its_text() {
+    let db = ioc(r#"record(lso, "NUM") { field(SIZV, "60") }
+record(lso, "NEW") { field(SIZV, "60") }
+record(sscan, "S") {
+  field(MPTS, "10")
+  field(NPTS, "2")
+  field(D01PV, "NUM")
+  field(D02PV, "NEW")
+  field(R1PV, "NUM")
+}"#)
+    .await;
+    connected(&db, "S", &["D01NV", "D02NV", "R1NV"]).await;
+    put(&db, "NUM", EpicsValue::String("44.5".into())).await;
+    start(&db, "S").await;
+    finished(&db, "S").await;
+    assert_eq!(arr(&db, "S.D01DA", 2), [44.5, 44.5]);
+    assert_eq!(arr(&db, "S.D02DA", 2), [0.0, 0.0]);
+    assert_eq!(arr(&db, "S.P1RA", 2), [44.5, 44.5]);
+    put(&db, "NUM", EpicsValue::String("ON".into())).await;
+    put(&db, "NEW", EpicsValue::String("7".into())).await;
+    start(&db, "S").await;
+    finished(&db, "S").await;
+    assert_eq!(arr(&db, "S.D01DA", 2), [44.5, 44.5]);
+    assert_eq!(arr(&db, "S.D02DA", 2), [7.0, 7.0]);
+}
+
 /// Whether a `S:special:connect` line in `errlog` says `what`.
 fn logged(errlog: &mut epics_base_rs::runtime::log::ErrlogCapture, what: &str) -> bool {
     errlog

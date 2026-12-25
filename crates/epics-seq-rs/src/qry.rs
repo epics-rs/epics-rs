@@ -24,10 +24,9 @@ use epics_libcom_rs::cfmt::CFloat;
 use crate::c::CSrc;
 use crate::prog::{seq_find_state_set, seq_traverse_prog};
 use crate::program::ProgOptions;
-use crate::pv::{put_value, pv_size_n, pv_time_get_current_double};
+use crate::pv::{PvEventType, put_value, pv_size_n, pv_time_get_current_double};
 use crate::pvt::{ProgInstance, Program};
 use crate::seq::SeqThreadId;
-use crate::state_set::StateSet;
 use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG, PvType};
 use crate::var::ProgramVars;
 
@@ -318,15 +317,14 @@ impl<V: ProgramVars> Program<V> {
             .map_or(0, |def| pv_size_n(def.var_type.get_type(), def.count))
     }
 
-    /// `seqShow`'s report on this instance and every state set, whose
-    /// `pv_get_complete` / `pv_put_complete` it calls (`seq_qry.c:96-106`).
-    pub fn show(self: &Arc<Self>) {
+    /// `seqShow`'s report on this instance and every state set.
+    pub fn show(&self) {
         self.show_with(&pv_time_get_current_double)
     }
 
     /// [`Self::show`] reading the time from `now`. The user variables'
     /// length is `size_of::<V>()`, the Rust block's.
-    fn show_with(self: &Arc<Self>, now: &dyn Fn() -> f64) {
+    fn show_with(&self, now: &dyn Fn() -> f64) {
         let table = self.table;
         let opt = |bit| i32::from(table.options.test(bit));
         let reent = table.vars.reentrant();
@@ -363,7 +361,7 @@ impl<V: ProgramVars> Program<V> {
         }
         pr!("\n");
 
-        for (index, ss) in self.ss.iter().enumerate() {
+        for (nss, ss) in self.ss.iter().enumerate() {
             pr!("  State Set: \"{}\"\n", ss.def.ss_name);
             let tid = ss.thread_id.get().copied();
             if let Some(tid) = tid {
@@ -400,20 +398,26 @@ impl<V: ProgramVars> Program<V> {
                 CFloat(*ss.wakeup_time.lock() - time_now)
             );
 
-            let st = StateSet {
-                prog: self.clone(),
-                index,
-            };
-            let listed = |&ch: &ChId| safe || st.pv_assigned(ch);
-            let chans = || (0..self.chans.len() as u32).map(ChId).filter(listed);
-            // C asks the program's own complete calls, which take the outcome.
-            for (what, slots) in [("Get", &ss.get_req), ("Put", &ss.put_req)] {
-                pr!("  {what} in progress = [");
-                for ch in chans() {
-                    pr!("{}", i32::from(slots[ch.index()].lock().is_pending()));
+            // Read here, not through pvGetComplete and pvPutComplete, which
+            // copy the shared value in under `+s` and set a disconnected
+            // channel's pvStatus.
+            let in_progress = |evt| {
+                for ch in (0..self.chans.len()).map(|n| ChId(n as u32)) {
+                    let (assigned, pending) = {
+                        let d = self.dynamic.lock();
+                        (d.dbch(ch).is_some(), d.pending(ch, nss, evt).is_some())
+                    };
+                    if safe || assigned {
+                        pr!("{}", i32::from(pending));
+                    }
                 }
-                pr!("]\n");
-            }
+            };
+            pr!("  Get in progress = [");
+            in_progress(PvEventType::Get);
+            pr!("]\n");
+            pr!("  Put in progress = [");
+            in_progress(PvEventType::Put);
+            pr!("]\n");
 
             if safe {
                 pr!(
@@ -612,8 +616,9 @@ mod tests {
     use crate::program::{SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel};
     use crate::pv::PvSystem;
     use crate::pvt::{
-        Chan, ProgDyn, PvFailure, PvMeta, PvReq, ReqState, SeqEvent, Sscb, Told, VarBlock,
+        Chan, ProgDyn, PvFailure, PvMeta, ReqState, SeqEvent, Sscb, SyncSem, Told, VarBlock,
     };
+    use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvSevr, PvStat};
     use crate::var::{ChanCell, ElemKind};
 
@@ -806,7 +811,7 @@ mod tests {
                     mask: Mutex::new(&[]),
                     time_entered: Mutex::new(0.0),
                     wakeup_time: Mutex::new(f64::INFINITY),
-                    sync_sem: SeqEvent::default(),
+                    sync_sem: SyncSem::default(),
                     dead: SeqEvent::default(),
                     get_req: (0..n).map(|_| Mutex::default()).collect(),
                     put_req: (0..n).map(|_| Mutex::default()).collect(),
@@ -1031,9 +1036,8 @@ mod tests {
         let in_progress = |vars| {
             let prog = instance(leak(table("qryReq", vars, three_chans(), &["ss"])));
             assigned(&prog);
-            let ss = &prog.ss[0];
-            for (slot, ch) in [(&ss.get_req[1], ChId(1)), (&ss.put_req[2], ChId(2))] {
-                *slot.lock() = ReqState::Pending(Arc::new(PvReq { ch, ss: 0 }));
+            for (ch, evt) in [(1, PvEventType::Get), (2, PvEventType::Put)] {
+                prog.dynamic.lock().begin_req(ChId(ch), 0, evt);
             }
             let prog = Arc::new(prog);
             let out = capture(b"", || prog.show_with(&|| 0.0));
@@ -1065,6 +1069,32 @@ mod tests {
             let out = capture(b"", || prog.show_with(&|| 0.0));
             for slot in slots {
                 assert!(matches!(*slot.lock(), ReqState::Failed(_)), "{out}");
+            }
+        }
+    }
+
+    /// `Fixed` has no `store` and no `copy_from`, so a value copied into the
+    /// state set panics.
+    #[test]
+    fn show_leaves_a_safe_program_s_state_sets_as_they_are() {
+        let prog = instance(leak(table(
+            "qryKeep",
+            VarModel::Safe,
+            three_chans(),
+            &["ss1", "ss2"],
+        )));
+        assigned(&prog);
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                *own.lock() = meta(PvStat::High, PvSevr::Minor, Some("own"));
+                ss.dirty[n].store(true, Ordering::Relaxed);
+            }
+        }
+        capture(b"", || prog.show());
+        for ss in &prog.ss {
+            for (n, own) in ss.meta.iter().enumerate() {
+                assert_eq!(own.lock().status, PvStat::High, "channel {n}");
+                assert!(ss.dirty[n].load(Ordering::Relaxed), "channel {n}");
             }
         }
     }

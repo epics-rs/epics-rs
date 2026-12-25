@@ -6,6 +6,7 @@
 mod a_driver_callback_takes_no_record_lock;
 mod a_failed_array_write_raises_read_alarm;
 mod a_plain_put_sees_a_failed_asyn_write_only_on_a_sync_port;
+mod a_port_may_end_the_process_itself;
 mod a_put_beside_its_port;
 mod a_readback_past_the_table_raises_write_invalid;
 mod a_readback_shows_its_own_update_time;
@@ -17,6 +18,7 @@ mod a_refused_output_queue_raises_its_status_alarm;
 mod a_special_applies_past_a_full_band;
 #[cfg(feature = "epics")]
 mod a_special_follows_a_prio_put;
+mod a_stuck_port_does_not_hold_the_exit;
 mod an_array_output_reads_nothing_at_init;
 mod an_array_output_takes_its_driver_callback_without_writing;
 mod an_array_output_writes_in_its_own_passes_only;

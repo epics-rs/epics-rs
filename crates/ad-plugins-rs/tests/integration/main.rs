@@ -2,6 +2,7 @@
 //! as one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod a_long_close_at_the_exit_is_finished;
 mod a_lost_pv_keeps_its_type;
 mod a_pool_panic_is_announced_on_its_caller;
 mod a_put_beside_a_frame;

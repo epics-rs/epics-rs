@@ -2886,24 +2886,24 @@ pub(super) mod tests {
 
             h.client.0.shutdown(Shutdown::Write).expect("half-close");
             let mut conn = h.conn.take().expect("connection task present");
-            if stalled {
-                assert!(
-                    // not-a-wait: how long a connection that cut them is given to end.
-                    tokio::time::timeout(Duration::from_millis(200), &mut conn)
-                        .await
-                        .is_err(),
-                    "the connection ended with frames unsent"
-                );
-                h.conn = Some(conn);
+            let cut_by = if stalled {
+                Duration::from_millis(200)
             } else {
-                let _ = tokio::time::timeout(RETIRE_BOUND, conn)
-                    .await
-                    .expect("the socket took every frame");
-            }
+                RETIRE_BOUND
+            };
+            // not-a-wait: how long a connection that cut them is given to end.
+            let ended = tokio::time::timeout(cut_by, &mut conn).await.is_ok();
+            assert!(ended || stalled, "the socket took every frame");
+            // A macOS socket that refused may grow after that and take every frame.
+            assert!(
+                !ended || !stalled || cfg!(target_os = "macos"),
+                "the connection ended with frames unsent"
+            );
             h.client.0.read_exact(&mut vec![0; held]).expect("the fill");
             assert!(h.client.read_until(Command::Echo) == echo);
             assert_eq!(h.client.read_until(Command::DestroyChannel), ids);
-            if stalled {
+            if !ended {
+                h.conn = Some(conn);
                 let _ = h.wait_retired(RETIRE_BOUND).await;
             }
         }

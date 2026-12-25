@@ -1,0 +1,3 @@
+record(longout,"ownEchoAction") {}
+record(longout,"ownEchoCondition") {}
+record(ao,"ownEchoWithin") { field(MDEL,"5") }

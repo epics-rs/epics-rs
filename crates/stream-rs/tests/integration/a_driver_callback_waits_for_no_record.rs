@@ -3,7 +3,6 @@
 //! in a synchronous request. The record's next hold runs the callback.
 //! `initRecord` waiting for `@init` holds no record for the same reason.
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Write;
@@ -2352,18 +2351,14 @@ fn an_event_in_an_output_behind_a_timeout() {
     });
 }
 
-thread_local! {
-    static AS_IT_ASKS: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
-}
-
-/// The stream debug: a thread that has `REC`'s next read queued makes its
-/// [`AS_IT_ASKS`] there.
-struct Asks;
+/// The stream debug: the thread that has `REC`'s next read queued, whichever
+/// the input landed on, makes the call there.
+struct Asks(Option<Box<dyn FnOnce() + Send>>);
 
 impl Write for Asks {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if String::from_utf8_lossy(bytes).contains("readRequest REC: queueRequest(")
-            && let Some(then) = AS_IT_ASKS.take()
+            && let Some(then) = self.0.take()
         {
             // the port's own lines would wait for this one's end
             stream_rs::error::set_stream_debug(0);
@@ -2378,22 +2373,24 @@ impl Write for Asks {
 
 impl Ioc {
     /// `text` called back, the port done with the read the record then asks
-    /// for before the record is done with `text`.
+    /// for before the record is done with `text`. The port has nothing of
+    /// `REC`'s to do until `before`, or it might take `text` itself and wait
+    /// for its own end.
     fn overtaken(&self, text: &'static str, before: impl FnOnce() + Send + 'static) {
-        stream_rs::error::set_stream_debug_file(Some(Box::new(Asks)));
+        let port = self.port.clone();
+        let (done, asked) = channel();
+        let ahead = move || {
+            before();
+            // on a thread that holds no record, as `submit_blocking` asks
+            std::thread::spawn(move || Ioc::port_idle(&port))
+                .join()
+                .unwrap();
+            let _ = done.send(());
+        };
+        stream_rs::error::set_stream_debug_file(Some(Box::new(Asks(Some(Box::new(ahead))))));
         stream_rs::error::set_stream_debug(1);
-        self.driver(move |port| {
-            let idle = port.clone();
-            AS_IT_ASKS.set(Some(Box::new(move || {
-                before();
-                // on a thread that holds no record, as `submit_blocking` asks
-                std::thread::spawn(move || Ioc::port_idle(&idle))
-                    .join()
-                    .unwrap();
-            })));
-            port.interrupts().notify(octet(text));
-            assert!(AS_IT_ASKS.take().is_none(), "no read asked for");
-        });
+        self.driver(move |port| port.interrupts().notify(octet(text)));
+        asked.recv_timeout(FACT_BUDGET).expect("no read asked for");
     }
 }
 
@@ -2403,11 +2400,13 @@ fn a_poll_ahead_of_its_records_input_is_not_lost() {
         return;
     }
     test_block_on(async {
-        let protocol = "Terminator = LF; PollPeriod = 2; p { in \"A%d\"; }";
+        let protocol = "Terminator = LF; PollPeriod = 100000; p { in \"A%d\"; }";
         let ioc = ioc(protocol, NUMBER, true, |_| {}).await;
-        polls_go_on(&ioc, "init");
+        let polls = |n| ioc.reads.load(Ordering::Relaxed) == n;
+        wait_until("the first poll", || polls(1));
+        Ioc::port_idle(&ioc.port);
         ioc.overtaken("B\n", || {});
-        polls_go_on(&ioc, "a poll behind input");
+        wait_until("the poll behind input", || polls(2));
     });
 }
 

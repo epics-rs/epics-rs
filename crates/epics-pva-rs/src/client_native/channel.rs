@@ -3740,6 +3740,7 @@ mod tests {
     }
 
     /// The ticket of `ch`'s search in the ring, which the engine answers.
+    #[cfg(any(tokio_backend, target_os = "linux"))]
     fn pending_ticket(ch: &Channel) -> Arc<dyn SearchWaiter> {
         match &*ch.search.lock() {
             Search::Pending { ticket, .. } => ticket.clone(),

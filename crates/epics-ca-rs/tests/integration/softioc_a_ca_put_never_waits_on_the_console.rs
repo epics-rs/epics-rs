@@ -59,13 +59,14 @@ fn puts_past_a_stalled_console(path: &std::path::Path, port: u16) -> (usize, Opt
             .await
             .expect("CA client");
         let ch = client.create_channel("LS");
-        ch.wait_connected(Duration::from_secs(5)).await.ok()?;
+        ch.wait_connected(fact_budget::FACT_BUDGET).await.ok()?;
 
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(20));
         let mut done = 0;
         while done < PUTS && Instant::now() < deadline {
             let value = EpicsValue::String(format!("put {done:04} {:-<30}", "").into());
-            match ch.put_with_timeout(&value, Duration::from_secs(5)).await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match ch.put_with_timeout(&value, left).await {
                 Ok(()) => done += 1,
                 Err(_) => break,
             }

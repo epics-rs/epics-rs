@@ -1,0 +1,18 @@
+1..17
+ok  1 - a shorter text
+ok  2 - a text as long as the array
+ok  3 - a longer text
+ok  4 - an empty text
+ok  5 - a NUL inside
+ok  6 - other character types
+ok  7 - braces, parentheses, two literals
+ok  8 - an array of texts
+ok  9 - characters without inner braces
+ok 10 - inner braces
+ok 11 - a string with a NUL inside
+ok 12 - an array of strings
+ok 13 - a state set's, a state's, a block's
+ok 14 - a function's
+ok 15 - a scalar in braces, too many values
+ok 16 - too few values
+ok 17 - one row in braces

@@ -13,9 +13,20 @@ own_desc { out "%(DESC)s"; }
 own_pact { out "%(PACT)d"; out "%(PACT)d"; }
 chars { out "%(w)s"; }
 
+# an lso's VAL, one DBF_STRING: its text, or the number in it
+ls_text { out "%(ls.VAL)s"; }
+ls_long { out "%(ls.VAL)d"; }
+ls_double { out "%(ls.VAL).2f"; }
+ls_enum { out "%(ls.VAL){OFF|ON|TWO}"; }
+ls_chars { out "%(ls.VAL$)s"; }
+
 # matchValue: dbPutField into another record, dbPut into this one or in @init
 put_other { out "Q1"; in "%(t.VAL)d"; }
 put_own { out "Q2"; in "%(EGU)s"; }
+put_ls_text { out "L1"; in "%(ls.VAL)s"; }
+put_ls_long { out "L2"; in "%(ls.VAL)d"; }
+put_ls_double { out "L3"; in "%(ls.VAL)f"; }
+put_ls_enum { out "L4"; in "%(ls.VAL){OFF|ON|TWO}"; }
 put_chars { out "Q3"; in "%(w2)s"; }
 put_bad { out "Q4"; in "%(t.VAL)d"; }
 put_init { @init { out "Q5"; in "%(t2.VAL)d"; } out "N"; }

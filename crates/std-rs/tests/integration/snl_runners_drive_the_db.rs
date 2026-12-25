@@ -937,23 +937,51 @@ record(sub, "TEST:fem:hold") { field(SNAM, "linger") }
     seq_stop(task);
 }
 
-/// A put of `TEST:fem:hand` sets `bit2` and 200 ms later puts 5 to
+/// A put of `TEST:fem:hand` sets `bit2` and 200 ms later puts `req` to
 /// `gainidx`, which is locked for all that time: what the program puts there
-/// meanwhile comes right after the 5.
-#[tokio::test]
-async fn femto_a_bit_from_outside_takes_no_request_back() {
-    let chain = r#"
-record(longout, "TEST:fem:hand") { field(OUT, "TEST:fem:bit2 PP") field(FLNK, "TEST:fem:hold") }
-record(sub, "TEST:fem:hold") { field(SNAM, "linger") field(FLNK, "TEST:fem:user") }
-record(calcout, "TEST:fem:user") { field(CALC, "5") field(OUT, "TEST:fem01gainidx PP") }
-"#;
-    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", chain).await else {
+/// meanwhile comes right after `req`.
+async fn a_bit_from_outside_and_then(req: i16) {
+    let chain = format!(
+        r#"
+record(longout, "TEST:fem:hand") {{ field(OUT, "TEST:fem:bit2 PP") field(FLNK, "TEST:fem:hold") }}
+record(sub, "TEST:fem:hold") {{ field(SNAM, "linger") field(FLNK, "TEST:fem:user") }}
+record(calcout, "TEST:fem:user") {{ field(CALC, "{req}") field(OUT, "TEST:fem01gainidx PP") }}
+"#
+    );
+    let Some(server) = femto_ioc_with([0, 0, 0, 1], "0", &chain).await else {
         return;
     };
     let task = start_femto(&server).await;
     femto_ends_on(&server, 8, "the start").await;
     ca_put(&server, "TEST:fem:hand", EpicsValue::Long(1)).await;
-    femto_ends_on(&server, 5, "5 asked for after bit2").await;
+    femto_ends_on(&server, req, &format!("{req} asked for after bit2")).await;
+    seq_stop(task);
+}
+
+#[tokio::test]
+async fn femto_a_bit_from_outside_takes_no_request_back() {
+    a_bit_from_outside_and_then(5).await;
+}
+
+/// The index asked for is the one that stands, so its put posts nothing.
+#[tokio::test]
+async fn femto_a_bit_from_outside_takes_no_request_of_the_same_index_back() {
+    a_bit_from_outside_and_then(8).await;
+}
+
+/// The put of the standing index is older than the bit.
+#[tokio::test]
+async fn femto_a_bit_after_a_request_of_the_same_index_is_shown() {
+    let Some(server) = femto_ioc_holding_index_8().await else {
+        return;
+    };
+    let task = start_femto(&server).await;
+    femto_ends_on(&server, 8, "the start").await;
+    ca_put(&server, "TEST:fem01gainidx", EpicsValue::Short(8)).await;
+    for (bit2, idx) in [(1, 12), (0, 8)] {
+        ca_put(&server, "TEST:fem:bit2", EpicsValue::Long(bit2)).await;
+        femto_ends_on(&server, idx, &format!("bit2 = {bit2}")).await;
+    }
     seq_stop(task);
 }
 

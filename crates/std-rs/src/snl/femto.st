@@ -55,9 +55,32 @@ char* SNLtaskName;
 /* C defect fixed: C put its own index over whatever gainidx held, so also over
    a request it had yet to take. showIdx(), the one place that writes gainidx,
    goes only over the value the program has seen last, and holds the record
-   from that look to the next; in another IOC it cannot be held. */
+   from that look to the next; in another IOC it cannot be held.
+   A request for the index gainidx has brings no event: one made after the
+   bits is known by its time stamp. */
 int idxSeen;
+double seenAt;
 char *idxName;
+
+%{
+static double secs(epicsTimeStamp stamp)
+{ return(stamp.secPastEpoch + 1.e-9*stamp.nsec); }
+}%
+
+void lookAtIdx()
+{
+    pvGet(idxNow,SYNC);
+    idxSeen = idxNow;
+    seenAt = secs(pvTimeStamp(idxNow));
+}
+
+int askedSince()
+{
+    double at = secs(pvTimeStamp(idxNow));
+    return( at != seenAt &&
+            at > secs(pvTimeStamp(t0)) && at > secs(pvTimeStamp(t1)) &&
+            at > secs(pvTimeStamp(t2)) && at > secs(pvTimeStamp(tx)) );
+}
 
 void showIdx(int idx)
 {
@@ -65,10 +88,16 @@ void showIdx(int idx)
     pvGet(idxNow,SYNC);
     if( idxNow == idxSeen )
     {
-        idxNow = idx;
-        pvPut(idxNow);
-        pvGet(idxNow,SYNC);   /* pvPut is OK when it is refused */
-        idxSeen = idxNow;
+        if( askedSince() )
+        {
+            efSet(gainidx_mon);
+        }
+        else
+        {
+            idxNow = idx;
+            pvPut(idxNow);
+            lookAtIdx();   /* pvPut is OK when it is refused */
+        }
     }
 }
 
@@ -83,8 +112,7 @@ ss femto
 
             idxName = pvName(gainidx);
             efClear(gainidx_mon);
-            pvGet(idxNow,SYNC);
-            idxSeen = idxNow;
+            lookAtIdx();
 
             pvGet(t0,SYNC);
             pvGet(t1,SYNC);
@@ -375,8 +403,7 @@ ss femto
         /* C tested the bits first, and updateGain then wrote over the request. */
         when( efTestAndClear(gainidx_mon) )
         {
-            pvGet(idxNow,SYNC);
-            idxSeen = idxNow;
+            lookAtIdx();
             req = idxNow;
             DEBUG_PRINT(2,"gain change");
         } state changeGain

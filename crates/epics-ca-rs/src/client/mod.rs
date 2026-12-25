@@ -11970,6 +11970,13 @@ mod review_race_tests {
         settle_requests(r).await;
     }
 
+    /// So many links beside a set's that the client may hold it for eleven
+    /// seconds: no slow machine lets it go before the test does.
+    async fn open_many(r: &Rig) {
+        (100_000..140_000).for_each(|cid| open_link(r, cid, None));
+        settle_requests(r).await;
+    }
+
     async fn create(r: &mut Rig, cid: u32, io: &Arc<CircuitIo>) {
         r.found_tx.send(found(cid)).unwrap();
         r.settle().await;
@@ -11992,6 +11999,14 @@ mod review_race_tests {
             .collect()
     }
 
+    /// [`event_adds`] by cid: a link's own goes ahead of those held for it
+    /// only if its set still waits by then.
+    async fn released(r: &mut Rig) -> Vec<u32> {
+        let mut cids = event_adds(r).await;
+        cids.sort_unstable();
+        cids
+    }
+
     /// The names the coordinator has the search engine ask for at once.
     fn sought(r: &mut Rig) -> Vec<u32> {
         std::iter::from_fn(|| r.search_rx.try_recv().ok())
@@ -12008,6 +12023,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=4).await;
+        open_many(&r).await;
         subscribe(&r, 1, true).await;
         subscribe(&r, 2, false).await;
         create(&mut r, 1, &io).await;
@@ -12029,6 +12045,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
+        open_many(&r).await;
         subscribe(&r, 1, true).await;
         create(&mut r, 1, &io).await;
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
@@ -12135,28 +12152,30 @@ mod review_race_tests {
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
         let (_, subid) = subscribe(&r, 1, true).await;
-        create(&mut r, 1, &io).await;
-        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        r.found_tx.send(found(1)).unwrap();
+        r.settle().await;
+        assert_eq!(creates(&mut r), [1]);
+        let before = std::time::Instant::now();
+        r.event_tx.send(channel_created(1, &io, 101)).unwrap();
         assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
+        assert!(before.elapsed() >= std::time::Duration::from_secs(1));
     }
 
-    /// Eleven seconds is what a client with as many links may hold a set for.
     #[epics_macros_rs::epics_test]
     async fn a_set_holds_an_unanswered_link_for_a_short_silence() {
-        const LINKS: u32 = 40_000;
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
-        (3..=LINKS).for_each(|cid| open_link(&r, cid, None));
+        open_many(&r).await;
         let (_, subid) = subscribe(&r, 1, true).await;
         create(&mut r, 1, &io).await;
-        let first = std::time::Instant::now();
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        let before = std::time::Instant::now();
         r.found_tx
             .send(SearchResponse::Unanswered { cid: 2 })
             .unwrap();
-        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
         assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
-        assert!(first.elapsed() < std::time::Duration::from_secs(9));
+        assert!(before.elapsed() < std::time::Duration::from_secs(8));
     }
 
     /// The coordinator is back late, to a link created in the meantime. Only
@@ -12164,11 +12183,10 @@ mod review_race_tests {
     #[cfg(tokio_backend)]
     #[epics_macros_rs::epics_test]
     async fn a_set_waits_for_an_answer_not_read_yet() {
-        const LINKS: u32 = 10_000;
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
-        (3..=LINKS).for_each(|cid| open_link(&r, cid, None));
+        open_many(&r).await;
         subscribe(&r, 1, true).await;
         subscribe(&r, 2, true).await;
         create(&mut r, 1, &io).await;
@@ -12202,13 +12220,15 @@ mod review_race_tests {
         let lost = types::CircuitIo::new();
         let stays = types::CircuitIo::new();
         open_pass(&r, 1..=3).await;
+        open_many(&r).await;
         for cid in 1..=3 {
             subscribe(&r, cid, true).await;
         }
         create(&mut r, 1, &lost).await;
         create(&mut r, 2, &lost).await;
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
         create(&mut r, 3, &stays).await;
-        assert_eq!(event_adds(&mut r).await, [3, 1, 2]);
+        assert_eq!(released(&mut r).await, [1, 2, 3]);
         assert_eq!(sought(&mut r), [2, 3]);
 
         r.event_tx.send(closed(&lost)).unwrap();
@@ -12220,7 +12240,7 @@ mod review_race_tests {
         assert_eq!(sought(&mut r), [2]);
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
         create(&mut r, 2, &next).await;
-        assert_eq!(event_adds(&mut r).await, [2, 1]);
+        assert_eq!(released(&mut r).await, [1, 2]);
     }
 
     /// Two servers behind one address: an answer speaks for the circuit its
@@ -12264,6 +12284,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
+        open_many(&r).await;
         create(&mut r, 1, &io).await;
         let (_, subid) = subscribe(&r, 1, true).await;
         r.coord_tx
@@ -12279,6 +12300,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
+        open_many(&r).await;
         subscribe(&r, 1, true).await;
         subscribe(&r, 1, false).await;
         create(&mut r, 1, &io).await;

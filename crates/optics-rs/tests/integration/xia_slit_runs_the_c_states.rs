@@ -677,16 +677,12 @@ async fn an_axis_without_its_origin_waits_for_it() {
     assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
 }
 
-/// `n` modules, H-1 first and V-1 last, so each `!ALL P` gets `n` replies.
-/// Init reads the `K` and `P` replies of every module in one go, `2n` of
-/// them, which wraps the FIFO and loses H-1's position. V-1's reply, at 2
-/// and 3, is the last one processed. Then both axes move on the controller
-/// and a locate is read.
-async fn fifo(n: usize) -> Rig {
-    let ids: Vec<String> = std::iter::once("H-1".to_string())
-        .chain((1..n - 1).map(|k| format!("X{k:02}")))
-        .chain(std::iter::once("V-1".to_string()))
-        .collect();
+/// `n` modules, H-1 first and V-1 at `v_at`, so each `!ALL P` gets `n` replies.
+/// Both axes move on the controller after init, and a locate is read.
+async fn fifo(n: usize, v_at: usize) -> Rig {
+    let mut ids: Vec<String> = (0..n).map(|k| format!("X{k:02}")).collect();
+    ids[0] = "H-1".into();
+    ids[v_at] = "V-1".into();
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let setup = |hsc: &Hsc1| {
         h1(hsc);
@@ -701,41 +697,52 @@ async fn fifo(n: usize) -> Rig {
     rig
 }
 
+/// The oldest reply goes when the FIFO is full, but not the last one of an
+/// axis: 199 fit, and of 200 and 201 H-1's is the oldest.
+///
+/// C defect fixed: 40 filled C's, which counted as empty then: both axes were
+/// without a position.
 #[epics_base_rs::epics_test]
-async fn one_reply_short_of_the_fifo_size_is_read_in_full() {
-    if rig::rerun() {
+async fn no_number_of_replies_loses_a_position() {
+    let cases = [(40, 39), (199, 198), (200, 199), (201, 200), (201, 1)];
+    let Some(&(n, v_at)) = rig::case_of(&cases) else {
         return;
-    }
-    let rig = fifo(39).await;
+    };
+    let rig = fifo(n, v_at).await;
     settled(
         &rig,
-        &[("lRB", 3.0), ("rRB", 4.0), ("tRB", 1.0), ("bRB", 2.0)],
+        &[
+            ("error", 0.0),
+            ("lRB", 3.0),
+            ("rRB", 4.0),
+            ("tRB", 1.0),
+            ("bRB", 2.0),
+        ],
     )
     .await;
 }
 
-/// The 40th reply moves the write index back onto the read index, so the
-/// FIFO looks empty and no reply is processed. Both axes are without a
-/// position then, which is an error.
+/// A client that asks for a locate at every pass keeps no answer back.
+///
+/// C defect fixed: C took them after the last locate.
 #[epics_base_rs::epics_test]
-async fn fifo_size_replies_are_all_lost() {
+async fn a_position_is_taken_between_two_locates() {
     if rig::rerun() {
         return;
     }
-    let mut rig = fifo(40).await;
-    rig.expect_missed_reply();
-    said(&rig, "communications error").await;
-    settled(
-        &rig,
-        &[
-            ("error", 18.0),
-            ("lRB", 0.0),
-            ("rRB", 0.0),
-            ("tRB", 2.0),
-            ("bRB", 3.0),
-        ],
-    )
-    .await;
+    let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 3)).await;
+    put_hsc(&rig, "l", "1.5").await;
+    let locates = || after_boot(&rig).iter().filter(|c| *c == "!ALL P").count();
+    while v(&rig, "lRB") != 1.5 {
+        assert!(locates() < 15, "lRB {}", v(&rig, "lRB"));
+        if v(&rig, "locate") == 0.0 {
+            put_hsc(&rig, "locate", "1").await;
+        }
+        rig::exit_if_reply_missed();
+        // not-a-wait: between two looks
+        task::sleep(Duration::from_millis(1)).await;
+    }
+    h_at(&rig, 1.5, 2.0).await;
 }
 
 /// Put `locate` and wait until its `!ALL P` is sent.

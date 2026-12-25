@@ -128,7 +128,7 @@ option -w;  /* Suppress SNC warnings */
 #define BUSY                (1)
 #define SUPPORTED           (1)
 #define STEPS_PER_mm        (400.0)
-#define FIFO_SIZE           40      /* this requires *no* brackets */
+#define FIFO_SIZE           200     /* this requires *no* brackets */
 
 #define MOVE_TIMEOUT                (5*60.0)
 #define IDLE_POLL_INTERVAL          (30)
@@ -483,6 +483,8 @@ int     delta;
 int     init_delay;
 int     ainp_fifo_write;
 int     ainp_fifo_read;
+int     h_last;             /* place of the last answer of h in the full FIFO */
+int     v_last;
 int     hsc_silent_reads;   /* questions without any text for an answer */
 int     asking;             /* the questions to this axis were answered yet */
 int     written;            /* the port wrote the last command */
@@ -637,12 +639,33 @@ string  hsc_response;
 {                                       \
     if ((PTR) >= FIFO_SIZE) (PTR) = 0;  \
 }
+/* C defect fixed: a FIFO that was full counted as empty. The oldest answer
+** goes now, but never the last one of an axis: the line can have more modules
+** than the FIFO has places. */
+#define DROP_ANSWER()                                                       \
+{                                                                           \
+    h_last = v_last = -1;                                                   \
+    for (i = 0; i < FIFO_SIZE; i++)                                         \
+    {                                                                       \
+        id[0] = 0;                                                          \
+        sscanf(ainp_fifo[(ainp_fifo_write + i) % FIFO_SIZE], "%%%s", id);   \
+        if (!strcmp(id, hID)) h_last = i;                                   \
+        if (!strcmp(id, vID)) v_last = i;                                   \
+    }                                                                       \
+    for (i = 0; i == h_last || i == v_last; i++) ;                          \
+    for (; i > 0; i--)                                                      \
+        strcpy(ainp_fifo[(ainp_fifo_write + i) % FIFO_SIZE],                \
+               ainp_fifo[(ainp_fifo_write + i - 1) % FIFO_SIZE]);           \
+    ainp_fifo_write++;                                                      \
+    FIFO_PTR_CHECK(ainp_fifo_write);                                        \
+}
 #define INPUT_TO_FIFO()                                                     \
 {                                                                           \
     if (efTest(s_ainp_mon))                                                 \
     {                                                                       \
         strcpy(ainp_fifo[ainp_fifo_read++], s_ainp);                        \
         FIFO_PTR_CHECK(ainp_fifo_read);                                     \
+        if (ainp_fifo_read == ainp_fifo_write) DROP_ANSWER();               \
         delta = ainp_fifo_read-ainp_fifo_write;                             \
         if (delta < 0) delta += FIFO_SIZE;                                  \
         DEBUG_PRINT2(10,"FIFO_IN: adding msg %d:\n ->'%s'",delta,s_ainp);   \
@@ -1506,6 +1529,22 @@ ss xiahsc {
       }
     } state idle
 
+    /*
+     * process the input data: before all that a client can ask again and again,
+     * or the answers fill the FIFO
+     */
+    when (ainp_fifo_read != ainp_fifo_write) { 
+      FIFO_TO_OUTPUT(scratch);
+      id[0] = word1[0] = word2[0] = word3[0] = word4[0] = 
+        word5[0] = word6[0] = 0;
+      numWords = sscanf (scratch, "%s %s %s %s %s %s", 
+          word1, word2, word3, word4, word5, word6);
+      hasID = sscanf (word1, "%%%s", id);
+      if (debug_flag >= 5 && (numWords>0)) {
+        printf("xia_slit:fifo_read: (%d words)...\n'%s'\n", numWords, scratch);
+      }
+    } state process_response
+
     when (kill_due && (locate || delay (KILL_POLL_INTERVAL)
                        || (calibrate && !ZERO_TRIED))) {
       if (calibrate) zero_at = putTime(pvTimeStamp(calibrate));
@@ -1648,21 +1687,6 @@ ss xiahsc {
       }
       DEBUG_PRINT(10,"locate: s_sevr = TRUE");
     } state idle
-
-    /*
-     * process the input data
-     */
-    when (ainp_fifo_read != ainp_fifo_write) { 
-      FIFO_TO_OUTPUT(scratch);
-      id[0] = word1[0] = word2[0] = word3[0] = word4[0] = 
-        word5[0] = word6[0] = 0;
-      numWords = sscanf (scratch, "%s %s %s %s %s %s", 
-          word1, word2, word3, word4, word5, word6);
-      hasID = sscanf (word1, "%%%s", id);
-      if (debug_flag >= 5 && (numWords>0)) {
-        printf("xia_slit:fifo_read: (%d words)...\n'%s'\n", numWords, scratch);
-      }
-    } state process_response
 
     /*
      * an axis gave no position in the last locates

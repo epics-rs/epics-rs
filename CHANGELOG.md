@@ -52,6 +52,7 @@ TLS
 Start and stop
 
 - IOCs ignore SIGHUP from `iocInit` on, as C does: closing the terminal no longer ends one. Stop it with `exit` or SIGTERM.
+- IOC: SIGTERM and SIGINT can take up to about 9 s when device calls hang, and longer while a file plugin writes the arrays still queued (30 s at most), a file closes, the last save is made or a driver shuts down; the last three are not cut. `docker stop` kills after 10 s, so give the service manager's stop timeout room for them. A second signal ends the IOC at once and loses what is not saved or closed.
 - `iocPause` stops the CA server: no search is answered and connected clients are dropped until `iocRun`. Do not use it on an IOC whose clients must stay connected.
 - CA gateway: SIGTERM and SIGINT wait until accepted puts have reached the upstream IOC; a second signal, a second or more later, ends the gateway. Give the service manager's stop timeout room for it.
 - CA gateway `--supervised`: `quitFlag` ends the gateway and the supervisor starts the next one; `quitServerFlag`, SIGINT or SIGTERM end both. Change scripts that stop a supervised gateway with `quitFlag`.
@@ -172,6 +173,8 @@ Command lines
 - CA server and client TLS, PVA TLS: a session is never resumed, so a client whose certificate has expired no longer gets back in on an old session.
 - IOC and gateways: a SIGTERM that arrives while another wait begins is no longer missed.
 - IOC: SIGTERM and SIGINT run the exit callbacks to their end, with autosave stopped in order; no further line of `st.cmd` runs after one. A terminal or log pipe that is gone no longer ends a thread of the CA server or softioc-rs that writes a message, and softioc-rs shows warnings and errors on the console.
+- IOC: device calls and ports that do not return no longer keep `exit`, SIGTERM and SIGINT from ending the process. They wait about 8 s for all such calls together, name each record or port on the console and go on. A record held in a call keeps no other record from closing its links.
+- IOC: a second SIGINT or SIGTERM, a second or more after the first, ends the process at once, also while an exit callback runs. The first one says so on the console if the process is still there after 1 s.
 - IOC, gateways and servers go on when their terminal is gone: saveData stopped saving scans after the first file it could not write.
 - Programs that run several IOCs or servers, one after the other: a server started after an IOC ends on a signal of its own, and a second IOC beside a running one is refused and leaves that one alone; it ran its exit callbacks. A signal between two runs ends the next one, or the process at once if a CA server has run before without an IOC. A SIGTERM or SIGINT also ends a program that holds the future of `CaServer::run` or of a gateway's run without polling it, 3 s after the signal (a gateway about 6 s) or 3 s after the end of a drain, also when the program has already taken that signal itself.
 - iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
@@ -218,6 +221,7 @@ Command lines
 - asyn Prologix: the port goes down with its TCP link and is connected again; every transfer failed until a restart. A reply cut off by the close is an error; a part of it was taken for the whole.
 - asyn on Windows: a serial read ends with the bytes that have come; each took its whole timeout.
 - asyn: `asynShowOption` and `asynSetOption` with the key `delay` reach the layer of `asynInterposeDelay`, also on a Prologix or USBTMC port.
+- asyn: at the end of an IOC a driver's shutdown is waited for until it is done, with a message every 8 s; it was left after 5 s. A file plugin's close and autosave's last save are waited for in the same way. Ports end one after the other as before, and one that does not end in its part of the 8 s goes on ending while the next is asked. A driver, file plugin or save that calls `exit` itself is not waited for.
 - modbus: a TCP device that puts a wrong length into the header of its replies works, as with C; each reply was refused.
 - modbus: a late reply of another slave on an RTU or ASCII line is skipped. The records of the slave asked next took its registers without an alarm, as they do in C.
 - modbus: ports that share a link no longer get into each other's exchange: the link is held over the write delay, the request, the whole reply and a UDP resend, as in C.

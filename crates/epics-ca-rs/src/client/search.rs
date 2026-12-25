@@ -485,11 +485,13 @@ const PENALTY_DURATION: Duration = Duration::from_secs(30);
 /// A position in an early rung's request list, first to last. An `Awaited` or
 /// a `Sought` channel is owed one search that is not paced, for one lost with
 /// it or opened in the same pass has just been answered; a channel some link
-/// set waits for goes before any other.
+/// set waits for goes before any other. An `Again` one had its owed search in
+/// vain, and the link set waits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
     Awaited(i64),
     Sought(i64),
+    Again(i64),
     Paced(i64),
 }
 
@@ -744,9 +746,25 @@ mod line {
             }
         }
 
-        pub(super) fn front(&self) -> Option<(Place, u32)> {
-            let (&place, &(cid, _)) = self.cids.first_key_value()?;
-            Some((place, cid))
+        /// Whether it holds a search that is not paced.
+        pub(super) fn owes(&self) -> bool {
+            let mut owed = self.cids.range(..Place::Paced(i64::MIN));
+            owed.next().is_some()
+        }
+
+        /// The channels at [`Place::Again`].
+        pub(super) fn again(&self) -> impl Iterator<Item = (Place, u32)> {
+            let again = Place::Again(i64::MIN)..Place::Paced(i64::MIN);
+            self.cids.range(again).map(|(&at, &(cid, _))| (at, cid))
+        }
+
+        /// The first in line, past those at [`Place::Again`] unless `again`.
+        pub(super) fn front(&self, again: bool) -> Option<(Place, u32)> {
+            let mut line = self.cids.range(..);
+            if !again && let Some((&Place::Again(_), _)) = line.clone().next() {
+                line = self.cids.range(Place::Paced(i64::MIN)..);
+            }
+            line.next().map(|(&at, &(cid, _))| (at, cid))
         }
 
         pub(super) fn remove(&mut self, place: Place) {
@@ -825,6 +843,11 @@ mod round {
 
         pub(super) fn is_answered(&self) -> bool {
             self.unanswered == 0
+        }
+
+        /// Whether it waits for the reply to a search that was not paced.
+        pub(super) fn owes(&self) -> bool {
+            self.unanswered > self.paced_unanswered
         }
 
         pub(super) fn held_until(&self) -> Option<Instant> {
@@ -931,6 +954,11 @@ impl EarlyRung {
 
     fn is_idle(&self) -> bool {
         self.req.is_empty() && self.round.is_empty()
+    }
+
+    /// Whether a search of it that is not paced is not over yet.
+    fn owes(&self) -> bool {
+        self.req.owes() || self.round.owes()
     }
 
     /// Expire now if channels wait and the last round is answered. C
@@ -1252,6 +1280,18 @@ impl SearchEngineState {
         }
     }
 
+    /// [`Self::line_up`], owed a search at `place`.
+    fn line_up_owed(&mut self, rung: usize, place: fn(i64) -> Place, cid: u32) -> Slot {
+        let place = place(self.tail_key);
+        self.tail_key += 1;
+        self.rungs[rung].req.push_owed(place, cid);
+        Slot::EarlyReq {
+            rung,
+            place,
+            bucket: None,
+        }
+    }
+
     /// `cid` joins early rung `rung` and waits for its expiry, where the
     /// names lined up with it fill the datagrams. An idle rung starts its
     /// period over; C's timer runs on and can expire amid them.
@@ -1437,18 +1477,25 @@ impl SearchEngineState {
 
     /// A name server that was away is back and has seen none of the waiting
     /// searches: they go to the tail of the first rung, which paces them, in
-    /// the order the channels were made. Those on it keep their places, and
-    /// governed ones stay governed.
+    /// the order the channels were made. The awaited ones are not paced, as
+    /// [`Self::seek`] has it. Those on it keep their places, and governed ones
+    /// stay governed.
     fn search_anew(&mut self, now: Instant) {
-        let waiting: Vec<(u32, Slot)> = self
+        let waiting: Vec<(u32, Slot, bool)> = self
             .pending
             .iter()
             .filter(|(_, p)| p.slot.is_past_the_first_rung())
-            .map(|(&cid, p)| (cid, p.slot))
+            .map(|(&cid, p)| (cid, p.slot, p.sought))
             .collect();
-        for (cid, slot) in waiting {
+        for (cid, slot, sought) in waiting {
             self.delist(cid, slot, now);
-            self.climb_to(0, cid, now);
+            if sought {
+                let slot = self.line_up_owed(0, Place::Awaited, cid);
+                self.rungs[0].restart_if_answered(now);
+                self.relisted(cid, slot);
+            } else {
+                self.climb_to(0, cid, now);
+            }
         }
     }
 
@@ -1457,14 +1504,17 @@ impl SearchEngineState {
     /// of names nobody may have, and out at once, for [`Self::expire`] does not
     /// pace them. One just sent goes to the head of the second rung's instead,
     /// for its next expiry. The awaited ones go first, those asked for first
-    /// ahead: a link set waits a second, which paced rounds outlast over a long
-    /// round trip. A pass may ask for names nobody has, once each.
-    /// The awaited ones silent on [`SOUGHT_RUNGS`] go to `unanswered`.
+    /// ahead, and stay unpaced on the first [`SOUGHT_RUNGS`], for a link set
+    /// waits for their answer. The silent ones then go to `unanswered`, and the
+    /// governed ones, which are not searched for now, at once.
     fn seek(&mut self, Ask { awaited, rest }: Ask, now: Instant) {
         let period = rung_period(0, &self.rtte, self.tick);
         for cid in &awaited {
             if let Some(p) = self.pending.get_mut(cid) {
                 p.sought = p.slot != Slot::Governed;
+                if !p.sought {
+                    self.unanswered.push(*cid);
+                }
             }
         }
         let mut owed = false;
@@ -1475,11 +1525,10 @@ impl SearchEngineState {
                 continue;
             };
             let slot = p.slot;
-            let place = place(self.tail_key);
             let lined_up = match slot {
                 Slot::EarlyReq {
                     rung: 0, place: at, ..
-                } if at < place => continue,
+                } if at < place(self.tail_key) => continue,
                 Slot::EarlyReq { rung: 0, .. } => true,
                 _ if slot.is_past_the_first_rung() => false,
                 _ => continue,
@@ -1496,13 +1545,7 @@ impl SearchEngineState {
             if let Some(at) = answered_by {
                 self.rungs[rung].hold_next(at);
             }
-            self.tail_key += 1;
-            self.rungs[rung].req.push_owed(place, cid);
-            let slot = Slot::EarlyReq {
-                rung,
-                place,
-                bucket: None,
-            };
+            let slot = self.line_up_owed(rung, place, cid);
             self.relisted(cid, slot);
         }
         if owed {
@@ -1546,6 +1589,7 @@ impl SearchEngineState {
         if recall && rung < self.recall_rung() {
             return self.recall_ahead(round, now);
         }
+        let mut again = false;
         for cid in round.into_cids() {
             if let Some(p) = self.pending.get(&cid)
                 && let Some(b) = p.slot.bucket()
@@ -1558,20 +1602,52 @@ impl SearchEngineState {
                 }
                 continue;
             }
+            let sought = self.pending.get(&cid).is_some_and(|p| p.sought);
             let slot = if recall {
                 self.line_up(rung, cid, now)
+            } else if sought && rung + 1 < SOUGHT_RUNGS {
+                again = true;
+                self.line_up_owed(rung + 1, Place::Again, cid)
             } else {
                 self.enlist_from(rung + 1, cid, now)
             };
             self.relisted(cid, slot);
-            if let Some(p) = self.pending.get_mut(&cid)
-                && p.sought
-                && rung + 1 >= SOUGHT_RUNGS
-            {
-                p.sought = false;
-                self.unanswered.push(cid);
+            if sought && rung + 1 >= SOUGHT_RUNGS {
+                self.count_unanswered(cid);
             }
         }
+        if again && !self.rungs[..=rung].iter().any(EarlyRung::owes) {
+            self.rungs[rung + 1].restart_if_answered(now);
+        }
+    }
+
+    fn count_unanswered(&mut self, cid: u32) {
+        if let Some(p) = self.pending.get_mut(&cid) {
+            p.sought = false;
+            self.unanswered.push(cid);
+        }
+    }
+
+    /// Whether those at [`Place::Again`] on `rung` go now: once no lower rung
+    /// has a search that is not paced, and if one round takes them all. More
+    /// are paced and count as unanswered, so a client asking for many names
+    /// nobody has sends the servers no more than their first searches at once.
+    fn may_ask_again(&mut self, rung: usize, now: Instant) -> bool {
+        if self.rungs[..rung].iter().any(EarlyRung::owes) {
+            return false;
+        }
+        let again: Vec<_> = self.rungs[rung].req.again().collect();
+        let sizes = again.iter().filter_map(|(_, cid)| self.pending.get(cid));
+        let bytes: usize = sizes.map(|p| p.search_payload.len()).sum();
+        if bytes > MAX_TRIES_PER_FRAME as usize * (MAX_UDP_SEND - CaHeader::SIZE) {
+            for (place, cid) in again {
+                self.rungs[rung].req.remove(place);
+                let slot = self.line_up(rung, cid, now);
+                self.relisted(cid, slot);
+                self.count_unanswered(cid);
+            }
+        }
+        true
     }
 
     /// What the last early rung's `round` leaves goes to the head of the recall
@@ -1619,6 +1695,7 @@ impl SearchEngineState {
         let window = self.tick * RING_SPILL_WINDOW as u32;
         self.climb_unanswered(rung, now);
         self.rungs[rung].next_expiry = deadline_after(now, period);
+        let again = self.may_ask_again(rung, now);
 
         let Self {
             pending,
@@ -1634,7 +1711,7 @@ impl SearchEngineState {
         let mut frames = Vec::new();
         let mut frame = Datagram::new(seq_begin);
         let (mut paced_frames, mut paced_searches) = (0u32, 0usize);
-        while let Some((place, cid)) = r.req.front() {
+        while let Some((place, cid)) = r.req.front(again) {
             let Some(p) = pending.get_mut(&cid) else {
                 r.req.remove(place);
                 continue;
@@ -4539,6 +4616,87 @@ mod tests {
         assert_eq!(state.expire(1, now).len(), 1);
     }
 
+    /// A name some link set waits for is ahead of others until it counts as
+    /// unanswered, and paced from then on.
+    #[test]
+    fn an_awaited_name_goes_unpaced_until_unanswered() {
+        let (mut state, later) = ring_of(0..840);
+        wait_on_rung(&mut state, 1, 1_000..2_000, later);
+        wait_on_rung(&mut state, 2, 2_000..3_000, later);
+        seek(&mut state, &(0..840).collect::<Vec<_>>(), &[], later);
+        let mut sent = Vec::new();
+        while state.unanswered.is_empty() {
+            let now = state.next_due().expect("they stay on a rung");
+            let frames = state.expire_due(now);
+            let cids = frames.iter().flat_map(|frame| searches(frame).1);
+            match cids.filter(|&cid| cid < 840).count() {
+                0 => {}
+                n => sent.push((n, now.duration_since(later).as_millis())),
+            }
+        }
+        assert_eq!(sent, [(840, 0), (840, 32), (840, 96), (42, 224)]);
+        assert_eq!(state.unanswered.len(), 840);
+    }
+
+    /// Awaited names are asked for again unpaced after the first searches of
+    /// all, if one round of 64 datagrams takes them. One more is too many.
+    #[test]
+    fn awaited_names_are_asked_for_again_if_one_round_takes_them() {
+        let asked = |silent: u32| {
+            let (mut state, later) = ring_of(0..3 * 2688);
+            seek(&mut state, &(0..3 * 2688).collect::<Vec<_>>(), &[], later);
+            let mut sent = Vec::new();
+            while state.unanswered.len() < silent as usize {
+                let now = state.next_due().expect("they stay on a rung");
+                let frames = state.expire_due(now);
+                sent.push((now.duration_since(later).as_millis(), frames.len()));
+                for cid in frames.iter().flat_map(|frame| searches(frame).1) {
+                    if cid >= silent {
+                        state.take_pending(cid, now);
+                    }
+                }
+            }
+            sent
+        };
+        let first = [(0, 64), (32, 64), (64, 64)];
+        assert_eq!(
+            asked(2688),
+            [&first[..], &[(96, 64), (160, 64), (288, 1)]].concat()
+        );
+        assert_eq!(asked(2689), [&first[..], &[(96, 1)]].concat());
+    }
+
+    /// A name server's return leaves an awaited name its unpaced searches, so
+    /// its link set soon knows of it, however many names wait beside it.
+    #[test]
+    fn an_awaited_name_searched_anew_is_not_paced() {
+        for (beside, expiries) in [0, 10_000]
+            .into_iter()
+            .flat_map(|n| (0..4).map(move |e| (n, e)))
+        {
+            let (mut state, later) = ring_of(0..beside + 40);
+            let awaited: Vec<u32> = (beside..beside + 40).collect();
+            seek(&mut state, &awaited, &[], later);
+            let mut now = later;
+            for _ in 0..expiries {
+                now = state.next_due().expect("they stay on a rung");
+                state.expire_due(now);
+            }
+            assert!(state.unanswered.is_empty(), "after {expiries}");
+            state.search_anew(now);
+            let anew = now;
+            while state.unanswered.len() < 40 {
+                now = state.next_due().expect("they stay on a rung");
+                state.expire_due(now);
+            }
+            let took = now.duration_since(anew).as_millis();
+            assert!(
+                took <= 224,
+                "{took} ms after {expiries}, {beside} beside them"
+            );
+        }
+    }
+
     /// A name too long to share a datagram with its like still goes out with
     /// the others.
     #[test]
@@ -4633,7 +4791,7 @@ mod tests {
     }
 
     /// A name whose first search is under way keeps its place, and a governed
-    /// one stays governed.
+    /// one stays governed, so nobody waits for its answer.
     #[test]
     fn a_name_just_sent_or_governed_is_left_there() {
         let t0 = Instant::now();
@@ -4644,6 +4802,7 @@ mod tests {
         let slots = |state: &SearchEngineState| [1, 2].map(|cid| state.pending[&cid].slot);
         let before = slots(&state);
         seek(&mut state, &[1, 2], &[], t0);
+        assert_eq!(state.unanswered, [2]);
         seek(&mut state, &[], &[1, 2], t0);
         assert_eq!(slots(&state), before);
     }

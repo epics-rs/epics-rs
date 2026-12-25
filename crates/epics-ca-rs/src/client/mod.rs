@@ -4648,6 +4648,15 @@ fn monitor_queue_size() -> usize {
 /// from a lost circuit.
 type Channels = BTreeMap<u32, ChannelInner>;
 
+/// Whether links may have been heard of that the coordinator does not know yet.
+fn any_unread(
+    requests: &mpsc::UnboundedReceiver<CoordRequest>,
+    searches: &mpsc::UnboundedReceiver<SearchResponse>,
+    circuits: &mpsc::UnboundedReceiver<TransportEvent>,
+) -> bool {
+    !(requests.is_empty() && searches.is_empty() && circuits.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
     mut coord_rx: mpsc::UnboundedReceiver<CoordRequest>,
@@ -4676,8 +4685,12 @@ async fn run_coordinator(
             subscribe_released(cid, &channels, &mut subscriptions, &transport_tx);
         }
         tokio::select! {
-            _ = search::sleep_until_due(link_sets.deadline()) => {
-                released = link_sets.expire(std::time::Instant::now());
+            _ = search::sleep_until_due(
+                link_sets.deadline(any_unread(&coord_rx, &search_rx, &transport_rx)),
+            ) => {
+                // Asked again: the wait may have been long.
+                let unread = any_unread(&coord_rx, &search_rx, &transport_rx);
+                released = link_sets.expire(std::time::Instant::now(), unread);
             }
             req = coord_rx.recv() => {
                 let Some(req) = req else { return };
@@ -4693,7 +4706,7 @@ async fn run_coordinator(
                                 reason: search,
                             });
                             if search == SearchReason::Link {
-                                link_sets.opened(cid, pass);
+                                link_sets.opened(cid, pass, std::time::Instant::now());
                             }
                             Link::Searching
                         } else {
@@ -4984,7 +4997,7 @@ async fn run_coordinator(
                         }
                         seek(link_sets.found(cid, std::time::Instant::now()), &search_tx);
                     }
-                    SearchResponse::Unanswered { cid } => released = link_sets.left(cid),
+                    SearchResponse::Unanswered { cid } => link_sets.unanswered(cid),
                     // deliver ECA_DBLCHNL via the registered
                     // exception handler so library users see the
                     // multiply-defined-PV condition the same way they
@@ -5118,7 +5131,7 @@ async fn run_coordinator(
                                 );
                             }
 
-                            released = link_sets.connected(cid);
+                            released = link_sets.connected(cid, std::time::Instant::now());
                             // Restore subscriptions
                             let (restored, stale) = subscriptions.restore_for_channel(
                                 cid,
@@ -11724,16 +11737,6 @@ mod review_race_tests {
     async fn a_link_that_leaves_its_set_counts_as_answered() {
         assert_eq!(
             released_as_2_leaves(async |r, _| {
-                r.found_tx
-                    .send(SearchResponse::Unanswered { cid: 2 })
-                    .unwrap();
-            })
-            .await,
-            [1],
-            "unanswered"
-        );
-        assert_eq!(
-            released_as_2_leaves(async |r, _| {
                 r.coord_tx
                     .send(CoordRequest::DropChannel { cid: 2 })
                     .unwrap();
@@ -11816,7 +11819,7 @@ mod review_race_tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn a_set_holds_a_link_one_second_at_most() {
+    async fn a_set_holds_a_link_one_second_in_silence() {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
@@ -11824,6 +11827,46 @@ mod review_race_tests {
         create(&mut r, 1, &io).await;
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
         assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
+    }
+
+    /// Eleven seconds is what a client with as many links may hold a set for.
+    #[epics_macros_rs::epics_test]
+    async fn a_set_holds_an_unanswered_link_for_a_short_silence() {
+        const LINKS: u32 = 40_000;
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        (3..=LINKS).for_each(|cid| open_link(&r, cid, None));
+        let (_, subid) = subscribe(&r, 1, true).await;
+        create(&mut r, 1, &io).await;
+        let first = std::time::Instant::now();
+        r.found_tx
+            .send(SearchResponse::Unanswered { cid: 2 })
+            .unwrap();
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
+        assert!(first.elapsed() < std::time::Duration::from_secs(9));
+    }
+
+    /// The coordinator is back late, to a link created in the meantime. Only
+    /// on tokio does it share the thread this test blocks.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_set_waits_for_an_answer_not_read_yet() {
+        const LINKS: u32 = 10_000;
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        (3..=LINKS).for_each(|cid| open_link(&r, cid, None));
+        subscribe(&r, 1, true).await;
+        subscribe(&r, 2, true).await;
+        create(&mut r, 1, &io).await;
+        r.found_tx.send(found(2)).unwrap();
+        r.settle().await;
+        // not-a-wait: the coordinator's stall, longer than a set's second.
+        std::thread::sleep(std::time::Duration::from_millis(1010));
+        r.event_tx.send(channel_created(2, &io, 102)).unwrap();
+        assert_eq!(event_adds(&mut r).await, [2, 1], "1 was let go before 2");
     }
 
     #[epics_macros_rs::epics_test]

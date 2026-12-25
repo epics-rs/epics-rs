@@ -102,6 +102,18 @@ fn secs_until(due: Instant) -> f64 {
     due.saturating_duration_since(Instant::now()).as_secs_f64()
 }
 
+/// `data` before the longer of the terminators it ends with, or all of it, a
+/// line of its own as in C, if none is set.
+fn before_eos<'a>(data: &'a [u8], mut eos: [&[u8]; 2]) -> Option<&'a [u8]> {
+    eos.sort_by_key(|eos| eos.len());
+    let [short, long] = eos;
+    let before = data.strip_suffix(long);
+    if short.is_empty() {
+        return before;
+    }
+    before.or_else(|| data.strip_suffix(short))
+}
+
 /// `toStr(asynException)`
 fn exception_str(exception: AsynException) -> &'static str {
     match exception {
@@ -1812,26 +1824,26 @@ impl Inner {
             _landing: landing,
         };
         if !data.is_empty() {
+            let port = &self.bound.get().expect("a live interface is bound").port;
+            let user = self.user_on_port();
+            let cut_off = value.eom_reason.contains(EomReason::EOS);
             // Asked here, not where the callback runs: a read of another
             // client sets its own terminator for as long as it lasts.
-            let deveos = || {
-                let bound = self.bound.get().expect("a live interface is bound");
-                bound.port.get_input_eos(&self.user_on_port()).ok()
-            };
-            if value.eom_reason.contains(EomReason::EOS) {
-                // Terminator was cut off.
-                if client.in_terminator_defined() {
+            let deveos = || port.get_input_eos(&user).ok();
+            if client.in_terminator_defined() {
+                if cut_off {
                     input.terminator = deveos().filter(|eos| !eos.is_empty());
-                } else {
+                }
+            } else {
+                // That read's terminator ends this input, not the next.
+                let own = port.own_input_eos(&user).ok();
+                input.port_ends = own.as_ref().map_or(cut_off, |eos| !eos.is_empty());
+                if cut_off {
                     // Just handle eos as normal end condition.
                     input.end = true;
-                    input.port_ends = true;
-                }
-            } else if !client.in_terminator_defined()
-                && let Some(eos) = deveos()
-            {
-                input.port_ends = !eos.is_empty();
-                if let Some(rest) = data.strip_suffix(eos.as_slice()) {
+                } else if let (Some(deveos), Some(own)) = (deveos(), own)
+                    && let Some(rest) = before_eos(data, [&deveos, &own])
+                {
                     // Terminator neither cut off nor set by stream: cut it
                     // off now.
                     input.received = rest.len();
@@ -2530,6 +2542,21 @@ mod tests {
         fn name(&self) -> String {
             "rec".into()
         }
+    }
+
+    #[test]
+    fn a_line_ends_before_the_longer_terminator_that_is_set() {
+        let before = |a: &str, b: &str| {
+            let [one, other] =
+                [[a, b], [b, a]].map(|eos| before_eos(b"34\r\n", eos.map(str::as_bytes)));
+            assert_eq!(one, other);
+            one.map(|line| std::str::from_utf8(line).unwrap())
+        };
+        assert_eq!(before("", ""), Some("34\r\n"));
+        assert_eq!(before("", "\n"), Some("34\r"));
+        assert_eq!(before("", ";"), None);
+        assert_eq!(before(";", "\n"), Some("34\r"));
+        assert_eq!(before("\r\n", "\n"), Some("34"));
     }
 
     /// startTimer restarts the interface's one timer (timer.cpp:65-126): a

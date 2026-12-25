@@ -248,6 +248,7 @@ Command lines
 - stream: input that comes while a record is held, by its `FLNK` chain, a put or a reload, is kept and read in order, up to 1 MiB for each record, some 9000 short lines. What does not fit is lost with one INVALID and one message, and the line it cuts is skipped.
 - stream: a protocol starts only after the record has shown how the last one ended. A reload, `iocPause` or `SCAN` change between the two sent an output twice, as in C, or gave a value the last run's alarm.
 - stream: a message that only `ReadTimeout` ends does end while the port is busy with other records, or while its record still processes the last one. 0.38.2 kept it and added the next message to it, without an alarm.
+- stream: an I/O Intr record without `InTerminator` ends its lines at the terminator of its port. It took one that another record's read had set for itself: a line was then torn in two, or a "34" and a later "78" were read as 3478.
 - stream: the first bytes of a new connection are not added to a line that the last one cut, nor input to a piece from before other input that no `in` took: a "1" and a later "8" were read as 18.
 - stream: a request the port refuses, as when it is disabled or disconnected, ends the protocol with an alarm. In its middle the record stayed active for good, and in an `@init` `iocInit` never ended.
 - stream: an output to a port the record polls, or that has just answered it, is sent: it was refused as "already queued" or ran into `WriteTimeout`, as in C.
@@ -440,7 +441,7 @@ Command lines
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
-- libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue`.
+- libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue` and `PortHandle::own_input_eos`, the terminator a port has when nobody holds it.
 
 ### Performance
 

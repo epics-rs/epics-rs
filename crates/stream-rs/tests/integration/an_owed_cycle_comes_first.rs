@@ -328,6 +328,64 @@ fn before_the_end_of_a_line_that_the_port_ends() {
     }
 }
 
+/// `REC` begins a line with 34 while the port is in the read of a record with
+/// the terminator `others`, and has `own` for itself. `REC` and `N` are `begun`
+/// once the line had time to end, and `ended` after `then`.
+fn before_a_line_begun_in_the_read_of_another_record(
+    others: &str,
+    own: &[u8],
+    begun: [&str; 2],
+    then: &'static str,
+    ended: [&str; 2],
+) {
+    test_block_on(async {
+        let protocol = format!(
+            "PollPeriod = 100000; ReadTimeout = 100; p {{ in \"%d\"; }} \
+             other {{ InTerminator = {others}; out \"QTIMEOUT\"; in \"%s\"; }}"
+        );
+        let other = r#"record(stringin, "OTHER") { field(DTYP, "stream")
+            field(INP, "@p.proto other DEV 0") }"#;
+        let ioc = ioc(&protocol, &format!("{RECORDS}{other}"), true, |_| {}).await;
+        wait_until("the I/O Intr run", || polls(&ioc));
+        driver(&ioc, Ioc::port_idle);
+        let eos = RequestOp::SetInputEos { eos: own.into() };
+        ioc.port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+        let (_go, waits) = channel();
+        *ioc.go.lock().unwrap() = Some(waits);
+        ioc.put("OTHER", "PROC", "1");
+        wait_until("OTHER's read", || ioc.go.lock().unwrap().is_none());
+        let band = LowBand::queue().wait();
+        driver(&ioc, |port| {
+            port.interrupts().notify(whole("12"));
+            input(port, "34");
+        });
+        drop(band);
+        ioc.until("N", begun[1]).await;
+        timers_due(Duration::from_millis(400));
+        assert_eq!([ioc.get("REC"), ioc.get("N")], begun);
+        driver(&ioc, move |port| input(port, then));
+        ioc.until("N", ended[1]).await;
+        assert_eq!([ioc.get("REC"), ioc.get("N")], ended);
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+#[test]
+fn before_the_end_of_a_line_that_only_the_terminator_of_another_record_ends() {
+    if !crate::common::ran_in_own_process() {
+        let (begun, ended) = (["34", "2"], ["78", "3"]);
+        before_a_line_begun_in_the_read_of_another_record("LF", b"", begun, "78", ended);
+    }
+}
+
+#[test]
+fn before_the_end_of_a_line_that_only_the_ports_own_terminator_ends() {
+    if !crate::common::ran_in_own_process() {
+        let (begun, ended) = (["12", "1"], ["3478", "2"]);
+        before_a_line_begun_in_the_read_of_another_record("''", b"\n", begun, "78\n", ended);
+    }
+}
+
 /// The port layer that looks for the terminator waits for each piece as long
 /// as for the first.
 #[test]

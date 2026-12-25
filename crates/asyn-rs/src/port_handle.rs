@@ -855,6 +855,14 @@ impl PortHandle {
         self.input_eos.get(&asker)
     }
 
+    /// The input terminator `user`'s device has when nobody holds the port,
+    /// or the status it is refused with. [`Self::get_input_eos`] answers a
+    /// callback inside a read with the terminator that read may have set for
+    /// itself.
+    pub fn own_input_eos(&self, user: &AsynUser) -> AsynResult<Vec<u8>> {
+        self.input_eos.own(user.addr)
+    }
+
     /// Access the interrupt manager for subscribing to interrupt callbacks.
     pub fn interrupts(&self) -> &Arc<InterruptManager> {
         &self.interrupts

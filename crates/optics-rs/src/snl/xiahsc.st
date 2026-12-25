@@ -543,7 +543,8 @@ int    v_valid;
  * put's, or just after it. A mere processing (SCAN, FLNK) looks the same, and
  * counts as one too.
  * After a stop (TARGET_VOID) a put of the value that the record holds asks for
- * something too, and is no news: the record's time says if there was one.
+ * something too, and is no news: the record's time says if there was one. Until
+ * the next position a mere processing of a target sends it again, too.
  */
 #define SHOW(AXIS, VAR) {						\
   if (!VAR##_at) PUTS (VAR);						\

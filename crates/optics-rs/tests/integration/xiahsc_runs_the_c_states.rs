@@ -1190,6 +1190,34 @@ async fn a_put_soon_after_a_stop_is_taken() {
     }
 }
 
+/// A put carried out before a stop or a calibration is not sent again after it,
+/// though the position shown then changes the value and the alarm of its record.
+#[epics_base_rs::epics_test]
+async fn a_put_carried_out_before_a_stop_is_not_sent_again() {
+    let Some(&(stop, by_hand, [l, r], order)) = rig::case_of(&[
+        ("stop", 1320, [1.3, 2.0], "!ALL K"),
+        ("calib", 1400, [0.0, 0.0], ""),
+    ]) else {
+        return;
+    };
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.HIGH", "1.4").await;
+    put_hsc(&rig, "l.HSV", "MINOR").await;
+    put_hsc(&rig, "l", "1.5").await;
+    h_axis(&rig, 1.5, 2.0).await;
+    settled(&rig, &[("l", 1.5), ("l.SEVR", 1.0)]).await;
+    in_a_pass(&rig).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.a = by_hand);
+    put_hsc(&rig, stop, "1").await;
+    h_axis(&rig, l, r).await;
+    settled(&rig, &[("l", l), ("l.SEVR", 0.0)]).await;
+    quiet().await;
+    h_axis(&rig, l, r).await;
+    let sent = orders(&rig, from);
+    assert_eq!(sent.concat(), order);
+}
+
 /// A put that a second stop voids is asked again by the same put after it,
 /// though the record's value does not change.
 #[epics_base_rs::epics_test]

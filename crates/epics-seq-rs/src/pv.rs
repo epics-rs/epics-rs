@@ -23,7 +23,8 @@
 //! (`tcpiiu.cpp:1719`). An in-process channel's monitor events
 //! come from the system's one queue, in post order, each after the
 //! system's puts on its record running on their callers when it is taken,
-//! on its `CAC-event` thread or at an [`EventGate`] point of a state set.
+//! on its `CAC-event` thread or at an [`EventGate`] point of a state set
+//! that holds no record's lock.
 //! No connection change or monitor event runs inside a call, so a caller
 //! may hold seq's locks across [`PvVar::monitor_on`], as C's connection
 //! handler holds `sp->lock` across `pvVarMonitorOn`.
@@ -129,7 +130,7 @@ impl PvSystem {
     }
 
     /// The in-process monitor events queued now, delivered on the calling
-    /// thread, which holds no lock a monitor callback takes.
+    /// thread, which holds no record's lock.
     pub fn deliver(&self) {
         // Only a program's own thread calls this, never inside a callback.
         let _ = self.ctx.events().deliver();
@@ -151,8 +152,9 @@ impl PvSystem {
 /// of that buffer. What is queued when a state set waits has landed when
 /// it goes on, as `CAC-event` delivers within microseconds; a get or a put
 /// is no such point, so a put's own monitor lands after the code that
-/// follows the put, as C's does. Each point is on the state set's thread
-/// holding no lock a monitor callback takes.
+/// follows the put, as C's does. A state set that waits with a record's lock
+/// held takes nothing in: the events land on `CAC-event`, those that need
+/// that lock after it.
 #[derive(Default)]
 pub struct EventGate {
     events: InProcessEvents,

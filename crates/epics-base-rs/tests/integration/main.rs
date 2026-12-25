@@ -4,6 +4,7 @@
 //! modules share are declared once below.
 
 mod a_device_call_that_panics_frees_the_record;
+mod a_lock_holder_delivers_no_event;
 mod an_async_put_follows_the_delay;
 mod autosave_pass;
 mod autosave_wait;

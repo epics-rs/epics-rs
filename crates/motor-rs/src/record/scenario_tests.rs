@@ -616,7 +616,7 @@ fn device_init(rec: &mut MotorRecord, status: MotorStatus) -> Vec<MotorCommand> 
     let state = new_shared_state();
     state.lock().unwrap().latest_status = Some(StampedStatus { seq: 1, status });
     let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-    let (motor_cmd_tx, mut motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (motor_cmd_tx, mut motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
     let mut dev = MotorDeviceSupport::new(
         Default::default(),
         Duration::from_secs(1),

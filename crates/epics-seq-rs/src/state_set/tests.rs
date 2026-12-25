@@ -18,7 +18,9 @@ use crate::program::{
     ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
 };
 use crate::pv::{PvEvent, PvEventType, PvSystem};
-use crate::pvt::{Chan, PvReq, QueueElem, SeqEvent, SeqMacros, SeqQueue, SyncSem, VarBlock};
+use crate::pvt::{
+    Chan, Dynamic, PvReq, QueueElem, SeqEvent, SeqMacros, SeqQueue, SyncSem, VarBlock,
+};
 use crate::seq::fixture::hold_cac_event;
 use crate::sync_sem::Due;
 use crate::types::{NOEVFLAG, PrimType, PvType, SeqMask, nwords};
@@ -27,6 +29,7 @@ use crate::var::{ChanCell, SeqVar, Zeroed};
 mod circuit;
 mod failed_event;
 mod late_client;
+mod lock;
 mod order;
 mod outcome;
 
@@ -240,11 +243,11 @@ fn program_over(
             .collect(),
         // seqMacParse of the table's params.
         macros: SeqMacros(vec![("P".into(), Some("xxx:".into()))]),
-        dynamic: Mutex::new(ProgDyn::new(
+        dynamic: Dynamic::new(ProgDyn::new(
             nch,
             vec![0; nwords(NUM_EV_FLAGS + nch as u32)].into(),
             synced_chans.into(),
-            table.chan.iter().map(|c| c.ef_id).collect(),
+            &table.chan.iter().map(|c| c.ef_id).collect::<Vec<_>>(),
         )),
         die: AtomicBool::new(false),
         ready: SeqEvent::default(),
@@ -515,12 +518,12 @@ fn pv_sync_moves_a_channel_between_flags() {
     s.pv_sync(N, EfId(2));
     assert_eq!(synced(&p, 1), []);
     assert_eq!(synced(&p, 2), [N, Q]);
-    assert_eq!(p.dynamic.lock().synced_to[N.index()], EfId(2));
+    assert_eq!(p.dynamic.lock().synced_to(N), EfId(2));
     s.pv_sync(N, EfId(2));
     assert_eq!(synced(&p, 2), [N, Q]);
     s.pv_sync(Q, NOEVFLAG);
     assert_eq!(synced(&p, 2), [N]);
-    assert_eq!(p.dynamic.lock().synced_to[Q.index()], NOEVFLAG);
+    assert_eq!(p.dynamic.lock().synced_to(Q), NOEVFLAG);
 }
 
 #[test]
@@ -529,8 +532,8 @@ fn pv_array_sync_syncs_each_element() {
     ss(&p, 0).pv_array_sync(M, 2, EfId(1));
     assert_eq!(synced(&p, 1), [M.offset(1), M, N]);
     let d = p.dynamic.lock();
-    assert_eq!(d.synced_to[M.index()], EfId(1));
-    assert_eq!(d.synced_to[M.index() + 1], EfId(1));
+    assert_eq!(d.synced_to(M), EfId(1));
+    assert_eq!(d.synced_to(M.offset(1)), EfId(1));
 }
 
 #[test]

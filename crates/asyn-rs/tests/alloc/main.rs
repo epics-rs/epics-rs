@@ -6,6 +6,7 @@
 #[global_allocator]
 static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
+mod a_request_sent_as_its_port_ends_is_answered;
 mod accepting_reads_allocate_and_free_nothing;
 #[cfg(feature = "epics")]
 mod asyn_reentry_allocates_nothing;

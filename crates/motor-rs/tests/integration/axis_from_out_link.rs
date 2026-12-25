@@ -12,6 +12,7 @@ use asyn_rs::interfaces::motor::MotorStatus;
 use asyn_rs::manager::PortManager;
 use asyn_rs::registry::open_owner;
 use asyn_rs::trace::{TraceFile, TraceInfoMask};
+use epics_base_rs::runtime::answered;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -106,7 +107,7 @@ fn axis(user: TraceUser, position: f64) {
 
 fn unpolled(user: TraceUser, subscribers: AxisSubscribers) -> MotorAxis {
     let (poll_tx, _) = mpsc::channel(16);
-    let (cmd_tx, _) = mpsc::unbounded_channel();
+    let (cmd_tx, _) = answered::channel();
     MotorAxis::new(
         user,
         std::sync::Arc::new(std::sync::Mutex::new(motor_rs::sim_motor::SimMotor::new())),
@@ -1290,7 +1291,7 @@ async fn a_record_in_comm_alarm_sends_no_command() {
         ..MotorStatus::default()
     });
     let (poll_tx, _poll_rx) = mpsc::channel(16);
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = answered::channel();
     register_axis(MotorAxis::new(
         asyn("COMM", 0),
         std::sync::Arc::new(std::sync::Mutex::new(motor_rs::sim_motor::SimMotor::new())),
@@ -1336,7 +1337,7 @@ async fn a_model1_record_in_comm_alarm_still_sends_its_move() {
         ..MotorStatus::default()
     });
     let (poll_tx, _poll_rx) = mpsc::channel(16);
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = answered::channel();
     register_axis(MotorAxis::new(
         TraceUser::Model1 {
             device: MODEL1.choice,
@@ -1393,7 +1394,7 @@ async fn a_move_start_pass_commits_and_resets_the_alarm() {
             ..MotorStatus::default()
         });
         let (poll_tx, _poll_rx) = mpsc::channel(16);
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = answered::channel();
         register_axis(MotorAxis::new(
             asyn(port, 0),
             std::sync::Arc::new(std::sync::Mutex::new(motor_rs::sim_motor::SimMotor::new())),

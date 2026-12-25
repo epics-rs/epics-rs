@@ -2049,7 +2049,8 @@ async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
     let asked = || rig.hsc.seen()[n..].iter().any(|c| c.contains(" R "));
     let missed = || asked() && rig.state() == Some("comm_error");
     assert!(eventually(|| read() || missed()).await);
-    rig::run_again_if(!read() || rig.hsc.end_of_stall_was_slow());
+    rig::run_again_if(!read() && !rig.hsc.end_of_stall_was_slow());
+    settled(&rig, &[("error", 0.0)]).await;
     h_axis(&rig, 1.0, 2.0).await;
     v_axis(&rig, 1.5, 0.5).await;
     let limits = [

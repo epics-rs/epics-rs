@@ -53,7 +53,11 @@ fn h1(hsc: &Hsc1) {
 /// Wait for init to send its last command, then give a command that should
 /// not follow the time to show.
 async fn booted(rig: &Rig) {
-    let n = BOOT_SEEN.len();
+    init_sent(rig, BOOT_SEEN.len()).await;
+}
+
+/// [`booted`] for an init that sends `n` commands.
+async fn init_sent(rig: &Rig, n: usize) {
     assert!(
         eventually(|| rig.hsc.seen().len() >= n).await,
         "init sent {:?}",
@@ -620,7 +624,7 @@ async fn an_origin_reply_scans_up_to_its_semicolon() {
 
 /// An axis whose origin does not scan keeps the template's limits, not the
 /// 20 an 8400 outer limit would give. It shows no position and does not
-/// move, and leaves the other axis its moves. A locate reads the origin
+/// move, and leaves the other axis its moves. A later locate reads the origin
 /// again.
 #[epics_base_rs::epics_test]
 async fn an_axis_without_its_origin_waits_for_it() {
@@ -637,7 +641,7 @@ async fn an_axis_without_its_origin_waits_for_it() {
     said(&rig, "origin or limits not read").await;
     for (pv, c) in [
         ("hOriginLI", 0.0),
-        ("hOuterLimitLI", 8400.0),
+        ("hOuterLimitLI", 0.0),
         ("l.LOPR", -1.0),
         ("l.HOPR", 10.0),
         ("r.HOPR", 10.0),
@@ -655,9 +659,17 @@ async fn an_axis_without_its_origin_waits_for_it() {
     put_hsc(&rig, "t", "1").await;
     v_at(&rig, 0.0, 1.0).await;
     rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
-    put_hsc(&rig, "locate", "1").await;
+    read_again(&rig).await;
     h_at(&rig, 1.0, 2.0).await;
-    settled(&rig, &[("error", 0.0), ("l.LOPR", -2.0), ("l.HOPR", 19.0)]).await;
+    settled(
+        &rig,
+        &[
+            ("hOuterLimitLI", 8400.0),
+            ("l.LOPR", -2.0),
+            ("l.HOPR", 19.0),
+        ],
+    )
+    .await;
     put_hsc(&rig, "l", "3").await;
     h_at(&rig, 3.0, 2.0).await;
     let n = BOOT_SEEN.len();
@@ -789,8 +801,8 @@ async fn a_comm_error_releases_a_moving_axis() {
     assert_eq!((v(&rig, "lRB"), v(&rig, "vBusy")), (1.0, 0.0));
 }
 
-/// Every init_limits read times out, so init ends in error 18 after one
-/// locate, which tries the limits again. They keep the template's values.
+/// The first read of each axis times out, so init asks it nothing more and
+/// ends in error 18 after one locate. The limits keep the template's values.
 ///
 /// C defect fixed: C counted the timeouts but kept "no error".
 #[epics_base_rs::epics_test]
@@ -809,15 +821,8 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
         IDS,
     )
     .await;
-    let (last, init) = BOOT_SEEN.split_last().unwrap();
-    let again = ["!H-1 R 1", "!H-1 R 2", "!V-1 R 1", "!V-1 R 2"];
-    let all = [init, &again, &[*last]].concat();
-    assert!(
-        eventually(|| rig.hsc.seen() == all).await,
-        "init sent {:?}",
-        rig.hsc.seen()
-    );
-    quiet().await;
+    let all = ["!ALL K", "!ALL P", "!H-1 R 5", "!V-1 R 7", "!ALL P"];
+    init_sent(&rig, all.len()).await;
     assert_eq!(rig.hsc.seen(), all);
     settled(
         &rig,
@@ -832,28 +837,72 @@ async fn a_controller_silent_from_boot_is_a_comm_error() {
     said(&rig, "communications error").await;
 }
 
-/// A reply that comes after its read timed out is not taken for the reply to
-/// the next command. Here each later read of V-1 would get the reply before
+/// Without the outer limit and the origin of an axis neither they nor the
+/// limits of its targets change, and it shows no position.
+fn not_read(rig: &Rig, axis: &str) {
+    let blade = if axis == "h" { "l" } else { "b" };
+    for (pv, c) in [
+        (format!("{axis}OuterLimitLI"), 0.0),
+        (format!("{axis}OriginLI"), 0.0),
+        (format!("{blade}.LOPR"), -1.0),
+        (format!("{blade}.HOPR"), 10.0),
+        (format!("{blade}RB"), 0.0),
+    ] {
+        assert_eq!(v(rig, &pv), c, "{pv}");
+    }
+}
+
+/// Ask for a locate until the axes that were not read are: an axis is not
+/// asked again before its late answer must have come.
+async fn read_again(rig: &Rig) {
+    let start = Instant::now();
+    while v(rig, "error") != 0.0 {
+        assert!(start.elapsed() < FACT_BUDGET, "{:?}", s(rig, "errMsg"));
+        put_hsc(rig, "locate", "1").await;
+        ms(500).await;
+        rig::exit_if_reply_missed();
+    }
+}
+
+/// An answer that comes after its read timed out is not taken for the answer to
+/// the next question. Each later read of the axis would get the answer before
 /// its own: the outer limit for the origin, which puts the blades and their
 /// limits off by millimetres with error 0.
 ///
 /// C defect fixed: C took it.
 #[epics_base_rs::epics_test]
-async fn a_late_reply_is_none_to_the_next_read() {
-    if rig::rerun() {
+async fn a_late_answer_is_none_to_the_next_question() {
+    let Some(&(question, late)) = rig::case_of(&[
+        ("!H-1 R 5", 700),
+        ("!H-1 R 1", 320),
+        ("!H-1 R 1", 700),
+        ("!H-1 R 2", 700),
+        ("!V-1 R 5", 320),
+        ("!V-1 R 1", 1500),
+    ]) else {
         return;
-    }
+    };
     let setup = |hsc: &Hsc1| {
         h1(hsc);
+        hsc.set("H-1", |m| m.step_delay = 3);
         hsc.set("V-1", |m| (m.a, m.b) = (800, 1200));
-        hsc.reply_late_to("!V-1 R 5");
+        hsc.reply_late_to(question, late);
     };
     let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
     rig.expect_missed_reply();
+    settled(&rig, &[("error", 18.0)]).await;
+    not_read(&rig, if question.starts_with("!H") { "h" } else { "v" });
+    read_again(&rig).await;
+    h_at(&rig, 1.0, 2.0).await;
     v_at(&rig, 2.0, 1.0).await;
     settled(
         &rig,
         &[
+            ("hStepDelayLI", 3.0),
+            ("hOuterLimitLI", 4800.0),
+            ("hOriginLI", 800.0),
+            ("l.LOPR", -2.0),
+            ("l.HOPR", 10.0),
             ("vOuterLimitLI", 4400.0),
             ("vOriginLI", 400.0),
             ("b.LOPR", -1.0),
@@ -862,8 +911,80 @@ async fn a_late_reply_is_none_to_the_next_read() {
         ],
     )
     .await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "3").await;
+    h_at(&rig, 3.0, 2.0).await;
     put_hsc(&rig, "b", "3").await;
     v_at(&rig, 3.0, 1.0).await;
+    assert_eq!(orders(&rig, n), ["!H-1 M 2000 1600", "!V-1 M 800 1600"]);
+}
+
+/// The answer names the axis that was asked and is of the kind that was asked
+/// for; another text before it is read away. If it does not come the axis is
+/// not read, and nothing more is asked of it: the answer could still come.
+///
+/// C defect fixed: C took any text.
+#[epics_base_rs::epics_test]
+async fn a_limit_or_an_origin_is_taken_from_its_own_answer_only() {
+    const OUTER: &str = "!H-1 R 1";
+    const ORIGIN: &str = "!H-1 R 2";
+    let Some(&(question, reply, read)) = rig::case_of(&[
+        (OUTER, "%H-1 400 400 DONE;\r\n%H-1 OK 4800", true),
+        (OUTER, "%H-1 OK 400 400 DONE;\r\n%H-1 OK 4800", true),
+        (ORIGIN, "%V-1 ERROR; 1\r\n%H-1 OK 800", true),
+        (ORIGIN, "%V-1 OK 400\r\n%H-1 OK 800", true),
+        (OUTER, "", false),
+        (ORIGIN, "", false),
+        (ORIGIN, "%H-1 400 400 DONE;", false),
+        (ORIGIN, "%V-1 ERROR; 1", false),
+        (ORIGIN, "%V-1 OK 400", false),
+        (ORIGIN, "%H-1 ERROR; 1", false),
+    ]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to(question, reply);
+    };
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    if !read {
+        rig.expect_missed_reply();
+        settled(&rig, &[("error", 18.0)]).await;
+        not_read(&rig, "h");
+        let of_h =
+            |seen: Vec<String>| Vec::from_iter(seen.into_iter().filter(|c| c.contains("H-1")));
+        let to = BOOT_SEEN.iter().position(|c| *c == question).unwrap();
+        let asked = of_h(BOOT_SEEN[..=to].iter().map(|c| c.to_string()).collect());
+        let seen = of_h(rig.hsc.seen());
+        rig::run_again_if(seen.len() < asked.len() || v(&rig, "vOuterLimitLI") == 0.0);
+        assert_eq!(seen, asked);
+        put_hsc(&rig, "l", "3").await;
+        said(&rig, "H origin or limits not read").await;
+        settled(&rig, &[("l", 0.0), ("h_Busy", 0.0)]).await;
+        put_hsc(&rig, "t", "1").await;
+        v_at(&rig, 0.0, 1.0).await;
+        rig.hsc.reply_to(
+            question,
+            if question == OUTER {
+                "%H-1 OK 4800"
+            } else {
+                "%H-1 OK 800"
+            },
+        );
+        read_again(&rig).await;
+    }
+    h_at(&rig, 1.0, 2.0).await;
+    settled(
+        &rig,
+        &[
+            ("hOuterLimitLI", 4800.0),
+            ("hOriginLI", 800.0),
+            ("l.LOPR", -2.0),
+            ("l.HOPR", 10.0),
+            ("error", 0.0),
+        ],
+    )
+    .await;
 }
 
 /// One reply after the error clears it through the reply's `if (error)`.
@@ -1048,14 +1169,13 @@ async fn a_controller_off_at_boot_is_read_when_it_answers() {
     said(&rig, "H origin or limits not read").await;
     settled(&rig, &[("l", 0.0), ("h_Busy", 0.0)]).await;
     rig.answer().await;
-    put_hsc(&rig, "locate", "1").await;
+    read_again(&rig).await;
     h_at(&rig, 1.0, 2.0).await;
     v_at(&rig, 0.0, 0.0).await;
     settled(&rig, &[("error", 0.0), ("l.LOPR", -2.0), ("l.HOPR", 10.0)]).await;
     put_hsc(&rig, "l", "3").await;
     h_at(&rig, 3.0, 2.0).await;
-    let n = BOOT_SEEN.len();
-    assert_eq!(orders(&rig, n), ["!H-1 M 2000 1600"]);
+    assert_eq!(orders(&rig, 1), ["!H-1 M 2000 1600"]);
 }
 
 /// A new hID has an origin of its own.
@@ -1099,14 +1219,15 @@ async fn a_missing_axis_leaves_the_other_its_moves() {
         return;
     }
     let rig = rig::start(&xia_slit, "xia_slit.db", &["H-1"], h1, IDS).await;
-    booted(&rig).await;
+    // V-1 is asked one question.
+    init_sent(&rig, BOOT_SEEN.len() - 4).await;
     h_at(&rig, 1.0, 2.0).await;
     put_hsc(&rig, "t", "1").await;
     said(&rig, "V origin or limits not read").await;
     settled(&rig, &[("t", 0.0), ("v_Busy", 0.0), ("error", 18.0)]).await;
     put_hsc(&rig, "l", "1.5").await;
     h_at(&rig, 1.5, 2.0).await;
-    assert_eq!(orders(&rig, BOOT_SEEN.len()), ["!H-1 M 1400 1600"]);
+    assert_eq!(orders(&rig, 1), ["!H-1 M 1400 1600"]);
 }
 
 /// A refused target puts all four of its axis back: the other blade of a

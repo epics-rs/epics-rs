@@ -93,6 +93,7 @@ option -w;  /* Suppress SNC warnings */
 
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 %% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+#include "hsc1Answer.h"
 #include "seqPVmacros.h"
 
 
@@ -144,6 +145,8 @@ option -w;  /* Suppress SNC warnings */
 #define ERROR_BAD_ID        (17)
 #define ERROR_COMM_ERROR    (18)
 #define COMM_ERROR_LOCATES  (3)     /* in a row, then an axis is lost */
+#define STRANGE_TEXTS       (10)    /* in a row, then there is no answer */
+#define LATE_ANSWER         (5.0)   /* seconds until a late one has come */
 #define TIMEOUT_TICKS       (30)    /*15*/   /* wait up to 0.5 (was 0.25) seconds */
 
 /* HSC memory write commands (WR) */
@@ -182,6 +185,7 @@ option -w;  /* Suppress SNC warnings */
  * Asyn record (was "generic serial record")
  */
 PV(string,s_ainp,"{S}.AINP",EvFlag);        /* ASCII input */
+PV(string,s_answer,"{S}.AINP",NoMon);       /* the same, for PROCESS_HSC */
 PV(string,s_tinp,"{S}.TINP",Monitor);       /* Translated input */
 PV(string,s_aout,"{S}.AOUT",NoMon);         /* ASCII output */
 PV(string,s_ieos,"{S}.IEOS",NoMon);         /* Input EOS */
@@ -194,7 +198,6 @@ PV(short,s_ifmt,"{S}.IFMT",NoMon);          /* Input EOS format */
 PV(short,s_port,"{S}.PORT",NoMon);          /* Asyn port name */
 PV(short,s_tmod,"{S}.TMOD",NoMon);          /* Transfer mode */
 PV(short,s_scan,"{S}.SCAN",NoMon);          /* Scan */
-PV(short,s_nord,"{S}.NORD",Monitor);        /* Actual length returned */
 PV(short,s_nrrd,"{S}.NRRD",NoMon);          /* Requested return length */
 
 PV(short,s_proc,"{S}.PROC",NoMon);          /* Processing */
@@ -473,12 +476,17 @@ int     delta;
 int     init_delay;
 int     ainp_fifo_write;
 int     ainp_fifo_read;
-int     hsc_silent_reads;   /* WRITE_READ_HSC reads without a reply */
+int     hsc_silent_reads;   /* questions without any text for an answer */
+int     asking;             /* the questions to this axis were answered yet */
+int     got;                /* the last processing of the record gave a text */
+int     texts;
+double  before;
+double  h_missed;           /* when a question to h had no answer, or 0 */
+double  v_missed;
 string  ainp_fifo[FIFO_SIZE];
 string  scratch;
 
 /* for single response commands <40 chars */
-int     hsc_timeout;
 string  hsc_command;
 string  hsc_response;
 
@@ -500,6 +508,18 @@ string  hsc_response;
         printf(FMT,V1,V2,V3);                   \
         printf("\n");                           \
     }
+/* PUT has the asyn record process and returns when it is done. The record gave
+** no text if it is in alarm, or if it is disabled, which keeps its time and its
+** old text. s_ainp does not tell: a monitor of before can still come. */
+#define PROCESS_HSC(PUT)                                    \
+{                                                           \
+    pvGet(s_answer);                                        \
+    before = putTime(pvTimeStamp(s_answer));                \
+    PUT;                                                    \
+    pvGet(s_answer);                                        \
+    got = !pvSeverity(s_answer)                             \
+          && putTime(pvTimeStamp(s_answer)) != before;      \
+}
 #define WRITE_HSC(MODE, HSC_ID,HSC_COMMAND)             \
 {                                                       \
     sprintf(hsc_command, "!%s %s",HSC_ID,HSC_COMMAND);  \
@@ -508,42 +528,33 @@ string  hsc_response;
     PVPUT(s_tmod,  MODE);                               \
     PVPUTSTR(s_ieos,  IEOS);                            \
     PVPUTSTR(s_oeos,  OEOS);                            \
-    PVPUTSTR(s_aout,  hsc_command);                     \
+    PROCESS_HSC(PVPUTSTR(s_aout,  hsc_command));        \
 }
-#define WAIT_HSC_RESPONSE(TICKS)                                                \
-{                                                                               \
-    for (i = TICKS; i; i--)                                                     \
-    {                                                                           \
-        if (efTest(s_ainp_mon))                                                 \
-        {                                                                       \
-            hsc_timeout = 0;    /* Aha! Got a response. Thus, no timeout */     \
-            break;              /* input is ready */                            \
-        }                                                                       \
-        epicsThreadSleep(0.02);                                                 \
-    }                                                                           \
-    if (hsc_timeout == 1)                                                       \
-    {                                                                           \
-        strcpy(hsc_response, "");                                               \
-        DEBUG_PRINT1(10,"\nWAIT_HSC_RESPONSE: <%s> -> <<< TIMEOUT >>>",s_tinp); \
-    }                                                                           \
-    else                                                                        \
-    {                                                                           \
-        strcpy(hsc_response, s_ainp);                                           \
-        DEBUG_PRINT3(10,"\nWAIT_HSC_RESPONSE: <%s> -> NORD=%d  TINP=%s",hsc_command,s_nord,s_tinp); \
-    }                                                                           \
-    /* a read timeout posts an emptied AINP, so hsc_timeout misses it */       \
-    if (!hsc_response[0])                                                       \
-    {                                                                           \
-        ++hsc_silent_reads;                                                     \
-        READ_HSC();     /* a late reply is none to the next command */          \
-    }                                                                           \
-}
-#define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)                             \
-{                                                                       \
-    efClear(s_ainp_mon);    /* will wait for the record to process */   \
-    hsc_timeout = 1;        /* assume a timeout */                      \
-    WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);                    \
-    WAIT_HSC_RESPONSE(TIMEOUT_TICKS);                                   \
+/* A text that is not the answer is a late one, or of the other axis: it is
+** read away. After a question without an answer the next one could get that
+** answer, so the axis is asked nothing more now.
+** C defect fixed: C took any text for the answer. */
+#define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)                                 \
+{                                                                           \
+    strcpy(hsc_response, "");                                               \
+    if (asking)                                                             \
+    {                                                                       \
+        WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);                    \
+        if (!got) ++hsc_silent_reads;                                       \
+        for (texts = 1; got && !isAnswer(hsc_command, s_answer); texts++)   \
+        {                                                                   \
+            DEBUG_PRINT2(10,"<%s> dropped %s",hsc_command,s_answer);        \
+            got = 0;                                                        \
+            if (texts < STRANGE_TEXTS)                                      \
+            {                                                               \
+                PVPUT(s_tmod, TMOD_READ);                                   \
+                PROCESS_HSC(PVPUT(s_proc, 1));                              \
+            }                                                               \
+        }                                                                   \
+        if (got) strcpy(hsc_response, s_answer);                            \
+        else     asking = 0;                                                \
+        DEBUG_PRINT2(10,"<%s> -> <%s>",hsc_command,hsc_response);           \
+    }                                                                       \
 }
 #define READ_HSC()                                      \
 {                                                       \
@@ -1045,25 +1056,24 @@ string  hsc_response;
         ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP);    \
     }                                                   \
 }
-/* Read the outer limit and the origin of an axis. Without them neither its
-** position nor its limits are known. */
+/* not read, and the answer to the last question is not to come any more */
+#define UNREAD(AXIS)                                        \
+    (AXIS##_state == TARGET_LOST                            \
+     && (AXIS##_missed + LATE_ANSWER < timeNow()            \
+         || AXIS##_missed > timeNow()))
+/* Read the outer limit and the origin of an axis. Without both neither its
+** position nor its limits are known, and neither changes. */
 #define READ_LIMITS(AXIS,ID,OUTER,ORIGIN,LOW,HIGH,CENTER,GAP)               \
 {                                                                           \
     count = 0;                                                              \
     WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                         \
-    if (sscanf(hsc_response, "%*s %*s %d", &OUTER) == 1)                    \
-    {                                                                       \
-        pvPut(OUTER,SYNC);                                                  \
-        ++count;                                                            \
-    }                                                                       \
+    if (sscanf(hsc_response, "%*s %*s %d", &pos_b) == 1) ++count;           \
     WRITE_READ_HSC(ID, HSC1_RD_ORIGIN_POSITION);                            \
-    if (sscanf(hsc_response, "%*s %*s %d", &ORIGIN) == 1)                   \
-    {                                                                       \
-        pvPut(ORIGIN,SYNC);                                                 \
-        ++count;                                                            \
-    }                                                                       \
+    if (sscanf(hsc_response, "%*s %*s %d", &pos_a) == 1) ++count;           \
     if (count == 2)                                                         \
     {                                                                       \
+        PVPUT(OUTER, pos_b);                                                \
+        PVPUT(ORIGIN, pos_a);                                               \
         pos_ag = RAW_TO_DIAL(0, ORIGIN);                                    \
         pos_bg = RAW_TO_DIAL(OUTER, ORIGIN);                                \
         PVPUT(LOW##_lo, pos_ag);                                            \
@@ -1081,6 +1091,7 @@ string  hsc_response;
     }                                                                       \
     else                                                                    \
     {                                                                       \
+        AXIS##_missed = timeNow();                                          \
         DEBUG_PRINT1(5, "Could not read outer limit and origin of %s", ID); \
     }                                                                       \
 }
@@ -1279,17 +1290,23 @@ ss xiahsc {
          What to do when each of these fails?
        */
       hsc_silent_reads = 0;
-      READ_HSC_STEPDELAY(hID,hStepDelay);
-      READ_HSC_BACKLASH(hID,hGearBacklash);
-      READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
-      READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
-
-      READ_HSC_CSW(vID,vCSW,vStPwr,vStLmts,vStBan,vStEcho,vStLock,vStAlias,vStText);
-      READ_HSC_BACKLASH(vID,vGearBacklash);
-      READ_HSC_STEPDELAY(vID,vStepDelay);
-      READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+      if (UNREAD(h)) {
+        asking = 1;
+        READ_HSC_STEPDELAY(hID,hStepDelay);
+        READ_HSC_BACKLASH(hID,hGearBacklash);
+        READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
+        READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+      }
+      if (UNREAD(v)) {
+        asking = 1;
+        READ_HSC_CSW(vID,vCSW,vStPwr,vStLmts,vStBan,vStEcho,vStLock,vStAlias,vStText);
+        READ_HSC_BACKLASH(vID,vGearBacklash);
+        READ_HSC_STEPDELAY(vID,vStepDelay);
+        READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+      }
 
       if (hsc_silent_reads) REPORT_COMM_ERROR("communications error");
+      if (h_state == TARGET_LOST || v_state == TARGET_LOST) REST_ERROR();
       PVPUT(locate, 1);  /* update the positions from the controller */
 
     } state idle
@@ -1428,6 +1445,13 @@ ss xiahsc {
     } state idle
 
     /*
+     * an axis that was not read is, before its position: a read may wait, so
+     * not beside a move
+     */
+    when (locate && !hBusy && !vBusy && (UNREAD(h) || UNREAD(v))) {
+    } state init_limits
+
+    /*
      * user can request device to resend coordinates
      */
     when (locate) { 	/* poll the generic serial port for input */
@@ -1438,12 +1462,6 @@ ss xiahsc {
       strcpy (port, macValueGet("S"));
       pvPut(port);
       PVPUT(locate, 0);
-      if (!hBusy && !vBusy) {	/* a read may wait: not beside a move */
-        if (h_state == TARGET_LOST)
-          READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
-        if (v_state == TARGET_LOST)
-          READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
-      }
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_POSITION_INQUIRY);
       epicsThreadSleep(.1);
       ++h_silent;

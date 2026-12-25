@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use named_port::HeldPort;
 
@@ -77,10 +77,11 @@ pub enum Behind {
 #[derive(Default)]
 struct State {
     modules: Vec<(String, Module)>,
-    /// Exact command text → the reply sent in place of the module's.
+    /// Exact command text → the reply sent in place of the module's, none if
+    /// it is empty.
     replies: HashMap<String, String>,
-    /// The command whose next reply comes late.
-    late: Option<String>,
+    /// The command whose next reply comes late, and by how much.
+    late: Option<(String, Duration)>,
     /// The next command with this start finds the record behind.
     behind: Option<(String, Behind, Duration)>,
     /// The next command with this start is not written.
@@ -101,7 +102,7 @@ impl State {
             return Vec::new();
         }
         if let Some(reply) = self.replies.get(cmd) {
-            return vec![reply.clone()];
+            return Vec::from_iter((!reply.is_empty()).then(|| reply.clone()));
         }
         let Some((id, op)) = cmd.strip_prefix('!').and_then(|c| c.split_once(' ')) else {
             return Vec::new();
@@ -249,7 +250,8 @@ impl Hsc1 {
         st.modules.iter().find(|(i, _)| i == id).expect(id).1
     }
 
-    /// Answer `cmd` (`!H-1 R 2`) with `reply` instead of the module's reply.
+    /// Answer `cmd` (`!H-1 R 2`) with `reply` instead of the module's reply,
+    /// and not at all if it is empty.
     pub fn reply_to(&self, cmd: &str, reply: &str) {
         let mut st = self.state.lock().unwrap();
         st.replies.insert(cmd.to_string(), reply.to_string());
@@ -266,11 +268,10 @@ impl Hsc1 {
         self.state.lock().unwrap().unread == 0
     }
 
-    /// Give the next reply to `cmd` 320 ms late: the 250 ms read for it is
-    /// over, a read begun after that is not. A child that was too slow for
-    /// that is run again.
-    pub fn reply_late_to(&self, cmd: &str) {
-        self.state.lock().unwrap().late = Some(cmd.to_string());
+    /// Give the next reply to `cmd`, and with it all that follow, `ms` late.
+    /// The read for it is over after 250 ms.
+    pub fn reply_late_to(&self, cmd: &str, ms: u64) {
+        self.state.lock().unwrap().late = Some((cmd.to_string(), Duration::from_millis(ms)));
     }
 
     /// Have the asyn record `ms` behind with the next command that starts with
@@ -375,13 +376,9 @@ impl Hsc1 {
                     .trim_start_matches('\n')
                     .to_string();
                 let replies = self.answer(&cmd);
-                if self.is_late(&cmd) {
-                    let asked = Instant::now();
-                    std::thread::sleep(Duration::from_millis(320));
-                    // not-a-wait: whether this reply still falls into the second read
-                    if asked.elapsed() > Duration::from_millis(400) {
-                        std::process::exit(MISSED_REPLY);
-                    }
+                if let Some(by) = self.lateness(&cmd) {
+                    // not-a-wait: the lateness under test
+                    std::thread::sleep(by);
                 }
                 for reply in replies {
                     if out.write_all(format!("{reply}\r\n").as_bytes()).is_err() {
@@ -392,9 +389,9 @@ impl Hsc1 {
         }
     }
 
-    fn is_late(&self, cmd: &str) -> bool {
+    fn lateness(&self, cmd: &str) -> Option<Duration> {
         let late = &mut self.state.lock().unwrap().late;
-        late.take_if(|of| of == cmd).is_some()
+        late.take_if(|(of, _)| of == cmd).map(|(_, by)| by)
     }
 
     fn answer(&self, cmd: &str) -> Vec<String> {

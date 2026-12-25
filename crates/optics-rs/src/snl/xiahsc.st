@@ -249,10 +249,9 @@ int    v_valid;
 %% static int i;
 */
 
-%% int validateResponse(char *out, char *in);
-%% int isAnswer(char *out, char *in);
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 %% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+#include "hsc1Answer.h"
 
 /*------------------------------------------------ 
   ------------------------------------------------   macros
@@ -1161,53 +1160,3 @@ ss xiahsc {
   }
 
 }
-
-%{
-
-int validateResponse(char *out, char *in)
-{
-	int return_val;
-	/* start with second char, since 1st isn't important */
-	int k=1;
-
-	if (strlen(in) == 0)
-	{
-		return_val = 0;
-	}
-	else
-	{
-		while (out[k] != ' ')
-		{
-			if (out[k] != in[k])
-			{
-				return_val = 0;
-				break;
-			}
-			else
-			{
-				return_val = 1;
-				k += 1;
-			}
-		}
-	}
-
-	return return_val;
-}
-
-/*
- * "in" is of the axis that "out" asks, and of the kind it asks for: after P two
- * numbers or BUSY, after R one. "%id P a b DONE;", "%id a b DONE;"
- * and "%id ERROR; n" answer no R.
- */
-int isAnswer(char *out, char *in)
-{
-	int n, a, b;
-	char word[40];
-
-	if (!validateResponse(out, in)) return 0;
-	n = sscanf(in, "%*s %39s %d %d", word, &a, &b);
-	if (strstr(out, " R ")) return n == 2 && !strchr("PE-0123456789", word[0]);
-	return n == 3 || (sscanf(in, "%*s %*s %39s", word) == 1 && !strcmp(word, "BUSY;"));
-}
-
-}%

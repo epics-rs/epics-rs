@@ -191,17 +191,23 @@ pub fn device_support_factory(ctx: &DeviceSupportContext) -> Option<Box<dyn Devi
     Some(Box::new((t.new)()))
 }
 
-/// Load `stream-base.dbd`'s `device()` lines into `builder`.
+/// Load `stream-base.dbd`'s `device()` lines into `builder`, and the sub
+/// record functions of `streamRegistrar`.
 pub fn register(builder: IocBuilder) -> IocBuilder {
     crate::epics::register_driver();
-    builder.register_dynamic_device_support(&devices(), device_support_factory)
+    let builder = builder.register_dynamic_device_support(&devices(), device_support_factory);
+    crate::epics::subroutines()
+        .into_iter()
+        .fold(builder, |builder, (name, sub)| {
+            builder.register_context_subroutine(name, sub)
+        })
 }
 
 /// `streamApp.dbd` on an IOC: asyn.dbd, then [`register`]'s `device()`
 /// lines, in the Makefile's include order (streamApp/Makefile:45-69), which
 /// is C's `drvList` and `devList` order; the bus interfaces in
 /// CONFIG_STREAM's `BUSSES` order (C's registrars run in link order); and
-/// the iocsh commands of `streamRegistrar` and
+/// the iocsh commands and sub record functions of `streamRegistrar` and
 /// `AsynDriverInterfaceRegistrar`.
 pub fn register_app(app: IocApplication) -> IocApplication {
     let app = asyn_rs::adapter::register_asyn_device_support(app);
@@ -210,6 +216,11 @@ pub fn register_app(app: IocApplication) -> IocApplication {
     crate::asyn::register();
     crate::epics::register_driver();
     let app = app.register_dynamic_device_support(&devices(), device_support_factory);
+    let app = crate::epics::subroutines()
+        .into_iter()
+        .fold(app, |app, (name, sub)| {
+            app.register_context_subroutine(name, sub)
+        });
     crate::epics::iocsh_commands()
         .into_iter()
         .chain(crate::asyn::iocsh_commands())

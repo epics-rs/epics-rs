@@ -45,7 +45,11 @@ pub(super) const PORT: &str = "DEV";
 /// after a write of `B` and an asynInt32 write of 3 last until `go`, if there
 /// is one. A write of `P12|3` gives the next two reads `12` and `3`, which call
 /// back as asynOctetBase's do from there on, the first after `go`; the piece
-/// `TIMEOUT` is a read's timeout, `GONE` one that finds the device gone.
+/// `TIMEOUT` is a read's timeout, `SILENCE` one that comes when the read's time
+/// is over, `GONE` one that finds the device gone, `EOF` behind a piece its read
+/// finding the connection closed, `AGAIN` before one a new connection made as it
+/// is read, `LATE` before one that is there for a read which has time. After an asynInt32 write of 7 or 8 the next
+/// read finds it closed, and after 8 a connect fails once.
 struct Dev {
     db: Arc<PvDatabase>,
     go: Arc<Mutex<Option<Receiver<()>>>>,
@@ -53,9 +57,18 @@ struct Dev {
     base: PortDriverBase,
     called_back: bool,
     pieces: VecDeque<Vec<u8>>,
+    read_time: Arc<Mutex<Duration>>,
     reads: Arc<AtomicUsize>,
+    refuses: bool,
     reply: &'static [u8],
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+fn gone(status: AsynStatus) -> AsynError {
+    AsynError::Status {
+        status,
+        message: "closed".into(),
+    }
 }
 
 impl PortDriver for Dev {
@@ -65,7 +78,17 @@ impl PortDriver for Dev {
     fn base_mut(&mut self) -> &mut PortDriverBase {
         &mut self.base
     }
+    fn connect(&mut self, user: &AsynUser) -> AsynResult<()> {
+        if std::mem::take(&mut self.refuses) {
+            return Err(gone(AsynStatus::Error));
+        }
+        self.base.set_addr_connected(user.addr, true);
+        Ok(())
+    }
     fn write_octet(&mut self, _: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
+        if !self.base.is_connected() {
+            return Err(gone(AsynStatus::Error));
+        }
         let mut writes = self.writes.lock().unwrap();
         writes.push(data.to_vec());
         if data == b"?\n" && writes.len() > 1 {
@@ -77,11 +100,23 @@ impl PortDriver for Dev {
         if data.starts_with(b"R") {
             bands_take_rec(&self.db);
         }
+        let first = writes.iter().filter(|w| *w == data).count() == 1;
+        if data == b"F\n" && first {
+            self.base.interrupts.notify(event(4));
+        }
+        if data == b"LOST\n" && first {
+            self.base.set_connected(false);
+            return Err(gone(AsynStatus::Disconnected));
+        }
+        if data == b"DROP\n" {
+            self.base.set_connected(false);
+        }
         if data == b"B\n" {
             self.asked = true;
         }
-        if let Some(pieces) = data.strip_prefix(b"P") {
-            self.base.octet_interrupt_process = true;
+        // `Q` as `P`, but only the read itself gives the pieces
+        if let [first @ (b'P' | b'Q'), pieces @ ..] = data {
+            self.base.octet_interrupt_process = *first == b'P';
             self.pieces = pieces.split(|c| *c == b'|').map(<[u8]>::to_vec).collect();
         }
         if data == b"A;" {
@@ -93,13 +128,36 @@ impl PortDriver for Dev {
         }
         Ok(data.len())
     }
-    fn read_octet(&mut self, _: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
+    fn read_octet(&mut self, user: &AsynUser, buf: &mut [u8]) -> OctetReadResult {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        let time = user.timeout.unwrap_or_default();
+        *self.read_time.lock().unwrap() = time;
         if let Some(piece) = self.pieces.pop_front() {
             self.wait_to_go();
-            let status = match piece.as_slice() {
+            if let Some(last) = piece.strip_suffix(b"EOF") {
+                self.base.set_connected(false);
+                buf[..last.len()].copy_from_slice(last);
+                return OctetReadResult::ok(last.len(), EomReason::END);
+            }
+            let piece = piece.strip_prefix(b"AGAIN").map_or(&*piece, |rest| {
+                self.base.set_connected(false);
+                self.base.set_connected(true);
+                rest
+            });
+            let piece = match piece.strip_prefix(b"LATE") {
+                Some(_) if time.is_zero() => b"TIMEOUT",
+                Some(late) => late,
+                None => piece,
+            };
+            let status = match piece {
+                b"SILENCE" => {
+                    let (_quiet, input) = channel::<()>();
+                    let _ = input.recv_timeout(time);
+                    AsynStatus::Timeout
+                }
                 b"TIMEOUT" => AsynStatus::Timeout,
                 b"GONE" => AsynStatus::Disconnected,
+                b"FAULT" => AsynStatus::Error,
                 _ => AsynStatus::Success,
             };
             if status != AsynStatus::Success {
@@ -108,7 +166,7 @@ impl PortDriver for Dev {
                     message: "no input".into(),
                 });
             }
-            buf[..piece.len()].copy_from_slice(&piece);
+            buf[..piece.len()].copy_from_slice(piece);
             return OctetReadResult::ok(piece.len(), EomReason::empty());
         }
         if std::mem::take(&mut self.asked) {
@@ -134,6 +192,16 @@ impl PortDriver for Dev {
             self.base.interrupts.notify(octet("HELLO"));
         } else if value == 3 {
             self.wait_to_go();
+        } else if value == 5 {
+            self.wait_to_go();
+            self.base.set_addr_connected(0, false);
+        } else if value == 6 {
+            self.wait_to_go();
+            self.base.set_connected(false);
+            self.base.set_connected(true);
+        } else if value == 7 || value == 8 {
+            self.pieces = VecDeque::from([b"EOF".to_vec()]);
+            self.refuses = value == 8;
         } else if value == 4 {
             std::thread::scope(|threads| {
                 threads.spawn(|| self.base.interrupts.notify(octet("4\n")));
@@ -165,10 +233,12 @@ impl Dev {
 pub(super) struct Ioc {
     /// The protocol file's, which `streamReload` reads again.
     dir: tempfile::TempDir,
-    db: Arc<PvDatabase>,
+    pub(super) db: Arc<PvDatabase>,
     pub(super) port: PortHandle,
     pub(super) go: Arc<Mutex<Option<Receiver<()>>>>,
-    reads: Arc<AtomicUsize>,
+    /// What the last read had.
+    pub(super) read_time: Arc<Mutex<Duration>>,
+    pub(super) reads: Arc<AtomicUsize>,
     pub(super) writes: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -187,7 +257,7 @@ pub(super) async fn ioc(
     ioc_on(flags, protocol, records, beside).await
 }
 
-async fn ioc_on(
+pub(super) async fn ioc_on(
     flags: PortFlags,
     protocol: &str,
     records: &str,
@@ -206,6 +276,7 @@ async fn ioc_on(
     base.install_octet_interpose(Box::new(EosInterpose::default()));
     let db = Arc::new(PvDatabase::new());
     let go = Arc::new(Mutex::new(None));
+    let read_time = Arc::new(Mutex::new(Duration::ZERO));
     let reads = Arc::new(AtomicUsize::new(0));
     let dev = Dev {
         db: db.clone(),
@@ -214,7 +285,9 @@ async fn ioc_on(
         base,
         called_back: false,
         pieces: VecDeque::new(),
+        read_time: read_time.clone(),
         reads: reads.clone(),
+        refuses: false,
         reply: b"",
         writes: writes.clone(),
     };
@@ -247,6 +320,7 @@ async fn ioc_on(
         db,
         port,
         go,
+        read_time,
         reads,
         writes,
     }
@@ -261,7 +335,7 @@ impl Ioc {
     }
 
     /// `callback` made on a driver's thread.
-    fn driver(&self, callback: impl FnOnce(&PortHandle) + Send + 'static) {
+    pub(super) fn driver(&self, callback: impl FnOnce(&PortHandle) + Send + 'static) {
         let (done, returned) = channel();
         let port = self.port.clone();
         std::thread::spawn(move || {
@@ -305,7 +379,9 @@ impl Ioc {
             stream_rs::epics::stream_reload(Some(record), &mut out);
             let _ = done.send(String::from_utf8(out).unwrap());
         });
-        wait_until(flag, || self.report(record, flag));
+        if !flag.is_empty() {
+            wait_until(flag, || self.report(record, flag));
+        }
         Reload(output)
     }
 
@@ -344,7 +420,7 @@ pub(super) fn wait_until(what: &str, met: impl Fn() -> bool) {
     }
 }
 
-fn octet(text: &str) -> InterruptValue {
+pub(super) fn octet(text: &str) -> InterruptValue {
     InterruptValue {
         value: ParamValue::Octet(text.as_bytes().into()),
         iface: Some(InterfaceType::Octet),
@@ -354,7 +430,7 @@ fn octet(text: &str) -> InterruptValue {
 }
 
 /// asynGpib's SRQ on `ASYN_REASON_SIGNAL` (asynGpib.c:293-295).
-fn event(value: i32) -> InterruptValue {
+pub(super) fn event(value: i32) -> InterruptValue {
     InterruptValue {
         reason: -1i32 as usize,
         value: ParamValue::Int32(value),
@@ -475,7 +551,7 @@ record(calc, "NS") {{ field(CALC, "VAL+1") }}
     });
 }
 
-fn reconnect(port: &PortHandle) {
+pub(super) fn reconnect(port: &PortHandle) {
     for op in [RequestOp::Disconnect, RequestOp::Connect] {
         port.submit_blocking(op, AsynUser::new(0)).unwrap();
     }
@@ -567,14 +643,15 @@ const NO_ALARM: &str = "0";
 const INVALID: &str = "3";
 const UDF_ALARM: &str = "17";
 
-/// The callbacks kept for one run, C's `callbackQueueSize`.
-const KEPT: usize = epics_base_rs::runtime::background::DEFAULT_QUEUE_SIZE;
+/// Pieces of [`ZEROS`] kept for one run: with the last they take 1 MiB.
+const KEPT: usize = 16;
+const ZEROS: usize = 1 << 16;
 
 /// `last` after so many zeros that the driver calls back `pieces` times.
 fn number(pieces: usize, last: &'static str) -> impl FnOnce(&PortHandle) {
     move |port| {
         for _ in 1..pieces {
-            port.interrupts().notify(octet("0"));
+            port.interrupts().notify(octet(&"0".repeat(ZEROS)));
         }
         port.interrupts().notify(octet(last));
     }
@@ -774,7 +851,7 @@ fn link_puts_behind_an_expiry_on_each_thread_of_their_band() {
 
 /// `REC`'s run suspended at its put to `T.FLNK`, whose callback thread is busy
 /// until the sender given back is used.
-fn suspended_at_a_link_put(ioc: &Ioc) -> Sender<()> {
+pub(super) fn suspended_at_a_link_put(ioc: &Ioc) -> Sender<()> {
     let (go, wait) = channel::<()>();
     let (busy, is_busy) = channel();
     background_arm();
@@ -864,6 +941,63 @@ fn a_restart_during_a_link_put() {
         ioc.driver(|port| port.interrupts().notify(octet("HELLO\n")));
         ioc.until("REC", "HELLO").await;
     });
+}
+
+/// `REC`'s run has the port and waits for the put of its `@mismatch`, which
+/// parses the reply once more. After what is done `during` it, which lets the
+/// put be made, `B` gets the port.
+fn the_port_after_a_reparse(during: impl FnOnce(&Ioc, Sender<()>)) {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let records = format!(
+            r#"{NUMBER}{LINK}record(longout, "B") {{ field(DTYP, "stream")
+    field(OUT, "@p.proto b DEV 0") }}
+"#
+        );
+        let protocols = "out \"r\"; in \"%d\"; @mismatch { in \"%(T.FLNK)s\"; } }
+b { LockTimeout = 1000; out \"b\";";
+        let (ioc, old_input) = hearing_with(&records, protocols, b"PTIMEOUT|TIMEOUT").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let (go, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        old_input.send(()).unwrap();
+        ioc.in_a_read();
+        let put = suspended_at_a_link_put(&ioc);
+        assert!(ioc.report("REC", "command=none") && ioc.report("REC", "BusOwner"));
+        go.send(()).unwrap();
+        during(&ioc, put);
+        ioc.until("T.FLNK", "TO").await;
+        ioc.put("B", "PROC", "1");
+        wait_until("B's write", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"b\n"
+        });
+    });
+}
+
+#[test]
+fn scan_io_intr_during_the_put_of_a_reparse() {
+    the_port_after_a_reparse(|ioc, put| {
+        ioc.db_put("REC", "SCAN", "I/O Intr");
+        put.send(()).unwrap();
+    });
+}
+
+#[test]
+fn a_reload_during_the_put_of_a_reparse() {
+    the_port_after_a_reparse(|ioc, put| {
+        let reload = ioc.reload("REC", "p { out \"r\"; } b { out \"b\"; }", "REC");
+        wait_until("the abort", || !ioc.report("REC", "BusOwner"));
+        put.send(()).unwrap();
+        assert_eq!(reload.output(), "REC: Protocol reloaded\n");
+    });
+}
+
+#[test]
+fn the_put_of_a_reparse() {
+    the_port_after_a_reparse(|_, put| put.send(()).unwrap());
 }
 
 /// A driver that has the next input there before the record is done with the
@@ -1078,8 +1212,14 @@ fn a_process_of_an_empty_protocol_in_the_init_of_a_reload() {
         return;
     }
     test_block_on(async {
-        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |_| {}).await;
-        let reload = ioc.reload("REC", "p { @init { out \"I\"; event(4); } }", "AcceptEvent");
+        // which could connect the port before the reconnect does
+        let off = RequestOp::SetAutoConnect { yes: false };
+        let ioc = ioc("p { out \"%d\"; }", PASSIVE, true, |port| {
+            port.submit_blocking(off, AsynUser::new(0)).unwrap();
+        })
+        .await;
+        let protocol = "p { @init { out \"I\"; event(4); } }";
+        let reload = ioc.reload("REC", protocol, "active command=event ");
         ioc.put("REC", "VAL", "7");
         reload.output();
         assert_eq!(
@@ -1299,7 +1439,7 @@ async fn hearing_with(records: &str, commands: &str, pieces: &[u8]) -> (Ioc, Sen
 
 impl Ioc {
     /// The port's queue is empty.
-    fn port_idle(port: &PortHandle) {
+    pub(super) fn port_idle(port: &PortHandle) {
         let last = AsynUser::new(0).with_priority(QueuePriority::Low);
         port.submit_blocking(RequestOp::GetInputEos, last).unwrap();
     }
@@ -1330,7 +1470,7 @@ impl Ioc {
         (cell, told)
     }
 
-    fn in_a_read(&self) {
+    pub(super) fn in_a_read(&self) {
         wait_until("the port's read", || self.go.lock().unwrap().is_none());
     }
 }
@@ -1371,6 +1511,40 @@ fn own_input_in_pieces_is_taken_once() {
     if !crate::common::ran_in_own_process() {
         own_input_is_taken_once("in \"%d\";", b"P12|3\n", "123");
     }
+}
+
+/// The port is read on for the rest, which was not there while `REC` was held.
+#[test]
+fn own_input_with_a_late_rest_is_taken_once() {
+    if !crate::common::ran_in_own_process() {
+        own_input_is_taken_once("in \"%d\";", b"P12|TIMEOUT|3\n", "123");
+    }
+}
+
+/// Once `REC` has all it wants, its read is made for the port's other records,
+/// for as long as C's.
+#[test]
+fn a_read_goes_on_behind_a_run_that_was_held() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"%d\";", b"P12\n|TIMEOUT|7\n").await;
+        let before = ioc.reads.load(Ordering::Relaxed);
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        let (more, wait) = channel();
+        *ioc.go.lock().unwrap() = Some(wait);
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.in_a_read();
+        });
+        ioc.until("N", "2").await;
+        more.send(()).unwrap();
+        wait_until("the other records' input", || {
+            ioc.reads.load(Ordering::Relaxed) - before >= 3
+        });
+    });
 }
 
 #[test]
@@ -1478,7 +1652,8 @@ fn a_read_timeout_behind_a_piece_of_an_input() {
         return;
     }
     test_block_on(async {
-        let (ioc, go) = hearing("in \"%d\"; @readtimeout { out \"T\"; }", b"P12").await;
+        let commands = "ReadTimeout = 20; in \"%d\"; @readtimeout { out \"T\"; }";
+        let (ioc, go) = hearing(commands, b"P12").await;
         ioc.put("REC", "PROC", "1");
         ioc.in_a_read();
         ioc.while_held("REC", || {
@@ -1855,6 +2030,10 @@ fn an_early_event_puts_no_later_run_ahead() {
 /// `REC` waiting for its poll, which the port has queued behind a write that
 /// lasts until it is told to end.
 async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) {
+    a_poll_queued_behind(3, multi_device, commands).await
+}
+
+async fn a_poll_queued_behind(write: i32, multi_device: bool, commands: &str) -> (Ioc, Sender<()>) {
     let protocol = format!("Terminator = LF; PollPeriod = 2; p {{ {commands} }}");
     let flags = PortFlags {
         multi_device,
@@ -1873,7 +2052,7 @@ async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) 
     let (go, wait) = channel();
     *ioc.go.lock().unwrap() = Some(wait);
     let port = ioc.port.clone();
-    std::thread::spawn(move || port.write_int32_blocking(0, 0, 3));
+    std::thread::spawn(move || port.write_int32_blocking(0, 0, write));
     ioc.in_a_read();
     // the port is in the write: the request it has not taken is behind it
     wait_until("a poll", || {
@@ -1882,6 +2061,89 @@ async fn a_queued_poll(multi_device: bool, commands: &str) -> (Ioc, Sender<()>) 
         asked > debug.count("handleRequest(REC) AsyncRead")
     });
     (ioc, go)
+}
+
+/// Its `ReadTimeout` ends a message begun by interrupt, not the poll that was
+/// queued before it.
+#[test]
+fn a_message_begun_beside_a_queued_poll() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let (ioc, go) = a_queued_poll(false, "Terminator = ''; in \"%d\";").await;
+        ioc.driver(|port| port.interrupts().notify(octet("34")));
+        go.send(()).unwrap();
+        ioc.until("REC", "34").await;
+    });
+}
+
+/// Calls `34` back at the line of the debug output, between the end of a poll
+/// and the start of the next one's clock.
+struct CalledBackAt(&'static str, PortHandle);
+
+impl Write for CalledBackAt {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains(self.0) {
+            // the input's own lines would wait for this one
+            stream_rs::error::set_stream_debug(0);
+            self.1.interrupts().notify(octet("34"));
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_message_begun_as_a_poll_ends() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = ''; PollPeriod = 100000; p { in \"%d\"; }";
+        let ioc = ioc_on(PortFlags::default(), protocol, NUMBER, |port| {
+            let writer = CalledBackAt("no async input", port.clone());
+            stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
+            stream_rs::error::set_stream_debug(2);
+        })
+        .await;
+        ioc.until("REC", "34").await;
+    });
+}
+
+/// The poll's own clock would end the line before its rest comes.
+#[test]
+fn a_line_begun_as_a_poll_is_refused() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; PollPeriod = 2; ReadTimeout = 100000;
+            p { in \"%d\"; } later { wait 50; }";
+        let records = r#"
+record(longin, "REC") { field(DTYP, "stream") field(INP, "@p.proto p DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "N") }
+record(calc, "N") { field(CALC, "VAL+1") }
+record(bo, "LATER") { field(DTYP, "stream") field(OUT, "@p.proto later DEV 0")
+    field(FLNK, "DONE") }
+record(calc, "DONE") { field(CALC, "VAL+1") }
+"#;
+        let ioc = ioc_on(PortFlags::default(), protocol, records, |_| {}).await;
+        ioc.port
+            .submit_blocking(RequestOp::SetEnable { yes: false }, AsynUser::new(0))
+            .unwrap();
+        let writer = CalledBackAt("timerExpired", ioc.port.clone());
+        stream_rs::error::set_stream_debug_file(Some(Box::new(writer)));
+        stream_rs::error::set_stream_debug(2);
+        wait_until("the refused poll", || stream_rs::error::stream_debug() == 0);
+        ioc.put("LATER", "PROC", "1");
+        ioc.until("DONE", "1").await;
+        ioc.port.interrupts().notify(octet("5\n"));
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC"), "345");
+    });
 }
 
 struct Disconnects;
@@ -1917,6 +2179,141 @@ fn a_poll_the_port_refuses_is_made_again() {
             .submit_blocking(RequestOp::Connect, connect)
             .unwrap();
         polls_go_on(&ioc, "a disconnect");
+    });
+}
+
+/// Input the driver calls back with ends `REC`'s read while its poll is still
+/// queued: C has asyn refuse `command`, as the `pasynUser` is queued.
+/// The device is gone by the time of a `connect`.
+fn a_command_beside_a_queued_poll(command: &str) {
+    let connect = command.starts_with("connect");
+    let write = if connect { 5 } else { 3 };
+    test_block_on(async {
+        let commands = format!("in \"%d\"; {command}");
+        let (ioc, go) = a_poll_queued_behind(write, connect, &commands).await;
+        ioc.driver(|port| port.interrupts().notify(octet("5\n")));
+        go.send(()).unwrap();
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), NO_ALARM);
+        let out = ioc.writes.lock().unwrap().contains(&b"A\n".to_vec());
+        assert_eq!(out, command.starts_with("out"));
+        let connected = ioc.port.is_connected_blocking(0).unwrap();
+        assert_eq!(connected, command != "disconnect;");
+    });
+}
+
+/// The reply ends the `in` from inside the read, which would go on for as long
+/// as `ReadTimeout`; the output behind it has only `WriteTimeout`.
+#[test]
+fn an_output_behind_a_reply_its_read_calls_back() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = ioc("p { in \"%d\"; }", NUMBER, true, |_| {}).await;
+        let init = "@init { out \"P10;|SILENCE\"; in \"%*d\"; out \"A\"; }";
+        let protocol = format!(
+            "InTerminator = ';'; ReadTimeout = 2000; PollPeriod = 100000; p {{ in \"%d\"; {init} }}"
+        );
+        assert_eq!(
+            ioc.reload("REC", &protocol, "").output(),
+            "REC: Protocol reloaded\n"
+        );
+        let writes = ioc.writes.lock().unwrap();
+        assert_eq!(writes.last().unwrap(), b"A", "{writes:?}");
+    });
+}
+
+/// The record is given the reply only after the read, which leaves the port to
+/// the output behind it all the same.
+fn a_reply_the_record_has_yet_to_take(start: (&str, &str)) {
+    test_block_on(async {
+        let (ioc, go) = hearing("in \"%d\"; out \"A\";", b"P12\n|SILENCE").await;
+        ioc.put("REC", start.0, start.1);
+        ioc.in_a_read();
+        ioc.while_held("REC", || {
+            go.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        ioc.until("REC", "12").await;
+        wait_until("the output", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"A\n"
+        });
+    });
+}
+
+#[test]
+fn a_reply_to_a_read_the_record_has_yet_to_take() {
+    if !crate::common::ran_in_own_process() {
+        a_reply_the_record_has_yet_to_take(("PROC", "1"));
+    }
+}
+
+#[test]
+fn a_reply_to_a_poll_the_record_has_yet_to_take() {
+    if !crate::common::ran_in_own_process() {
+        a_reply_the_record_has_yet_to_take(("SCAN", "I/O Intr"));
+    }
+}
+
+/// The read of a run that has not come to its output yet leaves the port to
+/// it.
+#[test]
+fn an_output_later_than_a_reply() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let commands = "in \"%d\"; wait 10; out \"A\";";
+        let (ioc, go) = hearing(commands, b"P12\n|SILENCE|SILENCE").await;
+        ioc.put("REC", "PROC", "1");
+        ioc.in_a_read();
+        go.send(()).unwrap();
+        ioc.until("REC", "12").await;
+        wait_until("the output", || {
+            ioc.writes.lock().unwrap().last().unwrap() == b"A\n"
+        });
+    });
+}
+
+#[test]
+fn an_output_beside_a_queued_poll() {
+    if !crate::common::ran_in_own_process() {
+        a_command_beside_a_queued_poll("out \"A\";");
+    }
+}
+
+#[test]
+fn a_connect_beside_a_queued_poll() {
+    if !crate::common::ran_in_own_process() {
+        a_command_beside_a_queued_poll("connect 1000;");
+    }
+}
+
+#[test]
+fn a_disconnect_beside_a_queued_poll() {
+    if !crate::common::ran_in_own_process() {
+        a_command_beside_a_queued_poll("disconnect;");
+    }
+}
+
+/// Each foreign line is read inside the request for it: C asks for the next
+/// from there, one deeper on the stack for each.
+#[test]
+fn foreign_lines_on_a_port_that_cannot_block() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let protocol = "Terminator = LF; PollPeriod = 20; p { in \"A%s\"; }";
+        let ioc = ioc(protocol, RECORDS, false, |_| {}).await;
+        let mut pieces = b"P".to_vec();
+        for _ in 0..20_000 {
+            pieces.extend_from_slice(b"x\n|");
+        }
+        pieces.extend_from_slice(b"A7\n");
+        write_pieces(&ioc, &pieces);
+        ioc.until("REC", "7").await;
     });
 }
 

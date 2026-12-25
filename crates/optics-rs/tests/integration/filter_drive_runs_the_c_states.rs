@@ -310,6 +310,64 @@ async fn a_step_pressed_while_the_blades_move_is_a_step_more() {
     seq_stop(f.tid);
 }
 
+/// Requests that wait for the blades of the first to move are served by the
+/// time of their puts: an absolute one makes those before it void, and a step
+/// goes from what was asked before it. An invalid mask changes nothing.
+///
+/// Not as in C, which served a setpoint first, then the steps, then a mask,
+/// and took an invalid mask for the blades as they were before the move.
+#[epics_base_rs::epics_test]
+async fn requests_put_during_a_move_are_served_in_their_order() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const UP: (&str, f64) = ("TransmissionStepUp", 1.0);
+    const DOWN: (&str, f64) = ("TransmissionStepDown", 1.0);
+    const NONE: (&str, f64) = ("TransmissionSetpoint", 1.0);
+    const ALL: (&str, f64) = ("FilterMaskSetpoint", 3.0);
+    const BAD: (&str, f64) = ("FilterMaskSetpoint", 7.0);
+    let f = boot_with(2, TWO_IN).await;
+    let ask = async |(name, value): (&str, f64)| {
+        put(&f.ioc, &format!("F:f:{name}"), EpicsValue::Double(value)).await;
+    };
+    let at_rest = async || once(async || f64_of(&f.ioc, "F:f:Status").await == 0.0).await;
+    let mut ends = Vec::new();
+    let cases = [
+        ("a step, a setpoint", vec![UP, DOWN, NONE], NONE_IN),
+        ("a step, a mask", vec![NONE, UP, ALL], BOTH_IN),
+        ("a mask, a setpoint", vec![UP, ALL, NONE], NONE_IN),
+        ("a setpoint, a mask", vec![UP, NONE, ALL], BOTH_IN),
+        ("a setpoint, a step", vec![UP, NONE, DOWN], FIRST_IN),
+        (
+            "a step, a setpoint, the step",
+            vec![UP, DOWN, NONE, DOWN],
+            FIRST_IN,
+        ),
+        ("a step up, one down", vec![NONE, UP, DOWN], FIRST_IN),
+        ("a step down, one up", vec![NONE, DOWN, UP], NONE_IN),
+        ("an invalid mask", vec![NONE, BAD], NONE_IN),
+        ("a setpoint, an invalid mask", vec![UP, NONE, BAD], NONE_IN),
+        ("an invalid mask, a step", vec![NONE, BAD, DOWN], FIRST_IN),
+    ];
+    for (case, requests, _) in &cases {
+        ask(ALL).await;
+        assert!(at_rest().await, "{case}");
+        assert_eq!(blades(&f.ioc).await, BOTH_IN, "{case}");
+        ask(requests[0]).await;
+        let still = async || {
+            string_of(&f.ioc, "F:o1").await == "in" && string_of(&f.ioc, "F:o2").await == "in"
+        };
+        assert!(once(async || !still().await).await, "{case}");
+        for request in &requests[1..] {
+            ask(*request).await;
+        }
+        assert!(at_rest().await, "{case}");
+        ends.push((*case, blades(&f.ioc).await));
+    }
+    assert_eq!(ends, cases.map(|(case, _, end)| (case, end.to_string())));
+    seq_stop(f.tid);
+}
+
 /// The outputs of two blades, and the mask read back.
 async fn blades(ioc: &PvDatabase) -> String {
     format!(

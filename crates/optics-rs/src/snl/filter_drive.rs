@@ -16,6 +16,14 @@ macro_rules! seqg_escaped {
     (r#"#include <string.h>"#) => {};
     (r#"#include <math.h>"#) => {};
     (r#"#include "chantler.h""#) => {};
+    // `dbScanLockMany` until the end of the block, of records all in this IOC.
+    ($env:ident, r#"dbScanLockManyGuard held(transmName, upName, dnName, maskName);"#) => {
+        let (db, var) = ($env.database(), $env.var());
+        let names = [&var.transmName, &var.upName, &var.dnName, &var.maskName]
+            .map(|name| name.get().to_c_vec());
+        let here = names.iter().all(|name| db.get_record(name).is_some());
+        let _held = here.then(|| db.lock_records(&names));
+    };
     // `cvtToBin` and `calcTrans` (`:233-319`), below in Rust, and `secs`.
     (r#"static char *cvtToBin(char *buff, int val, int nBits) { int i, nxtBit, nxtChar; nxtChar = 0; for (i = 0; i < nBits; i++) { nxtBit = 1 << (nBits - i - 1); if ((i != 0) && ((i & 0x0003) == 0)) buff[nxtChar++] = '.'; if (val & nxtBit) { buff[nxtChar++] = '1'; val &= ~nxtBit; }else { buff[nxtChar++] = '0'; } } buff[nxtChar] = '\0'; if (val != 0) { for (i = 0; i < nxtChar; i++) buff[i] = '*'; } return buff; } static double calcTrans(double keV, double thickness, char *species, int debug) { int i, j; double mu, frac, absLen, transm; for(i=0; i<NUM_SPECIES; i++) { if (strcmp(filtermat[i].name, species) == 0) break; } if(i >= NUM_SPECIES) { if(debug) printf("Filter material '%s' not found\n", species); return(0.); } if(debug & 4) printf("  species = '%s', index = %d\n", species, i); if(debug & 4) printf("  density = %.4e gm/cm3, thickness = %.4e um\n", matdensity[i], thickness); if(debug & 4) printf("  energy = %.4e\n", keV); for(j=0; j<filtermat[i].numEntries; j++) { if (keV < filtermat[i].keV[j]) break; } if((j < 1) | (j >= filtermat[i].numEntries)) { if(debug) printf("Energy '%f' not found in filter data\n", keV); return(0.); } frac = (keV - filtermat[i].keV[j-1]) / (filtermat[i].keV[j] - filtermat[i].keV[j-1]); mu = filtermat[i].mu[j-1] + frac * (filtermat[i].mu[j] - filtermat[i].mu[j-1]); absLen = 1.0/(matdensity[i]*mu); absLen *= 1.e4; transm = exp(-(thickness/absLen)); if(debug & 8){ printf("  E1 = %.4e keV, mu1 = %.4e\n", filtermat[i].keV[j-1], filtermat[i].mu[j-1]); printf("  E2 = %.4e keV, mu2 = %.4e\n", filtermat[i].keV[j], filtermat[i].mu[j]); printf("  frac = %.4f, mu = %.4e\n", frac, mu); } if(debug & 4){ printf("  attenuation length ='%.4e' um, transmission=%.4e\n", absLen, transm); } return(transm); } static double secs(epicsTimeStamp stamp) { return(stamp.secPastEpoch + 1.e-9*stamp.nsec); }"#) => {};
 }

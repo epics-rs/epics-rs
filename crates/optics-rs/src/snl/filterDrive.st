@@ -128,6 +128,17 @@ int     TRANSM_DN;
 assign  TRANSM_DN to "{P}{R}TransmissionStepDown";
 monitor TRANSM_DN;
 
+/* What the four requests hold when one is chosen: a get into the monitored
+** ones would set their event flags. */
+double  TRANSM_REQ;
+assign  TRANSM_REQ to "{P}{R}TransmissionSetpoint";
+int     UP_REQ;
+assign  UP_REQ to "{P}{R}TransmissionStepUp";
+int     DN_REQ;
+assign  DN_REQ to "{P}{R}TransmissionStepDown";
+int     MASK_REQ;
+assign  MASK_REQ to "{P}{R}FilterMaskSetpoint";
+
 evflag  needRecalc;
 evflag  newEnergy;
 
@@ -219,8 +230,12 @@ int      k;
 int      myAction;
 int      fltrsReq;
 int      fltrsSetpt;
-double   maskTime;
-double   transmTime;
+char     *transmName;
+char     *upName;
+char     *dnName;
+char     *maskName;
+double   asked[4];   /* by myAction, when it was put; 0 for nothing to do */
+double   served[4];  /* by myAction, the last one done or made void */
 int      maxMask;
 char     str[64];
 double   transMis[MAX_PERMS];
@@ -342,8 +357,12 @@ static double secs(epicsTimeStamp stamp)
       when() {
         /* Show that we are starting up. */
         changeFlag = 1;
-        maskTime = secs(pvTimeStamp(FILTERMASK_SETPT));
-        transmTime = secs(pvTimeStamp(TRANSM_SETPT));
+        served[0] = secs(pvTimeStamp(TRANSM_SETPT));
+        served[3] = secs(pvTimeStamp(FILTERMASK_SETPT));
+        transmName = pvName(TRANSM_REQ);
+        upName = pvName(UP_REQ);
+        dnName = pvName(DN_REQ);
+        maskName = pvName(MASK_REQ);
         TRANSM_UP = 0; pvPut(TRANSM_UP);
         TRANSM_DN = 0; pvPut(TRANSM_DN);
         
@@ -445,44 +464,14 @@ static double secs(epicsTimeStamp stamp)
         if (DEBUG & 0x1) printf("%s: Configuration change detected\n", name);
       } state update_filters
 
-      /* Transmission setpoint changed */
-      /* As for the mask below: only a put stamps a request anew. */
-      when(efTestAndClear(EvFlgTRANSM_SETPT)
-           && secs(pvTimeStamp(TRANSM_SETPT)) != transmTime
-           && secs(pvTimeStamp(TRANSM_SETPT)) != 0.) {
-        transmTime = secs(pvTimeStamp(TRANSM_SETPT));
-        if(DEBUG & 0x1) printf("%s: transmission setpoint changed.\n", name);
-        myAction = 0;
-      } state action
-
-      /* Transmission step up */
-      /* C defect fixed: C stepped before it had taken over the blades that
-      ** just moved, so a step pressed during another one changed nothing. */
-      when(TRANSM_UP && !efTest(externalIO)) {
-        TRANSM_UP = 0;
-        pvPut(TRANSM_UP);
-        if(DEBUG & 0x1) printf("%s: step up.\n", name);
-        myAction = 1;
-      } state action
-
-      /* Transmission step down */
-      when(TRANSM_DN && !efTest(externalIO)) {
-        TRANSM_DN = 0;
-        pvPut(TRANSM_DN);
-        if(DEBUG & 0x1) printf("%s: step down.\n", name);
-        myAction = 2;
-      } state action
-
-      /* Filter Mask Setpoint changed */
-      /* Not in C, where a start drove the blades to the saved mask: a mask is
-      ** a request when it was put, and only a put stamps it anew. */
-      when(efTestAndClear(EvFlgFILTERMASK_SETPT)
-           && secs(pvTimeStamp(FILTERMASK_SETPT)) != maskTime
-           && secs(pvTimeStamp(FILTERMASK_SETPT)) != 0.) {
-        maskTime = secs(pvTimeStamp(FILTERMASK_SETPT));
-        if(DEBUG & 0x1) printf("%s: filter mask setpoint changed.\n", name);
-        myAction = 3;
-      } state action      
+      /* A setpoint was put or a step pressed */
+      /* C defect fixed: C served it before it had taken over the blades that
+      ** just moved, so a step pressed during another one changed nothing, and
+      ** an invalid mask put them back. */
+      when(!efTest(externalIO)
+           && (efTest(EvFlgTRANSM_SETPT) || efTest(EvFlgFILTERMASK_SETPT)
+               || TRANSM_UP || TRANSM_DN)) {
+      } state request
 
       /* Something triggered the status to be busy */
       when(STATUS_BUSY){
@@ -495,6 +484,79 @@ static double secs(epicsTimeStamp stamp)
         if (DEBUG & 0x1) printf("%s: External IO event flag was set\n", name);
       } state update_filters
 
+    }
+
+
+/*---------------*/
+    /* Not as in C, which served a setpoint first, then the steps, then a mask:
+    ** they are served by the time of their puts, and the last setpoint or mask
+    ** makes all before it void. A start drove C's blades to the saved mask:
+    ** here only a put, which stamps it anew, is a request. */
+    state request {
+      entry {
+        efClear(EvFlgTRANSM_SETPT);
+        efClear(EvFlgFILTERMASK_SETPT);
+        {
+          /* No press comes between the get and the put that takes it back; in
+          ** another IOC it cannot be held off. */
+          %{dbScanLockManyGuard held(transmName, upName, dnName, maskName);}%
+          pvGet(TRANSM_REQ, SYNC);
+          pvGet(UP_REQ, SYNC);
+          pvGet(DN_REQ, SYNC);
+          pvGet(MASK_REQ, SYNC);
+          asked[0] = secs(pvTimeStamp(TRANSM_REQ));
+          asked[1] = UP_REQ ? secs(pvTimeStamp(UP_REQ)) : 0.;
+          asked[2] = DN_REQ ? secs(pvTimeStamp(DN_REQ)) : 0.;
+          asked[3] = secs(pvTimeStamp(MASK_REQ));
+          for(i = 0; i < 4; i++) {
+            if(asked[i] == served[i]) asked[i] = 0.;
+          }
+
+          myAction = -1;
+          if(asked[0] != 0.) myAction = 0;
+          /* An invalid mask changes nothing, so it makes nothing void. */
+          if((asked[3] > asked[0]) && (MASK_REQ >= 0) && (MASK_REQ <= maxMask)) {
+            myAction = 3;
+          }
+          if((myAction < 0) && !efTest(externalIO)) {
+            for(i = 1; i < 4; i++) {
+              if((asked[i] != 0.)
+                 && ((myAction < 0) || (asked[i] < asked[myAction]))) myAction = i;
+            }
+          }
+          if(myAction >= 0) {
+            for(i = 0; i < 4; i++) {
+              if((asked[i] != 0.) && (asked[i] < asked[myAction])) {
+                served[i] = asked[i];
+                asked[i] = 0.;
+              }
+            }
+            served[myAction] = asked[myAction];
+            asked[myAction] = 0.;
+          }
+
+          if(UP_REQ && (asked[1] == 0.)) {
+            TRANSM_UP = 0; pvPut(TRANSM_UP);
+          }
+          if(DN_REQ && (asked[2] == 0.)) {
+            TRANSM_DN = 0; pvPut(TRANSM_DN);
+          }
+        }
+        if(asked[0] != 0.) efSet(EvFlgTRANSM_SETPT);
+        if(asked[3] != 0.) efSet(EvFlgFILTERMASK_SETPT);
+      }
+
+      when(myAction >= 0) {
+        if(DEBUG & 0x1) {
+          if(myAction == 0) printf("%s: transmission setpoint changed.\n", name);
+          if(myAction == 1) printf("%s: step up.\n", name);
+          if(myAction == 2) printf("%s: step down.\n", name);
+          if(myAction == 3) printf("%s: filter mask setpoint changed.\n", name);
+        }
+      } state action
+
+      when() {
+      } state waiting
     }
 
 
@@ -699,7 +761,7 @@ static double secs(epicsTimeStamp stamp)
           ** requested in the setpoint
           */
           if(DEBUG & 0x1){
-            printf("%s: Required transmission = %e\n", name, TRANSM_SETPT);
+            printf("%s: Required transmission = %e\n", name, TRANSM_REQ);
           }
 
           trans = -1.0;
@@ -708,7 +770,7 @@ static double secs(epicsTimeStamp stamp)
           ** earlier table, which can be past this one's end; none is taken. */
           indMin = -1;
           for(k = 0; k < nPerms; k++) {
-            if( (transMis[k] <= (TRANSM_SETPT)) &
+            if( (transMis[k] <= (TRANSM_REQ)) &
                 (transMis[k] > trans) ){
               ind = k;
               trans = transMis[k];
@@ -777,7 +839,7 @@ static double secs(epicsTimeStamp stamp)
         } else if(myAction == 3){
 
           /* Set filter according to the requested filtermask */
-          fltrsSetpt = FILTERMASK_SETPT;
+          fltrsSetpt = MASK_REQ;
 
           /* Check validity of filterMask */
           if( (fltrsSetpt < 0) | (fltrsSetpt > maxMask) ){

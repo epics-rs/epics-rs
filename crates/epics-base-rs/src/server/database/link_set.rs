@@ -48,20 +48,26 @@
 use std::sync::Arc;
 
 /// An external forward link's `scanForward`, opened once by
-/// [`LinkSet::forward_handle`] and held by the link's parse.
-///
-/// Runs on the record-processing thread with the record held: it MUST NOT
-/// block, allocate or resolve a name. pvxs `pvaScanForward`
-/// (`pvxs/ioc/pvalink_lset.cpp:672-688`): a forward is never deferred and
-/// carries no value; a non-retry link that is not connected returns
-/// [`LinkForwardRefused`], which the caller raises as LINK/INVALID "Disconn"
-/// (`:677-680`), and triggers nothing unless it is
-/// [`PutAdmission::Opening`].
+/// [`LinkSet::forward_handle`] and held by the link's parse. pvxs
+/// `pvaScanForward` (`pvxs/ioc/pvalink_lset.cpp:672-688`): a forward is never
+/// deferred and carries no value.
 pub trait LinkForward: Send + Sync {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused>;
+    /// Whether the link takes a forward now, as [`LinkSet::put_admission`]
+    /// answers for a value. Runs on the record-processing thread with the
+    /// record held: it MUST NOT block, allocate or resolve a name. The record
+    /// takes LINK/INVALID "Disconn" (`:677-680`) unless it is
+    /// [`PutAdmission::Connected`], and a refused forward is not made.
+    fn admission(&self) -> PutAdmission;
+
+    /// Forward: in its place among the values the database hands this lset's
+    /// [`LinkSet::put_staged`], off the record's thread. It MUST NOT wait, as
+    /// what was staged behind it does until it returns. An lset with forwards
+    /// ends a plain put on its first poll: while one goes on, a newer value of
+    /// its link stays behind it, and the forward staged after that value does not.
+    fn forward(&self);
 }
 
-/// The link is not connected; the source record takes LINK/INVALID.
+/// The link takes no forward now; the source record takes LINK/INVALID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkForwardRefused;
 
@@ -69,9 +75,11 @@ pub struct LinkForwardRefused;
 struct NoForward;
 
 impl LinkForward for NoForward {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
-        Ok(())
+    fn admission(&self) -> PutAdmission {
+        PutAdmission::Connected
     }
+
+    fn forward(&self) {}
 }
 
 use crate::types::EpicsValue;

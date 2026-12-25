@@ -2712,13 +2712,7 @@ impl PvaLink {
         defer: bool,
     ) -> PvaLinkResult<usize> {
         let retry = staged.retry;
-        let pv_name = || self.config.pv_name.clone();
-        let found = || self.client.is_found(&self.config.pv_name);
-        let written = match self.channel.write(link, field, staged, defer, found) {
-            Ok(written) => written,
-            Err(Refused::Disconnected) => return Err(PvaLinkError::Disconnected(pv_name())),
-            Err(Refused::Removed) => return Err(PvaLinkError::Removed(pv_name())),
-        };
+        let written = self.hand_over(link, field, staged, defer)?;
         let Some(sending) = written.sending else {
             return Ok(0);
         };
@@ -2736,6 +2730,22 @@ impl PvaLink {
             Err(e) if is_disconnect(&e) && retry => Ok(0),
             Err(e) => Err(PvaLinkError::Pva(e)),
         }
+    }
+
+    /// [`Connection::write`] on this link's channel.
+    fn hand_over(
+        &self,
+        link: Writer<'_>,
+        field: &str,
+        staged: StagedPut,
+        defer: bool,
+    ) -> PvaLinkResult<Written> {
+        let pv_name = || self.config.pv_name.clone();
+        let found = || self.client.is_found(&self.config.pv_name);
+        (self.channel.write(link, field, staged, defer, found)).map_err(|refused| match refused {
+            Refused::Disconnected => PvaLinkError::Disconnected(pv_name()),
+            Refused::Removed => PvaLinkError::Removed(pv_name()),
+        })
     }
 
     /// Number of links whose write is staged on this channel: the
@@ -2779,11 +2789,18 @@ impl PvaLink {
     /// every link to the PV and its `config` is only the first opener's.
     /// The forward is `link`'s write, with no value.
     pub async fn scan_forward(&self, link: LinkSerial, retry: bool) -> PvaLinkResult<()> {
-        self.forward(Writer::Own(link), retry).await
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("a pva link put is awaited on the IOC's reactor");
+        self.forward(Writer::Own(link), retry, &reactor)
     }
 
-    /// [`Self::scan_forward`] as `link`.
-    pub(crate) async fn forward(&self, link: Writer<'_>, retry: bool) -> PvaLinkResult<()> {
+    /// [`Self::scan_forward`] as `link`, its put on `reactor`.
+    pub(crate) fn forward(
+        &self,
+        link: Writer<'_>,
+        retry: bool,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+    ) -> PvaLinkResult<()> {
         let staged = StagedPut {
             value: QueuedPut::Forward,
             proc: ProcMode::Pp,
@@ -2792,7 +2809,10 @@ impl PvaLink {
         };
         // "FWD_LINK is never deferred, and always results in a Put"
         // (`pvxs/ioc/pvalink_lset.cpp:682`).
-        self.put(link, "", staged, false).await.map(|_| ())
+        if let Some(sending) = self.hand_over(link, "", staged, false)?.sending {
+            spawn_put(reactor, &self.client, &self.config.pv_name, sending);
+        }
+        Ok(())
     }
 
     /// True when the link currently has a live upstream connection.

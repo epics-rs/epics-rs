@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::{
-    LinkForward, LinkForwardRefused, LinkHolder, LinkOpen, LinkPutOp, LinkRef, LinkSet, PvDatabase,
+    LinkForward, LinkHolder, LinkOpen, LinkPutOp, LinkRef, LinkSet, PutAdmission, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
@@ -56,9 +56,11 @@ impl LinkSet for Opens {
 struct Down;
 
 impl LinkForward for Down {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
-        Err(LinkForwardRefused)
+    fn admission(&self) -> PutAdmission {
+        PutAdmission::Refused
     }
+
+    fn forward(&self) {}
 }
 
 const DB: &str = r#"record(fanout, "PF:FAN") {}"#;

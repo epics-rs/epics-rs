@@ -1577,10 +1577,11 @@ impl SearchEngineState {
     /// A reply to `cid`'s search on a rung, found or dropped. One echoing a
     /// datagram of the round that sent the search, or echoing none, times the
     /// round trip and counts toward the round (`searchTimer.cpp:335-361`),
-    /// and the one completing a fully answered round sends the rung's
-    /// waiting channels at once. A dropped reply, from a server in the
-    /// penalty box, behind an open breaker or on `EPICS_RS_CLIENT_IGNORE`,
-    /// counts too: it came back, and C, which drops none, counts every one.
+    /// one echoing a later datagram only counts, and the one completing a
+    /// fully answered round sends the rung's waiting channels at once. A
+    /// dropped reply, from a server in the penalty box, behind an open breaker
+    /// or on `EPICS_RS_CLIENT_IGNORE`, counts too: it came back, and C, which
+    /// drops none, counts every one.
     /// Only a search sent in the round counts, and once, so a round never
     /// counts more replies than searches.
     fn count_reply(&mut self, cid: u32, of: Answers, now: Instant) {
@@ -1603,16 +1604,18 @@ impl SearchEngineState {
             seq_end: self.dgram_seq,
             ..r.last
         };
-        let Some(measured) = round.round_trip(of, now) else {
+        if round.round_trip(of, now).is_none() {
             return;
-        };
+        }
         p.slot = Slot::EarlyResp {
             rung,
             key,
             replied: true,
             bucket,
         };
-        self.rtte.update(measured);
+        if let Some(measured) = r.last.round_trip(of, now) {
+            self.rtte.update(measured);
+        }
         r.search_responses += 1;
         r.answered |= r.search_responses == r.search_attempts;
         r.restart_if_answered(now);
@@ -5015,6 +5018,33 @@ mod tests {
         }
         assert_eq!(state.next_due(), Some(replied_at));
         assert_eq!(searches(&state.expire_due(replied_at)[0]).1, [2]);
+    }
+
+    /// C times a reply only from the datagrams of its own round
+    /// (`searchTimer.cpp:335-346`): one numbered after them was held for a
+    /// later datagram, so it counts toward the round and times nothing.
+    #[test]
+    fn a_reply_numbered_after_its_round_counts_and_times_nothing() {
+        for (past_the_end, counts, times) in [(-1, false, false), (0, true, true), (1, true, false)]
+        {
+            let t0 = Instant::now();
+            let mut state = engine(t0);
+            schedule(&mut state, 1, SearchReason::Initial, t0);
+            let sent_at = step_until(&mut state, 1, |state, _| {
+                matches!(state.pending[&1].slot, Slot::EarlyResp { rung: 7, .. })
+            });
+            let end = state.rungs[7].last.seq_end;
+            schedule(&mut state, 2, SearchReason::Initial, sent_at);
+            assert_eq!(searches(&state.expire_due(sent_at)[0]), (end + 1, vec![2]));
+
+            let replied_at = deadline_after(sent_at, Duration::from_millis(500));
+            let echoed = end.checked_add_signed(past_the_end).unwrap();
+            state.take_found(1, Answers::Datagram(echoed), replied_at);
+            let r = &state.rungs[7];
+            assert_eq!(r.search_responses, u32::from(counts), "{past_the_end}");
+            let timed = state.rtte.get() > MIN_ROUND_TRIP_ESTIMATE_SECS;
+            assert_eq!(timed, times, "{past_the_end}");
+        }
     }
 
     /// A reply to a search of the ring times the round trip too

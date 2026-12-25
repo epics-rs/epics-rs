@@ -282,7 +282,8 @@ The search engine combines several layered policies:
    server echoes. The echo times the round trip for the estimate above
    and tells a reply to the rung's last round (`count_reply`) from one to
    an earlier; a server answering several datagrams at once echoes the
-   last one's number, so any number from the round's first on counts;
+   last one's number, so any number from the round's first on counts,
+   and one of the round's own times the round trip;
    resolution never depends on it, so every SEARCH response resolves,
    as libca `searchRespAction` does.
 

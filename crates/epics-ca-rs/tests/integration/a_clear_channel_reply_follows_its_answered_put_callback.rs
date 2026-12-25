@@ -9,9 +9,9 @@
 //! queue here as well, which a CLEAR_CHANNEL reply written straight to the
 //! circuit overtook.
 //!
-//! An `ai` record completes the put at once, so it is always answered and the
-//! order is the whole check. Both receive loops are driven: each runs its
-//! event queue's consumer differently.
+//! An `ai` record completes the put at once, and with no callback pending it is
+//! answered at once, so the order is the whole check. Both receive loops are
+//! driven: each runs its event queue's consumer differently.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,7 +19,10 @@ use std::sync::Arc;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_ca_rs::protocol::{CA_PROTO_CLEAR_CHANNEL, CA_PROTO_WRITE_NOTIFY};
-use raw_ca::{clear_channel_frame, cmmd_of, connect_and_handshake, create_channel, write_frame};
+use raw_ca::{
+    clear_channel_frame, cmmd_of, connect_and_handshake, create_channel, wait_for_callbacks,
+    write_frame,
+};
 
 const PV: &str = "CLEAR:AI";
 const ROUNDS: u32 = 200;
@@ -32,6 +35,8 @@ fn id_of(frame: &[u8]) -> u32 {
 /// replies are owed at once.
 fn clear_behind_an_answered_put(addr: SocketAddr) {
     let mut c = connect_and_handshake(addr);
+    // The async server's access security requests some as it is built.
+    wait_for_callbacks();
     for round in 0..ROUNDS {
         let cid = 0x100 + round;
         let ioid = 0x10_0000 + round;

@@ -594,6 +594,7 @@ double  theta2LoMot;
 
 #include "monoMove.h"
 #define DONE	hr_Done
+#define STARTED	initSeqDone
 #define ASKED_THETA2	5
 #define ASKED_WORLD	6
 #define REQUESTS	ASK(ASKED_WORLD, worldOff, worldOff_mon, 0, 0); \

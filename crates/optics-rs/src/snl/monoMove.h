@@ -44,6 +44,7 @@
  *
  * A program defines
  *	DONE	no move and no typed setpoint is open
+ *	STARTED	theta is its motor's, and the limits it is held to are read
  *	REQUESTS	ASK of every setpoint, the one that wins last
  *	TWEAKED	tweaks that were pressed and still wait
  *	TYPED	what else is typed for Put and not looked at yet, with these
@@ -171,21 +172,30 @@ double	wanted;
 int	held;
 
 /* The PV is read, as an event may be the late echo of an earlier put. A held
- * request that a limit draws in is not a new one. */
+ * request that a limit draws in is not a new one. An ECHO is the readback, put
+ * back by the PV's own record, and nobody's request: it is taken over as it
+ * is AT_RDBK, or else by a pass that sends no motor. */
 double	own;
-#define ASK(WHAT, VAR, FLAG, LO, HI) \
+int	echo;
+#define ASK(WHAT, VAR, FLAG, LO, HI)	ASK_OF(WHAT, VAR, FLAG, LO, HI, 0, 0)
+#define ASK_OF(WHAT, VAR, FLAG, LO, HI, ECHO, AT_RDBK) \
 	VAR = CLAMPED(VAR, LO, HI); \
 	if (efTestAndClear(FLAG) || !asked) { \
 		own = VAR; \
-		if (pvGet(VAR) == pvStatOK && !SAME(VAR, own)) { \
-			if (asked != WHAT || !SAME(VAR, CLAMPED(wanted, LO, HI))) { \
-				held = 0; \
+		if (pvGet(VAR) != pvStatOK || SAME(VAR, own)) { \
+			if (asked == WHAT) asked = 0; \
+		} else { \
+			echo = (ECHO); \
+			if (echo && (AT_RDBK || (asked && asked != WHAT))) { \
+				if (asked == WHAT) asked = 0; \
+			} else { \
+				if (asked != WHAT || !SAME(VAR, CLAMPED(wanted, LO, HI))) { \
+					held = echo; \
+				} \
+				asked = WHAT; \
+				wanted = VAR; \
+				VAR = own; \
 			} \
-			asked = WHAT; \
-			wanted = VAR; \
-			VAR = own; \
-		} else if (asked == WHAT) { \
-			asked = 0; \
 		} \
 	}
 
@@ -199,14 +209,14 @@ double	own;
 
 /* What Put means to the drive: PUT_NOW, and one more for each thing typed before
  * it, which passes first. They are counted once, or a client that goes on typing
- * would keep Put waiting. Until the start has read theta from its motor, Put
- * would drive the one the IOC came up with. */
+ * would keep Put waiting. Before the program has STARTED, Put would drive the
+ * theta the IOC came up with. */
 #define NO_PUT	0
 #define PUT_NOW	1
 #define PUT_LATER	(putPass > PUT_NOW)
 int	putPass;
 #define LOOK_FOR_PUT \
-	if (!putVals || !initSeqDone) { \
+	if (!putVals || !(STARTED)) { \
 		putPass = NO_PUT; \
 	} else if (autoMode) { \
 		putPass = PUT_NOW; \

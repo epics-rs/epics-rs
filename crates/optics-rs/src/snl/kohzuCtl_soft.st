@@ -140,6 +140,10 @@ assign  ELo to "{P}{MONO}E.LLM";
 double  ERdbk;
 assign  ERdbk to "{P}{MONO}ERdbk";
 
+double  EStep;
+assign  EStep to "{P}{MONO}E.MRES";
+monitor EStep;
+
 double  lambda;
 assign  lambda to "{P}{MONO}Lambda";
 
@@ -157,6 +161,10 @@ assign  lambdaLo to "{P}{MONO}Lambda.LLM";
 
 double  lambdaRdbk;
 assign  lambdaRdbk to "{P}{MONO}LambdaRdbk";
+
+double  lambdaStep;
+assign  lambdaStep to "{P}{MONO}Lambda.MRES";
+monitor lambdaStep;
 
 /* C defect: monitored theta itself, so a theta event landing after
  * thChanged clamped it, such as the unclamped echo of the put that led
@@ -179,6 +187,10 @@ assign  thetaLo to "{P}{MONO}Theta.LLM";
 
 double  thetaRdbk;
 assign  thetaRdbk to "{P}{MONO}ThetaRdbk";
+
+double  thetaStep;
+assign  thetaStep to "{P}{MONO}Theta.MRES";
+monitor thetaStep;
 
 /* The following are "soft" PV's that contain motor information that is
  * either echoed to or echoed from the actual motor records. The reason
@@ -544,9 +556,15 @@ int willViolateLimit;
 
 #include "monoMove.h"
 #define DONE	kohzuDone
-#define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, 0, 0); \
-	ASK(ASKED_LAMBDA, lambda, lambda_mon, 0, 0); \
-	ASK(ASKED_E, E, E_mon, 0, 0)
+#define STARTED	(initSeqDone && thetaLo > 0)
+/* E, Lambda and Theta are motor records: one that was not sent itself takes its
+ * readback, in whole steps, for its value when Moving goes to 0. */
+int	atRdbk;
+#define IS_RDBK(VAR, RDBK, STEP)	(fabs(VAR - STEP*floor(RDBK/STEP + .5)) < 1e-6*STEP)
+#define REQUESTS	atRdbk = (fabs(theta - thetaRdbk) <= thetaStep); \
+	ASK_OF(ASKED_THETA, theta, theta_mon, 0, 0, IS_RDBK(theta, thetaRdbk, thetaStep), atRdbk); \
+	ASK_OF(ASKED_LAMBDA, lambda, lambda_mon, 0, 0, IS_RDBK(lambda, lambdaRdbk, lambdaStep), atRdbk); \
+	ASK_OF(ASKED_E, E, E_mon, 0, 0, IS_RDBK(E, ERdbk, EStep), atRdbk)
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define TWEAKED	0
 #define TYPED	(LATTICE_TYPED + efTest(yOffset_mon))
@@ -928,8 +946,7 @@ state thChanged {
 				sprintf(seqMsg2, "Set to Manual Mode");
 				pvPut(seqMsg2);
 			} else {
-				/* The start does not know the limits yet. */
-				willViolateLimit = (thetaLo < thetaHi);
+				willViolateLimit = 1;
 			}
 		}
 		SHOW(lambda, D*sin(theta/radConv));
@@ -1078,7 +1095,7 @@ state moveKohzu {
 	when (PUT_LATER && !willViolateLimit && efTestAndClear(yOffset_mon)) {
 	} state offsetChanged
 
-	when (autoMode || putPass != NO_PUT || useSetMode) {
+	when ((STARTED) && (autoMode || putPass != NO_PUT || useSetMode)) {
 		if (willViolateLimit) {
 			COMMAND_IGNORED;
 			kohzuDone = 1;

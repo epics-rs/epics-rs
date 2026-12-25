@@ -678,12 +678,16 @@ impl Scene {
 
     /// The operator reads that a switch ended the motion.
     fn assert_ended_by_switch(&self, r: &Rig, hit: &[&str]) {
+        self.assert_switch_told(r, hit);
+        assert_eq!(r.f(r.prog.moving), 0.0, "{}", r.shown());
+    }
+
+    fn assert_switch_told(&self, r: &Rig, hit: &[&str]) {
         let shown = r.shown();
         assert!(hit.contains(&r.s(r.prog.msg1).as_str()), "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Setting to Manual Mode", "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.mode), 0.0, "{shown}");
-        assert_eq!(r.f(r.prog.moving), 0.0, "{shown}");
     }
 
     /// The first motor rests on its switch, where its own record drove it,
@@ -1844,32 +1848,59 @@ impl Scene {
         .await;
     }
 
-    /// Put pressed while the program starts waits for the angle it reads from
-    /// the motor, and does not drive the one its records came up with.
-    async fn a_put_in_the_start(self) {
-        let Prog {
-            ack, put, theta, ..
-        } = *self.prog;
+    /// `button` pressed by the start's first put of `by`, with theta come up at
+    /// 12 degrees and the motors elsewhere.
+    async fn pressed_in_the_start(&self, by: &str, button: &str) -> Rig {
+        let theta = self.prog.theta;
         let theta = theta.trim_end_matches(".VAL");
         let rtyp = if theta == self.prog.theta {
             "ao"
         } else {
             "motor"
         };
+        let by_rtyp = if by == self.prog.ack { "bo" } else { "ao" };
         let records = format!(
-            "record(bo, \"{ack}\") {{ field(FLNK, \"M:press\") }}\n\
+            "record({by_rtyp}, \"{by}\") {{ field(FLNK, \"M:press\") }}\n\
              record(calcout, \"M:press\") {{\n\
              field(CALC, \"1\") field(OOPT, \"Transition To Non-zero\")\n\
-             field(OUT, \"{put} PP\")\n\
+             field(OUT, \"{button} PP\")\n\
              }}\n\
              record({rtyp}, \"{theta}\") {{ field(VAL, \"12\") }}\n"
         );
         let r = local(self.prog, &self.axes, &records).await;
-        r.until("Put pressed", |r| r.f("M:press.OVAL") == 1.0).await;
+        r.until("the button pressed", |r| r.f("M:press.OVAL") == 1.0)
+            .await;
+        r
+    }
+
+    /// Put, typed while the program starts, does not drive to the theta that
+    /// the IOC came up with.
+    async fn a_put_in_the_start(self) {
+        let r = self
+            .pressed_in_the_start(self.prog.ack, self.prog.put)
+            .await;
         r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
         r.rests().await;
         self.there(&r, 10.0);
         self.stays(&r).await;
+    }
+
+    /// Set, switched on while the program starts, does not make that theta the
+    /// motor's position.
+    async fn set_in_the_start(self, use_set: &str) {
+        let r = self.pressed_in_the_start(self.prog.ack, use_set).await;
+        r.idle().await;
+        r.idle().await;
+        assert_eq!(r.f(&self.first("OFF")), 0.0, "{}", r.shown());
+        assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
+    }
+
+    /// Auto, switched on while the program starts, sends no motor.
+    async fn auto_in_the_start(self, target: &str) {
+        let r = self.pressed_in_the_start(target, self.prog.mode).await;
+        self.stays(&r).await;
+        let first: Vec<f64> = self.axes.iter().map(|a| a.pos).collect();
+        assert_eq!(r.of_motors("VAL"), first, "{}", r.shown());
     }
 
     /// Set, typed before Put, sends no motor.
@@ -2410,6 +2441,28 @@ impl Scene {
         r
     }
 
+    /// Stopped again after Put took the motors on. Put drives what is shown.
+    async fn a_stop_after_put_went_on(self) {
+        let r = self.stopped_on_the_way().await;
+        let from = self.at(&r);
+        r.put(self.prog.put, 1.0).await;
+        r.until("the first motor further on", |r| self.at(r) > from + 0.1)
+            .await;
+        self.stop(&r).await;
+        r.until("the motors stopped", |r| {
+            r.of_motors("DMOV").iter().all(|done| *done == 1.0)
+        })
+        .await;
+        let stopped = r.of_motors("VAL");
+        r.rests().await;
+        self.stays(&r).await;
+        let now = r.of_motors("VAL");
+        let same = stopped.iter().zip(&now).all(|(s, n)| (s - n).abs() < 1e-3);
+        assert!(same, "{stopped:?} {now:?} {}", r.shown());
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+        self.put_to(&r, r.f(self.prog.theta)).await;
+    }
+
     async fn a_same_value_after_a_stop_drives(self) {
         let r = self.stopped_on_the_way().await;
         let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
@@ -2540,9 +2593,11 @@ impl Scene {
         r.until("the first motor on its switch", |r| self.on_switch(r))
             .await;
         r.rests().await;
-        self.assert_ended_by_switch(&r, &[self.hit]);
+        self.assert_switch_told(&r, &[self.hit]);
         assert!((r.f(self.prog.e) / e - 1.0).abs() < 1e-6, "{}", r.shown());
+        // A soft motor typed at while it moved raises Moving once more at Done.
         self.stays(&r).await;
+        r.moving_ends().await;
     }
 
     /// The last motor takes nothing, which shows when the first is there.
@@ -3050,6 +3105,7 @@ cases! {
     kohzu_a_switch_met_with_a_request_waiting: kohzu().a_switch_met_with_a_request_waiting();
     kohzu_a_refusal_with_a_request_waiting: kohzu().free().a_refusal_at_the_drive_with_a_request_waiting("M:KohzuThetaSetAO");
     kohzu_a_same_value_again: kohzu().free().a_same_value_again();
+    kohzu_a_stop_after_put_went_on: kohzu().free().a_stop_after_put_went_on();
     kohzu_a_same_value_after_a_stop: kohzu().free().a_same_value_after_a_stop_drives();
     kohzu_a_new_soft_limit_after_a_stop: kohzu().free().a_new_soft_limit_after_a_stop();
     kohzu_a_same_value_in_manual: kohzu().free().a_same_value_in_manual_waits_for_put();
@@ -3079,7 +3135,12 @@ cases! {
     kohzu_soft_a_refused_energy_behind_a_good_one: kohzu_soft().free().limits("z", -500.0, 110.0).a_refused_energy_behind_a_good_one("M:m:ThetaSet");
     kohzu_soft_the_speeds_after_a_refusal: kohzu_soft().free().limits("z", -500.0, 110.0).the_speeds_after_a_refusal("M:m:ThetaSet", "M:m:SpeedCtrl");
     kohzu_soft_a_put_in_a_stream_of_offsets: kohzu_soft().free().a_put_in_a_stream_of("M:m:ThetaSet", "M:m:yOffset", [17.4999999, 17.5]);
+    kohzu_soft_a_stop_after_put_went_on: kohzu_soft().free().a_stop_after_put_went_on();
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_in_the_start: kohzu_soft().free().a_put_in_the_start();
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_set_in_the_start: kohzu_soft().free().set_in_the_start("M:m:UseSet");
+    kohzu_soft_auto_in_the_start: kohzu_soft().free().auto_in_the_start("M:m:ThetaSet");
     kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
@@ -3155,6 +3216,7 @@ cases! {
     ml_mono_a_switch_met_with_a_request_waiting: ml_mono().a_switch_met_with_a_request_waiting();
     ml_mono_a_refusal_with_a_request_waiting: ml_mono().free().a_refusal_at_the_drive_with_a_request_waiting("M:ml_monoThetaSet");
     ml_mono_a_same_value_again: ml_mono().free().a_same_value_again();
+    ml_mono_a_stop_after_put_went_on: ml_mono().free().a_stop_after_put_went_on();
     ml_mono_a_same_value_after_a_stop: ml_mono().free().a_same_value_after_a_stop();
     ml_mono_a_setpoint_processed_after_a_stop: ml_mono().free().a_setpoint_processed_after_a_stop(&["M:ml_monoE", "M:ml_monoLambda", "M:ml_monoTheta"]);
     ml_mono_a_site_that_reads_the_energy: ml_mono().free().a_site_that_reads_the_energy();
@@ -3209,6 +3271,7 @@ cases! {
     hr_a_switch_met_with_a_request_waiting: hr().a_switch_met_with_a_request_waiting();
     hr_a_refusal_with_a_request_waiting: hr().free().a_refusal_with_a_request_waiting();
     hr_a_same_value_again: hr().free().a_same_value_again();
+    hr_a_stop_after_put_went_on: hr().free().a_stop_after_put_went_on();
     hr_a_same_value_after_a_stop: hr().free().a_same_value_after_a_stop();
     hr_a_setpoint_processed_after_a_stop: hr().free().a_setpoint_processed_after_a_stop(&["M:HR1_EAO", "M:HR1_LambdaAO", "M:HR1_Theta1AO", "M:HR1_Theta2AO"]);
     hr_a_site_that_reads_the_energy: hr().free().a_site_that_reads_the_energy();

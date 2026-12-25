@@ -544,6 +544,7 @@ double temp;
 
 #include "monoMove.h"
 #define DONE	ml_monoDone
+#define STARTED	initSeqDone
 #define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)

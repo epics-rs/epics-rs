@@ -2030,6 +2030,68 @@ async fn a_put_of_the_drive_limit_is_taken() {
     assert_eq!(orders(&rig, from), ["!H-1 M 200 2000", "!H-1 M 400 2000"]);
 }
 
+/// What is sent is what the records show: a width, a height or a center takes
+/// a blade no further than its own DRVH or DRVL.
+#[epics_base_rs::epics_test]
+async fn a_slit_move_stops_at_the_drive_limits_of_its_blades() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (field, limit) in [
+        ("l.DRVH", "1.5"),
+        ("l.DRVL", "-0.5"),
+        ("t.DRVH", "0.5"),
+        ("b.DRVH", "10"),
+        ("b.DRVL", "-0.25"),
+    ] {
+        put_hsc(&rig, field, limit).await;
+    }
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "width", "5").await;
+    h_at(&rig, 1.5, 3.0).await;
+    put_hsc(&rig, "h0", "3").await;
+    h_at(&rig, -0.5, 5.25).await;
+    put_hsc(&rig, "height", "2").await;
+    v_at(&rig, 1.0, 0.5).await;
+    put_hsc(&rig, "v0", "1.25").await;
+    v_at(&rig, -0.25, 0.5).await;
+    let moves = [
+        "!H-1 M 1400 2000",
+        "!H-1 M 600 2900",
+        "!V-1 M 600 800",
+        "!V-1 M 600 300",
+    ];
+    assert_eq!(orders(&rig, from), moves);
+}
+
+/// A record already at its limit posts nothing for a value past it, and the
+/// program waits for that post: a client's put made meanwhile is a put like
+/// any other.
+#[epics_base_rs::epics_test]
+async fn a_put_while_a_target_past_its_limit_is_shown_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
+    put_hsc(&rig, "width", "5").await;
+    ms(50).await;
+    put_hsc(&rig, "l", "0.5").await;
+    h_at(&rig, 0.5, 3.0).await;
+    put_hsc(&rig, "l", "1").await;
+    h_at(&rig, 1.0, 3.0).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "width", "7").await;
+    ms(50).await;
+    put_hsc(&rig, "l", "-3").await;
+    said(&rig, "H soft limits exceeded").await;
+    quiet().await;
+    let orders = orders(&rig, from);
+    assert!(!orders.iter().any(|c| c.contains(" M -400 ")), "{orders:?}");
+}
+
 /// The program disables an event only within its own load, which no client's
 /// put can enter. Held by hand: the value put is taken all the same.
 #[epics_base_rs::epics_test]

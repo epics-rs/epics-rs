@@ -199,6 +199,7 @@ double width_at;      double height_at;
 double h0_at;         double v0_at;
 double first;
 double shown;
+double held;
 double voided;
 double center;        double gap;
 int    refused;       int    echo;
@@ -421,26 +422,31 @@ int    v_valid;
 /*
  * Put the target in force into its record, unless a client's put is there.
  * Our own put comes back as a monitor: take it here, where it is known, and
- * keep a client's put that came just before it.
+ * keep a client's put beside it. The record may limit our value (DRVH, DRVL):
+ * "held" is what it took.
  */
-#define SHOW(VAR) {							\
+#define SHOW(AXIS, VAR) {						\
   if (VAR != VAR##_set && !VAR##_at && !efTest (VAR##_mon)) {		\
     shown = VAR;							\
     PVPUT (VAR, VAR##_set);						\
+    pvGet (VAR);							\
+    held = VAR;								\
     echo = 0;								\
     for (i = 0; !echo && i < SHOW_TICKS; i++) {				\
       while (!echo && pvGetQ (VAR)) {					\
-        if (VAR == VAR##_set) echo = 1; else NEWS (VAR);		\
+        if (VAR == VAR##_set || VAR == held) echo = 1; else NEWS (VAR);	\
       }									\
       if (!echo) epicsThreadSleep(.002);				\
     }									\
+    /* a move is sent to what the records took */			\
+    if (AXIS##_state == TARGET_ASKED) VAR##_set = echo ? VAR : held;	\
     VAR = VAR##_set;							\
-    if (!echo) VAR##_at = 0;	/* the record changed our value */	\
   }									\
 }
 #define SHOW_TICKS 100
-#define SHOW_ALL(LOW, HIGH, CENTER, GAP) {				\
-  SHOW (LOW); SHOW (HIGH); SHOW (CENTER); SHOW (GAP);			\
+#define SHOW_ALL(AXIS, LOW, HIGH, CENTER, GAP) {			\
+  SHOW (AXIS, LOW);     SHOW (AXIS, HIGH);				\
+  SHOW (AXIS, CENTER);  SHOW (AXIS, GAP);				\
 }
 
 /*
@@ -452,7 +458,7 @@ int    v_valid;
   if (AXIS##_state == TARGET_READ) {					\
     LOW##_set = LOW##_old;        HIGH##_set = HIGH##_old;		\
     CENTER##_set = CENTER##_old;  GAP##_set = GAP##_old;		\
-    SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
+    SHOW_ALL (AXIS, LOW, HIGH, CENTER, GAP);				\
   }									\
   if (AXIS##_state == TARGET_ASKED) {					\
     LOW##_set = pos_ag;           HIGH##_set = pos_bg;			\
@@ -530,7 +536,7 @@ int    v_valid;
     PVPUT (error, refused);						\
     if (!refused) PVPUTSTR (errMsg, "no error");			\
   }									\
-  SHOW_ALL (LOW, HIGH, CENTER, GAP);					\
+  SHOW_ALL (AXIS, LOW, HIGH, CENTER, GAP);				\
 }
 
 /* send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came */

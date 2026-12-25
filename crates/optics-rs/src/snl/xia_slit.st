@@ -764,7 +764,7 @@ string  hsc_response;
 ** came just before it is ahead of it in the queue, and its event is seen by
 ** then. The record may limit our value (DRVH, DRVL): "held" is what it took. */
 #define SHOW_TICKS      (100)
-#define SHOW(VAR)                                                   \
+#define SHOW(AXIS,VAR)                                              \
 {                                                                   \
     if (!VAR##_at)                                                  \
     {                                                               \
@@ -785,17 +785,20 @@ string  hsc_response;
                 }                                                   \
                 if (!echo) epicsThreadSleep(0.002);                 \
             }                                                       \
+            /* a move is sent to what the records took */           \
+            if (AXIS##_state == TARGET_ASKED)                       \
+                VAR##_set = echo ? VAR : held;                      \
             VAR = VAR##_set;                                        \
         }                                                           \
         if (!efTest(VAR##_event_mon)) VAR##_at = 0;                 \
     }                                                               \
 }
-#define SHOW_ALL(LOW,HIGH,CENTER,GAP)   \
-{                                       \
-    SHOW(LOW);                          \
-    SHOW(HIGH);                         \
-    SHOW(CENTER);                       \
-    SHOW(GAP);                          \
+#define SHOW_ALL(AXIS,LOW,HIGH,CENTER,GAP)  \
+{                                           \
+    SHOW(AXIS,LOW);                         \
+    SHOW(AXIS,HIGH);                        \
+    SHOW(AXIS,CENTER);                      \
+    SHOW(AXIS,GAP);                         \
 }
 /* Every end of a move ends here, once the targets show it. A put that waits
 ** keeps the busy record for its own move. */
@@ -816,7 +819,7 @@ string  hsc_response;
         HIGH##_set = HIGH##_old;                                            \
         CENTER##_set = CENTER##_old;                                        \
         GAP##_set = GAP##_old;                                              \
-        SHOW_ALL(LOW,HIGH,CENTER,GAP);                                      \
+        SHOW_ALL(AXIS,LOW,HIGH,CENTER,GAP);                                 \
     }                                                                       \
     if (AXIS##_state == TARGET_ASKED)                                       \
     {                                                                       \
@@ -953,7 +956,7 @@ string  hsc_response;
         }                                                                   \
         if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }      \
     }                                                                       \
-    SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \
+    SHOW_ALL(AXIS,LOW,HIGH,CENTER,GAP);                                     \
     if (AXIS##_state < TARGET_ASKED)                                        \
         BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
 }

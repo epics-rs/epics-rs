@@ -1245,6 +1245,89 @@ async fn an_axis_without_a_position_is_read_again() {
     settled(&rig, &[("error", 0.0), ("l.LOPR", -2.5)]).await;
 }
 
+/// What is sent is what the records show: a width, a height or a center takes
+/// a blade no further than its own DRVH or DRVL.
+#[epics_base_rs::epics_test]
+async fn a_slit_move_stops_at_the_drive_limits_of_its_blades() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    for (field, limit) in [
+        ("l.DRVH", "1.5"),
+        ("l.DRVL", "-0.5"),
+        ("t.DRVH", "0.5"),
+        ("b.DRVH", "10"),
+        ("b.DRVL", "-0.25"),
+    ] {
+        put_hsc(&rig, field, limit).await;
+    }
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "width", "5").await;
+    h_axis(&rig, 1.5, 3.0).await;
+    put_hsc(&rig, "h0", "3").await;
+    h_axis(&rig, -0.5, 5.25).await;
+    put_hsc(&rig, "height", "2").await;
+    v_axis(&rig, 1.0, 0.5).await;
+    put_hsc(&rig, "v0", "1.25").await;
+    v_axis(&rig, -0.25, 0.5).await;
+    let moves = [
+        "!H-1 M 1400 2000",
+        "!H-1 M 600 2900",
+        "!V-1 M 600 800",
+        "!V-1 M 600 300",
+    ];
+    assert_eq!(orders(&rig, from), moves);
+}
+
+/// A blade past its record's DRVH stays, also when the other one is asked to
+/// move.
+#[epics_base_rs::epics_test]
+async fn a_position_past_the_drive_limit_moves_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1.5").await;
+    let from = rig.hsc.seen().len();
+    for _ in 0..2 {
+        locate_at(&rig, 3.0, 2.0).await;
+        settled(&rig, &[("l", 1.5), ("lRB", 3.0), ("width", 5.0)]).await;
+        quiet().await;
+    }
+    assert_eq!(orders(&rig, from), [""; 0]);
+    put_hsc(&rig, "r", "2.5").await;
+    settled(&rig, &[("rRB", 2.5), ("width", 5.5), ("hBusy", 0.0)]).await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 2000 1800"]);
+}
+
+/// A record already at its limit posts nothing for a value past it, and the
+/// program waits for that post: a client's put made meanwhile is a put like
+/// any other.
+#[epics_base_rs::epics_test]
+async fn a_put_while_a_target_past_its_limit_is_shown_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1").await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
+    put_hsc(&rig, "width", "5").await;
+    ms(50).await;
+    put_hsc(&rig, "l", "0.5").await;
+    h_axis(&rig, 0.5, 3.0).await;
+    put_hsc(&rig, "l", "1").await;
+    h_axis(&rig, 1.0, 3.0).await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "width", "7").await;
+    ms(50).await;
+    put_hsc(&rig, "l", "-3").await;
+    said(&rig, "H soft limits exceeded").await;
+    quiet().await;
+    let orders = orders(&rig, from);
+    assert!(!orders.iter().any(|c| c.contains(" M -400 ")), "{orders:?}");
+}
+
 /// The program with init's first read sent and no position read yet.
 async fn reading_at_start() -> Rig {
     let rig = rig::start(

@@ -112,9 +112,9 @@ fn frames_staged_between_sends_allocate_nothing_body() {
                 Some(hdr)
             });
         }
-        let batch = drain.take();
+        let mut batch = drain.take();
         assert_eq!(
-            batch.pieces().map(<[u8]>::len).sum::<usize>(),
+            batch.pieces().map(|piece| piece.len()).sum::<usize>(),
             MONITOR_CREDIT * 24
         );
         batch.written();
@@ -150,8 +150,11 @@ fn a_large_frame_allocates_nothing_once_the_buffers_have_their_size_body() {
                 .ok()?;
             Some(hdr)
         });
-        let batch = drain.take();
-        assert_eq!(batch.pieces().map(<[u8]>::len).sum::<usize>(), 24 + PAYLOAD);
+        let mut batch = drain.take();
+        assert_eq!(
+            batch.pieces().map(|piece| piece.len()).sum::<usize>(),
+            24 + PAYLOAD
+        );
         batch.written();
     }
 

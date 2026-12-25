@@ -102,16 +102,14 @@ fn secs_until(due: Instant) -> f64 {
     due.saturating_duration_since(Instant::now()).as_secs_f64()
 }
 
-/// `data` before the longer of the terminators it ends with, or all of it, a
-/// line of its own as in C, if none is set.
-fn before_eos<'a>(data: &'a [u8], mut eos: [&[u8]; 2]) -> Option<&'a [u8]> {
-    eos.sort_by_key(|eos| eos.len());
-    let [short, long] = eos;
-    let before = data.strip_suffix(long);
-    if short.is_empty() {
-        return before;
-    }
-    before.or_else(|| data.strip_suffix(short))
+/// `data` as the end of a line, without the longer of the terminators it ends
+/// with, the read's and the port's own. What comes in a read without one is a
+/// line at once, as in C.
+fn before_eos<'a>(data: &'a [u8], reads: &[u8], own: &[u8]) -> Option<&'a [u8]> {
+    let read_ends = data.strip_suffix(reads);
+    let port_ends = data.strip_suffix(own).filter(|_| !own.is_empty());
+    let lines = [read_ends, port_ends].into_iter().flatten();
+    lines.min_by_key(|line| line.len())
 }
 
 /// `toStr(asynException)`
@@ -1842,7 +1840,7 @@ impl Inner {
                     // Just handle eos as normal end condition.
                     input.end = true;
                 } else if let (Some(deveos), Some(own)) = (deveos(), own)
-                    && let Some(rest) = before_eos(data, [&deveos, &own])
+                    && let Some(rest) = before_eos(data, &deveos, &own)
                 {
                     // Terminator neither cut off nor set by stream: cut it
                     // off now.
@@ -2545,18 +2543,23 @@ mod tests {
     }
 
     #[test]
-    fn a_line_ends_before_the_longer_terminator_that_is_set() {
-        let before = |a: &str, b: &str| {
-            let [one, other] =
-                [[a, b], [b, a]].map(|eos| before_eos(b"34\r\n", eos.map(str::as_bytes)));
-            assert_eq!(one, other);
-            one.map(|line| std::str::from_utf8(line).unwrap())
+    fn a_line_ends_before_the_longer_terminator_that_it_ends_with() {
+        let before = |reads: &str, own: &str| {
+            before_eos(b"34\r\n", reads.as_bytes(), own.as_bytes())
+                .map(|line| std::str::from_utf8(line).unwrap())
         };
         assert_eq!(before("", ""), Some("34\r\n"));
         assert_eq!(before("", "\n"), Some("34\r"));
-        assert_eq!(before("", ";"), None);
-        assert_eq!(before(";", "\n"), Some("34\r"));
-        assert_eq!(before("\r\n", "\n"), Some("34"));
+        assert_eq!(before("", ";"), Some("34\r\n"));
+        assert_eq!(before("\n", ""), Some("34\r"));
+        assert_eq!(before(";", ""), None);
+        for (one, other) in [(";", "\n"), ("\n", ";")] {
+            assert_eq!(before(one, other), Some("34\r"));
+        }
+        for (one, other) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            assert_eq!(before(one, other), Some("34"));
+        }
+        assert_eq!(before(";", ";"), None);
     }
 
     /// startTimer restarts the interface's one timer (timer.cpp:65-126): a

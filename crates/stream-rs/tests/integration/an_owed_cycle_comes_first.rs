@@ -382,8 +382,72 @@ fn before_the_end_of_a_line_that_only_the_terminator_of_another_record_ends() {
 fn before_the_end_of_a_line_that_only_the_ports_own_terminator_ends() {
     if !crate::common::ran_in_own_process() {
         let (begun, ended) = (["12", "1"], ["3478", "2"]);
+        before_a_line_begun_in_the_read_of_another_record("';'", b"\n", begun, "78\n", ended);
+    }
+}
+
+/// C takes it for a line of its own, too.
+#[test]
+fn before_a_piece_that_comes_in_a_read_without_a_terminator() {
+    if !crate::common::ran_in_own_process() {
+        let (begun, ended) = (["34", "2"], ["78", "3"]);
         before_a_line_begun_in_the_read_of_another_record("''", b"\n", begun, "78\n", ended);
     }
+}
+
+/// `REC` with the `format`, on a port whose lines end with LF. Each value of
+/// `OTHER` is what it then reads, without a terminator; `READS` counts them.
+async fn beside_reads_without_a_terminator(format: &str) -> Ioc {
+    let protocol = format!(
+        "PollPeriod = 100000; ReadTimeout = 100000; p {{ in \"{format}\"; }} \
+         other {{ InTerminator = ''; out \"P%s\"; in \"%*s\"; }}"
+    );
+    let other = r#"record(stringout, "OTHER") { field(DTYP, "stream")
+        field(OUT, "@p.proto other DEV 0") field(FLNK, "READS") }
+        record(calc, "READS") { field(CALC, "VAL+1") }"#;
+    let ioc = ioc(&protocol, &format!("{RECORDS}{other}"), true, |_| {}).await;
+    wait_until("the I/O Intr run", || polls(&ioc));
+    driver(&ioc, Ioc::port_idle);
+    let eos = RequestOp::SetInputEos { eos: b"\n".into() };
+    ioc.port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+    ioc
+}
+
+#[test]
+fn before_an_event_that_follows_the_answer_to_another_record() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = beside_reads_without_a_terminator("E%d").await;
+        ioc.put("OTHER", "VAL", "ABCD");
+        ioc.until("READS", "1").await;
+        driver(&ioc, |port| input(port, "E1005\n"));
+        ioc.until("REC", "1005").await;
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// They come faster than `ReadTimeout`, which would end one open line of all.
+#[test]
+fn before_the_next_of_many_answers_to_another_record() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = beside_reads_without_a_terminator("%d").await;
+        for answer in ["1", "2", "3"] {
+            ioc.put("OTHER", "VAL", answer);
+            ioc.until("READS", answer).await;
+            ioc.until("REC", answer).await;
+            ioc.until("N", answer).await;
+        }
+        driver(&ioc, |port| input(port, "4\n"));
+        ioc.until("REC", "4").await;
+        ioc.until("N", "4").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
 }
 
 /// The port layer that looks for the terminator waits for each piece as long

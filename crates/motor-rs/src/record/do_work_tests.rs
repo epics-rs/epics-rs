@@ -8053,6 +8053,7 @@ fn the_same_target_put_in_a_delay_is_served_where_the_axis_is_there() {
             axis.put("VAL", EpicsValue::Double(5.0));
             assert_eq!(axis.pass(), []);
             let sent = end(&mut axis, at);
+            let goes = goes && way != "home";
             let wanted = if goes { vec![Move(5.0)] } else { vec![] };
             assert_eq!(sent, wanted, "{way} at {at}");
         }
@@ -8221,12 +8222,13 @@ fn go_beside_a_delay(axis: &mut Axis, over: Option<bool>, at: f64) {
     axis.set("SPMG", GO);
 }
 
-fn goes_home_then_to_five(axis: &mut Axis, case: &str) {
+fn goes_home(axis: &mut Axis, then: Option<f64>, case: &str) {
     axis.write("DLY", 0.0);
     assert_eq!(axis.pass(), [Home], "{case}");
     assert_eq!(axis.moving(2.0), []);
-    assert_eq!(axis.stopped(0.0), [Move(5.0)], "{case}");
-    assert_eq!(axis.target(), [5.0; 4]);
+    let sent = Vec::from_iter(then.map(Move));
+    assert_eq!(axis.stopped(0.0), sent, "{case}");
+    assert_eq!(axis.target(), [then.unwrap_or(0.0); 4], "{case}");
 }
 
 #[test]
@@ -8258,7 +8260,7 @@ fn a_target_put_under_a_pause_waits_for_go() {
             let at = before.unwrap_or(5.0);
             assert_eq!(axis.stopped(at), []);
             go_beside_a_delay(&mut axis, ends, at);
-            goes_home_then_to_five(&mut axis, &case);
+            goes_home(&mut axis, Some(5.0), &case);
         }
     }
 }
@@ -8266,16 +8268,18 @@ fn a_target_put_under_a_pause_waits_for_go() {
 #[test]
 fn a_target_put_ahead_of_a_retry_a_pause_holds_back_waits_for_go() {
     for ends in [None, Some(true), Some(false)] {
-        let mut axis = Axis::to_five();
-        axis.write("DLY", 1.0);
-        assert_eq!(axis.stopped(4.5), []);
-        axis.put("VAL", EpicsValue::Double(5.0));
-        assert_eq!(axis.pass(), []);
-        axis.set("SPMG", PAUSE);
-        axis.set("HOMF", 1);
-        axis.pass();
-        go_beside_a_delay(&mut axis, ends, 4.5);
-        goes_home_then_to_five(&mut axis, &format!("{ends:?}"));
+        for (put, then) in [(5.0, None), (7.0, Some(7.0))] {
+            let mut axis = Axis::to_five();
+            axis.write("DLY", 1.0);
+            assert_eq!(axis.stopped(4.5), []);
+            axis.put("VAL", EpicsValue::Double(put));
+            assert_eq!(axis.pass(), []);
+            axis.set("SPMG", PAUSE);
+            axis.set("HOMF", 1);
+            axis.pass();
+            go_beside_a_delay(&mut axis, ends, 4.5);
+            goes_home(&mut axis, then, &format!("{put} {ends:?}"));
+        }
     }
 }
 
@@ -8499,9 +8503,144 @@ fn a_paused_target_is_gone_to_behind_the_load_go_meets() {
     }
 }
 
+/// C 2241: the number the record stands at is no request to a home, which goes
+/// on to its own place. Any other is gone to after it, the same one too once
+/// another has been put.
+#[test]
+fn a_home_takes_away_the_number_the_record_stands_at() {
+    type State = (&'static str, fn(&mut Axis), fn(&mut Axis) -> Vec<Sent>);
+    let states: [State; 5] = [
+        (
+            "under way",
+            |a| {
+                assert_eq!(a.stopped(5.0), []);
+                a.set("HOMF", 1);
+                assert_eq!(a.pass(), [Home]);
+                assert_eq!(a.moving(4.0), []);
+            },
+            |_| vec![Home],
+        ),
+        (
+            "under a Pause that holds the button",
+            |a| {
+                assert_eq!(a.stopped(5.0), []);
+                a.set("SPMG", PAUSE);
+                a.pass();
+                a.stopped(5.0);
+                a.set("HOMF", 1);
+                assert_eq!(a.pass(), []);
+            },
+            go,
+        ),
+        (
+            "ahead of the button",
+            |a| {
+                assert_eq!(a.stopped(5.0), []);
+                a.set("SPMG", PAUSE);
+                a.pass();
+                a.stopped(5.0);
+            },
+            |a| {
+                a.set("HOMF", 1);
+                assert_eq!(a.pass(), []);
+                go(a)
+            },
+        ),
+        (
+            "paused on the way",
+            |a| {
+                assert_eq!(a.moving(4.0), []);
+                a.set("SPMG", PAUSE);
+                assert_eq!(a.pass(), [Stop]);
+                assert_eq!(a.stopped(4.5), []);
+            },
+            |a| {
+                a.set("HOMF", 1);
+                assert_eq!(a.pass(), []);
+                go(a)
+            },
+        ),
+        (
+            "missed",
+            |a| {
+                a.set("RTRY", 0);
+                assert_eq!(a.stopped(4.0), []);
+                a.set("SPMG", PAUSE);
+                a.pass();
+                a.stopped(4.0);
+            },
+            |a| {
+                a.set("HOMF", 1);
+                assert_eq!(a.pass(), []);
+                go(a)
+            },
+        ),
+    ];
+    for (name, state, start) in states {
+        for field in ["VAL", "DVAL", "RVAL"] {
+            for (puts, to) in [
+                (&[5.0][..], None),
+                (&[5.0, 5.0], None),
+                (&[7.0], Some(7.0)),
+                (&[5.0, 7.0], Some(7.0)),
+                (&[7.0, 5.0], Some(5.0)),
+                (&[7.0, 5.0, 5.0], Some(5.0)),
+            ] {
+                let mut axis = Axis::to_five();
+                state(&mut axis);
+                for &number in puts {
+                    axis.put(
+                        field,
+                        match field {
+                            "RVAL" => EpicsValue::Long((number * 100.0) as i32),
+                            _ => EpicsValue::Double(number),
+                        },
+                    );
+                    assert_eq!(axis.pass(), [], "{name}: {field} {puts:?}");
+                }
+                let case = format!("{name}: {field} {puts:?}");
+                assert_eq!(start(&mut axis), [Home], "{case}");
+                assert_eq!(axis.moving(2.0), [], "{case}");
+                assert_eq!(axis.rec.stat.dmov, 0, "{case}");
+                let sent = axis.stopped(0.0);
+                assert_eq!(sent, Vec::from_iter(to.map(Move)), "{case}");
+                assert_eq!(axis.target(), [to.unwrap_or(0.0); 4], "{case}");
+                assert_eq!(axis.rec.stat.dmov, i16::from(to.is_none()), "{case}");
+            }
+        }
+    }
+}
+
+/// The record stands where it stood before the load, not at its position.
+#[test]
+fn a_target_put_beside_a_load_that_is_refused_is_gone_to_after_a_home() {
+    for field in ["VAL", "DVAL"] {
+        for (then, to) in [(None, 10.0), (Some(0.0), 0.0), (Some(10.0), 10.0)] {
+            let case = format!("{field} {then:?}");
+            let mut axis = Axis::new();
+            axis.set("FOFF", 1);
+            axis.load(10.0);
+            axis.set("SPMG", PAUSE);
+            axis.put(field, EpicsValue::Double(10.0));
+            axis.refuse(&[10.0]);
+            assert_eq!(axis.stopped(0.0), [Stop], "{case}");
+            assert_eq!(axis.stopped(0.0), [], "{case}");
+            if let Some(then) = then {
+                axis.put(field, EpicsValue::Double(then));
+                assert_eq!(axis.pass(), [], "{case}");
+            }
+            axis.set("HOMF", 1);
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), [Home], "{case}");
+            assert_eq!(axis.moving(-2.0), []);
+            assert_eq!(axis.stopped(-3.0), [Move(to)], "{case}");
+        }
+    }
+}
+
 /// A target put is noted in every state, whatever number the field shows, and
-/// only the move to it serves it. `ends` is where the axis stays if the motion
-/// it is put in drops any target, as C's does.
+/// only the move to it serves it, or a home the number shown. `ends` is where the
+/// axis stays if the motion it is put in drops any target, as C's does.
 #[test]
 fn a_target_put_is_gone_to_whatever_number_is_shown() {
     type State = (&'static str, Option<f64>, fn(&mut Axis));
@@ -8727,11 +8866,9 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
                 let at = if stays { to } else { axis.rec.pos.drbv + past };
                 run_out(&mut axis, at, &mut sent);
                 let case = format!("{name}: {field} {to}, {sent:?}");
-                assert_eq!(
-                    axis.target(),
-                    [ends.map_or(to, |at| at + past); 4],
-                    "{case}"
-                );
+                let ends = ends.or((to == shown && name.ends_with("home")).then_some(at));
+                let ends = ends.map_or(to, |at| at + past);
+                assert_eq!(axis.target(), [ends; 4], "{case}");
                 assert!(
                     (axis.rec.pos.drbv - axis.rec.pos.dval).abs() < 0.02,
                     "{case}"

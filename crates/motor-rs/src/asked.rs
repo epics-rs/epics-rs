@@ -20,12 +20,14 @@ pub(crate) enum Drive {
 pub(crate) enum Order {
     /// To go to. `at_rest`: put with MOVN 0, where C starts the move at once,
     /// and no motion has been sent since. `held`: put under a Pause, for Go to
-    /// serve, which may send a home or a jog first.
+    /// serve, which may send a home or a jog first. `again`: the target the
+    /// record stood at, with no other put since, which a home takes away (2241).
     Target {
         dial: f64,
         from: Drive,
         at_rest: bool,
         held: bool,
+        again: bool,
     },
     /// VAL put in SET mode with a variable offset: it names the position that
     /// waits, else the place, and no command goes out for it.
@@ -159,6 +161,7 @@ mod tests {
                     from,
                     at_rest: true,
                     held: false,
+                    again: false,
                 },
                 Some(1.0),
             ),
@@ -171,6 +174,7 @@ mod tests {
                 from,
                 at_rest: true,
                 held: false,
+                again: false,
             });
             asked.admit(Some(1.0));
             asked.put(order);

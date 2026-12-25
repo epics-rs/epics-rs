@@ -1747,26 +1747,29 @@ impl MotorRecord {
             let asked = self.internal.asked.get();
             self.beside_position(|rec| rec.set_last_target(load.dval));
             match asked {
+                // DOL is read again.
                 Some(Order::Target {
-                    from: from @ Drive::Val,
+                    from: Drive::Dol, ..
+                }) => {}
+                Some(Order::Target {
+                    mut dial,
+                    from,
                     at_rest,
                     held,
-                    ..
+                    again,
                 }) => {
-                    self.pos.val = val;
-                    let dial = self.dial_of(from, val);
+                    if from == Drive::Val {
+                        self.pos.val = val;
+                        dial = self.dial_of(from, val);
+                    }
                     self.internal.asked.put(Order::Target {
                         dial,
                         from,
                         at_rest,
                         held,
+                        again: again && dial == self.internal.ldvl,
                     });
                 }
-                // DOL is read again.
-                Some(Order::Target {
-                    from: Drive::Dol, ..
-                }) => {}
-                Some(order @ Order::Target { .. }) => self.internal.asked.put(order),
                 Some(Order::Position(Position {
                     val: Some(val),
                     frozen: true,
@@ -1971,11 +1974,16 @@ impl MotorRecord {
         // a load is sent only behind it.
         let runs = Self::MIP_JOG | MipFlags::JOG_STOP | MipFlags::STOP;
         let ended = self.internal.in_flight == InFlight::Load || !self.stat.mip.intersects(runs);
+        let again = match self.internal.asked.get() {
+            Some(Order::Target { again, .. }) => again,
+            waits => waits.is_none(),
+        };
         Order::Target {
             dial,
             from,
             at_rest: self.stands() && ended,
             held: !self.can_accept_command(),
+            again: again && dial == self.internal.ldvl,
         }
     }
 
@@ -2185,8 +2193,9 @@ impl MotorRecord {
         true
     }
 
-    /// What waits is shown in DVAL. A target the axis is on its way to is
-    /// served, and so is a position on its way to the controller.
+    /// What waits is shown in DVAL. It is served by the command under way that
+    /// answers for it: a move to that target, the load of that position, a home
+    /// for the target the record stood at.
     pub(super) fn collect_put(&mut self) {
         self.choose_restored();
         self.name_the_place();
@@ -2216,11 +2225,12 @@ impl MotorRecord {
             // It has been shown at rest since that move went out: only the next
             // status tells whether it is on its way.
             let ended = self.internal.sent.phase == Phase::Running && self.stands();
-            let since = matches!(
-                self.internal.asked.get(),
-                Some(Order::Target { at_rest: true, .. })
-            );
-            !(since && ended) && self.internal.sent == Sent::running(dial)
+            let homes = mip.intersects(MipFlags::HOMF | MipFlags::HOMR);
+            match self.internal.asked.get() {
+                Some(Order::Target { again: true, .. }) if homes => true,
+                Some(Order::Target { at_rest: true, .. }) if ended => false,
+                _ => self.internal.sent == Sent::running(dial),
+            }
         };
         if served {
             self.internal.asked.end();

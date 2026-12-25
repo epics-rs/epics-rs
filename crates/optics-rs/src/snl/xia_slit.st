@@ -398,8 +398,10 @@ string  word3;
 string  word4;
 string  word5;
 string  word6;
-int     hCSW;
-int     vCSW;
+int     step_delay;
+int     backlash;
+int     csw;
+int     told;
 int     h_state;
 int     v_state;
 int     h_silent;           /* locates in a row without a position or BUSY of the axis */
@@ -714,46 +716,43 @@ string  hsc_response;
         PVPUT(s_fctl,  FCTL);                   \
     }                                           \
 }
-/* What the controller does not tell is 0, not the value of a module that had
-** the axis before. */
-#define READ_HSC_CSW(ID,CSW,SP,SL,SB,SE,SK,SA,ST)           \
-{                                                           \
-    WRITE_READ_HSC(ID,HSC1_RD_CONTROL_WORD);                \
-    if( sscanf(hsc_response,"%*s %*s %d",&CSW) != 1 )       \
-    {                                                       \
-        DEBUG_PRINT1(1,"%s cntrl word format error",ID);    \
-        CSW = 0;                                            \
-    }                                                       \
-    DEBUG_PRINT2(10,"%s cntrl word data %d",ID,CSW);        \
-    PVPUT(SP, (HSC1_CSW_PWRLVL & CSW) );                    \
-    PVPUT(SL,((HSC1_CSW_LIMITS & CSW)?1:0) );               \
-    PVPUT(SB,((HSC1_CSW_BANNER & CSW)?1:0) );               \
-    PVPUT(SE,((HSC1_CSW_ECHO   & CSW)?1:0) );               \
-    PVPUT(SK,((HSC1_CSW_LOCK   & CSW)?1:0) );               \
-    PVPUT(SA,((HSC1_CSW_ALIAS  & CSW)?1:0) );               \
-    PVPUT(ST,((HSC1_CSW_TEXT   & CSW)?1:0) );               \
+/* What the program only shows. What the controller does not tell is 0, not the
+** value of a module that had the axis before. Each is asked twice, the second
+** time backwards: an answer that comes twice is taken for the one after it,
+** and so on, and then the two rounds agree only if all three are the same. If
+** they do not, none is taken and they are asked again, as after a miss. */
+#define READ_SHOWN(ID,QUESTION,VALUE)                                       \
+{                                                                           \
+    WRITE_READ_HSC(ID, QUESTION);                                           \
+    if (sscanf(hsc_response, "%*s %*s %d", &VALUE) != 1) VALUE = 0;         \
 }
-#define READ_HSC_BACKLASH(ID,BL)                         \
-{                                                        \
-    WRITE_READ_HSC(ID,HSC1_RD_GEAR_BACKLASH);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&BL) != 1)      \
-    {                                                    \
-        DEBUG_PRINT1(1,"%s backlash format error",ID);   \
-        BL = 0;                                          \
-    }                                                    \
-    DEBUG_PRINT2(10,"%s backlash %d",ID,BL);             \
-    pvPut(BL,SYNC);                                      \
+#define READ_SHOWN_AGAIN(ID,QUESTION,VALUE)                                 \
+{                                                                           \
+    READ_SHOWN(ID, QUESTION, told);                                         \
+    if (told != VALUE) asking = 0;                                          \
 }
-#define READ_HSC_STEPDELAY(ID,SD)                           \
-{                                                           \
-    WRITE_READ_HSC(ID,HSC1_RD_MOTOR_STEP_DELAY);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&SD) != 1)         \
-    {                                                       \
-        DEBUG_PRINT1(1,"%s step delay format error",ID);    \
-        SD = 0;                                             \
-    }                                                       \
-    DEBUG_PRINT2(10,"%s step delay %d",ID,SD);              \
-    pvPut(SD,SYNC);                                         \
+#define READ_ALL_SHOWN(ID,SD,BL,SP,SL,SB,SE,SK,SA,ST)                       \
+{                                                                           \
+    READ_SHOWN(ID, HSC1_RD_MOTOR_STEP_DELAY, step_delay);                   \
+    READ_SHOWN(ID, HSC1_RD_GEAR_BACKLASH, backlash);                        \
+    READ_SHOWN(ID, HSC1_RD_CONTROL_WORD, csw);                              \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_CONTROL_WORD, csw);                        \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_GEAR_BACKLASH, backlash);                  \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_MOTOR_STEP_DELAY, step_delay);             \
+    if (!asking)                                                            \
+    {                                                                       \
+        DEBUG_PRINT1(1, "Could not read the parameters of %s", ID);         \
+        step_delay = backlash = csw = 0;                                    \
+    }                                                                       \
+    PVPUT(SD, step_delay);                                                  \
+    PVPUT(BL, backlash);                                                    \
+    PVPUT(SP, (HSC1_CSW_PWRLVL & csw));                                     \
+    PVPUT(SL, ((HSC1_CSW_LIMITS & csw)?1:0));                               \
+    PVPUT(SB, ((HSC1_CSW_BANNER & csw)?1:0));                               \
+    PVPUT(SE, ((HSC1_CSW_ECHO   & csw)?1:0));                               \
+    PVPUT(SK, ((HSC1_CSW_LOCK   & csw)?1:0));                               \
+    PVPUT(SA, ((HSC1_CSW_ALIAS  & csw)?1:0));                               \
+    PVPUT(ST, ((HSC1_CSW_TEXT   & csw)?1:0));                               \
 }
 
 #define MIN(A,B,C)              {if ((A)<(B)) {(C)=(A);} else {(C)=(B);}}
@@ -1444,9 +1443,8 @@ ss xiahsc {
         if (h_state == TARGET_LOST) {
           READ_LIMITS(h, "H", hID, hOuterLimit, hOrigin, l, r, h0, width);
         }
-        READ_HSC_STEPDELAY(hID,hStepDelay);
-        READ_HSC_BACKLASH(hID,hGearBacklash);
-        READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
+        READ_ALL_SHOWN(hID, hStepDelay, hGearBacklash,
+                       hStPwr, hStLmts, hStBan, hStEcho, hStLock, hStAlias, hStText);
         h_missed = (asking && h_state != TARGET_LOST) ? 0 : timeNow();
         h_early = 0;
       } else {
@@ -1458,9 +1456,8 @@ ss xiahsc {
         if (v_state == TARGET_LOST) {
           READ_LIMITS(v, "V", vID, vOuterLimit, vOrigin, b, t, v0, height);
         }
-        READ_HSC_CSW(vID,vCSW,vStPwr,vStLmts,vStBan,vStEcho,vStLock,vStAlias,vStText);
-        READ_HSC_BACKLASH(vID,vGearBacklash);
-        READ_HSC_STEPDELAY(vID,vStepDelay);
+        READ_ALL_SHOWN(vID, vStepDelay, vGearBacklash,
+                       vStPwr, vStLmts, vStBan, vStEcho, vStLock, vStAlias, vStText);
         v_missed = (asking && v_state != TARGET_LOST) ? 0 : timeNow();
         v_early = 0;
       } else {

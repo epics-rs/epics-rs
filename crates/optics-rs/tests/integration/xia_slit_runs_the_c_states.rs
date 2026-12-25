@@ -34,9 +34,10 @@ const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
 
 /// What init sends to the H-1 / V-1 pair.
-const BOOT_SEEN: [&str; 15] = [
+const BOOT_SEEN: [&str; 21] = [
     "!ALL K", "!ALL P", "!H-1 R 1", "!H-1 R 2", "!H-1 R 1", "!H-1 R 5", "!H-1 R 6", "!H-1 R 7",
-    "!V-1 R 1", "!V-1 R 2", "!V-1 R 1", "!V-1 R 7", "!V-1 R 6", "!V-1 R 5", "!ALL P",
+    "!H-1 R 7", "!H-1 R 6", "!H-1 R 5", "!V-1 R 1", "!V-1 R 2", "!V-1 R 1", "!V-1 R 5", "!V-1 R 6",
+    "!V-1 R 7", "!V-1 R 7", "!V-1 R 6", "!V-1 R 5", "!ALL P",
 ];
 
 /// H-1 has blades at 1 and 2 (raw 1200 and 1600 against origin 800) and
@@ -638,7 +639,8 @@ async fn an_axis_without_its_origin_waits_for_it() {
         hsc.reply_to("!H-1 R 2", "%H-1 OK");
     };
     let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
-    booted(&rig).await;
+    // H-1 is asked two questions.
+    init_sent(&rig, BOOT_SEEN.len() - 7).await;
     said(&rig, "origin or limits not read").await;
     for (pv, c) in [
         ("hOriginLI", 0.0),
@@ -673,8 +675,8 @@ async fn an_axis_without_its_origin_waits_for_it() {
     .await;
     put_hsc(&rig, "l", "3").await;
     h_at(&rig, 3.0, 2.0).await;
-    let n = BOOT_SEEN.len();
-    assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
+    let moves = ["!V-1 M 800 400", "!H-1 M 2000 1600"];
+    assert_eq!(orders(&rig, 1), moves);
 }
 
 /// `n` modules, H-1 first and V-1 at `v_at`, so each `!ALL P` gets `n` replies.
@@ -1180,6 +1182,97 @@ async fn a_new_module_does_not_show_the_parameters_of_the_one_before() {
     assert_eq!(v(&rig, "error"), 0.0);
 }
 
+/// An answer that comes twice is taken for the answer to the next question, and
+/// so are all after it on a line that is slow enough. The numbers are shown when
+/// they came twice alike, and until then none is. Equal numbers among them must
+/// not make two wrong rounds agree.
+#[epics_base_rs::epics_test]
+async fn a_parameter_that_is_answered_twice_is_none_of_the_next() {
+    const ASKED: [&str; 6] = ["R 5", "R 6", "R 7", "R 7", "R 6", "R 5"];
+    // Step delay, backlash and status word; for H-1 and V-1 the first of ASKED
+    // that gets the answer before its own; whether all after it do too.
+    let Some(&([delay, backlash, csw], first, all_after)) = rig::case_of(&[
+        ([3, 25, 2], [0, 1], true),
+        ([3, 25, 2], [2, 3], true),
+        ([3, 25, 2], [4, 5], true),
+        ([3, 25, 2], [6, 0], true),
+        ([3, 25, 3], [0, 1], true),
+        ([3, 25, 3], [2, 3], true),
+        ([3, 25, 3], [4, 5], true),
+        ([3, 25, 3], [6, 0], true),
+        ([3, 3, 2], [0, 1], true),
+        ([3, 3, 2], [2, 3], true),
+        ([3, 3, 2], [4, 5], true),
+        ([3, 3, 2], [6, 0], true),
+        ([3, 3, 3], [0, 1], true),
+        ([3, 3, 3], [2, 3], true),
+        ([3, 3, 3], [4, 5], true),
+        ([3, 3, 3], [6, 0], true),
+        ([3, 25, 3], [0, 1], false),
+        ([3, 25, 3], [2, 3], false),
+        ([3, 25, 3], [4, 5], false),
+    ]) else {
+        return;
+    };
+    let own = [4800, delay, backlash, csw, csw, backlash, delay];
+    let told = |first: usize, n: usize| {
+        let before = n == first || (n > first && all_after);
+        own[if before { n } else { n + 1 }]
+    };
+    // It asks until two answers to a question differ.
+    let differs = |first| (3..6).find(|&n| told(first, n) != told(first, 5 - n));
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        for (id, first) in HV.iter().zip(first) {
+            hsc.set(id, |m| {
+                (m.outer, m.csw, m.step_delay, m.backlash) = (4800, csw, delay, backlash)
+            });
+            let last = differs(first).unwrap_or(5);
+            for (n, question) in ASKED[..3].iter().enumerate() {
+                let mut replies = vec![told(first, n), told(first, 5 - n), own[n + 1]];
+                if 5 - n > last {
+                    replies.remove(1);
+                }
+                let replies: Vec<_> = replies.iter().map(|v| format!("%{id} OK {v}")).collect();
+                let replies: Vec<_> = replies.iter().map(|r| &**r).collect();
+                hsc.replies_to(&format!("!{id} {question}"), &replies);
+            }
+        }
+        if first[0] == 6 {
+            let twice = "%H-1 OK 3\r\n%V-1 OK 4800";
+            hsc.replies_to("!V-1 R 1", &[twice, "%V-1 OK 4800"]);
+        }
+    };
+    let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    let shown = || {
+        ["h", "v"].map(|axis| {
+            ["StepDelayLI", "GearBacklashLI", "StatPwrMI"]
+                .map(|li| v(&rig, &format!("{axis}{li}")) as i32)
+        })
+    };
+    let right = [delay, backlash, csw];
+    h_at(&rig, 1.0, 2.0).await;
+    let at_first = shown();
+    rig::run_again_if(
+        HV.iter()
+            .any(|id| rig.hsc.seen_at(&format!("!{id} R 5")).len() > 2),
+    );
+    let shown_at_first = |f| if differs(f).is_none() { right } else { [0; 3] };
+    assert_eq!(at_first, first.map(shown_at_first));
+    for (id, first) in HV.iter().zip(first) {
+        let asked = rig.hsc.seen().into_iter();
+        let asked = asked.filter_map(|c| Some(c.strip_prefix(&format!("!{id} "))?.to_string()));
+        let asked: Vec<_> = asked.filter(|c| ASKED.contains(&&**c)).collect();
+        assert_eq!(asked, ASKED[..=differs(first).unwrap_or(5)]);
+    }
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "3").await;
+    h_at(&rig, 3.0, 2.0).await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 2000 1600"]);
+    locate_until(&rig, || shown() == [right; 2]).await;
+    settled(&rig, &[("error", 0.0), ("hOuterLimitLI", 4800.0)]).await;
+}
+
 /// A parameter that is not answered at the start leaves the axis its moves
 /// too, and is asked for again.
 #[epics_base_rs::epics_test]
@@ -1346,7 +1439,7 @@ async fn a_move_put_before_an_axis_is_asked_again_is_kept() {
     let missed = rig.hsc.seen_at("!H-1 R 1")[0];
     rig.hsc.reply_to("!H-1 R 1", "%H-1 OK 4800");
     put_hsc(&rig, "init", "1").await;
-    assert!(eventually(|| rig.hsc.seen_at("!V-1 R 5").len() == 2).await);
+    assert!(eventually(|| rig.hsc.seen_at("!V-1 R 5").len() == 4).await);
     assert!(eventually(|| rig.state() == Some("idle")).await);
     put_hsc(&rig, "l", "2").await;
     put_hsc(&rig, "t", "1").await;
@@ -1604,7 +1697,7 @@ async fn a_missing_axis_leaves_the_other_its_moves() {
     }
     let rig = rig::start(&xia_slit, "xia_slit.db", &["H-1"], h1, IDS).await;
     // V-1 is asked one question.
-    init_sent(&rig, BOOT_SEEN.len() - 4).await;
+    init_sent(&rig, BOOT_SEEN.len() - 8).await;
     h_at(&rig, 1.0, 2.0).await;
     put_hsc(&rig, "t", "1").await;
     said(&rig, "V origin or limits not read").await;
@@ -2172,7 +2265,8 @@ async fn an_axis_is_read_again_while_puts_go_on() {
         hsc.reply_to("!H-1 R 2", "%H-1 OK");
     };
     let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
-    booted(&rig).await;
+    // H-1 is asked two questions.
+    init_sent(&rig, BOOT_SEEN.len() - 7).await;
     said(&rig, "origin or limits not read").await;
     rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
     let start = Instant::now();

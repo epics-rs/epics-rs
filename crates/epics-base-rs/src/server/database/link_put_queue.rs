@@ -598,6 +598,19 @@ impl QueueInner {
         older.map(|older| (*older, held_back))
     }
 
+    /// The put at `place` comes to its link while that is held: the newest
+    /// waits for the hold to end, one before it is given up.
+    fn hold_back(&mut self, key: &LinkKey, place: u64) {
+        let Some(newest) = self.links.get_mut(key) else {
+            return;
+        };
+        if newest.place == place {
+            newest.place = StagedPut::HELD_BACK;
+        } else if let Some(older) = newest.older.take_if(|older| older.place == place) {
+            LinkPutQueue::supersede(self, key, older.completion);
+        }
+    }
+
     /// Give the link's newest value a place if it has none and waits for no
     /// older one. True if it did.
     fn place_held_back(&mut self, key: &LinkKey) -> bool {
@@ -910,21 +923,15 @@ impl LinkPutQueue {
             }
             return None;
         }
-        let held = inner.held.contains(key);
+        if inner.held.contains(key) {
+            inner.hold_back(key, turn.number);
+            return None;
+        }
         let newest = inner.links.get_mut(key)?;
         let staged = if newest.place == turn.number {
-            if held {
-                newest.place = StagedPut::HELD_BACK;
-                return None;
-            }
             newest
         } else {
-            let mut older = newest.older.take_if(|older| older.place == turn.number)?;
-            if held {
-                Self::supersede(inner, key, older.completion.take());
-                return None;
-            }
-            newest.older.insert(older)
+            (newest.older.as_deref_mut()).filter(|older| older.place == turn.number)?
         };
         staged.renewed = false;
         inner.in_flight.insert(
@@ -1348,7 +1355,8 @@ impl LinkPutQueue {
 
 impl HeldValue for LinkPutQueue {
     /// Off its link as the put is issued: one staged from here on is another.
-    /// `None` for a link removed since its turn came.
+    /// `None` for a link removed or held since its turn came, and for a value
+    /// a later one replaced.
     fn take(&self, turn: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)> {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
@@ -1356,11 +1364,17 @@ impl HeldValue for LinkPutQueue {
         if put.key.channel.removed() {
             return None;
         }
+        if waits && inner.held.contains(&put.key) {
+            let key = put.key.clone();
+            inner.hold_back(&key, turn);
+            return None;
+        }
         let (staged, held_back) = QueueInner::take_at(&mut inner.links, &put.key, turn)?;
         let StagedPut {
             value,
             op,
             completion,
+            older,
             ..
         } = staged;
         put.op = Some(op);
@@ -1369,7 +1383,10 @@ impl HeldValue for LinkPutQueue {
         if put.holds {
             inner.held.insert(put.key.clone());
         }
-        if held_back {
+        if let Some(older) = older {
+            let key = put.key.clone();
+            Self::supersede(inner, &key, older.completion);
+        } else if held_back {
             let key = put.key.clone();
             inner.place_held_back(&key);
             drop(guard);
@@ -2239,6 +2256,61 @@ mod tests {
         q.finish(&third, written(false));
         assert!(q.is_idle());
         assert_eq!(coalesced(&q, &key("A")), 3);
+    }
+
+    /// Boundary: two puts of a link start before either takes its value, as
+    /// while the link opens. The first holds the link; the second waits.
+    #[test]
+    fn a_link_held_since_its_put_started_keeps_that_one_too() {
+        for renewed in [false, true] {
+            let q = LinkPutQueue::default();
+            put(&q, "T.PROC", 1);
+            let (_, first) = start(&q);
+            put(&q, "T.A", 2);
+            put(&q, "T.PROC", 3);
+            let (_, value, _) = issue(&q).expect("the value");
+            q.finish(&value, written(false));
+            let (_, second) = start(&q);
+            assert_eq!(value_of(&q, &first), EpicsValue::Long(1));
+            assert!(q.take(second.number, true).is_none(), "held");
+            q.finish(&second, written(true));
+            if renewed {
+                put(&q, "T.PROC", 4);
+            }
+            assert!(issue_next(&q).is_none(), "held");
+            q.finish(&first, written(false));
+            let (k, last, value) = issue_next(&q).expect("the second");
+            let sent = EpicsValue::Long(if renewed { 4 } else { 3 });
+            assert_eq!((k, value), (key("T.PROC"), sent));
+            q.finish(&last, written(false));
+            assert!(q.take_ready().is_none(), "{renewed}");
+            assert!(q.is_idle(), "{renewed}");
+        }
+    }
+
+    /// Boundary: of two puts of a link that have started the later takes its
+    /// value first. The earlier would put an older value after it.
+    #[test]
+    fn a_put_taken_before_its_links_earlier_one_supersedes_that_one() {
+        let q = LinkPutQueue::default();
+        let earlier = q
+            .stage_put(key("T.PROC"), EpicsValue::Long(1), PutWaiter::Notify)
+            .expect("a completion");
+        let (_, first) = start(&q);
+        put(&q, "T.A", 2);
+        put(&q, "T.PROC", 3);
+        let (_, value, _) = issue(&q).expect("the value");
+        q.finish(&value, written(false));
+        let (_, second) = start(&q);
+        assert_eq!(value_of(&q, &second), EpicsValue::Long(3));
+        let failed = resolved(earlier).unwrap_err();
+        assert!(failed.contains("superseded"), "{failed}");
+        assert_eq!(coalesced(&q, &key("T.PROC")), 1);
+        assert!(q.take(first.number, true).is_none(), "given up");
+        q.finish(&first, written(true));
+        q.finish(&second, written(false));
+        assert!(q.take_ready().is_none());
+        assert!(q.is_idle());
     }
 
     /// Boundary: a put that ends without its value leaves it to its link's

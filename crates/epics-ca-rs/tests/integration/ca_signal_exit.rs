@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 const DRAIN: &str = "EPICS_CAS_DRAIN_GRACE_SECS";
 const AT_EXIT: &str = "ca-signal-exit: at exit";
 const SERVING: &str = "ca-signal-exit: serving";
+/// Less than the 30 s of a drain grace that does not parse, so that a drain
+/// nobody asked for shows.
+const SOON: Duration = Duration::from_secs(25);
 
 /// The child IOC, killed when dropped so a failed assertion does not leave
 /// it running.
@@ -120,9 +123,10 @@ fn ended(child: &mut Ioc, within: Duration) -> Option<ExitStatus> {
     None
 }
 
-/// Check the child ends killed by `sig`, having run its exit callbacks.
-fn killed_by(mut child: Ioc, rx: &Receiver<String>, sig: i32) {
-    let st = ended(&mut child, fact_budget::FACT_BUDGET).expect("the IOC outlived the signal");
+/// Check the child ends killed by `sig` within `within`, having run its
+/// exit callbacks.
+fn killed_by(mut child: Ioc, rx: &Receiver<String>, sig: i32, within: Duration) {
+    let st = ended(&mut child, within).expect("the IOC outlived the signal");
     assert_eq!(st.signal(), Some(sig), "{st:?}");
     // Both readers of the ended child stop at its EOF, and with them `rx`.
     assert!(
@@ -153,7 +157,7 @@ fn standalone_stopped_by(test: &str, sig: i32) {
     let (mut child, rx) = spawn_child(test, None, None);
     serves(&rx);
     kill(&mut child, sig);
-    killed_by(child, &rx, sig);
+    killed_by(child, &rx, sig, SOON);
 }
 
 #[epics_base_rs::epics_test]
@@ -187,7 +191,7 @@ async fn standalone_after_an_ioc_ends_at_once() {
         );
         serves(&rx);
         kill(&mut child, sig);
-        killed_by(child, &rx, sig);
+        killed_by(child, &rx, sig, SOON);
     }
 }
 
@@ -204,7 +208,7 @@ async fn standalone_sigterm_with_an_empty_drain_ends_at_once() {
     );
     serves(&rx);
     kill(&mut child, libc::SIGTERM);
-    killed_by(child, &rx, libc::SIGTERM);
+    killed_by(child, &rx, libc::SIGTERM, SOON);
 }
 
 #[epics_base_rs::epics_test]
@@ -224,7 +228,7 @@ fn drains_then_ends(child: Ioc, rx: Receiver<String>) {
     let mut child = child;
     let asked = Instant::now();
     kill(&mut child, libc::SIGTERM);
-    killed_by(child, &rx, libc::SIGTERM);
+    killed_by(child, &rx, libc::SIGTERM, SOON);
     assert!(asked.elapsed() >= Duration::from_secs(1), "no grace");
 }
 
@@ -257,7 +261,7 @@ async fn standalone_sigterm_with_an_endless_drain_waits() {
     kill(&mut child, libc::SIGTERM);
     assert_eq!(ended(&mut child, Duration::from_millis(400)), None);
     kill(&mut child, libc::SIGINT);
-    killed_by(child, &rx, libc::SIGINT);
+    killed_by(child, &rx, libc::SIGINT, SOON);
 }
 
 #[epics_base_rs::epics_test]
@@ -267,12 +271,12 @@ async fn standalone_sigint_with_drain_ends_at_once() {
     }
     let (mut child, rx) = spawn_child(
         "ca_signal_exit::standalone_sigint_with_drain_ends_at_once",
-        Some("3600"),
+        Some("30"),
         None,
     );
     serves(&rx);
     kill(&mut child, libc::SIGINT);
-    killed_by(child, &rx, libc::SIGINT);
+    killed_by(child, &rx, libc::SIGINT, SOON);
 }
 
 #[cfg(target_os = "linux")]
@@ -291,7 +295,7 @@ async fn standalone_keeps_an_inherited_sig_ign() {
     kill(&mut child, libc::SIGINT);
     assert_eq!(ended(&mut child, Duration::from_millis(500)), None);
     kill(&mut child, libc::SIGTERM);
-    killed_by(child, &rx, libc::SIGTERM);
+    killed_by(child, &rx, libc::SIGTERM, SOON);
 }
 
 /// The child: a CA server that is a part of something else.
@@ -375,7 +379,7 @@ async fn ioc_sigterm_without_drain_ends_at_once() {
     );
     serves(&rx);
     kill(&mut child, libc::SIGTERM);
-    killed_by(child, &rx, libc::SIGTERM);
+    killed_by(child, &rx, libc::SIGTERM, SOON);
 }
 
 /// Before its `iocInit` the IOC has nothing to stop: it ends as a C one does.
@@ -485,12 +489,12 @@ async fn ioc_sigint_with_drain_ends_at_once() {
     }
     let (mut child, rx) = spawn_child(
         "ca_signal_exit::ioc_sigint_with_drain_ends_at_once",
-        Some("3600"),
+        Some("30"),
         None,
     );
     serves(&rx);
     kill(&mut child, libc::SIGINT);
-    killed_by(child, &rx, libc::SIGINT);
+    killed_by(child, &rx, libc::SIGINT, SOON);
 }
 
 /// Whatever ends the process, the DNS records the server registered are
@@ -2530,7 +2534,7 @@ mod once_the_run_has_gone {
                         let (mut child, rx) = spawn(TEST, how, None, None);
                         has_gone(&rx);
                         kill(&mut child, sig);
-                        killed_by(child, &rx, sig);
+                        killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
                     });
                 }
             }
@@ -2643,7 +2647,7 @@ mod once_the_run_has_gone {
                         let saving = ended(&mut child, Duration::from_millis(400));
                         assert_eq!(saving, None, "{how} {sig}");
                         kill(&mut child, sig);
-                        killed_by(child, &rx, sig);
+                        killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
                     });
                 }
             }
@@ -2701,7 +2705,7 @@ mod once_the_run_has_gone {
             has_gone(&rx);
             kill(&mut child, sig);
             assert!(rx.iter().any(|line| line.contains(STOPPED)), "{sig}");
-            killed_by(child, &rx, sig);
+            killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
         }
     }
 
@@ -2731,7 +2735,7 @@ mod once_the_run_has_gone {
         kill(&mut child, libc::SIGTERM);
         has_gone(&rx);
         assert_eq!(ended(&mut child, Duration::from_millis(400)), None);
-        killed_by(child, &rx, libc::SIGTERM);
+        killed_by(child, &rx, libc::SIGTERM, fact_budget::FACT_BUDGET);
     }
 
     #[test]
@@ -2756,7 +2760,7 @@ mod once_the_run_has_gone {
         kill(&mut child, libc::SIGINT);
         assert_eq!(ended(&mut child, Duration::from_millis(500)), None);
         kill(&mut child, libc::SIGTERM);
-        killed_by(child, &rx, libc::SIGTERM);
+        killed_by(child, &rx, libc::SIGTERM, fact_budget::FACT_BUDGET);
     }
 }
 

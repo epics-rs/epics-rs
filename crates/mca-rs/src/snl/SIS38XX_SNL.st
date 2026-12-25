@@ -43,6 +43,29 @@ int     AsynDebug;      assign AsynDebug          to "{P}Asyn.TB1";
 monitor AsynDebug;
 
 int Acquiring; assign Acquiring to "{P}Acquiring";
+char *acquiringName;
+double stopped;         /* when the run whose end we serve was over */
+
+%{
+static double secs(epicsTimeStamp stamp)
+{
+  return(stamp.secPastEpoch + 1.e-9*stamp.nsec);
+}
+}%
+
+/* Put Acquiring to Done, unless it was set after that end. */
+int cleared(void)
+{
+  %{dbScanLockGuard held(acquiringName);}%
+  pvGet(Acquiring, SYNC);
+  if (secs(pvTimeStamp(Acquiring)) > stopped) {
+    stopped = secs(pvTimeStamp(Acquiring));
+    return(0);
+  }
+  Acquiring = 0;
+  pvPut(Acquiring);
+  return(1);
+}
 
 ss mca_control {
   state init {
@@ -50,6 +73,7 @@ ss mca_control {
       prefix = macValueGet("P");
       record = macValueGet("R");
       field = macValueGet("FIELD");
+      acquiringName = pvName(Acquiring);
       numSignals = atoi(macValueGet("NUM_SIGNALS"));
       if ((numSignals <= 0) || (numSignals > MAX_SIGNALS)) {
         printf ("NUM_SIGNALS is illegal.\n");
@@ -104,11 +128,31 @@ ss mca_control {
           ReadArray[i] = 1;
           pvPut(ReadArray[i], SYNC);
         }
-        /* Clear the Acquiring busy record */
-        Acquiring = 0;
-        pvPut(Acquiring);
+        stopped = secs(pvTimeStamp(HardwareAcquiring));
       }
+    } state clearAcquiring
+  }
+
+  /* Clear the Acquiring busy record.
+   * C defect: it was cleared under a run started while the data were read. */
+  state clearAcquiring {
+    when (HardwareAcquiring || efTest(HardwareAcquiringMon)) {
     } state monitor_changes
+
+    when (cleared()) {
+    } state monitor_changes
+
+    when () {
+    } state startedAgain
+  }
+
+  /* The hardware follows, unless it had nothing left to acquire. */
+  state startedAgain {
+    when (efTest(HardwareAcquiringMon)) {
+    } state monitor_changes
+
+    when (delay(1.0)) {
+    } state clearAcquiring
   }
 }
 

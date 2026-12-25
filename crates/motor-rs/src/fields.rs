@@ -766,6 +766,12 @@ impl InternalFields {
         self.refused.iter().any(load)
     }
 
+    /// A load on its way would leave the axis at another place if refused.
+    pub(crate) fn place_hangs_on_a_load(&self) -> bool {
+        let recounts = |c: OtherCounts| c.loading.is_some_and(|l| l.refused != c.now);
+        !self.loads.is_empty() || self.other_counts.is_some_and(recounts)
+    }
+
     /// LVAL's one writer: beside another target a refused DOL value is new.
     pub(crate) fn set_lval(&mut self, lval: f64) {
         if self.lval != lval {

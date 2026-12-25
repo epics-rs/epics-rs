@@ -249,7 +249,7 @@ impl MotorRecord {
         // saves a target the motion then leaves behind.
         let mip = self.stat.mip;
         let ended = mip.is_empty() || mip == MipFlags::RETRY;
-        let passes = !self.internal.loads.is_empty()
+        let passes = self.internal.place_hangs_on_a_load()
             || sent.phase == Phase::Running
             || !self.stands() && (self.target_waits() || !sent.is_rested());
         if !passes && self.too_close(self.pos.dval, mip.contains(MipFlags::RETRY)) {

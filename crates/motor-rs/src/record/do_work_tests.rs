@@ -7161,6 +7161,31 @@ fn a_refused_load_between_two_new_resolutions_leaves_the_place() {
     }
 }
 
+/// 5 counted in 0.01 is 500, in 0.02 it is 10: where the axis stands is told by
+/// the answer to the load alone.
+#[test]
+fn a_target_put_at_a_place_the_load_does_not_reach_is_gone_to() {
+    for refused in [false, true] {
+        let mut axis = Axis::to_five();
+        assert_eq!(axis.stopped(5.0), []);
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [Load(5.0)]);
+        axis.set("SET", 1);
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), []);
+        axis.set("SET", 0);
+        axis.put("VAL", EpicsValue::Double(5.0));
+        assert_eq!(axis.pass(), []);
+        if refused {
+            axis.refuse(&[5.0]);
+            assert_eq!(counts(&mut axis, 500.0, false), [Move(5.0)]);
+        } else {
+            assert_eq!(counts(&mut axis, 250.0, false), []);
+        }
+        assert_eq!(axis.rec.stat.dmov, i16::from(!refused));
+    }
+}
+
 #[test]
 fn a_target_beside_the_load_of_a_second_resolution_is_gone_to() {
     let mut axis = Axis::to_five();

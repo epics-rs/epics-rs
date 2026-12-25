@@ -86,11 +86,13 @@ struct Stall {
 #[derive(Default)]
 struct State {
     modules: Vec<(String, Module)>,
-    /// Exact command text → the reply sent in place of the module's, none if
-    /// it is empty.
-    replies: HashMap<String, String>,
+    /// Exact command text → the replies sent in place of the module's, one at a
+    /// time and the last for good; an empty one is none.
+    replies: HashMap<String, Vec<String>>,
     /// The command whose next reply comes late, and by how much.
     late: Option<(String, Duration)>,
+    /// The command whose next replies come late, and each by how much.
+    late_each: Option<(String, Vec<u64>)>,
     /// The port wrote that command and has not read since.
     late_asked: bool,
     late_in_time: bool,
@@ -103,6 +105,7 @@ struct State {
     /// The next command with this start is not written.
     refused: Option<String>,
     seen: Vec<String>,
+    seen_at: Vec<Instant>,
     /// Texts the module sent and the IOC's port did not read.
     unread: usize,
     silent: bool,
@@ -117,8 +120,12 @@ impl State {
         if self.silent {
             return Vec::new();
         }
-        if let Some(reply) = self.replies.get(cmd) {
-            return Vec::from_iter((!reply.is_empty()).then(|| reply.clone()));
+        if let Some(replies) = self.replies.get_mut(cmd) {
+            let reply = match replies.len() {
+                1 => replies[0].clone(),
+                _ => replies.remove(0),
+            };
+            return Vec::from_iter((!reply.is_empty()).then_some(reply));
         }
         let Some((id, op)) = cmd.strip_prefix('!').and_then(|c| c.split_once(' ')) else {
             return Vec::new();
@@ -269,8 +276,14 @@ impl Hsc1 {
     /// Answer `cmd` (`!H-1 R 2`) with `reply` instead of the module's reply,
     /// and not at all if it is empty.
     pub fn reply_to(&self, cmd: &str, reply: &str) {
+        self.replies_to(cmd, &[reply]);
+    }
+
+    /// [`Self::reply_to`] with one of `replies` at a time, the last for good.
+    pub fn replies_to(&self, cmd: &str, replies: &[&str]) {
+        let replies = replies.iter().map(|r| r.to_string()).collect();
         let mut st = self.state.lock().unwrap();
-        st.replies.insert(cmd.to_string(), reply.to_string());
+        st.replies.insert(cmd.to_string(), replies);
     }
 
     /// A read of the IOC's port is over.
@@ -292,6 +305,12 @@ impl Hsc1 {
     /// The IOC's port has read every reply.
     pub fn all_read(&self) -> bool {
         self.state.lock().unwrap().unread == 0
+    }
+
+    /// Give the next replies to `cmd` late, each by its own time in `ms` after
+    /// the reply before it.
+    pub fn replies_late_to(&self, cmd: &str, ms: &[u64]) {
+        self.state.lock().unwrap().late_each = Some((cmd.to_string(), ms.to_vec()));
     }
 
     /// Give the next reply to `cmd`, and with it all that follow, `ms` late.
@@ -373,6 +392,13 @@ impl Hsc1 {
         self.state.lock().unwrap().silent = silent;
     }
 
+    /// When `cmd` came, each time.
+    pub fn seen_at(&self, cmd: &str) -> Vec<Instant> {
+        let st = self.state.lock().unwrap();
+        let all = st.seen.iter().zip(&st.seen_at);
+        all.filter(|(c, _)| *c == cmd).map(|(_, at)| *at).collect()
+    }
+
     /// Every command received so far, without its `\r`.
     pub fn seen(&self) -> Vec<String> {
         self.state.lock().unwrap().seen.clone()
@@ -428,12 +454,14 @@ impl Hsc1 {
                     .trim_start_matches('\n')
                     .to_string();
                 let (replies, slowly) = self.answer(&cmd);
-                if let Some(by) = self.lateness(&cmd) {
-                    // not-a-wait: the lateness under test
-                    std::thread::sleep(by);
-                }
+                let mut late = self.lateness(&cmd);
                 let mut last: Option<Instant> = None;
-                for reply in replies {
+                let own = replies.len().saturating_sub(1);
+                for (i, reply) in replies.into_iter().enumerate() {
+                    if let Some(by) = late.take_if(|_| i == own) {
+                        // not-a-wait: the lateness under test
+                        std::thread::sleep(by);
+                    }
                     if slowly {
                         self.take_time(last);
                     }
@@ -455,7 +483,15 @@ impl Hsc1 {
     }
 
     fn lateness(&self, cmd: &str) -> Option<Duration> {
-        let late = &mut self.state.lock().unwrap().late;
+        let mut st = self.state.lock().unwrap();
+        if let Some((_, ms)) = st
+            .late_each
+            .as_mut()
+            .filter(|(of, ms)| of == cmd && !ms.is_empty())
+        {
+            return Some(Duration::from_millis(ms.remove(0)));
+        }
+        let late = &mut st.late;
         late.take_if(|(of, _)| of == cmd).map(|(_, by)| by)
     }
 
@@ -463,6 +499,7 @@ impl Hsc1 {
     fn answer(&self, cmd: &str) -> (Vec<String>, bool) {
         let mut st = self.state.lock().unwrap();
         st.seen.push(cmd.to_string());
+        st.seen_at.push(Instant::now());
         let replies = st.replies_to(cmd);
         st.unread += replies.iter().flat_map(|r| r.split("\r\n")).count();
         let Some(stall) = &mut st.stall else {

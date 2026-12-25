@@ -34,9 +34,9 @@ const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
 
 /// What init sends to the H-1 / V-1 pair.
-const BOOT_SEEN: [&str; 13] = [
-    "!ALL K", "!ALL P", "!H-1 R 1", "!H-1 R 2", "!H-1 R 5", "!H-1 R 6", "!H-1 R 7", "!V-1 R 1",
-    "!V-1 R 2", "!V-1 R 7", "!V-1 R 6", "!V-1 R 5", "!ALL P",
+const BOOT_SEEN: [&str; 15] = [
+    "!ALL K", "!ALL P", "!H-1 R 1", "!H-1 R 2", "!H-1 R 1", "!H-1 R 5", "!H-1 R 6", "!H-1 R 7",
+    "!V-1 R 1", "!V-1 R 2", "!V-1 R 1", "!V-1 R 7", "!V-1 R 6", "!V-1 R 5", "!ALL P",
 ];
 
 /// H-1 has blades at 1 and 2 (raw 1200 and 1600 against origin 800) and
@@ -939,6 +939,98 @@ async fn a_late_answer_is_none_to_the_next_question() {
     assert_eq!(orders(&rig, n), ["!H-1 M 2000 1600", "!V-1 M 800 1600"]);
 }
 
+/// An answer to `R 1` that comes twice, or later than the reads in front of the
+/// limits wait, is no origin.
+#[epics_base_rs::epics_test]
+async fn an_outer_limit_is_not_the_origin() {
+    let Some(&late) = rig::case_of(&[true, false]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        if late {
+            hsc.stall("!H-1 R", "!H-1 R 1", "!H-1 R 1");
+            hsc.replies_late_to("!H-1 R 1", &[0, 350, 100]);
+        } else {
+            hsc.reply_to("!H-1 R 2", "%H-1 OK 4800\r\n%H-1 OK 800");
+        }
+    };
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    if late {
+        rig.expect_missed_reply();
+        settled(&rig, &[("error", 18.0)]).await;
+        put_hsc(&rig, "init", "1").await;
+        assert!(eventually(|| rig.hsc.seen_at("!H-1 R 2").len() == 1).await);
+    } else {
+        said(&rig, "H origin 4800 >= outer limit 4800").await;
+        rig.hsc.reply_to("!H-1 R 2", "%H-1 OK 800");
+    }
+    read_again(&rig).await;
+    h_at(&rig, 1.0, 2.0).await;
+    let limits = [("l.LOPR", -2.0), ("l.HOPR", 10.0), ("hOriginLI", 800.0)];
+    settled(&rig, &limits).await;
+}
+
+/// An outer limit that is another when it is asked for again is none.
+#[epics_base_rs::epics_test]
+async fn an_outer_limit_comes_twice_alike() {
+    if rig::rerun() {
+        return;
+    }
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.replies_to("!H-1 R 1", &["%H-1 OK 9000", "%H-1 OK 4800"]);
+    };
+    let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    said(&rig, "origin or limits not read").await;
+    settled(&rig, &[("error", 18.0), ("l.LOPR", -1.0)]).await;
+    read_again(&rig).await;
+    h_at(&rig, 1.0, 2.0).await;
+    settled(&rig, &[("l.HOPR", 10.0), ("hOuterLimitLI", 4800.0)]).await;
+}
+
+/// A controller set up with an origin that is not below its outer limit has a
+/// slit that cannot open. The numbers are shown while they are what comes, so
+/// that a user can tell it from a bad line.
+#[epics_base_rs::epics_test]
+async fn an_origin_not_below_the_outer_limit_is_refused() {
+    let Some(&(axis, wrong, shown)) = rig::case_of(&[
+        ("H", 5000, "5000 >= outer limit 4800"),
+        ("V", 4400, "4400 >= outer limit 4400"),
+    ]) else {
+        return;
+    };
+    let (blade, origin, low, mv) = match axis {
+        "H" => ("l", 800, -2.0, "!H-1 M 2000 1600"),
+        _ => ("b", 400, -1.0, "!V-1 M 400 1600"),
+    };
+    let question = format!("!{axis}-1 R 2");
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to(&question, &format!("%{axis}-1 OK {wrong}"));
+    };
+    let rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    let shown = format!("{axis} origin {shown}");
+    said(&rig, &shown).await;
+    let limit = format!("{blade}.LOPR");
+    settled(&rig, &[("error", 18.0), (&limit, -1.0)]).await;
+    let n = rig.hsc.seen().len();
+    put_hsc(&rig, blade, "3").await;
+    said(&rig, &format!("{axis} origin or limits not read")).await;
+    settled(&rig, &[(blade, 0.0)]).await;
+    locate_until(&rig, || s(&rig, "errMsg") == shown).await;
+    rig.hsc.reply_to(&question, &format!("%{axis}-1 OK"));
+    locate_until(&rig, || s(&rig, "errMsg") == "origin or limits not read").await;
+    rig.hsc
+        .reply_to(&question, &format!("%{axis}-1 OK {origin}"));
+    read_again(&rig).await;
+    said(&rig, "no error").await;
+    settled(&rig, &[(&limit, low)]).await;
+    assert_eq!(orders(&rig, n), [""; 0]);
+    put_hsc(&rig, blade, "3").await;
+    sent(&rig, mv).await;
+}
+
 /// The answer names the axis that was asked and is of the kind that was asked
 /// for; another text before it is read away. If it does not come the axis is
 /// not read, and nothing more is asked of it: the answer could still come.
@@ -1166,12 +1258,16 @@ async fn a_late_error_leaves_an_axis_its_limits() {
     h_at(&rig, 1.0, 2.0).await;
     let from = rig.hsc.seen().len();
     put_hsc(&rig, "init", "1").await;
-    let asked = |c: &str| rig.hsc.seen()[from..].iter().any(|seen| seen == c);
-    assert!(eventually(|| asked("!V-1 R 5")).await);
-    // A missed answer does it too, but not each time.
-    let left = !asked("!H-1 R 2");
+    let asked = |c: &str| {
+        let seen = rig.hsc.seen();
+        seen[from..].iter().filter(|seen| *seen == c).count()
+    };
+    assert!(eventually(|| asked("!H-1 R 2") > 0).await);
+    // A missed answer leaves the limits to a later question too, but not each
+    // time.
+    let left = asked("!H-1 R 1") > 2;
     if left {
-        epics_base_rs::stderr_println!("no R 2: {:?}", rig.hsc.seen());
+        epics_base_rs::stderr_println!("asked again: {:?}", rig.hsc.seen());
     }
     rig::run_again_if(left || rig.hsc.end_of_stall_was_slow());
     read_again(&rig).await;
@@ -1180,10 +1276,12 @@ async fn a_late_error_leaves_an_axis_its_limits() {
     settled(&rig, &limits).await;
 }
 
-/// A client that starts the program again, or gives an axis its right ID, does
-/// not wait for the next try: the axis that was not read is asked at once.
+/// A client that starts the program again does not have to ask for the next try
+/// at an axis that was not read, but it comes when a late answer must be there.
+/// One that gives an axis its right ID does not wait: an answer to the other ID
+/// is none to this one.
 #[epics_base_rs::epics_test]
-async fn an_axis_that_was_not_read_is_asked_at_once_by_init() {
+async fn an_axis_that_was_not_read_is_asked_after_init() {
     let Some(&(pv, value)) = rig::case_of(&[("init", "1"), ("hID", "H-1")]) else {
         return;
     };
@@ -1201,25 +1299,68 @@ async fn an_axis_that_was_not_read_is_asked_at_once_by_init() {
     let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, &ids).await;
     rig.expect_missed_reply();
     assert!(eventually(|| v(&rig, "error") == 18.0).await);
-    let missed = Instant::now();
     assert!(eventually(|| rig.state() == Some("idle")).await);
     rig.hsc.reply_to("!H-1 R 1", "%H-1 OK 4800");
     rig.hsc.reply_to("!H-1 R 5", "%H-1 OK 0");
-    let from = rig.hsc.seen().len();
+    let put_at = Instant::now();
     put_hsc(&rig, pv, value).await;
-    let asked = || {
-        let seen = rig.hsc.seen().split_off(from);
-        let started = seen.rsplit(|c| c == "!ALL K").next()?;
-        let of_h = started.iter().any(|c| c.starts_with("!H-1 R"));
-        // The second one is the locate behind an init that asked nothing.
-        let locates = started.iter().filter(|c| *c == "!ALL P").count();
-        (of_h || locates > 1).then_some(of_h)
-    };
-    assert!(eventually(|| asked().is_some()).await);
-    rig::run_again_if(missed.elapsed() > Duration::from_millis(4500));
-    assert_eq!(asked(), Some(true), "{:?}", rig.hsc.seen());
-    locate_until(&rig, || v(&rig, "error") == 0.0 && v(&rig, "rRB") == 2.0).await;
+    if pv == "init" {
+        let asked = || rig.hsc.seen_at("!H-1 R 1");
+        assert!(eventually(|| asked().len() > 1).await);
+        let after = asked()[1] - asked()[0];
+        assert!(after > Duration::from_millis(4900), "{after:?}");
+        assert!(after < Duration::from_secs(20), "{after:?}");
+    } else {
+        assert!(eventually(|| !rig.hsc.seen_at("!H-1 R 1").is_empty()).await);
+        let missed = *rig.hsc.seen_at("!H-7 R 1").last().unwrap();
+        rig::run_again_if(put_at - missed > Duration::from_millis(3000));
+        let after = rig.hsc.seen_at("!H-1 R 1")[0] - missed;
+        assert!(after < Duration::from_millis(4900), "{after:?}");
+    }
     h_at(&rig, 1.0, 2.0).await;
+    settled(&rig, &[("error", 0.0)]).await;
+}
+
+/// A move that is put while init waits with its questions goes out after them.
+/// A stop goes out at once and voids it. V is not concerned.
+#[epics_base_rs::epics_test]
+async fn a_move_put_before_an_axis_is_asked_again_is_kept() {
+    let Some(&stopped) = rig::case_of(&[false, true]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to("!H-1 R 1", "");
+    };
+    let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
+    rig.expect_missed_reply();
+    assert!(eventually(|| v(&rig, "error") == 18.0).await);
+    let missed = rig.hsc.seen_at("!H-1 R 1")[0];
+    rig.hsc.reply_to("!H-1 R 1", "%H-1 OK 4800");
+    put_hsc(&rig, "init", "1").await;
+    assert!(eventually(|| rig.hsc.seen_at("!V-1 R 5").len() == 2).await);
+    assert!(eventually(|| rig.state() == Some("idle")).await);
+    put_hsc(&rig, "l", "2").await;
+    put_hsc(&rig, "t", "1").await;
+    sent(&rig, "!V-1 M 800 400").await;
+    if stopped {
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| rig.hsc.seen_at("!ALL K").len() == 3).await);
+        settled(&rig, &[("h_Busy", 0.0)]).await;
+    } else {
+        settled(&rig, &[("l", 2.0), ("h_Busy", 1.0), ("error", 18.0)]).await;
+    }
+    rig::run_again_if(missed.elapsed() > Duration::from_millis(4500));
+    assert_eq!(rig.hsc.seen_at("!H-1 R 1"), [missed]);
+    if stopped {
+        h_at(&rig, 1.0, 2.0).await;
+        settled(&rig, &[("l", 1.0), ("h_Busy", 0.0), ("error", 0.0)]).await;
+        assert!(!rig.hsc.seen().iter().any(|c| c.starts_with("!H-1 M")));
+    } else {
+        sent(&rig, "!H-1 M 1600 1600").await;
+        h_at(&rig, 2.0, 2.0).await;
+        settled(&rig, &[("h_Busy", 0.0), ("error", 0.0)]).await;
+    }
 }
 
 /// One reply after the error clears it through the reply's `if (error)`.

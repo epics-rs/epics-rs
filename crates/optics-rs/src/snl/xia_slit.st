@@ -488,6 +488,12 @@ int     texts;
 double  before;
 double  h_missed;           /* when h did not answer all questions, or 0 */
 double  v_missed;
+int     h_early;            /* LOST, and an init found it too early to ask: its puts
+                            ** wait until it is asked. 0 in every other state */
+int     v_early;
+int     h_crossed;          /* the origin just read was not below the outer limit */
+int     v_crossed;
+int     crossed;
 string  ainp_fifo[FIFO_SIZE];
 string  scratch;
 
@@ -755,6 +761,9 @@ string  hsc_response;
 #define ANSWER_DUE(AXIS)    \
     (AXIS##_state == TARGET_STALE || AXIS##_state == TARGET_BESIDE)
 
+/* no put is taken yet: the target is to come, or the limits */
+#define PUTS_WAIT(AXIS)     (AXIS##_state == TARGET_STALE || AXIS##_early)
+
 /* also set by a release and by our own putting back: idle looks */
 #define STOP_SEEN       efTest(stop_mon)
 
@@ -983,7 +992,7 @@ string  hsc_response;
 }
 #define VOID_ORDERS(AXIS,LOW,HIGH,CENTER,GAP)       \
 {                                                   \
-    if (AXIS##_state != TARGET_LOST)                \
+    if (AXIS##_state != TARGET_LOST || AXIS##_early) \
     {                                               \
         PUTS(LOW);                                  \
         PUTS(HIGH);                                 \
@@ -993,7 +1002,7 @@ string  hsc_response;
         /* the same put again after it is an event alone */ \
         TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
         VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
-        ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);\
+        ENTER(AXIS,(AXIS##_early ? TARGET_LOST : TARGET_STALE),LOW,HIGH,CENTER,GAP);\
     }                                               \
 }
 /* A position was read: the axis stands, and the position is the target unless
@@ -1108,11 +1117,10 @@ string  hsc_response;
         }                                                   \
     }                                                       \
 }
-/* not all questions to the axis were answered */
-#define UNREAD(AXIS)    (AXIS##_state == TARGET_LOST || AXIS##_missed)
-/* and it is time to ask again: a client's init or a new ID does so at once */
+/* Not all questions to the axis were answered, and it is time to ask again: not
+** before, for a client's init either. */
 #define RETRY_DUE(AXIS)                                     \
-    (UNREAD(AXIS)                                           \
+    ((AXIS##_state == TARGET_LOST || AXIS##_missed)         \
      && (AXIS##_missed + LATE_ANSWER < timeNow()            \
          || AXIS##_missed > timeNow()))
 /* An answer that did not come may still come, in front of that to the next
@@ -1134,8 +1142,12 @@ string  hsc_response;
     }                                                                       \
 }
 /* Read the outer limit and the origin of an axis. Without both neither its
-** position nor its limits are known, and neither changes. */
-#define READ_LIMITS(AXIS,ID,OUTER,ORIGIN,LOW,HIGH,CENTER,GAP)               \
+** position nor its limits are known, and neither changes. An answer that comes
+** later than EMPTY_LINE waits, or twice, is taken for the one after it. So the
+** outer limit is asked again after the origin, and has to be the same, and the
+** origin has to be below it. A controller set up otherwise has a slit that
+** cannot open. */
+#define READ_LIMITS(AXIS,NAME,ID,OUTER,ORIGIN,LOW,HIGH,CENTER,GAP)          \
 {                                                                           \
     count = 0;                                                              \
     WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                         \
@@ -1143,6 +1155,23 @@ string  hsc_response;
     WRITE_READ_HSC(ID, HSC1_RD_ORIGIN_POSITION);                            \
     if (sscanf(hsc_response, "%*s %*s %d", &pos_a) == 1) ++count;           \
     if (count == 2)                                                         \
+    {                                                                       \
+        WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                     \
+        if (sscanf(hsc_response, "%*s %*s %d", &texts) != 1 || texts != pos_b) count = 0; \
+    }                                                                       \
+    crossed = (count == 2 && pos_a >= pos_b);                               \
+    if (crossed && (!error || error == ERROR_COMM_ERROR))                   \
+    {                                                                       \
+        sprintf(scratch, NAME " origin %d >= outer limit %d", pos_a, pos_b); \
+        PVPUT(error, ERROR_COMM_ERROR);                                     \
+        PVPUTSTR(errMsg, scratch);                                          \
+    }                                                                       \
+    else if (AXIS##_crossed && error == ERROR_COMM_ERROR)                   \
+    {                                                                       \
+        PVPUTSTR(errMsg, "origin or limits not read");                      \
+    }                                                                       \
+    AXIS##_crossed = crossed;                                               \
+    if (count == 2 && !crossed)                                             \
     {                                                                       \
         PVPUT(OUTER, pos_b);                                                \
         PVPUT(ORIGIN, pos_a);                                               \
@@ -1364,27 +1393,33 @@ ss xiahsc {
       hsc_silent_reads = 0;
       /* The program works without the parameters it only shows: they are read
       ** after the limits, and one without an answer is no error. */
-      if (UNREAD(h)) {
+      if (RETRY_DUE(h)) {
         asking = 1;
         EMPTY_LINE(h, hID);
         if (h_state == TARGET_LOST) {
-          READ_LIMITS(h, hID, hOuterLimit, hOrigin, l, r, h0, width);
+          READ_LIMITS(h, "H", hID, hOuterLimit, hOrigin, l, r, h0, width);
         }
         READ_HSC_STEPDELAY(hID,hStepDelay);
         READ_HSC_BACKLASH(hID,hGearBacklash);
         READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
         h_missed = (asking && h_state != TARGET_LOST) ? 0 : timeNow();
+        h_early = 0;
+      } else {
+        h_early = (h_state == TARGET_LOST);
       }
-      if (UNREAD(v)) {
+      if (RETRY_DUE(v)) {
         asking = 1;
         EMPTY_LINE(v, vID);
         if (v_state == TARGET_LOST) {
-          READ_LIMITS(v, vID, vOuterLimit, vOrigin, b, t, v0, height);
+          READ_LIMITS(v, "V", vID, vOuterLimit, vOrigin, b, t, v0, height);
         }
         READ_HSC_CSW(vID,vCSW,vStPwr,vStLmts,vStBan,vStEcho,vStLock,vStAlias,vStText);
         READ_HSC_BACKLASH(vID,vGearBacklash);
         READ_HSC_STEPDELAY(vID,vStepDelay);
         v_missed = (asking && v_state != TARGET_LOST) ? 0 : timeNow();
+        v_early = 0;
+      } else {
+        v_early = (v_state == TARGET_LOST);
       }
 
       if (h_state == TARGET_LOST || v_state == TARGET_LOST) {
@@ -1414,6 +1449,9 @@ ss xiahsc {
       KILL_ALL();
       PVPUT(hBusy, MOTOR_IDLE);  PVPUT(h_BusyOff, 0);
       PVPUT(vBusy, MOTOR_IDLE);  PVPUT(v_BusyOff, 0);
+      /* a late answer to the old ID is none to the new one */
+      if (efTest (hID_mon)) h_missed = 0;
+      if (efTest (vID_mon)) v_missed = 0;
     } state init
     when (init) {
       init_delay = 1; PVPUT(init, 1); PVPUT(h_BusyOff, 0);  PVPUT(v_BusyOff, 0);
@@ -1491,8 +1529,8 @@ ss xiahsc {
      * target value has changed
      */
     when (!calibrate	/* one still owed voids what is taken before it */
-    &&    ((ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
-    ||     (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE))) {
+    &&    ((ASKED(h, l, r, h0, width) && !PUTS_WAIT(h))
+    ||     (ASKED(v, b, t, v0, height) && !PUTS_WAIT(v)))) {
       DEBUG_PRINT(2,"efTest() -> premove");
     } state premove
 
@@ -1558,7 +1596,10 @@ ss xiahsc {
      * an axis that was not read is, before its position: a read may wait, so
      * not beside a move
      */
-    when (locate && !hBusy && !vBusy && (RETRY_DUE(h) || RETRY_DUE(v))) {
+    when ((locate || h_early || v_early) && !hBusy && !vBusy
+    &&    (RETRY_DUE(h) || RETRY_DUE(v))) {
+    } state init_limits
+    when ((h_early || v_early) && !hBusy && !vBusy && delay(LATE_ANSWER)) {
     } state init_limits
 
     /*
@@ -1627,9 +1668,9 @@ ss xiahsc {
   state premove { 
     when () { 
       refused = NO_ERROR;
-      if (ASKED(h, l, r, h0, width) && h_state != TARGET_STALE)
+      if (ASKED(h, l, r, h0, width) && !PUTS_WAIT(h))
         TAKE_ORDER(h, l, r, h0, width, "H");
-      if (ASKED(v, b, t, v0, height) && v_state != TARGET_STALE)
+      if (ASKED(v, b, t, v0, height) && !PUTS_WAIT(v))
         TAKE_ORDER(v, b, t, v0, height, "V");
     } state idle
   }

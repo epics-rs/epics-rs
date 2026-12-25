@@ -283,7 +283,7 @@ impl std::fmt::Debug for SettleDelay {
 struct SettleExpiry {
     /// Weak: the state holds the cell.
     state: std::sync::Weak<Mutex<MotorDeviceState>>,
-    io_intr_tx: tokio::sync::mpsc::Sender<()>,
+    io_intr_tx: epics_base_rs::runtime::sync::mpsc::Sender<()>,
 }
 
 impl CallbackBody for SettleExpiry {
@@ -320,7 +320,7 @@ impl CallbackBody for SettleExpiry {
 /// database's own timers do, or the expiry would be refused.
 pub(crate) fn start_settle_delay(
     state: &SharedDeviceState,
-    io_intr_tx: &tokio::sync::mpsc::Sender<()>,
+    io_intr_tx: &epics_base_rs::runtime::sync::mpsc::Sender<()>,
     priority: CallbackPriority,
     request: &DelayRequest,
 ) {
@@ -635,13 +635,13 @@ struct Subscribed {
 /// `statusCallback` prints through.
 struct Bound {
     device_state: SharedDeviceState,
-    io_intr: tokio::sync::mpsc::Sender<()>,
+    io_intr: epics_base_rs::runtime::sync::mpsc::Sender<()>,
     trace: Arc<MotorTrace>,
 }
 
 /// The io_intr pulses a devMotorSim post owes, one per
 /// process.
-pub type Pulses = Vec<tokio::sync::mpsc::Sender<()>>;
+pub type Pulses = Vec<epics_base_rs::runtime::sync::mpsc::Sender<()>>;
 
 impl Bound {
     /// The record's `statusCallback`, `motor_callback` or devMotorSim
@@ -708,7 +708,7 @@ impl AxisSubscribers {
     pub fn attach(
         &self,
         device_state: SharedDeviceState,
-        io_intr: tokio::sync::mpsc::Sender<()>,
+        io_intr: epics_base_rs::runtime::sync::mpsc::Sender<()>,
         trace: Arc<MotorTrace>,
     ) -> RecordId {
         self.bind(device_state, io_intr, trace, true)
@@ -720,7 +720,7 @@ impl AxisSubscribers {
     pub(crate) fn attach_refused(
         &self,
         device_state: SharedDeviceState,
-        io_intr: tokio::sync::mpsc::Sender<()>,
+        io_intr: epics_base_rs::runtime::sync::mpsc::Sender<()>,
         trace: Arc<MotorTrace>,
     ) -> RecordId {
         self.bind(device_state, io_intr, trace, false)
@@ -729,7 +729,7 @@ impl AxisSubscribers {
     fn bind(
         &self,
         device_state: SharedDeviceState,
-        io_intr: tokio::sync::mpsc::Sender<()>,
+        io_intr: epics_base_rs::runtime::sync::mpsc::Sender<()>,
         trace: Arc<MotorTrace>,
         seeded: bool,
     ) -> RecordId {
@@ -1056,7 +1056,7 @@ mod tests {
         let axis = AxisSubscribers::new();
         assert!(axis.post(at(1.5)).is_empty());
         let state = accepting();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
         assert_eq!(axis.attach(state.clone(), tx, Arc::default()), 0);
         assert_eq!(seq_of(&state), Some(1));
         assert!(
@@ -1069,13 +1069,13 @@ mod tests {
     fn store_fills_the_cache_alone() {
         let axis = AxisSubscribers::new();
         let bound = accepting();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
         axis.attach(bound.clone(), tx, Arc::default());
         axis.store(at(2.0));
         assert_eq!(seq_of(&bound), None);
         assert!(rx.try_recv().is_err());
         let later = accepting();
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let (tx, _rx) = epics_base_rs::runtime::sync::mpsc::channel(4);
         axis.attach(later.clone(), tx, Arc::default());
         let latest = later.lock().unwrap().latest_status.clone().unwrap();
         assert_eq!(latest.status.position(), 2.0);
@@ -1087,8 +1087,8 @@ mod tests {
         let (a, b) = (accepting(), accepting());
         a.lock().unwrap().set_dset(MotorDset::DevMotorSim);
         b.lock().unwrap().set_dset(MotorDset::DevMotorSim);
-        let (tx_a, _rx_a) = tokio::sync::mpsc::channel(1);
-        let (tx_b, _rx_b) = tokio::sync::mpsc::channel(1);
+        let (tx_a, _rx_a) = epics_base_rs::runtime::sync::mpsc::channel(1);
+        let (tx_b, _rx_b) = epics_base_rs::runtime::sync::mpsc::channel(1);
         assert_eq!(axis.attach(a.clone(), tx_a, Arc::default()), 0);
         assert_eq!(axis.attach(b.clone(), tx_b, Arc::default()), 1);
         assert_eq!(axis.post(at(1.0)).len(), 2);
@@ -1108,7 +1108,7 @@ mod tests {
     fn a_post_after_a_finished_move_is_new_to_the_record() {
         let axis = AxisSubscribers::new();
         let state = accepting();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = epics_base_rs::runtime::sync::mpsc::channel(1);
         axis.attach(state.clone(), tx, Arc::default());
         let read = |state: &SharedDeviceState| read(&mut state.lock().unwrap());
         axis.post(at(1.0));
@@ -1129,7 +1129,7 @@ mod tests {
         let state = new_shared_state();
         let trace = Arc::<MotorTrace>::default();
         let reads = passes::bind_before_init(&state, &trace);
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = epics_base_rs::runtime::sync::mpsc::channel(1);
         axis.attach(state.clone(), tx, trace);
         let mut ds = state.lock().unwrap();
         ds.move_queued();
@@ -1202,7 +1202,7 @@ mod tests {
         ds.set_dset(MotorDset::MotordevCom);
         ds.move_queued();
         drop(ds);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (tx, mut rx) = epics_base_rs::runtime::sync::mpsc::channel(1);
         let record = axis.attach(state.clone(), tx, trace);
         axis.move_done(record, &move_to());
         assert!(reads.take().is_empty(), "a motordevCom move processed");
@@ -1244,7 +1244,7 @@ mod tests {
         let reads = passes::bind(&state, &trace);
         state.lock().unwrap().set_dset(MotorDset::MotordevCom);
         axis.store(at(0.0));
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = epics_base_rs::runtime::sync::mpsc::channel(1);
         axis.attach(state.clone(), tx, trace);
         (state, reads)
     }
@@ -1434,8 +1434,8 @@ mod tests {
         use epics_base_rs::server::device_support::DeviceSupport;
         const REQUESTS: u64 = 1000;
         let state = accepting();
-        let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-        let (motor_cmd_tx, _motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
+        let (poll_cmd_tx, _poll_cmd_rx) = epics_base_rs::runtime::sync::mpsc::channel(16);
+        let (motor_cmd_tx, _motor_cmd_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         let mut dev = MotorDeviceSupport::new(
             Default::default(),
             Duration::from_secs(1),

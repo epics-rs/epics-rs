@@ -55,8 +55,8 @@ use tokio::sync::{mpsc, oneshot};
 // actually runs on — hosted that is tokio's, which is virtual under
 // `start_paused`. Taking `Instant` from the seam alongside the timer is what
 // keeps the two from being different timelines.
-use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::restart::RestartPause;
+use epics_base_rs::runtime::sync::mpsc as our_mpsc;
 use epics_base_rs::runtime::task::{
     Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep,
 };
@@ -820,7 +820,7 @@ impl SearchTransport {
 /// Public handle to the engine. Cheap to clone (it's just a sender).
 #[derive(Clone)]
 pub struct SearchEngine {
-    cmd_tx: answered::Sender<SearchCommand>,
+    cmd_tx: our_mpsc::Sender<SearchCommand>,
     /// Unbounded, so a channel can enter the ring from a lock it holds.
     watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
@@ -1020,7 +1020,7 @@ impl SearchEngine {
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
-        let (cmd_tx, cmd_rx) = answered::bounded::<SearchCommand>(256);
+        let (cmd_tx, cmd_rx) = our_mpsc::channel::<SearchCommand>(256);
         let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
         let closed = tokio_util::sync::CancellationToken::new();
 
@@ -1801,7 +1801,7 @@ pub(super) struct NameServerConfig {
 
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
-    mut cmd_rx: answered::BoundedReceiver<SearchCommand>,
+    mut cmd_rx: our_mpsc::Receiver<SearchCommand>,
     mut watch_rx: mpsc::UnboundedReceiver<Watch>,
     // Either a bound UDP socket plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
@@ -9163,14 +9163,14 @@ mod tests {
     // suite (the runtime only mints the tokio Reactor and is cfg(tokio_backend)).
     fn idle_engine(
         on_thread: impl FnOnce() + Send + 'static,
-    ) -> (answered::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+    ) -> (our_mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
         idle_engine_until(Default::default(), on_thread)
     }
 
     fn idle_engine_until(
         closed: tokio_util::sync::CancellationToken,
         on_thread: impl FnOnce() + Send + 'static,
-    ) -> (answered::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+    ) -> (our_mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
         #[cfg(tokio_backend)]
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -9182,7 +9182,7 @@ mod tests {
         };
         #[cfg(exec_backend)]
         let reactor = crate::test_reactor();
-        let (cmd_tx, cmd_rx) = answered::bounded(256);
+        let (cmd_tx, cmd_rx) = our_mpsc::channel(256);
         let engine = std::thread::spawn(move || {
             #[cfg(tokio_backend)]
             let _rt = rt;
@@ -9205,17 +9205,18 @@ mod tests {
         (cmd_tx, engine)
     }
 
-    fn tell(cmd_tx: &answered::Sender<SearchCommand>, command: SearchCommand) {
+    fn tell(cmd_tx: &our_mpsc::Sender<SearchCommand>, command: SearchCommand) {
         epics_base_rs::runtime::task::block_on_sync(cmd_tx.send(command))
             .expect("a plain thread parks")
             .expect("the engine runs")
     }
 
     /// The send of the last search is under way when the engine ends: it is
-    /// stalled in the growth of the queue, which the engine has not emptied.
+    /// stalled as it gets the memory for its message, with the others still in
+    /// the queue.
     #[test]
     fn a_search_asked_for_as_the_engine_ends_is_answered() {
-        const ROOM: usize = 32;
+        const BEFORE: usize = 32;
 
         let closed = tokio_util::sync::CancellationToken::new();
         let (go, held) = std::sync::mpsc::channel::<()>();
@@ -9226,22 +9227,24 @@ mod tests {
         let asker = {
             let cmd_tx = cmd_tx.clone();
             std::thread::spawn(move || {
-                gate.arm_this_thread((ROOM + 1) * size_of::<SearchCommand>());
-                let ask = |_| {
+                let ask = |n| {
                     let (responder, answer) = oneshot::channel();
                     let find = SearchCommand::Find {
                         pv_name: "dut".into(),
                         responder,
                         reason: SearchReason::Reconnect,
                     };
+                    if n == BEFORE {
+                        gate.arm_this_thread(size_of::<SearchCommand>());
+                    }
                     let _ = epics_base_rs::runtime::task::block_on_sync(cmd_tx.send(find))
                         .expect("a plain thread parks");
                     answer
                 };
-                (0..=ROOM).map(ask).collect::<Vec<_>>()
+                (0..=BEFORE).map(ask).collect::<Vec<_>>()
             })
         };
-        gate.wait_stalled("no search grew the channel");
+        gate.wait_stalled("the search allocated nothing");
         closed.cancel();
         drop(go);
         alloc_count::stall::wait_for(|| cmd_tx.is_closed(), "the engine never ended");

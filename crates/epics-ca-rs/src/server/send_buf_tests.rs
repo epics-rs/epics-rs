@@ -149,7 +149,7 @@ fn a_frame_built_in_place_keeps_the_staging_boundary() {
 #[test]
 fn a_held_reply_is_sent_ahead_of_a_later_update() {
     let user = Arc::new(EventUser::new());
-    let (_ctl_tx, ctl_rx) = answered::channel();
+    let (_ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = circuit_monitored_pvs(1, &user);
     let wire = Arc::new(Wire::default());
     let (sink, outbox) = event_sink(wire.clone());
@@ -190,11 +190,11 @@ fn updates_built_in_place_are_the_frames_built_apart() {
     const N: u32 = 5;
     let run = |sink: &mut dyn FnMut(
         Arc<EventUser>,
-        answered::Receiver<EventTaskControl>,
+        mpsc::UnboundedReceiver<EventTaskControl>,
         &[Arc<epics_base_rs::server::pv::ProcessVariable>],
     )| {
         let user = Arc::new(EventUser::new());
-        let (ctl_tx, ctl_rx) = answered::channel();
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let (pvs, _readers) = circuit_monitored_pvs(N, &user);
         sink(user, ctl_rx, &pvs);
         drop(ctl_tx);
@@ -294,7 +294,7 @@ fn retirements_swept_together_reach_the_wire_in_one_write() {
         for cid in 0..k {
             destroyed.destroy(cid);
         }
-        let (ctl_tx, ctl_rx) = answered::channel();
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let wire = Arc::new(Wire::default());
         let sink = event_sink(wire.clone()).0;
         let mut task = pin!(run_event_task(
@@ -323,7 +323,7 @@ fn streams_ended_together_leave_their_channels_to_the_sweep() {
         let db = PvDatabase::new();
         let user = Arc::new(EventUser::new());
         let _readers = monitored_pvs(&db, &user, k);
-        let (ctl_tx, ctl_rx) = answered::channel();
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let destroyed = DestroyedCids::default();
         let wire = Arc::new(Wire::default());
         let sink = event_sink(wire.clone()).0;
@@ -438,7 +438,7 @@ fn gated_circuit_monitored_pvs(n: u32, user: &Arc<EventUser>) -> (Vec<GatedPv>, 
 fn updates_ready_together_reach_the_wire_in_one_write() {
     const N: u32 = 8;
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = answered::channel();
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(Wire::default());
     let sink = event_sink(wire.clone()).0;
@@ -481,7 +481,7 @@ impl crate::server::tcp::EventSink for Calls {
 #[test]
 fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = answered::channel();
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = circuit_monitored_pvs(2, &user);
     let calls = Calls::default();
     let mut task = pin!(run_event_task(
@@ -509,7 +509,7 @@ fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
 #[test]
 fn a_cancelled_last_event_sends_nothing() {
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = answered::channel();
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = gated_circuit_monitored_pvs(2, &user);
     let calls = Calls::default();
     let mut task = pin!(run_event_task(
@@ -541,7 +541,7 @@ fn a_cancelled_last_event_sends_nothing() {
 #[test]
 fn a_lost_connection_does_not_end_the_task() {
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = answered::channel();
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = circuit_monitored_pvs(1, &user);
     let destroyed = DestroyedCids::default();
     let wire = Arc::new(Wire::default());
@@ -575,12 +575,11 @@ fn a_lost_connection_does_not_end_the_task() {
 fn a_sweep_asked_for_as_the_task_ends_is_refused() {
     use alloc_count::stall::{Gate, wait_for};
 
-    /// What the queue holds before it grows.
-    const ROOM: usize = 32;
-    const LARGER: usize = (ROOM + 1) * size_of::<EventTaskControl>();
+    /// So many the queue has storage for; the next one's is allocated.
+    const ROOM: usize = 17;
 
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = answered::channel();
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (sink, _outbox) = event_sink(Arc::new(Wire::default()));
     let mut task = Box::pin(run_event_task(
         user,
@@ -602,10 +601,10 @@ fn a_sweep_asked_for_as_the_task_ends_is_refused() {
     let (ack, mut swept) = tokio::sync::oneshot::channel();
     let asks = ctl_tx.clone();
     let dispatch = std::thread::spawn(move || {
-        gate.arm_this_thread(LARGER);
+        gate.arm_this_thread(size_of::<EventTaskControl>());
         asks.send(EventTaskControl::Sweep(ack)).is_ok()
     });
-    gate.wait_stalled("the sweep did not grow the queue");
+    gate.wait_stalled("the sweep allocated nothing");
     let asks = ctl_tx.clone();
     let release = std::thread::spawn(move || {
         wait_for(|| asks.is_closed(), "the task never ended");
@@ -627,7 +626,7 @@ fn a_sweep_asked_for_as_the_task_ends_is_refused() {
 fn delivering_events_through_the_real_sink_allocates_nothing() {
     const N: u32 = 8;
     let user = Arc::new(EventUser::new());
-    let (ctl_tx, ctl_rx) = answered::channel();
+    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(CountWire::default());
     let sink = event_sink(wire.clone()).0;

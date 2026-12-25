@@ -3431,16 +3431,15 @@ mod tests {
         assert!(refused.unwrap_err().is_panic());
     }
 
-    /// The task gives up while a question is counted into its queue and not
-    /// stored: the asker is stalled in the allocation of the queue's second
-    /// block.
+    /// The task gives up while a question is on its way into the queue: the
+    /// asker is stalled as it gets the memory for it.
     #[epics_base_rs::epics_test]
     async fn a_question_sent_as_the_task_gives_up_is_refused() {
         use epics_base_rs::runtime::sync::oneshot;
         use epics_base_rs::server::ioc_builder::IocBuilder;
         use std::sync::mpsc::RecvTimeoutError;
 
-        const BLOCK: usize = 32;
+        const BEFORE: usize = 32;
         let (db, _) = IocBuilder::new().build().await.unwrap();
         let (tx, rx) = mpsc::channel(MAX_MSG);
         let ca = Ca {
@@ -3454,13 +3453,13 @@ mod tests {
             let (reply, answer) = std::sync::mpsc::channel();
             let asker = tx.clone();
             std::thread::spawn(move || {
-                for _ in 0..BLOCK {
+                for _ in 0..BEFORE {
                     assert!(send(&asker, Msg::Priority(0)));
                 }
-                gate.arm_this_thread(BLOCK * size_of::<Msg>());
+                gate.arm_this_thread(size_of::<Msg>());
                 send(&asker, Msg::Info(None, reply));
             });
-            gate.wait_stalled("no question grew the queue");
+            gate.wait_stalled("the question allocated nothing");
             std::thread::spawn(move || {
                 let (configured, _) = std::sync::mpsc::channel();
                 save_data_task(ca, "no such.req".into(), PvString::new(), rx, configured);

@@ -3,10 +3,10 @@
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
-use epics_libcom_rs::runtime::answered;
+use epics_libcom_rs::runtime::sync::mpsc;
 use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, StackSpec, ThreadPriority};
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
 use crate::interrupt::InterruptManager;
@@ -308,7 +308,7 @@ pub fn create_port_runtime_boxed(
     let devices = driver.base().device_table();
 
     // Actor channel
-    let (tx, rx) = answered::channel();
+    let (tx, rx) = mpsc::unbounded_channel();
     let mut actor = PortActor::new(driver, rx);
     let actor_link = actor.link();
     let exit_end = actor.end();

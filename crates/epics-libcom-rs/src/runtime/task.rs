@@ -2771,12 +2771,12 @@ where
 
 mod main_thread {
     use super::{MAIN_THREAD_NAME, MandatoryThread, StackSizeClass};
+    use crate::runtime::sync::mpsc::{UnboundedSender, unbounded_channel};
     use std::sync::Mutex;
-    use std::sync::mpsc::Sender;
 
     type Job = Box<dyn FnOnce() + Send>;
 
-    static QUEUE: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+    static QUEUE: Mutex<Option<UnboundedSender<Job>>> = Mutex::new(None);
 
     thread_local! {
         /// Set on the thread [`start`] spawned, for as long as it serves.
@@ -2809,8 +2809,8 @@ mod main_thread {
     /// `_main_` is the process thread, never rescheduled. `Big` because a
     /// shell's commands reach record processing and device support, the depth
     /// the callback bands get.
-    fn start() -> std::io::Result<Sender<Job>> {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    fn start() -> std::io::Result<UnboundedSender<Job>> {
+        let (tx, mut rx) = unbounded_channel::<Job>();
         #[cfg(target_os = "rtems")]
         let thread = MandatoryThread::new(
             MAIN_THREAD_NAME,
@@ -2821,7 +2821,7 @@ mod main_thread {
         let thread = MandatoryThread::process_thread(MAIN_THREAD_NAME, StackSizeClass::Big);
         thread.try_spawn(move || {
             SERVING.set(true);
-            for job in rx {
+            while let Some(job) = rx.blocking_recv() {
                 let _ = crate::runtime::background::facility::contain(
                     std::panic::AssertUnwindSafe(job),
                 );
@@ -6948,7 +6948,7 @@ mod tests {
     fn the_main_thread_takes_the_iocsh_band_on_rtems_only() {
         let src = include_str!("task.rs");
         let start = src
-            .find("    fn start() -> std::io::Result<Sender<Job>> {")
+            .find("    fn start() -> std::io::Result<UnboundedSender<Job>> {")
             .unwrap();
         let body = &src[start..start + src[start..].find("\n    }\n").unwrap()];
         let rtems = body

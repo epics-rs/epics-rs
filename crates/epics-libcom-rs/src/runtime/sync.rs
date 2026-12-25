@@ -1,6 +1,8 @@
 // Re-export tokio sync primitives through the runtime facade.
 pub use std::sync::Arc;
-pub use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
+pub use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
+
+pub mod mpsc;
 
 /// Priority-inheritance mutex (epics-base 7-E `5a8b6e41` "epicsMutex
 /// priority inheritance"). On Linux and RTEMS this wraps a `pthread_mutex_t`

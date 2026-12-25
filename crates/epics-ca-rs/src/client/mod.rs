@@ -56,7 +56,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
-use epics_base_rs::runtime::task::ThreadPriority;
+use epics_base_rs::runtime::task::{ThreadPriority, join_all};
 use futures_util::FutureExt;
 use parking_lot::Mutex;
 
@@ -1362,7 +1362,7 @@ impl CaClient {
             return results;
         }
 
-        let connected = futures_util::future::join_all(retry_indices.iter().map(|&idx| {
+        let connected = join_all(retry_indices.iter().map(|&idx| {
             let channel = channels[idx].clone();
             async move { (idx, channel.wait_connected(timeout).await) }
         }))
@@ -3061,11 +3061,7 @@ impl CaChannel {
             }
             settled
         });
-        for (index, result) in futures_util::future::join_all(circuits)
-            .await
-            .into_iter()
-            .flatten()
-        {
+        for (index, result) in join_all(circuits).await.into_iter().flatten() {
             results[index] = result;
         }
 

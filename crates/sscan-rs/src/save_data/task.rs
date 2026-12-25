@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use epics_base_rs::error::CaError;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
-    BlockingBridge, ThreadDrive, ThreadPriority, apply_to_current_thread, run_blocking, timeout,
+    BlockingBridge, ThreadDrive, ThreadPriority, apply_to_current_thread, join_all, run_blocking,
+    timeout,
 };
 use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
@@ -43,7 +44,6 @@ use epics_base_rs::types::{
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
-use futures_util::future::join_all;
 use parking_lot::Mutex;
 
 use super::mda::{

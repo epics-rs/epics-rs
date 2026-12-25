@@ -11,6 +11,10 @@ use tokio::runtime::RuntimeFlavor;
 
 pub use tokio::runtime::Handle as RuntimeHandle;
 
+mod join_all;
+
+pub use join_all::join_all;
+
 pub use crate::runtime::background::{CallbackPriority, OnBand};
 use crate::runtime::exit::EndWait;
 use crate::runtime::sync::Sleeper;

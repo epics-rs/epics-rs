@@ -40,7 +40,7 @@ use epics_base_rs::error::{CaError, CaResult};
 // The seam handle, not a bare `tokio::task::JoinHandle`: `Reactor::spawn`
 // returns this, and under `exec_backend` it is the executor's `JoinFuture`.
 // Byte-identical to `tokio::task::JoinHandle` under the default.
-use epics_base_rs::runtime::task::TaskHandle as JoinHandle;
+use epics_base_rs::runtime::task::{TaskHandle as JoinHandle, join_all};
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 use super::{CaChannel, ReqCount};
@@ -198,7 +198,7 @@ impl SyncGroup {
         // the moment that op finishes, so a slow op cannot hide the results
         // of ops behind it in the batch when the deadline fires. This is
         // where C's per-completion memcpy into the caller's buffer happens.
-        let collect = futures_util::future::join_all(self.ops.iter_mut().map(|op| async move {
+        let collect = join_all(self.ops.iter_mut().map(|op| async move {
             if op.done.is_none() {
                 let kind = op.kind;
                 let outcome = match (&mut op.handle).await {

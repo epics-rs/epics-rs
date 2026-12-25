@@ -27,8 +27,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 // The v4 UDP SEARCH/beacon transport is bound on **every** backend, through
@@ -41,7 +43,6 @@ use std::time::Duration;
 // same receive pump.
 use crate::config::Endpoint;
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
@@ -1836,8 +1837,8 @@ async fn run_engine(
     let mut pending: HashMap<u32, Pending> = HashMap::new(); // by search_id
     let mut reply_windows = ReplyWindows::default();
     let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
-    // Yields as a subscriber's reader goes.
-    let mut unsubscribed = FuturesUnordered::new();
+    // Each ends as a subscriber's reader goes.
+    let mut readers: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
     // Search bucket ring (pvxs client.cpp searchBuckets[30]). Each
     // bucket holds the search_ids whose retry slot is "this bucket"
     // on the rotating cursor. Tick advances the cursor and processes
@@ -2043,7 +2044,7 @@ async fn run_engine(
                 Some(SearchCommand::Subscribe { responder }) => {
                     let (tx, rx) = mpsc::unbounded_channel::<Discovered>();
                     let reader = tx.clone();
-                    unsubscribed.push(async move { reader.closed().await });
+                    readers.push(Box::pin(async move { reader.closed().await }));
                     subscribers.push(tx);
                     let _ = responder.send(rx);
                 }
@@ -2080,7 +2081,7 @@ async fn run_engine(
                 None => break,
             },
 
-            Some(()) = unsubscribed.next() => subscribers.retain(|tx| !tx.is_closed()),
+            () = one_gone(&mut readers) => subscribers.retain(|tx| !tx.is_closed()),
 
             Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
                 // A search of its own, as for Find.
@@ -2836,6 +2837,20 @@ fn flush_expired_pending(pending: &mut HashMap<u32, Pending>, search_buckets: &m
             // caller (already-cancelled).
         }
     }
+}
+
+/// Waits until one of `readers` ended, and takes out those that did.
+async fn one_gone(readers: &mut Vec<Pin<Box<dyn Future<Output = ()> + Send>>>) {
+    std::future::poll_fn(|cx| {
+        let before = readers.len();
+        readers.retain_mut(|reader| reader.as_mut().poll(cx).is_pending());
+        if readers.len() < before {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// Deliver a discovery event to every live subscriber.

@@ -17,7 +17,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use epics_libcom_rs::runtime::sync::{AtomicWaker, mpsc};
-use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
+use epics_libcom_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority, join_all};
 use fact_budget::FACT_BUDGET;
 
 const MESSAGES: u64 = 200_000;
@@ -187,6 +187,37 @@ fn of_a_waker() {
                 for _ in 0..MESSAGES {
                     sent.0.fetch_add(1, Ordering::Relaxed);
                     sent.1.wake();
+                }
+            },
+        );
+    });
+}
+
+#[test]
+fn of_many_awaited_at_once() {
+    const FUTURES: u64 = 100;
+    passes_in_a_child(|| {
+        let sent: Arc<[_]> = (0..FUTURES)
+            .map(|_| (AtomicU64::new(0), AtomicWaker::new()))
+            .collect();
+        let seen = Arc::clone(&sent);
+        every_message_arrives(
+            move || {
+                let all = seen.iter().map(|(sent, waker)| {
+                    poll_fn(|cx| {
+                        waker.register(cx.waker());
+                        match sent.load(Ordering::Relaxed) {
+                            all if all == MESSAGES / FUTURES => Poll::Ready(all),
+                            _ => Poll::Pending,
+                        }
+                    })
+                });
+                wait(join_all(all)).iter().sum()
+            },
+            move || {
+                for (sent, waker) in sent.iter().cycle().take(MESSAGES as usize) {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                    waker.wake();
                 }
             },
         );

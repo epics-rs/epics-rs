@@ -12,7 +12,7 @@ use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::test_block_on;
 
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, wait_until};
+use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, reconnect, wait_until};
 use super::a_piece_of_many_lines::{RECORDS, S, piece, with_ioc};
 use super::asyn::ip_port;
 use super::the_end_of_init_brings_io_intr_back::{WAITS, event, polls};
@@ -60,8 +60,7 @@ async fn old(ioc: &Ioc, pieces: &[&'static str], seen: &str) {
     for text in &pieces[1..] {
         piece(ioc, text);
     }
-    let since = Instant::now();
-    wait_until("a second", || since.elapsed() >= OLD);
+    a_second();
     caught_up(ioc);
     ioc.until("SEEN", seen).await;
     assert_eq!(ioc.get("AL"), "0");
@@ -165,6 +164,83 @@ fn of_several_kinds_of_lines() {
     });
 }
 
+/// What goes on with a line makes the lines before it no younger.
+#[test]
+fn at_a_line_whose_rest_is_young() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(P, "", async |ioc| {
+        piece(ioc, "E11\n");
+        waits(ioc);
+        piece(ioc, "E12\nE1");
+        a_second();
+        piece(ioc, "3\n");
+        caught_up(ioc);
+        ioc.until("SEEN", "1113").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// The record has waited for the rest of an old line.
+#[test]
+fn loses_nothing_behind_an_old_line_it_waited_for() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(P, "", async |ioc| {
+        old(ioc, &["E11\n", "E1"], "11").await;
+        piece(ioc, "2\nE13\n");
+        caught_up(ioc);
+        ioc.until("SEEN", "111213").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// Gives each run its event.
+fn until_the_line(ioc: &Ioc, last: &str) {
+    wait_until("the last line", || {
+        if ioc.report("REC", WAITS) {
+            ioc.driver(event);
+        }
+        ioc.get("SEEN").ends_with(last)
+    });
+}
+
+#[test]
+fn at_a_line_that_time_ends() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "ReadTimeout = 100; p { in 'E%d'; event(4); }";
+    with_ioc(protocol, "", async |ioc| {
+        piece(ioc, "E11\n");
+        waits(ioc);
+        piece(ioc, "E12\nE13\nE14");
+        a_second();
+        until_the_line(ioc, "14");
+        assert_eq!(ioc.get("SEEN"), "1114");
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// The `in` waits for the end of the last line longer than a second.
+#[test]
+fn loses_nothing_while_it_waits_for_an_end() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "ReadTimeout = 1100; p { in 'E%d'; event(4); }";
+    with_ioc(protocol, "", async |ioc| {
+        piece(ioc, "E11\n");
+        waits(ioc);
+        piece(ioc, "E12\nE13");
+        until_the_line(ioc, "13");
+        assert_eq!(ioc.get("SEEN"), "111213");
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
 /// Young input is left out as well, until the record has waited.
 #[test]
 fn until_it_has_waited() {
@@ -174,8 +250,7 @@ fn until_it_has_waited() {
     with_ioc(P, "", async |ioc| {
         piece(ioc, "E11\nE12\nE13\n");
         waits(ioc);
-        let since = Instant::now();
-        wait_until("a second", || since.elapsed() >= OLD);
+        a_second();
         ioc.driver(event);
         ioc.until("SEEN", "11").await;
         waits(ioc);
@@ -222,6 +297,228 @@ fn loses_nothing_within_a_second() {
     with_ioc(P, "", async |ioc| {
         within_a_second(ioc, &["E11\nE12\nE13\n"], "111213").await;
         within_a_second(ioc, &["E11\n", "E12\n", "E13\nE14\n"], "11121314").await;
+    });
+}
+
+/// A line that came in two parts is no older than the second, nor are those
+/// behind it; a try as in [`within_a_second`].
+#[test]
+fn loses_nothing_behind_a_line_cut_in_two() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(P, "", async |ioc| {
+        loop {
+            caught_up(ioc);
+            ioc.db_put("JOIN", "VAL", "0");
+            piece(ioc, "E11\n");
+            waits(ioc);
+            piece(ioc, "E12\nE1");
+            let begun = Instant::now();
+            wait_until("a while", || begun.elapsed() >= OLD * 7 / 10);
+            let ended = Instant::now();
+            piece(ioc, "3\nE14\n");
+            ioc.driver(event);
+            ioc.until("SEEN", "11").await;
+            waits(ioc);
+            wait_until("a second", || begun.elapsed() >= OLD);
+            caught_up(ioc);
+            if ended.elapsed() < OLD {
+                ioc.until("SEEN", "11121314").await;
+                return;
+            }
+        }
+    });
+}
+
+fn a_second() {
+    let since = Instant::now();
+    wait_until("a second", || since.elapsed() >= OLD);
+}
+
+/// What is old is there when `lines` come, which are not: a try that took
+/// longer tells nothing.
+async fn takes_what_is_young(
+    ioc: &Ioc,
+    first: &'static str,
+    old: impl Fn(&Ioc),
+    lines: &[&'static str],
+) {
+    loop {
+        caught_up(ioc);
+        ioc.db_put("JOIN", "VAL", "0");
+        piece(ioc, first);
+        waits(ioc);
+        old(ioc);
+        a_second();
+        let begun = Instant::now();
+        for text in lines {
+            piece(ioc, text);
+        }
+        caught_up(ioc);
+        if begun.elapsed() < OLD {
+            ioc.until("SEEN", "111213").await;
+            return;
+        }
+    }
+}
+
+macro_rules! young {
+    ($($name:ident: $protocol:expr, $first:expr, $old:expr, $lines:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            if crate::common::ran_in_own_process() {
+                return;
+            }
+            super::with_ioc($protocol, "", async |ioc| {
+                super::takes_what_is_young(ioc, $first, $old, &$lines).await;
+            });
+        }
+    )*};
+}
+
+mod takes_every_young_line {
+    use super::{P, a_second, caught_up, piece, reconnect};
+
+    const BLOCK: &str = "p { in 'A%*d\\nE%d'; event(4); }";
+
+    young! {
+        of_a_new_connection: P, "E11\n", |ioc| {
+            piece(ioc, "E1");
+            ioc.driver(reconnect);
+        }, ["E12\nE13\n"];
+        behind_a_foreign_piece: P, "E11\n", |ioc| piece(ioc, "OK\n"), ["E12\nE13\n"];
+        behind_a_foreign_line: P, "E11\n", |ioc| piece(ioc, "OK\nE1"), ["2\nE13\n"];
+        behind_a_foreign_line_it_waited_at: P, "E11\n", |ioc| {
+            piece(ioc, "OK\nE1");
+            a_second();
+            caught_up(ioc);
+        }, ["2\nE13\n"];
+        whose_terminator_comes_alone: P, "E11\n", |ioc| piece(ioc, "E12"), ["\n", "E13\n"];
+        of_a_block_begun: BLOCK, "A1\nE11\n", |ioc| piece(ioc, "A2\nE1"),
+            ["2\nA3\nE13\n"];
+        of_a_block_it_waited_for: BLOCK, "A1\nE11\n", |ioc| {
+            piece(ioc, "A2\nE1");
+            a_second();
+            caught_up(ioc);
+        }, ["2\nA3\nE13\n"];
+    }
+}
+
+/// The time an `in` waits for the end of the last line is not the record's,
+/// what the lines have waited before it is.
+#[test]
+fn counts_on_behind_a_line_that_time_ends() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "ReadTimeout = 100; p { in 'E%d'; event(4); }";
+    with_ioc(protocol, "", async |ioc| {
+        loop {
+            caught_up(ioc);
+            ioc.db_put("JOIN", "VAL", "0");
+            piece(ioc, "E11\n");
+            waits(ioc);
+            let begun = Instant::now();
+            piece(ioc, "E12\nE13\nE14");
+            wait_until("a while", || begun.elapsed() >= OLD * 6 / 10);
+            ioc.driver(event);
+            ioc.until("SEEN", "11").await;
+            waits(ioc);
+            let in_time = begun.elapsed() < OLD;
+            let taken = Instant::now();
+            wait_until("a while", || taken.elapsed() >= OLD * 6 / 10);
+            caught_up(ioc);
+            if in_time {
+                ioc.until("SEEN", "111214").await;
+                return;
+            }
+        }
+    });
+}
+
+/// `pieces` come while the record is held, for longer than a second.
+fn held(ioc: &Ioc, pieces: &[&'static str]) {
+    ioc.while_held("REC", || {
+        for text in pieces {
+            piece(ioc, text);
+        }
+        a_second();
+    });
+}
+
+#[test]
+fn counts_the_time_it_is_held_behind_a_line_begun() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(P, "", async |ioc| {
+        caught_up(ioc);
+        piece(ioc, "E12\nE1");
+        held(ioc, &["3\nE14\n"]);
+        caught_up(ioc);
+        ioc.until("SEEN", "14").await;
+    });
+}
+
+#[test]
+fn counts_the_time_it_is_held_before_it_waits() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(P, "", async |ioc| {
+        caught_up(ioc);
+        held(ioc, &["E12\nE1"]);
+        caught_up(ioc);
+        piece(ioc, "3\nE14\n");
+        caught_up(ioc);
+        ioc.until("SEEN", "14").await;
+    });
+}
+
+#[test]
+fn counts_the_time_it_is_held_in_a_run() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(P, "", async |ioc| {
+        piece(ioc, "E11\n");
+        waits(ioc);
+        held(ioc, &["E12\n", "E13\nE14\n"]);
+        caught_up(ioc);
+        ioc.until("SEEN", "1114").await;
+    });
+}
+
+/// The first look at the device finds a line begun, and the record waits for
+/// the rest.
+#[test]
+fn until_it_has_waited_for_the_rest_of_a_line() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc(P, "", async |ioc| {
+        loop {
+            caught_up(ioc);
+            ioc.db_put("JOIN", "VAL", "0");
+            piece(ioc, "E11\nE12\nE13\n");
+            waits(ioc);
+            a_second();
+            ioc.driver(event);
+            ioc.until("SEEN", "11").await;
+            waits(ioc);
+            in_the_device(ioc, "OK\nE1");
+            ioc.driver(event);
+            ioc.until("SEEN", "1113").await;
+            caught_up(ioc);
+            let begun = Instant::now();
+            piece(ioc, "4\nE15\nE16\n");
+            caught_up(ioc);
+            if begun.elapsed() < OLD {
+                ioc.until("SEEN", "1113141516").await;
+                return;
+            }
+        }
     });
 }
 

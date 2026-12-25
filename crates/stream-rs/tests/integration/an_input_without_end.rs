@@ -312,6 +312,18 @@ fn lines_that_wait_for_their_in() {
     assert_eq!(device.messages(LONGEST), 1);
 }
 
+/// Each is a piece of its own, and what is kept beside its text is small.
+#[test]
+fn many_short_lines_are_kept() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let device = Device::new("p { in '%*s'; event(4); }", StartAsync, "\n");
+    (0..6000).for_each(|_| device.whole(b"E1"));
+    let said = String::from_utf8(take_captured()).unwrap();
+    assert_eq!(said.matches("Input lost").count(), 0, "{said}");
+}
+
 /// 4 MiB in pieces of 1000 bytes; the first comes before its `in`.
 #[test]
 fn a_line_is_searched_once() {

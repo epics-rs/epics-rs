@@ -39,6 +39,7 @@ double fine_home;
 double pos_error;
 double act_db;
 int num_retries;
+int coarse_sent;
 int coarse_limited;
 double set_point_time;
 double stop_time;
@@ -145,6 +146,7 @@ ss combinedMotionMain
       DEBUG_PRINT1(5, "set_point = %f", set_point);
       new_set_point = set_point;
       set_point_time = secs(pvTimeStamp(set_point));
+      coarse_sent = 0;
       coarse_limited = 0;
       num_retries = 0;
       PVPUT(retries, num_retries);
@@ -212,10 +214,17 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "calcDistance -> moveFine: mode = 3\n");
     } state moveFine
     
-    /* C defect fixed: C sends a coarse move past a limit again and again. */
+    /* C defects fixed: C sends a coarse move past a limit again and again,
+    ** and counts no round that homeFine begins. */
     when ( coarse_limited && (mode == 2 || (dist_calc >= upper) || (dist_calc <= lower)) )
     {
       DEBUG_PRINT(3, "calcDistance -> resetBusy: coarse motor at a limit");
+    } state resetBusy
+
+    when ( coarse_sent && num_retries >= max_retries && (mode == 2 || (dist_calc >= upper) || (dist_calc <= lower)) )
+    {
+      DEBUG_PRINT(1, "Max retries reached; Giving up.\n");
+      DEBUG_PRINT(3, "calcDistance -> resetBusy\n");
     } state resetBusy
 
     when ( mode == 2 )
@@ -248,6 +257,12 @@ ss combinedMotionMain
   {
     when () 
     {
+      if (coarse_sent)
+      {
+        num_retries += 1;
+        PVPUT(retries, num_retries);
+      }
+
       /* Do not allow home to be outside of limits */
       if (home_pos > upper_limit)
       {
@@ -287,6 +302,7 @@ ss combinedMotionMain
 
       coarse_rel_put = coarse_disp;
       pvPut(coarse_rel_put, ASYNC);
+      coarse_sent = 1;
 
       DEBUG_PRINT(3, "moveCoarse -> waitMove");
     } state waitCoarse

@@ -467,6 +467,72 @@ async fn max_retries_zero_gives_up_after_one_coarse_move() {
     seq_stop(f.tid);
 }
 
+/// With the fine axis at home on a limit of its range, a rest beyond that
+/// limit takes the program through homeFine again and again: maxRetries
+/// bounds these rounds too.
+///
+/// C defect fixed: C counts only the moves of maybeRetry and goes round
+/// without end.
+async fn rounds_through_home_are_counted(mode: f64, side: f64) {
+    let f = boot_with(
+        &[("X:flex:mode", mode), ("X:flex:homePos", 10.0 * side)],
+        FOLLOW,
+    )
+    .await;
+    command(&f, 14.0 * side).await;
+    done(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:flex:retries"), 10.0);
+    let place = f64_of(&f.ioc, "X:cm.RBV") + f64_of(&f.ioc, "X:fm.RBV");
+    assert!((place - 14.0 * side).abs() < 0.01, "at {place}");
+    stands(&f).await;
+    seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn rounds_through_a_home_on_the_high_limit_are_counted() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    rounds_through_home_are_counted(0.0, 1.0).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn rounds_through_a_home_on_the_low_limit_are_counted_in_precise_mode() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    rounds_through_home_are_counted(1.0, -1.0).await;
+}
+
+/// A coarse axis that takes no move, no limit in sight: puts to it are
+/// disabled.
+#[epics_base_rs::epics_test]
+async fn rounds_with_a_coarse_axis_that_stays_are_counted() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(&[], FOLLOW).await;
+    let disabled = async |yes: f64| {
+        let yes = EpicsValue::Double(yes);
+        f.ioc.put_pv("X:cm.DISP", yes).await.unwrap();
+    };
+    disabled(1.0).await;
+    for mode in [0.0, 1.0, 2.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        command(&f, 14.0 + mode).await;
+        done(&f).await;
+        assert_eq!(f64_of(&f.ioc, "X:flex:retries"), 10.0, "mode {mode}");
+        stands(&f).await;
+    }
+    disabled(0.0).await;
+    put(&f.ioc, "X:flex:mode", 0.0).await;
+    command(&f, 14.0).await;
+    done(&f).await;
+    let place = f64_of(&f.ioc, "X:cm.RBV") + f64_of(&f.ioc, "X:fm.RBV");
+    assert!((place - 14.0).abs() < 0.01, "at {place}");
+    seq_stop(f.tid);
+}
+
 /// A stop reaches the coarse axis; then stop and busy are reset.
 async fn stops_the_coarse_axis(f: &Flex, coarse_stop: &mut DbSubscription) {
     loop {

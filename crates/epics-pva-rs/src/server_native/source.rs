@@ -3,6 +3,8 @@
 //! Uses our own [`crate::pvdata`] types, so only native types appear in the
 //! public surface.
 
+use epics_base_rs::error::CaError;
+use epics_base_rs::server::database::{ClientPutStarted, PvDatabase};
 use epics_base_rs::types::RecordName;
 use futures_util::FutureExt;
 use std::net::SocketAddr;
@@ -1074,6 +1076,84 @@ pub trait PutSink: Send {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>;
 }
 
+/// A PUT as [`ChannelSource::start_put_delta_checked`] leaves it.
+pub enum PutStarted {
+    /// Over: its answer.
+    Ended(Result<(), OpError>),
+    /// Begun, and answered once it settled.
+    Owed(OwedPut),
+}
+
+impl PutStarted {
+    /// A put to a record of `db`, `refused` wording its error.
+    pub fn of_record(
+        put: ClientPutStarted<'_>,
+        db: &PvDatabase,
+        refused: fn(CaError) -> OpError,
+    ) -> Self {
+        let mut put = put.into_owned();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let stage = match put.poll_settled(&mut cx) {
+            std::task::Poll::Ready(result) => {
+                let result = result.map_err(refused);
+                if !db.has_event_drains() {
+                    return Self::Ended(result);
+                }
+                OwedStage::Settled(result)
+            }
+            std::task::Poll::Pending => OwedStage::Settling(put, refused),
+        };
+        let db = db.clone();
+        Self::Owed(OwedPut { stage, db })
+    }
+
+    /// The put's answer, once it settled and the updates it posted are on
+    /// their way ([`PvDatabase::events_delivered`]).
+    pub async fn settled(self) -> Result<(), OpError> {
+        match self {
+            Self::Ended(result) => result,
+            Self::Owed(mut put) => {
+                let result = std::future::poll_fn(|cx| put.poll_settled(cx)).await;
+                put.db.events_delivered().await;
+                result
+            }
+        }
+    }
+}
+
+/// A begun put of a record. Dropped, it is cancelled.
+pub struct OwedPut {
+    stage: OwedStage,
+    db: PvDatabase,
+}
+
+enum OwedStage {
+    Settling(ClientPutStarted<'static>, fn(CaError) -> OpError),
+    Settled(Result<(), OpError>),
+    Taken,
+}
+
+impl OwedPut {
+    /// The put's answer; not again once it is ready. The updates it posted
+    /// may still be queued on [`Self::database`]'s drains.
+    pub(crate) fn poll_settled(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), OpError>> {
+        if let OwedStage::Settling(put, refused) = &mut self.stage {
+            return put.poll_settled(cx).map_err(*refused);
+        }
+        match std::mem::replace(&mut self.stage, OwedStage::Taken) {
+            OwedStage::Settled(result) => std::task::Poll::Ready(result),
+            _ => unreachable!("a put's answer is taken once"),
+        }
+    }
+
+    pub(crate) fn database(&self) -> &PvDatabase {
+        &self.db
+    }
+}
+
 /// A backend that can answer pvAccess GET / PUT / MONITOR requests for a
 /// set of named PVs.
 pub trait ChannelSource: Send + Sync + 'static {
@@ -1581,6 +1661,25 @@ pub trait ChannelSource: Send + Sync + 'static {
                 }
             };
             self.put_value_checked(checked, value, ctx).await
+        }
+    }
+
+    /// [`Self::put_delta_checked`] as far as the put is begun: what it still
+    /// waits for then is the server's to follow, with no task of its own. A
+    /// source that puts to a record's notify answers [`PutStarted::of_record`].
+    fn start_put_delta_checked(
+        &self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        changed: crate::proto::BitSet,
+        delta: &PvField,
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = PutStarted> + Send {
+        async move {
+            PutStarted::Ended(
+                self.put_delta_checked(checked, desc, changed, delta, ctx)
+                    .await,
+            )
         }
     }
 
@@ -3687,6 +3786,15 @@ pub trait ChannelSourceObj: Send + Sync {
         delta: &'a PvField,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>;
+    /// Dyn forwarder for [`ChannelSource::start_put_delta_checked`].
+    fn start_put_delta_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        changed: crate::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PutStarted> + Send + 'a>>;
     /// Dyn forwarder for [`ChannelSource::open_put`].
     fn open_put<'a>(
         &'a self,
@@ -4013,6 +4121,18 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
         Box::pin(<Self as ChannelSource>::put_delta_checked(
+            self, checked, desc, changed, delta, ctx,
+        ))
+    }
+    fn start_put_delta_checked<'a>(
+        &'a self,
+        checked: AccessChecked,
+        desc: std::sync::Arc<FieldDesc>,
+        changed: crate::proto::BitSet,
+        delta: &'a PvField,
+        ctx: ChannelContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PutStarted> + Send + 'a>> {
+        Box::pin(<Self as ChannelSource>::start_put_delta_checked(
             self, checked, desc, changed, delta, ctx,
         ))
     }

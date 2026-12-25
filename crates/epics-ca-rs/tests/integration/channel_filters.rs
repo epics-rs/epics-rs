@@ -27,6 +27,8 @@ use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaClient, MonitorHandle};
 use epics_ca_rs::server::CaServer;
 
+use crate::dollar_long_string_record::read;
+
 /// `[start, start+1, …, start+len-1]` as `f64`s — a ramp whose every
 /// element equals its own index offset, so a slice's first element
 /// uniquely identifies the slice start.
@@ -107,10 +109,7 @@ async fn ca_fr_8_record_field_read_notify_applies_arr() {
     .expect("seed VAL with [0..9]");
 
     // Baseline: unfiltered read returns the full ramp, first element 0.0.
-    let (_t, base) = tokio::time::timeout(fact_budget::FACT_BUDGET, client.caget("CAFR8:WF:R1"))
-        .await
-        .expect("baseline caget did not complete")
-        .expect("baseline caget should succeed");
+    let base = read(&client, "CAFR8:WF:R1").await;
     assert_eq!(
         first_double(&base),
         0.0,
@@ -123,13 +122,7 @@ async fn ca_fr_8_record_field_read_notify_applies_arr() {
     );
 
     // Filtered read: arr {s:5,e:7} slices [5,6,7]; first element 5.0.
-    let (_t, filtered) = tokio::time::timeout(
-        fact_budget::FACT_BUDGET,
-        client.caget(r#"CAFR8:WF:R1.{"arr":{"s":5,"e":7}}"#),
-    )
-    .await
-    .expect("filtered caget did not complete")
-    .expect("filtered caget should succeed");
+    let filtered = read(&client, r#"CAFR8:WF:R1.{"arr":{"s":5,"e":7}}"#).await;
     // The arr slice is exactly `[5,6,7]`. The CREATE_CHAN reply now
     // advertises the filter-final element count (3, via
     // `dbChannelFinalElements`), so the client requests 3 and the server
@@ -290,14 +283,7 @@ async fn ca_fr_8_arr_on_scalar_channel_is_noop() {
     // `wrapArrayIndices`, so a (wrong) reshape would advertise 0 elements
     // and the read could not return the scalar. The filter must instead
     // be a no-op: the scalar passes through unchanged.
-    let (_t, filtered) = tokio::time::timeout(
-        fact_budget::FACT_BUDGET,
-        client.caget(r#"CAFR8:SP:SCALAR.{"arr":{"s":5,"e":7}}"#),
-    )
-    .await
-    .expect("scalar+arr caget did not complete")
-    .expect("scalar+arr caget should succeed — the channel must resolve, not advertise 0 elements");
-    match filtered {
+    match read(&client, r#"CAFR8:SP:SCALAR.{"arr":{"s":5,"e":7}}"#).await {
         EpicsValue::Double(v) => assert_eq!(
             v, 42.0,
             "arr on a scalar PV must pass the scalar through unchanged, not slice it away"
@@ -352,14 +338,8 @@ async fn arr_slices_an_array_channel_that_holds_one_element() {
             (r#"{"arr":{"i":2}}"#, &[7.0], &[1.0, 3.0, 5.0]),
         ] {
             let name = format!("{record}.{json}");
-            let get = async || {
-                let read = tokio::time::timeout(fact_budget::FACT_BUDGET, client.caget(&name));
-                read.await
-                    .expect("caget did not complete")
-                    .expect("caget")
-                    .1
-            };
-            // `caget` asks for the channel's count; the server fills it up
+            let get = async || read(&client, &name).await;
+            // `read` asks for the channel's count; the server fills it up
             // with zeros.
             let filled = |left: &[f64]| {
                 let mut all = left.to_vec();
@@ -420,10 +400,7 @@ async fn ca_fr_8_malformed_suffix_rejects_channel_create() {
     .expect("seed VAL");
 
     // Sanity: the bare record (no suffix) still connects and reads.
-    let (_t, ok) = tokio::time::timeout(fact_budget::FACT_BUDGET, client.caget("CAFR8:WF:R4"))
-        .await
-        .expect("bare caget did not complete")
-        .expect("bare record must still connect");
+    let ok = read(&client, "CAFR8:WF:R4").await;
     assert_eq!(len_double(&ok), 10, "bare record reads the full waveform");
 
     // Each of these is rejected by `try_parse_filter_chain` at
@@ -492,13 +469,7 @@ async fn ca_fr_8_dotted_filter_suffix_resolves_at_search() {
 
     // The `0.5` inside the suffix is the trap for a naive last-dot
     // split. Post-fix the channel resolves and the read succeeds.
-    let (_t, val) = tokio::time::timeout(
-        fact_budget::FACT_BUDGET,
-        client.caget(r#"CAFR8:DOT:R5.{"dbnd":{"d":0.5}}"#),
-    )
-    .await
-    .expect("caget with a dot-containing filter suffix did not complete (search resolution failed)")
-    .expect("caget with a dot-containing filter suffix should resolve and succeed");
+    let val = read(&client, r#"CAFR8:DOT:R5.{"dbnd":{"d":0.5}}"#).await;
     assert_eq!(
         first_double(&val),
         0.0,

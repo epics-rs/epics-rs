@@ -2172,23 +2172,31 @@ mod tests {
     }
 
     /// The red side of the test below: a channel's wait sleeps in
-    /// `thread::park` and takes a pending unpark with it.
+    /// `thread::park` and takes a pending unpark with it. A channel that ends
+    /// before the wait sleeps leaves the token, and is waited on again.
     #[test]
     fn a_channel_wait_consumes_the_waiters_unpark_token() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-        std::thread::current().unpark();
-        let child = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            drop(tx);
-        });
-        let _ = rx.recv();
-        child.join().unwrap();
-        let t0 = std::time::Instant::now();
-        std::thread::park_timeout(std::time::Duration::from_millis(300));
-        assert!(
-            t0.elapsed() >= std::time::Duration::from_millis(250),
-            "the channel wait left the unpark token"
-        );
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        loop {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            std::thread::current().unpark();
+            let child = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(tx);
+            });
+            let _ = rx.recv();
+            child.join().unwrap();
+            let t0 = std::time::Instant::now();
+            std::thread::park_timeout(std::time::Duration::from_millis(300));
+            // not-a-wait: how long the park lasted is what is under test
+            if t0.elapsed() >= std::time::Duration::from_millis(250) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the channel wait left the unpark token"
+            );
+        }
     }
 
     /// A spawner waiting on its child's start keeps the unpark meant for the

@@ -93,7 +93,8 @@ struct Client {
 impl Client {
     fn connect(port: u16, minor: u16) -> Self {
         let sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
         let mut c = Self {
             sock,
             acc: Vec::new(),
@@ -989,7 +990,7 @@ async fn an_empty_pv_name_is_logged_at_each_refusal() {
     tokio::spawn(async move { server.run().await });
     let (udp_peer, tcp_peer, lines) = blocking(move || {
         let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        u.set_read_timeout(Some(fact_budget::FACT_BUDGET)).unwrap();
         let mut c = Client::connect(tcp, 13);
         let lines = errlog_lines(|| {
             let mut dg = hdr(CA_PROTO_VERSION, 0, 0, 13, 0, 0);
@@ -1481,31 +1482,45 @@ async fn a_subscription_update_is_framed_at_the_minor_of_its_post() {
 async fn a_put_callback_completion_is_framed_at_the_minor_of_its_completion() {
     const WN_DB: &str =
         "record(waveform,\"WC\"){ field(FTVL,\"CHAR\") field(NELM,\"70000\") field(FLNK,\"CO\") }
-record(calcout,\"CO\"){ field(CALC,\"1\") field(ODLY,\"0.5\") }
+record(ao,\"CO\"){ field(OMSL,\"closed_loop\") field(DOL,\"1\") field(OUT,\"BU PP\") }
+record(busy,\"BU\"){}
 ";
     if own_process::rerun_with_env(&[("EPICS_CA_MAX_ARRAY_BYTES", "1000000")]) {
         return;
     }
-    let port = serve_db(CaServer::builder(), WN_DB).await;
+    let builder = CaServer::builder().register_record_type("busy", || {
+        Box::new(epics_base_rs::server::records::busy::BusyRecord::default())
+    });
+    let port = serve_db(builder, WN_DB).await;
     let (after, lines) = blocking(move || {
+        own_process::assert_alone("an errlog capture");
         let mut c = Client::connect(port, 13);
         let sid = c.create(1, "WC");
         let mut put = hdr(CA_PROTO_WRITE_NOTIFY, 0xffff, 4, 0, sid, 7);
         put.extend(70000u32.to_be_bytes());
         put.extend(70000u32.to_be_bytes());
         put.extend([1u8; 70000]);
-        let mut after = Vec::new();
-        let lines = errlog_lines(|| {
-            c.send(&put);
-            c.send(&hdr(CA_PROTO_VERSION, 0, 0, 8, 0, 0));
-            std::thread::sleep(Duration::from_secs(1));
+        let echo = |c: &mut Client| {
             c.send(&hdr(CA_PROTO_ECHO, 0, 0, 0, 0, 0));
-            after.push(c.next().map(|f| f[..16].to_vec()));
-        });
-        (after, lines)
+            c.next().map(|f| f[..16].to_vec())
+        };
+        let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        c.send(&put);
+        c.send(&hdr(CA_PROTO_VERSION, 0, 0, 8, 0, 0));
+        let held = echo(&mut c);
+        let mut w = Client::connect(port, 13);
+        let mut done = hdr(CA_PROTO_WRITE, 8, DBR_DOUBLE, 1, w.create(1, "BU"), 0);
+        done.extend(0f64.to_be_bytes());
+        w.send(&done);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while errlog.lines().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        ([held, echo(&mut c)], errlog.finish())
     })
     .await;
-    assert_eq!(after, [Some(hdr(CA_PROTO_ECHO, 0, 0, 0, 0, 0))]);
+    let echo = Some(hdr(CA_PROTO_ECHO, 0, 0, 0, 0, 0));
+    assert_eq!(after, [echo.clone(), echo]);
     assert_eq!(
         lines,
         ["CA server corrupted - put call back(s) discarded\n"]

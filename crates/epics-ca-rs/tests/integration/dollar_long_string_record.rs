@@ -37,7 +37,7 @@ async fn connect(client: &CaClient, name: &str) -> CaChannel {
     ch
 }
 
-async fn read(client: &CaClient, name: &str) -> EpicsValue {
+pub(crate) async fn read(client: &CaClient, name: &str) -> EpicsValue {
     connect(client, name)
         .await
         .get_with_timeout(fact_budget::FACT_BUDGET)

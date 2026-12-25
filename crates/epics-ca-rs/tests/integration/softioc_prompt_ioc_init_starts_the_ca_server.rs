@@ -6,7 +6,6 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::Stdio;
-use std::time::Duration;
 
 use epics_base_rs::types::EpicsValue;
 use named_port::verdict as softioc_verdict;
@@ -52,7 +51,7 @@ fn read_after_prompt_ioc_init(db: &std::path::Path, port: u16) -> Option<EpicsVa
             .await
             .expect("CA client");
         let ch = client.create_channel("PR");
-        ch.wait_connected(Duration::from_secs(5)).await.ok()?;
+        ch.wait_connected(fact_budget::FACT_BUDGET).await.ok()?;
         ch.get_with_timeout(fact_budget::FACT_BUDGET)
             .await
             .map(|(_, v)| v)

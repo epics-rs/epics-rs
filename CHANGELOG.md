@@ -329,6 +329,7 @@ Command lines
 - Database: a record that reads a CA or PVA link takes value, alarm and time of one update; an update in between gave the old value the new alarm or time.
 - Database: a text of 40 characters or more goes through a CA link to a STRING field as its first 39, as in C; it was not sent, and no alarm said so.
 - Database: lso and printf put their text, not the code of its first character, to a state or calc link: "0" set a state to true.
+- Database: `VAL` of an lsi, lso or printf read by a sequencer program, by stream's format of another record's field, by `dbtgf` or through `db_get` is its text, or the number the text spells, as in C; it was the code of its first character.
 - Database: of two puts to one `CP` link field at the same time, the record follows the link that is stored; it could go on with the other one.
 - Database: a link to another IOC written with `.VAL` is searched with it, as in C, so a server or gateway that knows only `X.VAL` is found.
 - Database: `\xHH` in a JSON link, a QSRV group or the JSON of pvput-rs is one byte, as in C, so `{const:"\xb0C"}` is a Latin-1 `°C`; it became two bytes.
@@ -336,6 +337,8 @@ Command lines
 - Database: an array of texts written by a link or through QSRV to a menu or `DTYP` field selects the choice its first text names; it was refused, or taken for a state of the bo or mbbo. Texts beyond the end of an array field no longer refuse the put.
 - Database: an empty array put to a `$` name does what it does to the field: an aSub or waveform array of STRING becomes empty, and a plain string such as `DESC$` keeps its text and raises LINK/INVALID.
 - Database: a monitor with `{"sync":{"first":"red"}}` opened while the state is set gets its first update, as in C.
+- Database: a put-callback, of a client, a link or a program, is answered behind the I/O Intr passes that its write queued, as in C, so a read after the answer has their values; it could return the ones from before the put. A callback that holds up the queue of `PRIO` Low now holds up these answers, as in C.
+- CA and PVA servers: the answers to one client's put-callbacks to records leave in the order the puts ended; a later one could pass an earlier one.
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
@@ -358,7 +361,7 @@ Command lines
 - Sequencer programs and `DbChannel`: `get_i16` of a wider integer keeps its low 16 bits, as in C; 70000 and a USHORT of 0x8001 both gave 32767.
 - caputlog-rs and libcom: put log lines keep their order when the log is started anew, and a `scanOnce` request made while the worker stops is no longer lost.
 - libcom on Windows (MSVC), where a panic in a destructor during an unwind ends the process at once: the panic hook waits up to 5 s for errlog to write the lines of both panics; they could be lost. Two such panics on errlog's own thread, in a listener, still are.
-- Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C. `softioc-rs -d=x.db` means what it does in C.
+- Tools: camonitor-rs prints a PV's lines in order (tokio backend); a closed stdout ends a tool without a panic; values that are not UTF-8, hexadecimal indexes and rounded times print as in C, and caget-rs and cainfo-rs with a negative `-w` always end as not connected. `softioc-rs -d=x.db` means what it does in C.
 - procserv-rs: `--oneshot`, `^T` and the hold-off follow one rule; a child has 0.5 s to act on `--killsig` before SIGKILL; `unix:` socket permissions are as in C; the TCP port is free after a restart although a grandchild lives; a terminal that does not read no longer stops the child's output; SIGHUP reopens the log file; the pid file is written once signals are handled.
 - ad-plugins: SWMR frames go to the dataset their `destination` names.
 - areaDetector: as the IOC ends, the plugins write the frames still queued and the open files are closed; an HDF5 stream file could not be opened. The frames have up to 10 s and the files 20 s more; what is dropped then is printed with the plugin's name and the number of arrays.
@@ -401,7 +404,9 @@ Command lines
 - snc-rs: `snc::build::Build` gives a module's own macros and include directories (`USR_CPPFLAGS`, `USR_INCLUDES`) to `compile_dir` and `compile`.
 - seq: `Null`, C's `NULL`, which a companion's function can take; `c::InitList` and what belongs to it, for generated code.
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
+- Database: `AsyncDbHandle::db_get_addr` and its `DbGetAddr`, which reads the value of one name again and again, without its metadata.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
+- Device support: `AsyncDbHandle::db_get_value`, C's `dbGet` without options. It takes the value alone, so it may read a field whose link leads back to the calling record.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - asyn: `PortDriverBase::leave_port`, with which a driver does the slow work of a write beside its port, `hold_answer`, with which the write is answered when work it left to another thread is done, and `PortHandle::serve`, which marks a thread that works for a port.
@@ -426,7 +431,8 @@ Command lines
 - PVA: a live monitor takes 5.6 KB in a client, where it took 7.1 KB, and 26.6 KB in the gateway, where it took 28.9 KB.
 - QSRV: a put takes about 4 % fewer instructions than before, a group get 2 to 6 % fewer, and a group put that writes one member as many; one that writes them all takes 3 to 4 % more for 4 members and about 6 % more for 20, mostly to match each value sent to its member. Under an access file a group put that writes one member takes 6 to 11 % fewer.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
-- scaler on a soft port: a pass of a counting record takes about 5,000 instructions more for each input it reads, 6 % with one input and 51 % with eight. A put to an input takes 38 % fewer.
+- scaler on a soft port: a put to an input takes 38 % fewer instructions, and a pass of a counting record about 800 more for each input it reads.
+- sscan: a readback or detector value from a record of the same IOC is read with about 4,300 instructions fewer, and stream's format of another record's field with about 2,400 fewer.
 - asyn: a put to a port or a set of its parameters takes 1.4 to 2.9 % more instructions, and an areaDetector frame about 2 % more. A put to `ProcessPlugin` without `BlockingCallbacks` takes 13 % more, as it waits for its frame.
 
 ### Records

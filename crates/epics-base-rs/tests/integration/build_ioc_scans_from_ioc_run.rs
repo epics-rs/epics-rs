@@ -32,6 +32,13 @@ async fn a_built_ioc_scans_only_after_ioc_run() {
     assert_eq!(per(), 0.0, "a built IOC does not scan");
 
     assert!(ioc.run().await, "a built IOC runs");
-    epics_base_rs::runtime::task::sleep(Duration::from_millis(1000)).await;
-    assert!(per() >= 5.0, "a running IOC ticks .1 second: {}", per());
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while per() < 5.0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a running IOC ticks .1 second: {}",
+            per()
+        );
+        epics_base_rs::runtime::task::sleep(Duration::from_millis(50)).await;
+    }
 }

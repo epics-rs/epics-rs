@@ -14,7 +14,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::Duration;
 
 use epics_base_rs::server::database::{LinkPutOp, LinkRef, LinkSet, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -95,7 +94,8 @@ struct Client {
 impl Client {
     fn connect(port: u16) -> Self {
         let sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
         let mut c = Self {
             sock,
             acc: Vec::new(),

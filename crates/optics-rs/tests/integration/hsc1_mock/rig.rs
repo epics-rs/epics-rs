@@ -151,7 +151,18 @@ impl Rig {
     /// dropped: a short state may be over before a test sees it.
     #[must_use = "the program goes on when this is dropped"]
     pub fn hold(&self, pv: &str) -> mpsc::Sender<()> {
-        let (db, pv) = (self.db.clone(), format!("T:hsc1:{pv}"));
+        self.hold_record(format!("T:hsc1:{pv}"))
+    }
+
+    /// Keep the program in front of its next command until the sender is
+    /// dropped.
+    #[must_use = "the program goes on when this is dropped"]
+    pub fn hold_port(&self) -> mpsc::Sender<()> {
+        self.hold_record("T:asyn".to_string())
+    }
+
+    fn hold_record(&self, pv: String) -> mpsc::Sender<()> {
+        let db = self.db.clone();
         let (release, released) = mpsc::channel();
         let (lock, locked) = mpsc::channel();
         std::thread::spawn(move || {

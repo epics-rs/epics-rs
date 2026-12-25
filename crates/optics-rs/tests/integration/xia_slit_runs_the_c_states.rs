@@ -1849,22 +1849,24 @@ async fn a_put_during_a_locate_is_taken() {
     }
 }
 
-/// More puts than the program's queue holds, all while it waits for a reply:
-/// one move, to the last of them.
+/// More puts than the program's queue holds, all inside one pass: one move, to
+/// the last of them.
 #[epics_base_rs::epics_test]
 async fn only_the_last_of_many_puts_is_sent() {
     if rig::rerun() {
         return;
     }
-    let mut rig = boot(|_| {}).await;
+    let rig = boot(|_| {}).await;
     let from = rig.hsc.seen().len();
-    rig.silence();
+    let held = rig.hold_port();
     put_hsc(&rig, "locate", "1").await;
-    assert!(eventually(|| rig.hsc.seen().len() > from).await);
+    // The pass has begun: it takes the locate back, then asks the controller.
+    settled(&rig, &[("locate", 0.0)]).await;
     for n in (0..=120).rev() {
         put_hsc(&rig, "l", &(1.5 + f64::from(n) / 400.0).to_string()).await;
     }
-    rig.answer().await;
+    assert_eq!(rig.hsc.seen().len(), from);
+    drop(held);
     h_at(&rig, 1.5, 2.0).await;
     assert_eq!(orders(&rig, from), ["!H-1 M 1400 1600"]);
 }

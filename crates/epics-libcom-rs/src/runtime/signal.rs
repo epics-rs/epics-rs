@@ -455,7 +455,7 @@ mod tests {
     /// Ours goes over tokio's handler, and tokio's never over ours.
     #[tokio::test]
     async fn listeners_of_tokio_from_before_and_after_are_told_too() {
-        let [before, after] = [libc::SIGUSR1, libc::SIGCONT].map(SignalKind::from_raw);
+        let [before, after] = [libc::SIGUSR1, libc::SIGSYS].map(SignalKind::from_raw);
         let mut theirs_before = tokio::signal::unix::signal(before).unwrap();
         let mut ours = [before, after].map(|kind| signal(kind).unwrap());
         let found = action(after).sa_sigaction;

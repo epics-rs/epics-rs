@@ -777,7 +777,7 @@ state waitForCmnd {
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
-	} state moveKohzu
+	} state calcSpeeds
 
 	when (efTestAndClear(yOffset_mon)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:yOffset_mon\n");
@@ -994,8 +994,13 @@ state calcMovements {
 		pvPut(thetaMotDesired);
 		pvPut(yMotDesired);
 		pvPut(zMotDesired);
+	} state calcSpeeds
+}
 
-		/***** Calculate required speeds ******/
+/* C defect: Put drove with the speeds computed when the value was typed, also
+ * after a motor or its speed had changed. */
+state calcSpeeds {
+	when () {
 		/* C defect: took the old speeds from thSpeed, ySpeed and zSpeed,
 		 * whose monitors can still hold the previous move's speed after its
 		 * restore, which this move's restore then put back. They are read

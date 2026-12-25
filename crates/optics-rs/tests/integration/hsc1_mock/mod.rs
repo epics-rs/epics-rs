@@ -503,8 +503,7 @@ impl Hsc1 {
                 let own = replies.len().saturating_sub(1);
                 for (i, reply) in replies.into_iter().enumerate() {
                     if let Some(by) = late.take_if(|_| i == own) {
-                        // not-a-wait: the lateness under test
-                        std::thread::sleep(by);
+                        Self::be_late(by);
                     }
                     if slowly {
                         self.take_time(last);
@@ -524,6 +523,11 @@ impl Hsc1 {
         st.replies_take_time = on;
         st.unanswered = st.unanswered.saturating_sub(answered);
         self.answered.notify_all();
+    }
+
+    fn be_late(by: Duration) {
+        // not-a-wait: the lateness under test
+        std::thread::sleep(by);
     }
 
     /// The time a reply takes after a stall; `last` is when the one before went.

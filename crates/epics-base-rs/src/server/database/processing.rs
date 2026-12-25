@@ -13839,6 +13839,8 @@ impl<'a> LoanEnd<'a> {
     #[cold]
     #[inline(never)]
     fn unwound(&self) {
+        // Another thread may be in the record: an init call does not hold it.
+        let _set = self.rec.lock_record().acquire();
         if let Some(mut instance) = self.rec.try_write() {
             instance.device.lose(self.to);
         }

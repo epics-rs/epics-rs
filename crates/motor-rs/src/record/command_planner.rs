@@ -1580,9 +1580,9 @@ impl MotorRecord {
     }
 
     /// The refusal of a position load, or of a target in SET mode: the drive
-    /// fields roll back to the last
-    /// target, an armed retry collapses to DONE, and a pending completion (DMOV
-    /// still low with nothing left in flight) finishes with DMOV = TRUE.
+    /// fields roll back to the last target, an armed retry collapses to DONE,
+    /// and a pending completion (DMOV still low with nothing left in flight)
+    /// finishes with DMOV = TRUE.
     pub(crate) fn refuse_move_restore_lasts(&mut self) {
         self.set_last_target(self.internal.ldvl);
         if self.stat.mip.contains(MipFlags::RETRY) {
@@ -1809,12 +1809,6 @@ impl MotorRecord {
             self.take_counts(effects);
             return;
         }
-        // A C defect not copied: a NaN VAL or DVAL that a Pause or a disabled
-        // record holds unprocessed is loaded (3812) and becomes OFF
-        // (3796-3798).
-        if !(self.pos.val.is_finite() && self.load_admissible(self.pos.dval)) {
-            self.refuse_move_restore_lasts();
-        }
         if self
             .internal
             .other_counts
@@ -1863,9 +1857,6 @@ impl MotorRecord {
         // C 1983 by way of postProcess (827-849): as at the end of a stop, but
         // not of one a Pause sent, which would drop what is put behind it.
         if self.links.omsl != 1 && !self.stat.mip.intersects(MipFlags::ON_TARGET) {
-            if !self.loads_position() {
-                self.internal.asked.end();
-            }
             self.internal.sent.phase = Phase::Owed;
         }
         effects.commands.push(MotorCommand::Poll);

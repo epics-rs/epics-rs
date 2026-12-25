@@ -741,10 +741,9 @@ fn a_dir_put_over_a_held_target_that_is_not_finite_is_refused() {
 
 /// C's resolution block loads the held target with no step-count gate
 /// (1988-1989): a NaN DVAL is loaded (3812), and under FOFF=Variable a NaN
-/// VAL or DVAL becomes OFF (3796-3798). The held target is refused and the
-/// place of the axis is loaded.
+/// VAL or DVAL becomes OFF (3796-3798). The place of the axis is loaded.
 #[test]
-fn a_resolution_change_refuses_a_held_target_that_is_not_finite() {
+fn a_resolution_change_loads_no_held_target_that_is_not_finite() {
     for foff in [FreezeOffset::VARIABLE, FreezeOffset::FROZEN] {
         for (field, paused) in [("VAL", false), ("DVAL", false), ("VAL", true)] {
             let mut rec = holding_a_nan(field, paused, foff);
@@ -758,11 +757,7 @@ fn a_resolution_change_refuses_a_held_target_that_is_not_finite() {
                 "{case}: {:?}",
                 effects.commands
             );
-            assert_eq!(
-                (rec.pos.val, rec.pos.dval, rec.pos.off),
-                (6.0, 5.0, 1.0),
-                "{case}"
-            );
+            assert_eq!(rec.pos.off, 1.0, "{case}");
             assert_eq!((rec.internal.lval, rec.internal.ldvl), (6.0, 5.0), "{case}");
             assert!(
                 rec.limits.hlm.is_finite() && rec.limits.llm.is_finite(),

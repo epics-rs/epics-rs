@@ -6991,6 +6991,91 @@ fn a_target_put_after_a_new_resolution_in_set_mode_is_gone_to() {
     }
 }
 
+/// What the controller counts so far has got worth another value; no put is
+/// answered by that.
+#[test]
+fn a_target_that_waits_is_gone_to_after_a_new_resolution_in_set_mode() {
+    for (hold, held) in [("SPMG", PAUSE), ("SPMG", STOP), ("HOMF", 1)] {
+        for new in ["MRES", "ERES", "UEIP"] {
+            // A closed loop reads no button.
+            for led in [false, true]
+                .into_iter()
+                .filter(|led| !led || hold == "SPMG")
+            {
+                let case = format!("{hold} {held} {new} {led}");
+                let mut axis = if led {
+                    Axis::led_to_five()
+                } else {
+                    Axis::to_five()
+                };
+                axis.rec.conv.eres = 0.02;
+                axis.set(hold, held);
+                assert_eq!(axis.pass(), [Stop], "{case}");
+                let home: &[Sent] = if hold == "HOMF" { &[Home] } else { &[] };
+                assert_eq!(counts(&mut axis, 200.0, false), home, "{case}");
+                if led {
+                    axis.source(1.0);
+                } else {
+                    axis.put("VAL", EpicsValue::Double(1.0));
+                }
+                axis.set("SET", 1);
+                match new {
+                    "UEIP" => axis.set("UEIP", 1),
+                    _ => axis.write(new, 0.02),
+                }
+                assert_eq!(axis.pass(), [], "{case}");
+                axis.set("SET", 0);
+                let mut sent = counts(&mut axis, 200.0, false);
+                if hold == "SPMG" {
+                    assert_eq!(sent, [], "{case}");
+                    axis.set("SPMG", GO);
+                    sent = axis.pass();
+                }
+                assert_eq!(sent, [Move(1.0)], "{case}");
+            }
+        }
+    }
+}
+
+/// 10 is no 32-bit count of 1e-9: the counts are taken as they are.
+#[test]
+fn a_target_beside_a_place_with_no_step_count_is_gone_to() {
+    let mut axis = Axis::new();
+    axis.write("VAL", 10.0);
+    assert_eq!(axis.pass(), [Move(10.0)]);
+    axis.set("SPMG", PAUSE);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.write("MRES", 1e-9);
+    axis.write("DHLM", 2.0);
+    axis.put("VAL", EpicsValue::Double(0.5));
+    assert_eq!(axis.pass(), []);
+    assert_eq!(counts(&mut axis, 900.0, false), []);
+    axis.set("SPMG", GO);
+    let sent = axis.pass();
+    assert!(
+        matches!(sent[..], [Move(to)] if (to - 0.5).abs() < 1e-9),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_target_that_is_no_number_is_refused_once_a_new_resolution_is_loaded() {
+    for (hold, field) in [(GO, "VAL"), (GO, "DVAL"), (PAUSE, "VAL"), (PAUSE, "DVAL")] {
+        let mut axis = Axis::to_five();
+        assert_eq!(axis.stopped(5.0), []);
+        axis.set("SPMG", hold);
+        axis.pass();
+        axis.put(field, EpicsValue::Double(f64::NAN));
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [Load(5.0)], "{field}");
+        assert_eq!(axis.stopped(5.0), [], "{field}");
+        axis.set("SPMG", GO);
+        assert_eq!(axis.pass(), [], "{field}");
+        assert_eq!(axis.target(), [5.0; 4], "{field}");
+        assert_eq!((axis.rec.pos.off, axis.rec.stat.dmov), (0.0, 1), "{field}");
+    }
+}
+
 #[test]
 fn a_target_beside_the_load_of_a_second_resolution_is_gone_to() {
     let mut axis = Axis::to_five();

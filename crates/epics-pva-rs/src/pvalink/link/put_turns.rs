@@ -209,7 +209,12 @@ impl Server {
         }
     }
 
+    /// A readback has 1.0 for the value.
     fn answer(&self, to: &Request) {
+        self.answer_with(to, 1.0);
+    }
+
+    fn answer_with(&self, to: &Request, value: f64) {
         let mut reply = Vec::new();
         Status::ok().write_into(ORDER, &mut reply);
         match to.step {
@@ -225,7 +230,7 @@ impl Server {
             }
             Step::Get => {
                 reply.extend([1, 2]);
-                reply.extend(1.0f64.to_le_bytes());
+                reply.extend(value.to_le_bytes());
             }
             Step::Data => {}
             Step::Destroy => panic!("a DESTROY_REQUEST has no reply"),
@@ -739,8 +744,141 @@ async fn a_channel_the_server_ends_takes_the_request_that_waits() {
     }
 }
 
-/// A forward that asks again: the reply to the value before it came after its
-/// INIT, so what it read back to send may be old.
+/// The put of a link that wrote `staged` to channel A, its DATA sent, and that
+/// DATA.
+async fn sent(bench: &mut Bench, staged: StagedPut) -> (Task, Request) {
+    let mut put = bench.start_with(A, "", staged);
+    for step in [Step::Init, Step::Get] {
+        bench.step(step, [(A, &mut put)]).await;
+    }
+    put.run();
+    let [data] = bench.server.read_of([(A, Step::Data)]).await;
+    (put, data)
+}
+
+/// Answers `data`, whose put `next`'s has replaced.
+async fn answered(bench: &mut Bench, (mut put, data): (Task, Request)) {
+    // It was woken when the other put replaced its own.
+    put.run();
+    bench.server.answer(&data);
+    put.woken().await;
+    put.run();
+    bench.server.read_of([(A, Step::Destroy)]).await;
+}
+
+/// A readback the target gave after it answered the value is as new, whatever
+/// the target made of the value; one that has the value is as new too.
+#[epics_macros_rs::epics_test]
+async fn a_forward_with_a_readback_as_new_as_the_value_before_it_asks_once() {
+    for (value, before_its_get, readback) in [
+        ("5", true, 5.0),
+        ("5", true, 4.0),
+        ("5", false, 5.0),
+        ("nan", false, f64::NAN),
+    ] {
+        let mut bench = up(1, NEVER).await;
+        let value = staged(QueuedPut::Str(value.into()), ProcMode::Npp, false);
+        let value = sent(&mut bench, value).await;
+        let mut a = bench.start_with(A, "", forward());
+        bench.step(Step::Init, [(A, &mut a)]).await;
+        if before_its_get {
+            answered(&mut bench, value).await;
+            a.run();
+            let [get] = bench.server.read_of([(A, Step::Get)]).await;
+            bench.server.answer_with(&get, readback);
+        } else {
+            a.run();
+            let [get] = bench.server.read_of([(A, Step::Get)]).await;
+            answered(&mut bench, value).await;
+            bench.server.answer_with(&get, readback);
+        }
+        a.let_go();
+        bench.finish(A, Step::Data).await;
+    }
+}
+
+/// A target that alters what is written to it differs from it on every pass.
+#[epics_macros_rs::epics_test]
+async fn a_forward_to_a_target_that_alters_each_value_asks_once_a_pass() {
+    let mut bench = up(1, NEVER).await;
+    for value in ["6", "7", "8"] {
+        let value = staged(QueuedPut::Str(value.into()), ProcMode::Npp, false);
+        let value = sent(&mut bench, value).await;
+        let mut a = bench.start_with(A, "", forward());
+        bench.step(Step::Init, [(A, &mut a)]).await;
+        answered(&mut bench, value).await;
+        a.run();
+        let [get] = bench.server.read_of([(A, Step::Get)]).await;
+        bench.server.answer_with(&get, 5.0);
+        a.let_go();
+        bench.finish(A, Step::Data).await;
+    }
+}
+
+/// A readback that differs from a value answered since it was asked for by a
+/// newer one of ours is as new, be that answered before, since or not yet.
+#[epics_macros_rs::epics_test]
+async fn a_forward_with_a_readback_of_a_newer_write_asks_once() {
+    let cases: [(&[usize], &[usize]); 3] = [(&[1], &[0]), (&[], &[0, 1]), (&[], &[0])];
+    for (before_its_get, since) in cases {
+        let mut bench = up(1, NEVER).await;
+        let older = sent(&mut bench, five(ProcMode::Pp, false)).await;
+        let newer = staged(QueuedPut::Str("6".into()), ProcMode::Npp, false);
+        let mut values = [Some(older), Some(sent(&mut bench, newer).await)];
+        let mut a = bench.start_with(A, "", forward());
+        bench.step(Step::Init, [(A, &mut a)]).await;
+        for &at in before_its_get {
+            answered(&mut bench, values[at].take().unwrap()).await;
+        }
+        a.run();
+        let [get] = bench.server.read_of([(A, Step::Get)]).await;
+        for &at in since {
+            answered(&mut bench, values[at].take().unwrap()).await;
+        }
+        bench.server.answer_with(&get, 6.0);
+        a.let_go();
+        bench.finish(A, Step::Data).await;
+    }
+}
+
+/// The forward's reply tells of the value as well, which went out in it a
+/// second time.
+#[epics_macros_rs::epics_test]
+async fn a_forward_with_a_readback_older_than_the_forward_before_it_asks_again() {
+    let mut bench = up(1, NEVER).await;
+    let (mut value, data) = sent(&mut bench, five(ProcMode::Npp, false)).await;
+    let before = sent(&mut bench, forward()).await;
+    value.run();
+    bench.server.refuse(&data);
+    value.woken().await;
+    value.run();
+    bench.server.read_of([(A, Step::Destroy)]).await;
+    let mut a = bench.start_with(A, "", forward());
+    bench.step(Step::Init, [(A, &mut a)]).await;
+    a.run();
+    let [get] = bench.server.read_of([(A, Step::Get)]).await;
+    answered(&mut bench, before).await;
+    bench.server.answer(&get);
+    a.let_go();
+    let again = [(A, Step::Destroy), (A, Step::Init)];
+    bench.server.read_of(again).await;
+}
+
+/// Its INIT asked `block` for the writer of the value it was to replace, which
+/// the server answered first.
+#[epics_macros_rs::epics_test]
+async fn a_put_whose_block_nobody_waits_for_any_longer_goes_out_as_it_asked() {
+    let mut bench = up(1, NEVER).await;
+    let waited = sent(&mut bench, five(ProcMode::Pp, true)).await;
+    let mut a = bench.start_with(A, "", five(ProcMode::Npp, false));
+    bench.step(Step::Init, [(A, &mut a)]).await;
+    answered(&mut bench, waited).await;
+    a.let_go();
+    bench.finish(A, Step::Get).await;
+}
+
+/// A forward that asks again: what it read back has another value than the one
+/// a reply to it answered since it asked for it.
 struct AskingAgain {
     bench: Bench,
     link: LinkRef<'static>,
@@ -753,25 +891,21 @@ struct AskingAgain {
 
 async fn asking_again(bound: Duration) -> AskingAgain {
     let mut bench = up(2, bound).await;
-    let mut value = bench.start_with(A, "", five(ProcMode::Npp, false));
-    for step in [Step::Init, Step::Get] {
-        bench.step(step, [(A, &mut value)]).await;
-    }
-    value.run();
-    let [data] = bench.server.read_of([(A, Step::Data)]).await;
+    let value = sent(&mut bench, five(ProcMode::Npp, false)).await;
     let link = new_link();
     let mut a = bench
         .hand_over(A, Writer::Link(link), "", forward(), false)
         .unwrap();
     let mut b = bench.start(B);
     bench.step(Step::Init, [(A, &mut a), (B, &mut b)]).await;
-    // It was woken when the forward's put replaced its own.
-    value.run();
-    bench.server.answer(&data);
-    value.woken().await;
-    value.run();
-    bench.server.read_of([(A, Step::Destroy)]).await;
-    bench.step(Step::Get, [(A, &mut a), (B, &mut b)]).await;
+    b.run();
+    a.run();
+    let gets = [(A, Step::Get), (B, Step::Get)];
+    let gets = bench.server.read_of(gets).await;
+    answered(&mut bench, value).await;
+    gets.iter().for_each(|get| bench.server.answer(get));
+    a.woken().await;
+    b.woken().await;
     b.run();
     a.run();
     let again = [(A, Step::Destroy), (A, Step::Init)];

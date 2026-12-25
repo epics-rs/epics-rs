@@ -354,6 +354,66 @@ impl PvField {
     pub fn wire_descriptor(&self) -> Option<FieldDesc> {
         own_type(self).ok()
     }
+
+    /// `==`, but that a NaN is the same as another and an array is by its
+    /// elements, whichever form holds them.
+    #[cfg(any(feature = "client", test))]
+    pub(crate) fn same_value(&self, other: &Self) -> bool {
+        use TypedScalarArray::{Double, Float};
+        match (self, other) {
+            (Self::Scalar(a), Self::Scalar(b)) => same_scalar(a, b),
+            (Self::ScalarArrayTyped(Double(a)), Self::ScalarArrayTyped(Double(b))) => {
+                same_floats(a, b, f64::is_nan)
+            }
+            (Self::ScalarArrayTyped(Float(a)), Self::ScalarArrayTyped(Float(b))) => {
+                same_floats(a, b, f32::is_nan)
+            }
+            (Self::ScalarArray(a), Self::ScalarArray(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_scalar(a, b))
+            }
+            (Self::ScalarArray(a), Self::ScalarArrayTyped(b))
+            | (Self::ScalarArrayTyped(b), Self::ScalarArray(a)) => {
+                let same = |(i, a)| b.get(i).is_some_and(|b| same_scalar(a, &b));
+                a.len() == b.len() && a.iter().enumerate().all(same)
+            }
+            (Self::Structure(a), Self::Structure(b)) => {
+                a.fields.len() == b.fields.len()
+                    && (a.fields.iter().zip(&b.fields))
+                        .all(|((n, a), (m, b))| n == m && a.same_value(b))
+            }
+            (
+                Self::Union {
+                    selector, value, ..
+                },
+                Self::Union {
+                    selector: other,
+                    value: held,
+                    ..
+                },
+            ) => selector == other && value.same_value(held),
+            (Self::Variant(a), Self::Variant(b)) => a.value.same_value(&b.value),
+            _ => self == other,
+        }
+    }
+}
+
+#[cfg(any(feature = "client", test))]
+fn same_scalar(a: &ScalarValue, b: &ScalarValue) -> bool {
+    use ScalarValue::{Double, Float};
+    match (a, b) {
+        (Double(a), Double(b)) => same_floats(&[*a], &[*b], f64::is_nan),
+        (Float(a), Float(b)) => same_floats(&[*a], &[*b], f32::is_nan),
+        _ => a == b,
+    }
+}
+
+/// In blocks without a branch, which the compiler makes vectors of.
+#[cfg(any(feature = "client", test))]
+fn same_floats<T: Copy + PartialEq>(a: &[T], b: &[T], nan: impl Fn(T) -> bool) -> bool {
+    a.len() == b.len()
+        && a.chunks(256).zip(b.chunks(256)).all(|(a, b)| {
+            (a.iter().zip(b)).fold(true, |same, (&a, &b)| same & ((a == b) | (nan(a) & nan(b))))
+        })
 }
 
 /// A PVA structure with ordered named fields.
@@ -620,6 +680,61 @@ mod tests {
                     value
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_nan_is_the_same_value_and_an_array_is_by_its_elements() {
+        let double = |v| PvField::Scalar(ScalarValue::Double(v));
+        let doubles = |v: Vec<f64>| PvField::ScalarArrayTyped(TypedScalarArray::Double(v.into()));
+        let floats = |v: Vec<f32>| PvField::ScalarArrayTyped(TypedScalarArray::Float(v.into()));
+        let items =
+            |v: &[f64]| PvField::ScalarArray(v.iter().map(|v| ScalarValue::Double(*v)).collect());
+        let long = |last| {
+            let mut long = vec![f64::NAN; 700];
+            long[699] = last;
+            doubles(long)
+        };
+        let holds = |value: PvField| {
+            let any = PvField::Variant(Box::new(VariantValue {
+                desc: value.wire_descriptor(),
+                value,
+            }));
+            let mut s = PvStructure::new("");
+            s.set("any", any);
+            PvField::Structure(s)
+        };
+        let union = |selector| PvField::Union {
+            selector,
+            variant_name: "v".into(),
+            value: Box::new(double(f64::NAN)),
+        };
+        let same = [
+            (double(f64::NAN), double(f64::NAN)),
+            (double(0.0), double(-0.0)),
+            (long(1.0), long(1.0)),
+            (floats(vec![f32::NAN]), floats(vec![f32::NAN])),
+            (doubles(Vec::new()), items(&[])),
+            (items(&[f64::NAN, 2.0]), doubles(vec![f64::NAN, 2.0])),
+            (holds(long(f64::NAN)), holds(long(f64::NAN))),
+            (union(1), union(1)),
+        ];
+        for (a, b) in &same {
+            assert!(a.same_value(b) && b.same_value(a), "{a:?} and {b:?}");
+        }
+        let others = [
+            (double(f64::NAN), double(1.0)),
+            (double(1.0), PvField::Scalar(ScalarValue::Float(1.0))),
+            (long(1.0), long(2.0)),
+            (long(1.0), long(f64::NAN)),
+            (doubles(vec![1.0]), doubles(vec![1.0, 2.0])),
+            (doubles(vec![1.0, 2.0]), items(&[1.0])),
+            (doubles(vec![1.0]), floats(vec![1.0])),
+            (holds(double(1.0)), holds(double(2.0))),
+            (union(1), union(2)),
+        ];
+        for (a, b) in &others {
+            assert!(!a.same_value(b) && !b.same_value(a), "{a:?} and {b:?}");
         }
     }
 

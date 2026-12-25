@@ -1789,12 +1789,14 @@ impl PvaClient {
 
     /// [`Self::pvput_begin_unbounded`] with the readback, of the op `claimed`
     /// or one claimed once the channel is connected, saying of a put that
-    /// failed whether it was answered.
+    /// failed whether it was answered. `reads` runs right before the request
+    /// for the readback goes out.
     pub(crate) async fn pvput_begin_claimed(
         &self,
         pv_name: &str,
         request: &crate::pv_request::PvRequestExpr,
         claimed: Option<PutClaim>,
+        reads: impl FnOnce(),
     ) -> Result<PutOp, PutEnd> {
         let claimed = match claimed {
             Some(claimed) => claimed,
@@ -1804,7 +1806,7 @@ impl PvaClient {
                 PutClaim::new(ch, at, Some(self.inner.config.timeout))
             }
         };
-        claimed.begin(Some(request), true, None).await
+        claimed.begin(Some(request), true, None, reads).await
     }
 
     /// Open a PUT op that stays open across puts ([`PutSession`]), pvxs's

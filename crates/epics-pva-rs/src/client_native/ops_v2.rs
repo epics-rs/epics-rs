@@ -2113,7 +2113,7 @@ async fn op_put_begin_attempt(
 ) -> Result<PutOp, PutEnd> {
     let at = channel.ensure_active().await?;
     PutClaim::new(channel.clone(), at, None)
-        .begin(request, fetch_present, commit_timeout)
+        .begin(request, fetch_present, commit_timeout, || {})
         .await
 }
 
@@ -2156,6 +2156,7 @@ impl PutClaim {
         request: Option<&dyn EncodePvRequest>,
         fetch_present: bool,
         commit_timeout: Option<Duration>,
+        reads: impl FnOnce(),
     ) -> Result<PutOp, PutEnd> {
         let PutClaim {
             channel,
@@ -2189,6 +2190,7 @@ impl PutClaim {
         let intro = Arc::new((ioid_guard.done_on_err(intro)).map_err(PutAnswer::Refused)?);
 
         let present = if fetch_present {
+            reads();
             let waits = ioid_guard.send(sid, codec.build_put_get(sid, ioid))?;
             let snap_frame = await_put_reply(&server, ioid, &mut stream, None, waits).await?;
             let readback = put_readback_reply(&server, sid, &snap_frame, &intro)
@@ -2363,6 +2365,21 @@ impl PutOp {
         let mut assigned = BitSet::new();
         assign_field(&self.intro, value, &mut assigned, path, target, leaf)?;
         Ok(assigned)
+    }
+
+    /// Whether the readback has at `path` what [`Self::assign`] would make of
+    /// `leaf` there.
+    pub(crate) fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
+        let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+        let present = self.present.as_ref().map(|(value, _)| value);
+        let (Some(cur), Ok((bit, desc))) = (
+            present.and_then(|value| field_at_path(value, &parts)),
+            put_target(&self.intro, path),
+        ) else {
+            return false;
+        };
+        leaf_into_field(desc, Some(cur), leaf, bit, &mut BitSet::new())
+            .is_ok_and(|made| made.is_some_and(|made| made.same_value(cur)))
     }
 
     /// Send what `changed` selects of the readback as [`Self::assign`] left

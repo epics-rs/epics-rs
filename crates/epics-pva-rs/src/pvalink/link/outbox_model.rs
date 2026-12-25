@@ -7,7 +7,8 @@
 //! of its own. A put that has writes to send on a live binding must be sending
 //! its INIT, and the replaced ops still live are bounded. The server finishes
 //! its PUTs in any order, but those to one field in the order it got them, and
-//! may drop one on its DESTROY_REQUEST, and another
+//! may drop one on its DESTROY_REQUEST, it may make another value of each it
+//! is sent, and another
 //! client writes its fields too: no field of its store may ever be older than
 //! a write to it that its reply reported done, nor go back from the other
 //! client's value to one a reply had said was stored ([`Driver::store`]). Its
@@ -130,18 +131,20 @@ type View = (
 /// its writes that are no empty array, and of what the readback marked nothing
 /// else but every leaf for a forward, and the `value` of an NTScalar target
 /// and of an NTScalarArray member it writes in, each under the values still on
-/// their way to it; if its INIT asked something else, or any goes back and a
-/// reply came since, it asks again. A reply answers its own DATA's writes; a
-/// non-retry write is taken connected, or from the channel's server found to
-/// the first value, but none once the monitor has ended; a disconnect drops
-/// it, as do the server lost before that value and the monitor's end, a detach
-/// its link's; a DATA's lost binding drops its own and leaves its retry values
-/// a put, whatever the monitor saw. An answer before its DATA, readable or
-/// not, ends the writes it was for when it asked, so a retry value lost since
-/// goes again. One that ends so with no answer ends the waits of all there are
-/// to send, and leaves none but the retry ones, which wait for a connect or
-/// another write's put. A put left owing nothing, not by its own result, hands
-/// the staged writes to the next put.
+/// their way to it; if its INIT asked other processing, or not for a `block`
+/// there is a wait for, or for one only of a write that left the build, or any
+/// goes back as the readback has it that is not the newest a reply told of
+/// since that was asked for, it asks again. A reply answers its own DATA's
+/// writes; a non-retry write is taken connected, or from the channel's server
+/// found to the first value, but none once the monitor has ended; a disconnect
+/// drops it, as do the server lost before that value and the monitor's end, a
+/// detach its link's; a DATA's lost binding drops its own and leaves its retry
+/// values a put, whatever the monitor saw. An answer before its DATA, readable
+/// or not, ends the writes it was for when it asked, so a retry value lost
+/// since goes again. One that ends so with no answer ends the waits of all
+/// there are to send, and leaves none but the retry ones, which wait for a
+/// connect or another write's put. A put left owing nothing, not by its own
+/// result, hands the staged writes to the next put.
 #[derive(Default)]
 struct Model {
     links: BTreeMap<usize, MLink>,
@@ -156,7 +159,9 @@ struct Model {
     alive: Vec<bool>,
     written: u64,
     built: u64,
-    replies: u64,
+    /// The newest write to each leaf, and its value, in the DATAs answered
+    /// since the holder asked for its readback.
+    answered: BTreeMap<&'static str, (u64, String)>,
     /// The links whose writes the put last asked for.
     asked_for: Vec<usize>,
     /// The last put ended with no answer, and what it left waits.
@@ -204,6 +209,16 @@ impl MData {
             .copied()
             .collect()
     }
+
+    /// What no reply to another DATA says is stored of what it sends of
+    /// writes, older ones too.
+    fn unsure(&self) -> impl Iterator<Item = (&'static str, (u64, String))> {
+        let carried = self.carries.iter().flat_map(|c| {
+            let unsure = (&c.leaves - &c.stored).into_iter();
+            unsure.map(|leaf| (leaf, (c.order, c.value.clone())))
+        });
+        carried.chain(self.returns.clone())
+    }
 }
 
 /// The most links at a time.
@@ -247,7 +262,8 @@ fn writes(w: &MWrite) -> Leaves {
 enum MBuild {
     /// Its put is no longer the channel's, or has no write to send.
     Ended,
-    /// Its INIT asked something else, or other writes became its to send.
+    /// Its INIT asked something else, its readback may be older than what was
+    /// answered since, or other writes became its to send.
     Asked,
     Sent {
         at: u64,
@@ -444,7 +460,6 @@ impl Model {
             proc: asks(&going),
             block: going.iter().any(waits)
                 || (over.iter()).any(|at| self.sent_in(*at).iter().any(waits)),
-            replies: self.replies,
         })
     }
 
@@ -466,9 +481,9 @@ impl Model {
         marked: bool,
         lost: bool,
     ) -> MBuild {
-        if self.request(op).is_none() {
+        let Some(first) = self.request(op) else {
             return MBuild::Ended;
-        }
+        };
         let (asks, going, mut carries) = loop {
             let Some(asks) = self.request(op) else {
                 return self.sent_none();
@@ -503,7 +518,8 @@ impl Model {
                 self.drop_taken(*link, &Outcome::Unconverted(w.value.clone().unwrap()));
             }
         };
-        if (asks.proc, asks.block) != (asked.proc, asked.block) {
+        let block = asks.block && !asked.block || asked.block && first.block && !asks.block;
+        if asks.proc != asked.proc || block {
             return MBuild::Asked;
         }
         carries.reverse();
@@ -519,12 +535,7 @@ impl Model {
         });
         let mut on_the_way: BTreeMap<&str, (u64, String)> = BTreeMap::new();
         for (_, data) in self.in_the_way() {
-            let carried = (data.carries.iter()).flat_map(|c| {
-                (&c.leaves - &c.stored)
-                    .into_iter()
-                    .map(|leaf| (leaf, (c.order, c.value.clone())))
-            });
-            for (leaf, newer) in carried.chain(data.returns.clone()) {
+            for (leaf, newer) in data.unsure() {
                 let has = on_the_way.entry(leaf).or_insert_with(|| newer.clone());
                 if has.0 < newer.0 {
                     *has = newer;
@@ -540,7 +551,9 @@ impl Model {
             false => self.back(&has),
         };
         back.retain(|leaf| !has.contains(leaf) && (marked || on_the_way.contains_key(leaf)));
-        if !back.is_empty() && asks.replies != asked.replies {
+        let read = back.iter().filter(|leaf| !on_the_way.contains_key(*leaf));
+        let older = |leaf: &&str| (self.answered.get(leaf)).is_some_and(|a| a.1 != present[leaf]);
+        if read.copied().any(|leaf| older(&leaf)) {
             return MBuild::Asked;
         }
         has.extend(&back);
@@ -600,7 +613,15 @@ impl Model {
         let op = self.ops;
         self.ops += 1;
         self.holder = Some(op);
+        self.answered.clear();
         op
+    }
+
+    /// `op` asks for its readback.
+    fn reads(&mut self, op: usize) {
+        if self.holder == Some(op) {
+            self.answered.clear();
+        }
     }
 
     /// The put fails before its DATA: the waits of the writes of `links` end,
@@ -634,7 +655,6 @@ impl Model {
 
     fn land(&mut self, op: usize, outcome: Outcome, data: Option<u64>) -> Option<usize> {
         if let Some(at) = data {
-            self.replies += 1;
             // Replaced with its reply on the way, its writes are the later
             // one's.
             let data = self.datas.remove(&at);
@@ -643,6 +663,12 @@ impl Model {
                 && self.alive[done.binding]
             {
                 self.stored_in(done);
+            }
+            for (leaf, newer) in data.iter().flat_map(MData::unsure) {
+                let has = self.answered.entry(leaf).or_insert_with(|| newer.clone());
+                if has.0 < newer.0 {
+                    *has = newer;
+                }
             }
             // Read after its binding was lost and a later DATA went out, which
             // may have sent an older `retry` write of this one again.
@@ -860,6 +886,18 @@ impl FakeOp {
             sent: None,
         }
     }
+
+    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
+        let mut made = FakeOp {
+            intro: self.intro.clone(),
+            life: self.life.clone(),
+            present: self.present.clone(),
+            marks: BitSet::new(),
+            lost: false,
+            sent: None,
+        };
+        (&mut made).assign(path, leaf).is_ok() && made.present == self.present
+    }
 }
 
 /// Both leaves of `alarm`.
@@ -957,6 +995,10 @@ impl PutWire for &mut FakeOp {
         Ok(assigned)
     }
 
+    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
+        FakeOp::holds(self, path, leaf)
+    }
+
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<()> {
         let sent: Values = (LEAVES.into_iter())
             .filter(|leaf| (changed.get(0)) || changed.get(self.intro.bit_for_path(leaf).unwrap()))
@@ -991,14 +1033,15 @@ struct Binding {
 #[derive(Clone, Copy, Debug)]
 enum Msg {
     Init(u32),
+    Get(u32),
     Data(u64),
     Destroy(u32),
 }
 
 #[derive(Clone, Debug)]
 enum Reply {
-    /// The INIT's, with the readback.
-    Read(Result<Values, Outcome>),
+    /// The INIT's, `None`, or the readback.
+    Read(Result<Option<Values>, Outcome>),
     Done(Outcome),
 }
 
@@ -1034,7 +1077,9 @@ enum Held {
 /// What an op did in its task's poll.
 enum Event {
     Began(Asked),
-    /// Its INIT failed with its binding.
+    /// It asks for its readback.
+    Reads,
+    /// Its INIT or readback failed with its binding.
     Lost,
     Refused(Outcome),
     Read {
@@ -1066,13 +1111,15 @@ struct World {
     /// Every DATA sent, in wire order: DATA 1 the first.
     datas: Vec<OnWire>,
     events: Vec<Event>,
-    /// The INITs read, whose readback is to come.
-    reading: Vec<u32>,
+    /// The ops whose INIT is read, or whose readback is asked for.
+    reading: Vec<(u32, bool)>,
     /// The DATAs the server is at.
     flying: BTreeSet<u64>,
     /// The target is one record, not a group's.
     single: bool,
     held: Option<Held>,
+    /// Makes another value of each it is sent.
+    alters: bool,
     store: Values,
 }
 
@@ -1203,7 +1250,13 @@ impl PutClient for Client {
     type Op = ReadOp;
     type Claim = ();
 
-    async fn begin(&self, _pv: &str, asked: Asked, _claimed: Option<()>) -> Result<ReadOp, PutEnd> {
+    async fn begin(
+        &self,
+        _pv: &str,
+        asked: Asked,
+        _claimed: Option<()>,
+        reads: impl FnOnce() + Send,
+    ) -> Result<ReadOp, PutEnd> {
         self.0.lock().events.push(Event::Began(asked));
         let binding = poll_fn(|cx| {
             let mut world = self.0.lock();
@@ -1236,10 +1289,19 @@ impl PutClient for Client {
                 op,
             }
         };
-        let read = hold.reply().await;
+        let mut read = hold.reply().await;
+        if let Some(Reply::Read(Ok(None))) = read {
+            reads();
+            {
+                let mut world = self.0.lock();
+                world.events.push(Event::Reads);
+                (world.bindings[binding].to_server).push_back(Msg::Get(hold.op));
+            }
+            read = hold.reply().await;
+        }
         let mut world = self.0.lock();
         let present = match read {
-            Some(Reply::Read(Ok(present))) => present,
+            Some(Reply::Read(Ok(present))) => present.expect("a readback"),
             Some(Reply::Read(Err(why))) => {
                 let e = world.failed(binding, &why);
                 world.events.push(Event::Refused(why));
@@ -1294,6 +1356,10 @@ impl PutWire for ReadOp {
 
     fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
         (&mut self.target).assign(path, leaf)
+    }
+
+    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
+        self.target.holds(path, leaf)
     }
 
     /// The older ops end before the DATA fails to go out, or goes.
@@ -1487,7 +1553,11 @@ impl Past {
 
 const THEIRS: u64 = 1 << 32;
 
+/// Ends what a target made of a value.
+const ALTERED: char = '~';
+
 fn order(value: &str) -> u64 {
+    let value = value.trim_end_matches(ALTERED);
     value.parse().expect("a value's order")
 }
 
@@ -1554,6 +1624,7 @@ impl Driver {
             flying: BTreeSet::new(),
             single: rng.one_in(4),
             held: None,
+            alters: rng.one_in(3),
             store: LEAVES.map(|leaf| (leaf, "0".to_string())).into(),
         };
         Self {
@@ -1665,6 +1736,10 @@ impl Driver {
                     });
                     phase = Phase::Initing;
                 }
+                Event::Reads => {
+                    self.trace.push("  asks for its readback".into());
+                    self.model.reads(op);
+                }
                 Event::Lost => {
                     self.trace.push("  its INIT is lost".into());
                     phase = Phase::Idle;
@@ -1709,7 +1784,8 @@ impl Driver {
                         _ => self.fail(&format!("op {op}: no real DATA")),
                     }
                     let told = |(leaf, value): (&&'static str, &String)| {
-                        *value != present[leaf] && self.told.contains(&(leaf, order(value)))
+                        let value = order(value);
+                        value != order(&present[leaf]) && self.told.contains(&(leaf, value))
                     };
                     let unread = sent.iter().filter(|&sent| told(sent));
                     let unread = unread.map(|(leaf, _)| *leaf).collect();
@@ -1919,7 +1995,7 @@ impl Driver {
         });
         let world = self.world.lock();
         for (leaf, &done) in &self.model.done {
-            let has: u64 = world.store[leaf].parse().expect("a write's order");
+            let has = order(&world.store[leaf]);
             if has < done {
                 drop(world);
                 self.fail(&format!(
@@ -2040,7 +2116,11 @@ impl Driver {
         self.trace.push(format!("server reads {msg:?}"));
         let op = match msg {
             Msg::Init(op) => {
-                world.reading.push(op);
+                world.reading.push((op, false));
+                return true;
+            }
+            Msg::Get(op) => {
+                world.reading.push((op, true));
                 return true;
             }
             Msg::Data(at) => {
@@ -2049,7 +2129,7 @@ impl Driver {
             }
             Msg::Destroy(op) => op,
         };
-        world.reading.retain(|r| *r != op);
+        world.reading.retain(|(r, _)| *r != op);
         let at = (world.flying.iter().copied()).find(|&at| world.data(at).op == op);
         if let Some(at) = at {
             world.held.take_if(|held| *held == Held::By(at));
@@ -2081,7 +2161,7 @@ impl Driver {
             let (newest, by) = past.newest;
             let sent = (1..)
                 .zip(&world.datas)
-                .find(|(_, d)| d.values.get(leaf) == Some(value));
+                .find(|(_, d)| d.values.get(leaf).map(|v| order(v)) == Some(new));
             let first = |value| past.first.get(value).copied().unwrap_or(usize::MAX);
             if new < newest && !again(by)
                 || first(&new) < first(&old)
@@ -2099,7 +2179,13 @@ impl Driver {
         if let Some(why) = back {
             self.fail(&why);
         }
-        self.world.lock().store.extend(data.values);
+        let mut world = self.world.lock();
+        let alters = world.alters;
+        let made = data.values.into_iter().map(|(leaf, value)| match alters {
+            true => (leaf, format!("{}{ALTERED}", order(&value))),
+            false => (leaf, value),
+        });
+        world.store.extend(made);
     }
 
     /// Another client's put.
@@ -2111,7 +2197,7 @@ impl Driver {
         self.world.lock().store.insert(leaf, value.to_string());
     }
 
-    /// The server reads the target for an op's INIT, or refuses it.
+    /// The server answers an op's INIT or reads the target for it, or refuses.
     fn readback(&mut self, rng: &mut Rng) -> bool {
         let reads = self.world.lock().reading.len();
         if reads > 0 {
@@ -2121,15 +2207,15 @@ impl Driver {
                 Outcome::Unsent,
             ];
             let why = rng.one_in(6).then(|| failed[rng.below(3)].clone());
-            self.answer_init(rng.below(reads), why);
+            self.answer_read(rng.below(reads), why);
         }
         reads > 0
     }
 
-    fn answer_init(&mut self, i: usize, failed: Option<Outcome>) {
+    fn answer_read(&mut self, i: usize, failed: Option<Outcome>) {
         let mut world = self.world.lock();
-        let op = world.reading.swap_remove(i);
-        let read = failed.map_or_else(|| Ok(world.store.clone()), Err);
+        let (op, reads) = world.reading.swap_remove(i);
+        let read = failed.map_or_else(|| Ok(reads.then(|| world.store.clone())), Err);
         self.trace.push(format!("server answers {op}: {read:?}"));
         world.answer(op, Reply::Read(read));
     }
@@ -2504,6 +2590,7 @@ impl Driver {
             let mut world = driver.world.lock();
             world.intro = target(false);
             world.marked = Marked::Leaves;
+            world.alters = false;
         }
         driver.bind();
         driver.connect();
@@ -2537,10 +2624,12 @@ impl Driver {
 
     /// The holder has its readback, and has still to build its DATA of it.
     fn holder_reads(&mut self) {
-        self.poll(self.holder_task());
-        while self.read(&mut Rng(0)) {}
-        self.answer_init(0, None);
-        self.deliver();
+        for _ in ["INIT", "readback"] {
+            self.poll(self.holder_task());
+            while self.read(&mut Rng(0)) {}
+            self.answer_read(0, None);
+            self.deliver();
+        }
     }
 }
 
@@ -2641,7 +2730,7 @@ fn a_structure_goes_back_in_the_members_that_went() {
         order: 1,
     };
     let wrote = Arc::new(wrote);
-    Carried::new(wrote, bits).lay(&mut &mut op);
+    Carried::new(wrote, bits).lay(&intro, &mut &mut op);
     assert_eq!(op.present["alarm.status"], "1");
     assert_eq!(op.present["alarm.severity"], "0");
 }

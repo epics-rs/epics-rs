@@ -413,11 +413,23 @@ impl Connection {
         out.queue_staged();
         let op = Arc::new(ChannelPut::default());
         out.end_put();
-        out.put = Some(Slot { op: op.clone() });
+        out.put = Some(Slot {
+            op: op.clone(),
+            answered: Vec::new(),
+        });
         Some(Sending {
             channel: self.clone(),
             op,
         })
+    }
+
+    /// `op` asks for its readback, which has what every reply before it told
+    /// of. Nothing that waits for the outbox to change waits for this.
+    fn reads(&self, op: &Arc<ChannelPut>) {
+        let mut out = self.outbox.outbox.lock();
+        if let Some(slot) = out.put.as_mut().filter(|slot| Arc::ptr_eq(&slot.op, op)) {
+            slot.answered.clear();
+        }
     }
 
     /// pvxs `linkPutDone` (`pvxs/ioc/pvalink_channel.cpp:186-217`): the
@@ -518,8 +530,6 @@ pub(crate) struct Outbox {
     written: u64,
     /// DATAs built so far.
     built: u64,
-    /// Replies to DATAs so far.
-    replies: u64,
     /// The DATAs no reply has answered, each until its reply
     /// ([`Self::answered`]), a DATA replacing it ([`Self::build`]) or the end
     /// of its op ([`Connection::lost`]).
@@ -572,6 +582,8 @@ trait PutWire {
     fn present_marks(&self) -> BitSet;
     /// [`PutOp::assign`].
     fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet>;
+    /// [`PutOp::holds`].
+    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool;
     /// [`PutOp::send_present_now`].
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<Self::Sent>;
     /// [`PutOp::again`].
@@ -598,6 +610,10 @@ impl PutWire for PutOp {
         PutOp::assign(self, path, leaf)
     }
 
+    fn holds(&self, path: &str, leaf: &PutLeaf) -> bool {
+        PutOp::holds(self, path, leaf)
+    }
+
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<PutSent> {
         self.send_present_now(changed, superseded)
     }
@@ -613,12 +629,13 @@ trait PutClient: Clone + Send + Sync + 'static {
     /// [`PvaClient::pvput_claim`]'s.
     type Claim: Send;
     /// INIT an op that asks `asked`, the one `claimed` if there is one, and
-    /// read the target back.
+    /// read the target back, `reads` called right before that is asked for.
     fn begin(
         &self,
         pv: &str,
         asked: Asked,
         claimed: Option<Self::Claim>,
+        reads: impl FnOnce() + Send,
     ) -> impl Future<Output = Result<Self::Op, PutEnd>> + Send;
     /// [`send_put`] of `next`, in a task of its own.
     fn spawn_next(&self, pv: &str, next: Sending);
@@ -633,9 +650,10 @@ impl PutClient for PvaClient {
         pv: &str,
         asked: Asked,
         claimed: Option<PutClaim>,
+        reads: impl FnOnce() + Send,
     ) -> Result<PutOp, PutEnd> {
         let request = build_put_request(asked.proc, asked.block);
-        self.pvput_begin_claimed(pv, &request, claimed).await
+        self.pvput_begin_claimed(pv, &request, claimed, reads).await
     }
 
     fn spawn_next(&self, pv: &str, next: Sending) {
@@ -874,33 +892,48 @@ impl Carried {
         bits
     }
 
-    /// Assign it to `put` again: of a structure in one of the target's, the
-    /// members in its bits alone.
-    fn lay(&self, put: &mut impl PutWire) {
-        fn members(s: &PvStructure, at: &str, bits: &BitSet, put: &mut impl PutWire) {
+    /// Gives `f` what it wrote of `bits` to a target of type `intro`, with
+    /// the path: of a structure in one of the target's, each member alone.
+    fn each(&self, intro: &FieldDesc, bits: &BitSet, f: &mut impl FnMut(&str, &PutLeaf)) {
+        fn members(
+            s: &PvStructure,
+            at: &str,
+            intro: &FieldDesc,
+            bits: &BitSet,
+            f: &mut impl FnMut(&str, &PutLeaf),
+        ) {
             for (name, member) in &s.fields {
                 let path = match at {
                     "" => name.clone(),
                     _ => format!("{at}.{name}"),
                 };
                 if let PvField::Structure(s) = member {
-                    members(s, &path, bits, put);
-                } else if (put.intro().bit_for_path(&path)).is_some_and(|bit| bits.get(bit)) {
-                    let _ = put.assign(&path, &PutLeaf::Typed(member.clone()));
+                    members(s, &path, intro, bits, f);
+                } else if (intro.bit_for_path(&path)).is_some_and(|bit| bits.get(bit)) {
+                    f(&path, &PutLeaf::Typed(member.clone()));
                 }
             }
         }
-        let Some(at) = self.wrote.place(put.intro()) else {
+        let Some(at) = self.wrote.place(intro) else {
             return;
         };
         match &self.wrote.put.value {
             QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
-                members(s, &at.path, &self.bits, put);
+                members(s, &at.path, intro, bits, f);
             }
-            _ => {
-                self.wrote.assign(&at, put);
+            value => {
+                if let Some(leaf) = value.leaf(intro, &at.path) {
+                    f(&at.path, &leaf);
+                }
             }
         }
+    }
+
+    /// Assign it to `put`, of type `intro`, again.
+    fn lay(&self, intro: &FieldDesc, put: &mut impl PutWire) {
+        self.each(intro, &self.bits, &mut |path, leaf| {
+            let _ = put.assign(path, leaf);
+        });
     }
 }
 
@@ -908,12 +941,11 @@ fn meet(a: &BitSet, b: &BitSet) -> bool {
     a.iter().any(|bit| b.get(bit))
 }
 
-/// What a put's INIT asks, and the replies the [`Outbox`] had by then.
+/// What a put's INIT asks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Asked {
     proc: ProcMode,
     block: bool,
-    replies: u64,
 }
 
 /// The next DATA of the channel's put.
@@ -930,6 +962,8 @@ struct Filled {
     marks: BitSet,
     /// What of those its writes assigned, `carries`' bits.
     writes: BitSet,
+    /// What of those goes back as the readback has it.
+    read: BitSet,
     carries: Vec<Carried>,
     returns: Vec<Carried>,
     /// The links with no value for the target: theirs did not convert, or
@@ -1044,7 +1078,7 @@ impl<'a> Next<'a> {
             one
         });
         for c in &returns {
-            c.lay(put);
+            c.lay(intro, put);
             present.union_with(&c.bits);
         }
         let (carries, writes, unput) = assign_writes(&going, put);
@@ -1058,9 +1092,12 @@ impl<'a> Next<'a> {
             !c.bits.is_empty()
         });
         marks.union_with(&back);
+        let mut read = back;
+        (returns.iter().flat_map(|c| c.bits.iter())).for_each(|bit| read.clear(bit));
         Filled {
             marks,
             writes,
+            read,
             carries,
             returns,
             unput,
@@ -1138,7 +1175,6 @@ impl Outbox {
             asks: Asked {
                 proc: combine_proc(going.iter().map(|(_, w)| w.put.proc)),
                 block: going.iter().any(waits),
-                replies: self.replies,
             },
             going,
             live: (self.unanswered.iter())
@@ -1239,6 +1275,7 @@ impl Outbox {
             Some(kept) if !next.is_forward() && *kept.intro == **put.intro() => kept.clone(),
             _ => Arc::new(TargetType::new(put.intro().clone())),
         };
+        let waited = next.asks.block;
         let filled = loop {
             let filled = next.fill(&target, &mut put);
             if filled.unput.is_empty() {
@@ -1255,10 +1292,11 @@ impl Outbox {
                 None => return self.sent_none(),
             };
         };
-        // A write answered since may be newer than the readback.
-        let goes_back = filled.marks != filled.writes;
-        if (next.asks.proc, next.asks.block) != (asked.proc, asked.block)
-            || goes_back && next.asks.replies != asked.replies
+        // A `block` whose writer has its answer meanwhile goes out as pvxs's
+        // does; one of a write that did not convert is asked for nothing.
+        if next.asks.proc != asked.proc
+            || next.asks.block != asked.block && (next.asks.block || waited)
+            || self.reads_older(&filled.read, &target.intro, &put)
         {
             return Build::Asked(Some(put.again()));
         }
@@ -1309,6 +1347,30 @@ impl Outbox {
         }
     }
 
+    /// Whether `put`'s readback, of type `intro`, may be older than a write to
+    /// what of it goes back, `read`: it has another value there than the newest
+    /// a reply told of since it was asked for. That may as well be what the
+    /// target made of that value: no reply says so.
+    fn reads_older(&self, read: &BitSet, intro: &FieldDesc, put: &impl PutWire) -> bool {
+        let mut answered: Vec<_> = (self.put.iter()).flat_map(|slot| &slot.answered).collect();
+        answered.sort_unstable_by_key(|c| std::cmp::Reverse(c.wrote.order));
+        let mut read = read.clone();
+        answered.iter().any(|c| {
+            let mut newest = BitSet::new();
+            for bit in c.unsure().iter().filter(|&bit| read.get(bit)) {
+                newest.set(bit);
+            }
+            newest.iter().for_each(|bit| read.clear(bit));
+            let mut holds = true;
+            if !newest.is_empty() {
+                c.each(intro, &newest, &mut |path, leaf| {
+                    holds &= put.holds(path, leaf);
+                });
+            }
+            !holds
+        })
+    }
+
     /// None of a DATA's writes is left to send: its put ends, unless a
     /// binding that ended meanwhile left others.
     fn sent_none<S, C>(&mut self) -> Build<S, C> {
@@ -1332,12 +1394,16 @@ impl Outbox {
     /// The reply to `answered`, with `result`, completes every write in it:
     /// whether it had one.
     fn answered(&mut self, answered: &Data, result: &PvaResult<()>) -> bool {
-        self.replies += 1;
         if let Some(i) = (self.unanswered.iter()).position(|u| u.data.at == answered.at) {
             let done = self.unanswered.remove(i);
             // The next binding may be to another server, or a restarted one.
             if result.is_ok() && done.data.on.is_alive() {
                 (self.unanswered.iter_mut()).for_each(|u| u.stored_in(&done));
+            }
+            // Refused, it may have stored some of it.
+            if let Some(slot) = &mut self.put {
+                slot.answered.extend(done.carries);
+                slot.answered.extend(done.returns);
             }
         }
         let mut ended = false;
@@ -1568,16 +1634,19 @@ fn assign_writes(
 
 struct Slot {
     op: Arc<ChannelPut>,
+    /// What the DATAs answered since `op` asked for its readback had
+    /// written, which that may be older than.
+    answered: Vec<Carried>,
 }
 
 /// What [`Outbox::build`] did with an attempt.
 enum Build<S, C> {
     /// Its DATA is queued.
     Sent(S, Data),
-    /// Its put is to ask again: what it asks changed since its INIT, or a
-    /// reply came to what its DATA sends back, and it does so on the op
-    /// claimed here; or it is left with writes a binding that ended meanwhile
-    /// had.
+    /// Its put is to ask again: its INIT does not ask what it now needs, or
+    /// its readback may be older than a write answered since
+    /// ([`Outbox::reads_older`]), and it does so on the op claimed here; or
+    /// it is left with writes a binding that ended meanwhile had.
     Asked(Option<C>),
     /// Its put has ended, or has no write to send: the build itself ends one
     /// none of whose writes converted or whose DATA does not encode.
@@ -1768,7 +1837,8 @@ async fn put_once<C: PutClient>(
             }
             continue;
         };
-        let put = match client.begin(pv_name, init.asks, claimed.take()).await {
+        let reads = || sending.channel.reads(&sending.op);
+        let put = match (client.begin(pv_name, init.asks, claimed.take(), reads)).await {
             Ok(put) => put,
             Err(PutEnd::Answered(answer)) => return Attempt::Refused(answer, init),
             Err(PutEnd::NoReply(e)) => return Attempt::Unsent(e),

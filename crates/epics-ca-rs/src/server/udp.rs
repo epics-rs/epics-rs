@@ -5,7 +5,7 @@
 // (`SearchReplyBatch`, `parse_search_datagram`, `shape_search_reply_dg`)
 // further down is shared the same way.
 #[cfg(tokio_backend)]
-use futures_util::StreamExt;
+use futures_util::future::select_all;
 use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -351,7 +351,7 @@ pub(crate) async fn serve_searches(
     tcp_port: u16,
     ignore_addrs: Vec<Ipv4Addr>,
 ) -> CaResult<()> {
-    let mut serving = futures_util::stream::FuturesUnordered::new();
+    let mut serving = Vec::new();
     for BoundResponder {
         bind_ip,
         socket,
@@ -369,13 +369,16 @@ pub(crate) async fn serve_searches(
             reactor: reactor.clone(),
             runtime: tokio::runtime::Handle::current(),
         });
-        serving.push(responder.clone().start(socket, "CAS-UDP")?);
+        serving.push(Box::pin(responder.clone().start(socket, "CAS-UDP")?));
         if let Some(bcast) = bcast {
-            serving.push(responder.start(bcast, "CAS-UDP2")?);
+            serving.push(Box::pin(responder.start(bcast, "CAS-UDP2")?));
         }
     }
     // None returns while it serves, so the first to end has failed.
-    serving.next().await.unwrap_or(Ok(()))
+    if serving.is_empty() {
+        return Ok(());
+    }
+    select_all(serving).await.0
 }
 
 /// What `rsrv_init` prints when an interface bound to a specific address has

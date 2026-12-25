@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::error::CaResult;
-use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{CallbackPriority, request_cell};
 use epics_base_rs::server::database::RecordBand;
 use epics_base_rs::server::device_support::{
@@ -11,7 +11,6 @@ use epics_base_rs::server::device_support::{
 };
 use epics_base_rs::server::record::{Record, ScanType};
 use epics_base_rs::types::PvString;
-use tokio::sync::mpsc;
 
 use std::sync::Mutex;
 
@@ -142,7 +141,7 @@ impl AxisSlot {
             return holder.is(controller).then(|| (senders.clone(), place));
         }
         let (poll_cmd_tx, poll) = mpsc::channel(capacity);
-        let (motor_cmd_tx, commands) = answered::channel();
+        let (motor_cmd_tx, commands) = mpsc::unbounded_channel();
         let place = Place::new(PollerInbox { poll, commands }, self.subscribers.clone());
         let senders = AxisSenders {
             poll_cmd_tx,
@@ -707,8 +706,8 @@ impl MotorDeviceSupport {
 impl CommandPort {
     /// A port whose commands land on the returned channel as record 0's:
     /// for a harness with no poller.
-    pub fn capture() -> (Self, answered::Receiver<ToAxis>) {
-        let (motor_cmd_tx, motor_cmd_rx) = answered::channel();
+    pub fn capture() -> (Self, mpsc::UnboundedReceiver<ToAxis>) {
+        let (motor_cmd_tx, motor_cmd_rx) = mpsc::unbounded_channel();
         let (trace, device_state) = (Arc::default(), new_shared_state());
         let port = Self {
             refused_moves: RefusedMoves::cell(&device_state, &trace),
@@ -1212,15 +1211,15 @@ mod tests {
     use crate::sim_motor::SimMotor;
 
     /// The poller ends while the send of an init write is under way: it is
-    /// stalled in the growth of the queue, which the poller, held at its
-    /// driver, has left full. The record's init must not wait for it for ever.
+    /// stalled as it gets the memory for its message, with the poller held at
+    /// its driver. The record's init must not wait for it for ever.
     #[test]
     fn an_init_write_sent_as_the_poller_ends_is_refused() {
         use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 
         use fact_budget::FACT_BUDGET;
 
-        const ROOM: usize = 32;
+        const BEFORE: usize = 32;
         let mut controller = ControllerBuilder::new();
         let user = TraceUser::Asyn {
             port: "P".into(),
@@ -1236,11 +1235,15 @@ mod tests {
 
         let gate = alloc_count::stall::Gate::leaked();
         let writes = std::thread::spawn(move || {
-            gate.arm_this_thread((ROOM + 1) * size_of::<ToAxis>());
             let mut writes = Vec::new();
             loop {
                 let (ran, done) = Ran::new();
                 let commands = vec![MotorCommand::SetVelBase { velocity: 0.0 }];
+                if writes.len() == BEFORE {
+                    // Not the answer's place, which is larger.
+                    let message = size_of::<ToAxis>();
+                    gate.arm_this_thread_within(message..2 * message);
+                }
                 let _ = port.queue(commands, false, Some(ran));
                 let refused = done.try_recv() == Err(TryRecvError::Disconnected);
                 writes.push(done);
@@ -1249,7 +1252,7 @@ mod tests {
                 }
             }
         });
-        gate.wait_stalled("no write grew the queue");
+        gate.wait_stalled("no write allocated");
         added
             .poll_cmd_tx
             .blocking_send(PollCommand::Shutdown)

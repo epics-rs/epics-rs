@@ -64,7 +64,7 @@ use epics_base_rs::server::recgbl::{
 };
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, ContextSubroutineFn, EPICS_TIME_EVENT_DEVICE_TIME, HwLink,
-    OwnFrame, ParsedLink, Record, ScanType, parse_link_v2,
+    OwnFrame, ParsedLink, Record, ScanType, coerce_put_value, parse_link_v2,
 };
 use epics_base_rs::types::{DbFieldType, DbfCode, EpicsValue, PvString, RecordName, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
@@ -1550,6 +1550,26 @@ impl StreamHooks {
         self.shared.slot.with(f)
     }
 
+    /// Whether a put of `text` finds a state, a choice or a number in it.
+    fn takes_text(&self, addr: &DbAddr, text: PvString) -> bool {
+        let takes = |record: &mut dyn Record, _: &mut CommonFields| {
+            let field = addr.field.as_str();
+            record.get_field(field).is_none_or(|held| {
+                let value = EpicsValue::String(text);
+                coerce_put_value(record, field, held.db_field_type(), value).is_ok()
+            })
+        };
+        if addr.record.as_bytes() == self.shared.name.as_bytes() {
+            self.with_record(takes)
+        } else {
+            self.shared
+                .db
+                .get()
+                .and_then(|db| db.with_instance(addr.record.as_bytes(), takes))
+        }
+        .unwrap_or(true)
+    }
+
     /// `Stream::formatValue`'s `%([record.]field)` half: the value from that
     /// field of this or another record.
     fn format_field(&self, core: &StreamCore<Self>, format: &StreamFormat, addr: &DbAddr) -> bool {
@@ -2281,6 +2301,18 @@ impl StreamCoreHooks for StreamHooks {
         if let Some(addr) = fieldaddress {
             let elements = addr.no_elements as usize;
             let chars = matches!(addr.field_type, DbfCode::Char | DbfCode::UChar);
+            if elements == 1 && !chars && format.type_ == STRING_FORMAT {
+                let mut text = [0; MAX_STRING_SIZE];
+                let mut size = MAX_STRING_SIZE;
+                let consumed = core.scan_value_string(format, &mut text, &mut size);
+                let Ok(consumed) = usize::try_from(consumed) else {
+                    return false;
+                };
+                core.consumed_input
+                    .set(core.consumed_input.get() + consumed);
+                let end = text.iter().position(|&b| b == 0).unwrap_or(size);
+                return self.takes_text(addr, PvString::from(&text[..end]));
+            }
             let (most, size) = if chars && format.type_ == STRING_FORMAT {
                 (elements.min(1), elements)
             } else {

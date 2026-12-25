@@ -32,7 +32,7 @@
 //! The record layer keeps C's list of all streams (`first` / `next`): only
 //! its reports and reload walk it.
 
-use std::cell::{Cell, RefCell, RefMut};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroU64;
@@ -292,8 +292,8 @@ pub enum Entry<'a> {
     BusTimer(&'a bus::Expiry),
 }
 
-/// Input that waits for an `in`: `input_buffer`, `unparsed_input` and
-/// `ended_input` of [`StreamCore`].
+/// Input that waits for an `in`: `input_buffer`, `unparsed_input`,
+/// `ended_input` and `rest` of [`StreamCore`].
 #[derive(Default)]
 struct KeptInput {
     /// Input was lost before it.
@@ -301,6 +301,7 @@ struct KeptInput {
     buffer: StreamBuffer,
     status: Option<StreamIoStatus>,
     ended: usize,
+    rest: bool,
 }
 
 impl KeptInput {
@@ -526,25 +527,55 @@ struct Line {
     line: usize,
 }
 
-/// What of the first bytes of the input is one input.
-#[derive(Clone, Copy, Default)]
-struct OneInput {
-    whole: Line,
-    /// The first line of several in it: it alone is the input when they do
-    /// not match together.
-    first: Option<Line>,
-    /// The compare that a try of its match got to ([`Matching::Unsure`]).
-    unsure: Option<usize>,
+/// The bytes a compiled string holds as they are, `None` for all else.
+fn literals(mut code: CPtr<'_>) -> Vec<Option<u8>> {
+    let mut literals = Vec::new();
+    loop {
+        match code.peek() {
+            0 => return literals,
+            command @ (codes::FORMAT_FIELD | codes::FORMAT) => {
+                code.advance(1);
+                if command == codes::FORMAT_FIELD {
+                    code.advance(code.strlen() + 1);
+                    code.advance(2 + u16::from_ne_bytes([code.at(0), code.at(1)]) as usize);
+                }
+                code.advance(code.strlen() + 1);
+                StreamFormat::extract(&mut code);
+                literals.push(None);
+                continue;
+            }
+            codes::SKIP | codes::WHITESPACE => literals.push(None),
+            ESC => {
+                code.advance(1);
+                literals.push(Some(code.peek()));
+            }
+            byte => literals.push(Some(byte)),
+        }
+        code.advance(1);
+    }
 }
 
-/// The last command that began in [`OneInput::first`]: from there that line
-/// alone goes on, unless a value would be taken twice.
-#[derive(Clone, Copy, Default)]
-struct Step {
-    at: usize,
-    consumed: usize,
-    /// A value was taken since.
-    taken: bool,
+/// What a dry match says of an input line.
+enum Fit {
+    No,
+    /// All of it matches; a value read back within the match is `unsure`.
+    All {
+        unsure: bool,
+    },
+    /// It matches and leaves lines behind these unread, `None` if a format
+    /// has rewritten it.
+    Lines(Option<Line>),
+}
+
+/// The state of a dry match: what a real one does to the record's side.
+#[derive(Default)]
+struct Dry<'a> {
+    /// The fields it has a value for, `None` for the record's own.
+    put: Vec<Option<&'a [u8]>>,
+    /// It ended at a comparison with such a value.
+    unsure: bool,
+    /// A format has rewritten the input line.
+    rewritten: bool,
 }
 
 /// What an input came to.
@@ -561,14 +592,6 @@ enum Taken {
 /// What a matchInput came to.
 enum Matching<P> {
     Done(bool),
-    /// It matches but for the bytes behind `consumed_input`.
-    Surplus,
-    /// The compare at `at` depends on the values that a dry one has not put.
-    /// One that has put them stops there too, for the rest to be tried.
-    Unsure {
-        at: usize,
-        delta: isize,
-    },
     /// The format at `format` waits for `put`, `delta` there.
     Put {
         format: usize,
@@ -1074,15 +1097,11 @@ pub struct StreamCore<H: StreamCoreHooks> {
     pub output_line: RefCell<StreamBuffer>,
     pub input_buffer: RefCell<StreamBuffer>,
     pub input_line: RefCell<StreamBuffer>,
-    /// A format has rewritten `input_line`.
-    rewritten: Cell<bool>,
     /// What `input_line` is of the input.
-    one: Cell<OneInput>,
-    step: Cell<Step>,
-    /// The input line for all that is left in `input_buffer`, so that taking
-    /// line by line off it does not copy it each time. [`Self::input_mut`]
-    /// drops it.
-    rest_line: RefCell<Option<StreamBuffer>>,
+    one: Cell<Line>,
+    /// `input_buffer` is what is left of a piece behind lines that were an
+    /// input.
+    rest: Cell<bool>,
     pub consumed_input: Cell<usize>,
     /// The protocol starts so far.
     runs: Cell<u64>,
@@ -1167,10 +1186,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             output_line: RefCell::new(StreamBuffer::new()),
             input_buffer: RefCell::new(StreamBuffer::new()),
             input_line: RefCell::new(StreamBuffer::new()),
-            rewritten: Cell::new(false),
             one: Cell::default(),
-            step: Cell::new(Step::default()),
-            rest_line: RefCell::default(),
+            rest: Cell::default(),
             consumed_input: Cell::new(0),
             runs: Cell::new(0),
             owner,
@@ -2021,7 +2038,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         );
                         *self.code.borrow_mut() = handler;
                         self.command_index.set(1);
-                        self.one.set(OneInput::default());
                         if let Some(matches) = self.match_input(MatchCaller::Reparse) {
                             self.reparse_done(matches);
                         }
@@ -2647,7 +2663,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
         let whole = self.whole_lines(&self.input_buffer.borrow());
         let begun = StreamBuffer::from_bytes(&self.input_buffer.borrow().bytes()[whole..]);
-        self.input_mut().truncate(whole as isize);
+        self.input_buffer.borrow_mut().truncate(whole as isize);
         self.keep_input(status);
         begun.is_set().then_some(begun)
     }
@@ -2743,7 +2759,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             let end = usize::try_from(input.find(&terminator, from as isize)).ok()?;
             let rest = StreamBuffer::from_bytes(&input.bytes()[end + terminator.len()..]);
             drop(input);
-            self.input_mut().truncate(end as isize);
+            self.input_buffer.borrow_mut().truncate(end as isize);
             rest
         };
         self.keep_input(StreamIoStatus::StreamIoEnd);
@@ -2797,9 +2813,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     fn swap_input(&self, kept: &mut KeptInput) {
-        std::mem::swap(&mut *self.input_mut(), &mut kept.buffer);
+        std::mem::swap(&mut *self.input_buffer.borrow_mut(), &mut kept.buffer);
         kept.status = self.unparsed_input.replace(kept.status);
         kept.ended = self.ended_input.replace(kept.ended);
+        kept.rest = self.rest.replace(kept.rest);
     }
 
     /// What of `input` is behind the line a loss has cut; `None` when that
@@ -2892,17 +2909,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.clear_input();
     }
 
-    /// The one way to change `input_buffer` but for a line [taken off
-    /// it](Self::match_done).
-    fn input_mut(&self) -> RefMut<'_, StreamBuffer> {
-        self.rest_line.replace(None);
-        self.input_buffer.borrow_mut()
-    }
-
     fn clear_input(&self) {
-        self.input_mut().clear();
+        self.input_buffer.borrow_mut().clear();
         self.unparsed_input.set(None);
         self.ended_input.set(0);
+        self.rest.set(false);
     }
 
     /// `evalIn`
@@ -3225,7 +3236,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
         }
 
-        self.set_one_input(Line {
+        let is_input = self.set_one_input(Line {
             text: end as usize,
             line: end as usize + termlen,
         });
@@ -3239,129 +3250,230 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             arrived,
             command_start,
         };
+        if !is_input {
+            return self.match_done(caller, false);
+        }
         match self.match_input(caller) {
             Some(matches) => self.match_done(caller, matches),
             None => Taken::Done,
         }
     }
 
-    /// `whole` is the next input, or what of it is ([`Self::try_input`]).
-    fn set_one_input(&self, whole: Line) {
-        let first = self.bus_terminator().and_then(|terminator| {
-            let text = usize::try_from(self.input_buffer.borrow().find(&terminator, 0)).ok()?;
-            let line = text + terminator.len();
-            (line <= whole.text).then_some(Line { text, line })
-        });
-        self.set_input_line(whole.text);
-        self.one.set(OneInput {
-            whole,
-            first,
-            unsure: None,
-        });
-        if first.is_some() {
-            self.rewritten.set(false);
-            self.consumed_input.set(0);
-            let one = self.try_input(self.command_index.get(), 0);
-            self.go_on_with(one);
+    /// `whole` is the next input, or what of it is; false when none is.
+    fn set_one_input(&self, whole: Line) -> bool {
+        if let Some(terminator) = self.bus_terminator()
+            && (self.rest.get() || self.first_line(&terminator, whole.text).is_some())
+        {
+            return self.choose_input(&terminator, whole);
         }
-    }
-
-    /// What of [`Self::one`], matched up to the command at `at`, is one
-    /// input: its lines, as far as they match together, else the first of
-    /// them. Nothing is done with the values that are still to come.
-    fn try_input(&self, at: usize, delta: isize) -> OneInput {
-        let one = self.one.get();
-        let (flags, consumed) = (self.flags.get(), self.consumed_input.get());
-        let rewritten = (self.rewritten.get()).then(|| self.input_line.borrow().clone());
-        let code = self.code.borrow().clone();
-        let mut c = CPtr::at_offset(code.bytes(), at);
-        let matching = self.match_input_from(&mut c, code.field_addresses(), delta, None, true);
-        let tried = match matching {
-            Matching::Done(true) => Some(OneInput {
-                unsure: None,
-                ..one
-            }),
-            Matching::Unsure { at, .. } => Some(OneInput {
-                unsure: Some(at),
-                ..one
-            }),
-            // a line rewritten before this try goes on as it is: its match
-            // comes to the same end
-            Matching::Surplus => self.before_surplus(one).map(|before| match rewritten {
-                None => before,
-                Some(_) => OneInput {
-                    unsure: None,
-                    ..one
-                },
-            }),
-            _ => None,
-        };
-        self.flags.set(flags);
-        self.consumed_input.set(consumed);
-        if let Some(line) = rewritten {
-            self.input_line.replace(line);
-        } else if self.rewritten.replace(false) {
-            self.set_input_line(one.whole.text);
-        }
-        tried.unwrap_or(OneInput {
-            whole: one.first.unwrap_or(one.whole),
-            ..OneInput::default()
-        })
-    }
-
-    /// `one` is the input from here on, if what is matched is all its own.
-    fn go_on_with(&self, one: OneInput) -> bool {
-        let text = one.whole.text;
-        if text != self.one.get().whole.text {
-            if self.rewritten.get() || self.consumed_input.get() > text {
-                return false;
-            }
-            self.change_input_line(text);
-        }
-        self.one.set(one);
+        self.set_input(whole);
         true
     }
 
-    /// The first of several lines is the input after all. Its match goes on
-    /// at the command returned.
-    fn go_on_with_first(&self) -> Option<usize> {
-        let whole = self.one.get().first?;
-        self.change_input_line(whole.text);
-        self.one.set(OneInput {
-            whole,
-            ..OneInput::default()
-        });
-        let step = self.step.get();
-        self.consumed_input.set(step.consumed);
-        (!step.taken).then_some(step.at)
+    /// The input line is the text of `line`, the first of the input.
+    fn set_input(&self, line: Line) {
+        self.input_line
+            .borrow_mut()
+            .set(&self.input_buffer.borrow().bytes()[..line.text]);
+        self.one.set(line);
     }
 
-    /// Another part of the same input is the input line.
-    fn change_input_line(&self, text: usize) {
-        if !self.rewritten.replace(false) {
-            let mut rest = self.rest_line.borrow_mut();
-            rest.get_or_insert_with(|| self.input_line.take());
+    /// The first line within the first `text` bytes of the input, where
+    /// `terminator` ends one.
+    fn first_line(&self, terminator: &[u8], text: usize) -> Option<Line> {
+        let end = usize::try_from(self.input_buffer.borrow().find(terminator, 0)).ok()?;
+        let line = end + terminator.len();
+        (line <= text).then_some(Line { text: end, line })
+    }
+
+    /// Which of the lines of a piece are the next input: all of them, as in
+    /// C, else as many as the `in` spells out, tried alone as if no more had
+    /// come, at the first line where they match. No try makes a put, for only
+    /// one match may: that of the lines found, or where there are none that
+    /// of the whole piece, which fails. The rest of a piece has had its
+    /// match, so it is dropped with none.
+    fn choose_input(&self, terminator: &[u8], whole: Line) -> bool {
+        let spelt = self.lines_spelt(terminator);
+        let first = |left: Line| match spelt {
+            Some((lines, ended)) => self.first_lines(terminator, lines, ended, left),
+            None => left,
+        };
+        if !self.rest.get() {
+            match self.fit(terminator, whole) {
+                Fit::All { unsure } if !unsure || first(whole).text == whole.text => return true,
+                Fit::Lines(read) if self.has(IGNORE_EXTRA_INPUT) => {
+                    let line = if spelt.is_some() {
+                        Some(first(whole))
+                            .filter(|line| read.is_none_or(|read| read.text <= line.text))
+                    } else {
+                        read
+                    };
+                    if !line.is_some_and(|line| self.is_input(terminator, line)) {
+                        self.set_input(whole);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
         }
-        self.set_input_line(text);
+        let mut left = whole;
+        let mut skipped = StreamBuffer::new();
+        loop {
+            if self.is_input(terminator, first(left)) {
+                return true;
+            }
+            let Some(line) = self.first_line(terminator, left.text) else {
+                break;
+            };
+            if line.line == left.text {
+                break;
+            }
+            let mut input = self.input_buffer.borrow_mut();
+            skipped.append(&input.bytes()[..line.line]);
+            input.remove_front(line.line);
+            left.text -= line.line;
+            left.line -= line.line;
+        }
+        if self.rest.get() {
+            self.one.set(left);
+            return false;
+        }
+        if skipped.is_set() {
+            let mut input = self.input_buffer.borrow_mut();
+            skipped.append(input.bytes());
+            *input = skipped;
+        }
+        self.set_input(whole);
+        true
     }
 
-    /// The first `text` bytes of the input are the input line.
-    fn set_input_line(&self, text: usize) {
+    /// How many lines the `in` at `command_index` reads by the `terminator`s
+    /// it spells out, and whether it ends with one; `None` when an array may
+    /// go on from line to line.
+    fn lines_spelt(&self, terminator: &[u8]) -> Option<(usize, bool)> {
+        let count = |code: CPtr<'_>| {
+            let literals = literals(code);
+            let (mut count, mut rest) = (0, &literals[..]);
+            while !rest.is_empty() {
+                if rest.len() >= terminator.len()
+                    && terminator.iter().zip(rest).all(|(b, l)| Some(*b) == *l)
+                {
+                    count += 1;
+                    rest = &rest[terminator.len()..];
+                    if rest.is_empty() {
+                        return (count, true);
+                    }
+                } else {
+                    rest = &rest[1..];
+                }
+            }
+            (count, false)
+        };
+        if count(self.separator.borrow().ptr(0)).0 > 0 {
+            return None;
+        }
+        let code = self.code.borrow();
+        let (count, ended) = count(CPtr::at_offset(code.bytes(), self.command_index.get()));
+        Some((count + usize::from(!ended), ended))
+    }
+
+    /// The first `lines` lines of `left`, all of it when it has not as many.
+    /// Where the `in` spells out their end it is of their text.
+    fn first_lines(&self, terminator: &[u8], lines: usize, ended: bool, left: Line) -> Line {
         let input = self.input_buffer.borrow();
-        let (input, mut line) = (&input.bytes()[..text], self.input_line.borrow_mut());
-        let mut rest = self.rest_line.borrow_mut();
-        if let Some(rest) = rest.take_if(|rest| rest.length() == text) {
-            debug_assert_eq!(input, rest.bytes());
-            *line = rest;
+        let mut end = 0;
+        for _ in 0..lines {
+            let Some(at) = usize::try_from(input.find(terminator, end as isize))
+                .ok()
+                .filter(|at| at + terminator.len() <= left.text)
+            else {
+                return left;
+            };
+            end = at + terminator.len();
+        }
+        Line {
+            text: if ended { end } else { end - terminator.len() },
+            line: end,
+        }
+    }
+
+    /// Whether `line`, or the lines of it that it reads, match alone: those
+    /// are [`Self::one`] then.
+    fn is_input(&self, terminator: &[u8], line: Line) -> bool {
+        match self.fit(terminator, line) {
+            Fit::No => false,
+            Fit::All { .. } => true,
+            Fit::Lines(lines) => {
+                if lines.is_some_and(|lines| matches!(self.fit(terminator, lines), Fit::All { .. }))
+                {
+                    return true;
+                }
+                self.set_input(line);
+                self.has(IGNORE_EXTRA_INPUT)
+            }
+        }
+    }
+
+    /// What `line` is as the input line, matched without a put.
+    fn fit(&self, terminator: &[u8], line: Line) -> Fit {
+        self.set_input(line);
+        self.consumed_input.set(0);
+        let flags = self.flags.get();
+        let code = self.code.borrow().clone();
+        let mut c = CPtr::at_offset(code.bytes(), self.command_index.get());
+        let mut dry = Dry::default();
+        let matching =
+            self.match_input_from(&mut c, code.field_addresses(), 0, None, Some(&mut dry));
+        self.flags.set(flags);
+        let fit = if let Matching::Done(true) = matching {
+            self.fit_up_to(terminator, dry.unsure, dry.rewritten)
         } else {
-            line.set(input);
+            Fit::No
+        };
+        if dry.rewritten {
+            self.set_input(line);
+        }
+        fit
+    }
+
+    /// The [`Fit`] of an input line that matches up to `consumed_input`.
+    fn fit_up_to(&self, terminator: &[u8], unsure: bool, rewritten: bool) -> Fit {
+        let line = self.input_line.borrow();
+        let consumed = self.consumed_input.get();
+        let (read, unread) = line.bytes().split_at(consumed.min(line.length()));
+        if unsure || unread.is_empty() {
+            return Fit::All { unsure };
+        }
+        let ignore = self.has(IGNORE_EXTRA_INPUT);
+        let lines = if read.ends_with(terminator) {
+            Some(Line {
+                text: consumed,
+                line: consumed,
+            })
+        } else {
+            let end = if unread.starts_with(terminator) {
+                Ok(consumed)
+            } else if ignore {
+                usize::try_from(line.find(terminator, consumed as isize))
+            } else {
+                return Fit::No;
+            };
+            end.ok().map(|end| Line {
+                text: end,
+                line: end + terminator.len(),
+            })
+        };
+        match lines {
+            Some(lines) => Fit::Lines((!rewritten).then_some(lines)),
+            // the rest of the line is ignored
+            None => Fit::All { unsure },
         }
     }
 
     /// `StreamBuffer::append`: a negative size deletes from the end.
     fn append_input(&self, size: isize, input: &[u8]) {
         if size != 0 {
-            let mut buffer = self.input_mut();
+            let mut buffer = self.input_buffer.borrow_mut();
             let len = buffer.length();
             if size > 0 {
                 let ended = self.ended_input.take();
@@ -3393,40 +3505,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.reparse_done(matches);
             return Taken::Done;
         };
-        let line = self.one.get().whole.line;
-        self.input_buffer.borrow_mut().remove_front(line);
-        if let Some(rest) = &mut *self.rest_line.borrow_mut() {
-            rest.remove_front(line);
-        }
+        let mut input = self.input_buffer.borrow_mut();
+        input.remove_front(self.one.get().line);
+        let left = input.is_set();
+        drop(input);
+        self.rest.set(left && self.bus_terminator().is_some());
         self.keep_input(arrived);
         self.read_done(status, command_start, matches)
-    }
-
-    /// The match of `one` ended before its end: what it took, where the
-    /// bus's terminator is what it ended at.
-    fn before_surplus(&self, one: OneInput) -> Option<OneInput> {
-        let first = one.first?;
-        let terminator = self.bus_terminator()?;
-        let terminator = &terminator[..];
-        let (line, input) = (self.input_line.borrow(), self.input_buffer.borrow());
-        let input = &input.bytes()[..one.whole.text];
-        let consumed = self.consumed_input.get();
-        let surplus = &line.bytes()[consumed..];
-        let taken = if !self.rewritten.get() {
-            &input[..consumed]
-        } else {
-            input.strip_suffix(surplus)?
-        };
-        let (text, line) = if surplus.starts_with(terminator) {
-            (taken.len(), taken.len() + terminator.len())
-        } else {
-            (taken.strip_suffix(terminator)?.len(), taken.len())
-        };
-        Some(OneInput {
-            whole: Line { text, line },
-            first: Some(first).filter(|first| first.line < line),
-            unsure: None,
-        })
     }
 
     /// readCallback after matchInput, the line taken off the input.
@@ -3496,54 +3581,28 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// put the format there waits for, with its status.
     fn match_input_at(
         &self,
-        mut at: usize,
-        mut delta: isize,
-        mut put: Option<(H::LinkPut, i32)>,
+        at: usize,
+        delta: isize,
+        put: Option<(H::LinkPut, i32)>,
         caller: MatchCaller,
     ) -> Option<bool> {
         let code = self.code.borrow().clone();
-        loop {
-            let mut c = CPtr::at_offset(code.bytes(), at);
-            let fields = code.field_addresses();
-            let matching = self.match_input_from(&mut c, fields, delta, put.take(), false);
-            match matching {
-                Matching::Done(true) => {
-                    self.command_index.set(c.offset());
-                    return Some(true);
-                }
-                Matching::Put { format, delta, put } => {
-                    self.run_state.replace(RunState::Suspended(Suspension {
-                        format,
-                        delta,
-                        caller,
-                        put,
-                    }));
-                    return None;
-                }
-                Matching::Unsure {
-                    at: compare,
-                    delta: changed,
-                } => {
-                    if self.go_on_with(self.try_input(compare, changed)) {
-                        (at, delta) = (compare, changed);
-                        continue;
-                    }
-                }
-                Matching::Surplus => {
-                    if let Some(before) = self.before_surplus(self.one.get()) {
-                        self.one.set(before);
-                        self.command_index.set(c.offset());
-                        return Some(true);
-                    }
-                }
-                Matching::Done(false) => {}
+        let mut c = CPtr::at_offset(code.bytes(), at);
+        let matches = match self.match_input_from(&mut c, code.field_addresses(), delta, put, None)
+        {
+            Matching::Done(matches) => matches,
+            Matching::Put { format, delta, put } => {
+                self.run_state.replace(RunState::Suspended(Suspension {
+                    format,
+                    delta,
+                    caller,
+                    put,
+                }));
+                return None;
             }
-            let Some(step) = self.go_on_with_first() else {
-                self.command_index.set(c.offset());
-                return Some(false);
-            };
-            (at, delta) = (step, 0);
-        }
+        };
+        self.command_index.set(c.offset());
+        Some(matches)
     }
 
     /// The status of the put the run is suspended at: its format's
@@ -3565,31 +3624,18 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
-    /// matchInput itself. A `dry` one only finds whether, and how far, the
-    /// line matches.
-    fn match_input_from(
+    /// matchInput itself. A `dry` one puts no value, and compares with the
+    /// values as they are.
+    fn match_input_from<'c>(
         &self,
-        c: &mut CPtr<'_>,
+        c: &mut CPtr<'c>,
         fields: &[H::FieldAddress],
         mut delta: isize,
         mut put: Option<(H::LinkPut, i32)>,
-        dry: bool,
+        mut dry: Option<&mut Dry<'c>>,
     ) -> Matching<H::LinkPut> {
-        // a value was not put
-        let mut skipped = false;
-        let first = self.one.get().first.filter(|_| !dry);
         loop {
             let at = c.offset();
-            if let Some(first) = first {
-                let consumed = self.consumed_input.get();
-                if consumed <= first.text && !self.rewritten.get() {
-                    self.step.set(Step {
-                        at,
-                        consumed,
-                        taken: false,
-                    });
-                }
-            }
             let mut command = c.peek();
             c.advance(1);
             if command == codes::EOS {
@@ -3597,7 +3643,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
             match command {
                 codes::FORMAT_FIELD | codes::FORMAT => {
-                    let mut field: Option<(&[u8], &H::FieldAddress)> = None;
+                    let mut field: Option<(&'c [u8], &H::FieldAddress)> = None;
                     if command == codes::FORMAT_FIELD {
                         // code layout:
                         // field <eos> addrlen AddressStructure formatstring <eos> StreamFormat [info]
@@ -3663,7 +3709,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                 let mut line = self.input_line.borrow_mut();
                                 let size = line.length() as isize;
                                 let mut cursor = self.consumed_input.get();
-                                self.rewritten.set(true);
+                                if let Some(dry) = &mut dry {
+                                    dry.rewritten = true;
+                                }
                                 let consumed = conv.scan_pseudo(&fmt, &mut line, &mut cursor);
                                 self.consumed_input.set(cursor);
                                 delta += line.length() as isize - size; // track length changes
@@ -3678,7 +3726,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                                     Some(mut cursor) => {
                                         let consumed = conv.scan_pseudo(
                                             &fmt,
-                                            &mut self.input_mut(),
+                                            &mut self.input_buffer.borrow_mut(),
                                             &mut cursor,
                                         );
                                         self.consumed_input
@@ -3717,8 +3765,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         continue;
                     }
                     if fmt.flags & COMPARE_FLAG != 0 {
-                        if skipped || !dry && self.one.get().unsure == Some(at) {
-                            return Matching::Unsure { at, delta };
+                        if let Some(dry) = &mut dry
+                            && dry.put.contains(&field.map(|(name, _)| name))
+                        {
+                            dry.unsure = true;
+                            return Matching::Done(true);
                         }
                         self.output_line.borrow_mut().clear();
                         self.clear_flags(SEPARATOR);
@@ -3727,7 +3778,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                             .format_value(self, &fmt, field.map(|(_, address)| address))
                         {
                             match field {
-                                _ if dry => {}
+                                _ if dry.is_some() => {}
                                 Some((field_name, _)) => stream_error(&cmsg!(
                                     self.name(),
                                     b": Cannot format variable \"",
@@ -3792,9 +3843,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                         None => {
                             self.clear_flags(SEPARATOR);
                             let address = field.map(|(_, address)| address);
-                            if dry {
+                            if let Some(dry) = &mut dry {
                                 if self.hooks.takes_value(self, &fmt, address) {
-                                    skipped = true;
+                                    dry.put.push(field.map(|(name, _)| name));
                                     continue;
                                 }
                                 return Matching::Done(false);
@@ -3836,12 +3887,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                             }
                         }
                         return Matching::Done(false);
-                    }
-                    if first.is_some() {
-                        self.step.set(Step {
-                            taken: true,
-                            ..self.step.get()
-                        });
                     }
                     // matchValue() has already removed consumed bytes from inputBuffer
                 }
@@ -3950,6 +3995,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 }
             }
         }
+        if dry.is_some() {
+            return Matching::Done(true);
+        }
         let consumed = self.consumed_input.get();
         let line = self.input_line.borrow();
         let surplus = self.input_left();
@@ -3991,7 +4039,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                     ));
                 }
             }
-            return Matching::Surplus;
+            return Matching::Done(false);
         }
         Matching::Done(true)
     }

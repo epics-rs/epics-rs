@@ -35,6 +35,14 @@ record(int64in, "XSEEN") { field(INP, "XJOIN") field(FLNK, "XAL") }
 record(calc, "XAL") { field(INPA, "X.SEVR") field(CALC, "VAL+(A>0)") }
 "#;
 
+/// The same of `S`, a stringin that reads by protocol `s`.
+const S: &str = r#"
+record(stringin, "S") { field(DTYP, "stream") field(INP, "@p.proto s DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "SJOIN") }
+record(calc, "SJOIN") { field(INPA, "S") field(CALC, "VAL*100+A") field(FLNK, "SSEEN") }
+record(int64in, "SSEEN") { field(INP, "SJOIN") }
+"#;
+
 /// The port's lines end with LF.
 fn with_ioc(protocol: &str, records: &str, go: impl AsyncFnOnce(&Ioc)) {
     test_block_on(async {
@@ -79,7 +87,15 @@ mod that_matches_is_one_input {
     twice! {
         one_line: "in 'E%d';", "E11\n", 11;
         a_terminator: "InTerminator = LF; in 'E%d';", "E11\nE12\n", 1112;
-        extra_input: "ExtraInput = Ignore; in 'E%d';", "E11\nE12\n", 11;
+        a_trailer: "ExtraInput = Ignore; in 'E%d';", "E11\nOK\n", 11;
+        a_trailer_of_lines: "ExtraInput = Ignore; in 'E%d';", "E11 a\nOK\nB2\n", 11;
+        a_trailer_and_white_space:
+            "ExtraInput = Ignore; in 'A%d\\_B%*d';", "A11\nB5\nOK\n", 11;
+        a_trailer_and_characters_of_two_lines:
+            "ExtraInput = Ignore; in 'A%d%*?5c';", "A11\nA12\nA13\n", 11;
+        a_trailer_and_the_end_of_a_line:
+            "ExtraInput = Ignore; in 'A%d%*?c';", "A11\nA12\n", 11;
+        words_a_line_each: "in 'A%*s%*s%d';", "Ax\ny\n11\n", 11;
         a_terminator_and_extra_input:
             "InTerminator = LF; ExtraInput = Ignore; in 'E%d';", "E11;\nE12;\n", 1112;
         a_terminator_in_the_format: "in 'A%d\\nB%*d';", "A11\nB5\n", 11;
@@ -108,6 +124,54 @@ mod that_does_not_match_is_an_input_a_line {
             "in 'A%d\\nB%=d';", "A11\nB11\nA12\nB12\n", 1112;
         a_line_where_another_value_comes: "in '%d;%=d';", "11;11\n12;13\n14;14\n", 1114;
         a_regsub_at_the_end: "in 'E%#/0$//%d';", "E110\nE12\n", 1112;
+        extra_input: "ExtraInput = Ignore; in 'E%d';", "E11 a\nE12\nE13 b\n", 111213;
+        extra_input_behind_two_lines:
+            "ExtraInput = Ignore; in 'A%d\\nB%*d';", "A11\nB5 b\nA12\nB6\nOK\n", 1112;
+        words_of_two_lines: "in 'A%*s\\nB%d';", "Ax\nB11\nAy\nB12\n", 1112;
+        a_terminator_at_the_end: "in 'E%d\\n';", "E11\nE12\nE13\n", 1112;
+    }
+}
+
+/// A format that reads over the end of a line when it has the piece.
+mod of_a_format_that_skips_white_space_is_an_input_a_line {
+    use super::{S, piece, with_ioc};
+
+    /// `S` or else `REC` reads six lines.
+    fn six(record: &str, protocol: &str) {
+        let (p, s) = match record {
+            "S" => ("'NONE'", protocol),
+            _ => (protocol, "'NONE'"),
+        };
+        with_ioc(
+            &format!("p {{ in {p}; }} s {{ in {s}; }}"),
+            S,
+            async |ioc| {
+                piece(ioc, "11\n12\n13\n14\n15\n16\n");
+                let seen = if record == "S" { "SSEEN" } else { "SEEN" };
+                ioc.until(seen, "111213141516").await;
+            },
+        );
+    }
+
+    macro_rules! six {
+        ($($name:ident: $record:expr, $protocol:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                if crate::common::ran_in_own_process() {
+                    return;
+                }
+                six($record, $protocol);
+            }
+        )*};
+    }
+
+    six! {
+        a_string: "S", "'%s'";
+        a_string_by_default: "S", "'%?s'";
+        a_string_not_kept: "REC", "'%d%?*s'";
+        a_character: "REC", "'%d%?*c'";
+        a_regex: "REC", "'%*/[^0-9]*/%d'";
+        a_regex_over_the_end: "S", "'%/[0-9]+[[:space:]]*/'";
     }
 }
 
@@ -161,7 +225,114 @@ fn puts_a_line_to_a_field_once() {
         ioc.until("XSEEN", "1113").await;
         piece(ioc, "15\n16;17\n");
         ioc.until("SEEN", "121417").await;
-        ioc.until("XSEEN", "11131516").await;
+        ioc.until("XSEEN", "111316").await;
+    });
+}
+
+/// As in C, each once.
+#[test]
+fn puts_the_values_before_a_late_mismatch() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = format!("{X}{}", X.replace("\"X", "\"Y"));
+    let protocol = "p { in 'X=%(X)d\\nY=%(Y)d\\nN=%d'; }";
+    with_ioc(protocol, &records, async |ioc| {
+        piece(ioc, "X=11\nY=12\nN=--\n");
+        piece(ioc, "X=13\nY=14\nN=2 !\n");
+        piece(ioc, "X=15\nY=16\nN=17\nX=18\nY=19\nN=20\n");
+        ioc.until("SEEN", "1720").await;
+        ioc.until("XSEEN", "11131518").await;
+        ioc.until("YSEEN", "12141619").await;
+    });
+}
+
+/// A trailer is no line that puts half of its values.
+#[test]
+fn puts_nothing_from_a_trailer() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let protocol = "ExtraInput = Ignore; p { in '%(X)d;%d'; }";
+    with_ioc(protocol, X, async |ioc| {
+        piece(ioc, "11;12\n5\n6;\n");
+        piece(ioc, "13;14\nOK\n");
+        piece(ioc, "15;16\n");
+        ioc.until("SEEN", "121416").await;
+        ioc.until("XSEEN", "111315").await;
+        assert_eq!(ioc.get("XAL"), "0");
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+/// `X` is INVALID by a piece none of whose lines is an input.
+#[test]
+fn alarms_a_field_once() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc("p { in '%(X)d,OK'; }", X, async |ioc| {
+        piece(ioc, "11,OK\nERR\n");
+        piece(ioc, "ERR\n12,OK\n");
+        ioc.until("XSEEN", "1112").await;
+        assert_eq!(ioc.get("XAL"), "0");
+        piece(ioc, "ERR\nEVT\nFOO\n");
+        piece(ioc, "13,OK\n");
+        ioc.until("XSEEN", "11121213").await;
+        ioc.until("XAL", "1").await;
+    });
+}
+
+/// The piece fails by a comparison with another field, or with the record's.
+#[test]
+fn puts_a_value_once_before_a_comparison() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc("p { in '%(X)d,E%=d'; }", X, async |ioc| {
+        piece(ioc, "\n34,E5\nE1\n");
+        piece(ioc, "\n35,E5\n");
+        piece(ioc, "36,E0\n");
+        ioc.until("XSEEN", "343536").await;
+        assert_eq!(ioc.get("XAL"), "0");
+    });
+}
+
+/// What is behind a refused value is no second try at the field.
+#[test]
+fn puts_no_value_in_place_of_a_refused_one() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = format!(
+        r#"{X}
+record(ao, "T1") {{}}
+record(ao, "T2") {{}}
+record(ao, "LINK") {{ field(OUT, "T1") }}
+record(bi, "B") {{ field(ZNAM, "OFF") field(ONAM, "ON") }}
+record(ao, "DISABLED") {{ field(DISP, "1") }}
+"#
+    );
+    let protocol = "p { in 'L%(X)d;%(LINK.OUT)s %d\\nB%d'; }
+        b { in 'B%(B.VAL)s %(X)d\\nB%*d'; }
+        d { in 'D%(DISABLED)d %(X)d\\nB%*d'; }";
+    let record = |name: &str| {
+        format!(
+            r#"record(longin, "{name}") {{ field(DTYP, "stream") field(INP, "@p.proto {name} DEV 0")
+    field(SCAN, "I/O Intr") }}
+"#
+        )
+    };
+    let records = records + &record("b") + &record("d");
+    with_ioc(protocol, &records, async |ioc| {
+        piece(ioc, "D5 17 18\nB6\n");
+        piece(ioc, "BNO ON 17\nB6\n");
+        piece(ioc, "L17;@refused 5\nB6\n");
+        piece(ioc, "L19\n");
+        ioc.until("XSEEN", "1719").await;
+        assert_eq!(ioc.get("SEEN"), "0");
+        assert_eq!(ioc.get("B"), "0");
+        assert!(ioc.get("LINK.OUT").starts_with("T1"));
     });
 }
 
@@ -174,7 +345,7 @@ fn puts_a_line_behind_an_empty_one_to_a_field_once() {
     with_ioc("p { in '%(X)d;%d'; }", X, async |ioc| {
         piece(ioc, "\n15\n16;17\n");
         ioc.until("SEEN", "17").await;
-        ioc.until("XSEEN", "1516").await;
+        ioc.until("XSEEN", "16").await;
     });
 }
 
@@ -185,14 +356,8 @@ fn gives_a_text_up_to_the_end_of_its_line() {
     if crate::common::ran_in_own_process() {
         return;
     }
-    let records = r#"
-record(stringin, "S") { field(DTYP, "stream") field(INP, "@p.proto s DEV 0")
-    field(SCAN, "I/O Intr") field(FLNK, "SJOIN") }
-record(calc, "SJOIN") { field(INPA, "S") field(CALC, "VAL*100+A") field(FLNK, "SSEEN") }
-record(int64in, "SSEEN") { field(INP, "SJOIN") }
-"#;
     let protocol = "p { in 'NONE'; } s { in '%(X)d,%[^,]'; }";
-    with_ioc(protocol, &format!("{X}{records}"), async |ioc| {
+    with_ioc(protocol, &format!("{X}{S}"), async |ioc| {
         piece(ioc, "21,11\n22,12\n");
         ioc.until("SSEEN", "1112").await;
         ioc.until("XSEEN", "2122").await;
@@ -538,6 +703,26 @@ record(int64in, "NORDS") { field(INP, "COUNT") }
         });
         ioc.until("NORDS", "10000002").await;
         ioc.until("SEEN", "1112").await;
+    });
+}
+
+/// Each number is a line, two are an array.
+#[test]
+fn reads_an_array_behind_a_full_one() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = r#"
+record(waveform, "ARRAY") { field(DTYP, "stream") field(INP, "@p.proto array DEV 0")
+    field(SCAN, "I/O Intr") field(FTVL, "LONG") field(NELM, "2") field(FLNK, "JOINED") }
+record(calc, "JOINED") { field(INPA, "ARRAY") field(INPB, "ARRAY.NORD") field(CALC, "VAL*100+A*10+B")
+    field(FLNK, "ARRAYS") }
+record(int64in, "ARRAYS") { field(INP, "JOINED") }
+"#;
+    let protocol = r#"p { in 'E%d'; } array { Separator = "\n"; in '%d'; }"#;
+    with_ioc(protocol, records, async |ioc| {
+        piece(ioc, "5\n6\n7\n8\n9\n");
+        ioc.until("ARRAYS", "527291").await;
     });
 }
 

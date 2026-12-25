@@ -6,8 +6,10 @@
 //! `seq <prog> "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn"`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::pin;
+use std::process::Output;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asyn_rs::asyn_record::AsynRecord;
@@ -34,13 +36,28 @@ const DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/");
 /// The exit status of a child whose run [`rerun`] repeats.
 const MISSED_REPLY: i32 = 75;
 
+/// This process is a child of [`rerun`].
+static REPEATED: AtomicBool = AtomicBool::new(false);
+
+/// The posts of `errMsg` while the mock answers every command, in a child of
+/// [`rerun`].
+static ERRORS: Mutex<Option<DbSubscription>> = Mutex::new(None);
+
 /// [`own_process::rerun_with_env`] for a test on a [`Rig`]. Both programs
 /// give a reply 0.6 s or less, as in C, which a starved machine overruns; a
-/// child that fails after its program said it missed one is run again.
+/// child that waits or fails after its program said it missed one is run
+/// again.
 #[must_use = "the test returns when this is true: its body already ran in the child"]
 pub fn rerun() -> bool {
+    child_output().is_some()
+}
+
+/// [`rerun`] for a test that reads what its child printed.
+#[must_use = "the test returns when this is some: its body already ran in the child"]
+pub fn child_output() -> Option<Output> {
     if own_process::is_child() {
-        return false;
+        REPEATED.store(true, Ordering::Relaxed);
+        return None;
     }
     let start = Instant::now();
     loop {
@@ -55,7 +72,7 @@ pub fn rerun() -> bool {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        return true;
+        return Some(out);
     }
 }
 
@@ -63,23 +80,26 @@ pub struct Rig {
     pub db: Arc<PvDatabase>,
     pub hsc: Hsc1,
     task: SeqThreadId,
-    /// The posts of `error` while the mock answers every command.
-    errors: Option<DbSubscription>,
     _scan: ScanOwner,
     _port: PortRuntimeHandle,
 }
 
 impl Rig {
-    /// Stop answering: a missed reply is the test's own from here on.
+    /// A missed reply is the test's own from here on.
+    pub fn expect_missed_reply(&mut self) {
+        exit_if_reply_missed();
+        *ERRORS.lock().unwrap() = None;
+    }
+
+    /// Stop answering.
     pub fn silence(&mut self) {
-        self.exit_if_reply_missed();
-        self.errors = None;
+        self.expect_missed_reply();
         self.hsc.set_silent(true);
     }
 
     /// Undo [`Self::silence`].
     pub async fn answer(&mut self) {
-        self.errors = Some(errors(&self.db).await);
+        watch_errors(&self.db).await;
         self.hsc.set_silent(false);
     }
 
@@ -87,27 +107,38 @@ impl Rig {
     pub fn state(&self) -> Option<&'static str> {
         seq_current_state(self.task)
     }
-
-    fn exit_if_reply_missed(&mut self) {
-        while let Some(Ok(post)) = self.errors.as_mut().map(|e| e.try_recv_event()) {
-            if post.value().as_value().and_then(|v| v.to_f64()) == Some(18.0) {
-                std::process::exit(MISSED_REPLY);
-            }
-        }
-    }
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
         seq_stop(self.task);
         if std::thread::panicking() {
-            self.exit_if_reply_missed();
+            exit_if_reply_missed();
         }
     }
 }
 
-async fn errors(db: &PvDatabase) -> DbSubscription {
-    DbSubscription::subscribe(db, "T:hsc1:error").await.unwrap()
+async fn watch_errors(db: &PvDatabase) {
+    if REPEATED.load(Ordering::Relaxed) {
+        let errors = DbSubscription::subscribe(db, "T:hsc1:errMsg")
+            .await
+            .unwrap();
+        *ERRORS.lock().unwrap() = Some(errors);
+    }
+}
+
+/// For a loop that does more than wait: [`eventually`] and [`posted_at`] do
+/// this themselves.
+pub fn exit_if_reply_missed() {
+    let mut errors = ERRORS.lock().unwrap();
+    while let Some(Ok(post)) = errors.as_mut().map(|e| e.try_recv_event()) {
+        // The other faults of `error` 18 end in "not read".
+        if let Some(EpicsValue::String(msg)) = post.value().as_value()
+            && msg.to_string().starts_with("communications error")
+        {
+            std::process::exit(MISSED_REPLY);
+        }
+    }
 }
 
 /// `prog` on `template` against modules `ids`. `setup` runs on the mock
@@ -168,13 +199,12 @@ pub async fn start_at_site<V: ProgramVars>(
     for (pv, v) in pre {
         put(&db, pv, v).await;
     }
-    let errors = errors(&db).await;
+    watch_errors(&db).await;
     let task = seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, &db).expect("program starts");
     Rig {
         db,
         hsc,
         task,
-        errors: Some(errors),
         _scan: scan,
         _port: rt,
     }
@@ -207,10 +237,12 @@ pub async fn put_hsc(rig: &Rig, pv: &str, value: &str) {
 }
 
 /// Poll `probe`: the program runs on its own threads, so every check is of a
-/// value arriving.
+/// value arriving. After a missed reply it may never arrive: the child ends,
+/// to be run again.
 pub async fn eventually(mut probe: impl FnMut() -> bool) -> bool {
     let deadline = deadline_from_now(FACT_BUDGET);
     while !probe() {
+        exit_if_reply_missed();
         if Instant::now() >= deadline {
             return false;
         }
@@ -264,6 +296,21 @@ pub async fn posted(posts: &mut DbSubscription, value: f64) {
             .any(|post| post.value().as_value().and_then(|v| v.to_f64()) == Some(value))
     };
     assert!(eventually(&mut seen).await, "no post of {value}");
+}
+
+/// Wait for the post of `value` itself, for a test that acts at that moment: a
+/// poll of [`eventually`] comes up to 1 ms late.
+pub async fn posted_at(posts: &mut DbSubscription, value: f64) -> Instant {
+    let deadline = deadline_from_now(FACT_BUDGET);
+    let mut post = pin!(async { while posts.recv_f64().await != Some(value) {} });
+    loop {
+        let piece = task::timeout(Duration::from_millis(100), &mut post);
+        if piece.await.is_ok() {
+            return Instant::now();
+        }
+        exit_if_reply_missed();
+        assert!(Instant::now() < deadline, "no post of {value}");
+    }
 }
 
 /// Give what must not follow the time to show. What must follow is waited for

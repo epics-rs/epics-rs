@@ -26,7 +26,7 @@ use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::Hsc1;
 use optics_rs::snl::xiahsc::xiahsc;
-use rig::{Rig, eventually, loaded, posted, put, put_hsc, quiet, s, said, settled, v};
+use rig::{Rig, eventually, loaded, posted, posted_at, put, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -527,7 +527,7 @@ async fn a_busy_reply_with_a_trailing_word_sets_the_axis_busy() {
 /// locate reads the origin again.
 #[epics_base_rs::epics_test]
 async fn an_axis_without_its_origin_waits_for_it() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let setup = |hsc: &Hsc1| {
@@ -945,9 +945,7 @@ async fn a_put_while_a_position_is_shown_is_taken() {
         let (read, raw, l) = [(1.25, 1300, 1.5), (0.75, 1100, 1.0)][n % 2];
         rig.hsc.set("H-1", |m| m.a = raw);
         put_hsc(&rig, "locate", "1").await;
-        let position = async { while blade.recv_f64().await != Some(read) {} };
-        task::timeout(FACT_BUDGET, position).await.unwrap();
-        let shown = Instant::now();
+        let shown = posted_at(&mut blade, read).await;
         let gap = Duration::from_micros(10 * n as u64);
         while shown.elapsed() < gap {}
         put_hsc(&rig, "l", &l.to_string()).await;
@@ -1144,7 +1142,7 @@ async fn a_put_between_press_and_release_of_stop_is_taken() {
 /// come faster than the idle poll do not keep the axis out.
 #[epics_base_rs::epics_test]
 async fn an_axis_is_read_again_while_puts_go_on() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let setup = |hsc: &Hsc1| {
@@ -1159,6 +1157,7 @@ async fn an_axis_is_read_again_while_puts_go_on() {
         assert!(start.elapsed() < FACT_BUDGET, "{:?}", s(&rig, "errMsg"));
         put_hsc(&rig, "l", "3").await;
         ms(500).await;
+        rig::exit_if_reply_missed();
     }
     h_axis(&rig, 3.0, 2.0).await;
 }
@@ -1230,7 +1229,7 @@ async fn a_bad_id_ends_the_moves() {
 /// its origin and limits are read again before it is used.
 #[epics_base_rs::epics_test]
 async fn an_axis_without_a_position_is_read_again() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 1000)).await;

@@ -28,7 +28,7 @@ use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
 use hsc1_mock::{Hsc1, Module};
 use optics_rs::snl::xia_slit::xia_slit;
-use rig::{Rig, eventually, loaded, posted, put_hsc, quiet, s, said, settled, v};
+use rig::{Rig, eventually, loaded, posted, posted_at, put_hsc, quiet, s, said, settled, v};
 
 const HV: &[&str] = &["H-1", "V-1"];
 const IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-1"), ("T:hsc1:vID", "V-1")];
@@ -621,7 +621,7 @@ async fn an_origin_reply_scans_up_to_its_semicolon() {
 /// again.
 #[epics_base_rs::epics_test]
 async fn an_axis_without_its_origin_waits_for_it() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let setup = |hsc: &Hsc1| {
@@ -703,10 +703,11 @@ async fn one_reply_short_of_the_fifo_size_is_read_in_full() {
 /// position then, which is an error.
 #[epics_base_rs::epics_test]
 async fn fifo_size_replies_are_all_lost() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
-    let rig = fifo(40).await;
+    let mut rig = fifo(40).await;
+    rig.expect_missed_reply();
     said(&rig, "communications error").await;
     settled(
         &rig,
@@ -913,13 +914,7 @@ async fn a_readback_put_inside_a_locate_is_dropped() {
 /// with `%s`.
 #[epics_base_rs::epics_test]
 async fn debug_lines_name_the_program() {
-    if !own_process::is_child() {
-        let out = own_process::Child::of_this_test().output();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    if let Some(out) = rig::child_output() {
         let stdout = String::from_utf8(out.stdout).unwrap();
         let line = stdout
             .lines()
@@ -1246,9 +1241,7 @@ async fn a_put_while_a_position_is_shown_is_taken() {
         let (read, raw, l) = [(1.25, 1300, 1.5), (0.75, 1100, 1.0)][n % 2];
         rig.hsc.set("H-1", |m| m.a = raw);
         put_hsc(&rig, "locate", "1").await;
-        let position = async { while blade.recv_f64().await != Some(read) {} };
-        task::timeout(FACT_BUDGET, position).await.unwrap();
-        let shown = Instant::now();
+        let shown = posted_at(&mut blade, read).await;
         let gap = Duration::from_micros(10 * n as u64);
         while shown.elapsed() < gap {}
         put_hsc(&rig, "l", &l.to_string()).await;
@@ -1598,7 +1591,7 @@ async fn a_put_between_press_and_release_of_stop_is_taken() {
 /// come faster than the idle poll do not keep the axis out.
 #[epics_base_rs::epics_test]
 async fn an_axis_is_read_again_while_puts_go_on() {
-    if own_process::rerun_with_env::<&str>(&[]) {
+    if rig::rerun() {
         return;
     }
     let setup = |hsc: &Hsc1| {
@@ -1614,6 +1607,7 @@ async fn an_axis_is_read_again_while_puts_go_on() {
         assert!(start.elapsed() < FACT_BUDGET, "{:?}", s(&rig, "errMsg"));
         put_hsc(&rig, "l", "3").await;
         ms(500).await;
+        rig::exit_if_reply_missed();
     }
     h_at(&rig, 3.0, 2.0).await;
 }

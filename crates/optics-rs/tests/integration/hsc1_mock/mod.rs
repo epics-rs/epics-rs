@@ -169,6 +169,8 @@ impl Hsc1 {
                     false
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
+                // a read with a timeout, in a process stopped and continued
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return,
             };
             while let Some(end) = command_end(&buf, quiet) {

@@ -1764,6 +1764,63 @@ impl Scene {
         self.stays(&r).await;
     }
 
+    /// Something else than a setpoint is typed in every pass, and Put is taken.
+    async fn a_put_in_a_stream_of(self, target: &str, pv: &str, typed: [f64; 2]) {
+        let (r, hold) = self.start_held_by(target).await;
+        r.ready(0.0).await;
+        let mut go = Some(self.held_before_the_drive(&r, &hold, 10.5).await);
+        r.put(self.prog.put, 1.0).await;
+        for (pass, value) in (1..).zip(typed.iter().cycle()) {
+            assert!(pass < 9, "Put waits still; {}", r.shown());
+            r.put(pv, *value).await;
+            let (next, until) = std::sync::mpsc::channel();
+            let (tid, state) = (r.tid, "calcMovements");
+            *hold.lock().unwrap() = Some(Hold { tid, state, until });
+            drop(go.replace(next));
+            r.until("the next pass or Put taken", |r| {
+                hold.lock().unwrap().is_none() || r.f(r.prog.put) == 0.0
+            })
+            .await;
+            if r.f(self.prog.put) == 0.0 {
+                break;
+            }
+        }
+        *hold.lock().unwrap() = None;
+        drop(go);
+        r.until("the first motor driven", |r| {
+            (self.at(r) - 10.0).abs() > 0.1 && r.f(&format!("{}.DMOV", self.prog.motors[0])) == 1.0
+        })
+        .await;
+    }
+
+    /// Put pressed while the program starts waits for the angle it reads from
+    /// the motor, and does not drive the one its records came up with.
+    async fn a_put_in_the_start(self) {
+        let Prog {
+            ack, put, theta, ..
+        } = *self.prog;
+        let theta = theta.trim_end_matches(".VAL");
+        let rtyp = if theta == self.prog.theta {
+            "ao"
+        } else {
+            "motor"
+        };
+        let records = format!(
+            "record(bo, \"{ack}\") {{ field(FLNK, \"M:press\") }}\n\
+             record(calcout, \"M:press\") {{\n\
+             field(CALC, \"1\") field(OOPT, \"Transition To Non-zero\")\n\
+             field(OUT, \"{put} PP\")\n\
+             }}\n\
+             record({rtyp}, \"{theta}\") {{ field(VAL, \"12\") }}\n"
+        );
+        let r = local(self.prog, &self.axes, &records).await;
+        r.until("Put pressed", |r| r.f("M:press.OVAL") == 1.0).await;
+        r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
+        r.rests().await;
+        self.there(&r, 10.0);
+        self.stays(&r).await;
+    }
+
     /// Set, typed before Put, sends no motor.
     async fn set_then_put(self, target: &str, use_set: &str) {
         let (r, hold) = self.start_held_by(target).await;
@@ -2838,6 +2895,9 @@ cases! {
     kohzu_a_put_in_a_stream_of_energies: kohzu().free().a_put_in_a_stream_of_energies();
     kohzu_a_tweak_then_put: kohzu().free().a_tweak_then_put("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
     kohzu_an_offset_then_put: kohzu().free().an_offset_then_put("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
+    kohzu_a_put_in_a_stream_of_tweaks: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:BraggEIncBO", [1.0, 1.0]);
+    kohzu_a_put_in_a_stream_of_offsets: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO", [17.4999999, 17.5]);
+    kohzu_a_put_in_the_start: kohzu().free().a_put_in_the_start();
     kohzu_a_stop_with_a_manual_put_waiting: kohzu().free().a_stop_with_a_manual_put_waiting();
     kohzu_a_lattice_change_in_a_move: kohzu().free().a_lattice_change_in_a_move();
     kohzu_a_lattice_change_alone: kohzu().free().a_lattice_change_alone();
@@ -2878,6 +2938,8 @@ cases! {
     kohzu_soft_a_put_behind_theta_with_a_dithering_encoder: kohzu_soft().free().a_put_behind_theta_with_a_dithering_encoder();
     kohzu_soft_a_put_in_a_stream_of_energies: kohzu_soft().free().a_put_in_a_stream_of_energies();
     kohzu_soft_an_offset_then_put: kohzu_soft().free().an_offset_then_put("M:m:ThetaSet", "M:m:yOffset");
+    kohzu_soft_a_put_in_a_stream_of_offsets: kohzu_soft().free().a_put_in_a_stream_of("M:m:ThetaSet", "M:m:yOffset", [17.4999999, 17.5]);
+    kohzu_soft_a_put_in_the_start: kohzu_soft().free().a_put_in_the_start();
     kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
@@ -2921,6 +2983,9 @@ cases! {
     ml_mono_a_put_in_a_stream_of_energies: ml_mono().free().a_put_in_a_stream_of_energies();
     ml_mono_a_tweak_then_put: ml_mono().free().a_tweak_then_put("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
     ml_mono_an_offset_then_put: ml_mono().free().an_offset_then_put("M:ml_monoThetaSet", "M:ml_mono_yOffset");
+    ml_mono_a_put_in_a_stream_of_tweaks: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_monoEInc", [1.0, 1.0]);
+    ml_mono_a_put_in_a_stream_of_offsets: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_mono_yOffset", [34.9, 35.0]);
+    ml_mono_a_put_in_the_start: ml_mono().free().a_put_in_the_start();
     ml_mono_a_stop_with_a_manual_put_waiting: ml_mono().free().a_stop_with_a_manual_put_waiting();
     ml_mono_a_lattice_change_in_a_move: ml_mono().free().a_lattice_change_in_a_move();
     ml_mono_a_lattice_change_alone: ml_mono().free().a_lattice_change_alone();
@@ -2965,6 +3030,8 @@ cases! {
     hr_a_put_with_a_dithering_encoder: hr().free().a_put_with_a_dithering_encoder("M:HR1_phi1SetAO");
     hr_a_put_in_a_stream_of_energies: hr().free().a_put_in_a_stream_of_energies();
     hr_a_tweak_then_put: hr().free().a_tweak_then_put("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    hr_a_put_in_a_stream_of_tweaks: hr().free().a_put_in_a_stream_of("M:HR1_phi1SetAO", "M:HR1_EIncBO", [1.0, 1.0]);
+    hr_a_put_in_the_start: hr().free().a_put_in_the_start();
     hr_set_then_put: hr().free().set_then_put("M:HR1_phi1SetAO", "M:HR1_UseSetBO");
     hr_a_stop_with_a_manual_put_waiting: hr().free().a_stop_with_a_manual_put_waiting();
     hr_a_lattice_change_in_a_move: hr().free().a_lattice_change_in_a_move();

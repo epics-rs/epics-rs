@@ -548,8 +548,8 @@ double temp;
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, E_mon, ELo, EHi)
 #define LATTICE_TYPED	(efTest(Order_mon) || efTest(D_mon))
-#define TWEAKED	(ETweakInc||ETweakDec||LTweakInc||LTweakDec||thTweakInc||thTweakDec)
-#define TYPED	(LATTICE_TYPED || TWEAKED || (efTest(yOffset_mon) && initSeqDone))
+#define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+thTweakInc+thTweakDec)
+#define TYPED	(LATTICE_TYPED + TWEAKED + efTest(yOffset_mon))
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
 	SHOW(lambda, TwoD*sin(theta/radConv)); \
@@ -1133,16 +1133,16 @@ state move_ml_mono {
 	} state waitForCmndEnter
 
 	/* What was typed before Put goes first. */
-	when (putPass == PUT_NEXT && LATTICE_TYPED) {
+	when (PUT_LATER && LATTICE_TYPED) {
 	} state waitForCmndReady
 
-	when (putPass == PUT_NEXT && asked) {
+	when (PUT_LATER && asked) {
 	} state request
 
-	when (putPass == PUT_NEXT && TWEAKED) {
+	when (PUT_LATER && TWEAKED) {
 	} state tweak
 
-	when (putPass == PUT_NEXT && initSeqDone && efTestAndClear(yOffset_mon)) {
+	when (PUT_LATER && efTestAndClear(yOffset_mon)) {
 	} state offsetChanged
 
 	when (autoMode || putPass == PUT_NOW || useSetMode) {

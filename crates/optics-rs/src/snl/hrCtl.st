@@ -605,13 +605,13 @@ double  theta2LoMot;
 	efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon))
 #define LATTICE_TYPED	(efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) || \
 	efTest(H2_mon) || efTest(K2_mon) || efTest(L2_mon) || efTest(A2_mon))
-#define TWEAKED	(ETweakInc||ETweakDec||LTweakInc||LTweakDec||th1TweakInc|| \
-	th1TweakDec||th2TweakInc||th2TweakDec|| \
-	worldTweakInc||worldTweakDec)
-#define SETTINGS_TYPED	(PHI_LIMITS_TYPED || efTest(thetaLim_mon) || LATTICE_TYPED || \
-	efTest(phi1Off_mon) || efTest(phi2Off_mon) || efTest(useSetMode_mon) || \
-	efTest(opMode_mon) || efTest(Geom_mon))
-#define TYPED	(SETTINGS_TYPED || TWEAKED)
+#define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+th1TweakInc+ \
+	th1TweakDec+th2TweakInc+th2TweakDec+ \
+	worldTweakInc+worldTweakDec)
+#define SETTINGS_TYPED	(PHI_LIMITS_TYPED + efTest(thetaLim_mon) + LATTICE_TYPED + \
+	efTest(phi1Off_mon) + efTest(phi2Off_mon) + efTest(useSetMode_mon) + \
+	efTest(opMode_mon) + efTest(Geom_mon))
+#define TYPED	(SETTINGS_TYPED + TWEAKED)
 /* The motors' angles and the energy that belong to theta 1 and theta 2. */
 double	lambdaMade;
 #define ANGLES	\
@@ -1409,8 +1409,7 @@ ss hr_Ctl
 				}
 				pvPut(phi2MotDesired);
 			}
-			putVals = 0;
-			pvPut(putVals);
+			TAKE_PUT;
 
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        
@@ -1436,13 +1435,13 @@ ss hr_Ctl
 		} state waitForCmndEnter
 
 		/* What was typed before Put goes first. */
-		when (putPass == PUT_NEXT && SETTINGS_TYPED) {
+		when (PUT_LATER && SETTINGS_TYPED) {
 		} state waitForCmndReady
 
-		when (putPass == PUT_NEXT && asked) {
+		when (PUT_LATER && asked) {
 		} state request
 
-		when (putPass == PUT_NEXT && TWEAKED) {
+		when (PUT_LATER && TWEAKED) {
 		} state tweak
 
 		when (autoMode || putPass == PUT_NOW) {

@@ -548,7 +548,7 @@ int willViolateLimit;
 	ASK(ASKED_LAMBDA, lambda, lambda_mon, 0, 0); \
 	ASK(ASKED_E, E, E_mon, 0, 0)
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
-#define TYPED	(LATTICE_TYPED || efTest(yOffset_mon))
+#define TYPED	(LATTICE_TYPED + efTest(yOffset_mon))
 #define LS_THETA	1
 #define LS_Y	4
 #define LS_Z	16
@@ -1062,13 +1062,13 @@ state moveKohzu {
 	} state waitForCmndEnter
 
 	/* What was typed before Put goes first. */
-	when (putPass == PUT_NEXT && LATTICE_TYPED && !willViolateLimit) {
+	when (PUT_LATER && LATTICE_TYPED && !willViolateLimit) {
 	} state waitForCmndReady
 
-	when (putPass == PUT_NEXT && asked && !willViolateLimit) {
+	when (PUT_LATER && asked && !willViolateLimit) {
 	} state request
 
-	when (putPass == PUT_NEXT && !willViolateLimit && efTestAndClear(yOffset_mon)) {
+	when (PUT_LATER && !willViolateLimit && efTestAndClear(yOffset_mon)) {
 	} state offsetChanged
 
 	when (autoMode || putPass != NO_PUT || useSetMode) {

@@ -194,27 +194,34 @@ double	own;
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
 
-/* What Put means to the drive: PUT_NEXT, when something was typed before it,
- * lets that pass first. The setpoints only once, or a client that goes on
- * typing them would keep Put waiting. */
+/* What Put means to the drive: PUT_NOW, and one more for each thing typed before
+ * it, which passes first. They are counted once, or a client that goes on typing
+ * would keep Put waiting. Until the start has read theta from its motor, Put
+ * would drive the one the IOC came up with. */
 #define NO_PUT	0
-#define PUT_NEXT	1
-#define PUT_NOW	2
+#define PUT_NOW	1
+#define PUT_LATER	(putPass > PUT_NOW)
 int	putPass;
 #define LOOK_FOR_PUT \
-	if (!putVals) { \
+	if (!putVals || !initSeqDone) { \
 		putPass = NO_PUT; \
 	} else if (autoMode) { \
 		putPass = PUT_NOW; \
 	} else { \
 		REQUESTS; \
-		putPass = (TYPED || (asked && putPass != PUT_NEXT)) ? PUT_NEXT : PUT_NOW; \
+		if (!asked && !(TYPED)) { \
+			putPass = PUT_NOW; \
+		} else if (putPass == NO_PUT) { \
+			putPass = PUT_NOW + (TYPED) + (asked != 0); \
+		} else if (PUT_LATER) { \
+			putPass = putPass - 1; \
+		} \
 	}
 
 /* Put is for what is shown when the drive begins: what is typed after that
  * waits for a Put of its own. It is cleared behind the motors' puts, for a
  * client that waits for that and then looks at the motors. */
-#define TAKE_PUT	putVals = 0; pvPut(putVals)
+#define TAKE_PUT	putVals = 0; pvPut(putVals); putPass = NO_PUT
 
 /* The motor did not end where it was sent, and was not left there either. */
 #define STRAYED(MOTOR, CMD, TARGET) \
@@ -223,8 +230,7 @@ int	putPass;
 	REQUESTS; \
 	if ((asked || putVals) && (refused || limitStop != NO_LIMIT || ANY_STRAYED)) { \
 		held = (asked != 0); \
-		putVals = 0; \
-		pvPut(putVals); \
+		TAKE_PUT; \
 		if (!refused && limitStop == NO_LIMIT) { \
 			sprintf(seqMsg1, "Move stopped, new request not done"); \
 			pvPut(seqMsg1); \

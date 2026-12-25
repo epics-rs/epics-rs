@@ -89,7 +89,7 @@ option +d;  /* turn ON run-time debugging messages */
     /**** 
      **** asyn record (was generic serial record)
      ****/
-ASSIGN_MON_FLAG(string, s_ainp, "{S}.AINP", s_ainp_mon)
+ASSIGN        (string, s_ainp,  "{S}.AINP")
 ASSIGN        (string, s_aout,  "{S}.AOUT")
 ASSIGN        (short,  s_baud,  "{S}.BAUD")
 ASSIGN        (short,  s_dbit,  "{S}.DBIT")
@@ -106,7 +106,7 @@ ASSIGN_MONITOR(short,  s_proc,  "{S}.PROC")
 ASSIGN        (short,  s_prty,  "{S}.PRTY")
 ASSIGN        (short,  s_sbit,  "{S}.SBIT")
 ASSIGN        (short,  s_scan,  "{S}.SCAN")
-ASSIGN_MONITOR(int,    s_sevr,  "{S}.SEVR")
+ASSIGN        (int,    s_sevr,  "{S}.SEVR")
 ASSIGN        (short,  s_tmod,  "{S}.TMOD")
 /* ASSIGN_MONITOR(long,   s_tmot,  "{S}.TMOT") */
 ASSIGN_MONITOR(double,   s_tmot,  "{S}.TMOT") /* was long milliseconds */
@@ -232,7 +232,10 @@ int    hOrigin;      int    vOrigin;
 int    hOuterLimit;  int    vOuterLimit;
 string hsc_command;
 string hsc_response;
-int    hsc_timeout;
+int    failed;		/* severity of the asyn record after our last command */
+int    got;		/* its last processing gave a text */
+int    texts;
+double before;
 int    h_valid;
 int    v_valid;
 
@@ -246,6 +249,7 @@ int    v_valid;
 */
 
 %% int validateResponse(char *out, char *in);
+%% int isAnswer(char *out, char *in);
 %% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
 %% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
 
@@ -299,55 +303,60 @@ int    v_valid;
 
 
 
-#define WAIT_AINP()   {							\
-   efClear (s_ainp_mon); /* will wait for the record to process */	\
-   for (i = 0; i <= 15; i++) { /* wait no more than 0.25 seconds */	\
-     if (efTest (s_ainp_mon)) break;	/* input is ready */		\
-     epicsThreadSleep(.02); /* wait 1 clock tick before retrying */	\
-   } }
+#define BUSY_TICKS    1000	/* 2 seconds */
+#define STRANGE_TEXTS   10	/* in a row, then there is no answer */
+
+/*
+ * Only this has the asyn record process, and it returns when the record is
+ * done, however late that is: AOUT, TMOD, SEVR and AINP belong to one
+ * processing at a time. No command is overwritten or repeated by the next one,
+ * and none has a text of before for its reply. (C gave the record .3 seconds.)
+ */
+#define PROCESS(VAR, MODE)  {						\
+  pvGet (s_ainp);							\
+  before = putTime (pvTimeStamp (s_ainp));				\
+  PVPUT (s_tmod, MODE);							\
+  pvPut (VAR, ASYNC);							\
+  for (i = 0; !pvPutComplete (VAR); i++) {				\
+    if (i == BUSY_TICKS) REPORT_COMM_ERROR ("asyn record busy");	\
+    epicsThreadSleep(.002);						\
+  }									\
+  pvGet (s_sevr);							\
+  pvGet (s_ainp);							\
+  /* a disabled record keeps its time, and its old text */		\
+  got = !s_sevr && putTime (pvTimeStamp (s_ainp)) != before;		\
+}
 
 #define WRITE_HSC(MODE, HSC_ID, HSC_COMMAND)  {				\
-  if (!s_sevr) {							\
+  if (!failed) {							\
    sprintf (hsc_command, "!%s %s", HSC_ID, HSC_COMMAND);		\
    DEBUG_PRINT1(10,"WRITE_HSC: <%s>", hsc_command);			\
    PVPUT(s_scan,  SCAN_PASSIVE);					\
-   PVPUT(s_tmod,  MODE);						\
    PVPUTSTR(s_ieos,  LINE_FEED);					\
    PVPUTSTR(s_oeos,  CARRIAGE_RETURN);					\
-   PVPUTSTR(s_aout,  hsc_command);					\
+   strcpy (s_aout, hsc_command);					\
+   PROCESS (s_aout, MODE);						\
+   failed = s_sevr;							\
   }									\
 }
 
-#define WAIT_HSC_RESPONSE(TICKS) {					\
-  if (!s_sevr) {							\
-    for (i = TICKS; i; i--) {	 					\
-      if (efTest (s_ainp_mon)) {					\
-        hsc_timeout = 0;  /* Aha! Got a response. Thus, no timeout */	\
-        break;	/* input is ready */					\
-      }									\
-      epicsThreadSleep(.02); /* wait 1 clock tick before retrying */	\
-    }; 									\
-    if (hsc_timeout == 1) {						\
-      strcpy(hsc_response, ""); 					\
-      DEBUG_PRINT1(10,"WAIT_HSC_RESPONSE: <%s> -> <<< TIMEOUT >>>", 	\
-      			hsc_command);					\
-    } else {								\
-      strcpy(hsc_response, s_ainp); 					\
-      DEBUG_PRINT3(10,"WAIT_HSC_RESPONSE: <%s> -> NORD=%d  AINP=%s", 	\
-	      		hsc_command, s_nord, hsc_response);		\
-    };  								\
-  }									\
-}
-
-#define TIMEOUT_TICKS 15   /* wait up to 0.25 seconds */
-
+/*
+ * A text that does not answer the command is a late one: it is dropped, and
+ * the next is read. If none comes the controller is not silent, and this is no
+ * communications error.
+ */
 #define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)  {				\
-    efClear (s_ainp_mon); /* will wait for the record to process */	\
-    hsc_timeout = 1;	  /* assume a timeout */			\
-    strcpy(hsc_response, "");	/* a command not written has no reply */ \
-    WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);			\
-    WAIT_HSC_RESPONSE(TIMEOUT_TICKS);					\
-  }
+  got = 0;								\
+  WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);			\
+  for (texts = 1; got && !isAnswer (hsc_command, s_ainp); texts++) {	\
+    DEBUG_PRINT2(10,"WRITE_READ_HSC: <%s> dropped %s", hsc_command, s_ainp); \
+    got = 0;								\
+    if (texts < STRANGE_TEXTS) { s_proc = 1;  PROCESS (s_proc, TMOD_READ); } \
+  }									\
+  if (got) strcpy (hsc_response, s_ainp);				\
+  else strcpy (hsc_response, "");					\
+  DEBUG_PRINT2(10,"WRITE_READ_HSC: <%s> -> %s", hsc_command, hsc_response); \
+}
 
 #define S_PORT_CONFIG(BAUD, DBIT, SBIT, PRTY, FCTL)   { \
       PVPUT (s_baud,  BAUD);				\
@@ -625,8 +634,8 @@ int    v_valid;
   count = 0;								\
   WRITE_READ_HSC(ID, HSC1_OUTER_MOTION_LIMIT);				\
   if (sscanf (hsc_response, "%*s %*s %d", &OUTER) == 1) count++;	\
-  WRITE_READ_HSC(ID, HSC1_ORIGIN_POSITION);				\
-  if (sscanf (hsc_response, "%*s %*s %d", &ORIGIN) == 1) count++;	\
+  if (count) WRITE_READ_HSC(ID, HSC1_ORIGIN_POSITION);			\
+  if (count && sscanf (hsc_response, "%*s %*s %d", &ORIGIN) == 1) count++;	\
   if (count == 2) {							\
     pos_ag = RAW_TO_DIAL(0,     ORIGIN);				\
     pos_bg = RAW_TO_DIAL(OUTER, ORIGIN);				\
@@ -737,10 +746,9 @@ ss xiahsc {
    * _any_ communications errors will land us here
    */
   state comm_error {
-    when (init || !s_sevr || delay(ERROR_RECONNECT_INTERVAL)) { 
+    when (init || delay(ERROR_RECONNECT_INTERVAL)) { 
       DEBUG_PRINT2 (20, "comm_error: init=%d  s_sevr=%d", init, s_sevr)
       init_delay = 1.0;
-      s_sevr = 0;  /* try this, just to see if communications are working now */
       PVPUT (init, 1);
     } state init
   }
@@ -841,8 +849,6 @@ ss xiahsc {
       /* PVPUT (s_tmot, 250); */
       PVPUT (s_tmot, .250);	/* timeout in 1/4 second */
 
-      efClear (s_ainp_mon);	/* watch serial record process */
-
       PVPUT (stop, STOP_IDLE);	/* presume the motors are stopped */
       while (pvGetQ (stop)) {}
 
@@ -862,6 +868,7 @@ ss xiahsc {
        * Now, everything is initialized
        * stop all the motors and ask where are we
        */
+      failed = 0;  /* try this, just to see if communications are working now */
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
       epicsThreadSleep(.1);	/* wait for action to complete */
 
@@ -874,9 +881,9 @@ ss xiahsc {
   state idle {
     /* user can disable this software */
     when (!enable) {} state disable
-    when (s_sevr)  {
+    when (failed)  {
       PVPUT(error, ERROR_COMM_ERROR);
-      %%sprintf (pVar->scratch, "communications error: %d", pVar->s_sevr);
+      %%sprintf (pVar->scratch, "communications error: %d", pVar->failed);
       PVPUTSTR (errMsg, scratch);
     } state comm_error
     when (efTest (hID_mon)     || efTest (vID_mon)
@@ -908,8 +915,6 @@ ss xiahsc {
         /* nothing asked before the stop is sent after it */
         VOID_ORDERS (h, l, r, h0, width);
         VOID_ORDERS (v, b, t, v0, height);
-        /* What if the record is still processing? 
-           Not likely in this version.*/
         WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT)  
         epicsThreadSleep(.1); /* wait for it to happen */
         PVPUT(locate, 1);  /* update the positions from the controller */
@@ -1168,6 +1173,22 @@ int validateResponse(char *out, char *in)
 	}
 
 	return return_val;
+}
+
+/*
+ * "in" is of the axis that "out" asks, and of the kind it asks for: after P two
+ * numbers or BUSY, after R one. "%id P a b DONE;", "%id a b DONE;"
+ * and "%id ERROR; n" answer no R.
+ */
+int isAnswer(char *out, char *in)
+{
+	int n, a, b;
+	char word[40];
+
+	if (!validateResponse(out, in)) return 0;
+	n = sscanf(in, "%*s %39s %d %d", word, &a, &b);
+	if (strstr(out, " R ")) return n == 2 && !strchr("PE-0123456789", word[0]);
+	return n == 3 || (sscanf(in, "%*s %*s %39s", word) == 1 && !strcmp(word, "BUSY;"));
 }
 
 }%

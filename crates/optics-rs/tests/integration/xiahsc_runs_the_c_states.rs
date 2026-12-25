@@ -24,7 +24,7 @@ use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_libcom_rs::runtime::general_time;
 use fact_budget::FACT_BUDGET;
-use hsc1_mock::Hsc1;
+use hsc1_mock::{Behind, Hsc1};
 use optics_rs::snl::xiahsc::xiahsc;
 use rig::{Rig, eventually, loaded, posted, posted_at, put, put_hsc, quiet, s, said, settled, v};
 
@@ -560,6 +560,35 @@ async fn an_axis_without_its_origin_waits_for_it() {
     put_hsc(&rig, "l", "3").await;
     h_axis(&rig, 3.0, 2.0).await;
     assert_eq!(orders(&rig, n), ["!V-1 M 800 400", "!H-1 M 2000 1600"]);
+}
+
+/// A text that answers another question is no origin, and one before the reply
+/// is dropped.
+#[epics_base_rs::epics_test]
+async fn an_origin_is_taken_from_its_own_reply_only() {
+    let Some(&(reply, read)) = rig::case_of(&[
+        ("%H-1 P 1200 1600 DONE;", false),
+        ("%V-1 OK 600", false),
+        ("%H-1 ERROR; 1", false),
+        ("%H-1 P 1200 1600 DONE;\r\n%H-1 OK 800", true),
+        ("%V-1 OK 600\r\n%H-1 OK 800", true),
+    ]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        h1(hsc);
+        hsc.reply_to("!H-1 R 2", reply);
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    if read {
+        h_axis(&rig, 1.0, 2.0).await;
+        settled(&rig, &[("l.LOPR", -2.0), ("error", 0.0)]).await;
+        seen_n(&rig, BOOT_SEEN.len()).await;
+        assert_eq!(rig.hsc.seen()[..BOOT_SEEN.len()], BOOT_SEEN);
+    } else {
+        said(&rig, "origin or limits not read").await;
+        settled(&rig, &[("l.LOPR", -1.0), ("lRB", 0.0), ("error", 18.0)]).await;
+    }
 }
 
 #[epics_base_rs::epics_test]
@@ -1467,4 +1496,170 @@ async fn a_put_while_the_first_position_is_read_is_sent() {
     h_axis(&rig, 0.75, 2.25).await;
     v_axis(&rig, 1.0, 0.5).await;
     assert_eq!(orders(&rig, 0), ["!ALL K", "!H-1 M 1100 1700"]);
+}
+
+/// How far behind the asyn record is, in ms: less than C's waits, between the
+/// 0.1 s after a K and the 0.3 s for a reply, more than both, and longer than
+/// the idle poll waits.
+const BEHIND: [u64; 4] = [100, 250, 500, 6000];
+
+/// Each of `cmds` with a record that is behind to its write and to its end.
+fn behind_at(cmds: &[&'static str]) -> Vec<(&'static str, Behind)> {
+    let whens = |&cmd| [(cmd, Behind::ToWrite), (cmd, Behind::ToEnd)];
+    cmds.iter().flat_map(whens).collect()
+}
+
+/// H as [`h1`] has it, and another origin, limit and position for V.
+fn unlike_axes(hsc: &Hsc1) {
+    h1(hsc);
+    hsc.set("V-1", |m| {
+        (m.outer, m.origin, m.a, m.b) = (4200, 600, 800, 1200);
+    });
+}
+
+async fn boot_unlike() -> Rig {
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, unlike_axes, IDS).await;
+    loaded(&rig, "width").await;
+    loaded(&rig, "height").await;
+    rig
+}
+
+/// Whatever question of init the record is behind with, each is asked once and
+/// has its own answer: at the start, and with V's position as the text before.
+#[epics_base_rs::epics_test]
+async fn init_asks_once_with_the_record_behind() {
+    let cases = behind_at(&BOOT_SEEN);
+    let Some(&(cmd, when)) = rig::case_of(&cases) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        unlike_axes(hsc);
+        hsc.record_behind(cmd, when, 500);
+    };
+    let rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
+    let from_init = |n: usize| {
+        let mut seen = rig.hsc.seen();
+        let mut kills = seen.iter().enumerate().filter(|(_, c)| *c == "!ALL K");
+        let kill = kills.nth(n).map_or(seen.len(), |(at, _)| at);
+        seen.split_off(kill)
+    };
+    for (n, by) in std::iter::once(500).chain(BEHIND).enumerate() {
+        if n != 0 {
+            rig.hsc.record_behind(cmd, when, by);
+            put_hsc(&rig, "init", "1").await;
+        }
+        assert!(eventually(|| from_init(n).len() >= BOOT_SEEN.len()).await);
+        settled(&rig, &[("init", 0.0), ("error", 0.0)]).await;
+        h_axis(&rig, 1.0, 2.0).await;
+        v_axis(&rig, 1.5, 0.5).await;
+        settled(&rig, &[("l.LOPR", -2.0), ("l.HOPR", 10.0)]).await;
+        settled(&rig, &[("t.LOPR", -1.5), ("t.HOPR", 9.0)]).await;
+        quiet().await;
+        let seen = from_init(n);
+        let (init, after) = seen.split_at(BOOT_SEEN.len());
+        let polls = after.iter().all(|c| c.ends_with(" P"));
+        assert!(init == BOOT_SEEN && polls, "init {n}, {by} ms: {seen:?}");
+    }
+}
+
+/// The moves of both axes, put together, are sent once each, whichever command
+/// the record is behind with.
+#[epics_base_rs::epics_test]
+async fn a_move_is_sent_once_with_the_record_behind() {
+    let cases = behind_at(&["!H-1 M", "!V-1 M", "!H-1 P", "!V-1 P"]);
+    let Some(&(cmd, when)) = rig::case_of(&cases) else {
+        return;
+    };
+    let rig = boot_unlike().await;
+    for (n, by) in BEHIND.into_iter().enumerate() {
+        let (l, t) = [(1.5, 1.0), (1.0, 0.5)][n % 2];
+        let from = rig.hsc.seen().len();
+        rig.hsc.record_behind(cmd, when, by);
+        put_hsc(&rig, "l", &l.to_string()).await;
+        put_hsc(&rig, "t", &t.to_string()).await;
+        assert!(eventually(|| rig.hsc.met_the_record_behind()).await);
+        assert!(eventually(|| orders(&rig, from).len() >= 2).await);
+        settled(&rig, &[("hBusy", 0.0), ("vBusy", 0.0)]).await;
+        h_axis(&rig, l, 2.0).await;
+        v_axis(&rig, 1.5, t).await;
+        quiet().await;
+        let h = format!("!H-1 M {} 1600", 800.0 + l * 400.0);
+        let v = format!("!V-1 M {} 1200", 600.0 + t * 400.0);
+        assert_eq!(orders(&rig, from), [h, v], "{by} ms");
+    }
+}
+
+/// A target put during a move is one kill of its axis and one move.
+#[epics_base_rs::epics_test]
+async fn a_move_is_turned_once_with_the_record_behind() {
+    let cases = behind_at(&["!H-1 K", "!H-1 M", "!H-1 P"]);
+    let Some(&(cmd, when)) = rig::case_of(&cases) else {
+        return;
+    };
+    let rig = boot_unlike().await;
+    for by in BEHIND {
+        let from = rig.hsc.seen().len();
+        rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+        put_hsc(&rig, "l", "1.5").await;
+        assert!(eventually(|| orders(&rig, from).len() == 1).await);
+        settled(&rig, &[("hBusy", 1.0)]).await;
+        rig.hsc.set("H-1", |m| m.busy_polls = 0);
+        rig.hsc.record_behind(cmd, when, by);
+        put_hsc(&rig, "l", "1").await;
+        assert!(eventually(|| rig.hsc.met_the_record_behind()).await);
+        assert!(eventually(|| orders(&rig, from).len() >= 3).await);
+        settled(&rig, &[("hBusy", 0.0)]).await;
+        h_axis(&rig, 1.0, 2.0).await;
+        quiet().await;
+        let want = ["!H-1 M 1400 1600", "!H-1 K", "!H-1 M 1200 1600"];
+        assert_eq!(orders(&rig, from), want, "{by} ms");
+    }
+}
+
+/// A stop is one kill, and nothing put before it is sent after it: neither
+/// when the record is behind with the kill nor when it is behind with another
+/// command as the stop comes.
+#[epics_base_rs::epics_test]
+async fn a_stop_is_sent_once_with_the_record_behind() {
+    let cases = behind_at(&["!ALL K", "!H-1 M", "!H-1 P", "!V-1 P"]);
+    let Some(&(cmd, when)) = rig::case_of(&cases) else {
+        return;
+    };
+    let rig = boot_unlike().await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    for (n, by) in BEHIND.into_iter().enumerate() {
+        let l = [1.5, 1.0][n % 2];
+        let from = rig.hsc.seen().len();
+        rig.hsc.record_behind(cmd, when, by);
+        put_hsc(&rig, "l", &l.to_string()).await;
+        if cmd == "!ALL K" {
+            assert!(eventually(|| orders(&rig, from).len() == 1).await);
+        } else {
+            assert!(eventually(|| rig.hsc.met_the_record_behind()).await);
+        }
+        put_hsc(&rig, "t", "3").await;
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| rig.hsc.met_the_record_behind()).await);
+        let stopped = || orders(&rig, from).iter().any(|o| o == "!ALL K");
+        assert!(
+            eventually(stopped).await,
+            "{by} ms: {:?}",
+            orders(&rig, from)
+        );
+        settled(&rig, &[("stop", 0.0), ("hBusy", 0.0), ("vBusy", 0.0)]).await;
+        quiet().await;
+        let l = f64::from(rig.hsc.module("H-1").a - 800) / 400.0;
+        let t = f64::from(rig.hsc.module("V-1").a - 600) / 400.0;
+        h_axis(&rig, l, 2.0).await;
+        v_axis(&rig, 1.5, t).await;
+        let orders = orders(&rig, from);
+        let of = |start| orders.iter().filter(|o| o.starts_with(start)).count();
+        assert!(
+            orders.last().unwrap() == "!ALL K"
+                && of("!ALL K") == 1
+                && of("!H-1") <= 1
+                && of("!V-1") <= 1,
+            "{by} ms: {orders:?}"
+        );
+    }
 }

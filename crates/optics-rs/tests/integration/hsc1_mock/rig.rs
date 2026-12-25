@@ -6,6 +6,7 @@
 //! `seq <prog> "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn"`.
 
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::pin::pin;
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,9 +15,13 @@ use std::time::{Duration, Instant};
 
 use asyn_rs::asyn_record::AsynRecord;
 use asyn_rs::drivers::ip_port::DrvAsynIPPort;
+use asyn_rs::error::AsynResult;
+use asyn_rs::interpose::{OctetInterpose, OctetNext, OctetReadResult};
 use asyn_rs::manager::{PortManager, claim_port_driver};
+use asyn_rs::port::PortDriver;
 use asyn_rs::registry::open_owner;
 use asyn_rs::runtime::PortRuntimeHandle;
+use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
@@ -28,6 +33,7 @@ use epics_base_rs::types::EpicsValue;
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use epics_seq_rs::{ProgramVars, SeqProgram, SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
+use own_process::Running;
 
 use super::hsc1_mock::{Hsc1, MISSED_REPLY};
 
@@ -40,10 +46,9 @@ static REPEATED: AtomicBool = AtomicBool::new(false);
 /// [`rerun`].
 static ERRORS: Mutex<Option<DbSubscription>> = Mutex::new(None);
 
-/// [`own_process::rerun_with_env`] for a test on a [`Rig`]. Both programs
-/// give a reply 0.6 s or less, as in C, which a starved machine overruns; a
-/// child that waits or fails after its program said it missed one is run
-/// again.
+/// [`own_process::rerun_with_env`] for a test on a [`Rig`]. The asyn record
+/// waits 0.25 s for a reply, which a starved machine overruns; a child that
+/// waits or fails after its program said it missed one is run again.
 #[must_use = "the test returns when this is true: its body already ran in the child"]
 pub fn rerun() -> bool {
     child_output().is_some()
@@ -52,14 +57,49 @@ pub fn rerun() -> bool {
 /// [`rerun`] for a test that reads what its child printed.
 #[must_use = "the test returns when this is some: its body already ran in the child"]
 pub fn child_output() -> Option<Output> {
-    if own_process::is_child() {
-        REPEATED.store(true, Ordering::Relaxed);
+    if is_child() {
         return None;
     }
+    let start = || own_process::Child::of_this_test().spawn();
+    Some(passed(start(), start))
+}
+
+/// [`rerun`] for a table: a child for each of `cases`, all at the same time.
+/// The child's case, and none in the parent once they all passed.
+#[must_use = "the test returns when this is none: its body already ran in the children"]
+pub fn case_of<T: Debug>(cases: &[T]) -> Option<&T> {
+    const CASE: &str = "HSC1_CASE";
+    if is_child() {
+        let case: usize = std::env::var(CASE).unwrap().parse().unwrap();
+        epics_base_rs::stderr_println!("{:?}", cases[case]);
+        return Some(&cases[case]);
+    }
+    let start = |case: usize| {
+        let mut child = own_process::Child::of_this_test();
+        child.command().env(CASE, case.to_string());
+        child.spawn()
+    };
+    let children: Vec<_> = (0..cases.len()).map(start).collect();
+    for (case, child) in children.into_iter().enumerate() {
+        passed(child, || start(case));
+    }
+    None
+}
+
+fn is_child() -> bool {
+    let child = own_process::is_child();
+    REPEATED.store(child, Ordering::Relaxed);
+    child
+}
+
+/// The output of `child`, or of the one `again` starts after it missed a
+/// reply.
+fn passed(mut child: Running, again: impl Fn() -> Running) -> Output {
     let start = Instant::now();
     loop {
-        let out = own_process::Child::of_this_test().output();
+        let out = child.wait_with_output();
         if out.status.code() == Some(MISSED_REPLY) && start.elapsed() < FACT_BUDGET {
+            child = again();
             continue;
         }
         assert!(
@@ -69,7 +109,7 @@ pub fn child_output() -> Option<Output> {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        return Some(out);
+        return out;
     }
 }
 
@@ -138,6 +178,33 @@ pub fn exit_if_reply_missed() {
     }
 }
 
+/// The port as [`Hsc1::record_behind`] slows it.
+struct Slowed(Hsc1);
+
+impl OctetInterpose for Slowed {
+    fn read(
+        &mut self,
+        user: &AsynUser,
+        buf: &mut [u8],
+        next: &mut dyn OctetNext,
+    ) -> OctetReadResult {
+        next.read(user, buf)
+    }
+
+    fn write(
+        &mut self,
+        user: &mut AsynUser,
+        data: &[u8],
+        next: &mut dyn OctetNext,
+    ) -> AsynResult<usize> {
+        self.0.write_behind(data, || next.write(user, data))
+    }
+
+    fn flush(&mut self, user: &mut AsynUser, next: &mut dyn OctetNext) -> AsynResult<()> {
+        next.flush(user)
+    }
+}
+
 /// `prog` on `template` against modules `ids`. `setup` runs on the mock
 /// before the port connects; `pre` are the `dbpf`s between `iocInit` and
 /// `seq`.
@@ -164,7 +231,9 @@ pub async fn start_at_site<V: ProgramVars>(
     let port = format!("HSC{}", PORTS.fetch_add(1, Ordering::Relaxed));
     let hsc = Hsc1::start(ids);
     setup(&hsc);
-    let driver = DrvAsynIPPort::new_configured(&port, &hsc.host_info(), false, false).unwrap();
+    let mut driver = DrvAsynIPPort::new_configured(&port, &hsc.host_info(), false, false).unwrap();
+    let slowed = Box::new(Slowed(hsc.clone()));
+    driver.base_mut().interpose_octet.install(-1, slowed);
     let rt = PortManager::global()
         .register_port(claim_port_driver(&port).unwrap(), driver, &open_owner())
         .unwrap();

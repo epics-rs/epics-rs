@@ -64,6 +64,14 @@ impl Module {
     }
 }
 
+/// When the asyn record is behind with a command: before it writes it, or
+/// between the write and the end of its processing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Behind {
+    ToWrite,
+    ToEnd,
+}
+
 #[derive(Default)]
 struct State {
     modules: Vec<(String, Module)>,
@@ -71,6 +79,8 @@ struct State {
     replies: HashMap<String, String>,
     /// The command whose next reply comes late.
     late: Option<String>,
+    /// The next command with this start finds the record behind.
+    behind: Option<(String, Behind, Duration)>,
     seen: Vec<String>,
     silent: bool,
     link: Option<TcpStream>,
@@ -135,6 +145,36 @@ impl Hsc1 {
     /// that is run again.
     pub fn reply_late_to(&self, cmd: &str) {
         self.state.lock().unwrap().late = Some(cmd.to_string());
+    }
+
+    /// Have the asyn record `ms` behind with the next command that starts with
+    /// `cmd`. The reply is in time.
+    pub fn record_behind(&self, cmd: &str, when: Behind, ms: u64) {
+        let by = Duration::from_millis(ms);
+        self.state.lock().unwrap().behind = Some((cmd.to_string(), when, by));
+    }
+
+    /// A command has met what [`Self::record_behind`] set.
+    pub fn met_the_record_behind(&self) -> bool {
+        self.state.lock().unwrap().behind.is_none()
+    }
+
+    /// `write` of `cmd` to the port, as [`Self::record_behind`] has it.
+    pub fn write_behind<T>(&self, cmd: &[u8], write: impl FnOnce() -> T) -> T {
+        let behind = {
+            let mut st = self.state.lock().unwrap();
+            let met = |(of, ..): &mut (String, Behind, Duration)| cmd.starts_with(of.as_bytes());
+            st.behind.take_if(met)
+        };
+        let wait = |at| match behind {
+            // not-a-wait: the lateness under test
+            Some((_, when, by)) if when == at => std::thread::sleep(by),
+            _ => {}
+        };
+        wait(Behind::ToWrite);
+        let done = write();
+        wait(Behind::ToEnd);
+        done
     }
 
     /// Stop answering (`true`), or answer again.

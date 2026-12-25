@@ -7,18 +7,14 @@
 //! (the setPoint record's FLNK does), drops the setPoint and stop events of
 //! connect time, uses the limit, deadband and retry PVs as they are (no
 //! substitute for a zero), limits a fine-mode move with if / else if, takes
-//! a coarse DMOV only in waitCoarse and a setPoint only in idle, holds in
-//! afterMove while the mode is fine, and lets a coarse move run to its end
-//! when a stop comes during it.
-//!
-//! `PVPUT` is a SYNC put (`seqPVmacros.h:167-171`), so moveCoarse holds
-//! until the coarse axis is done. Every case leaves the program idle before
-//! `seq_stop`.
+//! a setPoint only in idle, and holds in afterMove while the mode is fine.
+//! Every case leaves the program idle before `seq_stop`.
 
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::record::ProcessCompletion;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
@@ -45,6 +41,15 @@ fn program_records() -> String {
     std::fs::read_to_string(FLEX_DB).unwrap()
 }
 
+/// Where the high limit switch of the axis `m` is, in steps; [`SWITCH`] sets that of the
+/// coarse one.
+fn switch(m: &str) -> f64 {
+    let at = std::env::var(SWITCH).ok().filter(|_| m == "cm");
+    at.map_or(1e9, |at| at.parse().unwrap())
+}
+
+const SWITCH: &str = "FLEX_COARSE_SWITCH";
+
 fn sim_axes() -> String {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
     use std::sync::Mutex;
@@ -53,7 +58,7 @@ fn sim_axes() -> String {
     for m in ["fm", "cm"] {
         let name = format!("{port}{m}");
         let motor: Arc<Mutex<dyn asyn_rs::interfaces::motor::AsynMotor>> = Arc::new(Mutex::new(
-            motor_rs::sim_motor::SimMotor::new().with_limits(-1e9, 1e9),
+            motor_rs::sim_motor::SimMotor::new().with_limits(-1e9, switch(m)),
         ));
         let AxisSetup {
             axis, poll_loop, ..
@@ -457,8 +462,7 @@ async fn max_retries_zero_gives_up_after_one_coarse_move() {
     seq_stop(f.tid);
 }
 
-/// abort stops the coarse axis 0.15 s after stop, then resetStop resets
-/// stop and resetBusy busy (`:226-245`, `:335`).
+/// A stop reaches the coarse axis; then stop and busy are reset.
 async fn stops_the_coarse_axis(f: &Flex, coarse_stop: &mut DbSubscription) {
     loop {
         let v = task::timeout(Duration::from_secs(10), coarse_stop.recv_f64())
@@ -473,25 +477,218 @@ async fn stops_the_coarse_axis(f: &Flex, coarse_stop: &mut DbSubscription) {
     reaches(&f.ioc, "X:flex:stop", 0.0).await;
 }
 
-/// A stop during a coarse move does not cut it short: moveCoarse holds in
-/// its SYNC put until the axis is done, waitCoarse then takes the DMOV
-/// ahead of the stop (`:206`, `:214-223`), and idle takes the stop once the move
-/// ends (`:97-100`).
+/// Set point and stop are done with, both axes stand, and no further move
+/// comes.
+async fn stands(f: &Flex) {
+    done(f).await;
+    reaches(&f.ioc, "X:flex:stop", 0.0).await;
+    let (coarse, fine) = (f64_of(&f.ioc, "X:cm"), f64_of(&f.ioc, "X:fm"));
+    assert_eq!(f64_of(&f.ioc, "X:cm.DMOV"), 1.0);
+    holds(&f.ioc, "X:cm", coarse).await;
+    holds(&f.ioc, "X:fm", fine).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.DMOV"), 1.0);
+    assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 0.0);
+}
+
+/// A put with callback is answered.
+async fn ends(put: ProcessCompletion) {
+    if let Some(callback) = put.into_handle() {
+        let answer = task::timeout(Duration::from_secs(10), callback).await;
+        answer.expect("the put callback is not answered").unwrap();
+    }
+}
+
+/// How often `sub` saw a 1.
+fn ones(sub: &mut DbSubscription) -> usize {
+    let mut n = 0;
+    while let Ok(event) = sub.try_recv_event() {
+        let v = event.value().as_value().and_then(EpicsValue::to_f64);
+        n += usize::from(v == Some(1.0));
+    }
+    n
+}
+
+/// A stop ends a coarse move at once, and the program makes no further one,
+/// however far off the sensor still is.
+///
+/// C defect fixed: moveCoarse held in its SYNC put for the move, waitCoarse
+/// took the DMOV ahead of the stop (`:206`, `:214-223`), and abort's SYNC put
+/// waited behind the put it was to stop.
 #[epics_base_rs::epics_test]
-async fn a_stop_during_a_coarse_move_is_taken_after_it() {
+async fn a_stop_cuts_the_coarse_move_short() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot(&[("X:flex:mode", 2.0)]).await;
-    let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
-        .await
-        .unwrap();
-    command(&f, 20.0).await;
+    let f = boot(&[]).await;
+    for (mode, by) in [(0.0, 200.0), (1.0, -200.0), (2.0, 200.0)] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        let from = f64_of(&f.ioc, "X:cm.RBV");
+        command(&f, by).await;
+        coarse_moving(&f).await;
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        stands(&f).await;
+        let went = f64_of(&f.ioc, "X:cm.RBV") - from;
+        assert!(went.abs() < 190.0, "mode {mode} went {went}");
+        assert_eq!(f64_of(&f.ioc, "X:flex:retries"), 0.0, "mode {mode}");
+    }
+    seq_stop(f.tid);
+}
+
+/// A coarse move of somebody else's, its put with callback open, is ended by
+/// a stop too, in fine mode as in the others.
+#[epics_base_rs::epics_test]
+async fn a_stop_ends_the_coarse_move_of_another_client() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:flex:mode", 3.0)]).await;
+    command(&f, 0.0).await;
+    done(&f).await;
+    let moved = f
+        .ioc
+        .put_record_field_from_ca("X:cm", "VAL", EpicsValue::Double(200.0));
+    let moved = moved.await.unwrap();
     coarse_moving(&f).await;
     put(&f.ioc, "X:flex:stop", 1.0).await;
-    put(&f.ioc, "X:cap:pos", 20.0).await;
-    reaches(&f.ioc, "X:cm.RBV", 20.0).await;
-    stops_the_coarse_axis(&f, &mut coarse_stop).await;
+    ends(moved).await;
+    stands(&f).await;
+    let went = f64_of(&f.ioc, "X:cm.RBV");
+    assert!(went < 190.0, "went {went}");
+    seq_stop(f.tid);
+}
+
+/// A stop while the fine axis goes home: no coarse move follows. The fine
+/// axis goes on to where it was sent (`:228`).
+#[epics_base_rs::epics_test]
+async fn a_stop_while_the_fine_axis_goes_home_starts_no_coarse_move() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:flex:mode", 0.0)]).await;
+    command(&f, 9.0).await;
+    done(&f).await;
+    put(&f.ioc, "X:cap:pos", 9.0).await;
+    put(&f.ioc, "X:fm.VELO", 6.0).await;
+    let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
+        .await
+        .unwrap();
+    ones(&mut dmov);
+    command(&f, 50.0).await;
+    reaches(&f.ioc, "X:fm.DMOV", 0.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:fm.RBV"), 0.0);
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0);
+    assert_eq!(ones(&mut dmov), 0, "a coarse move was sent");
+    seq_stop(f.tid);
+}
+
+/// The last fine move is not cut either (`:326-331`): the axis goes to where
+/// it was sent, and the stop is served there.
+#[epics_base_rs::epics_test]
+async fn a_stop_in_a_fine_move_is_served_at_its_end() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:fm.VELO", 6.0)]).await;
+    for (mode, to) in [(3.0, 9.0), (0.0, 1.0)] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        command(&f, to).await;
+        reaches(&f.ioc, "X:fm.DMOV", 0.0).await;
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        stands(&f).await;
+        assert!(near(f64_of(&f.ioc, "X:fm.RBV"), to), "mode {mode}");
+        assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0);
+        put(&f.ioc, "X:cap:pos", to).await;
+    }
+    seq_stop(f.tid);
+}
+
+/// Requests count by the time of their puts: a set point put before the stop
+/// is void with it, one put after it is served.
+#[epics_base_rs::epics_test]
+async fn a_stop_voids_the_set_point_before_it_only() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:flex:mode", 0.0)]).await;
+    command(&f, 200.0).await;
+    coarse_moving(&f).await;
+    put(&f.ioc, "X:flex:setPoint", -200.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    stands(&f).await;
+    let from = f64_of(&f.ioc, "X:cm");
+    assert!(from >= 0.0, "the voided set point was served: {from}");
+
+    command(&f, 200.0).await;
+    coarse_moving(&f).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    put(&f.ioc, "X:flex:setPoint", 5.0).await;
+    reaches(&f.ioc, "X:fm.VAL", 5.0).await;
+    stands(&f).await;
+    seq_stop(f.tid);
+}
+
+/// A coarse move past its soft limit is refused, whatever the mode: it is
+/// asked for once, and the next set point is taken.
+///
+/// C defect fixed: fast mode asked again without end, some 14 times a second,
+/// and took neither a stop nor a set point; the other two asked maxRetries
+/// times.
+#[epics_base_rs::epics_test]
+async fn a_refused_coarse_move_ends_the_set_point() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:cm.DHLM", 10.0), ("X:cm.DLLM", -10.0)]).await;
+    let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
+        .await
+        .unwrap();
+    for mode in [0.0, 1.0, 2.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        ones(&mut dmov);
+        command(&f, 40.0).await;
+        done(&f).await;
+        stands(&f).await;
+        assert_eq!(ones(&mut dmov), 1, "mode {mode}");
+        assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0);
+    }
+    put(&f.ioc, "X:flex:mode", 0.0).await;
+    command(&f, 5.0).await;
+    done(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 5.0);
+    seq_stop(f.tid);
+}
+
+/// A coarse move cut at the limit switch is the last one too; the fine axis
+/// still does the rest where that is in its range.
+#[epics_base_rs::epics_test]
+async fn a_coarse_move_cut_at_a_limit_switch_is_the_last() {
+    if own_process::rerun_with_env(&[(SWITCH, "10000")]) {
+        return;
+    }
+    let f = boot(&[]).await;
+    let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
+        .await
+        .unwrap();
+    for (mode, sensor, fine) in [(2.0, 10.0, 0.0), (1.0, 20.0, 0.0), (0.0, 25.0, 5.0)] {
+        // Away from the switch first.
+        put(&f.ioc, "X:cm", 0.0).await;
+        reaches(&f.ioc, "X:cm.RBV", 0.0).await;
+        reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
+        put(&f.ioc, "X:cap:pos", 0.0).await;
+        put(&f.ioc, "X:flex:mode", mode).await;
+        ones(&mut dmov);
+        command(&f, 30.0).await;
+        coarse_moving(&f).await;
+        put(&f.ioc, "X:cap:pos", sensor).await;
+        done(&f).await;
+        stands(&f).await;
+        let at = f64_of(&f.ioc, "X:cm.RBV");
+        assert!((10.0..29.0).contains(&at), "mode {mode} at {at}");
+        assert_eq!(ones(&mut dmov), 1, "mode {mode}");
+        assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), fine, "mode {mode}");
+    }
     seq_stop(f.tid);
 }
 

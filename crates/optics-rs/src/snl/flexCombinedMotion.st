@@ -19,6 +19,14 @@ option +r;
 
 %%#include <math.h>
 
+%{
+/* A time stamp in seconds; 0 for a record not processed since its IOC started. */
+static double secs(epicsTimeStamp stamp)
+{
+  return(stamp.secPastEpoch + 1.e-9*stamp.nsec);
+}
+}%
+
 char* SNLtaskName;
 double last_set_point;
 double new_set_point;
@@ -29,6 +37,9 @@ double fine_home;
 double pos_error;
 double act_db;
 int num_retries;
+int coarse_limited;
+double set_point_time;
+double stop_time;
 
 /* */
 PV(int,     debug_flag,      "{P}{M}:debug.VAL",         Monitor);
@@ -45,6 +56,9 @@ PV(double,  coarse_rbv,      "{P}{CM}.RBV",              Monitor);
 PV(double,  coarse_mres,     "{P}{CM}.MRES",             Monitor);
 PV(short,   coarse_dmov,     "{P}{CM}.DMOV",             EvFlag);
 PV(short,   coarse_stop_put, "{P}{CM}.STOP",             NoMon);
+PV(short,   coarse_lvio,     "{P}{CM}.LVIO",             NoMon);
+PV(short,   coarse_hls,      "{P}{CM}.HLS",              NoMon);
+PV(short,   coarse_lls,      "{P}{CM}.LLS",              NoMon);
 PV(double,  upper_limit,     "{P}{M}:upperLimit.VAL",    Monitor);
 PV(double,  home_pos,        "{P}{M}:homePos.VAL",       Monitor);
 PV(double,  lower_limit,     "{P}{M}:lowerLimit.VAL",    Monitor);
@@ -71,7 +85,7 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
         printf("\n");                           \
     }
 
-/* A stop pressed since the last call. A 0 releases the button. */
+/* A stop pressed since the last call, at stop_time. A 0 releases the button. */
 int stopPressed(void)
 {
   int pressed;
@@ -80,7 +94,10 @@ int stopPressed(void)
   while (pvGetQ(stop))
   {
     if (stop)
+    {
       pressed = 1;
+      stop_time = secs(pvTimeStamp(stop));
+    }
   }
   return pressed;
 }
@@ -113,23 +130,32 @@ ss combinedMotionMain
 
   state idle
   {
-    when ( efTestAndClear(set_point_mon) )
-    {
-      DEBUG_PRINT1(5, "set_point = %f", set_point);
-      new_set_point = set_point;
-      num_retries = 0;
-      PVPUT(retries, num_retries);
-      DEBUG_PRINT(3, "idle -> checkSetPoint");
-    } state checkSetPoint
-  
     when ( efTest(stop_mon) && stopPressed() )
     {
       DEBUG_PRINT(3, "idle -> abort");
     } state abort
+
+    when ( efTestAndClear(set_point_mon) )
+    {
+      DEBUG_PRINT1(5, "set_point = %f", set_point);
+      new_set_point = set_point;
+      set_point_time = secs(pvTimeStamp(set_point));
+      coarse_limited = 0;
+      num_retries = 0;
+      PVPUT(retries, num_retries);
+      DEBUG_PRINT(3, "idle -> checkSetPoint");
+    } state checkSetPoint
   }
 
   state checkSetPoint
   {
+    /* C defect fixed: C serves a stop first, and then the set point it was
+    ** to stop. */
+    when ( set_point_time < stop_time )
+    {
+      DEBUG_PRINT(3, "checkSetPoint -> resetBusy");
+    } state resetBusy
+
     when ( new_set_point == last_set_point )
     {
       DEBUG_PRINT1(5, "new_set_point = last_set_point = %f", new_set_point);
@@ -156,6 +182,13 @@ ss combinedMotionMain
       DEBUG_PRINT3(5, "dist_calc=%f, pos_monitor=%f, fine_rbv=%f", dist_calc, pos_monitor, fine_rbv);
     }
     
+    /* C defect fixed: C looks at stop only in idle and, too late, in
+    ** waitCoarse, and goes on with the moves left. */
+    when ( efTest(stop_mon) && stopPressed() )
+    {
+      DEBUG_PRINT(3, "calcDistance -> abort");
+    } state abort
+
     when ( mode == 3 )
     {
       /* In fine mode the coarse motor never moves, so the requested move needs to be limited to the fine motor range */
@@ -172,6 +205,12 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "calcDistance -> moveFine: mode = 3\n");
     } state moveFine
     
+    /* C defect fixed: C sends a coarse move past a limit again and again. */
+    when ( coarse_limited && (mode == 2 || (dist_calc >= upper_limit) || (dist_calc <= lower_limit)) )
+    {
+      DEBUG_PRINT(3, "calcDistance -> resetBusy: coarse motor at a limit");
+    } state resetBusy
+
     when ( mode == 2 )
     {
       /* In setup mode the piezo stays parked at the home position */
@@ -224,14 +263,17 @@ ss combinedMotionMain
       coarse_disp = dist_calc - fine_home;
     }
     
+    when ( efTest(stop_mon) && stopPressed() )
+    {
+      DEBUG_PRINT(3, "moveCoarse -> abort");
+    } state abort
+
     when ()
     {
-      /* What does this do? */
-      efClear(coarse_dmov_mon);
-
       DEBUG_PRINT1(5, "coarse_disp=%f", coarse_disp);
 
-      PVPUT(coarse_rel_put, coarse_disp);
+      coarse_rel_put = coarse_disp;
+      pvPut(coarse_rel_put, ASYNC);
 
       DEBUG_PRINT(3, "moveCoarse -> waitMove");
     } state waitCoarse
@@ -239,25 +281,45 @@ ss combinedMotionMain
   
   state waitCoarse
   {
-    when ( efTestAndClear(coarse_dmov_mon) && coarse_dmov == 1 )
-    {
-      DEBUG_PRINT(3, "waitMove -> afterMove");
-      /* DMOV changed and is currently done */
-    } state afterMove
-    
     when ( efTest(stop_mon) && stopPressed() )
     {
       DEBUG_PRINT(3, "waitMove -> abort");
     } state abort
+
+    when ( pvPutComplete(coarse_rel_put) && coarse_dmov == 1 )
+    {
+      DEBUG_PRINT(3, "waitMove -> afterMove");
+      pvGet(coarse_lvio, SYNC);
+      pvGet(coarse_hls, SYNC);
+      pvGet(coarse_lls, SYNC);
+      coarse_limited = coarse_lvio || (coarse_disp > 0 && coarse_hls) || (coarse_disp < 0 && coarse_lls);
+    } state afterMove
   }
 
   state abort
   {
-    when ( delay(0.15) )
+    when ()
     {
       /* stop the coarse motor -- the fine motor should not be moving right now */
-      PVPUT(coarse_stop_put, 1);
-      DEBUG_PRINT(3, "abort -> resetBusy");
+      /* C defect fixed: a put with callback waits until the move it is to
+      ** stop has ended. */
+      coarse_stop_put = 1;
+      pvPut(coarse_stop_put);
+      DEBUG_PRINT(3, "abort -> waitStop");
+    } state waitStop
+  }
+
+  state waitStop
+  {
+    when ( pvPutComplete(coarse_rel_put) && coarse_dmov == 1 )
+    {
+      DEBUG_PRINT(3, "waitStop -> resetStop");
+    } state resetStop
+
+    when ( delay(10.) )
+    {
+      DEBUG_PRINT(1, "The coarse motor does not stop.");
+      pvPutCancel(coarse_rel_put);
     } state resetStop
   }
 
@@ -308,6 +370,11 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "maybeRetry -> resetBusy\n");
     } state resetBusy
     
+    when ( fabs(pos_error) > act_db && coarse_limited )
+    {
+      DEBUG_PRINT(3, "maybeRetry -> resetBusy: coarse motor at a limit");
+    } state resetBusy
+
     when ( fabs(pos_error) > act_db )
     {
       dist_calc = pos_error + fine_home;

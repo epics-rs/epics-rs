@@ -2321,6 +2321,73 @@ record(ao, "B") { field(VAL, "2") field(OUT, "T2 CA") }
         assert!(t2_is_put(&db));
     }
 
+    /// Two passes of `S`, its value 1 and then 2, while another thread has
+    /// `T`, whose put from the first pass is in its turn.
+    async fn two_passes_while_t_is_held(source: &str) -> Arc<PvDatabase> {
+        let target = r#"record(calc, "T") { field(CALC, "A") field(INPA, "T.LOPR") }"#;
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(&format!("{target}\n{source}"), &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.initialize_link_locality().await;
+        db.setup_cp_links().await;
+        db.setup_external_link_opens().await;
+        db.process_cp_links_on_connect().await;
+        db.ca_sync().await;
+        let (passed, held) = std::sync::mpsc::channel::<()>();
+        let (locked, lock) = crate::runtime::sync::oneshot::channel();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _t = db.lock_record("T");
+                locked.send(()).unwrap();
+                held.recv().unwrap();
+            }
+        });
+        lock.await.unwrap();
+        for value in [1.0, 2.0] {
+            db.put_pv("S", EpicsValue::Double(value)).await.unwrap();
+            db.process_record("S").await.unwrap();
+            while !db.inner.link_puts.is_in_flight() {
+                crate::runtime::task::yield_now().await;
+            }
+        }
+        passed.send(()).unwrap();
+        holder.join().unwrap();
+        db.sync_external_link_puts().await;
+        db
+    }
+
+    /// `T.LOPR` processes nothing, `T.PROC` does: `T` ends processed with the
+    /// value of the last pass.
+    #[cfg_attr(
+        tokio_backend,
+        tokio::test(flavor = "multi_thread", worker_threads = 4)
+    )]
+    #[cfg_attr(exec_backend, epics_macros_rs::epics_test)]
+    async fn a_held_up_target_is_forwarded_to_behind_its_last_value() {
+        for source in [
+            r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "T.PROC CA") }"#,
+            r#"record(ao, "S") { field(OUT, "T.LOPR CA") field(FLNK, "F") }
+               record(fanout, "F") { field(LNK1, "T.PROC CA") }"#,
+            r#"record(ao, "S") { field(FLNK, "D") }
+               record(dfanout, "D") { field(OMSL, "closed_loop") field(DOL, "S")
+                   field(OUTA, "T.LOPR CA") field(OUTB, "T.PROC CA") }"#,
+        ] {
+            let db = two_passes_while_t_is_held(source).await;
+            for t in ["T.LOPR", "T"] {
+                assert_eq!(
+                    db.get_pv(t).unwrap(),
+                    EpicsValue::Double(2.0),
+                    "{t}: {source}"
+                );
+            }
+        }
+    }
+
     /// `dbChannel_put` returns from its target's `dbProcess`
     /// (`dbAccess.c:1245-1279`): `T2` is put once `T1` has processed.
     #[cfg(tokio_backend)]

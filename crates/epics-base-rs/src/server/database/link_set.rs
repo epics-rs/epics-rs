@@ -154,7 +154,7 @@ pub enum LinkPutDone {
 
 /// What a put sends: the value, or what it is for each type its target can
 /// have while the link does not know that type.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum QueuedValue {
     Chosen(EpicsValue),
     ByTarget(Box<PutForms>),

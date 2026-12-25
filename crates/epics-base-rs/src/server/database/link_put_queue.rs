@@ -108,6 +108,12 @@ impl Channel {
     fn removed(&self) -> bool {
         self.link.is_removed()
     }
+
+    /// A `ca` put to a `PROC` is a forward: a forward link's
+    /// (`dbCa.c:614-619`), or another link's that asks for the same.
+    fn is_ca_forward(&self) -> bool {
+        self.scheme == "ca" && self.name.ends_with(b".PROC")
+    }
 }
 
 impl PartialEq for Channel {
@@ -234,6 +240,9 @@ struct StagedPut {
     /// Staged since the link's put reached its turn, so owed a put of its own
     /// if that one fails: its `addAction` put the link on `workList` again.
     renewed: bool,
+    /// Its link's last place in [`QueueInner::ready`]: the turn that empties
+    /// the link. A forward goes out at the ones before it too.
+    place: u64,
 }
 
 impl StagedPut {
@@ -496,6 +505,8 @@ struct QueueInner {
     places: u64,
     /// The last place `ready` gave a `pva` value.
     last_pva_put: u64,
+    /// The last place `ready` gave a `ca` value that is no forward.
+    last_ca_put: u64,
     /// The place of each link's last forward that is not issued, by
     /// [`ForwardSlot::id`].
     forwards: HashMap<usize, u64>,
@@ -548,12 +559,15 @@ impl QueueInner {
     }
 
     /// Behind everything that has a place.
-    fn place_put(&mut self, key: LinkKey) {
+    fn place_put(&mut self, key: LinkKey) -> u64 {
         self.places += 1;
         if key.channel.scheme != "ca" {
             self.last_pva_put = self.places;
+        } else if !key.channel.is_ca_forward() {
+            self.last_ca_put = self.places;
         }
         self.ready.push_back((self.places, Ready::Put(key)));
+        self.places
     }
 
     /// The forward at `place` is one staged later no more.
@@ -712,11 +726,12 @@ impl LinkPutQueue {
                 None,
             ),
         };
-        let staged = StagedPut {
+        let mut staged = StagedPut {
             value: value.into(),
             op,
             completion,
             renewed: true,
+            place: 0,
         };
         let wake = {
             let mut inner = self.inner.lock();
@@ -737,15 +752,20 @@ impl LinkPutQueue {
             if !inner.unsent.is_empty() && inner.unsent.remove(&site(&key)) {
                 Self::supersede(&mut inner, &key, None);
             }
+            // C's `callAdd` is false for a link already on the list
+            // (`dbCa.c:135`), and its forward then leaves ahead of a value
+            // staged before it. Here that one gets a place behind the value
+            // too, as in [`Self::stage_forward`].
+            let place = prev
+                .as_ref()
+                .map(|prev| prev.place)
+                .filter(|place| *place > inner.last_ca_put || !key.channel.is_ca_forward());
             if let Some(prev) = prev {
                 Self::supersede(&mut inner, &key, prev.completion);
-            } else {
-                // Only now: C's `callAdd` is false for a link already on the
-                // list (`dbCa.c:135`).
-                inner.place_put(key.clone());
             }
+            staged.place = place.unwrap_or_else(|| inner.place_put(key.clone()));
             inner.links.insert(key, staged);
-            !queued
+            place.is_none()
         };
         if wake {
             self.work.signal();
@@ -875,6 +895,7 @@ impl LinkPutQueue {
         let mut dropped = None;
         let mut wake_work = turn_came && inner.links.contains_key(&key);
         let op = match op {
+            None if (inner.links.get(&key)).is_some_and(|s| s.place > turn.number) => None,
             None if !removed && inner.links.get(&key).is_some_and(|s| s.renewed) => {
                 wake_work = true;
                 None
@@ -906,7 +927,10 @@ impl LinkPutQueue {
             }
         }
         if wake_work {
-            inner.place_put(key);
+            let place = inner.place_put(key.clone());
+            if let Some(staged) = inner.links.get_mut(&key) {
+                staged.place = place;
+            }
         }
         let wake_idle = inner.is_idle();
         drop(guard);
@@ -1048,6 +1072,12 @@ impl LinkPutQueue {
     /// True when nothing is staged and nothing is in flight.
     pub(crate) fn is_idle(&self) -> bool {
         self.inner.lock().is_idle()
+    }
+
+    /// True while a put is in its turn.
+    #[cfg(test)]
+    pub(crate) fn is_in_flight(&self) -> bool {
+        !self.inner.lock().in_flight.is_empty()
     }
 
     /// Number of link opens the owner has completed. Diagnostic.
@@ -1253,18 +1283,20 @@ impl LinkPutQueue {
 impl HeldValue for LinkPutQueue {
     /// Off its link as the put is issued: one staged from here on is another.
     /// `None` for a link removed since its turn came.
-    fn take(&self, put: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)> {
+    fn take(&self, turn: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)> {
         let inner = &mut *self.inner.lock();
-        let put = inner.in_flight.get_mut(&put)?;
+        let put = inner.in_flight.get_mut(&turn)?;
         if put.key.channel.removed() {
             return None;
         }
-        let StagedPut {
-            value,
-            op,
-            completion,
-            ..
-        } = inner.links.remove(&put.key)?;
+        let staged = inner.links.remove(&put.key)?;
+        let (value, op, completion) = if staged.place > turn {
+            let value = staged.value.clone();
+            inner.links.insert(put.key.clone(), staged);
+            (value, LinkPutOp::Plain, None)
+        } else {
+            (staged.value, staged.op, staged.completion)
+        };
         put.op = Some(op);
         put.completion = completion;
         put.holds = waits && op == LinkPutOp::Plain;
@@ -2423,6 +2455,102 @@ mod tests {
             while leave() {}
             assert_eq!(log.lock().unwrap().join(", "), left, "{staged}");
             assert!(q.is_idle(), "{staged}");
+        }
+    }
+
+    /// [`a_forward_leaves_behind_every_value_before_it`] for `ca` links, whose
+    /// forward is a put to a `PROC`.
+    #[test]
+    fn a_put_to_a_proc_leaves_behind_every_ca_value_before_it() {
+        for (staged, left) in [
+            ("T.A 1, T.PROC 1", "T.A 1, T.PROC 1"),
+            ("T.A 1, T.PROC 1, T.A 2, T.PROC 1", "T.A 2, T.PROC 1"),
+            (
+                "T.A 1, T.PROC 1, ., T.A 2, T.PROC 1",
+                "T.A 1, T.PROC 1, T.A 2, T.PROC 1",
+            ),
+            (
+                "T.A 1, U.A 1, T.PROC 1, ., T.A 2, U.A 2, T.PROC 2",
+                "T.A 1, U.A 2, T.PROC 2, T.A 2, T.PROC 2",
+            ),
+            (
+                "T.A 1, T.PROC 1, ., T.A 2, T.PROC 1, T.A 3, T.PROC 1",
+                "T.A 1, T.PROC 1, T.A 3, T.PROC 1",
+            ),
+            ("T.PROC 1, T.A 1, T.A 2", "T.PROC 1, T.A 2"),
+            ("T.PROC 1, U.PROC 1, T.PROC 1", "T.PROC 1, U.PROC 1"),
+            ("T.PROC 1, ., T.PROC 1", "T.PROC 1, T.PROC 1"),
+            ("T.PROC 1, P 1, T.PROC 1", "T.PROC 1, P 1"),
+        ] {
+            let q = LinkPutQueue::default();
+            let mut log = Vec::new();
+            let mut leave = || {
+                let (key, turn, value) = issue(&q)?;
+                let EpicsValue::Long(v) = value else {
+                    panic!("not the value staged");
+                };
+                log.push(format!("{} {v}", key.channel.name));
+                q.finish(&turn, written(false));
+                Some(())
+            };
+            for step in staged.split(", ") {
+                match step.split_once(' ') {
+                    None => leave().expect("a put"),
+                    Some((link, v)) => {
+                        let key = if link == "P" {
+                            pva_key(link)
+                        } else {
+                            key(link)
+                        };
+                        let v = EpicsValue::Long(v.parse().unwrap());
+                        q.stage_put(key, v, PutWaiter::None);
+                    }
+                }
+            }
+            while leave().is_some() {}
+            assert_eq!(log.join(", "), left, "{staged}");
+            assert!(q.is_idle(), "{staged}");
+        }
+    }
+
+    /// The put callback of a forward asked for twice is the later place's, and
+    /// a link removed before its first sends at neither.
+    #[test]
+    fn a_put_callback_to_a_proc_completes_at_its_links_last_place() {
+        for removed in [false, true] {
+            let q = LinkPutQueue::default();
+            let proc = key("T.PROC");
+            let stage = |key: &LinkKey, waiter| {
+                q.stage_put(key.clone(), EpicsValue::Long(1), waiter);
+            };
+            let leave = || {
+                let (key, turn, _) = issue(&q).expect("a put");
+                q.finish(&turn, written(false));
+                key.channel.name.to_string()
+            };
+            stage(&key("T.A"), PutWaiter::None);
+            let first = q.stage_put(proc.clone(), EpicsValue::Long(1), PutWaiter::Notify);
+            leave();
+            stage(&key("T.A"), PutWaiter::None);
+            let mut last = q
+                .stage_put(proc.clone(), EpicsValue::Long(1), PutWaiter::Notify)
+                .unwrap();
+            assert!(resolved(first.unwrap()).is_err(), "superseded");
+            if removed {
+                proc.channel.link.remove();
+                q.remove_link(None, "OUT");
+                assert!(issue(&q).is_none());
+                assert!(resolved(last).is_err());
+                assert_eq!(leave(), "T.A");
+                assert!(issue(&q).is_none());
+            } else {
+                assert_eq!(leave(), "T.PROC");
+                assert!(last.try_recv().is_err(), "before the value");
+                assert_eq!(leave(), "T.A");
+                assert_eq!(leave(), "T.PROC");
+                resolved(last).unwrap();
+            }
+            assert!(q.is_idle());
         }
     }
 

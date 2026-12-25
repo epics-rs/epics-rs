@@ -25,6 +25,9 @@
  * of what was typed in a move, or within 0.1 s of another change, were cleared
  * as the program's own echoes.
  *
+ * Of E, lambda and theta the one typed last is the request, and the others then
+ * show what it gives.
+ *
  * What was typed is not put back. C defect: E and lambda, computed again from
  * the angle, were, over an energy typed within a ms or so of the first, and a
  * readback was, over one that waited.
@@ -46,7 +49,7 @@
  * A program defines
  *	DONE	no move and no typed setpoint is open
  *	STARTED	theta is its motor's, and the limits it is held to are read
- *	REQUESTS	ASK of every setpoint, the one that wins last
+ *	SETPOINTS	ASK of every setpoint, then YIELD of it, or THE_LAST_COUNTS
  *	TWEAKED	tweaks that were pressed and still wait
  *	TYPED_AFTER(PASS)	the first kind behind PASS that is typed, or PUT_NOW
  *	MOTORS_DONE	AT_REST of every motor
@@ -55,7 +58,7 @@
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its targets lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
- *	BACK_TO(PREV)	PREV as its record takes it, for COMMAND_IGNORED
+ *	BACK_TO(PREV)	PREV as its record takes it
  */
 
 /* The motors a move was sent to, by their low bit of LS_BITS. */
@@ -63,7 +66,7 @@ int	sent;
 
 /* One of them did not take it or may not; the ones after it are not sent. */
 int	refused;
-#define MOVE_BEGINS	sent = 0; refused = 0; stopping = 0
+#define MOVE_BEGINS	sent = 0; refused = 0; stopping = 0; PASS_ENDS
 #define REFUSE(TEXT) \
 	refused = 1; \
 	sprintf(seqMsg1, TEXT)
@@ -149,19 +152,45 @@ int	stopping;
 #define CLAMPED(X, LO, HI)	(HI > LO && X > HI ? HI : HI > LO && X < LO ? LO : X)
 #define OUTSIDE(X, LO, HI)	(HI > LO && (X > HI || X < LO))
 
-/* The setpoint that was typed and still waits, and its value. Until it is taken
- * its PV belongs to who typed it: GIVE and SHOW, by which alone the programs
- * write E, lambda, theta and hrCtl's world offset, leave that PV as it is. What
- * was typed must have been looked at, by REQUESTS, before one of them changes. */
+/* When a setpoint was typed, by its kind and as its PV tells, or 0, and what.
+ * It waits until a pass takes it, and until then its PV belongs to who typed
+ * it: GIVE and SHOW, by which alone the programs write E, lambda, theta and
+ * hrCtl's world offset, leave that PV as it is. What was typed must have been
+ * looked at, by REQUESTS, before one of them changes. The kind that a pass
+ * serves keeps its time until PASS_ENDS, as an older one may be seen after it. */
 #define ASKED_E	1
 #define ASKED_LAMBDA	2
 #define ASKED_THETA	3
 #define ASKED_AGAIN	4	/* where it is, by a new lattice */
-int	asked;
-double	wanted;
+#define KINDS	7	/* hrCtl has two more */
+double	typedAt[KINDS];
+double	typed[KINDS];
+int	serving;
+int	asked;	/* the kind that is taken next */
+int	kind;
+#define WAITS(WHAT)	(typedAt[WHAT] != 0 && serving != WHAT)
+#define DROP(WHAT)	if (WAITS(WHAT)) typedAt[WHAT] = 0
+#define PASS_ENDS	typedAt[serving] = 0; serving = 0
+#define AN_ECHO	1	/* older than all that is typed */
+%%static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }
+#define ARRIVED(VAR)	(2 + monoMove_seconds(pvTimeStamp(VAR)))
+
+/* What the events told last, and when its PV changed to that: a motor record
+ * tells a value again, with a new time, when it turns towards it. */
+double	told[KINDS];
+double	toldAt[KINDS];
+#define HEAR(WHAT, SEEN) \
+	while (pvGetQ(SEEN)) { \
+		fresh = 1; \
+		if (toldAt[WHAT] == 0 || !SAME(SEEN, told[WHAT])) { \
+			told[WHAT] = SEEN; \
+			toldAt[WHAT] = ARRIVED(SEEN); \
+		} \
+	}
+
 #define GIVE(WHAT, VAR, X) \
 	VAR = X; \
-	if (asked != WHAT) { \
+	if (!WAITS(WHAT)) { \
 		pvPut(VAR); \
 	}
 
@@ -173,46 +202,80 @@ double	shown;
 	VAR = X; \
 	if (SAME(VAR, shown) || fabs(VAR - shown) < 1e-12*fabs(shown)) { \
 		VAR = shown; \
-	} else if (asked != WHAT) { \
+	} else if (!WAITS(WHAT)) { \
 		pvPut(VAR); \
 	}
 
 /* It waited for a move that was stopped. */
 int	held;
 
-/* The PV is read, as an event may be the late echo of an earlier put. A held
- * request that a limit draws in is not a new one. An ECHO is the readback, put
- * back by the PV's own record, and nobody's request: it is taken over as it
- * is AT_RDBK, or else by a pass that sends no motor. */
+/* The PV is read, as an event may be the late echo of an earlier put; the
+ * events of its monitored twin SEEN tell when it was typed, as a record that
+ * is processed later has a new time. A held request that a limit draws in is not a new one. An
+ * ECHO is the readback, put back by the PV's own record, and nobody's request:
+ * it is taken over as it is AT_RDBK, or else by a pass that sends no motor. */
 double	own;
 int	echo;
-#define ASK(WHAT, VAR, FLAG, LO, HI)	ASK_OF(WHAT, VAR, FLAG, LO, HI, 0, 0)
-#define ASK_OF(WHAT, VAR, FLAG, LO, HI, ECHO, AT_RDBK) \
+int	fresh;
+#define ASK(WHAT, VAR, SEEN, FLAG, LO, HI)	ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, 0, 0)
+#define ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, ECHO, AT_RDBK) \
 	VAR = CLAMPED(VAR, LO, HI); \
-	if (efTestAndClear(FLAG) || !asked) { \
+	fresh = efTestAndClear(FLAG); \
+	HEAR(WHAT, SEEN); \
+	if (fresh || !WAITS(WHAT)) { \
 		own = VAR; \
 		if (pvGet(VAR) != pvStatOK || SAME(VAR, own)) { \
-			if (asked == WHAT) asked = 0; \
+			DROP(WHAT); \
 		} else { \
 			echo = (ECHO); \
-			if (echo && (AT_RDBK || (asked && asked != WHAT))) { \
-				if (asked == WHAT) asked = 0; \
+			kind = KINDS - 1; \
+			while (kind && (kind == WHAT || typedAt[kind] == 0)) kind--; \
+			if (echo && (AT_RDBK || kind)) { \
+				DROP(WHAT); \
 			} else { \
-				if (asked != WHAT || !SAME(VAR, CLAMPED(wanted, LO, HI))) { \
+				if (!WAITS(WHAT) || !SAME(VAR, CLAMPED(typed[WHAT], LO, HI))) { \
 					held = echo; \
 				} \
-				asked = WHAT; \
-				wanted = VAR; \
+				typedAt[WHAT] = (echo ? AN_ECHO : fresh && SAME(told[WHAT], VAR) ? toldAt[WHAT] : ARRIVED(VAR)); \
+				typed[WHAT] = VAR; \
 				VAR = own; \
+				if (serving == WHAT) serving = 0; \
 			} \
 		} \
 	}
 
+/* One that is older than a kind which decides all it decides is no request any
+ * more. Its PV goes back to what the program has, for the pass to compute it. */
+#define BEATS(NEWER, WHAT)	(typedAt[NEWER] > typedAt[WHAT])
+#define YIELD(WHAT, VAR, IS_BEATEN) \
+	if (WAITS(WHAT) && (IS_BEATEN)) { \
+		if (typedAt[WHAT] == AN_ECHO) { \
+			VAR = typed[WHAT]; \
+		} else { \
+			VAR = BACK_TO(VAR); \
+			pvPut(VAR); \
+		} \
+		typedAt[WHAT] = 0; \
+	}
+#define THE_LAST_COUNTS \
+	YIELD(ASKED_THETA, theta, BEATS(ASKED_LAMBDA, ASKED_THETA) || BEATS(ASKED_E, ASKED_THETA)); \
+	YIELD(ASKED_LAMBDA, lambda, BEATS(ASKED_THETA, ASKED_LAMBDA) || BEATS(ASKED_E, ASKED_LAMBDA)); \
+	YIELD(ASKED_E, E, BEATS(ASKED_THETA, ASKED_E) || BEATS(ASKED_LAMBDA, ASKED_E))
+
+/* Those that remain are taken in the order they were typed. */
+#define FIND_NEXT \
+	if (asked != ASKED_AGAIN) asked = 0; \
+	for (kind = KINDS - 1; kind; kind--) { \
+		if (WAITS(kind) && (typedAt[asked] == 0 || BEATS(asked, kind))) asked = kind; \
+	}
+int	looks;	/* the start is over, which writes the setpoints itself */
+#define REQUESTS	if (looks) { SETPOINTS; FIND_NEXT; }
+
 /* Between two passes: a hold ends with the request it was for. Moving is read
  * first, so a request that raised it is seen. */
-#define READY_FOR_REQUESTS	pvGet(movingNow); REQUESTS; if (!asked && !(TWEAKED)) held = 0; if (!putVals) putPass = NO_PUT
+#define READY_FOR_REQUESTS	looks = 1; pvGet(movingNow); REQUESTS; PASS_ENDS; if (!asked && !(TWEAKED)) held = 0; if (!putVals) putPass = NO_PUT
 #define MOVING_ENDS	(movingNow && DONE && !asked && !putVals)
-#define TAKE(VAR)	asked = 0; VAR = wanted
+#define TAKE(VAR)	PASS_ENDS; serving = asked; VAR = typed[serving]; FIND_NEXT
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
 
@@ -223,12 +286,12 @@ int	echo;
 #define NO_PUT	0
 #define FOR_LATTICE	3
 #define FOR_SETPOINT	9
-#define E_INC	11
-#define E_DEC	12
-#define L_INC	13
-#define L_DEC	14
-#define TH_INC	15
-#define TH_DEC	16
+#define E_INC	13
+#define E_DEC	14
+#define L_INC	15
+#define L_DEC	16
+#define TH_INC	17
+#define TH_DEC	18
 #define FOR_OFFSET	30
 #define PUT_NOW	99
 #define FOR_TWEAK	(putPass >= E_INC && putPass < FOR_OFFSET)

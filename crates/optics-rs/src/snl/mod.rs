@@ -5,6 +5,7 @@ pub mod io;
 pub mod kohzu_ctl;
 pub mod kohzu_ctl_soft;
 pub mod ml_mono_ctl;
+mod mono_move;
 pub mod orient;
 pub mod pf4;
 pub mod qxbpm;

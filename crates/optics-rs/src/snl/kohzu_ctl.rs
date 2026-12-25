@@ -10,7 +10,10 @@
 use epics_seq_rs::c::*;
 use epics_seq_rs::{ProgramVars, SeqString, SeqVar, StateSet};
 
+use crate::snl::mono_move::monoMove_seconds;
+
 macro_rules! seqg_escaped {
+    (r#"static double monoMove_seconds(epicsTimeStamp at) { return at.secPastEpoch + 1e-9*at.nsec; }"#) => {};
     (r#"short kohzuCtl_LS_TEST = 0;"#) => {};
     (r#"#include <string.h>"#) => {};
     (r#"#include <math.h>"#) => {};

@@ -134,7 +134,7 @@ double  EReq;
 assign  EReq to "{P}BraggEAO";
 monitor EReq;
 evflag  E_mon;
-sync    EReq E_mon;
+syncQ    EReq E_mon 100;
 
 double  EHi;
 assign  EHi to "{P}BraggEAO.DRVH";
@@ -152,7 +152,7 @@ double  lambdaReq;
 assign  lambdaReq to "{P}BraggLambdaAO";
 monitor lambdaReq;
 evflag  lambda_mon;
-sync    lambdaReq lambda_mon;
+syncQ    lambdaReq lambda_mon 100;
 
 double  lambdaHi;
 assign  lambdaHi to "{P}BraggLambdaAO.DRVH";
@@ -174,7 +174,7 @@ double  thetaReq;
 assign  thetaReq to "{P}BraggThetaAO";
 monitor thetaReq;
 evflag  theta_mon;
-sync    thetaReq theta_mon;
+syncQ    thetaReq theta_mon 100;
 
 double  thetaHi;
 assign  thetaHi to "{P}BraggThetaAO.DRVH";
@@ -588,9 +588,10 @@ int willViolateLimit;
 #include "monoMove.h"
 #define DONE	kohzuDone
 #define STARTED	initSeqDone
-#define REQUESTS	ASK(ASKED_THETA, theta, theta_mon, thetaLo, thetaHi); \
-	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
-	ASK(ASKED_E, E, E_mon, ELo, EHi)
+#define SETPOINTS	ASK(ASKED_THETA, theta, thetaReq, theta_mon, thetaLo, thetaHi); \
+	ASK(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, lambdaLo, lambdaHi); \
+	ASK(ASKED_E, E, EReq, E_mon, ELo, EHi); \
+	THE_LAST_COUNTS
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+thTweakInc+thTweakDec)
 #define TWEAKS_AFTER(PASS, ELSE) \
@@ -1059,6 +1060,7 @@ state busyChanged {
 state eChanged {
 	when () { 
 		if (kohzuCtlDebug) %%printf("kohzuCtl:eChanged\n");
+		REQUESTS;
 		GIVE(ASKED_LAMBDA, lambda, hc/E);
 	} state lChanged
 }
@@ -1075,6 +1077,7 @@ state lChanged {
 
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:lChanged\n");
+		REQUESTS;
 		GIVE(ASKED_THETA, theta, radConv * asin(lambda/D));
 	} state thChanged
 }
@@ -1082,6 +1085,7 @@ state lChanged {
 state thChanged {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thChanged\n");
+		REQUESTS;
 		if ((theta <= thetaLo) || (theta >= thetaHi)) {
 			sprintf(seqMsg1, "Theta constrained to LIMIT");
 			pvPut(seqMsg1);

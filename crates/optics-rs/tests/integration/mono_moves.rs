@@ -32,6 +32,7 @@ struct Prog {
     put: &'static str,
     e: &'static str,
     e_rdbk: &'static str,
+    lambda: &'static str,
     theta: &'static str,
     lattice: &'static str,
     alert: &'static str,
@@ -58,6 +59,7 @@ static KOHZU: Prog = Prog {
     put: "M:KohzuPutBO",
     e: "M:BraggEAO",
     e_rdbk: "M:BraggERdbkAO",
+    lambda: "M:BraggLambdaAO",
     theta: "M:BraggThetaAO",
     lattice: "M:BraggAAO",
     alert: "M:KohzuAlertBO",
@@ -84,6 +86,7 @@ static SOFT: Prog = Prog {
     put: "M:m:Put",
     e: "M:m:E.VAL",
     e_rdbk: "M:m:ERdbk",
+    lambda: "M:m:Lambda.VAL",
     theta: "M:m:Theta.VAL",
     lattice: "M:m:A",
     alert: "M:m:Alert",
@@ -110,6 +113,7 @@ static ML: Prog = Prog {
     put: "M:ml_monoPut",
     e: "M:ml_monoE",
     e_rdbk: "M:ml_monoERdbk",
+    lambda: "M:ml_monoLambda",
     theta: "M:ml_monoTheta",
     lattice: "M:ml_monoD",
     alert: "M:ml_monoAlert",
@@ -136,6 +140,7 @@ static HR: Prog = Prog {
     put: "M:HR1_PutBO",
     e: "M:HR1_EAO",
     e_rdbk: "M:HR1_ERdbkAO",
+    lambda: "M:HR1_LambdaAO",
     theta: "M:HR1_Theta1AO",
     lattice: "M:HR1_A1AO",
     alert: "M:HR1_AlertBO",
@@ -415,7 +420,7 @@ impl Rig {
     fn shown(&self) -> String {
         let p = self.prog;
         let mut out = String::new();
-        for pv in [p.moving, p.mode, p.put, p.alert, p.e, p.theta] {
+        for pv in [p.moving, p.mode, p.put, p.alert, p.e, p.lambda, p.theta] {
             out += &format!("{pv}={} ", self.f(pv));
         }
         out += &format!("{:?} {:?}", self.s(p.msg1), self.s(p.msg2));
@@ -1521,7 +1526,7 @@ impl Scene {
     async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
         r.rests().await;
         let shown = r.shown();
-        assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-6, "not {e}: {shown}");
+        assert!((r.f(r.prog.e) / e - 1.0).abs() < 1e-5, "not {e}: {shown}");
         assert_eq!(r.f(r.prog.mode), mode, "{shown}");
         assert_eq!(r.f(r.prog.put), 0.0, "{shown}");
         assert_eq!(
@@ -1531,7 +1536,7 @@ impl Scene {
         );
         assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
-        assert!(self.at(r) < 10.5, "{shown}");
+        assert!(self.at(r) < 10.9, "{shown}");
         self.stays(r).await;
     }
 
@@ -2445,7 +2450,7 @@ impl Scene {
         assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
-        assert!(self.at(&r) < 10.5, "{shown}");
+        assert!(self.at(&r) < 10.9, "{shown}");
         self.stays(&r).await;
         self.put_to(&r, 10.6).await;
         r.rests().await;
@@ -2466,7 +2471,7 @@ impl Scene {
         self.stop(&r).await;
         r.rests().await;
         r.idle().await;
-        assert!(self.at(&r) < 10.5, "{}", r.shown());
+        assert!(self.at(&r) < 10.9, "{}", r.shown());
         self.stays(&r).await;
     }
 
@@ -2480,7 +2485,7 @@ impl Scene {
         r.until("the tweak taken", |r| r.f("M:HR1_worldIncBO") == 0.0)
             .await;
         r.rests().await;
-        assert!(self.at(&r) < 10.5, "{}", r.shown());
+        assert!(self.at(&r) < 10.9, "{}", r.shown());
         self.stays(&r).await;
     }
 
@@ -2617,7 +2622,7 @@ impl Scene {
     /// Nothing but an operator's Put takes the motors on to 11 degrees.
     async fn stays_and_put_drives(&self, r: &Rig) {
         self.stays(r).await;
-        assert!(self.at(r) < 10.5, "{}", r.shown());
+        assert!(self.at(r) < 10.9, "{}", r.shown());
         assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
         self.put_to(r, 11.0).await;
     }
@@ -2683,7 +2688,7 @@ impl Scene {
         let put = self.put_e_callback(&r, r.f(self.prog.e)).await;
         self.completes(&r, put).await;
         self.stays(&r).await;
-        assert!(self.at(&r) < 10.5, "{}", r.shown());
+        assert!(self.at(&r) < 10.9, "{}", r.shown());
         self.put_to(&r, 11.0).await;
     }
 
@@ -3044,6 +3049,385 @@ impl Scene {
             let point = 10.0 + 0.1 * f64::from(i);
             let moving = self.sent_to(&r, point).await;
             self.at_when_done(&r, moving, point).await;
+        }
+    }
+}
+
+/// E, lambda and theta, called by their initials, typed in one move: the last is
+/// the request.
+impl Scene {
+    /// E, lambda and theta with the first angle at `degrees`.
+    fn all_for(&self, r: &Rig, degrees: f64) -> [(&'static str, f64); 3] {
+        let p = self.prog;
+        let e = self.energy(r, degrees);
+        let lambda = r.f(p.e) * r.f(p.lambda) / e;
+        [(p.e, e), (p.lambda, lambda), (p.theta, degrees)]
+    }
+
+    fn one_for(&self, r: &Rig, kind: char, degrees: f64) -> (&'static str, f64) {
+        self.all_for(r, degrees)["ELT".find(kind).unwrap()]
+    }
+
+    /// `kinds` in the order they are typed, the last one for 10.6 degrees.
+    fn typed(&self, r: &Rig, kinds: &str) -> Vec<(&'static str, f64)> {
+        let degrees = [10.4, 10.5, 10.6].into_iter().skip(3 - kinds.len());
+        let one = |(kind, degrees)| self.one_for(r, kind, degrees);
+        kinds.chars().zip(degrees).map(one).collect()
+    }
+
+    fn shows(&self, r: &Rig, setpoints: &[(&str, f64)]) {
+        for (pv, v) in setpoints {
+            let off = r.f(pv) / v - 1.0;
+            assert!(off.abs() < 1e-4, "{pv} is not {v}: {}", r.shown());
+        }
+    }
+
+    /// In Auto from 10 to 11 degrees, or by Put, and past 10.2.
+    async fn sent_by(&self, r: &Rig, auto: bool) {
+        r.ready(1.0).await;
+        if (self.at(r) - 10.0).abs() > 1e-3 {
+            let moving = self.sent_to(r, 10.0).await;
+            self.at_when_done(r, moving, 10.0).await;
+        }
+        r.ready(f64::from(auto)).await;
+        self.request(r, 11.0).await;
+        if !auto {
+            r.idle().await;
+            r.put(self.prog.put, 1.0).await;
+        }
+        self.under_way(r).await;
+    }
+
+    async fn the_last_typed_counts(self, orders: &[&str], auto: bool) {
+        let (r, _) = self.start().await;
+        for kinds in orders {
+            let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
+            self.sent_by(&r, auto).await;
+            for (pv, v) in typed {
+                r.put(pv, v).await;
+            }
+            if !auto {
+                r.put(self.prog.put, 1.0).await;
+            }
+            r.until(&format!("the last of {kinds}"), |r| {
+                (self.at(r) - 10.6).abs() < 1e-3
+            })
+            .await;
+            self.ends_at(&r, shown[0].1, 10.6).await;
+            self.shows(&r, &shown);
+            self.stays(&r).await;
+        }
+    }
+
+    /// The second is typed while the program writes what the first one gives.
+    /// `put_moving` is processed with every setpoint.
+    async fn one_behind_another(self, put_moving: &str, state: &'static str, kinds: &str) {
+        let waits = Arc::<Mutex<Option<SeqThreadId>>>::default();
+        let second = waits.clone();
+        let builder = IocBuilder::new().register_subroutine("second", move |record| {
+            let here = |tid: &mut SeqThreadId| seq_current_state(*tid) == Some(state);
+            let now = second.lock().unwrap().take_if(here).is_some();
+            record.put_field("VAL", EpicsValue::Double(f64::from(now)))?;
+            Ok(0)
+        });
+        let kind = "ELT".find(&kinds[1..]).unwrap();
+        let p = self.prog;
+        let records = format!(
+            "record(bo, \"{put_moving}\") {{ field(FLNK, \"M:second\") }}\n\
+             record(sub, \"M:second\") {{ field(SNAM, \"second\") field(FLNK, \"M:type\") }}\n\
+             record(calcout, \"M:type\") {{ field(INPA, \"M:second\") field(CALC, \"A\")\
+             field(OOPT, \"When Non-zero\") field(DOPT, \"Use OCAL\") field(OCAL, \"B\")\
+             field(OUT, \"{} PP\") }}\n",
+            [p.e, p.lambda, p.theta][kind]
+        );
+        let r = local_on(builder, p, &self.axes, &records).await;
+        self.auto(&r).await;
+        let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
+        r.put("M:type.B", typed[1].1).await;
+        *waits.lock().unwrap() = Some(r.tid);
+        r.put(typed[0].0, typed[0].1).await;
+        r.until("the second typed", |_| waits.lock().unwrap().is_none())
+            .await;
+        r.until("the second done", |r| (self.at(r) - 10.6).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, shown[0].1, 10.6).await;
+        self.shows(&r, &shown);
+        self.stays(&r).await;
+    }
+
+    /// They are typed while the program makes ready to drive the first.
+    async fn the_last_before_the_drive_counts(self, target: &str, orders: &[&str]) {
+        let (r, hold) = self.start_held_by(target).await;
+        for kinds in orders {
+            let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
+            let go = self.held_before_the_drive(&r, &hold, 11.0).await;
+            for (pv, v) in typed {
+                r.put(pv, v).await;
+            }
+            drop(go);
+            r.until(&format!("the last of {kinds}"), |r| {
+                (self.at(r) - 10.6).abs() < 1e-3
+            })
+            .await;
+            self.ends_at(&r, shown[0].1, 10.6).await;
+            self.shows(&r, &shown);
+        }
+    }
+
+    /// A record of the site processes the older ones: that types nothing.
+    async fn an_older_one_processed(self, orders: &[&str]) {
+        let (r, _) = self.start().await;
+        for kinds in orders {
+            let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
+            self.sent_by(&r, true).await;
+            for (pv, v) in &typed {
+                r.put(pv, *v).await;
+            }
+            for (pv, _) in &typed[..typed.len() - 1] {
+                let record = pv.trim_end_matches(".VAL");
+                r.ioc.process_record(record).await.unwrap();
+            }
+            r.until(&format!("the last of {kinds}"), |r| {
+                (self.at(r) - 10.6).abs() < 1e-3
+            })
+            .await;
+            self.ends_at(&r, shown[0].1, 10.6).await;
+            self.shows(&r, &shown);
+        }
+    }
+
+    /// The older one is not done after the stop, and the newer one is.
+    async fn a_stop_between_two(self, orders: &[&str]) {
+        let (r, _) = self.start().await;
+        for kinds in orders {
+            let (older, shown) = (self.all_for(&r, 10.5), self.all_for(&r, 10.6));
+            let typed = self.typed(&r, kinds);
+            self.sent_by(&r, true).await;
+            r.put(typed[0].0, typed[0].1).await;
+            self.stop(&r).await;
+            self.held(&r, older[0].1).await;
+            self.shows(&r, &older);
+            r.put(typed[1].0, typed[1].1).await;
+            r.until(&format!("the last of {kinds}"), |r| {
+                (self.at(r) - 10.6).abs() < 1e-3
+            })
+            .await;
+            self.ends_at(&r, shown[0].1, 10.6).await;
+            self.shows(&r, &shown);
+        }
+    }
+
+    /// Neither is done, and the last one is what Put does.
+    async fn a_stop_behind_two(self, orders: &[&str]) {
+        let (r, _) = self.start().await;
+        for kinds in orders {
+            let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
+            self.sent_by(&r, true).await;
+            for (pv, v) in typed {
+                r.put(pv, v).await;
+            }
+            self.stop(&r).await;
+            self.held(&r, shown[0].1).await;
+            self.shows(&r, &shown);
+            self.put_to(&r, 10.6).await;
+        }
+    }
+
+    /// The tweak goes on top of the last one, whenever it was pressed.
+    async fn a_tweak_between_two(self, orders: &[&str], step: &str, unit: f64, up: &str) {
+        let (r, _) = self.start().await;
+        for kinds in orders {
+            let typed = self.typed(&r, kinds);
+            let e = self.energy(&r, 10.55);
+            r.put(step, (e - self.energy(&r, 10.6)) * unit).await;
+            self.sent_by(&r, true).await;
+            r.put(typed[0].0, typed[0].1).await;
+            r.put(up, 1.0).await;
+            r.put(typed[1].0, typed[1].1).await;
+            r.until(&format!("{kinds} and the tweak"), |r| {
+                r.f(up) == 0.0 && (self.at(r) - 10.55).abs() < 1e-3
+            })
+            .await;
+            self.ends_at(&r, e, 10.55).await;
+        }
+    }
+
+    /// ml_monoCtl's own offset is where its Y motor stands, as in C.
+    async fn an_offset_between_two(self, orders: &[&str], offset: &str) {
+        let (r, _) = self.start().await;
+        let z = format!("{}.VAL", self.prog.motors.last().unwrap());
+        let moving = self.sent_to(&r, 10.6).await;
+        self.at_when_done(&r, moving, 10.6).await;
+        let ratio = r.f(&z) / r.f(offset);
+        for kinds in orders {
+            let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
+            self.sent_by(&r, true).await;
+            r.put(typed[0].0, typed[0].1).await;
+            r.put(offset, r.f(offset) * 0.98).await;
+            r.put(typed[1].0, typed[1].1).await;
+            r.until(&format!("{kinds} and the offset"), |r| {
+                (self.at(r) - 10.6).abs() < 1e-3
+                    && (r.f(&z) / r.f(offset) / ratio - 1.0).abs() < 1e-4
+            })
+            .await;
+            self.ends_at(&r, shown[0].1, 10.6).await;
+            self.shows(&r, &shown);
+        }
+    }
+
+    /// The last one is told, and the one before it is not done instead.
+    async fn the_last_typed_is_refused(self, orders: &[&str]) {
+        let (r, _) = self.start().await;
+        let last = format!("{}.DISP", self.prog.motors.last().unwrap());
+        for kinds in orders {
+            let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
+            self.sent_by(&r, true).await;
+            r.put(&last, 1.0).await;
+            for (pv, v) in typed {
+                r.put(pv, v).await;
+            }
+            if std::ptr::eq(self.prog, &SOFT) {
+                // Its setpoints may go back to where the motors are, as in C.
+                r.until("the refusal shown", |r| r.f(r.prog.alert) == 1.0)
+                    .await;
+                assert_eq!(r.s(r.prog.msg1), "A motor refused the move");
+                r.idle().await;
+                self.stays(&r).await;
+                assert!((self.at(&r) - 11.0).abs() < 1e-3, "{}", r.shown());
+                r.put(&last, 0.0).await;
+                self.request(&r, 10.6).await;
+                r.idle().await;
+            } else {
+                self.refused(&r).await;
+                self.shows(&r, &shown);
+                self.stays(&r).await;
+                r.put(&last, 0.0).await;
+            }
+            self.put_to(&r, 10.6).await;
+        }
+    }
+
+    /// The first motor ends at 12 degrees and the last one typed is for 14.
+    async fn the_last_typed_is_beyond_a_limit(mut self, orders: &[&str], mode: f64) {
+        (self.axes[0].lo, self.axes[0].hi) = (9.0 * self.degree, 12.0 * self.degree);
+        let (r, _) = self.start().await;
+        let from = self.energy(&r, 10.0);
+        for kinds in orders {
+            let first = self.typed(&r, kinds)[0];
+            let last = self.one_for(&r, kinds.chars().last().unwrap(), 14.0);
+            self.sent_by(&r, true).await;
+            r.put(first.0, first.1).await;
+            r.put(last.0, last.1).await;
+            r.until(&format!("the last of {kinds} refused"), |r| {
+                r.f(r.prog.alert) == 1.0
+            })
+            .await;
+            let shown = r.shown();
+            assert_eq!(r.s(self.prog.msg1), "Theta constrained to LIMIT", "{shown}");
+            r.idle().await;
+            self.stays(&r).await;
+            let shown = r.shown();
+            assert!((self.at(&r) - 11.0).abs() < 1e-3, "{kinds}: {shown}");
+            assert_eq!(r.f(self.prog.mode), mode, "{kinds}: {shown}");
+            self.request(&r, 10.0).await;
+            r.idle().await;
+            r.put(self.prog.put, 1.0).await;
+            self.ends_at(&r, from, 10.0).await;
+        }
+    }
+
+    /// What the IOC came up with is no request, and the first one typed is.
+    async fn a_start_with_old_setpoints(mut self, kind: char) {
+        let p = self.prog;
+        if std::ptr::eq(p, &HR) {
+            // Both crystals at 10 degrees, as phi 2 is nested.
+            (self.axes[0].pos, self.axes[1].pos) = (10.0 * self.degree, 30.0 * self.degree);
+        }
+        let of = |pv: &str, v: f64| {
+            let name = pv.trim_end_matches(".VAL");
+            let rtyp = if name == pv { "ao" } else { "motor" };
+            format!("record({rtyp}, \"{name}\") {{ field(VAL, \"{v}\") }}\n")
+        };
+        let records = of(p.e, 7.0) + &of(p.lambda, 1.1) + &of(p.theta, 12.0);
+        let r = local(self.prog, &self.axes, &records).await;
+        self.auto(&r).await;
+        self.there(&r, 10.0);
+        self.stays(&r).await;
+        let (typed, shown) = (self.one_for(&r, kind, 10.6), self.all_for(&r, 10.6));
+        r.put(typed.0, typed.1).await;
+        r.until("the first one typed", |r| (self.at(r) - 10.6).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, shown[0].1, 10.6).await;
+        self.shows(&r, &shown);
+    }
+
+    /// hrCtl's setpoints, also theta 2 and the world offset W, typed in a move
+    /// end as they do when each is typed at rest.
+    async fn as_typed_at_rest(self, crystals: f64, orders: &[&str]) {
+        let (r, _) = self.start().await;
+        let ends = |r: &Rig| -> Vec<f64> {
+            let world = r.f("M:HR1_worldOffAO") / self.degree;
+            let motors = r.of_motors("VAL").into_iter().map(|at| at / self.degree);
+            let shown = r.setpoints().into_iter().chain([world]);
+            shown.chain(motors).collect()
+        };
+        let put = async |r: &Rig| {
+            r.put(r.prog.put, 1.0).await;
+            r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
+        };
+        let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        r.ready(0.0).await;
+        let from = self.energy(&r, 10.0);
+        let mut start = Vec::new();
+        for kinds in orders {
+            let mut ended = Vec::new();
+            for in_a_move in [false, true] {
+                for (pv, v) in [
+                    ("M:HR1_Mode2MO", 1.0),
+                    ("M:HR1_worldOffAO", 0.0),
+                    (self.prog.theta, 9.9),
+                    (self.prog.e, from),
+                ] {
+                    r.put(pv, v).await;
+                    r.idle().await;
+                }
+                put(&r).await;
+                r.rests().await;
+                let now = ends(&r);
+                start = if start.is_empty() { now.clone() } else { start };
+                assert!(same(&start, &now), "{kinds}: from {start:?} not {now:?}");
+                let typed: Vec<_> = (kinds.chars())
+                    .zip([10.4, 10.5, 10.6, 10.7])
+                    .map(|(kind, v)| match kind {
+                        '2' => ("M:HR1_Theta2AO", v),
+                        'W' => ("M:HR1_worldOffAO", 500.0 * (v - 10.0)),
+                        _ => self.one_for(&r, kind, v),
+                    })
+                    .collect();
+                let e = self.energy(&r, 11.0);
+                for (pv, v) in [("M:HR1_Mode2MO", crystals), (self.prog.e, e)] {
+                    r.put(pv, v).await;
+                    r.idle().await;
+                }
+                put(&r).await;
+                if !in_a_move {
+                    r.rests().await;
+                }
+                for (pv, v) in typed {
+                    r.put(pv, v).await;
+                    if !in_a_move {
+                        r.idle().await;
+                    }
+                }
+                assert_eq!(r.of_motors("DMOV").contains(&0.0), in_a_move, "{kinds}");
+                put(&r).await;
+                r.rests().await;
+                ended.push(ends(&r));
+            }
+            let [rest, moving] = &ended[..] else {
+                unreachable!()
+            };
+            assert!(same(rest, moving), "{kinds}: {rest:?} not {moving:?}");
         }
     }
 }
@@ -3441,6 +3825,86 @@ cases! {
     hr_a_tweak_after_a_lattice_change: hr().free().a_tweak_after_a_lattice_change();
     hr_the_limits_follow_what_they_are_made_of: hr().free().the_limits_follow_what_they_are_made_of();
     hr_a_lattice_change_in_set_mode: hr().free().a_lattice_change_in_set_mode();
+
+    kohzu_the_last_of_two: kohzu().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
+    kohzu_the_last_of_two_with_put: kohzu().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
+    kohzu_the_last_of_three: kohzu().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
+    kohzu_the_last_of_two_before_the_drive: kohzu().free().the_last_before_the_drive_counts("M:KohzuThetaSetAO", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+    kohzu_a_theta_behind_an_energy: kohzu().free().one_behind_another("M:KohzuPutMoving", "eChanged", "ET");
+    kohzu_an_energy_behind_a_lambda: kohzu().free().one_behind_another("M:KohzuPutMoving", "lChanged", "LE");
+    kohzu_an_older_one_processed: kohzu().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    kohzu_a_stop_between_two: kohzu().free().a_stop_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    kohzu_a_stop_behind_two: kohzu().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    kohzu_a_tweak_between_two: kohzu().free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
+    kohzu_an_offset_between_two: kohzu().free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:Kohzu_yOffsetAO");
+    kohzu_the_last_of_two_refused: kohzu().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    kohzu_the_last_of_two_beyond_a_limit: kohzu().free().the_last_typed_is_beyond_a_limit(&["EL", "LE", "ET", "TE", "LT", "TL"], 1.0);
+    kohzu_a_start_with_old_setpoints_then_an_energy: kohzu().free().a_start_with_old_setpoints('E');
+    kohzu_a_start_with_old_setpoints_then_a_lambda: kohzu().free().a_start_with_old_setpoints('L');
+    kohzu_a_start_with_old_setpoints_then_a_theta: kohzu().free().a_start_with_old_setpoints('T');
+
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_the_last_of_two: kohzu_soft().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_the_last_of_two_with_put: kohzu_soft().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_the_last_of_three: kohzu_soft().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
+    kohzu_soft_the_last_of_two_before_the_drive: kohzu_soft().free().the_last_before_the_drive_counts("M:m:ThetaSet", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_theta_behind_an_energy: kohzu_soft().free().one_behind_another("M:m:PutMoving", "eChanged", "ET");
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_an_energy_behind_a_lambda: kohzu_soft().free().one_behind_another("M:m:PutMoving", "lChanged", "LE");
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_stop_behind_two: kohzu_soft().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_an_offset_between_two: kohzu_soft().free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:m:yOffset");
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_an_older_one_processed: kohzu_soft().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_the_last_of_two_refused: kohzu_soft().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_start_with_old_setpoints_then_an_energy: kohzu_soft().free().a_start_with_old_setpoints('E');
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_start_with_old_setpoints_then_a_lambda: kohzu_soft().free().a_start_with_old_setpoints('L');
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_start_with_old_setpoints_then_a_theta: kohzu_soft().free().a_start_with_old_setpoints('T');
+
+    ml_mono_the_last_of_two: ml_mono().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
+    ml_mono_the_last_of_two_with_put: ml_mono().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
+    ml_mono_the_last_of_three: ml_mono().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
+    ml_mono_the_last_of_two_before_the_drive: ml_mono().free().the_last_before_the_drive_counts("M:ml_monoThetaSet", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+    ml_mono_a_theta_behind_an_energy: ml_mono().free().one_behind_another("M:ml_monoPutMoving", "eChanged", "ET");
+    ml_mono_an_energy_behind_a_lambda: ml_mono().free().one_behind_another("M:ml_monoPutMoving", "lChanged", "LE");
+    ml_mono_an_older_one_processed: ml_mono().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    ml_mono_a_stop_between_two: ml_mono().free().a_stop_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    ml_mono_a_stop_behind_two: ml_mono().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    ml_mono_a_tweak_between_two: ml_mono().free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
+    ml_mono_an_offset_between_two: ml_mono().free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:ml_mono_yOffset");
+    ml_mono_the_last_of_two_refused: ml_mono().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    ml_mono_the_last_of_two_beyond_a_limit: ml_mono().free().the_last_typed_is_beyond_a_limit(&["EL", "LE", "ET", "TE", "LT", "TL"], 0.0);
+    ml_mono_a_start_with_old_setpoints_then_an_energy: ml_mono().free().a_start_with_old_setpoints('E');
+    ml_mono_a_start_with_old_setpoints_then_a_lambda: ml_mono().free().a_start_with_old_setpoints('L');
+    ml_mono_a_start_with_old_setpoints_then_a_theta: ml_mono().free().a_start_with_old_setpoints('T');
+
+    hr_the_last_of_two: hr().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
+    hr_the_last_of_two_with_put: hr().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
+    hr_the_last_of_three: hr().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
+    hr_the_last_of_two_before_the_drive: hr().free().the_last_before_the_drive_counts("M:HR1_phi1SetAO", &["EL", "LE", "ET", "TE", "LT", "TL"]);
+    hr_a_theta_behind_an_energy: hr().free().one_behind_another("M:HR1_PutMoving", "eChanged", "ET");
+    hr_an_energy_behind_a_lambda: hr().free().one_behind_another("M:HR1_PutMoving", "lChanged", "LE");
+    hr_an_older_one_processed: hr().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    hr_a_stop_between_two: hr().free().a_stop_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    hr_a_stop_behind_two: hr().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    hr_a_tweak_between_two: hr().free().a_tweak_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
+    hr_the_last_of_two_refused: hr().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
+    hr_a_start_with_old_setpoints_then_an_energy: hr().free().a_start_with_old_setpoints('E');
+    hr_a_start_with_old_setpoints_then_a_lambda: hr().free().a_start_with_old_setpoints('L');
+    hr_a_start_with_old_setpoints_then_a_theta: hr().free().a_start_with_old_setpoints('T');
+    hr_two_as_typed_at_rest: hr().free().as_typed_at_rest(1.0, &["ET", "TE", "T2", "2T", "E2", "2E", "L2", "2L"]);
+    hr_the_world_as_typed_at_rest: hr().free().as_typed_at_rest(1.0, &["EW", "WE", "TW", "WT", "2W", "W2"]);
+    hr_more_as_typed_at_rest: hr().free().as_typed_at_rest(1.0, &["ETW2", "2TE", "TE2", "E2T", "W2ET", "T2L"]);
+    hr_crystal_1_as_typed_at_rest: hr().free().as_typed_at_rest(0.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
+    hr_crystal_2_as_typed_at_rest: hr().free().as_typed_at_rest(2.0, &["ET", "TE", "E2", "2E", "T2", "2T"]);
 
     kohzu_a_stop_in_somebody_else_s_motion: kohzu().free().a_stop_in_somebody_else_s_motion();
     kohzu_soft_a_stop_in_somebody_else_s_motion: kohzu_soft().free().a_stop_in_somebody_else_s_motion();

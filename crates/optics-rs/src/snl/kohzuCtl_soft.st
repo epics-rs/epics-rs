@@ -129,7 +129,7 @@ double  EReq;
 assign  EReq to "{P}{MONO}E";
 monitor EReq;
 evflag  E_mon;
-sync    EReq E_mon;
+syncQ    EReq E_mon 100;
 
 double  EHi;
 assign  EHi to "{P}{MONO}E.HLM";
@@ -151,7 +151,7 @@ double  lambdaReq;
 assign  lambdaReq to "{P}{MONO}Lambda";
 monitor lambdaReq;
 evflag  lambda_mon;
-sync    lambdaReq lambda_mon;
+syncQ    lambdaReq lambda_mon 100;
 
 double  lambdaHi;
 assign  lambdaHi to "{P}{MONO}Lambda.HLM";
@@ -177,7 +177,7 @@ double  thetaReq;
 assign  thetaReq to "{P}{MONO}Theta";
 monitor thetaReq;
 evflag  theta_mon;
-sync    thetaReq theta_mon;
+syncQ    thetaReq theta_mon 100;
 
 double  thetaHi;
 assign  thetaHi to "{P}{MONO}Theta.HLM";
@@ -561,10 +561,11 @@ int willViolateLimit;
  * readback, in whole steps, for its value when Moving goes to 0. */
 int	atRdbk;
 #define IS_RDBK(VAR, RDBK, STEP)	(fabs(VAR - fabs(STEP)*floor(RDBK/fabs(STEP) + .5)) < 1e-6*fabs(STEP))
-#define REQUESTS	atRdbk = (fabs(theta - thetaRdbk) <= fabs(thetaStep)); \
-	ASK_OF(ASKED_THETA, theta, theta_mon, 0, 0, IS_RDBK(theta, thetaRdbk, thetaStep), atRdbk); \
-	ASK_OF(ASKED_LAMBDA, lambda, lambda_mon, 0, 0, IS_RDBK(lambda, lambdaRdbk, lambdaStep), atRdbk); \
-	ASK_OF(ASKED_E, E, E_mon, 0, 0, IS_RDBK(E, ERdbk, EStep), atRdbk)
+#define SETPOINTS	atRdbk = (fabs(theta - thetaRdbk) <= fabs(thetaStep)); \
+	ASK_OF(ASKED_THETA, theta, thetaReq, theta_mon, 0, 0, IS_RDBK(theta, thetaRdbk, thetaStep), atRdbk); \
+	ASK_OF(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, 0, 0, IS_RDBK(lambda, lambdaRdbk, lambdaStep), atRdbk); \
+	ASK_OF(ASKED_E, E, EReq, E_mon, 0, 0, IS_RDBK(E, ERdbk, EStep), atRdbk); \
+	THE_LAST_COUNTS
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define TWEAKED	0
 #define TYPED_AFTER(PASS) \
@@ -912,6 +913,7 @@ state thetaLimits {
 state eChanged {
 	when () { 
 		if (kohzuCtlDebug) %%printf("kohzuCtl:eChanged\n");
+		REQUESTS;
 		GIVE(ASKED_LAMBDA, lambda, hc/E);
 	} state lChanged
 }
@@ -928,6 +930,7 @@ state lChanged {
 
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:lChanged\n");
+		REQUESTS;
 		GIVE(ASKED_THETA, theta, radConv * asin(lambda/D));
 	} state thChanged
 }
@@ -935,6 +938,7 @@ state lChanged {
 state thChanged {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thChanged\n");
+		REQUESTS;
 		if ((theta <= thetaLo) || (theta >= thetaHi)) {
 			sprintf(seqMsg1, "Theta constrained to LIMIT");
 			pvPut(seqMsg1);

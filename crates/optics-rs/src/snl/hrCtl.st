@@ -154,7 +154,7 @@ double  EReq;
 assign  EReq to "{P}HR{N}_EAO";
 monitor EReq;
 evflag  E_mon;
-sync    EReq E_mon;
+syncQ    EReq E_mon 100;
 
 double  EHi;
 assign  EHi to "{P}HR{N}_EAO.DRVH";
@@ -173,7 +173,7 @@ double  lambdaReq;
 assign  lambdaReq to "{P}HR{N}_LambdaAO";
 monitor lambdaReq;
 evflag  lambda_mon;
-sync    lambdaReq lambda_mon;
+syncQ    lambdaReq lambda_mon 100;
 
 double  lambdaHi;
 assign  lambdaHi to "{P}HR{N}_LambdaAO.DRVH";
@@ -192,7 +192,7 @@ double  theta1Req;
 assign  theta1Req to "{P}HR{N}_Theta1AO";
 monitor theta1Req;
 evflag  theta1_mon;
-sync    theta1Req theta1_mon;
+syncQ    theta1Req theta1_mon 100;
 
 double  theta1Hi;
 assign  theta1Hi to "{P}HR{N}_Theta1AO.DRVH";
@@ -233,7 +233,7 @@ double  theta2Req;
 assign  theta2Req to "{P}HR{N}_Theta2AO";
 monitor theta2Req;
 evflag  theta2_mon;
-sync    theta2Req theta2_mon;
+syncQ    theta2Req theta2_mon 100;
 
 double  theta2Nom;
 
@@ -433,7 +433,7 @@ double  worldOffReq;
 assign  worldOffReq to "{P}HR{N}_worldOffAO";
 monitor worldOffReq;
 evflag  worldOff_mon;
-sync    worldOffReq worldOff_mon;
+syncQ    worldOffReq worldOff_mon 100;
 
 double  worldTweakVal;
 assign  worldTweakVal to "{P}HR{N}_worldTweakAI";
@@ -597,11 +597,22 @@ double  theta2LoMot;
 #define STARTED	initSeqDone
 #define ASKED_THETA2	5
 #define ASKED_WORLD	6
-#define REQUESTS	ASK(ASKED_WORLD, worldOff, worldOff_mon, 0, 0); \
-	ASK(ASKED_THETA2, theta2, theta2_mon, theta2Lo, theta2Hi); \
-	ASK(ASKED_THETA, theta1, theta1_mon, theta1Lo, theta1Hi); \
-	ASK(ASKED_LAMBDA, lambda, lambda_mon, lambdaLo, lambdaHi); \
-	ASK(ASKED_E, E, E_mon, ELo, EHi)
+/* An energy decides the angles of the crystals that move, and in opMode 0 and 2
+ * the one angle decides the energy. In opMode 1 an angle does not: crystal 2
+ * then still follows the energy that was typed before theta 1. */
+#define SETPOINTS	ASK(ASKED_WORLD, worldOff, worldOffReq, worldOff_mon, 0, 0); \
+	ASK(ASKED_THETA2, theta2, theta2Req, theta2_mon, theta2Lo, theta2Hi); \
+	ASK(ASKED_THETA, theta1, theta1Req, theta1_mon, theta1Lo, theta1Hi); \
+	ASK(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, lambdaLo, lambdaHi); \
+	ASK(ASKED_E, E, EReq, E_mon, ELo, EHi); \
+	YIELD(ASKED_THETA2, theta2, opMode != 0 && BY_ENERGY(ASKED_THETA2)); \
+	YIELD(ASKED_THETA, theta1, opMode != 2 && BY_ENERGY(ASKED_THETA)); \
+	YIELD(ASKED_LAMBDA, lambda, BEATS(ASKED_E, ASKED_LAMBDA) || BY_ANGLE(ASKED_LAMBDA)); \
+	YIELD(ASKED_E, E, BEATS(ASKED_LAMBDA, ASKED_E) || BY_ANGLE(ASKED_E))
+#define BY_ENERGY(WHAT)	(BEATS(ASKED_E, WHAT) || BEATS(ASKED_LAMBDA, WHAT))
+#define BY_ANGLE(WHAT)	((opMode == 0 && BEATS(ASKED_THETA, WHAT)) || \
+	(opMode == 2 && BEATS(ASKED_THETA2, WHAT)))
+#define BACK_TO(PREV)	PREV
 #define PHI_LIMITS_TYPED	(efTest(phi1MotHiLim_mon) || efTest(phi1MotLoLim_mon) || \
 	efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon))
 #define LATTICE_TYPED	(efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) || \
@@ -615,10 +626,10 @@ double  theta2LoMot;
 #define FOR_USE_SET	5
 #define FOR_OP_MODE	6
 #define FOR_GEOM	7
-#define TH2_INC	17
-#define TH2_DEC	18
-#define WORLD_INC	19
-#define WORLD_DEC	20
+#define TH2_INC	19
+#define TH2_DEC	20
+#define WORLD_INC	21
+#define WORLD_DEC	22
 #define TWEAKS_AFTER(PASS, ELSE) \
 	E_TWEAKS_AFTER(PASS, \
 	FIRST(TH_INC, th1TweakInc, PASS, \
@@ -637,7 +648,12 @@ double  theta2LoMot;
 	FIRST(FOR_OP_MODE, efTest(opMode_mon), PASS, \
 	FIRST(FOR_GEOM, efTest(Geom_mon), PASS, \
 	FIRST(FOR_SETPOINT, asked, PASS, \
-	TWEAKS_AFTER(PASS, PUT_NOW)))))))))
+	FIRST(FOR_SETPOINT + 1, asked, PASS, \
+	FIRST(FOR_SETPOINT + 2, asked, PASS, \
+	FIRST(FOR_SETPOINT + 3, asked, PASS, \
+	TWEAKS_AFTER(PASS, PUT_NOW))))))))))))
+/* An energy, both angles and the world offset may wait beside each other. */
+#define FOR_SETPOINTS	(putPass >= FOR_SETPOINT && putPass < E_INC)
 /* While Put waits for one kind, waitForCmnd serves no other. */
 #define TURN(KIND)	(!putVals || putPass == NO_PUT || putPass == KIND)
 /* The motors' angles and the energy that belong to theta 1 and theta 2. */
@@ -951,7 +967,7 @@ ss hr_Ctl
 			efSet(phi2MotRdbkPseudo_mon);
 		} state updateRdbk
 
-		when (TURN(FOR_SETPOINT) && (asked || efTest(E_mon) || efTest(lambda_mon) ||
+		when ((TURN(FOR_SETPOINT) || FOR_SETPOINTS) && (asked || efTest(E_mon) || efTest(lambda_mon) ||
 				efTest(theta1_mon) || efTest(theta2_mon) || efTest(worldOff_mon))) {
 			REQUESTS;
 		} state request
@@ -1278,6 +1294,7 @@ ss hr_Ctl
 		}
 		when () {                
 			if (hrCtlDebug) %%printf("hrCtl:eChanged\n");
+			REQUESTS;
 			GIVE(ASKED_LAMBDA, lambda, hc/E);
 		} state lChanged
 	}
@@ -1305,12 +1322,14 @@ ss hr_Ctl
 		when (opMode == 0) {
 			if (hrCtlDebug) %%printf("hrCtl:lChanged, opMode 0\n");
 			/* single-crystal mode */
+			REQUESTS;
 			GIVE(ASKED_THETA, theta1, asin(lambda/D1) * R2D);
 		} state thChanged
 
 		when (opMode == 1) {
 			if (hrCtlDebug) %%printf("hrCtl:lChanged, opMode 1\n");
 			/* two crystals locked together */
+			REQUESTS;
 			GIVE(ASKED_THETA, theta1, asin(lambda/D1) * R2D);
 			GIVE(ASKED_THETA2, theta2, asin(lambda/D2) * R2D);
 		} state thChanged
@@ -1323,6 +1342,7 @@ ss hr_Ctl
 			 * We regard theta 1 as defining the nominal energy, and
 			 * can move theta 2 to vary energy by a small amount.
 			 */
+			REQUESTS;
 			GIVE(ASKED_THETA2, theta2, asin(lambda/D2) * R2D);
 		} state thChanged
 	}
@@ -1333,6 +1353,7 @@ ss hr_Ctl
 		}
 		when () {
 			if (hrCtlDebug) %%printf("hrCtl:thChanged\n");
+			REQUESTS;
 			if (!useSetMode && ((theta1 <= theta1Lo) || (theta1 >= theta1Hi))) {
 				sprintf(seqMsg1, "Theta 1 constrained to LIMIT");
 				pvPut(seqMsg1);
@@ -1458,7 +1479,7 @@ ss hr_Ctl
 		when (putPass != NO_PUT && putPass < FOR_SETPOINT) {
 		} state waitForCmndReady
 
-		when (putPass == FOR_SETPOINT) {
+		when (FOR_SETPOINTS) {
 		} state request
 
 		when (FOR_TWEAK) {

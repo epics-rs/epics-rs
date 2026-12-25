@@ -5,9 +5,9 @@
 //! One case per boundary: a server run alone or under `IocApplication`,
 //! drain set or unset, SIGTERM or SIGINT, and an inherited `SIG_IGN`.
 //!
-//! Linux only: which signals the child catches is read from
-//! `/proc/<pid>/status`. The CA server is `tokio_backend` only.
-#![cfg(all(target_os = "linux", tokio_backend))]
+//! The plain cases run on every unix. The modules, and what reads
+//! `/proc/<pid>/status`, are Linux only. The CA server is `tokio_backend` only.
+#![cfg(all(unix, tokio_backend))]
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
@@ -76,6 +76,7 @@ fn spawn_child_with(
 }
 
 /// Whether the process `pid`, or "self", catches `sig`.
+#[cfg(target_os = "linux")]
 fn catches(pid: &str, sig: i32) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let mask = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
@@ -119,10 +120,9 @@ fn ended(child: &mut Ioc, within: Duration) -> Option<ExitStatus> {
     None
 }
 
-/// Check the child ends killed by `sig` within `within`, having run its
-/// exit callbacks.
-fn killed_by(mut child: Ioc, rx: &Receiver<String>, sig: i32, within: Duration) {
-    let st = ended(&mut child, within).expect("the IOC outlived the signal");
+/// Check the child ends killed by `sig`, having run its exit callbacks.
+fn killed_by(mut child: Ioc, rx: &Receiver<String>, sig: i32) {
+    let st = ended(&mut child, fact_budget::FACT_BUDGET).expect("the IOC outlived the signal");
     assert_eq!(st.signal(), Some(sig), "{st:?}");
     // Both readers of the ended child stop at its EOF, and with them `rx`.
     assert!(
@@ -153,7 +153,7 @@ fn standalone_stopped_by(test: &str, sig: i32) {
     let (mut child, rx) = spawn_child(test, None, None);
     serves(&rx);
     kill(&mut child, sig);
-    killed_by(child, &rx, sig, Duration::from_secs(5));
+    killed_by(child, &rx, sig);
 }
 
 #[epics_base_rs::epics_test]
@@ -187,7 +187,7 @@ async fn standalone_after_an_ioc_ends_at_once() {
         );
         serves(&rx);
         kill(&mut child, sig);
-        killed_by(child, &rx, sig, Duration::from_secs(5));
+        killed_by(child, &rx, sig);
     }
 }
 
@@ -204,7 +204,7 @@ async fn standalone_sigterm_with_an_empty_drain_ends_at_once() {
     );
     serves(&rx);
     kill(&mut child, libc::SIGTERM);
-    killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
+    killed_by(child, &rx, libc::SIGTERM);
 }
 
 #[epics_base_rs::epics_test]
@@ -222,9 +222,10 @@ async fn standalone_sigint_ends_at_once() {
 /// ends killed by it.
 fn drains_then_ends(child: Ioc, rx: Receiver<String>) {
     let mut child = child;
+    let asked = Instant::now();
     kill(&mut child, libc::SIGTERM);
-    assert_eq!(ended(&mut child, Duration::from_millis(400)), None);
-    killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(10));
+    killed_by(child, &rx, libc::SIGTERM);
+    assert!(asked.elapsed() >= Duration::from_secs(1), "no grace");
 }
 
 #[epics_base_rs::epics_test]
@@ -256,7 +257,7 @@ async fn standalone_sigterm_with_an_endless_drain_waits() {
     kill(&mut child, libc::SIGTERM);
     assert_eq!(ended(&mut child, Duration::from_millis(400)), None);
     kill(&mut child, libc::SIGINT);
-    killed_by(child, &rx, libc::SIGINT, Duration::from_secs(5));
+    killed_by(child, &rx, libc::SIGINT);
 }
 
 #[epics_base_rs::epics_test]
@@ -266,14 +267,15 @@ async fn standalone_sigint_with_drain_ends_at_once() {
     }
     let (mut child, rx) = spawn_child(
         "ca_signal_exit::standalone_sigint_with_drain_ends_at_once",
-        Some("30"),
+        Some("3600"),
         None,
     );
     serves(&rx);
     kill(&mut child, libc::SIGINT);
-    killed_by(child, &rx, libc::SIGINT, Duration::from_secs(5));
+    killed_by(child, &rx, libc::SIGINT);
 }
 
+#[cfg(target_os = "linux")]
 #[epics_base_rs::epics_test]
 async fn standalone_keeps_an_inherited_sig_ign() {
     if own_process::is_child() {
@@ -289,7 +291,7 @@ async fn standalone_keeps_an_inherited_sig_ign() {
     kill(&mut child, libc::SIGINT);
     assert_eq!(ended(&mut child, Duration::from_millis(500)), None);
     kill(&mut child, libc::SIGTERM);
-    killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
+    killed_by(child, &rx, libc::SIGTERM);
 }
 
 /// The child: a CA server that is a part of something else.
@@ -373,7 +375,7 @@ async fn ioc_sigterm_without_drain_ends_at_once() {
     );
     serves(&rx);
     kill(&mut child, libc::SIGTERM);
-    killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
+    killed_by(child, &rx, libc::SIGTERM);
 }
 
 /// Before its `iocInit` the IOC has nothing to stop: it ends as a C one does.
@@ -483,17 +485,17 @@ async fn ioc_sigint_with_drain_ends_at_once() {
     }
     let (mut child, rx) = spawn_child(
         "ca_signal_exit::ioc_sigint_with_drain_ends_at_once",
-        Some("30"),
+        Some("3600"),
         None,
     );
     serves(&rx);
     kill(&mut child, libc::SIGINT);
-    killed_by(child, &rx, libc::SIGINT, Duration::from_secs(5));
+    killed_by(child, &rx, libc::SIGINT);
 }
 
 /// Whatever ends the process, the DNS records the server registered are
 /// withdrawn first.
-#[cfg(feature = "discovery-dns-update")]
+#[cfg(all(target_os = "linux", feature = "discovery-dns-update"))]
 pub(crate) mod registered_in_dns {
     use super::with_a_save_under_way::{by_main, dropped_on_a_line, eof};
     use super::with_a_write_open::{
@@ -1195,6 +1197,7 @@ pub(crate) mod registered_in_dns {
 
 /// Whatever ends the process, the audit log says first what the server knows
 /// of the writes it leaves behind.
+#[cfg(target_os = "linux")]
 mod with_a_write_open {
     use super::*;
 
@@ -1550,6 +1553,7 @@ mod with_a_write_open {
 }
 
 /// Whatever ends the process, the save under way is finished first.
+#[cfg(target_os = "linux")]
 mod with_a_save_under_way {
     use super::with_a_write_open::{
         a_line, a_line_comes_in, by_exit, by_sigterm, child, child_on, child_on_its_only_thread,
@@ -2008,6 +2012,7 @@ mod with_a_save_under_way {
 
 /// A program that runs the exit callbacks and goes on, as `call_at_exits`
 /// lets it, still ends by a signal.
+#[cfg(target_os = "linux")]
 mod after_the_exit_callbacks {
     use super::with_a_write_open::{a_line, a_line_comes_in, child};
     use super::*;
@@ -2094,6 +2099,7 @@ mod after_the_exit_callbacks {
 }
 
 /// `main` cannot end the process while another thread is ending it.
+#[cfg(target_os = "linux")]
 mod while_the_exit_callbacks_run {
     use super::with_a_write_open::{by_exit, by_sigterm, child, ended_within_the_budget};
     use super::*;
@@ -2398,6 +2404,7 @@ mod while_the_exit_callbacks_run {
 /// A signal ends the process once the server's run has gone too, and is the
 /// caller's if that dropped the run for it.
 #[expect(clippy::disallowed_methods, reason = "a program's own listener")]
+#[cfg(target_os = "linux")]
 mod once_the_run_has_gone {
     use super::with_a_write_open::{a_line_comes_in, child};
     use super::*;
@@ -2523,7 +2530,7 @@ mod once_the_run_has_gone {
                         let (mut child, rx) = spawn(TEST, how, None, None);
                         has_gone(&rx);
                         kill(&mut child, sig);
-                        killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
+                        killed_by(child, &rx, sig);
                     });
                 }
             }
@@ -2636,7 +2643,7 @@ mod once_the_run_has_gone {
                         let saving = ended(&mut child, Duration::from_millis(400));
                         assert_eq!(saving, None, "{how} {sig}");
                         kill(&mut child, sig);
-                        killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
+                        killed_by(child, &rx, sig);
                     });
                 }
             }
@@ -2694,7 +2701,7 @@ mod once_the_run_has_gone {
             has_gone(&rx);
             kill(&mut child, sig);
             assert!(rx.iter().any(|line| line.contains(STOPPED)), "{sig}");
-            killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
+            killed_by(child, &rx, sig);
         }
     }
 
@@ -2724,7 +2731,7 @@ mod once_the_run_has_gone {
         kill(&mut child, libc::SIGTERM);
         has_gone(&rx);
         assert_eq!(ended(&mut child, Duration::from_millis(400)), None);
-        killed_by(child, &rx, libc::SIGTERM, fact_budget::FACT_BUDGET);
+        killed_by(child, &rx, libc::SIGTERM);
     }
 
     #[test]
@@ -2749,13 +2756,14 @@ mod once_the_run_has_gone {
         kill(&mut child, libc::SIGINT);
         assert_eq!(ended(&mut child, Duration::from_millis(500)), None);
         kill(&mut child, libc::SIGTERM);
-        killed_by(child, &rx, libc::SIGTERM, fact_budget::FACT_BUDGET);
+        killed_by(child, &rx, libc::SIGTERM);
     }
 }
 
 /// A run that its caller holds and does not poll: a signal ends the process all
 /// the same, unless the caller goes on with the run or drops it in time.
 #[expect(clippy::disallowed_methods, reason = "a program's own listener")]
+#[cfg(target_os = "linux")]
 mod while_the_run_is_held {
     use super::once_the_run_has_gone::{
         BOTH, GONE, HOW, Lines, caught, gone, has_gone, how, once, saves_then_exits, server,

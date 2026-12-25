@@ -20,7 +20,7 @@ use epics_ca_rs::protocol::{
     CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_READ_NOTIFY,
     CA_PROTO_SEARCH, CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
-use epics_libcom_rs::runtime::sync::oneshot::{self, error::TryRecvError};
+use epics_libcom_rs::runtime::sync::oneshot;
 use epics_libcom_rs::runtime::task::{Instant, deadline_from_now, sleep, timeout};
 use fact_budget::FACT_BUDGET;
 
@@ -447,6 +447,13 @@ fn an_asynchronous_local_target_holds_up_no_put_to_a_server() {
     });
 }
 
+async fn completes((value, done): (f64, oneshot::Receiver<()>)) {
+    timeout(FACT_BUDGET, done)
+        .await
+        .unwrap_or_else(|_| panic!("the put of {value} completes"))
+        .expect("its completion");
+}
+
 /// Puts with a completion, which do not wait for the one before to complete.
 #[test]
 fn completion_puts_through_one_link_are_read_in_the_order_made() {
@@ -459,17 +466,21 @@ fn completion_puts_through_one_link_are_read_in_the_order_made() {
         let server = Server::start(port, false);
         let db = ioc_of(&[&server], &["LINK".to_string()]).await;
         let puts = async || {
-            // A put the next one displaced, before the link took it, is complete.
             let mut made: Vec<(f64, oneshot::Receiver<()>)> = Vec::new();
             let deadline = deadline_from_now(FACT_BUDGET);
             let mut value = 0.0;
             while made.len() < 10 {
                 assert!(Instant::now() < deadline, "{} puts wait", made.len());
                 value += 1.0;
+                let displaced = db.external_link_puts_coalesced();
                 let put = db.put_link_notify("LINK_", "OUT", EpicsValue::Double(value));
-                made.push((value, put.await.expect("the record")));
+                let put = put.await.expect("the record");
+                if db.external_link_puts_coalesced() > displaced {
+                    completes(made.pop().expect("the put before")).await;
+                }
+                made.push((value, put));
+                // not-a-wait: pacing, so that the link may take a put
                 sleep(Duration::from_millis(5)).await;
-                made.retain_mut(|(_, done)| matches!(done.try_recv(), Err(TryRecvError::Empty)));
             }
             made
         };
@@ -481,11 +492,8 @@ fn completion_puts_through_one_link_are_read_in_the_order_made() {
             .map(|(value, _)| ("LINK".to_string(), true, *value))
             .collect();
         assert_eq!(read, puts);
-        for (value, done) in made {
-            timeout(FACT_BUDGET, done)
-                .await
-                .unwrap_or_else(|_| panic!("the put of {value} completes"))
-                .expect("its completion");
+        for put in made {
+            completes(put).await;
         }
     });
 }

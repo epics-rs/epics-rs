@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::server::snapshot::Snapshot;
 
-use crate::pv::{NO_CONTEXT, PvEvent, PvEventType, PvVar, pv_time_get_current_double};
+use crate::pv::{NO_CONTEXT, NewChannel, PvEvent, PvEventType, PvVar, pv_time_get_current_double};
 use crate::pvt::{DbChan, ProgDyn, Program, PvFailure, PvMeta, PvReq, QueueElem, ReqState};
 use crate::task::BufSrc;
 use crate::types::{ChId, CharPtr, NOEVFLAG, PvSevr, PvStat};
@@ -28,22 +28,24 @@ impl<V: ProgramVars> Program<V> {
     pub fn seq_connect(self: &Arc<Self>, wait: bool) -> PvStat {
         for (n, chan) in self.chans.iter().enumerate() {
             let ch = ChId(n as u32);
-            // Held across the create, so a network pv's connection handler,
-            // which runs only after it returns, finds the pv stored.
-            let mut d = self.dynamic.lock();
-            let named = d.dbch(ch).map(|dbch| (dbch.db_name.clone(), dbch.binding));
+            let named = (self.dynamic.lock().dbch(ch)).map(|d| (d.db_name.clone(), d.binding));
             let Some((name, binding)) = named else {
                 continue;
             };
-            if let Err((_, message)) = self.pv_var_create(&mut d, ch, &name, binding) {
-                errlog_sev_vprintf(
-                    ErrlogSevEnum::Fatal,
-                    format_args!(
-                        "seq_connect(var '{}', pv '{name}'): pvVarCreate() failure: {message}\n",
-                        chan.def.var_name
-                    ),
-                );
-                d.drop_uncreated_dbch(ch);
+            let created = NewChannel::create(&self.pv_sys, &name);
+            let mut d = self.dynamic.lock();
+            match created {
+                Ok(new) => self.pv_var_store(&mut d, ch, &name, new, binding),
+                Err(_) => {
+                    errlog_sev_vprintf(
+                        ErrlogSevEnum::Fatal,
+                        format_args!(
+                            "seq_connect(var '{}', pv '{name}'): pvVarCreate() failure: {NO_CONTEXT}\n",
+                            chan.def.var_name
+                        ),
+                    );
+                    d.drop_uncreated_dbch(ch);
+                }
             }
         }
         self.pv_sys.flush();
@@ -224,34 +226,32 @@ impl<V: ProgramVars> Program<V> {
         );
     }
 
-    /// `pvVarCreate` of `name` for channel `ch`, assigned as `binding`, with
-    /// `seq_conn_handler` as its connection callback: what `seq_connect` and
-    /// `pvAssign` call, holding `dynamic` as `d`. An in-process pv is
-    /// connected here, under that hold, as `dbChannelIO::initiateConnect`
-    /// runs `seq_conn_handler` inside `ca_create_channel` under the
-    /// recursive `sp->lock`. A failure carries what C's `pvVarGetMess`
-    /// would then return.
-    pub fn pv_var_create(
+    /// The rest of `pvVarCreate` for channel `ch`, assigned as `binding`:
+    /// `new` is made of `name` before the caller took `dynamic` (`d`), the
+    /// hold its connection callback `seq_conn_handler` waits for. An
+    /// in-process pv is connected here, under that hold, as
+    /// `dbChannelIO::initiateConnect` runs `seq_conn_handler` inside
+    /// `ca_create_channel` under the recursive `sp->lock`.
+    pub(crate) fn pv_var_store(
         self: &Arc<Self>,
         d: &mut ProgDyn,
         ch: ChId,
         name: &str,
+        new: NewChannel,
         binding: u64,
-    ) -> Result<(), (PvStat, &'static str)> {
+    ) {
         let prog = Arc::downgrade(self);
-        let pvid = PvVar::create(&self.pv_sys, name, move |connect| {
+        let pvid = PvVar::open(&self.pv_sys, name, new, move |connect| {
             if let Some(prog) = prog.upgrade() {
                 prog.seq_conn_handler(ch, binding, connect)
             }
-        })
-        .map_err(|status| (status, NO_CONTEXT))?;
+        });
         let in_process = pvid.in_process().then(|| pvid.count());
         d.set_pvid(ch, Arc::new(pvid));
         if in_process.is_some() {
             self.conn_change(d, ch, in_process);
             self.ss_wakeup(0);
         }
-        Ok(())
     }
 
     /// `seq_conn_handler` of the pv assigned as `binding`, with the element
@@ -403,7 +403,7 @@ impl<V: ProgramVars> Program<V> {
             PvEventType::Get => !self.table.vars.safe(),
             PvEventType::Put => false,
         };
-        let ef = Some(d.synced_to[n]).filter(|&ef| ef != NOEVFLAG);
+        let ef = Some(d.synced_to(ch)).filter(|&ef| ef != NOEVFLAG);
         let newly_set = ef.is_some_and(|ef| !self.set_flag(d, ef));
         let awaited = req.filter(|req| req.awaited.load(Ordering::Relaxed));
         for (nss, ss) in self.ss.iter().enumerate() {
@@ -540,7 +540,7 @@ mod tests {
         ProgOptions, SEQ_MAGIC, SeqChan, SeqProgram, SeqSs, SeqState, StateOptions, VarModel,
     };
     use crate::pv::PvSystem;
-    use crate::pvt::{Chan, SeqEvent, SeqMacros, Sscb, SyncSem, VarBlock};
+    use crate::pvt::{Chan, Dynamic, SeqEvent, SeqMacros, Sscb, SyncSem, VarBlock};
     use crate::queue::SeqQueue;
     use crate::state_set::StateSet;
     use crate::types::{EfId, PrimType, PvType, bit_test};
@@ -641,7 +641,7 @@ mod tests {
         if def.ef_id != NOEVFLAG {
             synced[def.ef_id.0 as usize].push(X);
         }
-        let mut d = ProgDyn::new(1, Box::new([0]), synced.into(), Box::new([def.ef_id]));
+        let mut d = ProgDyn::new(1, Box::new([0]), synced.into(), &[def.ef_id]);
         d.init_dbch(X, "X".into(), monitored);
         d.set_pvid(X, Arc::new(PvVar::unconnected("X")));
         let ss = SS.iter().map(|def| Sscb {
@@ -683,7 +683,7 @@ mod tests {
                 .collect(),
             ss: ss.collect(),
             macros: SeqMacros::default(),
-            dynamic: Mutex::new(d),
+            dynamic: Dynamic::new(d),
             die: AtomicBool::new(false),
             ready: SeqEvent::default(),
             dead: SeqEvent::default(),
@@ -1061,14 +1061,12 @@ mod tests {
     }
 
     #[test]
-    fn a_create_without_a_context_fails_with_the_reason() {
+    fn a_create_without_a_context_fails() {
         let p = prog(false);
-        let binding = binding(&p);
-        let created = p.pv_var_create(&mut p.dynamic.lock(), X, "X", binding);
-        let Err((status, message)) = created else {
-            panic!("created without a reactor");
-        };
-        assert_eq!((status, message), (PvStat::Error, NO_CONTEXT));
+        assert!(matches!(
+            NewChannel::create(&p.pv_sys, "X"),
+            Err(PvStat::Error)
+        ));
     }
 
     #[test]

@@ -1642,8 +1642,7 @@ impl MotorRecord {
             self.refuse_move_restore_lasts();
             return;
         };
-        let last = self.internal.loads.last();
-        let loaded = last.map(|load| load.position * self.conv.mres);
+        let loaded = self.internal.loads.last().map(|load| load.to);
         let dval = loaded.unwrap_or(self.internal.ldvl);
         let sent = loaded.unwrap_or(self.internal.sent.to);
         let off = self.pos.off;
@@ -1866,7 +1865,10 @@ impl MotorRecord {
     fn load_resolution(&mut self, effects: &mut ProcessEffects) {
         if let Some(counts) = self.internal.other_counts {
             self.send_encoder_ratio(effects);
-            let loading = Some(self.resolution());
+            let loading = Some(Loading {
+                taken: self.resolution(),
+                refused: counts.now,
+            });
             self.internal.other_counts = Some(OtherCounts { loading, ..counts });
         }
     }

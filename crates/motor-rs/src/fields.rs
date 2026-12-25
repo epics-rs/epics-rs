@@ -519,11 +519,19 @@ pub(crate) struct Resolution {
 /// A controller whose position is not counted in the record's resolution yet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct OtherCounts {
+    /// Of RMP and REP.
     pub now: Resolution,
-    /// Of the position on its way there, which no status comes before.
-    pub loading: Option<Resolution>,
+    pub loading: Option<Loading>,
     /// A soft limit went out in them.
     pub limits: bool,
+}
+
+/// What a count is worth after the load on its way there, which no status comes
+/// before.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Loading {
+    pub taken: Resolution,
+    pub refused: Resolution,
 }
 
 /// What ends a motion short of its target.
@@ -590,6 +598,14 @@ impl Sent {
         Self {
             to,
             phase: Phase::Rested,
+        }
+    }
+
+    /// What was sent ends at the count it was sent with, now worth `by` times as
+    /// much.
+    pub(crate) fn recount(&mut self, by: f64) {
+        if self.phase == Phase::Running || self.is_rested() {
+            self.to *= by;
         }
     }
 

@@ -218,31 +218,66 @@ impl MotorRecord {
         self.process_motor_info_fields(initcall);
     }
 
-    /// The controller has come to count in the record's resolution. MRES keeps
-    /// the raw limits, a limit sent before that does not.
+    /// The controller counts in the record's resolution, or does so after the
+    /// load on its way: what is there keeps its number of counts. MRES
+    /// keeps the raw limits, a limit sent before that does not.
     pub(super) fn count_as_shown(&mut self) {
-        // What was sent ends at the count it was sent with.
-        let recount = self.conv.mres / self.sent_in().mres;
-        let sent = self.internal.sent;
-        if sent.phase == Phase::Running || sent.is_rested() {
-            self.internal.sent.to *= recount;
-        }
+        let Some(counts) = self.internal.other_counts else {
+            return;
+        };
+        let shown = self.resolution();
+        let after = counts.loading.unwrap_or(Loading {
+            taken: counts.now,
+            refused: counts.now,
+        });
+        let taken = shown.mres / after.taken.mres;
+        let refused = shown.mres / after.refused.mres;
+        self.internal.sent.recount(taken);
         for load in &mut self.internal.loads {
-            load.to *= recount;
+            load.to *= taken;
+            load.dval *= refused;
+            load.sent *= refused;
         }
-        let counts = self.internal.other_counts.take();
-        if counts.is_some_and(|c| c.limits) {
+        self.internal.other_counts = counts.loading.map(|_| OtherCounts {
+            now: Resolution {
+                mres: counts.now.mres * taken,
+                eres: counts.now.eres * (shown.eres / after.taken.eres),
+            },
+            loading: Some(Loading {
+                taken: shown,
+                refused: shown,
+            }),
+            limits: false,
+        });
+        if counts.limits {
             self.set_dial_limit(true);
             self.set_dial_limit(false);
         }
     }
 
-    /// The controller goes on counting as before a load the port refused.
+    /// The load on its way was taken, or refused by the port.
+    fn end_loading(&mut self, taken: bool) {
+        let shown = self.resolution();
+        let Some(counts) = &mut self.internal.other_counts else {
+            return;
+        };
+        if let Some(loading) = counts.loading.take() {
+            if taken {
+                counts.now = loading.taken;
+            } else {
+                let recount = loading.refused.mres / counts.now.mres;
+                self.internal.sent.recount(recount);
+                counts.now = loading.refused;
+            }
+            if counts.now == shown {
+                self.count_as_shown();
+            }
+        }
+    }
+
     fn unload_refused(&mut self) {
-        if self.internal.load_refused()
-            && let Some(counts) = &mut self.internal.other_counts
-        {
-            counts.loading = None;
+        if self.internal.load_refused() {
+            self.end_loading(false);
         }
     }
 
@@ -250,14 +285,7 @@ impl MotorRecord {
     /// REP, MSTA and RVEL (devMotorAsyn.c:449-476).
     fn store_status(&mut self, status: &asyn_rs::interfaces::motor::MotorStatus) {
         self.internal.in_flight = InFlight::Nothing;
-        if let Some(counts) = &mut self.internal.other_counts
-            && let Some(now) = counts.loading.take()
-        {
-            counts.now = now;
-            if now == self.resolution() {
-                self.count_as_shown();
-            }
-        }
+        self.end_loading(true);
         // `(epicsInt32)floor(x + 0.5)`, half toward +inf and INT_MIN out of
         // range (x86) — not NINT, which the other raw conversions in this
         // file (rdif, rval, URIP rrbv) use.
@@ -484,7 +512,10 @@ impl MotorRecord {
     /// The resolution the controller counts in when a command gets to it.
     pub(super) fn sent_in(&self) -> Resolution {
         let other = self.internal.other_counts;
-        other.map_or_else(|| self.resolution(), |c| c.loading.unwrap_or(c.now))
+        other.map_or_else(
+            || self.resolution(),
+            |c| c.loading.map_or(c.now, |loading| loading.taken),
+        )
     }
 
     /// Nothing is gone to any more: the targets take the place of the axis.
@@ -818,7 +849,10 @@ impl MotorRecord {
         self.internal.other_counts = loaded.map(|_| OtherCounts {
             limits: false,
             now: self.resolution(),
-            loading: Some(self.resolution()),
+            loading: Some(Loading {
+                taken: self.resolution(),
+                refused: self.resolution(),
+            }),
         });
     }
 }

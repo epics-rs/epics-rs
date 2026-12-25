@@ -74,7 +74,7 @@ impl Stage {
         let seen = self.seen(self.place);
         let axis = &mut self.axis;
         let sent = match word {
-            "SET" | "FOFF" | "RTRY" => return axis.set(word, value as i16),
+            "SET" | "FOFF" | "RTRY" | "NTM" => return axis.set(word, value as i16),
             "BDST" | "DLY" | "BVEL" | "RDBD" | "DHLM" | "DLLM" => return axis.write(word, value),
             "LOOP" => return axis.close_the_loop(),
             "LOOPOFF" => return axis.set("OMSL", 0),
@@ -91,9 +91,17 @@ impl Stage {
                 axis.pass()
             }
             // In SET mode the record takes the counts for the new ones.
-            "MRES" => {
-                axis.write("MRES", value);
-                if axis.rec.conv.set != 0 {
+            "MRES" | "ERES" | "UREV" | "SREV" | "UEIP" => {
+                let shown = axis.rec.conv.mres;
+                match word {
+                    "SREV" => axis.put(word, EpicsValue::Long(value as i32)),
+                    "UEIP" => axis.set(word, value as i16),
+                    _ => axis.write(word, value),
+                }
+                let value = axis.rec.conv.mres;
+                // As in C, the MRES UREV and SREV give is new only if it differs.
+                let new = value != shown || !matches!(word, "UREV" | "SREV");
+                if new && axis.rec.conv.set != 0 {
                     let recount = |(place, counts): (f64, f64)| (place * (value / counts), value);
                     self.to = self.to.map(|to| recount((to, self.counts)).0);
                     self.before = recount(self.before);
@@ -1159,9 +1167,16 @@ fn any_resolution(seed: u64, orders: usize) {
     let mut draw = random(seed);
     for _ in 0..orders {
         let retries = draw(2) * 99;
-        let mut stage = Stage::run(&format!("DHLM 1000;DLLM -1000;RTRY {retries};settle"));
+        // NTM would judge a move by the readback of before a load.
+        let limits = "DHLM 1000;DLLM -1000;NTM 0";
+        let mut stage = Stage::run(&format!("{limits};RTRY {retries};VAL 5;settle"));
         // VAL names another dial once the load that set OFF is refused.
         let (mut want, mut named, mut waits) = (Nothing, None, false);
+        // Moved only by an order in SET mode, where the end of it is known.
+        let mut off = Some(0.0);
+        // The targets may stay where the axis is not, as in C, or be those of a
+        // position that waits behind a stop, and VAL names those.
+        let mut behind = false;
         for _ in 0..8 {
             let rec = &stage.axis.rec;
             let (pos, conv) = (&rec.pos, &rec.conv);
@@ -1169,13 +1184,31 @@ fn any_resolution(seed: u64, orders: usize) {
             let rests = stage.to.is_none();
             let done = rests && rec.stat.dmov == 1;
             let loads = rests && rec.internal.in_flight == InFlight::Load;
-            waits &= loads;
-            let (order, ends) = match draw(18) {
+            // The readback tells the place a new resolution loads.
+            let told = rec.internal.loads.is_empty();
+            let there = |dial| told && near(dial, stage.place);
+            waits &= loads && !matches!(want, Target(dial) if there(dial));
+            let (order, ends) = match draw(20) {
+                0..=4 if in_set && draw(3) == 0 => {
+                    let val = [4.0, -6.0, 8.0][draw(3)];
+                    let position = rec.internal.asked.is_position();
+                    named = None;
+                    off = match want {
+                        Position(dial) if position => Some(val - dial),
+                        _ if rests && !behind => Some(val - stage.place),
+                        _ => None,
+                    };
+                    if val == pos.val {
+                        // It loads the DVAL shown, or names the place it is not.
+                        (want, off, behind) = (Nothing, None, true);
+                    } else if let Target(_) = want {
+                        want = Nothing;
+                    }
+                    (format!("VAL {val}"), false)
+                }
                 0..=4 => {
                     let dial = [pos.dval, pos.dval, -4.0, 3.0, 7.0][draw(5)];
-                    // The readback tells the place a new resolution loads.
-                    let there = rec.internal.loads.is_empty() && near(dial, stage.place);
-                    waits = loads && !there;
+                    waits = loads && !there(dial);
                     let slows = rec.stat.mip.contains(MipFlags::STOP) && rec.stat.dmov == 0;
                     want = match in_set {
                         true => Position(dial),
@@ -1184,7 +1217,9 @@ fn any_resolution(seed: u64, orders: usize) {
                         false => Target(dial),
                     };
                     named = None;
-                    // VAL would move OFF in SET mode.
+                    if in_set {
+                        off = None;
+                    }
                     let order = match draw(if in_set { 2 } else { 3 }) {
                         0 => format!("DVAL {dial}"),
                         1 => format!("RVAL {:.0}", dial / conv.mres),
@@ -1196,11 +1231,28 @@ fn any_resolution(seed: u64, orders: usize) {
                     };
                     (order, false)
                 }
-                5 | 6 => {
-                    if in_set {
-                        want = Nothing;
-                    }
-                    (format!("MRES {}", [0.01, 0.005, 0.002][draw(3)]), false)
+                5 | 6 | 18 | 19 => {
+                    let mres = [0.01, 0.005, 0.002, conv.mres][draw(4)];
+                    let (order, mres) = match draw(6) {
+                        0 => (format!("UREV {}", mres * f64::from(conv.srev)), mres),
+                        1 => {
+                            let srev = (conv.urev / mres).round();
+                            (format!("SREV {srev}"), conv.urev / srev)
+                        }
+                        2 => (format!("ERES {mres}"), conv.mres),
+                        // Refused without an encoder; a plain change marks nothing.
+                        3 => ("UEIP 1".into(), conv.mres),
+                        _ => (format!("MRES {mres}"), mres),
+                    };
+                    let new = mres != conv.mres || !order.contains("REV");
+                    behind |= in_set && new && rec.stat.mip.intersects(MipFlags::ON_TARGET);
+                    // What went to the controller keeps its counts there.
+                    want = match want {
+                        want if !in_set || !new || rec.internal.asked.is_some() => want,
+                        Position(dial) => Position(dial * (mres / stage.counts)),
+                        _ => Nothing,
+                    };
+                    (order, false)
                 }
                 7 => {
                     // As in C, a Pause ends a motion from outside for good.
@@ -1212,12 +1264,16 @@ fn any_resolution(seed: u64, orders: usize) {
                 10 => ("SET 0".into(), false),
                 11 | 12 if rests && rec.internal.in_flight != InFlight::Nothing => {
                     // A position the controller refuses is given up.
-                    if matches!(want, Position(at) if near(at, stage.place)) {
-                        want = Nothing;
+                    if !rec.internal.loads.is_empty() {
+                        if matches!(want, Position(at) if near(at, stage.place)) {
+                            want = Nothing;
+                        }
+                        off = None;
                     }
                     ("refuse".into(), false)
                 }
                 14 => {
+                    behind |= matches!(want, Position(_));
                     want = Nothing;
                     ("STOP 1".into(), false)
                 }
@@ -1226,9 +1282,13 @@ fn any_resolution(seed: u64, orders: usize) {
                     if !(waits && matches!(want, Target(_))) {
                         want = Nothing;
                     }
+                    behind = true;
                     ("away 3".into(), false)
                 }
-                13 if !rests => (format!("at {}", stage.place + 0.5), retries == 0),
+                13 if !rests => {
+                    behind = true;
+                    (format!("at {}", stage.place + 0.5), retries == 0)
+                }
                 order => (["half", "end", "scan"][order % 3].into(), false),
             };
             stage.go_on(&order);
@@ -1258,10 +1318,95 @@ fn any_resolution(seed: u64, orders: usize) {
             assert!(near(place, dial), "{want:?} {place}: {orders}");
             assert!(near(rec.pos.dval, dial), "{want:?}: {orders}");
         }
+        if let Some(off) = off {
+            assert!(near(rec.pos.off, off), "{off} {}: {orders}", rec.pos.off);
+        }
     }
 }
 
 /// The same with every order read from DOL: in SET mode only its changes.
+#[test]
+fn a_closed_loop_goes_to_dol_beside_new_resolutions() {
+    any_led_resolution(0x1f83_d9ab_fb41_bd6b, 4000);
+}
+
+fn any_led_resolution(seed: u64, orders: usize) {
+    let mut draw = random(seed);
+    for _ in 0..orders {
+        let (mut stage, mut dol) = (Stage::new(), 5.0);
+        stage.go_on(&format!("DHLM 1000;DLLM -1000;NTM 0;FOFF {}", draw(2)));
+        stage.go_on("RTRY 99;LOOP;dol 5;settle");
+        // SET mode names the place by DOL or puts it elsewhere.
+        let mut due = true;
+        let mut off = Some(0.0);
+        for _ in 0..8 {
+            let rec = &stage.axis.rec;
+            let conv = &rec.conv;
+            let in_set = conv.set != 0;
+            let order = match draw(16) {
+                0..=3 => {
+                    let new = [dol, 3.0, 7.5, -6.0][draw(4)];
+                    if new != dol && in_set {
+                        // At rest it names the target, which may not be the place.
+                        let loads = rec.internal.in_flight == InFlight::Load;
+                        let told = stage.to.is_none() && rec.internal.asked.is_none();
+                        let known = told && (loads || near(rec.pos.dval, stage.place));
+                        off = known.then_some(new - stage.place);
+                    }
+                    if new != dol {
+                        // As in C, the number shown starts nothing.
+                        due = !in_set && (due || new != rec.internal.lval);
+                        dol = new;
+                    }
+                    format!("dol {dol}")
+                }
+                4..=7 => {
+                    let mres = [0.01, 0.005, 0.002, conv.mres][draw(4)];
+                    due &= !in_set || rec.internal.asked.is_some();
+                    match draw(5) {
+                        0 => format!("UREV {}", mres * f64::from(conv.srev)),
+                        1 => format!("SREV {}", (conv.urev / mres).round()),
+                        2 => format!("ERES {mres}"),
+                        3 => "UEIP 1".into(),
+                        _ => format!("MRES {mres}"),
+                    }
+                }
+                8 => "SPMG 1".into(),
+                9 => "SPMG 3".into(),
+                10 | 11 => {
+                    due &= in_set || rec.internal.asked.is_none();
+                    "SET 1".into()
+                }
+                12 => "SET 0".into(),
+                13 if stage.to.is_none() && rec.internal.in_flight != InFlight::Nothing => {
+                    due &= rec.internal.loads.is_empty();
+                    "refuse".into()
+                }
+                order => ["half", "end", "scan"][order % 3].into(),
+            };
+            stage.go_on(&order);
+        }
+        stage.go_on("SET 0;SPMG 3;scan;settle");
+        for new in [dol, 11.0] {
+            if new != dol {
+                stage.go_on(&format!("dol {new};settle"));
+                due = true;
+            }
+            let orders = stage.orders.join(";");
+            let (rec, place) = (&stage.axis.rec, stage.place);
+            assert_eq!(stage.counts, rec.conv.mres, "{orders}");
+            assert_eq!((rec.stat.dmov, rec.stat.mip), (1, MipFlags::empty()));
+            assert!(near(rec.pos.drbv, place), "{place}: {orders}");
+            let dial = user_to_dial(new, rec.conv.dir, rec.pos.off);
+            assert!(!due || near(place, dial), "{dial} {place}: {orders}");
+            let off = off
+                .filter(|_| !rec.conv.foff.is_frozen())
+                .unwrap_or(rec.pos.off);
+            assert!(near(rec.pos.off, off), "{off} {}: {orders}", rec.pos.off);
+        }
+    }
+}
+
 #[test]
 fn a_closed_loop_loads_or_goes_to_what_dol_changes_to() {
     any_dol(0x3c6e_f372_fe94_f82b, 4000);

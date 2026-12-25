@@ -7076,6 +7076,91 @@ fn a_target_that_is_no_number_is_refused_once_a_new_resolution_is_loaded() {
     }
 }
 
+/// The place a new resolution loads has not got there yet: the counts at hand
+/// are still the old ones.
+#[test]
+fn val_names_the_place_beside_a_second_resolution_put_in_set_mode() {
+    for (second, place) in [(0.02, 10.0), (0.05, 25.0), (-0.01, -5.0)] {
+        for led in [false, true] {
+            for refused in [false, true] {
+                let case = format!("{second} {led} {refused}");
+                let mut axis = Axis::new();
+                if led {
+                    axis.close_the_loop();
+                    axis.source(10.0);
+                } else {
+                    axis.write("VAL", 10.0);
+                }
+                assert_eq!(axis.pass(), [Move(10.0)]);
+                assert_eq!(axis.stopped(10.0), []);
+                axis.write("MRES", 0.02);
+                assert_eq!(axis.pass(), [Load(10.0)]);
+                axis.set("SET", 1);
+                axis.write("MRES", second);
+                assert_eq!(axis.pass(), []);
+                if refused {
+                    axis.refuse(&[place]);
+                    assert_eq!(counts(&mut axis, 1000.0, false), [], "{case}");
+                }
+                if led {
+                    axis.source(4.0);
+                } else {
+                    axis.put("VAL", EpicsValue::Double(4.0));
+                }
+                let mut sent = axis.pass();
+                let raw = if refused { 1000.0 } else { 500.0 };
+                let place = raw * second;
+                for _ in 0..2 {
+                    sent.extend(counts(&mut axis, raw, false));
+                }
+                let pos = &axis.rec.pos;
+                assert_eq!(sent, [], "{case}");
+                // As in C, a closed loop at rest keeps the target it went to.
+                let named = if led && refused { 10.0 } else { place };
+                assert_eq!((pos.val, pos.dval), (4.0, named), "{case}");
+                assert_eq!((pos.off, pos.drbv), (4.0 - named, place), "{case}");
+            }
+        }
+    }
+}
+
+/// 10 counted in 0.02 is 500, which the refused load of 0.04 leaves.
+#[test]
+fn a_refused_load_between_two_new_resolutions_leaves_the_place() {
+    for refused_first in [true, false] {
+        let mut axis = Axis::new();
+        axis.write("VAL", 10.0);
+        assert_eq!(axis.pass(), [Move(10.0)]);
+        assert_eq!(axis.stopped(10.0), []);
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), [Load(10.0)]);
+        assert_eq!(counts(&mut axis, 500.0, false), []);
+        axis.write("MRES", 0.04);
+        assert_eq!(axis.pass(), [Load(10.0)]);
+        let refuse = |axis: &mut Axis, dial| {
+            axis.refuse(&[dial]);
+            assert_eq!(counts(axis, 500.0, false), []);
+        };
+        if refused_first {
+            refuse(&mut axis, 10.0);
+        }
+        axis.set("SET", 1);
+        axis.write("MRES", 0.02);
+        assert_eq!(axis.pass(), []);
+        if !refused_first {
+            refuse(&mut axis, 5.0);
+        }
+        axis.put("VAL", EpicsValue::Double(4.0));
+        assert_eq!(axis.pass(), []);
+        assert_eq!(counts(&mut axis, 500.0, false), []);
+        assert_eq!(axis.target(), [4.0, 10.0, 4.0, 10.0], "{refused_first}");
+        assert_eq!((axis.rec.pos.off, axis.rec.pos.rbv), (-6.0, 4.0));
+        axis.set("SET", 0);
+        axis.write("VAL", 5.0);
+        assert_eq!(axis.pass(), [Move(11.0)], "{refused_first}");
+    }
+}
+
 #[test]
 fn a_target_beside_the_load_of_a_second_resolution_is_gone_to() {
     let mut axis = Axis::to_five();

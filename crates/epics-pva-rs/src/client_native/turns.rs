@@ -6,7 +6,7 @@
 //! place is opened where the put starts or the reply is read, and what the
 //! task makes goes out in that place.
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::collections::hash_map::{Entry, HashMap};
 
 use epics_base_rs::runtime::task::Instant;
@@ -20,51 +20,62 @@ pub(super) struct Made {
     pub(super) destroy: Option<Vec<u8>>,
 }
 
+struct Place {
+    ioid: u32,
+    /// `None` while the op has not made its request.
+    made: Option<Made>,
+}
+
 /// The open places and the requests waiting behind them. The first is always
 /// open: whoever takes one away sends what [`Self::pop_made`] gives.
 #[derive(Default)]
 pub(super) struct Turns {
-    /// The ops in the order their places were opened, those that left theirs
-    /// since among them.
-    order: VecDeque<u32>,
-    /// Each op's place, one at most: `None` while the op has not made its
-    /// request.
-    places: HashMap<u32, Option<Made>>,
+    /// By number, in the order they were opened in.
+    places: BTreeMap<u64, Place>,
+    /// The number of each op's place, one at most.
+    numbers: HashMap<u32, u64>,
+    next: u64,
 }
 
 impl Turns {
-    /// Opens a place for `ioid`'s next request behind all others.
+    /// Opens a place for `ioid`'s next request behind all others, unless it
+    /// has one.
     pub(super) fn open(&mut self, ioid: u32) {
-        self.order.push_back(ioid);
-        self.places.insert(ioid, None);
+        let Entry::Vacant(number) = self.numbers.entry(ioid) else {
+            return;
+        };
+        number.insert(self.next);
+        self.places.insert(self.next, Place { ioid, made: None });
+        self.next += 1;
     }
 
     /// Puts `frame` in `ioid`'s place, or gives it back to go out now: the
     /// place was the first, or none is left.
     pub(super) fn fill(&mut self, ioid: u32, frame: Vec<u8>, due: Instant) -> Option<Vec<u8>> {
-        let Entry::Occupied(mut place) = self.places.entry(ioid) else {
+        let Some(number) = self.numbers.get(&ioid) else {
             return Some(frame);
         };
-        if self.order.front() == Some(&ioid) {
-            place.remove();
-            self.order.pop_front();
+        if self.places.keys().next() == Some(number) {
+            self.remove(ioid);
             return Some(frame);
         }
-        place.insert(Some(Made {
+        self.places.get_mut(number)?.made = Some(Made {
             frame,
             due,
             destroy: None,
-        }));
+        });
         None
     }
 
     /// `ioid`'s request, if that still waits.
     pub(super) fn waiting(&mut self, ioid: u32) -> Option<&mut Made> {
-        self.places.get_mut(&ioid)?.as_mut()
+        let number = self.numbers.get(&ioid)?;
+        self.places.get_mut(number)?.made.as_mut()
     }
 
     pub(super) fn remove(&mut self, ioid: u32) -> Option<Made> {
-        self.places.remove(&ioid)?
+        let number = self.numbers.remove(&ioid)?;
+        self.places.remove(&number)?.made
     }
 
     /// Closes the open places ahead of `ioid`'s request, if that still waits.
@@ -72,25 +83,19 @@ impl Turns {
         if self.waiting(ioid).is_none() {
             return;
         }
-        for ahead in self.order.iter().take_while(|ahead| **ahead != ioid) {
-            if matches!(self.places.get(ahead), Some(None)) {
-                self.places.remove(ahead);
-            }
+        let ahead = self.places.range(..self.numbers[&ioid]);
+        let open = ahead.filter(|(_, place)| place.made.is_none());
+        for ioid in open.map(|(_, place)| place.ioid).collect::<Vec<_>>() {
+            self.remove(ioid);
         }
     }
 
     /// The first request, once no place is open ahead of it.
     pub(super) fn pop_made(&mut self) -> Option<(u32, Made)> {
-        while let Some(&ioid) = self.order.front() {
-            if matches!(self.places.get(&ioid), Some(None)) {
-                return None;
-            }
-            self.order.pop_front();
-            if let Some(made) = self.remove(ioid) {
-                return Some((ioid, made));
-            }
-        }
-        None
+        let first = self.places.values().next()?;
+        first.made.as_ref()?;
+        let ioid = first.ioid;
+        Some((ioid, self.remove(ioid)?))
     }
 
     pub(super) fn clear(&mut self) {
@@ -136,6 +141,17 @@ mod tests {
         assert_eq!(fill(&mut turns, 2), None);
         assert!(turns.remove(1).is_none());
         assert_eq!(made(&mut turns), [(2, vec![2], None)]);
+    }
+
+    #[test]
+    fn a_place_opened_after_one_given_back_is_the_last() {
+        let mut turns = opened([1, 2, 3]);
+        turns.remove(2);
+        turns.open(2);
+        assert_eq!(fill(&mut turns, 3), None);
+        assert_eq!(fill(&mut turns, 1), Some(vec![1]));
+        assert_eq!(made(&mut turns), [(3, vec![3], None)]);
+        assert_eq!(fill(&mut turns, 2), Some(vec![2]));
     }
 
     #[test]

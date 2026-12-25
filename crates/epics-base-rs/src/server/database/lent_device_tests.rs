@@ -2,15 +2,16 @@
 //! nothing of a cycle the record is in.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 
-use super::processing::{DeviceDone, DeviceDoneSource, HeldInstance};
+use super::processing::{DeviceDone, DeviceDoneSource, HeldInstance, InitHold};
 use super::{ProcStack, PvDatabase};
 use crate::error::{CaError, CaResult};
 use crate::runtime::sync::mpsc;
 use crate::runtime::task::block_on_sync;
 use crate::server::device_support::{
-    DeviceReadOutcome, DeviceSupport, DeviceUdf, IoIntrCmd, LentTo, ReadStart,
+    DeviceInitOutcome, DeviceReadOutcome, DeviceSupport, DeviceUdf, IoIntrCmd, LentTo, ReadStart,
+    wire_device_to_record,
 };
 use crate::server::ioc_app::DeviceSupportContext;
 use crate::server::ioc_builder::IocBuilder;
@@ -200,6 +201,46 @@ async fn a_command_that_panics_outside_a_cycle_ends_its_loan() {
     }));
     assert!(call.is_err());
     assert!(rec.read().device.is_empty());
+}
+
+/// The init call does not hold the record, so another thread may.
+#[epics_macros_rs::epics_test]
+async fn an_init_that_panics_with_the_record_held_elsewhere_ends_its_loan() {
+    struct Fails(Arc<Barrier>);
+    impl DeviceSupport for Fails {
+        fn lends_held(&self) -> bool {
+            true
+        }
+        fn init_held(&mut self, _: &mut InitHold<'_>) -> CaResult<DeviceInitOutcome> {
+            self.0.wait();
+            self.0.wait();
+            panic!("the device's own fault");
+        }
+        fn read(&mut self, _: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
+            Ok(DeviceReadOutcome::computed(DeviceUdf::Defined))
+        }
+        fn write(&mut self, _: &mut dyn Record) -> CaResult<()> {
+            Ok(())
+        }
+        fn dtyp(&self) -> &str {
+            "dev"
+        }
+    }
+
+    let (db, _) = ioc(r#"record(ai, "A") { field(DTYP, "dev") field(INP, "@x") }"#).await;
+    let rec = db.get_record("A").unwrap();
+    let step = Arc::new(Barrier::new(2));
+    let (of, its, dev) = (db.clone(), rec.clone(), Box::new(Fails(step.clone())));
+    let init = std::thread::spawn(move || wire_device_to_record(&of, &its, dev));
+    step.wait();
+    let hold = rec.lock_record().acquire();
+    step.wait();
+    // absence-window: the init must not end in it
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let early = init.is_finished();
+    drop(hold);
+    assert!(init.join().is_err());
+    assert!(!early && rec.read().device.is_empty());
 }
 
 /// `recGblCheckSimm` swaps SCAN and SSCN, and a move across I/O Intr asks the

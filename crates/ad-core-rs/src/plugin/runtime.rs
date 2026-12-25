@@ -4691,6 +4691,7 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
         wiring.register_output_at(port_name, addr as i32, output.clone());
     }
     exit::register(
+        &port_handle,
         &handle_param_tx,
         &array_sender,
         &wiring,

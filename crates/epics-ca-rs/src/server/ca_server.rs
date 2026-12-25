@@ -1048,8 +1048,8 @@ impl CaServer {
         // the one difference from C left (user decision 2026-10-17).
         #[cfg(unix)]
         use epics_base_rs::server::shutdown_signal::RunAlone;
-        // Held until the process ends, so with a drain a second SIGTERM cannot
-        // cut the exit callbacks short.
+        // Held until the process ends: with a drain no other wait may take a
+        // SIGTERM for its own.
         #[cfg(unix)]
         let alone = match self.drain_grace_secs {
             Some(grace) => {

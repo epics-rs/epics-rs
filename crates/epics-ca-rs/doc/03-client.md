@@ -191,31 +191,45 @@ The search engine combines several layered policies:
 
 1. **Early rungs** — an `Initial` or `Reconnect` search starts on the
    first `EarlyRung`. The early rungs are libca's
-   search timers (`searchTimer.cpp`) whose period, `(1 << i)` times the
-   round-trip estimate (`rung_period`), is below the ring's tick, up to
-   rung 8, 8.192 s at the 32 ms floor (`early_rung_count`). Each keeps
-   C's request and response lists: the rung's expiry (`expire`) sends
-   the waiting cids, and its next expiry moves a cid still unanswered
-   one rung up (`climb_to`), or into the ring past the top rung or a
-   rung whose period has grown to the tick. The estimate
+   search timers (`searchTimer.cpp`): their periods (`EARLY_PERIODS`,
+   `rung_period`) double from the round-trip estimate to 128 times it,
+   4.096 s at the 32 ms floor, and then repeat that three times, as far
+   as they are below the ring's tick (`early_rung_count`). A longer
+   round trip stretches no step past the last one's 4.096 s, or past
+   one round trip where that is longer. So a name nothing answers is
+   searched every 4.1 s, or every round trip, for 16.4 s, unless so
+   many are lost at once that they wait in a rung's line. Each
+   rung keeps C's request and response lists: its expiry (`expire`)
+   sends the waiting cids, and its next expiry moves a cid still
+   unanswered one rung up (`climb_to`), or into the ring past the last
+   rung. The estimate
    (`RoundTripEstimate`, C `rtteMean` + 4 `rtteMeanDev`) starts at
    32 ms, and each timed reply (`take_found`) updates it.
 2. **Frames per try** — a rung's expiry packs its waiting cids into at
-   most `frames_per_try` datagrams, or as many as `RequestLine::floor`
-   needs, and leaves the rest in line. The floor is worked out afresh
-   at each expiry from the cids then in line: enough, at the rung's
-   current period, to send each within `RING_SPILL_WINDOW` (15) ticks
-   of joining the rung, whatever the round-trip estimate does; a cid
-   leaves a rung's line only when sent.
-   `rate_last_round` doubles that figure after a fully answered round,
+   most `frames_per_try` datagrams, those of item 5 beside them, or as
+   many as `RequestLine::floor` needs, and leaves the rest in line. The
+   floor is worked out afresh at each expiry from the cids then in line:
+   enough, at the rung's current period, to send each within
+   `RING_SPILL_WINDOW` (15) ticks of joining the rung, whatever the
+   round-trip estimate does; a cid leaves a rung's line only when sent.
+   `EarlyRung::end_round` doubles that figure after a fully answered round,
    up to the congestion threshold and then by `1 / frames_per_try` a
    round while below `MAX_TRIES_PER_FRAME` (64); after any loss it
    halves the threshold and restarts from one frame, as C
-   `searchTimer::expire` does. A reply that completes a fully answered
-   round expires its rung at once when cids are still waiting.
-3. **Bucket ring** — a search the top rung leaves unanswered moves to
+   `searchTimer::expire` does. The searches of item 5 count for neither.
+   A search taken out of a round unanswered, because its channel is
+   cancelled or searched elsewhere, is as if never sent in it (`Round`):
+   the rest alone rate the round and end it. libca does so only for a
+   channel that changes its timer (`moveChannels`). A paced one whose
+   channel the reply to an earlier search finds counts as lost.
+   A reply that completes a fully answered round expires its rung at once
+   when cids are still waiting.
+3. **Bucket ring** — a search still unanswered on the last rung moves to
    the current bucket of a ring of
-   `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. Each tick sends
+   `N_SEARCH_BUCKETS` (30), after pvxs `tickSearch`. A tick a round trip
+   or more after the last rung sent expires that rung early
+   (`expire_into_the_ring_at_tick`), so its searches wait for the tick alone,
+   not for the expiry and then a tick. Each tick sends
    the current bucket; each search sent bumps its `attempt`, and
    `escalated_due` makes it due `min(attempt, 30)` buckets ahead. `SearchRing::insert` spills a
    search due in a bucket that holds a fifteenth of the ring, or 100,
@@ -225,29 +239,71 @@ The search engine combines several layered policies:
    slower timers; the design note on `normal_tick_for` gives the trade.
 4. **Beacon anomaly** — one `SearchRequest::BeaconAnomaly` for the
    engine (`SearchEngineState::beacon_anomaly`) moves the ring's
-   searches to the tail of rung 8 (`BEACON_ANOMALY_RUNG`) in the order
-   the ring would send them, each `attempt` reset, as libca's
-   `beaconAnomalyNotify` moves the channels of its timers above
-   `beaconAnomalyTimerIndex`; while rung 8 is not below the tick, they
-   enter the ring again. A search an earlier anomaly moved that nothing
-   has sent since stays in the ring, so recurring anomalies cannot keep
-   it from being sent. A search on an early rung and a governed one stay
-   where they are, so new channels on the first rung go first. Once the
-   server answers, rung 8 doubles its datagrams each round trip and
+   searches to the tail of the recall rung in the order the ring would
+   send them, each `attempt` reset, as libca's `beaconAnomalyNotify`
+   moves the channels of its timers above `beaconAnomalyTimerIndex`.
+   The recall rung has a period of 32 round trips, 1 s at the floor, and
+   is of its own, so that a search on an early rung does not queue behind
+   the ring's dead names. Searches on the early rungs and governed ones stay where
+   they are. The rounds of the last early rung and of the recall rung go
+   on, for a booting server raises several anomalies within its first
+   seconds; what they leave unanswered goes to the recall rung, not to the
+   ring: the last early rung's to its head, sent as soon as the recall
+   rung's round has had a round trip, so that no name climbing to the
+   last early rung waits behind it. Once the
+   server answers, the rung doubles its datagrams each round trip and
    sends the next round at once.
-5. **Disconnect governor** — a `Refused` or `Undialable` search waits in
+5. **Lost circuit** — the first answer for any channel lost with a
+   circuit puts the others lost with it back on the first rung
+   (`LinkSets::found` → `SearchRequest::Seek`), and the rung sends each
+   once without pacing it, beside its own `frames_per_try` datagrams, up
+   to `MAX_TRIES_PER_FRAME` a round in all. Rungs due together send a
+   round each, and IOCs that restart one after another draw up to two
+   within 32 ms. The group is the circuit that was lost, not the address
+   that answers, and its first answer uses it up. Their `Place` in the
+   rung's line is ahead of names nobody may have, and those a CP/CPP
+   link's set awaits go first, of several circuits in the order they were
+   answered. The set waits 1 s and 0.25 ms for each CA link of the client
+   at most, which paced rounds outlast over a long round trip, so these
+   are not paced on the first three rungs (`SOUGHT_RUNGS`). The second and
+   the third ask again once no lower rung waits for a search that is not
+   paced, if one round takes them all; what the third leaves counts as
+   unanswered. More than a round takes are paced and count as unanswered
+   at once (`may_ask_again`). Those sent less than a
+   round trip ago go to the head of the second rung's line instead, which
+   waits until they have had one; those in the first rung's round and
+   governed ones stay where they are. The first answer for a link of one
+   opening pass asks for the pass's other links the same way.
+6. **Boost** — an answer to a search in the ring, or on the last early
+   rung or the recall rung before it, puts the ring's searches in the
+   recall rung's line once (`SearchEngineState::boost_ring`), as libca's
+   later timers boost what they hold when one of their searches was
+   answered. A boosted search stays in its bucket with its `attempt`: the
+   bucket's tick sends it if it comes first, and one that the recall rung
+   sends in vain goes on in the ring as if not boosted, or stays in the
+   line if the ring was answered since. It takes no place at the bucket's
+   cap meanwhile; what the bucket's tick has no room for under the cap
+   stays boosted, due in the next bucket. A search sent within a round
+   trip is not boosted, and neither is the ring a second time within one:
+   it is boosted again a round trip later, for those searches so left that
+   were sent before the last answer.
+7. **Disconnect governor** — a `Refused` or `Undialable` search waits in
    `Slot::Governed`, in no rung or bucket, until the free-running
    `DISCONNECT_GOVERNOR_PERIOD` (10 s) tick puts it back on the first
    rung (`release_governed`), as C's `disconnectGovernorTimer` does. A
    governed search stays governed whatever re-schedules it.
-6. **Penalty box and breaker** — after a dial the server failed,
+8. **Penalty box and breaker** — after a dial the server failed,
    the server address is in penalty for `PENALTY_DURATION` (30 s);
    repeated failures trip its `CircuitBreakerRegistry` entry open with
    a doubling cooldown. `handle_search_response` ignores replies from a
    penalised or blocking server so the channel can find another one.
-7. **Datagram sequence number** — outgoing VERSION header carries
+9. **Datagram sequence number** — outgoing VERSION header carries
    `data_type = 1` (sequenceNoIsValid) plus `cid = seq_no`, which the
-   server echoes. The echo times the round trip for the estimate above;
+   server echoes. The echo times the round trip for the estimate above
+   and tells a reply to the rung's last round (`count_reply`) from one to
+   an earlier; a server answering several datagrams at once echoes the
+   last one's number, so any number from the round's first on counts,
+   and one of the round's own times the round trip;
    resolution never depends on it, so every SEARCH response resolves,
    as libca `searchRespAction` does.
 
@@ -257,9 +313,15 @@ The search engine combines several layered policies:
 (`next_due`) and sends what `expire_due` packs, earliest rung first as
 C's timer queue runs them. A search joining a rung whose last round was
 answered in full, or that sent none, goes out at once
-(`restart_if_answered`); any other waits for the rung's next expiry.
+(`restart_if_answered`); any other waits for the rung's next expiry. A round
+that a search left unanswered holds the next until the search has had a round
+trip (`Round::hold_next`), as a name just sent does the rung it moves to: the
+reply may be on the way, and a caller creating and clearing names nobody has
+sends no datagram for each.
 
-The ring's tick calls `process_bucket`, which expires penalties, takes
+The ring's tick calls `process_bucket`, which expires penalties and then
+the last early rung and the recall rung if their rounds have had a round
+trip to be answered in, takes
 the cids in the current bucket, re-arms each through `SearchRing::insert`
 at its `escalated_due` bucket, advances `current_bucket` and hands the cids
 to `fire_searches`, which sends them all, with no frames-per-try bound.

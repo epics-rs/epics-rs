@@ -4811,6 +4811,29 @@ mod tests {
         assert_1_is_searched_on_after(|state, _, now| state.search_anew(now));
     }
 
+    /// A reply this client drops finds nothing, so the name stays sought.
+    #[test]
+    fn a_name_whose_only_reply_was_dropped_is_searched_again() {
+        for awaited in [false, true] {
+            for copies in 1..=2 {
+                let (mut state, later) = ring_of(0..1);
+                if awaited {
+                    seek(&mut state, &[0], &[], later);
+                } else {
+                    schedule(&mut state, 0, SearchReason::Reconnect, later);
+                }
+                let sent = step_until(&mut state, 0, |_, sent| sent);
+                let seq = state.dgram_seq;
+                let replied_at = deadline_after(sent, Duration::from_millis(1));
+                for copy in 0..copies {
+                    let counts = state.count_reply(0, Answers::Datagram(seq), replied_at);
+                    assert_eq!(counts, copy == 0, "awaited: {awaited}");
+                }
+                step_until(&mut state, 0, |_, sent| sent);
+            }
+        }
+    }
+
     /// A name too long to share a datagram with its like still goes out with
     /// the others.
     #[test]

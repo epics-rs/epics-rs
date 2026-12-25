@@ -916,6 +916,7 @@ fn target(nt: bool) -> Arc<FieldDesc> {
 
 impl PutWire for &mut FakeOp {
     type Sent = ();
+    type Claim = ();
 
     fn intro(&self) -> &Arc<FieldDesc> {
         &self.intro
@@ -972,6 +973,8 @@ impl PutWire for &mut FakeOp {
         self.sent = Some((sent, ended));
         Ok(())
     }
+
+    fn again(self) {}
 }
 
 /// A binding of the channel, on a circuit of its own or one that stays up
@@ -1275,6 +1278,7 @@ impl PutClient for Client {
 
 impl PutWire for ReadOp {
     type Sent = SentOp;
+    type Claim = ();
 
     fn intro(&self) -> &Arc<FieldDesc> {
         &self.target.intro
@@ -1332,6 +1336,8 @@ impl PutWire for ReadOp {
         drop(world);
         Ok(SentOp(self.hold))
     }
+
+    fn again(self) {}
 }
 
 impl PutWait for SentOp {

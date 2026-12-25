@@ -399,10 +399,19 @@ struct IoidGuard {
     server: Arc<super::server_conn::ServerConn>,
     ioid: u32,
     stage: OpStage,
-    /// A link put's: its requests go out in their turn
-    /// ([`ServerConn::send_in_turn`]), or past the places open ahead of one
-    /// that waited this long.
-    turn: Option<Duration>,
+    turn: Turn,
+}
+
+/// When an op's next request goes out.
+#[derive(Clone, Copy)]
+enum Turn {
+    /// At once: the op is no link's put.
+    None,
+    /// In its turn ([`ServerConn::send_in_turn`]), or past the places open
+    /// ahead of it once it waited this long.
+    Next(Duration),
+    /// At once, the op's place kept for its DATA.
+    Data(Duration),
 }
 
 #[derive(Clone, Copy)]
@@ -422,7 +431,7 @@ impl IoidGuard {
             server,
             ioid,
             stage: OpStage::Unsent,
-            turn: None,
+            turn: Turn::None,
         }
     }
 
@@ -430,19 +439,21 @@ impl IoidGuard {
     /// then at most.
     fn send(&self, sid: u32, frame: Vec<u8>) -> PvaResult<Option<Instant>> {
         match self.turn {
-            Some(bound) => {
+            Turn::Next(bound) => {
                 let due = deadline_from_now(bound);
                 let waits = self.server.send_in_turn(sid, self.ioid, frame, due)?;
                 Ok(waits.then_some(due))
             }
-            None => (self.server.send_for_channel_sync(sid, frame)).map(|()| None),
+            Turn::None | Turn::Data(_) => {
+                (self.server.send_for_channel_sync(sid, frame)).map(|()| None)
+            }
         }
     }
 
     fn end(&self, how: fn(&ServerConn, u32)) {
         match self.turn {
-            Some(_) => self.server.end_in_turn(self.ioid, how),
-            None => how(&self.server, self.ioid),
+            Turn::None => how(&self.server, self.ioid),
+            Turn::Next(_) | Turn::Data(_) => self.server.end_in_turn(self.ioid, how),
         }
     }
 
@@ -2118,7 +2129,7 @@ pub(crate) struct PutClaim {
 }
 
 impl PutClaim {
-    /// `turn` is [`IoidGuard::turn`].
+    /// `turn` is [`Turn::Next`]'s, of a link's put.
     pub(crate) fn new(
         channel: Arc<Channel>,
         (server, sid): (Arc<ServerConn>, u32),
@@ -2129,7 +2140,7 @@ impl PutClaim {
             None => server.register_ioid_stream(sid, Command::Put.code()),
         };
         let mut op = IoidGuard::new(server.clone(), ioid);
-        op.turn = turn;
+        op.turn = turn.map_or(Turn::None, Turn::Next);
         Self {
             channel,
             server,
@@ -2187,6 +2198,9 @@ impl PutClaim {
         } else {
             None
         };
+        if let Turn::Data(bound) = ioid_guard.turn {
+            ioid_guard.turn = Turn::Next(bound);
+        }
 
         Ok(PutOp {
             server,
@@ -2210,6 +2224,26 @@ impl PutOp {
             circuit: self.server.alive_flag(),
             binding: self.binding.clone(),
             op: (Arc::downgrade(&self.server), self.ioid),
+        }
+    }
+
+    /// The claim to ask this link's put again in a new op. It is late by as
+    /// much as this one took, so its INIT and readback go out at once and its
+    /// DATA in the place of this one's.
+    pub(crate) fn again(self) -> PutClaim {
+        let (ioid, stream) =
+            (self.server).register_ioid_in_place_of(self.ioid, self.sid, Command::Put.code());
+        let mut op = IoidGuard::new(self.server.clone(), ioid);
+        op.turn = match self.held.op.turn {
+            Turn::Next(bound) | Turn::Data(bound) => Turn::Data(bound),
+            Turn::None => Turn::None,
+        };
+        PutClaim {
+            channel: self.channel,
+            server: self.server,
+            sid: self.sid,
+            stream,
+            op,
         }
     }
 

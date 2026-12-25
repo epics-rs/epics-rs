@@ -49,6 +49,17 @@ impl Turns {
         self.next += 1;
     }
 
+    /// Gives `to` the open place of `from`, if that has one left.
+    pub(super) fn hand_over(&mut self, from: u32, to: u32) {
+        let Some(number) = self.numbers.remove(&from) else {
+            return;
+        };
+        if let Some(place) = self.places.get_mut(&number) {
+            place.ioid = to;
+            self.numbers.insert(to, number);
+        }
+    }
+
     /// Puts `frame` in `ioid`'s place, or gives it back to go out now: the
     /// place was the first, or none is left.
     pub(super) fn fill(&mut self, ioid: u32, frame: Vec<u8>, due: Instant) -> Option<Vec<u8>> {
@@ -152,6 +163,21 @@ mod tests {
         assert_eq!(fill(&mut turns, 1), Some(vec![1]));
         assert_eq!(made(&mut turns), [(3, vec![3], None)]);
         assert_eq!(fill(&mut turns, 2), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_place_handed_over_is_the_other_ops() {
+        let mut turns = opened([1, 2, 3]);
+        turns.hand_over(2, 4);
+        assert!(turns.remove(2).is_none());
+        turns.open(4);
+        for ioid in [3, 4] {
+            assert_eq!(fill(&mut turns, ioid), None);
+        }
+        assert_eq!(fill(&mut turns, 1), Some(vec![1]));
+        assert_eq!(made(&mut turns), [(4, vec![4], None), (3, vec![3], None)]);
+        turns.hand_over(3, 5);
+        assert_eq!(fill(&mut turns, 5), Some(vec![5]), "3 had none left");
     }
 
     #[test]

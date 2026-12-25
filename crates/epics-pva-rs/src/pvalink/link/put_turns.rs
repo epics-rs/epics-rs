@@ -716,3 +716,117 @@ async fn a_channel_the_server_ends_takes_the_request_that_waits() {
         done(b).await;
     }
 }
+
+/// A forward that asks again: the reply to the value before it came after its
+/// INIT, so what it read back to send may be old.
+struct AskingAgain {
+    bench: Bench,
+    link: LinkRef<'static>,
+    a: Task,
+    /// Its new INIT, not answered yet.
+    init: Request,
+    /// Started behind it. Its DATA waits behind A's place.
+    b: Task,
+}
+
+async fn asking_again(bound: Duration) -> AskingAgain {
+    let mut bench = up(2, bound).await;
+    let mut value = bench.start_with(A, "", five(ProcMode::Npp, false));
+    for step in [Step::Init, Step::Get] {
+        bench.step(step, [(A, &mut value)]).await;
+    }
+    value.run();
+    let [data] = bench.server.read_of([(A, Step::Data)]).await;
+    let link = new_link();
+    let mut a = bench
+        .hand_over(A, Writer::Link(link), "", forward(), false)
+        .unwrap();
+    let mut b = bench.start(B);
+    bench.step(Step::Init, [(A, &mut a), (B, &mut b)]).await;
+    // It was woken when the forward's put replaced its own.
+    value.run();
+    bench.server.answer(&data);
+    value.woken().await;
+    value.run();
+    bench.server.read_of([(A, Step::Destroy)]).await;
+    bench.step(Step::Get, [(A, &mut a), (B, &mut b)]).await;
+    b.run();
+    a.run();
+    let again = [(A, Step::Destroy), (A, Step::Init)];
+    let [_, init] = bench.server.read_of(again).await;
+    AskingAgain {
+        bench,
+        link,
+        a,
+        init,
+        b,
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_put_that_asks_again_keeps_its_place() {
+    let mut again = asking_again(NEVER).await;
+    again.a.let_go();
+    let server = &mut again.bench.server;
+    server.answer(&again.init);
+    let [get] = server.read_of([(A, Step::Get)]).await;
+    server.answer(&get);
+    let datas = [(A, Step::Data), (B, Step::Data)];
+    let [_, data] = server.read_of(datas).await;
+    server.answer(&data);
+    done(again.b.let_go()).await;
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_put_that_asks_again_and_ends_gives_its_place_back() {
+    for end in ["INIT refused", "readback refused", "link removed"] {
+        let mut again = asking_again(NEVER).await;
+        again.a.let_go();
+        let server = &mut again.bench.server;
+        match end {
+            "INIT refused" => server.refuse(&again.init),
+            "readback refused" => {
+                server.answer(&again.init);
+                let [get] = server.read_of([(A, Step::Get)]).await;
+                server.refuse(&get);
+            }
+            _ => {
+                again.bench.links[A].detach(again.link.serial(), &crate::test_reactor());
+            }
+        }
+        let next = [(A, Step::Destroy), (B, Step::Data)];
+        let [_, data] = again.bench.server.read_of(next).await;
+        again.bench.server.answer(&data);
+        done(again.b.let_go()).await;
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_put_whose_new_init_is_not_answered_holds_other_puts_back_for_the_timeout() {
+    let mut again = asking_again(Duration::from_millis(50)).await;
+    let b = again.b.let_go();
+    again.bench.finish(B, Step::Data).await;
+    done(b).await;
+    again.a.let_go();
+    again.bench.server.answer(&again.init);
+    again.bench.finish(A, Step::Get).await;
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_channel_or_a_circuit_that_ends_takes_the_place_of_a_put_that_asks_again() {
+    let mut again = asking_again(NEVER).await;
+    again.bench.server.destroy(A);
+    let b = again.b.let_go();
+    again.bench.finish(B, Step::Data).await;
+    done(b).await;
+    again.a.let_go();
+    again.bench.finish(A, Step::Init).await;
+
+    let mut again = asking_again(NEVER).await;
+    again.bench.server.lose(0);
+    again.a.let_go();
+    let b = again.b.let_go();
+    let circuits = again.bench.finish_each([Some(Step::Init); 2]).await;
+    assert_eq!(circuits, [1, 1]);
+    done(b).await;
+}

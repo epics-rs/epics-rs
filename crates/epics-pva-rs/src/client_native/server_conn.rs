@@ -2028,13 +2028,31 @@ impl ServerConn {
         sid: u32,
         expected_cmd: u8,
     ) -> (u32, mpsc::UnboundedReceiver<Reply>) {
+        let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
+        self.circuit.open_turn(ioid);
+        (ioid, rx)
+    }
+
+    fn claim_in_turn(&self, sid: u32, expected_cmd: u8) -> (u32, mpsc::UnboundedReceiver<Reply>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let ioid = self.claim_ioid(
             sid,
             expected_cmd,
             IoidSlot::Gpr(GprOp::new(false, ReplyTo::InTurn(tx))),
         );
-        self.circuit.open_turn(ioid);
+        (ioid, rx)
+    }
+
+    /// [`Self::register_ioid_in_turn`] in the open place of `from`. If the
+    /// channel ended meanwhile, that stays with `from`, which gives it back.
+    pub(crate) fn register_ioid_in_place_of(
+        &self,
+        from: u32,
+        sid: u32,
+        expected_cmd: u8,
+    ) -> (u32, mpsc::UnboundedReceiver<Reply>) {
+        let (ioid, rx) = self.claim_in_turn(sid, expected_cmd);
+        self.circuit.hand_turn_over(from, ioid);
         (ioid, rx)
     }
 
@@ -2574,6 +2592,14 @@ impl Circuit {
         let mut turns = self.turns.lock();
         if self.ioid_to_sid.sid_of(ioid).is_some() {
             turns.open(ioid);
+        }
+    }
+
+    /// Gives `to` the open place of `from`, by the same rule.
+    fn hand_turn_over(&self, from: u32, to: u32) {
+        let mut turns = self.turns.lock();
+        if self.ioid_to_sid.sid_of(to).is_some() {
+            turns.hand_over(from, to);
         }
     }
 

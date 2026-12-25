@@ -564,6 +564,8 @@ struct Written {
 /// The op a build sends its DATA on: [`PutOp`], or a test's.
 trait PutWire {
     type Sent;
+    /// [`PutClient::Claim`].
+    type Claim;
     fn intro(&self) -> &Arc<FieldDesc>;
     fn life(&self) -> OpLife;
     /// [`PutOp::present_marks`].
@@ -572,10 +574,13 @@ trait PutWire {
     fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet>;
     /// [`PutOp::send_present_now`].
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<Self::Sent>;
+    /// [`PutOp::again`].
+    fn again(self) -> Self::Claim;
 }
 
 impl PutWire for PutOp {
     type Sent = PutSent;
+    type Claim = PutClaim;
 
     fn intro(&self) -> &Arc<FieldDesc> {
         self.introspection()
@@ -596,11 +601,15 @@ impl PutWire for PutOp {
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<PutSent> {
         self.send_present_now(changed, superseded)
     }
+
+    fn again(self) -> PutClaim {
+        PutOp::again(self)
+    }
 }
 
 /// The client a put is sent with: [`PvaClient`], or a test's.
 trait PutClient: Clone + Send + Sync + 'static {
-    type Op: PutWire<Sent: PutWait> + Send;
+    type Op: PutWire<Sent: PutWait, Claim = Self::Claim> + Send;
     /// [`PvaClient::pvput_claim`]'s.
     type Claim: Send;
     /// INIT an op that asks `asked`, the one `claimed` if there is one, and
@@ -1220,7 +1229,7 @@ impl Outbox {
         asked: Asked,
         mut put: P,
         pv_name: &str,
-    ) -> Build<P::Sent> {
+    ) -> Build<P::Sent, P::Claim> {
         // Read once: a binding that ends meanwhile adds writes this DATA
         // has not.
         let Some(mut next) = self.next(op) else {
@@ -1251,7 +1260,7 @@ impl Outbox {
         if (next.asks.proc, next.asks.block) != (asked.proc, asked.block)
             || goes_back && next.asks.replies != asked.replies
         {
-            return Build::Asked;
+            return Build::Asked(Some(put.again()));
         }
         let going: Vec<LinkSerial> = next.links().collect();
         let ended = next.ended(&target, &filled.writes);
@@ -1302,9 +1311,9 @@ impl Outbox {
 
     /// None of a DATA's writes is left to send: its put ends, unless a
     /// binding that ended meanwhile left others.
-    fn sent_none<S>(&mut self) -> Build<S> {
+    fn sent_none<S, C>(&mut self) -> Build<S, C> {
         if self.going().next().is_some() {
-            return Build::Asked;
+            return Build::Asked(None);
         }
         self.end_put();
         Build::Ended
@@ -1562,13 +1571,14 @@ struct Slot {
 }
 
 /// What [`Outbox::build`] did with an attempt.
-enum Build<S> {
+enum Build<S, C> {
     /// Its DATA is queued.
     Sent(S, Data),
     /// Its put is to ask again: what it asks changed since its INIT, or a
-    /// reply came to what its DATA sends back, or it is left with writes a
-    /// binding that ended meanwhile had.
-    Asked,
+    /// reply came to what its DATA sends back, and it does so on the op
+    /// claimed here; or it is left with writes a binding that ended meanwhile
+    /// had.
+    Asked(Option<C>),
     /// Its put has ended, or has no write to send: the build itself ends one
     /// none of whose writes converted or whose DATA does not encode.
     Ended,
@@ -1764,7 +1774,8 @@ async fn put_once<C: PutClient>(
         let built = (sending.channel.outbox.lock()).build(&sending.op, init.asks, put, pv_name);
         match built {
             Build::Sent(sent, data) => return Attempt::Sent(sent, data),
-            Build::Asked | Build::Ended => {}
+            Build::Asked(again) => *claimed = again,
+            Build::Ended => {}
             Build::Unsent(e) => return Attempt::Unsent(e),
         }
     }

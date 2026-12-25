@@ -531,6 +531,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
     use std::time::Duration;
 
+    use epics_base_rs::runtime::sync::HandOverMutex;
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::types::{EpicsValue, WallTime};
     use parking_lot::Mutex;
@@ -683,7 +684,7 @@ mod tests {
                 .collect(),
             ss: ss.collect(),
             macros: SeqMacros::default(),
-            dynamic: Mutex::new(d),
+            dynamic: HandOverMutex::new(Mutex::new(d)),
             die: AtomicBool::new(false),
             ready: SeqEvent::default(),
             dead: SeqEvent::default(),

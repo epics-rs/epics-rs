@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::runtime::stdlib::{scanf_ulong, ulong_to_uint};
-use epics_base_rs::runtime::sync::start_latch;
+use epics_base_rs::runtime::sync::{HandOverMutex, start_latch};
 use epics_base_rs::runtime::task::{MandatoryThread, StackSizeClass, StackSpec, ThreadPriority};
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime_in;
 use epics_base_rs::server::database::PvDatabase;
@@ -313,7 +313,7 @@ impl<V: ProgramVars> InitProg<V> {
             queues: self.queues,
             ss,
             macros: self.macros,
-            dynamic: Mutex::new(self.dynamic),
+            dynamic: HandOverMutex::new(Mutex::new(self.dynamic)),
             die: AtomicBool::new(false),
             ready: SeqEvent::default(),
             dead: SeqEvent::default(),

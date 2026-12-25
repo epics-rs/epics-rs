@@ -51,6 +51,7 @@ use epics_base_rs::error::eca::{
 use epics_base_rs::error::{CaError, CaOp, CaResult};
 use epics_base_rs::runtime::general_time::{EPICS_EPOCH_UNIX_SECS, get_current};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
+use epics_base_rs::runtime::sync::HandOverMutex;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::{
     CaClientContext, ClientChannel, Connection, InProcessChannel, InProcessEvents, PutCompletion,
@@ -361,7 +362,7 @@ struct Shared {
     /// libca's `cbMutex`, per channel: held across every callback, and taken
     /// by destroy and monitor-off, so none runs once they return. Reentrant,
     /// so a callback may destroy its own channel.
-    callback: ReentrantMutex<()>,
+    callback: HandOverMutex<ReentrantMutex<()>>,
 }
 
 impl Shared {
@@ -371,7 +372,7 @@ impl Shared {
                 next_id: 1,
                 ..State::default()
             }),
-            callback: ReentrantMutex::new(()),
+            callback: HandOverMutex::new(ReentrantMutex::new(())),
         }
     }
 
@@ -1578,6 +1579,51 @@ mod tests {
         own_event_lands_after_the_put(|x| {
             x.put_callback(PvType::Double, 1, EpicsValue::Double(2.0), |_| {})
         });
+    }
+
+    /// The answer of a put that ended later runs on the reactor. While another
+    /// callback of its PV runs, as one that waits for the program's lock, it
+    /// holds up no other task there.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_waiting_put_callback_go_on() {
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let db = one.block_on(async {
+            let db = PvDatabase::new();
+            let ao = epics_base_rs::server::records::ao::AoRecord::new(0.0);
+            db.add_record("g:w", Box::new(ao)).await.unwrap();
+            db
+        });
+        let sys = PvSystem::create(&db);
+        let var = PvVar::create(&sys, "g:w", |_| {}).unwrap();
+        let (tells, told) = std::sync::mpsc::channel();
+        let ended = tells.clone();
+        let done: Done = Box::new(move |_| ended.send("the callback").unwrap());
+        let id = var
+            .accept(PvEventType::Put, PvType::Double, 1, done)
+            .unwrap_or_else(|eca| panic!("{eca:?}"));
+        let Link::InProcess(link) = &var.link else {
+            panic!("in-process");
+        };
+        let ends_later = async move {
+            tokio::task::yield_now().await;
+            tokio::spawn(async move { tells.send("the task behind").unwrap() });
+            Ok(())
+        };
+        let next = || told.recv_timeout(fact_budget::FACT_BUDGET);
+        var.shared.callback(
+            None,
+            |_| true,
+            || {
+                link.complete_put(&var.shared, id, Box::pin(ends_later));
+                assert_eq!(next(), Ok("the task behind"));
+            },
+        );
+        assert_eq!(next(), Ok("the callback"));
     }
 
     /// An event queued for a monitor turned off before it is taken is

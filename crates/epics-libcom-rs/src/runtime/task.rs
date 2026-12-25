@@ -317,6 +317,7 @@ pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
 
 /// How long [`run_blocking_lock`] waits in place: about what a hand-over
 /// costs.
+#[cfg(tokio_backend)]
 const WAIT_IN_PLACE: Duration = Duration::from_micros(100);
 
 /// Take a lock whose holder may keep it for long, as in [`run_blocking`]. A
@@ -324,7 +325,8 @@ const WAIT_IN_PLACE: Duration = Duration::from_micros(100);
 /// each wait for a lock many tasks share costs more than the tasks do.
 ///
 /// `try_lock_for` gives up after the time it is given, `lock` does not.
-pub fn run_blocking_lock<G>(
+#[cfg(tokio_backend)]
+pub(crate) fn run_blocking_lock<G>(
     try_lock_for: impl FnOnce(Duration) -> Option<G>,
     lock: impl FnOnce() -> G,
 ) -> G {
@@ -630,7 +632,7 @@ static BACKGROUND: std::sync::OnceLock<crate::runtime::background::BackgroundExe
     std::sync::OnceLock::new();
 
 /// The process-global background executor, initialised on first use.
-fn background() -> &'static crate::runtime::background::BackgroundExecutor {
+pub(super) fn background() -> &'static crate::runtime::background::BackgroundExecutor {
     BACKGROUND.get_or_init(crate::runtime::background::BackgroundExecutor::new)
 }
 

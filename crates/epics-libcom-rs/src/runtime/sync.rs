@@ -171,6 +171,14 @@ impl<T> UnlistedPriorityInheritanceMutex<T> {
     pub fn try_lock(&self) -> Option<PriorityInheritanceMutexGuard<'_, T>> {
         self.0.try_lock()
     }
+
+    #[cfg(tokio_backend)]
+    fn try_lock_for(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<PriorityInheritanceMutexGuard<'_, T>> {
+        self.0.try_lock_for(wait)
+    }
 }
 
 /// `parking_lot::Mutex` has `Debug`; see `PiMutex`'s `Debug` for why every
@@ -179,6 +187,101 @@ impl<T: std::fmt::Debug> std::fmt::Debug for UnlistedPriorityInheritanceMutex<T>
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
+}
+
+/// A mutex whose holder may wait for a record or a reply. A long wait for it
+/// hands the tokio worker over, so that the tasks queued there go on.
+///
+/// It is for the record lock set, `GroupPvDef::atomic_write_lock`, the
+/// sequencer's program lock (`Program::dynamic`), and every lock that is held
+/// across a wait for one of these and waited for on a worker: the callback lock
+/// of a program's PVs, the CA server's send lock, and its monitor gates and
+/// deferred writes, which are held across a wait for the send lock.
+///
+/// Such a lock is never taken from a waker: tokio calls wakers from a worker's
+/// driver too, where handing over panics and loses the worker. And a holder
+/// never waits for a `spawn_blocking`: those who wait for the lock can take up
+/// every thread of the blocking pool.
+pub struct HandOverMutex<M>(M);
+
+impl<M: HandOverLock> HandOverMutex<M> {
+    pub const fn new(mutex: M) -> Self {
+        Self(mutex)
+    }
+
+    #[inline]
+    pub fn lock(&self) -> M::Guard<'_> {
+        match self.try_lock() {
+            Some(guard) => guard,
+            None => self.wait(),
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<M::Guard<'_>> {
+        self.0.try_lock()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait(&self) -> M::Guard<'_> {
+        #[cfg(tokio_backend)]
+        return super::task::run_blocking_lock(|wait| self.0.try_lock_for(wait), || self.0.lock());
+        #[cfg(not(tokio_backend))]
+        self.0.lock()
+    }
+}
+
+impl<M: std::fmt::Debug> std::fmt::Debug for HandOverMutex<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// What a [`HandOverMutex`] can wrap.
+pub trait HandOverLock {
+    type Guard<'a>
+    where
+        Self: 'a;
+
+    fn lock(&self) -> Self::Guard<'_>;
+    fn try_lock(&self) -> Option<Self::Guard<'_>>;
+    /// [`Self::lock`], or `None` once `wait` is over.
+    #[cfg(tokio_backend)]
+    fn try_lock_for(&self, wait: std::time::Duration) -> Option<Self::Guard<'_>>;
+}
+
+macro_rules! hand_over_locks {
+    ($($mutex:ty => $guard:ty;)+) => {$(
+        impl<T> HandOverLock for $mutex {
+            type Guard<'a>
+                = $guard
+            where
+                Self: 'a;
+
+            #[inline]
+            fn lock(&self) -> Self::Guard<'_> {
+                <$mutex>::lock(self)
+            }
+
+            #[inline]
+            fn try_lock(&self) -> Option<Self::Guard<'_>> {
+                <$mutex>::try_lock(self)
+            }
+
+            #[cfg(tokio_backend)]
+            fn try_lock_for(&self, wait: std::time::Duration) -> Option<Self::Guard<'_>> {
+                <$mutex>::try_lock_for(self, wait)
+            }
+        }
+    )+};
+}
+
+hand_over_locks! {
+    epics_mutex::MovableEpicsMutex<T> => PriorityInheritanceMutexGuard<'a, T>;
+    UnlistedPriorityInheritanceMutex<T> => PriorityInheritanceMutexGuard<'a, T>;
+    parking_lot::Mutex<T> => parking_lot::MutexGuard<'a, T>;
+    parking_lot::ReentrantMutex<T> => parking_lot::ReentrantMutexGuard<'a, T>;
 }
 
 /// Diagnostic — `true` when the PI variant is active in this process.
@@ -414,7 +517,7 @@ mod pi_mutex {
         /// [`Self::lock`], or `None` once `wait` is over. A real-time clock
         /// set back in between makes the wait longer by as much: POSIX has no
         /// other clock for this lock.
-        #[cfg(target_os = "linux")]
+        #[cfg(tokio_backend)]
         pub fn try_lock_for(&self, wait: std::time::Duration) -> Option<PiMutexGuard<'_, T>> {
             let until = std::time::SystemTime::now() + wait;
             let until = until.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -665,8 +768,8 @@ mod epics_mutex {
         }
 
         /// [`Self::lock`], or `None` once `wait` is over.
-        #[cfg(not(target_os = "rtems"))]
-        pub fn try_lock_for(
+        #[cfg(tokio_backend)]
+        pub(super) fn try_lock_for(
             &self,
             wait: std::time::Duration,
         ) -> Option<super::PriorityInheritanceMutexGuard<'_, T>> {
@@ -1675,7 +1778,42 @@ mod tests {
         panic!("unbalanced braces in pi_mutex");
     }
 
-    #[cfg(not(target_os = "rtems"))]
+    /// The wait for a held [`HandOverMutex`] stops the task that waits, not
+    /// those queued behind it on the same worker.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_wait_for_a_hand_over_mutex_go_on() {
+        fn check<M: HandOverLock + Send + Sync + 'static>(which: &str, mutex: M) {
+            let one = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let mutex = Arc::new(HandOverMutex::new(mutex));
+            let held = mutex.lock();
+            let (behind, ran) = std::sync::mpsc::channel();
+            let waiting = one.spawn({
+                let mutex = mutex.clone();
+                async move {
+                    tokio::spawn(async move { behind.send(()).unwrap() });
+                    drop(mutex.lock());
+                }
+            });
+            assert_eq!(
+                ran.recv_timeout(fact_budget::FACT_BUDGET),
+                Ok(()),
+                "the task behind the wait for a held {which} mutex"
+            );
+            assert!(!waiting.is_finished(), "{which}: excluded");
+            drop(held);
+            one.block_on(waiting).unwrap();
+        }
+        check("unlisted", UnlistedPriorityInheritanceMutex::new(()));
+        check("listed", PriorityInheritanceMutex::new((), CMutex::LockSet));
+        check("parking_lot", parking_lot::Mutex::new(()));
+        check("reentrant", parking_lot::ReentrantMutex::new(()));
+    }
+
+    #[cfg(tokio_backend)]
     #[test]
     fn try_lock_for_gives_up_on_a_held_mutex_only() {
         let m = PriorityInheritanceMutex::new(5, CMutex::LockSet);

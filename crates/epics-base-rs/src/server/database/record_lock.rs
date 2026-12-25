@@ -380,7 +380,7 @@ use crate::server::record::RecordCell;
 use crate::server::record::record_instance::{HeldMut, RecordRef};
 
 use crate::runtime::sync::{
-    CMutex, MutexInfo, PriorityInheritanceMutex, PriorityInheritanceMutexGuard,
+    CMutex, HandOverMutex, MutexInfo, PriorityInheritanceMutex, PriorityInheritanceMutexGuard,
     UnlistedPriorityInheritanceMutex, mutex_report,
 };
 
@@ -401,7 +401,7 @@ use crate::types::RecordName;
 #[repr(C)]
 pub(super) struct LockSet {
     /// C's `lockSet::lock` (`dbLockPvt.h:32`) — the mutex `dbScanLock` takes.
-    lock: PriorityInheritanceMutex<()>,
+    lock: HandOverMutex<PriorityInheritanceMutex<()>>,
     /// C's `lockSet::id` (`:33`). Assigned once by
     /// [`Registry::make_set`] and kept for the cell's whole life, free-list
     /// round trips included, exactly as C's is.
@@ -1009,7 +1009,7 @@ fn new_set(id: u64) -> Set {
     let mutex_addr = lock.registered_addr();
     Box::leak(Box::new(LockSet {
         id,
-        lock,
+        lock: HandOverMutex::new(lock),
         mutex_addr,
         owner: AtomicU64::new(0),
         depth: AtomicUsize::new(0),
@@ -1255,12 +1255,6 @@ impl LockSet {
             next: AtomicPtr::new(std::ptr::null_mut()),
         };
         let _linked = Linked::new(&taker);
-        #[cfg(tokio_backend)]
-        let guard = crate::runtime::task::run_blocking_lock(
-            |wait| self.lock.try_lock_for(wait),
-            || self.lock.lock(),
-        );
-        #[cfg(not(tokio_backend))]
         let guard = self.lock.lock();
         taker.taking.store(std::ptr::null_mut(), Ordering::Release);
         guard

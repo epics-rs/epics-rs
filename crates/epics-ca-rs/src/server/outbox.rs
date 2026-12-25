@@ -97,6 +97,7 @@
 
 use crate::protocol::{CaHeader, MAX_TCP};
 use crate::server::frame::{FrameBuf, FramePool, PooledFrame};
+use epics_base_rs::runtime::sync::HandOverMutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::task::Waker;
@@ -184,7 +185,7 @@ pub(crate) struct MonitorGate {
     /// `Some` and was then descheduled would still enqueue after the
     /// confirmation. Held across the enqueue (async) or the socket write
     /// (blocking driver) so the decision and the byte hand-off are one step.
-    last: parking_lot::Mutex<Option<LastSent>>,
+    last: HandOverMutex<parking_lot::Mutex<Option<LastSent>>>,
 }
 
 /// What a monitor's client was last sent.
@@ -208,7 +209,7 @@ impl MonitorGate {
     /// answers the read right `read`.
     pub(crate) fn open(read: bool) -> Self {
         MonitorGate {
-            last: parking_lot::Mutex::new(Some(LastSent::under(read))),
+            last: HandOverMutex::new(parking_lot::Mutex::new(Some(LastSent::under(read)))),
         }
     }
 
@@ -249,7 +250,7 @@ pub(crate) struct Outbox {
 }
 
 struct Shared {
-    staged: parking_lot::Mutex<Staged>,
+    staged: HandOverMutex<parking_lot::Mutex<Staged>>,
     /// Bytes of the [`QueuedAnswer`]s alive.
     queued: AtomicUsize,
     reader: parking_lot::Mutex<Reader>,
@@ -275,19 +276,7 @@ impl Shared {
             !epics_base_rs::server::database::registration_gate_held(),
             "the send lock is asked for under the registration gate"
         );
-        match self.staged.try_lock() {
-            Some(staged) => staged,
-            None => self.wait_for_send_lock(),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn wait_for_send_lock(&self) -> parking_lot::MutexGuard<'_, Staged> {
-        epics_base_rs::runtime::task::run_blocking_lock(
-            |wait| self.staged.try_lock_for(wait),
-            || self.staged.lock(),
-        )
+        self.staged.lock()
     }
 
     /// End the circuit. The connection loop to wake once `staged` is unlocked.
@@ -560,7 +549,7 @@ pub(crate) struct OutboxDrain {
 /// the one that waits for the drain.
 pub(crate) fn channel() -> (Outbox, OutboxDrain) {
     let shared = Arc::new(Shared {
-        staged: parking_lot::Mutex::new(Staged {
+        staged: HandOverMutex::new(parking_lot::Mutex::new(Staged {
             buf: Vec::with_capacity(MAX_TCP),
             apart: Vec::new(),
             credited: 0,
@@ -569,7 +558,7 @@ pub(crate) fn channel() -> (Outbox, OutboxDrain) {
             acks: Vec::new(),
             writer: None,
             closed: false,
-        }),
+        })),
         queued: AtomicUsize::new(0),
         reader: parking_lot::Mutex::new(Reader {
             waiting: None,
@@ -699,7 +688,7 @@ impl Outbox {
 
     #[cfg(test)]
     pub(crate) fn send_buffer_is_held(&self) -> bool {
-        self.shared.staged.is_locked()
+        self.shared.staged.try_lock().is_none()
     }
 
     /// Count an answer of `len` bytes, which waits in the circuit's event
@@ -1111,6 +1100,26 @@ pub(crate) fn frames(mut bytes: &[u8]) -> Vec<&[u8]> {
         bytes = rest;
     }
     out
+}
+
+/// The task behind one that calls `wait` on the only worker runs while `held`
+/// is held, and `wait` returns once it is not.
+#[cfg(all(test, tokio_backend))]
+pub(crate) fn tasks_behind_go_on(held: impl Sized, wait: impl FnOnce() + Send + 'static) {
+    let one = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let (runs, ran) = std::sync::mpsc::channel();
+    let waiting = one.spawn(async move {
+        tokio::spawn(async move { runs.send(()).unwrap() });
+        wait();
+    });
+    let went_on = ran.recv_timeout(fact_budget::FACT_BUDGET);
+    assert_eq!(went_on, Ok(()), "the task behind the waiting one ran");
+    assert!(!waiting.is_finished());
+    drop(held);
+    one.block_on(waiting).unwrap();
 }
 
 #[cfg(test)]
@@ -1563,27 +1572,19 @@ mod tests {
     #[cfg(tokio_backend)]
     #[test]
     fn the_tasks_behind_a_waiting_producer_go_on() {
-        let one = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
         let (outbox, _drain) = channel();
         let held = outbox.hold_send_buffer();
-        let (runs, ran) = std::sync::mpsc::channel();
-        let waiting = one.spawn({
-            let outbox = outbox.clone();
-            async move {
-                tokio::spawn(async move { runs.send(()).unwrap() });
-                outbox.flush();
-            }
-        });
-        assert_eq!(
-            ran.recv_timeout(fact_budget::FACT_BUDGET),
-            Ok(()),
-            "the task behind the waiting producer ran while the buffer was held"
-        );
-        assert!(!waiting.is_finished());
-        drop(held);
-        one.block_on(waiting).unwrap();
+        let producer = outbox.clone();
+        tasks_behind_go_on(held, move || producer.flush());
+    }
+
+    /// So does the end of a monitor whose frame waits for the send buffer.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_waiting_revoke_go_on() {
+        let gate = Arc::new(MonitorGate::open(true));
+        let ended = gate.clone();
+        tasks_behind_go_on(gate.last.lock(), move || ended.revoke());
+        assert_eq!(gate.deliver(|_| ()), None);
     }
 }

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::sync::HandOverMutex;
 use epics_base_rs::runtime::task::test_block_on;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -240,12 +241,12 @@ fn program_over(
             .collect(),
         // seqMacParse of the table's params.
         macros: SeqMacros(vec![("P".into(), Some("xxx:".into()))]),
-        dynamic: Mutex::new(ProgDyn::new(
+        dynamic: HandOverMutex::new(Mutex::new(ProgDyn::new(
             nch,
             vec![0; nwords(NUM_EV_FLAGS + nch as u32)].into(),
             synced_chans.into(),
             table.chan.iter().map(|c| c.ef_id).collect(),
-        )),
+        ))),
         die: AtomicBool::new(false),
         ready: SeqEvent::default(),
         dead: SeqEvent::default(),

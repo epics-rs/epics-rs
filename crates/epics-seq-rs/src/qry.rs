@@ -603,6 +603,7 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 
+    use epics_base_rs::runtime::sync::HandOverMutex;
     use epics_base_rs::runtime::task::{
         StackSizeClass, ThreadPriority, current_thread_id, spawn_dedicated_thread,
     };
@@ -821,12 +822,12 @@ mod tests {
                 })
                 .collect(),
             macros: SeqMacros(Vec::new()),
-            dynamic: Mutex::new(ProgDyn::new(
+            dynamic: HandOverMutex::new(Mutex::new(ProgDyn::new(
                 n,
                 Box::new([0]),
                 vec![Vec::new(); 3].into(),
                 vec![NOEVFLAG; n].into(),
-            )),
+            ))),
             die: AtomicBool::new(false),
             ready: SeqEvent::default(),
             dead: SeqEvent::default(),

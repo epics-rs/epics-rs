@@ -361,6 +361,7 @@ use epics_base_rs::server::database::channel_io::{
 // builds reach the same primitive from `server::blocking`.
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_base_rs::runtime::sync::HandOverMutex;
 use epics_base_rs::runtime::time::deadline_after;
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig};
 use epics_base_rs::server::database::filters::ChannelCreateError;
@@ -6009,15 +6010,18 @@ impl PendingWriteNotify {
 /// once it ends ([`OwedAnswer`]). Whichever takes it from the cell does its
 /// part, so it is answered or freed, once.
 #[derive(Clone)]
-pub(crate) struct DeferredWrite(Arc<std::sync::Mutex<Option<PendingWriteNotify>>>);
+pub(crate) struct DeferredWrite(Arc<WriteCell>);
+
+type WriteCell = HandOverMutex<parking_lot::Mutex<Option<PendingWriteNotify>>>;
 
 impl DeferredWrite {
     fn new(pending: PendingWriteNotify) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Some(pending))))
+        let cell = parking_lot::Mutex::new(Some(pending));
+        Self(Arc::new(HandOverMutex::new(cell)))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PendingWriteNotify>> {
-        self.0.lock().expect("deferred write poisoned")
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Option<PendingWriteNotify>> {
+        self.0.lock()
     }
 
     /// Answer the write as it stands, unless its channel freed it first.
@@ -6147,7 +6151,7 @@ fn stage_reply(
 struct WriteWatch {
     events: std::sync::Weak<epics_base_rs::server::event_queue::EventUser>,
     outbox: Outbox,
-    write: std::sync::Weak<std::sync::Mutex<Option<PendingWriteNotify>>>,
+    write: std::sync::Weak<WriteCell>,
     route: CompletionRoute,
     joined: AtomicBool,
 }
@@ -10104,6 +10108,17 @@ mod put_answer_order_tests {
             left_writes: Arc::default(),
         };
         (p, tx)
+    }
+
+    /// A channel frees its write once the answer that waits for the send
+    /// buffer is out, without keeping its worker.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_freed_write_go_on() {
+        let (write, _end) = deferred(1);
+        let freed = ChannelWrite(write.clone());
+        crate::server::outbox::tasks_behind_go_on(write.lock(), move || drop(freed));
+        assert!(write.lock().is_none());
     }
 
     /// Watch `write` for a circuit whose bytes nobody looks at.

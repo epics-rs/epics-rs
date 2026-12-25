@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use epics_base_rs::runtime::general_time::epics_epoch;
+use epics_base_rs::runtime::sync::HandOverMutex;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{EpicsValue, WallTime};
@@ -586,7 +587,7 @@ pub struct Program<V: 'static> {
     pub queues: Box<[SeqQueue]>,
     pub ss: Box<[Sscb<V>]>,
     pub macros: SeqMacros,
-    pub dynamic: Mutex<ProgDyn>,
+    pub dynamic: HandOverMutex<Mutex<ProgDyn>>,
     /// Set by `seqStop` / `seq_exit`.
     pub die: AtomicBool,
     /// All channels connected and the first monitors in (`+c`).

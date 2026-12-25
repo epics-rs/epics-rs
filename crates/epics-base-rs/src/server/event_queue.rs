@@ -1543,7 +1543,7 @@ impl EventUser {
 
     /// C `event_task` (`dbEvent.c:1056-1061`): the next entry in ring order,
     /// queue after queue, each until it is empty (`dbEvent.c:952`) or the pass
-    /// has used its [`PASS_RENEWALS`]: so a busy `firstque` cannot starve the
+    /// has used its `PASS_RENEWALS`: so a busy `firstque` cannot starve the
     /// queues behind it. No entry overtakes one an earlier queue held before
     /// it. The pass visits only the queues listed as holding
     /// something for it, so its cost follows the posts, not the circuit's

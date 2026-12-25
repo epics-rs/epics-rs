@@ -560,8 +560,8 @@ int willViolateLimit;
 /* E, Lambda and Theta are motor records: one that was not sent itself takes its
  * readback, in whole steps, for its value when Moving goes to 0. */
 int	atRdbk;
-#define IS_RDBK(VAR, RDBK, STEP)	(fabs(VAR - STEP*floor(RDBK/STEP + .5)) < 1e-6*STEP)
-#define REQUESTS	atRdbk = (fabs(theta - thetaRdbk) <= thetaStep); \
+#define IS_RDBK(VAR, RDBK, STEP)	(fabs(VAR - fabs(STEP)*floor(RDBK/fabs(STEP) + .5)) < 1e-6*fabs(STEP))
+#define REQUESTS	atRdbk = (fabs(theta - thetaRdbk) <= fabs(thetaStep)); \
 	ASK_OF(ASKED_THETA, theta, theta_mon, 0, 0, IS_RDBK(theta, thetaRdbk, thetaStep), atRdbk); \
 	ASK_OF(ASKED_LAMBDA, lambda, lambda_mon, 0, 0, IS_RDBK(lambda, lambdaRdbk, lambdaStep), atRdbk); \
 	ASK_OF(ASKED_E, E, E_mon, 0, 0, IS_RDBK(E, ERdbk, EStep), atRdbk)

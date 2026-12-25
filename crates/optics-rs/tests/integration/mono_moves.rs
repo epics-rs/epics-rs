@@ -563,26 +563,34 @@ struct Hold {
     until: std::sync::mpsc::Receiver<()>,
 }
 
-/// How often each motor of the program was stopped.
-struct Stops(Vec<(DbSubscription, usize)>);
+/// How often each motor of the program was stopped, or was started.
+struct Stops(Vec<(DbSubscription, usize)>, f64);
 
 impl Stops {
     async fn of(r: &Rig) -> Self {
-        let mut stops = Vec::new();
+        Self::told(r, "STOP", 1.0).await
+    }
+
+    async fn starts(r: &Rig) -> Self {
+        Self::told(r, "DMOV", 0.0).await
+    }
+
+    async fn told(r: &Rig, field: &str, as_value: f64) -> Self {
+        let mut told = Vec::new();
         for m in r.prog.motors {
-            let stop = DbSubscription::subscribe(&r.motors, &format!("{m}.STOP"))
+            let events = DbSubscription::subscribe(&r.motors, &format!("{m}.{field}"))
                 .await
                 .unwrap();
-            stops.push((stop, 0));
+            told.push((events, 0));
         }
-        Self(stops)
+        Self(told, as_value)
     }
 
     fn so_far(&mut self) -> Vec<usize> {
         for (stop, n) in &mut self.0 {
             while let Ok(event) = stop.try_recv_event() {
                 let v = event.value().as_value().and_then(EpicsValue::to_f64);
-                *n += usize::from(v == Some(1.0));
+                *n += usize::from(v == Some(self.1));
             }
         }
         self.0.iter().map(|(_, n)| *n).collect()
@@ -2542,23 +2550,54 @@ impl Scene {
     /// Stopped again after Put took the motors on. Put drives what is shown.
     async fn a_stop_after_put_went_on(self) {
         let r = self.stopped_on_the_way().await;
-        let from = self.at(&r);
+        self.put_goes_on(&r).await;
+        self.stop_ends_it(&r).await;
+        self.put_to(&r, r.f(self.prog.theta)).await;
+    }
+
+    async fn put_goes_on(&self, r: &Rig) {
+        let from = self.at(r);
         r.put(self.prog.put, 1.0).await;
         r.until("the first motor further on", |r| self.at(r) > from + 0.1)
             .await;
+    }
+
+    /// Theta takes a step below 0 from its motor, before the limits are set.
+    /// Lambda's and E's records are held in the STOP: the program goes by the
+    /// last echo it sees, and theirs moves nothing.
+    async fn a_stop_with_a_negative_step(self) {
+        let (r, _) = self.start().await;
+        let field = |name: &str| self.prog.theta.replace(".VAL", name);
+        let limits = [".HLM", ".LLM"].map(|m| (field(m), r.f(&field(m))));
+        r.put(&field(".MRES"), -r.f(&field(".MRES"))).await;
+        for (pv, limit) in &limits {
+            r.put(pv, *limit).await;
+        }
+        let _moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
         self.stop(&r).await;
-        r.until("the motors stopped", |r| {
-            r.of_motors("DMOV").iter().all(|done| *done == 1.0)
-        })
-        .await;
-        let stopped = r.of_motors("VAL");
         r.rests().await;
-        self.stays(&r).await;
-        let now = r.of_motors("VAL");
-        let same = stopped.iter().zip(&now).all(|(s, n)| (s - n).abs() < 1e-3);
-        assert!(same, "{stopped:?} {now:?} {}", r.shown());
-        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
+        self.put_goes_on(&r).await;
+        let others = ["M:m:Lambda.DISA", "M:m:E.DISA"];
+        for pv in others {
+            r.put(pv, 1.0).await;
+        }
+        self.stop_ends_it(&r).await;
+        for pv in others {
+            r.put(pv, 0.0).await;
+        }
         self.put_to(&r, r.f(self.prog.theta)).await;
+    }
+
+    /// No motor starts after the STOP.
+    async fn stop_ends_it(&self, r: &Rig) {
+        let mut starts = Stops::starts(r).await;
+        self.stop(r).await;
+        r.rests().await;
+        self.stays(r).await;
+        let started = starts.so_far();
+        assert!(started.iter().all(|n| *n == 0), "{started:?} {}", r.shown());
+        assert_eq!(r.f(self.prog.mode), 1.0, "{}", r.shown());
     }
 
     async fn a_same_value_after_a_stop_drives(self) {
@@ -3238,6 +3277,7 @@ cases! {
     kohzu_soft_the_speeds_after_a_refusal: kohzu_soft().free().limits("z", -500.0, 110.0).the_speeds_after_a_refusal("M:m:ThetaSet", "M:m:SpeedCtrl");
     kohzu_soft_a_put_in_a_stream_of_offsets: kohzu_soft().free().a_put_in_a_stream_of("M:m:ThetaSet", "M:m:yOffset", [17.4999999, 17.5]);
     kohzu_soft_a_stop_after_put_went_on: kohzu_soft().free().a_stop_after_put_went_on();
+    kohzu_soft_a_stop_with_a_negative_step: kohzu_soft().free().a_stop_with_a_negative_step();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_in_the_start: kohzu_soft().free().a_put_in_the_start();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]

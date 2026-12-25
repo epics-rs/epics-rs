@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::runtime::answered;
+use crate::runtime::sync::mpsc;
 use crate::runtime::time::deadline_after;
 use crate::server::database::PvDatabase;
 use crate::types::{DbFieldType, EpicsValue, PvString};
@@ -196,13 +196,13 @@ pub struct AutosaveManager {
 /// even one with no file; until then it is NULL.
 pub struct OpQueue {
     opened: AtomicBool,
-    tx: answered::UnboundedSender<TaskOp>,
-    rx: Mutex<Option<answered::Receiver<TaskOp>>>,
+    tx: mpsc::UnboundedSender<TaskOp>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<TaskOp>>>,
 }
 
 impl Default for OpQueue {
     fn default() -> Self {
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         Self {
             opened: AtomicBool::new(false),
             tx,
@@ -666,7 +666,7 @@ impl AutosaveManager {
     async fn serve_ops(
         &self,
         db: &PvDatabase,
-        ops: &mut answered::Receiver<TaskOp>,
+        ops: &mut mpsc::UnboundedReceiver<TaskOp>,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) -> bool {
         loop {
@@ -2285,15 +2285,15 @@ mod tests {
     }
 
     /// The task stops while the send of a wait for the ops is under way: it is
-    /// stalled in the growth of the queue, which the task, held in an op, has
-    /// left full.
+    /// stalled as it gets the memory for its message, with the task held in an
+    /// op.
     #[test]
     fn a_wait_for_the_ops_begun_as_the_task_stops_ends() {
         use crate::runtime::task::block_on_sync;
         use fact_budget::FACT_BUDGET;
         use std::task::{Context, Waker};
 
-        const ROOM: usize = 32;
+        const BEFORE: usize = 32;
         let db = Arc::new(PvDatabase::new());
         let mgr = block_on_sync(async { Arc::new(AutosaveBuilder::new().build().await) }).unwrap();
         assert!(mgr.clone().start_holding(db, || ()));
@@ -2313,10 +2313,12 @@ mod tests {
         let (done, waited) = std::sync::mpsc::channel();
         let waiter = mgr.clone();
         std::thread::spawn(move || {
-            gate.arm_this_thread((ROOM + 1) * size_of::<TaskOp>());
-            let waits: Vec<_> = (0..=ROOM)
-                .map(|_| {
+            let waits: Vec<_> = (0..=BEFORE)
+                .map(|n| {
                     let mut wait = Box::pin(waiter.ops_served());
+                    if n == BEFORE {
+                        gate.arm_this_thread(size_of::<TaskOp>());
+                    }
                     let mut cx = Context::from_waker(Waker::noop());
                     wait.as_mut().poll(&mut cx).is_pending().then_some(wait)
                 })
@@ -2326,7 +2328,7 @@ mod tests {
             }
             let _ = done.send(());
         });
-        gate.wait_stalled("no wait grew the queue");
+        gate.wait_stalled("the wait allocated nothing");
         mgr.shutdown();
         drop(go);
         alloc_count::stall::wait_for(|| mgr.ops.tx.is_closed(), "the task never stopped");

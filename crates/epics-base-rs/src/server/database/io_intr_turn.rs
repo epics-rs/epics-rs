@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::runtime::answered;
 use crate::runtime::interrupt_accept::Outstanding;
+use crate::runtime::sync::mpsc;
 use crate::runtime::sync::oneshot;
 use crate::server::record::{RecordCell, ScanType};
 
@@ -32,13 +32,13 @@ pub(crate) type Turn = oneshot::Sender<()>;
 /// `Weak` of its record, so a key is not reused while its pump lives.
 #[derive(Default)]
 pub(crate) struct IoIntrTurns {
-    pumps: parking_lot::Mutex<HashMap<usize, answered::UnboundedSender<Turn>>>,
+    pumps: parking_lot::Mutex<HashMap<usize, mpsc::UnboundedSender<Turn>>>,
 }
 
 impl IoIntrTurns {
     /// `record`'s pump's turn requests.
-    pub(crate) fn register(&self, record: &Arc<RecordCell>) -> answered::Receiver<Turn> {
-        let (tx, rx) = answered::channel();
+    pub(crate) fn register(&self, record: &Arc<RecordCell>) -> mpsc::UnboundedReceiver<Turn> {
+        let (tx, rx) = mpsc::unbounded_channel();
         self.pumps.lock().insert(Arc::as_ptr(record) as usize, tx);
         rx
     }
@@ -65,7 +65,7 @@ mod tests {
 
     use super::Turn;
     use crate::error::CaResult;
-    use crate::runtime::sync::mpsc;
+    use crate::runtime::sync::{mpsc, oneshot};
     use crate::server::database::PvDatabase;
     use crate::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
     use crate::server::ioc_builder::IocBuilder;
@@ -125,11 +125,11 @@ mod tests {
     }
 
     /// The device ends its interrupts while the send of a request is under way:
-    /// it is stalled in the growth of the pump's queue, which the pump, held in
-    /// a read, has left full.
+    /// it is stalled as it gets the memory for its message, with the pump held
+    /// in a read.
     #[epics_macros_rs::epics_test]
     async fn a_turn_asked_for_as_the_pump_ends_is_answered() {
-        const ROOM: usize = 32;
+        const BEFORE: usize = 32;
 
         let (pulse, intr) = mpsc::channel(4);
         let (started_tx, started) = std::sync::mpsc::channel();
@@ -152,16 +152,18 @@ mod tests {
         };
 
         let gate = alloc_count::stall::Gate::leaked();
+        let pump = requests.clone();
         let asker = std::thread::spawn(move || {
-            let mut turns = Vec::with_capacity(ROOM);
-            gate.arm_this_thread((ROOM + 1) * size_of::<Turn>());
-            for _ in 0..ROOM {
-                turns.push(db.ask_io_intr_turn(&src).expect("SRC has a pump"));
-            }
+            let ask = |_| db.ask_io_intr_turn(&src).expect("SRC has a pump");
+            let mut turns: Vec<_> = (0..BEFORE).map(ask).collect();
+            let (last, done): (Turn, _) = oneshot::channel();
+            gate.arm_this_thread(size_of::<Turn>());
+            let _ = pump.send(last);
+            turns.push(done);
             assert!(db.ask_io_intr_turn(&src).is_none(), "the pump has ended");
             turns
         });
-        gate.wait_stalled("no request grew the queue");
+        gate.wait_stalled("the request allocated nothing");
         drop((pulse, release));
         alloc_count::stall::wait_for(|| requests.is_closed(), "the pump never ended");
         gate.release();

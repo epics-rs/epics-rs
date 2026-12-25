@@ -118,10 +118,12 @@ pub struct MotorFixture {
     /// The driver's status sequence number; a pass consumes one.
     seq: u64,
     /// Held so the record's `PollCommand` sends succeed.
-    pub(crate) _poll_cmd_rx: tokio::sync::mpsc::Receiver<motor_rs::poll_loop::PollCommand>,
+    pub(crate) _poll_cmd_rx:
+        epics_base_rs::runtime::sync::mpsc::Receiver<motor_rs::poll_loop::PollCommand>,
     /// The driver commands the record queued for the poller thread, which
     /// this fixture stands in for.
-    motor_cmd_rx: epics_base_rs::runtime::answered::Receiver<motor_rs::poll_loop::ToAxis>,
+    motor_cmd_rx:
+        epics_base_rs::runtime::sync::mpsc::UnboundedReceiver<motor_rs::poll_loop::ToAxis>,
 }
 
 impl MotorFixture {
@@ -151,8 +153,8 @@ impl MotorFixture {
             .unwrap();
         configure(&mut rec);
 
-        let (poll_cmd_tx, _poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-        let (motor_cmd_tx, motor_cmd_rx) = epics_base_rs::runtime::answered::channel();
+        let (poll_cmd_tx, _poll_cmd_rx) = epics_base_rs::runtime::sync::mpsc::channel(16);
+        let (motor_cmd_tx, motor_cmd_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
         // The poller's startup poll fills the cache init reads.
         state.lock().unwrap().latest_status = Some(motor_rs::device_state::StampedStatus {
             seq: 1,

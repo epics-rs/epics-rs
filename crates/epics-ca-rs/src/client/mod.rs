@@ -53,11 +53,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use std::time::Duration;
 
-use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
-use epics_base_rs::runtime::task::ThreadPriority;
+use epics_base_rs::runtime::task::{ThreadPriority, join_all};
 use futures_util::FutureExt;
 use parking_lot::Mutex;
 
@@ -439,7 +438,7 @@ pub use types::{CaException, CaExceptionHandler, CaExceptionKind, CaOp, Exceptio
 /// CA client with persistent channels and auto-reconnection.
 pub struct CaClient {
     search_tx: mpsc::UnboundedSender<SearchRequest>,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Bounded cache used by by-name one-shot bulk reads.
     ///
     /// `create_channel` remains uncached so persistent user channels
@@ -854,9 +853,9 @@ impl CaClient {
         let (search_resp_tx, search_resp_rx) = mpsc::unbounded_channel();
 
         let (transport_tx, transport_rx) = mpsc::unbounded_channel();
-        let (transport_evt_tx, transport_evt_rx) = answered::channel();
+        let (transport_evt_tx, transport_evt_rx) = mpsc::unbounded_channel();
 
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
 
         let search_attempts: types::SearchAttempts = Arc::new(dashmap::DashMap::new());
         let client_identity: types::ClientIdentitySlot =
@@ -1363,7 +1362,7 @@ impl CaClient {
             return results;
         }
 
-        let connected = futures_util::future::join_all(retry_indices.iter().map(|&idx| {
+        let connected = join_all(retry_indices.iter().map(|&idx| {
             let channel = channels[idx].clone();
             async move { (idx, channel.wait_connected(timeout).await) }
         }))
@@ -1519,7 +1518,7 @@ impl Drop for CaClient {
 /// `CaChannel: Clone` does NOT trigger a tear-down on every clone.
 struct ChannelLifecycle {
     cid: u32,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
 }
 
 impl Drop for ChannelLifecycle {
@@ -2458,7 +2457,7 @@ fn validate_put_strings(value: &EpicsValue) -> CaResult<()> {
 pub struct CaChannel {
     cid: u32,
     pv_name: Arc<[u8]>,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     subids: Subids,
     /// Shared in-flight registry for reads and writes (Option C
     /// Phase A). The gets and puts insert their reply oneshots
@@ -2556,7 +2555,7 @@ impl CaChannel {
     /// [`MonitorHandle::channel`] field but never exercise the channel
     /// itself. Wires the provided `coord_tx` (so the lifecycle guard
     /// targets a live receiver) and leaves every sidecar empty.
-    fn for_test(coord_tx: answered::UnboundedSender<CoordRequest>) -> Self {
+    fn for_test(coord_tx: mpsc::UnboundedSender<CoordRequest>) -> Self {
         let conn_tx = state::ConnEvents::new(1, 256, callbacks::CallbackLane::inline())
             .0
             .view();
@@ -3062,11 +3061,7 @@ impl CaChannel {
             }
             settled
         });
-        for (index, result) in futures_util::future::join_all(circuits)
-            .await
-            .into_iter()
-            .flatten()
-        {
+        for (index, result) in join_all(circuits).await.into_iter().flatten() {
             results[index] = result;
         }
 
@@ -4699,7 +4694,7 @@ pub struct MonitorHandle {
     /// under-pressure snapshot is always delivered. See
     /// [`subscription::MonitorQueue`].
     queue: subscription::QueueRx,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Parent channel — kept so [`MonitorHandle::channel`] can return
     /// the same handle libca's `ca_evid_to_chid(evid)` would. Cheap to
     /// clone (CaChannel is Arc-internally).
@@ -4800,7 +4795,7 @@ pub struct CallbackMonitor {
     /// 0 until it is subscribed; never a live subid.
     subid: u32,
     gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Keeps the channel, and so the subscription, alive.
     _channel: CaChannel,
 }
@@ -4854,18 +4849,18 @@ type Channels = BTreeMap<u32, ChannelInner>;
 
 /// Whether links may have been heard of that the coordinator does not know yet.
 fn any_unread(
-    requests: &answered::Receiver<CoordRequest>,
+    requests: &mpsc::UnboundedReceiver<CoordRequest>,
     searches: &mpsc::UnboundedReceiver<SearchResponse>,
-    circuits: &answered::Receiver<TransportEvent>,
+    circuits: &mpsc::UnboundedReceiver<TransportEvent>,
 ) -> bool {
     !(requests.is_empty() && searches.is_empty() && circuits.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
-    mut coord_rx: answered::Receiver<CoordRequest>,
+    mut coord_rx: mpsc::UnboundedReceiver<CoordRequest>,
     mut search_rx: mpsc::UnboundedReceiver<SearchResponse>,
-    mut transport_rx: answered::Receiver<TransportEvent>,
+    mut transport_rx: mpsc::UnboundedReceiver<TransportEvent>,
     search_tx: mpsc::UnboundedSender<SearchRequest>,
     transport_tx: mpsc::UnboundedSender<TransportCommand>,
     in_flight: types::InFlightOps,
@@ -7686,7 +7681,7 @@ mod user_data_tests {
     // channel will spawn on; the `user_data` slot itself is synchronous.
     #[epics_macros_rs::epics_test]
     async fn set_get_downcast_clone_share_and_clear() {
-        let (coord_tx, _rx) = answered::channel();
+        let (coord_tx, _rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
 
         // Empty slot to start.
@@ -7720,7 +7715,7 @@ mod wait_connected_tests {
     /// itself; it is refused at once, as libca's `ca_pend_io` is.
     #[epics_macros_rs::epics_test]
     async fn a_callback_waiting_for_a_channel_not_connected_is_refused_at_once() {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (done, answered) = std::sync::mpsc::channel();
         callbacks::CallbackLane::inline().run(move || {
@@ -7755,7 +7750,7 @@ mod monitor_pause_tests {
     #[epics_macros_rs::epics_test]
     async fn pause_holds_value_resume_releases_after_backlog() {
         let (tx, queue) = subscription::MonitorQueue::pair(4);
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let mut handle = MonitorHandle {
             subid: 1,
             queue,
@@ -7838,7 +7833,7 @@ mod monitor_pause_tests {
     #[epics_macros_rs::epics_test]
     async fn pause_does_not_hide_errors() {
         let (tx, queue) = subscription::MonitorQueue::pair(4);
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let mut handle = MonitorHandle {
             subid: 1,
             queue,
@@ -7887,9 +7882,9 @@ mod receive_watchdog_delay_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_delay_is_the_time_left_on_the_channels_circuit() {
         let addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = answered::channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
@@ -8319,9 +8314,9 @@ mod disconnect_transition_tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_create_reply_read_after_its_circuits_close_connects_nothing() {
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = answered::channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -8690,7 +8685,7 @@ mod deadline_tests {
     /// returned receiver and are never answered unless the test answers
     /// them.
     fn connected() -> (CaChannel, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (write_tx, frames) = mpsc::unbounded_channel();
         ch.snapshots.insert(
@@ -9632,7 +9627,7 @@ mod held_put_tests {
 
     /// A connected ENUM channel, and what goes out on its circuit.
     fn connected() -> (CaChannel, Frames) {
-        let ch = CaChannel::for_test(answered::channel().0);
+        let ch = CaChannel::for_test(mpsc::unbounded_channel().0);
         let frames = connect(&ch, 3);
         (ch, frames)
     }
@@ -9752,7 +9747,7 @@ mod held_put_tests {
         let (ch, mut frames) = connected();
         ch.put_no_callback(&EpicsValue::String("010".into()))
             .unwrap();
-        let mut other = CaChannel::for_test(answered::channel().0);
+        let mut other = CaChannel::for_test(mpsc::unbounded_channel().0);
         other.cid = 1;
         let writer = ch.with_snapshot(|s| Ok(s.writer.clone())).unwrap();
         connect_to(&other, 3, writer);
@@ -10239,7 +10234,7 @@ mod refused_before_queueing_tests {
 
     /// A connected DOUBLE channel granted `rights`.
     fn connected(rights: u32) -> (CaChannel, Wire) {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (write_tx, direct) = mpsc::unbounded_channel();
         ch.snapshots.insert(
@@ -10545,7 +10540,7 @@ mod blocking_backlog_tests {
         Arc<types::CircuitIo>,
         mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (io, frames) = connect(&ch, queued);
         (ch, io, frames)
@@ -10861,9 +10856,9 @@ mod review_race_tests {
     }
 
     struct Rig {
-        coord_tx: answered::UnboundedSender<CoordRequest>,
+        coord_tx: mpsc::UnboundedSender<CoordRequest>,
         found_tx: mpsc::UnboundedSender<SearchResponse>,
-        event_tx: answered::UnboundedSender<TransportEvent>,
+        event_tx: mpsc::UnboundedSender<TransportEvent>,
         commands: mpsc::UnboundedReceiver<TransportCommand>,
         subids: Subids,
         snapshots: ChannelSnapshots,
@@ -10986,9 +10981,9 @@ mod review_race_tests {
 
     /// A rig and its coordinator, which nothing runs yet.
     fn unstarted() -> (Rig, impl Future<Output = ()> + Send + 'static) {
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = answered::channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (search_tx, search_rx) = mpsc::unbounded_channel();
         let (transport_tx, commands) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -11045,14 +11040,14 @@ mod review_race_tests {
         (rig, coordinator)
     }
 
-    /// What a queue holds before it grows.
-    const ROOM: usize = 32;
+    /// How many are in the queue before the last one.
+    const BEFORE: usize = 32;
 
     /// End `coordinator`, which has its `Shutdown`, while the send of `last`
-    /// on `queue`, which is full, is under way.
+    /// on `queue` is under way: it is stalled as it gets the memory for it.
     fn end_during_a_send<M: Send + 'static>(
         coordinator: impl Future<Output = ()>,
-        queue: &answered::UnboundedSender<M>,
+        queue: &mpsc::UnboundedSender<M>,
         last: M,
     ) {
         use alloc_count::stall::{Gate, wait_for};
@@ -11060,10 +11055,10 @@ mod review_race_tests {
         let gate = Gate::leaked();
         let sender = queue.clone();
         let sends = std::thread::spawn(move || {
-            gate.arm_this_thread((ROOM + 1) * size_of::<M>());
+            gate.arm_this_thread(size_of::<M>());
             sender.send(last).is_ok()
         });
-        gate.wait_stalled("the send did not grow the queue");
+        gate.wait_stalled("the send allocated nothing");
         let sender = queue.clone();
         let releases = std::thread::spawn(move || {
             wait_for(|| sender.is_closed(), "the coordinator never ended");
@@ -11079,7 +11074,7 @@ mod review_race_tests {
     #[test]
     fn a_request_sent_as_the_coordinator_ends_is_answered() {
         let (r, coordinator) = unstarted();
-        for _ in 1..ROOM {
+        for _ in 1..BEFORE {
             let (reply, _) = oneshot::channel();
             let count = CoordRequest::GetIocConnectionCount { reply };
             assert!(r.coord_tx.send(count).is_ok());
@@ -11098,7 +11093,7 @@ mod review_race_tests {
     #[test]
     fn an_event_sent_as_the_coordinator_ends_is_applied() {
         let (r, coordinator) = unstarted();
-        for _ in 0..ROOM {
+        for _ in 0..BEFORE {
             let failed = TransportEvent::DialFailed {
                 server_addr: addr(),
             };
@@ -12427,12 +12422,12 @@ mod review_race_tests {
 
         struct Subscriber {
             ch: CaChannel,
-            held: answered::Receiver<CoordRequest>,
+            held: mpsc::UnboundedReceiver<CoordRequest>,
         }
 
         impl Subscriber {
             fn new(r: &Rig) -> Self {
-                let (coord_tx, held) = answered::channel();
+                let (coord_tx, held) = mpsc::unbounded_channel();
                 let mut ch = CaChannel::for_test(coord_tx);
                 ch.cid = 1;
                 ch.subids = r.subids.clone();

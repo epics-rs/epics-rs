@@ -10,8 +10,9 @@ pub mod supervisor;
 
 /// Async sync primitives (channels, Notify, Mutex, etc.)
 pub mod sync {
+    pub use epics_libcom_rs::runtime::sync::mpsc;
     pub use std::sync::Arc;
-    pub use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
+    pub use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 }
 
 /// Async task utilities (spawn, sleep, interval, etc.), over the executor

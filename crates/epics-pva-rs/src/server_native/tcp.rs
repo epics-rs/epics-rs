@@ -878,8 +878,8 @@ struct OpEndState {
     /// [`Self::LAST_POLL`], [`Self::DEAD`], [`Self::ADOPTED`],
     /// [`Self::ENDED`] and [`Self::HANDED`], each set once.
     state: std::sync::atomic::AtomicU8,
-    producer: futures_util::task::AtomicWaker,
-    waiter: futures_util::task::AtomicWaker,
+    producer: epics_base_rs::runtime::sync::AtomicWaker,
+    waiter: epics_base_rs::runtime::sync::AtomicWaker,
     /// The producer's latest poll left it waiting for [`SrvTx::turn`].
     needs_turn: std::sync::atomic::AtomicBool,
     /// The producer queued a frame in this poll.
@@ -2174,7 +2174,7 @@ impl std::task::Wake for PutWatch {
 #[derive(Default)]
 struct PutAnswers {
     line: parking_lot::Mutex<AnswerLine>,
-    writer: futures_util::task::AtomicWaker,
+    writer: epics_base_rs::runtime::sync::AtomicWaker,
 }
 
 #[derive(Default)]
@@ -7091,7 +7091,7 @@ struct ArmWakers {
 struct ArmsDue {
     /// Bit `arm` set: that arm's waker fired, or it last returned `Ready`.
     bits: std::sync::atomic::AtomicU32,
-    task: futures_util::task::AtomicWaker,
+    task: epics_base_rs::runtime::sync::AtomicWaker,
 }
 
 struct ArmWaker {
@@ -7115,7 +7115,7 @@ impl ArmWakers {
         let due = Arc::new(ArmsDue {
             // Every arm is due until its first poll registers it.
             bits: std::sync::atomic::AtomicU32::new((1 << ARMS) - 1),
-            task: futures_util::task::AtomicWaker::new(),
+            task: epics_base_rs::runtime::sync::AtomicWaker::new(),
         });
         let wakers = std::array::from_fn(|arm| {
             std::task::Waker::from(Arc::new(ArmWaker {

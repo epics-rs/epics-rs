@@ -1781,12 +1781,15 @@ mod tests {
         }
     }
 
-    /// A 3-frame capture into a TIFF plugin whose output feeds a
-    /// BlockingCallbacks downstream, flushed by AutoSave or by WriteFile:
-    /// what a NumCaptured monitor and the downstream saw, in one sequence.
-    /// `hold` keeps the port's actor in the NumCaptured=3 callback until the
-    /// downstream has frame 1, as a loaded box can.
-    fn capture_flush_log(port: &str, write_file: bool, hold: bool) -> Vec<Seen> {
+    /// The frames of a [`capture_flush_log`].
+    const CAPTURED: i32 = 4;
+
+    /// A capture into a TIFF plugin whose output feeds a BlockingCallbacks
+    /// downstream, flushed by AutoSave or by WriteFile: what a NumCaptured
+    /// monitor and the downstream saw, in one sequence. `hold`, a count and a
+    /// frame, keeps the port's actor in the callback for the one, once the
+    /// buffer is full, until the downstream has the other, as a loaded box can.
+    fn capture_flush_log(port: &str, write_file: bool, hold: Option<(i32, i32)>) -> Vec<Seen> {
         use crate::test_util::{auto_save_to, publish, registered, running, wait_saved};
         use std::time::Duration;
         let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1815,7 +1818,7 @@ mod tests {
             .unwrap();
         up.write_int32_blocking(p.file_write_mode, 0, NDFileMode::Capture as i32)
             .unwrap();
-        up.write_int32_blocking(p.num_capture, 0, 3).unwrap();
+        up.write_int32_blocking(p.num_capture, 0, CAPTURED).unwrap();
         up.write_int32_blocking(p.capture, 0, 1).unwrap();
         assert!(handle.wait_params_applied(Duration::from_secs(10)));
 
@@ -1829,13 +1832,14 @@ mod tests {
                 },
                 move |iv| {
                     if let asyn_rs::param::ParamValue::Int32(v) = iv.value {
+                        let full =
+                            v == CAPTURED || posts.lock().contains(&Seen::NumCaptured(CAPTURED));
                         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(
                             Duration::from_secs(10),
                         );
-                        while hold
-                            && v == 3
-                            && !posts.lock().contains(&Seen::Frame(1))
-                            && std::time::Instant::now() < deadline
+                        while hold.is_some_and(|(count, frame)| {
+                            full && v == count && !posts.lock().contains(&Seen::Frame(frame))
+                        }) && std::time::Instant::now() < deadline
                         {
                             std::thread::yield_now();
                         }
@@ -1844,7 +1848,7 @@ mod tests {
                 },
             )
             .unwrap();
-        for id in 1..=3 {
+        for id in 1..=CAPTURED {
             let mut arr = NDArray::new(vec![NDDimension::new(4)], NDDataType::UInt8);
             arr.unique_id = id;
             publish(&handle, &arr);
@@ -1862,40 +1866,32 @@ mod tests {
         std::mem::take(&mut *log.lock())
     }
 
-    /// Whether the flush after the last buffered frame handed frames 1-3 on
+    /// Whether the flush after the last buffered frame handed every frame on
     /// in order, each before the NumCaptured posted for it. The count's order
     /// against the next frame is not asserted: in C a record only gets a
     /// scanIoRequest from the callback (devAsynInt32.c:575), so a PV has none.
-    /// That includes the 3 the last buffered frame posts, so it only marks
-    /// where the flush's counts start, not where its frames do.
+    /// That includes the full count the last buffered frame posts, so it only
+    /// marks where the flush's counts start, not where its frames do.
     fn hands_on_before_each_post(log: &[Seen]) -> bool {
-        let Some(start) = log.iter().position(|s| *s == Seen::NumCaptured(3)) else {
+        let Some(start) = log.iter().position(|s| *s == Seen::NumCaptured(CAPTURED)) else {
             return false;
         };
-        let flush = &log[start + 1..];
-        let at = |seen: Seen| log.iter().position(|s| *s == seen);
-        let posted = |n: i32| {
-            flush
-                .iter()
-                .position(|s| *s == Seen::NumCaptured(n))
-                .map(|i| start + 1 + i)
+        let counts = || {
+            let flush = log.iter().enumerate().skip(start + 1);
+            flush.filter_map(|(at, s)| match s {
+                Seen::NumCaptured(n) => Some((at, *n)),
+                Seen::Frame(_) => None,
+            })
         };
-        let frames: Vec<_> = log
-            .iter()
-            .filter(|s| matches!(s, Seen::Frame(k) if *k > 0))
-            .collect();
-        let counts: Vec<_> = flush
-            .iter()
-            .filter(|s| matches!(s, Seen::NumCaptured(_)))
-            .collect();
-        frames == [&Seen::Frame(1), &Seen::Frame(2), &Seen::Frame(3)]
-            && counts
-                == [
-                    &Seen::NumCaptured(2),
-                    &Seen::NumCaptured(1),
-                    &Seen::NumCaptured(0),
-                ]
-            && (1..=3).all(|k| at(Seen::Frame(k)) < posted(3 - k))
+        let frames = || {
+            log.iter().enumerate().filter_map(|(at, s)| match s {
+                Seen::Frame(id) if *id > 0 => Some((at, *id)),
+                _ => None,
+            })
+        };
+        frames().map(|(_, id)| id).eq(1..=CAPTURED)
+            && counts().map(|(_, n)| n).eq((0..CAPTURED).rev())
+            && std::iter::zip(frames(), counts()).all(|((frame, _), (count, _))| frame < count)
     }
 
     /// C's capture loop writes frame N, hands it to endProcessCallbacks,
@@ -1903,28 +1899,41 @@ mod tests {
     /// downstream has frame N before a monitor sees N's count.
     #[test]
     fn an_autosave_flush_hands_each_frame_on_before_its_post() {
-        let log = capture_flush_log("TIFF_FLUSH_ORDER", false, false);
+        let log = capture_flush_log("TIFF_FLUSH_ORDER", false, None);
         assert!(hands_on_before_each_post(&log), "{log:?}");
     }
 
     /// The flush's frame 1 can reach the downstream before the monitor sees
-    /// the 3 posted ahead of it: the frame callback's posts queue on the
+    /// the count posted ahead of it: the frame callback's posts queue on the
     /// port's actor while the frames are handed on from the callback's thread.
     #[test]
     fn a_late_count_before_the_flush_keeps_the_order() {
-        let log = capture_flush_log("TIFF_FLUSH_LATE", false, true);
-        let three = log.iter().position(|s| *s == Seen::NumCaptured(3));
+        let log = capture_flush_log("TIFF_FLUSH_LATE", false, Some((CAPTURED, 1)));
+        let full = log.iter().position(|s| *s == Seen::NumCaptured(CAPTURED));
         let one = log.iter().position(|s| *s == Seen::Frame(1));
-        assert!(one < three, "not held: {log:?}");
+        assert!(one < full, "not held: {log:?}");
         assert!(hands_on_before_each_post(&log), "{log:?}");
     }
 
-    /// WriteFile runs the same loop on the port thread, so a blocking
-    /// downstream makes the write wait for it as C's port thread does, and
-    /// the write still returns (NDPluginFile.cpp:296-321, :801-820).
+    /// WriteFile runs the same loop, so a blocking downstream makes the write
+    /// wait for it as C's port thread does, and the write still returns
+    /// (NDPluginFile.cpp:296-321, :801-820).
     #[test]
     fn a_write_file_flush_waits_on_a_blocking_downstream_in_order() {
-        let log = capture_flush_log("TIFF_WRITE_ORDER", true, false);
+        let log = capture_flush_log("TIFF_WRITE_ORDER", true, None);
+        assert!(hands_on_before_each_post(&log), "{log:?}");
+    }
+
+    /// The write goes on beside a port that is behind with its posts; every
+    /// count reaches the monitor all the same, as C's callParamCallbacks per
+    /// frame gives it (NDPluginFile.cpp:315-321).
+    #[test]
+    fn a_write_file_flush_posts_each_count_to_a_port_behind_it() {
+        let hold = (CAPTURED - 1, CAPTURED);
+        let log = capture_flush_log("TIFF_WRITE_LATE", true, Some(hold));
+        let count = log.iter().rposition(|s| *s == Seen::NumCaptured(hold.0));
+        let frame = log.iter().position(|s| *s == Seen::Frame(hold.1));
+        assert!(frame < count, "not held: {log:?}");
         assert!(hands_on_before_each_post(&log), "{log:?}");
     }
 

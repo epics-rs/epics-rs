@@ -260,10 +260,10 @@ ss pf4
             energytimeout = 0.0;
             SNLtaskName = macValueGet("name");
 
-            pvGet(b1,SYNC); PVPUT(displayBit1, b1);
-            pvGet(b2,SYNC); PVPUT(displayBit2, b2);
-            pvGet(b3,SYNC); PVPUT(displayBit3, b3);
-            pvGet(b4,SYNC); PVPUT(displayBit4, b4);
+            pvGet(b1,SYNC);
+            pvGet(b2,SYNC);
+            pvGet(b3,SYNC);
+            pvGet(b4,SYNC);
             pvGet(filpos,SYNC);
             pvGet(bankctl,SYNC);
             pvGet(monoenergy,SYNC);
@@ -279,10 +279,9 @@ ss pf4
             pvGet(z3,SYNC);
             pvGet(z4,SYNC);
 
-            SHOW_MONO(1)
-            shown[0] = displayEnergy;
-            nShown = 1;
-
+            /* C defect fixed: C clears the events after the puts, and forgets
+            ** what has changed since the gets. The gets set the events too, so
+            ** the place to clear them is between the two. */
             efClear(b1_mon);
             efClear(b2_mon);
             efClear(b3_mon);
@@ -302,8 +301,16 @@ ss pf4
             efClear(bankctl_mon);
             efClear(selectenergy_mon);
             efClear(monoenergy_mon);
-            judgeLocal();
             efClear(debug_flag_mon);
+            shown[0] = displayEnergy;
+            nShown = 1;
+            judgeLocal();
+
+            PVPUT(displayBit1, b1);
+            PVPUT(displayBit2, b2);
+            PVPUT(displayBit3, b3);
+            PVPUT(displayBit4, b4);
+            SHOW_MONO(1)
             DEBUG_PRINT(2,"init complete");
 
         } state idle
@@ -455,9 +462,13 @@ ss pf4
         {
             pvGet(selectenergy,SYNC);
             pvGet(localenergy,SYNC);
-            pvGet(monoenergy,SYNC); SHOW_MONO(useMono)
+            pvGet(monoenergy,SYNC);
 
+            efClear(selectenergy_mon);
+            efClear(monoenergy_mon);
             judgeLocal();
+
+            SHOW_MONO(useMono)
 
             sprintf(msg,"filter bank switched on (%d)",bankctl);
             DEBUG_PRINT(2,msg);

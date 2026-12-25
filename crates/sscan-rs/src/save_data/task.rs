@@ -4410,35 +4410,44 @@ mod tests {
         (saved, all)
     }
 
-    /// The runs of `nested` have the same files with the records of each of
-    /// `lost` away, before any step up to `last` and for any number of them.
+    /// The runs of `nested` have the same files with the records of `lost`
+    /// away, before any step up to `last` and for any number of them.
     fn a_break_changes_no_file(
         t: &mut Task,
         nested: &Nested,
         last: usize,
-        lost: &[&[usize]],
-        breaks: &[(usize, Option<usize>)],
+        lost: &[usize],
+        (late, again): (usize, Option<usize>),
     ) -> std::collections::BTreeMap<String, Vec<u8>> {
         let (whole, _) = nested_scans_with_a_break(t, nested, (0, 0, 0, None), &[]);
         let steps = &nested.steps;
         for from in 0..=last {
-            let cases = breaks
-                .iter()
-                .flat_map(|b| lost.iter().map(move |o| (b, *o)));
-            for (&(late, again), lost) in cases {
-                for hidden in 0.. {
-                    let at = (from, late, hidden, again);
-                    let (saved, all) = nested_scans_with_a_break(t, nested, at, lost);
-                    let names: Vec<_> = saved.keys().collect();
-                    assert!(whole == saved, "{steps:?} {at:?} {lost:?}: {names:?}");
-                    assert_eq!(t.nb_scan_running, 0, "{steps:?} {at:?} {lost:?}");
-                    if !all {
-                        break;
-                    }
+            for hidden in 0.. {
+                let at = (from, late, hidden, again);
+                let (saved, all) = nested_scans_with_a_break(t, nested, at, lost);
+                let names: Vec<_> = saved.keys().collect();
+                assert!(whole == saved, "{steps:?} {at:?} {lost:?}: {names:?}");
+                assert_eq!(t.nb_scan_running, 0, "{steps:?} {at:?} {lost:?}");
+                if !all {
+                    break;
                 }
             }
         }
         whole
+    }
+
+    /// `run` with each of `lost` and each of `breaks`, on a task thread each:
+    /// the limit of one is no limit of them all.
+    async fn with_each_break(
+        lost: &[&'static [usize]],
+        breaks: &[(usize, Option<usize>)],
+        run: impl Fn(&mut Task, &[usize], (usize, Option<usize>)) + Copy + Send + 'static,
+    ) {
+        for &at in breaks {
+            for &lost in lost {
+                on_task_thread(move |t| run(t, lost, at)).await;
+            }
+        }
     }
 
     /// Nested scans whose records are lost, before any step and for any number
@@ -4446,8 +4455,8 @@ mod tests {
     /// they return in.
     async fn a_break_takes_no_scan_out_of_the_one_around_it(
         levels: usize,
-        lost: &'static [&'static [usize]],
-        breaks: &'static [(usize, Option<usize>)],
+        lost: &[&'static [usize]],
+        breaks: &[(usize, Option<usize>)],
     ) {
         fn nested(s: usize, levels: usize, inside: usize, steps: &mut Vec<(usize, i16)>) {
             if s < levels {
@@ -4458,7 +4467,7 @@ mod tests {
                 }
             }
         }
-        on_task_thread(move |t| {
+        with_each_break(lost, breaks, move |t, lost, at| {
             if levels == 3 {
                 let mut core = t.scans[1].clone();
                 core.name = "core".into();
@@ -4480,7 +4489,7 @@ mod tests {
                     npts,
                     points,
                 };
-                let whole = a_break_changes_no_file(t, &nested, last, lost, breaks);
+                let whole = a_break_changes_no_file(t, &nested, last, lost, at);
                 let names: Vec<_> = whole.keys().collect();
                 assert_eq!(names, ["t_0001.mda", "t_0001_01.mda"]);
             }
@@ -4493,7 +4502,9 @@ mod tests {
     /// [`a_break_changes_no_file`] of two scans, the outer one's runs being
     /// others than of a full number of points with an inner run each.
     async fn a_break_changes_no_file_of(steps: &'static [(usize, i16)], npts: i64, points: i16) {
-        on_task_thread(move |t| {
+        let lost: &[&[usize]] = &[&[0, 1], &[1, 0], &[0], &[1]];
+        let breaks = [(0, None), (1, None), (0, Some(0)), (0, Some(1))];
+        with_each_break(lost, &breaks, move |t, lost, at| {
             t.has_records();
             let steps = steps.to_vec();
             let last = steps.len();
@@ -4502,9 +4513,7 @@ mod tests {
                 npts,
                 points,
             };
-            let lost: &[&[usize]] = &[&[0, 1], &[1, 0], &[0], &[1]];
-            let breaks = [(0, None), (1, None), (0, Some(0)), (0, Some(1))];
-            a_break_changes_no_file(t, &nested, last, lost, &breaks);
+            a_break_changes_no_file(t, &nested, last, lost, at);
         })
         .await;
     }

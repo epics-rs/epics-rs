@@ -1742,7 +1742,9 @@ async fn a_dead_port_is_tried_until_it_is_back() {
     match dead {
         AtTheStart => {
             // The next try fails too.
+            let held = rig.hold("hBusy");
             assert!(eventually(|| rig.state() == Some("init")).await);
+            drop(held);
             in_comm_error(&rig).await;
             want = vec!["!ALL K"];
             l = 1.0;
@@ -1868,4 +1870,60 @@ async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
         ("b.HOPR", 9.0),
     ];
     settled(&rig, &limits).await;
+}
+
+/// While neither axis is read the program starts again and again. Only its
+/// first start sends the kill, which stops each slit on the line, and one that
+/// a client asks for.
+#[epics_base_rs::epics_test]
+async fn a_start_that_is_tried_again_kills_nothing() {
+    let Some(&(first, pv, state, kills)) = rig::case_of(&[
+        ("written", "", "", 1),
+        ("written", "init", "comm_error", 2),
+        ("written", "init", "init", 2),
+        ("written", "hID", "comm_error", 2),
+        ("written", "hOrient", "comm_error", 2),
+        ("written", "stop", "comm_error", 2),
+        ("written", "stop", "init", 2),
+        ("refused", "", "", 1),
+        ("refused", "stop", "comm_error", 1),
+        // posts a stop of 0, as the start does
+        ("refused", "stop.ZSV", "comm_error", 1),
+    ]) else {
+        return;
+    };
+    let setup = |hsc: &Hsc1| {
+        hsc.set_silent(true);
+        if first == "refused" {
+            hsc.refuse("!ALL K");
+        }
+    };
+    // Defined before the start, stop does not post the start's own 0.
+    let pre = [IDS, &[("T:hsc1:stop", "0")]].concat();
+    let mut rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, &pre).await;
+    rig.expect_missed_reply();
+    assert!(eventually(|| rig.hsc.has_refused()).await);
+    in_comm_error(&rig).await;
+    let asked = || {
+        let seen = rig.hsc.seen();
+        seen.iter().filter(|c| c.contains(" R ")).count()
+    };
+    let mut before = asked();
+    if !pv.is_empty() {
+        let held = (state == "init").then(|| rig.hold("hBusy"));
+        assert!(eventually(|| rig.state() == Some(state)).await);
+        put_hsc(&rig, pv, if pv == "hID" { "H-2" } else { "1" }).await;
+        drop(held);
+        let killed = eventually(|| orders(&rig, 0).len() >= kills).await;
+        assert!(killed, "{:?}", rig.hsc.seen());
+        assert!(eventually(|| asked() > before).await);
+        in_comm_error(&rig).await;
+        before = asked();
+    }
+    if state != "init" {
+        assert!(eventually(|| asked() > before).await);
+    }
+    let seen = rig.hsc.seen();
+    assert_eq!(orders(&rig, 0), vec!["!ALL K"; kills], "{seen:?}");
+    assert_eq!(seen[0], "!ALL K", "{seen:?}");
 }

@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::pin::pin;
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use asyn_rs::asyn_record::AsynRecord;
@@ -145,6 +145,22 @@ impl Rig {
     pub async fn answer(&mut self) {
         self.expect_replies().await;
         self.hsc.set_silent(false);
+    }
+
+    /// Keep the program in the state that puts to `pv` until the sender is
+    /// dropped: a short state may be over before a test sees it.
+    #[must_use = "the program goes on when this is dropped"]
+    pub fn hold(&self, pv: &str) -> mpsc::Sender<()> {
+        let (db, pv) = (self.db.clone(), format!("T:hsc1:{pv}"));
+        let (release, released) = mpsc::channel();
+        let (lock, locked) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _held = db.lock_record(pv);
+            lock.send(()).unwrap();
+            released.recv().unwrap_err();
+        });
+        locked.recv().unwrap();
+        release
     }
 
     /// The program's state.

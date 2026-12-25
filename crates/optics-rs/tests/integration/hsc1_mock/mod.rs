@@ -337,6 +337,11 @@ impl Hsc1 {
         self.state.lock().unwrap().refused = Some(cmd.to_string());
     }
 
+    /// A command has met what [`Self::refuse`] set.
+    pub fn has_refused(&self) -> bool {
+        self.state.lock().unwrap().refused.is_none()
+    }
+
     pub fn refuses(&self, cmd: &[u8]) -> bool {
         let refused = &mut self.state.lock().unwrap().refused;
         refused

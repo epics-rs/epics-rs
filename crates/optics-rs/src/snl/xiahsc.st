@@ -238,6 +238,7 @@ int    got;		/* its last processing gave a text */
 int    texts;
 int    h_missed;	/* an answer to READ_LIMITS did not come, and still may */
 int    v_missed;
+int    kill_due;	/* init has to stop the motors, of all slits on the line */
 double before;
 int    h_valid;
 int    v_valid;
@@ -362,6 +363,13 @@ int    v_valid;
   if (got) strcpy (hsc_response, s_ainp);				\
   else strcpy (hsc_response, "");					\
   DEBUG_PRINT2(10,"WRITE_READ_HSC: <%s> -> %s", hsc_command, hsc_response); \
+}
+
+/* init owes this for a client's init, and until it is written once */
+#define KILL_ALL()  {							\
+  WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);			\
+  kill_due = failed;							\
+  epicsThreadSleep(.1); /* wait for it to happen */			\
 }
 
 #define S_PORT_CONFIG(BAUD, DBIT, SBIT, PRTY, FCTL)   { \
@@ -767,16 +775,27 @@ ss xiahsc {
    * works. An axis that was read before is asked for its position only: a move
    * that goes on is not stopped. If nothing is known of either axis, the port
    * may never have worked, and all is set up anew.
+   * The stop of all motors reaches the other slits on the line too: it is sent
+   * for a client, not each time we try again, and init is not put then.
    */
   state comm_error {
-    when (init || (delay (ERROR_RECONNECT_INTERVAL)
-                   && h_state == TARGET_LOST && v_state == TARGET_LOST)) {
+    when (init) {
       DEBUG_PRINT2 (20, "comm_error: init=%d  s_sevr=%d", init, s_sevr)
       init_delay = 1.0;
       PVPUT (init, 1);
     } state init
-    when (STOP_SEEN) { failed = 0; } state idle
-    when (delay (ERROR_RECONNECT_INTERVAL)) { failed = 0; } state get_readback_positions
+    /* an event of stop may be our own 0: a stop owed before it is sent first */
+    when ((STOP_SEEN && kill_due)
+          || (delay (ERROR_RECONNECT_INTERVAL)
+              && h_state == TARGET_LOST && v_state == TARGET_LOST)) {
+      init_delay = 1.0;
+    } state init
+    when (STOP_SEEN && !kill_due) { failed = 0; } state idle
+    /* not both axes: the time may end between the two looks at it */
+    when (delay (ERROR_RECONNECT_INTERVAL)
+          && (h_state != TARGET_LOST || v_state != TARGET_LOST)) {
+      failed = 0;
+    } state get_readback_positions
   }
 
 /*  */
@@ -808,6 +827,7 @@ ss xiahsc {
       efClear (vOrient_mon);
     } state init
     when (init && delay(init_delay)) { 
+      kill_due = 1;
       /*
        * verify that the ID strings look OK
        */
@@ -875,8 +895,11 @@ ss xiahsc {
       /* PVPUT (s_tmot, 250); */
       PVPUT (s_tmot, .250);	/* timeout in 1/4 second */
 
-      PVPUT (stop, STOP_IDLE);	/* presume the motors are stopped */
-      while (pvGetQ (stop)) {}
+      while (pvGetQ (stop)) { if (stop) kill_due = 1; }
+      pvGet (stop);
+      if (stop) kill_due = 1;
+      PVPUT (stop, STOP_IDLE);
+      while (pvGetQ (stop)) { if (stop) kill_due = 1; }
 
       h_silent = v_silent = 0;
       DROP_ALL (l, r, h0, width);
@@ -885,6 +908,7 @@ ss xiahsc {
       ENTER (v, TARGET_LOST, b, t, v0, height);
       PVPUT (calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
 
+      if (efTest (hOrient_mon) || efTest (vOrient_mon)) kill_due = 1;
       efClear (hID_mon);
       efClear (vID_mon);
       efClear (hOrient_mon);
@@ -895,8 +919,7 @@ ss xiahsc {
        * stop all the motors and ask where are we
        */
       failed = 0;  /* try this, just to see if communications are working now */
-      WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-      epicsThreadSleep(.1);	/* wait for action to complete */
+      if (kill_due) KILL_ALL();
 
       PVPUT(locate, 1);  /* update the positions from the controller */
 
@@ -915,8 +938,7 @@ ss xiahsc {
     when (efTest (hID_mon)     || efTest (vID_mon)
       ||  efTest (hOrient_mon) || efTest (vOrient_mon)) {
       /* init may wait for a good ID, and takes no stop */
-      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-      epicsThreadSleep(.1);
+      KILL_ALL();
       PVPUT (hBusy, MOTOR_IDLE);
       PVPUT (vBusy, MOTOR_IDLE);
     } state init
@@ -941,9 +963,8 @@ ss xiahsc {
         /* nothing asked before the stop is sent after it */
         VOID_ORDERS (h, l, r, h0, width);
         VOID_ORDERS (v, b, t, v0, height);
-        WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT)  
-        if (failed) PVPUT (init, 1);	/* init sends it until it is written */
-        epicsThreadSleep(.1); /* wait for it to happen */
+        KILL_ALL();
+        if (kill_due) PVPUT (init, 1);	/* init sends it until it is written */
         PVPUT(locate, 1);  /* update the positions from the controller */
       }
     } state idle

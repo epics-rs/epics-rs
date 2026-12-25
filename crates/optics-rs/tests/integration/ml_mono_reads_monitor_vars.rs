@@ -366,7 +366,7 @@ fn post_y_rbv(ioc: &PvDatabase, rbv: f64) {
     inst.notify_field("RBV", EventMask::VALUE | EventMask::LOG);
 }
 
-/// updatePsuedo puts each y readback as yOffset (ml_monoCtl.st:1520-1523).
+/// updatePsuedo puts each y readback as yOffset (ml_monoCtl.st:1525-1528).
 /// The previous readback's yOffset event landing between a pass's
 /// assignment and its put must not be put in the new readback's place. th
 /// at 0 holds the main state set in chkMotorLimits, whose waitForCmndEnter
@@ -444,7 +444,7 @@ async fn a_move_put_just_after_an_operator_ack_is_taken() {
     theta_driven_to(&ioc, 9.89998).await;
 }
 
-/// C's TwoD from the standing D and Order (ml_monoCtl.st:1658).
+/// C's TwoD from the standing D and Order (ml_monoCtl.st:1663).
 async fn two_d(ioc: &PvDatabase) -> f64 {
     (2.0 * f64_of(ioc, "M:ml_monoD").await) / f64_of(ioc, "M:ml_monoOrder").await
 }
@@ -871,7 +871,7 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 }
 
 /// UseSet off again before the first pass's .SET echoes are in stays off:
-/// the late echoes are not mirrored back (C defect, ml_monoCtl.st:1589-1593).
+/// the late echoes are not mirrored back (C defect, ml_monoCtl.st:1594-1598).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -891,7 +891,7 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 }
 
 /// The same for th.SET off again before the UseSet echo is in
-/// (C defect, ml_monoCtl.st:1589-1593).
+/// (C defect, ml_monoCtl.st:1594-1598).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
     if own_process::rerun_with_env::<&str>(&[]) {

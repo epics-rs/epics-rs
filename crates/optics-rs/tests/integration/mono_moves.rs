@@ -610,6 +610,21 @@ impl Rig {
         one.into_iter().chain(two).map(|pv| self.f(pv)).collect()
     }
 
+    async fn all_typed(&self, typed: usize) {
+        let last = format!("M:press{}.OVAL", typed - 1);
+        self.until("all of it typed", |r| r.f(&last) != 0.0).await;
+    }
+
+    /// The start waits for a motor to be within its limits, a round of which
+    /// `M:rounds` counts twice.
+    async fn a_round_of_the_start(&self) {
+        self.until("the start waits", |r| r.f(r.prog.alert) == 1.0)
+            .await;
+        let from = self.f("M:rounds");
+        self.until("a round", |r| r.f("M:rounds") >= from + 3.0)
+            .await;
+    }
+
     /// Every motor and the program are at rest.
     async fn rests(&self) {
         self.until("all at rest", |r| {
@@ -2000,9 +2015,15 @@ impl Scene {
         self.typed_in_the_start(by, &[(button, "1")]).await
     }
 
-    /// The same for all of `typed`; in what is typed A is the energy shown and B
-    /// theta.
+    /// The same for all of `typed`; in what is typed A is the energy shown, B
+    /// theta and C `M:go`.
     async fn typed_in_the_start(&self, by: &str, typed: &[(&str, &str)]) -> Rig {
+        let r = self.typing_in_the_start(by, typed, "").await;
+        r.all_typed(typed.len()).await;
+        r
+    }
+
+    async fn typing_in_the_start(&self, by: &str, typed: &[(&str, &str)], more: &str) -> Rig {
         let theta = self.prog.theta;
         let theta = theta.trim_end_matches(".VAL");
         let rtyp = if theta == self.prog.theta {
@@ -2010,16 +2031,22 @@ impl Scene {
         } else {
             "motor"
         };
-        let by_rtyp = if by == self.prog.ack { "bo" } else { "ao" };
+        let by_rtyp = match by {
+            by if by == self.prog.ack => "bo",
+            by if by == self.prog.msg2 => "stringin",
+            _ => "ao",
+        };
         let mut records = format!(
             "record({by_rtyp}, \"{by}\") {{ field(FLNK, \"M:press0\") }}\n\
              record(sub, \"M:told\") {{ field(SNAM, \"told\") }}\n\
-             record({rtyp}, \"{theta}\") {{ field(VAL, \"12\") }}\n"
+             record({rtyp}, \"{theta}\") {{ field(VAL, \"12\") }}\n\
+             record(ao, \"M:go\") {{ field(VAL, \"1\") }}\n{more}"
         );
         for (i, (pv, what)) in typed.iter().enumerate() {
             records += &format!(
                 "record(calcout, \"M:press{i}\") {{\n\
-                 field(INPA, \"{}\") field(INPB, \"{}\") field(CALC, \"{what}\")\n\
+                 field(INPA, \"{}\") field(INPB, \"{}\") field(INPC, \"M:go\")\n\
+                 field(CALC, \"{what}\")\n\
                  field(OOPT, \"Transition To Non-zero\") field(OUT, \"{pv} PP\")\n\
                  }}\n",
                 self.prog.e, self.prog.theta
@@ -2036,10 +2063,7 @@ impl Scene {
             std::thread::sleep(Duration::from_millis(100));
             Ok(0)
         });
-        let r = local_on(builder, self.prog, &self.axes, &records).await;
-        let last = format!("M:press{}.OVAL", typed.len() - 1);
-        r.until("all of it typed", |r| r.f(&last) != 0.0).await;
-        r
+        local_on(builder, self.prog, &self.axes, &records).await
     }
 
     /// Put, typed while the program starts, does not drive to the theta that
@@ -2069,6 +2093,86 @@ impl Scene {
             .await;
         let e = r.f("M:press0.OVAL");
         let degrees = (10_f64.to_radians().sin() / 0.95).asin().to_degrees();
+        self.ends_at(&r, e, degrees).await;
+        self.stays(&r).await;
+    }
+
+    /// `factor` times the energy, typed in the start and then `go`, Put or Auto,
+    /// sends no motor when STOP was pressed in it, too. The next Put does.
+    async fn a_stop_in_the_start(self, by: &str, go: &str, factor: f64) {
+        let r = self
+            .typed_in_the_start(
+                by,
+                &[
+                    (self.prog.e, &format!("(B<11)*A*{factor}")),
+                    (go, "B<11"),
+                    (&self.first("STOP"), "B<11"),
+                    ("M:told.A", "B<11"),
+                ],
+            )
+            .await;
+        r.rests().await;
+        for a in self.axes.iter() {
+            let sent = r.f(&format!("M:{}.VAL", a.name));
+            assert!((sent - a.pos).abs() < a.mres, "{}", r.shown());
+        }
+        assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
+        r.ready(0.0).await;
+        let degrees = (10_f64.to_radians().sin() / factor).asin().to_degrees();
+        self.put_to(&r, degrees).await;
+    }
+
+    /// STOP is pressed while the start waits for the first motor to be within
+    /// its limits; Put, and before it an energy, `factor` times the one shown,
+    /// are typed when it goes on. With `put_before` Put is pressed before the
+    /// STOP instead, which holds it.
+    async fn a_stop_while_the_start_waits(mut self, factor: Option<f64>, put_before: bool) {
+        let pos = self.axes[0].pos;
+        let hi = std::mem::replace(&mut self.axes[0].hi, 0.9 * pos);
+        let rounds = format!(
+            "record(ao, \"M:go\") {{ field(VAL, \"0\") }}\n\
+             record(stringin, \"{}\") {{ field(FLNK, \"M:rounds\") }}\n\
+             record(calc, \"M:rounds\") {{ field(CALC, \"VAL+1\") }}\n",
+            self.prog.msg2
+        );
+        let energy = factor.map(|factor| format!("C*A*{factor}"));
+        let mut typed = vec![("M:told.A", "C")];
+        if !put_before {
+            typed.insert(0, (self.prog.put, "C"));
+        }
+        if let Some(energy) = &energy {
+            typed.insert(0, (self.prog.e, energy));
+        }
+        let r = self
+            .typing_in_the_start(self.prog.ack, &typed, &rounds)
+            .await;
+        let before = r.of_motors("VAL");
+        r.a_round_of_the_start().await;
+        if put_before {
+            r.put(self.prog.put, 1.0).await;
+            r.a_round_of_the_start().await;
+        }
+        self.stop(&r).await;
+        r.a_round_of_the_start().await;
+        r.put("M:go", 1.0).await;
+        r.put(&self.first("DHLM"), hi).await;
+        r.all_typed(typed.len()).await;
+        r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
+        r.rests().await;
+        let (now, shown) = (r.of_motors("VAL"), r.shown());
+        let e = r.f(match energy {
+            Some(_) => "M:press0.OVAL",
+            None => self.prog.e,
+        });
+        // The energy times the sine is the same for all.
+        let degrees = (self.energy(&r, 90.0) / e).asin().to_degrees();
+        if put_before {
+            assert_eq!(now, before, "{shown}");
+            r.ready(0.0).await;
+            self.put_to(&r, degrees).await;
+        } else {
+            assert_ne!(now, before, "{shown}");
+        }
         self.ends_at(&r, e, degrees).await;
         self.stays(&r).await;
     }
@@ -4111,6 +4215,10 @@ cases! {
     kohzu_a_put_in_a_stream_of_tweaks: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:BraggEIncBO", [1.0, 1.0]);
     kohzu_a_put_in_a_stream_of_offsets: kohzu().free().a_put_in_a_stream_of("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO", [17.4999999, 17.5]);
     kohzu_a_put_in_the_start: kohzu().free().a_put_in_the_start();
+    kohzu_a_put_and_a_stop_in_the_start: kohzu().free().a_stop_in_the_start(KOHZU.msg2, KOHZU.put, 1.0);
+    kohzu_a_put_and_a_stop_before_the_first_look: kohzu().free().a_stop_in_the_start(KOHZU.ack, KOHZU.put, 1.0);
+    kohzu_a_stop_while_the_start_waits: kohzu().free().a_stop_while_the_start_waits(None, false);
+    kohzu_a_put_and_a_stop_while_the_start_waits: kohzu().free().a_stop_while_the_start_waits(None, true);
     kohzu_a_tweak_in_a_stream_of_energies: kohzu().free().a_tweak_in_a_stream_of_energies("M:KohzuThetaSetAO", "M:BraggETweakAI", 1.0, "M:BraggEIncBO");
     kohzu_an_offset_in_a_stream_of_energies: kohzu().free().an_offset_in_a_stream_of_energies("M:KohzuThetaSetAO", "M:Kohzu_yOffsetAO");
     kohzu_a_count_in_a_refused_pass: kohzu().free().limits("z", -500.0, 110.0).a_count_in_a_refused_pass("M:KohzuThetaSetAO");
@@ -4171,6 +4279,9 @@ cases! {
     kohzu_soft_a_stop_with_a_negative_step: kohzu_soft().free().a_stop_with_a_negative_step();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_in_the_start: kohzu_soft().free().a_put_in_the_start();
+    kohzu_soft_a_put_and_a_stop_before_the_first_look: kohzu_soft().free().a_stop_in_the_start(SOFT.ack, SOFT.put, 1.0);
+    kohzu_soft_a_stop_while_the_start_waits: kohzu_soft().free().a_stop_while_the_start_waits(None, false);
+    kohzu_soft_a_put_and_a_stop_while_the_start_waits: kohzu_soft().free().a_stop_while_the_start_waits(None, true);
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_set_in_the_start: kohzu_soft().free().set_in_the_start("M:m:UseSet");
     kohzu_soft_auto_in_the_start: kohzu_soft().free().auto_in_the_start("M:m:ThetaSet");
@@ -4227,6 +4338,11 @@ cases! {
     ml_mono_a_put_in_a_stream_of_offsets: ml_mono().free().a_put_in_a_stream_of("M:ml_monoThetaSet", "M:ml_mono_yOffset", [34.9, 35.0]);
     ml_mono_a_put_in_the_start: ml_mono().free().a_put_in_the_start();
     ml_mono_a_request_and_put_in_the_start: ml_mono().free().a_request_and_put_in_the_start("M:ml_monoThetaSet");
+    ml_mono_a_put_and_a_stop_in_the_start: ml_mono().free().a_stop_in_the_start("M:ml_monoThetaSet", ML.put, 0.95);
+    ml_mono_a_put_and_a_stop_before_the_first_look: ml_mono().free().a_stop_in_the_start(ML.ack, ML.put, 0.95);
+    ml_mono_auto_and_a_stop_before_the_first_look: ml_mono().free().a_stop_in_the_start(ML.ack, ML.mode, 0.95);
+    ml_mono_a_stop_while_the_start_waits: ml_mono().free().a_stop_while_the_start_waits(Some(0.95), false);
+    ml_mono_a_put_and_a_stop_while_the_start_waits: ml_mono().free().a_stop_while_the_start_waits(Some(0.95), true);
     ml_mono_a_tweak_in_a_stream_of_energies: ml_mono().free().a_tweak_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_monoETweak", 1.0, "M:ml_monoEInc");
     ml_mono_an_offset_in_a_stream_of_energies: ml_mono().free().an_offset_in_a_stream_of_energies("M:ml_monoThetaSet", "M:ml_mono_yOffset");
     ml_mono_a_put_in_a_move_with_a_dithering_encoder: ml_mono().free().a_put_in_a_move_with_a_dithering_encoder();
@@ -4284,6 +4400,10 @@ cases! {
     hr_a_tweak_then_put: hr().free().a_tweak_then_put("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
     hr_a_put_in_a_stream_of_tweaks: hr().free().a_put_in_a_stream_of("M:HR1_phi1SetAO", "M:HR1_EIncBO", [1.0, 1.0]);
     hr_a_put_in_the_start: hr().free().a_put_in_the_start();
+    hr_a_put_and_a_stop_before_the_first_look: hr().free().a_stop_in_the_start(HR.ack, HR.put, 0.95);
+    hr_auto_and_a_stop_before_the_first_look: hr().free().a_stop_in_the_start(HR.ack, HR.mode, 0.95);
+    hr_a_stop_while_the_start_waits: hr().free().a_stop_while_the_start_waits(Some(1.05), false);
+    hr_a_put_and_a_stop_while_the_start_waits: hr().free().a_stop_while_the_start_waits(Some(1.05), true);
     hr_a_tweak_in_a_stream_of_energies: hr().free().a_tweak_in_a_stream_of_energies("M:HR1_phi1SetAO", "M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO");
     hr_a_put_in_a_move_with_a_dithering_encoder: hr().free().a_put_in_a_move_with_a_dithering_encoder();
     hr_set_then_put: hr().free().set_then_put("M:HR1_phi1SetAO", "M:HR1_UseSetBO");

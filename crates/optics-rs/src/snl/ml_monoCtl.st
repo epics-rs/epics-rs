@@ -1456,12 +1456,17 @@ state chkMotorLimits {
 }
 
 state chkMotorLimitsExit {
+	option -t;	/* hearing something does not start the delay anew */
 	when (!opAlert) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:chkMotorLimitsExit: OK\n");
 		pvPut(opAlert);
 		sprintf(seqMsg1, "All motors within limits");
 		pvPut(seqMsg1);
 	} state waitForCmndEnter
+
+	when (opAlert && STOPS_TOLD) {
+		HEAR_STOPS;
+	} state chkMotorLimitsExit
 
 	when (opAlert && delay(2.)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:chkMotorLimitsExit: opAlert\n");

@@ -1709,6 +1709,7 @@ ss hr_Ctl
 	}
 
 	state chkMotorLimitsExit {
+		option -t;	/* hearing something does not start the delay anew */
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:chkMotorLimitsExit: entry\n");
 		}
@@ -1717,6 +1718,10 @@ ss hr_Ctl
 			sprintf(seqMsg1, "All motors within limits");
 			pvPut(seqMsg1);
 		} state waitForCmndEnter
+
+		when (opAlert && STOPS_TOLD) {
+			HEAR_STOPS;
+		} state chkMotorLimitsExit
 
 		when (opAlert && delay(2.0)) {
 			pvPut(opAlert);

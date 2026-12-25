@@ -298,9 +298,22 @@ int	waited;	/* at the look before, and since then */
 	if (!asked && !(TWEAKED)) held = 0
 #define UNSEEN \
 	(looks && ((WAITING & ~waited) || (!(waited & BY_TYPING) && SETPOINTS_TOLD)))
+/* STOP pressed in the start holds what waited as it was heard. What was typed
+ * cannot be told from the start's own puts there, so all of it is held, or
+ * nothing when Put came behind the press. */
+#define IN_THE_START	(BY_TYPING | WAITING)
+int	stopped;	/* what such a press holds */
 /* Moving is read first, so a request that raised it is seen. */
 #define READY_FOR_REQUESTS \
-	looks = 1; \
+	if (!looks) { \
+		HEAR_STOPS; \
+		pressed = (stopped != 0); \
+		waited = BY_TYPING | BY_TWEAK | BY_PUT; \
+		if (stopped) { \
+			waited = (putVals && !(stopped & BY_PUT) ? 0 : stopped); \
+		} \
+		looks = 1; \
+	} \
 	pvGet(movingNow); \
 	LOOK; \
 	PASS_ENDS; \
@@ -395,7 +408,12 @@ int	button;	/* the tweak that is served */
  * one that is older than what was typed is told before it. */
 int	pressed;
 #define HEAR_STOP(MOTOR, TOLD) \
-	while (pvGetQ(TOLD)) { if (TOLD) pressed = pressed | (MOTOR); }
+	while (pvGetQ(TOLD)) { \
+		if (TOLD) { \
+			pressed = pressed | (MOTOR); \
+			if (!looks) stopped = stopped | IN_THE_START; \
+		} \
+	}
 #define LISTEN \
 	REQUESTS; \
 	waits = (looks ? WAITING : 0); \

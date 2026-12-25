@@ -1696,6 +1696,7 @@ fn handle_client_blocking(
                 // More bytes pending: hold to coalesce pipelined replies, up to
                 // a send.
                 Ok(1..) if outbox.has_room() => {}
+                Ok(1..) => send_staged(&send_lock),
                 _ => {
                     let mut send = send_lock.lock().expect("CA send-lock poisoned");
                     send.send();

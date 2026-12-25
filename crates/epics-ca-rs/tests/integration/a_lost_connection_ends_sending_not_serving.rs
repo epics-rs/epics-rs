@@ -16,6 +16,7 @@ use epics_base_rs::runtime::task::block_on_sync;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::record::{FieldDesc, ProcessOutcome, Record, RecordProcessResult};
 use epics_base_rs::server::records::ao::AoRecord;
+use epics_base_rs::server::records::waveform::WaveformRecord;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use epics_ca_rs::protocol::{
     CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY,
@@ -32,6 +33,9 @@ const TICK: &str = "LOST:TICK";
 const QUIET: &str = "LOST:QUIET";
 const WATCHED: &str = "LOST:WATCHED";
 const HELD: &str = "LOST:HELD";
+/// Its value is more than a send's worth.
+const LARGE: &str = "LOST:LARGE";
+const LARGE_COUNT: u16 = 4096;
 /// The server's idle limit, at its floor.
 const INACTIVITY: (&str, &str) = ("EPICS_CAS_INACTIVITY_TMO", "30");
 
@@ -98,6 +102,10 @@ impl Record for AsyncOnce {
     }
 }
 
+fn large() -> WaveformRecord {
+    WaveformRecord::new(i32::from(LARGE_COUNT), DbFieldType::Double)
+}
+
 /// Runs `scenario` against the async server; the stop does not wait for puts
 /// that are still held.
 // RTEMS-EXEC-MODEL-ALLOW(1): this function is not built there.
@@ -156,6 +164,7 @@ fn with_the_blocking_loop(scenario: impl FnOnce(SocketAddr, &PvDatabase)) {
     for held in [QUIET, WATCHED, HELD] {
         add(held, Box::new(AsyncOnce::new()));
     }
+    add(LARGE, Box::new(large()));
     let (server, addr, accept) = start_server(db.clone());
     scenario(addr, &db);
 
@@ -181,6 +190,13 @@ fn the_blocking_loop_serves_what_a_gone_client_sent() {
     with_the_blocking_loop(|addr, db| {
         assert_a_gone_clients_requests_are_served(addr, db, PAST_ONE_READ);
     });
+}
+
+// Windows drops at the reset what was not read.
+#[cfg(unix)]
+#[test]
+fn the_blocking_loop_reads_on_behind_a_send_that_fails() {
+    with_the_blocking_loop(assert_puts_behind_a_failed_send_are_served);
 }
 
 #[cfg(tokio_backend)]
@@ -288,6 +304,66 @@ fn assert_a_gone_clients_requests_are_served(addr: SocketAddr, db: &PvDatabase, 
             assert!(comes_true(end, || is(db, pv, 4.0)), "with a monitor");
             assert!(comes_true(end, || watchers(db) == 0), "the circuit's end");
             assert!(is(db, pv, 4.0), "half a request is thrown away");
+        }
+    }
+}
+
+/// How a client goes.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Goes {
+    Reset,
+    /// Closes with answers left unread.
+    Unread,
+    /// Closes with every answer taken; the ones to come find it gone.
+    Closed,
+}
+
+/// The last request of a read is a get, whose answer finds the client gone, and
+/// requests behind it are still in the socket. A held record keeps the loop off
+/// the socket until all of it has come.
+#[cfg(unix)]
+fn assert_puts_behind_a_failed_send_are_served(addr: SocketAddr, db: &PvDatabase) {
+    let mut last = 0.0;
+    for goes in [Goes::Reset, Goes::Unread, Goes::Closed] {
+        for count in [1, LARGE_COUNT] {
+            last += 1.0;
+            let mut c = connect_and_handshake(addr);
+            let tick = create_channel(&mut c, 1, TICK);
+            c.send(&event_add_frame(tick, 1));
+            c.expect(CA_PROTO_EVENT_ADD, "the monitor's first value");
+            let large = create_channel(&mut c, 2, LARGE);
+            let quiet = create_channel(&mut c, 3, QUIET);
+            let put = |value| write_frame(CA_PROTO_WRITE, quiet, 0, value);
+            let get = |count: u16| {
+                let mut frame = read_notify_frame(large, 1);
+                frame[6..8].copy_from_slice(&count.to_be_bytes());
+                frame
+            };
+            if let Goes::Unread = goes {
+                c.send(&write_frame(CA_PROTO_WRITE, tick, 0, last));
+                c.stream().peek(&mut [0]).expect("an update");
+            }
+
+            let held = db.get_record(LARGE).expect("record");
+            let held = held.write();
+            c.send(&[put(-last), write_frame(CA_PROTO_WRITE, large, 0, 0.0)].concat());
+            let end = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+            assert!(comes_true(end, || is(db, QUIET, -last)), "the first read");
+
+            let one_read = [get(1), put(0.0).repeat(340), get(count)].concat();
+            assert_eq!(one_read.len(), 8192);
+            let behind = [put(0.0), get(1)].concat().repeat(PAST_ONE_READ);
+            c.send(&[one_read, behind, put(last)].concat());
+            if let Goes::Reset = goes {
+                epics_libcom_rs::runtime::socket::set_linger(c.stream(), Some(Duration::ZERO))
+                    .expect("set linger");
+            }
+            drop(c);
+            drop(held);
+            let served = comes_true(end, || is(db, QUIET, last));
+            assert!(served, "{goes:?}, {count} asked for");
+            assert!(comes_true(end, || watchers(db) == 0), "the circuit's end");
         }
     }
 }

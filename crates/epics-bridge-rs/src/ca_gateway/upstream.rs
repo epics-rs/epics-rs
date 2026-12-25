@@ -14732,6 +14732,14 @@ ASG(NewGroup) {
             use super::*;
             use epics_base_rs::server::pv::forward_at_once;
 
+            /// The upstream PV has a new value, and its event is still to come.
+            fn change(pv: &ProcessVariable, value: EpicsValue) {
+                let mut stored = pv.snapshot();
+                stored.value = value;
+                pv.set_snapshot_as(stored, EventMask::NONE)
+                    .expect("a value of the PV's type");
+            }
+
             /// The puts the upstream `A` took: it holds the value of each, and
             /// sends its event and ends its callback when the test does.
             struct Puts(mpsc::UnboundedReceiver<Option<WriteDone>>);
@@ -14746,10 +14754,7 @@ ASG(NewGroup) {
                             let forward: WriteForward = forward_at_once(move |done| {
                                 if let (Some(pv), PvWrite::Value(value)) = (source.upgrade(), write)
                                 {
-                                    let mut stored = pv.snapshot();
-                                    stored.value = value;
-                                    pv.set_snapshot_as(stored, EventMask::NONE)
-                                        .expect("a value of the PV's type");
+                                    change(&pv, value);
                                 }
                                 let _ = took.send(done);
                                 Ok(())
@@ -14793,7 +14798,9 @@ ASG(NewGroup) {
             }
 
             /// So does one while the put callback is out, and a later one
-            /// waits neither for the callback nor for the upstream.
+            /// waits neither for the callback nor for the upstream. One behind
+            /// the callback shows what the put's processing left, as an
+            /// `Acquire` gone back to 0.
             #[cfg(tokio_backend)]
             #[tokio::test(flavor = "multi_thread")]
             async fn a_get_behind_a_put_callback_still_out_shows_it() {
@@ -14808,8 +14815,16 @@ ASG(NewGroup) {
                 gateway.a.hold(true);
                 client.send([get(sid, 2)]).await;
                 assert_eq!(client.told().await, reply(2, 2.0));
+                change(&gateway.a.pv, EpicsValue::Double(0.0));
                 puts.next().await.expect("a callback").succeed();
                 assert_eq!(client.told().await, Told::Put(7, ECA_NORMAL));
+
+                gateway.a.hold(false);
+                client.send([get(sid, 3)]).await;
+                assert_eq!(client.told().await, reply(3, 0.0));
+                gateway.a.hold(true);
+                client.send([get(sid, 4)]).await;
+                assert_eq!(client.told().await, reply(4, 0.0));
             }
 
             /// An IOC answers a put callback ahead of the put's event, so its
@@ -14823,10 +14838,96 @@ ASG(NewGroup) {
                 let mut client = gateway.client().await;
                 let sid = client.channel("A").await;
                 client.send([put_callback(sid, 7, 2.0)]).await;
-                puts.next().await.expect("a callback").succeed();
+                let done = puts.next().await.expect("a callback");
+                change(&gateway.a.pv, EpicsValue::Double(3.0));
+                done.succeed();
                 assert_eq!(client.told().await, Told::Put(7, ECA_NORMAL));
                 client.send([get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 3.0));
+            }
+
+            /// Only the client whose callback it was asks the upstream.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_put_callback_s_end_is_its_client_s_alone() {
+                let Some((mut gateway, mut puts)) = start().await else {
+                    return;
+                };
+                let (mut client, mut other) = (gateway.client().await, gateway.client().await);
+                let (sid, others) = (client.channel("A").await, other.channel("A").await);
+                client.send([put_callback(sid, 7, 2.0), get(sid, 1)]).await;
                 assert_eq!(client.told().await, reply(1, 2.0));
+                gateway.a.hold(true);
+                other.send([get(others, 1)]).await;
+                assert_eq!(other.told().await, reply(1, 2.0));
+
+                change(&gateway.a.pv, EpicsValue::Double(3.0));
+                puts.next().await.expect("a callback").succeed();
+                assert_eq!(client.told().await, Told::Put(7, ECA_NORMAL));
+                client.send([get(sid, 2)]).await;
+                let done = gateway.a.asked().await;
+                other.send([get(others, 2)]).await;
+                assert_eq!(other.told().await, reply(2, 2.0));
+                gateway.a.answer(done);
+                assert_eq!(client.told().await, reply(2, 3.0));
+                other.send([get(others, 3)]).await;
+                assert_eq!(other.told().await, reply(3, 3.0));
+            }
+
+            /// A callback the upstream refuses is one answered: a get behind
+            /// it asks, once.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_refused_put_callback_leaves_nothing_behind() {
+                let Some((gateway, mut puts)) = start().await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put_callback(sid, 7, 2.0), get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 2.0));
+                change(&gateway.a.pv, EpicsValue::Double(3.0));
+                let done = puts.next().await.expect("a callback");
+                done.fail(epics_base_rs::error::DbStatus::FAILED);
+                assert_eq!(client.told().await, Told::Put(7, ECA_PUTFAIL));
+
+                client.send([get(sid, 2)]).await;
+                assert_eq!(client.told().await, reply(2, 3.0));
+                gateway.a.hold(true);
+                client.send([get(sid, 3)]).await;
+                assert_eq!(client.told().await, reply(3, 3.0));
+            }
+
+            /// The upstream PV goes with the callback out: a get of the one
+            /// that comes back is served from the shadow PV.
+            #[cfg(tokio_backend)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_put_callback_lost_with_the_upstream_leaves_nothing_behind() {
+                let Some((gateway, mut puts)) = start().await else {
+                    return;
+                };
+                let mut client = gateway.client().await;
+                let sid = client.channel("A").await;
+                client.send([put_callback(sid, 7, 2.0)]).await;
+                let lost = puts.next().await;
+                gateway.upstream.remove_simple_pv("A").await.expect("A");
+                while client.told().await != Told::Gone {}
+                drop(lost);
+
+                let again = gateway.upstream.add_pv("A", EpicsValue::Double(5.0));
+                again.await.expect("the upstream PV again");
+                until("the gateway serves it again", || {
+                    gateway
+                        .shadow
+                        .find_pv("A")
+                        .is_some_and(|pv| !pv.is_pending())
+                })
+                .await;
+                let source = Source::of(gateway.upstream.find_pv("A").expect("upstream PV"));
+                source.hold(true);
+                let sid = client.channel("A").await;
+                client.send([get(sid, 1)]).await;
+                assert_eq!(client.told().await, reply(1, 5.0));
             }
 
             /// Each put needs a value behind it: a get between two shows the

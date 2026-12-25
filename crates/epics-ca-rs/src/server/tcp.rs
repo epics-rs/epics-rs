@@ -1368,6 +1368,7 @@ pub(crate) struct ClientState {
     /// This circuit's GETs that could not answer at once. See
     /// [`ParkedReads`].
     parked_reads: ParkedReads,
+    own_writes: Arc<OwnWrites>,
     /// This circuit's event task — C `event_task`, the one consumer of
     /// `event_user`. `None` until the first EVENT_ADD. See
     /// [`run_circuit_monitors`].
@@ -1724,6 +1725,7 @@ impl ClientState {
             tls_channel_binding: None,
             searches: CircuitSearches::new(Arc::default()),
             parked_reads: ParkedReads::default(),
+            own_writes: Arc::default(),
             circuit_monitors: None,
             stats,
         }
@@ -3808,7 +3810,7 @@ pub(crate) fn on_read(
     // meanwhile. A channel with a read still parked parks this one
     // too, so one channel's replies leave in request order. So does a read
     // behind a write of this client's that the stored value may not show yet.
-    let refresh = state.parked_reads.awaits_own_write(&entry.target);
+    let refresh = cfg!(tokio_backend) && state.own_writes.awaited(&entry.target);
     if !refresh && !state.parked_reads.holds(sid) {
         let minor = state.client_minor_version();
         if let Some(answered) = read_and_answer(writer, db, &read, entry.read_channel(), minor) {
@@ -5379,9 +5381,13 @@ async fn write_admitted(
             let result =
                 crate::server::current_client::attached(id.username(), id.hostname.as_bytes(), put)
                     .await;
-            if let Ok(PutStarted::Started(_) | PutStarted::Posted(_)) = result {
-                state.parked_reads.wrote(&entry.target);
-            }
+            let taken_by = match (&result, &entry.target) {
+                (
+                    Ok(PutStarted::Started(_) | PutStarted::Posted(_)),
+                    ChannelTarget::SimplePv(pv),
+                ) => Some(pv),
+                _ => None,
+            };
             let (tail, result) = match result {
                 Ok(PutStarted::Started(completion)) => (WriteTail::chain(completion), Ok(())),
                 Ok(PutStarted::Posted(end)) => (WriteTail::posted(end), Ok(())),
@@ -5395,6 +5401,11 @@ async fn write_admitted(
                 }
                 Err(refused) => (WriteTail::chain(refused.completion), Err(refused.error)),
             };
+            // Behind the look at its end, so that it stands for an end that
+            // is answered below too.
+            if let Some(pv) = taken_by {
+                state.own_writes.mark(pv);
+            }
             let failed = result.is_err()
                 || matches!(
                     tail,
@@ -5522,12 +5533,18 @@ async fn write_admitted(
     if let Some(r) = reply.write_notify() {
         register_put_notify(entry, r, completion.clone(), settled);
     }
+    let called_back_by = match &entry.target {
+        ChannelTarget::SimplePv(pv) if is_notify => Arc::downgrade(pv),
+        _ => std::sync::Weak::new(),
+    };
     Ok(WriteHeadOutcome::AsyncPending(PendingWriteNotify {
         rx,
         reply,
         completion,
         sid,
         left_writes: state.left_writes.clone(),
+        own_writes: state.own_writes.clone(),
+        called_back_by,
     }))
 }
 
@@ -5750,6 +5767,9 @@ pub(crate) struct PendingWriteNotify {
     completion: Arc<PutNotifyCompletion>,
     pub sid: u32,
     left_writes: Arc<LeftWrites>,
+    own_writes: Arc<OwnWrites>,
+    /// The simple PV whose write IO a put callback awaits.
+    called_back_by: std::sync::Weak<epics_base_rs::server::pv::ProcessVariable>,
 }
 
 /// Register a put-callback as `entry`'s in-flight one, HERE in the head both
@@ -5989,6 +6009,9 @@ impl PendingWriteNotify {
                 }
             }
             PutEnd::Chain(_) | PutEnd::ChainEnded(_) => log.end(self.reply.status(ended)),
+        }
+        if let Some(pv) = self.called_back_by.upgrade() {
+            self.own_writes.mark(&pv);
         }
         let frame = self.reply.frame(ended, client_minor);
         let staged = frame.is_some();
@@ -8871,16 +8894,6 @@ pub(crate) struct ParkedReads {
     parked: Arc<Parked>,
     failed: tokio::sync::mpsc::UnboundedReceiver<epics_base_rs::error::CaError>,
     next_token: u64,
-    /// The client's last write to each PV whose stored value may not show it
-    /// yet, through whichever channel, by the PV's address, which the entry
-    /// keeps from being another's. Unset on a circuit with no such write.
-    own_writes: std::sync::OnceLock<parking_lot::Mutex<HashMap<usize, OwnWrite>>>,
-}
-
-#[cfg(tokio_backend)]
-struct OwnWrite {
-    pv: std::sync::Weak<epics_base_rs::server::pv::ProcessVariable>,
-    mark: epics_base_rs::server::pv::WriteMark,
 }
 
 /// The embedded targets have no async front-end, so no read parks there.
@@ -8893,11 +8906,56 @@ impl ParkedReads {
     fn holds(&self, _sid: u32) -> bool {
         false
     }
+}
 
-    fn wrote(&self, _target: &ChannelTarget) {}
+/// The PVs that followed a source when this client last heard of a write of
+/// its own to them, whichever channel it used: its next GET of one asks the
+/// source, until the stored value shows what the client may know. Each is
+/// kept by its address, which the entry keeps from being another's. Unset on
+/// a circuit with no such write.
+#[derive(Default)]
+struct OwnWrites(std::sync::OnceLock<parking_lot::Mutex<HashMap<usize, OwnWrite>>>);
 
-    fn awaits_own_write(&self, _target: &ChannelTarget) -> bool {
-        false
+struct OwnWrite {
+    pv: std::sync::Weak<epics_base_rs::server::pv::ProcessVariable>,
+    mark: epics_base_rs::server::pv::WriteMark,
+}
+
+impl OwnWrites {
+    /// The client is about to hear of its write to `pv`: it was taken, or its
+    /// put callback is answered, however it ended.
+    fn mark(&self, pv: &Arc<epics_base_rs::server::pv::ProcessVariable>) {
+        let Some(mark) = pv.mark_write() else {
+            return;
+        };
+        let mut writes = self.0.get_or_init(Default::default).lock();
+        if writes.len() == writes.capacity() {
+            writes.retain(|_, write| write.pv.strong_count() > 0);
+            let kept = writes.len();
+            writes.reserve(kept);
+        }
+        let pv = Arc::downgrade(pv);
+        writes
+            .entry(pv.as_ptr() as usize)
+            .and_modify(|write| write.mark = write.mark.max(mark))
+            .or_insert(OwnWrite { pv, mark });
+    }
+
+    /// Whether a GET of `target` has to ask its source first.
+    fn awaited(&self, target: &ChannelTarget) -> bool {
+        let (Some(writes), ChannelTarget::SimplePv(pv)) = (self.0.get(), target) else {
+            return false;
+        };
+        let key = Arc::as_ptr(pv) as usize;
+        let mut writes = writes.lock();
+        let Some(write) = writes.get(&key) else {
+            return false;
+        };
+        let shown = pv.shows(write.mark);
+        if shown {
+            writes.remove(&key);
+        }
+        !shown
     }
 }
 
@@ -9090,7 +9148,6 @@ impl Default for ParkedReads {
             }),
             failed,
             next_token: 0,
-            own_writes: Default::default(),
         }
     }
 }
@@ -9100,41 +9157,6 @@ impl ParkedReads {
     /// Whether a read of `sid` is still unanswered.
     fn holds(&self, sid: u32) -> bool {
         self.parked.channels.lock().contains_key(&sid)
-    }
-
-    /// The client's write to `target` has been taken.
-    fn wrote(&self, target: &ChannelTarget) {
-        if let ChannelTarget::SimplePv(pv) = target
-            && let Some(mark) = pv.unshown_write()
-        {
-            let mut own_writes = self.own_writes.get_or_init(Default::default).lock();
-            if own_writes.len() == own_writes.capacity() {
-                own_writes.retain(|_, write| write.pv.strong_count() > 0);
-                let kept = own_writes.len();
-                own_writes.reserve(kept);
-            }
-            let pv = Arc::downgrade(pv);
-            own_writes.insert(pv.as_ptr() as usize, OwnWrite { pv, mark });
-        }
-    }
-
-    /// Whether the client wrote to `target` what its stored value may not show
-    /// yet.
-    fn awaits_own_write(&self, target: &ChannelTarget) -> bool {
-        let (Some(own_writes), ChannelTarget::SimplePv(pv)) = (self.own_writes.get(), target)
-        else {
-            return false;
-        };
-        let key = Arc::as_ptr(pv) as usize;
-        let mut own_writes = own_writes.lock();
-        let Some(write) = own_writes.get(&key) else {
-            return false;
-        };
-        let shown = pv.shows(write.mark);
-        if shown {
-            own_writes.remove(&key);
-        }
-        !shown
     }
 
     /// Park `read` at the tail of its channel, and send it. The first poll,
@@ -10193,6 +10215,8 @@ mod put_answer_order_tests {
             completion: PutNotifyCompletion::new(PutLog::default()).0,
             sid: 1,
             left_writes: Arc::default(),
+            own_writes: Arc::default(),
+            called_back_by: std::sync::Weak::new(),
         };
         (p, tx)
     }
@@ -10611,6 +10635,8 @@ mod put_answer_order_tests {
             completion,
             sid: 1,
             left_writes: Arc::default(),
+            own_writes: Arc::default(),
+            called_back_by: std::sync::Weak::new(),
         };
         let sink = Staged {
             successor: Some(settled.clone()),
@@ -17524,7 +17550,7 @@ mod destroyed_channel_teardown_tests {
         let (db, _pv, owed) = followed_db().await;
         let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
         let kept = |state: &ClientState| {
-            let own_writes = state.parked_reads.own_writes.get();
+            let own_writes = state.own_writes.0.get();
             own_writes.map(|own_writes| own_writes.lock().len())
         };
         assert_eq!(kept(&state), None, "a circuit that put nothing");
@@ -17573,17 +17599,17 @@ mod destroyed_channel_teardown_tests {
     async fn a_put_to_a_pv_that_is_gone_is_let_go() {
         use epics_base_rs::server::database::channel_io::{LongStringMode, put};
         use epics_base_rs::server::pv::WriteContext;
-        let reads = ParkedReads::default();
+        let own_writes = super::OwnWrites::default();
         for _ in 0..100 {
             let (db, pv, _owed) = followed_db().await;
-            let target = ChannelTarget::SimplePv(pv);
+            let target = ChannelTarget::SimplePv(pv.clone());
             let (plain, value) = (LongStringMode::Plain, EpicsValue::Double(5.0));
             let put = put(&db, &target, plain, value, false, WriteContext::default);
             assert!(put.await.is_ok());
-            reads.wrote(&target);
-            assert!(reads.awaits_own_write(&target));
+            own_writes.mark(&pv);
+            assert!(own_writes.awaited(&target));
         }
-        let own_writes = reads.own_writes.get().expect("its puts").lock();
+        let own_writes = own_writes.0.get().expect("its puts").lock();
         assert!(own_writes.len() < 10, "{} are kept", own_writes.len());
     }
 

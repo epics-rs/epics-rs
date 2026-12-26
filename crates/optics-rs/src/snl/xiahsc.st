@@ -218,6 +218,10 @@ double t_own_at;      double l_own_at;	/* the time of the record behind our last
 double b_own_at;      double r_own_at;
 double width_own_at;  double height_own_at;
 double h0_own_at;     double v0_own_at;
+double t_void;        double l_void;	/* what we wrote at the last stop */
+double b_void;        double r_void;
+double width_void;    double height_void;
+double h0_void;       double v0_void;
 double first;
 double shown;
 double cut;
@@ -387,10 +391,13 @@ int    v_valid;
 /* Every stop of all is asked here, and due until it is written once. */
 #define OWE_KILL()  { kill_due = 1;  kill_at = upTime (); }
 #define KILL_ALL()  { OWE_KILL ();  KILL_AGAIN (); }
-#define KILL_AGAIN()  {							\
+#define SEND_KILL()  {							\
   WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);			\
   kill_due = failed;							\
   if (!failed) h_killed = v_killed = timeNow ();			\
+}
+#define KILL_AGAIN()  {							\
+  SEND_KILL ();								\
   epicsThreadSleep(.1); /* wait for it to happen */			\
 }
 
@@ -439,14 +446,13 @@ int    v_valid;
  *           x_at; there is none while x_at is 0
  *   x_own_at  the time of the record behind our last write: SHOW knows its
  *           puts until then
+ *   x_void  what VOID wrote into it at a stop, until another value follows
  */
 #define TARGET_LOST	0	/* origin or outer limit not read: no moves */
-#define TARGET_STALE	1	/* the limits are read, no position yet: puts wait */
-#define TARGET_VOID	2	/* killed or calibrated, no position since: same */
-#define TARGET_READ	3	/* as read back */
-#define TARGET_ASKED	4	/* taken from a client, not sent */
-#define TARGET_SENT	5	/* sent, the end of the move not seen */
-#define PUTS_WAIT(AXIS) (AXIS##_state == TARGET_STALE || AXIS##_state == TARGET_VOID)
+#define TARGET_STALE	1	/* killed or calibrated and not read since: puts wait */
+#define TARGET_READ	2	/* as read back */
+#define TARGET_ASKED	3	/* taken from a client, not sent */
+#define TARGET_SENT	4	/* sent, the end of the move not seen */
 
 #define PUT_SEEN(LOW, HIGH, CENTER, GAP)				\
   (efTest (LOW##_mon) || efTest (HIGH##_mon)				\
@@ -461,6 +467,7 @@ int    v_valid;
 #define FIRST(VAR) {							\
   pvGet (VAR);								\
   VAR##_set = VAR;							\
+  VAR##_void = NO_VOID;							\
 }
 
 #define KEEP(VAR) {							\
@@ -471,11 +478,18 @@ int    v_valid;
 /*
  * A monitor is a put if its value is another than the one before: a change of
  * alarm alone, as at the first processing of a record, posts too. Our own
- * writes are taken out of the queue in SHOW.
+ * writes are taken out of the queue in SHOW, and that of a stop is known by its
+ * value.
  */
 #define NEWS(VAR) {							\
-  if (VAR != shown) KEEP (VAR);						\
-  shown = VAR;								\
+  if (VAR != shown && VAR != VAR##_void) KEEP (VAR);			\
+  NOW_SHOWS (VAR, VAR);							\
+}
+/* what VOID wrote is a value like any other once it is replaced */
+#define NO_VOID 1e300
+#define NOW_SHOWS(VAR, PLACE) {						\
+  if (shown == VAR##_void && shown != PLACE) VAR##_void = NO_VOID;	\
+  shown = PLACE;							\
 }
 #define PUTS(VAR) {							\
   shown = VAR;								\
@@ -486,15 +500,17 @@ int    v_valid;
  * The last put wins. A put of the value that the record held already is no
  * news: when one waits, the record's time says if it is one that SHOW knows,
  * or one more. Another value in the record comes as a monitor yet, and counts
- * then. The pvGet sets x_mon, and the pvGetQ that finds no more clears it.
+ * then. Once a stop is seen the time says nothing: a mere processing after it
+ * would bring back what it ends. The pvGet sets x_mon, and the pvGetQ that
+ * finds no more clears it.
  */
 #define TAKE(VAR) {							\
   if (efTestAndClear (VAR##_mon)) PUTS (VAR);				\
   if (VAR##_at) {							\
     shown = VAR;							\
     pvGet (VAR);							\
-    if (VAR == shown && putTime (pvTimeStamp (VAR)) != VAR##_own_at)	\
-      KEEP (VAR);							\
+    if (VAR == shown && VAR != VAR##_void && !STOP_SEEN			\
+        && putTime (pvTimeStamp (VAR)) != VAR##_own_at) KEEP (VAR);	\
     VAR = shown;							\
     PUTS (VAR);		/* a put since then is still in the queue */	\
   }									\
@@ -512,7 +528,8 @@ int    v_valid;
 
 #define DROP(VAR) {							\
   efClear (VAR##_mon);							\
-  while (pvGetQ (VAR)) {}						\
+  shown = VAR;								\
+  while (pvGetQ (VAR)) NOW_SHOWS (VAR, VAR);				\
   VAR##_at = 0;								\
 }
 #define DROP_ALL(LOW, HIGH, CENTER, GAP) {				\
@@ -541,23 +558,14 @@ int    v_valid;
  * last processing of the record left no monitor, it was of the value that the
  * record held: a client's put just before our write, and the monitor is that
  * put's, or just after it. A mere processing (SCAN, FLNK) looks the same, and
- * counts as one too.
- * After a stop (TARGET_VOID) a put of the value that the record holds asks for
- * something too, and is no news: the record's time says if there was one. Until
- * the next position a mere processing of a target sends it again, too.
+ * counts as one too, but not after a stop: then nothing but a put moves a blade.
  */
 #define SHOW(AXIS, VAR) {						\
   if (!VAR##_at) PUTS (VAR);						\
   if (!VAR##_at && VAR != VAR##_set) {					\
     CUT (VAR, VAR##_set);						\
-    shown = VAR;							\
-    if (VAR != cut && AXIS##_state == TARGET_VOID) {			\
-      pvGet (VAR);							\
-      made = putTime (pvTimeStamp (VAR));				\
-      if (VAR == shown && made != VAR##_own_at && !IS_VOID (made)) KEEP (VAR); \
-      VAR = shown;							\
-    }									\
-    if (VAR != cut && !VAR##_at) {					\
+    if (VAR != cut) {							\
+      shown = VAR;							\
       PVPUT (VAR, cut);							\
       wrote = timeNow ();						\
       pvGet (VAR);							\
@@ -568,15 +576,16 @@ int    v_valid;
         while (pvGetQ (VAR)) {						\
           made = putTime (pvTimeStamp (VAR));				\
           if (VAR == cut && (!ours || made <= wrote)) {			\
-            ours = made;  shown = cut;					\
+            ours = made;  NOW_SHOWS (VAR, cut);				\
           } else NEWS (VAR);						\
           if (made >= VAR##_own_at) seen = 1;				\
         }								\
         if (!seen) epicsThreadSleep(.002);				\
       }									\
+      if (seen) VAR##_void = NO_VOID;	/* it was written before */	\
+      else if (!ours) NOW_SHOWS (VAR, cut);	/* MDEL held it back */	\
       VAR = shown;							\
-      if (!seen && !ours) VAR = cut;	/* MDEL held it back */		\
-      else if (!seen && VAR == cut) {					\
+      if (!seen && ours && VAR == cut && AXIS##_state != TARGET_STALE) {	\
         VAR##_ask = cut;						\
         VAR##_at = VAR##_own_at <= wrote ? ours : VAR##_own_at;		\
       }									\
@@ -623,14 +632,46 @@ int    v_valid;
  * that is dated in the future was made before the clock was set back.
  */
 #define IS_VOID(AT) ((AT) <= voided || (AT) > timeNow ())
+/*
+ * The record still holds the target that is void now: a put of it would be no
+ * news, and its time tells no put from a mere processing (SCAN, FLNK, PROC, a
+ * new alarm limit). So it is written again at once, a hair off, as nobody types
+ * it: from then on each put is news, and a processing is none. Only a put of the
+ * void value that comes before our write is lost, as in C. Its monitor is not
+ * waited for: that would hold up what follows a stop. There is no second one
+ * while the first stands: only so its value tells which monitor is ours.
+ */
+#define HAIR 1e-9
 #define VOID(VAR) {							\
-  TAKE (VAR);								\
+  PUTS (VAR);								\
   if (IS_VOID (VAR##_at)) VAR##_at = 0;					\
+  if (!VAR##_at && VAR##_void == NO_VOID) {				\
+    CUT (VAR, VAR);							\
+    VAR##_void = cut + HAIR <= VAR##_drvh ? cut + HAIR : cut - HAIR;	\
+    VAR##_set = VAR##_void;						\
+    shown = VAR;							\
+    PVPUT (VAR, VAR##_void);						\
+    VAR = shown;							\
+  }									\
 }
 #define VOID_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
   if (AXIS##_state != TARGET_LOST) {					\
     VOID (LOW); VOID (HIGH); VOID (CENTER); VOID (GAP);			\
-    ENTER (AXIS, TARGET_VOID, LOW, HIGH, CENTER, GAP);			\
+    ENTER (AXIS, TARGET_STALE, LOW, HIGH, CENTER, GAP);			\
+  }									\
+}
+
+/*
+ * An axis that rests where its targets say has nothing to end at a stop, and
+ * those that follow the targets are not to see one. Something else may have
+ * moved it, though: its next move waits for the next position as well.
+ */
+#define STOP_ORDERS(AXIS, LOW, HIGH, CENTER, GAP) {			\
+  if (AXIS##_state > TARGET_READ || AXIS##Busy				\
+  ||  ASKED (LOW, HIGH, CENTER, GAP)) {					\
+    VOID_ORDERS (AXIS, LOW, HIGH, CENTER, GAP);				\
+  } else if (AXIS##_state != TARGET_LOST) {				\
+    ENTER (AXIS, TARGET_STALE, LOW, HIGH, CENTER, GAP);			\
   }									\
 }
 
@@ -1042,14 +1083,16 @@ ss xiahsc {
         if (stop) voided = putTime (pvTimeStamp (stop));
         /* back at once: only a change of stop is seen, and each counts */
         PVPUT (stop, STOP_IDLE);
+        OWE_KILL();
+        SEND_KILL();
         /* nothing asked before the stop is sent after it */
-        VOID_ORDERS (h, l, r, h0, width);
-        VOID_ORDERS (v, b, t, v0, height);
+        STOP_ORDERS (h, l, r, h0, width);
+        STOP_ORDERS (v, b, t, v0, height);
         if (calibrate) {
           pvGet (calibrate);	/* a second one over a 1 posts nothing */
           if (IS_VOID (putTime (pvTimeStamp (calibrate)))) PVPUT (calibrate, CALIBRATE_DONE);
         }
-        KILL_ALL();
+        epicsThreadSleep(.1);	/* wait for the stop to happen */
         if (kill_due) PVPUT (init, 1);	/* init sends it until it is written */
         PVPUT(locate, 1);  /* update the positions from the controller */
       }
@@ -1063,9 +1106,13 @@ ss xiahsc {
        */
       zero_at = putTime (pvTimeStamp (calibrate));	/* a client may take it back */
       WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
-      epicsThreadSleep(.1);  /* wait for it to happen */
       if (!failed) {		/* else it is still to be sent */
-        voided = zero_at;
+        voided = zero_at;	/* at once, and below what is asked meanwhile */
+        VOID_ORDERS (h, l, r, h0, width);
+        VOID_ORDERS (v, b, t, v0, height);
+      }
+      epicsThreadSleep(.1);  /* wait for it to happen */
+      if (!failed) {
         /* one asked meanwhile is done too, and only the record's time shows it */
         pvGet (calibrate);
         if (calibrate) voided = putTime (pvTimeStamp (calibrate));
@@ -1080,8 +1127,8 @@ ss xiahsc {
     /*
      * target value has changed
      */
-    when ((ASKED (l, r, h0, width) && !PUTS_WAIT (h))
-      ||  (ASKED (b, t, v0, height) && !PUTS_WAIT (v))) {
+    when ((ASKED (l, r, h0, width) && h_state != TARGET_STALE)
+      ||  (ASKED (b, t, v0, height) && v_state != TARGET_STALE)) {
     } state premove
 
     /*
@@ -1136,7 +1183,7 @@ ss xiahsc {
       PVPUT (locate, 0);
     } state get_readback_positions
 
-    when ((hBusy || vBusy || PUTS_WAIT (h) || PUTS_WAIT (v))
+    when ((hBusy || vBusy || h_state == TARGET_STALE || v_state == TARGET_STALE)
     &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT (locate, 1);		/* signal for a position update */
     } state idle
@@ -1268,7 +1315,7 @@ ss xiahsc {
       if (h_silent >= SILENT_LOCATES) LOSE (h, hBusy, l, r, h0, width);
       if (v_silent >= SILENT_LOCATES) LOSE (v, vBusy, b, t, v0, height);
       if (error == ERROR_COMM_ERROR && !failed
-      &&  h_state > TARGET_VOID && v_state > TARGET_VOID) {
+      &&  h_state > TARGET_STALE && v_state > TARGET_STALE) {
         PVPUT (error, NO_ERROR);
         PVPUTSTR (errMsg, "no error");
       }
@@ -1280,9 +1327,9 @@ ss xiahsc {
   state premove { 
     when () { 
       refused = NO_ERROR;
-      if (ASKED (l, r, h0, width) && !PUTS_WAIT (h))
+      if (ASKED (l, r, h0, width) && h_state != TARGET_STALE)
         TAKE_ORDER (h, l, r, h0, width, "H");
-      if (ASKED (b, t, v0, height) && !PUTS_WAIT (v))
+      if (ASKED (b, t, v0, height) && v_state != TARGET_STALE)
         TAKE_ORDER (v, b, t, v0, height, "V");
     } state idle
   }

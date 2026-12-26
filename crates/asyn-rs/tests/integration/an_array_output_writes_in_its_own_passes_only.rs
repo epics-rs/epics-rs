@@ -57,7 +57,7 @@ impl PortDriver for UpToEight {
 fn records(port: &str) -> Vec<(String, String)> {
     let mut records = Vec::new();
     for (rtype, link) in [("aao", "OUT"), ("waveform", "INP")] {
-        for fifo in ["0", "4"] {
+        for fifo in ["0", "1", "4"] {
             for (by, asks) in [
                 ("READBACK", r#"info(asyn:READBACK, "1")"#),
                 ("IOINTR", r#"field(SCAN, "I/O Intr")"#),
@@ -339,4 +339,83 @@ async fn a_callback_put_off_by_a_breakpoint_is_taken_and_not_written() {
         all_hold(&db, &names, last).await;
         assert_eq!(*writes.lock().unwrap(), []);
     }
+}
+
+/// The pass of a callback from before the write meets PACT and drops it. A
+/// ring of one has by then given it up for the write's own, which stays.
+async fn keeps_what_came_inside_the_write(port: &str, stopped: bool) {
+    let (db, port, writes, names) = ioc(port, true).await;
+    if stopped {
+        for name in &names {
+            shell(&db, format!("dbb {name}")).await;
+        }
+    }
+    let band = hold_band();
+    let mut passes = Vec::new();
+    for (reason, name) in names.iter().enumerate() {
+        driver_update(&port, reason, 5);
+        passes.push(start(&db, name, 9).await);
+        if stopped {
+            shell(&db, format!("dbc {name}")).await;
+        }
+    }
+    let begun = async {
+        while writes.lock().unwrap().len() < names.len() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(FACT_BUDGET, begun).await.expect("the writes");
+    port.set_params_and_notify(0, vec![]).await.unwrap();
+
+    drop(band);
+    drop(hold_band());
+    if stopped {
+        for name in &names {
+            shell(&db, format!("dbd {name}")).await;
+        }
+    }
+    for pass in passes {
+        ended(pass).await;
+    }
+    all_hold(&db, &names, 8).await;
+    let each: Vec<_> = (0..names.len()).map(|reason| (reason, vec![9])).collect();
+    // Each breakpoint's thread starts its write by itself.
+    writes.lock().unwrap().sort();
+    assert_eq!(*writes.lock().unwrap(), each);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_callback_inside_a_write_outlasts_the_one_before_it() {
+    keeps_what_came_inside_the_write("ARRPACT", false).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_callback_inside_a_write_outlasts_the_one_before_it_at_a_breakpoint() {
+    keeps_what_came_inside_the_write("ARRSKIP", true).await;
+}
+
+/// A disabled record's callback goes by. The put after it is written, and the
+/// next callback is taken by its own pass.
+#[epics_base_rs::epics_test]
+async fn a_callback_to_a_disabled_record_holds_up_no_put_and_no_callback() {
+    let (db, port, writes, names) = ioc("ARRDISA", false).await;
+    let disable = async |disa| {
+        for name in &names {
+            let disa = EpicsValue::Short(disa);
+            db.put_pv(&format!("{name}.DISA"), disa).await.unwrap();
+        }
+    };
+    disable(1).await;
+    for reason in 0..names.len() {
+        driver_update(&port, reason, 6);
+    }
+    drop(hold_band());
+    disable(0).await;
+    for name in &names {
+        put(&db, name, 7).await;
+    }
+    all_hold(&db, &names, 7).await;
+    let written: Vec<_> = (0..names.len()).map(|reason| (reason, vec![7])).collect();
+    assert_eq!(*writes.lock().unwrap(), written);
+    all_follow(&db, &port, &names, &writes).await;
 }

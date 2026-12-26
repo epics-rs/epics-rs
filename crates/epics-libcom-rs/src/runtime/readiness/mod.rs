@@ -1649,47 +1649,55 @@ mod tests {
     /// something to read or room to write gives way to the other.
     #[test]
     fn a_socket_that_is_always_ready_does_not_keep_its_worker() {
-        use crate::runtime::turn::{UNITS, tests::done_when_the_next_task_runs};
+        use crate::runtime::turn::{
+            UNITS,
+            tests::{WORKERS, done_when_the_next_task_runs},
+        };
         use std::sync::atomic::Ordering;
         const WORK: usize = 5 * UNITS as usize;
         let poller = Poller::new("RDTa", ThreadPriority::CaServerHigh).expect("poller");
 
-        let (server, mut peer) = pair();
-        peer.write_all(&[7; WORK]).expect("peer write");
-        wait_readable(server.as_raw_fd());
-        let mut stream = poller.stream(server).expect("stream");
-        let read = done_when_the_next_task_runs(|done| async move {
-            for _ in 0..WORK {
-                stream.read_exact(&mut [0]).await.expect("read");
-                done.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(read, UNITS as usize, "reads");
+        for &worker in WORKERS {
+            let (server, mut peer) = pair();
+            peer.write_all(&[7; WORK]).expect("peer write");
+            wait_readable(server.as_raw_fd());
+            let mut stream = poller.stream(server).expect("stream");
+            let read = done_when_the_next_task_runs(worker, |done| async move {
+                for _ in 0..WORK {
+                    stream.read_exact(&mut [0]).await.expect("read");
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(read, UNITS as usize, "reads, {worker:?}");
 
-        let (server, _peer) = pair();
-        let mut stream = poller.stream(server).expect("stream");
-        let written = done_when_the_next_task_runs(|done| async move {
-            for _ in 0..WORK {
-                stream.write_all(&[7]).await.expect("write");
-                done.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(written, UNITS as usize, "writes");
+            let (server, _peer) = pair();
+            let mut stream = poller.stream(server).expect("stream");
+            let written = done_when_the_next_task_runs(worker, |done| async move {
+                for _ in 0..WORK {
+                    stream.write_all(&[7]).await.expect("write");
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(written, UNITS as usize, "writes, {worker:?}");
 
-        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("bind");
-        let to = socket.local_addr().expect("local_addr");
-        let datagram = poller.datagram(socket).expect("datagram");
-        let received = done_when_the_next_task_runs(|done| async move {
-            for _ in 0..WORK {
-                datagram.socket().send_to(&[7], to).expect("send");
-                datagram
-                    .io(Interest::Read, |s| s.recv_from(&mut [0]))
-                    .await
-                    .expect("receive");
-                done.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert!(received <= UNITS as usize, "{received} datagrams");
+            let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("bind");
+            let to = socket.local_addr().expect("local_addr");
+            let datagram = poller.datagram(socket).expect("datagram");
+            let received = done_when_the_next_task_runs(worker, |done| async move {
+                for _ in 0..WORK {
+                    datagram.socket().send_to(&[7], to).expect("send");
+                    datagram
+                        .io(Interest::Read, |s| s.recv_from(&mut [0]))
+                        .await
+                        .expect("receive");
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(
+                received <= UNITS as usize,
+                "{received} datagrams, {worker:?}"
+            );
+        }
     }
 
     /// Two round trips, not one: the second is what fails if the delete the

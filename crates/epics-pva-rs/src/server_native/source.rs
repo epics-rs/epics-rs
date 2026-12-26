@@ -2931,12 +2931,12 @@ impl<T> MonitorStream<T> {
     }
 
     /// The updates this stream holds now.
-    fn queued(&self) -> usize {
+    pub(crate) fn queued(&self) -> usize {
         match self {
             Self::Channel(rx) => rx.len(),
             Self::Ring(ring) => ring.queued(),
             Self::Upstream(up) => up.held(),
-            Self::Mapped { inner, .. } => inner.queued(),
+            Self::Mapped { inner, seated, .. } => usize::from(seated.is_some()) + inner.queued(),
         }
     }
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alloc_count::thread;
 use epics_base_rs::server::database::{
-    LinkForward, LinkForwardRefused, LinkRef, LinkSet, ProcStack, PvDatabase,
+    LinkForward, LinkRef, LinkSet, ProcStack, PutAdmission, PvDatabase,
 };
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
@@ -34,9 +34,12 @@ impl LinkSet for Forwards {
 struct Forward(Arc<AtomicUsize>);
 
 impl LinkForward for Forward {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
+    fn admission(&self) -> PutAdmission {
+        PutAdmission::Connected
+    }
+
+    fn forward(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(())
     }
 }
 
@@ -64,12 +67,14 @@ async fn allocs(db: &PvDatabase, rec: &str) -> u64 {
     db.process_record_with_links(rec, &mut visited)
         .await
         .unwrap();
+    db.sync_external_link_puts().await;
     let mut visited = ProcStack::new();
     let window = thread::open();
     db.process_record_with_links(rec, &mut visited)
         .await
         .unwrap();
     let allocs = window.close().allocs;
+    db.sync_external_link_puts().await;
     assert!(
         epics_base_rs::runtime::task::in_test_ioc_thread(),
         "counted off an IOC thread"

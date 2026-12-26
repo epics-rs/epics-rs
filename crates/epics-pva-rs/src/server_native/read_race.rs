@@ -136,7 +136,19 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn connect(addr: SocketAddr) -> Client {
-        let stream = TcpStream::connect(addr).expect("connect");
+        Self::over(TcpStream::connect(addr).expect("connect"))
+    }
+
+    /// One that takes few bytes it has not read.
+    pub(super) fn connect_small(addr: SocketAddr) -> Client {
+        use socket2::{Domain, Socket, Type};
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None).expect("socket");
+        socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
+        socket.connect(&addr.into()).expect("connect");
+        Self::over(socket.into())
+    }
+
+    fn over(stream: TcpStream) -> Client {
         stream.set_nodelay(true).expect("nodelay");
         stream
             .set_read_timeout(Some(FACT_BUDGET))
@@ -306,11 +318,21 @@ pub(super) fn driven_by(
 
 pub(super) fn driven_with(
     kind: crate::server_native::driver::DriverKind,
-) -> impl FnOnce(DynSource, PvaServerConfig) -> (Driven, SocketAddr) {
+) -> impl Fn(DynSource, PvaServerConfig) -> (Driven, SocketAddr) {
+    move |source, config| driven_with_buffers(kind)(source, config, None)
+}
+
+/// With a size, the send buffer of each connection.
+pub(super) fn driven_with_buffers(
+    kind: crate::server_native::driver::DriverKind,
+) -> impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (Driven, SocketAddr) {
     use crate::server_native::blocking::tests::harness_reactor;
     use crate::server_native::{SharedSource, driver, serv_iface::ServListeners};
-    move |source, mut config| {
+    move |source, mut config, send_buffer| {
         let listeners = ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &mut config).expect("bind");
+        if let Some(size) = send_buffer {
+            listeners.set_send_buffer_size(size);
+        }
         let (server, _) = driver::from_listeners(
             kind,
             listeners,
@@ -336,6 +358,15 @@ pub(super) fn driven_by_tokio_with(
     source: DynSource,
     config: PvaServerConfig,
 ) -> (tokio::runtime::Runtime, SocketAddr) {
+    driven_by_tokio_with_buffers(source, config, None)
+}
+
+#[cfg(tokio_backend)]
+pub(super) fn driven_by_tokio_with_buffers(
+    source: DynSource,
+    config: PvaServerConfig,
+    send_buffer: Option<usize>,
+) -> (tokio::runtime::Runtime, SocketAddr) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -344,6 +375,11 @@ pub(super) fn driven_by_tokio_with(
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
         .expect("bind");
+    if let Some(size) = send_buffer {
+        socket2::SockRef::from(&listener)
+            .set_send_buffer_size(size)
+            .expect("SO_SNDBUF");
+    }
     let addr = listener.local_addr().expect("addr");
     runtime.spawn(crate::server_native::accept::run_tcp_server_on_listener(
         source,

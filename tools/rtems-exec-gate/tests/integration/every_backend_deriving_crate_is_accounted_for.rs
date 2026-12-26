@@ -249,6 +249,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/pva_link_forward_to_a_group_of_its_ioc.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/pva_link_parse_warnings.rs",
     ),
     (

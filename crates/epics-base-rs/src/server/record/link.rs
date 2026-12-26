@@ -2114,13 +2114,21 @@ impl ForwardSlot {
         self.0.get_or_init(open);
     }
 
-    /// C `dbScanFwdLink` → `lset->scanForward(plink)`.
+    /// What a forward of the link gets, `None` if no lset opened it.
     #[inline]
-    pub fn scan_forward(&self) -> Result<(), crate::server::database::LinkForwardRefused> {
-        match self.0.get() {
-            Some(handle) => handle.scan_forward(),
-            None => Ok(()),
+    pub(crate) fn admission(&self) -> Option<crate::server::database::PutAdmission> {
+        self.0.get().map(|handle| handle.admission())
+    }
+
+    pub(crate) fn forward(&self) {
+        if let Some(handle) = self.0.get() {
+            handle.forward();
         }
+    }
+
+    /// The link's own while a clone of it lives.
+    pub(crate) fn id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0).addr()
     }
 
     pub fn is_bound(&self) -> bool {

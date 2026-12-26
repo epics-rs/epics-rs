@@ -45,7 +45,7 @@ fn unconnected_calls(lset: &dyn LinkSet, name: LinkRef<'_>, forward: &dyn LinkFo
     assert!(lset.time_stamp(name).is_none());
     let _ = lset.read_time_stamp(name);
     assert!(lset.link_metadata(name).is_none());
-    let _ = forward.scan_forward();
+    let _ = forward.admission();
 }
 
 // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend

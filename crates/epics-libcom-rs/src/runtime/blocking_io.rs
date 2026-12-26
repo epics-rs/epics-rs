@@ -84,11 +84,10 @@
 //!
 //! The reader guard's row rests on the wait, not on the park. On unix (RTEMS
 //! included) a local `shutdown` surfaces as `POLLHUP` in the `poll` the pump
-//! waits in. Windows does not return a `recv` parked on a socket another
-//! thread has shut down (measured, PR #56 CI 2026-07-24 — the parked read
-//! outlived a 120 s bound), so there the wait caps every park at
-//! `WAKE_POLL_PERIOD` and the `recv` after the cap is the one that reports
-//! the shutdown.
+//! waits in. On Windows a shutdown by another thread does not return a parked
+//! `recv` (measured, PR #56 CI 2026-07-24: one outlived a 120 s bound) and is
+//! not known to return a poll, so there a wait lasts `WAKE_POLL_PERIOD` at most
+//! and the `recv` after it is the one that reports the shutdown.
 //!
 //! # Where the async goes
 //!
@@ -123,6 +122,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use crate::runtime::offload::{MAX_OFFLOAD_WORKERS, OffloadPool};
+#[cfg(not(unix))]
+use crate::runtime::socket::{Readiness, poll_ready};
 use crate::runtime::task::{StackSizeClass, ThreadPriority, block_on_sync};
 use crate::runtime::time::deadline_from_now;
 use crate::runtime::turn;
@@ -476,6 +477,10 @@ impl tokio::io::AsyncRead for ChannelReader {
 /// be. `read_timeout` is the same value the option carried, applied per read
 /// exactly as the option applied it, so a connection ends on a silent peer at
 /// the same point it did before.
+///
+/// A server hands this pump its socket before any frame is written to it, and
+/// off unix a wait also ends with nothing to read, so there the mode is taken
+/// here.
 fn reader_pump(
     sock: Arc<TcpStream>,
     tx: mpsc::Sender<Vec<u8>>,
@@ -485,11 +490,18 @@ fn reader_pump(
 ) {
     // `impl Read for &TcpStream`: one shared descriptor, no `try_clone`.
     let mut sock = &*sock;
+    #[cfg(not(unix))]
+    if let Err(e) = own_blocking_mode(sock) {
+        debug!(label, error = %e, "blocking reader: no non-blocking mode");
+        return;
+    }
     let mut chunk = vec![0u8; chunk_size];
     // One deadline per read, held across the empty returns below, so a wait
     // that re-arms after one re-arms the bound that is left, not a fresh one.
     let mut deadline = read_timeout.map(deadline_from_now);
     loop {
+        #[cfg(not(unix))]
+        let round = Instant::now();
         match wait_readable(sock, deadline) {
             Ok(true) => {}
             Ok(false) => {
@@ -505,11 +517,13 @@ fn reader_pump(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // Readiness that yielded nothing (`EAGAIN`), or the non-Unix arm's
-            // socket timeout: back to the wait, which owns the bound and is the
-            // only thing that ends the connection on it — so this cannot spin,
-            // and no park outlives the wait's cap.
-            Err(e) if is_socket_timeout(e.kind()) => continue,
+            // Readiness that yielded nothing: back to the wait, which owns the
+            // bound. Not so a `TimedOut`: that is the connection's end.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                #[cfg(not(unix))]
+                pace_refusal(round);
+                continue;
+            }
             Err(e) => {
                 debug!(label, error = %e, "blocking reader: read failed");
                 break;
@@ -850,16 +864,12 @@ const SEND_DONTWAIT: libc::c_int = libc::MSG_DONTWAIT;
 /// C reaches the same place the same way: `setNonBlock(fd, 1)` at connect under
 /// `USE_POLL` (`drvAsynIPPort.c:536`), with a poll on reads as well as writes.
 ///
-/// Windows keeps blocking sockets and its `SO_SNDTIMEO`/`SO_RCVTIMEO`, which it
-/// does implement; the `not(unix)` arms of both waits are built on them.
-#[cfg(unix)]
+/// Windows needs it to know what a failed call moved: a `send` that
+/// `SO_SNDTIMEO` ends may have taken its bytes and a `recv` that `SO_RCVTIMEO`
+/// ends may have lost some (Microsoft calls the socket indeterminate after
+/// either); a refused call has moved none.
 fn own_blocking_mode(sock: &TcpStream) -> io::Result<()> {
     sock.set_nonblocking(true)
-}
-
-#[cfg(not(unix))]
-fn own_blocking_mode(_sock: &TcpStream) -> io::Result<()> {
-    Ok(())
 }
 
 /// Wait until `sock` has a byte to read or has hit EOF, or `deadline` passes.
@@ -870,8 +880,7 @@ fn own_blocking_mode(_sock: &TcpStream) -> io::Result<()> {
 /// The read-side twin of [`wait_writable`], and it exists for the same reason:
 /// with the descriptor non-blocking, a `read` cannot park, so the bound has to
 /// come from here. It replaces `SO_RCVTIMEO` as the *mechanism* while keeping
-/// it as the *value* — callers still say how long a read may take, and
-/// [`drive_socket_blocking`] still sets the option for the `not(unix)` arm.
+/// it as the *value* — callers still say how long a read may take.
 ///
 /// `POLLHUP` also returns `Ok(true)`: the read that follows returns 0 and the
 /// pump ends on its existing EOF path, which is how a `shutdown` still wakes a
@@ -934,38 +943,46 @@ fn poll_until(
     }
 }
 
-/// The longest a non-Unix pump may park in one socket call.
+/// The longest a non-Unix pump waits before it tries its call again.
 ///
-/// Windows does not return a `recv` or `send` parked on a socket that another
-/// thread has since shut down (measured, PR #56 CI 2026-07-24: a parked `recv`
-/// outlived shutdown by the full 120 s test bound), and `poll` there would be
-/// `WSAPoll` and a Win32 dependency this crate does not carry. So both waits
-/// arm `SO_RCVTIMEO` / `SO_SNDTIMEO` to at most this: a call that times out
-/// goes back to its wait, which re-arms whatever the deadline has left, and the
-/// call after a shutdown is the one that reports it (`WSAESHUTDOWN`). The wake
-/// a unix `POLLHUP` delivers at once arrives here within one period.
+/// Windows does not return a `recv` parked on a socket that another thread has
+/// since shut down (measured, PR #56 CI 2026-07-24: one outlived shutdown by
+/// the full 120 s test bound), and whether `WSAPoll` returns for it is not
+/// documented. So each wait ends within this, and the call after it reports the
+/// shutdown (`WSAESHUTDOWN`) or is refused and waits again: the wake a unix
+/// `POLLHUP` delivers at once arrives here within one period.
 #[cfg(not(unix))]
 const WAKE_POLL_PERIOD: Duration = Duration::from_millis(100);
 
-/// Non-Unix arm: Windows implements `SO_RCVTIMEO` and keeps a blocking socket,
-/// so the read that follows carries its own bound and this only arms it — to
-/// the lesser of the deadline's remainder and `WAKE_POLL_PERIOD`, and to the
-/// period alone when there is no deadline, so that no park outlives a shutdown
-/// by more than a period.
+/// End a `round` of wait and refused call off unix, not sooner than a tenth of
+/// [`WAKE_POLL_PERIOD`] after its start. `WSAPoll` answers at once for as long
+/// as the peer has closed its half, room to send or not, so the wait alone does
+/// not keep the writer of a full socket from spinning.
+#[cfg(not(unix))]
+fn pace_refusal(round: Instant) {
+    std::thread::sleep((WAKE_POLL_PERIOD / 10).saturating_sub(round.elapsed()));
+}
+
+/// Both waits off unix: `Ok(true)` when `sock` is ready or [`WAKE_POLL_PERIOD`]
+/// is over, for the non-blocking call that follows tells the two apart.
+#[cfg(not(unix))]
+fn wait_or_period(
+    sock: &TcpStream,
+    want: Readiness,
+    deadline: Option<Instant>,
+) -> io::Result<bool> {
+    let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    if left.is_some_and(|left| left.is_zero()) {
+        return Ok(false);
+    }
+    let period = left.map_or(WAKE_POLL_PERIOD, |left| left.min(WAKE_POLL_PERIOD));
+    poll_ready(sock, want, Some(period))?;
+    Ok(true)
+}
+
 #[cfg(not(unix))]
 fn wait_readable(sock: &TcpStream, deadline: Option<Instant>) -> io::Result<bool> {
-    let remaining = match deadline {
-        Some(d) => {
-            let remaining = d.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            remaining.min(WAKE_POLL_PERIOD)
-        }
-        None => WAKE_POLL_PERIOD,
-    };
-    sock.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
-    Ok(true)
+    wait_or_period(sock, Readiness::Readable, deadline)
 }
 
 /// Wait until `sock` will accept at least one byte, or `deadline` passes.
@@ -1035,30 +1052,9 @@ fn write_some(sock: &TcpStream, buf: &[u8]) -> io::Result<usize> {
     Ok(n as usize)
 }
 
-/// Non-Unix arm of the same two-part contract.
-///
-/// `poll` would mean `WSAPoll` and a Win32 dependency this crate does not
-/// carry, and Windows *does* implement `SO_SNDTIMEO`. So arm it — from inside
-/// this module, not from a caller — to the lesser of the time the deadline has
-/// left and `WAKE_POLL_PERIOD`: the send that follows returns within that, and
-/// the loop either ends the frame on the next pass or comes back here for the
-/// remainder. The bound is still owned here, which is the property that
-/// matters.
-///
-/// The blocking pumps are refused on Windows at compile time (`lib.rs`), so
-/// this arm keeps the primitive's contract uniform where the module still
-/// compiles rather than carrying production traffic.
 #[cfg(not(unix))]
 fn wait_writable(sock: &TcpStream, deadline: Instant) -> io::Result<bool> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Ok(false);
-    }
-    let armed = remaining
-        .min(WAKE_POLL_PERIOD)
-        .max(Duration::from_millis(1));
-    sock.set_write_timeout(Some(armed))?;
-    Ok(true)
+    wait_or_period(sock, Readiness::Writable, Some(deadline))
 }
 
 #[cfg(not(unix))]
@@ -1165,6 +1161,8 @@ fn write_by_deadline(
     let mut deadline = sink.deadline(send_timeout);
     let mut off = 0;
     while off < frame.len() {
+        #[cfg(not(unix))]
+        let round = Instant::now();
         // The one gate, ahead of every syscall, so every way round the loop is
         // bounded — a stalled peer, a trickling one, and an `Interrupted`
         // storm alike.
@@ -1192,9 +1190,12 @@ fn write_by_deadline(
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            // `EAGAIN` from the non-blocking send, or the non-Unix arm's socket
-            // timeout: no progress, back round to the gate above.
-            Err(e) if is_socket_timeout(e.kind()) => {}
+            // Refused, so nothing was taken: back round to the gate above. A
+            // `TimedOut` says no such thing, and its bytes are not sent again.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                #[cfg(not(unix))]
+                pace_refusal(round);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1481,11 +1482,10 @@ impl Default for PumpConfig {
 /// construction rather than wherever a flag or option is honoured, so a target
 /// that refused it would be a target this seam cannot bound, and that is worth
 /// a failed dial rather than a silent park. `SO_RCVTIMEO` is still set, also
-/// fatally, but as the *value* the reader's wait uses and as the mechanism on
-/// the `not(unix)` arm; on unix the wait is a `POLLIN` poll. There is no
-/// send-side counterpart: [`write_frame_deadline`] owns its own bound and needs
-/// no socket option, so there is nothing here for a target that implements
-/// fewer of them to switch off.
+/// fatally, but only as the *value* the reader's wait uses; the wait is a poll.
+/// There is no send-side counterpart: [`write_frame_deadline`] owns its own
+/// bound and needs no socket option, so there is nothing here for a target that
+/// implements fewer of them to switch off.
 ///
 /// # The pool, and the two bands it carries
 ///
@@ -1771,36 +1771,46 @@ mod tests {
 
     #[test]
     fn an_adapter_that_is_always_ready_does_not_keep_its_worker() {
-        use crate::runtime::turn::{UNITS, tests::done_when_the_next_task_runs};
+        use crate::runtime::turn::{
+            UNITS,
+            tests::{WORKERS, done_when_the_next_task_runs},
+        };
         use std::sync::atomic::Ordering;
         const WORK: usize = 5 * UNITS as usize;
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
-        tx.try_send(vec![7; WORK]).expect("room");
-        let mut reader = ChannelReader::new(rx);
-        let read = done_when_the_next_task_runs(|done| async move {
-            for _ in 0..WORK {
-                reader.read_exact(&mut [0]).await.expect("read");
-                done.fetch_add(1, Ordering::Relaxed);
+        for &worker in WORKERS {
+            // One chunk, then one for each read: neither is two pieces of work.
+            for chunk in [WORK, 1] {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(WORK);
+                for _ in 0..WORK / chunk {
+                    tx.try_send(vec![7; chunk]).expect("room");
+                }
+                let mut reader = ChannelReader::new(rx);
+                let read = done_when_the_next_task_runs(worker, |done| async move {
+                    for _ in 0..WORK {
+                        reader.read_exact(&mut [0]).await.expect("read");
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                assert_eq!(read, UNITS as usize, "reads of {chunk}, {worker:?}");
             }
-        });
-        assert_eq!(read, UNITS as usize, "reads");
 
-        let (tx, _rx) = mpsc::channel::<Vec<u8>>(WORK);
-        let mut writer = ChannelWriter {
-            tx: tx.downgrade(),
-            gate: FrameGate::new(tx),
-            room: Arc::new(WriteRoom::default()),
-            stall: SendStallOwner::Pump,
-            end: PumpEnd::Awaited(oneshot::channel().1),
-        };
-        let written = done_when_the_next_task_runs(|done| async move {
-            for _ in 0..WORK {
-                writer.write_all(b"frame").await.expect("queued");
-                done.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(written, UNITS as usize, "writes");
+            let (tx, _rx) = mpsc::channel::<Vec<u8>>(WORK);
+            let mut writer = ChannelWriter {
+                tx: tx.downgrade(),
+                gate: FrameGate::new(tx),
+                room: Arc::new(WriteRoom::default()),
+                stall: SendStallOwner::Pump,
+                end: PumpEnd::Awaited(oneshot::channel().1),
+            };
+            let written = done_when_the_next_task_runs(worker, |done| async move {
+                for _ in 0..WORK {
+                    writer.write_all(b"frame").await.expect("queued");
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(written, UNITS as usize, "writes, {worker:?}");
+        }
     }
 
     // ── the deadline loop ───────────────────────────────────────────────
@@ -1977,6 +1987,115 @@ mod tests {
         );
     }
 
+    /// A socket whose first send takes `CHUNK` bytes, whose second takes the
+    /// `second` it is told to and fails with `fault`, and whose next take all.
+    struct FaultySend {
+        second: usize,
+        fault: io::ErrorKind,
+        sends: Cell<usize>,
+        taken: RefCell<Vec<u8>>,
+    }
+
+    impl FaultySend {
+        const CHUNK: usize = 16;
+    }
+
+    impl FrameSink for FaultySend {
+        fn deadline(&self, after: Duration) -> Instant {
+            deadline_from_now(after)
+        }
+
+        fn wait_writable(&self, _deadline: Instant) -> io::Result<bool> {
+            Ok(true)
+        }
+
+        fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
+            let send = self.sends.replace(self.sends.get() + 1);
+            let n = match send {
+                0 => Self::CHUNK,
+                1 => self.second,
+                _ => buf.len(),
+            };
+            self.taken.borrow_mut().extend_from_slice(&buf[..n]);
+            if send == 1 {
+                return Err(self.fault.into());
+            }
+            Ok(n)
+        }
+    }
+
+    /// A send the system timed out may have taken its bytes, so it ends the
+    /// write; a refused one took none, and the write goes on where it was.
+    #[test]
+    fn only_a_refused_send_is_made_again() {
+        let frame: Vec<u8> = (0..FaultySend::CHUNK as u8 * 4).collect();
+        let rest = frame.len() - FaultySend::CHUNK;
+        let write = |second, fault| {
+            let sink = FaultySend {
+                second,
+                fault,
+                sends: Cell::new(0),
+                taken: RefCell::default(),
+            };
+            let done = write_by_deadline(
+                &sink,
+                &frame,
+                fact_budget::FACT_BUDGET,
+                SendStallOwner::Pump,
+                || false,
+            );
+            (done.map_err(|e| e.kind()), sink.taken.into_inner())
+        };
+
+        let timed_out = io::ErrorKind::TimedOut;
+        assert_eq!(write(rest, timed_out), (Err(timed_out), frame.clone()));
+        assert_eq!(write(0, io::ErrorKind::WouldBlock), (Ok(()), frame.clone()));
+    }
+
+    /// A peer that reads only once the writer is held up gets every frame, once
+    /// and in order.
+    #[test]
+    fn a_peer_that_reads_late_gets_every_frame_once() {
+        const FRAME: usize = 64 * 1024;
+        const FRAMES: u32 = 512;
+        let (client, mut server) = socket_pair();
+        // Small, so that the frames cannot all be buffered.
+        socket2::SockRef::from(&client)
+            .set_send_buffer_size(FRAME)
+            .expect("sndbuf");
+        socket2::SockRef::from(&server)
+            .set_recv_buffer_size(FRAME)
+            .expect("rcvbuf");
+
+        let (sent, written) = std::sync::mpsc::channel();
+        let writer = thread::spawn(move || {
+            for nth in 0..FRAMES {
+                let frame = nth.to_be_bytes().repeat(FRAME / 4);
+                write_frame_deadline(&client, &frame, fact_budget::FACT_BUDGET).expect("a frame");
+                let _ = sent.send(nth);
+            }
+        });
+        // absence-window: longer than any single park of the writer, which is
+        // held up when no frame of it ends in this.
+        let held_up = Duration::from_secs(1);
+        let mut last = None;
+        while let Ok(nth) = written.recv_timeout(held_up) {
+            last = Some(nth);
+        }
+        assert_ne!(last, Some(FRAMES - 1), "the writer was never held up");
+
+        server
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("rcvtimeo");
+        let mut frame = vec![0; FRAME];
+        for nth in 0..FRAMES {
+            server.read_exact(&mut frame).expect("a frame");
+            assert_eq!(frame, nth.to_be_bytes().repeat(FRAME / 4), "frame {nth}");
+        }
+        writer.join().expect("the writer");
+        assert_eq!(server.read(&mut frame).expect("the end"), 0);
+    }
+
     /// Run from the last progress, the deadline still ends a peer that stops
     /// reading.
     #[cfg(unix)]
@@ -2087,9 +2206,9 @@ mod tests {
     /// timeout longer than the test could wait is returned by the guard's drop.
     ///
     /// On unix the return is the `POLLHUP` a local `shutdown(Shutdown::Both)`
-    /// raises in the pump's `poll`; on Windows, which does not return a parked
-    /// `recv` for it, it is the wait's `WAKE_POLL_PERIOD` cap and the `recv`
-    /// after it reporting the shutdown. Either way well inside the bound.
+    /// raises in the pump's `poll`; on Windows it is at the latest the end of
+    /// the wait's `WAKE_POLL_PERIOD` and the `recv` after it reporting the
+    /// shutdown. Either way well inside the bound.
     #[test]
     fn the_reader_guard_returns_a_pump_parked_in_read() {
         let (client, server) = socket_pair();

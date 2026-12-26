@@ -597,6 +597,19 @@ impl ServListeners {
         &self.gate
     }
 
+    /// The connections accepted from now on have a send buffer of this size.
+    #[cfg(test)]
+    pub(crate) fn set_send_buffer_size(&self, size: usize) {
+        for listener in &self.listeners {
+            let Listening::Idle(listener) = &*listener.state() else {
+                panic!("already served");
+            };
+            socket2::SockRef::from(listener)
+                .set_send_buffer_size(size)
+                .expect("SO_SNDBUF");
+        }
+    }
+
     /// The first listener's address.
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.listeners[0].addr

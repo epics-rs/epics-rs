@@ -25,8 +25,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::Waker;
 
-use epics_base_rs::runtime::sync::AtomicWaker;
+use parking_lot::Mutex;
 
 /// pvxs `ServerOp::state`, with the end split by what pvxs's loop still
 /// runs after it.
@@ -95,6 +96,16 @@ pub(super) enum TurnInput {
     Reply { more: bool },
     /// The subscriber woke for what nudged it.
     Wake,
+}
+
+impl TurnInput {
+    /// The subscriber's own, from inside its poll.
+    fn is_own(self) -> bool {
+        matches!(
+            self,
+            Self::Look | Self::Settle { .. } | Self::Reply { .. } | Self::Wake
+        )
+    }
 }
 
 impl Turn {
@@ -245,14 +256,16 @@ impl Turn {
 /// [`TurnInput::Post`].
 pub(super) struct MonitorTurn {
     turn: AtomicU8,
-    task: AtomicWaker,
+    /// Cloned by a wake, not taken: the next one could not tell that the
+    /// subscriber is still to be woken.
+    task: Mutex<Option<Waker>>,
 }
 
 impl MonitorTurn {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             turn: AtomicU8::new(Turn::INITIAL.pack()),
-            task: AtomicWaker::new(),
+            task: Mutex::new(None),
         })
     }
 
@@ -260,14 +273,16 @@ impl MonitorTurn {
         Turn::unpack(self.turn.load(Ordering::Acquire))
     }
 
-    /// Apply `input`; returns the turn before and after it.
+    /// Apply `input`; returns the turn before and after it. An input from
+    /// outside wakes a subscriber that was nudged before it too: whoever
+    /// nudged it may not have come to the wake yet.
     pub(super) fn apply(&self, input: TurnInput) -> (Turn, Turn) {
         let mut bits = self.turn.load(Ordering::Acquire);
-        loop {
+        let (before, after) = loop {
             let before = Turn::unpack(bits);
             let after = before.step(input);
             if after == before {
-                return (before, after);
+                break (before, after);
             }
             match self.turn.compare_exchange_weak(
                 bits,
@@ -275,26 +290,31 @@ impl MonitorTurn {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => {
-                    if after.nudged && !before.nudged {
-                        self.task.wake();
-                    }
-                    return (before, after);
-                }
+                Ok(_) => break (before, after),
                 Err(now) => bits = now,
             }
+        };
+        if after.nudged && !(before.nudged && input.is_own()) {
+            let task = self.task.lock().clone();
+            if let Some(task) = task {
+                task.wake();
+            }
         }
+        (before, after)
     }
 
     /// The waker a subscriber checks its source with.
-    pub(super) fn source_waker(self: &Arc<Self>) -> std::task::Waker {
-        std::task::Waker::from(self.clone())
+    pub(super) fn source_waker(self: &Arc<Self>) -> Waker {
+        Waker::from(self.clone())
     }
 
     /// Resolves once an input nudged the subscriber after its last wake.
     pub(super) async fn nudged(&self) {
         std::future::poll_fn(|cx| {
-            self.task.register(cx.waker());
+            let waker = cx.waker();
+            let mut task = self.task.lock();
+            task.get_or_insert_with(|| waker.clone()).clone_from(waker);
+            drop(task);
             if self.get().nudged && self.apply(TurnInput::Wake).0.nudged {
                 std::task::Poll::Ready(())
             } else {
@@ -1437,5 +1457,35 @@ mod tests {
         turn.apply(TurnInput::ClientEnd);
         assert!(std::pin::pin!(turn.nudged()).poll(&mut cx).is_ready());
         assert_eq!(turn.get().phase(), Phase::Dead);
+    }
+
+    /// A post while another's wake is on its way to the subscriber.
+    struct PostMeanwhile {
+        turn: std::sync::Weak<MonitorTurn>,
+        wakes: AtomicU8,
+    }
+
+    impl std::task::Wake for PostMeanwhile {
+        fn wake(self: Arc<Self>) {
+            if self.wakes.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.turn.upgrade().unwrap().source_waker().wake();
+                assert_eq!(self.wakes.load(Ordering::Relaxed), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_post_wakes_the_subscriber_behind_a_wake_on_its_way() {
+        use std::future::Future;
+        let turn = MonitorTurn::new();
+        let task = Arc::new(PostMeanwhile {
+            turn: Arc::downgrade(&turn),
+            wakes: AtomicU8::new(0),
+        });
+        let waker = Waker::from(task.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(std::pin::pin!(turn.nudged()).poll(&mut cx).is_pending());
+        turn.apply(TurnInput::Start);
+        assert_eq!(task.wakes.load(Ordering::Relaxed), 2);
     }
 }

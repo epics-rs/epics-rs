@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 const FLEX_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/flexCombinedMotion.db");
+const SENSOR_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/flexCapSensor.db");
 
 /// The fine axis completes a move within a sim step. The coarse axis takes
 /// a second or more for the moves below, the window in which the test
@@ -41,20 +42,20 @@ const FLEX_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/flexCombinedMotio
 const AXES: &str = r#"
 record(motor, "X:fm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)fm,0)") field(MRES, "0.0001") field(VELO, "1000") field(ACCL, "0.01") }
 record(motor, "X:cm") { field(DTYP, "asynMotor") field(OUT, "@asyn($(PORT)cm,0)") field(MRES, "0.001") field(VELO, "20") field(ACCL, "1") }
-record(ao, "X:cap:pos") { }
+record(ao, "X:cap:pos") { field(VAL, "0") field(PINI, "YES") }
 "#;
 
 /// Both axes with C's motor record.
 const AXES_OF_C: &str = r#"
 record(axis, "X:fm") { }
 record(axis, "X:cm") { }
-record(ao, "X:cap:pos") { }
+record(ao, "X:cap:pos") { field(VAL, "0") field(PINI, "YES") }
 "#;
 
 /// The position of [`AXES`] and [`AXES_OF_C`], and one that bears the alarm put to its STATUS
 /// at its SEVERITY.
-const POSITION: &str = r#"record(ao, "X:cap:pos") { }"#;
-const ALARMING: &str = r#"record(sensor, "X:cap:pos") { }"#;
+const POSITION: &str = r#"record(ao, "X:cap:pos") { field(VAL, "0") field(PINI, "YES") }"#;
+const ALARMING: &str = r#"record(sensor, "X:cap:pos") { field(PINI, "YES") }"#;
 
 struct Sensor {
     val: f64,
@@ -112,6 +113,11 @@ record(calcout, "X:place") { field(INPA, "X:cm.RBV CP") field(INPB, "X:fm.RBV CP
 /// The template, with its combined soft motor ahead of the program's records.
 fn program_records() -> String {
     std::fs::read_to_string(FLEX_DB).unwrap()
+}
+
+/// The template of the sensor, whose voltage is `X:volt`, 1 um per V.
+fn sensor_records() -> String {
+    std::fs::read_to_string(SENSOR_DB).unwrap()
 }
 
 /// Where the high limit switch of the axis `m` is, in steps; [`SWITCH`] sets that of the
@@ -184,6 +190,9 @@ async fn boot_in(builder: IocBuilder, axes: &str, presets: &[(&str, f64)], extra
         ("HOME", "0"),
         ("DESC", "combined"),
         ("PORT", &port),
+        ("V", "X:volt"),
+        ("UMV", "1"),
+        ("OFF", "0"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1624,13 +1633,15 @@ async fn a_sensor_without_a_number_ends_the_set_point() {
 }
 
 /// What the sensor shows when it has not been read, or shows no number.
-const UNREAD: [(&str, f64); 6] = [
+const UNREAD: [(&str, f64); 8] = [
     ("X:cap:pos", f64::NAN),
     ("X:cap:pos", f64::INFINITY),
     ("X:cap:pos.STATUS", alarm_status::READ_ALARM as f64),
     ("X:cap:pos.STATUS", alarm_status::COMM_ALARM as f64),
     ("X:cap:pos.STATUS", alarm_status::TIMEOUT_ALARM as f64),
     ("X:cap:pos.STATUS", alarm_status::DISABLE_ALARM as f64),
+    ("X:cap:pos.STATUS", alarm_status::LINK_ALARM as f64),
+    ("X:cap:pos.STATUS", alarm_status::UDF_ALARM as f64),
 ];
 const TIMEOUT: (&str, f64) = UNREAD[4];
 
@@ -1653,7 +1664,10 @@ async fn a_set_point_waits_for_a_reading() {
         return;
     }
     let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
-    for ((pv, bad), mode) in UNREAD.into_iter().zip([0.0, 1.0, 2.0, 3.0, 0.0, 1.0]) {
+    for ((pv, bad), mode) in UNREAD
+        .into_iter()
+        .zip([0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0])
+    {
         put(&f.ioc, "X:flex:mode", mode).await;
         put(&f.ioc, pv, bad).await;
         command(&f, 0.5).await;
@@ -1842,7 +1856,7 @@ async fn no_target_without_a_number_goes_out() {
 }
 
 /// Any other alarm is one of the position, not of its reading, whatever its severity; so is
-/// that of a record disabled below INVALID.
+/// that of a disabled record, a link or an undefined value below INVALID.
 #[epics_base_rs::epics_test]
 async fn a_position_in_alarm_is_gone_by() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1851,8 +1865,8 @@ async fn a_position_in_alarm_is_gone_by() {
     let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
     for (status, severity) in [
         (alarm_status::HIHI_ALARM, AlarmSeverity::Invalid),
-        (alarm_status::UDF_ALARM, AlarmSeverity::Invalid),
-        (alarm_status::LINK_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::UDF_ALARM, AlarmSeverity::Major),
+        (alarm_status::LINK_ALARM, AlarmSeverity::Major),
         (alarm_status::CALC_ALARM, AlarmSeverity::Invalid),
         (alarm_status::DISABLE_ALARM, AlarmSeverity::Major),
     ] {
@@ -1934,6 +1948,132 @@ async fn a_sensor_that_goes_away_moves_no_axis() {
         let to = event.value().as_value().and_then(EpicsValue::to_f64);
         assert_eq!(to, Some(3.0));
     }
+    seq_stop(f.tid);
+}
+
+/// The alarm of the voltage reaches the position of the sensor's template: a set point waits
+/// while the voltage is not read, and is carried out in any other alarm of it.
+///
+/// C defect fixed: the template's links hid the alarm, and the coarse axis went on by the
+/// last voltage.
+#[epics_base_rs::epics_test]
+async fn a_set_point_waits_for_the_voltage_of_the_sensors_template() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let axes = AXES_OF_C.replace(
+        POSITION,
+        r#"record(sensor, "X:volt") { field(PINI, "YES") }"#,
+    );
+    let f = boot_on(&axes, &[], &sensor_records()).await;
+    for ((status, severity), mode) in [
+        (alarm_status::READ_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::COMM_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::TIMEOUT_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::DISABLE_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::LINK_ALARM, AlarmSeverity::Invalid),
+    ]
+    .into_iter()
+    .zip([0.0, 1.0, 2.0, 3.0, 0.0])
+    {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        put(&f.ioc, "X:volt.SEVERITY", f64::from(severity as u16)).await;
+        put(&f.ioc, "X:volt.STATUS", f64::from(status)).await;
+        command(&f, 0.5).await;
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+        assert_eq!(c_axis::sent(), [], "{mode} {status}");
+        put(&f.ioc, "X:volt.STATUS", 0.0).await;
+        done(&f).await;
+        sent_last(mode, 0.5, &status.to_string());
+    }
+    for (status, severity) in [
+        (alarm_status::HIGH_ALARM, AlarmSeverity::Minor),
+        (alarm_status::HIHI_ALARM, AlarmSeverity::Major),
+        (alarm_status::LINK_ALARM, AlarmSeverity::Major),
+        (alarm_status::DISABLE_ALARM, AlarmSeverity::Major),
+    ] {
+        put(&f.ioc, "X:volt.SEVERITY", f64::from(severity as u16)).await;
+        put(&f.ioc, "X:volt.STATUS", f64::from(status)).await;
+        reaches(&f.ioc, "X:cap:pos.STAT", f64::from(status)).await;
+        for mode in [0.0, 1.0, 2.0, 3.0] {
+            put(&f.ioc, "X:flex:mode", mode).await;
+            command(&f, 0.5).await;
+            done(&f).await;
+            sent_last(mode, 0.5, &status.to_string());
+        }
+    }
+    seq_stop(f.tid);
+}
+
+/// A set point put before the voltage has first been read is carried out from the first reading.
+#[epics_base_rs::epics_test]
+async fn a_set_point_waits_for_the_first_voltage_since_boot() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let axes = AXES_OF_C.replace(POSITION, r#"record(sensor, "X:volt") { }"#);
+    let f = boot_on(&axes, &[], &sensor_records()).await;
+    command(&f, 0.5).await;
+    holds(&f.ioc, "X:flex:busy", 1.0).await;
+    assert_eq!(c_axis::sent(), []);
+    put(&f.ioc, "X:volt", 0.25).await;
+    done(&f).await;
+    sent_last(0.0, 0.25, "first");
+    seq_stop(f.tid);
+}
+
+/// The voltage of the sensor's template is on another IOC. No axis moves until that has come
+/// up, and when it goes away in a coarse move, that move is the last until it is back.
+///
+/// C defect fixed: C sent the move again until the retries were used up, 11 times as far as
+/// asked.
+#[epics_base_rs::epics_test]
+async fn a_voltage_that_goes_away_moves_no_axis() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let (there, _) = IocBuilder::new().build_served().await.unwrap();
+    let _serving =
+        BlockingCaServing::start(port, 0, there.clone(), Arc::new(ServerStats::default())).unwrap();
+    let reactor = task::Reactor::current().unwrap();
+    let here = IocBuilder::new().register_link_type("ca", move |db| {
+        epics_ca_rs::calink::calink_link_set_install(db, reactor)
+    });
+    let axes = AXES.replace(POSITION, "");
+    let f = boot_in(here, &axes, &[("X:flex:mode", 1.0)], &sensor_records()).await;
+    let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
+        .await
+        .unwrap();
+    command(&f, 30.0).await;
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0);
+    there
+        .add_pv("X:volt", EpicsValue::Double(0.0))
+        .await
+        .unwrap();
+    reaches(&f.ioc, "X:cap:pos.SEVR", 0.0).await;
+    command(&f, 30.0).await;
+    coarse_moving(&f).await;
+    ones(&mut dmov);
+    there.remove_simple_pv("X:volt").await.unwrap();
+    stands(&f).await;
+    assert!(near(f64_of(&f.ioc, "X:cm.RBV"), 30.0));
+    assert_eq!(ones(&mut dmov), 1);
+
+    command(&f, 35.0).await;
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
+    there
+        .add_pv("X:volt", EpicsValue::Double(30.0))
+        .await
+        .unwrap();
+    reaches(&f.ioc, "X:cap:pos", 30.0).await;
+    command(&f, 35.0).await;
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
+    assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 5.0);
     seq_stop(f.tid);
 }
 

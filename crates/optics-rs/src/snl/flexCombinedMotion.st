@@ -95,8 +95,9 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
 #define SENDABLE(target) ((target) - (target) == 0.)
 
 /* Whether the last get of the position has brought one: a number, without an alarm
-** that says the sensor is disabled or could not be read. Any other alarm is one of
-** the position itself, and does not count. */
+** that says the sensor could not be read, or with INVALID that it is disabled, its link
+** is lost or it has not been read yet. Any other alarm is one of the position itself,
+** and does not count. */
 int posRead(void)
 {
   return pvGetComplete(pos)
@@ -104,7 +105,10 @@ int posRead(void)
       && pvStatus(pos) != pvStatREAD
       && pvStatus(pos) != pvStatCOMM
       && pvStatus(pos) != pvStatTIMEOUT
-      && !(pvStatus(pos) == pvStatDISABLE && pvSeverity(pos) == pvSevrINVALID)
+      && !(pvSeverity(pos) == pvSevrINVALID
+           && (pvStatus(pos) == pvStatDISABLE
+               || pvStatus(pos) == pvStatLINK
+               || pvStatus(pos) == pvStatUDF))
       && SENDABLE(pos);
 }
 

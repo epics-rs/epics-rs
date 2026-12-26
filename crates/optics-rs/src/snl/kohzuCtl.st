@@ -517,6 +517,7 @@ assign  zMotSetCmd to "{P}{M_Z}.SET";
 
 /* Each flag as updateSet last put or took it, and the one it mirrors. */
 short   useSetModeLast;
+double  useSetModeAt;
 short   thetaMotSetLast;
 short   yMotSetLast;
 short   zMotSetLast;
@@ -620,7 +621,25 @@ int willViolateLimit;
 	EACH(PUT_BUTTON, putVals) EACH(E_INC, ETweakInc) EACH(E_DEC, ETweakDec) \
 	EACH(L_INC, LTweakInc) EACH(L_DEC, LTweakDec) EACH(TH_INC, thTweakInc) \
 	EACH(TH_DEC, thTweakDec)
-#define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
+double	HUsed, KUsed, LUsed, AUsed;
+#define LATTICE_TYPED \
+	(CHANGED(H_mon, H, HUsed) || CHANGED(K_mon, K, KUsed) \
+	|| CHANGED(L_mon, L, LUsed) || CHANGED(A_mon, A, AUsed))
+#define USE_LATTICE \
+	USE(H_mon, H, HUsed); USE(K_mon, K, KUsed); \
+	USE(L_mon, L, LUsed); USE(A_mon, A, AUsed)
+double	thetaHiUsed, thetaLoUsed;
+#define LIMITS_TYPED \
+	((efTest(thetaMotHiLim_mon) || efTest(thetaMotLoLim_mon)) && (!(thetaLo > 0) \
+	|| !SAME(thetaMotHiLim, thetaHiUsed) || !SAME(thetaMotLoLim, thetaLoUsed)))
+#define USE_LIMITS \
+	USE(thetaMotHiLim_mon, thetaMotHiLim, thetaHiUsed); \
+	USE(thetaMotLoLim_mon, thetaMotLoLim, thetaLoUsed)
+double	offsetUsed, rdbkUsed;
+#define OFFSET_TYPED	CHANGED(yOffset_mon, yOffset, offsetUsed)
+#define USE_OFFSET	USE(yOffset_mon, yOffset, offsetUsed)
+#define RDBK_TOLD	CHANGED(thetaMotRdbk_mon, thetaMotRdbk, rdbkUsed)
+#define USE_RDBK	USE(thetaMotRdbk_mon, thetaMotRdbk, rdbkUsed)
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
 #define TWEAKED	(TWEAKS_AFTER(NO_PUT, 0) != 0)
 #define TWEAKS_AFTER(PASS, ELSE) \
@@ -631,7 +650,7 @@ int willViolateLimit;
 	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
 	FIRST(FOR_SETPOINT, asked, PASS, \
 	TWEAKS_AFTER(PASS, \
-	FIRST(FOR_OFFSET, efTest(yOffset_mon), PASS, PUT_NOW))))
+	FIRST(FOR_OFFSET, OFFSET_TYPED, PASS, PUT_NOW))))
 #define TAKEN(WHAT, X)	X
 #define BACK_TO(WHAT, PREV)	PREV
 /* What belongs to theta: the other setpoints, and where the motors go. */
@@ -689,10 +708,7 @@ state init {
 state initSequence {
 	when (initSeq == 0) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:initSequence:initSeq=0\n");
-		efClear(H_mon);
-		efClear(K_mon);
-		efClear(L_mon);
-		efClear(A_mon);
+		USE_LATTICE;
 		pvGet(E);
 		pvGet(lambda);
 		pvGet(theta);
@@ -859,23 +875,20 @@ state waitForCmnd {
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(H_mon);
-		efClear(K_mon);
-		efClear(L_mon);
-		efClear(A_mon);
+		USE_LATTICE;
 	} state dInputChanged
 
-	when (efTest(thetaMotHiLim_mon) || efTest(thetaMotLoLim_mon)) {
+	when (LIMITS_TYPED) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:thetaMotXxLim_mon\n");
 		sprintf(seqMsg1, "Theta Motor Soft Limits Changed");
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(thetaMotHiLim_mon);
-		efClear(thetaMotLoLim_mon);
+		USE_LIMITS;
 	} state thetaLimits
 
-	when (efTestAndClear(thetaMotRdbk_mon)) {
+	when (RDBK_TOLD) {
+		USE_RDBK;
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:thetaMotRdbk_mon\n");
 		efSet(thetaMotRdbkPseudo_mon);
 	} state updateRdbk
@@ -912,7 +925,8 @@ state waitForCmnd {
 		button = TWEAKS_AFTER(NO_PUT, 0);
 	} state tweak
 
-	when (efTestAndClear(yOffset_mon)) {
+	when (OFFSET_TYPED) {
+		USE_OFFSET;
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:yOffset_mon\n");
 	} state offsetChanged
 
@@ -1295,7 +1309,7 @@ state moveKohzu {
 	} state tweak
 
 	when (putPass == FOR_OFFSET) {
-		efClear(yOffset_mon);
+		USE_OFFSET;
 	} state offsetChanged
 
 	when (IN_AUTO || putPass == PUT_NOW || useSetMode) {
@@ -1388,7 +1402,7 @@ state updateRdbk {
 	when (atRest && MOTORS_DONE && delay(0.01)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
 		/* C defect: cleared behind the puts, and with it a readback told during them. */
-		efClear(thetaMotRdbk_mon);
+		USE_RDBK;
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = D * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1692,8 +1706,7 @@ state init {
  * put or took, never with a monitored one. */
 state update {
 	when (efTestAndClear(useSetMode_mon)) {
-		useSetModeCmd = useSetMode; pvGet(useSetModeCmd);
-		if (useSetModeCmd == useSetMode) useSetModeLast = useSetMode;
+		SET_TOLD(useSetMode, useSetModeCmd, useSetModeLast, useSetModeAt);
 		mirrorSet = useSetModeLast;
 	} state mirror
 

@@ -476,6 +476,7 @@ assign  zMotSetCmd to "{P}{M_Z}.SET";
 
 /* Each flag as updateSet last put or took it, and the one it mirrors. */
 short   useSetModeLast;
+double  useSetModeAt;
 short   thetaMotSetLast;
 short   theta2MotSetLast;
 short   zMotSetLast;
@@ -580,7 +581,32 @@ double temp;
 	EACH(PUT_BUTTON, putVals) EACH(E_INC, ETweakInc) EACH(E_DEC, ETweakDec) \
 	EACH(L_INC, LTweakInc) EACH(L_DEC, LTweakDec) EACH(TH_INC, thTweakInc) \
 	EACH(TH_DEC, thTweakDec)
-#define LATTICE_TYPED	(efTest(Order_mon) || efTest(D_mon))
+double	OrderUsed, DUsed;
+#define LATTICE_TYPED \
+	(CHANGED(Order_mon, Order, OrderUsed) || CHANGED(D_mon, D, DUsed))
+#define USE_LATTICE \
+	USE(Order_mon, Order, OrderUsed); USE(D_mon, D, DUsed)
+double	thetaHiUsed, thetaLoUsed;
+#define LIMITS_TYPED \
+	((efTest(thetaMotHiLim_mon) || efTest(thetaMotLoLim_mon)) && (!(thetaLo > 0) \
+	|| !SAME(thetaMotHiLim, thetaHiUsed) || !SAME(thetaMotLoLim, thetaLoUsed)))
+#define USE_LIMITS \
+	USE(thetaMotHiLim_mon, thetaMotHiLim, thetaHiUsed); \
+	USE(thetaMotLoLim_mon, thetaMotLoLim, thetaLoUsed)
+double	offsetUsed, rdbkUsed;
+#define OFFSET_TYPED	CHANGED(yOffset_mon, yOffset, offsetUsed)
+#define USE_OFFSET	USE(yOffset_mon, yOffset, offsetUsed)
+#define RDBK_TOLD	CHANGED(thetaMotRdbk_mon, thetaMotRdbk, rdbkUsed)
+#define USE_RDBK	USE(thetaMotRdbk_mon, thetaMotRdbk, rdbkUsed)
+double	theta2HiUsed, theta2LoUsed, rdbk2Used;
+#define LIMITS2_TYPED \
+	(CHANGED(theta2MotHiLim_mon, theta2MotHiLim, theta2HiUsed) \
+	|| CHANGED(theta2MotLoLim_mon, theta2MotLoLim, theta2LoUsed))
+#define USE_LIMITS2 \
+	USE(theta2MotHiLim_mon, theta2MotHiLim, theta2HiUsed); \
+	USE(theta2MotLoLim_mon, theta2MotLoLim, theta2LoUsed)
+#define RDBK2_TOLD	CHANGED(theta2MotRdbk_mon, theta2MotRdbk, rdbk2Used)
+#define USE_RDBK2	USE(theta2MotRdbk_mon, theta2MotRdbk, rdbk2Used)
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
 #define TWEAKED	(TWEAKS_AFTER(NO_PUT, 0) != 0)
 #define TWEAKS_AFTER(PASS, ELSE) \
@@ -591,7 +617,7 @@ double temp;
 	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
 	FIRST(FOR_SETPOINT, asked, PASS, \
 	TWEAKS_AFTER(PASS, \
-	FIRST(FOR_OFFSET, efTest(yOffset_mon), PASS, PUT_NOW))))
+	FIRST(FOR_OFFSET, OFFSET_TYPED, PASS, PUT_NOW))))
 /* What belongs to theta: the other setpoints, and where the motors go. */
 #define ANGLES	\
 	SHOW(ASKED_LAMBDA, lambda, TwoD*sin(theta/radConv)); \
@@ -648,8 +674,7 @@ state init {
 state initSequence {
 	when (initSeq == 0) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:initSequence:initSeq=0\n");
-		efClear(Order_mon);
-		efClear(D_mon);
+		USE_LATTICE;
 		pvGet(E);
 		pvGet(lambda);
 		pvGet(theta);
@@ -817,38 +842,37 @@ state waitForCmnd {
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(Order_mon);
-		efClear(D_mon);
+		USE_LATTICE;
 	} state dInputChanged
 
-	when (efTest(thetaMotHiLim_mon) || efTest(thetaMotLoLim_mon)) {
+	when (LIMITS_TYPED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:thetaMotXxLim_mon\n");
 		sprintf(seqMsg1, "Theta Motor Soft Limits Changed");
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(thetaMotHiLim_mon);
-		efClear(thetaMotLoLim_mon);
+		USE_LIMITS;
 	} state thetaLimits
 
-	when (efTest(theta2MotHiLim_mon) || efTest(theta2MotLoLim_mon)) {
+	when (LIMITS2_TYPED) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta2MotXxLim_mon\n");
 		sprintf(seqMsg1, "Theta2 Motor Soft Limits Changed");
 		pvPut(seqMsg1);
 		sprintf(seqMsg2, " ");
 		pvPut(seqMsg2);
-		efClear(theta2MotHiLim_mon);
-		efClear(theta2MotLoLim_mon);
+		USE_LIMITS2;
 	} state thetaLimits
 
-	when (efTestAndClear(thetaMotRdbk_mon)) {
+	when (RDBK_TOLD) {
+		USE_RDBK;
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:thetaMotRdbk_mon\n");
 		thetaMotRdbkEcho = thetaMotRdbk;
 		pvPut(thetaMotRdbkEcho);
 		/*efSet(thetaMotRdbkPseudo_mon);*/
 	} state updateRdbk
 
-	when (efTestAndClear(theta2MotRdbk_mon)) {
+	when (RDBK2_TOLD) {
+		USE_RDBK2;
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:theta2MotRdbk_mon\n");
 		theta2MotRdbkEcho = theta2MotRdbk;
 		pvPut(theta2MotRdbkEcho);
@@ -887,7 +911,12 @@ state waitForCmnd {
 		button = TWEAKS_AFTER(NO_PUT, 0);
 	} state tweak
 
-	when (efTestAndClear(yOffset_mon) && initSeqDone) {
+	when (OFFSET_TYPED && !initSeqDone) {
+		USE_OFFSET;
+	} state waitForCmnd
+
+	when (OFFSET_TYPED) {
+		USE_OFFSET;
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:yOffset_mon\n");
 	} state offsetChanged
 
@@ -1208,7 +1237,7 @@ state move_ml_mono {
 	} state tweak
 
 	when (putPass == FOR_OFFSET) {
-		efClear(yOffset_mon);
+		USE_OFFSET;
 	} state offsetChanged
 
 	when (IN_AUTO || putPass == PUT_NOW || useSetMode) {
@@ -1295,8 +1324,8 @@ state updateRdbk {
 			%%	ml_monoDone, ml_monoMoving);
 		}
 		/* C defect: cleared behind the puts, and with it a readback told during them. */
-		efClear(thetaMotRdbk_mon);
-		efClear(theta2MotRdbk_mon);
+		USE_RDBK;
+		USE_RDBK2;
 		thetaRdbk = thetaMotRdbk;
 		lambdaRdbk = TwoD * sin(thetaRdbk/radConv);
 		ERdbk = hc/lambdaRdbk;
@@ -1609,8 +1638,7 @@ state init {
  * put or took, never with a monitored one. */
 state update {
 	when (efTestAndClear(useSetMode_mon)) {
-		useSetModeCmd = useSetMode; pvGet(useSetModeCmd);
-		if (useSetModeCmd == useSetMode) useSetModeLast = useSetMode;
+		SET_TOLD(useSetMode, useSetModeCmd, useSetModeLast, useSetModeAt);
 		mirrorSet = useSetModeLast;
 	} state mirror
 

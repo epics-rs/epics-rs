@@ -114,6 +114,54 @@ impl Scene {
         self.there(r, degrees);
     }
 
+    /// What is shown is as before the cut, and nothing moved.
+    async fn a_cut_at_rest(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        let mut starts = Stops::starts(r).await;
+        let before = r.shown();
+        far.cut(async |r| r.put(r.prog.alert, 1.0).await).await;
+        r.until("shown again", |r| r.f(r.prog.alert) == 0.0).await;
+        r.rests().await;
+        assert_eq!(r.shown(), before);
+        r.idle().await;
+        assert_eq!(starts.so_far(), vec![0; r.prog.motors.len()], "{before}");
+    }
+
+    /// The line back is no change of the lattice, a limit or an offset: Auto stays,
+    /// and the next energy moves.
+    async fn an_energy_after_the_cut(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        far.cut(async |_| ()).await;
+        r.idle().await;
+        self.request(r, 10.6).await;
+        self.ends_there(r, 10.6).await;
+        assert_eq!(r.f(r.prog.mode), 1.0, "{}", r.shown());
+    }
+
+    /// A lattice changed while the line is cut is that of what is shown.
+    async fn a_lattice_in_the_cut(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        let mut starts = Stops::starts(r).await;
+        let energy = r.f(r.prog.e);
+        far.cut(async |r| r.put(r.prog.lattice, r.f(r.prog.lattice) * 1.01).await)
+            .await;
+        r.until("the energy of it", |r| {
+            (r.f(r.prog.e) * 1.01 - energy).abs() < 1e-3
+        })
+        .await;
+        r.idle().await;
+        assert_eq!(r.f(r.prog.mode), 0.0, "{}", r.shown());
+        assert_eq!(
+            starts.so_far(),
+            vec![0; r.prog.motors.len()],
+            "{}",
+            r.shown()
+        );
+    }
+
     /// A motor that ends its move while the line is cut is shown where it is, at rest.
     async fn a_motor_in_the_cut(self, ports: [u16; 2]) {
         let [shown, lamp] = match self.prog.e {
@@ -131,6 +179,47 @@ impl Scene {
             .await;
         r.until("shown", |r| [r.f(shown), r.f(lamp)] == [r.f(&at), 1.0])
             .await;
+    }
+
+    /// Set, of a motor that got it while the line was cut, stays.
+    async fn a_set_in_the_cut(self, ports: [u16; 2]) {
+        let ours = match self.prog.e {
+            "M:BraggEAO" => "M:KohzuUseSetBO",
+            "M:m:E.VAL" => "M:m:UseSet",
+            _ => "M:ml_monoUseSet",
+        };
+        let far = self.motors_near(ports).await;
+        let r = &far.r;
+        let sets: Vec<_> = r.prog.motors.iter().map(|m| format!("{m}.SET")).collect();
+        let all = |r: &Rig| sets.iter().all(|pv| r.f(pv) == 1.0);
+        far.cut(async |r| {
+            r.put(&sets[0], 1.0).await;
+            r.until("all in Set", all).await;
+        })
+        .await;
+        r.until("Set shown", |r| r.f(ours) == 1.0).await;
+        r.idle().await;
+        assert!(all(r) && r.f(ours) == 1.0, "{}", r.shown());
+    }
+
+    /// An energy put while the line is cut is shown and waits for Put.
+    async fn an_energy_in_the_cut(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        let mut starts = Stops::starts(r).await;
+        far.cut(async |r| self.request(r, 10.6).await).await;
+        r.until("told", |r| r.s(r.prog.msg1) == LOST_LINE).await;
+        r.moving_ends().await;
+        r.idle().await;
+        assert_eq!(
+            starts.so_far(),
+            vec![0; r.prog.motors.len()],
+            "{}",
+            r.shown()
+        );
+        assert_eq!(r.f(r.prog.mode), 1.0, "{}", r.shown());
+        r.put(r.prog.put, 1.0).await;
+        self.ends_there(r, 10.6).await;
     }
 
     /// Put, whose 0 is lost, moves once: not again with what is typed later.
@@ -297,6 +386,9 @@ impl Rig {
     }
 }
 
+/// What the operator reads when a request was in the line's cut.
+const LOST_LINE: &str = "Line was lost, request not done";
+
 macro_rules! far_cases {
     ($($case:ident: $kohzu:ident $soft:ident $ml:ident $hr:ident;)*) => {
         remote_cases! {
@@ -310,6 +402,10 @@ macro_rules! far_cases {
 }
 
 far_cases! {
+    an_energy_after_the_cut: kohzu_an_energy_after_the_cut kohzu_soft_an_energy_after_the_cut ml_mono_an_energy_after_the_cut hr_an_energy_after_the_cut;
+    a_cut_at_rest: kohzu_a_cut_at_rest kohzu_soft_a_cut_at_rest ml_mono_a_cut_at_rest hr_a_cut_at_rest;
+    an_energy_in_the_cut: kohzu_an_energy_in_the_cut kohzu_soft_an_energy_in_the_cut ml_mono_an_energy_in_the_cut hr_an_energy_in_the_cut;
+    a_lattice_in_the_cut: kohzu_a_lattice_in_the_cut kohzu_soft_a_lattice_in_the_cut ml_mono_a_lattice_in_the_cut hr_a_lattice_in_the_cut;
     a_motor_in_the_cut: kohzu_a_motor_in_the_cut kohzu_soft_a_motor_in_the_cut ml_mono_a_motor_in_the_cut hr_a_motor_in_the_cut;
     a_put_not_taken_back: kohzu_a_put_not_taken_back kohzu_soft_a_put_not_taken_back ml_mono_a_put_not_taken_back hr_a_put_not_taken_back;
     a_moving_not_ended: kohzu_a_moving_not_ended kohzu_soft_a_moving_not_ended ml_mono_a_moving_not_ended hr_a_moving_not_ended;
@@ -324,6 +420,9 @@ remote_cases! {
     kohzu_a_tweak_not_taken_back: kohzu().free(), a_tweak_not_taken_back;
     ml_mono_a_tweak_not_taken_back: ml_mono().free(), a_tweak_not_taken_back;
     hr_a_tweak_not_taken_back: hr().free(), a_tweak_not_taken_back;
+    kohzu_a_set_in_the_cut: kohzu().free(), a_set_in_the_cut;
+    kohzu_soft_a_set_in_the_cut: kohzu_soft().free(), a_set_in_the_cut;
+    ml_mono_a_set_in_the_cut: ml_mono().free(), a_set_in_the_cut;
     kohzu_speeds_not_read: kohzu().free(), speeds_not_read;
     kohzu_soft_speeds_not_read: kohzu_soft().free(), speeds_not_read;
     ml_mono_speeds_not_read: ml_mono().free(), speeds_not_read;

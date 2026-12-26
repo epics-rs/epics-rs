@@ -389,6 +389,10 @@ double	answered[32];	/* the tweaks by their numbers below */
 #define IN_AUTO	STANDS(AUTO_BUTTON, autoMode)
 #define TO_MANUAL	ANSWER(AUTO_BUTTON, autoMode)
 
+/* An event that brings the value which was used already is no change. */
+#define CHANGED(FLAG, VAR, USED)	(efTest(FLAG) && !SAME(VAR, USED))
+#define USE(FLAG, VAR, USED)	efClear(FLAG); USED = VAR
+
 /* Between two moves. */
 #define BY_TYPING	1
 #define BY_TWEAK	2
@@ -736,3 +740,15 @@ int	limitStop;
 			lsSeen = LS_CLOSED; \
 			if (limitStop == LIMIT_RESTARTED && !(lsMet & lsSeen)) limitStop = NO_LIMIT; \
 			if (limitStop != NO_LIMIT) limitStop = LIMIT_STOPPED
+
+/* The Set flag of ours, in updateSet. Told again as it was before our own put it
+ * did not get that put, and is no new setting. */
+#define SET_TOLD(FLAG, CMD, LAST, AT) \
+	CMD = FLAG; \
+	if (pvGet(CMD) == pvStatOK && CMD != LAST && ARRIVED(CMD) == AT) { \
+		CMD = LAST; \
+		pvPut(CMD); \
+	} else if (CMD == FLAG) { \
+		LAST = FLAG; \
+		AT = ARRIVED(CMD); \
+	}

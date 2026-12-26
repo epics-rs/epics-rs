@@ -626,8 +626,28 @@ double  theta2LoMot;
 	(opMode == 2 && BEATS(ASKED_THETA2, WHAT)))
 #define TAKEN(WHAT, X)	X
 #define BACK_TO(WHAT, PREV)	PREV
-#define PHI_LIMITS_TYPED	(efTest(phi1MotHiLim_mon) || efTest(phi1MotLoLim_mon) || \
-	efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon))
+double	phi1MotHiLimUsed, phi1MotLoLimUsed, phi2MotHiLimUsed, phi2MotLoLimUsed;
+#define PHI_LIMITS_TYPED \
+	(CHANGED(phi1MotHiLim_mon, phi1MotHiLim, phi1MotHiLimUsed) \
+	|| CHANGED(phi1MotLoLim_mon, phi1MotLoLim, phi1MotLoLimUsed) \
+	|| CHANGED(phi2MotHiLim_mon, phi2MotHiLim, phi2MotHiLimUsed) \
+	|| CHANGED(phi2MotLoLim_mon, phi2MotLoLim, phi2MotLoLimUsed))
+#define USE_PHI_LIMITS \
+	USE(phi1MotHiLim_mon, phi1MotHiLim, phi1MotHiLimUsed); \
+	USE(phi1MotLoLim_mon, phi1MotLoLim, phi1MotLoLimUsed); \
+	USE(phi2MotHiLim_mon, phi2MotHiLim, phi2MotHiLimUsed); \
+	USE(phi2MotLoLim_mon, phi2MotLoLim, phi2MotLoLimUsed)
+double	thetaMinUsed, thetaMaxUsed;
+#define THETA_LIM_TYPED \
+	(efTest(thetaLim_mon) && !(SAME(thetaMin, thetaMinUsed) && SAME(thetaMax, thetaMaxUsed)))
+#define USE_THETA_LIM	USE(thetaLim_mon, thetaMin, thetaMinUsed); thetaMaxUsed = thetaMax
+short	setUsed, opModeUsed, geomUsed;
+#define SET_TYPED	CHANGED(useSetMode_mon, useSetMode, setUsed)
+#define USE_SET	USE(useSetMode_mon, useSetMode, setUsed)
+#define OP_MODE_TYPED	CHANGED(opMode_mon, opMode, opModeUsed)
+#define USE_OP_MODE	USE(opMode_mon, opMode, opModeUsed)
+#define GEOM_TYPED	CHANGED(Geom_mon, Geom, geomUsed)
+#define USE_GEOM	USE(Geom_mon, Geom, geomUsed)
 #define SHOWN(EACH) \
 	EACH(EHi) EACH(ELo) EACH(lambdaHi) EACH(lambdaLo) EACH(theta1Hi) \
 	EACH(theta1Lo) EACH(theta2Hi) EACH(theta2Lo) EACH(phi1Hi) EACH(phi1Lo) \
@@ -641,8 +661,17 @@ double  theta2LoMot;
 	EACH(L_INC, LTweakInc) EACH(L_DEC, LTweakDec) EACH(TH_INC, th1TweakInc) \
 	EACH(TH_DEC, th1TweakDec) EACH(TH2_INC, th2TweakInc) EACH(TH2_DEC, th2TweakDec) \
 	EACH(WORLD_INC, worldTweakInc) EACH(WORLD_DEC, worldTweakDec)
-#define LATTICE_TYPED	(efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) || \
-	efTest(H2_mon) || efTest(K2_mon) || efTest(L2_mon) || efTest(A2_mon))
+double	H1Used, K1Used, L1Used, A1Used, H2Used, K2Used, L2Used, A2Used;
+#define LATTICE_TYPED \
+	(CHANGED(H1_mon, H1, H1Used) || CHANGED(K1_mon, K1, K1Used) \
+	|| CHANGED(L1_mon, L1, L1Used) || CHANGED(A1_mon, A1, A1Used) \
+	|| CHANGED(H2_mon, H2, H2Used) || CHANGED(K2_mon, K2, K2Used) \
+	|| CHANGED(L2_mon, L2, L2Used) || CHANGED(A2_mon, A2, A2Used))
+#define USE_LATTICE \
+	USE(H1_mon, H1, H1Used); USE(K1_mon, K1, K1Used); \
+	USE(L1_mon, L1, L1Used); USE(A1_mon, A1, A1Used); \
+	USE(H2_mon, H2, H2Used); USE(K2_mon, K2, K2Used); \
+	USE(L2_mon, L2, L2Used); USE(A2_mon, A2, A2Used)
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta1_mon) || efTest(theta2_mon) || efTest(worldOff_mon))
 #define TWEAKED	(TWEAKS_AFTER(NO_PUT, 0) != 0)
 #define FOR_PHI_LIMITS	1
@@ -663,15 +692,26 @@ double  theta2LoMot;
 	FIRST(TH2_DEC, PRESSED(TH2_DEC, th2TweakDec), PASS, \
 	FIRST(WORLD_INC, PRESSED(WORLD_INC, worldTweakInc), PASS, \
 	FIRST(WORLD_DEC, PRESSED(WORLD_DEC, worldTweakDec), PASS, ELSE)))))))
-#define PHI_OFF_TYPED	(efTest(phi1Off_mon) || efTest(phi2Off_mon))
+double	phi1OffUsed, phi2OffUsed, phi1OffOwn, phi2OffOwn;
+#define PHI_OFF_TYPED \
+	(CHANGED(phi1Off_mon, phi1Off, phi1OffUsed) || CHANGED(phi2Off_mon, phi2Off, phi2OffUsed))
+#define USE_PHI_OFF \
+	USE(phi1Off_mon, phi1Off, phi1OffUsed); phi1OffOwn = phi1OffUsed; \
+	USE(phi2Off_mon, phi2Off, phi2OffUsed); phi2OffOwn = phi2OffUsed
+/* Set puts them itself, and the event of the old one would stand for typed. */
+#define OFFSET_BACK(VAR, USED, OWN) \
+	if (pvGet(VAR) == pvStatOK && SAME(VAR, USED) && !SAME(OWN, USED)) { \
+		VAR = OWN; \
+		pvPut(VAR); \
+	}
 #define TYPED_AFTER(PASS) \
 	FIRST(FOR_PHI_LIMITS, PHI_LIMITS_TYPED, PASS, \
-	FIRST(FOR_THETA_LIM, efTest(thetaLim_mon), PASS, \
+	FIRST(FOR_THETA_LIM, THETA_LIM_TYPED, PASS, \
 	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
 	FIRST(FOR_PHI_OFF, PHI_OFF_TYPED, PASS, \
-	FIRST(FOR_USE_SET, efTest(useSetMode_mon), PASS, \
-	FIRST(FOR_OP_MODE, efTest(opMode_mon), PASS, \
-	FIRST(FOR_GEOM, efTest(Geom_mon), PASS, \
+	FIRST(FOR_USE_SET, SET_TYPED, PASS, \
+	FIRST(FOR_OP_MODE, OP_MODE_TYPED, PASS, \
+	FIRST(FOR_GEOM, GEOM_TYPED, PASS, \
 	FIRST(FOR_SETPOINT, asked, PASS, \
 	FIRST(FOR_SETPOINT + 1, asked, PASS, \
 	FIRST(FOR_SETPOINT + 2, asked, PASS, \
@@ -804,20 +844,12 @@ ss hr_Ctl
 			}%
 			pvPut(phi1MotName);
 			pvPut(phi2MotName);
-			efClear(H1_mon);
-			efClear(K1_mon);
-			efClear(L1_mon);
-			efClear(A1_mon);
-			efClear(H2_mon);
-			efClear(K2_mon);
-			efClear(L2_mon);
-			efClear(A2_mon);
-			efClear(phi1Off_mon);
-			efClear(phi2Off_mon);
-			efClear(useSetMode_mon);
-			efClear(opMode_mon);
-			efClear(Geom_mon);
-			efClear(thetaLim_mon);
+			USE_LATTICE;
+			USE_PHI_OFF;
+			USE_SET;
+			USE_OP_MODE;
+			USE_GEOM;
+			USE_THETA_LIM;
 			pvGet(E);
 			pvGet(lambda);
 			pvGet(theta1);
@@ -964,28 +996,19 @@ ss hr_Ctl
 		} state waitForCmndReady
 
 		when (TURN(FOR_PHI_LIMITS) && PHI_LIMITS_TYPED) {
-			efClear(phi1MotHiLim_mon);
-			efClear(phi1MotLoLim_mon);
-			efClear(phi2MotHiLim_mon);
-			efClear(phi2MotLoLim_mon);
+			USE_PHI_LIMITS;
 			sprintf(seqMsg1, "Motor Soft Limit Changed");
 			pvPut(seqMsg1);
 			sprintf(seqMsg2, " ");
 			pvPut(seqMsg2);
 		} state phiLimits
 
-		when (TURN(FOR_THETA_LIM) && efTestAndClear(thetaLim_mon)) {
+		when (TURN(FOR_THETA_LIM) && THETA_LIM_TYPED) {
+			USE_THETA_LIM;
 		} state phiLimits
 
 		when (TURN(FOR_LATTICE) && LATTICE_TYPED) {
-			efClear(H1_mon);
-			efClear(K1_mon);
-			efClear(L1_mon);
-			efClear(A1_mon);
-			efClear(H2_mon);
-			efClear(K2_mon);
-			efClear(L2_mon);
-			efClear(A2_mon);
+			USE_LATTICE;
 			sprintf(seqMsg1, "Lattice Spacing Changed");
 			pvPut(seqMsg1);
 			sprintf(seqMsg2, " ");
@@ -1013,12 +1036,13 @@ ss hr_Ctl
 				pvPut(phi2Rdbk);
 				pvPut(theta2Rdbk);
 			}
+			OFFSET_BACK(phi1Off, phi1OffUsed, phi1OffOwn);
+			OFFSET_BACK(phi2Off, phi2OffUsed, phi2OffOwn);
 		} state waitForCmndReady
 
 		when (TURN(FOR_PHI_OFF) && PHI_OFF_TYPED) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: phi*Off_mon\n");
-			efClear(phi1Off_mon);
-			efClear(phi2Off_mon);
+			USE_PHI_OFF;
 			/* Calc and put readback values. */
 			%%hrCtl_calcReadback(pVar);        
 			pvPut(phi1Rdbk);
@@ -1039,18 +1063,19 @@ ss hr_Ctl
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd:putVals\n");
 		} state calcMovements
 
-		when (TURN(FOR_USE_SET) && efTest(useSetMode_mon) && useSetMode) {
-			efClear(useSetMode_mon);
+		when (TURN(FOR_USE_SET) && SET_TYPED && useSetMode) {
+			USE_SET;
 			LIMITS;
 			/* As the ao clamped it when only one of its limits was 0. */
 			pvGet(E);
 		} state eChanged
 
-		when (TURN(FOR_USE_SET) && efTest(useSetMode_mon) && !useSetMode) {
-			efClear(useSetMode_mon);
+		when (TURN(FOR_USE_SET) && SET_TYPED && !useSetMode) {
+			USE_SET;
 		} state phiLimits
 
-		when (TURN(FOR_OP_MODE) && efTestAndClear(opMode_mon)) {
+		when (TURN(FOR_OP_MODE) && OP_MODE_TYPED) {
+			USE_OP_MODE;
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: opMode event.\n");
 			DRAW_IN;
 			TO_MANUAL;
@@ -1058,7 +1083,8 @@ ss hr_Ctl
 			pvPut(seqMsg2);
 		} state calcMovements
 
-		when (TURN(FOR_GEOM) && efTestAndClear(Geom_mon)) {
+		when (TURN(FOR_GEOM) && GEOM_TYPED) {
+			USE_GEOM;
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: Geom event.\n");
 			DRAW_IN;
 			TO_MANUAL;
@@ -1469,6 +1495,7 @@ ss hr_Ctl
 			/* Calculate new phiOff* */
 			/* phi1Off = phi1 - phi1MotRdbk/D2uR - worldOff*uR2D; */
 			phi1Off = phi1 - phi1MotRdbk/D2uR;
+			phi1OffOwn = phi1Off;
 			pvPut(phi1Off);
 			if (opMode != 0) {
 				/* Don't consider world.  It's not part of calibration
@@ -1479,6 +1506,7 @@ ss hr_Ctl
 				 * }
 				 */
 				phi2Off = phi2 - phi2MotRdbk/D2uR;
+				phi2OffOwn = phi2Off;
 				pvPut(phi2Off);
 			}
 			/* Calculate new phi* */

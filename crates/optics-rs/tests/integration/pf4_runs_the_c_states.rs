@@ -491,25 +491,32 @@ record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
     seq_stop(tid);
 }
 
-/// A bank saved on. A put to `E:local` is held while `PF:hold` is 1;
-/// `PF:puts` counts them.
-const HELD_LOCAL: &str = r#"
-record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
-record(ao, "PF:pf:E:local") { field(FLNK, "PF:held") }
-record(fanout, "PF:held") { field(LNK1, "PF:hold") field(LNK2, "PF:puts") }
-record(busy, "PF:hold") { field(VAL, "1") }
-record(calc, "PF:puts") { field(INPA, "PF:puts NPP") field(CALC, "A+1") }
-"#;
+/// The label of the position without a blade, once it is calculated.
+const OPEN: &str = "1.000e+00";
 
-/// The records with [`HELD_LOCAL`], and bank A's program held in the put to
-/// `E:local` of its `init`.
-async fn held_in_init() -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
-    let (ioc, scan) = pf4_ioc(IocBuilder::new(), HW, HELD_LOCAL).await;
+/// The records of a bank saved on, and its program held in its first put to
+/// `rec`. Such a put is held while `PF:hold` is 1; `PF:puts` counts them.
+async fn held_in_its_put(rec: &str) -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
+    let held = format!(
+        r#"
+record(mbbo, "PF:pf:bankA") {{ field(VAL, "1") }}
+record({rec}) {{ field(FLNK, "PF:held") }}
+record(fanout, "PF:held") {{ field(LNK1, "PF:hold") field(LNK2, "PF:puts") }}
+record(busy, "PF:hold") {{ field(VAL, "1") }}
+record(calc, "PF:puts") {{ field(INPA, "PF:puts NPP") field(CALC, "A+1") }}
+"#
+    );
+    let (ioc, scan) = pf4_ioc(IocBuilder::new(), HW, &held).await;
     let tid = start(&ioc, "A");
     let puts = async || f64_of(&ioc, "PF:puts").await;
     assert_eq!(once(puts, 1.0).await, 1.0);
     (ioc, scan, tid)
 }
+
+/// Put by `init`.
+const DISPLAY_BIT: &str = r#"bo, "PF:pf:displayBit1A""#;
+/// Put as the mono is followed.
+const LOCAL: &str = r#"ao, "PF:pf:E:local""#;
 
 async fn put_all(ioc: &PvDatabase, puts: &[(&str, EpicsValue)]) {
     for (pv, v) in puts {
@@ -521,14 +528,14 @@ async fn put_all(ioc: &PvDatabase, puts: &[(&str, EpicsValue)]) {
 
 const RELEASE: (&str, EpicsValue) = ("PF:hold", EpicsValue::Enum(0));
 
-/// C defect fixed: a mono step that came while `init` put the energy of
-/// before it was forgotten, and the bank stayed there until the next one.
+/// C defect fixed: a mono step that came during the puts of `init` was
+/// forgotten, and the bank stayed at the energy of before until the next one.
 #[epics_base_rs::epics_test]
 async fn a_mono_step_while_the_program_starts_is_followed() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let (ioc, _scan, tid) = held_in_init().await;
+    let (ioc, _scan, tid) = held_in_its_put(DISPLAY_BIT).await;
     put_all(&ioc, &[("PF:mono", EpicsValue::Double(12.0)), RELEASE]).await;
     let read = async || energy(&ioc).await;
     assert_eq!(once(read, (1.0, 12.0)).await, (1.0, 12.0));
@@ -541,7 +548,7 @@ async fn a_hardware_bit_while_the_program_starts_is_shown() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let (ioc, _scan, tid) = held_in_init().await;
+    let (ioc, _scan, tid) = held_in_its_put(DISPLAY_BIT).await;
     put_all(&ioc, &[("PF:A1", EpicsValue::Enum(1)), RELEASE]).await;
     let read = async || {
         settle().await;
@@ -558,7 +565,7 @@ async fn an_operators_energy_while_the_program_starts_stays() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let (ioc, _scan, tid) = held_in_init().await;
+    let (ioc, _scan, tid) = held_in_its_put(DISPLAY_BIT).await;
     put_all(
         &ioc,
         &[("PF:pf:E:local", EpicsValue::Double(20.0)), RELEASE],
@@ -569,13 +576,13 @@ async fn an_operators_energy_while_the_program_starts_stays() {
     seq_stop(tid);
 }
 
-/// `bankOff` follows the mono as `init` does when the bank is switched on.
+/// As in `init`, an energy typed while `bankOff` follows the mono.
 #[epics_base_rs::epics_test]
 async fn an_operators_energy_while_the_bank_goes_on_stays() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let (ioc, _scan, tid) = held_in_init().await;
+    let (ioc, _scan, tid) = held_in_its_put(LOCAL).await;
     put_all(&ioc, &[RELEASE, ("PF:hold", EpicsValue::Enum(1))]).await;
     let bank = async |on| put_all(&ioc, &[("PF:pf:bankA", EpicsValue::Enum(on))]).await;
     let off = async || {
@@ -1047,9 +1054,9 @@ positions_while_the_mono_moves! {
     a_position_15_ms_after_a_mono_step: 15,
 }
 
-/// Both banks started and switched on while the mono's IOC is down: 0 is put
-/// once the SYNC gets of the mono have run out of time, as in C, and the mono
-/// is followed once it is there.
+/// Both banks started and switched on while the mono's IOC is down: they keep
+/// the saved energy, and follow the mono once it is there. C put 0 and
+/// calculated with it.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
@@ -1063,10 +1070,9 @@ async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
     settle().await;
     put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
     put(&ioc, "PF:pf:bankB", EpicsValue::Enum(1)).await;
-    assert_eq!(
-        once(async || energy(&ioc).await, (1.0, 0.0)).await,
-        (1.0, 0.0)
-    );
+    let label = async || string_of(&ioc, "PF:pf:fPosB.ZRST").await;
+    assert_eq!(once(label, OPEN.into()).await, OPEN);
+    assert_eq!(energy(&ioc).await, (1.0, 8.0));
 
     let server = epics_ca_rs::server::CaServer::builder()
         .port(port)
@@ -1108,76 +1114,169 @@ record(ao, "PF:pf:f4A") { field(VAL, "0.16") }
 record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
 "#;
 
-/// `v` is put to `pv` while the get of the mono in `waits` is held up: its IOC
-/// `comes` then, or is away until the get is out of time. The bank ends with
-/// `want`: its `useMono` and `E:local`, `fPosA`, and its [`blades`].
-async fn while_the_get_of_the_mono_waits(
-    waits: &'static str,
-    comes: bool,
-    (pv, v): (&str, EpicsValue),
-    want: ((f64, f64), f64, i16),
-) {
+/// The mono's IOC as the program starts, or as its bank goes on.
+#[derive(Clone, Copy, PartialEq)]
+enum Mono {
+    /// Away for good. An `E:local` of 8 keV is saved.
+    Away,
+    /// Connected, but it answers no get. An `E:local` of 8 keV is saved.
+    Mute,
+    /// Away until the puts are made, then at 12 keV. No energy is saved.
+    Late,
+}
+
+const SAVED_LOCAL: &str = r#"record(ao, "PF:pf:E:local") { field(VAL, "8") }"#;
+
+/// Its `useMono` and `E:local`, `fPosA`, and its [`blades`].
+type Bank = ((f64, f64), f64, i16);
+
+async fn bank_a(ioc: &PvDatabase) -> Bank {
+    let pos = f64_of(ioc, "PF:pf:fPosA").await;
+    (energy(ioc).await, pos, blades(ioc).await)
+}
+
+/// An operator makes `puts` one by one before the mono's first value: from
+/// the start on, or once the bank `goes_on`. The bank ends with `want`.
+///
+/// C defect fixed: C waited for the mono there, in a get. Its `init` forgot
+/// what was put in that time, and of two puts nobody knew the later one.
+async fn before_the_mono(goes_on: bool, mono: Mono, puts: &[(&str, EpicsValue)], want: Bank) {
     let Some(server) = Server::start(None) else {
         return;
     };
-    let stall = server.stall('m');
+    let mut stall = Some(server.stall('m'));
+    if mono == Mono::Mute {
+        stall = None;
+    }
     let reactor = task::Reactor::current().unwrap();
     let client = IocBuilder::new().register_link_type("ca", move |db| {
         epics_ca_rs::calink::calink_link_set_install(db, reactor)
     });
-    let (ioc, _scan) = pf4_ioc(client, HW, SAVED_ON).await;
+    let local = if mono == Mono::Late { "" } else { SAVED_LOCAL };
+    let (ioc, _scan) = pf4_ioc(client, HW, &format!("{SAVED_ON}{local}")).await;
     let tid = start_on(&ioc, "A", "m");
-    if waits == "bankOff" {
-        put(&ioc, "PF:pf:bankA", EpicsValue::Enum(0)).await;
-    }
     let state = async || seq_current_state(tid);
-    assert_eq!(once(state, Some(waits)).await, Some(waits));
-    if waits == "bankOff" {
+    if goes_on {
+        put(&ioc, "PF:pf:bankA", EpicsValue::Enum(0)).await;
+        assert_eq!(once(state, Some("bankOff")).await, Some("bankOff"));
         put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
     }
-    settle().await;
-    assert_eq!(state().await, Some(waits));
-    put(&ioc, pv, v).await;
-    if comes {
-        drop(stall);
+    if mono == Mono::Mute {
         drop(server.monitored("m").await);
-        let mut mono = server.read("m").await;
-        let (event, answer) = (mono.event("m", 12.0), mono.read("m", 12.0));
-        mono.segment([event, answer]);
     }
-    let read = async || {
-        let pos = f64_of(&ioc, "PF:pf:fPosA").await;
-        (energy(&ioc).await, pos, blades(&ioc).await)
-    };
+    for (pv, v) in puts {
+        settle().await;
+        put(&ioc, pv, v.clone()).await;
+    }
+    if mono == Mono::Late {
+        settle().await;
+        drop(stall.take());
+        let mono = server.monitored("m").await;
+        mono.segment([mono.event("m", 12.0)]);
+    }
+    assert_eq!(once(state, Some("idle")).await, Some("idle"));
+    let read = async || bank_a(&ioc).await;
     assert_eq!(once(read, want).await, want);
     settle().await;
     assert_eq!(read().await, want);
     seq_stop(tid);
 }
 
-macro_rules! while_the_get_of_the_mono_waits {
-    ($($name:ident: $waits:literal, $comes:literal, $put:expr => $want:expr,)*) => {$(
+const BLADE_1: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(1));
+const BLADE_2: (&str, EpicsValue) = ("PF:A2", EpicsValue::Enum(1));
+const POSITION_5: (&str, EpicsValue) = ("PF:pf:fPosA", EpicsValue::Enum(5));
+const ENERGY_20: (&str, EpicsValue) = ("PF:pf:E:local", EpicsValue::Double(20.0));
+const MONO_ON: (&str, EpicsValue) = ("PF:pf:useMono", EpicsValue::Enum(1));
+const MONO_OFF: (&str, EpicsValue) = ("PF:pf:useMono", EpicsValue::Enum(0));
+
+macro_rules! before_the_mono {
+    ($goes_on:literal: $($name:ident: $mono:ident, $puts:expr => $want:expr,)*) => {$(
         #[epics_base_rs::epics_test]
         async fn $name() {
-            while_the_get_of_the_mono_waits($waits, $comes, $put, $want).await;
+            before_the_mono($goes_on, Mono::$mono, &$puts, $want).await;
         }
     )*};
 }
-while_the_get_of_the_mono_waits! {
-    a_blade_moved_before_a_late_mono_stays:
-        "init", true, ("PF:A1", EpicsValue::Enum(1)) => ((1.0, 12.0), 1.0, 0b0001),
-    a_blade_moved_while_the_mono_is_away_stays:
-        "init", false, ("PF:A1", EpicsValue::Enum(1)) => ((1.0, 0.0), 1.0, 0b0001),
-    a_position_asked_before_a_late_mono_is_taken:
-        "init", true, ("PF:pf:fPosA", EpicsValue::Enum(5)) => ((1.0, 12.0), 5.0, 0b0101),
-    a_position_asked_while_the_mono_is_away_is_taken:
-        "init", false, ("PF:pf:fPosA", EpicsValue::Enum(5)) => ((1.0, 0.0), 5.0, 0b0101),
-    an_energy_typed_before_a_late_mono_stays:
-        "init", true, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
-    an_energy_typed_while_the_mono_is_away_stays:
-        "init", false, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
-    an_energy_typed_as_the_bank_waits_for_a_late_mono_stays:
-        "bankOff", true, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
-    an_energy_typed_as_the_bank_waits_for_an_absent_mono_stays:
-        "bankOff", false, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
+before_the_mono! { false:
+    a_blade_before_a_late_mono_stays: Late, [BLADE_1] => ((1.0, 12.0), 1.0, 0b0001),
+    a_blade_with_the_mono_away_stays: Away, [BLADE_1] => ((1.0, 8.0), 1.0, 0b0001),
+    a_position_before_a_late_mono_is_taken: Late, [POSITION_5] => ((1.0, 12.0), 5.0, 0b0101),
+    a_position_with_the_mono_away_is_taken: Away, [POSITION_5] => ((1.0, 8.0), 5.0, 0b0101),
+    an_energy_typed_before_a_late_mono_stays: Late, [ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    an_energy_typed_with_the_mono_away_stays: Away, [ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    a_position_behind_a_blade_before_a_late_mono_is_taken:
+        Late, [BLADE_1, POSITION_5] => ((1.0, 12.0), 5.0, 0b0101),
+    a_position_behind_a_blade_with_the_mono_away_is_taken:
+        Away, [BLADE_1, POSITION_5] => ((1.0, 8.0), 5.0, 0b0101),
+    a_position_behind_a_blade_with_a_mute_mono_is_taken:
+        Mute, [BLADE_1, POSITION_5] => ((1.0, 8.0), 5.0, 0b0101),
+    a_blade_behind_a_position_before_a_late_mono_stays:
+        Late, [POSITION_5, BLADE_2] => ((1.0, 12.0), 2.0, 0b0010),
+    a_blade_behind_a_position_with_the_mono_away_stays:
+        Away, [POSITION_5, BLADE_2] => ((1.0, 8.0), 7.0, 0b0111),
+    an_energy_behind_use_mono_off_and_on_before_a_late_mono_stays:
+        Late, [MONO_OFF, MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    an_energy_behind_use_mono_off_and_on_with_the_mono_away_stays:
+        Away, [MONO_OFF, MONO_ON, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    an_energy_with_use_mono_off_before_a_late_mono_stays:
+        Late, [MONO_OFF, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    an_energy_with_use_mono_off_and_the_mono_away_stays:
+        Away, [MONO_OFF, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    use_mono_on_behind_an_energy_before_a_late_mono_follows_it:
+        Late, [ENERGY_20, MONO_ON] => ((1.0, 12.0), 0.0, 0),
+}
+before_the_mono! { true:
+    an_energy_typed_in_a_bank_that_goes_on_before_a_late_mono_stays:
+        Late, [ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    an_energy_typed_in_a_bank_that_goes_on_with_the_mono_away_stays:
+        Away, [ENERGY_20] => ((0.0, 20.0), 0.0, 0),
+    a_position_behind_a_blade_in_a_bank_that_goes_on_with_the_mono_away_is_taken:
+        Away, [BLADE_1, POSITION_5] => ((1.0, 8.0), 5.0, 0b0101),
+}
+
+/// The bank is on and nobody has given an energy, as before the mono's first
+/// value: nothing is calculated, and the position asked is driven once there
+/// is one. C calculated for 0 keV, and drove what that gave.
+#[epics_base_rs::epics_test]
+async fn a_bank_without_an_energy_drives_nothing() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let hw = HW.replace("10", "0");
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), &hw, SAVED_ON).await;
+    let label = async || string_of(&ioc, "PF:pf:fPosA.FFST").await;
+    let unlabelled = label().await;
+    let tid = start(&ioc, "A");
+    settle().await;
+    let (pv, v) = POSITION_5;
+    put(&ioc, pv, v).await;
+    // absence-window: twice the time the program lets an energy settle.
+    task::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        (bank_a(&ioc).await, label().await),
+        (((1.0, 0.0), 5.0, 0), unlabelled)
+    );
+    put(&ioc, "PF:mono", EpicsValue::Double(12.0)).await;
+    let want = ((1.0, 12.0), 5.0, 0b0101);
+    assert_eq!(once(async || bank_a(&ioc).await, want).await, want);
+    seq_stop(tid);
+}
+
+/// C defect fixed: a start put the mono's energy over the saved one with
+/// `useMono` off.
+#[epics_base_rs::epics_test]
+async fn a_start_with_use_mono_off_keeps_the_saved_energy() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let off = r#"record(bo, "PF:pf:useMono") { field(VAL, "0") }"#;
+    let saved = format!("{SAVED_ON}{SAVED_LOCAL}{off}");
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), HW, &saved).await;
+    let tid = start(&ioc, "A");
+    let shown = async || f64_of(&ioc, "PF:pf:displayEnergy").await;
+    assert_eq!(once(shown, 10.0).await, 10.0);
+    let label = async || string_of(&ioc, "PF:pf:fPosA.ZRST").await;
+    assert_eq!(once(label, OPEN.into()).await, OPEN);
+    assert_eq!(energy(&ioc).await, (0.0, 8.0));
+    seq_stop(tid);
 }

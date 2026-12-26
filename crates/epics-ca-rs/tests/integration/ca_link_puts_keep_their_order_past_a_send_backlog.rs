@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::runtime::log::ErrlogCapture;
+use epics_base_rs::server::database::{LinkRef, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::calink_link_set_install;
@@ -47,6 +48,7 @@ type Put = (String, bool, f64);
 struct Server {
     held: Arc<AtomicBool>,
     writes: Arc<parking_lot::Mutex<Vec<Put>>>,
+    circuits: Arc<parking_lot::Mutex<Vec<TcpStream>>>,
 }
 
 impl Server {
@@ -55,13 +57,18 @@ impl Server {
         let server = Server {
             held: Arc::default(),
             writes: Arc::default(),
+            circuits: Arc::default(),
         };
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("bind TCP");
         let (held, writes) = (server.held.clone(), server.writes.clone());
+        let circuits = server.circuits.clone();
         std::thread::spawn(move || {
             for socket in tcp.incoming() {
                 let (held, writes) = (held.clone(), writes.clone());
                 let socket = socket.expect("a circuit");
+                circuits
+                    .lock()
+                    .push(socket.try_clone().expect("its handle"));
                 std::thread::spawn(move || serve(socket, port, other, &held, &writes));
             }
         });
@@ -589,6 +596,95 @@ fn an_asynchronous_local_target_holds_up_no_put_to_a_server() {
         server.reads(&[("SP", 2.0)]).await;
         let waits = db.get_pv("LOCAL.PACT").unwrap();
         assert_eq!(waits.to_f64(), Some(1.0), "LOCAL waits as SP is put");
+    });
+}
+
+/// A put behind one that holds the line, whose circuit is lost and comes back
+/// or not before its turn: it is not sent, and the log names it.
+#[test]
+fn a_put_dropped_with_its_connection_is_named() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
+        return;
+    };
+    on_the_runtime_of_an_ioc(async {
+        let server = Server::start(port, false);
+        let forward = "record(ao, \"F\") { field(FLNK, \"GO.PROC CA\") }";
+        let targets = ["SP", "GO.PROC"].map(String::from);
+        let db = ioc_with(&[&server], &targets, forward).await;
+        let ca = db.link_set("ca").await.expect("the link set");
+        let links = [("SP_", "OUT"), ("F", "FLNK")].map(|(record, field)| {
+            let mut links = db.record_link_fields(record).into_iter();
+            let link = links.find_map(|(name, _, link)| (name == field).then_some(link));
+            link.expect("the link")
+        });
+        let links_are = async |up: bool, lost: u64| {
+            let deadline = deadline_from_now(FACT_BUDGET);
+            for link in &links {
+                let link = link.external().expect("a CA link");
+                let link = LinkRef::new(link.name, link.open);
+                loop {
+                    let now = ca.link_diagnostics(link).await.expect("its state");
+                    if (now.connected, now.n_disconnect) == (up, lost) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "lost {lost} times, up {up}: {now:?}"
+                    );
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        links_are(true, 0).await;
+        for (comes_back, times) in [(true, 1), (false, 2)] {
+            let value = times as f64;
+            let mut log = ErrlogCapture::start();
+            let (locks, locked) = oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let holds = std::thread::spawn({
+                let db = db.clone();
+                move || {
+                    let _held = db.lock_record("LOCAL");
+                    locks.send(()).expect("the test");
+                    let _ = released.recv();
+                }
+            });
+            locked.await.expect("the lock");
+            put(&db, "LOCAL", EpicsValue::Double(value)).await;
+            put(&db, "SP", EpicsValue::Double(value)).await;
+            let forward = db.put_record_field_from_ca("F", "VAL", EpicsValue::Double(value));
+            forward.await.expect("put");
+            server.held.store(!comes_back, Ordering::SeqCst);
+            let circuits = std::mem::take(&mut *server.circuits.lock());
+            for circuit in circuits {
+                let _ = circuit.shutdown(std::net::Shutdown::Both);
+            }
+            links_are(comes_back, times).await;
+            drop(release);
+            holds.join().expect("the holder");
+            let mut lines = Vec::new();
+            until("the puts are named", || {
+                lines = log.lines().to_vec();
+                lines.len() >= 4
+            })
+            .await;
+            lines.retain(|line| line.contains("CA link") || line.contains("dbCaTask"));
+            let named = |record| {
+                [
+                    "dbCaTask ca_array_put Virtual circuit disconnect\n".to_string(),
+                    format!("{record}\n"),
+                ]
+            };
+            let due = ["SP_ has DB CA link to SP", "F has DB CA link to GO.PROC"].map(named);
+            assert_eq!(lines, due.concat(), "comes back: {comes_back}");
+        }
+        server.held.store(false, Ordering::SeqCst);
+        links_are(true, 2).await;
+        put(&db, "SP", EpicsValue::Double(3.0)).await;
+        let read = server.reads(&[("SP", 3.0)]).await;
+        assert_eq!(read, [("SP".to_string(), false, 3.0)]);
     });
 }
 

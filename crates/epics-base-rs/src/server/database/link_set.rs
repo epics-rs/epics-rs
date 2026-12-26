@@ -201,6 +201,15 @@ enum Staged {
     Held(Arc<dyn HeldValue>, u64),
 }
 
+/// Why [`StagedValue::take`] hands over no value.
+pub enum Unsent {
+    /// The link lost the connection the put was staged on.
+    ConnectionLost,
+    /// The answer to a put whose link was removed, one which a later put
+    /// replaced, and one that C does not make to such a target.
+    Answer(LinkPutDone, Result<(), String>),
+}
+
 impl StagedValue {
     pub fn new(value: EpicsValue, op: LinkPutOp) -> Self {
         Self::queued(QueuedValue::Chosen(value), op, None)
@@ -221,23 +230,21 @@ impl StagedValue {
     /// The newest value put to the link at this put's place, which later puts
     /// no longer replace: take it in the step that sends it, in its form for a
     /// `target` of that type, over the link's `connection` of now
-    /// ([`LinkSet::admit_put`]). `Err` answers a put whose link was removed or
-    /// has lost the connection it was staged on, one which a later put
-    /// replaced, and one that C does not make to such a target.
+    /// ([`LinkSet::admit_put`]).
     pub fn take(
         self,
         target: LinkShape,
         connection: Option<NonZeroU64>,
-    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
-        let (value, op, staged_on) = self.taken(false)?;
+    ) -> Result<(EpicsValue, LinkPutOp), Unsent> {
+        let taken = self.taken(false);
+        let (value, op, staged_on) =
+            taken.map_err(|(done, result)| Unsent::Answer(done, result))?;
         if staged_on.is_some() && staged_on != connection {
-            let reason = "external link put dropped: \
-                          its link lost the connection it was staged on";
-            return Err((LinkPutDone::NotIssued, Err(reason.to_string())));
+            return Err(Unsent::ConnectionLost);
         }
         match value.for_target(Some(target)) {
             Some(value) => Ok((value, op)),
-            None => Err((LinkPutDone::Callback, Ok(()))),
+            None => Err(Unsent::Answer(LinkPutDone::Callback, Ok(()))),
         }
     }
 

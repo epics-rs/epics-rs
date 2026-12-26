@@ -10,20 +10,22 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::DbFieldType;
 use crate::client::{CaChannel, CaClient, CallbackMonitor, ConnState, EnumReadback};
+use crate::protocol::ECA_DISCONN;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use epics_base_rs::error::{CaOp, CaResult};
+use epics_base_rs::runtime::log::errlog_vprintf;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
     LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRead, LinkRef,
     LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, OpenPass, PutAdmission,
-    PvDatabase, StagedValue, link_put_convert, report_put_not_issued,
+    PvDatabase, StagedValue, Unsent, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
@@ -739,11 +741,45 @@ pub struct CaLinkResolver {
     /// the client's context thread is bound to. Handed in by the owner
     /// rather than taken from the client, which is created lazily.
     reactor: task::Reactor,
+    lost_puts: Arc<LostPuts>,
     /// The client's context thread, started once by the first link work that
     /// needs it, as `dbCaTask` makes its one `ca_context_create`
     /// (`dbCa.c:1162`): a start that failed stays failed.
     #[cfg(exec_backend)]
     context: Arc<std::sync::OnceLock<Result<Arc<crate::client::context::ContextThread>, String>>>,
+}
+
+/// The report of puts that a lost connection takes with it: each of the
+/// first [`Self::NAMED`] by record and target, then how many more followed
+/// within [`Self::WITHIN`]. A circuit may take one put of each of its links.
+#[derive(Default)]
+struct LostPuts {
+    /// Since the first of the present report; none runs at 0.
+    puts: AtomicUsize,
+}
+
+impl LostPuts {
+    const NAMED: usize = 5;
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn report(self: &Arc<Self>, within: std::time::Duration, holder: Option<&[u8]>, target: &[u8]) {
+        let before = self.puts.fetch_add(1, Ordering::Relaxed);
+        if before < Self::NAMED {
+            report_put_not_issued(ECA_DISCONN, holder, target);
+        }
+        if before == 0 {
+            let lost = self.clone();
+            task::spawn_background_after(task::CallbackPriority::Low, within, async move {
+                let more = lost.puts.swap(0, Ordering::Relaxed);
+                if let Some(more @ 1..) = more.checked_sub(Self::NAMED) {
+                    errlog_vprintf(format_args!(
+                        "dbCaTask ca_array_put {more} more puts through CA links lost \
+                         with their connection\n"
+                    ));
+                }
+            });
+        }
+    }
 }
 
 /// One [`LinkSet::begin_open_pass`]. Its drop tells the client that the set
@@ -775,6 +811,7 @@ impl CaLinkResolver {
             pass: Arc::default(),
             db: Arc::new(RwLock::new(None)),
             reactor,
+            lost_puts: Arc::default(),
             #[cfg(exec_backend)]
             context: Arc::default(),
         }
@@ -787,6 +824,7 @@ impl CaLinkResolver {
     pub fn with_client(client: Arc<CaClient>) -> Self {
         Self {
             reactor: client.reactor().clone(),
+            lost_puts: Arc::default(),
             #[cfg(exec_backend)]
             context: Arc::new(match client.context_thread() {
                 Some(context) => std::sync::OnceLock::from(Ok(context.clone())),
@@ -1457,9 +1495,22 @@ impl LinkSet for CaLinkResolver {
         // `admit_write`'s count refusal unreachable from this path by
         // construction rather than by a second bound inside the client.
         //
+        let lost = || {
+            let within = LostPuts::WITHIN;
+            (self.lost_puts).report(within, holder, name);
+            let reason = format!(
+                "CA link {} lost the connection the put was staged on",
+                String::from_utf8_lossy(name)
+            );
+            (LinkPutDone::NotIssued, Err(reason))
+        };
         // Down, also on an unresponsive circuit: `dbCaTask` skips the put
-        // without sending or reporting it (`dbCa.c:1221`).
+        // without sending or reporting it (`dbCa.c:1221`). One that a
+        // connection admitted is reported here.
         let Ok(circuit) = link.channel.circuit() else {
+            if let Err(Unsent::ConnectionLost) = value.take(LinkShape::default(), None) {
+                return lost();
+            }
             let reason = format!("CA link {} not connected", String::from_utf8_lossy(name));
             return (LinkPutDone::NotIssued, Err(reason));
         };
@@ -1474,15 +1525,19 @@ impl LinkSet for CaLinkResolver {
                     cut_to_dbr_string(&mut value);
                     Ok((value, op))
                 }
-                Err(e) => Err((LinkPutDone::Callback, Err(e))),
+                Err(e) => Err(Unsent::Answer(LinkPutDone::Callback, Err(e))),
             }
         });
         match issued.await {
-            Err(e) => {
-                report_put_not_issued(e.to_eca_status(CaOp::Write), holder, name);
-                (LinkPutDone::NotIssued, Err(e.to_string()))
-            }
-            Ok(Err(unsent)) => unsent,
+            Err(e) => match e.to_eca_status(CaOp::Write) {
+                ECA_DISCONN => lost(),
+                status => {
+                    report_put_not_issued(status, holder, name);
+                    (LinkPutDone::NotIssued, Err(e.to_string()))
+                }
+            },
+            Ok(Err(Unsent::ConnectionLost)) => lost(),
+            Ok(Err(Unsent::Answer(done, result))) => (done, result),
             Ok(Ok(None)) => (LinkPutDone::Callback, Ok(())),
             Ok(Ok(Some(write))) => {
                 let reply = write.reply().await;
@@ -1574,6 +1629,8 @@ mod tests {
     use super::*;
     use crate::channel::AccessRights;
     use crate::client::{ChannelState, TestCircuit};
+    use epics_base_rs::runtime::log::ErrlogCapture;
+    use fact_budget::FACT_BUDGET;
     use source_guard::{Comments, production};
 
     /// Boundary: 39 bytes fit a `DBR_STRING`, of a scalar and of each array
@@ -2092,6 +2149,7 @@ mod tests {
                     .unwrap();
             };
 
+            let log = ErrlogCapture::start();
             let mut old = TestCircuit::full();
             full.channel.publish_on(&old, 1, Connected);
             opened.channel.publish_on(&old, 1, Connected);
@@ -2122,6 +2180,58 @@ mod tests {
                 !sent.contains(&2.0),
                 "{then:?}, told {told}: its alarm"
             );
+            let lost = [
+                "dbCaTask ca_array_put Virtual circuit disconnect\n",
+                "H has DB CA link to UP:PV\n",
+            ];
+            let lost = if sent.contains(&1.0) { &[][..] } else { &lost };
+            assert_eq!(log.finish(), lost, "{then:?}, told {told}: its report");
+        }
+    }
+
+    /// 1,000 links whose circuit is lost: five are named and the others
+    /// counted, and so again the next time.
+    #[epics_macros_rs::epics_test]
+    async fn a_lost_circuit_names_its_first_puts_and_counts_the_others() {
+        let lost = Arc::new(LostPuts::default());
+        for puts in [1000, 1, 5, 6] {
+            let mut log = ErrlogCapture::start();
+            for n in 0..puts {
+                let (holder, target) = (format!("R{n}"), format!("T{n}"));
+                let within = std::time::Duration::from_millis(500);
+                lost.report(within, Some(holder.as_bytes()), target.as_bytes());
+            }
+            let mut due: Vec<_> = (0..puts.min(5))
+                .flat_map(|n| {
+                    [
+                        "dbCaTask ca_array_put Virtual circuit disconnect\n".to_string(),
+                        format!("R{n} has DB CA link to T{n}\n"),
+                    ]
+                })
+                .collect();
+            assert_eq!(log.take(), due, "{puts} puts");
+            due = (puts > 5)
+                .then(|| {
+                    format!(
+                        "dbCaTask ca_array_put {} more puts through CA links lost \
+                         with their connection\n",
+                        puts - 5
+                    )
+                })
+                .into_iter()
+                .collect();
+            let deadline = task::deadline_from_now(FACT_BUDGET);
+            while lost.puts.load(Ordering::Relaxed) > 0 {
+                assert!(task::Instant::now() < deadline, "the report ends");
+                task::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut counted = log.take();
+            while counted.len() < due.len() {
+                assert!(task::Instant::now() < deadline, "{puts} puts: {due:?}");
+                task::sleep(std::time::Duration::from_millis(5)).await;
+                counted = log.take();
+            }
+            assert_eq!(counted, due, "{puts} puts");
         }
     }
 

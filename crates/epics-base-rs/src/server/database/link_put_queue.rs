@@ -1852,6 +1852,7 @@ async fn run_put(
 mod tests {
     use super::*;
     use crate::server::database::LinkShape;
+    use crate::server::database::Unsent;
     use crate::types::EpicsValue;
 
     use std::future::Future;
@@ -3254,7 +3255,12 @@ mod tests {
                         sent.push((key.channel.name.to_string(), value));
                         q.finish(&turn, written(false));
                     }
-                    Err((done, result)) => q.finish(&turn, Written { done, result }),
+                    Err(Unsent::Answer(done, result)) => q.finish(&turn, Written { done, result }),
+                    Err(Unsent::ConnectionLost) => {
+                        let result = Err("its connection is lost".to_string());
+                        let done = LinkPutDone::NotIssued;
+                        q.finish(&turn, Written { done, result });
+                    }
                 }
             };
             if after == 2

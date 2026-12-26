@@ -69,6 +69,9 @@ option +r;
   got = call; \
   if((got == pvStatDISCONN) || (got == pvStatTIMEOUT)) lost = 1
 
+/* While a move is owed, Message keeps the reason. */
+#define TELL if(myAction != 4) pvPut(MSGE)
+
 /* Reads request n, except the one chosen by the look before. When the get
 ** fails, what the last event brought counts, unless it is older. */
 #define LOOK(n, req, event, pressed) \
@@ -98,6 +101,8 @@ option +r;
       event = 0; pvPut(event); \
     } \
   }
+
+#define VALID(mask) ((mask >= 0) && (mask <= maxMask))
 
 #define PRESSED \
   (TRANSM_UP || TRANSM_DN || (asked[1] != 0.) || (asked[2] != 0.))
@@ -579,7 +584,7 @@ static double secs(epicsTimeStamp stamp)
             myAction = -1;
             if(due[0] != 0.) myAction = 0;
             /* An invalid mask changes nothing, so it makes nothing void. */
-            if((due[3] > due[0]) && (MASK_REQ >= 0) && (MASK_REQ <= maxMask)) {
+            if((due[3] > due[0]) && VALID(MASK_REQ)) {
               myAction = 3;
             }
             /* What makes nothing void waits behind the one owed. */
@@ -641,7 +646,7 @@ static double secs(epicsTimeStamp stamp)
     state update_filters {
       entry {
         if (DEBUG & 0x1) printf("%s: entering state: update_filters\n", name);
-        pvPut(MSGE); strcpy(MSGE, "OK");
+        TELL; strcpy(MSGE, "OK");
 
         /* Make sure the physical binary PVs of the actuators
         ** are in sync with the SET bo PVs */
@@ -674,6 +679,10 @@ static double secs(epicsTimeStamp stamp)
           efClear(externalIO);
           for(i = 0; i < nFltrs; i++) {
             if(SET[i] != OUTGET[i]) efSet(externalIO);
+          }
+          if(myAction == 4) {
+            k = 1;
+            strcpy(MSGE, "ERROR: Move cut off, to be made again");
           }
           if(k) pvPut(MSGE);
           if(myAction == 5) myAction = -1;
@@ -856,6 +865,13 @@ static double secs(epicsTimeStamp stamp)
         printf ("%s: channel connection lost.\n", name);
       } state init
 
+      /* A move cut off: only what replaces it goes first, else an energy
+      ** that goes on changing holds it. */
+      when((myAction == 4)
+           && (efTest(EvFlgTRANSM_SETPT)
+               || (efTest(EvFlgFILTERMASK_SETPT) && VALID(FILTERMASK_SETPT)))) {
+      } state request
+
       when() {
       } state action
     }
@@ -866,7 +882,7 @@ static double secs(epicsTimeStamp stamp)
 
       when() {
 
-        strcpy(MSGE, ""); pvPut(MSGE);
+        strcpy(MSGE, ""); TELL;
 
         /* signal that we are changing something */
         changeFlag = 1;
@@ -992,7 +1008,7 @@ static double secs(epicsTimeStamp stamp)
               strcpy(MSGE, "ERROR! Filter Mask not found.");
               pvPut(MSGE);
             } else {
-              strcpy(MSGE, "OK"); pvPut(MSGE);
+              strcpy(MSGE, "OK"); TELL;
             }
 	    
             /* C defect fixed: C printed fltrsIn[-1] for a mask not found. */

@@ -1201,6 +1201,10 @@ async fn a_move_whose_last_put_is_lost_is_made_after_the_outage() {
     line.cut_at(CA_PROTO_WRITE, 2);
     put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
     assert!(is_in(&f, "init").await);
+    assert_eq!(
+        string_of(&f.ioc, "F:f:Message").await,
+        "ERROR: Filter 1 does not answer"
+    );
     line.mend();
     ends_at(&f, &there, [1.0, 1.0], "after the outage").await;
     server.shutdown_background();
@@ -1229,6 +1233,95 @@ async fn a_blade_stays_in_while_the_one_that_replaces_it_is_lost() {
     seq_stop(f.tid);
 }
 
+/// Blade 1 with a sensor that does not follow; `F:puts` counts its puts.
+const STUCK: &str = r#"
+    record(bo, "F:f:Fi1:Set") { field(FLNK, "F:puts") }
+    record(calc, "F:puts") { field(CALC, "VAL+1") }
+    record(calc, "F:f:Fi1:OutGet") {}
+"#;
+
+/// `F:tables` counts the tables made; processed, `F:passes` keeps how many.
+const PASSES: &str = r#"
+    record(ao, "F:f:Transmission") { field(FLNK, "F:tables") }
+    record(calc, "F:tables") { field(CALC, "VAL+1") }
+    record(calc, "F:passes") { field(INPA, "F:tables") field(CALC, "A") }
+"#;
+
+const CUT_OFF: &str = "ERROR: Move cut off, to be made again";
+
+/// A move whose wait time does not come is made again, and Message keeps
+/// saying why. A newer setpoint still takes its place, in an IOC that stays
+/// connected too; an invalid mask and a new energy do not hold it.
+async fn replaces_a_move_without_its_wait_time(newer: &str, all_out: f64, end: &str) {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let there = load(WAIT_THERE).await;
+    let server = serve(port, &there).await;
+    let mask = r#"
+        record(ao, "F:f:FilterMaskSetpoint") {}
+        record(calc, "F:puts") { field(FLNK, "F:passes") }
+    "#;
+    let here = STUCK.to_owned() + PASSES + &blade_there(2, 0) + mask;
+    let away = ["WaitTime", "FilterMaskSetpoint", "Transmission"];
+    let f = boot_with_blades_there(&away, &here).await;
+    let silent = Hold::of(&there, "F:f:WaitTime");
+    let ask = async |pv, to| put(&f.ioc, &format!("F:f:{pv}"), EpicsValue::Double(to)).await;
+    ask("FilterMaskSetpoint", 1.0).await;
+    let puts = async |n| once(async || f64_of(&f.ioc, "F:puts").await >= n).await;
+    assert!(puts(1.0).await);
+    let before = f64_of(&f.ioc, "F:tables").await;
+    put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
+    ask("FilterMaskSetpoint", 16.0).await;
+    // In, put back to where it is, and in again: the second try.
+    assert!(puts(3.0).await);
+    assert_eq!(f64_of(&f.ioc, "F:passes").await, before + 1.0);
+    let message = async || string_of(&f.ioc, "F:f:Message").await;
+    assert_eq!(message().await, CUT_OFF);
+    ask(newer, all_out).await;
+    assert!(once(async || message().await == end).await);
+    silent.release();
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_newer_mask_replaces_a_move_without_its_wait_time() {
+    replaces_a_move_without_its_wait_time("FilterMaskSetpoint", 0.0, "OK").await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_newer_transmission_replaces_a_move_without_its_wait_time() {
+    let end = "OK - No change";
+    replaces_a_move_without_its_wait_time("TransmissionSetpoint", 1.0, end).await;
+}
+
+/// A move cut off between its halves leaves both blades in, and is shown so
+/// for the whole outage.
+#[epics_base_rs::epics_test]
+async fn a_move_without_its_wait_time_is_shown_as_it_stands() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let message = r#"record(stringout, "F:f:Message") {}"#;
+    let there = load(&(WAIT_THERE.to_owned() + message)).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let here = blade_there(1, 0) + &blade_there(2, 1);
+    let f = boot_with_blades_there(&["WaitTime", "Message"], &here).await;
+    line.cut_at(CA_PROTO_READ_NOTIFY, 1);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    assert!(is_in(&f, "init").await);
+    assert_eq!(f64_of(&f.ioc, "F:f:FilterMask").await, 3.0);
+    line.mend();
+    assert!(once(async || f64_of(&f.ioc, "F:f:Fi2:Set").await == 0.0).await);
+    assert_eq!(string_of(&there, "F:f:Message").await, CUT_OFF);
+    assert!(once(async || string_of(&there, "F:f:Message").await == "OK").await);
+    assert_eq!(blades_there(&f.ioc).await, [1.0, 0.0]);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
 /// Where a blade is comes from the blade: while its IOC is silent, a move it
 /// has not carried out is not shown as done.
 #[epics_base_rs::epics_test]
@@ -1251,6 +1344,54 @@ async fn a_move_to_a_silent_ioc_is_not_shown_as_done() {
     silent.release();
     ends_at(&f, &there, [1.0, 0.0], "answers again").await;
     assert_eq!(message().await, "OK");
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// Message names a silent blade until it answers, not until the move is made.
+#[epics_base_rs::epics_test]
+async fn a_blade_that_answers_again_is_named_no_more() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let there = load(&blade_there(2, 0)).await;
+    let server = serve(port, &there).await;
+    let f = boot_with_blades_there(&[], &(STUCK.to_owned() + WAIT_THERE)).await;
+    let silent = Hold::of(&there, "F:f:Fi2:Set");
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    let says = async |what| once(async || string_of(&f.ioc, "F:f:Message").await == what).await;
+    assert!(says("ERROR: Filter 2 does not answer").await);
+    silent.release();
+    assert!(says(CUT_OFF).await);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// A move cut off goes out with the first table after it, a new energy or not:
+/// else an energy that goes on changing holds the move.
+#[epics_base_rs::epics_test]
+async fn a_move_cut_off_waits_for_one_table_when_the_energy_changed_too() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(WAIT_THERE).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let out = r#"
+        record(bo, "F:f:Fi2:Set") { field(VAL, "1") field(FLNK, "F:passes") }
+        record(calc, "F:f:Fi2:OutGet") { field(INPA, "F:f:Fi2:Set CP") field(CALC, "A") field(VAL, "1") }
+    "#;
+    let here = blade_there(1, 0) + PASSES + out;
+    let f = boot_with_blades_there(&["WaitTime", "Transmission"], &here).await;
+    line.cut_at(CA_PROTO_READ_NOTIFY, 1);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    assert!(is_in(&f, "init").await);
+    put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
+    assert!(once(async || f64_of(&f.ioc, "F:f:Energy").await == 12.0).await);
+    let before = f64_of(&f.ioc, "F:tables").await;
+    line.mend();
+    assert!(once(async || f64_of(&f.ioc, "F:f:Fi2:Set").await == 0.0).await);
+    assert_eq!(f64_of(&f.ioc, "F:passes").await, before + 1.0);
     server.shutdown_background();
     seq_stop(f.tid);
 }

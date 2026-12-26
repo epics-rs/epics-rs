@@ -45,6 +45,9 @@ env:
   # config path: hard error without the env, clean build with it). Set for
   # the whole matrix, not just Windows: uniform, and a no-op on Unix.
   RUSTC_WRAPPER: ""
+  # Most tests wait for a timer or another process: with one slot per CPU (3 or
+  # 4 here) the slots are full while the CPUs idle.
+  NEXTEST_TEST_THREADS: 8
 
 jobs:
   build:

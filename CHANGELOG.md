@@ -60,6 +60,7 @@ Start and stop
 - mqtt: `mqttDriverConfigure` refuses a broker URL whose scheme is not `mqtt://` or `tcp://`, or whose port is no number from 1 to 65535, with an error line, and creates no port; it kept trying an address nobody wrote. A path after the port is ignored; it turned the port into 1883. Look at the URLs in `st.cmd`.
 - optics `filterDrive`: an IOC start leaves the blades where they are; C drives them to the saved `FilterMaskSetpoint`. To have that, put the setpoint after `iocInit`, once `Message` reads `OK`: one put before the program runs counts as saved.
 - optics `xia_slit`, `xiahsc`: `stop` goes back to 0 at once and drops every put made before it. Wait for `hBusy` and `vBusy` to be 0 for the end of a move.
+- optics `xiahsc`: after a stop the targets of a slit that was not at rest show their value 0.000000001 off until its next position is read, and a put of the stopped value that comes before the program has written them, a few ms after the stop, is lost, as in C.
 - optics `xia_slit`, `xiahsc`: a slit whose origin or limits were not read does not move and shows error 18; it was moved by default ones. With one module and a dummy `vID`, `xia_slit` shows error 18 all the time, and H still moves.
 - optics `xia_slit`, `xiahsc`: a controller whose origin is at or above its outer limit is refused with error 18 and a message with both numbers; its slit moved before, but could not open. Set the right one in the controller, then put 1 to `init`.
 

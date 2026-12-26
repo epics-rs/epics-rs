@@ -4269,15 +4269,34 @@ impl Scene {
         let (builder, types, waits) = Self::typing(builder, put_moving, "eChanged", self.prog.e);
         let r = local_on(builder, self.prog, &self.axes, &(holds + &types)).await;
         self.auto(&r).await;
+        let [back, e, held] = [10.0, 10.5, 11.0].map(|degrees| self.energy(&r, degrees));
+        r.put("M:type.B", e).await;
+        // The held one raises Moving once more: a soft Lambda still in its move
+        // stays in it then, and processes no PutMoving when it is written.
+        let soft = std::ptr::eq(self.prog, &SOFT);
+        let lambda_rests = |r: &Rig| !soft || r.f("M:m:Lambda.DMOV") == 1.0;
+        let behind_the_move = loop {
+            let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
+            r.put(self.prog.e, held).await;
+            r.until("the move over", |_| hold.lock().unwrap().is_none())
+                .await;
+            r.until("Lambda at rest, or in the next move", |r| {
+                lambda_rests(r) || r.f(r.prog.moving) == 1.0
+            })
+            .await;
+            if lambda_rests(&r) {
+                break behind_the_move;
+            }
+            drop(behind_the_move);
+            for e in [held, back] {
+                r.put(self.prog.e, e).await;
+                self.reached(&r, e).await;
+            }
+            r.idle().await;
+        };
         let mut sent = DbSubscription::subscribe(&r.motors, &self.first("VAL"))
             .await
             .unwrap();
-        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
-        let (held, e) = (self.energy(&r, 11.0), self.energy(&r, 10.5));
-        r.put("M:type.B", e).await;
-        r.put(self.prog.e, held).await;
-        r.until("the move over", |_| hold.lock().unwrap().is_none())
-            .await;
         self.stop(&r).await;
         *waits.lock().unwrap() = Some(r.tid);
         drop(behind_the_move);

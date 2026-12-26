@@ -41,7 +41,6 @@ double act_db;
 int coarse_moves;
 int coarse_seen;
 int coarse_limit;
-int stop_looks;
 int stop_new;
 int stop_answers;
 int pos_looks;
@@ -211,9 +210,18 @@ int resetStopRecord(void)
 }
 
 /* Send the coarse motor STOP. A put that is lost with its circuit is not told: the answer
-** to the get behind it shows that it has arrived. */
+** to the get behind it shows that it has arrived. Unless the answer to the program's own
+** put tells the end, DMOV is asked for behind it. Without a move of the program no RLV is
+** its own. */
 void sendStop(void)
 {
+  if (!axis_open[COARSE])
+  {
+    axis_put[COARSE] = 0./0.;
+    coarse_seen = 1;
+  }
+  if (axis_open[COARSE] != 1)
+    axis_open[COARSE] = 2;
   pvGetCancel(coarse_stop_put);
   coarse_stop_put = 1;
   if (pvPut(coarse_stop_put) == pvStatOK)
@@ -264,6 +272,7 @@ int axisOpen(int i)
   if (axis_open[i] == 2 && pvConnected(dmov[i]))
   {
     axis_open[i] = 3;
+    pvGetCancel(dmov[i]);
     pvGet(dmov[i], ASYNC);
   }
   return axis_open[i];
@@ -319,11 +328,6 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "idle -> abort");
     } state abort
 
-    when ( efTest(coarse_rel_mon) && coarseBegun() )
-    {
-      DEBUG_PRINT(3, "idle -> abort: the move has begun");
-    } state abort
-
     when ( efTestAndClear(set_point_mon) )
     {
       DEBUG_PRINT1(5, "set_point = %f", set_point);
@@ -335,12 +339,6 @@ ss combinedMotionMain
       PVPUT(retries, 0);
       DEBUG_PRINT(3, "idle -> checkSetPoint");
     } state checkSetPoint
-
-    /* The stop has been given up, and the move it is for may still begin. */
-    when ( axisOpen(COARSE) )
-    {
-      DEBUG_PRINT(3, "idle -> waitStop");
-    } state waitStop
   }
 
   state checkSetPoint
@@ -386,12 +384,6 @@ ss combinedMotionMain
     when ( efTest(stop_mon) && stopPressed() )
     {
       DEBUG_PRINT(3, "readPos -> abort");
-    } state abort
-
-    when ( efTest(coarse_rel_mon) && coarseBegun() )
-    {
-      efSet(set_point_mon);
-      DEBUG_PRINT(3, "readPos -> abort: the move has begun");
     } state abort
 
     when ( lost && efTest(set_point_mon) )
@@ -519,13 +511,6 @@ ss combinedMotionMain
       DEBUG_PRINT1(5, "fine_home=%f", fine_home);
     }
 
-    /* No coarse move goes out behind one that a stop was given up for. */
-    when ( axisOpen(COARSE) )
-    {
-      efSet(set_point_mon);
-      DEBUG_PRINT(3, "homeFine -> waitStop: the last coarse move has not ended");
-    } state waitStop
-
     when ( !SENDABLE(fine_home) )
     {
       DEBUG_PRINT(1, "homeFine -> resetBusy: the home is not a number");
@@ -640,16 +625,16 @@ ss combinedMotionMain
       /* C defect fixed: a put with callback waits until the move it is to
       ** stop has ended. */
       coarseBegun();
-      stop_looks = 0;
       sendStop();
       DEBUG_PRINT(3, "abort -> waitStop");
     } state waitStop
   }
 
-  /* C defect fixed: the program's own move waits at the motor while another
-  ** client's put with callback is open, and begins when the stop has ended that
-  ** one. It gets a stop of its own, however late; stop and busy go back to 0
-  ** after 10 s all the same, as in C. */
+  /* The only way on from a stop: the coarse motor has taken it, and both axes have told the end
+  ** of their moves. While one of them is away the stop stays owed.
+  ** C defects fixed: C goes on after 10 s, or when the coarse motor is away. The program's own
+  ** move waits at the motor while another client's put with callback is open, and begins when
+  ** the stop has ended that one. It gets a stop of its own, however late. */
   state waitStop
   {
     when ( efTest(coarse_rel_mon) && coarseBegun() )
@@ -657,22 +642,13 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "waitStop -> abort: the move has begun");
     } state abort
 
-    /* The stop has been given up before: the put has ended, or a set point has come
-    ** that the fine axis may do for. */
-    when ( stop_looks > 100
-           && (!axisOpen(COARSE)
-               || (efTest(set_point_mon) && secs(pvTimeStamp(set_point)) != set_point_time)) )
-    {
-      DEBUG_PRINT(3, "waitStop -> idle");
-    } state idle
-
-    when ( !axisOpen(COARSE) && pvGetComplete(coarse_stop_put)
-           && !stopLost() && dmov[COARSE] == 1 )
+    when ( !axisOpen(FINE) && !axisOpen(COARSE) && dmov[COARSE] == 1
+           && pvGetComplete(coarse_stop_put) && !stopLost() )
     {
       DEBUG_PRINT(3, "waitStop -> resetStop");
     } state resetStop
 
-    when ( delay(0.1) && (stop_looks <= 100 || pvConnected(coarse_stop_put) || efTest(stop_mon)) )
+    when ( delay(0.1) && (pvConnected(coarse_stop_put) || efTest(stop_mon)) )
     {
     } state stopAgain
   }
@@ -684,15 +660,8 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "stopAgain -> abort: pressed again");
     } state abort
 
-    when ( stop_looks == 100 )
-    {
-      stop_looks += 1;
-      DEBUG_PRINT(1, "The coarse motor does not stop.");
-    } state resetStop
-
     when ()
     {
-      stop_looks += 1;
       if (stopLost())
         sendStop();
     } state waitStop
@@ -728,11 +697,6 @@ ss combinedMotionMain
   ** no further press. */
   state waitReset
   {
-    when ( efTest(coarse_rel_mon) && coarseBegun() )
-    {
-      DEBUG_PRINT(3, "waitReset -> abort: the move has begun");
-    } state abort
-
     when ( pvConnected(stop_put) && delay(0.1) )
     {
     } state resetStop
@@ -823,6 +787,11 @@ ss combinedMotionMain
   /* C defect fixed: C goes on after 10 s, or when the fine motor is away. */
   state waitFine
   {
+    when ( efTest(stop_mon) && stopPressed() )
+    {
+      DEBUG_PRINT(3, "waitFine -> abort");
+    } state abort
+
     when ( !axisOpen(FINE) && dmov[FINE] == 1 && homing && !lost )
     {
       DEBUG_PRINT(3, "waitFine -> moveCoarse");

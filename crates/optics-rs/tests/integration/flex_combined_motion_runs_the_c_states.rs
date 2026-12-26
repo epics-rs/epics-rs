@@ -18,7 +18,7 @@ use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::database::{PvDatabase, PvEntry};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::pv::forward_at_once;
-use epics_base_rs::server::recgbl::{alarm_status, rec_gbl_set_sevr};
+use epics_base_rs::server::recgbl::{EventMask, alarm_status, rec_gbl_set_sevr};
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, FieldDesc, ProcessCompletion, Record,
 };
@@ -33,8 +33,9 @@ use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::flex_combined_motion::flexCombinedMotion;
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -249,6 +250,16 @@ async fn boot_coarse(
     lvio: &str,
     dmov: i16,
 ) -> (Flex, Arc<PvDatabase>, BlockingCaServing) {
+    boot_apart(
+        port,
+        coarse_pvs(lvio, dmov),
+        "X:cm",
+        &[("X:flex:mode", 1.0)],
+    )
+    .await
+}
+
+fn coarse_pvs(lvio: &str, dmov: i16) -> IocBuilder {
     let mut there = IocBuilder::new().pv("X:cm.LVIO", EpicsValue::String(lvio.into()));
     for (field, v) in [("RLV", 0.0), ("RBV", 0.0), ("MRES", 0.001)] {
         there = there.pv(&format!("X:cm.{field}"), EpicsValue::Double(v));
@@ -256,7 +267,7 @@ async fn boot_coarse(
     for (field, v) in [("DMOV", dmov), ("STOP", 0), ("HLS", 0), ("LLS", 0)] {
         there = there.pv(&format!("X:cm.{field}"), EpicsValue::Short(v));
     }
-    boot_apart(port, there, "X:cm", &[("X:flex:mode", 1.0)]).await
+    there
 }
 
 /// [`boot_coarse`] for the fine axis.
@@ -268,13 +279,23 @@ async fn boot_fine(port: u16) -> (Flex, Arc<PvDatabase>, BlockingCaServing) {
     boot_apart(port, there, "X:fm", &[]).await
 }
 
+/// Change a value without telling the monitors.
+async fn unseen(there: &PvDatabase, name: &str, v: i16) {
+    let Some(PvEntry::Simple(pv)) = there.find_entry(name).await else {
+        panic!("no simple PV");
+    };
+    let now = Snapshot::new(EpicsValue::Short(v), 0, 0, std::time::SystemTime::now());
+    pv.set_snapshot_as(now, EventMask::NONE).unwrap();
+}
+
 /// The network between the program and an IOC: a port for the searches and one for the circuits,
 /// `None` while it is down.
-struct Line(Mutex<Option<Vec<TcpStream>>>);
+/// While the flag is set it holds back what the IOC says.
+struct Line(Mutex<Option<Vec<TcpStream>>>, AtomicBool);
 
 impl Line {
     fn new(port: u16, serving: &BlockingCaServing) -> Arc<Self> {
-        let line = Arc::new(Line(Mutex::new(Some(Vec::new()))));
+        let line = Arc::new(Line(Mutex::new(Some(Vec::new())), AtomicBool::new(false)));
         let ask = UdpSocket::bind((LOCALHOST, port)).unwrap();
         let answer = UdpSocket::bind((LOCALHOST, 0)).unwrap();
         answer.connect((LOCALHOST, serving.udp_port())).unwrap();
@@ -317,12 +338,21 @@ impl Line {
             for program in circuits.incoming().map(Result::unwrap) {
                 if let Some(ends) = &mut *up.0.lock().unwrap() {
                     let ioc = TcpStream::connect((LOCALHOST, ioc_port)).unwrap();
-                    for (from, to) in [(&program, &ioc), (&ioc, &program)] {
+                    for (from, to, answers) in [(&program, &ioc, false), (&ioc, &program, true)] {
                         from.set_nodelay(true).unwrap();
                         let (mut from, mut to) =
                             (from.try_clone().unwrap(), to.try_clone().unwrap());
+                        let line = up.clone();
                         std::thread::spawn(move || {
-                            let _ = std::io::copy(&mut from, &mut to);
+                            let mut bytes = [0; 4096];
+                            while let Ok(n @ 1..) = from.read(&mut bytes) {
+                                while answers && line.1.load(Ordering::Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                if to.write_all(&bytes[..n]).is_err() {
+                                    break;
+                                }
+                            }
                             let _ = to.shutdown(Shutdown::Both);
                         });
                     }
@@ -356,6 +386,7 @@ fn rights(ioc: &PvDatabase, right: &str, set_point: &str) {
 struct Far {
     ioc: Arc<PvDatabase>,
     line: Arc<Line>,
+    stats: Arc<ServerStats>,
     _serving: BlockingCaServing,
     _scan: ScanOwner,
 }
@@ -363,11 +394,12 @@ struct Far {
 impl Far {
     fn new(ioc: Arc<PvDatabase>, [port, ioc_port]: [u16; 2]) -> Self {
         let stats = Arc::new(ServerStats::default());
-        let serving = BlockingCaServing::start(ioc_port, 0, ioc.clone(), stats).unwrap();
+        let serving = BlockingCaServing::start(ioc_port, 0, ioc.clone(), stats.clone()).unwrap();
         Far {
             _scan: ScanOwner::start(ioc.clone()),
             ioc,
             line: Line::new(port, &serving),
+            stats,
             _serving: serving,
         }
     }
@@ -1253,6 +1285,24 @@ async fn a_stop_while_the_fine_axis_goes_home_starts_no_coarse_move() {
     seq_stop(f.tid);
 }
 
+/// A stop in a fine move goes to the coarse axis at once, which may be on another client's way.
+#[epics_base_rs::epics_test]
+async fn a_stop_in_a_fine_move_stops_the_coarse_axis_at_once() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:fm.VELO", 0.5)]).await;
+    command(&f, 9.0).await;
+    reaches(&f.ioc, "X:fm.DMOV", 0.0).await;
+    put(&f.ioc, "X:cm", -200.0).await;
+    coarse_moving(&f).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
+    assert_eq!(f64_of(&f.ioc, "X:fm.DMOV"), 0.0);
+    assert!(f64_of(&f.ioc, "X:cm.RBV") > -200.0);
+    seq_stop(f.tid);
+}
+
 /// The last fine move is not cut either (`:326-331`): the axis goes to where
 /// it was sent, and the stop is served there.
 #[epics_base_rs::epics_test]
@@ -1274,14 +1324,14 @@ async fn a_stop_in_a_fine_move_is_served_at_its_end() {
     seq_stop(f.tid);
 }
 
-/// `-200` for the coarse axis by another client's put with callback, and `sp` behind it: the
+/// 200 back for the coarse axis by another client's put with callback, and `sp` behind it: the
 /// program's own coarse put waits at the motor.
 async fn queued(f: &Flex, sp: f64) -> ProcessCompletion {
     let from = f64_of(&f.ioc, "X:cm.RBV");
-    let far = EpicsValue::Double(-200.0);
+    let far = EpicsValue::Double(from - 200.0);
     let moved = f.ioc.put_record_field_from_ca("X:cm", "VAL", far);
     let moved = moved.await.unwrap();
-    beyond(&f.ioc, "X:cm.DIFF", -190.0 - from).await;
+    beyond(&f.ioc, "X:cm.DIFF", -190.0).await;
     command(f, sp).await;
     in_state(f, "waitCoarse").await;
     moved
@@ -1319,41 +1369,40 @@ async fn a_stop_holds_for_a_coarse_move_that_waits() {
     seq_stop(f.tid);
 }
 
-/// The same where the stopped axis takes longer to settle than the 10 s after which the
-/// program gives up the stop and its set point, and one put and stopped after that.
+/// The same where the stopped axis takes longer to settle than the 10 s after which C goes on,
+/// and a set point is put and stopped meanwhile.
 #[epics_base_rs::epics_test]
 async fn a_stop_holds_until_the_waiting_move_has_begun() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let f = boot_with(&[("X:flex:mode", 2.0), ("X:cm.DLY", 26.0)], FOLLOW).await;
-    let other = queued(&f, 150.0).await;
-    put(&f.ioc, "X:flex:stop", 1.0).await;
-    done(&f).await;
-    assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 0.0);
-    let next = asked(&f, 5.0).await;
-    put(&f.ioc, "X:flex:stop", 1.0).await;
-    ends(next).await;
-    assert_eq!(f64_of(&f.ioc, "X:cm.DMOV"), 0.0);
-    ends(other).await;
-    put(&f.ioc, "X:cm.DLY", 0.0).await;
-    in_state(&f, "idle").await;
-    stands(&f).await;
-    let at = f64_of(&f.ioc, "X:cm.RBV");
-    assert!(at < 0.0, "went to {at}");
-    seq_stop(f.tid);
-}
-
-/// A set point put after the program gave up a stop waits for the axis, and is the only one served.
-#[epics_base_rs::epics_test]
-async fn a_set_point_waits_for_the_axis_that_does_not_stop() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let f = boot_with(&[("X:flex:mode", 2.0), ("X:cm.DLY", 14.0)], FOLLOW).await;
     let other = queued(&f, 150.0).await;
     put(&f.ioc, "X:flex:stop", 1.0).await;
-    done(&f).await;
+    // absence-window: past the 10 s of C
+    holds_for(&f.ioc, "X:flex:busy", 1.0, Duration::from_secs(11)).await;
+    assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 1.0);
+    let next = asked(&f, 5.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    ends(other).await;
+    put(&f.ioc, "X:cm.DLY", 0.0).await;
+    ends(next).await;
+    stands(&f).await;
+    let at = f64_of(&f.ioc, "X:cm.RBV");
+    assert!(at < 0.0, "went to {at}");
+    seq_stop(f.tid);
+}
+
+/// A set point put while a stop is under way waits for the axis, and is the only one served.
+#[epics_base_rs::epics_test]
+async fn a_set_point_waits_for_the_axis_that_does_not_stop() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_with(&[("X:flex:mode", 2.0), ("X:cm.DLY", 3.0)], FOLLOW).await;
+    let other = queued(&f, 150.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    in_state(&f, "waitStop").await;
     let next = asked(&f, 5.0).await;
     ends(other).await;
     put(&f.ioc, "X:cm.DLY", 0.0).await;
@@ -1370,64 +1419,6 @@ async fn a_set_point_waits_for_the_axis_that_does_not_stop() {
     assert_eq!(f64_of(&f.ioc, "X:cm.DMOV"), 1.0);
     let at = f64_of(&f.ioc, "X:cap:pos");
     assert!((at - 5.0).abs() < 0.1, "at {at}");
-    seq_stop(f.tid);
-}
-
-/// While the coarse axis does not stop, a set point within reach of the fine axis is served as
-/// in C, also after one that has to wait for the coarse axis.
-#[epics_base_rs::epics_test]
-async fn the_fine_axis_serves_while_the_coarse_axis_does_not_stop() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let f = boot_with(&[("X:flex:mode", 2.0), ("X:cm.DLY", 100.0)], FOLLOW).await;
-    let _other = queued(&f, 150.0).await;
-    put(&f.ioc, "X:flex:stop", 1.0).await;
-    done(&f).await;
-    for mode in [3.0, 0.0, 1.0] {
-        put(&f.ioc, "X:flex:mode", mode).await;
-        if mode != 3.0 {
-            command(&f, f64_of(&f.ioc, "X:cap:pos") + 150.0).await;
-            in_state(&f, "waitStop").await;
-            assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 1.0);
-        }
-        let to = f64_of(&f.ioc, "X:cap:pos") + 0.2;
-        ends(asked(&f, to).await).await;
-        let at = f64_of(&f.ioc, "X:cap:pos");
-        assert!((at - to).abs() < 0.05, "mode {mode}: at {at}, not {to}");
-        assert_eq!(f64_of(&f.ioc, "X:cm.DMOV"), 0.0);
-    }
-    seq_stop(f.tid);
-}
-
-/// A stop the program gave up holds under a scan of the fine axis too, where each set point
-/// comes at the end of the last.
-#[epics_base_rs::epics_test]
-async fn a_stop_holds_under_a_scan_of_the_fine_axis() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let f = boot_with(&[("X:flex:mode", 2.0), ("X:cm.DLY", 12.0)], FOLLOW).await;
-    let other = queued(&f, 150.0).await;
-    put(&f.ioc, "X:flex:stop", 1.0).await;
-    done(&f).await;
-    put(&f.ioc, "X:flex:mode", 3.0).await;
-    let scan = async {
-        loop {
-            for step in [0.2, -0.2] {
-                ends(asked(&f, f64_of(&f.ioc, "X:cap:pos") + step).await).await;
-            }
-        }
-    };
-    let over = async {
-        ends(other).await;
-        put(&f.ioc, "X:cm.DLY", 0.0).await;
-        coarse_moving(&f).await;
-        reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
-    };
-    tokio::select! { () = scan => {}, () = over => {} }
-    let at = f64_of(&f.ioc, "X:cm.RBV");
-    assert!(at < 0.0, "went to {at}");
     seq_stop(f.tid);
 }
 
@@ -1450,14 +1441,14 @@ async fn a_stop_spares_other_moves_while_the_programs_put_is_held() {
     put(&f.ioc, "X:flex:stop", 1.0).await;
     ends(next).await;
     assert_eq!(f64_of(&f.ioc, "X:cm.RBV"), 5.0);
-    assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 1.0);
-    done(&f).await;
     for (field, value, target) in [("X:cm", -10.0, -10.0), ("X:cm.RLV", 25.0, 15.0)] {
         put(&f.ioc, field, value).await;
         coarse_moving(&f).await;
         reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
         assert_eq!(f64_of(&f.ioc, "X:cm.RBV"), target);
     }
+    assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 1.0);
+    assert_eq!(f64_of(&f.ioc, "X:flex:busy"), 1.0);
     put(&f.ioc, "X:hold", 0.0).await;
     in_state(&f, "idle").await;
     stands(&f).await;
@@ -1637,6 +1628,14 @@ fn put_now(ioc: &PvDatabase, pv: &str, v: f64) {
     put.unwrap();
 }
 
+fn waits_in(f: &Flex, state: &str) {
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    while seq_current_state(f.tid) != Some(state) {
+        assert!(task::Instant::now() < deadline, "no {state}");
+        std::thread::yield_now();
+    }
+}
+
 /// Press stop, and make `puts` with the program in resetStop, before it gets at the record;
 /// then press once more as it does.
 fn press_in_the_reset(f: &Flex, puts: &[(&str, f64)], once_more: bool) {
@@ -1644,11 +1643,7 @@ fn press_in_the_reset(f: &Flex, puts: &[(&str, f64)], once_more: bool) {
         let stop = f.ioc.get_record("X:flex:stop").unwrap();
         let held = f.ioc.lock_instance(&stop);
         put_now(&f.ioc, "X:flex:stop", 1.0);
-        let deadline = task::deadline_from_now(FACT_BUDGET);
-        while seq_current_state(f.tid) != Some("resetStop") {
-            assert!(task::Instant::now() < deadline, "no resetStop");
-            std::thread::yield_now();
-        }
+        waits_in(f, "resetStop");
         for (pv, v) in puts {
             put_now(&f.ioc, pv, *v);
         }
@@ -1659,8 +1654,26 @@ fn press_in_the_reset(f: &Flex, puts: &[(&str, f64)], once_more: bool) {
     });
 }
 
+/// Press stop, put `sp` before the program resets it, and press again right after.
+fn press_after_the_reset(f: &Flex, sp: f64) {
+    let [stop, set_point] = ["stop", "setPoint"].map(|name| {
+        let name = format!("X:flex:{name}");
+        f.ioc.get_record(&name).unwrap()
+    });
+    let held = f.ioc.lock_instance(&stop);
+    put_now(&f.ioc, "X:flex:stop", 1.0);
+    waits_in(f, "resetStop");
+    put_now(&f.ioc, "X:flex:setPoint", sp);
+    let busy = f.ioc.lock_instance(&set_point);
+    drop(held);
+    waits_in(f, "resetBusy");
+    assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 0.0);
+    put_now(&f.ioc, "X:flex:stop", 1.0);
+    drop(busy);
+}
+
 /// The reset takes the presses made before it, and no other: one that comes as the program
-/// takes the record back is served or voids what was put before it.
+/// takes the record back voids what was put before it, or stops it.
 #[epics_base_rs::epics_test]
 async fn a_stop_pressed_as_the_reset_comes_counts() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1689,10 +1702,20 @@ async fn a_stop_pressed_as_the_reset_comes_counts() {
     reaches(&f.ioc, "X:fm.VAL", 5.0).await;
     stands(&f).await;
 
-    for round in 0..20 {
-        press_in_the_reset(&f, &[far], true);
+    for round in 0..5 {
+        press_after_the_reset(&f, far.1);
         stands(&f).await;
         assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0, "round {round}");
+    }
+
+    // This press may come late, with the move on its way.
+    for round in 0..5 {
+        press_in_the_reset(&f, &[far], true);
+        stands(&f).await;
+        let at = f64_of(&f.ioc, "X:cm.VAL");
+        assert!(at > -50.0, "round {round}: at {at}");
+        command(&f, 0.0).await;
+        stands(&f).await;
     }
     seq_stop(f.tid);
 }
@@ -2138,42 +2161,6 @@ record(calcout, "X:place") { field(INPA, "X:cm.RBV CP") field(INPB, "X:fm.RBV CP
     seq_stop(f.tid);
 }
 
-/// A move whose stop was given up begins while the next set point waits for a reading: it is
-/// stopped at once, and that set point is carried out when the sensor is back.
-#[epics_base_rs::epics_test]
-async fn a_stop_holds_while_a_set_point_waits_for_a_reading() {
-    if own_process::rerun_with_env::<&str>(&[]) {
-        return;
-    }
-    let axes = AXES.replace(POSITION, ALARMING);
-    let presets = [("X:flex:mode", 2.0), ("X:cm.DLY", 12.0)];
-    let f = boot_on(&axes, &presets, FOLLOW).await;
-    let other = queued(&f, 150.0).await;
-    let (pv, bad) = TIMEOUT;
-    put(&f.ioc, pv, bad).await;
-    put(&f.ioc, "X:flex:stop", 1.0).await;
-    done(&f).await;
-    let from = f64_of(&f.ioc, "X:cm.RBV");
-    put(&f.ioc, "X:cm.DLY", 0.0).await;
-    let mut rlv = DbSubscription::subscribe(&f.ioc, "X:cm.RLV").await.unwrap();
-    let next = asked(&f, 5.0).await;
-    holds(&f.ioc, "X:flex:busy", 1.0).await;
-    ends(other).await;
-    let begun = async { while rlv.recv_f64().await == Some(0.0) {} };
-    let begun = task::timeout(FACT_BUDGET, begun).await;
-    begun.expect("the move does not begin");
-    reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
-    holds(&f.ioc, "X:flex:busy", 1.0).await;
-    let went = f64_of(&f.ioc, "X:cm.RBV") - from;
-    assert!(went < 10.0, "{went} from {from}");
-    put(&f.ioc, pv, 0.0).await;
-    ends(next).await;
-    stands(&f).await;
-    let at = f64_of(&f.ioc, "X:cap:pos");
-    assert!((at - 5.0).abs() < 0.1, "at {at}");
-    seq_stop(f.tid);
-}
-
 /// A target computed from a value that is not a number goes to no axis, nor does one that a
 /// limit without a number has not limited. The next set point is carried out when the value
 /// is back.
@@ -2594,16 +2581,69 @@ async fn a_stop_is_sent_when_the_coarse_axis_is_back() {
     put(&f.ioc, "X:flex:stop", 1.0).await;
     in_state(&f, "waitStop").await;
     there
+        .put_pv_and_post("X:cm.DMOV", EpicsValue::Short(1))
+        .await
+        .unwrap();
+    holds(&f.ioc, "X:flex:stop", 1.0).await;
+    there
         .add_pv("X:cm.STOP", EpicsValue::Short(0))
         .await
         .unwrap();
     reaches(&there, "X:cm.STOP", 1.0).await;
+    done(&f).await;
+    in_state(&f, "idle").await;
+    seq_stop(f.tid);
+}
+
+/// The end of the axis' move is asked for behind the STOP: the DMOV the program has may be from
+/// before it.
+#[epics_base_rs::epics_test]
+async fn a_stop_takes_no_old_dmov_for_the_end_of_a_move() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let (f, there, _serving) = boot_coarse(port, "0", 1).await;
+    in_state(&f, "idle").await;
+    unseen(&there, "X:cm.DMOV", 0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    holds(&f.ioc, "X:flex:stop", 1.0).await;
     there
         .put_pv_and_post("X:cm.DMOV", EpicsValue::Short(1))
         .await
         .unwrap();
-    done(&f).await;
+    reaches(&f.ioc, "X:flex:stop", 0.0).await;
+    seq_stop(f.tid);
+}
+
+/// Nor, pressed again, the answer to a get from before it.
+#[epics_base_rs::epics_test]
+async fn a_second_stop_asks_for_dmov_anew() {
+    let udp = named_port::HeldPort::udp;
+    let Some(ports) = named_port::rerun_holding_ports([udp; 2], |[port, _]: [u16; 2]| {
+        own_process::ca_search([port])
+    }) else {
+        return;
+    };
+    let (there, _) = coarse_pvs("0", 1).build_served().await.unwrap();
+    let there = Far::new(there, ports);
+    let f = boot_without(&["X:cm"], &[]).await;
     in_state(&f, "idle").await;
+    there.line.1.store(true, Ordering::Relaxed);
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    holds(&f.ioc, "X:flex:stop", 1.0).await;
+    unseen(&there.ioc, "X:cm.DMOV", 0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    holds(&f.ioc, "X:flex:stop", 1.0).await;
+    there.line.1.store(false, Ordering::Relaxed);
+    holds(&f.ioc, "X:flex:stop", 1.0).await;
+    there
+        .ioc
+        .put_pv_and_post("X:cm.DMOV", EpicsValue::Short(1))
+        .await
+        .unwrap();
+    reaches(&f.ioc, "X:flex:stop", 0.0).await;
     seq_stop(f.tid);
 }
 
@@ -3024,7 +3064,8 @@ async fn a_set_point_ends_the_one_that_is_owed() {
     seq_stop(a.f.tid);
 }
 
-/// A stop pressed in the loss ends the set point: no axis moves when the other IOC is back.
+/// A stop pressed in the loss ends the set point: no axis moves when the other IOC is back. The
+/// stop stays owed to the coarse axis until then, and to a fine axis that was in its move.
 #[epics_base_rs::epics_test]
 async fn a_stop_ends_a_set_point_that_is_owed() {
     let Some(a) = Apart::boot(1.0).await else {
@@ -3035,11 +3076,11 @@ async fn a_stop_ends_a_set_point_that_is_owed() {
     command(&a.f, 15.0).await;
     a.owes(SHORT).await;
     put(&a.f.ioc, "X:flex:stop", 1.0).await;
-    done(&a.f).await;
+    a.owes(SHORT).await;
+    assert_eq!(f64_of(&a.f.ioc, "X:flex:stop"), 1.0);
     a.coarse.back();
-    a.coarse.found().await;
-    holds(&a.f.ioc, "X:flex:busy", 0.0).await;
-    assert!(asked_for(&mut moves).is_empty());
+    reaches(&a.f.ioc, "X:flex:stop", 0.0).await;
+    done(&a.f).await;
 
     a.fine.away();
     command(&a.f, 5.0).await;
@@ -3050,11 +3091,23 @@ async fn a_stop_ends_a_set_point_that_is_owed() {
     a.fine.found().await;
     holds(&a.f.ioc, "X:flex:busy", 0.0).await;
     assert_eq!((a.fine_to(), a.coarse_to()), (0.0, 0.0));
+
+    put(&a.fine.ioc, "X:fm.VELO", 2.0).await;
+    command(&a.f, 5.0).await;
+    beyond(&a.fine.ioc, "X:fm.RBV", 1.0).await;
+    a.fine.away();
+    put(&a.f.ioc, "X:flex:stop", 1.0).await;
+    reaches(&a.fine.ioc, "X:fm.DMOV", 1.0).await;
+    a.owes(SHORT).await;
+    a.fine.back();
+    a.arrives(5.0).await;
+    assert!(asked_for(&mut moves).is_empty());
     seq_stop(a.f.tid);
 }
 
-/// A stop that finds the coarse axis away until it is given up stops the program's own move
-/// when the axis is back in it.
+/// A stop that finds the coarse axis away stops the program's own move when the axis is back in
+/// it, however late, and whether or not the sensor is there. A set point put after the stop
+/// goes on from there.
 #[epics_base_rs::epics_test]
 async fn a_stop_in_a_loss_ends_the_move_that_goes_on() {
     let Some(a) = Apart::boot(1.0).await else {
@@ -3065,14 +3118,110 @@ async fn a_stop_in_a_loss_ends_the_move_that_goes_on() {
     beyond(&a.coarse.ioc, "X:cm.RBV", 1.0).await;
     a.coarse.away();
     put(&a.f.ioc, "X:flex:stop", 1.0).await;
-    done(&a.f).await;
+    // absence-window: past the 10 s of C
+    holds_for(&a.f.ioc, "X:flex:stop", 1.0, Duration::from_secs(11)).await;
     assert_eq!(f64_of(&a.coarse.ioc, "X:cm.DMOV"), 0.0);
+    a.sensor.away();
+    put(&a.f.ioc, "X:flex:setPoint", 40.0).await;
     a.coarse.back();
-    reaches(&a.coarse.ioc, "X:cm.DMOV", 1.0).await;
+    reaches(&a.f.ioc, "X:flex:stop", 0.0).await;
+    assert_eq!(f64_of(&a.coarse.ioc, "X:cm.DMOV"), 1.0);
     let at = f64_of(&a.coarse.ioc, "X:cm.RBV");
     assert!(at < 100.0, "went to {at}");
-    in_state(&a.f, "idle").await;
+    put(&a.coarse.ioc, "X:cm.VELO", 20.0).await;
+    a.owes(SHORT).await;
+    a.sensor.back();
+    a.arrives(40.0).await;
     seq_stop(a.f.tid);
+}
+
+/// A stop in idle that finds the coarse axis away stops the move another client has begun
+/// meanwhile, and is reset once the axis stands.
+#[epics_base_rs::epics_test]
+async fn a_stop_in_idle_waits_for_an_axis_that_is_away() {
+    let Some(a) = Apart::boot(1.0).await else {
+        return;
+    };
+    a.coarse.away();
+    put(&a.coarse.ioc, "X:cm.VELO", 2.0).await;
+    put(&a.coarse.ioc, "X:cm", 200.0).await;
+    beyond(&a.coarse.ioc, "X:cm.RBV", 2.0).await;
+    put(&a.f.ioc, "X:flex:stop", 1.0).await;
+    holds(&a.f.ioc, "X:flex:stop", 1.0).await;
+    a.coarse.back();
+    reaches(&a.f.ioc, "X:flex:stop", 0.0).await;
+    assert_eq!(f64_of(&a.coarse.ioc, "X:cm.DMOV"), 1.0);
+    let at = f64_of(&a.coarse.ioc, "X:cm.RBV");
+    assert!(at < 100.0, "went to {at}");
+    seq_stop(a.f.tid);
+}
+
+/// A stop owed in a move by `by`, whose axis comes back with `right` only; gives where it began.
+async fn stop_refused(a: &Apart, right: &str, by: f64) -> f64 {
+    a.coarse.away();
+    let from = f64_of(&a.coarse.ioc, "X:cm.RBV");
+    put(&a.coarse.ioc, "X:cm", from + by).await;
+    beyond(&a.coarse.ioc, "X:cm.RBV", from + 1.0).await;
+    put(&a.f.ioc, "X:flex:stop", 1.0).await;
+    rights(&a.coarse.ioc, right, right);
+    a.coarse.back();
+    a.coarse.found().await;
+    holds(&a.f.ioc, "X:flex:stop", 1.0).await;
+    from
+}
+
+/// A stop the axis refuses is not put over and over, and stays until the axis has told that it
+/// stands, though it may not be asked: the DMOV of before tells nothing.
+#[epics_base_rs::epics_test]
+async fn a_stop_that_is_refused_waits_for_the_axis() {
+    let Some(a) = Apart::boot(1.0).await else {
+        return;
+    };
+    put(&a.coarse.ioc, "X:cm.VELO", 2.0).await;
+    for right in ["NONE", "READ"] {
+        let from = stop_refused(&a, right, 200.0).await;
+        let before = a.coarse.stats.bytes_in.load(Ordering::Relaxed);
+        holds_for(&a.f.ioc, "X:flex:stop", 1.0, SHORT * 4).await;
+        let sent = a.coarse.stats.bytes_in.load(Ordering::Relaxed) - before;
+        assert!(sent < 4096, "{right}: {sent} bytes");
+        assert_eq!(f64_of(&a.coarse.ioc, "X:cm.DMOV"), 0.0, "{right}");
+        rights(&a.coarse.ioc, "WRITE", "WRITE");
+        holds(&a.f.ioc, "X:flex:stop", 1.0).await;
+        put(&a.f.ioc, "X:flex:stop", 1.0).await;
+        reaches(&a.f.ioc, "X:flex:stop", 0.0).await;
+        assert_eq!(f64_of(&a.coarse.ioc, "X:cm.DMOV"), 1.0, "{right}");
+        let went = f64_of(&a.coarse.ioc, "X:cm.RBV") - from;
+        assert!(went < 150.0, "{right}: went {went}");
+    }
+    stop_refused(&a, "NONE", 4.0).await;
+    reaches(&a.coarse.ioc, "X:cm.DMOV", 1.0).await;
+    holds(&a.f.ioc, "X:flex:stop", 1.0).await;
+    rights(&a.coarse.ioc, "WRITE", "WRITE");
+    reaches(&a.f.ioc, "X:flex:stop", 0.0).await;
+    seq_stop(a.f.tid);
+}
+
+/// A stop pressed without a move of the program ends the one of another client that is under
+/// way, and no later one.
+#[epics_base_rs::epics_test]
+async fn a_stop_in_idle_spares_the_move_after_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:flex:mode", 2.0), ("X:cm.DLY", 5.0)]).await;
+    in_state(&f, "idle").await;
+    put(&f.ioc, "X:cm", 100.0).await;
+    beyond(&f.ioc, "X:cm.RBV", 5.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    reaches(&f.ioc, "X:cm.MOVN", 0.0).await;
+    let from = f64_of(&f.ioc, "X:cm.RBV");
+    assert!(from < 90.0, "not stopped");
+    put(&f.ioc, "X:cm.RLV", 25.0).await;
+    assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 1.0);
+    reaches(&f.ioc, "X:flex:stop", 0.0).await;
+    let went = f64_of(&f.ioc, "X:cm.RBV") - from;
+    assert!((went - 25.0).abs() < 0.01, "went {went}");
+    seq_stop(f.tid);
 }
 
 /// A limit and a stop end the coarse move whose sensor fails on the way, and bar nothing
@@ -3082,8 +3231,9 @@ async fn a_limit_and_a_stop_hold_without_the_sensor() {
     if own_process::rerun_with_env(&[(SWITCH, "19900")]) {
         return;
     }
-    let fast = [("X:cm.VELO", 60.0), ("X:cm.ACCL", 0.5)];
-    let f = boot_on(&AXES.replace(POSITION, ALARMING), &fast, FOLLOW).await;
+    // The switch is 2 s away, time enough for the stop on a busy machine.
+    let slow = [("X:cm.VELO", 10.0), ("X:cm.ACCL", 0.2)];
+    let f = boot_on(&AXES.replace(POSITION, ALARMING), &slow, FOLLOW).await;
     let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
         .await
         .unwrap();

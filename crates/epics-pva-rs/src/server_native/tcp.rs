@@ -6646,7 +6646,7 @@ struct SubscriberSet {
     host: Arc<HostQueue>,
     seats: Seats,
     ready: VecDeque<(u32, TxFrame)>,
-    /// Those that ended, until their frames have left the [`ReplyLine`].
+    /// Those that ended, until their frames have a place in the [`ReplyLine`].
     ended: Vec<Hosted>,
     /// [`WaitingReplies::due`], taken over.
     due: VecDeque<(u64, Due)>,
@@ -6714,12 +6714,7 @@ impl SubscriberSet {
             seat,
             debt: 0,
         });
-        let mut turns = self.host.lock();
-        turns.line.push_back(key);
-        if let Some(seen) = &mut self.seen {
-            seen.unasked = turns.line.len();
-        }
-        drop(turns);
+        self.host.lock().line.push_back(key);
         self.unpolled = true;
         // The writer holds nothing of the op that had this one's ioid before.
         self.host.replies.waiting.lock().ended.clear();
@@ -6815,9 +6810,7 @@ impl SubscriberSet {
         if let Some(first) = first {
             first.wake();
         }
-        if !self.waits {
-            self.ended.clear();
-        }
+        self.ended.clear();
     }
 
     fn take_leaving(&mut self, frames: usize) -> impl Iterator<Item = Queued> + '_ {
@@ -26160,6 +26153,46 @@ mod put_answer_line_tests {
         assert_eq!(next(line), None);
     }
 
+    /// A slow source or a put that waits for its updates keeps the line past
+    /// the connection.
+    #[test]
+    fn a_line_whose_writer_is_gone_keeps_no_answer() {
+        use crate::pvdata::{ScalarType, TypedScalarArray};
+        let host = Arc::new(HostQueue::new(1, 1));
+        let line = &host.replies;
+        let values: Arc<[f64]> = Arc::new([0.0; 4]);
+        let rpc = |ioid| {
+            let array = TypedScalarArray::Double(values.clone().into());
+            let desc = FieldDesc::ScalarArray(ScalarType::Double);
+            let value = RpcReply::Value(desc, PvField::ScalarArrayTyped(array));
+            let body = AnswerBody::Rpc(Box::new(RpcAnswer {
+                result: Ok(value),
+                log: Default::default(),
+                ioid,
+                subcmd: 0,
+                order: ByteOrder::Little,
+                stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                held: 32,
+            }));
+            Answer {
+                body,
+                ..answer(1, ioid)
+            }
+        };
+        let writer = AnswerIntake { host: host.clone() };
+        line.join(rpc(1), true);
+        let read = ReplyTurn::take(&host, AnswersOf::Op(9));
+        line.join(rpc(2), true);
+        let waits = line.join(rpc(3), false).unwrap();
+        assert_eq!(Arc::strong_count(&values), 4);
+        drop(writer);
+        assert_eq!(Arc::strong_count(&values), 1);
+        line.updates_delivered(waits);
+        drop(read);
+        assert_eq!(line.join(rpc(4), true), None);
+        assert_eq!(Arc::strong_count(&values), 1);
+    }
+
     /// The answer of an op's last request may be in line when the client has used
     /// its ioid again and destroys that op, which has ended too.
     #[epics_macros_rs::epics_test]
@@ -26552,6 +26585,74 @@ mod reply_order_tests {
         assert!(wire.written_now().await.is_empty());
         let _ends = (wire.reply(later, 4), wire.reply(read, 2));
         assert_eq!(wire.written(4).await, [2, 3, 4, 5]);
+    }
+
+    /// The writer runs on while the source reads.
+    #[epics_macros_rs::epics_test]
+    async fn an_event_that_leaves_during_a_read_is_written_behind_its_reply() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let host = wire.tx.tx.host.clone();
+        let subscribers = &mut wire.queues.subscribers;
+        let source = async {
+            post.send(1).unwrap();
+            subscribers.take_turns().await;
+            subscribers.leave();
+        };
+        let ((), read) = read_in_turn(&host, 2, source).await;
+        let _end = wire.reply(read, 2);
+        assert_eq!(wire.written(2).await, [2, 1]);
+    }
+
+    /// A read begins as the writer has numbered the events and not yet let
+    /// them go.
+    #[epics_macros_rs::epics_test]
+    async fn events_that_leave_wake_the_reply_behind_them() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let _put = wire.put(2);
+        post.send(1).unwrap();
+        wire.queues.subscribers.take_turns().await;
+        let host = wire.tx.tx.host.clone();
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = woken.clone();
+        let waker = Waker::from(Arc::new(Meanwhile(move || {
+            seen.store(true, Ordering::Relaxed)
+        })));
+        let subscribers = &mut wire.queues.subscribers;
+        let turns = host.lock();
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| subscribers.leave());
+            while host.replies.waiting.lock().events.is_none() {
+                std::thread::yield_now();
+            }
+            let read = ReplyTurn::take(&host, AnswersOf::Op(0));
+            let mut come = std::pin::pin!(read.come());
+            let polled = come.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(polled.is_pending());
+            drop(turns);
+            writer.join().unwrap();
+            assert!(read.has_come());
+        });
+        assert!(woken.load(Ordering::Relaxed));
+    }
+
+    /// The read loop sends the DESTROY_CHANNEL of an ended channel once its
+    /// monitors have ended.
+    #[epics_macros_rs::epics_test]
+    async fn a_monitor_has_ended_once_its_events_have_their_place() {
+        let mut wire = Wire::new(8);
+        let (monitor, post) = wire.monitor(0).await;
+        post.send(1).unwrap();
+        drop(post);
+        let read = wire.read();
+        let mut ended = std::pin::pin!(all_ended(vec![monitor.end()]));
+        wire.queues.subscribers.take_turns().await;
+        assert!(polled(ended.as_mut()).is_pending());
+        wire.queues.subscribers.leave();
+        assert!(polled(ended.as_mut()).is_ready());
+        let _ends = (wire.get(3), wire.reply(read, 2));
+        assert_eq!(wire.written(3).await, [2, 1, 3]);
     }
 
     /// Reads that go on beginning keep no event from the client: it waits for

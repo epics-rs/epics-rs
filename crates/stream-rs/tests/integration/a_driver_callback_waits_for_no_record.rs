@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Write;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
@@ -103,7 +103,7 @@ impl PortDriver for Dev {
             bands_take_rec(&self.db);
         }
         let first = writes.iter().filter(|w| *w == data).count() == 1;
-        if data == b"F\n" && first {
+        if data.ends_with(b"F\n") && first {
             self.base.interrupts.notify(event(4));
         }
         if data == b"LOST\n" && first {
@@ -176,8 +176,12 @@ impl PortDriver for Dev {
                     message: "no input".into(),
                 });
             }
-            buf[..piece.len()].copy_from_slice(piece);
-            return OctetReadResult::ok(piece.len(), EomReason::empty());
+            let (read, rest) = piece.split_at(buf.len().min(piece.len()));
+            buf[..read.len()].copy_from_slice(read);
+            if !rest.is_empty() {
+                self.pieces.push_front(rest.to_vec());
+            }
+            return OctetReadResult::ok(read.len(), EomReason::empty());
         }
         if std::mem::take(&mut self.asked) {
             self.wait_to_go();
@@ -240,6 +244,17 @@ impl Dev {
     }
 }
 
+type Callback = Box<dyn FnOnce(&PortHandle) + Send>;
+/// The driver's callback that the subroutine `driver` waits for.
+static IN_THE_CYCLE: Mutex<Option<Callback>> = Mutex::new(None);
+
+pub(super) fn in_the_cycle(callback: impl FnOnce(&PortHandle) + Send + 'static) {
+    *IN_THE_CYCLE.lock().unwrap() = Some(Box::new(callback));
+}
+
+/// Whether the port knows no terminators.
+pub(super) static NO_EOS: AtomicBool = AtomicBool::new(false);
+
 pub(super) struct Ioc {
     /// The protocol file's, which `streamReload` reads again.
     dir: tempfile::TempDir,
@@ -283,7 +298,9 @@ pub(super) async fn ioc_on(
     let interrupts = InterfaceMask::OCTET | InterfaceMask::INT32;
     let writes = Arc::new(Mutex::new(Vec::new()));
     let mut base = PortDriverBase::new(PORT, 1, flags, interfaces, interrupts);
-    base.install_octet_interpose(Box::new(EosInterpose::default()));
+    if !NO_EOS.load(Ordering::Relaxed) {
+        base.install_octet_interpose(Box::new(EosInterpose::default()));
+    }
     let db = Arc::new(PvDatabase::new());
     let go = Arc::new(Mutex::new(None));
     let read_time = Arc::new(Mutex::new(Duration::ZERO));
@@ -318,6 +335,13 @@ pub(super) async fn ioc_on(
     beside(&port);
 
     let builder = asyn_rs::adapter::register_asyn_device_support_for_builder(IocBuilder::new());
+    let driver = port.clone();
+    let builder = builder.register_subroutine("driver", move |_| {
+        if let Some(callback) = IN_THE_CYCLE.lock().unwrap().take() {
+            std::thread::scope(|scope| drop(scope.spawn(|| callback(&driver))));
+        }
+        Ok(0)
+    });
     let ioc = stream_rs::dev::register(builder)
         .with_database(db.clone())
         .db_string(records, &HashMap::new())

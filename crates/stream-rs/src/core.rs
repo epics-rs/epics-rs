@@ -293,11 +293,12 @@ pub enum Entry<'a> {
 }
 
 /// Input that waits for an `in`: `input_buffer`, `unparsed_input`,
-/// `ended_input`, `rest` and `ages` of [`StreamCore`].
+/// `ended_input`, `old_input`, `rest` and `ages` of [`StreamCore`].
 #[derive(Default)]
 struct KeptInput {
     /// Input was lost before it.
     lost: bool,
+    old: bool,
     buffer: StreamBuffer,
     status: Option<StreamIoStatus>,
     ended: usize,
@@ -397,6 +398,20 @@ impl KeptInput {
         size_of::<Self>() + self.buffer.capacity() + self.ages.later.capacity() * size_of::<Part>()
     }
 
+    /// More comes behind it, so a line begun that a new connection has ended
+    /// is no input.
+    fn drop_ended_line(&mut self) {
+        let ended = std::mem::take(&mut self.ended);
+        if ended > 0 {
+            let left = self.buffer.length().saturating_sub(ended);
+            self.buffer.truncate(left as isize);
+            self.ages.cut_off(left, left);
+            if left == 0 {
+                (self.status, self.rest) = (None, false);
+            }
+        }
+    }
+
     /// It needs no timeout to end, nor has it a new connection, nor was any
     /// lost before it.
     fn is_whole(&self) -> bool {
@@ -425,6 +440,17 @@ impl InputBehind {
         self.inputs.push_back(input);
     }
 
+    /// `input` came behind all of these.
+    fn add(&mut self, input: KeptInput) {
+        if let Some(mut last) = self.pop_back() {
+            last.drop_ended_line();
+            if last.lost || last.status.is_some() {
+                self.push_back(last);
+            }
+        }
+        self.push_back(input);
+    }
+
     fn pop_back(&mut self) -> Option<KeptInput> {
         let last = self.inputs.pop_back()?;
         self.size -= last.size();
@@ -451,6 +477,22 @@ impl InputBehind {
 
     fn is_full(&self, kept: usize, limit: usize) -> bool {
         kept >= if self.full { limit / 2 } else { limit }
+    }
+}
+
+/// What an I/O Intr record keeps over the `@init` of a new connection, which
+/// neither reads nor drops it. The time since is not the record's.
+struct Aside {
+    inputs: InputBehind,
+    since: Instant,
+}
+
+impl Aside {
+    fn now() -> Self {
+        Self {
+            inputs: InputBehind::default(),
+            since: Instant::now(),
+        }
     }
 }
 
@@ -850,7 +892,7 @@ impl<H: StreamCoreHooks> StreamCoreLock<H> {
         let bus_timer = matches!(entry, Entry::BusTimer(_));
         if !bus_timer && (core.has(ABORTED) || self.owner.has_ended(run)) {
             match entry {
-                Entry::AsyncConnect(_) => core.init_owed.set(InitOwed::Now),
+                Entry::AsyncConnect(_) => core.owe_init(),
                 Entry::AsyncDisconnect => core.owe_at_connect(),
                 Entry::Read(status, input) => core.refuse_input(status, input.bytes()),
                 _ => {}
@@ -1232,11 +1274,16 @@ pub struct StreamCore<H: StreamCoreHooks> {
     /// `in`, if there is any.
     unparsed_input: Cell<Option<StreamIoStatus>>,
     /// The bytes at the end of `input_buffer` that a new connection has made a
-    /// whole input: what comes by it takes their place.
+    /// whole input, with the terminator before them: what comes by it takes
+    /// their place.
     ended_input: Cell<usize>,
+    /// What is in `input_buffer` came by an earlier connection.
+    old_input: Cell<bool>,
     /// What came behind that input, each after a loss or whole by itself: none
     /// of these while an `in` waits.
     behind: RefCell<InputBehind>,
+    /// Only while an `@init` runs for a new connection.
+    aside: RefCell<Option<Aside>>,
     /// The line whose rest is skipped.
     cut_line: RefCell<Option<CutLine>>,
     /// When the bus's driver made the callback that runs.
@@ -1334,7 +1381,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             last_error_time: Cell::new(0),
             unparsed_input: Cell::new(None),
             ended_input: Cell::new(0),
+            old_input: Cell::new(false),
             behind: RefCell::default(),
+            aside: RefCell::default(),
             cut_line: RefCell::new(None),
             driver_called: Cell::new(None),
             output_line: RefCell::new(StreamBuffer::new()),
@@ -1879,16 +1928,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// Whether the start waits for the end of a new connection's `@init`. It
-    /// goes ahead with a value the `@init` could read over, and with lines
-    /// that have come already.
+    /// goes ahead with a value the `@init` could read over.
     fn init_goes_first(&self, start_mode: StartMode) -> bool {
         match start_mode {
             StartMode::StartInit => false,
-            StartMode::StartAsync => {
-                self.running()
-                    || (self.unparsed_input.get().is_none()
-                        && self.behind.borrow().inputs.is_empty())
-            }
+            StartMode::StartAsync => true,
             StartMode::StartNormal => !self.on_init.borrow().reads_over,
         }
     }
@@ -1989,6 +2033,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// The `@init` run ends.
     fn init_ends(&self) {
+        self.take_back();
         if self.init_loss.get() == InitLoss::GoesOn {
             self.init_loss.set(InitLoss::No);
         }
@@ -2007,6 +2052,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         {
             self.reinit.set(Reinit::Lost { then });
             self.clear_flags(BUS_PENDING);
+            if self.begun.get() {
+                // the answer to what it has sent
+                self.drop_input();
+            }
             self.finish_protocol(ProtocolResult::Offline);
         }
     }
@@ -2036,7 +2085,16 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             stream_error(&cmsg!(self.name(), b": No businterface attached\n"));
             return false;
         }
+        let listens = self.awaits_input();
         self.forget_run();
+        if let Reinit::Runs { then } = self.reinit.get() {
+            if listens || then.is_some_and(|then| then.mode == StartMode::StartAsync) {
+                // its `in`s are for what comes by its own connection
+                self.put_aside(|input| input.old);
+            }
+        } else {
+            self.take_back();
+        }
         if !self.can_start(start_mode) {
             return false;
         }
@@ -2119,6 +2177,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `finishProtocol(status)`
     pub fn finish_protocol(&self, status: ProtocolResult) {
         let mut status = status;
+        if status == ProtocolResult::Abort {
+            self.aside.take();
+        }
         debug!(format!(
             "StreamCore::finishProtocol({}, {}) {}bus owner\n",
             self.name(),
@@ -2346,7 +2407,13 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// `evalOut`
     fn eval_out(&self) -> Result<(), ProtocolResult> {
         // flush all unread input
-        self.drop_input();
+        if self.aside.borrow().is_some() && !self.begun.get() {
+            // only what comes from here on answers the `@init`
+            self.at_last_input(|| self.drop_begun_line());
+            self.put_aside(|_| true);
+        } else {
+            self.drop_input();
+        }
         self.read.set(true);
         self.cut_line.take();
         self.input_line.borrow_mut().clear();
@@ -2748,6 +2815,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.begin_age();
         } else {
             self.ages.take();
+            self.ended_input.set(0);
+            self.old_input.set(false);
         }
     }
 
@@ -2784,10 +2853,25 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.has(ASYNC_MODE) || !self.running()
     }
 
+    /// What comes is the input of an I/O Intr run, unless the `@init` of the
+    /// new connection reads it before it has sent anything.
+    fn keeps_lines(&self) -> bool {
+        self.unasked() || self.aside.borrow().is_some() && !self.begun.get()
+    }
+
     /// The bus's own terminator, where it ends the lines of the input for want
     /// of a protocol that tells their end.
     fn bus_terminator(&self) -> Option<Arc<[u8]>> {
-        if !self.unasked()
+        if self.unasked() {
+            self.kept_terminator()
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::bus_terminator`] of what is kept.
+    fn kept_terminator(&self) -> Option<Arc<[u8]>> {
+        if !self.keeps_lines()
             || !self.timeout_ends_input()
             || self.in_terminator_defined.load(Ordering::Relaxed)
         {
@@ -2801,64 +2885,82 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// not for a terminator to tell. True for an `in` that waits with one: its
     /// read is to time out.
     fn input_ends(&self) -> bool {
+        self.cut_line.take();
+        let waits = self.active_command.get() == IN;
+        if !waits {
+            self.at_last_input(|| {
+                let timed = self.timeout_ends_input();
+                if timed && self.is_whole() {
+                    // what comes by the new connection does not go on with it
+                } else if timed || self.is_whole() {
+                    self.end_begun_line();
+                } else {
+                    self.drop_begun_line();
+                }
+            });
+        }
+        self.old_input.set(self.input_buffer.borrow().is_set());
+        let mut aside = self.aside.borrow_mut();
+        let aside = aside.iter_mut().flat_map(|aside| &mut aside.inputs.inputs);
+        for input in aside.chain(&mut self.behind.borrow_mut().inputs) {
+            input.old = true;
+        }
         if self.init_owed.get() == InitOwed::AtConnect {
             self.owe_now();
         }
-        self.cut_line.take();
-        if self.active_command.get() == IN {
-            return self.input_buffer.borrow().is_set();
-        }
-        self.at_last_input(|| {
-            if self.timeout_ends_input() && self.unasked() && self.is_whole() {
-                // what comes by the new connection does not go on with it
-            } else if self.timeout_ends_input()
-                || self.unparsed_input.get() == Some(StreamIoStatus::StreamIoEnd)
-            {
-                self.end_begun_line();
-            } else {
-                self.drop_begun_line();
-            }
-        });
-        false
+        waits && self.input_buffer.borrow().is_set()
     }
 
-    /// The input kept needs no timeout to end, nor has it a new connection.
+    /// The input kept needs no timeout to end.
     fn is_whole(&self) -> bool {
-        use StreamIoStatus::{StreamIoEnd, StreamIoTimeout};
-        self.ended_input.get() == 0
-            && matches!(
-                self.unparsed_input.get(),
-                Some(StreamIoEnd | StreamIoTimeout)
-            )
+        let status = self.unparsed_input.get();
+        status.is_some_and(|status| self.is_end(status))
+    }
+
+    fn is_end(&self, status: StreamIoStatus) -> bool {
+        status == StreamIoStatus::StreamIoEnd
+            || status == StreamIoStatus::StreamIoTimeout && self.timeout_ends_input()
     }
 
     fn end_begun_line(&self) {
         if self.unparsed_input.get().is_some() {
             self.unparsed_input.set(Some(StreamIoStatus::StreamIoEnd));
-            let begun = {
-                let buffer = self.input_buffer.borrow();
-                buffer.length() - self.whole_lines(&buffer)
+            let buffer = self.input_buffer.borrow();
+            let (lines, begun) = buffer.bytes().split_at(self.whole_lines(&buffer));
+            let ended = if begun.is_empty() {
+                0
+            } else {
+                let terminator = self.line_terminator();
+                let before = lines.ends_with(&terminator).then_some(terminator.len());
+                begun.len() + before.unwrap_or(0)
             };
-            self.ended_input.set(begun);
+            self.ended_input.set(ended);
         }
     }
 
-    /// What there was of it.
+    /// What there was of it. The lines before it are whole, and need no more
+    /// input.
     fn drop_begun_line(&self) -> Option<StreamBuffer> {
         let status = self.unparsed_input.get()?;
-        if status == StreamIoStatus::StreamIoEnd {
+        if self.is_end(status) {
             return None;
         }
         let input = self.input_buffer.take();
         let whole = self.whole_lines(&input);
+        let (end, status) = match self.kept_terminator() {
+            Some(terminator) if whole > 0 => {
+                (whole - terminator.len(), StreamIoStatus::StreamIoEnd)
+            }
+            _ => (whole, status),
+        };
         let begun = if whole == 0 {
             input
         } else {
             let (lines, begun) = input.bytes().split_at(whole);
-            self.input_buffer.borrow_mut().set(lines);
+            self.input_buffer.borrow_mut().set(&lines[..end]);
             StreamBuffer::from_bytes(begun)
         };
-        self.ages.borrow_mut().cut_off(whole, whole);
+        self.ages.borrow_mut().cut_off(end, whole);
         self.keep_input(status);
         begun.is_set().then_some(begun)
     }
@@ -2872,7 +2974,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.cut_line.replace(Some(CutLine {
             line: StreamBuffer::from_bytes(&line[line.len().saturating_sub(split)..]),
             counted,
-            heard: self.unasked().then(|| self.came()),
+            heard: self.keeps_lines().then(|| self.came()),
             skipped: 0,
         }));
     }
@@ -2906,6 +3008,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let rest = StreamBuffer::from_bytes(rest.bytes());
         let begun = &rest.bytes()[self.whole_lines(&rest)..];
         if matches!(status, StreamIoSuccess | StreamIoTimeout) && !begun.is_empty() {
+            self.begin_input(false);
             self.at_last_input(|| {
                 self.append_input(status, begun.len() as isize, begun);
                 self.keep_input(status);
@@ -2940,9 +3043,10 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// What was lost came behind all input that is kept.
     fn loss_waits(&self) {
+        self.at_last_input(|| self.drop_ended_line());
         let mut behind = self.behind.borrow_mut();
         match behind.inputs.back_mut() {
-            Some(last) if last.status.is_none() => last.lost = true,
+            Some(last) if last.status.is_none() && !last.old => last.lost = true,
             _ => behind.push_back(KeptInput {
                 lost: true,
                 ..KeptInput::default()
@@ -2976,20 +3080,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// Too much is kept for the `in`s to come: the line begun is lost.
     fn lose_begun_line(&self) {
         self.say_too_long();
-        let begun = self.at_last_input(|| {
-            let begun = self.drop_begun_line();
-            if let Some(terminator) = self.bus_terminator()
-                && self.unparsed_input.get().is_some()
-            {
-                let line = self.input_buffer.borrow().length();
-                let end = line - terminator.len();
-                self.input_buffer.borrow_mut().truncate(end as isize);
-                self.ages.borrow_mut().cut_off(end, line);
-                self.keep_input(StreamIoStatus::StreamIoEnd);
-            }
-            begun
-        });
-        if let Some(line) = begun {
+        if let Some(line) = self.at_last_input(|| self.drop_begun_line()) {
             self.cut(line.bytes(), true);
         }
         self.loss_waits();
@@ -2999,7 +3090,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// begun is lost first, up to its end in `input`.
     fn keep_early_input(&self, status: StreamIoStatus, size: isize, input: &[u8]) {
         use StreamIoStatus::StreamIoSuccess;
-        let bounded = size > 0 && self.timeout_ends_input() && self.unasked();
+        let bounded = size > 0 && self.timeout_ends_input() && self.keeps_lines();
         let (last, last_length) = self.at_last_input(|| {
             (
                 self.unparsed_input.get(),
@@ -3008,11 +3099,17 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         });
         let open = last == Some(StreamIoSuccess);
         let before = self.input_buffer.borrow().length();
+        let (aside, aside_size) = match &*self.aside.borrow() {
+            Some(aside) if !(self.init_runs() && self.begun.get()) => {
+                (aside.inputs.length(), aside.inputs.size)
+            }
+            _ => (0, 0),
+        };
         let too_long = if bounded {
             open && self.is_too_long(last_length)
         } else if size > 0 {
             let limit = self.input_limit() + self.in_terminator.borrow().length();
-            let kept = before + self.behind.borrow().length();
+            let kept = before + self.behind.borrow().length() + aside;
             let (full, was) = self.behind.borrow_mut().fills(kept, limit);
             if full && was {
                 self.lose_input(status, input);
@@ -3031,7 +3128,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
             return;
         }
-        let before = before + self.behind.borrow().size;
+        let before = before + self.behind.borrow().size + aside_size;
         if bounded && !open {
             let (full, was) = self.behind.borrow_mut().fills(before, INPUT_SIZE);
             if full {
@@ -3041,9 +3138,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.lose_input(status, input);
                 return;
             }
-            if self.at_last_input(|| self.is_whole()) {
-                self.behind.borrow_mut().push_back(KeptInput::default());
-            }
+        }
+        if size > 0 {
+            self.begin_input(bounded);
         }
         self.at_last_input(|| {
             self.append_input(status, size, input);
@@ -3058,6 +3155,35 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             self.input_lost();
             self.lose_input(status, rest.bytes());
         }
+    }
+
+    /// What comes now goes on with the last that is kept, but not with what is
+    /// whole by itself or came by an earlier connection.
+    fn begin_input(&self, bounded: bool) {
+        let lost = {
+            let behind = self.behind.borrow();
+            behind.inputs.back().is_some_and(|last| last.lost)
+        };
+        let begins = self.at_last_input(|| {
+            if self.old_input.get() {
+                self.drop_ended_line();
+                let kept = lost || self.unparsed_input.get().is_some();
+                self.old_input.set(kept);
+                kept
+            } else {
+                bounded && self.is_whole()
+            }
+        });
+        if begins {
+            self.behind.borrow_mut().push_back(KeptInput::default());
+        }
+    }
+
+    fn drop_ended_line(&self) {
+        let mut input = KeptInput::default();
+        self.swap_input(&mut input);
+        input.drop_ended_line();
+        self.swap_input(&mut input);
     }
 
     /// The input of the `in` is too long. Its first `end` bytes are the line,
@@ -3087,7 +3213,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// Whether what comes next is skipped up to the end of its line.
     fn skip_cut_line(&self) -> bool {
         let skips = if self.timeout_ends_input() {
-            self.has(ACCEPT_INPUT) && self.bus_terminator().is_some()
+            self.has(ACCEPT_INPUT) && self.kept_terminator().is_some()
         } else {
             self.has(ACCEPT_INPUT) || self.cut_begun_line()
         };
@@ -3100,7 +3226,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// The last `size` bytes of the input went on with its last line: takes
     /// off what is behind the end of that, if they have it.
     fn take_behind_open_line(&self, size: usize) -> Option<StreamBuffer> {
-        let terminator = self.bus_terminator()?;
+        let terminator = self.kept_terminator()?;
         let rest = {
             let input = self.input_buffer.borrow();
             let from = (input.length() - size).saturating_sub(terminator.len() - 1);
@@ -3125,19 +3251,23 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         line.append(input);
         let begun = &line.bytes()[self.whole_lines(&line)..];
         let is_whole =
-            self.timeout_ends_input() && self.unasked() && self.bus_terminator().is_none();
+            self.timeout_ends_input() && self.keeps_lines() && self.kept_terminator().is_none();
         if status == StreamIoStatus::StreamIoSuccess && !begun.is_empty() && !is_whole {
             self.cut(begun, counted);
         }
     }
 
-    /// The run ends with the loss its `in` found, and what came behind that is
-    /// the input.
+    /// The run ends with the loss its `in` found. What came behind that is
+    /// input behind what waited for the end of an `@init`.
     fn meet_loss(&self) {
         let mut behind = self.behind.take();
+        if let Some(next) = behind.inputs.front_mut() {
+            next.lost = false;
+        }
+        self.clear_input();
         self.finish_protocol(ProtocolResult::Fault);
-        self.swap_input(&mut behind.pop_front().unwrap_or_default());
-        self.behind.replace(behind);
+        let kept = self.take_kept();
+        self.keep_in_order(kept, behind);
     }
 
     /// The input is used up: whether there is one behind it, no loss between.
@@ -3169,6 +3299,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         std::mem::swap(&mut *self.input_buffer.borrow_mut(), &mut kept.buffer);
         kept.status = self.unparsed_input.replace(kept.status);
         kept.ended = self.ended_input.replace(kept.ended);
+        kept.old = self.old_input.replace(kept.old);
         kept.rest = self.rest.replace(kept.rest);
         std::mem::swap(&mut *self.ages.borrow_mut(), &mut kept.ages);
     }
@@ -3199,7 +3330,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             let silence = self.came().saturating_duration_since(heard);
             silence.as_millis() as u64 > self.read_timeout.get()
         });
-        if timeout_ends && (silent || self.unasked() && terminator.is_empty()) {
+        if timeout_ends && (silent || self.keeps_lines() && terminator.is_empty()) {
             *cut_line = None;
             return Some(input);
         }
@@ -3221,7 +3352,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if end.is_some() || status == StreamIoEnd || timed_out {
             *cut_line = None;
         } else {
-            *heard = self.unasked().then(|| self.came());
+            *heard = self.keeps_lines().then(|| self.came());
             if longest == usize::MAX {
                 let split = terminator.len().saturating_sub(1);
                 line.remove_front(line.length().saturating_sub(split));
@@ -3263,7 +3394,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if own.is_set() {
             own.bytes().into()
         } else {
-            self.bus_terminator().unwrap_or_default()
+            self.kept_terminator().unwrap_or_default()
         }
     }
 
@@ -3277,6 +3408,62 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         whole
     }
 
+    /// What is kept and comes with no run under way is the input of an I/O Intr
+    /// run.
+    fn awaits_input(&self) -> bool {
+        !self.running() && self.has(ACCEPT_INPUT)
+    }
+
+    /// What is kept up to the last that is `aside` waits for the end of the
+    /// `@init`.
+    fn put_aside(&self, aside: impl Fn(&KeptInput) -> bool) {
+        let mut behind = self.take_kept();
+        let count = behind
+            .inputs
+            .iter()
+            .rposition(aside)
+            .map_or(0, |last| last + 1);
+        let mut aside = self.aside.borrow_mut();
+        let Aside { inputs, .. } = aside.get_or_insert_with(Aside::now);
+        for input in (0..count).map_while(|_| behind.pop_front()) {
+            inputs.add(input);
+        }
+        self.behind.replace(behind);
+        self.next_input();
+    }
+
+    /// It is the next input again.
+    fn take_back(&self) {
+        let Some(Aside { mut inputs, since }) = self.aside.take() else {
+            return;
+        };
+        let now = Instant::now();
+        for input in &mut inputs.inputs {
+            input.ages.stood(since, now);
+        }
+        let later = self.take_kept();
+        self.keep_in_order(inputs, later);
+    }
+
+    fn take_kept(&self) -> InputBehind {
+        let mut input = KeptInput::default();
+        self.swap_input(&mut input);
+        let mut kept = self.behind.take();
+        if input.status.is_some() {
+            kept.push_front(input);
+        }
+        kept
+    }
+
+    fn keep_in_order(&self, mut inputs: InputBehind, later: InputBehind) {
+        inputs.full = later.full;
+        for input in later.inputs {
+            inputs.add(input);
+        }
+        self.behind.replace(inputs);
+        self.next_input();
+    }
+
     /// No `in` gets what is in the input buffer.
     fn drop_input(&self) {
         self.behind.take();
@@ -3288,6 +3475,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         self.input_buffer.borrow_mut().clear();
         self.unparsed_input.set(None);
         self.ended_input.set(0);
+        self.old_input.set(false);
         self.rest.set(false);
         self.ages.take();
         self.stands.set(None);
@@ -4045,18 +4233,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         if size != 0 || ends {
             let mut buffer = self.input_buffer.borrow_mut();
             let mut ages = self.ages.borrow_mut();
-            let mut cut_off = |size: usize| {
-                let left = buffer.length().saturating_sub(size);
+            if size < 0 {
+                let left = buffer.length().saturating_sub(size.unsigned_abs());
                 buffer.truncate(left as isize);
                 ages.cut_off(left, left);
-            };
-            if size < 0 {
-                cut_off(size.unsigned_abs());
             } else {
-                let ended = if size > 0 { self.ended_input.take() } else { 0 };
-                if ended > 0 {
-                    cut_off(ended);
-                }
                 ages.go_on(buffer.length(), || self.came());
                 buffer.append(input);
             }
@@ -5131,7 +5312,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
         if active == END {
             // asynchronous connect
-            self.init_owed.set(InitOwed::Now);
+            self.owe_init();
         } else if active != CONNECT {
             stream_error(&cmsg!(format!(
                 "{}: connectCallback({}) called unexpectedly during command {}\n",
@@ -5170,10 +5351,15 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
+    /// The connection has its `@init`.
+    fn owe_init(&self) {
+        self.init_owed.set(InitOwed::Now);
+    }
+
     /// The connection has its `@init` behind the run under way, which wipes
     /// what that has sent unless it reads it back.
     fn owe_now(&self) {
-        self.init_owed.set(InitOwed::Now);
+        self.owe_init();
         let read_back = !self.begun.get() && self.on_init.borrow().reads_over;
         if self.running() && self.on_init.borrow().is_set() && !read_back {
             self.cut.set(true);

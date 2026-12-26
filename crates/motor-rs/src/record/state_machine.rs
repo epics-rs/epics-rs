@@ -477,7 +477,7 @@ impl MotorRecord {
             self.settle_place();
         }
         let target = if newer { known } else { self.pos.dval };
-        let diff = (target - self.pos.drbv).abs();
+        let diff = (target - self.readback_place()).abs();
 
         // C `maybeRetry` (motorRecord.cc:1049): the retry comparison is
         // `fabs(pmr->diff) >= pmr->rdbd` — inclusive of the boundary.

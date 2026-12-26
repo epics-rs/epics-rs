@@ -93,6 +93,8 @@ impl MotorRecord {
                 self.internal.in_flight = self.internal.in_flight.max(new.unwrap_or_default());
                 if new == Some(InFlight::Motion) {
                     self.internal.asked.motion_sent();
+                    self.internal.load_sent = None;
+                    self.internal.motor_counter = None;
                 }
                 if acts {
                     self.internal.refusal_stands = false;
@@ -203,7 +205,7 @@ impl MotorRecord {
     }
 
     pub(super) fn misses_target(&self) -> bool {
-        (self.internal.ldvl - self.pos.drbv).abs() >= self.retry.rdbd
+        (self.internal.ldvl - self.readback_place()).abs() >= self.retry.rdbd
     }
 
     pub(super) fn leave_for_newer_target(&mut self) {
@@ -252,6 +254,11 @@ impl MotorRecord {
         let taken = shown.mres / after.taken.mres;
         let refused = shown.mres / after.refused.mres;
         self.internal.sent.recount(taken);
+        // Of counts worth something else now RBV alone tells the place.
+        self.internal.load_sent.take_if(|_| shown != after.taken);
+        self.internal
+            .motor_counter
+            .take_if(|_| shown != after.refused);
         for load in &mut self.internal.loads {
             load.to *= taken;
             load.dval *= refused;
@@ -297,6 +304,11 @@ impl MotorRecord {
     fn unload_refused(&mut self) {
         if self.internal.load_refused() {
             self.end_loading(false);
+            let refused = &self.internal.refused;
+            self.internal.load_sent.take_if(|sent| {
+                let position = sent.position();
+                refused.contains(&MotorCommand::SetPosition { position })
+            });
         }
     }
 
@@ -325,6 +337,14 @@ impl MotorRecord {
             self.mark(m::MSTA);
         }
         self.stat.msta = msta;
+        let contact = !msta.contains(MstaFlags::COMM_ERR);
+        if let Some(sent) = self.internal.load_sent.take_if(|_| contact) {
+            // One of its own reads what it did or the place at ERES, to a count.
+            let off = |count: f64| (f64::from(rep) - count).abs();
+            let own = off(f64::from(sent.rep)) + 1.0;
+            let own = own.min(off(sent.place / self.encoder_resolution()));
+            self.internal.motor_counter = (off(sent.position()) < own).then_some(sent.mres);
+        }
         self.stat.vbas_unsupported = !status.vbas_supported;
         // C devMotorAsyn.c:469-474.
         let rvel = epics_base_rs::types::c_cast::f64_to_i32(status.velocity().floor());
@@ -512,6 +532,16 @@ impl MotorRecord {
         other.map_or_else(|| self.resolution(), |c| c.now)
     }
 
+    /// MRES where there is no usable ERES.
+    pub(super) fn encoder_resolution(&self) -> f64 {
+        let Resolution { mres, eres } = self.counted_in();
+        if eres.is_finite() && eres != 0.0 {
+            eres
+        } else {
+            mres
+        }
+    }
+
     /// Whether the user's high limit switch is the controller's.
     pub(crate) fn same_polarity(&self) -> bool {
         (self.conv.dir == MotorDir::POS) == (self.counted_in().mres >= 0.0)
@@ -587,13 +617,16 @@ impl MotorRecord {
         if urip && self.conv.rdbl_error {
             return false;
         }
-        let Resolution { mres, eres } = self.counted_in();
+        let mres = self.counted_in().mres;
         self.pos.rrbv = if encoder { self.pos.rep } else { self.pos.rmp };
         if let Some(rdbl_value) = self.conv.rdbl_value.filter(|_| urip) {
             self.pos.rrbv = coordinate::to_long(((rdbl_value * self.conv.rres) / mres).round());
         }
-        let eres_valid = eres.is_finite() && eres != 0.0;
-        let resolution = if encoder && eres_valid { eres } else { mres };
+        let resolution = if encoder {
+            self.encoder_resolution()
+        } else {
+            mres
+        };
         self.pos.drbv = coordinate::raw_to_dial(self.pos.rrbv, resolution);
         true
     }

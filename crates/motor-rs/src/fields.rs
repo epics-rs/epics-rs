@@ -509,6 +509,22 @@ pub struct PositionLoad {
     pub(crate) sent_for: Option<f64>,
 }
 
+/// A position on its way to the controller, the MRES it is counted in, and what
+/// the encoder read before it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LoadSent {
+    pub place: f64,
+    pub mres: f64,
+    pub rep: i32,
+}
+
+impl LoadSent {
+    /// As the controller gets it.
+    pub(crate) fn position(&self) -> f64 {
+        self.place / self.mres
+    }
+}
+
 /// What one count of the motor and of the encoder is worth.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Resolution {
@@ -689,6 +705,10 @@ pub struct InternalFields {
     pub refusal_stands: bool,
     /// The `load_pos` sent and not yet answered, oldest first.
     pub loads: Vec<PositionLoad>,
+    pub(crate) load_sent: Option<LoadSent>,
+    /// What a count of an encoder that is the motor's own counter is worth, from
+    /// a load to the record's next motion: MRES then, whatever ERES says.
+    pub(crate) motor_counter: Option<f64>,
     /// The value DOL gave for a load the port refused: no new target as long as
     /// DOL gives it, LVAL is the target the refusal went back to, and no put
     /// asks for DOL's value.

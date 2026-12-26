@@ -322,7 +322,7 @@ impl MotorRecord {
         }
 
         // C 2391-2395.
-        let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
+        let preferred = self.is_preferred_direction(self.pos.dval, self.leg_from());
         // After the too_small suppression: a request whose error is already
         // inside the deadband completes quietly even when the target sits
         // past a limit. C 2418: nor does a move start on a readback link in
@@ -1252,10 +1252,37 @@ impl MotorRecord {
         }
     }
 
+    /// Where the next leg begins: at DRBV, which a load on its way will change.
+    fn leg_from(&self) -> f64 {
+        if self.internal.in_flight == InFlight::Load {
+            self.readback_place()
+        } else {
+            self.pos.drbv
+        }
+    }
+
+    /// DRBV, but the place loaded until the load is answered, and from there to the
+    /// next motion where a driver with one counter for motor and encoder is: DRBV
+    /// is another place until ERES is what MRES is.
+    pub(super) fn readback_place(&self) -> f64 {
+        self.counted_from_load().unwrap_or(self.pos.drbv)
+    }
+
+    fn counted_from_load(&self) -> Option<f64> {
+        if self.conv.ueip == 0 {
+            return None;
+        }
+        if let Some(sent) = self.internal.load_sent {
+            return Some(sent.place);
+        }
+        let mres = self.internal.motor_counter?;
+        Some(coordinate::raw_to_dial(self.pos.rep, mres))
+    }
+
     fn stands_at(&self) -> f64 {
         let to = self.internal.sent.to;
         let axis = if self.use_relative_moves() {
-            self.pos.drbv
+            self.readback_place()
         } else {
             coordinate::raw_to_dial(self.pos.rmp, self.counted_in().mres)
         };
@@ -1267,9 +1294,15 @@ impl MotorRecord {
     }
 
     /// C 2313-2330: under RDBD for a retry, else under one motor step or inside
-    /// the open SPDB window around DRBV.
+    /// the open SPDB window around DRBV. After a load both the place loaded and
+    /// DRBV are to be there: it takes the next resolution to tell which is right.
     pub(super) fn too_close(&self, dval: f64, retry: bool) -> bool {
-        let (mres, drbv) = (self.conv.mres, self.pos.drbv);
+        let close = |place| self.close_to(place, dval, retry);
+        close(self.readback_place()) && close(self.leg_from())
+    }
+
+    fn close_to(&self, drbv: f64, dval: f64, retry: bool) -> bool {
+        let mres = self.conv.mres;
         if mres == 0.0 {
             return false;
         }
@@ -1426,7 +1459,7 @@ impl MotorRecord {
     }
 
     pub(super) fn move_admitted(&mut self) -> bool {
-        let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
+        let preferred = self.is_preferred_direction(self.pos.dval, self.leg_from());
         !self.loads_position()
             && !self.in_set_mode()
             && self.load_admissible(self.pos.dval)
@@ -1436,7 +1469,7 @@ impl MotorRecord {
 
     /// Whether the limits admit DVAL, with LVIO left as it is.
     fn target_admissible(&self) -> bool {
-        let preferred = self.is_preferred_direction(self.pos.dval, self.pos.drbv);
+        let preferred = self.is_preferred_direction(self.pos.dval, self.leg_from());
         self.load_admissible(self.pos.dval)
             && (self.loads_position() || self.within_soft_limits(preferred))
     }
@@ -1691,7 +1724,7 @@ impl MotorRecord {
         self.mark(m::MIP);
         self.set_dmov(false);
         self.load_resolution(effects);
-        let position = self.raw_position(self.pos.dval);
+        let position = self.send_load(self.pos.dval, effects);
         if self.device_state.is_some() {
             self.internal.loads.push(PositionLoad {
                 position,
@@ -1703,13 +1736,19 @@ impl MotorRecord {
                 sent_for: dol,
             });
         }
-        Self::send_load(position, effects);
     }
 
     /// A pass sends one load: a position takes the place of the one the axis
     /// stands at. With both sent, a controller that refuses the first and takes
     /// the second would have it in counts of another resolution.
-    fn send_load(position: f64, effects: &mut ProcessEffects) {
+    fn send_load(&mut self, place: f64, effects: &mut ProcessEffects) -> f64 {
+        let sent = LoadSent {
+            place,
+            mres: self.sent_in().mres,
+            rep: self.pos.rep,
+        };
+        self.internal.load_sent = Some(sent);
+        let position = sent.position();
         let load = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
         if let Some(place) = effects.commands.iter().position(load) {
             effects.commands.drain(place..=place + 1);
@@ -1718,6 +1757,7 @@ impl MotorRecord {
         effects
             .commands
             .extend([MotorCommand::SetPosition { position }, MotorCommand::Poll]);
+        position
     }
 
     /// A put that turns the axis (`dir`) or gives its place another user value
@@ -1971,8 +2011,7 @@ impl MotorRecord {
             m::OFF
         });
         self.await_load();
-        let position = self.raw_position(place);
-        Self::send_load(position, effects);
+        self.send_load(place, effects);
         true
     }
 

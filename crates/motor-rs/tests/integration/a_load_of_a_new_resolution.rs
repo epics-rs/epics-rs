@@ -222,3 +222,40 @@ async fn a_new_encoder_resolution_put_in_a_move_leaves_it_its_target() {
         }
     }
 }
+
+/// With `ratio` `None` RBV is 20 or 5 between the two puts.
+#[tokio::test(flavor = "multi_thread")]
+async fn motor_and_encoder_resolution_put_one_after_the_other_keep_the_place() {
+    for ratio in [None, Some(1.0)] {
+        for (fields, first) in [(["MRES", "ERES"], 2000.0), (["ERES", "MRES"], 1000.0)] {
+            for settled in [true, false] {
+                let case = format!("{ratio:?} {fields:?} {settled}");
+                let axis = Axis::at_ten(ratio, 3).await;
+                axis.put(fields[0], 0.005).await;
+                if settled {
+                    axis.rests().await;
+                }
+                axis.put(fields[1], 0.005).await;
+                axis.rests().await;
+                assert_eq!(
+                    (axis.field("VAL"), axis.field("RBV")),
+                    (10.0, 10.0),
+                    "{case}"
+                );
+                axis.put("VAL", 12.0).await;
+                let went = Did::Move {
+                    from: 2000.0,
+                    to: 2400.0,
+                };
+                let (val, rbv, did) = axis.end().await;
+                assert_eq!((val, rbv), (12.0, 12.0), "{case}: {did:?}");
+                if settled {
+                    assert_eq!(did, [Did::Load(first), Did::Load(2000.0), went], "{case}");
+                } else {
+                    let end = [Did::Load(2000.0), went];
+                    assert!(did.ends_with(&end), "{case}: {did:?}");
+                }
+            }
+        }
+    }
+}

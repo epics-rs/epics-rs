@@ -44,6 +44,7 @@ enum Sent {
 }
 use Sent::*;
 
+mod encoders;
 mod orders;
 
 impl Axis {
@@ -9515,4 +9516,214 @@ fn a_status_that_answers_a_get_info_answers_a_load_too() {
         assert_eq!(counts(&mut axis, raw, false), []);
         assert_eq!((axis.rec.stat.dmov, axis.rec.stat.stup), (1, 0), "{waits}");
     }
+}
+
+impl Axis {
+    fn read(&mut self, raw: f64, encoder: f64, comms_error: bool) -> Vec<Sent> {
+        self.seq += 1;
+        self.state.lock().unwrap().latest_status = Some(StampedStatus {
+            seq: self.seq,
+            status: MotorStatus {
+                done: true,
+                has_encoder: true,
+                comms_error,
+                ..MotorStatus::default()
+                    .with_position(raw)
+                    .with_encoder_position(encoder)
+            },
+        });
+        self.enabled_pass()
+    }
+
+    /// At 10 by an encoder.
+    fn by_encoder(rtry: i16) -> Self {
+        let mut axis = Self::new();
+        assert_eq!(axis.read(0.0, 0.0, false), []);
+        axis.set("UEIP", 1);
+        axis.set("RTRY", rtry);
+        axis.write("ERES", 0.01);
+        axis.pass();
+        axis.read(0.0, 0.0, false);
+        axis.write("VAL", 10.0);
+        assert_eq!(axis.pass(), [Move(10.0)]);
+        assert_eq!(axis.read(1000.0, 1000.0, false), []);
+        assert_eq!((axis.rec.conv.ueip, axis.rec.pos.rbv), (1, 10.0));
+        axis
+    }
+
+    /// The same by a driver with one counter for motor and encoder, once a load
+    /// for MRES 0.005 is sent.
+    fn one_counter() -> Self {
+        let mut axis = Self::by_encoder(3);
+        axis.write("MRES", 0.005);
+        assert_eq!(axis.pass(), [Load(10.0)]);
+        axis
+    }
+
+    /// Where the load for ERES puts the axis.
+    fn encoder_follows(&mut self) -> Vec<Sent> {
+        self.write("ERES", 0.005);
+        self.pass()
+    }
+}
+
+#[test]
+fn a_place_loaded_is_the_axis_until_it_moves() {
+    let mut axis = Axis::one_counter();
+    assert_eq!(axis.read(2000.0, 2000.0, false), []);
+    assert_eq!((axis.rec.pos.rbv, axis.rec.stat.dmov), (20.0, 1));
+    assert_eq!(axis.encoder_follows(), [Load(10.0)]);
+    assert_eq!(axis.read(2000.0, 2000.0, false), []);
+    assert_eq!((axis.val(), axis.rec.pos.rbv), (10.0, 10.0));
+}
+
+#[test]
+fn an_axis_moved_by_hand_after_a_load_is_seen() {
+    let mut axis = Axis::one_counter();
+    assert_eq!(axis.read(2000.0, 2000.0, false), []);
+    assert_eq!(axis.read(2100.0, 2100.0, false), []);
+    assert_eq!(axis.encoder_follows(), [Load(10.5)]);
+}
+
+/// A status without contact repeats the counts from before the load.
+#[test]
+fn a_place_loaded_is_counted_from_a_status_with_contact() {
+    let mut axis = Axis::one_counter();
+    assert_eq!(axis.read(2000.0, 1000.0, true), []);
+    assert_eq!(axis.read(2000.0, 2000.0, false), []);
+    assert_eq!(axis.encoder_follows(), [Load(10.0)]);
+}
+
+#[test]
+fn a_load_refused_or_not_answered_leaves_the_place_to_the_readback() {
+    let mut axis = Axis::one_counter();
+    axis.refuse(&[10.0]);
+    assert_eq!(axis.read(1000.0, 1000.0, false), []);
+    assert_eq!(axis.rec.internal.motor_counter, None);
+    assert_eq!(axis.read(1100.0, 1100.0, false), [Load(11.0)]);
+    assert_eq!(axis.rec.pos.rbv, 11.0);
+    assert_eq!(axis.rec.internal.motor_counter, None);
+}
+
+#[test]
+fn a_motion_ends_what_was_loaded() {
+    for button in ["VAL", "JOGF", "HOMF"] {
+        let mut axis = Axis::one_counter();
+        assert_eq!(axis.read(2000.0, 2000.0, false), []);
+        assert!(axis.rec.internal.motor_counter.is_some());
+        match button {
+            "VAL" => axis.write("VAL", 12.0),
+            _ => axis.set(button, 1),
+        }
+        assert_ne!(axis.pass(), [], "{button}");
+        assert_eq!(axis.rec.internal.motor_counter, None, "{button}");
+    }
+}
+
+#[test]
+fn the_link_of_rdbl_tells_the_place_after_a_load() {
+    let mut axis = Axis::new();
+    axis.rec.set_link_type("RDBL", LinkType::Db);
+    axis.rdbl = Some(3.0);
+    axis.set("URIP", 1);
+    axis.set("RTRY", 3);
+    axis.write("RRES", 1.0);
+    axis.pass();
+    axis.stopped(0.0);
+    axis.write("MRES", 0.005);
+    assert_eq!(axis.pass(), [Load(3.0)]);
+    assert_eq!(axis.read(600.0, 600.0, false), []);
+    axis.rdbl = Some(4.0);
+    assert_eq!(axis.read(600.0, 600.0, false), []);
+    axis.write("MRES", 0.01);
+    assert_eq!(axis.pass(), [Load(4.0)]);
+}
+
+#[test]
+fn an_encoder_no_load_sets_tells_the_place_itself() {
+    for rtry in [0, 3] {
+        let mut axis = Axis::by_encoder(rtry);
+        axis.set("SET", 1);
+        axis.write("DVAL", 0.0);
+        assert_eq!(axis.pass(), [Load(0.0)]);
+        assert_eq!(axis.read(0.0, 1000.0, false), []);
+        assert_eq!((axis.rec.pos.dval, axis.rec.pos.drbv), (0.0, 10.0));
+        axis.set("SET", 0);
+        axis.pass();
+        axis.write("DVAL", 0.0);
+        assert_eq!(axis.pass(), [Move(0.0)], "RTRY {rtry}");
+    }
+}
+
+#[test]
+fn a_count_from_before_a_load_is_none_it_was_answered_with() {
+    let mut axis = Axis::by_encoder(3);
+    axis.set("SET", 1);
+    axis.write("DVAL", 5.0);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+    assert_eq!(axis.read(1000.0, 1000.0, false), []);
+    assert_eq!(axis.read(500.0, 500.0, false), []);
+    axis.set("SET", 0);
+    assert_eq!(axis.pass(), []);
+    axis.write("MRES", 0.005);
+    assert_eq!(axis.pass(), [Load(5.0)]);
+}
+
+/// ERES put alone, or ahead of the MRES of a driver with one counter: the record
+/// cannot tell. The leg is from what RBV shows, its direction as well.
+#[test]
+fn a_target_beside_a_new_encoder_resolution_goes_from_the_readback() {
+    for (target, bdst, first) in [(10.0, 0.0, 10.0), (12.0, 0.0, 12.0), (12.0, 3.0, 9.0)] {
+        let mut axis = Axis::by_encoder(3);
+        axis.write("BDST", bdst);
+        axis.write("ERES", 0.02);
+        assert_eq!(axis.pass(), [Load(10.0)]);
+        assert_eq!(axis.read(1000.0, 1000.0, false), []);
+        assert_eq!((axis.val(), axis.rec.pos.rbv), (10.0, 20.0));
+        axis.write("VAL", target);
+        assert_eq!(axis.pass(), [Move(first)], "{target} BDST {bdst}");
+    }
+}
+
+/// Moved by hand, or restarted, before the controller could be read again.
+#[test]
+fn an_encoder_read_away_from_the_place_loaded_tells_the_place_itself() {
+    let mut axis = Axis::by_encoder(3);
+    axis.write("ERES", 0.02);
+    assert_eq!(axis.pass(), [Load(10.0)]);
+    assert_eq!(axis.read(1000.0, 1000.0, true), []);
+    assert_eq!(axis.read(0.0, 0.0, false), []);
+    axis.write("MRES", 0.005);
+    assert_eq!(axis.pass(), [Load(0.0)]);
+}
+
+#[test]
+fn a_servo_near_the_count_loaded_is_at_the_place_loaded() {
+    let mut axis = Axis::by_encoder(3);
+    axis.write("RDBD", 0.1);
+    axis.write("ERES", 0.005);
+    assert_eq!(axis.pass(), [Load(10.0)]);
+    assert_eq!(axis.read(997.0, 997.0, false), []);
+    axis.write("MRES", 0.005);
+    assert_eq!(axis.pass(), [Load(10.0)]);
+}
+
+#[test]
+fn a_sync_takes_the_readback_and_leaves_the_place_loaded() {
+    let mut axis = Axis::one_counter();
+    assert_eq!(axis.read(2000.0, 2000.0, false), []);
+    axis.set("SYNC", 1);
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.val(), axis.rec.pos.rbv), (20.0, 20.0));
+    assert_eq!(axis.encoder_follows(), [Load(10.0)]);
+
+    let mut axis = Axis::by_encoder(3);
+    axis.write("ERES", 0.02);
+    assert_eq!(axis.pass(), [Load(10.0)]);
+    assert_eq!(axis.read(1000.0, 1000.0, false), []);
+    axis.set("SYNC", 1);
+    assert_eq!(axis.pass(), []);
+    axis.write("TWV", 1.0);
+    axis.set("TWF", 1);
+    assert_eq!(axis.pass(), [Move(21.0)]);
 }

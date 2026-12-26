@@ -120,7 +120,8 @@ char	new_msg[256];
 double	updateRate;			/* delay time between forced updates */
 char	*SNLtaskName;
 short	Io_debug;
-double	ownTime;			/* time of the last efficiency this program put */
+double	ownEff;				/* the last efficiency this program put */
+double	ownTime;			/* its time, 0: not told yet */
 
 %% #include <stdlib.h>
 %% #include <math.h>
@@ -164,10 +165,11 @@ void monoEnergy(void)
 void putEfficiency(double eff)
 {
 	dEff = eff;
+	ownEff = eff;
+	ownTime = 0;
 	eff_now = eff;
 	pvPut(eff_now);
-	pvGet(eff_now);
-	if (eff_now == eff) ownTime = secs(pvTimeStamp(eff_now));
+	if (pvGet(eff_now) == pvStatOK && eff_now == eff) ownTime = secs(pvTimeStamp(eff_now));
 }
 
 /* Serve the last put to the efficiency or the check box.  `box`: the event is
@@ -179,10 +181,18 @@ void efficiency(int box)
 	double	typed;
 	double	ticked;
 	double	eff;
+	int		got;
 
-	pvGet(eff_now);
-	pvGet(box_now);
+	/* C defect fixed: an event was lost when its record did not answer in
+	 * time.  One lost with its connection comes again. */
+	got = pvGet(eff_now);
+	if (got == pvStatTIMEOUT || pvGet(box_now) == pvStatTIMEOUT) {
+		if (box) efSet(ArPcntr_mon); else efSet(dEff_mon);
+		return;
+	}
 	typed = secs(pvTimeStamp(eff_now));
+	if (got != pvStatOK) typed = ownTime;		/* pvStatus would be its alarm */
+	else if (ownTime == 0 && eff_now == ownEff) ownTime = typed;
 	ticked = secs(pvTimeStamp(box_now));
 	/* C defect fixed: the event of the efficiency put for the check box comes
 	 * after the efClear that was to drop it, and turned the check box off again. */
@@ -315,13 +325,13 @@ ss ionChamber {
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
-		when (efTestAndClear(ArPcntr_mon)) {
+		when (pvConnected(box_now) && efTestAndClear(ArPcntr_mon)) {
 			efficiency(1);
 			sprintf(new_msg, "changed, ArPcntr=%d,  set dEff = %g", ArPcntr,dEff);
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
-		when (efTestAndClear(dEff_mon)) {
+		when (pvConnected(eff_now) && efTestAndClear(dEff_mon)) {
 			efficiency(0);
 			sprintf(new_msg, "changed, dEff=%g", dEff);
 			DEBUG_PRINT(1, new_msg);

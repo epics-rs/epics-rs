@@ -7,14 +7,17 @@ use std::time::Duration;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::general_time;
-use epics_base_rs::runtime::task::sleep;
+use epics_base_rs::runtime::task::{Reactor, sleep};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{FieldDesc, ProcessOutcome, Record};
 use epics_base_rs::server::records::{ao::AoRecord, bo::BoRecord, mbbo::MbboRecord};
 use epics_base_rs::types::{DbFieldType, EpicsValue, WallTime};
-use epics_seq_rs::{seq, seq_stop};
+use epics_seq_rs::{seq, seq_current_state, seq_stop};
+use named_port::HeldPort;
 use optics_rs::snl::io::Io;
+
+use crate::other_ioc::{self, Hold};
 
 static SC_FIELDS: std::sync::LazyLock<Vec<FieldDesc>> = std::sync::LazyLock::new(|| {
     let mut v = vec![
@@ -63,11 +66,23 @@ async fn ioc() -> Arc<PvDatabase> {
     ioc_with("").await
 }
 
+fn io_db() -> String {
+    std::fs::read_to_string(format!("{}/Io.db", optics_rs::OPTICS_DB_DIR)).unwrap()
+}
+
 /// The IOC on Io.db with the records `extra`.
 async fn ioc_with(extra: &str) -> Arc<PvDatabase> {
-    let db = std::fs::read_to_string(format!("{}/Io.db", optics_rs::OPTICS_DB_DIR)).unwrap();
+    ioc_on(&(io_db() + extra)).await
+}
+
+/// The IOC on `db`, which finds other records over CA.
+async fn ioc_on(db: &str) -> Arc<PvDatabase> {
+    let reactor = Reactor::current().unwrap();
     let macros: HashMap<String, String> = [("P".to_string(), "io:".to_string())].into();
     let (db, _) = IocBuilder::new()
+        .register_link_type("ca", move |db| {
+            epics_ca_rs::calink::calink_link_set_install(db, reactor)
+        })
         .register_record_type("scaler", || Box::new(Scaler::default()))
         .register_record_type("ao", || Box::new(AoRecord::default()))
         .register_record_type("bo", || Box::new(BoRecord::default()))
@@ -78,7 +93,7 @@ async fn ioc_with(extra: &str) -> Arc<PvDatabase> {
             Ok(0)
         })
         .db_string(
-            &format!("{db}\nrecord(scaler, \"sc1\") {{}}\nrecord(ao, \"mono\") {{ field(VAL, \"10\") }}\n{extra}"),
+            &format!("{db}\nrecord(scaler, \"sc1\") {{}}\nrecord(ao, \"mono\") {{ field(VAL, \"10\") }}\n"),
             &macros,
         )
         .unwrap()
@@ -261,6 +276,25 @@ async fn only_a_typed_efficiency_takes_the_tick_off() {
         );
         assert_eq!(f64_of(&db, "io:efficiency"), typed);
     }
+    seq_stop(tid);
+}
+
+/// The alarm of the record is no failure of the get.
+#[epics_base_rs::epics_test]
+async fn an_efficiency_in_alarm_takes_the_tick_off() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let limit = r#"record(ao, "io:efficiency") { field(HIHI, "2") field(HHSV, "MAJOR") }"#;
+    let db = ioc_with(limit).await;
+    let tid = start(&db);
+    assert!(eventually(5, || f64_of(&db, "io:E_using") == 10.0).await);
+    put(&db, "io:ArPcntr", 1.0).await;
+    assert!(eventually(5, || of_argon(f64_of(&db, "io:efficiency"))).await);
+    put(&db, "io:efficiency", 3.0).await;
+    let shown = || (f64_of(&db, "io:ArPcntr"), f64_of(&db, "io:efficiency"));
+    let typed = eventually(5, || shown() == (0.0, 3.0)).await;
+    assert!(typed, "{:?}", shown());
     seq_stop(tid);
 }
 
@@ -505,4 +539,155 @@ async fn the_mono_is_followed_beside_an_energy_in_the_put_of_the_box() {
         return;
     }
     the_mono_is_followed_in_one_pass("io:ArPcntr", "io:efficiency", 8.0).await;
+}
+
+const EFFICIENCY: &str = "io:efficiency";
+const BOX: &str = "io:ArPcntr";
+
+/// The efficiency the program computes for a tick at 10 keV.
+fn of_argon(eff: f64) -> bool {
+    (eff - 0.6737).abs() < 1e-4
+}
+
+/// Io started beside its efficiency and its check box in another IOC, which
+/// has the records `extra` too.
+struct Beside {
+    here: Arc<PvDatabase>,
+    there: Arc<PvDatabase>,
+    tid: epics_seq_rs::SeqThreadId,
+    _serving: epics_ca_rs::server::RsrvServing,
+}
+
+impl Beside {
+    /// Runs `body` with Io beside such an IOC, in a process of its own.
+    fn run(extra: &str, body: impl AsyncFnOnce(&Beside)) {
+        let Some([port]) =
+            named_port::rerun_holding_ports([HeldPort::tcp_and_udp], own_process::ca_search)
+        else {
+            return;
+        };
+        other_ioc::on_threads(async {
+            let io = Beside::start(port, extra).await;
+            body(&io).await;
+            seq_stop(io.tid);
+        });
+    }
+
+    async fn start(port: u16, extra: &str) -> Beside {
+        let records = format!(
+            r#"
+record(ao, "{EFFICIENCY}") {{ field(VAL, "0.25") }}
+record(bo, "{BOX}") {{}}
+{extra}"#
+        );
+        let (there, _) = IocBuilder::new()
+            .register_subroutine("stall", |_| {
+                // not-a-wait: longer than a get of the program waits
+                std::thread::sleep(Duration::from_secs(12));
+                Ok(0)
+            })
+            .db_string(&records, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let _serving = other_ioc::rsrv(port, &there).await;
+        let mut db = io_db();
+        for name in ["efficiency", "ArPcntr"] {
+            let record = format!("$(P){name}\"");
+            assert_eq!(db.matches(&record).count(), 1);
+            db = db.replace(&record, &format!("$(P)not_{name}\""));
+        }
+        let here = ioc_on(&db).await;
+        let tid = start(&here);
+        assert!(eventually(60, || f64_of(&here, "io:E_using") == 10.0).await);
+        // not-a-wait: past the first events of the other IOC's records
+        sleep(Duration::from_secs(1)).await;
+        Beside {
+            here,
+            there,
+            tid,
+            _serving,
+        }
+    }
+
+    /// `puts` in the other IOC while the program is in a get of its own IOC,
+    /// so that it finds all of their events after it, and `late` then locked
+    /// until a get of the program has given up.
+    async fn told_at_once(&self, puts: &[(&str, f64)], late: Option<&'static str>) {
+        let busy = Hold::of(&self.here, "io:E_using");
+        put(&self.here, "io:HePath", 1.0).await;
+        let in_get = || seq_current_state(self.tid) == Some("UpdateDisplay");
+        assert!(eventually(60, in_get).await);
+        for &(pv, v) in puts {
+            put(&self.there, pv, v).await;
+        }
+        // not-a-wait: the events are on their way
+        sleep(Duration::from_secs(1)).await;
+        let late = late.map(|record| Hold::of(&self.there, record));
+        busy.release();
+        if let Some(late) = late {
+            // not-a-wait: longer than a get of the program waits
+            sleep(Duration::from_secs(12)).await;
+            late.release();
+        }
+    }
+
+    fn shown(&self) -> (f64, f64) {
+        (f64_of(&self.there, BOX), f64_of(&self.there, EFFICIENCY))
+    }
+
+    async fn shows(&self, what: &str, is: impl Fn(f64, f64) -> bool) {
+        let ok = eventually(60, || is(self.shown().0, self.shown().1)).await;
+        assert!(ok, "{what}: {:?}", self.shown());
+    }
+}
+
+/// C read the records once for a tick it had heard of, and lost the tick
+/// when they did not answer within its 10 s.
+#[test]
+fn a_tick_whose_record_answers_late_is_served() {
+    Beside::run("", async |io| {
+        io.told_at_once(&[(BOX, 1.0)], Some(BOX)).await;
+        io.shows("ticked", |ticked, eff| ticked == 1.0 && of_argon(eff))
+            .await;
+    });
+}
+
+#[test]
+fn an_efficiency_whose_record_answers_late_takes_the_tick_off() {
+    Beside::run("", async |io| {
+        put(&io.there, BOX, 1.0).await;
+        io.shows("ticked", |ticked, eff| ticked == 1.0 && of_argon(eff))
+            .await;
+        io.told_at_once(&[(EFFICIENCY, 0.5)], Some(EFFICIENCY))
+            .await;
+        io.shows("0.5 typed", |ticked, eff| ticked == 0.0 && eff == 0.5)
+            .await;
+    });
+}
+
+/// The program's efficiency for a tick right behind one typed keeps the
+/// record busy, and the event of the one typed is still to be served then.
+#[test]
+fn the_program_s_efficiency_told_late_leaves_the_tick_on() {
+    let extra = r#"
+record(ao, "io:efficiency") { field(FLNK, "typed") }
+record(calc, "typed") {
+    field(INPA, "io:efficiency") field(CALC, "A=0.5||A=0.75") field(FLNK, "slow")
+}
+record(sub, "slow") { field(SNAM, "stall") field(SDIS, "typed") field(DISV, "1") }
+"#;
+    Beside::run(extra, async |io| {
+        io.told_at_once(&[(EFFICIENCY, 0.5), (BOX, 1.0)], None)
+            .await;
+        io.shows("ticked", |_, eff| of_argon(eff)).await;
+        let own = io.shown().1;
+        // absence-window: the record answers after 12 s and takes nothing off
+        sleep(Duration::from_secs(14)).await;
+        assert_eq!(io.shown(), (1.0, own), "its own efficiency");
+        put(&io.there, EFFICIENCY, 0.75).await;
+        io.shows("0.75 typed", |ticked, eff| ticked == 0.0 && eff == 0.75)
+            .await;
+    });
 }

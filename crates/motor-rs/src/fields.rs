@@ -663,8 +663,6 @@ pub struct InternalFields {
     /// in SET mode the same one is no order again.
     pub(crate) dol_seen: Option<f64>,
     pub(crate) in_flight: InFlight,
-    /// The pass left an order to one of its own.
-    pub(crate) next_pass: bool,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until

@@ -2,6 +2,7 @@
 //! driven as an IOC does, by puts, passes and driver callbacks.
 
 use crate::MotorRecord;
+use crate::asked::Order;
 use crate::coordinate::{dial_to_user, user_to_dial};
 use crate::device_state::{SharedDeviceState, StampedStatus, new_shared_state};
 use crate::flags::*;
@@ -26,7 +27,9 @@ struct Axis {
     dol: LinkRead,
     dol_reads: u32,
     rdbl: Option<f64>,
-    asks_pass: bool,
+    /// The last pass showed DMOV 1 and nothing was put since: a client that
+    /// waits for its put is answered, so no motion may follow.
+    answered: bool,
 }
 
 /// What a pass sent, in the user's units: MRES is 0.01.
@@ -68,7 +71,7 @@ impl Axis {
             dol: LinkRead::Failed,
             dol_reads: 0,
             rdbl: None,
-            asks_pass: false,
+            answered: false,
         };
         axis.write("DHLM", 100.0);
         axis.write("DLLM", -100.0);
@@ -82,6 +85,7 @@ impl Axis {
 
     /// A put whose pass a disabled record (DISA) or a later put holds back.
     fn set(&mut self, field: &str, value: i16) {
+        self.answered = false;
         self.rec
             .put_field(field, EpicsValue::Short(value))
             .unwrap_or_else(|e| panic!("{field}: {e}"));
@@ -89,6 +93,7 @@ impl Axis {
 
     /// A client's put of a drive field, which drops DMOV.
     fn put(&mut self, field: &str, value: EpicsValue) {
+        self.answered = false;
         self.rec
             .special(field, false, &CommonFields::default())
             .and_then(|()| self.rec.put_field(field, value))
@@ -96,6 +101,7 @@ impl Axis {
     }
 
     fn write(&mut self, field: &str, value: f64) {
+        self.answered = false;
         self.rec
             .put_field(field, EpicsValue::Double(value))
             .unwrap_or_else(|e| panic!("{field}: {e}"));
@@ -114,16 +120,12 @@ impl Axis {
             };
             actions = self.rec.link_read_result(link_field, read);
         }
-        let outcome = self.rec.process().unwrap();
-        self.asks_pass = outcome
-            .actions
-            .iter()
-            .any(|a| matches!(a, ProcessAction::ReprocessAfter(after) if after.is_zero()));
+        self.rec.process().unwrap();
         let _ = self.rec.after_outputs();
         let actions = self.state.lock().unwrap().pending_actions.take();
         assert!(!actions.as_ref().is_some_and(|a| a.force_poll));
         let mres = self.rec.conv.mres;
-        actions
+        let sent: Vec<Sent> = actions
             .unwrap_or_default()
             .commands
             .iter()
@@ -138,7 +140,16 @@ impl Axis {
                 MotorCommand::SetPosition { position } => Some(Load(position * mres)),
                 _ => None,
             })
-            .collect()
+            .collect();
+        let moves = sent.iter().any(|s| matches!(s, Move(_) | Home | Jog));
+        assert!(!(self.answered && moves), "{sent:?} after DMOV 1");
+        self.answered = self.rec.stat.dmov != 0;
+        let asked = &self.rec.internal.asked;
+        let waits = matches!(asked.get(), Some(Order::Target { .. }))
+            && self.rec.links.omsl == 0
+            && self.rec.can_accept_command();
+        assert!(!(self.answered && waits), "{asked:?} waits after DMOV 1");
+        sent
     }
 
     fn callback(&mut self, position: f64, moving: bool) -> Vec<Sent> {
@@ -194,6 +205,7 @@ impl Axis {
     }
 
     fn source(&mut self, value: f64) {
+        self.answered = false;
         self.dol = LinkRead::Value(EpicsValue::Double(value));
     }
 
@@ -4650,6 +4662,7 @@ fn no_order_of_puts_and_stops_drives_past_the_limits() {
                     axis.state.lock().unwrap().expired_delay_id = Some(expired);
                 }
             }
+            axis.answered &= step != 6;
             let mut sent = match draw(3) {
                 0 => {
                     at = to;
@@ -6104,6 +6117,7 @@ fn a_target_restored_after_init_is_gone_to() {
     for (field, value) in &TO_EIGHT[..3] {
         let mut axis = Axis::new();
         axis.rec.load_field(field, value.clone()).unwrap();
+        axis.answered = false;
         assert_eq!(axis.pass(), [Move(8.0)], "{field}");
     }
 }
@@ -6142,6 +6156,7 @@ fn a_restore_after_init_asks_only_by_what_it_changes() {
         for (field, value) in fields {
             axis.rec.load_field(field, value.clone()).unwrap();
         }
+        axis.answered = false;
         axis.pass()
     };
     assert_eq!(restored(&[&val, &dval, &rval]), [Move(8.0)]);
@@ -6351,6 +6366,7 @@ fn a_restore_after_dir_turned_round_is_gone_to() {
         assert_eq!(axis.val(), -5.0);
         let value = EpicsValue::Double(value);
         axis.rec.load_field(field, value).unwrap();
+        axis.answered = false;
         assert_eq!(axis.pass(), [Move(to)], "{field}");
     }
 }
@@ -7946,6 +7962,7 @@ fn an_rval_put_is_posted_by_the_pass_that_goes_to_it() {
     assert_eq!(axis.stopped(5.0), []);
     axis.rec.put_field("RVAL", EpicsValue::Long(800)).unwrap();
     std::mem::take(&mut axis.rec.internal.mmap);
+    axis.answered = false;
     assert_eq!(axis.pass(), [Move(8.0)]);
     assert_ne!(axis.rec.internal.mmap & crate::fields::m::RVAL as u32, 0);
 }
@@ -8183,7 +8200,7 @@ fn a_jog_past_the_limit_leaves_the_paused_target_to_go_on_to() {
     }
 }
 
-/// C returns from do_work there (2104) with DMOV as `special` left it.
+/// C returns from do_work there (2104), and goes to it in the next pass.
 #[test]
 fn a_jog_past_the_limit_leaves_a_target_put_beside_it_under_way() {
     let mut axis = Axis::new();
@@ -8193,9 +8210,8 @@ fn a_jog_past_the_limit_leaves_a_target_put_beside_it_under_way() {
     axis.stopped(0.0);
     axis.put("VAL", EpicsValue::Double(5.0));
     axis.set("JOGF", 1);
-    assert_eq!(axis.pass(), []);
-    assert_eq!((axis.rec.limits.lvio, axis.rec.stat.dmov), (1, 0));
     assert_eq!(axis.pass(), [Move(5.0)]);
+    assert_eq!((axis.rec.ctrl.jogf, axis.rec.stat.dmov), (0, 0));
 }
 
 #[test]
@@ -8316,173 +8332,118 @@ fn the_same_target_put_in_a_delay_waits_for_its_verdict() {
     }
 }
 
-/// The move ends as if nothing had been put, and another client sees it end.
+/// Whatever ends the move, its target put again in the settle delay ends with
+/// it, as if it had not been put (1054-1073, 1088-1102): one that DMOV 1 or a
+/// home leaves behind starts a motion a client no longer waits for.
 #[test]
-fn a_target_put_again_in_a_delay_begins_a_move_of_its_own() {
-    let seen = |axis: &Axis| {
-        let rec = &axis.rec;
-        let shown = (
-            rec.stat.dmov,
-            rec.retry.miss,
-            rec.retry.rcnt,
-            rec.ctrl.spmg.0,
-        );
-        (shown, axis.target(), rec.pos.rval, rec.stat.mip)
-    };
-    let fields = [
-        ("VAL", EpicsValue::Double(5.0)),
-        ("DVAL", EpicsValue::Double(5.0)),
-        ("RVAL", EpicsValue::Long(500)),
+fn a_target_put_again_in_a_delay_ends_with_its_move() {
+    type Way = (&'static str, fn(&mut Axis, f64) -> Vec<Sent>);
+    fn after(axis: &mut Axis, field: &str, value: i16) -> Vec<Sent> {
+        axis.set(field, value);
+        axis.pass()
+    }
+    let ways: [Way; 12] = [
+        ("the delay", |a, at| delay_over(a, at)),
+        ("a home", |a, _| after(a, "HOMF", 1)),
+        ("a jog", |a, _| after(a, "JOGF", 1)),
+        ("a limit switch", |a, at| a.report(at, false, true)),
+        ("a stop", |a, _| after(a, "STOP", 1)),
+        ("a pause", |a, at| {
+            let mut sent = after(a, "SPMG", PAUSE);
+            sent.append(&mut delay_over(a, at));
+            sent
+        }),
+        ("a pause as it ends", |a, at| {
+            let expired = a.rec.next_delay_id.wrapping_sub(1);
+            a.state.lock().unwrap().expired_delay_id = Some(expired);
+            let mut sent = a.pass();
+            sent.append(&mut after(a, "SPMG", PAUSE));
+            sent.append(&mut a.stopped(at));
+            sent
+        }),
+        ("a pause and go", |a, at| {
+            let mut sent = after(a, "SPMG", PAUSE);
+            sent.append(&mut go(a));
+            sent.append(&mut delay_over(a, at));
+            sent
+        }),
+        ("a jog after a pause", |a, _| {
+            let mut sent = after(a, "JOGF", 1);
+            sent.append(&mut after(a, "SPMG", PAUSE));
+            sent.append(&mut go(a));
+            sent
+        }),
+        ("SPMG Stop", |a, _| after(a, "SPMG", STOP)),
+        ("SPMG Move", |a, _| after(a, "SPMG", MOVE)),
+        ("a move from outside", |a, _| a.moving(3.0)),
     ];
-    // RMOD, RTRY, SPMG and the retries that run before the delay.
-    for (rmod, rtry, spmg, retries) in [
-        (0, 0, GO, 0),
-        (0, 0, MOVE, 0),
-        (0, 1, GO, 1),
-        (0, 1, MOVE, 1),
-        (3, 0, GO, 0),
-        (3, 2, GO, 2),
-    ] {
-        for puts in 0..=2 {
-            for (field, value) in &fields {
-                let case = format!("RMOD {rmod} RTRY {rtry} SPMG {spmg}: {puts} of {field}");
-                let mut axis = Axis::new();
-                axis.set("RMOD", rmod);
-                axis.set("RTRY", rtry);
-                axis.set("SPMG", spmg);
-                axis.write("DLY", 1.0);
-                axis.write("RDBD", 0.1);
-                axis.put("VAL", EpicsValue::Double(5.0));
-                assert_eq!(axis.pass(), [Move(5.0)]);
-                assert_eq!(axis.moving(2.0), []);
-                assert_eq!(axis.stopped(4.5), []);
-                for _ in 0..retries {
-                    if rmod == 0 {
-                        assert_eq!(delay_over(&mut axis, 4.5), [Move(5.0)]);
-                        assert_eq!(axis.moving(4.5), []);
-                        assert_eq!(axis.stopped(4.5), []);
-                    } else {
-                        assert_eq!(delay_over(&mut axis, 4.5), []);
+    for (way, end) in ways {
+        for (rmod, rtry) in [(0, 0), (0, 1), (0, 2), (3, 0), (3, 1)] {
+            for (at, spmg, held) in [(4.95, GO, 0), (4.5, GO, 0), (4.5, MOVE, 0), (4.5, GO, 1)] {
+                let run = |field: &str, puts: &[f64]| {
+                    let mut axis = Axis::new();
+                    axis.set("RMOD", rmod);
+                    axis.set("RTRY", rtry);
+                    axis.set("SPMG", spmg);
+                    axis.write("DLY", 1.0);
+                    axis.write("RDBD", 0.1);
+                    axis.put("VAL", EpicsValue::Double(5.0));
+                    assert_eq!(axis.pass(), [Move(5.0)]);
+                    axis.set("JOGF", held);
+                    assert_eq!(axis.pass(), []);
+                    assert_eq!(axis.stopped(at), []);
+                    for retry in 0..if at < 4.9 { rtry } else { 0 } {
+                        let sent = delay_over(&mut axis, at);
+                        if rmod == 0 {
+                            assert_eq!(sent, [Move(5.0)], "retry {retry}");
+                            assert_eq!(axis.stopped(at), []);
+                        } else {
+                            assert_eq!(sent, []);
+                        }
                     }
-                }
-                for _ in 0..puts {
-                    axis.put(field, value.clone());
-                    assert_eq!(axis.pass(), [], "{case}");
-                    assert_eq!(axis.rec.stat.dmov, 0, "{case}");
-                }
-                assert_eq!(delay_over(&mut axis, 4.5), [], "{case}");
-                let miss = i16::from(rtry != 0);
-                let shown = (1, miss, if rtry == 0 { 0 } else { rtry + 1 }, spmg);
-                let ended = (shown, [5.0; 4], 500, MipFlags::empty());
-                assert_eq!(seen(&axis), ended, "{case}");
-                assert_eq!(axis.asks_pass, puts != 0, "{case}");
-                let sent = axis.pass();
-                assert!(!axis.asks_pass, "{case}");
-                if puts == 0 {
-                    assert_eq!(sent, [], "{case}");
-                    assert_eq!(seen(&axis), ended, "{case}");
-                } else {
-                    assert_eq!(sent, [Move(5.0)], "{case}");
-                    let shown = (0, miss, 0, spmg);
-                    assert_eq!(
-                        seen(&axis),
-                        (shown, [5.0; 4], 500, MipFlags::MOVE),
-                        "{case}"
-                    );
+                    for &put in puts {
+                        let raw = EpicsValue::Long((put * 100.0) as i32);
+                        let put = EpicsValue::Double(put);
+                        axis.put(field, if field == "RVAL" { raw } else { put });
+                        assert_eq!(axis.pass(), []);
+                        assert_eq!(axis.rec.stat.dmov, 0);
+                    }
+                    let seen = |axis: &Axis| {
+                        let (stat, retry) = (&axis.rec.stat, &axis.rec.retry);
+                        let shown = (stat.dmov, retry.miss, retry.rcnt, axis.rec.ctrl.spmg.0);
+                        (shown, axis.target(), axis.rec.pos.rval, stat.mip)
+                    };
+                    let mut sent = end(&mut axis, at);
+                    let ended = seen(&axis);
+                    run_out(&mut axis, at, &mut sent);
+                    (sent, ended, seen(&axis))
+                };
+                let alone = run("VAL", &[]);
+                for field in ["VAL", "DVAL", "RVAL"] {
+                    for puts in [&[5.0][..], &[5.0, 5.0]] {
+                        let case = format!(
+                            "{way} at {at}, RMOD {rmod} RTRY {rtry} SPMG {spmg} JOGF {held}: \
+                             {field} {puts:?}"
+                        );
+                        assert_eq!(run(field, puts), alone, "{case}");
+                    }
                 }
             }
         }
     }
 }
 
-/// Only the number the record stands at waits for the move to end.
+/// The number put last counts.
 #[test]
 fn a_target_put_beside_the_same_one_in_a_delay_is_gone_on_to() {
     for (puts, to) in [
-        (&[7.0][..], 7.0),
-        (&[5.0, 7.0], 7.0),
-        (&[7.0, 5.0], 5.0),
-        (&[5.0, 7.0, 5.0], 5.0),
+        (&[7.0][..], vec![Move(7.0)]),
+        (&[5.0, 7.0], vec![Move(7.0)]),
+        (&[7.0, 5.0], vec![Move(5.0)]),
+        (&[5.0, 7.0, 5.0], vec![Move(5.0)]),
+        (&[5.0, 5.0], vec![]),
     ] {
-        for field in ["VAL", "DVAL"] {
-            let mut axis = Axis::to_five();
-            axis.set("RTRY", 0);
-            axis.write("DLY", 1.0);
-            assert_eq!(axis.stopped(4.5), []);
-            for &put in puts {
-                axis.put(field, EpicsValue::Double(put));
-                assert_eq!(axis.pass(), [], "{field} {puts:?}");
-            }
-            assert_eq!(delay_over(&mut axis, 4.5), [Move(to)], "{field} {puts:?}");
-            assert_eq!(axis.rec.stat.dmov, 0, "{field} {puts:?}");
-        }
-    }
-}
-
-/// What comes between the end of the move and the one that waits.
-#[test]
-fn a_target_put_again_in_a_delay_is_as_one_put_at_rest_after_it() {
-    type Between = (&'static str, fn(&mut Axis) -> Vec<Sent>, Vec<Sent>);
-    let cases: [Between; 8] = [
-        ("nothing", Axis::pass, vec![Move(5.0)]),
-        ("a status", |a| a.stopped(4.5), vec![Move(5.0)]),
-        (
-            "the same again",
-            |a| {
-                a.put("VAL", EpicsValue::Double(5.0));
-                a.pass()
-            },
-            vec![Move(5.0)],
-        ),
-        (
-            "another",
-            |a| {
-                a.put("VAL", EpicsValue::Double(7.0));
-                a.pass()
-            },
-            vec![Move(7.0)],
-        ),
-        (
-            "a stop",
-            |a| {
-                a.set("STOP", 1);
-                let mut sent = a.pass();
-                sent.append(&mut a.stopped(4.5));
-                sent.append(&mut a.stopped(4.5));
-                sent
-            },
-            vec![Stop],
-        ),
-        (
-            "a home",
-            |a| {
-                a.set("HOMF", 1);
-                a.pass()
-            },
-            vec![Home],
-        ),
-        (
-            "a jog",
-            |a| {
-                a.set("JOGF", 1);
-                a.pass()
-            },
-            vec![Jog],
-        ),
-        (
-            "a pause",
-            |a| {
-                a.set("SPMG", PAUSE);
-                let mut sent = a.pass();
-                sent.append(&mut a.stopped(4.5));
-                sent.append(&mut go(a));
-                sent
-            },
-            vec![Stop, Move(5.0)],
-        ),
-    ];
-    for (case, then, wanted) in cases {
-        for rtry in [0, 1] {
+        for (rtry, field) in [(0, "VAL"), (0, "DVAL"), (1, "VAL"), (1, "DVAL")] {
             let mut axis = Axis::to_five();
             axis.set("RTRY", rtry);
             axis.write("DLY", 1.0);
@@ -8491,65 +8452,42 @@ fn a_target_put_again_in_a_delay_is_as_one_put_at_rest_after_it() {
                 assert_eq!(delay_over(&mut axis, 4.5), [Move(5.0)]);
                 assert_eq!(axis.stopped(4.5), []);
             }
-            axis.put("VAL", EpicsValue::Double(5.0));
-            assert_eq!(axis.pass(), []);
-            assert_eq!(delay_over(&mut axis, 4.5), []);
-            assert_eq!((axis.rec.stat.dmov, axis.asks_pass), (1, true));
-            let sent: Vec<Sent> = then(&mut axis);
-            assert!(!axis.asks_pass, "{case}, RTRY {rtry}");
-            assert_eq!(sent, wanted, "{case}, RTRY {rtry}");
+            for &put in puts {
+                axis.put(field, EpicsValue::Double(put));
+                assert_eq!(axis.pass(), [], "{field} {puts:?}");
+            }
+            assert_eq!(delay_over(&mut axis, 4.5), to, "{field} {puts:?}");
+            let done = i16::from(to.is_empty());
+            assert_eq!(axis.rec.stat.dmov, done, "{field} {puts:?}");
         }
     }
 }
 
-/// A jog button held through the move's end leaves its request in MIP, which
-/// without DLY every status takes for a move to judge.
+/// DMOV 1 with the target still to come would answer a put before its move.
 #[test]
-fn a_target_put_again_beside_a_held_jog_ends_its_move_once() {
-    for (rmod, rtry) in [(0, 0), (0, 1), (0, 2), (3, 1), (3, 2)] {
-        for field in ["VAL", "DVAL"] {
-            let case = format!("RMOD {rmod} RTRY {rtry} {field}");
+fn a_jog_refused_at_a_limit_leaves_the_pass_to_the_target() {
+    for (target, sent) in [(3.0, vec![Move(3.0)]), (9.0, vec![])] {
+        for button in ["JOGF", "JOGR"] {
             let mut axis = Axis::to_five();
-            axis.set("RMOD", rmod);
-            axis.set("RTRY", rtry);
-            axis.write("DLY", 1.0);
-            axis.set("JOGF", 1);
+            assert_eq!(axis.stopped(5.0), []);
+            axis.set("SPMG", PAUSE);
+            axis.pass();
+            axis.stopped(5.0);
+            axis.write("HLM", 5.0);
+            axis.write("LLM", 1.0);
+            axis.write("JVEL", 10.0);
+            axis.put(button, EpicsValue::Short(1));
+            axis.put("VAL", EpicsValue::Double(target));
             assert_eq!(axis.pass(), []);
-            assert_eq!(axis.stopped(4.5), []);
-            for _ in 0..rtry {
-                if rmod == 0 {
-                    assert_eq!(delay_over(&mut axis, 4.5), [Move(5.0)], "{case}");
-                    assert_eq!(axis.moving(4.5), []);
-                    assert_eq!(axis.stopped(4.5), []);
-                } else {
-                    assert_eq!(delay_over(&mut axis, 4.5), [], "{case}");
-                }
-            }
-            axis.put(field, EpicsValue::Double(5.0));
-            assert_eq!(axis.pass(), []);
-            axis.write("DLY", 0.0);
-            let sent = delay_over(&mut axis, 4.5);
-            let (stat, retry) = (&axis.rec.stat, &axis.rec.retry);
-            let shown = (stat.dmov, retry.miss, retry.rcnt);
-            // 1055 only keeps a request, 1063-1065 makes one of the button.
-            if rtry == 0 {
-                assert_eq!((sent, shown, axis.asks_pass), (vec![], (1, 0, 0), true));
-                assert_eq!(axis.stopped(4.5), [Move(5.0)], "{case}");
-            } else {
-                assert_eq!((sent, shown), (vec![Jog], (0, 1, rtry + 1)), "{case}");
-                assert_eq!(axis.moving(4.7), []);
-                axis.set("JOGF", 0);
-                assert_eq!(axis.pass(), [Stop], "{case}");
-                assert_eq!(axis.stopped(6.0), [], "{case}");
-                assert_eq!((axis.target(), axis.rec.stat.dmov), ([6.0; 4], 1));
-            }
-            assert!(!axis.asks_pass, "{case}");
+            axis.set("SPMG", GO);
+            assert_eq!(axis.pass(), sent, "{button} {target}");
+            assert_eq!(axis.rec.stat.dmov, i16::from(sent.is_empty()));
+            assert_eq!(axis.rec.limits.lvio, i16::from(sent.is_empty()));
+            assert_eq!(axis.pass(), [], "{button} {target}");
         }
     }
 }
 
-/// Whatever ends the delay, the target put again in it is served if the axis is
-/// there, and else gone to.
 /// The retries of this mode only wait.
 #[test]
 fn the_same_target_put_in_an_in_position_delay_waits_for_the_last_one() {
@@ -8570,67 +8508,7 @@ fn the_same_target_put_in_an_in_position_delay_waits_for_the_last_one() {
         }
         assert_eq!(delay_over(&mut axis, 4.5), []);
         assert_eq!((axis.rec.stat.dmov, axis.rec.retry.miss), (1, 1));
-        let sent = axis.stopped(4.5);
-        assert_eq!(sent, if again { vec![Move(5.0)] } else { vec![] });
-    }
-}
-
-#[test]
-fn the_same_target_put_in_a_delay_is_served_where_the_axis_is_there() {
-    type Way = (&'static str, fn(&mut Axis, f64) -> Vec<Sent>);
-    let ways: [Way; 5] = [
-        ("home", |a, _| {
-            a.set("HOMF", 1);
-            assert_eq!(a.pass(), [Home]);
-            assert_eq!(a.moving(2.0), []);
-            a.stopped(0.0)
-        }),
-        ("jog after a pause", |a, _| {
-            a.set("JOGF", 1);
-            assert_eq!(a.pass(), []);
-            a.set("SPMG", PAUSE);
-            assert_eq!(a.pass(), [Stop]);
-            assert_eq!(go(a), [Jog]);
-            assert_eq!(a.moving(6.0), []);
-            a.stopped(9.0)
-        }),
-        ("pause as it ends", |a, at| {
-            let expired = a.rec.next_delay_id.wrapping_sub(1);
-            a.state.lock().unwrap().expired_delay_id = Some(expired);
-            assert_eq!(a.pass(), []);
-            a.set("SPMG", PAUSE);
-            let mut sent = a.pass();
-            sent.append(&mut a.stopped(at));
-            assert_eq!(sent, [Stop]);
-            assert_eq!(a.stopped(at), []);
-            go(a)
-        }),
-        ("limit switch", |a, at| {
-            assert_eq!(a.report(at, false, true), []);
-            a.stopped(at)
-        }),
-        ("pause", |a, at| {
-            a.set("SPMG", PAUSE);
-            a.pass();
-            assert_eq!(delay_over(a, at), []);
-            a.set("SPMG", GO);
-            a.pass()
-        }),
-    ];
-    for (way, end) in ways {
-        for (at, goes) in [(4.95, false), (4.5, true)] {
-            let mut axis = Axis::to_five();
-            axis.write("DLY", 1.0);
-            axis.write("RDBD", 0.1);
-            axis.set("RTRY", 0);
-            assert_eq!(axis.stopped(at), []);
-            axis.put("VAL", EpicsValue::Double(5.0));
-            assert_eq!(axis.pass(), []);
-            let sent = end(&mut axis, at);
-            let goes = goes && way != "home";
-            let wanted = if goes { vec![Move(5.0)] } else { vec![] };
-            assert_eq!(sent, wanted, "{way} at {at}");
-        }
+        assert_eq!(axis.stopped(4.5), []);
     }
 }
 
@@ -9417,6 +9295,8 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
         "status from before the move",
         "last leg",
     ];
+    // The end still to come answers the target put again too.
+    let ends_short = ["dwell short, RTRY 0", "status asked for in the motion"];
     for (name, ends, state) in states {
         for field in ["VAL", "DVAL", "RVAL"] {
             // The last is the number under the axis, which goes on past it.
@@ -9431,6 +9311,7 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
                 };
                 axis.put(field, put);
                 let mut sent = axis.pass();
+                let short = to == shown && ends_short.contains(&name);
                 let stays = to == shown && served.contains(&name);
                 let past = if more.is_none() {
                     f64::from(axis.rec.stat.movn)
@@ -9443,12 +9324,10 @@ fn a_target_put_is_gone_to_whatever_number_is_shown() {
                 let ends = ends.or((to == shown && name.ends_with("home")).then_some(at));
                 let ends = ends.map_or(to, |at| at + past);
                 assert_eq!(axis.target(), [ends; 4], "{case}");
-                assert!(
-                    (axis.rec.pos.drbv - axis.rec.pos.dval).abs() < 0.02,
-                    "{case}"
-                );
+                let there = (axis.rec.pos.drbv - axis.rec.pos.dval).abs() < 0.02;
+                assert_eq!(there, !short, "{case}");
                 assert_eq!((axis.rec.stat.dmov, axis.rec.retry.miss), (1, 0), "{case}");
-                assert!(!stays || sent.is_empty(), "{case}");
+                assert!(!stays && !short || sent.is_empty(), "{case}");
             }
         }
     }

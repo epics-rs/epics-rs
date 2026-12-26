@@ -25,7 +25,7 @@ use epics_base_rs::server::record::{
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
-use crate::asked::{Drive, Order, Position, Restored};
+use crate::asked::{Again, Drive, Order, Position, Restored};
 use crate::coordinate;
 use crate::device_state::*;
 use crate::device_support::{BuildError, DialLimitReset, EndTrans, LimitBuild};
@@ -984,10 +984,6 @@ impl Record for MotorRecord {
         let mut outcome = ProcessOutcome::complete();
         if !effects.process_exit {
             self.push_readback_link_write(&mut outcome.actions);
-        }
-        if std::mem::take(&mut self.internal.next_pass) {
-            let now = std::time::Duration::ZERO;
-            outcome.actions.push(ProcessAction::ReprocessAfter(now));
         }
         Ok(outcome)
     }

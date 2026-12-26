@@ -8,6 +8,7 @@
 //! move in flight, with none it ends the move early.
 
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use asyn_rs::interfaces::motor::MotorStatus;
@@ -15,9 +16,8 @@ use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
-use epics_base_rs::server::recgbl::EventMask;
-use epics_base_rs::server::record::{Record, ScanType};
-use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_base_rs::server::record::{ProcessCompletion, Record, ScanType};
+use epics_base_rs::types::EpicsValue;
 use motor_rs::MotorRecord;
 use motor_rs::device_state::{
     AxisSubscribers, MotorDset, RecordId, SharedDeviceState, StampedStatus,
@@ -42,7 +42,7 @@ struct Rig {
     io_intr: mpsc::Receiver<()>,
     /// The settle delay's pulse.
     delay_pulse: mpsc::Receiver<()>,
-    polls: mpsc::Receiver<motor_rs::poll_loop::PollCommand>,
+    _poll_cmd_rx: mpsc::Receiver<motor_rs::poll_loop::PollCommand>,
     motor_cmd_rx: answered::Receiver<ToAxis>,
     state: SharedDeviceState,
 }
@@ -101,7 +101,7 @@ impl Rig {
             .unwrap();
         rec.put_field("RTRY", EpicsValue::Short(rtry)).unwrap();
         rec.put_field("DLY", EpicsValue::Double(dly)).unwrap();
-        let (poll_cmd_tx, polls) = mpsc::channel(16);
+        let (poll_cmd_tx, _poll_cmd_rx) = mpsc::channel(16);
         let (motor_cmd_tx, motor_cmd_rx) = answered::channel();
         let mut dev = MotorDeviceSupport::new(
             trace,
@@ -140,7 +140,7 @@ impl Rig {
             record,
             io_intr,
             delay_pulse,
-            polls,
+            _poll_cmd_rx,
             motor_cmd_rx,
             state,
         };
@@ -181,6 +181,26 @@ impl Rig {
         while self.io_intr.try_recv().is_ok() {
             self.pass().await;
         }
+    }
+
+    /// The motion sent last ends at `raw`, and its settle delay begins.
+    async fn motion_ends(&mut self, raw: f64) {
+        let mv = self.commands().into_iter().find(|c| c.is_move()).unwrap();
+        self.post(at(raw));
+        self.move_done(&mv);
+        self.serve_pulses().await;
+        medium_band_drained();
+    }
+
+    async fn delay_over(&mut self, raw: f64) {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, self.delay_pulse.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        self.pass().await;
+        self.post(at(raw));
+        self.serve_pulses().await;
+        medium_band_drained();
     }
 
     /// The commands the record's passes queued since the last call.
@@ -256,8 +276,17 @@ fn assert_in_flight(rtry: i16, moves: &[MotorCommand], raw: f64, fields: &str) {
 }
 
 fn medium_band_drained() {
+    band_drained(CallbackPriority::Medium);
+}
+
+/// The band an answered put's callback runs on.
+fn low_band_drained() {
+    band_drained(CallbackPriority::Low);
+}
+
+fn band_drained(band: CallbackPriority) {
     let (done, drained) = std::sync::mpsc::channel();
-    drop(spawn_background(CallbackPriority::Medium, async move {
+    drop(spawn_background(band, async move {
         let _ = done.send(());
     }));
     drained.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
@@ -489,50 +518,53 @@ async fn a_put_after_the_settle_delay_expires_moves_on_the_expiry_pass() {
     assert_in_flight(10, &moves, 20000.0, &fields);
 }
 
-/// The move that ended short shows its DMOV 1 before the one for the same
-/// target starts. That one is the record's own pass to start: motordevCom and
-/// devMotorSim hide no status from a move just sent, and one read ahead of it
-/// shows the axis at rest.
+/// A put callback that waits is answered once no motion is to come: the target
+/// put again in the settle delay ends with the move (1054-1073), another one
+/// with its own.
 #[tokio::test]
-async fn a_target_put_again_in_the_settle_delay_starts_with_no_status() {
+async fn a_put_callback_in_the_settle_delay_comes_after_the_last_motion() {
     for user in [controller(), model1(), motor_sim()] {
-        let case = format!("{user:?}");
-        let mut rig = Rig::build(user, 0, 0.1, false).await;
-        let mut dmov = {
-            let record = rig.db.get_record("M1").unwrap();
-            let mut record = record.write();
-            record
-                .add_subscriber("DMOV", 1, DbFieldType::Short, EventMask::VALUE.bits())
-                .unwrap()
-        };
-        rig.put_val(10.0).await;
-        let mv = rig.commands().into_iter().find(|c| c.is_move()).unwrap();
-        rig.post(at(4000.0));
-        rig.move_done(&mv);
-        rig.serve_pulses().await;
-        medium_band_drained();
-        assert_eq!(rig.field("MIP"), EpicsValue::UShort(0x420), "{case}");
-        rig.put_val(10.0).await;
-        tokio::time::timeout(fact_budget::FACT_BUDGET, rig.delay_pulse.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        rig.pass().await;
-        rig.commands();
-        while rig.polls.try_recv().is_ok() {}
-        rig.post(at(4000.0));
-        rig.serve_pulses().await;
-        for shown in [0, 1, 0] {
-            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, dmov.recv())
+        for (rtry, val) in [(0, 10.0), (1, 10.0), (0, 20.0), (1, 20.0)] {
+            let case = format!("{user:?} RTRY {rtry} VAL {val}");
+            let mut rig = Rig::build(user.clone(), rtry, 0.1, false).await;
+            rig.put_val(10.0).await;
+            for retry in 0..=rtry {
+                if retry != 0 {
+                    rig.delay_over(5000.0).await;
+                }
+                rig.motion_ends(5000.0).await;
+            }
+            assert_eq!(rig.field("DMOV"), EpicsValue::Short(0), "{case}");
+            let put = rig
+                .db
+                .put_record_field_from_ca("M1", "VAL", EpicsValue::Double(val))
                 .await
-                .unwrap_or_else(|_| panic!("{case}: no DMOV {shown}"))
                 .unwrap();
-            let value = event.value().as_value().cloned().unwrap();
-            assert_eq!(value, EpicsValue::Short(shown), "{case}");
+            let ProcessCompletion::Async(put) = put else {
+                panic!("{case}: answered ahead of the end");
+            };
+            let mut put = Box::pin(async move { put.await.is_ok() });
+            assert!(rig.outcome().0.is_empty(), "{case}");
+            rig.delay_over(5000.0).await;
+            if val != 10.0 {
+                low_band_drained();
+                let answer = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
+                assert_eq!(answer, Poll::Pending, "{case}");
+                rig.motion_ends(20000.0).await;
+                rig.delay_over(20000.0).await;
+            }
+            assert_eq!(rig.field("DMOV"), EpicsValue::Short(1), "{case}");
+            let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, put).await;
+            assert_eq!(answer, Ok(true), "{case}");
+            rig.pass().await;
+            rig.post(at(if val == 10.0 { 5000.0 } else { 20000.0 }));
+            rig.serve_pulses().await;
+            let (moves, fields) = rig.outcome();
+            assert!(moves.is_empty(), "{case}: {moves:?}");
+            assert!(fields.starts_with("DMOV=Short(1)"), "{case}: {fields}");
+            let missed = EpicsValue::Short(i16::from(rtry == 1 && val == 10.0));
+            assert_eq!(rig.field("MISS"), missed, "{case}");
         }
-        let (moves, fields) = rig.outcome();
-        assert_in_flight(0, &moves, 10000.0, &fields);
-        assert!(rig.polls.try_recv().is_err(), "{case}");
     }
 }
 

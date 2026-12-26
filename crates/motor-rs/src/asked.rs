@@ -20,14 +20,13 @@ pub(crate) enum Drive {
 pub(crate) enum Order {
     /// To go to. `at_rest`: put with MOVN 0, where C starts the move at once,
     /// and no motion has been sent since. `held`: put under a Pause, for Go to
-    /// serve, which may send a home or a jog first. `again`: the target the
-    /// record stood at, with no other put since, which a home takes away (2241).
+    /// serve, which may send a home or a jog first.
     Target {
         dial: f64,
         from: Drive,
         at_rest: bool,
         held: bool,
-        again: bool,
+        again: Again,
     },
     /// VAL put in SET mode with a variable offset: it names the position that
     /// waits, else the place, and no command goes out for it.
@@ -36,6 +35,16 @@ pub(crate) enum Order {
     Position(Position),
     /// do_work chooses among the fields, as OMSL may come later in the file.
     Restored(Restored),
+}
+
+/// The target the record stood at, put with no other since. C drops it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Again {
+    No,
+    /// A home ends it (2241).
+    AtRest,
+    /// So does the motion that goes there, with its settle delay (1054-1073).
+    OnTheWay,
 }
 
 /// Where the axis is said to be. `val` is the VAL put with it: without one, a
@@ -161,7 +170,7 @@ mod tests {
                     from,
                     at_rest: true,
                     held: false,
-                    again: false,
+                    again: Again::No,
                 },
                 Some(1.0),
             ),
@@ -174,7 +183,7 @@ mod tests {
                 from,
                 at_rest: true,
                 held: false,
-                again: false,
+                again: Again::No,
             });
             asked.admit(Some(1.0));
             asked.put(order);

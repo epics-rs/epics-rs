@@ -414,7 +414,8 @@ impl MotorRecord {
                     .mip
                     .remove(MipFlags::DELAY_REQ | MipFlags::DELAY_ACK);
                 self.mark(m::MIP);
-                return self.evaluate_position_error(effects);
+                self.evaluate_position_error(effects);
+                return BlockExit::DoWork;
             }
         } else if dmov_edge {
             if !mip.contains(MipFlags::DELAY_REQ) {
@@ -466,16 +467,10 @@ impl MotorRecord {
 
     /// The C `maybeRetry` port (motorRecord.cc:1042-1104), run only by
     /// [`Self::retry_test`].
-    fn evaluate_position_error(&mut self, effects: &mut ProcessEffects) -> BlockExit {
+    fn evaluate_position_error(&mut self, effects: &mut ProcessEffects) {
         // C's DIFF does not know a newer target put on this very pass yet.
         let known = self.pos.dval;
-        // An In-Position retry sends nothing, and ahead of one a Pause holds
-        // back Go may send a home or a jog.
-        let retried = self.can_accept_command()
-            && !self.stop_or_mode_put()
-            && self.retry.rcnt < self.retry.rtry
-            && self.retry.rmod != RetryMode::IN_POSITION;
-        let newer = self.newer_target_admitted() && !self.judge_put(retried);
+        let newer = self.newer_target_admitted() && !self.end_put_again();
         if newer {
             self.leave_for_newer_target();
         } else {
@@ -495,7 +490,7 @@ impl MotorRecord {
         let settled = diff < self.retry.rdbd;
         if !over && !settled && self.retry.rtry != 0 {
             if self.retry_held() && !newer && self.retry.rcnt <= self.retry.rtry {
-                return BlockExit::DoWork;
+                return;
             }
             // C gives up a target put on the last retry with it (1066-1068).
             if !newer && self.retry.rcnt >= self.retry.rtry {
@@ -505,9 +500,7 @@ impl MotorRecord {
                 // The retry branches below never touch miss.
                 self.retry.rcnt += 1;
                 self.mark(m::RCNT);
-                if !self.target_waits() {
-                    self.save_target();
-                }
+                self.save_target();
                 self.internal.sent.leave();
                 self.mark_missed_target();
                 self.finalize_motion();
@@ -525,7 +518,7 @@ impl MotorRecord {
                     MipFlags::empty()
                 };
                 self.mark(m::MIP);
-                return self.end_shown();
+                return;
             }
             // C 1077-1078: DMOV FALSE, unposted, on both retry kinds, so
             // the move block enters on !dmov (2241) and its too_small
@@ -572,22 +565,7 @@ impl MotorRecord {
             // The lasts stay: a target parked during the motion is this
             // pass's do_work's (1489).
             self.finalize_motion();
-            if !newer {
-                return self.end_shown();
-            }
         }
-        BlockExit::DoWork
-    }
-
-    /// DMOV 1 is posted ahead of the move for the same target, put again in the
-    /// delay (2241): the next pass sends it. The jog of a button held takes that
-    /// target with it, and starts on this one, as in C.
-    fn end_shown(&mut self) -> BlockExit {
-        if !self.target_waits() || self.stat.mip.contains(MipFlags::JOG_REQ) {
-            return BlockExit::DoWork;
-        }
-        self.internal.next_pass = true;
-        BlockExit::ProcessExit
     }
 
     /// Compute the backlash pre-target position.

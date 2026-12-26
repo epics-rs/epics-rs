@@ -2,6 +2,7 @@
 //! it is sent and tells of it with its next status.
 
 use super::*;
+use crate::fields::Phase;
 
 struct Stage {
     axis: Axis,
@@ -205,10 +206,6 @@ impl Stage {
             _ => panic!("{word}"),
         };
         self.take(&sent);
-        while self.axis.asks_pass {
-            let sent = self.axis.pass();
-            self.take(&sent);
-        }
         let rests = self.to.is_none() || self.axis.rec.stat.dmov == 0;
         assert!(rests, "DMOV 1 in a motion: {:?}", self.orders);
     }
@@ -1178,6 +1175,65 @@ fn a_put_is_served_beside_new_resolutions() {
     any_resolution(0x5be0_cd19_137e_2179, 6000);
 }
 
+/// The target put again ends with a motion that goes to it, and with nothing
+/// else: not with one from outside, nor where Go is to serve it.
+#[test]
+fn a_target_put_again_ends_with_its_own_motion_alone() {
+    for (orders, place) in [
+        ("DLY 0.5;VAL 5;at 4;VAL 5;settle", 4.0),
+        ("DLY 0.5;VAL 5;at 4;SPMG 1;VAL 5;SPMG 3;VAL 5;settle", 5.0),
+        (
+            "VAL 5;settle;SPMG 1;UEIP 1;SPMG 3;away 3;DVAL 5;settle",
+            5.0,
+        ),
+        (
+            "VAL 5;settle;MRES 0.002;refuse;VAL 5;VAL 5;away 3;VAL 5;settle",
+            5.0,
+        ),
+        ("DLY 0.5;VAL 5;SET 1;DVAL -4;at 4;SET 0;DVAL 5;settle", 5.0),
+    ] {
+        let stage = Stage::run(&format!("DHLM 1000;DLLM -1000;NTM 0;RTRY 0;{orders}"));
+        assert_eq!(stage.place, place, "{orders}");
+        assert_eq!(stage.axis.target()[0], 5.0, "{orders}");
+    }
+}
+
+/// The motion a stop of NTM ends is its own too: no axis that runs the wrong
+/// way is sent off once more, nor a retry of it counted from the start.
+#[test]
+fn a_target_put_again_beside_a_stop_of_ntm_ends_with_it() {
+    for (field, value) in [
+        ("VAL", EpicsValue::Double(5.0)),
+        ("DVAL", EpicsValue::Double(5.0)),
+        ("RVAL", EpicsValue::Long(500)),
+    ] {
+        for rtry in [0, 2] {
+            let mut axis = Axis::new();
+            axis.set("NTM", 1);
+            axis.set("RTRY", rtry);
+            axis.write("VAL", 5.0);
+            assert_eq!(axis.pass(), [Move(5.0)]);
+            for retry in 0..=rtry {
+                let past = [8.0, 2.0][retry as usize % 2];
+                assert_eq!(axis.moving(past), [Stop]);
+                for _ in 0..2 {
+                    axis.put(field, value.clone());
+                    assert_eq!(axis.pass(), [], "{field} {rtry}");
+                }
+                let again = if retry < rtry {
+                    vec![Move(5.0)]
+                } else {
+                    vec![]
+                };
+                assert_eq!(axis.stopped(past), again, "{field} {rtry} {retry}");
+            }
+            assert_eq!(axis.rec.stat.dmov, 1, "{field} {rtry}");
+            assert_eq!(axis.rec.retry.miss, i16::from(rtry > 0), "{field} {rtry}");
+            assert_eq!(axis.pass(), [], "{field} {rtry}");
+        }
+    }
+}
+
 fn any_resolution(seed: u64, orders: usize) {
     let mut draw = random(seed);
     for _ in 0..orders {
@@ -1196,11 +1252,14 @@ fn any_resolution(seed: u64, orders: usize) {
         // position that waits behind a stop, and VAL names those.
         let mut behind = false;
         let mut recounted = false;
+        // Another target was put since the last motion began.
+        let mut other = false;
         for _ in 0..8 {
             let rec = &stage.axis.rec;
             let (pos, conv) = (&rec.pos, &rec.conv);
             let in_set = conv.set != 0;
             let rests = stage.to.is_none();
+            other &= rests;
             let done = rests && rec.stat.dmov == 1;
             let loads = rests && rec.internal.in_flight == InFlight::Load;
             // The readback tells the place a new resolution loads.
@@ -1230,10 +1289,19 @@ fn any_resolution(seed: u64, orders: usize) {
                     let dial = [pos.dval, pos.dval, -4.0, 3.0, 7.0][draw(5)];
                     waits = loads && !there(dial);
                     let slows = rec.stat.mip.contains(MipFlags::STOP) && rec.stat.dmov == 0;
+                    other |= dial != pos.dval || matches!(want, Position(_));
+                    // The end of a motion still to be shown is that of its
+                    // target put again.
+                    let ends =
+                        rests && (rec.settles() || rec.internal.sent.phase == Phase::Running);
+                    let again = ends && rec.can_accept_command() && !other;
+                    // Served on the spot.
+                    other &= !there(dial);
                     want = match in_set {
                         true => Position(dial),
                         // As in C.
                         false if slows => Nothing,
+                        false if again => want,
                         false => Target(dial),
                     };
                     named = None;
@@ -1283,11 +1351,7 @@ fn any_resolution(seed: u64, orders: usize) {
                     ("SPMG 1".into(), !done && !taken)
                 }
                 8 => ("SPMG 3".into(), in_set),
-                9 => {
-                    // The next pass, in SET mode, drops a target due in it.
-                    let due = rec.internal.asked.is_some() && rec.ctrl.spmg == SpmgMode::GO;
-                    ("SET 1".into(), !done || due)
-                }
+                9 => ("SET 1".into(), !done),
                 10 => ("SET 0".into(), false),
                 11 | 12 if rests && rec.internal.in_flight != InFlight::Nothing => {
                     // A position the controller refuses is given up.
@@ -1311,7 +1375,7 @@ fn any_resolution(seed: u64, orders: usize) {
                     ("STOP 1".into(), false)
                 }
                 // A move whose end no status has told yet would be served by it.
-                17 if loads && rec.internal.sent.phase != crate::fields::Phase::Running => {
+                17 if loads && rec.internal.sent.phase != Phase::Running => {
                     if !(waits && matches!(want, Target(_))) {
                         want = Nothing;
                     }

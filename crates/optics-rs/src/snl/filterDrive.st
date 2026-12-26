@@ -274,6 +274,7 @@ int      myAction;   /* the request to carry out; -1 for none, 4 for one whose
                      ** was put, until the blades are read */
 int      fltrsReq;
 int      fltrsSetpt;
+double   transmSetpt;
 char     *transmName;
 char     *upName;
 char     *dnName;
@@ -602,6 +603,8 @@ static double secs(epicsTimeStamp stamp)
           if(myAction >= 0) {
             served[myAction] = asked[myAction];
             asked[myAction] = 0.;
+            /* The records can show another value by the time of the move. */
+            if(myAction == 0) transmSetpt = TRANSM_REQ;
             if(myAction == 3) fltrsSetpt = MASK_REQ;
           } else {
             myAction = owed;
@@ -881,7 +884,7 @@ static double secs(epicsTimeStamp stamp)
           ** requested in the setpoint
           */
           if(DEBUG & 0x1){
-            printf("%s: Required transmission = %e\n", name, TRANSM_REQ);
+            printf("%s: Required transmission = %e\n", name, transmSetpt);
           }
 
           trans = -1.0;
@@ -890,7 +893,7 @@ static double secs(epicsTimeStamp stamp)
           ** earlier table, which can be past this one's end; none is taken. */
           indMin = -1;
           for(k = 0; k < nPerms; k++) {
-            if( (transMis[k] <= (TRANSM_REQ)) &
+            if( (transMis[k] <= transmSetpt) &
                 (transMis[k] > trans) ){
               ind = k;
               trans = transMis[k];

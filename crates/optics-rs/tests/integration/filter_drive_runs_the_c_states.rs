@@ -1246,6 +1246,38 @@ async fn a_request_whose_table_misses_a_blade_is_served_after_the_outage() {
     seq_stop(f.tid);
 }
 
+/// The same with a setpoint whose IOC starts anew: its record shows another
+/// value then, but nobody put that one.
+#[epics_base_rs::epics_test]
+async fn a_setpoint_waiting_for_a_table_outlives_its_ioc() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let requests = r#"record(bo, "F:f:TransmissionStepUp") {}
+        record(ao, "F:f:TransmissionSetpoint") { field(PREC, "3") }"#;
+    let all = blade_there(1, 1) + &blade_there(2, 1) + requests;
+    let mut there = load(&all).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&["TransmissionStepUp", "TransmissionSetpoint"], "").await;
+    let up = Hold::of(&there, "F:f:TransmissionStepUp");
+    put(&there, "F:f:TransmissionSetpoint", EpicsValue::Double(1.0)).await;
+    goes_on_in(&f, "request").await;
+    put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
+    assert!(once(async || f64_of(&f.ioc, "F:f:Energy").await == 12.0).await);
+    // The second look at the button, then the four gets of the blades.
+    line.cut_at(CA_PROTO_READ_NOTIFY, 5);
+    up.release();
+    assert!(is_in(&f, "init").await);
+    server.shutdown_background();
+    there = load(&all).await;
+    let server = serve(ports[1], &there).await;
+    line.mend();
+    ends_at(&f, &there, [0.0, 0.0], "after the outage").await;
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
 /// C defect fixed: C dropped the event of a blade that moved while the blades
 /// behind it were still read, and showed it where it was before.
 #[epics_base_rs::epics_test]

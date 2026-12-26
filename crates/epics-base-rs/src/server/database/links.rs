@@ -4823,8 +4823,9 @@ impl PvDatabase {
         // record alarms in this cycle. `put_admission` is answered from cached
         // state — this is the only lset call left inside the record's advisory
         // write gate, and it does no I/O.
-        let admission = find_lset(&self.inner, scheme, |lset| Some(lset.put_admission(lref)))
-            .unwrap_or(PutAdmission::Refused);
+        let (admission, connection) =
+            find_lset(&self.inner, scheme, |lset| Some(lset.admit_put(lref)))
+                .unwrap_or((PutAdmission::Refused, None));
         let connected = match admission {
             PutAdmission::Connected => true,
             PutAdmission::Opening => false,
@@ -4834,6 +4835,7 @@ impl PvDatabase {
             scheme,
             lref,
             connected,
+            connection,
         })
     }
 
@@ -4972,6 +4974,7 @@ impl PvDatabase {
             scheme,
             lref,
             connected,
+            connection,
         } = (self.external_put_gate(external)).map_err(|refusal| {
             if put_untyped {
                 refusal
@@ -5030,7 +5033,7 @@ impl PvDatabase {
                 PutWaiter::Record(done, band)
             }
         };
-        match self.inner.link_puts.stage_put(key, value, waiter) {
+        match (self.inner.link_puts).stage_put(key, value, waiter, connection) {
             // `dbCaPutLink`: staged, signalled, returned (`dbCa.c:593-595`);
             // `dbCaPutAsync` the same, with the record's callback stored.
             None if connected => Ok(()),
@@ -8920,6 +8923,8 @@ struct ExternalPutGate<'a> {
     lref: super::LinkRef<'a>,
     /// Not so for a link still opening: its write is staged, its status `-1`.
     connected: bool,
+    /// [`LinkSet::admit_put`](super::LinkSet::admit_put)'s.
+    connection: Option<std::num::NonZeroU64>,
 }
 
 /// Why [`PvDatabase::write_external_pv`] failed. Only a link still opening

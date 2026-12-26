@@ -53,7 +53,7 @@ pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
     LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRead,
     LinkRef, LinkSerial, LinkSet, LinkSetRegistry, LinkShape, LinkWant, OpenPass, PutAdmission,
-    PutForms, RemoteAlarm, StagedValue, link_put_convert, report_put_not_issued,
+    PutForms, RemoteAlarm, StagedValue, Unsent, link_put_convert, report_put_not_issued,
 };
 #[cfg(test)]
 pub(crate) use links::ExternalDone;

@@ -45,6 +45,7 @@
 //! db.register_link_set("pva", Arc::new(MyLset { ... })).await;
 //! ```
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 /// An external forward link's `scanForward`, opened once by
@@ -187,44 +188,63 @@ impl From<EpicsValue> for QueuedValue {
 /// The value of a put its link still holds, as `pca->pputNative` does until
 /// `ca_array_put` copies it.
 pub(super) trait HeldValue: Send + Sync {
-    /// The value sent by the link's put of that number. One that `waits` with
-    /// it holds back the values behind it.
-    fn take(&self, put: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)>;
+    /// The value sent by the link's put of that number, and the connection it
+    /// was staged on. One that `waits` with it holds back the values behind it.
+    fn take(&self, put: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp, Option<NonZeroU64>)>;
 }
 
 /// The value of a [`LinkSet::put_staged`].
 pub struct StagedValue(Staged);
 
 enum Staged {
-    Given(QueuedValue, LinkPutOp),
+    Given(QueuedValue, LinkPutOp, Option<NonZeroU64>),
     Held(Arc<dyn HeldValue>, u64),
+}
+
+/// Why [`StagedValue::take`] hands over no value.
+pub enum Unsent {
+    /// The link lost the connection the put was staged on.
+    ConnectionLost,
+    /// The answer to a put whose link was removed, one which a later put
+    /// replaced, and one that C does not make to such a target.
+    Answer(LinkPutDone, Result<(), String>),
 }
 
 impl StagedValue {
     pub fn new(value: EpicsValue, op: LinkPutOp) -> Self {
-        Self::queued(QueuedValue::Chosen(value), op)
+        Self::queued(QueuedValue::Chosen(value), op, None)
     }
 
-    pub(super) fn queued(value: QueuedValue, op: LinkPutOp) -> Self {
-        Self(Staged::Given(value, op))
+    pub(super) fn queued(
+        value: QueuedValue,
+        op: LinkPutOp,
+        connection: Option<NonZeroU64>,
+    ) -> Self {
+        Self(Staged::Given(value, op, connection))
     }
 
     pub(super) fn held(link: Arc<dyn HeldValue>, put: u64) -> Self {
         Self(Staged::Held(link, put))
     }
 
-    /// The newest value put to the link, which later puts no longer replace:
-    /// take it in the step that sends it, in its form for a `target` of that
-    /// type. `Err` answers a put whose link was removed, or that C does not
-    /// make to such a target.
+    /// The newest value put to the link at this put's place, which later puts
+    /// no longer replace: take it in the step that sends it, in its form for a
+    /// `target` of that type, over the link's `connection` of now
+    /// ([`LinkSet::admit_put`]).
     pub fn take(
         self,
         target: LinkShape,
-    ) -> Result<(EpicsValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
-        let (value, op) = self.taken(false)?;
+        connection: Option<NonZeroU64>,
+    ) -> Result<(EpicsValue, LinkPutOp), Unsent> {
+        let taken = self.taken(false);
+        let (value, op, staged_on) =
+            taken.map_err(|(done, result)| Unsent::Answer(done, result))?;
+        if staged_on.is_some() && staged_on != connection {
+            return Err(Unsent::ConnectionLost);
+        }
         match value.for_target(Some(target)) {
             Some(value) => Ok((value, op)),
-            None => Err((LinkPutDone::Callback, Ok(()))),
+            None => Err(Unsent::Answer(LinkPutDone::Callback, Ok(()))),
         }
     }
 
@@ -232,19 +252,21 @@ impl StagedValue {
     pub(super) fn take_to_wait(
         self,
     ) -> Result<(QueuedValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
-        self.taken(true)
+        self.taken(true).map(|(value, op, _)| (value, op))
     }
 
     fn taken(
         self,
         waits: bool,
-    ) -> Result<(QueuedValue, LinkPutOp), (LinkPutDone, Result<(), String>)> {
+    ) -> Result<(QueuedValue, LinkPutOp, Option<NonZeroU64>), (LinkPutDone, Result<(), String>)>
+    {
         let taken = match self.0 {
-            Staged::Given(value, op) => Some((value, op)),
+            Staged::Given(value, op, connection) => Some((value, op, connection)),
             Staged::Held(link, put) => link.take(put, waits),
         };
         taken.ok_or_else(|| {
-            let reason = "external link put dropped: the link was removed before it was sent";
+            let reason = "external link put dropped: \
+                          its link was removed or put to again before it was sent";
             (LinkPutDone::NotIssued, Err(reason.to_string()))
         })
     }
@@ -1054,6 +1076,17 @@ pub trait LinkSet: Send + Sync {
         } else {
             PutAdmission::Refused
         }
+    }
+
+    /// [`Self::put_admission`] with the connection an admitted put is staged
+    /// on, a number no later one of the link has. The put is sent on that one
+    /// alone: a lost circuit fails every put the queue still holds, as it does
+    /// each `ca_array_put` that waits on it (`tcpiiu.cpp:1727-1736`), and not
+    /// a value without the forward after it.
+    ///
+    /// Default: `None`, a put sent on whatever connection its turn finds.
+    fn admit_put(&self, link: LinkRef<'_>) -> (PutAdmission, Option<NonZeroU64>) {
+        (self.put_admission(link), None)
     }
 
     /// The native type and element count a put to `name` is converted to

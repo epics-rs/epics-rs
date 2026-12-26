@@ -662,12 +662,7 @@ mod with_another_run {
                                     typed.write_all(b"exit\n").unwrap();
                                 }
                                 if !in_the_callbacks {
-                                    let out = ioc.process().stdout.take().unwrap();
-                                    let mut lines = BufReader::new(out).lines();
-                                    lines
-                                        .find(|line| line.as_ref().unwrap().contains(RETURNED))
-                                        .unwrap_or_else(|| panic!("{case}: never returned"))
-                                        .unwrap();
+                                    wait_line(&mut ioc, RETURNED);
                                     kill(&ioc, sig);
                                 }
                                 let ended = ended(&mut ioc, fact_budget::FACT_BUDGET)

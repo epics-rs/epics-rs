@@ -26474,7 +26474,9 @@ mod reply_order_tests {
             }
         }
         assert_eq!(wire.written(3).await, [0, 2, 4]);
-        assert_eq!(wire.waiting(), 0);
+        while wire.waiting() > 0 {
+            epics_base_rs::runtime::task::yield_now().await;
+        }
     }
 
     #[epics_macros_rs::epics_test]

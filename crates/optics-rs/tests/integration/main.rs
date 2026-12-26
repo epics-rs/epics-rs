@@ -28,7 +28,6 @@ mod mono_moves;
 mod nomod_fields_refused_by_the_gate;
 mod one_declaration_per_record_type;
 mod orient_reads_monitor_vars;
-#[cfg(tokio_backend)]
 mod other_ioc;
 mod pf4_runs_the_c_states;
 mod record_seam_gate;

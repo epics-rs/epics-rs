@@ -3,9 +3,7 @@
 //! `STATUS_BUSY` clauses of `waiting` (`filterDrive.st:413-467`), and C's
 //! console lines against snc 2.2.9's build of the same program.
 
-#[cfg(tokio_backend)]
 use crate::guarded_motor;
-#[cfg(tokio_backend)]
 use crate::other_ioc::{Hold, load, serve};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
@@ -14,7 +12,6 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::scalcout::ScalcoutRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
-#[cfg(tokio_backend)]
 use epics_seq_rs::seq_idle_state;
 use epics_seq_rs::{SeqThreadId, seq, seq_stop};
 use optics_rs::snl::filter_drive::filterDrive;
@@ -393,7 +390,6 @@ async fn once(fact: impl AsyncFn() -> bool) -> bool {
 }
 
 /// [`boot_on`] two blades, with the program's channel `name` on another IOC.
-#[cfg(tokio_backend)]
 async fn boot_without(name: &str) -> Fd {
     let db = filter_db();
     let away = db.replace(
@@ -405,7 +401,6 @@ async fn boot_without(name: &str) -> Fd {
     boot_on(guarded_motor::client(), &away, 2, &saved).await
 }
 
-#[cfg(tokio_backend)]
 async fn is_in(f: &Fd, state: &str) -> bool {
     once(async || seq_idle_state(f.tid) == Some(state)).await
 }
@@ -552,7 +547,6 @@ async fn a_button_channel_that_comes_back_moves_no_blade() {
 /// With a request record in another IOC no lock holds off a put between the
 /// gets of the four: one that shows without an older one beside it is not
 /// served before that.
-#[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn requests_put_between_the_gets_are_served_in_their_order() {
     let Some(port) = guarded_motor::rerun() else {
@@ -613,6 +607,142 @@ async fn requests_put_between_the_gets_are_served_in_their_order() {
     assert_eq!(blades(&f.ioc).await, BOTH_IN);
 
     server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// The program reads a request before the event of a change put ahead of it.
+#[epics_base_rs::epics_test]
+async fn a_request_put_right_behind_a_change_is_served_with_it() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    const UP: &str = "F:f:TransmissionStepUp";
+    const DOWN: &str = "F:f:TransmissionStepDown";
+    const SETPOINT: &str = "F:f:TransmissionSetpoint";
+    const MASK: &str = "F:f:FilterMaskSetpoint";
+    // Each request in a lock set of its own, the waveforms' behind the step
+    // up's: the program waiting for that one leaves the others free.
+    let alone = r#"
+        record(ao, "F:f:Fi1:Thickness") { field(VAL, "130") }
+        record(ao, "F:f:Fi2:Thickness") { field(VAL, "100") }
+        record(calcout, "F:f:TransmissionTimesFactor") { field(OUT, "") }
+        record(bo, "F:f:TransmissionStepUp") { field(FLNK, "") }
+        record(ao, "F:f:TransmissionSetpoint") { field(FLNK, "") }
+        record(bo, "F:f:TransmissionStepDown") { field(FLNK, "") }
+        record(ao, "F:f:FilterMaskSetpoint") { field(FLNK, "") }
+        record(waveform, "F:last1") { field(FLNK, "F:f:TransmissionSetpoint") }
+        record(waveform, "F:last2") { field(FLNK, "F:f:TransmissionStepDown") }
+        record(waveform, "F:last3") { field(FLNK, "F:f:FilterMaskSetpoint") }
+    "#;
+    let f = boot_with(2, alone).await;
+    assert!(is_in(&f, "waiting").await);
+    // The second blade gives it at 10 keV, both are needed at 12.
+    let one_blade = f64_of(&f.ioc, "F:f:Fi2:Transmission").await * 1.0001;
+
+    let out = EpicsValue::String("out".into());
+    let mut ends = Vec::new();
+    for (change, to, request, value) in [
+        (
+            "F:f:Fi2:Enable",
+            EpicsValue::Double(0.0),
+            SETPOINT,
+            one_blade,
+        ),
+        (
+            "F:f:Fi2:Enable",
+            EpicsValue::Double(1.0),
+            SETPOINT,
+            one_blade,
+        ),
+        ("F:kev", EpicsValue::Double(12.0), SETPOINT, one_blade),
+        ("F:f:Fi2:Lock", EpicsValue::Double(1.0), SETPOINT, 1.0),
+        ("F:o2", out.clone(), MASK, 1.0),
+        ("F:f:Fi2:Lock", EpicsValue::Double(0.0), MASK, 3.0),
+        ("F:o1", out, DOWN, 1.0),
+    ] {
+        let up = Hold::of(&f.ioc, UP);
+        // An invalid one: it only starts the look.
+        put(&f.ioc, MASK, EpicsValue::Double(-1.0)).await;
+        let reads = async || epics_seq_rs::seq_current_state(f.tid) == Some("request");
+        assert!(once(reads).await);
+        put(&f.ioc, change, to).await;
+        put(&f.ioc, request, EpicsValue::Double(value)).await;
+        // not-a-wait: the events of both reach the program, which waits for the lock
+        task::sleep(Duration::from_millis(100)).await;
+        up.release();
+        assert!(is_in(&f, "waiting").await);
+        ends.push(blades(&f.ioc).await);
+    }
+    assert_eq!(
+        ends,
+        [
+            FIRST_IN, SECOND_IN, BOTH_IN, SECOND_IN, FIRST_IN, BOTH_IN, FIRST_IN
+        ]
+    );
+    seq_stop(f.tid);
+}
+
+/// A request whose table is made anew waits out a channel lost meanwhile.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn an_outage_while_the_table_is_made_anew_loses_no_request() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let there = load(r#"record(bo, "F:f:TransmissionStepUp") {}"#).await;
+    let server = serve(port, &there).await;
+    let f = boot_without("TransmissionStepUp").await;
+    assert!(is_in(&f, "waiting").await);
+    let reads = async |state| {
+        let reads = async || epics_seq_rs::seq_current_state(f.tid) == Some(state);
+        assert!(once(reads).await);
+        // not-a-wait: the program goes on to the get of the held record
+        task::sleep(Duration::from_millis(100)).await;
+    };
+    let up = Hold::of(&there, "F:f:TransmissionStepUp");
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
+    reads("request").await;
+    put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
+    assert!(once(async || f64_of(&f.ioc, "F:f:Energy").await == 12.0).await);
+    let second = Hold::of(&f.ioc, "F:f:Fi2:OutGet");
+    up.release();
+    reads("update_filters").await;
+    server.shutdown_background();
+    // not-a-wait: the program hears of the loss
+    task::sleep(Duration::from_millis(500)).await;
+    second.release();
+    assert!(is_in(&f, "init").await);
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
+    let server = serve(port, &there).await;
+    assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades(&f.ioc).await, BOTH_IN);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// C defect fixed: C dropped the event of a blade that moved while the blades
+/// behind it were still read, and showed it where it was before.
+#[epics_base_rs::epics_test]
+async fn a_blade_moved_while_the_others_are_read_is_taken_over() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(2).await;
+    assert!(is_in(&f, "waiting").await);
+    let second = Hold::of(&f.ioc, "F:f:Fi2:OutGet");
+    // It makes one pass; a blade's record makes a second by its Busy.
+    put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
+    let reads = async || epics_seq_rs::seq_current_state(f.tid) == Some("update_filters");
+    assert!(once(reads).await);
+    // not-a-wait: the program goes on to the get of the held record
+    task::sleep(Duration::from_millis(100)).await;
+    put(&f.ioc, "F:o1", EpicsValue::String("in".into())).await;
+    assert!(once(async || f64_of(&f.ioc, "F:f:Fi1:OutGet").await == 1.0).await);
+    // not-a-wait: its event reaches the program
+    task::sleep(Duration::from_millis(100)).await;
+    second.release();
+    assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
     seq_stop(f.tid);
 }
 

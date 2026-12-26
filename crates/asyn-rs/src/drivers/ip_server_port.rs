@@ -1364,13 +1364,11 @@ impl DrvAsynIPServerPort {
         // ahead of the bind on both hosted and embedded targets.
         let socket = socket::udp_socket(addr, socket::SocketOptions::FANOUT)
             .map_err(|e| self.setup_failure(&e))?;
-        // Read timeout caps shutdown latency — recv wakes every
-        // 200ms so the worker can observe `udp_shutdown` flag.
         socket
-            .set_read_timeout(Some(Duration::from_millis(200)))
+            .set_nonblocking(OWNED_NONBLOCKING)
             .map_err(|e| AsynError::Status {
                 status: AsynStatus::Error,
-                message: format!("UDP set_read_timeout failed: {e}"),
+                message: format!("UDP set_nonblocking failed: {e}"),
             })?;
         let socket = Arc::new(socket);
 
@@ -1388,7 +1386,14 @@ impl DrvAsynIPServerPort {
             .name(format!("udp-server-{port_name}"))
             .spawn(move || {
                 trace_listening(&trace_t, &port_name, &server_info);
-                udp_recv_loop(socket_t, cache_t, shutdown_t, port_name, interrupts_t)
+                udp_recv_loop(
+                    socket_t,
+                    UDP_SHUTDOWN_LOOK,
+                    cache_t,
+                    shutdown_t,
+                    port_name,
+                    interrupts_t,
+                )
             })
             .map_err(|e| AsynError::Status {
                 status: AsynStatus::Error,
@@ -1835,8 +1840,8 @@ impl DrvAsynIPServerPort {
     /// `shutdown()` both route through here so no teardown path can
     /// leave the thread (and the socket it holds) alive.
     ///
-    /// The worker observes `udp_shutdown` between `recv` calls; the
-    /// socket's 200ms read timeout caps the join latency. Idempotent:
+    /// The worker observes `udp_shutdown` at least every
+    /// [`UDP_SHUTDOWN_LOOK`], which caps the join latency. Idempotent:
     /// a no-op when no worker is running (TCP mode, or already torn
     /// down).
     fn stop_udp_worker(&mut self) {
@@ -1853,14 +1858,20 @@ impl DrvAsynIPServerPort {
     }
 }
 
+/// How long the UDP recv worker may miss its shutdown.
+const UDP_SHUTDOWN_LOOK: Duration = Duration::from_millis(200);
+
 /// UDP recv worker thread. Loops `socket.recv` (source address
 /// discarded — C parity, line 311 `recvfrom(fd, buf, size, 0,
 /// NULL, NULL)`). Only fetches a fresh datagram when the cache is
 /// empty (C parity, line 190 `if Pos==0 && Size==0 then recvfrom
-/// else sleep`). Exits when `shutdown` flips to true; the socket's
-/// 200ms read timeout caps shutdown latency.
+/// else sleep`). Exits when `shutdown` flips to true, looked at every `look`.
+///
+/// Only the poll waits: on Windows a `recv` that its timeout ends may lose the
+/// datagram that arrives at that moment. `socket` is non-blocking.
 fn udp_recv_loop(
     socket: Arc<UdpSocket>,
+    look: Duration,
     cache: Arc<Mutex<UdpCache>>,
     shutdown: Arc<AtomicBool>,
     port_name: String,
@@ -1880,7 +1891,12 @@ fn udp_recv_loop(
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        match socket.recv(&mut buf) {
+        let received = match socket::poll_ready(&*socket, socket::Readiness::Readable, Some(look)) {
+            Ok(false) => continue,
+            Ok(true) => socket.recv(&mut buf),
+            Err(e) => Err(e),
+        };
+        match received {
             Ok(n) => {
                 {
                     let mut c = cache.lock();
@@ -1909,13 +1925,14 @@ fn udp_recv_loop(
                     },
                 );
             }
-            // DRV-56: a non-fatal recv error (200 ms read-timeout wake, or an
-            // EINTR signal interruption) must NOT exit the worker — loop and
-            // re-check shutdown. C's UDP worker (drvAsynIPServerPort.c:322-337)
-            // assigns `UDPbufferSize = recvfrom(...)` with no error check, so
-            // on EINTR it stores -1 and silently stops receiving; that is a C
-            // bug, not a contract — recover here by retrying instead of copying
-            // it. is_nonfatal_read_timeout is the shared owner of the
+            // DRV-56: a non-fatal recv error (a datagram dropped after the
+            // poll saw it, or an EINTR signal interruption) must NOT exit the
+            // worker — loop and re-check shutdown. C's UDP worker
+            // (drvAsynIPServerPort.c:322-337) assigns `UDPbufferSize =
+            // recvfrom(...)` with no error check, so on EINTR it stores -1 and
+            // silently stops receiving; that is a C bug, not a contract —
+            // recover here by retrying instead of copying it.
+            // is_nonfatal_read_timeout is the shared owner of the
             // EINTR/WouldBlock/TimedOut "retry, not fatal" set.
             Err(e) if is_nonfatal_read_timeout(e.kind()) => {
                 continue;
@@ -3484,6 +3501,56 @@ mod tests {
         srv.disconnect(&AsynUser::default()).unwrap();
     }
 
+    /// Datagrams sent as the worker's poll expires arrive once each, in order.
+    #[test]
+    fn a_datagram_sent_as_the_poll_expires_arrives_once() {
+        use std::net::UdpSocket as ClientSock;
+        const LOOK: Duration = Duration::from_millis(1);
+        let mut srv = DrvAsynIPServerPort::new("udp_look", "127.0.0.1:0 UDP").unwrap();
+        srv.connect(&AsynUser::default()).unwrap();
+        // The port's own worker looks too rarely for this.
+        srv.stop_udp_worker();
+        let socket = srv.udp_socket.lock().clone().unwrap();
+        assert_eq!(
+            socket.read_timeout().unwrap(),
+            None,
+            "on Windows a recv that expires may lose a datagram"
+        );
+
+        let (seen, arrived) = std::sync::mpsc::channel();
+        let _cb = srv
+            .base()
+            .interrupts
+            .register_sync_callback(Default::default(), move |iv: &InterruptValue| {
+                if let ParamValue::Octet(s) = &iv.value {
+                    seen.send(s.to_vec()).unwrap();
+                }
+            })
+            .unwrap();
+        let client = ClientSock::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        let cache = Arc::clone(&srv.udp_cache);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let interrupts = InterruptManager::from_shared_state(srv.base.interrupts.shared_state());
+        let worker = {
+            let (cache, shutdown) = (Arc::clone(&cache), Arc::clone(&shutdown));
+            std::thread::spawn(move || {
+                udp_recv_loop(socket, LOOK, cache, shutdown, "udp_look".into(), interrupts)
+            })
+        };
+
+        for i in 0..300u32 {
+            // not-a-wait: spreads the sends over the ends of the polls.
+            std::thread::sleep(LOOK + Duration::from_micros(u64::from(i % 20) * 50));
+            client.send_to(&i.to_be_bytes(), to).unwrap();
+            assert_eq!(arrived.recv_timeout(FACT_BUDGET).unwrap(), i.to_be_bytes());
+            cache.lock().clear();
+        }
+        shutdown.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        assert!(arrived.try_recv().is_err(), "a datagram arrived twice");
+    }
+
     /// UDP write must error — C asyn `writeIt` is `return asynError;`.
     #[test]
     fn udp_server_write_octet_errors() {
@@ -3689,8 +3756,7 @@ mod tests {
     /// by re-binding the same ephemeral port is not possible, so we
     /// instead confirm a fresh connect/disconnect cycle succeeds after
     /// shutdown (the worker released its socket Arc); (2) the join
-    /// completes promptly (≤ ~1s — the worker's 200ms recv timeout
-    /// caps latency).
+    /// completes promptly (≤ ~1s — [`UDP_SHUTDOWN_LOOK`] caps latency).
     #[test]
     fn udp_server_shutdown_joins_recv_worker() {
         let mut srv = DrvAsynIPServerPort::new("udp_srv_sd", "127.0.0.1:0 UDP").unwrap();

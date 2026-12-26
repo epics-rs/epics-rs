@@ -4494,6 +4494,273 @@ fn a_pause_keeps_the_target_of_a_move_the_limits_let_run_on() {
     assert_eq!(axis.pass(), [Move(5.0)]);
 }
 
+/// Paused on its way to 5 and stopped at 2.5, with a limit of 4 that refuses
+/// what `mode` takes up again: while the axis slows down, or in the delay.
+fn refused_after_a_pause(closed: bool, slowing: bool, mode: SpmgMode, dol: f64) -> Axis {
+    let mut axis = if closed {
+        Axis::led_to_five()
+    } else {
+        Axis::to_five()
+    };
+    axis.write("DLY", 0.5);
+    axis.put("SPMG", EpicsValue::Short(SpmgMode::PAUSE.0));
+    assert_eq!(axis.pass(), [Stop]);
+    if !slowing {
+        assert_eq!(axis.stopped(2.5), []);
+    }
+    axis.source(dol);
+    axis.write("DHLM", 4.0);
+    axis.put("SPMG", EpicsValue::Short(mode.0));
+    assert_eq!(axis.pass(), []);
+    if slowing {
+        assert_eq!(axis.stopped(2.5), []);
+    }
+    assert_eq!(delay_over(&mut axis, 2.5), []);
+    assert_eq!(axis.rec.stat.dmov, 1);
+    axis
+}
+
+#[test]
+fn a_paused_target_refused_in_a_closed_loop_starts_nothing_later() {
+    for slowing in [true, false] {
+        for mode in [SpmgMode::GO, SpmgMode::MOVE] {
+            let mut axis = refused_after_a_pause(true, slowing, mode, 5.0);
+            assert_eq!(axis.target(), [5.0; 4], "slowing {slowing}, {mode:?}");
+            axis.write("DHLM", 100.0);
+            assert_eq!(axis.pass(), [], "slowing {slowing}, {mode:?}");
+            axis.source(6.0);
+            assert_eq!(axis.pass(), [Move(6.0)], "slowing {slowing}, {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_dol_value_refused_after_a_pause_goes_when_the_limits_admit_it() {
+    for slowing in [true, false] {
+        for mode in [SpmgMode::GO, SpmgMode::MOVE] {
+            let mut axis = refused_after_a_pause(true, slowing, mode, 6.0);
+            assert_eq!(axis.target(), [5.0; 4], "slowing {slowing}, {mode:?}");
+            assert_eq!(axis.rec.ctrl.spmg, mode, "slowing {slowing}");
+            axis.write("DHLM", 100.0);
+            assert_eq!(axis.pass(), [Move(6.0)], "slowing {slowing}, {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_put_goes_on_to_the_target_refused_in_a_closed_loop() {
+    for slowing in [true, false] {
+        for mode in [SpmgMode::GO, SpmgMode::MOVE] {
+            let mut axis = refused_after_a_pause(true, slowing, mode, 5.0);
+            axis.write("DHLM", 100.0);
+            axis.put("VAL", EpicsValue::Double(5.0));
+            assert_eq!(axis.pass(), [Move(5.0)], "slowing {slowing}, {mode:?}");
+        }
+    }
+}
+
+/// As in C, where a Go while the axis slows down leaves no end that retries.
+#[test]
+fn a_retry_goes_on_to_the_target_refused_in_the_delay() {
+    for (slowing, rtry) in [(true, 3), (false, 3), (false, 0)] {
+        let mut axis = Axis::led_to_five();
+        axis.set("RTRY", rtry);
+        axis.write("DLY", 0.5);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::PAUSE.0));
+        assert_eq!(axis.pass(), [Stop]);
+        if !slowing {
+            assert_eq!(axis.stopped(2.5), []);
+        }
+        axis.write("DHLM", 4.0);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::GO.0));
+        assert_eq!(axis.pass(), []);
+        axis.write("DHLM", 100.0);
+        assert_eq!(axis.pass(), []);
+        if slowing {
+            assert_eq!(axis.stopped(2.5), []);
+        }
+        let retried = !slowing && rtry != 0;
+        let sent = delay_over(&mut axis, 2.5);
+        assert_eq!(sent.contains(&Move(5.0)), retried, "{slowing}, RTRY {rtry}");
+        assert_eq!(axis.target(), [5.0; 4], "{slowing}, RTRY {rtry}");
+        assert_eq!(axis.rec.stat.dmov, i16::from(!retried));
+    }
+}
+
+#[test]
+fn a_second_pause_holds_the_target_refused_before_it() {
+    for rested in [false, true] {
+        let mut axis = Axis::led_to_five();
+        axis.set("RTRY", 3);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::PAUSE.0));
+        assert_eq!(axis.pass(), [Stop]);
+        axis.write("DHLM", 4.0);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::GO.0));
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.moving(2.6), []);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::PAUSE.0));
+        assert_eq!(axis.pass(), [Stop]);
+        if rested {
+            assert_eq!(axis.stopped(2.7), []);
+        }
+        axis.write("DHLM", 100.0);
+        assert_eq!(axis.pass(), []);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::GO.0));
+        assert_eq!(axis.pass(), [Move(5.0)], "rested {rested}");
+    }
+}
+
+/// NTM stops the axis to turn back, which no Go refused.
+#[test]
+fn a_limit_past_it_for_a_moment_leaves_the_target_of_an_ntm_stop() {
+    let mut axis = Axis::led_to_five();
+    axis.set("NTM", 1);
+    axis.set("RTRY", 3);
+    assert_eq!(axis.moving(8.0), [Stop]);
+    axis.write("DLLM", 6.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.rec.limits.lvio, 1);
+    axis.write("DLLM", -100.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(8.2), [Move(5.0)]);
+}
+
+/// As in C: Move takes MIP from the stop, and a refused retry ends its own.
+#[test]
+fn a_refusal_that_ends_mip_ends_the_retries_after_an_ntm_stop() {
+    for retried in [false, true] {
+        let mut axis = Axis::led_to_five();
+        axis.set("NTM", 1);
+        axis.set("RTRY", 3);
+        if retried {
+            assert_eq!(axis.stopped(2.0), [Move(5.0)]);
+        }
+        assert_eq!(axis.moving(8.0), [Stop]);
+        axis.write("DLLM", 6.0);
+        if !retried {
+            axis.put("SPMG", EpicsValue::Short(SpmgMode::MOVE.0));
+        }
+        assert_eq!(axis.pass(), []);
+        axis.write("DLLM", -100.0);
+        assert_eq!(axis.pass(), [], "retried: {retried}");
+        assert_eq!(axis.stopped(8.2), [], "retried: {retried}");
+        assert_eq!(axis.pass(), []);
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([5.0; 4], 1));
+    }
+}
+
+/// The switch gives up the last target alone, and not DOL's value refused at Go.
+#[test]
+fn a_limit_switch_after_a_refused_go_leaves_dol_its_value() {
+    let mut axis = Axis::led_to_five();
+    axis.set("RTRY", 0);
+    axis.put("SPMG", EpicsValue::Short(SpmgMode::PAUSE.0));
+    assert_eq!(axis.pass(), [Stop]);
+    axis.source(6.0);
+    assert_eq!(axis.pass(), []);
+    axis.write("DHLM", 4.0);
+    axis.put("SPMG", EpicsValue::Short(SpmgMode::GO.0));
+    assert_eq!(axis.pass(), []);
+    axis.dol = LinkRead::Failed;
+    axis.write("DHLM", 100.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.report(2.5, false, true), []);
+    assert_eq!(axis.stopped(2.5), []);
+    assert_eq!(axis.target(), [5.0; 4]);
+    axis.source(6.0);
+    assert_eq!(axis.pass(), [Move(6.0)]);
+}
+
+/// As in C, where the loop is open once a status shows the axis slowing down.
+#[test]
+fn a_loop_opened_after_a_refused_go_takes_the_place_of_a_moving_axis_alone() {
+    for moving in [true, false] {
+        let mut axis = Axis::led_to_five();
+        axis.write("DLY", 0.5);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::PAUSE.0));
+        assert_eq!(axis.pass(), [Stop]);
+        axis.write("DHLM", 4.0);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::GO.0));
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.moving(2.4), []);
+        if !moving {
+            assert_eq!(axis.stopped(2.5), []);
+        }
+        axis.set("OMSL", 0);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.stopped(2.5), []);
+        assert_eq!(delay_over(&mut axis, 2.5), []);
+        let target = if moving { 2.5 } else { 5.0 };
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([target; 4], 1));
+    }
+}
+
+/// A STOP gave up DOL's 3; then DVAL sent the axis past -3 on its way to -5, with
+/// DOL failed since, and a Pause stops it.
+fn paused_beside_a_failed_dol(bdst: f64) -> Axis {
+    let mut axis = Axis::new();
+    axis.write("BDST", bdst);
+    axis.set("RTRY", 0);
+    axis.close_the_loop();
+    axis.source(3.0);
+    assert_eq!(axis.pass(), [Move(3.0)]);
+    assert_eq!(axis.moving(1.0), []);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.moving(1.4), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(1.5), []);
+    assert_eq!(axis.pass(), []);
+    axis.write("DVAL", -5.0);
+    assert_eq!(axis.pass(), [Move(-5.0 - bdst)]);
+    axis.dol = LinkRead::Failed;
+    assert_eq!(axis.moving(-3.0), []);
+    axis.put("SPMG", EpicsValue::Short(SpmgMode::PAUSE.0));
+    assert_eq!(axis.pass(), [Stop]);
+    axis
+}
+
+/// The value the STOP gave up is no target of that Pause.
+#[test]
+fn a_paused_target_refused_beside_a_failed_dol_stays_the_last() {
+    for bdst in [0.0, 1.0] {
+        let mut axis = paused_beside_a_failed_dol(bdst);
+        assert_eq!(axis.stopped(-4.2), []);
+        axis.write("DLLM", -4.5);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::GO.0));
+        assert_eq!(axis.pass(), []);
+        assert_eq!((axis.target(), axis.rec.stat.dmov), ([-5.0; 4], 1));
+        axis.source(3.0);
+        assert_eq!(axis.pass(), [Move(3.0)], "BDST {bdst}");
+    }
+}
+
+#[test]
+fn a_dol_value_a_stop_gave_up_is_new_beside_the_target_refused_since() {
+    for bdst in [0.0, 1.0] {
+        let mut axis = paused_beside_a_failed_dol(bdst);
+        axis.source(3.0);
+        axis.write("DHLM", 2.0);
+        axis.write("DLLM", -4.5);
+        axis.put("SPMG", EpicsValue::Short(SpmgMode::GO.0));
+        assert_eq!(axis.pass(), []);
+        axis.write("DHLM", 100.0);
+        let sent = axis.stopped(-3.2);
+        let later = axis.pass();
+        assert_eq!([sent, later].concat(), [Move(3.0)], "BDST {bdst}");
+    }
+}
+
+#[test]
+fn a_paused_target_refused_without_dol_gives_way_to_the_place() {
+    for slowing in [true, false] {
+        let mut axis = refused_after_a_pause(false, slowing, SpmgMode::GO, 0.0);
+        assert_eq!(axis.target(), [2.5; 4], "slowing {slowing}");
+        axis.write("DHLM", 100.0);
+        assert_eq!(axis.pass(), [], "slowing {slowing}");
+    }
+}
+
 /// A target whose retry the delay holds back is one the axis is going to: a
 /// Pause keeps it, and a put refused at Go gives it back.
 #[test]

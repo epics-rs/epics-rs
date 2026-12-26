@@ -498,7 +498,10 @@ impl MotorRecord {
         // (`rcnt < rtry` here); C `maybeRetry` has NO `rdbd > 0`
         // condition — RDBD is kept >= |MRES| by `enforceMinRetryDeadband`,
         // and when RDBD is 0 `fabs(diff) >= 0` is trivially true.
-        let over = self.internal.sent.is_over();
+        let sent = &self.internal.sent;
+        // A jog request that waits ends no motion: with DMOV 1 none is retried.
+        let stood = sent.phase == Phase::Short && self.stat.dmov != 0;
+        let over = sent.is_over() || stood && !newer;
         let settled = diff < self.retry.rdbd;
         if !over && !settled && self.retry.rtry != 0 {
             let counted = (1..=self.retry.rtry).contains(&self.retry.rcnt);

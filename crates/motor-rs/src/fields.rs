@@ -598,6 +598,10 @@ pub(crate) enum Phase {
     /// Given up for good by a stop that is under way until DMOV is 1, DLY
     /// included: `end_stop` alone says what VAL, DVAL and RVAL are from then on.
     Stopping,
+    /// Refused to Go or Move while DOL drives the record and the axis still slows
+    /// down: no retry goes on to it, and it is `Short` once DMOV is 1. If the loop is
+    /// open when the axis stops, the place of the axis is the target instead.
+    Refused,
     /// Given up for the place where the axis rests, which is still to be read:
     /// it becomes the last target, while DOL drives the record too.
     Left,
@@ -637,7 +641,12 @@ impl Sent {
     pub(crate) fn is_over(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Stopping | Phase::Left | Phase::Dropped | Phase::Barred | Phase::Missed
+            Phase::Stopping
+                | Phase::Refused
+                | Phase::Left
+                | Phase::Dropped
+                | Phase::Barred
+                | Phase::Missed
         )
     }
 
@@ -659,6 +668,12 @@ impl Sent {
     /// Neither Go nor a refused put is to start the paused motion again.
     pub(crate) fn end_pause(&mut self) {
         if self.is_held() {
+            self.phase = Phase::Short;
+        }
+    }
+
+    pub(crate) fn end_refusal(&mut self) {
+        if self.phase == Phase::Refused {
             self.phase = Phase::Short;
         }
     }

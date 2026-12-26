@@ -727,6 +727,7 @@ impl MotorRecord {
     pub(crate) fn set_dmov(&mut self, dmov: bool) {
         if dmov {
             self.end_stop();
+            self.internal.sent.end_refusal();
         }
         if (self.stat.dmov != 0) != dmov {
             self.stat.dmov = i16::from(dmov);

@@ -1235,11 +1235,15 @@ impl MotorRecord {
         let sent = &mut self.internal.sent;
         match end {
             End::WrongWay | End::Pause | End::Button => {
-                if pursued || sent.phase == Phase::Running {
-                    sent.phase = match end {
-                        End::Pause => Phase::Paused,
-                        _ => Phase::GivenUp,
-                    };
+                let paused = matches!(end, End::Pause);
+                let held = if paused {
+                    Phase::Paused
+                } else {
+                    Phase::GivenUp
+                };
+                let running = pursued || sent.phase == Phase::Running;
+                if running || paused && sent.phase == Phase::Refused {
+                    sent.phase = held;
                 }
             }
             End::Stop | End::LimitSwitch => {
@@ -1621,12 +1625,25 @@ impl MotorRecord {
             return;
         }
         if !goes {
-            match self.internal.sent.phase {
-                Phase::Rested | Phase::Short => {}
-                // The last target stays, or DOL's value would be new beside it.
-                Phase::Stopping | Phase::Dropped | Phase::Barred | Phase::Missed
-                    if self.closed_loop_dol_collection() => {}
-                _ => self.take_place(),
+            let sent = self.internal.sent;
+            // The last target stays, or DOL's value would be new beside it.
+            let stays = self.closed_loop_dol_collection() && sent.phase != Phase::Left;
+            let retried = mip.contains(MipFlags::RETRY);
+            if sent.is_held() {
+                self.internal.sent.phase = match sent.phase {
+                    _ if !stays => Phase::Dropped,
+                    _ if self.at_rest() => Phase::Short,
+                    // The retry after an NTM stop asks the limits itself, unless
+                    // Go, Move or the refusal of a retry ends that MIP.
+                    Phase::GivenUp if mip.contains(MipFlags::STOP) && !retried => Phase::GivenUp,
+                    _ => Phase::Refused,
+                };
+                if let Some(dol) = &mut self.internal.dol {
+                    dol.given_up = false;
+                }
+            }
+            if !(stays || sent.is_rested()) {
+                self.take_place();
             }
             self.refuse_move_restore_lasts();
             return;
@@ -2483,6 +2500,10 @@ impl MotorRecord {
                 self.serve_target(last);
             }
         }
+        let slowed_down = self.internal.sent.phase == Phase::Refused && !self.settles();
+        if slowed_down && !self.closed_loop_dol_collection() {
+            self.internal.sent.phase = Phase::Left;
+        }
         self.internal.sent.rest();
     }
 
@@ -2502,7 +2523,10 @@ impl MotorRecord {
         if let Some(position) = waits {
             self.internal.asked.put(Order::Position(position));
         } else {
-            if matches!(self.internal.sent.phase, Phase::Dropped | Phase::Barred) {
+            if matches!(
+                self.internal.sent.phase,
+                Phase::Refused | Phase::Dropped | Phase::Barred
+            ) {
                 self.take_place();
             }
             self.leave_paused_target();

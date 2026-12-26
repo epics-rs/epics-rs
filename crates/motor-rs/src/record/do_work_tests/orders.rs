@@ -873,6 +873,21 @@ fn dol_goes_back_to_the_value_before_the_one_that_waits() {
     }
 }
 
+/// A closed loop reads no jog button, so its request stays up at rest. It
+/// ends no motion, and no retry follows it.
+#[test]
+fn a_waiting_jog_retries_no_target_go_refused() {
+    for orders in [
+        "LOOP;dol 5;half;SPMG 1;DHLM 4;settle;SPMG 3;settle;JOGF 1;settle;DHLM 100",
+        "LOOP;dol 5;half;SPMG 1;settle;DHLM 4;SPMG 3;settle;JOGF 1;DHLM 100",
+    ] {
+        let mut stage = Stage::run(&format!("RTRY 3;{orders}"));
+        stage.go_on("poll;scan;settle;poll;scan;settle");
+        assert_eq!(stage.moves, [5.0], "{orders}");
+        assert_eq!(stage.axis.rec.stat.dmov, 1, "{orders}");
+    }
+}
+
 /// The put of a waiting position's number changes nothing that is sent.
 #[test]
 fn a_position_goes_back_to_the_one_on_its_way() {

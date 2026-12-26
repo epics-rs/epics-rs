@@ -178,6 +178,24 @@ async fn boot_on(axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
     boot_in(IocBuilder::new(), axes, presets, extra).await
 }
 
+/// [`boot`] in mode 1 with the position on another IOC, which serves it on `port`.
+async fn boot_apart(port: u16, position: EpicsValue) -> (Flex, Arc<PvDatabase>, BlockingCaServing) {
+    let (there, _) = IocBuilder::new()
+        .pv("X:cap:pos", position)
+        .build_served()
+        .await
+        .unwrap();
+    let serving =
+        BlockingCaServing::start(port, 0, there.clone(), Arc::new(ServerStats::default())).unwrap();
+    let reactor = task::Reactor::current().unwrap();
+    let here = IocBuilder::new().register_link_type("ca", move |db| {
+        epics_ca_rs::calink::calink_link_set_install(db, reactor)
+    });
+    let axes = AXES.replace(POSITION, "");
+    let f = boot_in(here, &axes, &[("X:flex:mode", 1.0)], "").await;
+    (f, there, serving)
+}
+
 /// [`boot_on`] in the IOC of `builder`.
 async fn boot_in(builder: IocBuilder, axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
     let port = sim_axes();
@@ -1672,7 +1690,7 @@ async fn a_sensor_without_a_number_ends_the_set_point() {
 }
 
 /// What the sensor shows when it has not been read, or shows no number.
-const UNREAD: [(&str, f64); 8] = [
+const UNREAD: [(&str, f64); 10] = [
     ("X:cap:pos", f64::NAN),
     ("X:cap:pos", f64::INFINITY),
     ("X:cap:pos.STATUS", alarm_status::READ_ALARM as f64),
@@ -1681,6 +1699,8 @@ const UNREAD: [(&str, f64); 8] = [
     ("X:cap:pos.STATUS", alarm_status::DISABLE_ALARM as f64),
     ("X:cap:pos.STATUS", alarm_status::LINK_ALARM as f64),
     ("X:cap:pos.STATUS", alarm_status::UDF_ALARM as f64),
+    ("X:cap:pos.STATUS", alarm_status::SCAN_ALARM as f64),
+    ("X:cap:pos.STATUS", alarm_status::HW_LIMIT_ALARM as f64),
 ];
 const TIMEOUT: (&str, f64) = UNREAD[4];
 
@@ -1705,7 +1725,7 @@ async fn a_set_point_waits_for_a_reading() {
     let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
     for ((pv, bad), mode) in UNREAD
         .into_iter()
-        .zip([0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0])
+        .zip([0.0, 1.0, 2.0, 3.0].into_iter().cycle())
     {
         put(&f.ioc, "X:flex:mode", mode).await;
         put(&f.ioc, pv, bad).await;
@@ -1894,8 +1914,8 @@ async fn no_target_without_a_number_goes_out() {
     seq_stop(f.tid);
 }
 
-/// Any other alarm is one of the position, not of its reading, whatever its severity; so is
-/// that of a disabled record, a link or an undefined value below INVALID.
+/// A limit of the position is no matter of its reading, whatever its severity; nor is another
+/// alarm below INVALID that does not say the sensor could not be read.
 #[epics_base_rs::epics_test]
 async fn a_position_in_alarm_is_gone_by() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -1904,9 +1924,12 @@ async fn a_position_in_alarm_is_gone_by() {
     let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
     for (status, severity) in [
         (alarm_status::HIHI_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::LOW_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::SIMM_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::WRITE_ALARM, AlarmSeverity::Invalid),
         (alarm_status::UDF_ALARM, AlarmSeverity::Major),
         (alarm_status::LINK_ALARM, AlarmSeverity::Major),
-        (alarm_status::CALC_ALARM, AlarmSeverity::Invalid),
+        (alarm_status::CALC_ALARM, AlarmSeverity::Major),
         (alarm_status::DISABLE_ALARM, AlarmSeverity::Major),
     ] {
         put(&f.ioc, "X:cap:pos.SEVERITY", f64::from(severity as u16)).await;
@@ -1934,19 +1957,7 @@ async fn a_sensor_that_goes_away_moves_no_axis() {
     }) else {
         return;
     };
-    let (there, _) = IocBuilder::new()
-        .pv("X:cap:pos", EpicsValue::Double(0.0))
-        .build_served()
-        .await
-        .unwrap();
-    let _serving =
-        BlockingCaServing::start(port, 0, there.clone(), Arc::new(ServerStats::default())).unwrap();
-    let reactor = task::Reactor::current().unwrap();
-    let here = IocBuilder::new().register_link_type("ca", move |db| {
-        epics_ca_rs::calink::calink_link_set_install(db, reactor)
-    });
-    let axes = AXES.replace(POSITION, "");
-    let f = boot_in(here, &axes, &[("X:flex:mode", 1.0)], "").await;
+    let (f, there, _serving) = boot_apart(port, EpicsValue::Double(0.0)).await;
     let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
         .await
         .unwrap();
@@ -2113,6 +2124,58 @@ async fn a_voltage_that_goes_away_moves_no_axis() {
     stands(&f).await;
     assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
     assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 5.0);
+    seq_stop(f.tid);
+}
+
+/// The device of the voltage no longer answers in a coarse move: its record stays active with
+/// the last value, in SCAN INVALID after ten scans, and that move is the last.
+///
+/// C defect fixed: C sent the move again until the retries were used up, 11 times as far as
+/// asked.
+#[epics_base_rs::epics_test]
+async fn a_voltage_whose_device_hangs_moves_no_axis() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let axes = AXES.replace(POSITION, "");
+    let volt = r#"
+record(ai, "X:volt") { field(INP, "X:where") field(SCAN, ".1 second") }
+record(calc, "X:where") { field(INPA, "X:cm.RBV CP") field(INPB, "X:fm.RBV CP") field(CALC, "A+B") }
+"#;
+    let records = format!("{volt}{}", sensor_records());
+    let presets = [("X:cm.VELO", 5.0), ("X:flex:mode", 1.0)];
+    let f = boot_on(&axes, &presets, &records).await;
+    reaches(&f.ioc, "X:cap:pos.SEVR", 0.0).await;
+    command(&f, 30.0).await;
+    coarse_moving(&f).await;
+    f.ioc.get_record("X:volt").unwrap().write().enter_pact();
+    reaches(&f.ioc, "X:cap:pos.SEVR", 3.0).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.DMOV"), 0.0);
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
+    seq_stop(f.tid);
+}
+
+/// The position is text, which its IOC refuses to a get as no number from a coarse move on:
+/// that move is the last, and the next set point moves nothing.
+///
+/// C defect fixed: C goes on with the last position its monitor brought.
+#[epics_base_rs::epics_test]
+async fn a_failed_get_of_the_position_moves_no_axis() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let (f, there, _serving) = boot_apart(port, EpicsValue::String("0".into())).await;
+    command(&f, 30.0).await;
+    coarse_moving(&f).await;
+    let text = EpicsValue::String("no light".into());
+    there.put_pv("X:cap:pos", text).await.unwrap();
+    stands(&f).await;
+    command(&f, 35.0).await;
+    stands(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
     seq_stop(f.tid);
 }
 

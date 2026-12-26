@@ -95,10 +95,18 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
 /* C defect fixed: C sends an axis also a target that is not a number. */
 #define SENDABLE(target) ((target) - (target) == 0.)
 
+/* Asks the sensor. A get that fails leaves the variable and its alarm as they are, so the
+** last position goes first. */
+void askPos(void)
+{
+  pos = 0./0.;
+  pvGet(pos, ASYNC);
+}
+
 /* Whether the last get of the position has brought one: a number, without an alarm
-** that says the sensor could not be read, or with INVALID that it is disabled, its link
-** is lost or it has not been read yet. Any other alarm is one of the position itself,
-** and does not count. */
+** that says the sensor could not be read, and with INVALID only one that comes with a new
+** value: a limit, a simulation, an output not written. Under any other the record may keep
+** the last. */
 int posRead(void)
 {
   return pvGetComplete(pos)
@@ -106,10 +114,13 @@ int posRead(void)
       && pvStatus(pos) != pvStatREAD
       && pvStatus(pos) != pvStatCOMM
       && pvStatus(pos) != pvStatTIMEOUT
-      && !(pvSeverity(pos) == pvSevrINVALID
-           && (pvStatus(pos) == pvStatDISABLE
-               || pvStatus(pos) == pvStatLINK
-               || pvStatus(pos) == pvStatUDF))
+      && (pvSeverity(pos) != pvSevrINVALID
+          || pvStatus(pos) == pvStatHIHI
+          || pvStatus(pos) == pvStatHIGH
+          || pvStatus(pos) == pvStatLOLO
+          || pvStatus(pos) == pvStatLOW
+          || pvStatus(pos) == pvStatSIMM
+          || pvStatus(pos) == pvStatWRITE)
       && SENDABLE(pos);
 }
 
@@ -278,7 +289,7 @@ ss combinedMotionMain
     {
       pos_looks = 0;
       pvGetCancel(pos);
-      pvGet(pos, ASYNC);
+      askPos();
     }
 
     when ( efTest(stop_mon) && stopPressed() )
@@ -316,7 +327,7 @@ ss combinedMotionMain
     {
       pos_looks += 1;
       if (pvGetComplete(pos))
-        pvGet(pos, ASYNC);
+        askPos();
     } state readPos
   }
 

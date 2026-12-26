@@ -624,6 +624,88 @@ async fn requests_put_between_the_gets_are_served_in_their_order() {
     seq_stop(f.tid);
 }
 
+/// A press made while the four requests are read is a request of its own: the
+/// program puts the button back as it reads it, not when it has chosen.
+#[epics_base_rs::epics_test]
+async fn a_press_made_while_the_requests_are_read_is_a_step_more() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    const UP: &str = "F:f:TransmissionStepUp";
+    const MASK: &str = "F:f:FilterMaskSetpoint";
+    let there = load(r#"record(bo, "F:f:TransmissionStepUp") {}"#).await;
+    let server = serve(port, &there).await;
+    // In a lock set of its own: held, it holds nothing else.
+    let down = r#"record(bo, "F:f:TransmissionStepDown") { field(FLNK, "") }"#;
+    let without = dbs_without(&["TransmissionStepUp"]);
+    let f = boot_on(guarded_motor::client(), &without, 2, down).await;
+    assert!(is_in(&f, "waiting").await);
+    let press = async || put(&there, UP, EpicsValue::Enum(1)).await;
+    let mask = async |mask: f64| put(&f.ioc, MASK, EpicsValue::Double(mask)).await;
+    for (case, between, behind, want) in [
+        ("a press", None, false, NONE_IN),
+        ("a press, then a mask", Some(3.0), false, BOTH_IN),
+        ("a mask, then a press", Some(3.0), true, FIRST_IN),
+    ] {
+        mask(3.0).await;
+        assert!(
+            once(async || blades(&f.ioc).await == BOTH_IN).await,
+            "{case}"
+        );
+        assert!(is_in(&f, "waiting").await, "{case}");
+        let down = Hold::of(&f.ioc, "F:f:TransmissionStepDown");
+        press().await;
+        goes_on_in(&f, "request").await;
+        if !behind {
+            press().await;
+        }
+        if let Some(to) = between {
+            mask(to).await;
+        }
+        if behind {
+            press().await;
+        }
+        // not-a-wait: the events of all reach the program, which waits for the lock
+        task::sleep(Duration::from_millis(100)).await;
+        down.release();
+        let over =
+            async || f64_of(&there, UP).await == 0.0 && f64_of(&f.ioc, "F:f:Status").await == 0.0;
+        assert!(once(over).await, "{case}");
+        assert!(is_in(&f, "waiting").await, "{case}");
+        assert_eq!(blades(&f.ioc).await, want, "{case}");
+    }
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// A press counts once, also when the circuit is lost with the put that takes
+/// the button back.
+#[epics_base_rs::epics_test]
+async fn a_press_whose_put_back_is_lost_counts_once() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    const UP: &str = "F:f:TransmissionStepUp";
+    let there = load(r#"record(bo, "F:f:TransmissionStepUp") {}"#).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_without("TransmissionStepUp").await;
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
+    assert!(once(async || blades(&f.ioc).await == BOTH_IN).await);
+    assert!(is_in(&f, "waiting").await);
+    line.cut_at(CA_PROTO_WRITE, 1);
+    put(&there, UP, EpicsValue::Enum(1)).await;
+    assert!(is_in(&f, "init").await);
+    assert_eq!(f64_of(&there, UP).await, 1.0);
+    line.mend();
+    assert!(once(async || f64_of(&there, UP).await == 0.0).await);
+    assert!(once(async || f64_of(&f.ioc, "F:f:Status").await == 0.0).await);
+    assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
 /// The program reads a request before the event of a change put ahead of it.
 #[epics_base_rs::epics_test]
 async fn a_request_put_right_behind_a_change_is_served_with_it() {

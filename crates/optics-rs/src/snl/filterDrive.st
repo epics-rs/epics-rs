@@ -88,6 +88,20 @@ option +r;
     asked[n] = ((pressed) && (seen[n] != served[n])) ? seen[n] : 0.; \
   }
 
+/* Reads button n and puts it back at once: only then does the next press show.
+** The press itself waits in asked, and one behind it waits on the button. */
+#define TAKE(n, req, event) \
+  if(asked[n] == 0.) { \
+    LOOK(n, req, event, req) \
+    if(req) { \
+      req = 0; \
+      event = 0; pvPut(event); \
+    } \
+  }
+
+#define PRESSED \
+  (TRANSM_UP || TRANSM_DN || (asked[1] != 0.) || (asked[2] != 0.))
+
 /*----------------------------------------------------------------------------
 **  Declare variables and assign them to channels
 */
@@ -266,7 +280,7 @@ char     *dnName;
 char     *maskName;
 double   seen[4];    /* by myAction, when what its get shows was put */
 double   eventTime;
-double   asked[4];   /* seen, or 0 for nothing to do */
+double   asked[4];   /* seen, or 0 for nothing to do; a press waits here */
 double   served[4];  /* by myAction, the last one done or made void */
 double   due[4];     /* asked, without what waits for the next look */
 double   latest;
@@ -515,7 +529,7 @@ static double secs(epicsTimeStamp stamp)
       ** an invalid mask put them back. */
       when(!efTest(externalIO)
            && (efTest(EvFlgTRANSM_SETPT) || efTest(EvFlgFILTERMASK_SETPT)
-               || TRANSM_UP || TRANSM_DN)) {
+               || PRESSED)) {
       } state request
 
       /* Something triggered the status to be busy */
@@ -554,8 +568,8 @@ static double secs(epicsTimeStamp stamp)
           lost = 0;
           for(looks = 0; looks < 2; looks++) {
             LOOK(0, TRANSM_REQ, TRANSM_SETPT, 1);
-            LOOK(1, UP_REQ, TRANSM_UP, UP_REQ);
-            LOOK(2, DN_REQ, TRANSM_DN, DN_REQ);
+            TAKE(1, UP_REQ, TRANSM_UP);
+            TAKE(2, DN_REQ, TRANSM_DN);
             LOOK(3, MASK_REQ, FILTERMASK_SETPT, 1);
             for(i = 0; i < 4; i++) {
               due[i] = ((looks == 0) || (asked[i] <= latest)) ? asked[i] : 0.;
@@ -576,30 +590,21 @@ static double secs(epicsTimeStamp stamp)
             }
             if(myAction < 0) break;
             latest = due[myAction];
-          }
-          /* A lost blade would not hear of it: it waits for the reconnect. */
-          if(lost || (pvConnectCount() != pvAssignCount())) myAction = -1;
-          if(myAction >= 0) {
             for(i = 0; i < 4; i++) {
-              if((asked[i] != 0.) && (asked[i] < asked[myAction])) {
+              if((asked[i] != 0.) && (asked[i] < latest)) {
                 served[i] = asked[i];
                 asked[i] = 0.;
               }
             }
+          }
+          /* A lost blade would not hear of it: it waits for the reconnect. */
+          if(lost || (pvConnectCount() != pvAssignCount())) myAction = -1;
+          if(myAction >= 0) {
             served[myAction] = asked[myAction];
             asked[myAction] = 0.;
             if(myAction == 3) fltrsSetpt = MASK_REQ;
           } else {
             myAction = owed;
-          }
-
-          if(UP_REQ && (asked[1] == 0.)) {
-            UP_REQ = 0;
-            TRANSM_UP = 0; pvPut(TRANSM_UP);
-          }
-          if(DN_REQ && (asked[2] == 0.)) {
-            DN_REQ = 0;
-            TRANSM_DN = 0; pvPut(TRANSM_DN);
           }
         }
         if(asked[0] != 0.) efSet(EvFlgTRANSM_SETPT);
@@ -831,7 +836,7 @@ static double secs(epicsTimeStamp stamp)
 
         /* Clear the busy record */
         /* C defect fixed: C cleared the busy of a request still to be served. */
-        if(changeFlag && (myAction < 0) && !TRANSM_UP && !TRANSM_DN
+        if(changeFlag && (myAction < 0) && !PRESSED
            && !efTest(EvFlgTRANSM_SETPT) && !efTest(EvFlgFILTERMASK_SETPT)){
           if(DEBUG & 0x1) printf("%s: clearing busy record.\n", name);
           changeFlag = 0;

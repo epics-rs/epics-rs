@@ -306,6 +306,8 @@ async fn a_queued_write_let_go_from_a_breakpoint_holds_no_later_callback() {
     let (db, port, writes, names) = ioc("ARRBKPT", true).await;
     for name in &names {
         shell(&db, format!("dbb {name}")).await;
+    }
+    for name in &names {
         let pass = start(&db, name, 9).await;
         shell(&db, format!("dbp {name}")).await;
         shell(&db, format!("dbd {name}")).await;
@@ -313,5 +315,28 @@ async fn a_queued_write_let_go_from_a_breakpoint_holds_no_later_callback() {
     }
     all_hold(&db, &names, 8).await;
     all_follow(&db, &port, &names, &writes).await;
-    assert_eq!(writes.lock().unwrap().len(), names.len());
+    let written: Vec<_> = (0..names.len()).map(|reason| (reason, vec![9])).collect();
+    assert_eq!(*writes.lock().unwrap(), written);
+}
+
+/// The breakpoint's own thread runs each callback's pass, and the shell's the
+/// ones still owed when the breakpoint goes.
+#[epics_base_rs::epics_test]
+async fn a_callback_put_off_by_a_breakpoint_is_taken_and_not_written() {
+    for (name, last, go_on) in [("ARRDBC", 3, "dbc"), ("ARRDBD", 4, "dbd")] {
+        let (db, port, writes, names) = ioc(name, false).await;
+        for name in &names {
+            shell(&db, format!("dbb {name}")).await;
+        }
+        for (reason, name) in names.iter().enumerate() {
+            driver_update(&port, reason, 3);
+            shell(&db, format!("dbp {name}")).await;
+            if last != 3 {
+                driver_update(&port, reason, last);
+            }
+            shell(&db, format!("{go_on} {name}")).await;
+        }
+        all_hold(&db, &names, last).await;
+        assert_eq!(*writes.lock().unwrap(), []);
+    }
 }

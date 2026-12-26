@@ -17,11 +17,16 @@ use asyn_rs::interrupt::InterruptValue;
 use asyn_rs::param::{ParamType, ParamValue};
 use asyn_rs::port::InterfaceMask;
 use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
+use asyn_rs::request::ParamSetValue;
 use asyn_rs::runtime::{PortRuntimeHandle, RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::task::{CallbackPriority, spawn_blocking_background, timeout};
+use epics_base_rs::runtime::task::{
+    BlockingBridge, CallbackPriority, sleep, spawn_blocking_background, timeout,
+};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::iocsh::IocShell;
+use epics_base_rs::server::iocsh::registry::CommandOutcome;
 use epics_base_rs::types::EpicsValue;
 use fact_budget::FACT_BUDGET;
 
@@ -240,5 +245,66 @@ async fn a_queued_write_ended_without_its_device_support_defers_no_longer() {
         });
         let want = EpicsValue::Double(3.0);
         assert_eq!(settled(&db, "AO", &want).await, want, "{field}");
+    }
+}
+
+/// Gives the shell `line` until it is taken: `dbp` is, once the record stopped.
+async fn shell(db: &Arc<PvDatabase>, line: String) {
+    let taken = || {
+        let (db, bridge, line) = (db.clone(), BlockingBridge::capture(), line.clone());
+        let shell = std::thread::spawn(move || IocShell::new(db, bridge).execute_line(&line));
+        matches!(shell.join().unwrap(), Ok(CommandOutcome::Continue))
+    };
+    let run = async {
+        while !taken() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(FACT_BUDGET, run).await.expect(&line);
+}
+
+/// C drops it and writes the old setpoint to the device again
+/// (devAsynInt32.c:632-640), which here would end the record at `Busy`'s idle
+/// value.
+#[epics_base_rs::epics_test]
+async fn a_readback_put_off_by_a_breakpoint_reaches_its_record() {
+    let (db, rt) = ioc("RBKBKPT").await;
+    db.build_lock_sets();
+    let set = |reason, value| ParamSetValue::Value {
+        reason,
+        addr: 0,
+        value,
+    };
+    for (name, moved, want) in [
+        ("BO", set(0, ParamValue::Int32(1)), EpicsValue::Enum(1)),
+        ("I64", set(1, ParamValue::Int64(7)), EpicsValue::Int64(7)),
+        (
+            "AO",
+            set(2, ParamValue::Float64(3.0)),
+            EpicsValue::Double(3.0),
+        ),
+        (
+            "BOD",
+            ParamSetValue::UInt32Digital {
+                reason: 3,
+                addr: 0,
+                value: 1,
+                mask: 1,
+                interrupt_mask: 0,
+            },
+            EpicsValue::Enum(1),
+        ),
+        (
+            "SO",
+            set(4, ParamValue::Octet(b"moved".to_vec().into())),
+            EpicsValue::String("moved".into()),
+        ),
+    ] {
+        shell(&db, format!("dbb {name}")).await;
+        let handle = rt.port_handle();
+        handle.set_params_and_notify(0, vec![moved]).await.unwrap();
+        shell(&db, format!("dbp {name}")).await;
+        shell(&db, format!("dbc {name}")).await;
+        assert_eq!(settled(&db, name, &want).await, want, "{name}");
     }
 }

@@ -5270,6 +5270,14 @@ impl DeviceSupport for AsynDeviceSupport {
         }
     }
 
+    /// C's scalars drop the value here (devAsynInt32.c:632-640), and the pass
+    /// the breakpoint's thread runs writes the setpoint to the device again.
+    /// Its arrays keep it (devAsynXXXArray.cpp:288-298), as every output does
+    /// here.
+    fn put_off_readback_callback(&mut self) {
+        self.interrupt_fifo.lock().unwrap().answered();
+    }
+
     fn output_callback_readback(&self) -> bool {
         // asyn:READBACK outputs (PRs #60/#208) read the driver value back on
         // a callback cycle and must not re-write the setpoint. An array

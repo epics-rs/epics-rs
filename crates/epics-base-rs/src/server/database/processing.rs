@@ -4587,7 +4587,7 @@ impl PvDatabase {
         // — so `dbb`/`dbd`/`dbc`/`dbs` keep working and the set's other
         // records keep processing while one is stopped. The thread that
         // parks is never a runtime worker: the hook hands foreign processing
-        // to the lock set's own continuation thread and returns `Skip`, and
+        // to the lock set's own continuation thread and returns `PutOff`, and
         // only that thread reaches the parking arm.
         //
         // The TPRO trace shares the gate (`dbAccess.c:519-526`, `:620-621`):
@@ -4596,24 +4596,22 @@ impl PvDatabase {
         let mut traced = false;
         if debug_armed() && !is_continuation {
             if let Some(table) = self.breakpoints_if_debugging() {
-                // A readback output's value goes with the pass that is put off
-                // (devAsynInt32.c:632-640), which leaves an ordinary one.
-                let callback = device_callback
-                    && !record_gate
-                        .frame(rec)
-                        .read()
-                        .device
-                        .here()
-                        .is_some_and(|d| d.output_callback_readback());
-                if table.before_process(self, name, callback)
-                    == crate::server::database::breakpoint::Before::Skip
-                {
+                use crate::server::database::breakpoint::Before;
+                let before = table.before_process(self, name, device_callback);
+                if before != Before::Run {
                     // C's `goto all_done`, which unwinds the same way the normal
                     // path does. `visited` was inserted by the prelude above and
                     // this frame owns it, so it comes out here as it would below.
                     if device_callback {
-                        Self::arm_readback_callback(record_gate.frame(rec));
-                        Self::reconcile_readback_callback(record_gate.frame(rec));
+                        let frame = record_gate.frame(rec);
+                        if before == Before::PutOff {
+                            if let Some(dev) = frame.write().device.here_mut() {
+                                dev.put_off_readback_callback();
+                            }
+                        } else {
+                            Self::arm_readback_callback(frame);
+                            Self::reconcile_readback_callback(frame);
+                        }
                     }
                     visited.release(rec);
                     return Ok(());
@@ -4628,9 +4626,9 @@ impl PvDatabase {
         // under one `dbScanLock` (devAsynInt32.c:627-645), so no other pass
         // of the record runs between the arm and the pass it armed: a stop
         // above gives the set up, so the arm comes after it. A pass that
-        // never reaches the read stage (PACT, a breakpoint) leaves the arm
-        // set, and reconcile drops the stale ring entry as C's
-        // `getCallbackValue` fallback does.
+        // never reaches the read stage (PACT) leaves the arm set, and
+        // reconcile drops the stale ring entry as C's `getCallbackValue`
+        // fallback does.
         if device_callback {
             Self::arm_readback_callback(record_gate.frame(rec));
         }

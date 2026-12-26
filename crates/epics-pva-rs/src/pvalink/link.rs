@@ -23,7 +23,7 @@ use crate::client_native::ops_v2::{
 use crate::error::{PvaError, PvaResult};
 use crate::proto::BitSet;
 use crate::pv_request::PvRequestExpr;
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, is_empty_array};
 use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
@@ -766,6 +766,67 @@ impl Wrote {
         let leaf = self.put.value.leaf(put.intro(), &at.path)?;
         Some(put.assign(&at.path, &leaf))
     }
+
+    /// The bits [`Self::assign`] gives in a target of type `intro`, if it
+    /// converts.
+    fn names(&self, intro: &FieldDesc) -> BitSet {
+        let mut bits = BitSet::new();
+        let Some(at) = self.place(intro) else {
+            return bits;
+        };
+        let start = at.bits.start;
+        let mut value = |path: &str, empty, bit| {
+            if !(empty && is_scalar(intro, path)) {
+                bits.set(bit);
+            }
+        };
+        match &self.put.value {
+            QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
+                members(s, &at.path, intro, &mut |path, member, bit| {
+                    value(path, is_empty_array(member), bit)
+                });
+            }
+            QueuedPut::Field(field) => value(&at.path, is_empty_array(field), start),
+            QueuedPut::Forms(forms) => {
+                if let Some(form) = forms.for_target(Some(target_shape(intro, &at.path))) {
+                    value(&at.path, form.count() == 0, start);
+                }
+            }
+            QueuedPut::Str(_) => at.bits.for_each(|bit| bits.set(bit)),
+            QueuedPut::Forward => {}
+        }
+        bits
+    }
+}
+
+/// Whether `path` is a scalar field, which an empty array assigns nothing.
+fn is_scalar(intro: &FieldDesc, path: &str) -> bool {
+    let names: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+    matches!(
+        field_desc_at_path(intro, &names),
+        Some(FieldDesc::Scalar(_))
+    )
+}
+
+/// Gives `f` each member of `s`, at path `at` in a target of type `intro`,
+/// that the target has as one value: its path there, and its bit.
+fn members(
+    s: &PvStructure,
+    at: &str,
+    intro: &FieldDesc,
+    f: &mut impl FnMut(&str, &PvField, usize),
+) {
+    for (name, member) in &s.fields {
+        let path = match at {
+            "" => name.clone(),
+            _ => format!("{at}.{name}"),
+        };
+        match (intro.bit_span_for_path(&path), member) {
+            (Some((bit, end)), _) if end == bit + 1 => f(&path, member, bit),
+            (Some(_), PvField::Structure(s)) => members(s, &path, intro, f),
+            _ => {}
+        }
+    }
 }
 
 /// Where a write to a field goes in a target.
@@ -849,10 +910,14 @@ struct Unanswered {
     /// The values of others then unanswered that it sends back, over a
     /// readback that may be older, each bit the newest's.
     returns: Vec<Carried>,
+    /// All it sends, what goes back as it was read among it.
+    sends: BitSet,
     /// What it has the server process ([`Next::processes`]), as `proc` asks.
     processes: BitSet,
     proc: ProcMode,
-    /// Its INIT asked `block`.
+    /// Its INIT asked `block`: a server that has the record busy holds it
+    /// back, and stores all it sends over what a newer DATA wrote meanwhile
+    /// (`dbNotify.c:213-231`).
     block: bool,
 }
 
@@ -903,31 +968,16 @@ impl Carried {
     /// Gives `f` what it wrote of `bits` to a target of type `intro`, with
     /// the path: of a structure in one of the target's, each member alone.
     fn each(&self, intro: &FieldDesc, bits: &BitSet, f: &mut impl FnMut(&str, &PutLeaf)) {
-        fn members(
-            s: &PvStructure,
-            at: &str,
-            intro: &FieldDesc,
-            bits: &BitSet,
-            f: &mut impl FnMut(&str, &PutLeaf),
-        ) {
-            for (name, member) in &s.fields {
-                let path = match at {
-                    "" => name.clone(),
-                    _ => format!("{at}.{name}"),
-                };
-                if let PvField::Structure(s) = member {
-                    members(s, &path, intro, bits, f);
-                } else if (intro.bit_for_path(&path)).is_some_and(|bit| bits.get(bit)) {
-                    f(&path, &PutLeaf::Typed(member.clone()));
-                }
-            }
-        }
         let Some(at) = self.wrote.place(intro) else {
             return;
         };
         match &self.wrote.put.value {
             QueuedPut::Field(PvField::Structure(s)) if at.bits.len() > 1 => {
-                members(s, &at.path, intro, bits, f);
+                members(s, &at.path, intro, &mut |path, member, bit| {
+                    if bits.get(bit) {
+                        f(path, &PutLeaf::Typed(member.clone()));
+                    }
+                });
             }
             value => {
                 if let Some(leaf) = value.leaf(intro, &at.path) {
@@ -964,7 +1014,10 @@ struct Next<'a> {
     asks: Asked,
     /// The writes it goes out for, in write order.
     going: Vec<(LinkSerial, &'a Write)>,
-    /// The DATAs out on a live binding, in build order.
+    /// The DATAs it ends with their values taken along, by
+    /// [`Self::take_over`].
+    over: Vec<&'a Unanswered>,
+    /// The others out on a live binding, in build order.
     live: Vec<&'a Unanswered>,
 }
 
@@ -977,10 +1030,13 @@ struct Filled {
     read: BitSet,
     carries: Vec<Carried>,
     returns: Vec<Carried>,
-    /// The links with no value for the target: theirs did not convert, or
-    /// `Ok` where the record puts none.
-    unput: Vec<(LinkSerial, PvaResult<()>)>,
+    /// Those of the values taken along it has not.
+    unput: Vec<Unput>,
 }
+
+/// The order of a write with no value for the target: it did not convert, or
+/// `Ok` where its record puts none.
+type Unput = (u64, PvaResult<()>);
 
 /// An INIT sent for a [`Next`].
 struct Init {
@@ -1023,17 +1079,39 @@ impl<'a> Next<'a> {
         }
     }
 
-    /// The DATAs one that writes `writes` ends: those it replaces altogether,
-    /// itself or with the unanswered ones behind them that stay, each value
-    /// written over and at least the same processed. pvxs's put cancels the
-    /// one before whatever it was for (`pvxs/ioc/pvalink_channel.cpp:267`),
-    /// and a server may drop what it had not begun; and nothing goes again
-    /// for another's sake, for its record would process once more than asked.
-    ///
-    /// One that asked `block` ends once its values are written over, whatever
-    /// it was to process: a server stores what it sent only when the record is
-    /// done with what it is at, over a newer value that did not wait
-    /// (`dbNotify.c:213-231`).
+    /// Moves to `over` each `block` DATA that sends a leaf this one is to
+    /// write, for itself or for one it takes over: left out, it might be stored
+    /// last, whole ([`Unanswered::block`]). So no leaf a DATA writes is in an
+    /// older `block` one still out. Those of its values not written over go out
+    /// again with this one, processed as it asked. A forward of it does not, as
+    /// it has no value. What this one may then write is returned.
+    fn take_over(&mut self, intro: &FieldDesc) -> BitSet {
+        let own: Vec<_> = (self.going.iter())
+            .map(|(_, w)| (w.order, w.names(intro)))
+            .collect();
+        let mut writes = BitSet::new();
+        own.iter().for_each(|(_, names)| writes.union_with(names));
+        while let Some(at) = (self.live.iter()).position(|u| u.block && meet(&u.sends, &writes)) {
+            let u = self.live.remove(at);
+            let newer = |c: &Carried, bit| {
+                (own.iter()).any(|(order, names)| *order > c.wrote.order && names.get(bit))
+            };
+            if (u.carries.iter()).any(|c| c.bits.iter().any(|bit| !newer(c, bit))) {
+                self.asks.proc = as_much(self.asks.proc, u.proc);
+            }
+            u.carries.iter().for_each(|c| writes.union_with(&c.bits));
+            self.over.push(u);
+        }
+        writes
+    }
+
+    /// The DATAs one that writes `writes` ends besides those it takes over:
+    /// those it replaces altogether, itself or with the unanswered ones behind
+    /// them that stay, each value written over and at least the same processed.
+    /// pvxs's put cancels the one before whatever it was for
+    /// (`pvxs/ioc/pvalink_channel.cpp:267`), and a server may drop what it had
+    /// not begun; and nothing goes again for the sake of one that does not
+    /// wait, for its record would process once more than asked.
     fn ended(&self, target: &TargetType, writes: &BitSet) -> Vec<&'a Unanswered> {
         let mut ended = Vec::new();
         if self.live.is_empty() {
@@ -1047,9 +1125,7 @@ impl<'a> Next<'a> {
             (processed.iter())
                 .filter(|(proc, _)| *proc == ProcMode::Pp || u.proc != ProcMode::Pp)
                 .for_each(|(_, of)| again.union_with(of));
-            if u.carries.iter().all(|c| written.covers(&c.bits))
-                && (u.block && meet(&written, &u.processes) || again.covers(&u.processes))
-            {
+            if u.carries.iter().all(|c| written.covers(&c.bits)) && again.covers(&u.processes) {
                 ended.push(u);
                 continue;
             }
@@ -1060,15 +1136,20 @@ impl<'a> Next<'a> {
     }
 
     /// Assign to `put`, of type `target`, what the DATA writes, over what it
-    /// sends back.
-    fn fill(&self, target: &TargetType, put: &mut impl PutWire) -> Filled {
+    /// sends back: or those of `going` with no value for it.
+    fn fill(&self, target: &TargetType, put: &mut impl PutWire) -> Result<Filled, Vec<Unput>> {
         let intro = &*target.intro;
-        let going: Vec<_> = (self.going.iter())
-            .filter_map(|&(link, w)| Some((link, w, w.place(intro)?)))
+        let placed = |wrote: &'a Arc<Wrote>| Some((wrote, wrote.place(intro)?));
+        let mut going: Vec<_> = (self.going.iter())
+            .filter_map(|(_, w)| placed(&w.wrote))
+            .collect();
+        let along: Vec<_> = (self.over.iter())
+            .flat_map(|u| &u.carries)
+            .filter_map(|c| placed(&c.wrote))
             .collect();
         let mut fields = BitSet::new();
-        (going.iter())
-            .flat_map(|(_, _, at)| at.bits.clone())
+        (going.iter().chain(&along))
+            .flat_map(|(_, at)| at.bits.clone())
             .for_each(|bit| fields.set(bit));
         let may_go_back = self.sends(target, &fields);
         let mut present = put.present_marks();
@@ -1076,7 +1157,7 @@ impl<'a> Next<'a> {
         // The readback may be older than those on their way to what may go
         // back. One that a target of this type does not take it cannot come to
         // hold: what was read goes back there.
-        let mut returns: Vec<Carried> = (self.live.iter())
+        let mut returns: Vec<Carried> = (self.over.iter().chain(&self.live))
             .flat_map(|u| u.carries.iter().chain(&u.returns))
             .map(|c| Carried::new(c.wrote.clone(), c.unsure()))
             .filter(|c| meet(&c.bits, &may_go_back))
@@ -1094,7 +1175,15 @@ impl<'a> Next<'a> {
             c.keep(|bit| laid.get(bit));
             present.union_with(&c.bits);
         }
-        let (carries, writes, unput) = assign_writes(&going, put);
+        let (mut carries, mut writes, mut unput) = assign_writes(&going, put);
+        if !unput.is_empty() {
+            return Err(unput);
+        }
+        if !along.is_empty() {
+            going.extend(along);
+            going.sort_by_key(|(wrote, _)| wrote.order);
+            (carries, writes, unput) = assign_writes(&going, put);
+        }
         let (mut marks, mut back) = (writes.clone(), BitSet::new());
         (self.sends(target, &writes).iter())
             .filter(|&bit| present.get(bit) && !writes.get(bit))
@@ -1107,14 +1196,14 @@ impl<'a> Next<'a> {
             c.bits.iter().for_each(|bit| read.clear(bit));
             any
         });
-        Filled {
+        Ok(Filled {
             marks,
             writes,
             read,
             carries,
             returns,
             unput,
-        }
+        })
     }
 }
 
@@ -1190,19 +1279,15 @@ impl Outbox {
                 block: going.iter().any(waits),
             },
             going,
+            over: Vec::new(),
             live: (self.unanswered.iter())
                 .filter(|u| u.data.on.is_alive())
                 .collect(),
         };
-        if !next.asks.block
-            && let Some(target) = self.target.as_ref().filter(|_| !next.live.is_empty())
-        {
-            let mut writes = BitSet::new();
-            (next.going.iter())
-                .filter_map(|(_, w)| w.place(&target.intro))
-                .flat_map(|at| at.bits)
-                .for_each(|bit| writes.set(bit));
-            next.asks.block = (next.ended(target, &writes).iter())
+        if let Some(target) = self.target.as_ref().filter(|_| !next.live.is_empty()) {
+            let writes = next.take_over(&target.intro);
+            next.asks.block |= (next.over.iter().copied())
+                .chain(next.ended(target, &writes))
                 .flat_map(|u| self.sent_in(u.data.at))
                 .any(|w| waits(&w));
         }
@@ -1287,15 +1372,9 @@ impl Outbox {
         };
         let waited = next.asks.block;
         let filled = loop {
-            let filled = next.fill(&target, &mut put);
-            if filled.unput.is_empty() {
-                break filled;
-            }
-            for (link, end) in filled.unput {
-                if let Err(why) = &end {
-                    put_error(pv_name, why);
-                }
-                self.end_taken(&[link], end);
+            match next.fill(&target, &mut put) {
+                Ok(filled) => break filled,
+                Err(unput) => self.end_unput(unput, pv_name),
             }
             next = match self.next(op) {
                 Some(next) => next,
@@ -1311,8 +1390,10 @@ impl Outbox {
             return Build::Asked(Some(put.again()));
         }
         let going: Vec<LinkSerial> = next.links().collect();
-        let ended = next.ended(&target, &filled.writes);
-        let ending: Vec<Data> = ended.iter().map(|u| u.data.clone()).collect();
+        let ending: Vec<Data> = (next.over.iter().copied())
+            .chain(next.ended(&target, &filled.writes))
+            .map(|u| u.data.clone())
+            .collect();
         let left = (ending.iter()).flat_map(|data| self.sent_in(data.at));
         let links: Vec<LinkSerial> = (going.iter().copied())
             .chain(left.map(|(link, _)| link))
@@ -1326,6 +1407,7 @@ impl Outbox {
         match put.send(&filled.marks, &ops) {
             Ok(sent) => {
                 self.built = data.at;
+                self.end_unput(filled.unput, pv_name);
                 for link in links {
                     if let Some((_, taken)) =
                         self.writes.get_mut(&link).and_then(|w| w.taken.as_mut())
@@ -1338,6 +1420,7 @@ impl Outbox {
                     data: data.clone(),
                     carries: filled.carries,
                     returns: filled.returns,
+                    sends: filled.marks,
                     processes,
                     proc: asked.proc,
                     block: asked.block,
@@ -1384,6 +1467,7 @@ impl Outbox {
         let answered = (self.put.iter_mut()).flat_map(|slot| &mut slot.answered);
         let mut carried: Vec<_> = answered.map(|a| &mut a.carried).collect();
         for u in &mut self.unanswered {
+            renumber(&mut u.sends);
             renumber(&mut u.processes);
             carried.extend(u.carries.iter_mut().chain(&mut u.returns));
         }
@@ -1429,6 +1513,17 @@ impl Outbox {
         }
         self.end_put();
         Build::Ended
+    }
+
+    /// The writes `unput` names leave with their own results.
+    fn end_unput(&mut self, unput: Vec<Unput>, pv_name: &str) {
+        for (order, end) in unput {
+            if let Err(why) = &end {
+                put_error(pv_name, why);
+            }
+            let link = (self.taken()).find_map(|(link, w, _)| (w.order == order).then_some(link));
+            self.end_taken(link.as_slice(), end);
+        }
     }
 
     /// The writes a put took of `links` leave with `result`.
@@ -1686,23 +1781,23 @@ fn mark_members(desc: &FieldDesc, at: usize, marks: &mut BitSet) {
 }
 
 /// Assign `going` to `put`, in write order: the values, each bit the newest's,
-/// the bits they assigned, and the links without one ([`Filled::unput`]), but
-/// for one whose field a newer one took.
+/// the bits they assigned, and the writes without one, but for one whose field
+/// a newer one took.
 fn assign_writes(
-    going: &[(LinkSerial, &Write, Place)],
+    going: &[(&Arc<Wrote>, Place)],
     put: &mut impl PutWire,
-) -> (Vec<Carried>, BitSet, Vec<(LinkSerial, PvaResult<()>)>) {
+) -> (Vec<Carried>, BitSet, Vec<Unput>) {
     let mut carries: Vec<Carried> = Vec::new();
-    let mut unput: Vec<(usize, LinkSerial, PvaResult<()>)> = Vec::new();
-    for (link, w, at) in going {
-        match w.wrote.assign(at, put) {
+    let mut unput: Vec<(usize, Unput)> = Vec::new();
+    for (wrote, at) in going {
+        match wrote.assign(at, put) {
             Some(Ok(bits)) if !bits.is_empty() => {
-                unput.retain(|(bit, ..)| *bit != at.bits.start);
-                carries.push(Carried::new(w.wrote.clone(), bits));
+                unput.retain(|(bit, _)| *bit != at.bits.start);
+                carries.push(Carried::new(Arc::clone(wrote), bits));
             }
             Some(Ok(_)) => {}
-            Some(Err(e)) => unput.push((at.bits.start, *link, Err(e))),
-            None => unput.push((at.bits.start, *link, Ok(()))),
+            Some(Err(e)) => unput.push((at.bits.start, (wrote.order, Err(e)))),
+            None => unput.push((at.bits.start, (wrote.order, Ok(())))),
         }
     }
     let mut writes = BitSet::new();
@@ -1712,10 +1807,7 @@ fn assign_writes(
         writes.union_with(&c.bits);
         any
     });
-    let unput = unput
-        .into_iter()
-        .map(|(_, link, end)| (link, end))
-        .collect();
+    let unput = unput.into_iter().map(|(_, unput)| unput).collect();
     (carries, writes, unput)
 }
 
@@ -3630,6 +3722,17 @@ fn combine_proc(modes: impl Iterator<Item = ProcMode>) -> ProcMode {
         ProcMode::Npp
     } else {
         ProcMode::Default
+    }
+}
+
+/// The kind of processing that has as much processed as each of two DATAs
+/// asked, where [`combine_proc`] has the links of one speak for it: `NPP` over
+/// `passive`.
+fn as_much(a: ProcMode, b: ProcMode) -> ProcMode {
+    match (a, b) {
+        (ProcMode::Npp, other) | (other, ProcMode::Npp) => other,
+        (ProcMode::Default, other) | (other, ProcMode::Default) => other,
+        _ => ProcMode::Pp,
     }
 }
 

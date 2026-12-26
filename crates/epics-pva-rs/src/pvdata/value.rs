@@ -1494,7 +1494,7 @@ pub(crate) fn holds_cast(src: &PvField, t: ScalarType, held: &PvField) -> Option
     )
 }
 
-fn is_empty_array(f: &PvField) -> bool {
+pub(crate) fn is_empty_array(f: &PvField) -> bool {
     match f {
         PvField::ScalarArray(v) => v.is_empty(),
         PvField::ScalarArrayTyped(a) => a.is_empty(),

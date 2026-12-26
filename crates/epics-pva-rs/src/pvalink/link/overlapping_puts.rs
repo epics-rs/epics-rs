@@ -34,6 +34,8 @@ struct Target {
     process: Vec<PvField>,
     /// The puts whose handler may store its DATA, those before it over with.
     stores: BTreeSet<usize>,
+    /// Those stored at once, whatever is before them.
+    jumps: BTreeSet<usize>,
     /// Those whose handler may return then.
     let_go: BTreeSet<usize>,
     /// Those whose DATA is stored.
@@ -121,6 +123,7 @@ impl ChannelSource for Source {
         let stores = |t: &Target| {
             let mut before = 0..nth;
             t.refuses.contains(&nth)
+                || t.jumps.contains(&nth)
                 || t.stores.contains(&nth)
                     && before.all(|n| t.kept.contains(&n) || t.over.contains(&n))
         };
@@ -165,6 +168,7 @@ impl Puts {
             process: Vec::new(),
             let_go: BTreeSet::new(),
             stores: BTreeSet::new(),
+            jumps: BTreeSet::new(),
             kept: BTreeSet::new(),
             refuses: BTreeSet::new(),
             over: BTreeSet::new(),
@@ -1063,30 +1067,115 @@ async fn a_write_to_a_waited_field_replaces_its_put() {
     }
 }
 
-/// One over a part of it goes beside it, asks no `block` for it and leaves
-/// its writer to its own reply.
+/// One over a part of it does so too, and takes the rest of it along.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_write_to_a_part_of_a_waited_put_goes_beside_it() {
-    for order in [[0, 1], [1, 0]] {
-        let puts = Puts::to_doubles(GROUP, true);
-        let older = puts.waited(new_link(), "display", doubles("display", 3.0));
-        puts.until_read(1).await;
-        puts.write("display.limitHigh", double(7.0)).await;
-        puts.until_read(2).await;
-        puts.assert_marked(&["display.limitHigh"], "its own");
-        assert_eq!(puts.target.borrow().blocks, [0].into());
-        puts.finish(order[0]).await;
-        puts.until_unanswered(1).await;
-        if order[0] == 0 {
-            ended(older).await.expect("its own reply");
-            puts.finish(1).await;
-        } else {
-            assert!(!older.is_finished());
-            puts.finish(0).await;
-            ended(older).await.expect("its own reply");
+async fn a_write_to_a_part_of_a_waited_put_takes_the_rest_along() {
+    let puts = Puts::to_doubles(GROUP, true);
+    let older = puts.waited(new_link(), "display", doubles("display", 3.0));
+    puts.until_read(1).await;
+    puts.write("display.limitHigh", double(7.0)).await;
+    puts.until_read(2).await;
+    assert!(puts.target.borrow().over.contains(&0));
+    assert_eq!(puts.target.borrow().blocks, [0, 1].into());
+    puts.assert_marked(&["display.limitLow", "display.limitHigh"], "both");
+    assert!(!older.is_finished());
+    puts.finish(1).await;
+    ended(older).await.expect("the reply to both");
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [0., 0., 3., 7.]);
+}
+
+/// A server holds a waited put while the record is busy and carries out at
+/// once one that waits for nothing: left out beside a newer one over a part of
+/// what it wrote, or sent back, it would store its older value last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waited_put_written_over_in_part_does_not_land_last() {
+    for (id, beside, waited, newer, want) in [
+        (
+            GROUP,
+            Some(("control.minStep", 5.0)),
+            ("value", 3.0),
+            ("value", 4.0),
+            [4.0, 5.0],
+        ),
+        (
+            GROUP,
+            Some((">", 0.0)),
+            ("value", 3.0),
+            ("control.minStep", 7.0),
+            [3.0, 7.0],
+        ),
+        (
+            NT_SCALAR,
+            None,
+            ("control.minStep", 5.0),
+            ("value", 4.0),
+            [4.0, 5.0],
+        ),
+    ] {
+        let case = format!("{id:?} {beside:?} {waited:?} then {newer:?}");
+        let puts = Puts::to_doubles(id, true);
+        puts.target.send_modify(|t| t.held_from = 0);
+        if let Some((field, value)) = beside {
+            puts.write(field, double(value)).await;
         }
+        let waits = puts.waited(new_link(), waited.0, double(waited.1));
+        puts.until_unanswered(1 + beside.is_some() as usize).await;
+        puts.target.send_modify(|t| {
+            t.held_from = usize::MAX;
+            t.jumps.insert(1);
+            t.let_go.insert(1);
+        });
+        puts.until_read(1).await;
+        puts.write(newer.0, double(newer.1)).await;
+        puts.until_read(2).await;
+        puts.until("the newer is stored", |t| t.kept.contains(&1))
+            .await;
+        puts.finish(0).await;
+        ended(waits).await.expect(&case);
         puts.until_unanswered(0).await;
-        assert_eq!(puts.doubles(), [0., 0., 3., 7.], "finishing {order:?}");
+        assert_eq!(puts.doubles()[..2], want, "{case}");
+    }
+}
+
+/// DATA 0 {value 3, minStep 5 waited}, 1 {minStep 7}, 2 {value 8}, 3 {minStep
+/// 9}: the reply to 2 says nothing of `minStep`, which 3's writer may never
+/// store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waited_write_is_told_by_the_reply_to_its_own_field() {
+    for stored in [true, false] {
+        let puts = Puts::to_doubles(GROUP, true);
+        puts.target.send_modify(|t| t.held_from = 0);
+        puts.write("value", double(3.0)).await;
+        let five = puts.waited(new_link(), "control.minStep", double(5.0));
+        puts.until_unanswered(2).await;
+        puts.target.send_modify(|t| t.held_from = usize::MAX);
+        puts.until_read(1).await;
+        for (nth, (field, value)) in [
+            ("control.minStep", 7.0),
+            ("value", 8.0),
+            ("control.minStep", 9.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            puts.write(field, double(value)).await;
+            puts.until_read(nth + 2).await;
+        }
+        puts.finish(2).await;
+        if stored {
+            puts.finish(3).await;
+        } else {
+            puts.refuse(3).await;
+        }
+        let told = ended(five).await;
+        puts.until_unanswered(0).await;
+        let has = puts.doubles()[1];
+        assert_eq!(
+            (told.is_ok(), has >= 5.0),
+            (stored, stored),
+            "{told:?} {has}"
+        );
     }
 }
 

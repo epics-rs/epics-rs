@@ -118,12 +118,13 @@ type View = (
 /// is out. A DATA carries the values it wrote, and those on their way it sent
 /// back, until its reply, another ending it or the end of its op, whichever of
 /// its writes leaves; one a reply to another says was stored, if read on the
-/// live binding both are on, goes back as a readback has it. A DATA ends those
-/// out on a live binding that it replaces altogether, itself or with those
-/// behind them that stay: every leaf they wrote written over and, but for one
-/// that asked `block` and has a leaf of its own written over, as much
-/// processed; and it takes over their writers' waits, though no value of
-/// theirs. A write whose own value does not convert leaves the build with its
+/// live binding both are on, goes back as a readback has it. No leaf a DATA
+/// writes is sent by an older one out on a live binding that asked `block`: it
+/// ends that, writes the values of it that it has none newer for, and asks as
+/// much processed for those. It ends the others out there that it replaces
+/// altogether, itself or with those behind them that stay: every leaf they
+/// wrote written over, and as much processed. It takes over the waits of the
+/// writers of all it ends. A write whose own value does not convert leaves the build with its
 /// error, and what is left sends, ends and asks as if that had never been
 /// there: one none is left for sends nothing, ends nothing and ends its put.
 /// It asks `block` if a writer waits for a write in it, or for one in a DATA
@@ -173,8 +174,8 @@ struct Model {
     nt: bool,
     /// The unanswered DATAs.
     datas: BTreeMap<u64, MData>,
-    /// The newest write to each leaf that converted and a reply reported
-    /// done.
+    /// The newest write to each leaf that converted and whose writer a reply
+    /// told done.
     done: BTreeMap<&'static str, u64>,
 }
 
@@ -256,9 +257,10 @@ fn leaves(field: &str) -> Leaves {
     LEAVES.into_iter().filter(|leaf| under(leaf)).collect()
 }
 
-/// The leaves `w` writes, a forward none.
+/// The leaves `w` writes, a forward and an empty array none.
 fn writes(w: &MWrite) -> Leaves {
-    (w.value.iter()).flat_map(|_| leaves(w.field)).collect()
+    let value = w.value.iter().filter(|v| *v != EMPTY);
+    value.flat_map(|_| leaves(w.field)).collect()
 }
 
 #[derive(Debug)]
@@ -285,6 +287,24 @@ fn asks(going: &[(usize, MWrite)]) -> ProcMode {
         .into_iter()
         .find(|proc| going.iter().any(|(_, w)| w.proc == *proc))
         .unwrap_or(ProcMode::Default)
+}
+
+/// The one that has as much processed as each of the two.
+fn as_much(a: ProcMode, b: ProcMode) -> ProcMode {
+    [ProcMode::Pp, ProcMode::Default]
+        .into_iter()
+        .find(|proc| [a, b].contains(proc))
+        .unwrap_or(ProcMode::Npp)
+}
+
+/// What a DATA is to be.
+struct MNext {
+    /// The waited ones out whose values go along.
+    over: Vec<u64>,
+    proc: ProcMode,
+    forward: bool,
+    /// The leaves it may write.
+    writes: Leaves,
 }
 
 /// Starts a value no field takes.
@@ -404,14 +424,12 @@ impl Model {
         back
     }
 
-    /// What a DATA of `going` that writes `writes` has processed: a forward's
-    /// the root too, which no writes to the leaves cover.
-    fn processes(&self, going: &[(usize, MWrite)], writes: &Leaves) -> Leaves {
-        match asks(going) {
+    /// What `next` that writes `writes` has processed: a forward's the root
+    /// too, which no writes to the leaves cover.
+    fn processes(&self, next: &MNext, writes: &Leaves) -> Leaves {
+        match next.proc {
             ProcMode::Npp => Leaves::new(),
-            _ if going.iter().any(|(_, w)| w.value.is_none()) => {
-                LEAVES.into_iter().chain([""]).collect()
-            }
+            _ if next.forward => LEAVES.into_iter().chain([""]).collect(),
             _ => writes | &self.back(writes),
         }
     }
@@ -424,12 +442,38 @@ impl Model {
             .collect()
     }
 
-    /// The DATAs a DATA of `going` that writes `writes` ends.
-    fn ended(&self, going: &[(usize, MWrite)], writes: &Leaves) -> Vec<u64> {
-        let new = (asks(going), self.processes(going, writes));
+    fn next(&self, going: &[(usize, MWrite)]) -> MNext {
+        let own: Vec<_> = going.iter().map(|(_, w)| (w.order, writes(w))).collect();
+        let mut next = MNext {
+            over: Vec::new(),
+            proc: asks(going),
+            forward: going.iter().any(|(_, w)| w.value.is_none()),
+            writes: own.iter().flat_map(|(_, of)| of).copied().collect(),
+        };
+        while let Some((at, data)) = (self.in_the_way().into_iter()).find(|(at, data)| {
+            data.block && !next.over.contains(at) && !data.leaves.is_disjoint(&next.writes)
+        }) {
+            let along = |c: &MValue| {
+                let newer = own.iter().filter(|(order, _)| *order > c.order);
+                !c.leaves
+                    .is_subset(&newer.flat_map(|(_, of)| of).copied().collect())
+            };
+            if data.carries.iter().any(along) {
+                next.proc = as_much(next.proc, data.proc);
+            }
+            next.writes.extend(data.writes());
+            next.over.push(at);
+        }
+        next
+    }
+
+    /// The DATAs `next` that writes `writes` ends but for those of `over`.
+    fn ended(&self, next: &MNext, writes: &Leaves) -> Vec<u64> {
+        let new = (next.proc, self.processes(next, writes));
         let mut stay: Vec<&MData> = Vec::new();
         let mut ended = Vec::new();
-        for (at, data) in self.in_the_way().into_iter().rev() {
+        let others = |(at, _): &(u64, &MData)| !next.over.contains(at);
+        for (at, data) in self.in_the_way().into_iter().rev().filter(others) {
             let mut written = writes.clone();
             written.extend(stay.iter().flat_map(|d| d.writes()));
             let mut again = Leaves::new();
@@ -440,16 +484,12 @@ impl Model {
                     again.extend(of);
                 }
             }
-            if data.writes().is_subset(&written)
-                && (data.processes.is_subset(&again)
-                    || data.block && !data.processes.is_disjoint(&written))
-            {
+            if data.writes().is_subset(&written) && data.processes.is_subset(&again) {
                 ended.push(at);
             } else {
                 stay.push(data);
             }
         }
-        ended.sort_unstable();
         ended
     }
 
@@ -460,12 +500,12 @@ impl Model {
             return None;
         }
         let waits = |(_, w): &(usize, MWrite)| !w.waiters.is_empty();
-        let fields = going.iter().flat_map(|(_, w)| writes(w)).collect();
-        let over = self.ended(&going, &fields);
+        let next = self.next(&going);
+        let ended = self.ended(&next, &next.writes);
+        let mut left = (next.over.iter().chain(&ended)).flat_map(|at| self.sent_in(*at));
         Some(Asked {
-            proc: asks(&going),
-            block: going.iter().any(waits)
-                || (over.iter()).any(|at| self.sent_in(*at).iter().any(waits)),
+            proc: next.proc,
+            block: going.iter().any(waits) || left.any(|w| waits(&w)),
         })
     }
 
@@ -528,6 +568,14 @@ impl Model {
         if asks.proc != asked.proc || block {
             return MBuild::Asked;
         }
+        let next = self.next(&going);
+        carries.extend(next.over.iter().flat_map(|at| {
+            self.datas[at].carries.iter().map(|c| MValue {
+                stored: Leaves::new(),
+                ..c.clone()
+            })
+        }));
+        carries.sort_by_key(|c| c.order);
         carries.reverse();
         let mut written = Values::new();
         carries.retain_mut(|c| {
@@ -546,11 +594,12 @@ impl Model {
                 }
             }
         }
-        let forward = going.iter().any(|(_, w)| w.value.is_none());
         let mut has: Leaves = written.keys().copied().collect();
-        let over = self.ended(&going, &has);
-        let processes = self.processes(&going, &has);
-        let mut back = match forward {
+        let mut over = self.ended(&next, &has);
+        over.extend(&next.over);
+        over.sort_unstable();
+        let processes = self.processes(&next, &has);
+        let mut back = match next.forward {
             true => LEAVES.into(),
             false => self.back(&has),
         };
@@ -683,12 +732,10 @@ impl Model {
             // may have sent an older `retry` write of this one again.
             let late =
                 (data.as_ref()).is_none_or(|data| !self.alive[data.binding] && self.built > at);
-            // Another DATA has the newer value of what it did not write.
-            let wrote = data.map(|data| data.writes()).unwrap_or_default();
             for (link, w) in self.sent_in(at) {
                 let landed = (w.value.as_ref()).is_some_and(|v| v != EMPTY && !v.starts_with(BAD));
-                if outcome == Outcome::Ok && landed && !late {
-                    for leaf in &leaves(w.field) & &wrote {
+                if outcome == Outcome::Ok && landed && !late && !w.waiters.is_empty() {
+                    for leaf in leaves(w.field) {
                         let done = self.done.entry(leaf).or_default();
                         *done = w.order.max(*done);
                     }
@@ -1899,7 +1946,16 @@ impl Driver {
             let processed: Leaves = (since(ended.proc).flat_map(|d| &d.processes))
                 .copied()
                 .collect();
-            self.check(ended.block || ended.processes.is_subset(&processed), || {
+            // Of one that waited, no newer value stands for what is written
+            // over: but what went along is to be processed.
+            let along = (self.model.datas[&at].carries.iter())
+                .filter(|new| ended.carries.iter().any(|c| c.order == new.order));
+            let along: Leaves = along.flat_map(|c| &c.leaves).copied().collect();
+            let of = match ended.block {
+                true => &ended.processes & &along,
+                false => ended.processes.clone(),
+            };
+            self.check(of.is_subset(&processed), || {
                 format!("DATA {at} ends {by}, a leaf of which none has processed since")
             });
         }
@@ -1966,6 +2022,8 @@ impl Driver {
         self.check(holder.is_none() || self.model.owes(), || {
             format!("op {holder:?} holds the slot owing nothing")
         });
+        self.check_done();
+        self.check_waited();
         for id in 0..self.waited.len() {
             if self.waited[id].1.is_none()
                 && let Some(rx) = self.waited[id].0.as_mut()
@@ -2045,6 +2103,23 @@ impl Driver {
         self.check(replaced <= most, || {
             format!("{replaced} replaced ops live, not {most}")
         });
+    }
+
+    /// A server holds a `block` DATA back and no other: what one sends must be
+    /// in no newer DATA's writes, or its older value is stored last.
+    fn check_waited(&self) {
+        let out = self.model.in_the_way();
+        for (i, (at, waited)) in out.iter().enumerate().filter(|(_, (_, d))| d.block) {
+            for (by, newer) in &out[i + 1..] {
+                self.check(waited.leaves.is_disjoint(&newer.writes()), || {
+                    format!("DATA {by} writes what {at} sends, which waits")
+                });
+            }
+        }
+    }
+
+    /// What a write told done wrote is in the store, or something newer is.
+    fn check_done(&self) {
         let world = self.world.lock();
         for (leaf, &done) in &self.model.done {
             let has = order(&world.store[leaf]);
@@ -2611,9 +2686,34 @@ impl Driver {
         }
     }
 
-    /// The server answers some of the DATAs out while a put's readback is, of
-    /// those to one field as many as can be out.
-    fn race(&mut self, rng: &mut Rng) {
+    /// DATAs out to two fields, each write a link's of its own, so that a later
+    /// one writes over a part of an earlier one.
+    fn pile(&mut self, rng: &mut Rng) {
+        while let Some(link) = self.links.iter().position(|l| l.here)
+            && self.links.iter().filter(|l| l.here).count() > LINKS
+        {
+            self.leave(link);
+        }
+        let fields = [
+            ["", "control"],
+            ["control", "alarm"],
+            ["alarm.severity", ""],
+            ["alarm", "alarm.severity"],
+        ][rng.below(4)];
+        for _ in 0..4 + rng.below(3) {
+            self.links.push(Link {
+                serial: LinkSerial::new(),
+                field: Some(fields[rng.below(2)]),
+                mixes: false,
+                here: true,
+            });
+            let link = self.links.len() - 1;
+            self.write_to(link, self.links[link].field, rng);
+            self.sends(rng, |_| false);
+        }
+    }
+
+    fn race_to_one(&mut self, rng: &mut Rng) {
         let field = match self.world.lock().single {
             true => "",
             false => ["", "alarm.severity", "control"][rng.below(3)],
@@ -2630,6 +2730,16 @@ impl Driver {
             let link = self.link(rng);
             self.put(link, w, false, false);
             self.sends(rng, |_| false);
+        }
+    }
+
+    /// The server answers some of the DATAs out while a put's readback is: of
+    /// those to one field as many as can be out, or of some to any.
+    fn race(&mut self, rng: &mut Rng) {
+        if rng.one_in(2) {
+            self.pile(rng);
+        } else {
+            self.race_to_one(rng);
         }
         if rng.one_in(2) {
             let link = self.link(rng);
@@ -2812,7 +2922,7 @@ fn a_put_whose_send_fails_after_it_cancelled_a_data_goes_out_again() {
 }
 
 /// A DATA that two later ones write over between them ends with the second,
-/// which answers its writer.
+/// which answers its writer; one that waits, with the first.
 #[test]
 fn a_data_two_writes_come_to_replace_ends_once() {
     for block in [true, false] {
@@ -2824,9 +2934,87 @@ fn a_data_two_writes_come_to_replace_ends_once() {
             driver.compare();
         }
         let out: Vec<u64> = driver.model.datas.keys().copied().collect();
-        assert_eq!(out, [2, 3], "DATAs out, each waited for: {block}");
-        assert_eq!(driver.model.sent_in(3).len(), 2);
+        let (left, writers): (&[u64], _) = if block { (&[3], 3) } else { (&[2, 3], 2) };
+        assert_eq!(out, left, "DATAs out, each waited for: {block}");
+        assert_eq!(driver.model.sent_in(3).len(), writers);
         driver.drain(&mut Rng(0));
+    }
+}
+
+/// DATA 1 {value, control waited}, 2 {control}, 3 {value}: the reply to the
+/// third says nothing of the second's `control`, nor of the first's.
+#[test]
+fn a_waited_write_is_told_done_by_the_reply_to_its_own_value() {
+    let mut driver = Driver::scripted();
+    driver.writes("value", false, true);
+    for (field, block) in [("control", true), ("control", false), ("value", false)] {
+        driver.writes(field, block, false);
+        driver.holder_reads();
+        driver.poll(driver.holder_task());
+        driver.compare();
+    }
+    let mut rng = Rng(0);
+    while driver.read(&mut rng) {}
+    driver.store(3);
+    driver.answer(3, Outcome::Ok);
+    driver.deliver();
+    driver.settle(&mut rng);
+    driver.drain(&mut rng);
+}
+
+/// DATA 1 waits at a busy record, 2 writes what it wrote, or sent back, and is
+/// carried out at once. Only what 1 wrote goes along, whether or not its link
+/// is there.
+#[test]
+fn a_waited_data_written_over_in_part_does_not_land_last() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case {
+        Beside,
+        Forward,
+        SentBack,
+        Left,
+    }
+    for case in [Case::Beside, Case::Forward, Case::SentBack, Case::Left] {
+        let mut driver = Driver::scripted();
+        if case == Case::SentBack {
+            driver.model.nt = true;
+            driver.world.lock().intro = target(true);
+        }
+        let (field, newer) = match case {
+            Case::Beside | Case::Left => ("value", "value"),
+            Case::Forward => ("value", "control"),
+            Case::SentBack => ("control", "value"),
+        };
+        let beside = match case {
+            Case::Beside | Case::Left => Some(driver.writes("control", false, true)),
+            Case::Forward => Some(driver.writes_value("", None, false, true)),
+            Case::SentBack => None,
+        };
+        driver.writes(field, true, false);
+        let of_1 = driver.model.written.to_string();
+        driver.holder_reads();
+        driver.poll(driver.holder_task());
+        driver.compare();
+        while driver.read(&mut Rng(0)) {}
+        driver.hold();
+        if case == Case::Left {
+            driver.leave(beside.expect("a link"));
+        }
+        driver.writes(newer, false, false);
+        driver.holder_reads();
+        driver.poll(driver.holder_task());
+        driver.compare();
+        let along = match case {
+            Case::Beside | Case::Left => ("control", "1".to_owned()),
+            Case::Forward | Case::SentBack => (field, of_1),
+        };
+        {
+            let world = driver.world.lock();
+            let sent = &world.data(2).values;
+            assert_eq!(sent.get(along.0), Some(&along.1), "{case:?}: {sent:?}");
+        }
+        driver.drain(&mut Rng(0));
+        assert_eq!(driver.world.lock().store[along.0], along.1, "{case:?}");
     }
 }
 

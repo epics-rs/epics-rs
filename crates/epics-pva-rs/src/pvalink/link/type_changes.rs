@@ -145,15 +145,25 @@ struct Out {
     data: Data,
     values: Values,
     asked: Asked,
-    /// The fields links wrote with it, for a forward all and `""`.
-    of: Vec<&'static str>,
+    /// The fields links wrote with it, or with one it took them over from.
+    wrote: Vec<&'static str>,
+    /// It processes all, as a link asked.
+    forward: bool,
 }
 
 impl Out {
     /// Whether a server may store it once its record is done with what it is
     /// at, over a newer one that did not wait.
     fn waits(&self) -> bool {
-        self.asked.block && self.asked.proc != ProcMode::Npp && self.values.len() == 1
+        self.asked.block
+    }
+
+    /// What it is to process, a forward more than the fields.
+    fn of(&self) -> Vec<&'static str> {
+        match self.forward {
+            true => vec!["", "value", "c", "b"],
+            false => self.wrote.clone(),
+        }
     }
 
     /// Whether one of `others` processes all it was to.
@@ -163,10 +173,11 @@ impl Out {
                 ProcMode::Pp => other.asked.proc == ProcMode::Pp,
                 _ => other.asked.proc != ProcMode::Npp,
             };
-            as_much && other.of.contains(field)
+            as_much && other.of().contains(field)
         };
-        let mut of = self.of.iter();
-        self.asked.proc == ProcMode::Npp || of.all(|field| others.iter().any(|o| by(o, field)))
+        let of = self.of();
+        self.asked.proc == ProcMode::Npp
+            || of.iter().all(|field| others.iter().any(|o| by(o, field)))
     }
 }
 
@@ -192,19 +203,30 @@ impl Server {
         }
     }
 
-    /// `out` comes, and before it the end of the ops `ended`.
-    fn takes(&mut self, out: Out, ended: &[OpLife]) {
+    /// `out` comes, and before it the end of the ops `ended`. It has what one
+    /// of them that waited wrote, but for the fields returned: those that it
+    /// `has` not.
+    fn takes(
+        &mut self,
+        mut out: Out,
+        ended: &[OpLife],
+        has: impl Fn(&str) -> bool,
+    ) -> Vec<&'static str> {
         let ends = |o: &mut Out| ended.iter().any(|op| op.ioid() == o.data.on.ioid());
         let mut gone: Vec<_> = self.asked.extract_if(.., ends).collect();
         gone.extend(self.owed.extract_if(.., ends));
+        let over = gone.iter().filter(|g| g.waits()).flat_map(|g| &g.wrote);
+        let (along, lost): (Vec<_>, Vec<_>) = over.copied().partition(|name| has(name));
+        out.wrote.extend(along);
         self.asked.push(out);
         for g in gone.iter().filter(|g| !g.asked.block) {
             let newer = |o: &&Out| o.data.at > g.data.at;
             let stay: Vec<_> = (self.asked.iter().chain(&self.owed))
                 .filter(newer)
                 .collect();
-            assert!(g.is_replaced(&stay), "{:?} is not processed", g.of);
+            assert!(g.is_replaced(&stay), "{:?} is not processed", g.of());
         }
+        lost
     }
 }
 
@@ -305,35 +327,39 @@ fn run(seed: u64) {
                 Build::Ended => {}
                 Build::Unsent(e) => panic!("{e}"),
                 Build::Sent((values, ended), data) => {
-                    let mut of = Vec::new();
+                    let (mut wrote, mut forward) = (Vec::new(), false);
                     for (n, order) in &pending {
                         match FIELDS.get(*n) {
                             Some((_, name)) if there(*n) => {
                                 let newest = newest.entry(*name).or_default();
                                 *newest = (*newest).max((*order, *n));
-                                of.push(*name);
+                                wrote.push(*name);
                             }
                             Some(_) => {}
-                            None => of.extend(["", "value", "c", "b"]),
+                            None => forward = true,
                         }
                     }
-                    for (name, value) in &values {
-                        match newest.get(name) {
-                            Some((newest, n)) if there(*n) && converts(&intro, name, *newest) => {
-                                assert_eq!(newest, value, "{name}");
-                            }
-                            // A target of this type holds what was read, and
-                            // one of another may yet store the newest.
-                            _ => _ = newest.remove(name),
-                        }
+                    // A target of another type holds what was read, and one of
+                    // this may yet store the newest.
+                    let takes = |name: &str| {
+                        newest.get(name).is_some_and(|(value, n)| {
+                            has.contains(&name) && there(*n) && converts(&intro, name, *value)
+                        })
+                    };
+                    for (name, value) in values.iter().filter(|(name, _)| takes(name)) {
+                        assert_eq!(newest[name].0, *value, "{name}");
                     }
+                    let mut lost: Vec<_> = values.keys().copied().collect();
+                    lost.retain(|name| !takes(name));
                     let out = Out {
                         data,
                         values,
                         asked,
-                        of,
+                        wrote,
+                        forward,
                     };
-                    server.takes(out, &ended);
+                    lost.extend(server.takes(out, &ended, takes));
+                    lost.iter().for_each(|name| _ = newest.remove(name));
                 }
             }
             pending.clear();

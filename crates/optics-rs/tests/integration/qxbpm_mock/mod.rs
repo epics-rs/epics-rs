@@ -17,6 +17,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fact_budget::with_read_timeout;
+
 struct State {
     raw: [u32; 4],
     prefix: String,
@@ -142,9 +144,6 @@ impl Qxbpm {
 impl Connection {
     fn accept(listener: &TcpListener) -> Self {
         let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(30)))
-            .unwrap();
         Connection {
             stream,
             unread: Vec::new(),
@@ -153,6 +152,8 @@ impl Connection {
 
     /// The next command, `None` once the peer is gone.
     fn command(&mut self) -> Option<String> {
+        // not-a-wait: the quiet that ends a command
+        let mut input = with_read_timeout(&self.stream, Duration::from_millis(30));
         let mut chunk = [0u8; 256];
         let mut quiet = false;
         loop {
@@ -168,15 +169,13 @@ impl Connection {
                 }
                 return Some(String::from_utf8_lossy(&cmd).to_string());
             }
-            quiet = match self.stream.read(&mut chunk) {
+            quiet = match input.read(&mut chunk) {
                 Ok(0) => return None,
                 Ok(n) => {
                     self.unread.extend_from_slice(&chunk[..n]);
                     false
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
-                // A stopped process that goes on, whatever its handlers say.
-                Err(e) if e.kind() == ErrorKind::Interrupted => false,
+                Err(e) if e.kind() == ErrorKind::TimedOut => true,
                 Err(_) => return None,
             };
         }

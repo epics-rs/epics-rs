@@ -117,15 +117,13 @@ impl Mock {
 /// Answer each claim with a one-element DOUBLE for the searched `cid`; read
 /// every other request and answer none.
 fn serve(
-    mut stream: std::net::TcpStream,
+    stream: std::net::TcpStream,
     halt: &AtomicBool,
     read_syncs: &AtomicUsize,
     cid: &AtomicU32,
 ) {
-    stream
-        // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
+    // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
+    let mut stream = fact_budget::with_read_timeout(&stream, Duration::from_millis(100));
     let mut pending = Vec::new();
     let mut chunk = [0u8; 4096];
     while !halt.load(Ordering::SeqCst) {

@@ -1,2 +1,3 @@
 record(calcout,"assignReqSlow") { field(CALC,"A") field(ODLY,"2") }
+record(calcout,"assignReqSync") { field(CALC,"A") field(ODLY,"1000") }
 record(longout,"assignReqFast") {}

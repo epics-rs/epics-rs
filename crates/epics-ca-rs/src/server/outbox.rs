@@ -316,20 +316,17 @@ struct Staged {
 /// What stands in the send buffer's order outside its bytes.
 enum Apart {
     Frame(PooledFrame),
-    #[cfg(tokio_backend)]
     Unbuilt(Option<(Unbuilt, Arc<FramePool>)>),
 }
 
 /// A reply that has its place, and is built once the peer has taken what is
 /// before it.
-#[cfg(tokio_backend)]
 pub(crate) type Unbuilt = Box<dyn FnOnce(&Unstaged<'_>) + Send>;
 
 impl Apart {
     fn piece(&mut self) -> Piece<'_> {
         match self {
             Self::Frame(frame) => Piece::Staged(frame),
-            #[cfg(tokio_backend)]
             Self::Unbuilt(reply) => {
                 let frame = reply.take().and_then(|(build, pool)| {
                     let sink = Unstaged {
@@ -348,7 +345,6 @@ impl Apart {
 /// Bytes a [`Batch`] puts on the wire.
 pub(crate) enum Piece<'a> {
     Staged(&'a [u8]),
-    #[cfg(tokio_backend)]
     Built(PooledFrame),
 }
 
@@ -357,27 +353,23 @@ impl std::ops::Deref for Piece<'_> {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Staged(bytes) => bytes,
-            #[cfg(tokio_backend)]
             Self::Built(frame) => frame,
         }
     }
 }
 
 /// Where an [`Unbuilt`] reply is built, as a [`FrameSink`].
-#[cfg(tokio_backend)]
 pub(crate) struct Unstaged<'a> {
     pool: &'a Arc<FramePool>,
     frame: std::cell::RefCell<Option<PooledFrame>>,
 }
 
-#[cfg(tokio_backend)]
 impl Unstaged<'_> {
     pub(crate) fn pool(&self) -> &Arc<FramePool> {
         self.pool
     }
 }
 
-#[cfg(tokio_backend)]
 impl FrameSink for Unstaged<'_> {
     fn frame_with(
         &self,
@@ -926,13 +918,11 @@ impl SendLocked<'_> {
     /// is built here: past a send its place is kept with
     /// [`push_unbuilt`](Self::push_unbuilt), so that a peer that reads nothing
     /// cannot make the server hold the bytes of every reply.
-    #[cfg(tokio_backend)]
     pub(crate) fn has_room_for(&self, len: usize) -> bool {
         len <= SEND_AT && self.staged.borrow().owes_at_most_a_send_with(0)
     }
 
     /// Append the reply that `build` builds when the writer comes to it.
-    #[cfg(tokio_backend)]
     pub(crate) fn push_unbuilt(&self, build: Unbuilt) {
         let mut staged = self.staged.borrow_mut();
         if !staged.closed {

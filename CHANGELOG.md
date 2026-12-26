@@ -337,6 +337,7 @@ Command lines
 - PVA gateway: `<prefix>:reload` called without an argument by pvxcall, p4p or pvcall-rs reads the configured files again, with only a pvlist too; it took the PV's name for the ACF's path and failed.
 - PVA server: updates queued before a close reach the client, and it is told Finished only if the source ended the stream before the close. A monitor's first value comes once, filters apply to whole updates, and a large PUT on a slow line is not cut off. The ports of a server are free when its stop returns.
 - PVA server: a client that reads nothing, or a source slow to answer, no longer costs memory without limit or holds other clients. A burst of more than 128 connections is accepted; of 5,000 at once, 619 were never served.
+- PVA server on Windows: a client that does not read for a while no longer gets some bytes twice, which gave it a reply it had not asked for or ended its connection.
 - PVA server on RTEMS: it holds at most one send budget for a slow client, at more instructions for GETs above 256 KiB.
 - On RTEMS, a PVA client that never stops sending no longer keeps other clients' GETs and connections waiting.
 - RTEMS: a boot command line sent as DHCP option 129 arrives, and replaces the whole compiled-in one. The image cannot ask for it, so the server has to send it unasked, as dnsmasq does with `dhcp-option-force`.

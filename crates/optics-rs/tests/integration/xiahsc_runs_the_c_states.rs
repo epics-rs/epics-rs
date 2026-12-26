@@ -1146,8 +1146,14 @@ async fn a_put_between_two_stops_is_not_sent() {
     }
 }
 
+/// Until the program sees a stop, the record holds the target that this ends,
+/// and the same put again is no news.
+async fn off_the_void_target(rig: &Rig, l: f64) {
+    assert!(eventually(|| v(rig, "l") != l).await);
+}
+
 /// A put soon after a stop or a calibration moves the slit, also one of the value
-/// that this has just ended: that one changes nothing in the record.
+/// that this has just ended.
 #[epics_base_rs::epics_test]
 async fn a_put_soon_after_a_stop_is_taken() {
     let Some(&(stop, on_the_way, [l, r])) = rig::case_of(&[
@@ -1179,6 +1185,9 @@ async fn a_put_soon_after_a_stop_is_taken() {
         assert!(eventually(|| rig.hsc.seen()[from..].iter().any(stops)).await);
         ms(wait).await;
         if let Some(again) = again {
+            if again == "1.5" {
+                off_the_void_target(&rig, 1.5).await;
+            }
             put_hsc(&rig, "l", again).await;
             h_axis(&rig, again.parse().unwrap(), r).await;
         } else {
@@ -1218,8 +1227,7 @@ async fn a_put_carried_out_before_a_stop_is_not_sent_again() {
     assert_eq!(sent.concat(), order);
 }
 
-/// A put that a second stop voids is asked again by the same put after it,
-/// though the record's value does not change.
+/// A put that a second stop voids is asked again by the same put after it.
 #[epics_base_rs::epics_test]
 async fn a_put_repeated_after_a_second_stop_is_taken() {
     if rig::rerun() {
@@ -1235,10 +1243,271 @@ async fn a_put_repeated_after_a_second_stop_is_taken() {
         let killed = || rig.hsc.seen()[n..].contains(&"!ALL K".into());
         assert!(eventually(killed).await);
         put_hsc(&rig, stop, "1").await;
+        off_the_void_target(&rig, 1.5).await;
         put_hsc(&rig, "l", "1.5").await;
         h_axis(&rig, 1.5, r).await;
         put_hsc(&rig, "l", "1").await;
         h_axis(&rig, 1.0, r).await;
+    }
+}
+
+/// A stop ends the move to a target that is processed all the time: such a
+/// processing after the stop is no put. A put of a new value is one.
+#[epics_base_rs::epics_test]
+async fn a_stop_holds_though_the_target_is_processed() {
+    let Some(site) = rig::case_of(&[
+        r#"record(ao, "T:hsc1:l") { field(SCAN, ".1 second") }"#,
+        r#"record(calc, "T:tick") { field(SCAN, ".1 second") field(FLNK, "T:hsc1:l") }"#,
+    ]) else {
+        return;
+    };
+    let rig = rig::start_at_site(&xiahsc, "xiahsc.db", site, HV, h1, IDS).await;
+    booted(&rig).await;
+    for (l, then) in [("1.5", None), ("1.75", None), ("1.5", Some("1.25"))] {
+        let from = rig.hsc.seen().len();
+        rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+        put_hsc(&rig, "l", l).await;
+        assert!(eventually(|| orders(&rig, from).len() == 1).await);
+        rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+        put_hsc(&rig, "stop", "1").await;
+        if let Some(l) = then {
+            put_hsc(&rig, "l", l).await;
+            h_axis(&rig, l.parse().unwrap(), 2.0).await;
+        } else {
+            quiet().await;
+            h_axis(&rig, 1.3, 2.0).await;
+            assert_eq!(orders(&rig, from)[1..], ["!ALL K"]);
+        }
+    }
+}
+
+/// After a stop nothing but a put moves a blade: not a processing of its target,
+/// and not a new alarm limit there, however long the position stays unread.
+#[epics_base_rs::epics_test]
+async fn nothing_but_a_put_moves_a_stopped_blade() {
+    let Some(&(silent, pv, value, l)) = rig::case_of(&[
+        (false, "l.PROC", "1", 1.3),
+        (false, "l.HIGH", "1.4", 1.3),
+        (true, "l.PROC", "1", 1.3),
+        (true, "l.HIGH", "1.4", 1.3),
+        (true, "l", "1.5", 1.5),
+    ]) else {
+        return;
+    };
+    let mut rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    put_hsc(&rig, "l", "1.5").await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+    if silent {
+        rig.silence();
+    }
+    put_hsc(&rig, "stop", "1").await;
+    assert!(eventually(|| orders(&rig, from).len() == 2).await);
+    ms(if silent { 1000 } else { 20 }).await;
+    put_hsc(&rig, pv, value).await;
+    if silent {
+        rig.answer().await;
+    }
+    settled(&rig, &[("l", l), ("lRB", l), ("error", 0.0)]).await;
+    quiet().await;
+    h_axis(&rig, l, 2.0).await;
+    let moves = orders(&rig, from)
+        .iter()
+        .filter(|c| c.contains(" M "))
+        .count();
+    assert_eq!(moves, if pv == "l" { 2 } else { 1 });
+}
+
+/// What a stop writes into a target stays below its DRVH: cut there it would
+/// look like a client's put.
+#[epics_base_rs::epics_test]
+async fn a_stop_just_below_a_drive_limit_moves_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    put_hsc(&rig, "l.DRVH", "1.5000000005").await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    put_hsc(&rig, "l", "1.5").await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1100, 0));
+    put_hsc(&rig, "stop", "1").await;
+    settled(&rig, &[("l", 0.75), ("lRB", 0.75), ("error", 0.0)]).await;
+    quiet().await;
+    assert_eq!(orders(&rig, from)[1..], ["!ALL K"]);
+}
+
+/// What a target shows after a stop, until the position is read, is a value like
+/// any other once the position is there.
+#[epics_base_rs::epics_test]
+async fn what_a_target_showed_after_a_stop_can_be_put() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    put_hsc(&rig, "l", "1.5").await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+    rig.silence();
+    put_hsc(&rig, "stop", "1").await;
+    off_the_void_target(&rig, 1.5).await;
+    let showed = v(&rig, "l").to_string();
+    rig.answer().await;
+    settled(&rig, &[("l", 1.3), ("lRB", 1.3), ("error", 0.0)]).await;
+    put_hsc(&rig, "l", &showed).await;
+    settled(&rig, &[("lRB", 1.5), ("hBusy", 0.0)]).await;
+    h_axis(&rig, 1.5, 2.0).await;
+}
+
+/// A stop sends nothing on that follows a target: until the position is read
+/// this shows what it showed, also after a second one, and at rest it is not
+/// written at all.
+#[epics_base_rs::epics_test]
+async fn a_stop_shows_no_position_but_the_true_one() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    let mut posts = DbSubscription::subscribe(&rig.db, "T:hsc1:l")
+        .await
+        .expect("l takes a subscription");
+    all_of(&mut posts);
+    let from = rig.hsc.seen().len();
+    for kills in [1, 2] {
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| orders(&rig, from).len() == kills).await);
+    }
+    quiet().await;
+    assert_eq!(all_of(&mut posts), Vec::<f64>::new());
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    put_hsc(&rig, "l", "1.5").await;
+    assert!(eventually(|| orders(&rig, from).len() == 3).await);
+    rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+    rig.silence();
+    for kills in [4, 5] {
+        put_hsc(&rig, "stop", "1").await;
+        assert!(eventually(|| orders(&rig, from).len() == kills).await);
+    }
+    rig.answer().await;
+    settled(&rig, &[("l", 1.3), ("lRB", 1.3)]).await;
+    let posted = all_of(&mut posts);
+    let [asked, stopped, read] = posted[..] else {
+        panic!("{posted:?}")
+    };
+    assert_eq!((asked, read), (1.5, 1.3));
+    assert!((stopped - 1.5).abs() < 1e-6, "{stopped}");
+}
+
+/// Something else on the line may have moved an axis that rests, and the stop
+/// ends that too: the next move starts from where the blades are then.
+#[epics_base_rs::epics_test]
+async fn a_put_after_a_stop_at_rest_waits_for_the_position() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.b = 1800);
+    put_hsc(&rig, "stop", "1").await;
+    ms(20).await;
+    put_hsc(&rig, "l", "0.5").await;
+    assert!(eventually(|| orders(&rig, from).len() == 2).await);
+    assert_eq!(orders(&rig, from), ["!ALL K", "!H-1 M 1000 1800"]);
+}
+
+/// The same for one right behind the program's own write of the position: the
+/// blade was stopped past the drive limit, and stays there.
+#[epics_base_rs::epics_test]
+async fn a_processing_behind_the_stopped_position_moves_nothing() {
+    if rig::rerun() {
+        return;
+    }
+    let site = r#"record(seq, "T:after") { field(DO1, "1") field(LNK1, "T:hsc1:l.PROC PP") }"#;
+    let mut rig = rig::start_at_site(&xiahsc, "xiahsc.db", site, HV, h1, IDS).await;
+    booted(&rig).await;
+    put_hsc(&rig, "l.DRVL", "-5").await;
+    put_hsc(&rig, "l.DRVH", "1.2").await;
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, "l", "0.5").await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    rig.silence();
+    rig.hsc.set("H-1", |m| (m.a, m.busy_left) = (1320, 0));
+    put_hsc(&rig, "stop", "1").await;
+    off_the_void_target(&rig, 0.5).await;
+    put_hsc(&rig, "l.FLNK", "T:after").await;
+    rig.answer().await;
+    settled(&rig, &[("l", 1.2), ("lRB", 1.3), ("width", 3.3)]).await;
+    quiet().await;
+    assert_eq!(orders(&rig, from), ["!H-1 M 1000 1600", "!ALL K"]);
+
+    // The same for a stop at rest, of a blade that something else has moved.
+    rig.hsc.set("H-1", |m| m.a = 1160);
+    put_hsc(&rig, "locate", "1").await;
+    settled(&rig, &[("l", 0.9), ("lRB", 0.9), ("width", 2.9)]).await;
+    rig.silence();
+    rig.hsc.set("H-1", |m| m.a = 1320);
+    put_hsc(&rig, "stop", "1").await;
+    assert!(eventually(|| orders(&rig, from).len() == 3).await);
+    rig.answer().await;
+    settled(&rig, &[("l", 1.2), ("lRB", 1.3), ("width", 3.3)]).await;
+    quiet().await;
+    assert_eq!(orders(&rig, from)[2..], ["!ALL K"]);
+}
+
+/// An axis given up after a stop refuses the stopped target too, and says so.
+#[epics_base_rs::epics_test]
+async fn a_lost_axis_refuses_the_stopped_target() {
+    if rig::rerun() {
+        return;
+    }
+    let rig = boot(|_| {}).await;
+    let from = rig.hsc.seen().len();
+    rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+    put_hsc(&rig, "l", "1.5").await;
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
+    for asked in ["!H-1 P", "!H-1 R 1"] {
+        rig.hsc.reply_to(asked, "%H-1 P ERROR; 5");
+    }
+    put_hsc(&rig, "stop", "1").await;
+    said(&rig, "position not read").await;
+    for l in ["1.5", "1.5", "1.25"] {
+        put_hsc(&rig, "errMsg", "").await;
+        put_hsc(&rig, "l", l).await;
+        said(&rig, "H origin or limits not read").await;
+        quiet().await;
+    }
+}
+
+/// A target whose MDEL holds back what a stop writes is written again at the
+/// next stop.
+#[epics_base_rs::epics_test]
+async fn a_stop_that_posts_nothing_leaves_the_next_one_whole() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    for mdel in ["0.01", "0"] {
+        put_hsc(&rig, "l.MDEL", mdel).await;
+        let from = rig.hsc.seen().len();
+        rig.hsc.set("H-1", |m| m.busy_polls = 1000);
+        put_hsc(&rig, "l", "1.5").await;
+        assert!(eventually(|| orders(&rig, from).len() == 1).await);
+        rig.hsc.set("H-1", |m| (m.a, m.busy_polls) = (1320, 0));
+        rig.silence();
+        put_hsc(&rig, "stop", "1").await;
+        off_the_void_target(&rig, 1.5).await;
+        if mdel == "0" {
+            put_hsc(&rig, "l", "1.5").await;
+        }
+        rig.answer().await;
+        let l = if mdel == "0" { 1.5 } else { 1.3 };
+        settled(&rig, &[("l", l), ("lRB", l), ("hBusy", 0.0)]).await;
     }
 }
 
@@ -1284,6 +1553,31 @@ async fn a_put_between_two_calibrations_is_not_sent() {
     quiet().await;
     h_axis(&rig, 0.0, 0.0).await;
     assert_eq!(orders(&rig, n), Vec::<String>::new());
+}
+
+/// A put that crosses the program's own write at the end of a calibration is
+/// taken, and that write is no put: `T:after` puts `l` as `calib` goes back.
+#[epics_base_rs::epics_test]
+async fn a_put_at_the_end_of_a_calibration_is_taken() {
+    if rig::rerun() {
+        return;
+    }
+    let site = r#"record(calcout, "T:after") {
+  field(INPA, "T:hsc1:calib") field(CALC, "A") field(OOPT, "Transition To Zero")
+  field(DOPT, "Use OCAL") field(OCAL, "B") field(OUT, "T:hsc1:l PP")
+}"#;
+    let rig = rig::start_at_site(&xiahsc, "xiahsc.db", site, HV, h1, IDS).await;
+    booted(&rig).await;
+    put_hsc(&rig, "calib.FLNK", "T:after").await;
+    for l in [1.5, 1.25, 1.75, 1.25] {
+        put(&rig.db, "T:after.B", &l.to_string()).await;
+        let from = rig.hsc.seen().len();
+        put_hsc(&rig, "calib", "1").await;
+        settled(&rig, &[("calib", 0.0), ("lRB", l), ("hBusy", 0.0)]).await;
+        quiet().await;
+        h_axis(&rig, l, 0.0).await;
+        assert_eq!(orders(&rig, from).len(), 1);
+    }
 }
 
 /// The release of the stop button is no stop: what was put since the press is

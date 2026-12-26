@@ -290,6 +290,7 @@ impl<V: ProgramVars> InitProg<V> {
                 time_entered: Mutex::new(f64::INFINITY),
                 wakeup_time: Mutex::new(f64::INFINITY),
                 sync_sem: SyncSem::default(),
+                circuit: SeqEvent::default(),
                 dead: SeqEvent::default(),
                 get_req: (0..nch).map(|_| Mutex::default()).collect(),
                 put_req: (0..nch).map(|_| Mutex::default()).collect(),

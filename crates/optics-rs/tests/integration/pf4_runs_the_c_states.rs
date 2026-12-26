@@ -1041,8 +1041,9 @@ positions_while_the_mono_moves! {
     a_position_15_ms_after_a_mono_step: 15,
 }
 
-/// Both banks started and switched on while the mono's IOC is down: `init`
-/// puts 0, as C does, and the mono is followed once it is there.
+/// Both banks started and switched on while the mono's IOC is down: 0 is put
+/// once the SYNC gets of the mono have run out of time, as in C, and the mono
+/// is followed once it is there.
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
@@ -1056,8 +1057,10 @@ async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
     settle().await;
     put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
     put(&ioc, "PF:pf:bankB", EpicsValue::Enum(1)).await;
-    settle().await;
-    assert_eq!(energy(&ioc).await, (1.0, 0.0));
+    assert_eq!(
+        once(async || energy(&ioc).await, (1.0, 0.0)).await,
+        (1.0, 0.0)
+    );
 
     let server = epics_ca_rs::server::CaServer::builder()
         .port(port)

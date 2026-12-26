@@ -73,6 +73,17 @@ impl Stage {
         place * (self.axis.rec.conv.mres / self.counts)
     }
 
+    /// The pass that finds SET at 1 takes the counts for those of a new MRES.
+    fn recount(&mut self) {
+        let mres = self.axis.rec.conv.mres;
+        if self.axis.rec.conv.set != 0 {
+            let recount = |(place, counts): (f64, f64)| (place * (mres / counts), mres);
+            self.to = self.to.map(|to| recount((to, self.counts)).0);
+            self.before = recount(self.before);
+            (self.place, self.counts) = recount((self.place, self.counts));
+        }
+    }
+
     fn step(&mut self, word: &str, value: f64) {
         if matches!(word, "half" | "end" | "poll") && std::mem::take(&mut self.begun) {
             self.step("poll", 0.0);
@@ -86,49 +97,53 @@ impl Stage {
             "LOOPOFF" => return axis.set("OMSL", 0),
             "VAL" | "DVAL" => {
                 axis.put(word, EpicsValue::Double(value));
-                axis.pass()
+                axis.enabled_pass()
             }
             "RVAL" => {
                 axis.put(word, EpicsValue::Long(value as i32));
-                axis.pass()
+                axis.enabled_pass()
             }
             "SPMG" | "STOP" | "JOGF" | "JOGR" | "DIR" | "STUP" | "HOMF" => {
-                axis.set(word, value as i16);
-                axis.pass()
+                axis.put(word, EpicsValue::Short(value as i16));
+                axis.enabled_pass()
             }
             // In SET mode the record takes the counts for the new ones.
             "MRES" | "ERES" | "UREV" | "SREV" | "UEIP" => {
                 let shown = axis.rec.conv.mres;
                 match word {
                     "SREV" => axis.put(word, EpicsValue::Long(value as i32)),
-                    "UEIP" => axis.set(word, value as i16),
-                    _ => axis.write(word, value),
+                    "UEIP" => axis.put(word, EpicsValue::Short(value as i16)),
+                    _ => axis.put(word, EpicsValue::Double(value)),
                 }
                 let value = axis.rec.conv.mres;
                 // As in C, the MRES UREV and SREV give is new only if it differs.
                 let new = value != shown || !matches!(word, "UREV" | "SREV");
-                if new && axis.rec.conv.set != 0 {
-                    let recount = |(place, counts): (f64, f64)| (place * (value / counts), value);
-                    self.to = self.to.map(|to| recount((to, self.counts)).0);
-                    self.before = recount(self.before);
-                    (self.place, self.counts) = recount((self.place, self.counts));
+                if new && axis.common.disa != axis.common.disv {
+                    self.recount();
                 }
-                axis.pass()
+                self.axis.enabled_pass()
             }
             "dol" => {
                 axis.source(value);
-                axis.pass()
+                axis.enabled_pass()
             }
             "faildol" => {
                 axis.dol = LinkRead::Failed;
-                axis.pass()
+                axis.enabled_pass()
             }
-            "scan" => axis.pass(),
+            "scan" => axis.enabled_pass(),
             "OFF" => return axis.write("OFF", value),
+            "DISA" => {
+                axis.common.disa = value as i16;
+                if value == 0.0 {
+                    self.recount();
+                }
+                self.axis.enabled_pass()
+            }
             "TWF" => {
                 axis.write("TWV", value);
                 axis.put("TWF", EpicsValue::Short(1));
-                axis.pass()
+                axis.enabled_pass()
             }
             // It ends short of its target, or a little beside it.
             "at" => {
@@ -468,6 +483,154 @@ fn the_number_shown_put_again_at_rest_loads_the_place() {
             stage.go_on("settle;scan;settle");
             assert_eq!(stage.ends(), [7.0, 5.0, 2.0], "{put} {frozen}");
             assert_eq!(stage.loads, [5.0], "{put} {frozen}");
+        }
+    }
+}
+
+/// What C stands still for (1981-1987, 1384): a target meant in the counts
+/// before the new ones is given up where no motion of its own is to follow.
+#[test]
+fn a_new_resolution_put_in_set_mode_ends_the_target_put_before_it() {
+    const NONE: [bool; 3] = [false; 3];
+    const VAL: [bool; 3] = [true, false, false];
+    const ALL: [bool; 3] = [true; 3];
+    for (hold, go, kept) in [
+        ("SPMG 1;PUT", "SPMG 3", NONE),
+        ("SPMG 1;STUP 1;poll;PUT", "SPMG 3", NONE),
+        ("VAL 6;half;SPMG 1;PUT", "SPMG 3", NONE),
+        ("VAL 6;half;PUT;SPMG 1", "SPMG 3", NONE),
+        ("VAL 6;half;PUT;SPMG 1;settle", "SPMG 3", ALL),
+        ("VAL 6;half;SPMG 1;settle;PUT", "SPMG 3", VAL),
+        ("SPMG 0;PUT", "SPMG 3", VAL),
+        ("VAL 6;half;SPMG 0;settle;PUT", "SPMG 3", VAL),
+        ("DLY 1;VAL 6;end;SPMG 1;PUT", "SPMG 3", ALL),
+        ("DISA 1;PUT", "DISA 0", NONE),
+        ("DLY 1;VAL 6;end;DISA 1;PUT", "DISA 0", NONE),
+        ("SPMG 1;DISA 1;PUT", "DISA 0;SPMG 3", NONE),
+        ("VAL 6;half;SPMG 1;settle;DISA 1;PUT", "DISA 0;SPMG 3", NONE),
+        ("VAL 6;half;SPMG 1;settle;PUT;DISA 1", "DISA 0;SPMG 3", NONE),
+        ("VAL 6;half;DISA 1;PUT", "DISA 0", ALL),
+        ("VAL 6;half;PUT;DISA 1", "DISA 0", ALL),
+        ("HOMF 1;half;DISA 1;PUT", "DISA 0", ALL),
+        ("VAL 6;half;PUT", "poll", ALL),
+        ("HOMF 1;half;PUT", "poll", ALL),
+        ("ERES 0.01;PUT", "poll", VAL),
+        ("DLY 1;VAL 6;end;ERES 0.01;PUT", "poll", VAL),
+        ("VAL 6;half;DISA 1;ERES 0.01;end;DISA 0;PUT", "poll", VAL),
+    ] {
+        for (put, kept) in ["VAL 10", "DVAL 10", "RVAL 1000"].into_iter().zip(kept) {
+            for new in ["MRES 0.02", "ERES 0.02", "UEIP 1"] {
+                let before = format!("ERES 0.03;VAL 2;settle;{hold}");
+                let mut stage = Stage::run(&before.replace("PUT", put));
+                let moves = stage.moves.len();
+                stage.go_on(&format!("SET 1;{new};SET 0"));
+                if !kept && !hold.contains("DISA") {
+                    stage.go_on("settle");
+                    assert_eq!(stage.axis.rec.stat.dmov, 1, "{:?}", stage.orders);
+                }
+                stage.go_on(&format!("{go};settle"));
+                let to = if kept { 10.0 } else { stage.place };
+                assert_eq!(stage.ends(), [to, to, 0.0], "{:?}", stage.orders);
+                let moved = stage.moves.len() > moves;
+                assert_eq!(moved, kept, "{:?}", stage.orders);
+
+                // One put after it is meant in the new ones.
+                let mut stage = Stage::run(&before.replace(";PUT", ""));
+                stage.go_on(&format!("SET 1;{new};SET 0;VAL 10;{go};settle"));
+                assert_eq!(stage.ends(), [10.0, 10.0, 0.0], "{:?}", stage.orders);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_resolution_put_in_set_mode_ends_a_tweak_put_before_it() {
+    let stage = Stage::run("VAL 2;settle;SPMG 1;TWF 1;SET 1;MRES 0.02;SET 0;settle;SPMG 3;settle");
+    assert_eq!(stage.ends(), [4.0, 4.0, 0.0]);
+    assert_eq!(stage.moves, [2.0]);
+}
+
+/// SET mode at the answer to a load drops what waited for it, also behind an
+/// idle Pause, whose bit C's load takes the place of (3802).
+#[test]
+fn a_target_behind_a_load_is_not_gone_to_ahead_of_set_mode() {
+    for hold in ["", "SPMG 1;", "SPMG 0;"] {
+        for new in ["MRES 0.02", "ERES 0.02"] {
+            for put in ["VAL 10", "DVAL 10", "RVAL 500"] {
+                let stage = Stage::run(&format!(
+                    "VAL 2;settle;{hold}{new};{put};SPMG 3;SET 1;settle;SET 0;SPMG 3;settle"
+                ));
+                assert_eq!(stage.ends(), [2.0, 2.0, 0.0], "{:?}", stage.orders);
+                assert_eq!(stage.moves, [2.0], "{:?}", stage.orders);
+            }
+        }
+    }
+}
+
+/// A load under an idle Pause leaves Go nothing to resume: an axis moved by
+/// hand stands, as in C.
+#[test]
+fn go_after_a_load_under_an_idle_pause_moves_nothing() {
+    for hold in ["SPMG 1", "SPMG 0"] {
+        for new in ["MRES 0.02;", "ERES 0.02;"] {
+            for rtry in ["RTRY 0", "RTRY 3"] {
+                for answer in ["", "settle;"] {
+                    let stage = Stage::run(&format!(
+                        "{rtry};VAL 2;settle;at 1.5;{hold};{new}{answer}SPMG 3;settle"
+                    ));
+                    assert_eq!(stage.ends(), [2.0, 1.5, 0.0], "{:?}", stage.orders);
+                    assert_eq!(stage.moves, [2.0], "{:?}", stage.orders);
+                }
+            }
+        }
+    }
+}
+
+/// The enable in SET mode drops what waits, whether or not it has a new
+/// resolution to take first.
+#[test]
+fn an_enable_in_set_mode_ends_a_target_beside_a_new_resolution() {
+    for new in ["", "MRES 0.02;", "ERES 0.02;", "UEIP 1;"] {
+        for put in ["VAL 10", "DVAL 10", "RVAL 500"] {
+            for poll in ["", "poll;"] {
+                let mut stage = Stage::run(&format!(
+                    "ERES 0.03;VAL 2;settle;DISA 1;SET 1;{new}SET 0;{put};SET 1;DISA 0"
+                ));
+                stage.go_on(&format!("{poll}SET 0;settle"));
+                let at = stage.place;
+                assert_eq!(stage.ends(), [at, at, 0.0], "{:?}", stage.orders);
+                assert_eq!(stage.moves, [2.0], "{:?}", stage.orders);
+                assert_eq!(stage.axis.rec.stat.dmov, 1, "{:?}", stage.orders);
+            }
+        }
+    }
+}
+
+/// A number put in SET mode is no target: it is loaded, or gives the offset.
+#[test]
+fn a_position_put_beside_a_new_resolution_is_taken() {
+    for disa in [0, 1] {
+        for (new, counts) in [
+            ("", 1000),
+            ("MRES 0.02;", 500),
+            ("ERES 0.02;", 1000),
+            ("UEIP 1;", 1000),
+        ] {
+            for put in ["VAL 10", "DVAL 10", &format!("RVAL {counts}")] {
+                for foff in [0, 1] {
+                    let stage = Stage::run(&format!(
+                        "ERES 0.03;VAL 2;settle;FOFF {foff};DISA {disa};SET 1;{new}{put};\
+                         DISA 0;settle;SET 0;settle"
+                    ));
+                    let orders = stage.orders.join(";");
+                    let pos = &stage.axis.rec.pos;
+                    let named = put == "VAL 10" && foff == 0;
+                    let at = if named { pos.val } else { pos.drbv };
+                    assert!(near(at, 10.0), "{at}: {orders}");
+                    assert!(near(pos.rbv, pos.val), "{} {}: {orders}", pos.val, pos.rbv);
+                    assert_eq!(stage.moves, [2.0], "{orders}");
+                }
+            }
         }
     }
 }
@@ -1319,7 +1482,7 @@ fn any_resolution(seed: u64, orders: usize) {
                     };
                     (order, false)
                 }
-                5 | 6 | 18 | 19 => {
+                5 | 6 | 18 | 19 if rests => {
                     let mres = [0.01, 0.005, 0.002, conv.mres][draw(4)];
                     let (order, mres) = match draw(6) {
                         0 => (format!("UREV {}", mres * f64::from(conv.srev)), mres),
@@ -1337,7 +1500,9 @@ fn any_resolution(seed: u64, orders: usize) {
                     behind |= in_set && new && rec.stat.mip.intersects(MipFlags::ON_TARGET);
                     // What went to the controller keeps its counts there.
                     want = match want {
-                        want if !in_set || !new || rec.internal.asked.is_some() => want,
+                        want if !in_set || !new => want,
+                        Target(_) => Nothing,
+                        want if rec.internal.asked.is_some() => want,
                         Position(dial) => Position(dial * (mres / stage.counts)),
                         _ => Nothing,
                     };

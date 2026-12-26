@@ -30,6 +30,7 @@ struct Axis {
     /// The last pass showed DMOV 1 and nothing was put since: a client that
     /// waits for its put is answered, so no motion may follow.
     answered: bool,
+    common: CommonFields,
 }
 
 /// What a pass sent, in the user's units: MRES is 0.01.
@@ -72,6 +73,7 @@ impl Axis {
             dol_reads: 0,
             rdbl: None,
             answered: false,
+            common: CommonFields::default(),
         };
         axis.write("DHLM", 100.0);
         axis.write("DLLM", -100.0);
@@ -95,7 +97,7 @@ impl Axis {
     fn put(&mut self, field: &str, value: EpicsValue) {
         self.answered = false;
         self.rec
-            .special(field, false, &CommonFields::default())
+            .special(field, false, &self.common)
             .and_then(|()| self.rec.put_field(field, value))
             .unwrap_or_else(|e| panic!("{field}: {e}"));
     }
@@ -105,6 +107,14 @@ impl Axis {
         self.rec
             .put_field(field, EpicsValue::Double(value))
             .unwrap_or_else(|e| panic!("{field}: {e}"));
+    }
+
+    /// The pass a put or a status asks for: a disabled record makes none.
+    fn enabled_pass(&mut self) -> Vec<Sent> {
+        if self.common.disa == self.common.disv {
+            return Vec::new();
+        }
+        self.pass()
     }
 
     fn pass(&mut self) -> Vec<Sent> {
@@ -170,7 +180,7 @@ impl Axis {
                     .with_encoder_position(raw)
             },
         });
-        self.pass()
+        self.enabled_pass()
     }
 
     fn moving(&mut self, position: f64) -> Vec<Sent> {

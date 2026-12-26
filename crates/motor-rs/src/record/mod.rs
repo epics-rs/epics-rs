@@ -1110,8 +1110,9 @@ impl Record for MotorRecord {
         if !self.refusal_shows() {
             self.internal.comm_alarm = [common.stat, common.nsta].contains(&COMM_ALARM);
         }
+        self.internal.disabled = common.disa == common.disv;
         field_access::check_loadpos(self, field)?;
-        if common.disa == common.disv || common.disp != 0 {
+        if self.internal.disabled || common.disp != 0 {
             return Ok(());
         }
         let dval = field.eq_ignore_ascii_case("DVAL");

@@ -679,6 +679,8 @@ pub struct InternalFields {
     /// says nothing about the controller: the next command must reach the
     /// port to find it enabled.
     pub comm_alarm: bool,
+    /// DISA was DISV as the last field was put: a put then makes no pass.
+    pub(crate) disabled: bool,
     /// The commands the last pass learned the port's queue refused, its own or
     /// an earlier pass's.
     pub refused: Vec<MotorCommand>,

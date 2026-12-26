@@ -1787,6 +1787,7 @@ fn ask_reanchor(rec: &mut MotorRecord) {
         limits: false,
     });
     rec.internal.res_reanchor = true;
+    rec.end_target_of_old_counts();
 }
 
 /// Store an MRES or UREV put's [`Rescale`]: the resolution, then the

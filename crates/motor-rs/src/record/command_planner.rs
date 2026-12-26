@@ -1878,6 +1878,33 @@ impl MotorRecord {
         });
     }
 
+    /// What waits was meant in the counts SET mode gives another worth. C drops
+    /// it with the place it then takes for the target (1981-1987, 827-849), but
+    /// for a VAL it goes on to (1384) and for what a motion leaves to its end;
+    /// a disabled record's with the load SET then no longer holds up (1989).
+    pub(super) fn end_target_of_old_counts(&mut self) {
+        let Some(Order::Target { from, held, .. }) = self.internal.asked.get() else {
+            return;
+        };
+        let mip = self.stat.mip;
+        let by_val = matches!(from, Drive::Val | Drive::Dol);
+        let kept = if mip.intersects(MipFlags::STOP | MipFlags::JOG_STOP) {
+            false
+        } else if !self.stands() {
+            true
+        } else if self.internal.in_flight == InFlight::Load {
+            by_val
+        } else if self.internal.disabled {
+            false
+        } else {
+            by_val || !held || mip.contains(MipFlags::DELAY_REQ)
+        };
+        if !kept && self.in_set_mode() && self.links.omsl != 1 {
+            self.internal.asked.end();
+            self.internal.sent.phase = Phase::Owed;
+        }
+    }
+
     /// The controller's counts are right, whatever they are worth now.
     fn take_counts(&mut self, effects: &mut ProcessEffects) {
         self.send_encoder_ratio(effects);
@@ -1888,8 +1915,15 @@ impl MotorRecord {
         // A move ends with its settle delay: the retry test is still to come.
         let goes_on = self.stat.mip.intersects(MipFlags::ON_TARGET)
             && (self.settles() || self.timing.dly > 0.0 || !self.motion_is_over());
-        if self.links.omsl != 1 && !goes_on {
-            self.internal.sent.phase = Phase::Owed;
+        if self.links.omsl != 1 {
+            // As plan_absolute_move, which this pass does not get to.
+            let meets_set = self.in_set_mode() && !self.loads_position();
+            if meets_set && self.target_waits() && self.can_accept_command() {
+                self.stay_in_set_mode();
+            }
+            if !goes_on {
+                self.internal.sent.phase = Phase::Owed;
+            }
         }
         effects.commands.push(MotorCommand::Poll);
     }
@@ -1945,7 +1979,7 @@ impl MotorRecord {
     /// DMOV is 0 until the load is answered.
     fn await_load(&mut self) {
         if self.stat.dmov != 0 {
-            if self.stat.mip.is_empty() {
+            if self.stat.mip.is_empty() || self.stat.mip == MipFlags::STOP {
                 self.stat.mip = MipFlags::LOAD_P;
                 self.mark(m::MIP);
             }

@@ -641,11 +641,11 @@ fn a_refused_lock_leaves_the_interface_idle_for_a_connect() {
     assert_eq!(lines, oracle("reconnect"));
 }
 
-/// exceptionHandler calls connectCallback only with no I/O in progress
-/// (AsynDriverInterface.cc:1283): an interface whose lock ran keeps ioAction
-/// Lock until finish() and is not called back.
+/// exceptionHandler calls connectCallback whether I/O is in progress or not
+/// (C only with none, AsynDriverInterface.cc:1283): an interface whose lock
+/// ran keeps ioAction Lock until finish().
 #[test]
-fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
+fn a_connect_calls_back_an_interface_with_io_in_progress() {
     if crate::common::ran_in_own_process() {
         return;
     }
@@ -685,7 +685,12 @@ fn a_connect_does_not_call_back_an_interface_with_io_in_progress() {
         ),
         "{lines:?}"
     );
-    assert_eq!(busy_connects.try_recv().ok(), None, "{lines:?}");
+    assert_eq!(
+        busy_connects.try_recv(),
+        Ok(StreamIoStatus::StreamIoSuccess),
+        "{lines:?}"
+    );
+    assert!(busy_connects.try_recv().is_err(), "{lines:?}");
 }
 
 /// streamReinit (AsynDriverInterface.cc:1502-1525): exceptionDisconnect and
@@ -1770,6 +1775,96 @@ fn read_errors_end_the_read() {
         assert!(calls.reads.try_recv().is_err());
         assert_eq!(errors(&lines), [line]);
     }
+}
+
+/// However a read ends, the port has its own input EOS back: a record whose
+/// protocol sets none then reads by it. C leaves its terminator there when
+/// the driver answers asynDisconnected or asynDisabled (:1056-1072).
+#[test]
+fn a_read_that_loses_the_port_restores_its_input_eos() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let first = Ok((&b"1"[..], EomReason::CNT));
+    let cases: [(&str, Vec<ScriptRead>); 6] = [
+        ("E0", vec![Err((Disconnected, "gone", b""))]),
+        ("E1", vec![first, Err((Disconnected, "gone", b""))]),
+        ("E2", vec![Err((Disabled, "off", b""))]),
+        ("E3", vec![first, Err((Disabled, "off", b""))]),
+        ("E4", vec![Err((AsynErr, "gone", b""))]),
+        ("E5", vec![first, Err((AsynErr, "gone", b""))]),
+    ];
+    for (name, reads) in cases {
+        let (handle, book) = script_with(name, false, true);
+        handle.set_auto_connect(0, false).unwrap();
+        handle
+            .submit_blocking(
+                RequestOp::SetInputEos {
+                    eos: b"\n".to_vec(),
+                },
+                AsynUser::new(0),
+            )
+            .unwrap();
+        {
+            let mut book = book.lock().unwrap();
+            book.reads.extend(reads);
+            book.drops = true;
+        }
+        let (bus, _calls, _client) = locked_terminated(name, Some(b"\r"), None);
+        assert!(bus.bus().read_request(100, 100, 0, false));
+        until("the script is read", || {
+            book.lock().unwrap().reads.is_empty()
+        });
+        bus.bus().unlock();
+        handle
+            .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+            .unwrap();
+        let eos = handle.submit_blocking(RequestOp::GetInputEos, AsynUser::new(0));
+        assert_eq!(eos.unwrap().data.unwrap_or_default(), b"\n", "{name}");
+        book.lock()
+            .unwrap()
+            .reads
+            .push_back(Ok((b"2\n", EomReason::CNT)));
+        let (client, calls) = rec_calls("next", None);
+        let (bus, _) = attach(&client, name);
+        let bus = bus.unwrap();
+        assert!(bus.bus().lock_request(WAIT.as_millis() as u64));
+        assert_eq!(calls.locks.recv_timeout(WAIT), Ok(Success), "{name}");
+        assert!(bus.bus().read_request(1000, 100, 0, false));
+        assert_eq!(
+            reads_until_end(&calls),
+            [read(Success, b"2"), read(End, b"")],
+            "{name}"
+        );
+    }
+}
+
+/// A port gone before the write leaves its input EOS alone.
+#[test]
+fn a_port_gone_before_the_write_keeps_its_input_eos() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    stream_rs::asyn::register();
+    let (handle, _) = script_with("EW", false, true);
+    handle
+        .submit_blocking(
+            RequestOp::SetInputEos {
+                eos: b"\n".to_vec(),
+            },
+            AsynUser::new(0),
+        )
+        .unwrap();
+    let (bus, _calls, _client) = locked_terminated("EW", Some(b"\r"), None);
+    disconnect_for_good(&handle);
+    assert!(!bus.bus().write_request(b"X", 100));
+    bus.bus().unlock();
+    handle
+        .submit_blocking(RequestOp::Connect, AsynUser::new(0))
+        .unwrap();
+    let eos = handle.submit_blocking(RequestOp::GetInputEos, AsynUser::new(0));
+    assert_eq!(eos.unwrap().data.unwrap_or_default(), b"\n");
 }
 
 /// handleTimeout on a read still queued (:1480-1482): readCallback with

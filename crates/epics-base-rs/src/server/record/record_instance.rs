@@ -9141,7 +9141,12 @@ impl RecordInstance {
     }
 
     /// C `(*psubroutine)(prec)`, for INAM at init and SNAM in `do_sub`.
-    pub(crate) fn call_subroutine(&mut self, sub: &Subroutine) -> CaResult<i64> {
+    /// `pending` is the context's.
+    pub(crate) fn call_subroutine(
+        &mut self,
+        sub: &Subroutine,
+        pending: Option<&mut bool>,
+    ) -> CaResult<i64> {
         match sub {
             Subroutine::Plain(f) => f(&mut *self.record),
             Subroutine::Context(f) => {
@@ -9149,6 +9154,7 @@ impl RecordInstance {
                     name: &self.name,
                     db: &self.cold.db,
                     pvt: &mut self.cold.subroutine_pvt,
+                    pending,
                 };
                 f(&mut *self.record, &mut ctx)
             }
@@ -12305,8 +12311,15 @@ impl RecordInstance {
         self.suppress_subroutine_run |= self.monitor_plan.subroutine_kind.is_some();
     }
 
-    pub(crate) fn run_registered_subroutine(&mut self) -> CaResult<crate::error::DbResult> {
-        let outcome = self.run_subroutine_body();
+    /// `pending` is set when the routine left the record active
+    /// ([`SubroutineContext::pend`]); `None` in the pass that ends the cycle.
+    ///
+    /// [`SubroutineContext::pend`]: crate::server::database::SubroutineContext::pend
+    pub(crate) fn run_registered_subroutine(
+        &mut self,
+        pending: Option<&mut bool>,
+    ) -> CaResult<crate::error::DbResult> {
+        let outcome = self.run_subroutine_body(pending);
         // A subroutine that errored out has no C counterpart (a C subroutine
         // returns a `long`); it is a failed cycle, so it takes the non-zero
         // arm — no outputs.
@@ -12333,7 +12346,7 @@ impl RecordInstance {
     /// every `do_sub` exit — empty SNAM, unregistered SNAM, the subroutine's
     /// own return — publishes its status as aSub's VAL from this one site, and
     /// only the pre-`do_sub` skip (a failed `fetch_values`) leaves VAL alone.
-    fn run_subroutine_body(&mut self) -> CaResult<i64> {
+    fn run_subroutine_body(&mut self, pending: Option<&mut bool>) -> CaResult<i64> {
         // aSub `LFLG=READ`: a `SUBL` re-resolution that found a bad/unregistered
         // name (C `fetch_values` -> `S_db_BadSub`) or failed to read the link
         // signals "skip do_sub this cycle" — C `process` runs `do_sub` only on
@@ -12352,7 +12365,7 @@ impl RecordInstance {
             return Ok(SUBROUTINE_STATUS_SKIPPED);
         };
 
-        let status = self.do_sub(kind)?;
+        let status = self.do_sub(kind, pending)?;
 
         // aSub publishes the status as VAL (C `aSubRecord.c:224`
         // `prec->val = status`). The subroutine's computed outputs live in
@@ -12385,7 +12398,7 @@ impl RecordInstance {
     /// The raise is per-cycle, not a one-shot init diagnostic: C `iocInit`
     /// discards `init_record`'s status (iocInit.c:569-570), so the record loads
     /// and scans and every process cycle re-raises BAD_SUB/INVALID.
-    fn do_sub(&mut self, kind: SubroutineKind) -> CaResult<i64> {
+    fn do_sub(&mut self, kind: SubroutineKind, pending: Option<&mut bool>) -> CaResult<i64> {
         use crate::server::recgbl::{self, alarm_status};
 
         // Clone the Arc so the borrow on `self.subroutine` is released
@@ -12409,7 +12422,7 @@ impl RecordInstance {
             });
         };
         // C `do_sub` returns the subroutine's `long` status.
-        let status = self.call_subroutine(&sub_fn)?;
+        let status = self.call_subroutine(&sub_fn, pending)?;
 
         // A negative status raises SOFT_ALARM at the record's BRSV severity
         // (C `do_sub`: `if (status < 0) recGblSetSevr(SOFT_ALARM,

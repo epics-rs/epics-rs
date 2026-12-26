@@ -7,7 +7,7 @@ use asyn_rs::interfaces::motor::{
 use asyn_rs::port_handle::{ForbidBlocking, forbid_blocking};
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
     StackSizeClass, ThreadPriority, block_on_sync, sleep_background, spawn_dedicated_thread,
 };
@@ -15,7 +15,7 @@ use epics_base_rs::runtime::time::{
     deadline_after, deadline_from_now, duration_from_secs, thread_sleep_quantum,
 };
 use epics_libcom_rs::cfmt::CFloat;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::controller_port::{FinishedWrite, WriteValue};
 use crate::device_state::*;
@@ -26,7 +26,7 @@ use crate::trace::MotorTrace;
 ///
 /// Unbounded like the asyn request queue C `devMotorAsyn::build_trans` feeds,
 /// so a record pass never waits on the driver.
-pub type MotorCommandSender = answered::UnboundedSender<ToAxis>;
+pub type MotorCommandSender = mpsc::UnboundedSender<ToAxis>;
 
 /// What reaches an axis's poller, in the order sent.
 #[derive(Debug)]
@@ -127,7 +127,7 @@ pub enum PollCommand {
 /// pass queued (drained first, so a ForcePoll sees their effect).
 pub struct PollerInbox {
     pub poll: mpsc::Receiver<PollCommand>,
-    pub commands: answered::Receiver<ToAxis>,
+    pub commands: mpsc::UnboundedReceiver<ToAxis>,
 }
 
 /// An address's queue and the records bound there, as the axis there takes
@@ -144,7 +144,7 @@ struct PlaceState {
 
 struct AxisQueue {
     poll: mpsc::Receiver<PollCommand>,
-    commands: answered::Receiver<ToAxis>,
+    commands: mpsc::UnboundedReceiver<ToAxis>,
     /// Record passes [`Axis::take_posts`] took off `commands`, to run ahead
     /// of anything still on it.
     batches: std::collections::VecDeque<ToAxis>,
@@ -197,7 +197,7 @@ impl PlaceRef {
 pub struct MotorPollLoop {
     axes: Vec<Axis>,
     /// Axes added to the controller once the poller runs.
-    joining: Option<answered::Receiver<Joining>>,
+    joining: Option<mpsc::UnboundedReceiver<Joining>>,
     schedule: Schedule,
     controller_poll: SharedControllerPoll,
 }
@@ -1176,7 +1176,9 @@ impl Axis {
     fn offer_pulses(&mut self) {
         let mut owed = std::mem::take(&mut self.pulses).into_iter();
         for io_intr in owed.by_ref() {
-            if let Err(tokio::sync::mpsc::error::TrySendError::Full(())) = io_intr.try_send(()) {
+            if let Err(epics_base_rs::runtime::sync::mpsc::error::TrySendError::Full(())) =
+                io_intr.try_send(())
+            {
                 self.pulses.push(io_intr);
                 break;
             }
@@ -1947,7 +1949,7 @@ impl MotorPollLoop {
     /// `controller_poll`.
     pub(crate) fn controller(
         axes: Vec<Axis>,
-        joining: Option<answered::Receiver<Joining>>,
+        joining: Option<mpsc::UnboundedReceiver<Joining>>,
         moving_poll_interval: Duration,
         idle_poll_interval: Duration,
         forced_fast_polls: u32,
@@ -1976,7 +1978,7 @@ impl MotorPollLoop {
     /// on its own thread ([`Self::serve`]), as C's does.
     fn assembled(
         mut axes: Vec<Axis>,
-        joining: Option<answered::Receiver<Joining>>,
+        joining: Option<mpsc::UnboundedReceiver<Joining>>,
         schedule: Schedule,
         controller_poll: SharedControllerPoll,
     ) -> Self {
@@ -2011,7 +2013,7 @@ impl MotorPollLoop {
     /// list when it walks it (asynMotorController.cpp:648-658); each add
     /// returns once the pass has polled its axis.
     fn join_from(
-        joining: &mut Option<answered::Receiver<Joining>>,
+        joining: &mut Option<mpsc::UnboundedReceiver<Joining>>,
         axes: &mut Vec<Axis>,
     ) -> Vec<std::sync::mpsc::SyncSender<()>> {
         let mut confirms = Vec::new();
@@ -2222,7 +2224,7 @@ impl MotorPollLoop {
     /// first, so a ForcePoll sees their effect.
     fn inbox(
         axes: &mut [Axis],
-        joining: &mut Option<answered::Receiver<Joining>>,
+        joining: &mut Option<mpsc::UnboundedReceiver<Joining>>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Wake> {
         use std::task::Poll;
@@ -5536,7 +5538,7 @@ mod tests {
         let gate = epics_base_rs::runtime::interrupt_accept::InterruptGate::new();
         let handle = crate::devices::register_controller_port(&gate, port, 1, Hooked).unwrap();
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = answered::channel();
+        let (_tx, commands) = mpsc::unbounded_channel();
         let script = std::iter::once(MotorStatus::default()).chain(script);
         let motor: Arc<Mutex<dyn AsynMotor>> =
             Arc::new(Mutex::new(Script(script.map(Some).collect())));
@@ -5655,7 +5657,7 @@ mod tests {
         let set = ParamSetValue::new(STATUS_COMMS_ERROR, 0, ParamValue::Int32(1));
         handle.set_params_and_notify_blocking(0, vec![set]).unwrap();
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = answered::channel();
+        let (_tx, commands) = mpsc::unbounded_channel();
         let cleared = MotorStatus {
             comms_error: false,
             ..at(2.0)
@@ -5919,7 +5921,7 @@ mod tests {
     fn a_hook_set_rides_the_next_port_write_callback() {
         let (mut poll_loop, handle, gate) =
             hooked_poller("PLHOOKPORT", vec![MotorStatus::default()]);
-        let (motor_tx, _commands) = answered::channel();
+        let (motor_tx, _commands) = mpsc::unbounded_channel();
         let (poll_tx, _polls) = mpsc::channel(1);
         crate::devices::register_axis(crate::device_support::MotorAxis::new(
             TraceUser::Asyn {
@@ -5955,7 +5957,7 @@ mod tests {
 
     fn model1_task_on(motor: Arc<Mutex<dyn Model1Motor>>) -> MotorPollLoop {
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = answered::channel();
+        let (_tx, commands) = mpsc::unbounded_channel();
         let inbox = PollerInbox { poll, commands };
         let axis = Axis::task(Place::new(inbox, AxisSubscribers::new()), motor);
         let poll_loop = MotorPollLoop::motor_task(vec![axis], SCAN);
@@ -6946,7 +6948,7 @@ mod tests {
 
     fn poller_on(motor: Arc<Mutex<dyn AsynMotor>>) -> MotorPollLoop {
         let (_poll_tx, poll) = mpsc::channel(1);
-        let (_tx, commands) = answered::channel();
+        let (_tx, commands) = mpsc::unbounded_channel();
         let mut poll_loop = MotorPollLoop::new(
             PollerInbox { poll, commands },
             motor,

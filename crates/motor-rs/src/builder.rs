@@ -2,9 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asyn_rs::interfaces::motor::{AsynMotor, Model1Motor, PortSets};
-use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::record::Record;
-use tokio::sync::mpsc;
 
 use crate::device_support::{MotorAxis, MotorDeviceSupport};
 use crate::poll_loop::{
@@ -245,7 +244,7 @@ enum AxisList {
     /// Before the poller starts.
     Pending(Vec<Axis>),
     /// The running poller's.
-    Running(answered::UnboundedSender<Joining>),
+    Running(mpsc::UnboundedSender<Joining>),
 }
 
 impl Default for ControllerAxes {
@@ -531,8 +530,14 @@ impl ControllerAxes {
     }
 
     /// The axes so far, and the channel later ones join the poller by.
-    fn start(&self) -> (Vec<Axis>, answered::Receiver<Joining>, SharedControllerPoll) {
-        let (tx, rx) = answered::channel();
+    fn start(
+        &self,
+    ) -> (
+        Vec<Axis>,
+        mpsc::UnboundedReceiver<Joining>,
+        SharedControllerPoll,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut axes = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let poll = axes.poll.clone();
         match std::mem::replace(&mut axes.list, AxisList::Running(tx)) {
@@ -1074,14 +1079,13 @@ mod tests {
         assert!(idle >= 4, "{idle} passes on the new idle period");
     }
 
-    /// The poller ends while the send of an add is under way: it is stalled in
-    /// the growth of the channel, which the poller, held at its driver, has
-    /// left full.
+    /// The poller ends while the send of an add is under way: it is stalled as
+    /// it gets the memory for its message, with the poller held at its driver.
     #[test]
     fn an_add_sent_as_the_poller_ends_is_refused() {
         use std::sync::mpsc::{RecvTimeoutError, TryRecvError, sync_channel};
 
-        const ROOM: usize = 32;
+        const BEFORE: usize = 32;
         let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Named("A", Arc::default())));
         let mut controller = ControllerBuilder::new();
         let user = TraceUser::Model2 {
@@ -1103,12 +1107,16 @@ mod tests {
         let adds = {
             let (poller, motor) = (poller.clone(), motor.clone());
             std::thread::spawn(move || {
-                gate.arm_this_thread((ROOM + 1) * size_of::<Joining>());
                 let mut adds = Vec::new();
                 loop {
                     let (joined, taken) = sync_channel(1);
                     let motor = motor.clone();
                     let join = Join::Callback { motor };
+                    if adds.len() == BEFORE {
+                        // Not the answer's place, which is larger.
+                        let message = size_of::<Joining>();
+                        gate.arm_this_thread_within(message..2 * message);
+                    }
                     let _ = poller.send(Joining { join, joined });
                     let refused = taken.try_recv() == Err(TryRecvError::Disconnected);
                     adds.push(taken);
@@ -1118,7 +1126,7 @@ mod tests {
                 }
             })
         };
-        gate.wait_stalled("no add grew the channel");
+        gate.wait_stalled("no add allocated");
         first
             .poll_cmd_tx
             .blocking_send(PollCommand::Shutdown)

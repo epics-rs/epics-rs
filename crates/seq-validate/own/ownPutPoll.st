@@ -19,6 +19,7 @@ int slowPuts = 0;
 int descSeen = 0;
 int scannedSeen = 0;
 int passiveSeen = 0;
+evflag polled;
 
 entry {
     seq_test_init(7);
@@ -73,10 +74,12 @@ ss passives {
     }
 }
 
-/* The wait took the answer of this one, as over CA. */
+/* The wait took the answer of this one, as over CA. It is put when the three
+   are judged: a put is answered in its call only while no callback waits, and
+   this one's record makes some. */
 ss slows {
     state start {
-        when (pvConnectCount() == pvAssignCount()) {
+        when (efTest(polled)) {
         } state putting
     }
     state putting {
@@ -103,6 +106,11 @@ ss sets {
             testOk(descPuts < 60, "the field is not put without end");
             testOk(scannedPuts < 60, "nor the scanned record");
             testOk(passivePuts < 60, "nor the passive one");
+            efSet(polled);
+        } state judgeSlow
+    }
+    state judgeSlow {
+        when (delay(1)) {
             testOk(slowPuts == 1, "a record that answers later is put once");
         } exit
     }

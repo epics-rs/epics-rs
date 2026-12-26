@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
-use epics_libcom_rs::runtime::answered;
+use epics_libcom_rs::runtime::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
@@ -491,7 +491,7 @@ impl std::future::Future for AsyncCompletionHandle {
 /// and return a completion handle.
 #[derive(Clone)]
 pub struct PortHandle {
-    tx: answered::UnboundedSender<ActorMessage>,
+    tx: mpsc::UnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     /// Identity of the actor on the receiving end of `tx`. Every blocking entry
     /// point compares it against the calling thread — see [`guard_reentrant`].
@@ -537,7 +537,7 @@ pub struct PortHandle {
 /// helper thread, which C holds as `this` and so never keeps the port up.
 #[derive(Clone)]
 pub struct WeakPortHandle {
-    tx: answered::WeakUnboundedSender<ActorMessage>,
+    tx: mpsc::WeakUnboundedSender<ActorMessage>,
     port_name: Arc<str>,
     actor: ActorId,
     cells: Arc<crate::request::CellQueue>,
@@ -611,7 +611,7 @@ impl PortHandle {
     /// re-entrant call from that actor's own thread and a queueing caller reads
     /// that port's gate.
     pub(crate) fn new(
-        tx: answered::UnboundedSender<ActorMessage>,
+        tx: mpsc::UnboundedSender<ActorMessage>,
         port_name: String,
         interrupts: Arc<InterruptManager>,
         actor: ActorLink,
@@ -854,6 +854,14 @@ impl PortHandle {
         let mut asker = AsynUser::new(user.reason).with_addr(addr);
         asker.trace = Some(self.user_trace());
         self.input_eos.get(&asker)
+    }
+
+    /// The input terminator `user`'s device has when nobody holds the port,
+    /// or the status it is refused with. [`Self::get_input_eos`] answers a
+    /// callback inside a read with the terminator that read may have set for
+    /// itself.
+    pub fn own_input_eos(&self, user: &AsynUser) -> AsynResult<Vec<u8>> {
+        self.input_eos.own(user.addr)
     }
 
     /// Access the interrupt manager for subscribing to interrupt callbacks.
@@ -2584,7 +2592,7 @@ mod tests {
 
     fn make_handle(driver: impl PortDriver) -> PortHandle {
         let interrupts = Arc::new(InterruptManager::new());
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         std::thread::Builder::new()
@@ -2602,7 +2610,7 @@ mod tests {
 
     /// A handle on `driver`'s actor parked idle, with no thread to run it.
     fn make_parked_handle(driver: impl PortDriver) -> PortHandle {
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let actor_link = actor.link();
         actor.parked();
@@ -3597,7 +3605,7 @@ mod tests {
 
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3639,7 +3647,7 @@ mod tests {
         let mut driver = TestDriver::new();
         driver.base.flags.multi_device = true;
         driver.base.trace = trace.clone();
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3706,7 +3714,7 @@ mod tests {
                 hits2.fetch_add(1, Ordering::Relaxed);
             }
         });
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -3866,8 +3874,8 @@ mod tests {
         base.seconds_between_port_connect = Duration::from_millis(20);
         // The handle queues into `queued`; the test hands each request on to
         // the actor, so it knows when one is queued.
-        let (tx, mut queued) = answered::channel();
-        let (relay, rx) = answered::channel();
+        let (tx, mut queued) = mpsc::unbounded_channel();
+        let (relay, rx) = mpsc::unbounded_channel();
         let mut hand_on = || relay.send(queued.blocking_recv().unwrap()).unwrap();
         let mut actor = PortActor::new(
             Box::new(Drops {
@@ -3884,7 +3892,7 @@ mod tests {
         line_up.store(false, Ordering::SeqCst);
         let link = actor.link();
         // The production loop: the test loop runs no connect-retry timer.
-        let (_shutdown, shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let (_shutdown, shutdown_rx) = epics_libcom_rs::runtime::sync::mpsc::channel(1);
         std::thread::spawn(move || actor.run_with_shutdown(shutdown_rx));
         let mut handle = PortHandle::new(
             tx,
@@ -4870,7 +4878,7 @@ mod tests {
                 seen2.lock().unwrap().push((event.addr, event.exception));
             }
         });
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(driver), rx);
         let handle = PortHandle::new(
             tx,
@@ -6166,7 +6174,7 @@ mod tests {
     /// ends after it.
     #[test]
     fn what_a_section_keeps_goes_with_the_port() {
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut actor = PortActor::new(Box::new(TestDriver::new()), rx);
         actor.register();
         let handle = PortHandle::new(
@@ -6176,7 +6184,7 @@ mod tests {
             actor.link(),
             Arc::new(TraceManager::new()),
         );
-        let (stop, stopped) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = epics_libcom_rs::runtime::sync::mpsc::channel(1);
         let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
         let gone = Posts::default();
         let mut gates = [(); 2].map(|()| handle.callbacks_gate_keeping::<Goes>());
@@ -6285,10 +6293,11 @@ mod tests {
         assert_eq!(*posts.lock(), [(1, 81), (0, 80), (0, 82)]);
     }
 
-    /// What a port does for a request from a held section's scope gets into
-    /// the port that section holds, as C's one thread does with its recursive
-    /// lock: the callbacks fired at a section's end or with its sets, and the
-    /// driver call of a write. What it does for any other request waits.
+    /// What a port does for a request is in that request's scope, as C does it
+    /// on one thread: the callbacks fired at a section's end or with its sets,
+    /// and the driver call of a write. Whatever the scope, that work gets into
+    /// another port a section holds; a thread that does no port's work waits
+    /// ([`PortActor::section_admits`]).
     #[test]
     fn a_ports_work_runs_in_its_requests_scope() {
         let upstream = make_handle(TestDriver::new());
@@ -6304,7 +6313,10 @@ mod tests {
         let (read_tx, read) = std::sync::mpsc::channel();
         let reads = {
             let upstream = upstream.clone();
-            move || read_tx.send(upstream.read_int32_blocking(0, 0)).unwrap()
+            move || {
+                let read = upstream.read_int32_blocking(0, 0).unwrap();
+                read_tx.send((SectionScope::current(), read)).unwrap();
+            }
         };
         let _sub = base
             .interrupts
@@ -6317,7 +6329,6 @@ mod tests {
         let next = |what: &str| {
             read.recv_timeout(fact_budget::FACT_BUDGET)
                 .unwrap_or_else(|e| panic!("{what}: {e}"))
-                .unwrap()
         };
 
         let mut upstream_gate = upstream.callbacks_gate();
@@ -6332,7 +6343,7 @@ mod tests {
             .unwrap();
         read_in(&downstream, &section, 0).unwrap();
         section.end().unwrap();
-        assert_eq!(next("fired at the end"), 1);
+        assert_eq!(next("fired at the end"), (held.scope(), 1));
 
         let (go, hold) = hold_actor(&downstream);
         gate.open(0, None, vec![set_val(0, 2)], held.scope())
@@ -6341,7 +6352,7 @@ mod tests {
             .unwrap();
         go.send(()).unwrap();
         hold.join().unwrap().unwrap();
-        assert_eq!(next("fired with the sets"), 1);
+        assert_eq!(next("fired with the sets"), (held.scope(), 1));
 
         {
             let _in = held.scope().enter();
@@ -6352,18 +6363,31 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(next("a driver call"), 1);
+        assert_eq!(next("a driver call"), (held.scope(), 1));
 
         gate.open(0, None, vec![set_val(0, 3)], SectionScope::default())
             .unwrap()
             .end()
             .unwrap();
+        let (scope, read) = next("fired for another section");
+        assert_ne!(scope, held.scope());
+        assert_eq!(read, 1);
+
+        let mut outside = upstream
+            .try_submit(RequestOp::Int32Read, AsynUser::new(0))
+            .unwrap();
         {
             let _in = held.scope().enter();
             upstream.write_int32_blocking(0, 0, 2).unwrap();
         }
+        assert!(
+            std::pin::Pin::new(&mut outside)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         held.end().unwrap();
-        assert_eq!(next("from outside"), 2);
+        let read = outside.wait_blocking(fact_budget::FACT_BUDGET).unwrap();
+        assert_eq!(read.int_val, Some(2));
     }
 
     /// A section dropped without its end still ends it.
@@ -7081,10 +7105,10 @@ mod tests {
         }
         let mut inner = TestDriver::new();
         inner.base.flags.can_block = true;
-        let (tx, rx) = answered::channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let actor = PortActor::new(Box::new(KeepsWork(inner, None)), rx);
         let link = actor.link();
-        let (stop, stopped) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = epics_libcom_rs::runtime::sync::mpsc::channel(1);
         let port = std::thread::spawn(move || actor.run_with_shutdown(stopped));
         let mut handle = PortHandle::new(
             tx,

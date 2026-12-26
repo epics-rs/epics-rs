@@ -78,6 +78,9 @@ pub trait Client {
     ) -> bool;
     /// `getFieldAddress`; see [`crate::core`].
     fn get_field_address(&mut self, fieldname: &[u8], address: &mut StreamBuffer) -> bool;
+    /// An `in` stores what a format reads: in the field at `address`, or in
+    /// the record's value.
+    fn stores(&mut self, _address: Option<&[u8]>) {}
     fn name(&self) -> String;
 }
 
@@ -1014,15 +1017,16 @@ impl Protocol {
         buffer: &mut StreamBuffer,
         formatstr: &mut CPtr<'_>,
         format_type: FormatType,
-        client: Option<&mut (dyn Client + 'c)>,
+        mut client: Option<&mut (dyn Client + 'c)>,
     ) -> bool {
         let mut source = *formatstr;
         let mut stream_format = StreamFormat::default();
         let mut fieldname = 0;
+        let mut address = None;
         // look for fieldname
         if source.at(1) == b'(' {
             buffer.append_byte(FORMAT_FIELD);
-            let Some(client) = client else {
+            let Some(client) = client.as_deref_mut() else {
                 stream_error_at(
                     self.line,
                     self.filename.bytes(),
@@ -1062,6 +1066,7 @@ impl Protocol {
             let length = field_address.length() as u16;
             buffer.append(&length.to_ne_bytes());
             buffer.append_buffer(&field_address);
+            address = Some(field_address);
         } else {
             buffer.append_byte(FORMAT);
         }
@@ -1118,6 +1123,13 @@ impl Protocol {
             return false;
         }
         stream_format.type_ = type_;
+        if format_type == FormatType::ScanFormat
+            && stream_format.flags & SKIP_FLAG == 0
+            && type_ < PSEUDO_FORMAT
+            && let Some(client) = client
+        {
+            client.stores(address.as_ref().map(StreamBuffer::bytes));
+        }
         if info_string.is_set() && info_string.get(-1) != EOS {
             // terminate if necessary
             info_string.append_byte(EOS);

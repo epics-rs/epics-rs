@@ -380,7 +380,7 @@ use crate::server::record::RecordCell;
 use crate::server::record::record_instance::{HeldMut, RecordRef};
 
 use crate::runtime::sync::{
-    CMutex, MutexInfo, PriorityInheritanceMutex, PriorityInheritanceMutexGuard,
+    CMutex, HandOverMutex, MutexInfo, PriorityInheritanceMutex, PriorityInheritanceMutexGuard,
     UnlistedPriorityInheritanceMutex, mutex_report,
 };
 
@@ -401,7 +401,7 @@ use crate::types::RecordName;
 #[repr(C)]
 pub(super) struct LockSet {
     /// C's `lockSet::lock` (`dbLockPvt.h:32`) — the mutex `dbScanLock` takes.
-    lock: PriorityInheritanceMutex<()>,
+    lock: HandOverMutex<PriorityInheritanceMutex<()>>,
     /// C's `lockSet::id` (`:33`). Assigned once by
     /// [`Registry::make_set`] and kept for the cell's whole life, free-list
     /// round trips included, exactly as C's is.
@@ -1009,7 +1009,7 @@ fn new_set(id: u64) -> Set {
     let mutex_addr = lock.registered_addr();
     Box::leak(Box::new(LockSet {
         id,
-        lock,
+        lock: HandOverMutex::new(lock),
         mutex_addr,
         owner: AtomicU64::new(0),
         depth: AtomicUsize::new(0),
@@ -6318,5 +6318,40 @@ mod tests {
             "the frame released the set"
         );
         drop(hold);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_get_of_a_held_record_go_on() {
+        use crate::server::records::ai::AiRecord;
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let db = PvDatabase::new();
+        for (name, value) in [("HO:HELD", 1.0), ("HO:FREE", 2.0)] {
+            ready(db.add_record(name, Box::new(AiRecord::new(value)))).expect("add_record");
+        }
+        db.build_lock_sets();
+        let get = |name: &'static str| {
+            let db = db.clone();
+            move || db.get_pv(name).unwrap().to_f64()
+        };
+        let (free, held) = (get("HO:FREE"), get("HO:HELD"));
+
+        let holding = db.lock_record("HO:HELD");
+        let (answers, answered) = std::sync::mpsc::channel();
+        let waiting = one.spawn(async move {
+            tokio::spawn(async move { answers.send(free()).unwrap() });
+            held()
+        });
+        assert_eq!(
+            answered.recv_timeout(fact_budget::FACT_BUDGET),
+            Ok(Some(2.0)),
+            "the task behind the waiting get ran while the record was held"
+        );
+        assert!(!waiting.is_finished());
+        drop(holding);
+        assert_eq!(one.block_on(waiting).unwrap(), Some(1.0));
     }
 }

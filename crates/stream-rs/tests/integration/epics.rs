@@ -609,7 +609,7 @@ async fn run_case(name: &str) {
     let case = case(name);
     {
         let mut mock = common::MOCK.lock();
-        mock.lock_ok = case.table != "-";
+        mock.refused = if case.table == "-" { "lock" } else { "" };
         // asyn's octet ports take an interrupt user
         mock.async_read = true;
     }

@@ -34,39 +34,46 @@ pub fn ran_in_own_process() -> bool {
 
 /// How the [`MockBus`] answers, set by a test before it attaches.
 pub struct MockConfig {
-    pub lock_ok: bool,
     pub events: bool,
     pub async_read: bool,
+    /// The request refused, "" for none.
+    pub refused: &'static str,
+}
+
+impl MockConfig {
+    fn takes(&self, request: &str) -> bool {
+        self.refused != request
+    }
 }
 
 pub static MOCK: Mutex<MockConfig> = Mutex::new(MockConfig {
-    lock_ok: true,
     events: false,
     async_read: false,
+    refused: "",
 });
 
-/// The bus "P": it takes every request (the lock, event and async read
-/// support as configured) and answers none; a test plays the answers.
+/// The bus "P": it takes every request but the one configured (event and
+/// async read support too) and answers none; a test plays the answers.
 struct MockBus;
 
 impl StreamBusInterface for MockBus {
     fn lock_request(&self, _: u64) -> bool {
-        MOCK.lock().lock_ok
+        MOCK.lock().takes("lock")
     }
     fn unlock(&self) -> bool {
         true
     }
     fn write_request(&self, _: &[u8], _: u64) -> bool {
-        true
+        MOCK.lock().takes("write")
     }
     fn read_request(&self, _: u64, _: u64, _: isize, _: bool) -> bool {
-        true
+        MOCK.lock().takes("read")
     }
     fn connect_request(&self, _: u64) -> bool {
-        true
+        MOCK.lock().takes("connect")
     }
     fn disconnect_request(&self) -> bool {
-        true
+        MOCK.lock().takes("disconnect")
     }
     fn supports_event(&self) -> bool {
         MOCK.lock().events
@@ -75,7 +82,7 @@ impl StreamBusInterface for MockBus {
         MOCK.lock().async_read
     }
     fn accept_event(&self, _: u64, _: u64) -> bool {
-        true
+        MOCK.lock().takes("event")
     }
 }
 
@@ -117,6 +124,8 @@ pub enum Value {
 pub struct TestHooks {
     pub records: Vec<String>,
     pub value: Value,
+    /// How the runs ended.
+    pub ends: std::cell::RefCell<Vec<ProtocolResult>>,
 }
 
 impl StreamCoreHooks for TestHooks {
@@ -129,11 +138,12 @@ impl StreamCoreHooks for TestHooks {
     }
     /// `Stream::execute` queues the command; a test plays the answer.
     fn execute(&self, _: &StreamCore<Self>) -> bool {
-        true
+        MOCK.lock().takes("exec")
     }
     /// `Stream::protocolFinishHook`'s message, for a record processing
     /// asynchronously (PACT set), as in the C runs.
     fn protocol_finish_hook(&self, core: &StreamCore<Self>, result: ProtocolResult) {
+        self.ends.borrow_mut().push(result);
         if matches!(result, ProtocolResult::Abort | ProtocolResult::Fault) {
             stream_error(format!("{}: Protocol aborted\n", core.name()).as_bytes());
         }
@@ -205,6 +215,12 @@ impl StreamCoreHooks for TestHooks {
 }
 
 pub type Core = Arc<StreamCoreLock<TestHooks>>;
+
+/// The end of the timer the run in progress started.
+pub fn timer_callback(core: &Core) {
+    let run = core.lock().run_id();
+    core.timer_callback(run);
+}
 
 /// A record `name` that loads `protocol` (the link's `name` or
 /// `name(param,...)`) from `file`, as `Stream::initRecord` does; the core,

@@ -5,7 +5,7 @@
 use std::any::Any;
 use std::sync::{Arc, Weak};
 
-use super::{ProcStack, PvDatabase, PvDatabaseInner};
+use super::{ProcStack, ProcessCallback, PvDatabase, PvDatabaseInner};
 use crate::types::RecordName;
 
 /// The database a record lives in, held weakly so the record never keeps it
@@ -29,6 +29,9 @@ pub struct SubroutineContext<'a> {
     pub(crate) name: &'a RecordName,
     pub(crate) db: &'a RecordDb,
     pub(crate) pvt: &'a mut Option<Box<dyn Any + Send + Sync>>,
+    /// Set by [`Self::pend`]; `None` where the cycle cannot wait: at INAM's
+    /// call, and in the pass that ends it.
+    pub(crate) pending: Option<&'a mut bool>,
 }
 
 impl SubroutineContext<'_> {
@@ -51,6 +54,19 @@ impl SubroutineContext<'_> {
     /// C `prec->dpvt = ...`.
     pub fn set_dpvt<T: Any + Send + Sync>(&mut self, value: T) {
         *self.pvt = Some(Box::new(value));
+    }
+
+    /// C's asynchronous subroutine, `prec->pact = TRUE; return 0`: the record
+    /// stays active, with no stamp, alarm, post, output or forward link,
+    /// until the callback handed back runs. That calls the routine again.
+    /// `None` where the cycle ends with the call: in that second call (C
+    /// finds `prec->pact` set), for an INAM routine, and once the database
+    /// is gone.
+    pub fn pend(&mut self) -> Option<ProcessCallback> {
+        let db = self.db.upgrade()?;
+        let pending = self.pending.as_deref_mut()?;
+        *pending = true;
+        Some(db.async_handle().process_callback(self.name.as_bytes()))
     }
 }
 

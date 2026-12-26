@@ -22,6 +22,7 @@
 //! ```
 
 use epics_base_rs::json5::{self, Number, Value};
+use epics_base_rs::runtime::sync::{HandOverMutex, UnlistedPriorityInheritanceMutex};
 use epics_base_rs::types::PvString;
 use epics_pva_rs::pvdata::PvField;
 use epics_pva_rs::pvdata::convert::parse_to_i64;
@@ -75,8 +76,7 @@ pub struct GroupPvDef {
     ///
     /// Unlisted: pvxs has no per-group lock (`ioc/group.h:78` is the one
     /// `groupMapMutex`), so `epicsMutexShowAll` has no entry for it.
-    pub atomic_write_lock:
-        std::sync::Arc<epics_base_rs::runtime::sync::UnlistedPriorityInheritanceMutex<()>>,
+    pub atomic_write_lock: std::sync::Arc<HandOverMutex<UnlistedPriorityInheritanceMutex<()>>>,
     /// One bound [`MemberChannel`] per entry of [`Self::members`], in the
     /// same order — the port's `Group::fields` (`ioc/group.h:44`).
     ///
@@ -800,9 +800,9 @@ fn raw_to_group_def(
         atomic,
         atomic_is_set,
         members,
-        atomic_write_lock: std::sync::Arc::new(
-            epics_base_rs::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
-        ),
+        atomic_write_lock: std::sync::Arc::new(HandOverMutex::new(
+            UnlistedPriorityInheritanceMutex::new(()),
+        )),
         // Bound by the `finalize()` below, once `members` is settled.
         channels: std::sync::Arc::new(Vec::new()),
         record_locks: std::sync::Arc::new(GroupRecordLocks::of(&[])),

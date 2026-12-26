@@ -57,8 +57,11 @@ fn play(core: &Core, line: &str) -> bool {
         }
         "lockCallback" => core.lock_callback(status(arg)),
         "writeCallback" => core.write_callback(status(arg)),
-        "timerCallback" => core.timer_callback(),
-        "execCallback" => core.exec_callback(status(arg)),
+        "timerCallback" => common::timer_callback(core),
+        "execCallback" => {
+            let run = core.lock().run_id();
+            core.exec_callback(run, status(arg))
+        }
         "eventCallback" => core.event_callback(status(arg)),
         "connectCallback" => core.connect_callback(status(arg)),
         "disconnectCallback" => core.disconnect_callback(status(arg)),
@@ -170,9 +173,13 @@ fn run_case(case: &str, rtype: &str, val: &str, opts: &str) -> Result<(), String
     };
     let opts: Vec<&str> = opts.split(',').collect();
     *MOCK.lock() = MockConfig {
-        lock_ok: !opts.contains(&"lock=fail"),
         events: opts.contains(&"events"),
         async_read: opts.contains(&"intr"),
+        refused: if opts.contains(&"lock=fail") {
+            "lock"
+        } else {
+            ""
+        },
     };
     let core: Core = StreamCoreLock::new("rec", |_| TestHooks {
         value,

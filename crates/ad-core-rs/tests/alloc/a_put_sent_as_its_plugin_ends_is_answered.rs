@@ -1,7 +1,8 @@
 //! A put handed to a plugin whose frame panics at that moment is answered,
-//! with the port and its other puts going on: the send of one is stalled in
-//! the growth of the parameter queue while the data loop ends.
+//! with the port and its other puts going on: the send of one is stalled
+//! as it gets the memory for its message, while the data loop ends.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Waker};
@@ -20,9 +21,11 @@ use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::test_block_on;
 use fact_budget::FACT_BUDGET;
 
-/// More than the queue holds before it grows, which is 32.
 const PUTS: usize = 40;
-const LARGER: usize = 33 * 64;
+/// How many are sent before the stalled one.
+const BEFORE: usize = 33;
+/// The size of a message, between those of what the port's own work takes.
+const MESSAGE: Range<usize> = 72..96;
 
 /// Its first frame is the one a put runs again, which panics.
 struct Panics {
@@ -90,15 +93,17 @@ fn a_put_in_flight_at_the_panic_is_answered() {
     };
     let _arms = port
         .interrupts()
-        .register_sync_callback(filter, move |_| gate.arm_this_thread(LARGER))
+        .register_sync_callback(filter, move |_| gate.arm_this_thread_within(MESSAGE))
         .unwrap();
     let (answered, answers) = mpsc::channel();
     let (puts, process_plugin) = (port.clone(), of.process_plugin);
     std::thread::spawn(move || {
-        // Not what the frame counted, or nothing is posted.
-        test_block_on(puts.write_int32(counter, 0, 1000)).unwrap();
         let mut sent = Vec::new();
         for n in 0..PUTS {
+            if n == BEFORE {
+                // Not what the frame counted, or nothing is posted.
+                test_block_on(puts.write_int32(counter, 0, 1000)).unwrap();
+            }
             let mut put = Box::pin(puts.write_int32(process_plugin, 0, 1));
             let mut cx = Context::from_waker(Waker::noop());
             if put.as_mut().poll(&mut cx).is_pending() {
@@ -115,7 +120,7 @@ fn a_put_in_flight_at_the_panic_is_answered() {
         }
         let _ = answered.send(());
     });
-    gate.wait_stalled("no put grew the plugin's queue");
+    gate.wait_stalled("no put allocated");
 
     drop(go);
     // The loop acknowledges none of these any more: one that is back was

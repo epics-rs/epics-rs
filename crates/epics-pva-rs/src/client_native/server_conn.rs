@@ -1852,6 +1852,11 @@ impl ServerConn {
         self.circuit.pass_turns(ioid);
     }
 
+    /// Gives back the open place of the link put on `ioid`.
+    pub(crate) fn leave_turn(&self, ioid: u32) {
+        self.circuit.drop_turns(&[ioid]);
+    }
+
     /// Ends the link put on `ioid` by `end`, or, while its request waits its
     /// turn, right behind that request, which the circuit then sees to.
     pub(crate) fn end_in_turn(&self, ioid: u32, end: fn(&Self, u32)) {

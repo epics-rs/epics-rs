@@ -450,6 +450,21 @@ impl IoidGuard {
         }
     }
 
+    /// The answer to its last request is not there at the time [`Self::send`]
+    /// or [`PutOp::again`] set: the request goes out past the places it waits
+    /// behind, one an op's task holds for good among them, and a place kept
+    /// for the DATA goes back.
+    fn overdue(&mut self) {
+        match self.turn {
+            Turn::None => {}
+            Turn::Next(_) => self.server.pass_turns(self.ioid),
+            Turn::Data(bound) => {
+                self.server.leave_turn(self.ioid);
+                self.turn = Turn::Next(bound);
+            }
+        }
+    }
+
     fn end(&self, how: fn(&ServerConn, u32)) {
         match self.turn {
             Turn::None => how(&self.server, self.ioid),
@@ -2126,6 +2141,8 @@ pub(crate) struct PutClaim {
     sid: u32,
     stream: mpsc::UnboundedReceiver<Reply>,
     op: IoidGuard,
+    /// Of a put that asks again, when its readback is late.
+    late: Option<Instant>,
 }
 
 impl PutClaim {
@@ -2147,6 +2164,7 @@ impl PutClaim {
             sid,
             stream,
             op,
+            late: None,
         }
     }
 
@@ -2164,6 +2182,7 @@ impl PutClaim {
             sid,
             mut stream,
             op: mut ioid_guard,
+            late,
         } = self;
         let ioid = ioid_guard.ioid;
         // `Channel::activate` registers the binding before the channel is
@@ -2183,7 +2202,8 @@ impl PutClaim {
         };
         let waits = ioid_guard.send(sid, codec.build_put_init(sid, ioid, &pv_req))?;
         ioid_guard.sent();
-        let init_frame = await_put_reply(&server, ioid, &mut stream, None, waits).await?;
+        let init_frame =
+            await_put_reply(&mut ioid_guard, &mut stream, None, waits.or(late)).await?;
         let init =
             op_init_reply(&server, sid, &init_frame, "PUT").map_err(PutAnswer::Unreadable)?;
         let intro = init.and_then(|d| reply_type(d, "PUT"));
@@ -2192,7 +2212,8 @@ impl PutClaim {
         let present = if fetch_present {
             reads();
             let waits = ioid_guard.send(sid, codec.build_put_get(sid, ioid))?;
-            let snap_frame = await_put_reply(&server, ioid, &mut stream, None, waits).await?;
+            let snap_frame =
+                await_put_reply(&mut ioid_guard, &mut stream, None, waits.or(late)).await?;
             let readback = put_readback_reply(&server, sid, &snap_frame, &intro)
                 .map_err(PutAnswer::Unreadable)?;
             let d = (ioid_guard.done_on_err(readback)).map_err(PutAnswer::Refused)?;
@@ -2202,6 +2223,9 @@ impl PutClaim {
         };
         if let Turn::Data(bound) = ioid_guard.turn {
             ioid_guard.turn = Turn::Next(bound);
+        }
+        if late.is_some_and(|late| Instant::now() < late) {
+            binding.readback_owed.store(false, Ordering::Relaxed);
         }
 
         Ok(PutOp {
@@ -2231,21 +2255,34 @@ impl PutOp {
 
     /// The claim to ask this link's put again in a new op. It is late by as
     /// much as this one took, so its INIT and readback go out at once and its
-    /// DATA in the place of this one's.
+    /// DATA in the place of this one's, if the readback is there within a
+    /// tenth of the time a request waits its turn: the other links' puts wait
+    /// behind that place. Until one was, the channel's next has no such place
+    /// and goes behind the others from its INIT on.
     pub(crate) fn again(self) -> PutClaim {
-        let (ioid, stream) =
-            (self.server).register_ioid_in_place_of(self.ioid, self.sid, Command::Put.code());
-        let mut op = IoidGuard::new(self.server.clone(), ioid);
-        op.turn = match self.held.op.turn {
-            Turn::Next(bound) | Turn::Data(bound) => Turn::Data(bound),
-            Turn::None => Turn::None,
+        let (server, sid, cmd) = (&self.server, self.sid, Command::Put.code());
+        let (turn, late, (ioid, stream)) = match self.held.op.turn {
+            Turn::None => (Turn::None, None, server.register_ioid_stream(sid, cmd)),
+            Turn::Next(bound) | Turn::Data(bound) => {
+                let late = Some(deadline_from_now(bound / 10));
+                if self.binding.readback_owed.swap(true, Ordering::Relaxed) {
+                    let op = server.register_ioid_in_turn(sid, cmd);
+                    (Turn::Next(bound), late, op)
+                } else {
+                    let op = server.register_ioid_in_place_of(self.ioid, sid, cmd);
+                    (Turn::Data(bound), late, op)
+                }
+            }
         };
+        let mut op = IoidGuard::new(self.server.clone(), ioid);
+        op.turn = turn;
         PutClaim {
             channel: self.channel,
             server: self.server,
             sid: self.sid,
             stream,
             op,
+            late,
         }
     }
 
@@ -2442,16 +2479,15 @@ impl PutSent {
         let PutSent {
             server,
             sid,
-            ioid,
             mut stream,
-            held,
+            mut held,
             intro,
             op_timeout,
             waits,
             ..
         } = self;
 
-        let done_frame = await_put_reply(&server, ioid, &mut stream, op_timeout, waits).await?;
+        let done_frame = await_put_reply(&mut held.op, &mut stream, op_timeout, waits).await?;
         let result =
             put_done_reply(&server, sid, &done_frame, &intro).map_err(PutAnswer::Unreadable)?;
         drop(held);
@@ -5368,12 +5404,10 @@ async fn await_frame_within(
 }
 
 /// [`await_frame_within`] for a PUT, whose reply counts as its answer when
-/// the circuit's reader could not read it. `waits` is [`IoidGuard::send`]'s:
-/// a request still not out by then goes out past the places it waits behind,
-/// one an op's task holds for good among them.
+/// the circuit's reader could not read it. `waits` is when `op` is
+/// [`IoidGuard::overdue`].
 async fn await_put_reply(
-    server: &ServerConn,
-    ioid: u32,
+    op: &mut IoidGuard,
     stream: &mut mpsc::UnboundedReceiver<Reply>,
     op_timeout: Option<Duration>,
     waits: Option<Instant>,
@@ -5384,12 +5418,12 @@ async fn await_put_reply(
         Some(due) => match timeout_at(due, reply.as_mut()).await {
             Ok(reply) => reply,
             Err(_) => {
-                server.pass_turns(ioid);
+                op.overdue();
                 reply.await
             }
         },
     };
-    reply.map_err(|e| match server.unreadable_reply(ioid) {
+    reply.map_err(|e| match op.server.unreadable_reply(op.ioid) {
         Some(fault) => PutAnswer::Unreadable(fault).into(),
         None => e.into(),
     })

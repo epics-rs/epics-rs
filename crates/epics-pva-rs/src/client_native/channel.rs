@@ -253,6 +253,11 @@ pub(crate) struct Binding {
     ended_at: std::sync::OnceLock<std::time::Instant>,
     /// Pulsed as the SID ends, after `destroyed`.
     ended: Notify,
+    /// A link put that asked again here has not had its readback in time
+    /// ([`PutOp::again`]).
+    ///
+    /// [`PutOp::again`]: super::ops_v2::PutOp::again
+    pub(super) readback_owed: AtomicBool,
     /// What the channel's bindings share; none for a bare registration.
     link: Option<Arc<dyn SidEnd>>,
     cid: u32,

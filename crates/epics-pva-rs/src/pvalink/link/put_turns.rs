@@ -12,6 +12,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::pin::Pin;
 use std::task::{Context, Wake, Waker};
+use std::time::Instant;
 
 use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
@@ -767,7 +768,11 @@ async fn a_channel_the_server_ends_takes_the_request_that_waits() {
 /// The put of a link that wrote `staged` to channel A, its DATA sent, and that
 /// DATA.
 async fn sent(bench: &mut Bench, staged: StagedPut) -> (Task, Request) {
-    let mut put = bench.start_with(A, "", staged);
+    let put = bench.start_with(A, "", staged);
+    run_to_data(bench, put).await
+}
+
+async fn run_to_data(bench: &mut Bench, mut put: Task) -> (Task, Request) {
     for step in [Step::Init, Step::Get] {
         bench.step(step, [(A, &mut put)]).await;
     }
@@ -976,8 +981,15 @@ struct AskingAgain {
 }
 
 async fn asking_again(bound: Duration) -> AskingAgain {
-    let mut bench = up(2, bound).await;
-    let value = sent(&mut bench, five(ProcMode::Npp, false)).await;
+    let bench = up(2, bound).await;
+    let value = bench.start_with(A, "", five(ProcMode::Npp, false));
+    behind_value(bench, value, true).await
+}
+
+/// A forward started behind the `value` put, which is just started. The put
+/// that asks it again has the place `kept`, or B's DATA goes out before it.
+async fn behind_value(mut bench: Bench, value: Task, kept: bool) -> AskingAgain {
+    let value = run_to_data(&mut bench, value).await;
     let link = new_link();
     let mut a = bench
         .hand_over(A, Writer::Link(link), "", forward(), false)
@@ -994,8 +1006,12 @@ async fn asking_again(bound: Duration) -> AskingAgain {
     b.woken().await;
     b.run();
     a.run();
-    let again = [(A, Step::Destroy), (A, Step::Init)];
-    let [_, init] = bench.server.read_of(again).await;
+    bench.server.read_of([(A, Step::Destroy)]).await;
+    if !kept {
+        let [data] = bench.server.read_of([(B, Step::Data)]).await;
+        bench.server.answer(&data);
+    }
+    let [init] = bench.server.read_of([(A, Step::Init)]).await;
     AskingAgain {
         bench,
         link,
@@ -1043,15 +1059,122 @@ async fn a_put_that_asks_again_and_ends_gives_its_place_back() {
     }
 }
 
+/// B's task does not run until then: the place is given back, not passed. The
+/// answer that comes too late for it earns the next put none.
 #[epics_macros_rs::epics_test]
-async fn a_put_whose_new_init_is_not_answered_holds_other_puts_back_for_the_timeout() {
-    let mut again = asking_again(Duration::from_millis(50)).await;
-    let b = again.b.let_go();
-    again.bench.finish(B, Step::Data).await;
+async fn a_put_that_asks_again_holds_other_puts_back_for_a_tenth_of_the_timeout() {
+    const BOUND: Duration = Duration::from_secs(20);
+    for left in [Step::Init, Step::Get] {
+        let mut again = asking_again(BOUND).await;
+        let asked = Instant::now();
+        let mut late = again.init;
+        let server = &mut again.bench.server;
+        if left == Step::Get {
+            server.answer(&late);
+            again.a.woken().await;
+            again.a.run();
+            [late] = server.read_of([(A, Step::Get)]).await;
+        }
+        again.a.let_go();
+        let [data] = server.read_of([(B, Step::Data)]).await;
+        assert!(asked.elapsed() < BOUND / 2, "{left:?}");
+        server.answer(&data);
+        done(again.b.let_go()).await;
+        server.read_of([(B, Step::Destroy)]).await;
+        server.answer(&late);
+        let next = STEPS.into_iter().find(|step| *step > left).unwrap();
+        again.bench.finish(A, next).await;
+
+        let value = again.bench.start_with(A, "", five(ProcMode::Npp, false));
+        behind_value(again.bench, value, false).await;
+    }
+}
+
+/// What the server does with a put that asks again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Asked {
+    Answered,
+    /// Not answered until the next put takes its place.
+    Left(Step),
+    Refused(Step),
+}
+
+/// [`behind_value`] with the server doing `asked`, then the next value's put.
+async fn asked_again(bench: Bench, value: Task, asked: Asked, kept: bool) -> (Bench, Task) {
+    let AskingAgain {
+        mut bench,
+        mut a,
+        init: mut request,
+        b,
+        ..
+    } = behind_value(bench, value, kept).await;
+    let mut b = b.let_go();
+    if !kept {
+        bench.server.read_of([(B, Step::Destroy)]).await;
+        done(b).await;
+        // Nor does one started behind it wait.
+        b = bench.start(B).let_go();
+        bench.finish(B, Step::Init).await;
+    }
+    let value = |bench: &Bench| bench.start_with(A, "", five(ProcMode::Npp, false));
+    let mut newer = None;
+    while request.step != Step::Data {
+        if asked == Asked::Left(request.step) {
+            newer = Some(value(&bench));
+            a.run();
+            break;
+        }
+        let refused = asked == Asked::Refused(request.step);
+        match refused {
+            true => bench.server.refuse(&request),
+            false => bench.server.answer(&request),
+        }
+        a.woken().await;
+        a.run();
+        if refused {
+            break;
+        }
+        let next = STEPS.into_iter().find(|s| *s > request.step).unwrap();
+        [request] = bench.server.read_of([(A, next)]).await;
+    }
+    if asked != Asked::Answered {
+        bench.server.read_of([(A, Step::Destroy)]).await;
+    }
+    if kept {
+        bench.finish(B, Step::Data).await;
+    }
     done(b).await;
-    again.a.let_go();
-    again.bench.server.answer(&again.init);
-    again.bench.finish(A, Step::Get).await;
+    if asked == Asked::Answered {
+        bench.server.answer(&request);
+        a.woken().await;
+        a.run();
+        bench.server.read_of([(A, Step::Destroy)]).await;
+    }
+    let value = newer.unwrap_or_else(|| value(&bench));
+    (bench, value)
+}
+
+/// Every order of what a server can do with three such puts: one keeps its
+/// place if it is the channel's first, or the one before it was answered.
+#[epics_macros_rs::epics_test]
+async fn a_put_that_asks_again_behind_an_unanswered_one_keeps_no_place() {
+    const ASKED: [Asked; 5] = [
+        Asked::Answered,
+        Asked::Left(Step::Init),
+        Asked::Left(Step::Get),
+        Asked::Refused(Step::Init),
+        Asked::Refused(Step::Get),
+    ];
+    for (first, second) in ASKED.iter().flat_map(|a| ASKED.map(|b| (*a, b))) {
+        let mut bench = up(2, NEVER).await;
+        let mut value = bench.start_with(A, "", five(ProcMode::Npp, false));
+        let mut kept = true;
+        for asked in [first, second, Asked::Answered] {
+            println!("{first:?}, {second:?}: {asked:?}, kept: {kept}");
+            (bench, value) = asked_again(bench, value, asked, kept).await;
+            kept = asked == Asked::Answered;
+        }
+    }
 }
 
 #[epics_macros_rs::epics_test]

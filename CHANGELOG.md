@@ -305,7 +305,7 @@ Command lines
 - optics `pf4`: the filters keep following the mono while it moves. `useMono` went off without an energy typed to `E:local`, with both banks on at any step, and the filters stayed calculated for the old energy.
 - optics `pf4`: a mono step, a blade or an operator's energy that comes at the start, or as a bank is switched on, while the program writes its own values counts; it was forgotten until the next change, as in C.
 - optics `pf4`, `xia_slit`, `xiahsc`: a blade, an energy, an ID or `enable` put while the program waits for a PV of an IOC that is away or slow counts; the program undid it.
-- optics `xiahsc`: a calibration, a stop or a move that a disabled asyn record, or one of an IOC that is away, did not take is no longer shown as done; the slit shows `communications error: 2` and the command goes out when the record is back.
+- optics `xiahsc`: a calibration, a stop or a move that a disabled asyn record, or one of an IOC that is away, did not take is no longer taken as sent with `error` 0. The slit shows `communications error: 2`, and the command goes out if the record is back within about 2 minutes, a stop within 5. Later it is dropped, as with a dead port.
 - optics `filterDrive`: a `FilterMaskSetpoint` put while the program runs is carried out, also in its first seconds or while another PV was away; it was dropped.
 - optics `orient`: a `caput -c` to `H`, `K`, `L` or an angle returns also when the matrix is bad; it hung, as in C, and the busy records stayed on.
 - optics `orient`: a good A0 typed after a failed one is taken; only writing the lattice again helped. A failed A0 shows nine zeros, where C shows the identity. When it comes good in Auto the mode goes to Manual, so no motor moves before you set Auto again.

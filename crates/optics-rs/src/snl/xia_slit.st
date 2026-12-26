@@ -553,7 +553,7 @@ string  hsc_response;
     PVPUTSTR(s_oeos,  OEOS);                            \
     PROCESS_HSC(PVPUTSTR(s_aout,  hsc_command));        \
     pvGet(s_nawt);                                      \
-    written = !pvSeverity(s_answer)                     \
+    written = got && !pvSeverity(s_nawt)                \
               && s_nawt >= strlen(hsc_command);         \
 }
 /* The one place that stops every axis: due until the port wrote it. */

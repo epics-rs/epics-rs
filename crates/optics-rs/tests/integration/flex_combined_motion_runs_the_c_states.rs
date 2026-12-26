@@ -1179,34 +1179,40 @@ async fn a_stop_holds_behind_a_move_as_far_as_the_programs() {
     seq_stop(f.tid);
 }
 
-/// The stop of the program's own move spares the move of another client that waits behind it.
+/// The stop of the program's own move spares the move of another client that waits behind it,
+/// also one by RLV, the field the program knows its own by.
 #[epics_base_rs::epics_test]
 async fn a_stop_spares_the_move_that_waits_behind_the_programs() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let f = boot_with(&[("X:flex:mode", 2.0)], FOLLOW).await;
-    for round in 0..4 {
-        let before = if round % 2 == 0 {
+    let mut val = DbSubscription::subscribe(&f.ioc, "X:cm.VAL").await.unwrap();
+    for (behind_another, field) in [(true, "VAL"), (false, "VAL"), (true, "RLV"), (false, "RLV")] {
+        let before = if behind_another {
             Some(queued(&f, 150.0).await)
         } else {
             command(&f, f64_of(&f.ioc, "X:cm.RBV") + 150.0).await;
             coarse_moving(&f).await;
             None
         };
-        let to = 5.0 + f64::from(round);
-        let last = f
-            .ioc
-            .put_record_field_from_ca("X:cm", "VAL", EpicsValue::Double(to));
+        let last = EpicsValue::Double(60.0);
+        let last = f.ioc.put_record_field_from_ca("X:cm", field, last);
         let last = last.await.unwrap();
         put(&f.ioc, "X:flex:stop", 1.0).await;
         if let Some(before) = before {
             ends(before).await;
         }
         ends(last).await;
-        let at = f64_of(&f.ioc, "X:cm.RBV");
-        assert!((at - to).abs() < 0.01, "round {round}: at {at}, not {to}");
+        let mut targets = vec![0.0];
+        targets.extend(values(&mut val));
+        let [.., from, to] = targets[..] else {
+            panic!("{targets:?}")
+        };
+        let to = if field == "RLV" { to - from } else { to };
+        assert!(near(to, 60.0), "{behind_another} {field}: {targets:?}");
         stands(&f).await;
+        assert!(near(f64_of(&f.ioc, "X:cm.RBV"), *targets.last().unwrap()));
     }
     seq_stop(f.tid);
 }

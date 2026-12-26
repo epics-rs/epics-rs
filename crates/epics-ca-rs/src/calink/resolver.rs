@@ -9,6 +9,7 @@
 //! the value cached by the monitor `eventCallback` (`dbCa.c:891`).
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -297,7 +298,9 @@ impl LinkAttributes {
 /// [`Self::mark_disconnected`]: a second site that stored the rights without
 /// dispatching would be the §11.4 defect again on the access axis.
 struct LinkConnState {
-    flag: AtomicBool,
+    /// One for each connect and each disconnect, so odd while connected: C
+    /// `pca->isConnected` and `pca->nDisconnect` (`dbCa.c:817`, `:822`) in one.
+    edges: AtomicU64,
     /// C `pca->hasReadAccess` (`dbCa.c:831`, `:1027`) — the read half of the
     /// last server-granted access rights. Consulted ONLY by the value read
     /// ([`CaLink::value`]), exactly as C consults it only in `dbCaGetLink`
@@ -318,15 +321,6 @@ struct LinkConnState {
     /// C `pca->dbrType` and `pca->nelements` (`dbCa.c:862-864`): the last
     /// connect's native type above its element count, stored before the flag.
     native: AtomicU64,
-    /// The database whose CP/CPP holder of the link must be processed on a
-    /// disconnect. Attached after the resolver is mounted, hence the lock and
-    /// the `Option`; a `None` here is a link opened with no database, which
-    /// has no holders to process.
-    /// C `pca->nDisconnect` (`dbCa.c:822`), which `dbcar` prints per link
-    /// and sums into its trailing `(%lu disconnects, ...)` total
-    /// (`dbCaTest.c:99`, `:115`, `:153`). Counted in `mark_disconnected`, the
-    /// only true→false edge.
-    n_disconnect: AtomicU64,
     /// C `pvlOptInpNative` (`dbCa.c:456`) — the link has served a native
     /// input transfer. Set by [`CaLink::value`], the port's `dbCaGetLink`.
     ///
@@ -339,17 +333,20 @@ struct LinkConnState {
     /// [`Self::request_process`], taken by [`run_processor`]. It owns the
     /// holders' dispatch, so nothing here can process them inline.
     process: ExternalCpProcess,
+    /// The database whose CP/CPP holder of the link must be processed on a
+    /// disconnect. Attached after the resolver is mounted, hence the lock and
+    /// the `Option`; a `None` here is a link opened with no database, which
+    /// has no holders to process.
     db: Arc<RwLock<Option<PvDatabase>>>,
 }
 
 impl LinkConnState {
     fn new(db: Arc<RwLock<Option<PvDatabase>>>, link: LinkRef<'_>) -> Self {
         Self {
-            flag: AtomicBool::new(false),
+            edges: AtomicU64::new(0),
             read_access: AtomicBool::new(true),
             write_access: AtomicBool::new(true),
             native: AtomicU64::new(0),
-            n_disconnect: AtomicU64::new(0),
             used_input_native: AtomicBool::new(false),
             process: ExternalCpProcess::new(link),
             db,
@@ -357,7 +354,21 @@ impl LinkConnState {
     }
 
     fn is_set(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        self.connection().is_some()
+    }
+
+    /// The number of the connection of now, for [`LinkSet::admit_put`].
+    fn connection(&self) -> Option<NonZeroU64> {
+        let edges = self.edges.load(Ordering::Acquire);
+        NonZeroU64::new(edges).filter(|_| edges % 2 == 1)
+    }
+
+    /// To `connected`; true if it was not.
+    fn turn(&self, connected: bool) -> bool {
+        let turn = |edges: u64| ((edges % 2 == 1) != connected).then_some(edges + 1);
+        (self.edges)
+            .try_update(Ordering::AcqRel, Ordering::Acquire, turn)
+            .is_ok()
     }
 
     /// C `addAction(pca, CA_DBPROCESS)` (`dbCa.c:132-161`): the only way a
@@ -369,20 +380,16 @@ impl LinkConnState {
 
     /// Mark the link live. Returns `true` on the false→true edge.
     fn mark_connected(&self) -> bool {
-        !self.flag.swap(true, Ordering::AcqRel)
+        self.turn(true)
     }
 
     /// Mark the link dead and, on the true→false edge, request the process
     /// of the link's CP/CPP holder, whose link read then fails
     /// unless the link has reconnected first. Returns `true` on the edge.
     fn mark_disconnected(&self) -> bool {
-        if !self.flag.swap(false, Ordering::AcqRel) {
+        if !self.turn(false) {
             return false;
         }
-        // C `connectionCallback` bumps `pca->nDisconnect` in the same
-        // critical section that clears `isConnected` and queues the CP
-        // dispatch (`dbCa.c:820-826`) — one edge, one count, one owner.
-        self.n_disconnect.fetch_add(1, Ordering::Relaxed);
         // `dbCa.c:866-871` asks for this pass; C's `cs_conn` skip at
         // `:1225` is a defect, not copied.
         self.request_process();
@@ -412,7 +419,7 @@ impl LinkConnState {
 
     /// C `pca->nDisconnect` (`dbCa.c:822`).
     fn disconnect_count(&self) -> u64 {
-        self.n_disconnect.load(Ordering::Relaxed)
+        self.edges.load(Ordering::Relaxed) / 2
     }
 
     /// Record that the link served a native input transfer — C setting
@@ -479,7 +486,7 @@ impl LinkConnState {
     /// which is C's outcome too (`dbCaGetLink` does not consult
     /// `hasWriteAccess`).
     fn note_access_rights(&self, read: bool, write: bool) -> bool {
-        if !self.flag.load(Ordering::Acquire) {
+        if !self.is_set() {
             return false;
         }
         self.read_access.store(read, Ordering::Release);
@@ -1360,9 +1367,18 @@ impl LinkSet for CaLinkResolver {
     /// link at `dbCaAddLink` (iocInit's open pass, or a relink here) and
     /// refuses its puts until it connects.
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
-        match self.cached_link(link) {
-            Some(link) if link.is_connected() && link.has_write_access() => PutAdmission::Connected,
-            _ => PutAdmission::Refused,
+        self.admit_put(link).0
+    }
+
+    fn admit_put(&self, link: LinkRef<'_>) -> (PutAdmission, Option<NonZeroU64>) {
+        let links = self.links.read();
+        let connection = links.get(&link.serial()).and_then(|(_, link)| {
+            let connection = link.connected.connection()?;
+            link.connected.has_write_access().then_some(connection)
+        });
+        match connection {
+            Some(_) => (PutAdmission::Connected, connection),
+            None => (PutAdmission::Refused, None),
         }
     }
 
@@ -1443,17 +1459,19 @@ impl LinkSet for CaLinkResolver {
         // `admit_write`'s count refusal unreachable from this path by
         // construction rather than by a second bound inside the client.
         //
-        // No native description: the channel is down, which `dbCaTask`
-        // skips without sending (`dbCa.c:1221`).
-        if channel_native(&link.channel).is_none() {
+        // Down, also on an unresponsive circuit: `dbCaTask` skips the put
+        // without sending or reporting it (`dbCa.c:1221`).
+        if !link.is_connected() {
             let reason = format!("CA link {} not connected", String::from_utf8_lossy(name));
             return (LinkPutDone::NotIssued, Err(reason));
         }
-        let issued = link.channel.put_link(|name, native, nelements| {
-            let (value, op) = value.take(LinkShape {
+        let connected = link.connected.clone();
+        let issued = link.channel.put_link(move |name, native, nelements| {
+            let target = LinkShape {
                 dbf_type: Some(native.into()),
                 element_count: Some(i64::from(nelements)),
-            })?;
+            };
+            let (value, op) = value.take(target, connected.connection())?;
             match link_put_convert(name, value, native, nelements) {
                 Ok(mut value) => {
                     cut_to_dbr_string(&mut value);
@@ -1661,6 +1679,25 @@ mod tests {
         connected.sync(up(RW));
         connected.sync(DOWN);
         assert_eq!(connected.disconnect_count(), 2);
+    }
+
+    /// The number a put is staged on ends with its connection, also when
+    /// nothing looked at the outage.
+    #[test]
+    fn each_connect_is_a_connection_of_its_own() {
+        let state = cp_link_state();
+        assert_eq!(state.connection(), None);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            state.sync(up(RW));
+            let now = state.connection().expect("connected");
+            assert!(!seen.contains(&now), "{now} again");
+            state.sync(up((true, false)));
+            assert_eq!(state.connection(), Some(now), "a change of the rights");
+            seen.push(now);
+            state.sync(DOWN);
+            assert_eq!(state.connection(), None);
+        }
     }
 
     /// BUG 1 regression: a disconnect MUST clear the flag — pre-fix
@@ -1996,14 +2033,19 @@ mod tests {
         let link = LinkRef::new(ext.name, ext.open);
         let resolver = CaLinkResolver::with_client(Arc::new(CaClient::new().await.unwrap()));
         let opened = resolver.open_link(link).await.expect("an open");
-        assert_eq!(resolver.put_admission(link), PutAdmission::Refused);
+        assert_eq!(resolver.admit_put(link), (PutAdmission::Refused, None));
 
         for (write, admission) in [
             (true, PutAdmission::Connected),
             (false, PutAdmission::Refused),
         ] {
             opened.intake.connection(up((true, write)));
-            assert_eq!(resolver.put_admission(link), admission, "write {write}");
+            let staged_on = opened.connected.connection().filter(|_| write);
+            assert_eq!(
+                resolver.admit_put(link),
+                (admission, staged_on),
+                "write {write}"
+            );
             assert_eq!(
                 resolver.link_shape(link),
                 Some(LinkShape {

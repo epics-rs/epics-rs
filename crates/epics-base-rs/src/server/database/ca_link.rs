@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -527,19 +528,24 @@ impl LinkSet for CaLinks {
     /// (`dbCa.c:529-532`); a local channel has every right
     /// (`cacChannel::accessRights`).
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
+        self.admit_put(link).0
+    }
+
+    /// A local channel is one for good.
+    fn admit_put(&self, link: LinkRef<'_>) -> (PutAdmission, Option<NonZeroU64>) {
         if !self.ca_run.has_run() {
-            return PutAdmission::Refused;
+            return (PutAdmission::Refused, None);
         }
         match self.routes.read().get(&link.serial()) {
             Some((_, Route::Local(local))) if local.is_connected() => {
-                return PutAdmission::Connected;
+                return (PutAdmission::Connected, None);
             }
-            Some((_, Route::Local(_))) => return PutAdmission::Refused,
+            Some((_, Route::Local(_))) => return (PutAdmission::Refused, None),
             _ => {}
         }
         match self.network.read().as_deref() {
-            Some(net) => net.put_admission(link),
-            None => PutAdmission::Refused,
+            Some(net) => net.admit_put(link),
+            None => (PutAdmission::Refused, None),
         }
     }
 

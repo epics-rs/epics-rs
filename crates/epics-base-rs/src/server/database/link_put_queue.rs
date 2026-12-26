@@ -68,6 +68,7 @@
 //! silently.
 
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -254,6 +255,8 @@ struct StagedPut {
     renewed: bool,
     /// Its place in [`QueueInner::ready`], [`Self::HELD_BACK`] with none.
     place: u64,
+    /// The one it was admitted on ([`LinkSet::admit_put`](super::LinkSet::admit_put)).
+    connection: Option<NonZeroU64>,
     /// The one before it on its link, at a place of its own. One staged
     /// between the two gave its place up, and this one is given its own when
     /// the older leaves.
@@ -771,11 +774,15 @@ impl LinkPutQueue {
     /// `dbCaPutLinkCallback` route; [`PutWaiter::None`] gets `None` and the
     /// caller returns immediately, which is `dbCaPutLink`. A
     /// [`PutWaiter::Record`] put completes its record and returns `None`.
+    ///
+    /// What its link still has staged on another `connection` than this put's
+    /// has failed.
     pub(crate) fn stage_put(
         &self,
         key: LinkKey,
         value: impl Into<QueuedValue>,
         waiter: PutWaiter<'_>,
+        connection: Option<NonZeroU64>,
     ) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
         let (op, completion, rx) = match waiter {
             PutWaiter::None => (LinkPutOp::Plain, None, None),
@@ -799,11 +806,12 @@ impl LinkPutQueue {
             completion,
             renewed: true,
             place: 0,
+            connection,
             older: None,
         };
         let wake = {
             let mut inner = self.inner.lock();
-            let prev = inner.links.remove(&key);
+            let mut prev = inner.links.remove(&key);
             let queued = prev.is_some();
             if !queued {
                 // Only a staged link, one in flight, an unsent idle one, or
@@ -819,6 +827,13 @@ impl LinkPutQueue {
             // Empty unless a put was dropped, so the hot path skips this lookup.
             if !inner.unsent.is_empty() && inner.unsent.remove(&site(&key)) {
                 Self::supersede(&mut inner, &key, None);
+            }
+            if (prev.as_ref()).is_some_and(|prev| prev.connection != connection) {
+                let mut lost = prev.take();
+                while let Some(put) = lost {
+                    Self::supersede(&mut inner, &key, put.completion);
+                    lost = put.older.map(|older| *older);
+                }
             }
             // C's `callAdd` is false for a link already on the list
             // (`dbCa.c:135`), and its forward then leaves ahead of a value
@@ -1369,7 +1384,7 @@ impl HeldValue for LinkPutQueue {
     /// Off its link as the put is issued: one staged from here on is another.
     /// `None` for a link removed or held since its turn came, and for a value
     /// a later one replaced.
-    fn take(&self, turn: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp)> {
+    fn take(&self, turn: u64, waits: bool) -> Option<(QueuedValue, LinkPutOp, Option<NonZeroU64>)> {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
         let put = inner.in_flight.get_mut(&turn)?;
@@ -1386,6 +1401,7 @@ impl HeldValue for LinkPutQueue {
             value,
             op,
             completion,
+            connection,
             older,
             ..
         } = staged;
@@ -1404,7 +1420,7 @@ impl HeldValue for LinkPutQueue {
             drop(guard);
             self.work.signal();
         }
-        Some((value, op))
+        Some((value, op, connection))
     }
 }
 
@@ -1520,7 +1536,7 @@ async fn owner_loop(
                                 // Each put callback goes out: its writer
                                 // waits for its own completion.
                                 Some(LinkPutOp::Async) => match queue.take(put.turn.number, true) {
-                                    Some((value, op)) => StagedValue::queued(value, op),
+                                    Some((value, op, on)) => StagedValue::queued(value, op, on),
                                     None => held(),
                                 },
                             };
@@ -1835,6 +1851,7 @@ async fn run_put(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::database::LinkShape;
     use crate::types::EpicsValue;
 
     use std::future::Future;
@@ -1842,6 +1859,18 @@ mod tests {
 
     fn coalesced(q: &LinkPutQueue, k: &LinkKey) -> u64 {
         q.coalesced_for(k.link.rec, k.link.field, k.channel.scheme, &k.channel.name)
+    }
+
+    impl LinkPutQueue {
+        /// [`Self::stage_put`] on a link without connections.
+        fn stage(
+            &self,
+            key: LinkKey,
+            value: impl Into<QueuedValue>,
+            waiter: PutWaiter<'_>,
+        ) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+            self.stage_put(key, value, waiter, None)
+        }
     }
 
     /// One link identity per name per test thread, so a key keeps one
@@ -1905,7 +1934,7 @@ mod tests {
     fn issue(q: &LinkPutQueue) -> Option<(LinkKey, PutTurn, EpicsValue)> {
         let (key, turn) = take_put(q)?;
         q.start(&key, &turn)?;
-        let (value, _) = q.take(turn.number, true)?;
+        let (value, ..) = q.take(turn.number, true)?;
         Some((key, turn, value.for_target(None)?))
     }
 
@@ -1914,7 +1943,7 @@ mod tests {
         loop {
             let (key, turn) = take_put(q)?;
             if q.start(&key, &turn).is_some() {
-                let (value, _) = q.take(turn.number, true)?;
+                let (value, ..) = q.take(turn.number, true)?;
                 return Some((key, turn, value.for_target(None)?));
             }
         }
@@ -1948,11 +1977,11 @@ mod tests {
     fn second_put_on_same_link_coalesces_latest_wins() {
         let q = LinkPutQueue::default();
         assert!(
-            q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None)
+            q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None)
                 .is_none()
         );
         assert!(
-            q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::None)
+            q.stage(key("A"), EpicsValue::Long(2), PutWaiter::None)
                 .is_none()
         );
 
@@ -1974,9 +2003,9 @@ mod tests {
     fn the_coalesce_count_is_attributed_per_link() {
         let q = LinkPutQueue::default();
         for v in [1, 2, 3] {
-            q.stage_put(key("A"), EpicsValue::Long(v), PutWaiter::None);
+            q.stage(key("A"), EpicsValue::Long(v), PutWaiter::None);
         }
-        q.stage_put(key("B"), EpicsValue::Long(9), PutWaiter::None);
+        q.stage(key("B"), EpicsValue::Long(9), PutWaiter::None);
 
         assert_eq!(coalesced(&q, &key("A")), 2);
         assert_eq!(coalesced(&q, &key("B")), 0);
@@ -1991,7 +2020,7 @@ mod tests {
     }
 
     fn put(q: &LinkPutQueue, name: &str, v: i32) {
-        q.stage_put(key(name), EpicsValue::Long(v), PutWaiter::None);
+        q.stage(key(name), EpicsValue::Long(v), PutWaiter::None);
     }
 
     /// Give `name` its count slot and leave it idle.
@@ -2127,8 +2156,8 @@ mod tests {
             },
             ..key("A")
         };
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
-        q.stage_put(other.clone(), EpicsValue::Long(2), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(other.clone(), EpicsValue::Long(2), PutWaiter::None);
 
         assert_eq!(q.coalesced_count(), 0);
         let (k1, _, v1) = issue(&q).expect("first link ready");
@@ -2143,8 +2172,8 @@ mod tests {
     #[test]
     fn the_coalesce_count_outlives_the_links_pending_state() {
         let q = LinkPutQueue::default();
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
-        q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1);
         let (_, k, _) = issue(&q).expect("ready");
         q.finish(&k, written(false));
@@ -2157,8 +2186,8 @@ mod tests {
     #[test]
     fn distinct_links_keep_their_own_pending_value() {
         let q = LinkPutQueue::default();
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
-        q.stage_put(key("B"), EpicsValue::Long(2), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(key("B"), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(q.coalesced_count(), 0);
         assert_eq!(issue(&q).expect("A first").0, key("A"));
         assert_eq!(issue(&q).expect("B second").0, key("B"));
@@ -2172,7 +2201,7 @@ mod tests {
     #[test]
     fn a_put_behind_an_issued_one_keeps_its_place() {
         let q = LinkPutQueue::default();
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::Notify);
+        q.stage(key("A"), EpicsValue::Long(1), PutWaiter::Notify);
         let (_, first, _) = issue(&q).expect("ready");
         put(&q, "A", 2);
         put(&q, "B", 3);
@@ -2197,7 +2226,7 @@ mod tests {
         put(&q, "A", 3);
 
         q.start(&a, &turn).expect("A's turn");
-        let (value, _) = q.take(turn.number, true).expect("A's value");
+        let (value, ..) = q.take(turn.number, true).expect("A's value");
         assert_eq!(value.for_target(None), Some(EpicsValue::Long(3)));
         assert_eq!(coalesced(&q, &a), 1);
         assert_eq!(issue(&q).expect("ready").0, key("B"));
@@ -2213,7 +2242,7 @@ mod tests {
 
     fn value_of(q: &LinkPutQueue, turn: &PutTurn) -> EpicsValue {
         q.take(turn.number, true)
-            .and_then(|(value, _)| value.for_target(None))
+            .and_then(|(value, ..)| value.for_target(None))
             .expect("a value")
     }
 
@@ -2306,7 +2335,7 @@ mod tests {
     fn a_put_taken_before_its_links_earlier_one_supersedes_that_one() {
         let q = LinkPutQueue::default();
         let earlier = q
-            .stage_put(key("T.PROC"), EpicsValue::Long(1), PutWaiter::Notify)
+            .stage(key("T.PROC"), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("a completion");
         let (_, first) = start(&q);
         put(&q, "T.A", 2);
@@ -2402,7 +2431,7 @@ mod tests {
         for renewed in [false, true] {
             let q = LinkPutQueue::default();
             let forward = |v| {
-                q.stage_put(key("T.PROC"), EpicsValue::Long(v), PutWaiter::Notify)
+                q.stage(key("T.PROC"), EpicsValue::Long(v), PutWaiter::Notify)
                     .expect("a completion")
             };
             let earlier = forward(1);
@@ -2440,7 +2469,7 @@ mod tests {
             put(&q, "T.PROC", 1);
             let (_, first, _) = issue(&q).expect("the first");
             let given_up = q
-                .stage_put(key("T.PROC"), EpicsValue::Long(2), PutWaiter::Notify)
+                .stage(key("T.PROC"), EpicsValue::Long(2), PutWaiter::Notify)
                 .expect("a completion");
             if twice {
                 put(&q, "T.A", 3);
@@ -2477,10 +2506,10 @@ mod tests {
         for turn_came in [true, false] {
             let q = LinkPutQueue::default();
             let link = crate::server::record::OpenLatch::default();
-            q.stage_put(key_on("A", &link), EpicsValue::Long(1), PutWaiter::None);
+            q.stage(key_on("A", &link), EpicsValue::Long(1), PutWaiter::None);
             let (_, first, _) = issue(&q).expect("the first");
             let mut done = q
-                .stage_put(key_on("A", &link), EpicsValue::Long(2), PutWaiter::Notify)
+                .stage(key_on("A", &link), EpicsValue::Long(2), PutWaiter::Notify)
                 .expect("a completion");
             if turn_came {
                 assert!(issue(&q).is_none(), "held");
@@ -2507,9 +2536,9 @@ mod tests {
             put(&q, "A", 1);
             let (_, turn) = start(&q);
             let done = q
-                .stage_put(key("A"), EpicsValue::Long(2), PutWaiter::Notify)
+                .stage(key("A"), EpicsValue::Long(2), PutWaiter::Notify)
                 .expect("a completion");
-            let (value, op) = q.take(turn.number, true).expect("a value");
+            let (value, op, _) = q.take(turn.number, true).expect("a value");
             assert_eq!(value.for_target(None), Some(EpicsValue::Long(2)));
             assert_eq!(op, LinkPutOp::Async);
             put(&q, "A", 3);
@@ -2540,7 +2569,7 @@ mod tests {
                     true => PutWaiter::Notify,
                     false => PutWaiter::None,
                 };
-                let done = q.stage_put(key("A"), EpicsValue::Long(1), waiter);
+                let done = q.stage(key("A"), EpicsValue::Long(1), waiter);
                 put(&q, "B", 1);
                 let [mut a, mut b] = {
                     let mut ready = q.ready_puts();
@@ -2590,10 +2619,10 @@ mod tests {
         for told in [true, false] {
             let q = LinkPutQueue::default();
             let link = crate::server::record::OpenLatch::default();
-            q.stage_put(key_on("A", &link), EpicsValue::Long(1), PutWaiter::None);
+            q.stage(key_on("A", &link), EpicsValue::Long(1), PutWaiter::None);
             let (_, turn) = start(&q);
             let done = q
-                .stage_put(key_on("A", &link), EpicsValue::Long(2), PutWaiter::Notify)
+                .stage(key_on("A", &link), EpicsValue::Long(2), PutWaiter::Notify)
                 .expect("a completion");
             link.remove();
             if told {
@@ -2698,7 +2727,7 @@ mod tests {
         let q = LinkPutQueue::default();
         put(&q, "A", 1);
         for name in ["P", "Q"] {
-            q.stage_put(pva_key(name), EpicsValue::Long(1), PutWaiter::None);
+            q.stage(pva_key(name), EpicsValue::Long(1), PutWaiter::None);
         }
         put(&q, "B", 1);
         let [a, p, next_p, b] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
@@ -2765,7 +2794,7 @@ mod tests {
                 match next {
                     Ready::Put(key) => {
                         q.start(&key, &turn).expect("its turn");
-                        let (value, _) = q.take(turn.number, true).expect("its value");
+                        let (value, ..) = q.take(turn.number, true).expect("its value");
                         let Some(EpicsValue::Long(v)) = value.for_target(None) else {
                             panic!("not the value staged");
                         };
@@ -2786,7 +2815,7 @@ mod tests {
                     Some(("ca", _)) => put(&q, "ca", 1),
                     Some((link, v)) => {
                         let v = EpicsValue::Long(v.parse().unwrap());
-                        q.stage_put(pva_key(link), v, PutWaiter::None);
+                        q.stage(pva_key(link), v, PutWaiter::None);
                     }
                     None if step == "." => assert!(leave()),
                     None => q.stage_forward(&slots[usize::from(step == ">G")]),
@@ -2847,7 +2876,7 @@ mod tests {
                             key(link)
                         };
                         let v = EpicsValue::Long(v.parse().unwrap());
-                        q.stage_put(key, v, PutWaiter::None);
+                        q.stage(key, v, PutWaiter::None);
                     }
                 }
             }
@@ -2865,7 +2894,7 @@ mod tests {
             let q = LinkPutQueue::default();
             let proc = key("T.PROC");
             let stage = |key: &LinkKey, waiter| {
-                q.stage_put(key.clone(), EpicsValue::Long(1), waiter);
+                q.stage(key.clone(), EpicsValue::Long(1), waiter);
             };
             let leave = || {
                 let (key, turn, _) = issue_next(&q).expect("a put");
@@ -2874,12 +2903,12 @@ mod tests {
             };
             stage(&key("T.A"), PutWaiter::None);
             let mut first = q
-                .stage_put(proc.clone(), EpicsValue::Long(1), PutWaiter::Notify)
+                .stage(proc.clone(), EpicsValue::Long(1), PutWaiter::Notify)
                 .unwrap();
             leave();
             stage(&key("T.A"), PutWaiter::None);
             let mut last = q
-                .stage_put(proc.clone(), EpicsValue::Long(1), PutWaiter::Notify)
+                .stage(proc.clone(), EpicsValue::Long(1), PutWaiter::Notify)
                 .unwrap();
             assert!(first.try_recv().is_err(), "before its put");
             if removed {
@@ -2907,7 +2936,7 @@ mod tests {
     fn a_third_put_through_a_link_replaces_the_second() {
         let q = LinkPutQueue::default();
         let stage = |name, v| {
-            q.stage_put(key(name), EpicsValue::Long(v), PutWaiter::Notify)
+            q.stage(key(name), EpicsValue::Long(v), PutWaiter::Notify)
                 .unwrap()
         };
         let mut first = stage("T.PROC", 1);
@@ -2962,7 +2991,7 @@ mod tests {
                 |link: usize, turn: &PutTurn, given: &[usize; 3], forwards: &mut Vec<_>| {
                     let taken = q.take(turn.number, false);
                     q.finish(turn, written(false));
-                    let Some((value, _)) = taken else { return };
+                    let Some((value, ..)) = taken else { return };
                     let Some(EpicsValue::Long(value)) = value.for_target(None) else {
                         panic!("not the value staged");
                     };
@@ -3017,7 +3046,7 @@ mod tests {
                             FORWARD => PutWaiter::Notify,
                             _ => PutWaiter::None,
                         };
-                        if let Some(done) = q.stage_put(links[link].clone(), value, waiter) {
+                        if let Some(done) = q.stage(links[link].clone(), value, waiter) {
                             forwards.push((done, owed, false));
                         }
                     }
@@ -3073,7 +3102,7 @@ mod tests {
         assert_eq!(circuit.len(), 2);
         let mut sent = Vec::new();
         while let Some(turn) = circuit.pop_front() {
-            if let Some((value, _)) = q.take(turn.number, false) {
+            if let Some((value, ..)) = q.take(turn.number, false) {
                 sent.push(value.for_target(None).unwrap());
             }
             q.finish(&turn, written(false));
@@ -3113,7 +3142,7 @@ mod tests {
                     First::Held => PutWaiter::None,
                     _ => PutWaiter::Notify,
                 };
-                let forward = |v| q.stage_put(proc.clone(), EpicsValue::Long(v), waiter());
+                let forward = |v| q.stage(proc.clone(), EpicsValue::Long(v), waiter());
                 let mut answers = vec![forward(1)];
                 let started = (first != First::InLine).then(|| start(&q).1);
                 if first == First::Held {
@@ -3135,7 +3164,7 @@ mod tests {
                 }
                 let mut sent = Vec::new();
                 let mut leave = |key: &LinkKey, turn: &PutTurn, refused: bool| {
-                    if !refused && let Some((value, _)) = q.take(turn.number, true) {
+                    if !refused && let Some((value, ..)) = q.take(turn.number, true) {
                         let value = value.for_target(None).unwrap();
                         sent.push((key.channel.name.to_string(), value));
                     }
@@ -3178,6 +3207,85 @@ mod tests {
         }
     }
 
+    /// A circuit lost with values and forwards in the line: what was put
+    /// before it fails whole, and what is put after it leaves whole and in
+    /// its order, whichever of the older puts had come to its turn.
+    #[test]
+    fn a_put_leaves_on_the_connection_it_was_staged_on_alone() {
+        const LOST: Option<NonZeroU64> = NonZeroU64::new(1);
+        const NEW: Option<NonZeroU64> = NonZeroU64::new(3);
+        for (started, refused, renewed, after) in
+            [(0, false), (1, false), (2, false), (1, true), (2, true)]
+                .into_iter()
+                .flat_map(|(started, refused)| {
+                    [false, true].map(|renewed| (started, refused, renewed))
+                })
+                .flat_map(|(s, f, r)| [0, 1, 2].map(|after| (s, f, r, after)))
+        {
+            let case =
+                format!("{started} started, refused {refused}, renewed {renewed}, {after} after");
+            let q = Arc::new(LinkPutQueue::default());
+            let links = ["T.VAL", "T.PROC"].map(key);
+            let put = |v: i32, connection| {
+                links.each_ref().map(|link| {
+                    let value = EpicsValue::Long(v);
+                    let answer = q.stage_put(link.clone(), value, PutWaiter::Notify, connection);
+                    answer.expect("a completion")
+                })
+            };
+            let mut lost: Vec<_> = put(1, LOST).into();
+            let mut turns: VecDeque<_> = (0..started).map(|_| start(&q)).collect();
+            if renewed {
+                lost.extend(put(2, LOST));
+                lost.extend(put(3, LOST));
+            }
+            // A started one is refused by the lost circuit, or comes to the
+            // new one; either before or after the puts there.
+            let mut sent = Vec::new();
+            let mut leave = |(key, turn): (LinkKey, PutTurn), refused: bool| {
+                if refused {
+                    let result = Err("Virtual circuit disconnect".to_string());
+                    let done = LinkPutDone::NotIssued;
+                    return q.finish(&turn, Written { done, result });
+                }
+                let held = StagedValue::held(q.clone(), turn.number);
+                match held.take(LinkShape::default(), NEW) {
+                    Ok((value, _)) => {
+                        sent.push((key.channel.name.to_string(), value));
+                        q.finish(&turn, written(false));
+                    }
+                    Err((done, result)) => q.finish(&turn, Written { done, result }),
+                }
+            };
+            if after == 2
+                && let Some(first) = turns.pop_front()
+            {
+                leave(first, refused);
+            }
+            let mut kept = Vec::new();
+            for v in 0..after {
+                kept = put(50 + v, NEW).into();
+            }
+            for turn in turns {
+                leave(turn, refused);
+            }
+            while let Some((key, turn)) = take_put(&q) {
+                if q.start(&key, &turn).is_some() {
+                    leave((key, turn), false);
+                }
+            }
+            let last = EpicsValue::Long(49 + after);
+            let due: Vec<_> = (kept.iter().zip(&links))
+                .map(|(_, link)| (link.channel.name.to_string(), last.clone()))
+                .collect();
+            assert_eq!(sent, due, "{case}");
+            assert!(q.is_idle(), "{case}");
+            assert!(q.take_ready().is_none(), "{case}");
+            assert!(lost.into_iter().all(|put| resolved(put).is_err()), "{case}");
+            assert!(kept.into_iter().all(|put| resolved(put).is_ok()), "{case}");
+        }
+    }
+
     /// Boundary: a forward whose task runs before that of the value ahead of
     /// it waits for that one's issue, and one that ends without its turn
     /// leaves its place.
@@ -3187,7 +3295,7 @@ mod tests {
         let log = Log::default();
         let slot = forward_slot("F", &log);
         for link in ["P", "Q", "R"] {
-            q.stage_put(pva_key(link), EpicsValue::Long(1), PutWaiter::None);
+            q.stage(pva_key(link), EpicsValue::Long(1), PutWaiter::None);
             q.stage_forward(&slot);
         }
         let mut taken = q.ready_puts();
@@ -3252,9 +3360,9 @@ mod tests {
     fn superseded_completion_is_resolved_not_dropped() {
         let q = LinkPutQueue::default();
         let rx = q
-            .stage_put(key("A"), EpicsValue::Long(1), PutWaiter::Notify)
+            .stage(key("A"), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Async put yields a completion");
-        q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::Notify);
+        q.stage(key("A"), EpicsValue::Long(2), PutWaiter::Notify);
 
         assert!(
             resolved(rx).unwrap_err().contains("superseded"),
@@ -3267,16 +3375,16 @@ mod tests {
     #[test]
     fn an_unsent_put_is_counted_by_the_put_staged_behind_it() {
         let q = LinkPutQueue::default();
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None);
         let (_, k, _) = issue(&q).expect("ready");
-        q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(2), PutWaiter::None);
         q.finish(&k, written(true));
 
         assert_eq!(coalesced(&q, &key("A")), 1);
         let (_, k, value) = issue(&q).expect("the newer put is queued");
         assert_eq!(value, EpicsValue::Long(2));
         q.finish(&k, written(false));
-        q.stage_put(key("A"), EpicsValue::Long(3), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(3), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1, "counted once");
     }
 
@@ -3287,7 +3395,7 @@ mod tests {
     #[test]
     fn an_unsent_plain_put_is_dropped_and_counted_by_the_next_put() {
         let q = LinkPutQueue::default();
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None);
         let (_, k, _) = issue(&q).expect("ready");
         q.finish(&k, written(true));
         assert!(q.is_idle(), "a dropped put is not pending for dbCaSync");
@@ -3296,13 +3404,13 @@ mod tests {
             "a dropped put is not queued again"
         );
 
-        q.stage_put(key("A"), EpicsValue::Long(2), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1);
         let (_, k, value) = issue(&q).expect("the newer put is queued");
         assert_eq!(value, EpicsValue::Long(2));
 
         q.finish(&k, written(false));
-        q.stage_put(key("A"), EpicsValue::Long(3), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(3), PutWaiter::None);
         assert_eq!(coalesced(&q, &key("A")), 1, "a sent put is not counted");
     }
 
@@ -3598,7 +3706,7 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
         let put = db
             .inner
             .link_puts
-            .stage_put(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify)
+            .stage(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Notify hands back a receiver");
         let _ = crate::runtime::task::timeout(fact_budget::FACT_BUDGET, put)
             .await
@@ -3635,7 +3743,7 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
         let (tx, rx) = tokio::sync::oneshot::channel();
         let _worker = db.inner.link_puts.spawn_cp_worker(async move {
             let queue = queue.upgrade().expect("the database holds it");
-            let put = queue.stage_put(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify);
+            let put = queue.stage(key("OTHER"), EpicsValue::Long(1), PutWaiter::Notify);
             queue.shutdown();
             let _ = tx.send(put.expect("Notify hands back a receiver"));
         });
@@ -3781,13 +3889,13 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
     fn a_relink_starts_the_unsent_mark_over() {
         let q = LinkPutQueue::default();
         let old = crate::server::record::OpenLatch::default();
-        q.stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
         let (_, k, _) = issue(&q).expect("ready");
         q.finish(&k, written(true));
         old.remove();
 
         let new = crate::server::record::OpenLatch::default();
-        q.stage_put(key_on("A", &new), EpicsValue::Long(2), PutWaiter::None);
+        q.stage(key_on("A", &new), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key_on("A", &new)), 0);
     }
 
@@ -3801,15 +3909,15 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
         let q = LinkPutQueue::default();
         let old = crate::server::record::OpenLatch::default();
         let sent = q
-            .stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::Notify)
+            .stage(key_on("A", &old), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Async put yields a completion");
         let (_, k, _) = issue(&q).expect("ready");
         let behind = q
-            .stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
+            .stage(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
             .expect("Async put yields a completion");
         let new = crate::server::record::OpenLatch::default();
         let next = q
-            .stage_put(key_on("A", &new), EpicsValue::Long(3), PutWaiter::Notify)
+            .stage(key_on("A", &new), EpicsValue::Long(3), PutWaiter::Notify)
             .expect("Async put yields a completion");
 
         old.remove();
@@ -3834,7 +3942,7 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
     fn teardown_resolves_pending_completions() {
         let q = LinkPutQueue::default();
         let rx = q
-            .stage_put(key("A"), EpicsValue::Long(1), PutWaiter::Notify)
+            .stage(key("A"), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Async put yields a completion");
         drop(q);
         assert!(
@@ -3851,7 +3959,7 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
     fn plain_put_has_no_completion() {
         let q = LinkPutQueue::default();
         assert!(
-            q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None)
+            q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None)
                 .is_none()
         );
     }
@@ -3862,7 +3970,7 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
     fn idle_tracks_staged_and_in_flight() {
         let q = LinkPutQueue::default();
         assert!(q.is_idle());
-        q.stage_put(key("A"), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(key("A"), EpicsValue::Long(1), PutWaiter::None);
         assert!(!q.is_idle(), "staged but not run");
         let (_, k, _) = issue(&q).expect("ready");
         assert!(!q.is_idle(), "in flight");
@@ -3882,9 +3990,9 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
         let q = LinkPutQueue::default();
         let old = crate::server::record::OpenLatch::default();
         let rx = q
-            .stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::Notify)
+            .stage(key_on("A", &old), EpicsValue::Long(1), PutWaiter::Notify)
             .expect("Async put yields a completion");
-        q.stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::None);
+        q.stage(key_on("A", &old), EpicsValue::Long(2), PutWaiter::None);
         assert_eq!(coalesced(&q, &key_on("A", &old)), 1);
         let new = crate::server::record::OpenLatch::default();
         old.remove();
@@ -3895,7 +4003,7 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
         assert_eq!(coalesced(&q, &key_on("A", &new)), 0, "a new caLink");
         assert_eq!(q.coalesced_count(), 0);
 
-        q.stage_put(key_on("A", &new), EpicsValue::Long(3), PutWaiter::None);
+        q.stage(key_on("A", &new), EpicsValue::Long(3), PutWaiter::None);
         let (_, _, value) = issue(&q).expect("the new link's value is sent");
         assert_eq!(value, EpicsValue::Long(3));
     }
@@ -3907,11 +4015,11 @@ record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
     fn a_relink_drops_the_value_restaged_behind_a_write_in_flight() {
         let q = LinkPutQueue::default();
         let old = crate::server::record::OpenLatch::default();
-        q.stage_put(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
+        q.stage(key_on("A", &old), EpicsValue::Long(1), PutWaiter::None);
         let (_, k, first) = issue(&q).expect("ready");
         assert_eq!(first, EpicsValue::Long(1));
         let rx = q
-            .stage_put(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
+            .stage(key_on("A", &old), EpicsValue::Long(2), PutWaiter::Notify)
             .expect("Async put yields a completion");
         old.remove();
 

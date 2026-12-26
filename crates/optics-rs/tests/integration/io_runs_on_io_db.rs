@@ -8,6 +8,7 @@ use std::time::Duration;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::general_time;
 use epics_base_rs::runtime::task::{Reactor, sleep};
+use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::{FieldDesc, ProcessOutcome, Record};
@@ -811,12 +812,15 @@ impl Apart {
         }
     }
 
-    /// Io's own records, with `io:puts` counting what is put to the energy.
+    /// Io's own records, with `io:puts` counting what is put to the energy and
+    /// `io:shown` how often the display is put.
     async fn records() -> Arc<PvDatabase> {
         ioc_with(&format!(
             r#"
-record(ao, "{ENERGY}") {{ field(FLNK, "io:puts") }}
-record(calc, "io:puts") {{ field(INPA, "io:puts") field(CALC, "A+1") }}"#
+record(ao, "{ENERGY}") {{ field(FLNK, "io:puts") field(ASG, "energy") }}
+record(calc, "io:puts") {{ field(INPA, "io:puts") field(CALC, "A+1") }}
+record(ao, "io:detector") {{ field(FLNK, "io:shown") }}
+record(calc, "io:shown") {{ field(INPA, "io:shown") field(CALC, "A+1") }}"#
         ))
         .await
     }
@@ -897,5 +901,28 @@ fn the_mono_is_followed_by_a_restarted_ioc() {
         io.way.mend(io.servers[1]);
         let ok = eventually(60, || f64_of(&restarted, ENERGY) == 7.0).await;
         assert!(ok, "mono at 7, E_using {}", f64_of(&restarted, ENERGY));
+    });
+}
+
+/// Refused at once, the energy was asked for again without a pause.
+#[test]
+fn the_mono_is_followed_when_the_energy_can_be_read_again() {
+    const OTHERS: &str = "ASG(DEFAULT) { RULE(1, WRITE) } ASG(energy)";
+    Apart::run(async |io| {
+        let allow = |rules: &str| {
+            let policy = parse_acf(format!("{OTHERS} {rules}")).unwrap();
+            io.there.acf().store(Some(Arc::new(policy)));
+        };
+        for energy in [7.0, 6.0] {
+            allow("");
+            let before = f64_of(&io.there, "io:shown");
+            io.mono(energy).await;
+            // absence-window: the display is not put again and again
+            sleep(Duration::from_secs(3)).await;
+            let shown = f64_of(&io.there, "io:shown") - before;
+            assert!((1.0..10.0).contains(&shown), "{shown} displays in 3 s");
+            allow("{ RULE(1, WRITE) }");
+            io.shows(energy, "moved while it was refused").await;
+        }
     });
 }

@@ -124,7 +124,9 @@ double	ownEff;				/* the last efficiency this program put */
 double	ownTime;			/* its time, 0: not told yet */
 #define UNSENT	1
 #define SENT	2
-int	owed;				/* Emono to E_using: UNSENT, SENT but not confirmed, 0 when it has it */
+#define REFUSED	3
+int	owed;				/* Emono to E_using: UNSENT, SENT but not confirmed, REFUSED until
+						 * E_using can be read again, 0 when it has it */
 double	stood;				/* what E_using held before it was owed */
 double	given;				/* the energy last SENT */
 
@@ -404,7 +406,7 @@ ss ionChamber {
 		} state UpdateDisplay
 
 		/* Behind the events a silent E_using would hold up. */
-		when (owed && pvConnected(E_now)) {
+		when (owed == UNSENT && pvConnected(E_now)) {
 			monoEnergy();
 			efClear(E_using_mon);
 		} state UpdateDisplay
@@ -426,7 +428,9 @@ ss ionChamber {
 		when() {
 			efClear(E_using_mon);
 			if (pvGet(E_now) != pvStatOK) {
-				if (owed) owed = UNSENT;
+				if (owed) owed = pvStatus(E_now) == pvStatERROR ? REFUSED : UNSENT;
+			} else if (owed == REFUSED) {
+				owed = UNSENT;
 			} else if (owed != UNSENT) {
 				owed = 0;
 				stood = given = E_now;

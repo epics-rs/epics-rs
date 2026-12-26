@@ -29,13 +29,18 @@
 // seam; 739 run, 739 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use epics_base_rs::runtime::sync::oneshot;
+use epics_base_rs::runtime::background::facility::contain_future;
 use epics_base_rs::runtime::task::{Instant, Reactor};
+use epics_base_rs::runtime::turn;
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
 use epics_pva_rs::server_native::config::ClientCredentials;
@@ -2089,12 +2094,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
 /// time, and none issued within `holdoff` of the last.
 ///
 /// As p4p's cached GET (`onGetCached`, `src/pvxs_gw.cpp`): a GET finding an
-/// upstream GET held off or in flight joins it and gets its value or error;
-/// one finding none issues one at once, or after a full `holdoff` when the
-/// last was issued less than `holdoff` ago, so a zero `holdoff`, p4p's
-/// default, still joins a GET made while one is in flight. The upstream GET is made for no
-/// downstream peer; each GET it answers is admitted by the inner source on
-/// its own.
+/// upstream GET held off, or in flight and not answered yet, joins it and gets
+/// its value or error; one finding none issues one at once, or after a full
+/// `holdoff` when the last was issued less than `holdoff` ago, so a zero
+/// `holdoff`, p4p's default, still joins a GET made while one is in flight. An
+/// upstream GET that every GET has left goes on (p4p drops it), so that a
+/// client whose timeout is shorter than the answer takes gets it on a retry.
+/// The upstream GET is made for no downstream peer; each GET it answers is
+/// admitted by the inner source on its own.
 pub struct GetHoldoffLayer {
     holdoff: Duration,
     reactor: Reactor,
@@ -2143,18 +2150,19 @@ impl GetHoldoffLayer {
 
 pub struct GetHoldoff<S> {
     inner: Arc<S>,
-    holdoff: Duration,
-    reactor: Reactor,
     upstream: Arc<dyn HeldUpstream>,
-    gets: UpstreamGets,
+    gets: Arc<UpstreamGets>,
 }
 
-type UpstreamGets = Arc<parking_lot::Mutex<HashMap<RecordName, UpstreamGet>>>;
-type GetWaiter = oneshot::Sender<Result<SourceRead, OpError>>;
+struct UpstreamGets {
+    holdoff: Duration,
+    reactor: Reactor,
+    by_name: parking_lot::Mutex<HashMap<RecordName, UpstreamGet>>,
+}
 
 enum UpstreamGet {
-    /// Held off or in flight; its read goes to each of these.
-    Pending(Vec<GetWaiter>),
+    /// Held off or in flight.
+    Pending(Arc<JoinedGet>),
     /// Done, issued at this instant.
     Idle(Instant),
 }
@@ -2164,10 +2172,12 @@ impl<S: ChannelSource> Layer<S> for GetHoldoffLayer {
     fn layer(self, inner: S) -> GetHoldoff<S> {
         GetHoldoff {
             inner: Arc::new(inner),
-            holdoff: self.holdoff,
-            reactor: self.reactor,
             upstream: self.upstream,
-            gets: Default::default(),
+            gets: Arc::new(UpstreamGets {
+                holdoff: self.holdoff,
+                reactor: self.reactor,
+                by_name: Default::default(),
+            }),
         }
     }
 }
@@ -2198,12 +2208,11 @@ impl<S: ChannelSource> GetHoldoff<S> {
             .admit(&name, &ctx)
             .await
             .ok_or_else(OpError::not_found)?;
-        let (waiter, read) = oneshot::channel();
-        if let Some((get, delay)) = self.join(upstream.clone(), waiter) {
-            self.reactor
-                .spawn(issue_get(self.upstream.clone(), get, self.holdoff, delay));
-        }
-        let read = read.await.unwrap_or_else(|_| Err(not_made(&upstream)));
+        let read = loop {
+            if let Some(read) = self.join(&upstream).await {
+                break read;
+            }
+        };
         match self.admit(&name, &ctx).await {
             Some(admitted) if admitted == upstream => read,
             _ => Err(OpError::not_found()),
@@ -2211,63 +2220,214 @@ impl<S: ChannelSource> GetHoldoff<S> {
     }
 }
 
-/// The answer to a GET whose upstream GET was given up before it was made.
-fn not_made(upstream: &RecordName) -> OpError {
-    OpError::failed(format!("the upstream GET of '{upstream}' was not made"))
-}
-
 impl<S> GetHoldoff<S> {
-    /// Adds `waiter` to the GET of upstream PV `name` pending, or makes one
-    /// pending and returns it with how long to hold it off.
-    fn join(&self, name: RecordName, waiter: GetWaiter) -> Option<(PendingGet, Duration)> {
-        let mut gets = self.gets.lock();
-        let last_issued = match gets.get_mut(&name) {
-            Some(UpstreamGet::Pending(waiters)) => {
-                waiters.push(waiter);
-                return None;
-            }
+    /// Joins the GET of upstream PV `name` pending, or makes one pending.
+    fn join(&self, name: &RecordName) -> Joined {
+        let mut gets = self.gets.by_name.lock();
+        let last = match gets.get(name) {
+            Some(UpstreamGet::Pending(get)) => return Joined::new(&self.gets, get),
             Some(UpstreamGet::Idle(issued)) => Some(*issued),
             None => None,
         };
-        let delay = match last_issued {
-            Some(issued) if issued.elapsed() < self.holdoff => self.holdoff,
-            _ => Duration::ZERO,
-        };
-        gets.insert(name.clone(), UpstreamGet::Pending(vec![waiter]));
-        let get = PendingGet {
-            gets: self.gets.clone(),
-            last_issued,
-            read: Err(not_made(&name)),
-            name,
-        };
-        Some((get, delay))
+        let holdoff = self.gets.holdoff;
+        let delay = last
+            .filter(|issued| issued.elapsed() < holdoff)
+            .map(|_| holdoff);
+        let issued = Arc::new(OnceLock::new());
+        let read = held_read(self.upstream.clone(), name.clone(), delay, issued.clone());
+        let get = Arc::new(JoinedGet {
+            name: name.clone(),
+            issued,
+            read: parking_lot::Mutex::new(Reading::Underway(Box::pin(read))),
+            waiting: Default::default(),
+        });
+        gets.insert(name.clone(), UpstreamGet::Pending(get.clone()));
+        Joined::new(&self.gets, &get)
     }
 }
 
-/// The upstream GET of a pending [`UpstreamGet`], made with it. Dropped on
-/// any path, held off or in flight, it answers every waiter with `read` and
-/// leaves the entry idle since `last_issued`, or gone if none was.
-struct PendingGet {
-    gets: UpstreamGets,
-    name: RecordName,
-    last_issued: Option<Instant>,
-    read: Result<SourceRead, OpError>,
+impl UpstreamGets {
+    /// Leaves the entry of `get`, answered, idle until its hold-off has passed.
+    fn end(self: &Arc<Self>, get: &JoinedGet) {
+        let issued = get.issued.get().copied();
+        let mut gets = self.by_name.lock();
+        let Some(issued) = issued.filter(|issued| issued.elapsed() < self.holdoff) else {
+            gets.remove(&get.name);
+            return;
+        };
+        gets.insert(get.name.clone(), UpstreamGet::Idle(issued));
+        self.reactor
+            .spawn(forget(self.clone(), get.name.clone(), issued));
+    }
 }
 
-impl Drop for PendingGet {
-    fn drop(&mut self) {
-        let pending = {
-            let mut gets = self.gets.lock();
-            match self.last_issued {
-                Some(issued) => gets.insert(self.name.clone(), UpstreamGet::Idle(issued)),
-                None => gets.remove(&self.name),
-            }
-        };
-        if let Some(UpstreamGet::Pending(waiters)) = pending {
-            for waiter in waiters {
-                let _ = waiter.send(self.read.clone());
-            }
+/// The upstream GET of a [`JoinedGet`], `issued` after `delay`.
+async fn held_read(
+    upstream: Arc<dyn HeldUpstream>,
+    name: RecordName,
+    delay: Option<Duration>,
+    issued: Arc<OnceLock<Instant>>,
+) -> Result<SourceRead, OpError> {
+    if let Some(delay) = delay {
+        epics_base_rs::runtime::task::sleep(delay).await;
+    }
+    let _ = issued.set(Instant::now());
+    let read = async { upstream.read(name.clone()).await };
+    contain_future(AssertUnwindSafe(read))
+        .await
+        .unwrap_or_else(|_| {
+            Err(OpError::failed(format!(
+                "the upstream GET of '{name}' panicked"
+            )))
+        })
+}
+
+/// Forgets the entry of `name` once the hold-off of its last upstream GET has
+/// passed.
+async fn forget(gets: Arc<UpstreamGets>, name: RecordName, issued: Instant) {
+    let holdoff = gets.holdoff;
+    let expiry = epics_base_rs::runtime::task::deadline_after(issued, holdoff);
+    epics_base_rs::runtime::task::sleep_until(expiry).await;
+    let mut gets = gets.by_name.lock();
+    if matches!(gets.get(&name), Some(UpstreamGet::Idle(issued)) if issued.elapsed() >= holdoff) {
+        gets.remove(&name);
+    }
+}
+
+/// An upstream GET, made by the polls of the GETs that joined it: a task of its
+/// own would tell them of the answer after the upstream's next events are on
+/// their way to the clients.
+struct JoinedGet {
+    name: RecordName,
+    issued: Arc<OnceLock<Instant>>,
+    read: parking_lot::Mutex<Reading>,
+    waiting: Arc<JoinedBy>,
+}
+
+enum Reading {
+    Underway(UpstreamRead),
+    /// The answer, and the first seat it is not for.
+    Done(Result<SourceRead, OpError>, u64),
+}
+
+/// The waker of a [`JoinedGet`]: wakes each GET that joined it, in that order.
+#[derive(Default)]
+struct JoinedBy(parking_lot::Mutex<Seats>);
+
+struct Seats {
+    wakers: BTreeMap<u64, Waker>,
+    next: u64,
+    /// Set by a wake no poll has followed yet, to the `next` of that time. Who
+    /// joins later may have seen events that came after the answer.
+    woken: Option<u64>,
+}
+
+impl Default for Seats {
+    fn default() -> Self {
+        Self {
+            wakers: BTreeMap::new(),
+            next: 0,
+            woken: Some(1),
         }
+    }
+}
+
+impl JoinedBy {
+    fn join(&self) -> u64 {
+        let mut seats = self.0.lock();
+        let seat = seats.next;
+        seats.next += 1;
+        seats.wakers.insert(seat, Waker::noop().clone());
+        seat
+    }
+}
+
+impl Wake for JoinedBy {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let wakers: Vec<Waker> = {
+            let mut seats = self.0.lock();
+            let next = seats.next;
+            seats.woken.get_or_insert(next);
+            seats.wakers.values().cloned().collect()
+        };
+        wakers.into_iter().for_each(Waker::wake);
+    }
+}
+
+/// One GET's part in a [`JoinedGet`]. `None` when the answer had come before
+/// this GET joined.
+struct Joined {
+    gets: Arc<UpstreamGets>,
+    get: Arc<JoinedGet>,
+    seat: u64,
+    /// Taken by a task when the last GET left.
+    deserted: bool,
+}
+
+impl Joined {
+    fn new(gets: &Arc<UpstreamGets>, get: &Arc<JoinedGet>) -> Self {
+        Self {
+            gets: gets.clone(),
+            get: get.clone(),
+            seat: get.waiting.join(),
+            deserted: false,
+        }
+    }
+}
+
+impl Future for Joined {
+    type Output = Option<Result<SourceRead, OpError>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let get = &self.get;
+        let waker = cx.waker().clone();
+        let _former = get.waiting.0.lock().wakers.insert(self.seat, waker);
+        let mut reading = get.read.lock();
+        if let Reading::Underway(read) = &mut *reading {
+            let Some(seats) = get.waiting.0.lock().woken.take() else {
+                return Poll::Pending;
+            };
+            let waker = Waker::from(get.waiting.clone());
+            let own = &mut Context::from_waker(&waker);
+            let Poll::Ready(read) = turn::poll_under(cx, own, |cx| read.as_mut().poll(cx)) else {
+                // Refused for want of units, with the answer there perhaps.
+                if turn::spent(cx) {
+                    get.waiting.0.lock().woken = Some(seats);
+                    waker.wake_by_ref();
+                }
+                return Poll::Pending;
+            };
+            self.gets.end(get);
+            *reading = Reading::Done(read, seats);
+        }
+        Poll::Ready(match &*reading {
+            Reading::Done(read, seats) if self.seat < *seats => Some(read.clone()),
+            _ => None,
+        })
+    }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        let _waker = self.get.waiting.0.lock().wakers.remove(&self.seat);
+        let mut gets = self.gets.by_name.lock();
+        let pending = matches!(gets.get(&self.get.name),
+            Some(UpstreamGet::Pending(get)) if Arc::ptr_eq(get, &self.get));
+        if !pending || !self.get.waiting.0.lock().wakers.is_empty() {
+            return;
+        }
+        if self.deserted {
+            gets.remove(&self.get.name);
+            return;
+        }
+        let mut task = Joined::new(&self.gets, &self.get);
+        task.deserted = true;
+        drop(gets);
+        self.gets.reactor.spawn(task);
     }
 }
 
@@ -2309,30 +2469,6 @@ impl<S: ChannelSource> PutSink for ReadBack<S> {
             self.inner
                 .put_delta_checked(checked, self.desc.clone(), changed, delta, ctx),
         )
-    }
-}
-
-/// Holds off, issues and answers the upstream GET [`GetHoldoff::join`] made
-/// pending, then forgets the entry once its hold-off has passed.
-async fn issue_get(
-    upstream: Arc<dyn HeldUpstream>,
-    mut get: PendingGet,
-    holdoff: Duration,
-    delay: Duration,
-) {
-    if !delay.is_zero() {
-        epics_base_rs::runtime::task::sleep(delay).await;
-    }
-    let issued = Instant::now();
-    get.last_issued = Some(issued);
-    get.read = upstream.read(get.name.clone()).await;
-    let (gets, name) = (get.gets.clone(), get.name.clone());
-    let expiry = epics_base_rs::runtime::task::deadline_after(issued, holdoff);
-    drop(get);
-    epics_base_rs::runtime::task::sleep_until(expiry).await;
-    let mut gets = gets.lock();
-    if matches!(gets.get(&name), Some(UpstreamGet::Idle(issued)) if issued.elapsed() >= holdoff) {
-        gets.remove(&name);
     }
 }
 
@@ -4253,7 +4389,7 @@ mod tests {
 
     // ── GetHoldoff ───────────────────────────────────────────────────
 
-    // RTEMS-EXEC-MODEL-ALLOW(13): checked to pass on the exec backend under
+    // RTEMS-EXEC-MODEL-ALLOW(17): checked to pass on the exec backend under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
     // --features pva-gateway`.
 
@@ -4444,8 +4580,8 @@ mod tests {
 
     /// How many GETs wait on the upstream GET of `name`.
     fn waiting<S>(layer: &GetHoldoff<S>, name: &str) -> usize {
-        match layer.gets.lock().get(&RecordName::from(name)) {
-            Some(UpstreamGet::Pending(waiters)) => waiters.len(),
+        match layer.gets.by_name.lock().get(&RecordName::from(name)) {
+            Some(UpstreamGet::Pending(get)) => get.waiting.0.lock().wakers.len(),
             _ => 0,
         }
     }
@@ -4514,6 +4650,7 @@ mod tests {
             .expect("the clock runs past half a hold-off");
         layer
             .gets
+            .by_name
             .lock()
             .insert(RecordName::from("PV"), UpstreamGet::Idle(issued));
 
@@ -4635,51 +4772,160 @@ mod tests {
         assert!(same.await.is_err(), "a second GET of X within the hold-off");
     }
 
-    /// The task holding off an upstream GET can be dropped in its sleep
-    /// (aborted, or its runtime shut down): the GETs waiting on it are
-    /// answered and the next one issues its own.
+    /// Polls `get` once, with a waker that counts its wakes.
+    fn poll_counted<F: Future>(get: Pin<&mut F>) -> (Poll<F::Output>, Arc<Wakes>) {
+        let wakes = Arc::new(Wakes::default());
+        let read = get.poll(&mut Context::from_waker(&wakes.clone().into()));
+        (read, wakes)
+    }
+
+    #[derive(Default)]
+    struct Wakes(std::sync::atomic::AtomicUsize);
+
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Wakes {
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The server takes a GET's place among the monitor events at the wake that
+    /// brings its answer: that wake is the upstream answer's own.
     #[tokio::test]
-    async fn a_get_dropped_in_its_holdoff_answers_its_waiters() {
-        let hold = Duration::from_millis(300);
-        let layer = holdoff(hold, CountingUpstream::new());
-        let name = RecordName::from("PV");
-        layer
-            .gets
-            .lock()
-            .insert(name.clone(), UpstreamGet::Idle(Instant::now()));
-        let (waiter, answer) = oneshot::channel();
-        let (pending, delay) = layer.join(name, waiter).expect("a new upstream GET");
-        let mut issue = Box::pin(issue_get(layer.upstream.clone(), pending, hold, delay));
+    async fn an_upstream_answer_wakes_every_get_that_joined_it() {
+        let (upstream, gate) = CountingUpstream::held();
+        let layer = holdoff(Duration::ZERO, upstream);
+        let (mut a, mut b) = (Box::pin(get(&layer, "PV")), Box::pin(get(&layer, "PV")));
+        let (first, woken_a) = poll_counted(a.as_mut());
+        let (joined, woken_b) = poll_counted(b.as_mut());
+        assert!(first.is_pending() && joined.is_pending());
+
+        gate.send_replace(true);
+        assert_eq!((woken_a.count(), woken_b.count()), (1, 1));
+        assert_eq!((a.await, b.await), (Some(1.0), Some(1.0)));
+    }
+
+    /// Who asks once the answer has come may have seen a later event: it gets
+    /// an answer of its own, also when it is the one that takes the first in.
+    #[tokio::test]
+    async fn a_get_made_after_the_upstream_answer_does_not_share_it() {
+        let (upstream, gate) = CountingUpstream::held();
+        let layer = holdoff(Duration::ZERO, upstream);
+        let (mut a, mut late) = (Box::pin(get(&layer, "PV")), Box::pin(get(&layer, "PV")));
+        assert!(poll_counted(a.as_mut()).0.is_pending());
+        gate.send_replace(true);
+        assert_eq!(late.as_mut().await, Some(2.0));
+        assert_eq!(a.await, Some(1.0));
+    }
+
+    /// A poll refused for want of units has not looked for the answer: who joined
+    /// after it still gets one of its own.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_refused_poll_shares_the_upstream_answer_with_none_that_joined_after_it() {
+        let (upstream, gate) = CountingUpstream::held();
+        let layer = holdoff(Duration::ZERO, upstream);
+        let (mut a, mut late) = (Box::pin(get(&layer, "PV")), Box::pin(get(&layer, "PV")));
+        assert!(poll_counted(a.as_mut()).0.is_pending());
+        gate.send_replace(true);
         std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(issue.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
+            while let Poll::Ready(unit) = tokio::task::coop::poll_proceed(cx) {
+                unit.made_progress();
+            }
+            assert!(late.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
         })
         .await;
+        assert_eq!(waiting(&layer, "PV"), 2);
+        assert_eq!((late.await, a.await), (Some(2.0), Some(1.0)));
+    }
 
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
-        let layer = &layer;
-        let drop_in_holdoff = async move {
-            while waiting(layer, "PV") < 2 {
-                assert!(Instant::now() < deadline, "the second GET never joined");
-                epics_base_rs::runtime::task::yield_now().await;
-            }
-            drop(issue);
-        };
+    /// The GET that made an upstream GET can go in its hold-off: the one that
+    /// joined it still gets its answer, and so does the next when both are gone.
+    #[tokio::test]
+    async fn a_get_dropped_in_its_holdoff_leaves_it_to_those_that_joined() {
         let budget = fact_budget::FACT_BUDGET;
-        let (joined, (), answered) = tokio::join!(
-            epics_base_rs::runtime::task::timeout(budget, get(layer, "PV")),
-            drop_in_holdoff,
-            epics_base_rs::runtime::task::timeout(budget, answer)
-        );
-        assert_eq!(joined.ok(), Some(None), "the joined GET");
-        assert!(
-            matches!(answered, Ok(Ok(Err(_)))),
-            "the first waiter was never answered"
-        );
+        let layer = holdoff(Duration::from_millis(300), CountingUpstream::new());
+        assert_eq!(get(&layer, "PV").await, Some(1.0));
+        for (stays, answer) in [(true, 2.0), (false, 3.0)] {
+            let mut first = Box::pin(get(&layer, "PV"));
+            let mut second = Box::pin(get(&layer, "PV"));
+            assert!(poll_counted(first.as_mut()).0.is_pending());
+            assert!(poll_counted(second.as_mut()).0.is_pending());
+            drop(first);
+            if !stays {
+                drop(second);
+                assert_eq!(waiting(&layer, "PV"), 1);
+                second = Box::pin(get(&layer, "PV"));
+            }
+            let read = epics_base_rs::runtime::task::timeout(budget, second).await;
+            assert_eq!(read.ok(), Some(Some(answer)));
+        }
+        assert_eq!(reads(&layer, "PV"), 3);
+    }
 
-        let next = epics_base_rs::runtime::task::timeout(budget, get(layer, "PV")).await;
-        assert_eq!(next.ok(), Some(Some(1.0)), "the next GET");
-        assert_eq!(reads(layer, "PV"), 1);
+    /// A client whose timeout is shorter than the upstream takes to answer gets
+    /// the answer of its first GET on the retry; who asks after it, a new one.
+    #[tokio::test]
+    async fn an_upstream_get_goes_on_when_the_last_get_that_waits_leaves() {
+        let (upstream, gate) = CountingUpstream::held();
+        let layer = holdoff(Duration::ZERO, upstream);
+        for _ in 0..2 {
+            assert!(
+                poll_counted(Box::pin(get(&layer, "PV")).as_mut())
+                    .0
+                    .is_pending()
+            );
+        }
+        let mut retry = Box::pin(get(&layer, "PV"));
+        assert!(poll_counted(retry.as_mut()).0.is_pending());
+        gate.send_replace(true);
+        assert_eq!(retry.await, Some(1.0));
+        assert_eq!(get(&layer, "PV").await, Some(2.0));
+        assert_eq!(waiting(&layer, "PV"), 0);
+    }
+
+    /// With its runtime gone nothing can carry the upstream GET on: it is given
+    /// up.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_get_that_leaves_after_its_runtime_leaves_nothing_behind() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (upstream, _gate) = CountingUpstream::held();
+        let layer = runtime.block_on(async { holdoff(Duration::ZERO, upstream) });
+        let mut left = Box::pin(get(&layer, "PV"));
+        assert!(poll_counted(left.as_mut()).0.is_pending());
+        drop(runtime);
+        drop(left);
+        assert!(layer.gets.by_name.lock().is_empty());
+    }
+
+    /// An upstream GET that panics fails every GET that joined it, and the next
+    /// one issues its own.
+    #[tokio::test]
+    async fn an_upstream_get_that_panics_fails_the_gets_that_joined() {
+        struct Panicking;
+        impl HeldUpstream for Panicking {
+            fn upstream_name(&self, name: &[u8], _peer: SocketAddr) -> Option<RecordName> {
+                Some(RecordName::from(name))
+            }
+            fn read(&self, _name: RecordName) -> UpstreamRead {
+                Box::pin(async { panic!("the upstream GET") })
+            }
+        }
+        let layer =
+            GetHoldoffLayer::new(Duration::ZERO, crate::test_reactor(), Arc::new(Panicking))
+                .layer(CountingUpstream::new());
+        for _ in 0..2 {
+            let (a, b) = tokio::join!(try_get(&layer, "PV"), try_get(&layer, "PV"));
+            assert!(a.is_some() && b.is_some());
+            assert_eq!(waiting(&layer, "PV"), 0);
+        }
     }
 
     /// A PUT op is read back at once, never held off as a GET, also when the

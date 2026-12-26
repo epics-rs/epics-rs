@@ -2585,18 +2585,113 @@ impl Drop for ReplyTurn {
 }
 
 /// Poll `read` with a place in the line that is older than what it reads. While
-/// it waits it holds none, so a slow source holds up no reply and no event.
+/// it waits it holds none, so a slow source holds up no reply and no event; the
+/// wake that ends the wait takes the next one ([`WaitingRead`]).
 async fn read_in_turn<T>(
     host: &Arc<HostQueue>,
     ioid: u32,
     read: impl Future<Output = T>,
 ) -> (T, ReplyTurn) {
+    use std::task::{Context, Poll, Waker};
     let mut read = std::pin::pin!(read);
+    let turn = ReplyTurn::take(host, AnswersOf::Op(ioid));
+    let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+    if let Poll::Ready(got) = first {
+        return (got, turn);
+    }
+    let waiting = UntilRead(Arc::new(WaitingRead {
+        host: Arc::downgrade(host),
+        ioid,
+        place: parking_lot::Mutex::new(ReadPlace::Taken(turn)),
+    }));
+    let waker = Waker::from(waiting.0.clone());
     std::future::poll_fn(|cx| {
-        let turn = ReplyTurn::take(host, AnswersOf::Op(ioid));
-        read.as_mut().poll(cx).map(|got| (got, turn))
+        let turn = waiting.0.begin_poll(host, cx.waker());
+        let own = &mut Context::from_waker(&waker);
+        match turn::poll_under(cx, own, |cx| read.as_mut().poll(cx)) {
+            Poll::Ready(got) => Poll::Ready((got, turn)),
+            Poll::Pending => {
+                // Refused for want of units, with the answer there perhaps.
+                if turn::spent(cx) {
+                    waiting.0.keep(turn);
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }
+        }
     })
     .await
+}
+
+/// The waker of a read that waits for its source. The PVA gateway's source is
+/// woken by the thread that hands on what the upstream sent, in the order it was
+/// sent: a place taken there is ahead of the events after the answer. The task of
+/// the read runs later, when those may have theirs.
+struct WaitingRead {
+    host: std::sync::Weak<HostQueue>,
+    ioid: u32,
+    place: parking_lot::Mutex<ReadPlace>,
+}
+
+#[derive(Default)]
+enum ReadPlace {
+    /// Not to be taken any more.
+    #[default]
+    Over,
+    /// The wake of this task takes it.
+    AtWake(std::task::Waker),
+    /// The next poll reads with it.
+    Taken(ReplyTurn),
+}
+
+impl WaitingRead {
+    /// The place to read with, and `task` to be woken from now on. Both under
+    /// the lock: a wake in between would leave this place behind its own.
+    fn begin_poll(&self, host: &Arc<HostQueue>, task: &std::task::Waker) -> ReplyTurn {
+        let mut place = self.place.lock();
+        let turn = match std::mem::take(&mut *place) {
+            ReadPlace::Taken(turn) => turn,
+            _ => ReplyTurn::take(host, AnswersOf::Op(self.ioid)),
+        };
+        *place = ReadPlace::AtWake(task.clone());
+        turn
+    }
+
+    /// The next poll reads with `turn`, whatever a wake has taken since.
+    fn keep(&self, turn: ReplyTurn) {
+        let later = std::mem::replace(&mut *self.place.lock(), ReadPlace::Taken(turn));
+        drop(later);
+    }
+}
+
+impl std::task::Wake for WaitingRead {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let mut place = self.place.lock();
+        let ReadPlace::AtWake(task) = &*place else {
+            return;
+        };
+        let task = task.clone();
+        if let Some(host) = self.host.upgrade() {
+            *place = ReadPlace::Taken(ReplyTurn::take(&host, AnswersOf::Op(self.ioid)));
+        }
+        drop(place);
+        task.wake();
+    }
+}
+
+/// A read that is over, or given up, keeps no place, nor does a later wake take
+/// one.
+struct UntilRead(Arc<WaitingRead>);
+
+impl Drop for UntilRead {
+    fn drop(&mut self) {
+        let place = std::mem::take(&mut *self.0.place.lock());
+        drop(place);
+    }
 }
 
 /// Dropped once the updates of the put at `key` are on their way
@@ -26271,11 +26366,18 @@ mod reply_order_tests {
             ExecFinishGuard::new(self.fin_tx.clone(), fin)
         }
 
-        /// A GET, readback or RPC whose source answers once it has `lock`.
+        /// A GET or readback whose source answers once it has `lock`.
         fn get_behind(&self, id: u16, lock: Arc<tokio::sync::Mutex<()>>) -> ExecRun {
+            self.get_from(id, lock.lock_owned())
+        }
+
+        fn get_from<R>(&self, id: u16, read: R) -> ExecRun
+        where
+            R: Future<Output: Send> + Send + 'static,
+        {
             let (guard, tx) = (self.guard(id), self.tx.clone());
             poll_inline_or_spawn(&crate::test_reactor(), async move {
-                let (_, turn) = read_in_turn(&tx.tx.host, id.into(), lock.lock()).await;
+                let (_, turn) = read_in_turn(&tx.tx.host, id.into(), read).await;
                 guard
                     .reply(&tx, turn, move |_| ExecReply::done(frame(id)))
                     .await
@@ -26410,6 +26512,36 @@ mod reply_order_tests {
 
     fn polled<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) -> std::task::Poll<T> {
         future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A source whose thread wakes the read when the test says so.
+    #[derive(Default)]
+    struct Relay {
+        answered: std::sync::atomic::AtomicBool,
+        read: parking_lot::Mutex<Option<Waker>>,
+    }
+
+    impl Relay {
+        async fn value(self: Arc<Self>) {
+            std::future::poll_fn(|cx| {
+                *self.read.lock() = Some(cx.waker().clone());
+                match self.answered.load(Ordering::Acquire) {
+                    true => std::task::Poll::Ready(()),
+                    false => std::task::Poll::Pending,
+                }
+            })
+            .await
+        }
+
+        fn wake(&self) {
+            let read = self.read.lock().clone();
+            read.expect("a read").wake();
+        }
+
+        fn answer(&self) {
+            self.answered.store(true, Ordering::Release);
+            self.wake();
+        }
     }
 
     /// What another thread does as soon as this one wakes it.
@@ -26595,21 +26727,29 @@ mod reply_order_tests {
         assert_eq!(wire.written(4).await, [2, 3, 4, 5]);
     }
 
-    /// The writer runs on while the source reads.
+    /// The writer runs on while the source reads, or while it answers one that
+    /// was about to wait.
     #[epics_macros_rs::epics_test]
     async fn an_event_that_leaves_during_a_read_is_written_behind_its_reply() {
         let mut wire = Wire::new(8);
         let (_monitor, post) = wire.monitor(0).await;
         let host = wire.tx.tx.host.clone();
-        let subscribers = &mut wire.queues.subscribers;
-        let source = async {
-            post.send(1).unwrap();
-            subscribers.take_turns().await;
-            subscribers.leave();
-        };
-        let ((), read) = read_in_turn(&host, 2, source).await;
-        let _end = wire.reply(read, 2);
-        assert_eq!(wire.written(2).await, [2, 1]);
+        for mut waits in [false, true] {
+            let subscribers = &mut wire.queues.subscribers;
+            let source = async {
+                post.send(1).unwrap();
+                subscribers.take_turns().await;
+                subscribers.leave();
+                std::future::poll_fn(|_| match std::mem::take(&mut waits) {
+                    true => std::task::Poll::Pending,
+                    false => std::task::Poll::Ready(()),
+                })
+                .await
+            };
+            let ((), read) = read_in_turn(&host, 2, source).await;
+            let _end = wire.reply(read, 2);
+            assert_eq!(wire.written(2).await, [2, 1]);
+        }
     }
 
     /// A read begins as the writer has numbered the events and not yet let
@@ -26728,6 +26868,81 @@ mod reply_order_tests {
         assert_eq!(wire.written(1).await, [1]);
         drop(busy);
         assert_eq!(wire.written(1).await, [2]);
+    }
+
+    /// The source's thread posts as soon as it has answered: before the task
+    /// of the read ran, and once it waits.
+    #[epics_macros_rs::epics_test]
+    async fn an_event_posted_after_the_answer_of_a_source_is_written_behind_it() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        for waits in [false, true] {
+            let relay = Arc::new(Relay::default());
+            let _end = wire.get_from(2, relay.clone().value());
+            if waits {
+                post.send(1).unwrap();
+                assert_eq!(wire.written(1).await, [1]);
+                epics_base_rs::runtime::task::yield_now().await;
+            }
+            relay.answer();
+            post.send(3).unwrap();
+            assert_eq!(wire.written(2).await, [2, 3]);
+        }
+    }
+
+    /// A wake that brings no answer, one ahead of a CANCEL, and one after the
+    /// reply.
+    #[epics_macros_rs::epics_test]
+    async fn a_wake_holds_no_event_for_a_read_that_goes_on_waiting_or_is_over() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let relay = Arc::new(Relay::default());
+        let _end = wire.get_from(2, relay.clone().value());
+        relay.wake();
+        post.send(1).unwrap();
+        assert_eq!(wire.written(1).await, [1]);
+        relay.answer();
+        assert_eq!(wire.written(1).await, [2]);
+        relay.wake();
+        post.send(3).unwrap();
+        assert_eq!(wire.written(1).await, [3]);
+
+        let relay = Arc::new(Relay::default());
+        let ExecRun::Promoted(end) = wire.get_from(4, relay.clone().value()) else {
+            panic!("the source waits");
+        };
+        relay.wake();
+        end.kill();
+        drop(end);
+        post.send(5).unwrap();
+        assert_eq!(wire.written(1).await, [5]);
+        relay.wake();
+        post.send(6).unwrap();
+        assert_eq!(wire.written(1).await, [6]);
+    }
+
+    /// It keeps the place of the wake that brought its answer.
+    #[epics_macros_rs::epics_test]
+    async fn a_read_that_has_waited_gives_way_to_the_other_tasks() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        let relay = Arc::new(Relay::default());
+        let gave_way = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (source, seen) = (relay.clone(), gave_way.clone());
+        let _end = wire.get_from(1, async move {
+            source.clone().value().await;
+            let mut work = std::pin::pin!(super::bfr15_tests::past_the_turn());
+            std::future::poll_fn(|cx| {
+                let polled = work.as_mut().poll(cx);
+                seen.fetch_or(polled.is_pending(), Ordering::Relaxed);
+                polled
+            })
+            .await
+        });
+        relay.answer();
+        post.send(2).unwrap();
+        assert_eq!(wire.written(2).await, [1, 2]);
+        assert!(gave_way.load(Ordering::Relaxed));
     }
 
     /// A read that ends without a reply, as one whose source panicked or whose
@@ -28144,7 +28359,7 @@ mod bfr15_tests {
 
     /// Uses up what the running task may do in one turn, and does one piece
     /// of ready work after it.
-    async fn past_the_turn() {
+    pub(super) async fn past_the_turn() {
         for _ in 0..=u32::from(turn::UNITS) {
             #[cfg(tokio_backend)]
             tokio::task::coop::consume_budget().await;

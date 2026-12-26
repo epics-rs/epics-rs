@@ -463,10 +463,6 @@ impl InputBehind {
         Some(next)
     }
 
-    fn length(&self) -> usize {
-        self.inputs.iter().map(|input| input.buffer.length()).sum()
-    }
-
     /// Whether it is full now, with `kept` bytes waiting for an `in`, and
     /// whether it was before.
     fn fills(&mut self, kept: usize, limit: usize) -> (bool, bool) {
@@ -3012,7 +3008,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let rest = StreamBuffer::from_bytes(rest.bytes());
         let begun = &rest.bytes()[self.whole_lines(&rest)..];
         if matches!(status, StreamIoSuccess | StreamIoTimeout) && !begun.is_empty() {
-            self.begin_input(true);
+            self.begin_input();
             self.at_last_input(|| {
                 self.append_input(status, begun.len() as isize, begun);
                 self.keep_input(status);
@@ -3102,19 +3098,16 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             )
         });
         let open = last == Some(StreamIoSuccess);
-        let before = self.input_buffer.borrow().length();
-        let (aside, aside_size) = match &*self.aside.borrow() {
-            Some(aside) if !(self.init_runs() && self.begun.get()) => {
-                (aside.inputs.length(), aside.inputs.size)
-            }
-            _ => (0, 0),
+        let aside = match &*self.aside.borrow() {
+            Some(aside) if !(self.init_runs() && self.begun.get()) => aside.inputs.size,
+            _ => 0,
         };
+        let before = self.input_buffer.borrow().length() + self.behind.borrow().size + aside;
         let too_long = if bounded {
             open && self.is_too_long(last_length)
         } else if size > 0 {
             let limit = self.input_limit() + self.in_terminator.borrow().length();
-            let kept = before + self.behind.borrow().length() + aside;
-            let (full, was) = self.behind.borrow_mut().fills(kept, limit);
+            let (full, was) = self.behind.borrow_mut().fills(before, limit);
             if full && was {
                 self.lose_input(status, input);
                 return;
@@ -3132,7 +3125,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
             return;
         }
-        let before = before + self.behind.borrow().size + aside_size;
         if bounded && !open {
             let (full, was) = self.behind.borrow_mut().fills(before, INPUT_SIZE);
             if full {
@@ -3144,7 +3136,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
         }
         if size > 0 {
-            self.begin_input(bounded);
+            self.begin_input();
         }
         self.at_last_input(|| {
             self.append_input(status, size, input);
@@ -3163,7 +3155,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// What comes now goes on with the last that is kept, but not with what is
     /// whole by itself or came by an earlier connection.
-    fn begin_input(&self, bounded: bool) {
+    fn begin_input(&self) {
         let lost = {
             let behind = self.behind.borrow();
             behind.inputs.back().is_some_and(|last| last.lost)
@@ -3175,7 +3167,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 self.old_input.set(kept);
                 kept
             } else {
-                bounded && self.is_whole()
+                self.keeps_lines() && self.is_whole()
             }
         });
         if begins {

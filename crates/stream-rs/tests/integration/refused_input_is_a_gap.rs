@@ -446,6 +446,19 @@ fn a_line_cut_by_time_before_the_refused_input() {
     between_two_runs("LF", left, refused, &[("8\n", StreamIoSuccess)], "8");
 }
 
+/// The device has ended each itself, and sends no terminator.
+#[test]
+fn messages_with_an_end() {
+    let left = &[("7", StreamIoEnd), ("1", StreamIoEnd), ("2", StreamIoEnd)];
+    between_two_runs("LF", left, &[], &[], "1");
+}
+
+#[test]
+fn a_message_with_an_end_before_the_refused_one() {
+    let left = &[("7", StreamIoEnd), ("1", StreamIoEnd)];
+    between_two_runs("LF", left, &[("2", StreamIoEnd)], &[], "1");
+}
+
 #[test]
 fn a_line_begun_in_the_second_refused_piece() {
     let refused = &[("5", StreamIoSuccess), ("5\n2", StreamIoSuccess)];

@@ -5,6 +5,8 @@
 
 use std::time::{Duration, Instant};
 
+use asyn_rs::interpose::EomReason;
+use asyn_rs::interrupt::InterruptValue;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::RequestOp;
 use asyn_rs::user::AsynUser;
@@ -14,7 +16,7 @@ use stream_rs::bus::{Client, ReadInput};
 use stream_rs::core::{ProtocolResult, StartMode};
 use stream_rs::protocol;
 
-use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, reconnect, wait_until};
+use super::a_driver_callback_waits_for_no_record::{Ioc, ioc, octet, reconnect, wait_until};
 use super::common::{self, MOCK};
 use super::the_end_of_init_brings_io_intr_back::{WAITS, event, input, polls};
 use Comes::{ConnectionLost, Open, Whole};
@@ -1274,4 +1276,45 @@ fn skips_the_end_of_a_cut_line_that_waited_for_the_record() {
         ioc.driver(event);
         ioc.until("SEEN", "101012").await;
     });
+}
+
+/// The device tells the end of each itself, as over GPIB, and sends no
+/// terminator. They come while the record is busy.
+fn messages_with_an_end(settings: &str) {
+    let protocol = format!("{settings} p {{ in '%d'; event(4); }}");
+    with_ioc(&protocol, "", async |ioc| {
+        let waits = || wait_until("the event's wait", || ioc.report("REC", WAITS));
+        for text in ["1", "2", "3", "4"] {
+            ioc.driver(move |port| {
+                port.interrupts().notify(InterruptValue {
+                    eom_reason: EomReason::END,
+                    ..octet(text)
+                })
+            });
+            waits();
+        }
+        for text in ["1", "2", "3", "4"] {
+            ioc.until("REC", text).await;
+            waits();
+            ioc.driver(event);
+        }
+        ioc.until("SEEN", "1020304").await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+#[test]
+fn messages_with_an_end_are_not_joined_with_a_terminator() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    messages_with_an_end("Terminator = LF;");
+}
+
+#[test]
+fn messages_with_an_end_are_not_joined_with_max_input() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    messages_with_an_end("MaxInput = 40;");
 }

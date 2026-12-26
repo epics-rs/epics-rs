@@ -2,7 +2,7 @@
 //! little endian; `0` makes it unsigned.
 
 use crate::buffer::StreamBuffer;
-use crate::converter::StreamFormatConverter;
+use crate::converter::{StreamFormatConverter, Wants};
 use crate::cstr::CPtr;
 use crate::format::*;
 
@@ -70,6 +70,14 @@ impl StreamFormatConverter for RawConverter {
             }
         }
         true
+    }
+
+    fn wants(&self, fmt: &StreamFormat, input: CPtr<'_>) -> Wants {
+        if fmt.width.max(1) > input.rest().len() as u64 {
+            Wants::Rest
+        } else {
+            Wants::Nothing
+        }
     }
 
     fn scan_long(&self, fmt: &StreamFormat, input: CPtr<'_>, value: &mut i64) -> isize {

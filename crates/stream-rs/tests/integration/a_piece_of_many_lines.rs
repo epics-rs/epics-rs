@@ -262,6 +262,19 @@ mod of_a_format_that_reads_over_the_end_of_a_line_is_whole_blocks {
             "in '%d';", ["\n15 F\n16\n", "\n\n17 F\n\n18\n"], "1618";
         behind_an_empty_line_and_one_with_a_wrong_checksum:
             "in '%d;%0<sum8>';", ["\n12;XX\n13;9F\n"], "13";
+        of_many_lines_within_the_width_of_the_one_before:
+            "in '%d%*1000/[A-Z]+/';",
+            [format!("5\n{}7\n{}END\n", "y\n".repeat(200), "y\n".repeat(400)).leak()], "7";
+        of_many_lines_by_a_regex_for_their_begin:
+            "in '%*/(?s)(?:^A|B).*?END/%d';",
+            [format!("x\nA\n{}END15\n", "y\n".repeat(100)).leak()], "15";
+        of_many_lines_with_a_checksum_behind_an_empty_line:
+            "in '%d%*/END/%0<sum8>';",
+            [format!("\n15\n{}END73\n", "y\n".repeat(100)).leak()], "15";
+        of_many_lines_behind_more_than_its_width:
+            "in '%d%*1000/[A-Z]+/';", [super::many_lines_behind(&"x\n".repeat(600))], "7";
+        of_many_lines_behind_a_zero_byte:
+            "in '%d%*/[A-Z]+/';", [super::many_lines_behind("\0\n")], "7";
         cut_in_a_line: "in '%d%*39[^;];';", ["11\n21;\n12\n2", "2;\n13\n23;\n"], "111213";
         cut_before_an_end: "in '%d%*39[^;];';", ["11\n21;\n12\n22", ";\n"], "1112";
     }
@@ -283,6 +296,8 @@ mod of_a_format_that_reads_over_the_end_of_a_line_is_nothing {
         where_a_mismatch_has_a_handler:
             "in '%d%*4[^;];'; @mismatch { in '%d;'; }",
             ["11\n21\n31;\n", "12\n22;\n"], "12";
+        where_too_many_lines_before_it_are_read_on_from:
+            "in '%d%*1000/[A-Z]+/';", [format!("{}END\n", "1\n".repeat(20000)).leak(), "12\nEND\n"], "12";
         where_time_ends_it:
             "ReadTimeout = 1; in '%d%*39[^;];';", ["11\n21;\n12\n22"], "11";
     }
@@ -382,25 +397,51 @@ fn of_texts_behind_a_reload_is_whole_blocks() {
 
 /// They have about as many lines as a try reads at first, or half of them, or
 /// twice as many.
-#[test]
-fn of_texts_of_many_lines_is_whole_blocks() {
-    if crate::common::ran_in_own_process() {
-        return;
+mod of_many_lines_is_whole_blocks {
+    macro_rules! blocks {
+        ($($name:ident: $protocol:expr, $end:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                if crate::common::ran_in_own_process() {
+                    return;
+                }
+                super::blocks_of_many_lines($protocol, $end);
+            }
+        )*};
     }
+    blocks! {
+        of_a_text: "in '%d%*[^;];';", "7;";
+        of_a_regex_from_the_start: "in '%d%*/(?s)^.*?;/';", "7;";
+        of_a_regex_from_anywhere: "in '%d%*/[A-Z]+/';", "END";
+        of_a_regex_with_a_width: "in '%d%*5000/[A-Z]+/';", "END";
+        of_two_regexes: "in '%d%*/[A-Z]+/%*/[a-z]+/';", "AT\nend";
+        of_raw_bytes: "in '%d%*600r;';", ";";
+    }
+}
+
+/// A block behind one without an end.
+fn many_lines_behind(lines: &str) -> &'static str {
+    format!("5\n{lines}7\n{}END\n", "y\n".repeat(100)).leak()
+}
+
+fn blocks_of_many_lines(protocol: &str, end: &'static str) {
     let records = r#"
 record(longin, "MANY") { field(DTYP, "stream") field(INP, "@p.proto many DEV 0")
     field(SCAN, "I/O Intr") field(FLNK, "COUNT") }
 record(calc, "COUNT") { field(INPA, "MANY") field(CALC, "B:=B+A;VAL+1") field(FLNK, "SUM") }
 record(int64in, "SUM") { field(INP, "COUNT.B") }
 "#;
-    let protocol = "p { in 'E%d'; } many { in '%d%*[^;];'; }";
-    with_ioc(protocol, records, async |ioc| {
+    let protocol = format!("p {{ in 'E%d'; }} many {{ {protocol} }}");
+    with_ioc(&protocol, records, async |ioc| {
         let near = |lines: usize| lines - 4..lines + 4;
         let blocks = Vec::from_iter([32, 64, 128, 256].into_iter().flat_map(near));
         ioc.driver({
             let blocks = blocks.clone();
             move |port| {
-                let block = |n: &usize| format!("{n}\n{}7;\n", "7\n".repeat(n - 2));
+                let block = |n: &usize| match end {
+                    ";" => format!("{n}{:<599}\n;\n", "\n7".repeat(n - 2)),
+                    end => format!("{n}\n{}{end}\n", "7\n".repeat(n - 2)),
+                };
                 input(port, &blocks.iter().map(block).collect::<String>());
                 input(port, "E11\n");
             }
@@ -891,11 +932,11 @@ fn is_not_joined_to_the_one_before() {
     });
 }
 
-/// 64 KiB of `line`, and one line that matches.
-fn lines_before_one(protocol: &str, line: &str, last: &'static str, seen: &str) {
+/// 64 KiB of `line` and an `end` in a piece, and one line that matches.
+fn lines_before_one(protocol: &str, line: &str, end: &str, last: &'static str, seen: &str) {
     with_ioc(&format!("p {{ {protocol} }}"), "", async |ioc| {
         let begin = Instant::now();
-        let lines = line.repeat((64 << 10) / line.len());
+        let lines = line.repeat((64 << 10) / line.len()) + end;
         ioc.driver(move |port| input(port, &lines));
         piece(ioc, last);
         ioc.until("SEEN", seen).await;
@@ -907,21 +948,30 @@ fn lines_before_one(protocol: &str, line: &str, last: &'static str, seen: &str) 
 /// From each line a format reads on over others.
 mod takes_time_by_its_length_where_it_reads_on {
     macro_rules! takes_time {
-        ($($name:ident: $protocol:expr, $line:expr, $last:expr, $seen:expr;)*) => {$(
+        ($($name:ident: $protocol:expr, $line:expr, $end:expr, $last:expr, $seen:expr;)*) => {$(
             #[test]
             fn $name() {
                 if crate::common::ran_in_own_process() {
                     return;
                 }
-                super::lines_before_one($protocol, $line, $last, $seen);
+                super::lines_before_one($protocol, $line, $end, $last, $seen);
             }
         )*};
     }
     takes_time! {
-        a_number: "in '%d;';", "\n", "11;\n", "11";
-        a_text: "in '%d%*[^;];';", "1\n", "11\n21;\n", "11";
-        a_regex: "in '%*/[0-9]+;/%d';", "x\n", "9;11\n", "11";
-        a_rewritten_line: "in '%#/x/y/%d;';", "x\n", "11;\n", "11";
+        a_number: "in '%d;';", "\n", "", "11;\n", "11";
+        a_text: "in '%d%*[^;];';", "1\n", "", "11\n21;\n", "11";
+        a_text_of_blank_lines: "in '%*[^;];%d';", "\n", ";x\n", "y;11\n", "11";
+        a_text_behind_a_blank_line: "in '\\n%*[^;];%d';", "\nx\n", ";x\n", "\ny;11\n", "11";
+        a_line_behind_a_blank_line: "in '\\nA%d';", "\n", "A11\n", "\nA12\n", "1112";
+        a_regex: "in '%*/[0-9]+;/%d';", "x\n", "", "9;11\n", "11";
+        a_regex_with_a_width: "in '%*1000/[0-9]+;/%d';", "x\n", "", "9;11\n", "11";
+        a_regex_before_a_zero_byte: "in '%*/[0-9]+;/%d';", "x\n", "\0\n", "9;11\n", "11";
+        a_regex_that_fails_behind_them: "in '%*/^[^;]*;x/%d';", "y\n", ";y\n", ";x11\n", "11";
+        a_regex_that_fails_behind_blank_lines:
+            "in '%*/^[^;]*;x/%d';", "\n", ";y\n", ";x11\n", "11";
+        a_regex_that_ends_with_them: "in '%d%*/^[^;]+$/';", "1\n", ";\n", "11\ny\n", "11";
+        a_rewritten_line: "in '%#/x/y/%d;';", "x\n", "", "11;\n", "11";
     }
 }
 

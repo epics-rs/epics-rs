@@ -31,6 +31,16 @@ use crate::protocol::FormatType;
 /// The `esc` code: the next byte is literal.
 pub const ESC: u8 = 0x1b;
 
+/// What a format that does not match an input could do with more behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wants {
+    Nothing,
+    /// It has read all of the input and goes on.
+    Rest,
+    /// Its match may begin anywhere behind.
+    Match,
+}
+
 pub trait StreamFormatConverter: Send + Sync {
     /// `parse(fmt, info, source, scanFormat)`
     fn parse(
@@ -121,6 +131,11 @@ pub trait StreamFormatConverter: Send + Sync {
             b" format\n"
         ));
         -1
+    }
+
+    /// Asked where a scan of `input` has not matched.
+    fn wants(&self, _fmt: &StreamFormat, _input: CPtr<'_>) -> Wants {
+        Wants::Nothing
     }
 
     /// `scanPseudo`

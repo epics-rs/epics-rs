@@ -8,7 +8,7 @@
 
 use crate::buffer::StreamBuffer;
 use crate::cmsg;
-use crate::converter::{ESC, StreamFormatConverter};
+use crate::converter::{ESC, StreamFormatConverter, Wants};
 use crate::cstr::{CPtr, c_strchr};
 use crate::debug;
 use crate::error::{Ch, stream_error};
@@ -18,10 +18,13 @@ use crate::format::*;
 mod pcre {
     use std::ops::Range;
 
+    use crate::converter::Wants;
     use crate::pcre::compile::pcre_compile2;
     use crate::pcre::exec::pcre_exec;
     use crate::pcre::fullinfo::{InfoValue, fullinfo};
-    use crate::pcre::internal::{PCRE_INFO_CAPTURECOUNT, Pcre};
+    use crate::pcre::internal::{
+        PCRE_ANCHORED, PCRE_ERROR_PARTIAL, PCRE_INFO_CAPTURECOUNT, PCRE_PARTIAL_SOFT, Pcre,
+    };
 
     /// A compiled pattern; never freed.
     pub(super) type Code = &'static Pcre;
@@ -71,8 +74,23 @@ mod pcre {
         }
     }
 
+    /// What `code` could match with more behind `subject`.
+    pub(super) fn wants(code: Code, subject: &[u8]) -> Wants {
+        if code.options & PCRE_ANCHORED == 0 {
+            return Wants::Match;
+        }
+        match exec_with(code, subject, PCRE_PARTIAL_SOFT as i32).rc {
+            PCRE_ERROR_PARTIAL => Wants::Rest,
+            _ => Wants::Nothing,
+        }
+    }
+
     /// `pcre_exec(code, NULL, subject, length, 0, 0, ovector, 30)`
     pub(super) fn exec(code: Code, subject: &[u8]) -> Match {
+        exec_with(code, subject, 0)
+    }
+
+    fn exec_with(code: Code, subject: &[u8], options: i32) -> Match {
         let length = i32::try_from(subject.len()).expect("subject cut to INT_MAX");
         let mut ovector = [0; 30];
         let rc = pcre_exec(
@@ -80,7 +98,7 @@ mod pcre {
             Some(subject),
             length,
             0,
-            0,
+            options,
             Some(&mut ovector[..]),
             30,
         );
@@ -295,6 +313,19 @@ impl StreamFormatConverter for RegexpConverter {
         value[l] = 0;
         *size = l + 1; // update number of bytes written to value
         consumed // consume input until end of match
+    }
+
+    fn wants(&self, fmt: &StreamFormat, input: CPtr<'_>) -> Wants {
+        let input = input.rest();
+        let ends = if fmt.width > 0 {
+            fmt.width <= input.len() as u64
+        } else {
+            input.contains(&0)
+        };
+        if ends || input.len() > i32::MAX as usize {
+            return Wants::Nothing;
+        }
+        pcre::wants(code(fmt.info), input)
     }
 
     fn scan_pseudo(

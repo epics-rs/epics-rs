@@ -47,6 +47,8 @@ struct Stage {
     coasts: bool,
     /// Disabled by the first poll that finds the axis at rest.
     off_at_rest: Option<PortHandle>,
+    /// Disabled by the next load.
+    off_at_load: Option<PortHandle>,
     /// The next move, once logged, waits in the driver until its sender is gone.
     held_move: Option<mpsc::Receiver<()>>,
 }
@@ -107,7 +109,12 @@ impl AsynMotor for Axis {
         self.log("stop".into())
     }
     fn set_position(&mut self, _: &AsynUser, to: f64) -> AsynResult<()> {
-        self.0.lock().unwrap().position = to;
+        let mut stage = self.0.lock().unwrap();
+        stage.position = to;
+        if let Some(port) = stage.off_at_load.take() {
+            port.set_enable(-1, false)?;
+        }
+        drop(stage);
         self.log(format!("load {to}"))
     }
     fn set_closed_loop(&mut self, _: &AsynUser, on: bool) -> AsynResult<()> {
@@ -772,6 +779,23 @@ async fn a_refused_position_leaves_the_offset_and_the_limits() {
             called_back(put).await;
             rig.back_to_zero().await;
         }
+    }
+}
+
+/// The load ran, so it ends as one whose status request is answered.
+#[epics_base_rs::epics_test]
+async fn a_position_is_taken_where_the_status_request_behind_it_is_refused() {
+    let rig = Rig::new("DPSETTAKEN", "").await;
+    called_back(rig.put(0, "SET", EpicsValue::Short(1)).await).await;
+    rig.until(0, "STUP", 0).await;
+    rig.axes[0].0.lock().unwrap().off_at_load = Some(rig.port.clone());
+    called_back(rig.put(0, "DVAL", EpicsValue::Double(20.0)).await).await;
+    rig.sent(0, &["load 20"]).await;
+    for (field, want) in [("DMOV", 1), ("STUP", 0)] {
+        assert_eq!(rig.short(0, field), want, "{field}");
+    }
+    for field in ["DVAL", "DRBV"] {
+        assert_eq!(rig.double(0, field), 20.0, "{field}");
     }
 }
 

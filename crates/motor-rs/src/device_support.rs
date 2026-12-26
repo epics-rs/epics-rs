@@ -836,14 +836,22 @@ impl CommandPort {
 
     /// Send the pass's commands one transaction at a time, as its INIT_MSG
     /// .. SEND_MSG pairs went out, handing each `motor_end_trans_com` to
-    /// `end`; then manage the poll loop.
+    /// `end`; then manage the poll loop. A load that `asynCallback` answers
+    /// takes the GET_INFO behind it along, to be answered by what that reads.
     fn execute_actions(&self, mut actions: DeviceActions, mut end: impl FnMut(EndTrans)) {
+        let answered = !self.trace.is_model1() && !self.trace.is_motor_interface();
         let mut commands = std::mem::take(&mut actions.commands);
         while !commands.is_empty() {
-            let len = commands
+            let mut len = commands
                 .iter()
                 .position(MotorCommand::ends_transaction)
                 .map_or(commands.len(), |at| at + 1);
+            if answered
+                && matches!(commands[len - 1], MotorCommand::SetPosition { .. })
+                && commands.get(len) == Some(&MotorCommand::Poll)
+            {
+                len += 1;
+            }
             let rest = commands.split_off(len);
             end(self.send(commands));
             commands = rest;

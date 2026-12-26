@@ -1293,6 +1293,19 @@ fn on_controller_speeds(trace: &MotorTrace, command: &MotorCommand) -> Option<Mo
     })
 }
 
+/// A record's move-class command that ran: its `asynCallback`, sent on drop.
+///
+/// C defect, not copied: a load's comes before the GET_INFO behind it and
+/// hands the record the encoder count of the last poll before the load
+/// (devMotorAsyn.c:717-726). Here it waits for the end of its batch.
+struct MoveDone<'a>(&'a AxisSubscribers, RecordId, &'a MotorCommand);
+
+impl Drop for MoveDone<'_> {
+    fn drop(&mut self) {
+        self.0.move_done(self.1, self.2);
+    }
+}
+
 /// [`Axis::speeds_for`]'s verdict on a record command.
 enum Speeds {
     /// A speed write the store took; no driver call follows.
@@ -1645,6 +1658,7 @@ impl Axis {
         let port = PortCtx::of(&batch.trace);
         let sender = batch.record.map(|record| (place, record));
         let mut cdir = None;
+        let mut load = None;
         for (at, command) in batch.commands.iter().enumerate() {
             if let MotorCommand::MoveDirection { forward } = *command {
                 cdir = Some(forward);
@@ -1665,7 +1679,7 @@ impl Axis {
             if batch.record.is_some()
                 && let Some(Err(e)) = queue.as_ref().map(|q| q.check_enabled(batch.trace.addr()))
             {
-                return refuse_queued(&records, batch, at, &e);
+                return refuse_queued(&records, batch, at, &e, load);
             }
             if batch.record.is_some() {
                 async_callback_flow(&batch.trace, command);
@@ -1679,7 +1693,7 @@ impl Axis {
                 if let Err(e) = &result
                     && e.is_queue_refused()
                 {
-                    return refuse_queued(&records, batch, at, e);
+                    return refuse_queued(&records, batch, at, e, load);
                 }
                 let Ok(mut locked) = motor.lock() else {
                     return;
@@ -1701,7 +1715,10 @@ impl Axis {
                 if command.is_move()
                     && let Some(record) = batch.record
                 {
-                    records.move_done(record, command);
+                    let done = MoveDone(&records, record, &batch.commands[at]);
+                    if matches!(command, MotorCommand::SetPosition { .. }) {
+                        load = Some(done);
+                    }
                 }
                 continue;
             }
@@ -1712,7 +1729,7 @@ impl Axis {
                 .and_then(|_| self.speeds_for(queue.as_ref(), &batch.trace, command))
             {
                 Some(Speeds::Stored) => continue,
-                Some(Speeds::Refused(e)) => return refuse_queued(&records, batch, at, &e),
+                Some(Speeds::Refused(e)) => return refuse_queued(&records, batch, at, &e, load),
                 Some(Speeds::Resolved(c)) => {
                     stored = c;
                     &stored
@@ -1777,7 +1794,10 @@ impl Axis {
                 continue;
             }
             if let Some(record) = batch.record {
-                records.move_done(record, command);
+                let done = MoveDone(&records, record, &batch.commands[at]);
+                if matches!(command, MotorCommand::SetPosition { .. }) {
+                    load = Some(done);
+                }
             }
             if !matches!(command, MotorCommand::SetPosition { .. }) {
                 match &mut self.driver {
@@ -4033,7 +4053,15 @@ pub fn refuse_commands(trace: &MotorTrace, missing: MissingAxis, commands: &[Mot
 
 /// The commands of `batch` from `at` on, refused by their port's queue with
 /// `e`, for the record to end what they were to begin.
-fn refuse_queued(records: &AxisSubscribers, batch: &CommandBatch, at: usize, e: &AsynError) {
+/// `load` ran before them.
+fn refuse_queued(
+    records: &AxisSubscribers,
+    batch: &CommandBatch,
+    at: usize,
+    e: &AsynError,
+    load: Option<MoveDone>,
+) {
+    drop(load);
     let Some(record) = batch.record else {
         return;
     };

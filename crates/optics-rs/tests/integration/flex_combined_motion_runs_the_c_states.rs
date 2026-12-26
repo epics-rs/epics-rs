@@ -222,11 +222,15 @@ async fn boot_apart(
 
 /// [`boot`] without the records `gone`, for which the program goes to CA.
 async fn boot_without(gone: &[&str], presets: &[(&str, f64)]) -> Flex {
+    boot_in(ca_client(), AXES, presets, &no_records(gone)).await
+}
+
+/// An IOC that goes to CA for the records it does not have.
+fn ca_client() -> IocBuilder {
     let reactor = task::Reactor::current().unwrap();
-    let here = IocBuilder::new().register_link_type("ca", move |db| {
+    IocBuilder::new().register_link_type("ca", move |db| {
         epics_ca_rs::calink::calink_link_set_install(db, reactor)
-    });
-    boot_in(here, AXES, presets, &no_records(gone)).await
+    })
 }
 
 fn no_records(names: &[&str]) -> String {
@@ -497,6 +501,52 @@ impl Apart {
     }
 }
 
+/// The program with its records on an IOC of their own, that of `f`, and the axes on its own.
+struct Told {
+    f: Flex,
+    records: Far,
+    axes: Arc<PvDatabase>,
+    coarse_moves: DbSubscription,
+}
+
+impl Told {
+    /// `None` in the parent process. The set point starts at `sp`, and the program with the
+    /// right `right` to it.
+    async fn boot(sp: f64, right: &str) -> Option<Told> {
+        let udp = named_port::HeldPort::udp;
+        let ports = named_port::rerun_holding_ports([udp; 2], |[port, _]: [u16; 2]| {
+            own_process::ca_search([port])
+        })?;
+        let gated = r#"record(ao, "X:flex:setPoint") { field(ASG, "GATED") }"#;
+        let gated = format!("{}\n{gated}", program_records());
+        let records = with_axes(IocBuilder::new(), "", &gated).await;
+        rights(&records, "WRITE", right);
+        put(&records, "X:flex:mode", 1.0).await;
+        put(&records, "X:flex:setPoint", sp).await;
+        let records = Far::new(records, ports);
+        let axes = with_axes(ca_client(), AXES, FOLLOW).await;
+        put(&axes, "X:cm.VELO", 8.0).await;
+        let mut f = start(axes.clone());
+        f.ioc = records.ioc.clone();
+        in_state(&f, "idle").await;
+        let coarse_moves = DbSubscription::subscribe(&axes, "X:cm.RLV").await.unwrap();
+        Some(Told {
+            f,
+            records,
+            axes,
+            coarse_moves,
+        })
+    }
+
+    /// The program is done, with the stage at `at`.
+    async fn stands_at(&self, at: f64) {
+        done(&self.f).await;
+        reaches(&self.axes, "X:cm.DMOV", 1.0).await;
+        let got = f64_of(&self.axes, "X:cm.RBV") + f64_of(&self.axes, "X:fm.RBV");
+        assert!((got - at).abs() < 1.5e-3, "stands at {got}, not {at}");
+    }
+}
+
 /// The values other than the 0 the motor puts back.
 fn asked_for(moves: &mut DbSubscription) -> Vec<f64> {
     let mut moves = values(moves);
@@ -511,6 +561,11 @@ async fn boot_in(builder: IocBuilder, axes: &str, presets: &[(&str, f64)], extra
     for (pv, v) in presets {
         put(&ioc, pv, *v).await;
     }
+    start(ioc)
+}
+
+/// Start the program in `ioc`.
+fn start(ioc: Arc<PvDatabase>) -> Flex {
     // The program waits for PINI, which the scan owner's pass publishes.
     let scan = ScanOwner::start(ioc.clone());
     let tid = seq(
@@ -3283,6 +3338,166 @@ async fn a_stop_holds_for_a_waiting_move_without_the_sensor() {
         assert!(at < 0.0, "mode {mode}: the waiting move went to {at}");
         put(&f.ioc, "X:cap:pos.STATUS", 0.0).await;
     }
+    seq_stop(f.tid);
+}
+
+/// The program's messages about a set point it does not serve, each perhaps behind the header of a
+/// debug line of the other state set.
+#[cfg(unix)]
+fn told(out: own_process::FdCapture) -> Vec<String> {
+    let of_it = |line: &str| {
+        let line = &line[line.find("X:flex:setPoint")?..];
+        line.contains("could not be read").then(|| line.to_string())
+    };
+    out.finish().lines().filter_map(of_it).collect()
+}
+
+/// The set point is no request when its record comes back: a stage that was moved meanwhile stays.
+///
+/// C defect fixed: C drove it to the last set point.
+#[cfg(unix)]
+#[epics_base_rs::epics_test]
+async fn a_reconnect_is_no_request() {
+    let Some(mut t) = Told::boot(0.0, "WRITE").await else {
+        return;
+    };
+    command(&t.f, 15.0).await;
+    t.stands_at(15.0).await;
+    let out = own_process::FdCapture::new(1);
+    t.records.away();
+    put(&t.axes, "X:cm.RLV", -5.0).await;
+    reaches(&t.axes, "X:cm.RBV", 10.0).await;
+    values(&mut t.coarse_moves);
+    // The program puts it to 0 when it has seen the set point.
+    put(&t.f.ioc, "X:flex:busy", 1.0).await;
+    t.records.back();
+    t.stands_at(10.0).await;
+    assert!(asked_for(&mut t.coarse_moves).is_empty());
+    assert!(told(out).is_empty());
+    seq_stop(t.f.tid);
+}
+
+/// Nor is one that was put while it was away, which the program tells. The same put again is.
+///
+/// C defect fixed: C drove to it.
+#[cfg(unix)]
+#[epics_base_rs::epics_test]
+async fn a_set_point_put_while_its_record_is_away_is_told() {
+    let Some(t) = Told::boot(0.0, "WRITE").await else {
+        return;
+    };
+    command(&t.f, 5.0).await;
+    t.stands_at(5.0).await;
+    let out = own_process::FdCapture::new(1);
+    t.records.away();
+    put(&t.f.ioc, "X:flex:setPoint", 15.0).await;
+    t.records.back();
+    t.stands_at(5.0).await;
+    assert_eq!(
+        told(out),
+        ["X:flex:setPoint.VAL: 15.000000 was put while it could not be read, no motor is moved"]
+    );
+    command(&t.f, 15.0).await;
+    t.stands_at(15.0).await;
+    seq_stop(t.f.tid);
+}
+
+/// The same without a loss of the circuit, when the right to read it is withdrawn.
+#[cfg(unix)]
+#[epics_base_rs::epics_test]
+async fn a_set_point_put_while_it_may_not_be_read_is_told() {
+    let Some(t) = Told::boot(0.0, "WRITE").await else {
+        return;
+    };
+    command(&t.f, 5.0).await;
+    t.stands_at(5.0).await;
+    let out = own_process::FdCapture::new(1);
+    rights(&t.f.ioc, "WRITE", "NONE");
+    put(&t.f.ioc, "X:flex:setPoint", 15.0).await;
+    holds(&t.f.ioc, "X:flex:busy", 1.0).await;
+    rights(&t.f.ioc, "WRITE", "WRITE");
+    t.stands_at(5.0).await;
+    assert_eq!(
+        told(out),
+        ["X:flex:setPoint.VAL: 15.000000 was put while it could not be read, no motor is moved"]
+    );
+    command(&t.f, 15.0).await;
+    t.stands_at(15.0).await;
+    seq_stop(t.f.tid);
+}
+
+/// Nor is the one that stands there when the program starts, if it learns of it later.
+#[epics_base_rs::epics_test]
+async fn a_set_point_from_before_the_start_is_no_request_when_it_may_be_read() {
+    let Some(mut t) = Told::boot(15.0, "NONE").await else {
+        return;
+    };
+    // The first value the program reads takes busy down.
+    put(&t.f.ioc, "X:flex:busy", 1.0).await;
+    holds(&t.f.ioc, "X:flex:busy", 1.0).await;
+    rights(&t.f.ioc, "WRITE", "WRITE");
+    t.stands_at(0.0).await;
+    command(&t.f, -15.0).await;
+    t.stands_at(-15.0).await;
+    let moves = asked_for(&mut t.coarse_moves);
+    assert!(moves.iter().all(|by| *by < 5.0), "{moves:?}");
+    seq_stop(t.f.tid);
+}
+
+/// A move goes on to its end while the set point's record is away, and over its return.
+#[epics_base_rs::epics_test]
+async fn a_move_goes_on_while_the_set_points_record_is_away() {
+    let Some(mut t) = Told::boot(0.0, "WRITE").await else {
+        return;
+    };
+    let mut at = 0.0;
+    for (sp, meanwhile, ends_first) in [
+        (15.0, None, false),
+        (-15.0, None, true),
+        (15.0, Some(5.0), false),
+        (-15.0, Some(5.0), true),
+    ] {
+        command(&t.f, sp).await;
+        reaches(&t.axes, "X:cm.DMOV", 0.0).await;
+        values(&mut t.coarse_moves);
+        t.records.away();
+        if let Some(meanwhile) = meanwhile {
+            put(&t.f.ioc, "X:flex:setPoint", meanwhile).await;
+        }
+        if ends_first {
+            in_state(&t.f, "resetBusy").await;
+        }
+        t.records.back();
+        t.stands_at(sp).await;
+        assert!(asked_for(&mut t.coarse_moves).is_empty(), "{at} to {sp}");
+        at = sp;
+    }
+    seq_stop(t.f.tid);
+}
+
+/// The 0 of busy waits for its record, whose channel may be the last that is back.
+#[epics_base_rs::epics_test]
+async fn a_busy_that_is_away_gets_its_0_when_it_is_back() {
+    let udp = named_port::HeldPort::udp;
+    let Some(ports) = named_port::rerun_holding_ports([udp; 2], |[port, _]: [u16; 2]| {
+        own_process::ca_search([port])
+    }) else {
+        return;
+    };
+    let there = with_axes(IocBuilder::new(), "", r#"record(busy, "X:flex:busy") {}"#).await;
+    let there = Far::new(there, ports);
+    let records = no_records(&["X:flex:busy"]) + FOLLOW;
+    let f = boot_in(ca_client(), AXES, &[("X:flex:mode", 1.0)], &records).await;
+    in_state(&f, "idle").await;
+    put(&there.ioc, "X:flex:busy", 1.0).await;
+    command(&f, 15.0).await;
+    there.away();
+    coarse_moving(&f).await;
+    reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
+    // absence-window: the put to a record that is away shows nowhere.
+    task::sleep(SHORT).await;
+    there.back();
+    reaches(&there.ioc, "X:flex:busy", 0.0).await;
     seq_stop(f.tid);
 }
 

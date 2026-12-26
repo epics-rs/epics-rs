@@ -49,6 +49,13 @@ int axis_open[2];
 int lost;
 double set_point_time;
 double stop_time;
+double asked_set_point;
+double asked_time;
+double known_time;
+int answered;
+int is_new;
+evflag asked;    /* a set point was put */
+evflag known;    /* the program knows what its record shows */
 char* stopName;
 char* setPointName;
 
@@ -63,7 +70,7 @@ monitor dmov;
 
 /* */
 PV(int,     debug_flag,      "{P}{M}:debug.VAL",         Monitor);
-PV(double,  set_point,       "{P}{M}:setPoint.VAL",      EvFlag);
+PV(double,  set_point,       "{P}{M}:setPoint.VAL",      EvQueue);
 PV(double,  set_point_now,   "{P}{M}:setPoint",          NoMon);
 PV(double,  mode,            "{P}{M}:mode.VAL",          Monitor);
 PV(double,  deadband,        "{P}{M}:deadband.VAL",      Monitor);
@@ -296,6 +303,29 @@ int coarseBegun(void)
   return begun && axisOpen(COARSE);
 }
 
+/* Take the next event of the set point's record; false when it brings no value, as the
+** record may not be read. The order of the puts holds busy at 1 in resetBusy until idle
+** has a new one, and gives idle no older set point under the new stamp. */
+int newSetPoint(int request)
+{
+  double last;
+
+  last = set_point;
+  answered = pvGetQ(set_point);
+  if (!answered)
+    return 0;
+  is_new = set_point != last || secs(pvTimeStamp(set_point)) != known_time;
+  if (is_new && request)
+  {
+    asked_set_point = set_point;
+    asked_time = secs(pvTimeStamp(set_point));
+    efSet(asked);
+  }
+  known_time = secs(pvTimeStamp(set_point));
+  efSet(known);
+  return 1;
+}
+
 ss combinedMotionMain
 {
 
@@ -311,8 +341,7 @@ ss combinedMotionMain
       last_set_point = -314159.26;
       /* Only respond to changes in the set point after the program is running.
          This does mean it is possible for the readback and set point to be out of sync. */
-      efClear(set_point_mon);
-      set_point_time = secs(pvTimeStamp(set_point));
+      efClear(asked);
       setPointName = pvName(set_point_now);
       /* C defect fixed: C left stop at 1 where it was pressed before, and no
       ** press posts it then, and busy at 1 for the set point it ignores. */
@@ -328,17 +357,23 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "idle -> abort");
     } state abort
 
-    when ( efTestAndClear(set_point_mon) )
+    when ( efTestAndClear(asked) )
     {
-      DEBUG_PRINT1(5, "set_point = %f", set_point);
-      new_set_point = set_point;
-      set_point_time = secs(pvTimeStamp(set_point));
+      set_point_time = asked_time;
+      new_set_point = asked_set_point;
+      DEBUG_PRINT1(5, "set_point = %f", new_set_point);
       coarse_moves = 0;
       coarse_limit = 0;
       lost = 0;
       PVPUT(retries, 0);
       DEBUG_PRINT(3, "idle -> checkSetPoint");
     } state checkSetPoint
+
+    /* The busy of a set point that is no request. */
+    when ( efTest(known) )
+    {
+      DEBUG_PRINT(3, "idle -> resetBusy: no request");
+    } state resetBusy
   }
 
   state checkSetPoint
@@ -386,7 +421,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "readPos -> abort");
     } state abort
 
-    when ( lost && efTest(set_point_mon) )
+    when ( lost && efTest(asked) )
     {
       DEBUG_PRINT(3, "readPos -> idle: a new set point after a lost move");
     } state idle
@@ -396,7 +431,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "readPos -> afterMove");
     } state afterMove
 
-    when ( efTest(set_point_mon) )
+    when ( efTest(asked) )
     {
       DEBUG_PRINT(3, "readPos -> idle: a new set point");
     } state idle
@@ -575,7 +610,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "coarseAway -> abort");
     } state abort
 
-    when ( efTest(set_point_mon) )
+    when ( efTest(asked) )
     {
       DEBUG_PRINT(3, "coarseAway -> idle: a new set point");
     } state idle
@@ -812,7 +847,8 @@ ss combinedMotionMain
       DEBUG_PRINT(1, "resetBusy -> readPos: the fine motor was away");
     } state readPos
 
-    when ()
+    /* A put to a record that is away is lost. */
+    when ( pvConnected(set_point_now) && pvConnected(busy_put) )
     {
       /* Process the reset-busy calcout */
       /*PVPUT(reset_busy_put, 1);*/
@@ -822,8 +858,9 @@ ss combinedMotionMain
       ** is 0. None comes between the get and the put, and the event of one that has
       ** come may still be on its way. */
       %{dbScanLockGuard held(setPointName);}%
-      if (!efTest(set_point_mon)
-          && (pvGet(set_point_now, SYNC) != pvStatOK || secs(pvTimeStamp(set_point_now)) == set_point_time))
+      efClear(known);
+      if ((pvGet(set_point_now, SYNC) != pvStatOK || secs(pvTimeStamp(set_point_now)) == known_time)
+          && !efTest(asked))
       {
         busy_put = 0;
         pvPut(busy_put);
@@ -831,5 +868,40 @@ ss combinedMotionMain
 
       DEBUG_PRINT(3, "resetBusy -> idle\n");
     } state idle
+  }
+}
+
+/* The only reader of the set point's events, as a move may outlast the loss of the record. The
+** first value after a loss, of the circuit or of the right to read, tells what stands there,
+** and is no request.
+** C defect fixed: C drives the set point again when its record comes back, and one that was
+** put meanwhile. */
+ss setPoints
+{
+  state starts
+  {
+    when ( efTest(set_point_mon) && newSetPoint(0) )
+    {
+    } state there
+  }
+
+  state there
+  {
+    when ( efTest(set_point_mon) && newSetPoint(1) )
+    {
+    } state there
+
+    when ( !answered || (!pvConnected(set_point) && !efTest(set_point_mon)) )
+    {
+    } state away
+  }
+
+  state away
+  {
+    when ( efTest(set_point_mon) && newSetPoint(0) )
+    {
+      if (is_new)
+        printf("%s: %f was put while it could not be read, no motor is moved\n", pvName(set_point), set_point);
+    } state there
   }
 }

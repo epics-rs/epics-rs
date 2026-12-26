@@ -1771,36 +1771,46 @@ mod tests {
 
     #[test]
     fn an_adapter_that_is_always_ready_does_not_keep_its_worker() {
-        use crate::runtime::turn::{UNITS, tests::done_when_the_next_task_runs};
+        use crate::runtime::turn::{
+            UNITS,
+            tests::{WORKERS, done_when_the_next_task_runs},
+        };
         use std::sync::atomic::Ordering;
         const WORK: usize = 5 * UNITS as usize;
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
-        tx.try_send(vec![7; WORK]).expect("room");
-        let mut reader = ChannelReader::new(rx);
-        let read = done_when_the_next_task_runs(|done| async move {
-            for _ in 0..WORK {
-                reader.read_exact(&mut [0]).await.expect("read");
-                done.fetch_add(1, Ordering::Relaxed);
+        for &worker in WORKERS {
+            // One chunk, then one for each read: neither is two pieces of work.
+            for chunk in [WORK, 1] {
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(WORK);
+                for _ in 0..WORK / chunk {
+                    tx.try_send(vec![7; chunk]).expect("room");
+                }
+                let mut reader = ChannelReader::new(rx);
+                let read = done_when_the_next_task_runs(worker, |done| async move {
+                    for _ in 0..WORK {
+                        reader.read_exact(&mut [0]).await.expect("read");
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                assert_eq!(read, UNITS as usize, "reads of {chunk}, {worker:?}");
             }
-        });
-        assert_eq!(read, UNITS as usize, "reads");
 
-        let (tx, _rx) = mpsc::channel::<Vec<u8>>(WORK);
-        let mut writer = ChannelWriter {
-            tx: tx.downgrade(),
-            gate: FrameGate::new(tx),
-            room: Arc::new(WriteRoom::default()),
-            stall: SendStallOwner::Pump,
-            end: PumpEnd::Awaited(oneshot::channel().1),
-        };
-        let written = done_when_the_next_task_runs(|done| async move {
-            for _ in 0..WORK {
-                writer.write_all(b"frame").await.expect("queued");
-                done.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(written, UNITS as usize, "writes");
+            let (tx, _rx) = mpsc::channel::<Vec<u8>>(WORK);
+            let mut writer = ChannelWriter {
+                tx: tx.downgrade(),
+                gate: FrameGate::new(tx),
+                room: Arc::new(WriteRoom::default()),
+                stall: SendStallOwner::Pump,
+                end: PumpEnd::Awaited(oneshot::channel().1),
+            };
+            let written = done_when_the_next_task_runs(worker, |done| async move {
+                for _ in 0..WORK {
+                    writer.write_all(b"frame").await.expect("queued");
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(written, UNITS as usize, "writes, {worker:?}");
+        }
     }
 
     // ── the deadline loop ───────────────────────────────────────────────

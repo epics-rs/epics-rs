@@ -2378,6 +2378,14 @@ impl PutOp {
         ) else {
             return false;
         };
+        // Another put or a record writing to the channel may wait for this: an
+        // array is not converted whole first.
+        if let (FieldDesc::ScalarArray(t), PutLeaf::Typed(pv) | PutLeaf::Declared(_, pv)) =
+            (desc, leaf)
+            && let Some(holds) = crate::pvdata::holds_cast(pv, *t, cur)
+        {
+            return holds;
+        }
         leaf_into_field(desc, Some(cur), leaf, bit, &mut BitSet::new())
             .is_ok_and(|made| made.is_some_and(|made| made.same_value(cur)))
     }

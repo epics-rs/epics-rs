@@ -33,7 +33,7 @@ pub(crate) use value::field_copy::copied_in;
 pub(crate) use value::field_copy::copy_in_field;
 pub use value::{FromScalarValue, IntoScalarValue, Value, ValueError};
 #[cfg(feature = "client")]
-pub(crate) use value::{ScalarCopy, coerce_scalar};
+pub(crate) use value::{ScalarCopy, coerce_scalar, holds_cast};
 #[cfg(feature = "client")]
 pub(crate) use value_check::copy_marked;
 pub(crate) use value_check::{Pairing, value_goes_as};

@@ -398,7 +398,7 @@ impl PvField {
 }
 
 #[cfg(any(feature = "client", test))]
-fn same_scalar(a: &ScalarValue, b: &ScalarValue) -> bool {
+pub(super) fn same_scalar(a: &ScalarValue, b: &ScalarValue) -> bool {
     use ScalarValue::{Double, Float};
     match (a, b) {
         (Double(a), Double(b)) => same_floats(&[*a], &[*b], f64::is_nan),

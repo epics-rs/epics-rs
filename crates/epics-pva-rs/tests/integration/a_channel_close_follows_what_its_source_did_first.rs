@@ -50,7 +50,7 @@ use epics_pva_rs::server_native::{
     ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource, MonitorOptions,
     MonitorStream, MonitorUpdate, OpError, PvaServer,
 };
-use fact_budget::FACT_BUDGET;
+use fact_budget::{FACT_BUDGET, with_read_timeout};
 use tokio::sync::{mpsc, oneshot};
 
 const PV: &str = "ORDER:PV";
@@ -220,9 +220,6 @@ struct Wire {
 impl Wire {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
-        // not-a-wait: the poll interval of `next`, which its deadline bounds.
-        sock.set_read_timeout(Some(Duration::from_millis(20)))
-            .expect("read timeout");
         let mut wire = Self {
             sock,
             codec: PvaCodec::new(),
@@ -273,19 +270,11 @@ impl Wire {
                     return Some((cmd, payload));
                 }
             }
-            if Instant::now() >= deadline {
-                return None;
-            }
+            let left = deadline.saturating_duration_since(Instant::now());
             let mut chunk = [0u8; 4096];
-            match self.sock.read(&mut chunk) {
-                Ok(0) => return None,
+            match with_read_timeout(&self.sock, left).read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => return None,
             }
         }
     }

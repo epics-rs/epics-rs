@@ -117,16 +117,9 @@ impl Mock {
     }
 }
 
-fn serve(
-    mut stream: TcpStream,
-    halt: &AtomicBool,
-    answering: &AtomicBool,
-    writes: &Mutex<Vec<f64>>,
-) {
-    stream
-        // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
+fn serve(stream: TcpStream, halt: &AtomicBool, answering: &AtomicBool, writes: &Mutex<Vec<f64>>) {
+    // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
+    let mut stream = fact_budget::with_read_timeout(&stream, Duration::from_millis(50));
     let mut pending = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut was_answering = true;

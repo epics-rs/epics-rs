@@ -2,7 +2,7 @@
 name = "fact-budget"
 version.workspace = true
 edition.workspace = true
-description = "Test-only: the one budget a test may put on a fact it expects to happen, and the causal barrier an absence claim closes on"
+description = "Test-only: the one budget a test may put on a fact it expects to happen, the causal barrier an absence claim closes on, and a socket read that may time out and go on"
 license-file = "LICENSE"
 authors.workspace = true
 repository.workspace = true

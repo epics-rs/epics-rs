@@ -19,7 +19,6 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::records::ai::AiRecord;
@@ -38,7 +37,7 @@ use epics_pva_rs::pvdata::encode::{
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::PvaServerConfig;
-use fact_budget::FACT_BUDGET;
+use fact_budget::{FACT_BUDGET, with_read_timeout};
 
 const ORDER: ByteOrder = ByteOrder::Little;
 
@@ -84,20 +83,16 @@ impl FrameReader {
     fn connect(addr: SocketAddr) -> Self {
         use std::io::Read;
         let mut sock = std::net::TcpStream::connect(addr).expect("connect");
-        // not-a-wait: a read that times out is retried by the FACT_BUDGET loops.
-        sock.set_read_timeout(Some(Duration::from_millis(50))).ok();
         sock.set_nodelay(true).ok();
 
         let mut prelude = Vec::new();
         let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
-        while std::time::Instant::now() < deadline && prelude.len() < 16 {
+        while prelude.len() < 16 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
             let mut chunk = [0u8; 256];
-            match sock.read(&mut chunk) {
+            match with_read_timeout(&sock, left).read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => prelude.extend_from_slice(&chunk[..n]),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) => panic!("prelude read failed: {e}"),
             }
         }
@@ -158,17 +153,15 @@ impl FrameReader {
                 self.buf.drain(..n);
                 return Some(frame);
             }
-            if std::time::Instant::now() >= deadline {
-                panic!("neither a frame nor a close within deadline");
-            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
             let mut chunk = [0u8; 1024];
-            match self.sock.read(&mut chunk) {
+            match with_read_timeout(&self.sock, left).read(&mut chunk) {
                 Ok(0) => return None,
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    panic!("neither a frame nor a close within deadline")
+                }
                 Err(e) => panic!("frame read failed: {e}"),
             }
         }

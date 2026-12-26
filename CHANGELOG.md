@@ -247,6 +247,7 @@ Command lines
 - asyn: with `asynInterposeEosConfig` on a port that has an EOS layer already, the output terminator is sent once, not twice.
 - asyn Prologix: the port goes down with its TCP link and is connected again; every transfer failed until a restart. A reply cut off by the close is an error; a part of it was taken for the whole.
 - asyn on Windows: a serial read ends with the bytes that have come; each took its whole timeout.
+- asyn IP server port in UDP mode on Windows: a datagram that came as a read ended by its 200 ms timeout could be lost.
 - asyn: `asynShowOption` and `asynSetOption` with the key `delay` reach the layer of `asynInterposeDelay`, also on a Prologix or USBTMC port.
 - asyn: at the end of an IOC a driver's shutdown is waited for until it is done, with a message every 8 s; it was left after 5 s. A file plugin's close and autosave's last save are waited for in the same way. Ports end one after the other as before, and one that does not end in its part of the 8 s goes on ending while the next is asked. A driver, file plugin or save that calls `exit` itself is not waited for.
 - modbus: a TCP device that puts a wrong length into the header of its replies works, as with C; each reply was refused.

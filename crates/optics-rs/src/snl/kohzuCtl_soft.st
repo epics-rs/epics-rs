@@ -605,6 +605,14 @@ int	atRdbk;
 	ASK_OF(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, 0, 0, ECHO_OF(lambda, lambdaRdbk, lambdaWas, lambdaHad, lambdaStep)); \
 	ASK_OF(ASKED_E, E, EReq, E_mon, 0, 0, ECHO_OF(E, ERdbk, EWas, EHad, EStep)); \
 	THE_LAST_COUNTS
+#define SHOWN(EACH) \
+	EACH(EHi) EACH(ELo) EACH(lambdaHi) EACH(lambdaLo) EACH(thetaHi) \
+	EACH(thetaLo) EACH(D) EACH(thetaMotDesired) EACH(yMotDesired) EACH(zMotDesired) \
+	EACH(thetaRdbk) EACH(lambdaRdbk) EACH(ERdbk) EACH(thetaMotRdbkEcho) EACH(yMotRdbkEcho) \
+	EACH(zMotRdbkEcho) EACH(thetaMotVelEcho) EACH(yMotVelEcho) EACH(zMotVelEcho) EACH(thetaMotCmdEcho) \
+	EACH(yMotCmdEcho) EACH(zMotCmdEcho) EACH(thetaDmovEcho) EACH(yDmovEcho) EACH(zDmovEcho)
+#define ASKED_FOR(EACH)	EACH(E) EACH(lambda) EACH(theta) EACH(kohzuMoving)
+#define BUTTONS(EACH)	EACH(PUT_BUTTON, putVals)
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
 #define TWEAKED	0
@@ -672,12 +680,9 @@ state initSequence {
 		pvGet(theta);
 		hc = 12.3984244;
 		radConv = 57.2958;
-		putVals = 0;
-		pvPut(putVals);
-		autoMode = 0;
-		pvPut(autoMode);
-		opAck = 0;
-		pvPut(opAck);
+		ANSWER(PUT_BUTTON, putVals);
+		TO_MANUAL;
+		ANSWER(ACK_BUTTON, opAck);
 		/* C defect: strcpy and strcat wrote P and M_* unbounded into the
 		 * 40-byte names, past them when the two exceed 39 chars. */
 %{
@@ -800,11 +805,10 @@ state waitForCmndReady {
 		pvPut(yDmovEcho);
 		zDmovEcho = zDmov;
 		pvPut(zDmovEcho);
-		if (autoMode || useSetMode) {
+		if (IN_AUTO || useSetMode) {
 			SHOW_RDBK;
 		}
-		opAck = 0;
-		pvPut(opAck);
+		ANSWER(ACK_BUTTON, opAck);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: kohzuMoving=%d; kohzuDone=%d\n", kohzuMoving, kohzuDone);
 		READY_FOR_REQUESTS;
 		FORGET_THE_WAY;
@@ -856,6 +860,10 @@ state waitForCmnd {
 		LOOK;
 	} state request
 
+	when (cut && OURS_HERE && delay(.1)) {
+		LINE_BACK;
+	} state waitForCmndReady
+
 	/* C defect: a soft motor whose VAL was put in a move starts again when
 	 * Done comes, and set the Busy record for good. */
 	when (efTestAndClear(kMbusy) && kohzuMoving) {
@@ -869,7 +877,7 @@ state waitForCmnd {
 		SPEEDS_BACK;
 	} state waitForCmndReady
 
-	when (putVals && delay(.1)) {
+	when (PUT_PRESSED && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
 	} state calcSpeeds
 
@@ -881,7 +889,7 @@ state waitForCmnd {
 		lsSeen = LS_CLOSED;
 	} state waitForCmnd
 
-	when (opAck) {
+	when (STANDS(ACK_BUTTON, opAck)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:opAck\n");
 		limitStop = NO_LIMIT;
 		opAlert = 0;
@@ -895,8 +903,7 @@ state waitForCmnd {
 
 state offsetChanged {
 	when () {
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
 		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
 		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
@@ -933,8 +940,7 @@ state request {
 state dInputChanged {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:dInputChanged\n");
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Set to Manual Mode");
 		pvPut(seqMsg2);
 		D = kohzuCtl_soft_calc2dSpacing();
@@ -1017,8 +1023,7 @@ state thChanged {
 			pvPut(opAlert);
 			SHOW(ASKED_THETA, theta, CLAMPED(theta, thetaLo, thetaHi));
 			if (riskAverse) {
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 				sprintf(seqMsg2, "Set to Manual Mode");
 				pvPut(seqMsg2);
 			} else {
@@ -1057,8 +1062,7 @@ state calcMovements {
 				pvPut(seqMsg2);
 				opAlert = 1;
 				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 			} else {
 				willViolateLimit = 1;
 			}
@@ -1074,8 +1078,7 @@ state calcMovements {
 				pvPut(seqMsg2);
 				opAlert = 1;
 				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 			} else {
 				willViolateLimit = 1;
 			}
@@ -1168,7 +1171,7 @@ state moveKohzu {
 		efClear(yOffset_mon);
 	} state offsetChanged
 
-	when ((STARTED) && (autoMode || (willViolateLimit ? putVals : putPass == PUT_NOW) || useSetMode)) {
+	when ((STARTED) && (IN_AUTO || (willViolateLimit ? PUT_PRESSED : putPass == PUT_NOW) || useSetMode)) {
 		if (willViolateLimit) {
 			COMMAND_IGNORED;
 			kohzuDone = 1;
@@ -1279,8 +1282,7 @@ state updateRdbk {
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stopKohzu
@@ -1292,8 +1294,7 @@ state updateRdbk {
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stopKohzu
@@ -1305,8 +1306,7 @@ state updateRdbk {
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stopKohzu
@@ -1358,8 +1358,7 @@ state thetaMotStopped {
 				sprintf(seqMsg2, "Hit MOVE to Adjust Y & Z");
 				pvPut(seqMsg2);
 			}
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			HOLD_PUT;
 		}
 		GIVE(ASKED_THETA, theta, thetaMotRdbk);
@@ -1410,8 +1409,7 @@ state chkMotorLimits {
 		}
 		if (opAlert) {
 			pvPut(opAlert);
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg2, "Set to Manual Mode");
 			pvPut(seqMsg2);
 		}
@@ -1470,6 +1468,10 @@ state init {
 }
 
 state update {
+	when (!cut && !OURS_HERE) {
+		cut = 1;
+	} state update
+
 	when (efTestAndClear(thetaMotRdbkPseudo_mon)) {
 		thetaMotRdbkEcho = thetaMotRdbk;
 		pvPut(thetaMotRdbkEcho);

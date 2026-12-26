@@ -59,17 +59,38 @@ impl Scene {
     /// In Auto, at the energy of 10.5 degrees.
     async fn far(&self, ports: [u16; 2]) -> Far {
         let (builder, sims) = with_motors(IocBuilder::new(), &self.axes);
-        let (ioc, scan) = load(self.prog, builder).await;
+        self.beside(builder, crate::guarded_motor::client(), sims, ports)
+            .await
+    }
+
+    /// The same with the motors beside the program: the line cuts off the records only.
+    async fn motors_near(&self, ports: [u16; 2]) -> Far {
+        let (client, sims) = with_motors(crate::guarded_motor::client(), &self.axes);
+        let (records, _) = with_motors(IocBuilder::new(), &[]);
+        self.beside(records, client, sims, ports).await
+    }
+
+    async fn beside(
+        &self,
+        server: IocBuilder,
+        client: IocBuilder,
+        sims: Sims,
+        ports: [u16; 2],
+    ) -> Far {
+        let (ioc, scan) = load(self.prog, server).await;
         let line = Line::lay(ports);
         let _serving = serve(&ioc, ports[1]).await;
-        let client = crate::guarded_motor::client();
         let _client = client.build_served().await.unwrap().0;
         let running = ScanOwner::start(_client.clone());
         _client.wait_for_pini().await;
         let tid = (self.prog.start)(&_client).expect("the program starts");
         let r = Rig {
             prog: self.prog,
-            motors: ioc.clone(),
+            motors: if ioc.get_pv(&format!("{}.VAL", self.prog.motors[0])).is_ok() {
+                ioc.clone()
+            } else {
+                _client.clone()
+            },
             ioc,
             sims,
             tid,
@@ -91,6 +112,106 @@ impl Scene {
             .await;
         r.rests().await;
         self.there(r, degrees);
+    }
+
+    /// A motor that ends its move while the line is cut is shown where it is, at rest.
+    async fn a_motor_in_the_cut(self, ports: [u16; 2]) {
+        let [shown, lamp] = match self.prog.e {
+            "M:BraggEAO" => ["M:KohzuThetaRdbkAI", "M:KohzuThetaDmovBI"],
+            "M:m:E.VAL" => ["M:m:ThetaMotRdbk", "M:m:ThetaDmov"],
+            "M:ml_monoE" => ["M:ml_monoThetaRdbkEcho", "M:ml_monoThetaDmov"],
+            _ => ["M:HR1_phi1RdbkAI", "M:HR1_phi1DmovBI"],
+        };
+        let far = self.motors_near(ports).await;
+        let r = &far.r;
+        let [at, val, done] = ["RBV", "VAL", "DMOV"].map(|f| format!("{}.{f}", r.prog.motors[0]));
+        r.put(&val, r.f(&val) * 0.7).await;
+        r.until("under way", |r| r.f(lamp) == 0.0).await;
+        far.cut(async |r| r.until("there", |r| r.f(&done) == 1.0).await)
+            .await;
+        r.until("shown", |r| [r.f(shown), r.f(lamp)] == [r.f(&at), 1.0])
+            .await;
+    }
+
+    /// Put, whose 0 is lost, moves once: not again with what is typed later.
+    async fn a_put_not_taken_back(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        r.ready(0.0).await;
+        self.request(r, 10.6).await;
+        far.line.cut_at_a_put_of(r.prog.put);
+        r.put(r.prog.put, 1.0).await;
+        far.back(async |r| self.request(r, 10.7).await).await;
+        r.until("Put taken back", |r| r.f(r.prog.put) == 0.0).await;
+        r.rests().await;
+        assert!(self.at(r) < 10.601, "{}", r.shown());
+        r.put(r.prog.put, 1.0).await;
+        self.ends_there(r, 10.7).await;
+    }
+
+    /// A tweak whose button's 0 is lost is one tweak.
+    async fn a_tweak_not_taken_back(self, ports: [u16; 2]) {
+        let (step, unit, up) = match self.prog.e {
+            "M:BraggEAO" => ("M:BraggETweakAI", 1.0, "M:BraggEIncBO"),
+            "M:ml_monoE" => ("M:ml_monoETweak", 1.0, "M:ml_monoEInc"),
+            _ => ("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO"),
+        };
+        let far = self.far(ports).await;
+        let r = &far.r;
+        let e = [10.4, 10.3].map(|degrees| self.energy(r, degrees));
+        let shown = r.f(r.prog.e);
+        r.put(step, (e[0] - shown) * unit).await;
+        r.idle().await;
+        far.line.cut_at_a_put_of(up);
+        r.put(up, 1.0).await;
+        far.back(async |_| ()).await;
+        r.until("the button back", |r| r.f(up) == 0.0).await;
+        r.rests().await;
+        r.idle().await;
+        assert!(r.f(r.prog.e) < e[0] + 1e-3, "{}", r.shown());
+        assert!(self.at(r) > 10.4 - 1e-3, "{}", r.shown());
+    }
+
+    /// Moving, whose 0 is lost, ends, and nothing goes on because of it.
+    async fn a_moving_not_ended(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        far.line.cut_at_a_put_of(r.prog.moving);
+        self.request(r, 10.6).await;
+        r.until("the line cut", |_| far.line.is_cut()).await;
+        let mut starts = Stops::starts(r).await;
+        far.back(async |_| ()).await;
+        self.ends_there(r, 10.6).await;
+        r.idle().await;
+        assert_eq!(
+            starts.so_far(),
+            vec![0; r.prog.motors.len()],
+            "{}",
+            r.shown()
+        );
+    }
+
+    /// The program's change to Manual counts though its put is lost.
+    async fn a_manual_not_told(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        far.line.cut_at_a_put_of(r.prog.mode);
+        r.put(r.prog.lattice, r.f(r.prog.lattice) * 1.01).await;
+        far.back(async |_| ()).await;
+        r.until("Manual", |r| r.f(r.prog.mode) == 0.0).await;
+        r.rests().await;
+        assert_eq!(r.f(r.prog.mode), 0.0, "{}", r.shown());
+    }
+
+    /// A wavelength that is refused is nobody's request.
+    async fn a_wavelength_not_taken(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        r.put(&of(r.prog.lambda, "DISP"), 1.0).await;
+        self.request(r, 10.6).await;
+        self.ends_there(r, 10.6).await;
+        r.idle().await;
+        self.there(r, 10.6);
     }
 
     /// The energy reached is shown once the line is back.
@@ -189,12 +310,20 @@ macro_rules! far_cases {
 }
 
 far_cases! {
+    a_motor_in_the_cut: kohzu_a_motor_in_the_cut kohzu_soft_a_motor_in_the_cut ml_mono_a_motor_in_the_cut hr_a_motor_in_the_cut;
+    a_put_not_taken_back: kohzu_a_put_not_taken_back kohzu_soft_a_put_not_taken_back ml_mono_a_put_not_taken_back hr_a_put_not_taken_back;
+    a_moving_not_ended: kohzu_a_moving_not_ended kohzu_soft_a_moving_not_ended ml_mono_a_moving_not_ended hr_a_moving_not_ended;
+    a_manual_not_told: kohzu_a_manual_not_told kohzu_soft_a_manual_not_told ml_mono_a_manual_not_told hr_a_manual_not_told;
+    a_wavelength_not_taken: kohzu_a_wavelength_not_taken kohzu_soft_a_wavelength_not_taken ml_mono_a_wavelength_not_taken hr_a_wavelength_not_taken;
     a_readback_not_shown: kohzu_a_readback_not_shown kohzu_soft_a_readback_not_shown ml_mono_a_readback_not_shown hr_a_readback_not_shown;
     an_energy_not_read: kohzu_an_energy_not_read kohzu_soft_an_energy_not_read ml_mono_an_energy_not_read hr_an_energy_not_read;
 }
 
 remote_cases! {
     line::rerun;
+    kohzu_a_tweak_not_taken_back: kohzu().free(), a_tweak_not_taken_back;
+    ml_mono_a_tweak_not_taken_back: ml_mono().free(), a_tweak_not_taken_back;
+    hr_a_tweak_not_taken_back: hr().free(), a_tweak_not_taken_back;
     kohzu_speeds_not_read: kohzu().free(), speeds_not_read;
     kohzu_soft_speeds_not_read: kohzu_soft().free(), speeds_not_read;
     ml_mono_speeds_not_read: ml_mono().free(), speeds_not_read;

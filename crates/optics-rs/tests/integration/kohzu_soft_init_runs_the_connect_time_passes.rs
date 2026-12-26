@@ -2,7 +2,7 @@
 //! the connect-time monitors its waitForCmndEnter leaves set, in its order:
 //! thetaLimits, the theta readback (thetaMotStopped `!causedMove`), then
 //! yOffset. Unlike kohzuCtl, a manual-mode pass that would violate a limit
-//! is not rolled back (`kohzuCtl_soft.st:1171`). A zero readback holds init
+//! is not rolled back (`kohzuCtl_soft.st:1174`). A zero readback holds init
 //! in chkMotorLimits.
 //!
 //! Expected values are a C kohzuIoc's (sequencer 2.2.9, optics, motorSim
@@ -29,7 +29,7 @@ use std::time::Duration;
 const KOHZU_DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq_soft.db");
 /// GEOM is left to the program's own `GEOM=1` (`kohzuCtl_soft.st:1`).
 const SEQ_MACROS: &str = "P=K:,MONO=m:,M_THETA=th,M_Y=y,M_Z=z";
-/// initSequence's radConv (`kohzuCtl_soft.st:674`).
+/// initSequence's radConv (`kohzuCtl_soft.st:682`).
 const RAD_CONV: f64 = 57.2958;
 // kohzuSeq_soft.db has no SpeedCtrl record for the one kohzuCtl_soft assigns.
 const MOTORS: &str = r#"
@@ -399,7 +399,7 @@ async fn use_set_and_motor_sets(ioc: &PvDatabase) -> [f64; 4] {
     ]
 }
 
-/// updateSet (kohzuCtl_soft.st:1541-1606) runs on the connect-time monitors with UseSet first,
+/// updateSet (kohzuCtl_soft.st:1543-1608) runs on the connect-time monitors with UseSet first,
 /// so UseSet's value wins: a preset motor .SET is put back (C kohzuIoc
 /// oracle: th.SET=Set before seq gives all Use).
 #[epics_base_rs::epics_test]
@@ -599,7 +599,7 @@ async fn a_moving_write_with_no_monitor_is_cleared() {
 
 /// Readbacks at the yOffset pass's own Y and Z for theta 10 leave every
 /// motor nothing to do, so thTime is 0: Put keeps each speed, where C put
-/// 0/0, a NaN, into Y's and Z's VELO (`kohzuCtl_soft.st:1124-1134`).
+/// 0/0, a NaN, into Y's and Z's VELO (`kohzuCtl_soft.st:1127-1137`).
 /// th.VELO stays only if the pass took that thTime = 0 branch.
 #[epics_base_rs::epics_test]
 async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
@@ -623,7 +623,7 @@ async fn a_move_with_nothing_to_do_keeps_the_motor_speeds() {
 }
 
 /// Theta at VELO 0, as speed control leaves it after a move without theta
-/// travel, takes zero time (`kohzuCtl_soft.st:1100-1110`): Z is the slowest
+/// travel, takes zero time (`kohzuCtl_soft.st:1103-1113`): Z is the slowest
 /// to theta 20, so it keeps its speed and theta and Y get their travel over
 /// Z's time. C took an infinite thTime and put 0 into every VELO.
 #[epics_base_rs::epics_test]
@@ -766,7 +766,7 @@ async fn shows(sub: &mut DbSubscription, want: f64) {
 }
 
 /// The next move puts back the speeds VELO holds, though this move's speed
-/// echo is in only after its restore (C defect, kohzuCtl_soft.st:1093-1099).
+/// echo is in only after its restore (C defect, kohzuCtl_soft.st:1096-1102).
 #[epics_base_rs::epics_test]
 async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -835,7 +835,7 @@ async fn a_motor_set_put_twice_leaves_use_set_at_the_second() {
 }
 
 /// UseSet off again before the first pass's .SET echoes are in stays off:
-/// the late echoes are not mirrored back (C defect, kohzuCtl_soft.st:1551-1555).
+/// the late echoes are not mirrored back (C defect, kohzuCtl_soft.st:1553-1557).
 #[epics_base_rs::epics_test]
 async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -853,7 +853,7 @@ async fn a_late_motor_set_echo_is_not_mirrored_back_to_use_set() {
 }
 
 /// The same for th.SET off again before the UseSet echo is in
-/// (C defect, kohzuCtl_soft.st:1551-1555).
+/// (C defect, kohzuCtl_soft.st:1553-1557).
 #[epics_base_rs::epics_test]
 async fn a_late_use_set_echo_is_not_mirrored_back_to_the_motor_set() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -939,7 +939,7 @@ async fn moves_to(ioc: &PvDatabase, theta: f64) {
 }
 
 /// A theta request landing in waitForCmndEnter's delay is taken when the
-/// program is ready again (`kohzuCtl_soft.st:809`), as C's monitored theta
+/// program is ready again (`kohzuCtl_soft.st:813`), as C's monitored theta
 /// kept it, so the next yOffset pass calculates for it. updateRdbk's arm
 /// for a theta readback of 0 sends the idle program there. A request during
 /// a move cannot reach it here: the Theta motor posts no VAL put while it is
@@ -994,7 +994,7 @@ async fn a_move_put_just_after_an_operator_ack_is_taken() {
 }
 
 /// initSequence's escaped block names each motor `{P}{M_x}`
-/// (`kohzuCtl_soft.st:684-702`) and publishes the names.
+/// (`kohzuCtl_soft.st:689-707`) and publishes the names.
 #[epics_base_rs::epics_test]
 async fn init_names_the_motors_from_p_and_their_macros() {
     if own_process::rerun_with_env::<&str>(&[]) {

@@ -47,6 +47,12 @@
  * C defect: the program's own puts, of E's limits for a new lattice, set it
  * until the next move, and a new soft limit cleared it with a setpoint open.
  *
+ * A cut of the line to the program's own records changes nothing: what it put
+ * meanwhile is put again, and what was asked meanwhile is shown, but waits for a
+ * Put. C defect: a Put or a tweak whose 0 was lost was carried out twice, a lost
+ * 0 of Moving left it at 1, and the values told anew counted as typed, which set
+ * Manual.
+ *
  * What is shown is what Put drives: a setpoint that a new limit draws in is
  * computed again, and no motor moves by it.
  *
@@ -56,6 +62,9 @@
  *	SETPOINTS	ASK of every setpoint, then YIELD of it, or THE_LAST_COUNTS
  *	SETPOINTS_TOLD	an event of any setpoint is there
  *	TWEAKED	tweaks that were pressed and still wait
+ *	SHOWN(EACH)	what it puts for the operator to read, limits first
+ *	ASKED_FOR(EACH)	the setpoints and Moving
+ *	BUTTONS(EACH)	Put and the tweaks, each with its number
  *	TYPED_AFTER(PASS)	the first kind behind PASS that is typed, or PUT_NOW
  *	MOTORS_DONE	AT_REST of every motor
  *	MOTORS_LOST	LOST of every motor
@@ -184,8 +193,7 @@ double	given;
 	pvPut(seqMsg1); \
 	opAlert = 1; \
 	pvPut(opAlert); \
-	autoMode = 0; \
-	pvPut(autoMode); \
+	TO_MANUAL; \
 	sprintf(seqMsg2, "Set to Manual Mode"); \
 	pvPut(seqMsg2)
 
@@ -238,6 +246,7 @@ int	standing;	/* one or more of those that wait stand so */
  * in makes no new request of it. */
 double	told[KINDS];
 double	toldAt[KINDS];
+int	news;	/* another value than the last was told at this look */
 #define IS_TOLD(WHAT, X, LO, HI) \
 	(toldAt[WHAT] != 0 && (SAME(X, told[WHAT]) || SAME(X, CLAMPED(told[WHAT], LO, HI))))
 #define HEAR(WHAT, SEEN, LO, HI) \
@@ -245,6 +254,7 @@ double	toldAt[KINDS];
 		fresh = 1; \
 		if (!IS_TOLD(WHAT, SEEN, LO, HI)) { \
 			toldAt[WHAT] = ARRIVED(SEEN); \
+			news = 1; \
 		} \
 		told[WHAT] = SEEN; \
 		if (IS_TOLD(WHAT, typed[WHAT], LO, HI)) { \
@@ -276,24 +286,36 @@ double	shown;
  * events of its monitored twin SEEN tell when it was typed, as a record that
  * is processed later has a new time. A request that a limit draws in is not a
  * new one: it stands as it did, and is as old as it was. An ECHO is a
- * readback, put back by the PV's own record, and nobody's request. */
+ * readback, put back by the PV's own record, and nobody's request. A PV that
+ * reads as it was last told, before our own put, did not get that put. */
 #define OF_THE_TARGET	1	/* taken over as it is */
 #define OF_A_REST	2	/* somewhere else: by a pass that sends no motor */
 #define OF_THE_WAY	3	/* the PV goes back to what was typed there, or driven */
 double	own;
 int	echo;
 int	fresh;
+int	cut;	/* the line to our own records, until all is put again */
+int	putAgain;
+int	silent;	/* one of them did not answer */
+int	lineLost;	/* what was asked in the cut waits, and is not told of yet */
 #define ASK(WHAT, VAR, SEEN, FLAG, LO, HI)	ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, 0)
 #define ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, ECHO) \
 	VAR = CLAMPED(VAR, LO, HI); \
 	fresh = efTestAndClear(FLAG); \
+	news = 0; \
 	HEAR(WHAT, SEEN, LO, HI); \
-	if (fresh || !WAITS(WHAT)) { \
+	if (fresh || cut || !WAITS(WHAT)) { \
 		own = VAR; \
+		if (WAITS(WHAT)) VAR = CLAMPED(typed[WHAT], LO, HI); \
 		if (fresh && toldAt[WHAT] != 0) VAR = CLAMPED(told[WHAT], LO, HI); \
-		pvGet(VAR); \
-		if (SAME(VAR, own)) { \
+		if (pvGet(VAR) != pvStatOK) silent = 1; \
+		if (WAITS(WHAT) && !fresh && SAME(VAR, CLAMPED(typed[WHAT], LO, HI))) { \
+			VAR = own; \
+		} else if (SAME(VAR, own)) { \
 			DROP(WHAT); \
+		} else if (!news && !WAITS(WHAT) && IS_TOLD(WHAT, VAR, LO, HI)) { \
+			VAR = own; \
+			if (putAgain) pvPut(VAR); \
 		} else { \
 			echo = (ECHO); \
 			kind = KINDS - 1; \
@@ -312,7 +334,8 @@ int	fresh;
 			} else { \
 				if (!WAITS(WHAT) || !SAME(VAR, CLAMPED(typed[WHAT], LO, HI))) { \
 					if (serving == WHAT && stands[WHAT] == HELD) stands[0] = HELD; \
-					stands[WHAT] = (echo ? HELD : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? NEW : BEHIND); \
+					if (cut && !echo) lineLost = 1; \
+					stands[WHAT] = (echo || cut ? HELD : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? NEW : BEHIND); \
 				} \
 				typedAt[WHAT] = (echo ? AN_ECHO : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? toldAt[WHAT] : ARRIVED(VAR)); \
 				typed[WHAT] = VAR; \
@@ -353,13 +376,26 @@ int	fresh;
 int	looks;	/* the start is over, which writes the setpoints itself */
 #define REQUESTS	if (looks) { SETPOINTS; FIND_NEXT; }
 
+/* A button or a mode stands until the program has answered it with 0: one told
+ * anew with the time of the press that was answered had its answer lost. */
+#define PUT_BUTTON	0
+#define ACK_BUTTON	1
+#define AUTO_BUTTON	2
+double	answered[32];	/* the tweaks by their numbers below */
+#define STANDS(N, VAR)	(VAR && ARRIVED(VAR) != answered[N])
+#define PRESSED(N, VAR)	(!cut && STANDS(N, VAR))
+#define ANSWER(N, VAR)	answered[N] = ARRIVED(VAR); VAR = 0; pvPut(VAR)
+#define PUT_PRESSED	PRESSED(PUT_BUTTON, putVals)
+#define IN_AUTO	STANDS(AUTO_BUTTON, autoMode)
+#define TO_MANUAL	ANSWER(AUTO_BUTTON, autoMode)
+
 /* Between two moves. */
 #define BY_TYPING	1
 #define BY_TWEAK	2
 #define BY_PUT	4
 #define WAITING \
 	(BY_TYPING*((standing & (NEW | WAITED | HELD)) != 0) + BY_TWEAK*(TWEAKED != 0) \
-	+ BY_PUT*(putVals != 0))
+	+ BY_PUT*(PUT_PRESSED != 0))
 int	waits;	/* at this look */
 int	waited;	/* at the look before, and since then */
 #define LOOK \
@@ -383,7 +419,7 @@ int	stopped;	/* what such a press holds */
 		pressed = (stopped != 0); \
 		waited = BY_TYPING | BY_TWEAK | BY_PUT; \
 		if (stopped) { \
-			waited = (putVals && !(stopped & BY_PUT) ? 0 : stopped); \
+			waited = (PUT_PRESSED && !(stopped & BY_PUT) ? 0 : stopped); \
 		} \
 		looks = 1; \
 		REQUESTS; \
@@ -395,8 +431,8 @@ int	stopped;	/* what such a press holds */
 	pvGet(movingNow); \
 	LOOK; \
 	PASS_ENDS; \
-	if (!putVals) putPass = NO_PUT
-#define MOVING_ENDS	(movingNow && DONE && !asked && !putVals)
+	if (!PUT_PRESSED) putPass = NO_PUT
+#define MOVING_ENDS	(movingNow && DONE && !asked && !PUT_PRESSED)
 #define TAKE(VAR)	PASS_ENDS; serving = asked; VAR = typed[serving]; FIND_NEXT
 #define OPEN(VAR)	TAKE(VAR); DONE = 0
 #define ASK_AGAIN	REQUESTS; if (!asked) asked = ASKED_AGAIN
@@ -422,14 +458,14 @@ int	putPass;
 int	button;	/* the tweak that is served */
 #define FIRST(KIND, IS_TYPED, PASS, ELSE)	(PASS < KIND && IS_TYPED ? KIND : ELSE)
 #define E_TWEAKS_AFTER(PASS, ELSE) \
-	FIRST(E_INC, ETweakInc, PASS, \
-	FIRST(E_DEC, ETweakDec, PASS, \
-	FIRST(L_INC, LTweakInc, PASS, \
-	FIRST(L_DEC, LTweakDec, PASS, ELSE))))
+	FIRST(E_INC, PRESSED(E_INC, ETweakInc), PASS, \
+	FIRST(E_DEC, PRESSED(E_DEC, ETweakDec), PASS, \
+	FIRST(L_INC, PRESSED(L_INC, LTweakInc), PASS, \
+	FIRST(L_DEC, PRESSED(L_DEC, LTweakDec), PASS, ELSE))))
 #define LOOK_FOR_PUT \
-	if (!putVals || !looks || !(STARTED)) { \
+	if (!PUT_PRESSED || !looks || !(STARTED)) { \
 		putPass = NO_PUT; \
-	} else if (autoMode) { \
+	} else if (IN_AUTO) { \
 		putPass = PUT_NOW; \
 	} else { \
 		REQUESTS; \
@@ -439,7 +475,7 @@ int	button;	/* the tweak that is served */
 /* Put is for what is shown when the drive begins: what is typed after that
  * waits for a Put of its own. It is cleared behind the motors' puts, for a
  * client that waits for that and then looks at the motors. */
-#define TAKE_PUT	putVals = 0; pvPut(putVals); putPass = NO_PUT
+#define TAKE_PUT	ANSWER(PUT_BUTTON, putVals); putPass = NO_PUT
 
 /* What a refused setpoint falls back to: what came through the limits last. */
 #define KEEP_SETPOINTS \
@@ -477,13 +513,53 @@ int	button;	/* the tweak that is served */
 	if ((WHAT) & BY_PUT) { \
 		TAKE_PUT; \
 	}
-#define TELL_STOPPED \
-	sprintf(seqMsg1, "Move stopped, new request not done"); \
+#define TELL_NOT_DONE(WHY) \
+	sprintf(seqMsg1, WHY); \
 	pvPut(seqMsg1); \
 	sprintf(seqMsg2, "Hit MOVE to do it"); \
 	pvPut(seqMsg2); \
 	opAlert = 1; \
 	pvPut(opAlert)
+#define TELL_STOPPED	TELL_NOT_DONE("Move stopped, new request not done")
+
+/* Between two moves too, behind a cut. The limits are put first, as they draw a
+ * setpoint in. */
+#define HERE(VAR)	&& pvConnected(VAR)
+#define BUTTON_HERE(N, VAR)	HERE(VAR)
+#define OURS_HERE \
+	(pvConnected(autoMode) && pvConnected(opAck) && pvConnected(opAlert) \
+	&& pvConnected(seqMsg1) && pvConnected(seqMsg2) \
+	SHOWN(HERE) ASKED_FOR(HERE) BUTTONS(BUTTON_HERE))
+#define PUT_BACK(VAR)	pvPut(VAR);
+#define BUTTON_BACK(N, VAR) \
+	if (!silent) { \
+		if (pvGet(VAR) != pvStatOK) { \
+			silent = 1; \
+		} else if (VAR) { \
+			if (STANDS(N, VAR)) lineLost = 1; \
+			ANSWER(N, VAR); \
+		} \
+	}
+#define LINE_BACK \
+	SHOWN(PUT_BACK) \
+	pvPut(seqMsg1); \
+	pvPut(seqMsg2); \
+	pvPut(opAlert); \
+	silent = 0; \
+	putAgain = 1; \
+	REQUESTS; \
+	putAgain = 0; \
+	BUTTONS(BUTTON_BACK) \
+	if (!silent && pvGet(autoMode) != pvStatOK) silent = 1; \
+	if (!silent && autoMode && !IN_AUTO) { \
+		TO_MANUAL; \
+	} \
+	cut = 0; \
+	if (silent || !OURS_HERE) cut = 1; \
+	if (lineLost && !cut) { \
+		lineLost = 0; \
+		TELL_NOT_DONE("Line was lost, request not done"); \
+	}
 
 /* The motors on which STOP was pressed and is not judged yet. One that settles
  * where it was sent, or rests, tells of it in no other way. The monitored twin
@@ -565,7 +641,7 @@ int	lost;
 	HEAR_STOPS; \
 	if (pressed) { \
 		REQUESTS; \
-		if (putVals || (autoMode && (WAITING || (standing & LATE) \
+		if (STANDS(PUT_BUTTON, putVals) || (IN_AUTO && (WAITING || (standing & LATE) \
 		|| !(stands[serving] & (BEHIND | OVERDUE | HELD))))) { \
 			if (!(stands[serving] & (BEHIND | OVERDUE))) stands[serving] = HELD; \
 			HOLD(WAITING | BY_TYPING | BY_PUT, LATE | NEW | WAITED | HELD); \

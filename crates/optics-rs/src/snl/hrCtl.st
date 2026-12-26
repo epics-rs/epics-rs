@@ -628,12 +628,23 @@ double  theta2LoMot;
 #define BACK_TO(WHAT, PREV)	PREV
 #define PHI_LIMITS_TYPED	(efTest(phi1MotHiLim_mon) || efTest(phi1MotLoLim_mon) || \
 	efTest(phi2MotHiLim_mon) || efTest(phi2MotLoLim_mon))
+#define SHOWN(EACH) \
+	EACH(EHi) EACH(ELo) EACH(lambdaHi) EACH(lambdaLo) EACH(theta1Hi) \
+	EACH(theta1Lo) EACH(theta2Hi) EACH(theta2Lo) EACH(phi1Hi) EACH(phi1Lo) \
+	EACH(phi2Hi) EACH(phi2Lo) EACH(D1) EACH(D2) EACH(phi1) \
+	EACH(phi2) EACH(phi1MotDesired) EACH(phi1Rdbk) EACH(theta1Rdbk) EACH(lambdaRdbk) \
+	EACH(ERdbk) EACH(phi1MotRdbkEcho) EACH(phi2MotRdbkEcho) EACH(phi1MotCmdEcho) EACH(phi2MotCmdEcho) \
+	EACH(phi1DmovEcho) EACH(phi2DmovEcho)
+#define ASKED_FOR(EACH)	EACH(E) EACH(lambda) EACH(theta1) EACH(theta2) EACH(worldOff) EACH(hr_Moving)
+#define BUTTONS(EACH) \
+	EACH(PUT_BUTTON, putVals) EACH(E_INC, ETweakInc) EACH(E_DEC, ETweakDec) \
+	EACH(L_INC, LTweakInc) EACH(L_DEC, LTweakDec) EACH(TH_INC, th1TweakInc) \
+	EACH(TH_DEC, th1TweakDec) EACH(TH2_INC, th2TweakInc) EACH(TH2_DEC, th2TweakDec) \
+	EACH(WORLD_INC, worldTweakInc) EACH(WORLD_DEC, worldTweakDec)
 #define LATTICE_TYPED	(efTest(H1_mon) || efTest(K1_mon) || efTest(L1_mon) || efTest(A1_mon) || \
 	efTest(H2_mon) || efTest(K2_mon) || efTest(L2_mon) || efTest(A2_mon))
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta1_mon) || efTest(theta2_mon) || efTest(worldOff_mon))
-#define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+th1TweakInc+ \
-	th1TweakDec+th2TweakInc+th2TweakDec+ \
-	worldTweakInc+worldTweakDec)
+#define TWEAKED	(TWEAKS_AFTER(NO_PUT, 0) != 0)
 #define FOR_PHI_LIMITS	1
 #define FOR_THETA_LIM	2
 #define FOR_PHI_OFF	4
@@ -646,12 +657,12 @@ double  theta2LoMot;
 #define WORLD_DEC	22
 #define TWEAKS_AFTER(PASS, ELSE) \
 	E_TWEAKS_AFTER(PASS, \
-	FIRST(TH_INC, th1TweakInc, PASS, \
-	FIRST(TH_DEC, th1TweakDec, PASS, \
-	FIRST(TH2_INC, th2TweakInc, PASS, \
-	FIRST(TH2_DEC, th2TweakDec, PASS, \
-	FIRST(WORLD_INC, worldTweakInc, PASS, \
-	FIRST(WORLD_DEC, worldTweakDec, PASS, ELSE)))))))
+	FIRST(TH_INC, PRESSED(TH_INC, th1TweakInc), PASS, \
+	FIRST(TH_DEC, PRESSED(TH_DEC, th1TweakDec), PASS, \
+	FIRST(TH2_INC, PRESSED(TH2_INC, th2TweakInc), PASS, \
+	FIRST(TH2_DEC, PRESSED(TH2_DEC, th2TweakDec), PASS, \
+	FIRST(WORLD_INC, PRESSED(WORLD_INC, worldTweakInc), PASS, \
+	FIRST(WORLD_DEC, PRESSED(WORLD_DEC, worldTweakDec), PASS, ELSE)))))))
 #define PHI_OFF_TYPED	(efTest(phi1Off_mon) || efTest(phi2Off_mon))
 #define TYPED_AFTER(PASS) \
 	FIRST(FOR_PHI_LIMITS, PHI_LIMITS_TYPED, PASS, \
@@ -669,7 +680,7 @@ double  theta2LoMot;
 /* An energy, both angles and the world offset may wait beside each other. */
 #define FOR_SETPOINTS	(putPass >= FOR_SETPOINT && putPass < E_INC)
 /* While Put waits for one kind, waitForCmnd serves no other. */
-#define TURN(KIND)	(!putVals || putPass == NO_PUT || putPass == KIND)
+#define TURN(KIND)	(!PUT_PRESSED || putPass == NO_PUT || putPass == KIND)
 /* The motors' angles and the energy that belong to theta 1 and theta 2. */
 double	lambdaMade;
 #define ANGLES	\
@@ -768,12 +779,9 @@ ss hr_Ctl
 			uR2D = R2D/1000000;
 			D2R = PI/180;
 			D2uR = 1000000*PI/180;
-			putVals = 0;
-			pvPut(putVals);
-			autoMode = 0;
-			pvPut(autoMode);
-			opAck = 0;
-			pvPut(opAck);
+			ANSWER(PUT_BUTTON, putVals);
+			TO_MANUAL;
+			ANSWER(ACK_BUTTON, opAck);
 			/* C defect: strcpy and strcat wrote P and M_PHI* unbounded into
 			 * the 40-byte names, past them when the two exceed 39 chars. */
 			/* C defect: hrCtl_pmacP and hrCtl_pmacM were statics shared by all
@@ -936,8 +944,7 @@ ss hr_Ctl
 				pvPut(lambdaRdbk);
 				pvPut(ERdbk);
 			}
-			opAck = 0;
-			pvPut(opAck);
+			ANSWER(ACK_BUTTON, opAck);
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmndEnter: Moving=%d; Done=%d\n", pVar->hr_Moving, pVar->hr_Done);
 			READY_FOR_REQUESTS;
 			if (MOVING_ENDS) {
@@ -999,6 +1006,15 @@ ss hr_Ctl
 			LOOK;
 		} state request
 
+		when (cut && OURS_HERE && delay(.1)) {
+			LINE_BACK;
+			if (opMode != 0) {
+				pvPut(phi2MotDesired);
+				pvPut(phi2Rdbk);
+				pvPut(theta2Rdbk);
+			}
+		} state waitForCmndReady
+
 		when (TURN(FOR_PHI_OFF) && PHI_OFF_TYPED) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmd: phi*Off_mon\n");
 			efClear(phi1Off_mon);
@@ -1019,7 +1035,7 @@ ss hr_Ctl
 			LOOK;
 		} state waitForCmnd
 
-		when (putVals && delay(.1)) {
+		when (PUT_PRESSED && delay(.1)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd:putVals\n");
 		} state calcMovements
 
@@ -1037,8 +1053,7 @@ ss hr_Ctl
 		when (TURN(FOR_OP_MODE) && efTestAndClear(opMode_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: opMode event.\n");
 			DRAW_IN;
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg2, "Set to Manual Mode");
 			pvPut(seqMsg2);
 		} state calcMovements
@@ -1046,8 +1061,7 @@ ss hr_Ctl
 		when (TURN(FOR_GEOM) && efTestAndClear(Geom_mon)) {
 			if (hrCtlDebug) %%printf("hrCtl:waitForCmnd: Geom event.\n");
 			DRAW_IN;
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg1, "New geometry.  Switch Phi 2 motor dir.");
 			pvPut(seqMsg1);
 			sprintf(seqMsg2, "and recalibrate monochromator.");
@@ -1064,7 +1078,7 @@ ss hr_Ctl
 			lsSeen = LS_CLOSED;
 		} state waitForCmnd
 
-		when (opAck) {
+		when (STANDS(ACK_BUTTON, opAck)) {
 			limitStop = NO_LIMIT;
 			opAlert = 0;
 			pvPut(opAlert);
@@ -1178,8 +1192,7 @@ ss hr_Ctl
 			if (hrCtlDebug) %%printf("hrCtl:dInputChanged: entry\n");
 		}
 		when () {
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg2, "Set to Manual Mode");
 			pvPut(seqMsg2);
 			%%pVar->D1 = hrCtl_calc2dSpacing(pVar, 1, pVar->A1, pVar->H1, pVar->K1, pVar->L1);
@@ -1219,9 +1232,9 @@ ss hr_Ctl
 				pvPut(opAlert);
 			}
 			if (button == E_INC) {
-				ETweakInc = 0; pvPut(ETweakInc);
+				ANSWER(E_INC, ETweakInc);
 			} else {
-				ETweakDec = 0; pvPut(ETweakDec);
+				ANSWER(E_DEC, ETweakDec);
 			}
 		} state eChanged
 
@@ -1245,9 +1258,9 @@ ss hr_Ctl
 				pvPut(opAlert);
 			}
 			if (button == L_INC) {
-				LTweakInc = 0; pvPut(LTweakInc);
+				ANSWER(L_INC, LTweakInc);
 			} else {
-				LTweakDec = 0; pvPut(LTweakDec);
+				ANSWER(L_DEC, LTweakDec);
 			}
 		} state lChanged
 
@@ -1270,9 +1283,9 @@ ss hr_Ctl
 				pvPut(opAlert);
 			}
 			if (button == TH_INC) {
-				th1TweakInc = 0; pvPut(th1TweakInc);
+				ANSWER(TH_INC, th1TweakInc);
 			} else {
-				th1TweakDec = 0; pvPut(th1TweakDec);
+				ANSWER(TH_DEC, th1TweakDec);
 			}
 		} state thChanged
 
@@ -1295,9 +1308,9 @@ ss hr_Ctl
 				pvPut(opAlert);
 			}
 			if (button == TH2_INC) {
-				th2TweakInc = 0; pvPut(th2TweakInc);
+				ANSWER(TH2_INC, th2TweakInc);
 			} else {
-				th2TweakDec = 0; pvPut(th2TweakDec);
+				ANSWER(TH2_DEC, th2TweakDec);
 			}
 		} state thChanged
 
@@ -1308,9 +1321,9 @@ ss hr_Ctl
 			sprintf(seqMsg1, "Tweaked world");
 			pvPut(seqMsg1);
 			if (button == WORLD_INC) {
-				worldTweakInc = 0; pvPut(worldTweakInc);
+				ANSWER(WORLD_INC, worldTweakInc);
 			} else {
-				worldTweakDec = 0; pvPut(worldTweakDec);
+				ANSWER(WORLD_DEC, worldTweakDec);
 			}
 		} state calcMovements
 
@@ -1390,8 +1403,7 @@ ss hr_Ctl
 				pvPut(seqMsg1);
 				opAlert = 1;
 				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 				sprintf(seqMsg2, "Set to Manual Mode");
 				pvPut(seqMsg2);
 			}
@@ -1401,8 +1413,7 @@ ss hr_Ctl
 				pvPut(seqMsg1);
 				opAlert = 1;
 				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 				sprintf(seqMsg2, "Set to Manual Mode");
 				pvPut(seqMsg2);
 			}
@@ -1518,7 +1529,7 @@ ss hr_Ctl
 			button = putPass;
 		} state tweak
 
-		when (autoMode || putPass == PUT_NOW) {
+		when (IN_AUTO || putPass == PUT_NOW) {
 			if (hrCtlDebug) %%printf("hrCtl:moveHR: putting to motors\n");
 			MOVE_BEGINS;
 			if (opMode != 0) {
@@ -1579,8 +1590,7 @@ ss hr_Ctl
 			} 
 			opAlert = 1;
 			pvPut(opAlert);
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg2, "Setting to Manual Mode");
 			pvPut(seqMsg2);
 		} state stopHR
@@ -1665,8 +1675,7 @@ ss hr_Ctl
 					sprintf(seqMsg1, "Somebody moved one of my motors.");
 					pvPut(seqMsg1);
 				}
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 				HOLD_PUT;
 			}
 			/* Calc and put readback values. */
@@ -1710,8 +1719,7 @@ ss hr_Ctl
 			}
 			if (opAlert) {
 				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 				sprintf(seqMsg2, "Set to manual mode");
 				pvPut(seqMsg2);
 			}
@@ -1782,6 +1790,10 @@ ss updatePsuedo
 		entry {
 			if (hrCtlDebug) %%printf("hrCtl:updatePsuedo:update: entry\n");
 		}
+		when (!cut && !OURS_HERE) {
+			cut = 1;
+		} state update
+
 		when (efTestAndClear(phi1MotRdbkPseudo_mon)) {
 			phi1MotRdbkEcho = phi1MotRdbk;
 			pvPut(phi1MotRdbkEcho);

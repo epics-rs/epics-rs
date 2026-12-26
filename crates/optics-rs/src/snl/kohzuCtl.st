@@ -609,13 +609,24 @@ int willViolateLimit;
 	ASK(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, lambdaLo, lambdaHi); \
 	ASK(ASKED_E, E, EReq, E_mon, ELo, EHi); \
 	THE_LAST_COUNTS
+#define SHOWN(EACH) \
+	EACH(EHi) EACH(ELo) EACH(lambdaHi) EACH(lambdaLo) EACH(thetaHi) \
+	EACH(thetaLo) EACH(D) EACH(thetaMotDesired) EACH(yMotDesired) EACH(zMotDesired) \
+	EACH(thetaRdbk) EACH(lambdaRdbk) EACH(ERdbk) EACH(thetaMotRdbkEcho) EACH(yMotRdbkEcho) \
+	EACH(zMotRdbkEcho) EACH(thetaMotVelEcho) EACH(yMotVelEcho) EACH(zMotVelEcho) EACH(thetaMotCmdEcho) \
+	EACH(yMotCmdEcho) EACH(zMotCmdEcho) EACH(thetaDmovEcho) EACH(yDmovEcho) EACH(zDmovEcho)
+#define ASKED_FOR(EACH)	EACH(E) EACH(lambda) EACH(theta) EACH(kohzuMoving)
+#define BUTTONS(EACH) \
+	EACH(PUT_BUTTON, putVals) EACH(E_INC, ETweakInc) EACH(E_DEC, ETweakDec) \
+	EACH(L_INC, LTweakInc) EACH(L_DEC, LTweakDec) EACH(TH_INC, thTweakInc) \
+	EACH(TH_DEC, thTweakDec)
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
-#define TWEAKED	(ETweakInc+ETweakDec+LTweakInc+LTweakDec+thTweakInc+thTweakDec)
+#define TWEAKED	(TWEAKS_AFTER(NO_PUT, 0) != 0)
 #define TWEAKS_AFTER(PASS, ELSE) \
 	E_TWEAKS_AFTER(PASS, \
-	FIRST(TH_INC, thTweakInc, PASS, \
-	FIRST(TH_DEC, thTweakDec, PASS, ELSE)))
+	FIRST(TH_INC, PRESSED(TH_INC, thTweakInc), PASS, \
+	FIRST(TH_DEC, PRESSED(TH_DEC, thTweakDec), PASS, ELSE)))
 #define TYPED_AFTER(PASS) \
 	FIRST(FOR_LATTICE, LATTICE_TYPED, PASS, \
 	FIRST(FOR_SETPOINT, asked, PASS, \
@@ -687,12 +698,9 @@ state initSequence {
 		pvGet(theta);
 		hc = 12.3984244;
 		radConv = 57.2958;
-		putVals = 0;
-		pvPut(putVals);
-		autoMode = 0;
-		pvPut(autoMode);
-		opAck = 0;
-		pvPut(opAck);
+		ANSWER(PUT_BUTTON, putVals);
+		TO_MANUAL;
+		ANSWER(ACK_BUTTON, opAck);
 		/* C defect: strcpy and strcat wrote P and M_* unbounded into the
 		 * 40-byte names, past them when the two exceed 39 chars. */
 %{
@@ -818,7 +826,7 @@ state waitForCmndReady {
 		pvPut(yDmovEcho);
 		zDmovEcho = zDmov;
 		pvPut(zDmovEcho);
-		if (autoMode || useSetMode) {
+		if (IN_AUTO || useSetMode) {
 			thetaRdbk = thetaMotRdbk;
 			pvPut(thetaRdbk);
 			lambdaRdbk = D*sin(thetaRdbk/radConv);
@@ -826,8 +834,7 @@ state waitForCmndReady {
 			ERdbk = hc/lambdaRdbk;
 			pvPut(ERdbk);
 		}
-		opAck = 0;
-		pvPut(opAck);
+		ANSWER(ACK_BUTTON, opAck);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: kohzuMoving=%d; kohzuDone=%d\n", kohzuMoving, kohzuDone);
 		READY_FOR_REQUESTS;
 		if (MOVING_ENDS) {
@@ -877,7 +884,12 @@ state waitForCmnd {
 		LOOK;
 	} state request
 
-	when (efTestAndClear(kMbusy)) {
+	when (cut && OURS_HERE && delay(.1)) {
+		LINE_BACK;
+		efClear(kMbusy);
+	} state waitForCmndReady
+
+	when (!cut && efTestAndClear(kMbusy)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:kMbusy\n");
 		movingNow = MOVING; pvGet(movingNow);
 		LOOK;
@@ -891,7 +903,7 @@ state waitForCmnd {
 		SPEEDS_BACK;
 	} state waitForCmndReady
 
-	when (putVals && delay(.1)) {
+	when (PUT_PRESSED && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
 	} state calcSpeeds
 
@@ -908,7 +920,7 @@ state waitForCmnd {
 		lsSeen = LS_CLOSED;
 	} state waitForCmnd
 
-	when (opAck) {
+	when (STANDS(ACK_BUTTON, opAck)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:opAck\n");
 		limitStop = NO_LIMIT;
 		opAlert = 0;
@@ -922,8 +934,7 @@ state waitForCmnd {
 
 state offsetChanged {
 	when () {
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		/* C defect: sprintf wrote this %f message unbounded into the 40-byte
 		 * seqMsg1, past it for a yOffset of 1e12 or more, or -1e11 or less. */
 		%%snprintf(seqMsg1, sizeof(seqMsg1), "y offset changed to %f", yOffset);
@@ -972,11 +983,9 @@ state tweak {
 			pvPut(opAlert);
 		}
 		if (button == E_INC) {
-			ETweakInc = 0;
-			pvPut(ETweakInc);
+			ANSWER(E_INC, ETweakInc);
 		} else {
-			ETweakDec = 0;
-			pvPut(ETweakDec);
+			ANSWER(E_DEC, ETweakDec);
 		}
 	} state eChanged
 
@@ -994,11 +1003,9 @@ state tweak {
 			pvPut(opAlert);
 		}
 		if (button == L_INC) {
-			LTweakInc = 0;
-			pvPut(LTweakInc);
+			ANSWER(L_INC, LTweakInc);
 		} else {
-			LTweakDec = 0;
-			pvPut(LTweakDec);
+			ANSWER(L_DEC, LTweakDec);
 		}
 	} state lChanged
 
@@ -1016,11 +1023,9 @@ state tweak {
 			pvPut(opAlert);
 		}
 		if (button == TH_INC) {
-			thTweakInc = 0;
-			pvPut(thTweakInc);
+			ANSWER(TH_INC, thTweakInc);
 		} else {
-			thTweakDec = 0;
-			pvPut(thTweakDec);
+			ANSWER(TH_DEC, thTweakDec);
 		}
 	} state thChanged
 
@@ -1031,8 +1036,7 @@ state tweak {
 state dInputChanged {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:dInputChanged\n");
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Set to Manual Mode");
 		pvPut(seqMsg2);
 		D = kohzuCtl_calc2dSpacing();
@@ -1140,8 +1144,7 @@ state thChanged {
 			pvPut(opAlert);
 			SHOW(ASKED_THETA, theta, theta < thetaLo ? thetaLo : theta > thetaHi ? thetaHi : theta);
 			if (riskAverse) {
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 				sprintf(seqMsg2, "Set to Manual Mode");
 				pvPut(seqMsg2);
 			} else {
@@ -1177,8 +1180,7 @@ state calcMovements {
 				pvPut(seqMsg2);
 				opAlert = 1;
 				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 			} else {
 				willViolateLimit = 1;
 			}
@@ -1194,8 +1196,7 @@ state calcMovements {
 				pvPut(seqMsg2);
 				opAlert = 1;
 				pvPut(opAlert);
-				autoMode = 0;
-				pvPut(autoMode);
+				TO_MANUAL;
 			} else {
 				willViolateLimit = 1;
 			}
@@ -1297,7 +1298,7 @@ state moveKohzu {
 		efClear(yOffset_mon);
 	} state offsetChanged
 
-	when (autoMode || putPass == PUT_NOW || useSetMode) {
+	when (IN_AUTO || putPass == PUT_NOW || useSetMode) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
 		if (speedControl && !sped && oldThSpeed >= 0 && oldYSpeed >= 0 && oldZSpeed >= 0) {
 			SPEED(LS_THETA, thSpeedCmd, newThSpeed);
@@ -1407,8 +1408,7 @@ state updateRdbk {
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stopKohzu
@@ -1420,8 +1420,7 @@ state updateRdbk {
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stopKohzu
@@ -1433,8 +1432,7 @@ state updateRdbk {
 		pvPut(seqMsg1);
 		opAlert = 1;
 		pvPut(opAlert);
-		autoMode = 0;
-		pvPut(autoMode);
+		TO_MANUAL;
 		sprintf(seqMsg2, "Setting to Manual Mode");
 		pvPut(seqMsg2);
 	} state stopKohzu
@@ -1490,8 +1488,7 @@ state thetaMotStopped {
 				sprintf(seqMsg2, "Hit MOVE to Adjust Y & Z");
 				pvPut(seqMsg2);
 			}
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			HOLD_PUT;
 		}
 		GIVE(ASKED_THETA, theta, thetaMotRdbk);
@@ -1547,8 +1544,7 @@ state chkMotorLimits {
 		}
 		if (opAlert) {
 			pvPut(opAlert);
-			autoMode = 0;
-			pvPut(autoMode);
+			TO_MANUAL;
 			sprintf(seqMsg2, "Set to Manual Mode");
 			pvPut(seqMsg2);
 		}
@@ -1607,6 +1603,10 @@ state init {
 }
 
 state update {
+	when (!cut && !OURS_HERE) {
+		cut = 1;
+	} state update
+
 	when (efTestAndClear(thetaMotRdbkPseudo_mon)) {
 		thetaMotRdbkEcho = thetaMotRdbk;
 		pvPut(thetaMotRdbkEcho);

@@ -4616,7 +4616,7 @@ mod tests {
 
     #[test]
     fn escaped_c_at_a_block_start_runs_with_the_statements() {
-        // ml_monoCtl.st:610-611: in a function body C's block definitions
+        // ml_monoCtl.st:621-622: in a function body C's block definitions
         // are statements that reach the program's variables
         let (code, diag) = translate(
             "program p\nint x;\nss a {\nstate s {\nwhen () {\n\

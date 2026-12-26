@@ -62,7 +62,8 @@ impl Line {
         self.0.lock().unwrap().cut();
     }
 
-    /// Is cut at the next put of `pv`, which the server does not hear.
+    /// Is cut at the next put of `pv`, which the server does not hear. One of 1
+    /// does not count: Moving is put to it again and again.
     pub fn cut_at_a_put_of(&self, pv: &str) {
         self.0.lock().unwrap().cut_at = Some(pv.to_owned());
     }
@@ -191,7 +192,10 @@ fn asks(
             }
             CA_PROTO_WRITE => {
                 let mut state = on.lock().unwrap();
-                if pv.is_some() && state.cut_at == pv {
+                if pv.is_some()
+                    && state.cut_at == pv
+                    && !said[CaHeader::SIZE..].starts_with(&[0, 1])
+                {
                     state.cut();
                     return Ok(());
                 }

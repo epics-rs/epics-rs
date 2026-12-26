@@ -27,6 +27,25 @@ option -w;
 #define MAX_GAIN      15
 #define UNUSED_GAIN   7
 
+/* As in seqPVmacros.h, and keeps in unput how a put failed. */
+#undef PVPUT
+#define PVPUT(_VAR_,_EXPR_)	\
+  {				\
+    _VAR_ = ( _EXPR_ );		\
+    if( pvPut(_VAR_,SYNC) != pvStatOK && pvAssigned(_VAR_) )	\
+      unput |= pvStatus(_VAR_) == pvStatDISCONN ? LOST : REFUSED;	\
+  }
+#define LOST          1
+#define REFUSED       2
+
+/* Channels, as links() gives them; one without a name, as "{NO}" may be,
+   counts as here. */
+#define BITS          15
+#define IDX           16
+#define HERE(v)       (!pvAssigned(v) || pvConnected(v))
+#define READ(v,ch)    (!pvAssigned(v) || pvGet(v,SYNC) == pvStatOK || \
+                       unread(pvStatus(v),ch))
+
 PV(int,t0,"{G1}",EvFlag);
 PV(int,t1,"{G2}",EvFlag);
 PV(int,t2,"{G3}",EvFlag);
@@ -59,25 +78,87 @@ char* SNLtaskName;
    A request for the index gainidx has brings no event, so a bit changed from
    outside is shown over it, as in C. Their time stamps do not tell which came
    first: the bits' IOC has a clock of its own. */
-int idxSeen;
+int idxSeen;       /* -1: what gainidx holds when it comes is no request */
+double seenTime;   /* the time stamp of idxSeen */
+int idxPut;        /* what showIdx() put and could not look at, or idxSeen */
 char *idxName;
 
-void lookAtIdx()
+/* The amplifier's bits or gainidx may be in an IOC that comes later, or goes
+   and comes back.  What gainidx then holds beside the bits is no request: it
+   follows them.  A request the program has heard is owed to the bits until
+   they have it, or until one that took it is changed by somebody else. */
+int met;           /* the channels whose coming has been taken account of */
+int lost;          /* those that were away since they were read last */
+int came;
+int heard;         /* gainidx has an event the program could not look at */
+int owed;          /* the index the bits have yet to take, -1: none */
+int took;          /* the bits that took their part of it */
+int unput;
+
+%{
+/* a time stamp in seconds */
+static double secs(epicsTimeStamp stamp)
 {
-    pvGet(idxNow,SYNC);
-    idxSeen = idxNow;
+    return(stamp.secPastEpoch + 1.e-9*stamp.nsec);
+}
+}%
+
+int links()
+{
+    return HERE(t0) | (HERE(t1) << 1) | (HERE(t2) << 2) | (HERE(tx) << 3) |
+        (pvConnected(idxNow) << 4) | (pvConnected(gain) << 5);
+}
+
+int unmet()
+{
+    int here = links();
+    met &= here;
+    took &= here;
+    lost |= ~here;
+    if( !(here & IDX) && efTest(gainidx_mon) ) heard = 1;
+    return here & ~met;
+}
+
+/* One that is silent is read again as soon as it answers. */
+int unread(int status, int channels)
+{
+    if( status == pvStatTIMEOUT ) met &= ~channels;
+    return 0;
+}
+
+int readIdx()
+{
+    if( !READ(idxNow,IDX) ) return 0;
+    lost &= ~IDX;
+    return 1;
+}
+
+int readBits()
+{
+    if( !READ(t0,BITS) || !READ(t1,BITS) || !READ(t2,BITS) || !READ(tx,BITS) )
+        return 0;
+    lost &= ~BITS;
+    return 1;
+}
+
+void sawIdx()
+{
+    idxSeen = idxPut = idxNow;
+    seenTime = secs(pvTimeStamp(idxNow));
+    heard = 0;
 }
 
 void showIdx(int idx)
 {
     %{dbScanLockGuard held(idxName);}%
-    pvGet(idxNow,SYNC);
-    if( idxNow == idxSeen )
-    {
-        idxNow = idx;
-        pvPut(idxNow);
-        lookAtIdx();   /* pvPut is OK when it is refused */
-    }
+    if( !(met & IDX) || !readIdx() ) return;
+    if( idxNow != idxSeen && idxNow != idxPut ) return;
+    idxNow = idx;
+    if( pvPut(idxNow) != pvStatOK ) return;
+    idxPut = idx;
+    if( !readIdx() ) return;
+    if( idxNow == idx ) sawIdx();   /* pvPut is OK when it is refused */
+    else idxPut = idxSeen;
 }
 
 ss femto
@@ -90,13 +171,18 @@ ss femto
             SNLtaskName = macValueGet("name");
 
             idxName = pvName(gainidx);
+            curgain = -1;
+            idxSeen = idxPut = -1;
+            heard = 0;
+            owed = -1;
+            took = 0;
+            lost = IDX | BITS;
+            met = links();
             efClear(gainidx_mon);
-            lookAtIdx();
+            if( (met & IDX) && readIdx() ) sawIdx();
 
-            pvGet(t0,SYNC);
-            pvGet(t1,SYNC);
-            pvGet(t2,SYNC);
-            pvGet(tx,SYNC);
+            /* C defect fixed: a bit that could not be read was one that is off. */
+            if( (met & BITS) != BITS || !readBits() ) state idle;
 
             b0 = t0; b1 = t1; b2 = t2; bx = tx;
 
@@ -128,7 +214,6 @@ ss femto
                 DEBUG_PRINT(4,"resetting gain to 1e11");
             }
 
-            curgain = -1;
             req = newidx;
             showIdx(newidx);
             PVPUT(gain,pow(10,powers[newidx]));
@@ -144,8 +229,39 @@ ss femto
             efClear(debug_flag_mon);
 
             DEBUG_PRINT(2,"init complete");
+            /* C defect fixed: a bit changed since the read above was put back. */
+            if( t0 != b0 || t1 != b1 || t2 != b2 || tx != bx ) state updateGain;
         } state changeGain
 
+    }
+
+    /* A channel has come, at the start or after a loss.  updateGain shows the
+       bits and drives nothing. */
+    state meet
+    {
+        when()
+        {
+            came = unmet();
+            met |= came;
+            if( (lost & IDX) && (lost & BITS) && !heard && owed < 0 ) idxSeen = -1;
+            if( (came & IDX) && readIdx() )
+            {
+                /* The time stamp is 0 until the record is processed. */
+                if( idxSeen >= 0 && idxNow != idxSeen && idxNow != idxPut &&
+                    secs(pvTimeStamp(idxNow)) != 0 )
+                    efSet(gainidx_mon);   /* put while the program was cut off */
+                else
+                    sawIdx();
+            }
+            if( (met & BITS) != BITS || !readBits() ) state idle;
+            curgain = -1;
+            if( owed >= 0 )
+            {
+                req = owed;
+                showIdx(req);
+                state changeGain;
+            }
+        } state updateGain
     }
 
     state updateGain
@@ -164,6 +280,7 @@ ss femto
             }
             sprintf(msg,"gainidx = %d",newidx);
             DEBUG_PRINT(2,msg);
+            if( (newidx ^ owed) & took ) owed = -1;
 
             if( newidx >= MAX_GAIN || newidx == UNUSED_GAIN )
             {
@@ -188,17 +305,17 @@ ss femto
 
     state changeGain
     {
+        when( unmet() & BITS ) {} state meet
+
         /* C: until a gain is applied curgain is -1, and the reject clauses
            below index powers[curgain], an out-of-bounds read. A request
-           that would be rejected then takes init's invalid-gain fallback.
+           that would be rejected is then dropped: the bits have not come.
            Every clause tests req, the copy taken on entry, never gainidx. */
         when( curgain < MIN_GAIN && ( req < MIN_GAIN || req > MAX_GAIN ||
               req == UNUSED_GAIN || req == MAX_GAIN ) )
         {
-            req = 6;
-            showIdx(req);
-            DEBUG_PRINT(4,"resetting gain to 1e11");
-        } state changeGain
+            DEBUG_PRINT(2,"Requested gain invalid!");
+        } state idle
 
         when( curgain == req )
         {
@@ -233,6 +350,7 @@ ss femto
         {
             sprintf(msg,"gain %d selected",req);
             DEBUG_PRINT(2,msg);
+            unput = 0;
 
             /* 1e5 V/A gain, high speed */
             if( req == 0 )
@@ -360,6 +478,12 @@ ss femto
                 PVPUT(tx, 1);
             }
 
+            /* C defect fixed: bits that were not taken were shown as if. */
+            took = met & BITS;
+            if( unput ) met &= ~BITS;
+            if( !(unput & LOST) ) owed = -1;
+            if( unput == REFUSED ) state idle;
+
             curgain = req;
             PVPUT(gain,pow(10,powers[req]));
 
@@ -379,18 +503,24 @@ ss femto
             DEBUG_PRINT(1,msg);
         } state idle
 
+        when( unmet() ) {} state meet
+
         /* C tested the bits first, and updateGain then wrote over the request. */
-        when( pvConnected(idxNow) && efTestAndClear(gainidx_mon) )
+        when( (met & IDX) && efTestAndClear(gainidx_mon) )
         {
             /* C defect fixed: a request was dropped when the record did not
-               answer in time.  One lost with its connection comes again. */
-            if( pvGet(idxNow,SYNC) != pvStatOK )
-            {
-                if( pvStatus(idxNow) == pvStatTIMEOUT ) efSet(gainidx_mon);
-                state idle;
-            }
-            idxSeen = idxNow;
+               answer in time.  meet reads it again. */
+            heard = !readIdx();
+            if( heard || ( idxNow == idxSeen &&
+                           secs(pvTimeStamp(idxNow)) == seenTime ) ) state idle;
+            sawIdx();
             req = idxNow;
+            if( req >= MIN_GAIN && req < MAX_GAIN && req != UNUSED_GAIN &&
+                ( owed >= 0 || req != curgain ) )
+            {
+                owed = req;
+                took = 0;
+            }
             DEBUG_PRINT(2,"gain change");
         } state changeGain
 

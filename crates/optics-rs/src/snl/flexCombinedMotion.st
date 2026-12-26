@@ -42,6 +42,7 @@ int num_retries;
 int coarse_sent;
 int coarse_limit;
 int stop_looks;
+int pos_looks;
 double set_point_time;
 double stop_time;
 char* stopName;
@@ -53,7 +54,7 @@ PV(double,  mode,            "{P}{M}:mode.VAL",          Monitor);
 PV(double,  deadband,        "{P}{M}:deadband.VAL",      Monitor);
 PV(double,  retries,         "{P}{M}:retries.VAL",       NoMon);
 PV(double,  max_retries,     "{P}{M}:maxRetries.VAL",    Monitor);
-PV(double,  pos_monitor,     "{P}{C}:pos",               Monitor);
+PV(double,  pos,             "{P}{C}:pos",               NoMon);
 PV(double,  fine_val_put,    "{P}{FM}.VAL",              NoMon);
 PV(double,  fine_rbv,        "{P}{FM}.RBV",              Monitor);
 PV(double,  coarse_rel_put,  "{P}{CM}.RLV",              NoMon);
@@ -93,19 +94,18 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
 /* C defect fixed: C sends an axis also a target that is not a number. */
 #define SENDABLE(target) ((target) - (target) == 0.)
 
-/* The position, not a number where the sensor is gone, disabled or could not be
-** read; an alarm of the position itself does not count.
-** C defect fixed: C goes on with the last position, and sends the same move
-** again and again. */
-double sensedPos(void)
+/* Whether the last get of the position has brought one: a number, without an alarm
+** that says the sensor is disabled or could not be read. Any other alarm is one of
+** the position itself, and does not count. */
+int posRead(void)
 {
-  if (!pvConnected(pos_monitor)
-      || pvStatus(pos_monitor) == pvStatREAD
-      || pvStatus(pos_monitor) == pvStatCOMM
-      || pvStatus(pos_monitor) == pvStatTIMEOUT
-      || (pvStatus(pos_monitor) == pvStatDISABLE && pvSeverity(pos_monitor) == pvSevrINVALID))
-    return 0. / 0.;
-  return pos_monitor;
+  return pvGetComplete(pos)
+      && pvSeverity(pos) != pvSevrERROR
+      && pvStatus(pos) != pvStatREAD
+      && pvStatus(pos) != pvStatCOMM
+      && pvStatus(pos) != pvStatTIMEOUT
+      && !(pvStatus(pos) == pvStatDISABLE && pvSeverity(pos) == pvSevrINVALID)
+      && SENDABLE(pos);
 }
 
 /* A stop pressed since the last call, at stop_time. A 0 releases the button, and
@@ -240,15 +240,68 @@ ss combinedMotionMain
       /* Also calcDistance when the value doesnt change, since this locks-in the feedback.
          Eventually there could be a lock-in button to do this and this block could go to 
          the idle state instead of calcDistance. */
-      DEBUG_PRINT(3, "checkSetPoint -> calcDistance");
-    } state calcDistance
+      DEBUG_PRINT(3, "checkSetPoint -> readPos");
+    } state readPos
   
     when ( new_set_point != last_set_point )
     {
       DEBUG_PRINT2(5, "last_set_point = %f ; new_set_point = %f", last_set_point, new_set_point);
       last_set_point = new_set_point;
-      DEBUG_PRINT(3, "checkSetPoint -> calcDistance");
+      DEBUG_PRINT(3, "checkSetPoint -> readPos");
+    } state readPos
+  }
+
+  /* The only state that reads the sensor, and by a get: a monitored value may be from
+  ** before the sensor was lost. No axis is sent anywhere until the get has brought a
+  ** position; after 5 s without one the set point is given up.
+  ** C defect fixed: C goes on with the last position, and sends the same move
+  ** again and again. */
+  state readPos
+  {
+    entry
+    {
+      pos_looks = 0;
+      pvGetCancel(pos);
+      pvGet(pos, ASYNC);
+    }
+
+    when ( efTest(stop_mon) && stopPressed() )
+    {
+      DEBUG_PRINT(3, "readPos -> abort");
+    } state abort
+
+    when ( stoppedMoveBegun() )
+    {
+      efSet(set_point_mon);
+      DEBUG_PRINT(3, "readPos -> abort: the move has begun");
+    } state abort
+
+    when ( coarse_sent && posRead() )
+    {
+      DEBUG_PRINT(3, "readPos -> afterMove");
+    } state afterMove
+
+    when ( !coarse_sent && posRead() )
+    {
+      DEBUG_PRINT(3, "readPos -> calcDistance");
     } state calcDistance
+
+    when ( efTest(set_point_mon) )
+    {
+      DEBUG_PRINT(3, "readPos -> idle: a new set point");
+    } state idle
+
+    when ( pos_looks == 50 )
+    {
+      DEBUG_PRINT(1, "readPos -> resetBusy: the sensor is gone, or gives no number");
+    } state resetBusy
+
+    when ( delay(0.1) )
+    {
+      pos_looks += 1;
+      if (pvGetComplete(pos))
+        pvGet(pos, ASYNC);
+    } state readPos
   }
 
   state calcDistance
@@ -256,10 +309,10 @@ ss combinedMotionMain
     entry
     {
       /* requested fine position */
-      dist_calc = new_set_point - sensedPos() + fine_rbv;
+      dist_calc = new_set_point - pos + fine_rbv;
       upper = upper_limit;
       lower = lower_limit;
-      DEBUG_PRINT3(5, "dist_calc=%f, pos_monitor=%f, fine_rbv=%f", dist_calc, pos_monitor, fine_rbv);
+      DEBUG_PRINT3(5, "dist_calc=%f, pos=%f, fine_rbv=%f", dist_calc, pos, fine_rbv);
     }
     
     /* C defect fixed: C looks at stop only in idle and, too late, in
@@ -272,7 +325,7 @@ ss combinedMotionMain
     /* A limit that is not a number limits nothing. */
     when ( !SENDABLE(dist_calc) || (mode == 3 && (upper != upper || lower != lower)) )
     {
-      DEBUG_PRINT(1, "calcDistance -> resetBusy: a value is not a number, or the sensor is gone");
+      DEBUG_PRINT(1, "calcDistance -> resetBusy: a value is not a number");
     } state resetBusy
 
     when ( mode == 3 )
@@ -415,7 +468,7 @@ ss combinedMotionMain
 
     when ( pvPutComplete(coarse_rel_put) && coarse_dmov == 1 )
     {
-      DEBUG_PRINT(3, "waitMove -> afterMove");
+      DEBUG_PRINT(3, "waitMove -> readPos");
       pvGet(coarse_lvio, SYNC);
       pvGet(coarse_hls, SYNC);
       pvGet(coarse_lls, SYNC);
@@ -426,7 +479,7 @@ ss combinedMotionMain
         coarse_limit = -1;
       else
         coarse_limit = 0;
-    } state afterMove
+    } state readPos
   }
 
   state abort
@@ -524,7 +577,7 @@ ss combinedMotionMain
   state maybeRetry
   {
     entry {
-      pos_error = new_set_point - sensedPos();
+      pos_error = new_set_point - pos;
       if (deadband < coarse_mres)
         act_db = coarse_mres;
       else
@@ -566,21 +619,14 @@ ss combinedMotionMain
   state moveFine
   {
     entry {
-      if ( mode != 3)
-      {
-        /* fine_pos is the same calc as dist_calc, but we recalculate it because pos_mon and fine_rbv have changed */
-        fine_pos = new_set_point - sensedPos() + fine_rbv;	  
-      }
-      else
-      {
-        /* Do not recalculate the fine position in fine mode; the position may have been restricted by the limits */
-        fine_pos = dist_calc;
-      }
+      /* Do not recalculate the fine position; it may have been restricted by the limits, and
+      ** fine_rbv may have changed since the position was read. */
+      fine_pos = dist_calc;
     }
     
     when ( !SENDABLE(fine_pos) )
     {
-      DEBUG_PRINT(1, "moveFine -> resetBusy: the position is not a number, or the sensor is gone");
+      DEBUG_PRINT(1, "moveFine -> resetBusy: the position is not a number");
     } state resetBusy
 
     when ()

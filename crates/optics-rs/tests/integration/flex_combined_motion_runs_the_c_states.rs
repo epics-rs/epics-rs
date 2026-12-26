@@ -271,9 +271,14 @@ async fn beyond(ioc: &PvDatabase, pv: &str, want: f64) {
 
 /// `pv` reads `want` now and for the next half second.
 async fn holds(ioc: &PvDatabase, pv: &str, want: f64) {
-    for _ in 0..50 {
+    // absence-window: that a value stays shows in no event.
+    let end = task::deadline_from_now(Duration::from_millis(500));
+    loop {
         let got = f64_of(ioc, pv);
         assert!(near(got, want), "{pv} = {got}, C {want}");
+        if task::Instant::now() >= end {
+            return;
+        }
         task::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -1591,8 +1596,8 @@ async fn a_mode_chosen_in_a_coarse_move_is_gone_on_in() {
     seq_stop(f.tid);
 }
 
-/// A sensor that gives no number ends the set point, before a coarse move
-/// and after it, and the next set point is taken.
+/// A sensor that gives no number after a coarse move ends the set point, and the next one is
+/// taken.
 ///
 /// C defect fixed: no clause of calcDistance and of maybeRetry was true then.
 #[epics_base_rs::epics_test]
@@ -1601,17 +1606,13 @@ async fn a_sensor_without_a_number_ends_the_set_point() {
         return;
     }
     let f = boot(&[]).await;
-    for mode in [0.0, 1.0, 2.0] {
+    for mode in [0.0, 1.0] {
         put(&f.ioc, "X:flex:mode", mode).await;
         put(&f.ioc, "X:cap:pos", 0.0).await;
         command(&f, 20.0).await;
         coarse_moving(&f).await;
         put(&f.ioc, "X:cap:pos", f64::NAN).await;
         done(&f).await;
-        if mode != 2.0 {
-            command(&f, 2.0).await;
-            done(&f).await;
-        }
         holds(&f.ioc, "X:fm.VAL", 0.0).await;
     }
     put(&f.ioc, "X:flex:mode", 0.0).await;
@@ -1622,60 +1623,221 @@ async fn a_sensor_without_a_number_ends_the_set_point() {
     seq_stop(f.tid);
 }
 
-/// A target computed from a value that is not a number, or is infinite, or from
-/// a position that could not be read, goes to no axis in any mode, nor does one
-/// that a limit without a number has not limited. STOP is served meanwhile, and the next set point is carried out
-/// when the value is back.
+/// What the sensor shows when it has not been read, or shows no number.
+const UNREAD: [(&str, f64); 6] = [
+    ("X:cap:pos", f64::NAN),
+    ("X:cap:pos", f64::INFINITY),
+    ("X:cap:pos.STATUS", alarm_status::READ_ALARM as f64),
+    ("X:cap:pos.STATUS", alarm_status::COMM_ALARM as f64),
+    ("X:cap:pos.STATUS", alarm_status::TIMEOUT_ALARM as f64),
+    ("X:cap:pos.STATUS", alarm_status::DISABLE_ALARM as f64),
+];
+const TIMEOUT: (&str, f64) = UNREAD[4];
+
+/// The last target sent to the axis that takes a set point near by.
+#[track_caller]
+fn sent_last(mode: f64, target: f64, why: &str) {
+    let axis = if mode == 2.0 { "RLV" } else { "VAL" };
+    let last = c_axis::sent().pop();
+    assert_eq!(last, Some((axis.to_string(), target)), "{mode} {why}");
+}
+
+/// A set point waits for a reading: busy stays at 1 and no axis is sent anywhere until there
+/// is one, and the move starts from that.
 ///
-/// C defect fixed: C sent NaN to the fine axis in fine mode, to the coarse one
-/// in setup mode, and to both for a home that is not a number; and it went on
-/// with the position read last.
+/// C defect fixed: C goes by the position read last, and sent NaN to the fine axis in fine
+/// mode, to the coarse one in setup mode.
+#[epics_base_rs::epics_test]
+async fn a_set_point_waits_for_a_reading() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
+    for ((pv, bad), mode) in UNREAD.into_iter().zip([0.0, 1.0, 2.0, 3.0, 0.0, 1.0]) {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        put(&f.ioc, pv, bad).await;
+        command(&f, 0.5).await;
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+        assert_eq!(c_axis::sent(), [], "{mode} {pv} {bad}");
+        put(&f.ioc, pv, 0.0).await;
+        done(&f).await;
+        sent_last(mode, 0.5, pv);
+    }
+    seq_stop(f.tid);
+}
+
+/// While a set point waits for a reading, a stop is served, and a new set point takes its place.
+#[epics_base_rs::epics_test]
+async fn a_stop_and_a_set_point_are_served_without_a_reading() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
+    let (pv, bad) = TIMEOUT;
+    for mode in [0.0, 1.0, 2.0, 3.0] {
+        put(&f.ioc, "X:flex:mode", mode).await;
+        put(&f.ioc, pv, bad).await;
+        command(&f, 60.0).await;
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+        let pressed = task::Instant::now();
+        put(&f.ioc, "X:flex:stop", 1.0).await;
+        reaches(&f.ioc, "X:flex:stop", 0.0).await;
+        done(&f).await;
+        let took = pressed.elapsed();
+        assert!(took < Duration::from_secs(4), "{mode}: {took:?}");
+
+        command(&f, 60.0).await;
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+        put(&f.ioc, "X:flex:setPoint", 0.5).await;
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+        put(&f.ioc, pv, 0.0).await;
+        done(&f).await;
+        let sent = c_axis::sent();
+        assert!(sent.iter().all(|(_, to)| *to <= 0.5), "{mode} {sent:?}");
+        assert_eq!(sent.last().map(|(_, to)| *to), Some(0.5), "{mode}");
+    }
+    seq_stop(f.tid);
+}
+
+/// A set point is given up after 5 s without a reading, and one put meanwhile after 5 s of its
+/// own.
+#[epics_base_rs::epics_test]
+async fn a_set_point_without_a_reading_is_given_up() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
+    let (pv, bad) = TIMEOUT;
+    put(&f.ioc, pv, bad).await;
+    command(&f, 1.0).await;
+    for _ in 0..4 {
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+    }
+    let second = task::Instant::now();
+    command(&f, 2.0).await;
+    done(&f).await;
+    let took = second.elapsed();
+    assert!(took >= Duration::from_secs(5), "{took:?}");
+    put(&f.ioc, pv, 0.0).await;
+    holds(&f.ioc, "X:flex:busy", 0.0).await;
+    assert_eq!(c_axis::sent(), []);
+    command(&f, 2.0).await;
+    done(&f).await;
+    sent_last(0.0, 2.0, "back");
+    seq_stop(f.tid);
+}
+
+/// A reading that fails as a coarse move ends delays the set point, and changes nothing else:
+/// the stage gets there, with as many retries as it needs.
+#[epics_base_rs::epics_test]
+async fn a_failed_reading_after_a_coarse_move_only_delays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let follow = r#"
+record(ao, "X:gain") { field(VAL, "1") field(PINI, "YES") }
+record(calcout, "X:place") { field(INPA, "X:cm.RBV CP") field(INPB, "X:fm.RBV CP") field(INPC, "X:gain CP") field(CALC, "A*C+B") field(OUT, "X:cap:pos PP") }
+"#;
+    let presets = [
+        ("X:cm.VELO", 200.0),
+        ("X:cm.ACCL", 0.1),
+        ("X:flex:deadband", 0.01),
+    ];
+    let f = boot_on(&AXES.replace(POSITION, ALARMING), &presets, follow).await;
+    let (pv, bad) = TIMEOUT;
+    for (gain, mode, retries) in [
+        (1.0, 0.0, 0.0),
+        (1.0, 1.0, 0.0),
+        (1.0, 2.0, 0.0),
+        (0.9, 0.0, 0.0),
+        (0.9, 1.0, 3.0),
+        (0.9, 2.0, 3.0),
+    ] {
+        put(&f.ioc, "X:gain", gain).await;
+        put(&f.ioc, "X:flex:mode", mode).await;
+        command(&f, 44.25).await;
+        coarse_moving(&f).await;
+        put(&f.ioc, pv, bad).await;
+        reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
+        let at = f64_of(&f.ioc, "X:cm.VAL");
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+        assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), at, "{gain} {mode}");
+        put(&f.ioc, pv, 0.0).await;
+        done(&f).await;
+        let at = f64_of(&f.ioc, "X:cap:pos");
+        assert!((at - 44.25).abs() < 0.01, "{gain} {mode}: at {at}");
+        assert_eq!(f64_of(&f.ioc, "X:flex:retries"), retries, "{gain} {mode}");
+        command(&f, 0.0).await;
+        done(&f).await;
+    }
+    seq_stop(f.tid);
+}
+
+/// A move whose stop was given up begins while the next set point waits for a reading: it is
+/// stopped at once, and that set point is carried out when the sensor is back.
+#[epics_base_rs::epics_test]
+async fn a_stop_holds_while_a_set_point_waits_for_a_reading() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let axes = AXES.replace(POSITION, ALARMING);
+    let presets = [("X:flex:mode", 2.0), ("X:cm.DLY", 12.0)];
+    let f = boot_on(&axes, &presets, FOLLOW).await;
+    let other = queued(&f, 150.0).await;
+    let (pv, bad) = TIMEOUT;
+    put(&f.ioc, pv, bad).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    done(&f).await;
+    let from = f64_of(&f.ioc, "X:cm.RBV");
+    put(&f.ioc, "X:cm.DLY", 0.0).await;
+    let mut rlv = DbSubscription::subscribe(&f.ioc, "X:cm.RLV").await.unwrap();
+    let next = asked(&f, 5.0).await;
+    holds(&f.ioc, "X:flex:busy", 1.0).await;
+    ends(other).await;
+    let begun = async { while rlv.recv_f64().await == Some(0.0) {} };
+    let begun = task::timeout(FACT_BUDGET, begun).await;
+    begun.expect("the move does not begin");
+    reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
+    holds(&f.ioc, "X:flex:busy", 1.0).await;
+    let went = f64_of(&f.ioc, "X:cm.RBV") - from;
+    assert!(went < 10.0, "{went} from {from}");
+    put(&f.ioc, pv, 0.0).await;
+    ends(next).await;
+    stands(&f).await;
+    let at = f64_of(&f.ioc, "X:cap:pos");
+    assert!((at - 5.0).abs() < 0.1, "at {at}");
+    seq_stop(f.tid);
+}
+
+/// A target computed from a value that is not a number goes to no axis, nor does one that a
+/// limit without a number has not limited. The next set point is carried out when the value
+/// is back.
+///
+/// C defect fixed: C sent NaN to both axes for a home that is not a number.
 #[epics_base_rs::epics_test]
 async fn no_target_without_a_number_goes_out() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = boot_on(&AXES_OF_C.replace(POSITION, ALARMING), &[], "").await;
-    let sensor = [
-        ("X:cap:pos", f64::NAN),
-        ("X:cap:pos", f64::INFINITY),
-        ("X:cap:pos.STATUS", f64::from(alarm_status::READ_ALARM)),
-        ("X:cap:pos.STATUS", f64::from(alarm_status::COMM_ALARM)),
-        ("X:cap:pos.STATUS", f64::from(alarm_status::TIMEOUT_ALARM)),
-        ("X:cap:pos.STATUS", f64::from(alarm_status::DISABLE_ALARM)),
-    ]
-    .into_iter()
-    .flat_map(|(pv, v)| [0.0, 1.0, 2.0, 3.0].map(|mode| (mode, pv, v, 0.5)));
-    let home = [0.0, 1.0, 2.0].map(|mode| (mode, "X:flex:homePos", f64::NAN, 20.0));
+    let f = boot_on(AXES_OF_C, &[], "").await;
+    let home = [0.0, 1.0, 2.0].map(|mode| (mode, "X:flex:homePos", 20.0));
     let limits = [
-        (3.0, "X:flex:upperLimit", f64::NAN, 20.0),
-        (3.0, "X:flex:lowerLimit", f64::NAN, -20.0),
+        (3.0, "X:flex:upperLimit", 20.0),
+        (3.0, "X:flex:lowerLimit", -20.0),
     ];
-    let mut wrong = Vec::new();
-    for (mode, pv, bad, goal) in sensor.chain(home).chain(limits) {
+    for (mode, pv, goal) in home.into_iter().chain(limits) {
         let good = f64_of(&f.ioc, pv);
         put(&f.ioc, "X:flex:mode", mode).await;
-        put(&f.ioc, pv, bad).await;
+        put(&f.ioc, pv, f64::NAN).await;
         command(&f, goal).await;
         done(&f).await;
-        put(&f.ioc, "X:flex:stop", 1.0).await;
-        reaches(&f.ioc, "X:flex:stop", 0.0).await;
-        let out = c_axis::sent();
-        if !out.is_empty() {
-            wrong.push((mode, pv, bad, out));
-        }
-
+        assert_eq!(c_axis::sent(), [], "{mode} {pv}");
+        in_state(&f, "idle").await;
         put(&f.ioc, pv, good).await;
         command(&f, 0.5).await;
         done(&f).await;
-        let axis = if mode == 2.0 { "RLV" } else { "VAL" };
-        assert_eq!(
-            c_axis::sent().last(),
-            Some(&(axis.to_string(), 0.5)),
-            "{mode} {pv}"
-        );
+        sent_last(mode, 0.5, pv);
     }
-    assert!(wrong.is_empty(), "{wrong:?}");
     seq_stop(f.tid);
 }
 
@@ -1700,22 +1862,18 @@ async fn a_position_in_alarm_is_gone_by() {
             put(&f.ioc, "X:flex:mode", mode).await;
             command(&f, 0.5).await;
             done(&f).await;
-            let axis = if mode == 2.0 { "RLV" } else { "VAL" };
-            assert_eq!(
-                c_axis::sent().last(),
-                Some(&(axis.to_string(), 0.5)),
-                "{mode} {status}"
-            );
+            sent_last(mode, 0.5, &status.to_string());
         }
     }
     seq_stop(f.tid);
 }
 
 /// The position is on another IOC, which goes away in a coarse move: that move is the last,
-/// no axis moves while the IOC is gone, and the next set point after it is carried out.
+/// no axis moves while the IOC is gone, and the first set point after it is carried out from
+/// where the stage is then.
 ///
 /// C defect fixed: C sent the move again until the retries were used up, 11 times as far as
-/// asked.
+/// asked, and went by the position from before the loss when the IOC was back.
 #[epics_base_rs::epics_test]
 async fn a_sensor_that_goes_away_moves_no_axis() {
     let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
@@ -1749,26 +1907,33 @@ async fn a_sensor_that_goes_away_moves_no_axis() {
 
     for mode in [0.0, 1.0, 2.0, 3.0] {
         put(&f.ioc, "X:flex:mode", mode).await;
-        for sp in [35.0, 60.0] {
-            command(&f, sp).await;
-            stands(&f).await;
-        }
+        command(&f, 35.0).await;
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
+        command(&f, 60.0).await;
+        holds(&f.ioc, "X:flex:busy", 1.0).await;
         assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0, "mode {mode}");
         assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 0.0, "mode {mode}");
     }
+    stands(&f).await;
 
+    let mut fine = DbSubscription::subscribe(&f.ioc, "X:fm.VAL").await.unwrap();
+    while fine.try_recv_event().is_ok() {}
     there
-        .add_pv("X:cap:pos", EpicsValue::Double(30.0))
+        .add_pv("X:cap:pos", EpicsValue::Double(32.0))
         .await
         .unwrap();
     let deadline = task::deadline_from_now(FACT_BUDGET);
-    while f64_of(&f.ioc, "X:fm.VAL") != 5.0 {
+    while f64_of(&f.ioc, "X:fm.VAL") == 0.0 {
         assert!(task::Instant::now() < deadline, "the sensor is not back");
         command(&f, 35.0).await;
         done(&f).await;
     }
     stands(&f).await;
     assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
+    while let Ok(event) = fine.try_recv_event() {
+        let to = event.value().as_value().and_then(EpicsValue::to_f64);
+        assert_eq!(to, Some(3.0));
+    }
     seq_stop(f.tid);
 }
 

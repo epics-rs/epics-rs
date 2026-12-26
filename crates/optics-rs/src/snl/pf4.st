@@ -166,15 +166,14 @@ double energytimeout;
 ** the programs' E:locals come in the order displayEnergy has shown them:
 ** judgeLocal() pairs off as many as it can, and the rest are an operator's.
 ** An energy of 0 is none: the mono has not been heard yet, or nobody has given
-** an E:local. C put the first to E:local and calculated with it, and at its
-** start put the mono's over an operator's E:local with useMono off. */
+** an E:local, and the mono's counts for it. C put the first to E:local and
+** calculated with it, and at its start put the mono's over an operator's
+** E:local with useMono off. */
 #define SHOW_MONO { \
 	%{epicsGuard<epicsMutex> puts(energyPuts);}% \
 	PVPUT(displayEnergy,monoenergy); \
 	pvGet(useMono,SYNC); \
-	pvGet(localenergy,SYNC); \
-	if (displayEnergy != 0.0 && (useMono || localenergy == 0.0)) \
-		PVPUT(localenergy,displayEnergy); \
+	if (useMono && displayEnergy != 0.0) PVPUT(localenergy,displayEnergy); \
 }
 /* The operator's energy again if a mono's has come after it. C clears
 ** selectenergy_mon here, and with it an operator's switch back to the mono. */
@@ -191,6 +190,7 @@ short  found;                   /* E:local's first event is what was there */
 short  heard;                   /* there were E:locals to judge, */
 short  typed;                   /* an operator's among them; */
 double typedEnergy;             /* the last of these */
+double keV;                     /* what the bank is calculated for */
 short  missed;                  /* a queue may have lost an event */
 double shown[ENERGY_QUEUE];     /* displayEnergy: the last one judged, */
 int    nShown;                  /* and those since */
@@ -467,10 +467,12 @@ ss pf4
             else if( bankctl == 3 )
             {
                 pvGet(localenergy,SYNC);
-                if( localenergy != 0.0 )
+                keV = (localenergy != 0.0) ? localenergy : monoenergy;
+                if( keV != 0.0 )
                 {
+                    energytimeout = 0.0;    /* this is the newest energy */
                     first = !CALCULATED;
-                    RecalcFilters(localenergy,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
+                    RecalcFilters(keV,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
 
                     /* A position asked by now is later than the blades seen,
                     ** and one asked from here on is later than these puts. */
@@ -590,7 +592,7 @@ ss pf4
         /* Monochromator energy change */
         when (efTestAndClear(monoenergy_mon)) {
             SHOW_MONO
-            if (selectenergy) {
+            if (selectenergy || localenergy == 0.0) {
 	            energytimeout = ENERGY_WAIT;
 	            sprintf(msg,"monochromator energy changed to %f",monoenergy);
 	            DEBUG_PRINT(2,msg);

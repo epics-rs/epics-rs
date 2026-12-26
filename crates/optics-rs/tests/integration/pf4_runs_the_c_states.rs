@@ -1232,6 +1232,8 @@ before_the_mono! { false:
         Away, [MONO_OFF, ENERGY_20] => ((0.0, 20.0), 0.0, 0),
     use_mono_on_behind_an_energy_before_a_late_mono_follows_it:
         Late, [ENERGY_20, MONO_ON] => ((1.0, 12.0), 0.0, 0),
+    a_position_with_use_mono_off_and_no_energy_takes_the_late_monos:
+        Late, [MONO_OFF, POSITION_5] => ((0.0, 0.0), 5.0, 0b0101),
 }
 before_the_mono! { true:
     an_energy_typed_in_a_bank_that_goes_on_before_a_late_mono_stays:

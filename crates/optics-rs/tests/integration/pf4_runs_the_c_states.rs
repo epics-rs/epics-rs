@@ -1299,6 +1299,7 @@ async fn without_an_energy(rec: &str) -> (Arc<PvDatabase>, ScanOwner, SeqThreadI
     (ioc, scan, tid)
 }
 
+const HOLD: (&str, EpicsValue) = ("PF:hold", EpicsValue::Enum(1));
 const MONO_12: (&str, EpicsValue) = ("PF:mono", EpicsValue::Double(12.0));
 
 /// The bank ends with `want`, and stays there.
@@ -1353,4 +1354,37 @@ async fn a_blade_while_another_ones_ioc_is_away_stays() {
     ends_with(&ioc, ((1.0, 10.0), 1.0, 0b0001)).await;
     seq_stop(tid);
     serving.abort();
+}
+
+/// A position asked for behind a blade, as the first calculation begins: in
+/// the program's put to `rec`.
+async fn a_position_in_the_first_calculation(rec: &str) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = without_an_energy(rec).await;
+    for put in [RELEASE, BLADE_1, HOLD] {
+        put_all(&ioc, &[put]).await;
+        settle().await;
+    }
+    let puts = async || f64_of(&ioc, "PF:puts").await;
+    let held = puts().await + 1.0;
+    put_all(&ioc, &[MONO_12]).await;
+    assert_eq!(once(puts, held).await, held);
+    for put in [POSITION_5, RELEASE] {
+        put_all(&ioc, &[put]).await;
+        settle().await;
+    }
+    ends_with(&ioc, ((1.0, 12.0), 5.0, 0b0101)).await;
+    seq_stop(tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_position_just_before_the_first_calculation_is_taken() {
+    a_position_in_the_first_calculation(r#"mbbo, "PF:pf:bankA""#).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_position_during_the_first_calculation_is_taken() {
+    a_position_in_the_first_calculation(r#"mbbo, "PF:pf:fPosA""#).await;
 }

@@ -148,6 +148,14 @@ short pos;
 #define BLADES ((b4<<3)|(b3<<2)|(b2<<1)|b1)
 short bladesLast;
 short bladesSeen;
+short first;
+/* fPos for the blades as they are */
+#define SHOW_BLADES { \
+	pos = numInArray(16,bits,BLADES); \
+	PVPUT(filpos,pos); \
+	PVPUT(bitflg,(1 << pos)); \
+	PVPUT(bitsts,bits[pos]); \
+}
 double energytimeout;
 
 /* C defect fixed: C clears localenergy_mon a moment after its own put to
@@ -360,10 +368,7 @@ ss pf4
 			PVPUT(displayBit3, b3);
 			PVPUT(displayBit4, b4);
 
-            pos = numInArray(16,bits,((b4<<3)|(b3<<2)|(b2<<1)|b1));
-            PVPUT(filpos,pos);
-            PVPUT(bitflg,(1 << pos));
-            PVPUT(bitsts,bits[pos]);
+            SHOW_BLADES
 
             bankctl = (bankctl) ? 2 : 0;
             pvPut(bankctl,SYNC);
@@ -464,12 +469,16 @@ ss pf4
                 pvGet(localenergy,SYNC);
                 if( localenergy != 0.0 )
                 {
-                    if( !CALCULATED )
+                    first = !CALCULATED;
+                    RecalcFilters(localenergy,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
+
+                    /* A position asked by now is later than the blades seen,
+                    ** and one asked from here on is later than these puts. */
+                    if( first && !efTest(filpos_mon) )
                     {
-                        if( bladesLast ) efSet(b1_mon);
+                        if( bladesLast ) SHOW_BLADES
                         else efSet(filpos_mon);
                     }
-                    RecalcFilters(localenergy,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
 
                     /* set button names to transmission factors */
                     sprintf(a00,"%.3e",xmit[0]); pvPut(a00,SYNC);

@@ -1312,55 +1312,120 @@ async fn ends_with(ioc: &PvDatabase, want: Bank) {
     assert_eq!(read().await, want);
 }
 
-/// A blade put in during a put of `init`, whose display bit is written behind
-/// that.
-#[epics_base_rs::epics_test]
-async fn a_blade_that_init_itself_shows_stays() {
+/// `puts` made while the program is held in a put of `init`.
+async fn puts_during_init(puts: &[(&str, EpicsValue)], want: Bank) {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let (ioc, _scan, tid) = without_an_energy(DISPLAY_BIT).await;
     assert_eq!(seq_current_state(tid), Some("init"));
-    for put in [BLADE_2, RELEASE, MONO_12] {
-        put_all(&ioc, &[put]).await;
+    for put in puts.iter().chain(&[RELEASE, MONO_12]) {
+        put_all(&ioc, std::slice::from_ref(put)).await;
         settle().await;
     }
-    ends_with(&ioc, ((1.0, 12.0), 2.0, 0b0010)).await;
+    ends_with(&ioc, want).await;
     seq_stop(tid);
 }
 
-/// A blade put in while `init` waits for the IOC of another one.
-#[cfg(tokio_backend)]
+/// Its display bit is written behind the put that holds.
 #[epics_base_rs::epics_test]
-async fn a_blade_while_another_ones_ioc_is_away_stays() {
-    let Some(port) = guarded_motor::rerun() else {
-        return;
-    };
-    let (ioc, _scan) = pf4_ioc(guarded_motor::client(), HW, SAVED_ON).await;
+async fn a_blade_that_init_itself_shows_stays() {
+    puts_during_init(&[BLADE_2], ((1.0, 12.0), 2.0, 0b0010)).await;
+}
+
+/// The program finds both at once.
+#[epics_base_rs::epics_test]
+async fn a_blade_right_behind_a_position_stays() {
+    puts_during_init(&[POSITION_5, BLADE_2], ((1.0, 12.0), 2.0, 0b0010)).await;
+}
+
+/// [`SAVED_ON`] at `mono` keV and the bank's program, its fourth blade on an
+/// IOC that is away: [`blade_4`] on the port.
+#[cfg(tokio_backend)]
+async fn blade_4_away(
+    mono: &str,
+    extra: &str,
+) -> Option<(u16, Arc<PvDatabase>, ScanOwner, SeqThreadId)> {
+    let port = guarded_motor::rerun()?;
+    let hw = HW.replace("10", mono);
+    let records = format!("{SAVED_ON}{extra}");
+    let (ioc, scan) = pf4_ioc(guarded_motor::client(), &hw, &records).await;
     let args = "P=PF:,H=pf:,B=A,BP=PF:,B1=A1,B2=A2,B3=A3,B4=away,M=PF:mono";
     let tid = seq(&pf4, args, 0, &ioc).expect("pf4 starts");
-    settle().await;
-    let (pv, v) = BLADE_1;
-    put(&ioc, pv, v).await;
-    settle().await;
-    assert_eq!(seq_current_state(tid), Some("init"));
+    Some((port, ioc, scan, tid))
+}
+
+#[cfg(tokio_backend)]
+async fn blade_4(port: u16, val: u8) -> (Arc<PvDatabase>, tokio::task::JoinHandle<()>) {
+    let record = format!(r#"record(bo, "PF:away") {{ field(VAL, "{val}") }}"#);
     let server = epics_ca_rs::server::CaServer::builder()
         .port(port)
         .tcp_port(0)
-        .db_string(r#"record(bo, "PF:away") {}"#, &macros(&[]))
+        .db_string(&record, &macros(&[]))
         .unwrap()
         .build()
         .await
         .unwrap();
-    let serving = tokio::spawn(async move { server.run().await });
-    ends_with(&ioc, ((1.0, 10.0), 1.0, 0b0001)).await;
+    let db = server.database().clone();
+    let serving = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+    (db, serving)
+}
+
+/// `puts` made while the program waits for the IOC of blade 4.
+#[cfg(tokio_backend)]
+async fn puts_with_blade_4_away(puts: &[(&str, EpicsValue)], want: Bank) {
+    let Some((port, ioc, _scan, tid)) = blade_4_away("10", "").await else {
+        return;
+    };
+    for (pv, v) in puts {
+        settle().await;
+        put(&ioc, pv, v.clone()).await;
+    }
+    settle().await;
+    assert_ne!(seq_current_state(tid), Some("idle"));
+    let (_blade, serving) = blade_4(port, 0).await;
+    ends_with(&ioc, want).await;
     seq_stop(tid);
     serving.abort();
 }
 
-/// A position asked for behind a blade, as the first calculation begins: in
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_while_another_ones_ioc_is_away_stays() {
+    puts_with_blade_4_away(&[BLADE_1], ((1.0, 10.0), 1.0, 0b0001)).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_behind_a_blade_while_another_ones_ioc_is_away_is_taken() {
+    puts_with_blade_4_away(&[BLADE_1, POSITION_5], ((1.0, 10.0), 5.0, 0b0101)).await;
+}
+
+/// Nobody moved it: the saved position counts.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_that_is_in_as_its_ioc_comes_late_is_no_move() {
+    let saved = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "5") }"#;
+    let Some((port, ioc, _scan, tid)) = blade_4_away("0", saved).await else {
+        return;
+    };
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some("idle")).await, Some("idle"));
+    let (blade, serving) = blade_4(port, 1).await;
+    let shown = async || f64_of(&ioc, "PF:pf:displayBit4A").await;
+    assert_eq!(once(shown, 1.0).await, 1.0);
+    put_all(&ioc, &[MONO_12]).await;
+    ends_with(&ioc, ((1.0, 12.0), 5.0, 0b0101)).await;
+    assert_eq!(f64_of(&blade, "PF:away").await, 0.0);
+    seq_stop(tid);
+    serving.abort();
+}
+
+/// `position` asked for behind a blade, as the first calculation begins: in
 /// the program's put to `rec`.
-async fn a_position_in_the_first_calculation(rec: &str) {
+async fn a_position_in_the_first_calculation(rec: &str, position: u16, want: Bank) {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
@@ -1373,20 +1438,29 @@ async fn a_position_in_the_first_calculation(rec: &str) {
     let held = puts().await + 1.0;
     put_all(&ioc, &[MONO_12]).await;
     assert_eq!(once(puts, held).await, held);
-    for put in [POSITION_5, RELEASE] {
+    for put in [("PF:pf:fPosA", EpicsValue::Enum(position)), RELEASE] {
         put_all(&ioc, &[put]).await;
         settle().await;
     }
-    ends_with(&ioc, ((1.0, 12.0), 5.0, 0b0101)).await;
+    ends_with(&ioc, want).await;
     seq_stop(tid);
 }
 
+const BANK: &str = r#"mbbo, "PF:pf:bankA""#;
+
 #[epics_base_rs::epics_test]
 async fn a_position_just_before_the_first_calculation_is_taken() {
-    a_position_in_the_first_calculation(r#"mbbo, "PF:pf:bankA""#).await;
+    a_position_in_the_first_calculation(BANK, 5, ((1.0, 12.0), 5.0, 0b0101)).await;
+}
+
+/// It is none, so the blades are shown.
+#[epics_base_rs::epics_test]
+async fn a_position_past_15_just_before_the_first_calculation_is_passed_over() {
+    a_position_in_the_first_calculation(BANK, 20, ((1.0, 12.0), 1.0, 0b0001)).await;
 }
 
 #[epics_base_rs::epics_test]
 async fn a_position_during_the_first_calculation_is_taken() {
-    a_position_in_the_first_calculation(r#"mbbo, "PF:pf:fPosA""#).await;
+    let rec = r#"mbbo, "PF:pf:fPosA""#;
+    a_position_in_the_first_calculation(rec, 5, ((1.0, 12.0), 5.0, 0b0101)).await;
 }

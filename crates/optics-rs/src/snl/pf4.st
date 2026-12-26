@@ -140,15 +140,51 @@ double xmit[16];            /* transmission of all of the filter combinations */
 ** writes, and checks and indexes the copy. */
 short pos;
 #define LEGAL_POS(p) ((p) >= 0 && (p) < 16)
+#define BLADES ((b4<<3)|(b3<<2)|(b2<<1)|b1)
+
 /* C defect fixed: until the first calculation bits is all 0. C took a blade
 ** put in by then for position 0, and drove a position with it. What was asked
-** last, the blades or a position, is carried out after that calculation. The
-** blades were if they are not those seen before, first by the gets of init. */
+** last, the blades or a position, is carried out after that calculation, and
+** until then asked() alone takes their events. The first event of each is
+** where it is: nobody asked for that. Of two at once the blades count, as in
+** filterBits. */
 #define CALCULATED (bits[0] != bits[1])
-#define BLADES ((b4<<3)|(b3<<2)|(b2<<1)|b1)
+#define FPOS 16                 /* beside the blades' bits */
+#define GET_WAIT 10.0           /* that of a pvGet */
+#define AWAY(_BIT_) (!(met & (_BIT_)))
+#define ASKED (efTest(b1_mon) || efTest(b2_mon) || efTest(b3_mon) || \
+	efTest(b4_mon) || efTest(filpos_mon))
+short met;                      /* those that have come */
+short known;                    /* the blades by their last events */
 short bladesLast;
-short bladesSeen;
 short first;
+
+/* the blades that have an event */
+int asked(void)
+{
+	short came, now;
+
+	came = 0;
+	if (efTestAndClear(b1_mon)) came |= 1;
+	if (efTestAndClear(b2_mon)) came |= 2;
+	if (efTestAndClear(b3_mon)) came |= 4;
+	if (efTestAndClear(b4_mon)) came |= 8;
+	now = BLADES;
+	if (efTestAndClear(filpos_mon)) {
+		if ((met & FPOS) && LEGAL_POS(filpos)) bladesLast = 0;
+		met |= FPOS;
+	}
+	if (came & met & (now ^ known)) bladesLast = 1;
+	known = (known & ~came) | (now & came);
+	met |= came;
+	return came;
+}
+#define SHOW_BITS { \
+	PVPUT(displayBit1, b1); \
+	PVPUT(displayBit2, b2); \
+	PVPUT(displayBit3, b3); \
+	PVPUT(displayBit4, b4); \
+}
 /* fPos for the blades as they are */
 #define SHOW_BLADES { \
 	pos = numInArray(16,bits,BLADES); \
@@ -279,6 +315,17 @@ static void RecalcFilters(double,short*,double*,int,int,int,int,int,int,double,d
 ss pf4
 {
 
+    /* C defect fixed: C waited in gets of these, and forgot what was asked in
+    ** that time. */
+    state gather
+    {
+        option -t;
+
+        when( ASKED ) { asked(); } state gather
+
+        when( delay(GET_WAIT * (AWAY(1) + AWAY(2) + AWAY(4) + AWAY(8) + AWAY(FPOS))) ) {} state init
+    }
+
     state init
     {
         when()
@@ -286,11 +333,6 @@ ss pf4
             energytimeout = 0.0;
             SNLtaskName = macValueGet("name");
 
-            pvGet(b1,SYNC); bladesSeen = b1;
-            pvGet(b2,SYNC); bladesSeen |= b2<<1;
-            pvGet(b3,SYNC); bladesSeen |= b3<<2;
-            pvGet(b4,SYNC); bladesSeen |= b4<<3;
-            pvGet(filpos,SYNC);
             pvGet(bankctl,SYNC);
             pvGet(selectenergy,SYNC);
             pvGet(debug_flag,SYNC);
@@ -310,11 +352,6 @@ ss pf4
             ** the place to clear them is between the two. The mono has no get:
             ** its IOC may be away, and of two things an operator does while a
             ** get waits nobody knows the later one. Its event brings it. */
-            efClear(b1_mon);
-            efClear(b2_mon);
-            efClear(b3_mon);
-            efClear(b4_mon);
-
             efClear(f1_mon);
             efClear(f2_mon);
             efClear(f3_mon);
@@ -325,11 +362,9 @@ ss pf4
             efClear(z3_mon);
             efClear(z4_mon);
 
-            efClear(filpos_mon);
             efClear(bankctl_mon);
             efClear(selectenergy_mon);
             efClear(debug_flag_mon);
-            if (BLADES != bladesSeen) efSet(b1_mon);
             shown[0] = displayEnergy;
             nShown = 1;
 
@@ -345,22 +380,6 @@ ss pf4
 
     state filterBits
     {
-        when( !CALCULATED )
-        {
-            if (BLADES != bladesSeen)
-            {
-                bladesLast = 1;
-                bladesSeen = BLADES;
-            }
-            PVPUT(displayBit1, b1);
-            PVPUT(displayBit2, b2);
-            PVPUT(displayBit3, b3);
-            PVPUT(displayBit4, b4);
-
-            bankctl = (bankctl) ? 2 : 0;
-            pvPut(bankctl,SYNC);
-        } state idle
-
         when()
         {
 			PVPUT(displayBit1, b1);
@@ -381,8 +400,6 @@ ss pf4
     state filterPos
     {
         when( !LEGAL_POS(pos) ) {} state idle
-
-        when( !CALCULATED ) { bladesLast = 0; } state idle
 
         /* C defect fixed: bankControl 3 writes the fPos labels, and a write
         ** of the current position's label posts fPos (mbboRecord.c:288-290),
@@ -474,10 +491,10 @@ ss pf4
                     first = !CALCULATED;
                     RecalcFilters(keV,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
 
-                    /* A position asked by now is later than the blades seen,
-                    ** and one asked from here on is later than these puts. */
-                    if( first && !efTest(filpos_mon) )
+                    /* One asked from here on is later than these puts. */
+                    if( first )
                     {
+                        if( asked() ) SHOW_BITS
                         if( bladesLast ) SHOW_BLADES
                         else efSet(filpos_mon);
                     }
@@ -643,9 +660,19 @@ ss pf4
             pvPut(bankctl,SYNC);
         } state idle
 
+        when( !CALCULATED && ASKED )
+        {
+            if( asked() )
+            {
+                SHOW_BITS
+                bankctl = (bankctl) ? 2 : 0;
+                pvPut(bankctl,SYNC);
+            }
+        } state idle
+
         /* Filter bit change */
-        when( efTestAndClear(b4_mon) || efTestAndClear(b3_mon) || efTestAndClear(b2_mon) ||
-			efTestAndClear(b1_mon) )
+        when( CALCULATED && (efTestAndClear(b4_mon) || efTestAndClear(b3_mon) ||
+			efTestAndClear(b2_mon) || efTestAndClear(b1_mon)) )
         {
             sprintf(msg,"filter bits changed to (%1.1d%1.1d%1.1d%1.1d), going to state filterBits",
 				b4,b3,b2,b1);
@@ -653,7 +680,7 @@ ss pf4
         } state filterBits
 
         /* Filter position change */
-        when( efTestAndClear(filpos_mon) && bankctl )
+        when( CALCULATED && efTestAndClear(filpos_mon) && bankctl )
         {
             pos = filpos;
             sprintf(msg,"filter position changed to %d, going to state filterPos",pos);

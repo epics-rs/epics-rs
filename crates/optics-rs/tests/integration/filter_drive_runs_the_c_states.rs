@@ -1187,6 +1187,48 @@ async fn a_move_whose_puts_are_lost_is_made_after_the_outage() {
     seq_stop(f.tid);
 }
 
+/// Nothing behind the last put of a move tells of its loss but the reading of
+/// the blades, when the wait time is another IOC's.
+#[epics_base_rs::epics_test]
+async fn a_move_whose_last_put_is_lost_is_made_after_the_outage() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(&(blade_there(1, 0) + &blade_there(2, 0))).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&[], "").await;
+    line.cut_at(CA_PROTO_WRITE, 2);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
+    assert!(is_in(&f, "init").await);
+    line.mend();
+    ends_at(&f, &there, [1.0, 1.0], "after the outage").await;
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// No blade leaves the beam before the one that replaces it has answered.
+#[epics_base_rs::epics_test]
+async fn a_blade_stays_in_while_the_one_that_replaces_it_is_lost() {
+    let Some(ports) = cut_line::rerun() else {
+        return;
+    };
+    let there = load(&(blade_there(1, 0) + WAIT_THERE)).await;
+    let server = serve(ports[1], &there).await;
+    let line = Line::lay(ports);
+    let f = boot_with_blades_there(&["WaitTime"], &blade_there(2, 1)).await;
+    let second = async || f64_of(&f.ioc, "F:f:Fi2:Set").await;
+    line.cut_at(CA_PROTO_WRITE, 1);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    assert!(is_in(&f, "init").await);
+    assert_eq!(second().await, 1.0);
+    line.mend();
+    assert!(once(async || second().await == 0.0).await);
+    assert_eq!(f64_of(&there, "F:f:Fi1:Set").await, 1.0);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
 /// Where a blade is comes from the blade: while its IOC is silent, a move it
 /// has not carried out is not shown as done.
 #[epics_base_rs::epics_test]
@@ -1209,6 +1251,31 @@ async fn a_move_to_a_silent_ioc_is_not_shown_as_done() {
     silent.release();
     ends_at(&f, &there, [1.0, 0.0], "answers again").await;
     assert_eq!(message().await, "OK");
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// A new energy brings one event only: the pass a silent blade ended is made
+/// when it answers.
+#[epics_base_rs::epics_test]
+async fn an_energy_changed_while_a_blade_is_silent_is_shown_when_it_answers() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let there = load(&(blade_there(1, 1) + &blade_there(2, 0))).await;
+    let server = serve(port, &there).await;
+    let f = boot_with_blades_there(&[], "").await;
+    let transmission = async || f64_of(&f.ioc, "F:f:Transmission").await;
+    let before = transmission().await;
+    let silent = Hold::of(&there, "F:f:Fi1:Set");
+    put(&f.ioc, "F:kev", EpicsValue::Double(12.0)).await;
+    let message = async || string_of(&f.ioc, "F:f:Message").await;
+    let given_up = async || message().await == "ERROR: Filter 1 does not answer";
+    assert!(once(given_up).await);
+    assert_eq!(transmission().await, before);
+    silent.release();
+    assert!(once(async || transmission().await > before).await);
+    assert!(once(async || message().await == "OK").await);
     server.shutdown_background();
     seq_stop(f.tid);
 }

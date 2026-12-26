@@ -937,11 +937,14 @@ impl Carried {
         }
     }
 
-    /// Assign it to `put`, of type `intro`, again.
-    fn lay(&self, intro: &FieldDesc, put: &mut impl PutWire) {
+    /// Assign it to `put`, of type `intro`, again: the bits it assigned, not
+    /// all of its own where another type had its field.
+    fn lay(&self, intro: &FieldDesc, put: &mut impl PutWire) -> BitSet {
+        let mut laid = BitSet::new();
         self.each(intro, &self.bits, &mut |path, leaf| {
-            let _ = put.assign(path, leaf);
+            laid.union_with(&put.assign(path, leaf).unwrap_or_default());
         });
+        laid
     }
 }
 
@@ -1071,7 +1074,8 @@ impl<'a> Next<'a> {
         let mut present = put.present_marks();
         mark_members(intro, 0, &mut present);
         // The readback may be older than those on their way to what may go
-        // back.
+        // back. One that a target of this type does not take it cannot come to
+        // hold: what was read goes back there.
         let mut returns: Vec<Carried> = (self.live.iter())
             .flat_map(|u| u.carries.iter().chain(&u.returns))
             .map(|c| Carried::new(c.wrote.clone(), c.unsure()))
@@ -1085,8 +1089,9 @@ impl<'a> Next<'a> {
             }
             one
         });
-        for c in &returns {
-            c.lay(intro, put);
+        for c in &mut returns {
+            let laid = c.lay(intro, put);
+            c.keep(|bit| laid.get(bit));
             present.union_with(&c.bits);
         }
         let (carries, writes, unput) = assign_writes(&going, put);

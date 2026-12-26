@@ -12,8 +12,15 @@ use crate::pvdata::ScalarType;
 /// By `value`, `c` or `b`.
 type Values = BTreeMap<&'static str, u64>;
 
-/// The links' fields, and what each writes: the first two are one.
-const FIELDS: [(&str, &str); 4] = [("", "value"), ("value", "value"), ("c", "c"), ("b", "b")];
+/// The links' fields, and what each writes: `value` has three names, one of
+/// them only where it is a state.
+const FIELDS: [(&str, &str); 5] = [
+    ("", "value"),
+    ("value", "value"),
+    ("value.index", "value"),
+    ("c", "c"),
+    ("b", "b"),
+];
 
 fn structure(id: &str, fields: Vec<(&str, FieldDesc)>) -> FieldDesc {
     let fields: Vec<_> = (fields.into_iter())
@@ -53,6 +60,12 @@ fn written_bits(intro: &FieldDesc) -> Vec<(usize, &'static str)> {
         Some((within.or_else(whole)?, name))
     };
     ["value", "c", "b"].into_iter().filter_map(of).collect()
+}
+
+/// Whether a target of type `intro` takes `value` into `name`: a state is no
+/// number of some.
+fn converts(intro: &FieldDesc, name: &str, value: u64) -> bool {
+    !value.is_multiple_of(4) || intro.bit_for_path(&format!("{name}.index")).is_none()
 }
 
 struct Op {
@@ -100,6 +113,9 @@ impl PutWire for &mut Op {
         let Some((bit, name)) = self.at(path) else {
             return Err(PvaError::InvalidValue(path.into()));
         };
+        if !converts(&self.intro, name, number(leaf)) {
+            return Err(PvaError::InvalidValue("no state".into()));
+        }
         self.values.insert(name, number(leaf));
         let mut assigned = BitSet::new();
         assigned.set(bit);
@@ -200,8 +216,10 @@ fn run(seed: u64) {
     let life = OpLife::for_test(Arc::new(std::sync::atomic::AtomicBool::new(true)));
     let links = [(); FIELDS.len() + 1].map(|()| LinkSerial::new());
     let (mut server, mut ioid, mut order) = (Server::default(), 0, 0);
-    // What each link wrote that no DATA has, and the newest that one had.
-    let (mut pending, mut newest) = (BTreeMap::new(), Values::new());
+    // What each link wrote that no DATA has, and the newest that one had, with
+    // its link.
+    let mut pending = BTreeMap::new();
+    let mut newest = BTreeMap::<&str, (u64, usize)>::new();
     let (mut stale, mut waits) = (Vec::new(), Vec::new());
     for _ in 0..40 {
         let mut put = None;
@@ -256,12 +274,26 @@ fn run(seed: u64) {
             };
             (0..rng.below(4)).for_each(|_| server.step(&channel, &mut rng));
             let has: Vec<_> = written_bits(&op.intro).into_iter().map(|f| f.1).collect();
-            // A write to a structure ends here, though the put asks again; one
-            // to a field that is not there stays for the next INIT.
-            pending.retain(|n, _| match FIELDS.get(*n) {
-                Some((field, name)) if !has.contains(name) => {
-                    !field.is_empty() && op.intro.bit_for_path(name).is_none()
+            // One without a value for its field ends here, though the put asks
+            // again, but for one that a newer writes over; one to a field that
+            // is not there stays for the next INIT.
+            let intro = op.intro.clone();
+            let there = |n: usize| match FIELDS.get(n) {
+                Some((field, _)) => intro.bit_for_path(field).is_some(),
+                None => true,
+            };
+            let mut over = Values::new();
+            for (n, order) in pending.iter().filter(|(n, _)| there(**n)) {
+                if let Some((_, name)) = FIELDS.get(*n)
+                    && has.contains(name)
+                    && converts(&intro, name, *order)
+                {
+                    let over = over.entry(*name).or_default();
+                    *over = (*over).max(*order);
                 }
+            }
+            pending.retain(|n, order| match FIELDS.get(*n) {
+                Some((_, name)) if there(*n) => over.get(name).is_some_and(|over| over >= order),
                 _ => true,
             });
             let mut out = channel.outbox.lock();
@@ -276,9 +308,9 @@ fn run(seed: u64) {
                     let mut of = Vec::new();
                     for (n, order) in &pending {
                         match FIELDS.get(*n) {
-                            Some((_, name)) if has.contains(name) => {
+                            Some((_, name)) if there(*n) => {
                                 let newest = newest.entry(*name).or_default();
-                                *newest = (*newest).max(*order);
+                                *newest = (*newest).max((*order, *n));
                                 of.push(*name);
                             }
                             Some(_) => {}
@@ -286,7 +318,14 @@ fn run(seed: u64) {
                         }
                     }
                     for (name, value) in &values {
-                        assert_eq!(newest.get(name), Some(value), "{name}");
+                        match newest.get(name) {
+                            Some((newest, n)) if there(*n) && converts(&intro, name, *newest) => {
+                                assert_eq!(newest, value, "{name}");
+                            }
+                            // A target of this type holds what was read, and
+                            // one of another may yet store the newest.
+                            _ => _ = newest.remove(name),
+                        }
                     }
                     let out = Out {
                         data,
@@ -303,7 +342,8 @@ fn run(seed: u64) {
     }
     server.asked.sort_by_key(Out::waits);
     (server.asked.iter()).for_each(|out| server.store.extend(&out.values));
-    assert_eq!(server.store, newest);
+    let stored = |(name, (value, _)): (&_, &_)| server.store.get(name) == Some(value);
+    assert!(newest.iter().all(stored), "{newest:?}: {:?}", server.store);
 }
 
 #[test]

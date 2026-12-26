@@ -537,8 +537,10 @@ pub(crate) struct Outbox {
     /// The channel's one put, pvxs's `op_put`.
     put: Option<Slot>,
     /// The type the channel's last INIT gave: every bit kept of its DATAs is
-    /// one of it ([`Self::number_by`]).
+    /// one of it, or past its last the place in `lacks` of what only a type
+    /// before it had ([`Self::number_by`]).
     target: Option<Arc<TargetType>>,
+    lacks: Vec<Member>,
 }
 
 #[derive(Default)]
@@ -1355,25 +1357,34 @@ impl Outbox {
             return kept.clone();
         }
         let target = Arc::new(TargetType::new(intro.clone()));
-        if let Some(was) = self.target.replace(target.clone()) {
-            let mut to = Vec::new();
-            places_in(&was.intro, "", intro, &mut to);
-            let gone = intro.total_bits();
-            let renumber = |bits: &mut BitSet| {
-                let mut now = BitSet::new();
-                (bits.iter()).for_each(|bit| now.set(to.get(bit).copied().unwrap_or(gone)));
-                *bits = now;
-            };
-            let answered = (self.put.iter_mut()).flat_map(|slot| &mut slot.answered);
-            let mut carried: Vec<_> = answered.map(|a| &mut a.carried).collect();
-            for u in &mut self.unanswered {
-                renumber(&mut u.processes);
-                carried.extend(u.carries.iter_mut().chain(&mut u.returns));
+        let Some(was) = self.target.replace(target.clone()) else {
+            return target;
+        };
+        let mut stood = Member::all(&was.intro);
+        stood.append(&mut self.lacks);
+        let has: HashMap<_, _> = Member::all(intro).into_iter().zip(0..).collect();
+        let mut renumber = |bits: &mut BitSet| {
+            for bit in std::mem::take(bits).iter() {
+                let member = &stood[bit];
+                bits.set(has.get(member).copied().unwrap_or_else(|| {
+                    let known = self.lacks.iter().position(|lacked| lacked == member);
+                    intro.total_bits()
+                        + known.unwrap_or_else(|| {
+                            self.lacks.push(member.clone());
+                            self.lacks.len() - 1
+                        })
+                }));
             }
-            for c in carried {
-                renumber(&mut c.bits);
-                renumber(&mut c.stored);
-            }
+        };
+        let answered = (self.put.iter_mut()).flat_map(|slot| &mut slot.answered);
+        let mut carried: Vec<_> = answered.map(|a| &mut a.carried).collect();
+        for u in &mut self.unanswered {
+            renumber(&mut u.processes);
+            carried.extend(u.carries.iter_mut().chain(&mut u.returns));
+        }
+        for c in carried {
+            renumber(&mut c.bits);
+            renumber(&mut c.stored);
         }
         target
     }
@@ -1581,18 +1592,40 @@ impl TargetType {
     }
 }
 
-/// The bit in `now` of the field at each bit of `was`, which is at `path`: one
-/// that `now` lacks past its last, where no DATA writes or marks any.
-fn places_in(was: &FieldDesc, path: &str, now: &FieldDesc, out: &mut Vec<usize>) {
-    out.push(now.bit_for_path(path).unwrap_or(now.total_bits()));
-    if let FieldDesc::Structure { fields, .. } = was {
-        for (name, member) in fields {
-            let path = match path {
-                "" => name.clone(),
-                _ => format!("{path}.{name}"),
+/// What a bit stands for in every type a target may have.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Member {
+    Structure(String),
+    /// By the shortest path a link may name it by
+    /// ([`effective_typed_put_path`]): an NTEnum has its value at another than
+    /// an NTScalar.
+    Value(String),
+}
+
+impl Member {
+    /// Those of a target of type `intro`, by bit.
+    fn all(intro: &FieldDesc) -> Vec<Self> {
+        fn walk(desc: &FieldDesc, path: String, value: String, out: &mut Vec<Member>) {
+            let FieldDesc::Structure { struct_id, fields } = desc else {
+                return out.push(Member::Value(value));
             };
-            places_in(member, &path, now, out);
+            out.push(Member::Structure(path.clone()));
+            for (name, member) in fields {
+                let at = match &*path {
+                    "" => name.clone(),
+                    _ => format!("{path}.{name}"),
+                };
+                let value = match &**name {
+                    "value" => value.clone(),
+                    "index" if struct_id == "enum_t" => value.clone(),
+                    _ => at.clone(),
+                };
+                walk(member, at, value, out);
+            }
         }
+        let mut members = Vec::new();
+        walk(intro, String::new(), String::new(), &mut members);
+        members
     }
 }
 
@@ -3912,6 +3945,8 @@ mod outbox_model;
 mod overlapping_puts;
 #[cfg(test)]
 mod put_turns;
+#[cfg(test)]
+mod type_changes;
 
 #[cfg(test)]
 mod tests {
@@ -5807,6 +5842,48 @@ mod tests {
         assert!(channel.land(&newer.op, answered, "LATE:REPLY").is_none());
         assert!(channel.down("DOWN").is_some_and(|put| put.is_none()));
         assert!(channel.connect().is_none(), "a done write goes out again");
+    }
+
+    /// Its INIT gave another type, and it comes to its build once the put that
+    /// replaced it has sent its DATA.
+    #[test]
+    fn a_replaced_put_makes_no_later_one_send_an_older_value_back() {
+        let channel = Arc::new(Connection::default());
+        channel.up();
+        let life = || OpLife::for_test(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let write = |field: &str, value: QueuedPut, proc: ProcMode| {
+            let staged = StagedPut {
+                value,
+                proc,
+                block: false,
+                retry: false,
+            };
+            let link = Writer::Own(new_link().serial());
+            let written = channel.write(link, field, staged, false, || false);
+            (written.ok().and_then(|w| w.sending)).expect("the write starts a put")
+        };
+        let build = |put: &Sending, op: &mut outbox_model::FakeOp| {
+            let asked = Asked {
+                proc: ProcMode::Pp,
+                block: false,
+            };
+            (channel.outbox.lock()).build(&put.op, asked, op, "REPLACED:LATE")
+        };
+        let older = write("value", QueuedPut::Str("1".into()), ProcMode::Pp);
+        let newer = write("control", QueuedPut::Str("2".into()), ProcMode::Pp);
+        let built = build(&newer, &mut outbox_model::FakeOp::on(life()));
+        assert!(matches!(built, Build::Sent(..)));
+        let value = ("value".into(), FieldDesc::Scalar(ScalarType::Double));
+        let less = Arc::new(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![value].into(),
+        });
+        let built = build(&older, &mut outbox_model::FakeOp::of(less, life()));
+        assert!(matches!(built, Build::Ended));
+        let forward = write("", QueuedPut::Forward, ProcMode::Pp);
+        let mut op = outbox_model::FakeOp::on(life());
+        assert!(matches!(build(&forward, &mut op), Build::Sent(..)));
+        assert_eq!(op.sent("control"), Some("2"));
     }
 
     /// A put's refusal answers the writes its INIT was asked for, not a `retry`

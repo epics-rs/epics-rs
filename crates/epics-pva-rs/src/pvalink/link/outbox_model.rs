@@ -29,7 +29,7 @@ use super::*;
 use crate::client_native::ops_v2::CircuitFault;
 use crate::pvdata::ScalarType;
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -40,11 +40,11 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
-    fn one_in(&mut self, n: u64) -> bool {
+    pub(super) fn one_in(&mut self, n: u64) -> bool {
         self.next().is_multiple_of(n)
     }
 }
@@ -874,8 +874,16 @@ pub(super) struct FakeOp {
 
 impl FakeOp {
     pub(super) fn on(life: OpLife) -> Self {
+        Self::of(target(true), life)
+    }
+
+    pub(super) fn of(intro: Arc<FieldDesc>, life: OpLife) -> Self {
         let present = LEAVES.map(|leaf| (leaf, "0".to_string())).into();
-        Self::reading(life, target(true), present, Marked::Leaves)
+        Self::reading(life, intro, present, Marked::Leaves)
+    }
+
+    pub(super) fn sent(&self, leaf: &str) -> Option<&str> {
+        self.sent.as_ref()?.0.get(leaf).map(String::as_str)
     }
 
     fn reading(life: OpLife, intro: Arc<FieldDesc>, present: Values, marked: Marked) -> Self {
@@ -1011,7 +1019,10 @@ impl PutWire for &mut FakeOp {
 
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<()> {
         let sent: Values = (LEAVES.into_iter())
-            .filter(|leaf| (changed.get(0)) || changed.get(self.intro.bit_for_path(leaf).unwrap()))
+            .filter(|leaf| {
+                let bit = self.intro.bit_for_path(leaf);
+                bit.is_some_and(|bit| changed.get(0) || changed.get(bit))
+            })
             .map(|leaf| (leaf, self.present[leaf].clone()))
             .collect();
         if let Some(value) = sent.values().find(|v| v.starts_with(UNSENDABLE)) {

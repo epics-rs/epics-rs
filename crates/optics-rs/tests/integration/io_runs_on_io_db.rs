@@ -252,6 +252,65 @@ async fn a_tick_during_the_start_is_served() {
     assert!(ok, "tick and efficiency: {got:?}");
 }
 
+/// Also one while the program waits for the efficiency it puts at its start.
+#[epics_base_rs::epics_test]
+async fn a_tick_during_the_put_of_the_first_efficiency_is_served() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&put_during("efficiency", "A=1", "io:ArPcntr", 1)).await;
+    put(&db, "armed", 1.0).await;
+    let tid = start(&db);
+    let served = || f64_of(&db, "io:ArPcntr") == 1.0 && f64_of(&db, "io:efficiency") != 1.0;
+    let ok = eventually(5, served).await;
+    let got = (f64_of(&db, "io:ArPcntr"), f64_of(&db, "io:efficiency"));
+    seq_stop(tid);
+    assert!(ok, "tick and efficiency: {got:?}");
+}
+
+#[epics_base_rs::epics_test]
+async fn an_energy_during_the_put_of_the_first_efficiency_stays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let db = ioc_with(&put_during("efficiency", "A=1", "io:E_using", 11)).await;
+    put(&db, "armed", 1.0).await;
+    let tid = start(&db);
+    let idle = eventually(5, || seq_current_state(tid) == Some("idle")).await;
+    let got = f64_of(&db, "io:E_using");
+    seq_stop(tid);
+    assert!(idle);
+    assert_eq!(got, 11.0);
+}
+
+/// What is typed while the scaler is silent at the start stays.
+#[test]
+fn a_setting_typed_during_the_start_stays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    other_ioc::on_threads(async {
+        let db = ioc().await;
+        // The program starts with its last first event.
+        let last = Hold::of(&db, "io:ArPcntr");
+        let tid = start(&db);
+        // not-a-wait: the first events of the other records
+        sleep(Duration::from_secs(2)).await;
+        let scaler = Hold::of(&db, "sc1");
+        last.release();
+        // not-a-wait: past what the program puts before it needs the scaler
+        sleep(Duration::from_secs(2)).await;
+        put(&db, "io:VperA", 1e6).await;
+        put(&db, "io:E_using", 11.0).await;
+        scaler.release();
+        let idle = eventually(60, || seq_current_state(tid) == Some("idle")).await;
+        let got = ["io:VperA", "io:E_using"].map(|pv| f64_of(&db, pv));
+        seq_stop(tid);
+        assert!(idle);
+        assert_eq!(got, [1e6, 11.0]);
+    });
+}
+
 /// The efficiency the program puts for a tick leaves the box ticked; one that
 /// is typed takes the tick off.
 #[epics_base_rs::epics_test]

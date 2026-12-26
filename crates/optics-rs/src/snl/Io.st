@@ -244,25 +244,9 @@ ss ionChamber {
 			IoDebug=Io_debug;
 			efClear(IoDebug_mon);
 			updateRate = 10.0;				/* forced update time in seconds */
-			pvGet(Emono);
-			pvGet(VperA);
-			pvGet(clock_rate);
-			pvGet(ticks);
-			pvGet(s2);
-			pvGet(s3);
-			pvGet(s4);
-			pvGet(s5);
-			pvGet(s6);
-			pvGet(s7);
-			pvGet(s8);
-			pvGet(s9);
-			pvGet(s10);
-			pvGet(s11);
-			pvGet(s12);
-			pvGet(s13);
-			pvGet(s14);
-			pvGet(s15);
-
+			/* C defect fixed: it asked the scaler and the monochromator here, and a
+			 * setting typed while one was silent was lost to the puts below.  The
+			 * program starts with the first event of each. */
 			PVPUT(icChannel,2)				/* likely scaler channel for ion chamber */
 			PVPUT(VperA,100000000.)			/* likely setting for current gain */
 			PVPUT(v2f,100000.)				/* for Nova V to F (Hz/V) */
@@ -282,8 +266,6 @@ ss ionChamber {
 			/* C defect fixed: it cleared the events of the efficiency, the
 			 * check box and the monochromator after these puts, and with them
 			 * that of a change made meanwhile. */
-			efClear(dEff_mon);
-			putEfficiency(1.);				/* assume NaI(Tl) */
 			efClear(ArPcntr_mon);
 			PVPUT(ArPcntr,0)
 			PVPUT(flux,0.)
@@ -313,6 +295,10 @@ ss ionChamber {
 			efClear(HePath_mon);
 			efClear(airPath_mon);
 			efClear(Be_mon);
+
+			/* the last, as it can wait for its record */
+			efClear(dEff_mon);
+			putEfficiency(1.);				/* assume NaI(Tl) */
 
 			DEBUG_PRINT(1, "init complete");
 		} state UpdateDisplay				/* update display */

@@ -163,6 +163,8 @@ struct Model {
     /// The writes to each leaf, with their values, in the DATAs answered since
     /// the holder asked for its readback, and whether refused.
     answered: BTreeMap<&'static str, Vec<(u64, String, bool)>>,
+    /// The puts that asked again for a readback older than those.
+    older: usize,
     /// The links whose writes the put last asked for.
     asked_for: Vec<usize>,
     /// The last put ended with no answer, and what it left waits.
@@ -402,11 +404,14 @@ impl Model {
         back
     }
 
-    /// What a DATA of `going` that writes `writes` has processed.
+    /// What a DATA of `going` that writes `writes` has processed: a forward's
+    /// the root too, which no writes to the leaves cover.
     fn processes(&self, going: &[(usize, MWrite)], writes: &Leaves) -> Leaves {
         match asks(going) {
             ProcMode::Npp => Leaves::new(),
-            _ if going.iter().any(|(_, w)| w.value.is_none()) => LEAVES.into(),
+            _ if going.iter().any(|(_, w)| w.value.is_none()) => {
+                LEAVES.into_iter().chain([""]).collect()
+            }
             _ => writes | &self.back(writes),
         }
     }
@@ -558,9 +563,10 @@ impl Model {
             told.sort_by_key(|(order, ..)| std::cmp::Reverse(*order));
             let accepted = told.iter().position(|(.., refused)| !refused);
             told.truncate(accepted.map_or(told.len(), |i| i + 1));
-            (told.iter()).any(|(_, value, _)| value != &present[leaf])
+            (told.iter()).any(|(_, value, _)| content(value) != content(&present[leaf]))
         };
         if read.copied().any(older) {
+            self.older += 1;
             return MBuild::Asked;
         }
         has.extend(&back);
@@ -901,7 +907,8 @@ impl FakeOp {
             lost: false,
             sent: None,
         };
-        (&mut made).assign(path, leaf).is_ok() && made.present == self.present
+        let same = |(leaf, value): (&&str, &String)| content(value) == content(&self.present[leaf]);
+        (&mut made).assign(path, leaf).is_ok() && made.present.iter().all(same)
     }
 }
 
@@ -1104,6 +1111,14 @@ enum Event {
     Spawned(Sending),
 }
 
+/// What the server has still to answer of an op.
+enum Reading {
+    Init,
+    Get,
+    /// The readback, the target read before it is answered.
+    Taken(Values),
+}
+
 /// The wire under a channel's puts, and the server at its other end.
 struct World {
     intro: Arc<FieldDesc>,
@@ -1117,7 +1132,7 @@ struct World {
     datas: Vec<OnWire>,
     events: Vec<Event>,
     /// The ops whose INIT is read, or whose readback is asked for.
-    reading: Vec<(u32, bool)>,
+    reading: Vec<(u32, Reading)>,
     /// The DATAs the server is at.
     flying: BTreeSet<u64>,
     /// The target is one record, not a group's.
@@ -1501,11 +1516,12 @@ enum Step {
     LostEarly,
     DropHolder,
     Theirs,
+    Race,
 }
 
 /// How often each step comes: what goes wrong does so in some runs only, or
 /// few DATAs are ever sent.
-fn weights(rng: &mut Rng) -> [(Step, usize); 20] {
+fn weights(rng: &mut Rng) -> [(Step, usize); 21] {
     let mut up_to = |most: usize| rng.below(most + 1);
     [
         (Step::Write, 4 + 4 * up_to(3)),
@@ -1528,6 +1544,7 @@ fn weights(rng: &mut Rng) -> [(Step, usize); 20] {
         (Step::LostEarly, 2),
         (Step::DropHolder, up_to(4).saturating_sub(3)),
         (Step::Theirs, 3 * up_to(2)),
+        (Step::Race, up_to(2)),
     ]
 }
 
@@ -1538,6 +1555,9 @@ struct Past {
     first: BTreeMap<u64, usize>,
     /// The newest write's, and the last DATA that stored it.
     newest: (u64, u64),
+    /// The last older one stored again: a `retry` write that waited for its
+    /// answer when its binding ended.
+    again: Option<u64>,
 }
 
 impl Default for Past {
@@ -1545,6 +1565,7 @@ impl Default for Past {
         Self {
             first: [(0, 0)].into(),
             newest: (0, 0),
+            again: None,
         }
     }
 }
@@ -1562,19 +1583,35 @@ const THEIRS: u64 = 1 << 32;
 const ALTERED: char = '~';
 
 fn order(value: &str) -> u64 {
-    let value = value.trim_end_matches(ALTERED);
-    value.parse().expect("a value's order")
+    let order = value.trim_end_matches(ALTERED).split('/').next();
+    order.and_then(|o| o.parse().ok()).expect("a value's order")
+}
+
+/// Write `order`'s value where the writes have so many `contents`.
+fn value_of(order: u64, contents: Option<u64>) -> String {
+    match contents {
+        Some(contents) => format!("{order}/{}", order % contents),
+        None => order.to_string(),
+    }
+}
+
+/// What the client can tell a value from another by: that of a write that
+/// repeats an earlier one's follows its order.
+fn content(value: &str) -> &str {
+    value.split_once('/').map_or(value, |(_, content)| content)
 }
 
 struct Driver {
     channel: Arc<Connection>,
     world: Shared,
     model: Model,
-    weights: [(Step, usize); 20],
+    weights: [(Step, usize); 21],
     /// The options of every link's writes, or each write its own.
     proc: Option<ProcMode>,
     /// How many writes in five wait.
     waits: usize,
+    /// How many contents the writes have.
+    contents: Option<u64>,
     ops: Vec<Arc<ChannelPut>>,
     tasks: Vec<Task>,
     links: Vec<Link>,
@@ -1642,6 +1679,7 @@ impl Driver {
             weights: weights(rng),
             proc: [None, Some(ProcMode::Pp), Some(ProcMode::Default)][rng.below(3)],
             waits: [0, 2, 5][rng.below(3)],
+            contents: [None, Some(2), Some(2), Some(3)][rng.below(4)],
             ops: Vec::new(),
             tasks: Vec::new(),
             links: Vec::new(),
@@ -2001,7 +2039,9 @@ impl Driver {
         let world = self.world.lock();
         for (leaf, &done) in &self.model.done {
             let has = order(&world.store[leaf]);
-            if has < done {
+            let content = content(&world.store[leaf]).trim_end_matches(ALTERED);
+            let again = self.past.get(leaf).is_some_and(|p| p.again == Some(has));
+            if has < done && !again && content != self::content(&value_of(done, self.contents)) {
                 drop(world);
                 self.fail(&format!(
                     "{leaf} is write {has}'s, though write {done} was done"
@@ -2011,10 +2051,19 @@ impl Driver {
     }
 
     fn write(&mut self, rng: &mut Rng) {
+        let link = self.link(rng);
+        let to = match &self.links[link] {
+            l if l.mixes => a_field(rng),
+            l => l.field,
+        };
+        self.write_to(link, to, rng);
+    }
+
+    fn link(&mut self, rng: &mut Rng) -> usize {
         let here: Vec<usize> = (0..self.links.len())
             .filter(|&l| self.links[l].here)
             .collect();
-        let link = if here.is_empty() || here.len() < LINKS && rng.one_in(6) {
+        if here.is_empty() || here.len() < LINKS && rng.one_in(6) {
             self.links.push(Link {
                 serial: LinkSerial::new(),
                 field: a_field(rng),
@@ -2024,11 +2073,10 @@ impl Driver {
             self.links.len() - 1
         } else {
             here[rng.below(here.len())]
-        };
-        let to = match &self.links[link] {
-            l if l.mixes => a_field(rng),
-            l => l.field,
-        };
+        }
+    }
+
+    fn write_to(&mut self, link: usize, to: Option<&'static str>, rng: &mut Rng) {
         let single = self.world.lock().single;
         let to = to.map(|field| if single && field != "nope" { "" } else { field });
         let retry = rng.one_in(2);
@@ -2040,7 +2088,7 @@ impl Driver {
                     0 => EMPTY.into(),
                     1 => format!("{BAD}{order}"),
                     2 => format!("{UNSENDABLE}{order}"),
-                    _ => order.to_string(),
+                    _ => value_of(order, self.contents),
                 };
                 let proc = [ProcMode::Default, ProcMode::Npp, ProcMode::Pp][rng.below(3)];
                 (field, Some(value), self.proc.unwrap_or(proc))
@@ -2121,11 +2169,15 @@ impl Driver {
         self.trace.push(format!("server reads {msg:?}"));
         let op = match msg {
             Msg::Init(op) => {
-                world.reading.push((op, false));
+                world.reading.push((op, Reading::Init));
                 return true;
             }
             Msg::Get(op) => {
-                world.reading.push((op, true));
+                let reading = match rng.one_in(2) {
+                    true => Reading::Taken(world.store.clone()),
+                    false => Reading::Get,
+                };
+                world.reading.push((op, reading));
                 return true;
             }
             Msg::Data(at) => {
@@ -2157,23 +2209,41 @@ impl Driver {
         self.trace.push(format!("  DATA {at} stored"));
         let world = self.world.lock();
         let data = world.data(at).clone();
+        let made_of = |value: &str| match world.alters {
+            true => format!("{}{ALTERED}", value.trim_end_matches(ALTERED)),
+            false => value.into(),
+        };
+        let contents = self.contents;
         let mut back = None;
+        let mut stored = Values::new();
         for (leaf, value) in &data.values {
             let (new, old) = (order(value), order(&world.store[leaf]));
             let past = self.past.entry(leaf).or_default();
+            let (newest, by) = past.newest;
+            let made = made_of(value);
+            let other = content(&made) != content(&world.store[leaf]);
+            // One read before the newest that is none other counts as that.
+            let as_newest = made_of(&value_of(newest, contents));
+            let repeats = content(&as_newest) == content(&made);
+            if other || new > old {
+                let counts = repeats && new < newest;
+                stored.insert(leaf, if counts { as_newest } else { made });
+            }
             let ended = |by: u64| world.data(by).binding != data.binding;
             let again = |by: u64| self.retried.contains(&new) && ended(by);
-            let (newest, by) = past.newest;
             let sent = (1..)
                 .zip(&world.datas)
                 .find(|(_, d)| d.values.get(leaf).map(|v| order(v)) == Some(new));
             let first = |value| past.first.get(value).copied().unwrap_or(usize::MAX);
-            if new < newest && !again(by)
+            let back_to = new < newest && !repeats && !again(by)
                 || first(&new) < first(&old)
                     && (old < THEIRS || self.unread[&at].contains(leaf))
-                    && !again(sent.expect("this one, if no other").0)
-            {
+                    && !again(sent.expect("this one, if no other").0);
+            if back_to && other {
                 back = Some(format!("{leaf} goes back from {old} to {new}"));
+            }
+            if new < newest && again(by) {
+                past.again = Some(new);
             }
             past.store(new);
             if (newest..THEIRS).contains(&new) {
@@ -2184,13 +2254,7 @@ impl Driver {
         if let Some(why) = back {
             self.fail(&why);
         }
-        let mut world = self.world.lock();
-        let alters = world.alters;
-        let made = data.values.into_iter().map(|(leaf, value)| match alters {
-            true => (leaf, format!("{}{ALTERED}", order(&value))),
-            false => (leaf, value),
-        });
-        world.store.extend(made);
+        self.world.lock().store.extend(stored);
     }
 
     /// Another client's put.
@@ -2220,7 +2284,12 @@ impl Driver {
     fn answer_read(&mut self, i: usize, failed: Option<Outcome>) {
         let mut world = self.world.lock();
         let (op, reads) = world.reading.swap_remove(i);
-        let read = failed.map_or_else(|| Ok(reads.then(|| world.store.clone())), Err);
+        let read = match (failed, reads) {
+            (Some(why), _) => Err(why),
+            (None, Reading::Init) => Ok(None),
+            (None, Reading::Get) => Ok(Some(world.store.clone())),
+            (None, Reading::Taken(values)) => Ok(Some(values)),
+        };
         self.trace.push(format!("server answers {op}: {read:?}"));
         world.answer(op, Reply::Read(read));
     }
@@ -2509,12 +2578,67 @@ impl Driver {
                     self.put_theirs(LEAVES[rng.below(LEAVES.len())]);
                     true
                 }
+                Step::Race => {
+                    self.race(rng);
+                    true
+                }
             };
             if done {
                 break;
             }
         }
         self.compare();
+    }
+
+    /// The puts go on, no DATA answered, until none can or a readback `is_out`.
+    fn sends(&mut self, rng: &mut Rng, is_out: fn(&World) -> bool) {
+        loop {
+            self.settle(rng);
+            let out = is_out(&self.world.lock());
+            if out || !(self.read(rng) || self.readback(rng) || self.deliver()) {
+                break;
+            }
+            self.compare();
+        }
+    }
+
+    /// The server answers some of the DATAs out while a put's readback is, of
+    /// those to one field as many as can be out.
+    fn race(&mut self, rng: &mut Rng) {
+        let field = match self.world.lock().single {
+            true => "",
+            false => ["", "alarm.severity", "control"][rng.below(3)],
+        };
+        for proc in &[ProcMode::Pp, ProcMode::Default, ProcMode::Npp][rng.below(3)..] {
+            let w = MWrite {
+                order: 0,
+                field,
+                value: Some(value_of(self.model.written + 1, self.contents)),
+                proc: *proc,
+                retry: rng.one_in(2),
+                waiters: Vec::new(),
+            };
+            let link = self.link(rng);
+            self.put(link, w, false, false);
+            self.sends(rng, |_| false);
+        }
+        if rng.one_in(2) {
+            let link = self.link(rng);
+            self.write_to(link, None, rng);
+        } else {
+            self.write(rng);
+        }
+        self.sends(rng, |world| {
+            let mut asked = world.reading.iter();
+            asked.any(|(_, reading)| !matches!(reading, Reading::Init))
+        });
+        for _ in 0..rng.below(4) {
+            self.serve(rng);
+        }
+        while self.deliver() {
+            self.settle(rng);
+        }
+        self.sends(rng, |_| false);
     }
 
     /// Every put runs to its end, with no further write. A held record is let
@@ -2574,7 +2698,8 @@ impl Driver {
     }
 }
 
-fn run(seed: u64, steps: usize) {
+/// How many puts asked again for a readback older than what was answered.
+fn run(seed: u64, steps: usize) -> usize {
     let mut rng = Rng(seed);
     let mut driver = Driver::new(&mut rng);
     driver.trace.push(format!("seed {seed}"));
@@ -2584,6 +2709,7 @@ fn run(seed: u64, steps: usize) {
         driver.step(&mut rng);
     }
     driver.drain(&mut rng);
+    driver.model.older
 }
 
 /// A script's steps: a plain structure, a bound channel, a monitor up.
@@ -2597,6 +2723,7 @@ impl Driver {
             world.marked = Marked::Leaves;
             world.alters = false;
         }
+        driver.contents = None;
         driver.bind();
         driver.connect();
         driver
@@ -2604,6 +2731,17 @@ impl Driver {
 
     /// A new link's `retry` write to `field`.
     fn writes(&mut self, field: &'static str, block: bool, defer: bool) -> usize {
+        let value = value_of(self.model.written + 1, self.contents);
+        self.writes_value(field, Some(value), block, defer)
+    }
+
+    fn writes_value(
+        &mut self,
+        field: &'static str,
+        value: Option<String>,
+        block: bool,
+        defer: bool,
+    ) -> usize {
         self.links.push(Link {
             serial: LinkSerial::new(),
             field: Some(field),
@@ -2613,7 +2751,7 @@ impl Driver {
         let w = MWrite {
             order: 0,
             field,
-            value: Some((self.model.written + 1).to_string()),
+            value,
             proc: ProcMode::Default,
             retry: true,
             waiters: Vec::new(),
@@ -2754,7 +2892,8 @@ fn outbox_follows_its_model_over_generated_events() {
         var("PVALINK_MODEL_STEPS", 300),
     );
     let first = var("PVALINK_MODEL_FIRST_SEED", 0);
-    for seed in first..first + seeds {
-        run(seed, steps as usize);
-    }
+    let older: usize = (first..first + seeds)
+        .map(|seed| run(seed, steps as usize))
+        .sum();
+    assert!(older as u64 >= seeds / 50, "{older} puts asked again");
 }

@@ -1072,3 +1072,27 @@ async fn a_channel_or_a_circuit_that_ends_takes_the_place_of_a_put_that_asks_aga
     assert_eq!(circuits, [1, 1]);
     done(b).await;
 }
+
+/// The 5 a forward reads is the one from before an accepted 7, not the one the
+/// server refused after it: none of the two may go back over the 7.
+#[epics_macros_rs::epics_test]
+async fn a_refused_write_of_the_value_read_hides_no_accepted_one_from_a_forward() {
+    let mut bench = up(1, NEVER).await;
+    let seven = staged(QueuedPut::Str("7".into()), ProcMode::Pp, false);
+    let seven = sent(&mut bench, seven).await;
+    let (mut refused, data) = sent(&mut bench, five(ProcMode::Npp, false)).await;
+    let mut a = bench.start_with(A, "", forward());
+    bench.step(Step::Init, [(A, &mut a)]).await;
+    a.run();
+    let [get] = bench.server.read_of([(A, Step::Get)]).await;
+    answered(&mut bench, seven).await;
+    refused.run();
+    bench.server.refuse(&data);
+    refused.woken().await;
+    refused.run();
+    bench.server.read_of([(A, Step::Destroy)]).await;
+    bench.server.answer_with(&get, 5.0);
+    a.let_go();
+    let again = [(A, Step::Destroy), (A, Step::Init)];
+    bench.server.read_of(again).await;
+}

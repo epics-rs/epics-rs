@@ -1358,7 +1358,7 @@ impl Outbox {
                 *bits = now;
             };
             let answered = (self.put.iter_mut()).flat_map(|slot| &mut slot.answered);
-            let mut carried: Vec<_> = answered.collect();
+            let mut carried: Vec<_> = answered.map(|a| &mut a.carried).collect();
             for u in &mut self.unanswered {
                 renumber(&mut u.processes);
                 carried.extend(u.carries.iter_mut().chain(&mut u.returns));
@@ -1373,21 +1373,24 @@ impl Outbox {
 
     /// Whether `put`'s readback, of type `intro`, may be older than a write to
     /// what of it goes back, `read`: it has another value there than the newest
-    /// a reply told of since it was asked for. That may as well be what the
-    /// target made of that value: no reply says so.
+    /// a reply told of since it was asked for, or, as a refused one may be
+    /// stored or not, than that or the newest accepted one. That may as well be
+    /// what the target made of that value: no reply says so.
     fn reads_older(&self, read: &BitSet, intro: &FieldDesc, put: &impl PutWire) -> bool {
         let mut answered: Vec<_> = (self.put.iter()).flat_map(|slot| &slot.answered).collect();
-        answered.sort_unstable_by_key(|c| std::cmp::Reverse(c.wrote.order));
+        answered.sort_unstable_by_key(|a| std::cmp::Reverse(a.carried.wrote.order));
         let mut read = read.clone();
-        answered.iter().any(|c| {
+        answered.iter().any(|Answered { carried, refused }| {
             let mut newest = BitSet::new();
-            for bit in c.unsure().iter().filter(|&bit| read.get(bit)) {
+            for bit in (carried.unsure().iter()).filter(|&bit| read.get(bit)) {
                 newest.set(bit);
             }
-            newest.iter().for_each(|bit| read.clear(bit));
+            if !refused {
+                newest.iter().for_each(|bit| read.clear(bit));
+            }
             let mut holds = true;
             if !newest.is_empty() {
-                c.each(intro, &newest, &mut |path, leaf| {
+                carried.each(intro, &newest, &mut |path, leaf| {
                     holds &= put.holds(path, leaf);
                 });
             }
@@ -1424,10 +1427,10 @@ impl Outbox {
             if result.is_ok() && done.data.on.is_alive() {
                 (self.unanswered.iter_mut()).for_each(|u| u.stored_in(&done));
             }
-            // Refused, it may have stored some of it.
             if let Some(slot) = &mut self.put {
-                slot.answered.extend(done.carries);
-                slot.answered.extend(done.returns);
+                let refused = result.is_err();
+                let carried = done.carries.into_iter().chain(done.returns);
+                (slot.answered).extend(carried.map(|carried| Answered { carried, refused }));
             }
         }
         let mut ended = false;
@@ -1675,7 +1678,13 @@ struct Slot {
     op: Arc<ChannelPut>,
     /// What the DATAs answered since `op` asked for its readback had
     /// written, which that may be older than.
-    answered: Vec<Carried>,
+    answered: Vec<Answered>,
+}
+
+struct Answered {
+    carried: Carried,
+    /// The server may have stored some of it.
+    refused: bool,
 }
 
 /// What [`Outbox::build`] did with an attempt.

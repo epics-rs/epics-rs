@@ -133,18 +133,19 @@ type View = (
 /// and of an NTScalarArray member it writes in, each under the values still on
 /// their way to it; if its INIT asked other processing, or not for a `block`
 /// there is a wait for, or for one only of a write that left the build, or any
-/// goes back as the readback has it that is not the newest a reply told of
-/// since that was asked for, it asks again. A reply answers its own DATA's
-/// writes; a non-retry write is taken connected, or from the channel's server
-/// found to the first value, but none once the monitor has ended; a disconnect
-/// drops it, as do the server lost before that value and the monitor's end, a
-/// detach its link's; a DATA's lost binding drops its own and leaves its retry
-/// values a put, whatever the monitor saw. An answer before its DATA, readable
-/// or not, ends the writes it was for when it asked, so a retry value lost
-/// since goes again. One that ends so with no answer ends the waits of all
-/// there are to send, and leaves none but the retry ones, which wait for a
-/// connect or another write's put. A put left owing nothing, not by its own
-/// result, hands the staged writes to the next put.
+/// goes back as the readback has it that is not what each reply since that was
+/// asked for told of, back to the newest the server took, it asks again. A
+/// reply answers its own DATA's writes; a non-retry write is taken connected,
+/// or from the channel's server found to the first value, but none once the
+/// monitor has ended; a disconnect drops it, as do the server lost before that
+/// value and the monitor's end, a detach its link's; a DATA's lost binding
+/// drops its own and leaves its retry values a put, whatever the monitor saw.
+/// An answer before its DATA, readable or not, ends the writes it was for when
+/// it asked, so a retry value lost since goes again. One that ends so with no
+/// answer ends the waits of all there are to send, and leaves none but the
+/// retry ones, which wait for a connect or another write's put. A put left
+/// owing nothing, not by its own result, hands the staged writes to the next
+/// put.
 #[derive(Default)]
 struct Model {
     links: BTreeMap<usize, MLink>,
@@ -159,9 +160,9 @@ struct Model {
     alive: Vec<bool>,
     written: u64,
     built: u64,
-    /// The newest write to each leaf, and its value, in the DATAs answered
-    /// since the holder asked for its readback.
-    answered: BTreeMap<&'static str, (u64, String)>,
+    /// The writes to each leaf, with their values, in the DATAs answered since
+    /// the holder asked for its readback, and whether refused.
+    answered: BTreeMap<&'static str, Vec<(u64, String, bool)>>,
     /// The links whose writes the put last asked for.
     asked_for: Vec<usize>,
     /// The last put ended with no answer, and what it left waits.
@@ -552,8 +553,14 @@ impl Model {
         };
         back.retain(|leaf| !has.contains(leaf) && (marked || on_the_way.contains_key(leaf)));
         let read = back.iter().filter(|leaf| !on_the_way.contains_key(*leaf));
-        let older = |leaf: &&str| (self.answered.get(leaf)).is_some_and(|a| a.1 != present[leaf]);
-        if read.copied().any(|leaf| older(&leaf)) {
+        let older = |leaf: &str| {
+            let mut told: Vec<_> = (self.answered.get(leaf).into_iter().flatten()).collect();
+            told.sort_by_key(|(order, ..)| std::cmp::Reverse(*order));
+            let accepted = told.iter().position(|(.., refused)| !refused);
+            told.truncate(accepted.map_or(told.len(), |i| i + 1));
+            (told.iter()).any(|(_, value, _)| value != &present[leaf])
+        };
+        if read.copied().any(older) {
             return MBuild::Asked;
         }
         has.extend(&back);
@@ -664,11 +671,9 @@ impl Model {
             {
                 self.stored_in(done);
             }
-            for (leaf, newer) in data.iter().flat_map(MData::unsure) {
-                let has = self.answered.entry(leaf).or_insert_with(|| newer.clone());
-                if has.0 < newer.0 {
-                    *has = newer;
-                }
+            for (leaf, (order, value)) in data.iter().flat_map(MData::unsure) {
+                let told = self.answered.entry(leaf).or_default();
+                told.push((order, value, outcome != Outcome::Ok));
             }
             // Read after its binding was lost and a later DATA went out, which
             // may have sent an older `retry` write of this one again.

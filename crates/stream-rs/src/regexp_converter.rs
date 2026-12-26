@@ -23,7 +23,8 @@ mod pcre {
     use crate::pcre::exec::pcre_exec;
     use crate::pcre::fullinfo::{InfoValue, fullinfo};
     use crate::pcre::internal::{
-        PCRE_ANCHORED, PCRE_ERROR_PARTIAL, PCRE_INFO_CAPTURECOUNT, PCRE_PARTIAL_SOFT, Pcre,
+        PCRE_ANCHORED, PCRE_ERROR_NOMATCH, PCRE_ERROR_PARTIAL, PCRE_INFO_CAPTURECOUNT,
+        PCRE_PARTIAL_HARD, PCRE_PARTIAL_SOFT, Pcre,
     };
 
     /// A compiled pattern; never freed.
@@ -83,6 +84,16 @@ mod pcre {
             PCRE_ERROR_PARTIAL => Wants::Rest,
             _ => Wants::Nothing,
         }
+    }
+
+    /// Whether `code` may match with the zero bytes behind `subject` that
+    /// make it `length` bytes. It reads as many as a look back tells apart.
+    pub(super) fn reads_on(code: Code, subject: &[u8], length: usize) -> bool {
+        let mut begun = subject.to_vec();
+        // `^` looks back as well, and no try begins at the end
+        let zeros = usize::from(code.max_lookbehind) + 2;
+        begun.resize(length.min(subject.len() + zeros), 0);
+        exec_with(code, &begun, PCRE_PARTIAL_HARD as i32).rc != PCRE_ERROR_NOMATCH
     }
 
     /// `pcre_exec(code, NULL, subject, length, 0, 0, ovector, 30)`
@@ -271,7 +282,7 @@ impl StreamFormatConverter for RegexpConverter {
         let subject = subject(input, length);
         let mut found = exec(subject);
         if fmt.flags & SKIP_FLAG != 0 {
-            if found.is_none() && subject.len() < length {
+            if found.is_none() && subject.len() < length && pcre::reads_on(code, subject, length) {
                 let mut padded = subject.to_vec();
                 padded.resize(length, 0);
                 found = exec(&padded);

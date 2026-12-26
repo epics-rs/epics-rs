@@ -987,6 +987,8 @@ mod takes_time_by_its_length_where_it_reads_on {
         a_line_behind_a_blank_line: "in '\\nA%d';", "\n", "A11\n", "\nA12\n", "1112";
         a_regex: "in '%*/[0-9]+;/%d';", "x\n", "", "9;11\n", "11";
         a_regex_with_a_width: "in '%*1000/[0-9]+;/%d';", "x\n", "", "9;11\n", "11";
+        a_regex_with_a_width_of_many_lines:
+            "in '%*30000/[0-9]+[;,]/%d';", "x\n", "", "9;11\n", "11";
         a_regex_before_a_zero_byte: "in '%*/[0-9]+;/%d';", "x\n", "\0\n", "9;11\n", "11";
         a_regex_that_fails_behind_them: "in '%*/^[^;]*;x/%d';", "y\n", ";y\n", ";x11\n", "11";
         a_regex_that_fails_behind_blank_lines:

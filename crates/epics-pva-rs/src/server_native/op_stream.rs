@@ -103,6 +103,10 @@ impl<T> OpStream<T> {
         self.with(|stream| stream.drain_bound())
     }
 
+    pub(super) fn queued(&mut self) -> usize {
+        self.with(|stream| stream.queued())
+    }
+
     pub(super) fn poll_holds(&mut self, cx: &Context<'_>) -> bool {
         self.with(|stream| stream.poll_holds(cx))
     }

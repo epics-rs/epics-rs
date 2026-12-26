@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use super::outbox_model::Rng;
 use super::*;
-use crate::pvdata::ScalarType;
+use crate::pvdata::{PvStructure, ScalarType, ScalarValue};
 
 /// By `value`, `c` or `b`.
 type Values = BTreeMap<&'static str, u64>;
@@ -72,12 +72,24 @@ struct Op {
     intro: Arc<FieldDesc>,
     life: OpLife,
     values: Values,
+    /// Of `c`, written as a structure or one alone.
+    members: BitSet,
 }
 
 impl Op {
     fn at(&self, path: &str) -> Option<(usize, &'static str)> {
         let bit = self.intro.bit_for_path(path)?;
         (written_bits(&self.intro).into_iter()).find(|(at, _)| *at == bit)
+    }
+
+    fn assign_members(&mut self, paths: Vec<String>) -> PvaResult<BitSet> {
+        let mut assigned = BitSet::new();
+        for path in paths {
+            let bit = self.intro.bit_for_path(&path);
+            assigned.set(bit.ok_or(PvaError::InvalidValue(path))?);
+        }
+        self.members.union_with(&assigned);
+        Ok(assigned)
     }
 }
 
@@ -110,6 +122,13 @@ impl PutWire for &mut Op {
     }
 
     fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
+        if let PutLeaf::Typed(PvField::Structure(s)) = leaf {
+            let paths = (s.fields.iter()).map(|(name, _)| format!("{path}.{name}"));
+            return self.assign_members(paths.collect());
+        }
+        if path == "c.x" {
+            return self.assign_members(vec![path.into()]);
+        }
         let Some((bit, name)) = self.at(path) else {
             return Err(PvaError::InvalidValue(path.into()));
         };
@@ -129,7 +148,7 @@ impl PutWire for &mut Op {
 
     fn send(self, changed: &BitSet, superseded: &[OpLife]) -> PvaResult<Self::Sent> {
         let mut data = Values::new();
-        for bit in changed.iter() {
+        for bit in changed.iter().filter(|&bit| !self.members.get(bit)) {
             let field = written_bits(&self.intro).into_iter().find(|f| f.0 == bit);
             let (_, name) = field.expect("no other field is written or in the readback");
             data.insert(name, self.values[name]);
@@ -199,7 +218,7 @@ impl Server {
         }
         if !self.owed.is_empty() && rng.one_in(2) {
             let out = self.owed.swap_remove(rng.below(self.owed.len()));
-            channel.outbox.lock().answered(&out.data, &Ok(()));
+            channel.outbox.lock().answered(&out.data, Ok(()));
         }
     }
 
@@ -283,6 +302,7 @@ fn run(seed: u64) {
                     intro: any_type(&mut rng),
                     life: life.op_for_test(0),
                     values: Values::new(),
+                    members: BitSet::new(),
                 };
                 let built = channel.outbox.lock().build(&older.op, asked, &mut op, "");
                 assert!(matches!(built, Build::Ended), "a stale put");
@@ -293,6 +313,7 @@ fn run(seed: u64) {
                 intro: any_type(&mut rng),
                 life: life.op_for_test(ioid),
                 values: server.store.clone(),
+                members: BitSet::new(),
             };
             (0..rng.below(4)).for_each(|_| server.step(&channel, &mut rng));
             let has: Vec<_> = written_bits(&op.intro).into_iter().map(|f| f.1).collect();
@@ -375,4 +396,216 @@ fn run(seed: u64) {
 #[test]
 fn the_newest_goes_out_whatever_types_the_target_had() {
     (0..500).for_each(run);
+}
+
+/// Puts of one channel, each with the type its INIT gives.
+struct Script {
+    channel: Arc<Connection>,
+    life: OpLife,
+}
+
+type Waited = Option<oneshot::Receiver<PvaResult<()>>>;
+
+impl Script {
+    fn new() -> Self {
+        let channel = Arc::new(Connection::default());
+        channel.up();
+        let life = OpLife::for_test(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        Self { channel, life }
+    }
+
+    /// A new link writes `value`, and with no `defer` the DATA goes out to a
+    /// target of type `intro`.
+    fn write(
+        &self,
+        (field, value): (&str, u64),
+        (proc, retry): (ProcMode, bool),
+        block: bool,
+        defer: bool,
+    ) -> (Option<Sending>, Waited) {
+        let staged = StagedPut {
+            value: QueuedPut::Str(value.to_string()),
+            proc,
+            block,
+            retry,
+        };
+        self.stage(field, staged, defer)
+    }
+
+    fn stage(&self, field: &str, staged: StagedPut, defer: bool) -> (Option<Sending>, Waited) {
+        let link = Writer::Own(LinkSerial::new());
+        let written = self.channel.write(link, field, staged, defer, || false);
+        let written = written.ok().expect("the channel is up");
+        (written.sending, written.waited)
+    }
+
+    fn op(&self, ioid: u32, intro: &Arc<FieldDesc>) -> Op {
+        Op {
+            intro: intro.clone(),
+            life: self.life.op_for_test(ioid),
+            values: Values::new(),
+            members: BitSet::new(),
+        }
+    }
+
+    fn sends(&self, put: &Sending, ioid: u32, intro: &Arc<FieldDesc>) -> (Values, Data) {
+        self.channel.reads(&put.op);
+        let mut op = self.op(ioid, intro);
+        let mut out = self.channel.outbox.lock();
+        let asked = out.next(&put.op).expect("a write to send").asks;
+        match out.build(&put.op, asked, &mut op, "") {
+            Build::Sent((values, _), data) => (values, data),
+            _ => panic!("nothing went out"),
+        }
+    }
+}
+
+/// What newer writes had of a lost one is told by the type it is lost under,
+/// not by that of their DATAs.
+#[test]
+fn a_lost_write_knows_what_is_newer_whatever_type_came_after() {
+    let of = |names: [&str; 3]| {
+        let fields = names.map(|name| (name, FieldDesc::Scalar(ScalarType::Double)));
+        Arc::new(structure("", fields.to_vec()))
+    };
+    let (first, second) = (of(["value", "b", "c"]), of(["value", "c", "b"]));
+    for (newer, again) in [("c", false), ("b", true)] {
+        let script = Script::new();
+        let sends = |ioid: u32, field: &str, proc, retry, intro: &Arc<FieldDesc>| {
+            let (put, _) = script.write((field, ioid.into()), (proc, retry), false, false);
+            let put = put.expect("a put");
+            let (_, data) = script.sends(&put, ioid, intro);
+            (put, data)
+        };
+        let (_older_op, older) = sends(1, "c", ProcMode::Pp, true, &first);
+        let (_newer_op, data) = sends(2, newer, ProcMode::Npp, false, &first);
+        script.channel.outbox.lock().answered(&data, Ok(()));
+        let _other = sends(3, "value", ProcMode::Npp, false, &second);
+        script.channel.lost(&older, "");
+        let out = script.channel.outbox.lock();
+        let going = out.going().next().expect("its processing goes again");
+        let left = !going.names(&second).is_empty();
+        assert_eq!(left, again, "behind a write to {newer}");
+    }
+}
+
+/// A waited value that a newer DATA is to take along, and that the target's
+/// new type does not take, ends its writer's wait with the reason.
+#[test]
+fn a_value_taken_along_that_no_longer_converts_is_told() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let state = structure("enum_t", vec![("index", double())]);
+    let first = structure("", vec![("value", double()), ("b", double())]);
+    let second = structure("", vec![("value", state), ("b", double())]);
+    let script = Script::new();
+    let npp = (ProcMode::Npp, false);
+    script.write(("b", 1), npp, false, true);
+    let (put, waited) = script.write(("value", 4), npp, true, false);
+    let mut waited = waited.expect("a waiting writer");
+    let _op = script.sends(put.as_ref().expect("a put"), 1, &Arc::new(first));
+    let (newer, _) = script.write(("b", 3), npp, false, false);
+    assert!(waited.try_recv().is_err(), "still out");
+    let (values, _) = script.sends(newer.as_ref().expect("a put"), 2, &Arc::new(second));
+    assert_eq!(values, Values::from([("b", 3)]));
+    let told = waited.try_recv().expect("told once the DATA is out");
+    assert!(matches!(told, Err(PvaError::InvalidValue(_))), "{told:?}");
+}
+
+/// A lost write is not told done by newer ones to a part of it when the target
+/// comes back without the rest.
+#[test]
+fn a_lost_write_whose_rest_the_target_lost_is_told_so() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let of = |c| Arc::new(structure("", vec![("c", structure("", c))]));
+    let first = of(vec![("x", double()), ("y", double())]);
+    let second = of(vec![("x", double())]);
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut script = Script::new();
+    script.life = OpLife::for_test(live.clone());
+    let mut both = PvStructure::new("");
+    for name in ["x", "y"] {
+        let value = PvField::Scalar(ScalarValue::Double(1.0));
+        both.fields.push((name.into(), value));
+    }
+    let staged = StagedPut {
+        value: QueuedPut::Field(PvField::Structure(both)),
+        proc: ProcMode::Npp,
+        block: true,
+        retry: true,
+    };
+    let (put, waited) = script.stage("c", staged, false);
+    let mut waited = waited.expect("a waiting writer");
+    let (_, lost) = script.sends(&put.expect("a put"), 1, &first);
+    live.store(false, Ordering::SeqCst);
+    script.life = Script::new().life;
+    let (newer, _) = script.write(("c.x", 2), (ProcMode::Npp, false), false, false);
+    let (_, data) = script.sends(&newer.expect("a put"), 2, &first);
+    script.channel.outbox.lock().answered(&data, Ok(()));
+    let again = script.channel.lost(&lost, "").expect("the rest goes again");
+    let mut op = script.op(3, &second);
+    let mut out = script.channel.outbox.lock();
+    let asked = out.next(&again.op).expect("a write to send").asks;
+    let built = out.build(&again.op, asked, &mut op, "");
+    assert!(matches!(built, Build::Ended));
+    let told = waited.try_recv().expect("told");
+    assert!(matches!(told, Err(PvaError::InvalidValue(_))), "{told:?}");
+}
+
+/// Nothing goes out for a lost write that a newer one had all of when the
+/// target has its field again.
+#[test]
+fn a_lost_write_written_over_ends_when_the_target_has_its_field_again() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let has = Arc::new(structure("", vec![("value", double()), ("c", double())]));
+    let lacks = Arc::new(structure("", vec![("value", double())]));
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut script = Script::new();
+    let next = std::mem::replace(&mut script.life, OpLife::for_test(live.clone()));
+    let (put, waited) = script.write(("c", 1), (ProcMode::Npp, true), true, false);
+    let (_, lost) = script.sends(&put.expect("a put"), 1, &has);
+    live.store(false, Ordering::SeqCst);
+    script.life = next;
+    let (newer, _) = script.write(("c", 2), (ProcMode::Npp, false), false, false);
+    let (_, data) = script.sends(&newer.expect("a put"), 2, &has);
+    script.channel.outbox.lock().answered(&data, Ok(()));
+    let (other, _) = script.write(("value", 3), (ProcMode::Npp, false), false, false);
+    let (_, data) = script.sends(&other.expect("a put"), 3, &lacks);
+    script.channel.outbox.lock().answered(&data, Ok(()));
+    let again = script.channel.lost(&lost, "").expect("it may go again");
+    let mut op = script.op(4, &has);
+    let mut out = script.channel.outbox.lock();
+    let asked = out.next(&again.op).expect("a write to send").asks;
+    let built = out.build(&again.op, asked, &mut op, "");
+    assert!(matches!(built, Build::Ended));
+    let told = waited.expect("a waiting writer").try_recv().expect("told");
+    assert!(told.is_ok(), "{told:?}");
+}
+
+/// Newer writes to every member, however deep, leave none of a structure.
+#[test]
+fn a_structure_is_over_with_its_last_member() {
+    let double = || FieldDesc::Scalar(ScalarType::Double);
+    let inner = structure("", vec![("x", double())]);
+    let within = structure("", vec![("a", inner), ("y", double())]);
+    let intro = structure("", vec![("c", within)]);
+    let one = || PvField::Scalar(ScalarValue::Double(1.0));
+    let (mut a, mut c) = (PvStructure::new(""), PvStructure::new(""));
+    a.fields.push(("x".into(), one()));
+    c.fields.push(("a".into(), PvField::Structure(a)));
+    c.fields.push(("y".into(), one()));
+    let script = Script::new();
+    let staged = StagedPut {
+        value: QueuedPut::Field(PvField::Structure(c)),
+        proc: ProcMode::Npp,
+        block: false,
+        retry: true,
+    };
+    let (_put, _) = script.stage("c", staged, false);
+    let out = script.channel.outbox.lock();
+    let write = out.going().next().expect("the write").write;
+    let mut over = BitSet::new();
+    for (path, all) in [("c.a.x", false), ("c.y", true)] {
+        over.set(intro.bit_for_path(path).expect("a member"));
+        assert_eq!(write.is_over(&over, &intro), all, "{path}");
+    }
 }

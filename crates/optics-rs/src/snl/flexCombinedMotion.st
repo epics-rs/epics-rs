@@ -38,33 +38,43 @@ double fine_pos;
 double fine_home;
 double pos_error;
 double act_db;
-int num_retries;
-int coarse_sent;
+int coarse_moves;
 int coarse_seen;
 int coarse_limit;
 int stop_looks;
 int stop_new;
 int stop_answers;
 int pos_looks;
+int homing;
+int axis_open[2];
+int lost;
 double set_point_time;
 double stop_time;
 char* stopName;
+char* setPointName;
+
+/* The axes, as axisOpen takes them */
+#define FINE 0
+#define COARSE 1
+double axis_put[2];
+assign axis_put to {"{P}{FM}.VAL", "{P}{CM}.RLV"};
+short dmov[2];
+assign dmov to {"{P}{FM}.DMOV", "{P}{CM}.DMOV"};
+monitor dmov;
 
 /* */
 PV(int,     debug_flag,      "{P}{M}:debug.VAL",         Monitor);
 PV(double,  set_point,       "{P}{M}:setPoint.VAL",      EvFlag);
+PV(double,  set_point_now,   "{P}{M}:setPoint",          NoMon);
 PV(double,  mode,            "{P}{M}:mode.VAL",          Monitor);
 PV(double,  deadband,        "{P}{M}:deadband.VAL",      Monitor);
 PV(double,  retries,         "{P}{M}:retries.VAL",       NoMon);
 PV(double,  max_retries,     "{P}{M}:maxRetries.VAL",    Monitor);
 PV(double,  pos,             "{P}{C}:pos",               NoMon);
-PV(double,  fine_val_put,    "{P}{FM}.VAL",              NoMon);
 PV(double,  fine_rbv,        "{P}{FM}.RBV",              Monitor);
-PV(double,  coarse_rel_put,  "{P}{CM}.RLV",              NoMon);
 PV(double,  coarse_rel,      "{P}{CM}.RLV",              EvQueue);
 PV(double,  coarse_rbv,      "{P}{CM}.RBV",              Monitor);
 PV(double,  coarse_mres,     "{P}{CM}.MRES",             Monitor);
-PV(short,   coarse_dmov,     "{P}{CM}.DMOV",             EvFlag);
 PV(short,   coarse_stop_put, "{P}{CM}.STOP",             NoMon);
 PV(short,   coarse_lvio,     "{P}{CM}.LVIO",             NoMon);
 PV(short,   coarse_hls,      "{P}{CM}.HLS",              NoMon);
@@ -97,12 +107,20 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
 /* C defect fixed: C sends an axis also a target that is not a number. */
 #define SENDABLE(target) ((target) - (target) == 0.)
 
-/* Asks the sensor. A get that fails leaves the variable and its alarm as they are, so the
-** last position goes first. */
+/* Asks the sensor and the fine axis, as a monitored value may be from before a loss. A get
+** that fails leaves the variable and its alarm as they are, so the last position goes first. */
 void askPos(void)
 {
+  pvGetCancel(pos);
+  pvGetCancel(fine_rbv);
   pos = 0./0.;
   pvGet(pos, ASYNC);
+  pvGet(fine_rbv, ASYNC);
+}
+
+int posAnswered(void)
+{
+  return pvGetComplete(pos) && pvGetComplete(fine_rbv);
 }
 
 /* Whether the last get of the position has brought one: a number, without an alarm
@@ -111,7 +129,9 @@ void askPos(void)
 ** the last. */
 int posRead(void)
 {
-  return pvGetComplete(pos)
+  return posAnswered()
+      && pvStatus(fine_rbv) >= pvStatOK
+      && pvConnected(axis_put[FINE])
       && pvSeverity(pos) != pvSevrERROR
       && pvStatus(pos) != pvStatREAD
       && pvStatus(pos) != pvStatCOMM
@@ -211,6 +231,44 @@ int stopLost(void)
          && pvStatus(coarse_stop_put) != pvStatERROR;
 }
 
+/* Send an axis to a target. */
+void moveAxis(int i, double target)
+{
+  axis_put[i] = target;
+  pvPut(axis_put[i], ASYNC);
+  axis_open[i] = 1;
+}
+
+/* Whether a move of the program may still be under way. Only the axis tells its end: by the
+** answer to the put, and when that is lost with its circuit (2), by DMOV asked on the next (3).
+** While DMOV may not be read, its next event is waited for. */
+int axisOpen(int i)
+{
+  if (axis_open[i] == 1 && pvPutComplete(axis_put[i]))
+  {
+    axis_open[i] = 0;
+    if (pvStatus(axis_put[i]) == pvStatDISCONN)
+    {
+      axis_open[i] = 2;
+      lost = 1;
+    }
+  }
+  if (axis_open[i] == 3 && pvGetComplete(dmov[i]))
+  {
+    if (pvStatus(dmov[i]) == pvStatDISCONN)
+      axis_open[i] = 2;
+    else if (dmov[i] == 1 && pvStatus(dmov[i]) != pvStatERROR)
+      axis_open[i] = 0;
+    pvGetCancel(dmov[i]);
+  }
+  if (axis_open[i] == 2 && pvConnected(dmov[i]))
+  {
+    axis_open[i] = 3;
+    pvGet(dmov[i], ASYNC);
+  }
+  return axis_open[i];
+}
+
 /* Whether since the last call the motor has taken an RLV that may be the program's
 ** own, and the put of that is still open. The program knows its own by the value;
 ** once it has seen that, an RLV of another value is another client's. */
@@ -221,12 +279,12 @@ int coarseBegun(void)
   begun = 0;
   while (pvGetQ(coarse_rel))
   {
-    if (coarse_rel == coarse_rel_put || !coarse_seen)
+    if (coarse_rel == axis_put[COARSE] || !coarse_seen)
       begun = 1;
-    if (coarse_rel == coarse_rel_put)
+    if (coarse_rel == axis_put[COARSE])
       coarse_seen = 1;
   }
-  return begun && !pvPutComplete(coarse_rel_put);
+  return begun && axisOpen(COARSE);
 }
 
 ss combinedMotionMain
@@ -245,6 +303,8 @@ ss combinedMotionMain
       /* Only respond to changes in the set point after the program is running.
          This does mean it is possible for the readback and set point to be out of sync. */
       efClear(set_point_mon);
+      set_point_time = secs(pvTimeStamp(set_point));
+      setPointName = pvName(set_point_now);
       /* C defect fixed: C left stop at 1 where it was pressed before, and no
       ** press posts it then, and busy at 1 for the set point it ignores. */
       stopName = pvName(stop_put);
@@ -269,15 +329,15 @@ ss combinedMotionMain
       DEBUG_PRINT1(5, "set_point = %f", set_point);
       new_set_point = set_point;
       set_point_time = secs(pvTimeStamp(set_point));
-      coarse_sent = 0;
+      coarse_moves = 0;
       coarse_limit = 0;
-      num_retries = 0;
-      PVPUT(retries, num_retries);
+      lost = 0;
+      PVPUT(retries, 0);
       DEBUG_PRINT(3, "idle -> checkSetPoint");
     } state checkSetPoint
 
     /* The stop has been given up, and the move it is for may still begin. */
-    when ( !pvPutComplete(coarse_rel_put) )
+    when ( axisOpen(COARSE) )
     {
       DEBUG_PRINT(3, "idle -> waitStop");
     } state waitStop
@@ -309,9 +369,10 @@ ss combinedMotionMain
     } state readPos
   }
 
-  /* The only state that reads the sensor, and by a get: a monitored value may be from
-  ** before the sensor was lost. No axis is sent anywhere until the get has brought a
-  ** position; after 5 s without one the set point is given up.
+  /* The only state that reads the sensor, with both axes at the end of their moves. No axis is
+  ** sent anywhere until it has given a position; after 5 s of others the set point is given up.
+  ** While the sensor or the fine axis is away it waits. After a move that was lost the next
+  ** starts anew.
   ** C defect fixed: C goes on with the last position, and sends the same move
   ** again and again. */
   state readPos
@@ -319,7 +380,6 @@ ss combinedMotionMain
     entry
     {
       pos_looks = 0;
-      pvGetCancel(pos);
       askPos();
     }
 
@@ -334,15 +394,15 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "readPos -> abort: the move has begun");
     } state abort
 
-    when ( coarse_sent && posRead() )
+    when ( lost && efTest(set_point_mon) )
+    {
+      DEBUG_PRINT(3, "readPos -> idle: a new set point after a lost move");
+    } state idle
+
+    when ( posRead() )
     {
       DEBUG_PRINT(3, "readPos -> afterMove");
     } state afterMove
-
-    when ( !coarse_sent && posRead() )
-    {
-      DEBUG_PRINT(3, "readPos -> calcDistance");
-    } state calcDistance
 
     when ( efTest(set_point_mon) )
     {
@@ -351,14 +411,16 @@ ss combinedMotionMain
 
     when ( pos_looks == 50 )
     {
-      DEBUG_PRINT(1, "readPos -> resetBusy: the sensor is gone, or gives no number");
+      lost = 0;
+      DEBUG_PRINT(1, "readPos -> resetBusy: the sensor gives no position");
     } state resetBusy
 
-    when ( delay(0.1) )
+    when ( delay(0.1) && posAnswered()
+           && pvConnected(pos) && pvConnected(fine_rbv) && pvConnected(axis_put[FINE]) )
     {
-      pos_looks += 1;
-      if (pvGetComplete(pos))
-        askPos();
+      if (pvStatus(pos) != pvStatDISCONN && pvStatus(fine_rbv) != pvStatDISCONN)
+        pos_looks += 1;
+      askPos();
     } state readPos
   }
 
@@ -402,7 +464,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "calcDistance -> moveFine: mode = 3\n");
     } state moveFine
     
-    when ( coarse_sent && num_retries >= max_retries && (mode == 2 || (dist_calc >= upper) || (dist_calc <= lower)) )
+    when ( coarse_moves && coarse_moves - 1 >= max_retries && (mode == 2 || (dist_calc >= upper) || (dist_calc <= lower)) )
     {
       DEBUG_PRINT(1, "Max retries reached; Giving up.\n");
       DEBUG_PRINT(3, "calcDistance -> resetBusy\n");
@@ -458,7 +520,7 @@ ss combinedMotionMain
     }
 
     /* No coarse move goes out behind one that a stop was given up for. */
-    when ( !pvPutComplete(coarse_rel_put) )
+    when ( axisOpen(COARSE) )
     {
       efSet(set_point_mon);
       DEBUG_PRINT(3, "homeFine -> waitStop: the last coarse move has not ended");
@@ -471,9 +533,10 @@ ss combinedMotionMain
 
     when () 
     {
-      PVPUT(fine_val_put, fine_home);
-      DEBUG_PRINT(3, "homeFine -> moveCoarse");
-    } state moveCoarse
+      homing = 1;
+      moveAxis(FINE, fine_home);
+      DEBUG_PRINT(3, "homeFine -> waitFine");
+    } state waitFine
   } 
   
   state moveCoarse
@@ -498,27 +561,46 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "moveCoarse -> resetBusy: coarse motor at a limit");
     } state resetBusy
 
+    when ( !pvConnected(axis_put[COARSE]) )
+    {
+      DEBUG_PRINT(1, "moveCoarse -> coarseAway");
+    } state coarseAway
+
     when ()
     {
       /* C defect fixed: C counts no round that homeFine begins. */
-      if (coarse_sent)
-      {
-        num_retries += 1;
-        PVPUT(retries, num_retries);
-      }
+      if (coarse_moves)
+        PVPUT(retries, coarse_moves);
 
       DEBUG_PRINT1(5, "coarse_disp=%f", coarse_disp);
 
       coarseBegun();
       coarse_seen = 0;
-      coarse_rel_put = coarse_disp;
-      pvPut(coarse_rel_put, ASYNC);
-      coarse_sent = 1;
+      coarse_limit = 0;
+      moveAxis(COARSE, coarse_disp);
 
       DEBUG_PRINT(3, "moveCoarse -> waitMove");
     } state waitCoarse
   }
   
+  state coarseAway
+  {
+    when ( efTest(stop_mon) && stopPressed() )
+    {
+      DEBUG_PRINT(3, "coarseAway -> abort");
+    } state abort
+
+    when ( efTest(set_point_mon) )
+    {
+      DEBUG_PRINT(3, "coarseAway -> idle: a new set point");
+    } state idle
+
+    when ( pvConnected(axis_put[COARSE]) || mode == 3 )
+    {
+      DEBUG_PRINT(3, "coarseAway -> readPos");
+    } state readPos
+  }
+
   state waitCoarse
   {
     when ( efTest(stop_mon) && stopPressed() )
@@ -526,9 +608,17 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "waitMove -> abort");
     } state abort
 
-    when ( pvPutComplete(coarse_rel_put) && coarse_dmov == 1 )
+    /* The move may have arrived with the put that was lost: the next one starts from where
+    ** the axes stand then. */
+    when ( !axisOpen(COARSE) && lost )
+    {
+      DEBUG_PRINT(1, "waitMove -> readPos: the coarse motor was away");
+    } state readPos
+
+    when ( !axisOpen(COARSE) && dmov[COARSE] == 1 && !lost )
     {
       DEBUG_PRINT(3, "waitMove -> readPos");
+      coarse_moves += 1;
       /* One that gives no answer is no limit. */
       coarse_lvio = coarse_hls = coarse_lls = 0;
       pvGet(coarse_lvio, SYNC);
@@ -539,8 +629,6 @@ ss combinedMotionMain
         coarse_limit = 1;
       else if (coarse_disp < 0 && (coarse_lvio || coarse_lls))
         coarse_limit = -1;
-      else
-        coarse_limit = 0;
     } state readPos
   }
 
@@ -572,19 +660,19 @@ ss combinedMotionMain
     /* The stop has been given up before: the put has ended, or a set point has come
     ** that the fine axis may do for. */
     when ( stop_looks > 100
-           && (pvPutComplete(coarse_rel_put)
+           && (!axisOpen(COARSE)
                || (efTest(set_point_mon) && secs(pvTimeStamp(set_point)) != set_point_time)) )
     {
       DEBUG_PRINT(3, "waitStop -> idle");
     } state idle
 
-    when ( pvPutComplete(coarse_rel_put) && pvGetComplete(coarse_stop_put)
-           && !stopLost() && coarse_dmov == 1 )
+    when ( !axisOpen(COARSE) && pvGetComplete(coarse_stop_put)
+           && !stopLost() && dmov[COARSE] == 1 )
     {
       DEBUG_PRINT(3, "waitStop -> resetStop");
     } state resetStop
 
-    when ( delay(0.1) )
+    when ( delay(0.1) && (stop_looks <= 100 || pvConnected(coarse_stop_put) || efTest(stop_mon)) )
     {
     } state stopAgain
   }
@@ -632,6 +720,7 @@ ss combinedMotionMain
 
     when ()
     {
+      lost = 0;
     } state resetBusy
   }
 
@@ -651,7 +740,7 @@ ss combinedMotionMain
 
   state afterMove
   {
-    when ( mode == 1 || mode == 2 )
+    when ( coarse_moves && !lost && (mode == 1 || mode == 2) )
     {
       DEBUG_PRINT(3, "afterMove -> maybeRetry\n");
     } state maybeRetry
@@ -659,6 +748,7 @@ ss combinedMotionMain
     /* C defect fixed: C stays here for good unless the mode is 0, 1 or 2. */
     when ()
     {
+      lost = 0;
       DEBUG_PRINT(3, "afterMove -> calcDistance\n");
       
       /* Go back to calcDistance because New Focus picomotors suck and the motor might still not be within
@@ -682,7 +772,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "maybeRetry -> calcDistance: the mode has changed\n");
     } state calcDistance
 
-    when ( num_retries >= max_retries )
+    when ( coarse_moves - 1 >= max_retries )
     {
       DEBUG_PRINT(1, "Max retries reached; Giving up.\n");
       DEBUG_PRINT(3, "maybeRetry -> resetBusy\n");
@@ -724,15 +814,35 @@ ss combinedMotionMain
     when ()
     {
       DEBUG_PRINT2(5, "fine_pos=%f, dist=%f", fine_pos, dist_calc);
-      /*PVPUT(fine_val_put, fine_pos);*/
-      fine_val_put = fine_pos;
-      pvPut(fine_val_put, SYNC);
-      DEBUG_PRINT(3, "moveFine -> resetBusy");
+      homing = 0;
+      moveAxis(FINE, fine_pos);
+      DEBUG_PRINT(3, "moveFine -> waitFine");
+    } state waitFine
+  }
+
+  /* C defect fixed: C goes on after 10 s, or when the fine motor is away. */
+  state waitFine
+  {
+    when ( !axisOpen(FINE) && dmov[FINE] == 1 && homing && !lost )
+    {
+      DEBUG_PRINT(3, "waitFine -> moveCoarse");
+    } state moveCoarse
+
+    when ( !axisOpen(FINE) && dmov[FINE] == 1 && (!homing || lost) )
+    {
+      DEBUG_PRINT(3, "waitFine -> resetBusy");
     } state resetBusy
   }
-  
+
+  /* The only state that puts busy to 0. Both axes have told the end of their moves, or it goes
+  ** on from where they stand. */
   state resetBusy
   {
+    when ( lost )
+    {
+      DEBUG_PRINT(1, "resetBusy -> readPos: the fine motor was away");
+    } state readPos
+
     when ()
     {
       /* Process the reset-busy calcout */
@@ -740,13 +850,16 @@ ss combinedMotionMain
       /* Reset the busy record. C defects fixed: not under a set point that
       ** has come during this move, whose busy it is, and with a put that does
       ** not wait: a set point put with callback holds the record until busy
-      ** is 0. */
-      if (!efTest(set_point_mon))
+      ** is 0. None comes between the get and the put, and the event of one that has
+      ** come may still be on its way. */
+      %{dbScanLockGuard held(setPointName);}%
+      if (!efTest(set_point_mon)
+          && (pvGet(set_point_now, SYNC) != pvStatOK || secs(pvTimeStamp(set_point_now)) == set_point_time))
       {
         busy_put = 0;
         pvPut(busy_put);
       }
-      
+
       DEBUG_PRINT(3, "resetBusy -> idle\n");
     } state idle
   }

@@ -51,22 +51,29 @@ async fn boot(n: usize) -> Fd {
 
 /// [`boot`], with `extra` loaded after the blades.
 async fn boot_with(n: usize, extra: &str) -> Fd {
-    boot_on(IocBuilder::new(), &filter_db(), n, extra).await
+    boot_on(IocBuilder::new(), &dbs(), n, extra).await
 }
 
-fn filter_db() -> String {
-    std::fs::read_to_string(format!("{DB}filterDrive.db")).unwrap()
+/// The databases of the program and of a blade.
+fn dbs() -> [String; 2] {
+    ["filterDrive.db", "filterBladeNoSensor.db"]
+        .map(|file| std::fs::read_to_string(format!("{DB}{file}")).unwrap())
 }
 
-/// [`boot_with`] on `builder`, with `filter_db` for `filterDrive.db`.
-async fn boot_on(builder: IocBuilder, filter_db: &str, n: usize, extra: &str) -> Fd {
-    let f = start_on(builder, filter_db, n, extra).await;
+/// [`boot_with`] on `builder`, with `dbs` for [`dbs`].
+async fn boot_on(builder: IocBuilder, dbs: &[String; 2], n: usize, extra: &str) -> Fd {
+    let f = start_on(builder, dbs, n, extra).await;
     settle(&f, n).await;
     f
 }
 
 /// [`boot_on`] without the wait for the end of the start.
-async fn start_on(builder: IocBuilder, filter_db: &str, n: usize, extra: &str) -> Fd {
+async fn start_on(
+    builder: IocBuilder,
+    [filter_db, blade_db]: &[String; 2],
+    n: usize,
+    extra: &str,
+) -> Fd {
     let mut b = builder
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
@@ -85,8 +92,8 @@ async fn start_on(builder: IocBuilder, filter_db: &str, n: usize, extra: &str) -
     for i in 1..=n {
         let (i, out) = (i.to_string(), format!("F:o{i}"));
         b = b
-            .db_file(
-                &format!("{DB}filterBladeNoSensor.db"),
+            .db_string(
+                blade_db,
                 &macros(&[
                     ("P", "F:"),
                     ("R", "f:"),
@@ -194,7 +201,7 @@ async fn put_during_the_start_is_carried_out(name: &str, value: EpicsValue) {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
-    let f = start_on(IocBuilder::new(), &filter_db(), 2, SAVED).await;
+    let f = start_on(IocBuilder::new(), &dbs(), 2, SAVED).await;
     assert!(once(async || f64_of(&f.ioc, "F:f:NumFilters").await == 2.0).await);
     put(&f.ioc, &format!("F:f:{name}"), value).await;
     assert!(once(async || blades(&f.ioc).await == NONE_IN).await);
@@ -389,16 +396,21 @@ async fn once(fact: impl AsyncFn() -> bool) -> bool {
     true
 }
 
+/// [`dbs`] without the records `names`.
+fn dbs_without(names: &[&str]) -> [String; 2] {
+    let mut dbs = dbs();
+    for name in names {
+        let record = format!(r#""$(P)$(R){name}""#);
+        assert!(dbs.iter().any(|db| db.contains(&record)));
+        dbs = dbs.map(|db| db.replace(&record, &format!(r#""$(P)$(R)Not{name}""#)));
+    }
+    dbs
+}
+
 /// [`boot_on`] two blades, with the program's channel `name` on another IOC.
 async fn boot_without(name: &str) -> Fd {
-    let db = filter_db();
-    let away = db.replace(
-        &format!(r#""$(P)$(R){name}""#),
-        &format!(r#""$(P)$(R)Not{name}""#),
-    );
-    assert_ne!(away, db);
     let saved = SAVED.replace(&format!("F:f:{name}"), &format!("F:f:Not{name}"));
-    boot_on(guarded_motor::client(), &away, 2, &saved).await
+    boot_on(guarded_motor::client(), &dbs_without(&[name]), 2, &saved).await
 }
 
 async fn is_in(f: &Fd, state: &str) -> bool {
@@ -679,6 +691,210 @@ async fn a_request_put_right_behind_a_change_is_served_with_it() {
             FIRST_IN, SECOND_IN, BOTH_IN, SECOND_IN, FIRST_IN, BOTH_IN, FIRST_IN
         ]
     );
+    seq_stop(f.tid);
+}
+
+/// The IOC of the requests falls silent between the event of `request` and
+/// its get, on a circuit that stays: the blades go to `then` all the same.
+async fn its_ioc_is_silent(request: &'static str, value: f64, then: &str) {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let away = [
+        "TransmissionSetpoint",
+        "TransmissionStepUp",
+        "FilterMaskSetpoint",
+    ];
+    let there: String = away
+        .map(|name| format!("record(ao, \"F:f:{name}\") {{ field(MDEL, \"-1\") }}\n"))
+        .concat();
+    let there = load(&there).await;
+    let server = serve(port, &there).await;
+    let f = boot_on(
+        guarded_motor::client(),
+        &dbs_without(&away),
+        2,
+        r#"record(stringout, "F:o1") { field(VAL, "in") }"#,
+    )
+    .await;
+    // The program is held in a move while the request comes.
+    let wait_time = Hold::of(&f.ioc, "F:f:WaitTime");
+    put(&there, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
+    assert!(once(async || string_of(&f.ioc, "F:o2").await == "in").await);
+    put(&there, request, EpicsValue::Double(value)).await;
+    // not-a-wait: its event is on the way
+    task::sleep(Duration::from_millis(500)).await;
+    let silent = Hold::of(&there, request);
+    wait_time.release();
+    assert!(once(async || blades(&f.ioc).await == SECOND_IN).await);
+    assert!(once(async || blades(&f.ioc).await == then).await);
+    silent.release();
+    assert!(is_in(&f, "waiting").await);
+    // not-a-wait: a request served twice would show
+    task::sleep(Duration::from_millis(500)).await;
+    assert_eq!(blades(&f.ioc).await, then);
+    put(&there, "F:f:FilterMaskSetpoint", EpicsValue::Double(1.0)).await;
+    assert!(once(async || blades(&f.ioc).await == FIRST_IN).await);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_setpoint_is_served_while_its_ioc_is_silent() {
+    its_ioc_is_silent("F:f:TransmissionSetpoint", 1.0, NONE_IN).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_step_is_served_while_its_ioc_is_silent() {
+    its_ioc_is_silent("F:f:TransmissionStepUp", 1.0, NONE_IN).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_mask_is_served_while_its_ioc_is_silent() {
+    its_ioc_is_silent("F:f:FilterMaskSetpoint", 3.0, BOTH_IN).await;
+}
+
+/// A blade put in stays in while its readback cannot be read.
+#[epics_base_rs::epics_test]
+async fn a_silent_readback_takes_no_blade_back() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    const READBACK: &str = "F:f:Fi2:OutGet";
+    let there = load(r#"record(ao, "F:f:Fi2:OutGet") {}"#).await;
+    let server = serve(port, &there).await;
+    let mut dbs = dbs();
+    let blade = "$(P)$(R)Fi$(N):OutGet";
+    assert!(dbs[1].contains(blade));
+    dbs[1] = dbs[1].replace(blade, "$(P)$(R)$(N):OutGet");
+    let first = r#"
+        record(calc, "F:f:Fi1:OutGet") { field(INPA, "F:f:1:OutGet CP") field(CALC, "A") }
+    "#;
+    let f = boot_on(guarded_motor::client(), &dbs, 2, &format!("{SAVED}{first}")).await;
+    let silent = Hold::of(&there, READBACK);
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
+    let both = async || f64_of(&f.ioc, "F:f:FilterMask").await == 3.0;
+    assert!(once(both).await);
+    assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades(&f.ioc).await, BOTH_IN);
+    silent.release();
+    put(&there, READBACK, EpicsValue::Double(1.0)).await;
+    // not-a-wait: the blade stays when its readback is there again
+    task::sleep(Duration::from_millis(500)).await;
+    assert_eq!(blades(&f.ioc).await, BOTH_IN);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// The blades get the last known time to move in before the others leave.
+#[epics_base_rs::epics_test]
+async fn a_silent_wait_time_is_the_last_one() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let there = load(r#"record(ao, "F:f:WaitTime") { field(VAL, "5") }"#).await;
+    let server = serve(port, &there).await;
+    let f = boot_on(
+        guarded_motor::client(),
+        &dbs_without(&["WaitTime"]),
+        2,
+        SAVED,
+    )
+    .await;
+    let silent = Hold::of(&there, "F:f:WaitTime");
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(2.0)).await;
+    assert!(once(async || string_of(&f.ioc, "F:o2").await == "in").await);
+    let since = std::time::Instant::now();
+    assert!(once(async || string_of(&f.ioc, "F:o1").await == "out").await);
+    // Ten seconds for the get, and the five.
+    assert!(since.elapsed() > Duration::from_secs(14));
+    silent.release();
+    assert!(once(async || blades(&f.ioc).await == SECOND_IN).await);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// A request looked at in an outage waits for its end: a blade that is lost
+/// too would not hear of it.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_request_looked_at_in_an_outage_waits_for_its_end() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let there = load(r#"record(bo, "F:f:TransmissionStepUp") {}"#).await;
+    let server = serve(port, &there).await;
+    let away = ["TransmissionStepUp", "TransmissionStepDown"];
+    let down = r#"record(bo, "F:f:TransmissionStepDown") {}"#;
+    let f = boot_on(
+        guarded_motor::client(),
+        &dbs_without(&away),
+        2,
+        &format!("{SAVED}{down}"),
+    )
+    .await;
+    assert!(is_in(&f, "waiting").await);
+    let down = Hold::of(&f.ioc, "F:f:TransmissionStepDown");
+    put(&f.ioc, "F:f:FilterMaskSetpoint", EpicsValue::Double(3.0)).await;
+    let looks = async || epics_seq_rs::seq_current_state(f.tid) == Some("request");
+    assert!(once(looks).await);
+    // not-a-wait: the program goes on to the get of the held record
+    task::sleep(Duration::from_millis(100)).await;
+    server.shutdown_background();
+    let lost = async || {
+        let stats = epics_seq_rs::seq_gather_stats();
+        stats.n_conn < stats.n_chans
+    };
+    assert!(once(lost).await);
+    down.release();
+    assert!(is_in(&f, "init").await);
+    assert_eq!(blades(&f.ioc).await, FIRST_IN);
+    let server = serve(port, &there).await;
+    assert!(once(async || blades(&f.ioc).await == BOTH_IN).await);
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
+/// [`a_request_looked_at_in_an_outage_waits_for_its_end`], where the outage
+/// ends the request's own get.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_request_whose_get_an_outage_ends_waits_for_its_end() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    const MASK: &str = "F:f:FilterMaskSetpoint";
+    static SILENT: AtomicBool = AtomicBool::new(false);
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    let there = load("").await;
+    there.add_pv(MASK, EpicsValue::Double(0.0)).await.unwrap();
+    let mask = there.find_pv(MASK).unwrap();
+    let read = mask.clone();
+    mask.set_read_hook(Arc::new(move |_| {
+        let read = read.clone();
+        Box::pin(async move {
+            if SILENT.load(SeqCst) {
+                ASKED.fetch_add(1, SeqCst);
+                std::future::pending::<()>().await;
+            }
+            Ok(read.snapshot())
+        })
+    }));
+    let server = serve(port, &there).await;
+    let f = boot_without("FilterMaskSetpoint").await;
+    let before = blades(&f.ioc).await;
+    assert_ne!(before, BOTH_IN);
+    SILENT.store(true, SeqCst);
+    there.put_pv(MASK, EpicsValue::Double(3.0)).await.unwrap();
+    assert!(once(async || ASKED.load(SeqCst) == 1).await);
+    server.shutdown_background();
+    assert!(is_in(&f, "init").await);
+    assert_eq!(blades(&f.ioc).await, before);
+    SILENT.store(false, SeqCst);
+    let server = serve(port, &there).await;
+    assert!(once(async || blades(&f.ioc).await == BOTH_IN).await);
+    server.shutdown_background();
     seq_stop(f.tid);
 }
 

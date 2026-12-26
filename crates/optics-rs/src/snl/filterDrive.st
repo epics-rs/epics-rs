@@ -63,12 +63,23 @@ option +r;
 #define MAX_PERMS 65536
 #define SMALL_FRAC 1e-8
 
-/* Reads request n, except the one chosen by the look before. */
-#define LOOK(n, req, pressed) \
+/* Reads request n, except the one chosen by the look before. When the get
+** fails, what the last event brought counts, unless it is older. */
+#define LOOK(n, req, event, pressed) \
   if(myAction != n) { \
-    pvGet(req, SYNC); \
-    asked[n] = (pressed) ? secs(pvTimeStamp(req)) : 0.; \
-    if(asked[n] == served[n]) asked[n] = 0.; \
+    got = pvGet(req, SYNC, patience); \
+    if(got == pvStatOK) { \
+      seen[n] = secs(pvTimeStamp(req)); \
+    } else { \
+      if(got == pvStatDISCONN) lost = 1; \
+      patience = 1.; \
+      eventTime = secs(pvTimeStamp(event)); \
+      if(eventTime >= seen[n]) { \
+        seen[n] = eventTime; \
+        req = event; \
+      } \
+    } \
+    asked[n] = ((pressed) && (seen[n] != served[n])) ? seen[n] : 0.; \
   }
 
 /*----------------------------------------------------------------------------
@@ -162,6 +173,7 @@ assign  MSGE to "{P}{R}Message";
 /* Wait time for filters to be inserted/removed */
 double FILTER_WAIT_TIME;
 assign FILTER_WAIT_TIME to "{P}{R}WaitTime";
+monitor FILTER_WAIT_TIME;
 
 /* Define array of transmissions */
 double  TRANSM[MAX_FILTERS];
@@ -244,10 +256,15 @@ char     *transmName;
 char     *upName;
 char     *dnName;
 char     *maskName;
-double   asked[4];   /* by myAction, when it was put; 0 for nothing to do */
+double   seen[4];    /* by myAction, when what its get shows was put */
+double   eventTime;
+double   asked[4];   /* seen, or 0 for nothing to do */
 double   served[4];  /* by myAction, the last one done or made void */
 double   due[4];     /* asked, without what waits for the next look */
 double   latest;
+double   patience;   /* for a get of a request, in seconds */
+int      got;
+int      lost;       /* a get found its channel lost; the count drops later */
 int      looks;
 int      maxMask;
 char     str[64];
@@ -518,11 +535,13 @@ static double secs(epicsTimeStamp stamp)
           ** one's get. So all but the one chosen are read again: what is older
           ** than it shows now, and what is newer waits. */
           myAction = -1;
+          patience = 10.;
+          lost = 0;
           for(looks = 0; looks < 2; looks++) {
-            LOOK(0, TRANSM_REQ, 1);
-            LOOK(1, UP_REQ, UP_REQ);
-            LOOK(2, DN_REQ, DN_REQ);
-            LOOK(3, MASK_REQ, 1);
+            LOOK(0, TRANSM_REQ, TRANSM_SETPT, 1);
+            LOOK(1, UP_REQ, TRANSM_UP, UP_REQ);
+            LOOK(2, DN_REQ, TRANSM_DN, DN_REQ);
+            LOOK(3, MASK_REQ, FILTERMASK_SETPT, 1);
             for(i = 0; i < 4; i++) {
               due[i] = ((looks == 0) || (asked[i] <= latest)) ? asked[i] : 0.;
             }
@@ -542,6 +561,8 @@ static double secs(epicsTimeStamp stamp)
             if(myAction < 0) break;
             latest = due[myAction];
           }
+          /* A lost blade would not hear of it: it waits for the reconnect. */
+          if(lost || (pvConnectCount() != pvAssignCount())) myAction = -1;
           if(myAction >= 0) {
             for(i = 0; i < 4; i++) {
               if((asked[i] != 0.) && (asked[i] < asked[myAction])) {
@@ -554,9 +575,11 @@ static double secs(epicsTimeStamp stamp)
           }
 
           if(UP_REQ && (asked[1] == 0.)) {
+            UP_REQ = 0;
             TRANSM_UP = 0; pvPut(TRANSM_UP);
           }
           if(DN_REQ && (asked[2] == 0.)) {
+            DN_REQ = 0;
             TRANSM_DN = 0; pvPut(TRANSM_DN);
           }
         }
@@ -938,6 +961,8 @@ static double secs(epicsTimeStamp stamp)
       when() {
         if(ind >=0){
 
+          /* OUTGET goes with SET: where its get fails, the next pass must not
+          ** take the blade back. */
           /* Start by putting in enabled filters */
           doWait = 0;
           for(j = 0; j < nFltrs; j++) {
@@ -945,6 +970,7 @@ static double secs(epicsTimeStamp stamp)
               if(fltrsIn[ind] & (1 << j)) {
                 if(SET[j] == 0) doWait = 1;
                 SET[j] = 1; pvPut(SET[j]);
+                OUTGET[j] = 1;
               }
             }
           }
@@ -962,6 +988,7 @@ static double secs(epicsTimeStamp stamp)
               if((fltrsIn[ind] & (1 << j)) == 0) {
                 if(SET[j] == 1) doWait = 1;
                 SET[j] = 0; pvPut(SET[j]);
+                OUTGET[j] = 0;
               }
             }
           }

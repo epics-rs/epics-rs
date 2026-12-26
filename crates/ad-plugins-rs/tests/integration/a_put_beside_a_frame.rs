@@ -1094,7 +1094,7 @@ fn fft_ahead_of_its_port() {
         let held = handle.hold_driver_blocking::<PluginPortDriver>().unwrap();
         for id in 1..=3 {
             port.publish(&frame(id, &[8], f64::from(id)));
-            port.stage.wait(|f| f.done == id as usize);
+            port.settle();
         }
         drop(held);
         port.settle();

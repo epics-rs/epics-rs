@@ -121,6 +121,38 @@ impl Scene {
         self.ends_there(r, 10.7).await;
     }
 
+    /// A speed whose read is refused stays as somebody put it.
+    async fn speeds_not_read(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        r.speed_control().await;
+        let velo: Vec<_> = r.prog.motors.iter().map(|m| format!("{m}.VELO")).collect();
+        r.put(&velo[0], r.f(&velo[0]) * 0.9).await;
+        let speeds = r.speeds();
+        far.line
+            .unread(&velo.iter().map(String::as_str).collect::<Vec<_>>());
+        self.request(r, 10.6).await;
+        self.ends_there(r, 10.6).await;
+        r.idle().await;
+        assert_eq!(r.speeds(), speeds, "{}", r.shown());
+    }
+
+    /// The speeds of before a move come back though their puts are lost.
+    async fn speeds_not_put_back(self, ports: [u16; 2]) {
+        let far = self.far(ports).await;
+        let r = &far.r;
+        r.speed_control().await;
+        let speeds = r.speeds();
+        self.request(r, 10.6).await;
+        r.until("in the move", |r| self.at(r) > 10.51).await;
+        assert_ne!(r.speeds(), speeds, "{}", r.shown());
+        far.line
+            .cut_at_a_put_of(&format!("{}.VELO", r.prog.motors[0]));
+        far.back(async |_| ()).await;
+        r.until("the speeds back", |r| r.speeds() == speeds).await;
+        self.ends_there(r, 10.6).await;
+    }
+
     /// A motor's Set, whose read is refused, is that of all motors.
     async fn a_set_not_read(self, ports: [u16; 2]) {
         let far = self.far(ports).await;
@@ -130,6 +162,17 @@ impl Scene {
         r.put(&sets[0], 1.0).await;
         r.until("all in Set", |r| sets.iter().all(|pv| r.f(pv) == 1.0))
             .await;
+    }
+}
+
+impl Rig {
+    /// ml_mono has no switch for it.
+    async fn speed_control(&self) {
+        match self.prog.mode {
+            "M:KohzuModeBO" => self.put("M:KohzuSpeedCtrl", 1.0).await,
+            "M:m:Mode" => self.put("M:m:SpeedCtrl", 1.0).await,
+            _ => {}
+        }
     }
 }
 
@@ -152,6 +195,12 @@ far_cases! {
 
 remote_cases! {
     line::rerun;
+    kohzu_speeds_not_read: kohzu().free(), speeds_not_read;
+    kohzu_soft_speeds_not_read: kohzu_soft().free(), speeds_not_read;
+    ml_mono_speeds_not_read: ml_mono().free(), speeds_not_read;
+    kohzu_speeds_not_put_back: kohzu().free(), speeds_not_put_back;
+    kohzu_soft_speeds_not_put_back: kohzu_soft().free(), speeds_not_put_back;
+    ml_mono_speeds_not_put_back: ml_mono().free(), speeds_not_put_back;
     kohzu_a_set_not_read: kohzu().free(), a_set_not_read;
     kohzu_soft_a_set_not_read: kohzu_soft().free(), a_set_not_read;
     ml_mono_a_set_not_read: ml_mono().free(), a_set_not_read;

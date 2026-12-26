@@ -65,6 +65,7 @@
  *	LS_CLOSED	LS_BITS of all motors
  *	LS_AHEAD	LS_BITS of the switches its targets lead towards
  *	READ_MOTORS	READ_MOTOR of every motor
+ *	SPEEDS_BACK	SPEED_BACK of every motor
  *	TAKEN(WHAT, X)	X as the record of that setpoint takes it
  *	BACK_TO(WHAT, PREV)	PREV so that its record goes back to it
  */
@@ -150,6 +151,34 @@ int	stopping;
 #define LOST(MOTOR, CMD, TARGET, WAS) \
 	((sent & ~pressed & (MOTOR)) && !(LS_CLOSED & LS_AHEAD & 3*(MOTOR)) \
 	&& pvGet(CMD) == pvStatOK && CMD == WAS && CMD != TARGET ? (MOTOR) : 0)
+
+/* The motors at a speed of the move, CMD, to which the one of before, OLD, is
+ * owed. No put is a witness of it, so VELO is read behind it: one that shows
+ * neither got its speed from somebody else, or cannot go back to OLD. */
+int	sped;
+double	given;
+#define UNREAD	(-1)
+#define READ_SPEED(MOTOR, OLD) \
+	if (!(sped & (MOTOR))) { \
+		OLD = UNREAD; \
+		pvGet(OLD); \
+	}
+#define SPEED(MOTOR, CMD, NEW) \
+	CMD = NEW; \
+	pvPut(CMD); \
+	sped = sped | (MOTOR)
+#define SPEED_BACK(MOTOR, CMD, OLD) \
+	if (sped & (MOTOR)) { \
+		given = CMD; \
+		CMD = OLD; \
+		pvPut(CMD); \
+		CMD = UNREAD; \
+		pvGet(CMD); \
+		if (CMD == OLD || (CMD != UNREAD && CMD != given)) { \
+			sped = sped & ~(MOTOR); \
+		} \
+		CMD = given; \
+	}
 
 #define MOVE_REFUSED \
 	pvPut(seqMsg1); \

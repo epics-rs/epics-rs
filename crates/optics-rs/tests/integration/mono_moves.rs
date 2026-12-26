@@ -3941,6 +3941,7 @@ impl Scene {
     async fn the_last_typed_is_refused(self, orders: &[&str]) {
         let (r, _) = self.start().await;
         let last = format!("{}.DISP", self.prog.motors.last().unwrap());
+        let speeds = r.speeds();
         for kinds in orders {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
             self.sent_by(&r, true).await;
@@ -3960,11 +3961,17 @@ impl Scene {
                 self.request(&r, 10.6).await;
                 r.idle().await;
             } else {
+                r.until("the refusal shown", |r| {
+                    r.s(r.prog.msg1) == "A motor refused the move"
+                })
+                .await;
+                // Until then the program goes on giving the motor its speed.
+                r.put(&last, 0.0).await;
                 self.refused(&r).await;
                 self.shows(&r, &shown);
                 self.stays(&r).await;
-                r.put(&last, 0.0).await;
             }
+            assert_eq!(r.speeds(), speeds, "{}", r.shown());
             self.put_to(&r, 10.6).await;
         }
     }

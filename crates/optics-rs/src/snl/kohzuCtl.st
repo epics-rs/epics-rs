@@ -454,7 +454,6 @@ assign  zSpeedCmd to "{P}{M_Z}.VELO";
 short speedControl;
 assign  speedControl to "{P}KohzuSpeedCtrl";
 monitor speedControl;
-short speedsSet;	/* this move was sent with speeds of its own */
 
 double  thetaMotRdbk;
 assign  thetaMotRdbk to "{P}{M_THETA}.RBV";
@@ -664,6 +663,9 @@ int willViolateLimit;
 	(LS_BITS(LS_THETA, thetaMotDesired > thetaMotRdbk, thetaMotDesired < thetaMotRdbk) \
 	| LS_BITS(LS_Y, yMotDesired > yMotRdbk, yMotDesired < yMotRdbk) \
 	| LS_BITS(LS_Z, zMotDesired > zMotRdbk, zMotDesired < zMotRdbk)))
+#define SPEEDS_BACK	SPEED_BACK(LS_THETA, thSpeedCmd, oldThSpeed); \
+	SPEED_BACK(LS_Y, ySpeedCmd, oldYSpeed); \
+	SPEED_BACK(LS_Z, zSpeedCmd, oldZSpeed)
 
 ss kohzuCtl {
 state init {
@@ -884,6 +886,10 @@ state waitForCmnd {
 	when (UNSEEN) {
 		LOOK;
 	} state waitForCmnd
+
+	when (sped && !causedMove && delay(1.)) {
+		SPEEDS_BACK;
+	} state waitForCmndReady
 
 	when (putVals && delay(.1)) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmnd:putVals\n");
@@ -1204,13 +1210,13 @@ state calcMovements {
  * after a motor or its speed had changed. */
 state calcSpeeds {
 	when () {
-		/* C defect: took the old speeds from thSpeed, ySpeed and zSpeed,
-		 * whose monitors can still hold the previous move's speed after its
-		 * restore, which this move's restore then put back. They are read
-		 * from VELO, and the monitored ones only feed the VelEcho mirrors. */
-		pvGet(oldThSpeed);
-		pvGet(oldYSpeed);
-		pvGet(oldZSpeed);
+		/* C defect: took the old speeds from thSpeed, ySpeed and zSpeed, whose
+		 * monitors can still hold the previous move's speed after its restore,
+		 * which this move's restore then put back. */
+		SPEEDS_BACK;
+		READ_SPEED(LS_THETA, oldThSpeed);
+		READ_SPEED(LS_Y, oldYSpeed);
+		READ_SPEED(LS_Z, oldZSpeed);
 		/* C defect: divided by each motor's speed, which speed control
 		 * itself sets to 0 for a motor with no travel. A zero speed gave
 		 * an inf time, which made every speed 0, or 0/0, a NaN, which
@@ -1293,17 +1299,13 @@ state moveKohzu {
 
 	when (autoMode || putPass == PUT_NOW || useSetMode) {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:moveKohzu:auto|put\n");
-		speedsSet = speedControl;
-		if (speedsSet) {
-			thSpeedCmd = newThSpeed;
-			ySpeedCmd = newYSpeed;
-			zSpeedCmd = newZSpeed;
-			pvPut(thSpeedCmd);
+		if (speedControl && !sped && oldThSpeed >= 0 && oldYSpeed >= 0 && oldZSpeed >= 0) {
+			SPEED(LS_THETA, thSpeedCmd, newThSpeed);
 			if (ccMode == 0 || ccMode == 2) {
-				pvPut(ySpeedCmd);
+				SPEED(LS_Y, ySpeedCmd, newYSpeed);
 			}
 			if (ccMode == 0 || ccMode == 3) {
-				pvPut(zSpeedCmd);
+				SPEED(LS_Z, zSpeedCmd, newZSpeed);
 			}
 		}
 		MOVE_BEGINS;
@@ -1460,14 +1462,7 @@ state thetaMotStopped {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped:causedMove (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
 		/* C defect: asked speedControl again, so that speed control switched off
 		 * in a move left the motors at the speeds of that move. */
-		if (speedsSet) {
-			thSpeedCmd = oldThSpeed;
-			ySpeedCmd = oldYSpeed;
-			zSpeedCmd = oldZSpeed;
-			pvPut(thSpeedCmd);
-			pvPut(ySpeedCmd);
-			pvPut(zSpeedCmd);
-		}
+		SPEEDS_BACK;
 		if (kohzuCtlDebug) %%printf("kohzuCtl:thetaMotStopped: ySpeed = %f\n", ySpeed);
 		if (!refused && limitStop == NO_LIMIT) {
 			LOOK_FOR_LOST(MOTORS_LOST);

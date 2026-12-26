@@ -1,9 +1,9 @@
 //! The line between a program and the IOC its records are in. It can be cut,
-//! and leave the reads of some PVs without a value.
+//! also at a put of one PV, and leave the reads of others without a value.
 
 use epics_base_rs::error::eca::ECA_GETFAIL;
 use epics_ca_rs::protocol::{
-    CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CaHeader,
+    CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_WRITE, CaHeader,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -18,6 +18,8 @@ pub struct Line(Arc<Mutex<State>>);
 struct State {
     /// `None` while the line is cut.
     circuits: Option<Vec<TcpStream>>,
+    /// The PV at whose next put it is cut.
+    cut_at: Option<String>,
     /// The PVs whose reads are answered with an error.
     unread: Vec<String>,
 }
@@ -39,6 +41,7 @@ impl Line {
     pub fn lay([line, server]: [u16; 2]) -> Self {
         let state = Arc::new(Mutex::new(State {
             circuits: Some(Vec::new()),
+            cut_at: None,
             unread: Vec::new(),
         }));
         let near = UdpSocket::bind((HOST, line)).unwrap();
@@ -59,6 +62,11 @@ impl Line {
         self.0.lock().unwrap().cut();
     }
 
+    /// Is cut at the next put of `pv`, which the server does not hear.
+    pub fn cut_at_a_put_of(&self, pv: &str) {
+        self.0.lock().unwrap().cut_at = Some(pv.to_owned());
+    }
+
     pub fn is_cut(&self) -> bool {
         self.0.lock().unwrap().circuits.is_none()
     }
@@ -69,7 +77,9 @@ impl Line {
     }
 
     pub fn mend(&self) {
-        self.0.lock().unwrap().circuits.get_or_insert_default();
+        let mut state = self.0.lock().unwrap();
+        state.cut_at = None;
+        state.circuits.get_or_insert_default();
     }
 }
 
@@ -178,6 +188,13 @@ fn asks(
                 let pv = String::from_utf8_lossy(&said[CaHeader::SIZE..]);
                 let pv = pv.trim_end_matches('\0').to_owned();
                 names.lock().unwrap().asked.insert(header.cid, pv);
+            }
+            CA_PROTO_WRITE => {
+                let mut state = on.lock().unwrap();
+                if pv.is_some() && state.cut_at == pv {
+                    state.cut();
+                    return Ok(());
+                }
             }
             CA_PROTO_READ_NOTIFY if on.lock().unwrap().unread.contains(&pv.unwrap()) => {
                 header.postsize = 0;

@@ -620,6 +620,9 @@ double temp;
 	(LS_BITS(LS_THETA, thetaMotDesired > thetaMotRdbk, thetaMotDesired < thetaMotRdbk) \
 	| LS_BITS(LS_THETA2, theta2MotDesired > theta2MotRdbk, theta2MotDesired < theta2MotRdbk) \
 	| LS_BITS(LS_Z, zMotDesired > zMotRdbk, zMotDesired < zMotRdbk)))
+#define SPEEDS_BACK	SPEED_BACK(LS_THETA, thSpeedCmd, oldThSpeed); \
+	SPEED_BACK(LS_THETA2, th2SpeedCmd, oldTh2Speed); \
+	SPEED_BACK(LS_Z, zSpeedCmd, oldZSpeed)
 
 ss ml_monoCtl {
 state init {
@@ -859,6 +862,10 @@ state waitForCmnd {
 	when (UNSEEN) {
 		LOOK;
 	} state waitForCmnd
+
+	when (sped && !causedMove && delay(1.)) {
+		SPEEDS_BACK;
+	} state waitForCmndReady
 
 	when (putVals && delay(.1)) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:waitForCmnd:putVals\n");
@@ -1140,13 +1147,13 @@ state calcMovements {
  * after a motor or its speed had changed. */
 state calcSpeeds {
 	when () {
-		/* C defect: took the old speeds from thSpeed, th2Speed and zSpeed,
-		 * whose monitors can still hold the previous move's speed after its
-		 * restore, which this move's restore then put back. They are read
-		 * from VELO, and the monitored ones only feed the VelEcho mirrors. */
-		pvGet(oldThSpeed);
-		pvGet(oldTh2Speed);
-		pvGet(oldZSpeed);
+		/* C defect: took the old speeds from thSpeed, th2Speed and zSpeed, whose
+		 * monitors can still hold the previous move's speed after its restore,
+		 * which this move's restore then put back. */
+		SPEEDS_BACK;
+		READ_SPEED(LS_THETA, oldThSpeed);
+		READ_SPEED(LS_THETA2, oldTh2Speed);
+		READ_SPEED(LS_Z, oldZSpeed);
 		/* C defect: divided by each motor's speed, which speed control
 		 * itself sets to 0 for a motor with no travel. A zero speed gave
 		 * an inf time, which made every speed 0, or 0/0, a NaN, which
@@ -1205,13 +1212,12 @@ state move_ml_mono {
 
 	when (autoMode || putPass == PUT_NOW || useSetMode) {
 		if (ml_monoCtlDebug) %%printf("ml_monoCtl:move_ml_mono:auto|put\n");
-		thSpeedCmd = newThSpeed;
-		th2SpeedCmd = newTh2Speed;
-		zSpeedCmd = newZSpeed;
-		pvPut(thSpeedCmd);
-		pvPut(th2SpeedCmd);
-		if (ccMode == MODE_NORMAL) {
-			pvPut(zSpeedCmd);
+		if (!sped && oldThSpeed >= 0 && oldTh2Speed >= 0 && oldZSpeed >= 0) {
+			SPEED(LS_THETA, thSpeedCmd, newThSpeed);
+			SPEED(LS_THETA2, th2SpeedCmd, newTh2Speed);
+			if (ccMode == MODE_NORMAL) {
+				SPEED(LS_Z, zSpeedCmd, newZSpeed);
+			}
 		}
 		MOVE_BEGINS;
 		if (!useSetMode) {
@@ -1359,12 +1365,7 @@ state thetaMotStopped {
 			%%printf("ml_monoCtl:thetaMotStopped:causedMove (done=%d,moving=%d)\n",
 			%%	ml_monoDone, ml_monoMoving);
 		}
-		thSpeedCmd = oldThSpeed;
-		th2SpeedCmd = oldTh2Speed;
-		zSpeedCmd = oldZSpeed;
-		pvPut(thSpeedCmd);
-		pvPut(th2SpeedCmd);
-		pvPut(zSpeedCmd);
+		SPEEDS_BACK;
 		if (!refused && limitStop == NO_LIMIT) {
 			LOOK_FOR_LOST(MOTORS_LOST);
 			if (refused) {

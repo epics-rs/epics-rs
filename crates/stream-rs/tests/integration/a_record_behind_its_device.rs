@@ -94,6 +94,17 @@ mod goes_on_at_the_newest {
         block_of_two_lines:
             "p { in 'A%*d\\nE%d'; event(4); }",
             ["A1\nE11\nA2\nE12\nA3\nE13\nA4\n"], "1113";
+        text_of_two_lines:
+            "p { in '%d%*39[^;];'; event(4); }",
+            ["11\n21;\n12\n22;\n13\n23;\n"], "1113";
+        text_before_one_without_an_end:
+            "p { in '%d%*39[^;];'; event(4); }",
+            ["11\n21;\n12\n22;\n", "13\n23;\n14\n24;\n15\n25\n"], "1114";
+        text_before_one_too_long:
+            "p { in '%d%*4[^;];'; event(4); }",
+            ["11\n21;\n", "12\n22;\n13\n23\n33;\n14\n24;\n"], "1112";
+        line_behind_one_it_cannot_take:
+            "p { in 'E%d%*?39[^;]'; event(4); }", ["E11\n", "OK\nE12\nE13\n"], "1113";
         input_of_its_first_in:
             "p { in 'A%*d'; in 'E%d'; event(4); }",
             ["A1\nE11\nA2\nE12\nA3\nE13\n"], "1113";
@@ -297,6 +308,17 @@ fn loses_nothing_within_a_second() {
     with_ioc(P, "", async |ioc| {
         within_a_second(ioc, &["E11\nE12\nE13\n"], "111213").await;
         within_a_second(ioc, &["E11\n", "E12\n", "E13\nE14\n"], "11121314").await;
+    });
+}
+
+#[test]
+fn takes_no_part_of_a_text_within_a_second() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc("p { in '%d%*39[^;];'; event(4); }", "", async |ioc| {
+        within_a_second(ioc, &["11\n21;\n12\n22;\n", "13\n23;\n"], "111213").await;
+        within_a_second(ioc, &["11\n21;\n12\n22\n", "13\n23;\n"], "1113").await;
     });
 }
 

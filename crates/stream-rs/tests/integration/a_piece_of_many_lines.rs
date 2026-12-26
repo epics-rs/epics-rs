@@ -1,6 +1,7 @@
 //! Without an `InTerminator` a piece of I/O Intr input is matched whole. One
 //! that does not match is matched line by line, up to the port's own
-//! terminator; C loses it.
+//! terminator; C loses it. No input begins behind the end of a line that a
+//! format has read over.
 
 use std::time::{Duration, Instant};
 
@@ -83,7 +84,32 @@ macro_rules! twice {
     )*};
 }
 
+/// `pieces` give `seen`, and what gives nothing gives no alarm.
+fn each(protocol: &str, pieces: &[&'static str], seen: &str) {
+    with_ioc(&format!("p {{ {protocol} }}"), "", async |ioc| {
+        for text in pieces {
+            piece(ioc, text);
+        }
+        ioc.until("SEEN", seen).await;
+        assert_eq!(ioc.get("AL"), "0");
+    });
+}
+
+macro_rules! each {
+    ($($name:ident: $protocol:expr, $pieces:expr, $seen:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            if crate::common::ran_in_own_process() {
+                return;
+            }
+            super::each($protocol, &$pieces, $seen);
+        }
+    )*};
+}
+
 mod that_matches_is_one_input {
+    use super::{AsynUser, RequestOp, S, piece, with_ioc};
+
     twice! {
         one_line: "in 'E%d';", "E11\n", 11;
         a_terminator: "InTerminator = LF; in 'E%d';", "E11\nE12\n", 1112;
@@ -100,11 +126,42 @@ mod that_matches_is_one_input {
             "InTerminator = LF; ExtraInput = Ignore; in 'E%d';", "E11;\nE12;\n", 1112;
         a_terminator_in_the_format: "in 'A%d\\nB%*d';", "A11\nB5\n", 11;
         a_value_that_comes_again: "in 'A%d\\nB%=d';", "A11\nB11\n", 11;
+        a_text_of_two_lines: "in '%d%*39[^;];';", "11\n21;\n", 11;
+        a_value_that_comes_again_behind_one: "in '%d%*39[^;];%=d';", "11\n21;11\n", 11;
+        two_texts_and_extra_input:
+            "ExtraInput = Ignore; in '%d%*39[^;];';", "11\n21;\n12\n22;\n", 11;
         two_ins: "InTerminator = LF; in 'A%*d'; in 'B%d';", "A5\nB11\n", 11;
         binary: "in 'E%*c%1r';", "E\n\x14\n", 20;
         binary_of_a_length: "MaxInput = 3; in 'E%*c%1r';", "E\n\x14", 20;
         binary_without_a_terminator:
             "InTerminator = ''; MaxInput = 3; in 'E%*c%1r';", "E\n\x14", 20;
+    }
+
+    /// `text` gives `S` one value.
+    fn a_text(eos: &'static [u8], protocol: &str, text: &'static str, value: &str) {
+        let protocols = format!("p {{ in 'NONE'; }} s {{ in {protocol}; }}");
+        with_ioc(&protocols, S, async |ioc| {
+            let eos = RequestOp::SetInputEos { eos: eos.into() };
+            ioc.port.submit_blocking(eos, AsynUser::new(0)).unwrap();
+            piece(ioc, text);
+            ioc.until("S", value).await;
+        });
+    }
+
+    #[test]
+    fn an_empty_text_before_another() {
+        if crate::common::ran_in_own_process() {
+            return;
+        }
+        a_text(b"\n", "'A=%s'", "A=\n\nA=OFF\n", "A=OFF");
+    }
+
+    #[test]
+    fn white_space_before_a_text() {
+        if crate::common::ran_in_own_process() {
+            return;
+        }
+        a_text(b";", "'%s'", "\n;ab;", ";ab");
     }
 }
 
@@ -119,6 +176,8 @@ mod that_does_not_match_is_an_input_a_line {
         two_ins: "in 'A%*d'; in 'B%d';", "A5\nB11\n", 11;
         a_terminator_in_the_format: "in 'A%d\\nB%*d';", "A11\nB5\nA12\nB6\n", 1112;
         white_space_in_the_format: "in 'E%d\\_';", "E11\nE12\n", 1112;
+        a_line_rewritten:
+            "in '%#/7/77/%*3[0-9]%d';", "1712\nOK\n1713\n", 1213;
         a_value_that_comes_again: "in '%d;%=d';", "11;11\n12;12\n", 1112;
         a_value_that_comes_again_a_line_later:
             "in 'A%d\\nB%=d';", "A11\nB11\nA12\nB12\n", 1112;
@@ -173,6 +232,182 @@ mod of_a_format_that_skips_white_space_is_an_input_a_line {
         a_regex: "REC", "'%*/[^0-9]*/%d'";
         a_regex_over_the_end: "S", "'%/[0-9]+[[:space:]]*/'";
     }
+}
+
+/// `21;` alone would match.
+mod of_a_format_that_reads_over_the_end_of_a_line_is_whole_blocks {
+    each! {
+        two: "in '%d%*39[^;];';", ["11\n21;\n12\n22;\n"], "1112";
+        between_other_lines:
+            "in '%d%*39[^;];';", ["xx\n11\n21;\nxx\nxx\n12\n22;\nxx\n"], "1112";
+        behind_an_empty_line: "in '%d%*39[^;];';", ["\n11\n21;\n\n12\n22;\n"], "1112";
+        with_extra_input:
+            "ExtraInput = Ignore; in '%d%*39[^;];';", ["xx\n11\n21;\n12\n22;\n"], "1112";
+        with_white_space_over_the_end: "in '%d%?*d;';", ["11\n21;\n12\n22;\n"], "1112";
+        with_characters_over_the_end:
+            "in '%d%?*3c;';", ["11\n21;\n12\n22;\n"], "1112";
+        with_a_regex_over_the_end:
+            "in '%d%*/(?s)^.*?;/';", ["11\n21;\n12\n22;\n"], "1112";
+        with_an_end_in_the_format:
+            "in '%d%*39[^;];\\n%*d';", ["11\n21;\n1\n12\n22;\n2\n"], "1112";
+        with_a_checksum:
+            "in '%d%*39[^;];%0<sum8>';", ["xx\n11\n21;0A\n12\n22;0C\n"], "1112";
+        of_two_ins:
+            "in '%*d%*39[^;];'; in '%d%*39[^;];';", ["1\n2;\n11\n21;\n3\n4;\n12\n22;\n"], "1112";
+        behind_an_empty_line_and_one_it_cannot_take:
+            "in '%d C';", ["\n15 F\n\n16 C\n", " \n17 F\n18 C\n"], "1618";
+        behind_an_empty_line_and_one_too_long:
+            "in '%d';", ["\n15 F\n16\n", "\n\n17 F\n\n18\n"], "1618";
+        behind_an_empty_line_and_one_with_a_wrong_checksum:
+            "in '%d;%0<sum8>';", ["\n12;XX\n13;9F\n"], "13";
+        cut_in_a_line: "in '%d%*39[^;];';", ["11\n21;\n12\n2", "2;\n13\n23;\n"], "111213";
+        cut_before_an_end: "in '%d%*39[^;];';", ["11\n21;\n12\n22", ";\n"], "1112";
+    }
+}
+
+/// As in C, where a part of them would match.
+mod of_a_format_that_reads_over_the_end_of_a_line_is_nothing {
+    each! {
+        where_the_text_is_too_long:
+            "in '%d%*4[^;];';", ["11\n21\n31;\n12\n22;\n", "13\n23;\n"], "13";
+        where_the_text_has_no_end:
+            "in '%d%*39[^;];';", ["11\n21;\n12\n22\n", "13\n23;\n"], "1113";
+        where_a_line_ends_early:
+            "in '%d,%*d;%?*d';", ["11,\n21;\n31,4;\n", "12,2;\n"], "12";
+        where_the_ends_are_rewritten:
+            "in '%#/\\n/,/%d%*39[^;];';", ["11\n21;\n12\n22;\n", "13\n23;\n"], "13";
+        where_a_value_comes_again:
+            "in '%d%*39[^;];%?=d';", ["11\n21;11\n12\n22;12\n", "13\n23;13\n"], "13";
+        where_a_mismatch_has_a_handler:
+            "in '%d%*4[^;];'; @mismatch { in '%d;'; }",
+            ["11\n21\n31;\n", "12\n22;\n"], "12";
+        where_time_ends_it:
+            "ReadTimeout = 1; in '%d%*39[^;];';", ["11\n21;\n12\n22"], "11";
+    }
+}
+
+/// The record's value and how many it had.
+#[test]
+fn gives_no_part_of_a_text_of_two_lines() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = r#"
+record(stringin, "TEXT") { field(DTYP, "stream") field(INP, "@p.proto text DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "COUNT") }
+record(calc, "COUNT") { field(CALC, "VAL+1") }
+"#;
+    let protocol = "p { in 'NONE'; } text { in '%39[^;];'; }";
+    with_ioc(protocol, records, async |ioc| {
+        for (text, last, count) in [
+            ("a\nb;\nc\nd;\n", "c\nd", "2"),
+            ("a\nb;\nxx\n", "a\nb", "3"),
+            ("xx\na\nb;\n", "xx\na\nb", "4"),
+            ("e\nf;\n", "e\nf", "5"),
+        ] {
+            piece(ioc, text);
+            ioc.until("COUNT", count).await;
+            assert_eq!(ioc.get("TEXT"), last);
+        }
+    });
+}
+
+/// Both records are offered each line that is not in a text they have read.
+#[test]
+fn of_texts_of_two_records_is_whole_blocks() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = S.replace("stringin", "longin");
+    let protocol = "p { in '%d%*39[^;];'; } s { in '%d%*39[^:]:'; }";
+    with_ioc(protocol, &records, async |ioc| {
+        piece(ioc, "11\n21;\nxx\n12\n22;\n");
+        piece(ioc, "13\n23:\nxx\n14\n24:\n");
+        ioc.until("SEEN", "1112").await;
+        ioc.until("SSEEN", "1314").await;
+    });
+}
+
+/// It begins behind the line whose start was lost.
+#[test]
+fn of_texts_behind_a_loss_is_whole_blocks() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc("p { in '%d%*39[^;];'; }", "", async |ioc| {
+        ioc.driver(|port| {
+            let line = "0".repeat(1 << 20);
+            (0..=65).for_each(|_| input(port, &line));
+        });
+        ioc.until("AL", "1").await;
+        piece(ioc, "1;45\n11\n21;\n12\n22;\n");
+        ioc.until("SEEN", "1112").await;
+    });
+}
+
+#[test]
+fn of_texts_behind_a_reconnect_is_whole_blocks() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    with_ioc("p { in '%d%*39[^;];'; }", "", async |ioc| {
+        piece(ioc, "11\n21;\n12\n22;\n13\n2");
+        ioc.driver(reconnect);
+        ioc.until("SEEN", "1112").await;
+        wait_until("the I/O Intr run", || polls(ioc));
+        piece(ioc, "14\n24;\n15\n25;\n");
+        ioc.until("SEEN", "11121415").await;
+    });
+}
+
+#[test]
+fn of_texts_behind_a_reload_is_whole_blocks() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let reload = "record(sub, \"R\") { field(SNAM, \"streamReload\") }";
+    with_ioc("p { in '%d%*39[^;];'; }", reload, async |ioc| {
+        piece(ioc, "11\n21;\n12\n22;\n");
+        ioc.until("SEEN", "1112").await;
+        piece(ioc, "13\n2");
+        ioc.put("R", "PROC", "1");
+        ioc.until("AL", "1").await;
+        wait_until("the I/O Intr run", || polls(ioc));
+        piece(ioc, "14\n24;\n15\n25;\n");
+        ioc.until("SEEN", "1112121415").await;
+    });
+}
+
+/// They have about as many lines as a try reads at first, or half of them, or
+/// twice as many.
+#[test]
+fn of_texts_of_many_lines_is_whole_blocks() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = r#"
+record(longin, "MANY") { field(DTYP, "stream") field(INP, "@p.proto many DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "COUNT") }
+record(calc, "COUNT") { field(INPA, "MANY") field(CALC, "B:=B+A;VAL+1") field(FLNK, "SUM") }
+record(int64in, "SUM") { field(INP, "COUNT.B") }
+"#;
+    let protocol = "p { in 'E%d'; } many { in '%d%*[^;];'; }";
+    with_ioc(protocol, records, async |ioc| {
+        let near = |lines: usize| lines - 4..lines + 4;
+        let blocks = Vec::from_iter([32, 64, 128, 256].into_iter().flat_map(near));
+        ioc.driver({
+            let blocks = blocks.clone();
+            move |port| {
+                let block = |n: &usize| format!("{n}\n{}7;\n", "7\n".repeat(n - 2));
+                input(port, &blocks.iter().map(block).collect::<String>());
+                input(port, "E11\n");
+            }
+        });
+        ioc.until("SEEN", "11").await;
+        ioc.until("COUNT", &blocks.len().to_string()).await;
+        ioc.until("SUM", &blocks.iter().sum::<usize>().to_string())
+            .await;
+    });
 }
 
 #[test]
@@ -654,6 +889,40 @@ fn is_not_joined_to_the_one_before() {
     });
 }
 
+/// 64 KiB of `line`, and one line that matches.
+fn lines_before_one(protocol: &str, line: &str, last: &'static str, seen: &str) {
+    with_ioc(&format!("p {{ {protocol} }}"), "", async |ioc| {
+        let begin = Instant::now();
+        let lines = line.repeat((64 << 10) / line.len());
+        ioc.driver(move |port| input(port, &lines));
+        piece(ioc, last);
+        ioc.until("SEEN", seen).await;
+        let time = begin.elapsed();
+        assert!(time < Duration::from_secs(60), "{time:?}");
+    });
+}
+
+/// From each line a format reads on over others.
+mod takes_time_by_its_length_where_it_reads_on {
+    macro_rules! takes_time {
+        ($($name:ident: $protocol:expr, $line:expr, $last:expr, $seen:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                if crate::common::ran_in_own_process() {
+                    return;
+                }
+                super::lines_before_one($protocol, $line, $last, $seen);
+            }
+        )*};
+    }
+    takes_time! {
+        a_number: "in '%d;';", "\n", "11;\n", "11";
+        a_text: "in '%d%*[^;];';", "1\n", "11\n21;\n", "11";
+        a_regex: "in '%*/[0-9]+;/%d';", "x\n", "9;11\n", "11";
+        a_rewritten_line: "in '%#/x/y/%d;';", "x\n", "11;\n", "11";
+    }
+}
+
 /// 64 KiB each, one of lines that match and one of others.
 #[test]
 fn takes_time_by_its_length() {
@@ -723,6 +992,27 @@ record(int64in, "ARRAYS") { field(INP, "JOINED") }
     with_ioc(protocol, records, async |ioc| {
         piece(ioc, "5\n6\n7\n8\n9\n");
         ioc.until("ARRAYS", "527291").await;
+    });
+}
+
+/// The end of a line is read as a separator.
+#[test]
+fn reads_no_array_from_the_midst_of_one() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = r#"
+record(waveform, "ARRAY") { field(DTYP, "stream") field(INP, "@p.proto array DEV 0")
+    field(SCAN, "I/O Intr") field(FTVL, "LONG") field(NELM, "2") field(FLNK, "JOINED") }
+record(calc, "JOINED") { field(INPA, "ARRAY") field(INPB, "ARRAY.NORD") field(CALC, "VAL*100+A*10+B")
+    field(FLNK, "ARRAYS") }
+record(int64in, "ARRAYS") { field(INP, "JOINED") }
+"#;
+    let protocol = r#"p { in 'E%d'; } array { Separator = "\n"; in '%d;'; }"#;
+    with_ioc(protocol, records, async |ioc| {
+        piece(ioc, "5\n6\n7;\n8\n9;\n");
+        piece(ioc, "1\n2;\n3\n4;\n");
+        ioc.until("ARRAYS", "1232").await;
     });
 }
 

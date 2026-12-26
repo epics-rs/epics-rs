@@ -1066,6 +1066,31 @@ fn an_open_line_before_a_line_there_is_no_room_for() {
     });
 }
 
+/// A pause ends the line that is skipped, as ever where a pause ends lines.
+#[test]
+fn a_pause_behind_a_line_the_init_refuses() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let init = "@init { event(4) 100000; in \"HELLO\"; out \"S\"; }";
+    behind_a_line(Ends::OfPort, init, async |ioc| {
+        device_greets(ioc);
+        ioc.driver(reconnect);
+        piece(ioc, "3");
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        pieces(ioc, &["4", "5"]);
+        // not-a-wait: more than ReadTimeout
+        std::thread::sleep(Duration::from_millis(200));
+        go_on(ioc);
+        sent(ioc, "QHELLO S QHELLO S");
+        polls(ioc);
+        piece(ioc, "6\n");
+        shows_all(ioc, 2, &["6"]).await;
+    });
+}
+
 /// The record has read all of the old connection, and the new one's lines are
 /// joined as ever.
 fn a_line_behind_the_open_one_of_the_old_connection(ends: Ends) {

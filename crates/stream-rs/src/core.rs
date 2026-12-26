@@ -2869,6 +2869,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
     }
 
+    /// More than a pause ends the lines that are kept.
+    fn lines_have_ends(&self) -> bool {
+        !self.timeout_ends_input() || self.kept_terminator().is_some()
+    }
+
     /// [`Self::bus_terminator`] of what is kept.
     fn kept_terminator(&self) -> Option<Arc<[u8]>> {
         if !self.keeps_lines()
@@ -2983,7 +2988,6 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// skipped now.
     fn cut_begun_line(&self) -> bool {
         if self.cut_line.borrow().is_none()
-            && !self.timeout_ends_input()
             && let Some(line) = self.at_last_input(|| self.drop_begun_line())
         {
             self.cut(line.bytes(), true);
@@ -2996,19 +3000,19 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// with CR LF would cost the next line where the terminator is CR.
     fn refuse_input(&self, status: StreamIoStatus, input: &[u8]) {
         use StreamIoStatus::{StreamIoEnd, StreamIoSuccess, StreamIoTimeout};
-        if (input.is_empty() && status != StreamIoEnd) || !self.cut_begun_line() {
+        if !self.lines_have_ends()
+            || input.is_empty() && status != StreamIoEnd
+            || !self.cut_begun_line()
+        {
             return;
         }
         let Some(rest) = self.behind_cut_line(status, ReadInput::Bytes(input)) else {
             return;
         };
-        if self.timeout_ends_input() {
-            return;
-        }
         let rest = StreamBuffer::from_bytes(rest.bytes());
         let begun = &rest.bytes()[self.whole_lines(&rest)..];
         if matches!(status, StreamIoSuccess | StreamIoTimeout) && !begun.is_empty() {
-            self.begin_input(false);
+            self.begin_input(true);
             self.at_last_input(|| {
                 self.append_input(status, begun.len() as isize, begun);
                 self.keep_input(status);
@@ -3212,11 +3216,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
 
     /// Whether what comes next is skipped up to the end of its line.
     fn skip_cut_line(&self) -> bool {
-        let skips = if self.timeout_ends_input() {
-            self.has(ACCEPT_INPUT) && self.kept_terminator().is_some()
-        } else {
-            self.has(ACCEPT_INPUT) || self.cut_begun_line()
-        };
+        let skips = self.lines_have_ends() && (self.has(ACCEPT_INPUT) || self.cut_begun_line());
         if skips {
             self.cut(&[], false);
         }

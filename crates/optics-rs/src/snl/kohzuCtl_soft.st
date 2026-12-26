@@ -571,7 +571,7 @@ double prev_thetaMotDesired;
 double prev_yMotDesired;
 double prev_zMotDesired;
 int willViolateLimit;
-
+#define MOVING	kohzuMoving
 #include "monoMove.h"
 #define DONE	kohzuDone
 #define STARTED	(initSeqDone && thetaLo > 0)
@@ -1560,25 +1560,25 @@ state init {
  * put or took, never with a monitored one. */
 state update {
 	when (efTestAndClear(useSetMode_mon)) {
-		pvGet(useSetModeCmd);
+		useSetModeCmd = useSetMode; pvGet(useSetModeCmd);
 		if (useSetModeCmd == useSetMode) useSetModeLast = useSetMode;
 		mirrorSet = useSetModeLast;
 	} state mirror
 
 	when (efTestAndClear(thetaMotSet_mon)) {
-		pvGet(thetaMotSetCmd);
+		thetaMotSetCmd = thetaMotSet; pvGet(thetaMotSetCmd);
 		if (thetaMotSetCmd == thetaMotSet) thetaMotSetLast = thetaMotSet;
 		mirrorSet = thetaMotSetLast;
 	} state mirror
 
 	when (efTestAndClear(yMotSet_mon)) {
-		pvGet(yMotSetCmd);
+		yMotSetCmd = yMotSet; pvGet(yMotSetCmd);
 		if (yMotSetCmd == yMotSet) yMotSetLast = yMotSet;
 		mirrorSet = yMotSetLast;
 	} state mirror
 
 	when (efTestAndClear(zMotSet_mon)) {
-		pvGet(zMotSetCmd);
+		zMotSetCmd = zMotSet; pvGet(zMotSetCmd);
 		if (zMotSetCmd == zMotSet) zMotSetLast = zMotSet;
 		mirrorSet = zMotSetLast;
 	} state mirror

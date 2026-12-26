@@ -603,7 +603,7 @@ double  theta2LoMot;
 		ELo = hc/lambdaHi; \
 		pvPut(ELo); \
 	}
-
+#define MOVING	hr_Moving
 #include "monoMove.h"
 #define DONE	hr_Done
 #define STARTED	initSeqDone

@@ -242,7 +242,8 @@ double	shown;
 		pvPut(VAR); \
 	}
 
-/* The PV is read, as an event may be the late echo of an earlier put; the
+/* The PV is read, as an event may be the late echo of an earlier put, and of a
+ * PV that does not answer its last event counts; the
  * events of its monitored twin SEEN tell when it was typed, as a record that
  * is processed later has a new time. A request that a limit draws in is not a
  * new one: it stands as it did, and is as old as it was. An ECHO is a
@@ -260,7 +261,9 @@ int	fresh;
 	HEAR(WHAT, SEEN, LO, HI); \
 	if (fresh || !WAITS(WHAT)) { \
 		own = VAR; \
-		if (pvGet(VAR) != pvStatOK || SAME(VAR, own)) { \
+		if (fresh && toldAt[WHAT] != 0) VAR = CLAMPED(told[WHAT], LO, HI); \
+		pvGet(VAR); \
+		if (SAME(VAR, own)) { \
 			DROP(WHAT); \
 		} else { \
 			echo = (ECHO); \
@@ -359,6 +362,7 @@ int	stopped;	/* what such a press holds */
 			if (stands[kind] == BEHIND) stands[kind] = NEW; \
 		} \
 	} \
+	movingNow = MOVING; \
 	pvGet(movingNow); \
 	LOOK; \
 	PASS_ENDS; \
@@ -478,7 +482,7 @@ double	seenAt;
 	}
 #define AHEAD(TOLD, CMD, TARGET, WAS) \
 	(WAS == TARGET || (seen == TARGET) == (STAMP(TOLD) < seenAt) \
-	|| (seen != TARGET && pvGet(CMD) == pvStatOK && CMD == TARGET))
+	|| (seen != TARGET && (pvGet(CMD) != pvStatOK || CMD == TARGET)))
 
 /* The first press of a move that is told ends the motion of its motor, if need
  * be by a STOP of the program's own, which goes behind the setpoint on the same

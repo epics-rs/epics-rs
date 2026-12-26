@@ -559,7 +559,7 @@ short  initSeqDone;
 double hc;
 double radConv;
 double temp;
-
+#define MOVING	ml_monoMoving
 #include "monoMove.h"
 #define DONE	ml_monoDone
 #define STARTED	initSeqDone
@@ -1607,25 +1607,25 @@ state init {
  * put or took, never with a monitored one. */
 state update {
 	when (efTestAndClear(useSetMode_mon)) {
-		pvGet(useSetModeCmd);
+		useSetModeCmd = useSetMode; pvGet(useSetModeCmd);
 		if (useSetModeCmd == useSetMode) useSetModeLast = useSetMode;
 		mirrorSet = useSetModeLast;
 	} state mirror
 
 	when (efTestAndClear(thetaMotSet_mon)) {
-		pvGet(thetaMotSetCmd);
+		thetaMotSetCmd = thetaMotSet; pvGet(thetaMotSetCmd);
 		if (thetaMotSetCmd == thetaMotSet) thetaMotSetLast = thetaMotSet;
 		mirrorSet = thetaMotSetLast;
 	} state mirror
 
 	when (efTestAndClear(theta2MotSet_mon)) {
-		pvGet(theta2MotSetCmd);
+		theta2MotSetCmd = theta2MotSet; pvGet(theta2MotSetCmd);
 		if (theta2MotSetCmd == theta2MotSet) theta2MotSetLast = theta2MotSet;
 		mirrorSet = theta2MotSetLast;
 	} state mirror
 
 	when (efTestAndClear(zMotSet_mon)) {
-		pvGet(zMotSetCmd);
+		zMotSetCmd = zMotSet; pvGet(zMotSetCmd);
 		if (zMotSetCmd == zMotSet) zMotSetLast = zMotSet;
 		mirrorSet = zMotSetLast;
 	} state mirror

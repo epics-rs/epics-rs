@@ -347,6 +347,13 @@ async fn start(
     prog: &'static Prog,
     builder: IocBuilder,
 ) -> (Arc<PvDatabase>, SeqThreadId, ScanOwner) {
+    let (ioc, scan) = load(prog, builder).await;
+    let tid = (prog.start)(&ioc).expect("the program starts");
+    (ioc, tid, scan)
+}
+
+/// The IOC `prog` works on.
+async fn load(prog: &'static Prog, builder: IocBuilder) -> (Arc<PvDatabase>, ScanOwner) {
     // devSoftMotor.dbd's line, which kohzuSeq_soft.db's motors name.
     static SOFT_MOTOR: DevSup = DevSup {
         name: "devMotorSoft",
@@ -385,8 +392,7 @@ async fn start(
         .0;
     let scan = ScanOwner::start(ioc.clone());
     ioc.wait_for_pini().await;
-    let tid = (prog.start)(&ioc).expect("the program starts");
-    (ioc, tid, scan)
+    (ioc, scan)
 }
 
 impl Rig {
@@ -539,7 +545,6 @@ fn of(pv: &str, field: &str) -> String {
     format!("{}.{field}", pv.trim_end_matches(".VAL"))
 }
 
-#[cfg(tokio_backend)]
 fn lost_channels() -> usize {
     let now = epics_seq_rs::seq_gather_stats();
     (now.n_chans - now.n_conn) as usize
@@ -5144,7 +5149,6 @@ macro_rules! cases {
 
 /// The same for a case with the motors in an IOC of their own, on the ports
 /// that `rerun` holds.
-#[cfg(tokio_backend)]
 macro_rules! remote_cases {
     ($rerun:expr; $($name:ident: $scene:expr, $case:ident;)*) => {$(
         #[epics_base_rs::epics_test]
@@ -5156,6 +5160,8 @@ macro_rules! remote_cases {
         }
     )*};
 }
+
+mod far;
 
 fn kohzu() -> Scene {
     scene(&KOHZU, kohzu_axes())

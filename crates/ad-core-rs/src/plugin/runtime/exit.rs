@@ -956,7 +956,9 @@ mod tests {
         let queue_size = plugin.handle.plugin_params.queue_size;
         let port = plugin.handle.port_runtime().port_handle().clone();
         let resized = spawn(move || port.write_int32_blocking(queue_size, 0, 8).unwrap());
-        wait_until("the new size", || plugin.get(queue_size) == 8);
+        wait_until("the new queue", || {
+            plugin.handle.array_sender().max_capacity() == 8
+        });
         assert!(
             resized.try_recv().is_err(),
             "a frame is still being written"
@@ -1081,6 +1083,7 @@ mod tests {
         let relay = Plugin::relay::<false>("HUNG_A", &hung, "", &wiring);
         let file = Plugin::stream_behind("HUNG_A", "HUNG_FILE", &disk, &wiring);
         file.publish(10);
+        file.settle();
         relay.stick_on_the_first_frame(&hung);
         spawn(|| end_plugins(Duration::ZERO, NEVER))
             .recv_timeout(FACT_BUDGET)
@@ -1104,6 +1107,7 @@ mod tests {
         let relay = Plugin::relay::<true>("LOOP_A", &hung, "", &wiring);
         let file = Plugin::stream_behind("LOOP_A", "LOOP_FILE", &disk, &wiring);
         file.publish(10);
+        file.settle();
         relay.stick_on_the_first_frame(&hung);
         spawn(|| end_plugins(Duration::ZERO, NEVER))
             .recv_timeout(FACT_BUDGET)

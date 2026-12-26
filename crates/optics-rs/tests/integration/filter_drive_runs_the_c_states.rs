@@ -5,6 +5,8 @@
 
 #[cfg(tokio_backend)]
 use crate::guarded_motor;
+#[cfg(tokio_backend)]
+use crate::other_ioc::{Hold, load, serve};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -390,34 +392,6 @@ async fn once(fact: impl AsyncFn() -> bool) -> bool {
     true
 }
 
-/// The records of an IOC just started.
-#[cfg(tokio_backend)]
-async fn load(records: &str) -> Arc<PvDatabase> {
-    IocBuilder::new()
-        .db_string(records, &macros(&[]))
-        .unwrap()
-        .build()
-        .await
-        .unwrap()
-        .0
-}
-
-/// The CA server of `db`: dropped, its runtime closes its circuits.
-#[cfg(tokio_backend)]
-async fn serve(port: u16, db: &Arc<PvDatabase>) -> tokio::runtime::Runtime {
-    // RTEMS-EXEC-MODEL-ALLOW(1): not built on the exec backend, by the cfg above.
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let db = db.clone();
-    let built = rt.spawn(async move {
-        epics_ca_rs::server::CaServer::from_parts(db, port, Some(0), None, None)
-            .await
-            .unwrap()
-    });
-    let server = built.await.unwrap();
-    rt.spawn(async move { server.run().await });
-    rt
-}
-
 /// [`boot_on`] two blades, with the program's channel `name` on another IOC.
 #[cfg(tokio_backend)]
 async fn boot_without(name: &str) -> Fd {
@@ -573,31 +547,6 @@ async fn a_button_channel_that_comes_back_moves_no_blade() {
         EpicsValue::Enum(1),
     )
     .await;
-}
-
-/// The lock of `record`, held until it is dropped.
-#[cfg(tokio_backend)]
-struct Hold(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>);
-
-#[cfg(tokio_backend)]
-impl Hold {
-    fn of(db: &Arc<PvDatabase>, record: &'static str) -> Hold {
-        let db = db.clone();
-        let (held, is_held) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let _held = db.lock_record(record);
-            held.send(()).unwrap();
-            released.recv().unwrap();
-        });
-        is_held.recv().unwrap();
-        Hold(release, holder)
-    }
-
-    fn release(self) {
-        self.0.send(()).unwrap();
-        self.1.join().unwrap();
-    }
 }
 
 /// With a request record in another IOC no lock holds off a put between the

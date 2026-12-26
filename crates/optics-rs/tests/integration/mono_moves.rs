@@ -4100,6 +4100,30 @@ impl Scene {
         );
     }
 
+    /// The program finds the energy in its PV at one look, STOP is told at the
+    /// next and the energy after it: it was typed behind the STOP, so nothing
+    /// is held, and Auto does it.
+    async fn a_request_behind_a_stop_seen_before_it(self, target: &str, echo: &str) {
+        let (r, hold) = self.start_held_by_each(&[target, echo]).await;
+        r.ready(0.0).await;
+        let e = self.energy(&r, 10.5);
+        let before_the_look = self.hold(&r, &hold, "calcMovements");
+        self.request(&r, 11.0).await;
+        r.until("calcMovements", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.type_untold(&r, e).await;
+        let behind_the_look = self.hold(&r, &hold, "waitForCmndReady");
+        drop(before_the_look);
+        r.until("the look over", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.stop(&r).await;
+        r.put(self.prog.mode, 1.0).await;
+        self.tell(&r).await;
+        drop(behind_the_look);
+        self.reached(&r, e).await;
+        assert_eq!(r.f(self.prog.alert), 0.0, "{}", r.shown());
+    }
+
     /// An event that never comes says nothing of a STOP: the energy is seen at
     /// one look after the other and counts like any that is told.
     async fn a_stop_behind_a_request_never_told(self, echo: &str) {
@@ -5314,6 +5338,7 @@ cases! {
     kohzu_a_request_in_the_pass_of_a_held_one: kohzu().free().a_request_in_the_pass_of_a_held_one("M:KohzuThetaCmdAO", "M:KohzuPutMoving");
     kohzu_a_request_behind_a_stop_told_late: kohzu().free().a_request_behind_a_stop_told_late("M:KohzuThetaCmdAO", ("M:KohzuPutBO", 1.0));
     kohzu_a_drive_behind_a_stop_told_late: kohzu().free().a_drive_behind_a_stop_told_late("M:KohzuThetaSetAO");
+    kohzu_a_request_behind_a_stop_seen_before_it: kohzu().free().a_request_behind_a_stop_seen_before_it("M:KohzuThetaSetAO", "M:KohzuThetaCmdAO");
     kohzu_a_stop_behind_a_request_told_late: kohzu().free().a_stop_behind_a_request_told_late("M:KohzuThetaSetAO");
     kohzu_a_tweak_and_a_stop_ahead_of_a_drive: kohzu().free().a_tweak_and_a_stop_ahead_of_a_drive("M:KohzuThetaSetAO", ("M:BraggETweakAI", 1.0, "M:BraggEIncBO"));
     kohzu_a_stop_behind_a_request_never_told: kohzu().free().a_stop_behind_a_request_never_told("M:KohzuThetaCmdAO");
@@ -5340,6 +5365,7 @@ cases! {
     kohzu_soft_a_request_in_the_pass_of_a_held_one: kohzu_soft().free().a_request_in_the_pass_of_a_held_one("M:m:ThetaCmd", "M:m:PutMoving");
     kohzu_soft_a_request_behind_a_stop_told_late: kohzu_soft().free().a_request_behind_a_stop_told_late("M:m:ThetaCmd", ("M:m:Put", 1.0));
     kohzu_soft_a_drive_behind_a_stop_told_late: kohzu_soft().free().a_drive_behind_a_stop_told_late("M:m:ThetaSet");
+    kohzu_soft_a_request_behind_a_stop_seen_before_it: kohzu_soft().free().a_request_behind_a_stop_seen_before_it("M:m:ThetaSet", "M:m:ThetaCmd");
     kohzu_soft_a_stop_behind_a_request_told_late: kohzu_soft().free().a_stop_behind_a_request_told_late("M:m:ThetaSet");
     kohzu_soft_a_stop_behind_a_request_never_told: kohzu_soft().free().a_stop_behind_a_request_never_told("M:m:ThetaCmd");
     kohzu_soft_a_stop_in_the_move_of_a_request_never_told: kohzu_soft().free().a_stop_in_the_move_of_a_request_never_told();
@@ -5365,6 +5391,7 @@ cases! {
     ml_mono_a_request_in_the_pass_of_a_held_one: ml_mono().free().a_request_in_the_pass_of_a_held_one("M:ml_monoThetaCmd", "M:ml_monoPutMoving");
     ml_mono_a_request_behind_a_stop_told_late: ml_mono().free().a_request_behind_a_stop_told_late("M:ml_monoThetaCmd", ("M:ml_monoPut", 1.0));
     ml_mono_a_drive_behind_a_stop_told_late: ml_mono().free().a_drive_behind_a_stop_told_late("M:ml_monoThetaSet");
+    ml_mono_a_request_behind_a_stop_seen_before_it: ml_mono().free().a_request_behind_a_stop_seen_before_it("M:ml_monoThetaSet", "M:ml_monoThetaCmd");
     ml_mono_a_stop_behind_a_request_told_late: ml_mono().free().a_stop_behind_a_request_told_late("M:ml_monoThetaSet");
     ml_mono_a_tweak_and_a_stop_ahead_of_a_drive: ml_mono().free().a_tweak_and_a_stop_ahead_of_a_drive("M:ml_monoThetaSet", ("M:ml_monoETweak", 1.0, "M:ml_monoEInc"));
     ml_mono_a_stop_in_the_start_of_a_request_never_told: ml_mono().free().a_stop_in_the_start_of_a_request_never_told(0.95);
@@ -5392,6 +5419,7 @@ cases! {
     hr_a_request_behind_a_stop_told_late: hr().free().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_PutBO", 1.0));
     hr_a_request_behind_a_stop_that_holds_the_world: hr().free().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_worldOffAO", 2_000.0));
     hr_a_drive_behind_a_stop_told_late: hr().free().a_drive_behind_a_stop_told_late("M:HR1_phi1SetAO");
+    hr_a_request_behind_a_stop_seen_before_it: hr().free().a_request_behind_a_stop_seen_before_it("M:HR1_phi1SetAO", "M:HR1_phi1CmdAO");
     hr_a_stop_behind_a_request_told_late: hr().free().a_stop_behind_a_request_told_late("M:HR1_phi1SetAO");
     hr_a_tweak_and_a_stop_ahead_of_a_drive: hr().free().a_tweak_and_a_stop_ahead_of_a_drive("M:HR1_phi1SetAO", ("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO"));
     hr_a_stop_in_the_start_of_a_request_never_told: hr().free().a_stop_in_the_start_of_a_request_never_told(0.95);

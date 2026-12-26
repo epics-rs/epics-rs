@@ -2202,6 +2202,26 @@ async fn a_dead_port_is_tried_until_it_is_back() {
     assert_eq!(orders(&rig, from), want);
 }
 
+/// `enable` put to 0 while the start waits for the serial record: the start is
+/// no later put of 1.
+#[epics_base_rs::epics_test]
+async fn a_disable_as_the_start_waits_for_the_serial_record_stays() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    // `stop` is subscribed to after the serial record, before the first statement
+    let connects = rig.start_again(&xiahsc, "T:hsc1:stop");
+    quiet().await;
+    let held = rig.hold_port();
+    drop(connects);
+    quiet().await;
+    put_hsc(&rig, "enable", "0").await;
+    drop(held);
+    assert!(eventually(|| rig.state() == Some("disable")).await);
+    assert_eq!(v(&rig, "enable"), 0.0);
+}
+
 /// What the record could not write is written later: the order of a client is
 /// neither dropped nor taken as done. A kill goes before such a move: half of
 /// the command may have got through.

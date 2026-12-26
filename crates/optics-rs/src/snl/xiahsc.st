@@ -842,8 +842,6 @@ ss xiahsc {
   state startup {
     when () {
       xiahscDebug = 0;
-      pvGet (s_ainp);
-      pvGet (s_aout);
       PVPUT (init, 1);		/* need to initialize */
       init_delay = 1.0;		/* time to delay before re-init */
       /*
@@ -875,6 +873,9 @@ ss xiahsc {
       PVPUT (enable,       1);
       /* PVPUT (s_tmot,    250); */
       PVPUT (s_tmot,    .250); /* seconds (generic serial used milliseconds) */
+      /* last: they wait for a serial record that is slow */
+      pvGet (s_ainp);
+      pvGet (s_aout);
 
     } state init
   }

@@ -16,6 +16,7 @@ use epics_base_rs::types::EpicsValue;
 use epics_seq_rs::{SeqThreadId, SeqVar, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
+use raw_ca::scripted::Server;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,7 +75,12 @@ async fn boot_on(hw: &str, extra: &str) -> Pf4 {
 
 /// Bank `b`'s program, on the hardware bits `PF:{b}1`..`PF:{b}4`.
 fn start(ioc: &Arc<PvDatabase>, b: &str) -> SeqThreadId {
-    let args = format!("P=PF:,H=pf:,B={b},BP=PF:,B1={b}1,B2={b}2,B3={b}3,B4={b}4,M=PF:mono");
+    start_on(ioc, b, "PF:mono")
+}
+
+/// [`start`], with the energy of `mono`.
+fn start_on(ioc: &Arc<PvDatabase>, b: &str, mono: &str) -> SeqThreadId {
+    let args = format!("P=PF:,H=pf:,B={b},BP=PF:,B1={b}1,B2={b}2,B3={b}3,B4={b}4,M={mono}");
     seq(&pf4, &args, 0, ioc).expect("pf4 starts")
 }
 
@@ -1090,4 +1096,88 @@ async fn a_mono_away_at_the_start_is_followed_when_it_comes() {
         seq_stop(tid);
     }
     serving.abort();
+}
+
+/// Bank A saved on. Each blade is twice as thick as the one before, so a
+/// position is its blades at any energy.
+const SAVED_ON: &str = r#"
+record(ao, "PF:pf:f1A") { field(VAL, "0.02") }
+record(ao, "PF:pf:f2A") { field(VAL, "0.04") }
+record(ao, "PF:pf:f3A") { field(VAL, "0.08") }
+record(ao, "PF:pf:f4A") { field(VAL, "0.16") }
+record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
+"#;
+
+/// `v` is put to `pv` while the get of the mono in `waits` is held up: its IOC
+/// `comes` then, or is away until the get is out of time. The bank ends with
+/// `want`: its `useMono` and `E:local`, `fPosA`, and its [`blades`].
+async fn while_the_get_of_the_mono_waits(
+    waits: &'static str,
+    comes: bool,
+    (pv, v): (&str, EpicsValue),
+    want: ((f64, f64), f64, i16),
+) {
+    let Some(server) = Server::start(None) else {
+        return;
+    };
+    let stall = server.stall('m');
+    let reactor = task::Reactor::current().unwrap();
+    let client = IocBuilder::new().register_link_type("ca", move |db| {
+        epics_ca_rs::calink::calink_link_set_install(db, reactor)
+    });
+    let (ioc, _scan) = pf4_ioc(client, HW, SAVED_ON).await;
+    let tid = start_on(&ioc, "A", "m");
+    if waits == "bankOff" {
+        put(&ioc, "PF:pf:bankA", EpicsValue::Enum(0)).await;
+    }
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some(waits)).await, Some(waits));
+    if waits == "bankOff" {
+        put(&ioc, "PF:pf:bankA", EpicsValue::Enum(1)).await;
+    }
+    settle().await;
+    assert_eq!(state().await, Some(waits));
+    put(&ioc, pv, v).await;
+    if comes {
+        drop(stall);
+        drop(server.monitored("m").await);
+        let mut mono = server.read("m").await;
+        let (event, answer) = (mono.event("m", 12.0), mono.read("m", 12.0));
+        mono.segment([event, answer]);
+    }
+    let read = async || {
+        let pos = f64_of(&ioc, "PF:pf:fPosA").await;
+        (energy(&ioc).await, pos, blades(&ioc).await)
+    };
+    assert_eq!(once(read, want).await, want);
+    settle().await;
+    assert_eq!(read().await, want);
+    seq_stop(tid);
+}
+
+macro_rules! while_the_get_of_the_mono_waits {
+    ($($name:ident: $waits:literal, $comes:literal, $put:expr => $want:expr,)*) => {$(
+        #[epics_base_rs::epics_test]
+        async fn $name() {
+            while_the_get_of_the_mono_waits($waits, $comes, $put, $want).await;
+        }
+    )*};
+}
+while_the_get_of_the_mono_waits! {
+    a_blade_moved_before_a_late_mono_stays:
+        "init", true, ("PF:A1", EpicsValue::Enum(1)) => ((1.0, 12.0), 1.0, 0b0001),
+    a_blade_moved_while_the_mono_is_away_stays:
+        "init", false, ("PF:A1", EpicsValue::Enum(1)) => ((1.0, 0.0), 1.0, 0b0001),
+    a_position_asked_before_a_late_mono_is_taken:
+        "init", true, ("PF:pf:fPosA", EpicsValue::Enum(5)) => ((1.0, 12.0), 5.0, 0b0101),
+    a_position_asked_while_the_mono_is_away_is_taken:
+        "init", false, ("PF:pf:fPosA", EpicsValue::Enum(5)) => ((1.0, 0.0), 5.0, 0b0101),
+    an_energy_typed_before_a_late_mono_stays:
+        "init", true, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
+    an_energy_typed_while_the_mono_is_away_stays:
+        "init", false, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
+    an_energy_typed_as_the_bank_waits_for_a_late_mono_stays:
+        "bankOff", true, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
+    an_energy_typed_as_the_bank_waits_for_an_absent_mono_stays:
+        "bankOff", false, ("PF:pf:E:local", EpicsValue::Double(20.0)) => ((0.0, 20.0), 0.0, 0),
 }

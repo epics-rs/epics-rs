@@ -3001,6 +3001,7 @@ dependencies = [
  "motor-rs",
  "named-port",
  "own-process",
+ "raw-ca",
  "record-seam-gate",
  "tokio",
 ]

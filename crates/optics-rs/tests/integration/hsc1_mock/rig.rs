@@ -186,6 +186,20 @@ impl Rig {
         release
     }
 
+    /// Start the program anew, held at its first use of the record `pv`, the
+    /// connect of a channel included, until the sender is dropped.
+    #[must_use = "the program goes on when this is dropped"]
+    pub fn start_again<V: ProgramVars>(
+        &mut self,
+        prog: &'static SeqProgram<V>,
+        pv: &str,
+    ) -> mpsc::Sender<()> {
+        seq_stop(self.task);
+        let held = self.hold_record(pv.to_string());
+        self.task = run(prog, &self.db);
+        held
+    }
+
     /// The program's state.
     pub fn state(&self) -> Option<&'static str> {
         seq_current_state(self.task)
@@ -272,6 +286,10 @@ impl OctetInterpose for Slowed {
     }
 }
 
+fn run<V: ProgramVars>(prog: &'static SeqProgram<V>, db: &Arc<PvDatabase>) -> SeqThreadId {
+    seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, db).expect("program starts")
+}
+
 /// `prog` on `template` against modules `ids`. `setup` runs on the mock
 /// before the port connects; `pre` are the `dbpf`s between `iocInit` and
 /// `seq`.
@@ -335,7 +353,7 @@ pub async fn start_at_site<V: ProgramVars>(
     if !hsc.is_off() {
         watch_errors(&db).await;
     }
-    let task = seq(prog, "name=hsc1,P=T:,HSC=hsc1:,S=T:asyn", 0, &db).expect("program starts");
+    let task = run(prog, &db);
     Rig {
         db,
         hsc,

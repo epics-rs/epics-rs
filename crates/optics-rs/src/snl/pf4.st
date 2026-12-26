@@ -266,7 +266,6 @@ ss pf4
             pvGet(b4,SYNC);
             pvGet(filpos,SYNC);
             pvGet(bankctl,SYNC);
-            pvGet(monoenergy,SYNC);
             pvGet(debug_flag,SYNC);
 
             pvGet(f1,SYNC);
@@ -281,7 +280,9 @@ ss pf4
 
             /* C defect fixed: C clears the events after the puts, and forgets
             ** what has changed since the gets. The gets set the events too, so
-            ** the place to clear them is between the two. */
+            ** the place to clear them is between the two. The mono's get, which
+            ** waits for an IOC that is away, comes behind them, or they would
+            ** take what an operator does in that time. */
             efClear(b1_mon);
             efClear(b2_mon);
             efClear(b3_mon);
@@ -300,11 +301,12 @@ ss pf4
             efClear(filpos_mon);
             efClear(bankctl_mon);
             efClear(selectenergy_mon);
-            efClear(monoenergy_mon);
             efClear(debug_flag_mon);
             shown[0] = displayEnergy;
             nShown = 1;
             judgeLocal();
+            pvGet(monoenergy,SYNC);
+            efClear(monoenergy_mon);
 
             PVPUT(displayBit1, b1);
             PVPUT(displayBit2, b2);
@@ -462,11 +464,11 @@ ss pf4
         {
             pvGet(selectenergy,SYNC);
             pvGet(localenergy,SYNC);
-            pvGet(monoenergy,SYNC);
 
             efClear(selectenergy_mon);
-            efClear(monoenergy_mon);
             judgeLocal();
+            pvGet(monoenergy,SYNC);    /* waits for the mono, as in init */
+            efClear(monoenergy_mon);
 
             SHOW_MONO(useMono)
 

@@ -3612,26 +3612,64 @@ impl Scene {
         self.stays(&r).await;
     }
 
+    /// Stopped, the energy takes its readback for its value, and Lambda does as
+    /// the pass of that has given it another one: nobody typed them, and no
+    /// motor is sent.
+    async fn a_lambda_that_falls_behind_an_energy(self) {
+        let p = self.prog;
+        let motor = |pv: &'static str| pv.trim_end_matches(".VAL");
+        let (builder, records, waits) =
+            Self::typing(IocBuilder::new(), motor(p.lambda), "eChanged", p.lambda);
+        let records = records.replacen("(bo,", "(motor,", 1);
+        let r = local_on(builder, p, &self.axes, &records).await;
+        self.auto(&r).await;
+        self.sent_by(&r, true).await;
+        self.stop(&r).await;
+        r.rests().await;
+        self.stays(&r).await;
+        let fallen = |pv: &'static str| {
+            let step = r.f(&format!("{}.MRES", motor(pv)));
+            (r.f(&format!("{}Rdbk", motor(pv))) / step).round() * step
+        };
+        r.put("M:type.B", fallen(p.lambda)).await;
+        *waits.lock().unwrap() = Some(r.tid);
+        r.put(p.e, fallen(p.e)).await;
+        r.until("Lambda fallen", |_| waits.lock().unwrap().is_none())
+            .await;
+        self.stays(&r).await;
+        r.moving_ends().await;
+    }
+
+    /// Each soft setpoint takes the readback A, or the one before it, D, for its
+    /// value when `calc` turns true, in which C is M:fall.
+    fn falling(&self, calc: &str, to: &str) -> String {
+        let of = |(i, pv): (usize, &&str)| {
+            let motor = pv.trim_end_matches(".VAL");
+            format!(
+                "record(ao, \"{motor}Rdbk\") {{ field(FLNK, \"M:fall{i}\") }}\n\
+                 record(calcout, \"M:fall{i}\") {{ field(INPA, \"{motor}Rdbk\")\
+                 field(INPB, \"{motor}.MRES\") field(INPC, \"M:fall\") field(INPD, \"M:was{i}\")\
+                 field(CALC, \"{calc}\") field(OOPT, \"Transition To Non-zero\")\
+                 field(DOPT, \"Use OCAL\") field(OCAL, \"NINT({to}/B)*B\")\
+                 field(OUT, \"{pv} PP\") field(FLNK, \"M:was{i}\") }}\n\
+                 record(calc, \"M:was{i}\") {{ field(INPA, \"{motor}Rdbk\") field(CALC, \"A\") }}\n"
+            )
+        };
+        let setpoints = [self.prog.e, self.prog.lambda, self.prog.theta];
+        let falls = setpoints.iter().enumerate().map(of);
+        falls
+            .chain(["record(ao, \"M:fall\") {}\n".into()])
+            .collect()
+    }
+
     /// Soft E, Lambda and Theta are motor records: one that was sent as a move
     /// ended takes for its value, once in the next move, the readback that was
     /// told, or the one `before` it. Nobody asks for that, and each shows again
     /// what it was sent to, or what was `typed` there.
     async fn setpoints_that_fall_on_the_way(self, before: bool, typed: Option<char>) {
         let p = self.prog;
-        let mut records = String::from("record(ao, \"M:fall\") {}\n");
-        for (i, pv) in [p.e, p.lambda, p.theta].iter().enumerate() {
-            let motor = pv.trim_end_matches(".VAL");
-            let to = if before { "D" } else { "A" };
-            records += &format!(
-                "record(ao, \"{motor}Rdbk\") {{ field(FLNK, \"M:fall{i}\") }}\n\
-                 record(calcout, \"M:fall{i}\") {{ field(INPA, \"{motor}Rdbk\")\
-                 field(INPB, \"{motor}.MRES\") field(INPC, \"M:fall\") field(INPD, \"M:was{i}\")\
-                 field(CALC, \"C\") field(OOPT, \"Transition To Non-zero\")\
-                 field(DOPT, \"Use OCAL\") field(OCAL, \"NINT({to}/B)*B\")\
-                 field(OUT, \"{pv} PP\") field(FLNK, \"M:was{i}\") }}\n\
-                 record(calc, \"M:was{i}\") {{ field(INPA, \"{motor}Rdbk\") field(CALC, \"A\") }}\n"
-            );
-        }
+        let to = if before { "D" } else { "A" };
+        let records = self.falling("C", to);
         let r = local_on(IocBuilder::new(), p, &self.axes, &records).await;
         self.auto(&r).await;
         self.crawls(&r).await;
@@ -3668,6 +3706,65 @@ impl Scene {
         self.ends_at(&r, all[0].1, degrees).await;
         self.shows(&r, &all);
         self.stays(&r).await;
+    }
+
+    /// The same behind a Put, in a move that is over at the look after that.
+    async fn setpoints_that_fall_in_a_short_move(self) {
+        let (builder, holds, hold) = self.holding(IocBuilder::new(), &[]);
+        let records = self.falling("C&&A#D", "A")
+            + "record(calc, \"M:was0\") { field(FLNK, \"M:hold\") }\n"
+            + &holds;
+        let r = local_on(builder, self.prog, &self.axes, &records).await;
+        r.idle().await;
+        r.put(&self.first("VELO"), 0.5 * self.degree).await;
+        let shown = self.all_for(&r, 10.4);
+        self.request(&r, 10.4).await;
+        r.idle().await;
+        r.put("M:fall", 1.0).await;
+        let go = self.hold(&r, &hold, "updateRdbk");
+        r.put(self.prog.put, 1.0).await;
+        r.until("the first look", |_| hold.lock().unwrap().is_none())
+            .await;
+        assert_eq!(r.f(&self.first("DMOV")), 0.0, "{}", r.shown());
+        r.until("the move over", |r| {
+            r.of_motors("DMOV").iter().all(|rests| *rests == 1.0)
+        })
+        .await;
+        drop(go);
+        self.ends_at(&r, shown[0].1, 10.4).await;
+        self.shows(&r, &shown);
+        self.put_to(&r, 10.4).await;
+        self.shows(&r, &shown);
+        self.stays(&r).await;
+    }
+
+    /// STOP on theta alone, and what it reads there typed while the others go
+    /// on: it waits for Put, which calls them back to it.
+    async fn a_readback_typed_where_theta_stands(self) {
+        let (r, _) = self.start().await;
+        let sent = self.crawls(&r).await;
+        for pv in [self.prog.e, self.prog.lambda, self.prog.theta] {
+            self.sent_by(&r, true).await;
+            self.stop(&r).await;
+            r.until("theta at rest", |r| r.f(&self.first("DMOV")) == 1.0)
+                .await;
+            let motor = pv.trim_end_matches(".VAL");
+            let step = r.f(&format!("{motor}.MRES"));
+            // not-a-wait: it has been read for a while before somebody types it.
+            task::sleep(Duration::from_millis(400)).await;
+            let stands = self.at(&r);
+            let typed = (r.f(&format!("{motor}Rdbk")) / step).round() * step;
+            assert!(r.of_motors("DMOV").contains(&0.0), "{}", r.shown());
+            r.put(pv, typed).await;
+            r.rests().await;
+            r.moving_ends().await;
+            let shown = format!("{pv} {typed}: {}", r.shown());
+            assert!((r.f(pv) / typed - 1.0).abs() < 1e-6, "{shown}");
+            self.assert_told_of_the_stop(&r, 1.0);
+            self.put_to(&r, stands).await;
+            let y = self.prog.motors[1];
+            assert!((r.f(&format!("{y}.RBV")) - sent[1]).abs() > 0.01, "{shown}");
+        }
     }
 
     /// Typed as the first readback of a move is told: back to where it began,
@@ -5480,9 +5577,13 @@ cases! {
     kohzu_soft_a_theta_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "eChanged", "ET");
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_an_energy_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "lChanged", "LE");
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_lambda_that_falls_behind_an_energy: kohzu_soft().free().a_lambda_that_falls_behind_an_energy();
     kohzu_soft_setpoints_that_fall: kohzu_soft().free().setpoints_that_fall_on_the_way(false, None);
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_back_on_the_way: kohzu_soft().free().back_on_the_way();
+    kohzu_soft_setpoints_that_fall_in_a_short_move: kohzu_soft().free().setpoints_that_fall_in_a_short_move();
+    kohzu_soft_a_readback_typed_where_theta_stands: kohzu_soft().free().a_readback_typed_where_theta_stands();
     kohzu_soft_setpoints_that_fall_late: kohzu_soft().free().setpoints_that_fall_on_the_way(true, None);
     kohzu_soft_a_typed_energy_that_falls: kohzu_soft().free().setpoints_that_fall_on_the_way(false, Some('E'));
     kohzu_soft_a_typed_lambda_that_falls_late: kohzu_soft().free().setpoints_that_fall_on_the_way(true, Some('L'));

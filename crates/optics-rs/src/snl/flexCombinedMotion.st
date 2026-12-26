@@ -43,6 +43,8 @@ int coarse_sent;
 int coarse_seen;
 int coarse_limit;
 int stop_looks;
+int stop_new;
+int stop_answers;
 int pos_looks;
 double set_point_time;
 double stop_time;
@@ -142,37 +144,71 @@ int stopPressed(void)
   return pressed;
 }
 
-/* Put the stop record back to 0. A press on a stop that still stands at 1 posts
-** nothing: its time is read from the record, and none comes between the get and
-** the put; in another IOC it cannot be held off.
-** C defect fixed: C knew the first press only, and served a set point put
-** between the two. */
-void resetStopRecord(void)
+/* Read the stop record, as a press on a stop that still stands at 1 posts nothing;
+** false when its IOC gives no answer. */
+int readStop(void)
 {
-  stopPressed();
+  int status;
+
+  status = pvGet(stop_put, SYNC);
+  if (status == pvStatOK && stop_put && secs(pvTimeStamp(stop_put)) != stop_time)
   {
-    %{dbScanLockGuard held(stopName);}%
-    pvGet(stop_put, SYNC);
-    if (stop_put)
-      stop_time = secs(pvTimeStamp(stop_put));
-    stop_put = 0;
-    pvPut(stop_put);
+    stop_new = 1;
+    stop_time = secs(pvTimeStamp(stop_put));
   }
+  return status != pvStatDISCONN && status != pvStatTIMEOUT;
 }
 
 /* Whether stop was pressed once more while it still stands at 1. */
 int stopPressedAgain(void)
 {
-  int pressed;
+  stop_new = stopPressed();
+  readStop();
+  return stop_new;
+}
 
-  pressed = stopPressed();
-  pvGet(stop_put, SYNC);
-  if (stop_put && secs(pvTimeStamp(stop_put)) != stop_time)
+/* Put the stop record back to 0, unless it shows a press that has not been served. None
+** comes between the get and the put; in another IOC it cannot be held off. The answer to
+** the second get shows that the put has arrived; false when there is none.
+** C defect fixed: C knew the first press only, and served a set point put
+** between the two. */
+int resetStopRecord(void)
+{
+  int answers;
+
+  stop_new = stopPressed();
   {
-    pressed = 1;
-    stop_time = secs(pvTimeStamp(stop_put));
+    %{dbScanLockGuard held(stopName);}%
+    answers = readStop();
+    if (answers && !stop_new)
+    {
+      stop_put = 0;
+      pvPut(stop_put);
+      answers = readStop();
+    }
   }
-  return pressed;
+  return answers;
+}
+
+/* Send the coarse motor STOP. A put that is lost with its circuit is not told: the answer
+** to the get behind it shows that it has arrived. */
+void sendStop(void)
+{
+  pvGetCancel(coarse_stop_put);
+  coarse_stop_put = 1;
+  if (pvPut(coarse_stop_put) == pvStatOK)
+  {
+    coarse_stop_put = -1;
+    pvGet(coarse_stop_put, ASYNC);
+  }
+  else
+    coarse_stop_put = -1;
+}
+
+int stopLost(void)
+{
+  return pvGetComplete(coarse_stop_put) && coarse_stop_put == -1
+         && pvStatus(coarse_stop_put) != pvStatERROR;
 }
 
 /* Whether since the last call the motor has taken an RLV that may be the program's
@@ -203,7 +239,7 @@ ss combinedMotionMain
       /* C defect fixed: C never assigned SNLtaskName, which the
       ** DEBUG_PRINT/DEBUG_PRINT1 header prints with %s. */
       SNLtaskName = macValueGet("name");
-      DEBUG_PRINT(3, "init -> idle\n");
+      DEBUG_PRINT(3, "init -> resetStop\n");
       /* Initialize last_set_point to an unlikely-to-be-used value */
       last_set_point = -314159.26;
       /* Only respond to changes in the set point after the program is running.
@@ -212,13 +248,8 @@ ss combinedMotionMain
       /* C defect fixed: C left stop at 1 where it was pressed before, and no
       ** press posts it then, and busy at 1 for the set point it ignores. */
       stopName = pvName(stop_put);
-      resetStopRecord();
-      if (!efTest(set_point_mon))
-      {
-        busy_put = 0;
-        pvPut(busy_put);
-      }
-    } state idle
+      stopPressedAgain();
+    } state resetStop
   }
 
   state idle
@@ -498,6 +529,8 @@ ss combinedMotionMain
     when ( pvPutComplete(coarse_rel_put) && coarse_dmov == 1 )
     {
       DEBUG_PRINT(3, "waitMove -> readPos");
+      /* One that gives no answer is no limit. */
+      coarse_lvio = coarse_hls = coarse_lls = 0;
       pvGet(coarse_lvio, SYNC);
       pvGet(coarse_hls, SYNC);
       pvGet(coarse_lls, SYNC);
@@ -520,8 +553,7 @@ ss combinedMotionMain
       ** stop has ended. */
       coarseBegun();
       stop_looks = 0;
-      coarse_stop_put = 1;
-      pvPut(coarse_stop_put);
+      sendStop();
       DEBUG_PRINT(3, "abort -> waitStop");
     } state waitStop
   }
@@ -546,7 +578,8 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "waitStop -> idle");
     } state idle
 
-    when ( pvPutComplete(coarse_rel_put) && coarse_dmov == 1 )
+    when ( pvPutComplete(coarse_rel_put) && pvGetComplete(coarse_stop_put)
+           && !stopLost() && coarse_dmov == 1 )
     {
       DEBUG_PRINT(3, "waitStop -> resetStop");
     } state resetStop
@@ -572,18 +605,48 @@ ss combinedMotionMain
     when ()
     {
       stop_looks += 1;
+      if (stopLost())
+        sendStop();
     } state waitStop
   }
 
   state resetStop
   {
+    /* C defect fixed: C clears stop_mon after its put, and forgets a stop
+    ** pressed in between. */
+    /* reset the stop PV -- this should not be necessary */
+    entry
+    {
+      stop_answers = resetStopRecord();
+    }
+
+    when ( stop_new )
+    {
+      DEBUG_PRINT(3, "resetStop -> abort: pressed again");
+    } state abort
+
+    when ( !stop_answers )
+    {
+      DEBUG_PRINT(1, "The stop record gives no answer.");
+    } state waitReset
+
     when ()
     {
-      /* C defect fixed: C clears stop_mon after its put, and forgets a stop
-      ** pressed in between. */
-      /* reset the stop PV -- this should not be necessary */
-      resetStopRecord();
     } state resetBusy
+  }
+
+  /* No axis is sent anywhere while the stop button does not work: a stop left at 1 posts
+  ** no further press. */
+  state waitReset
+  {
+    when ( efTest(coarse_rel_mon) && coarseBegun() )
+    {
+      DEBUG_PRINT(3, "waitReset -> abort: the move has begun");
+    } state abort
+
+    when ( pvConnected(stop_put) && delay(0.1) )
+    {
+    } state resetStop
   }
 
   state afterMove

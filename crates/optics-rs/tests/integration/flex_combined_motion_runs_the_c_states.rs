@@ -13,15 +13,17 @@
 use crate::c_axis;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::task;
-use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
+use epics_base_rs::server::database::{PvDatabase, PvEntry};
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::pv::forward_at_once;
 use epics_base_rs::server::recgbl::{alarm_status, rec_gbl_set_sevr};
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, FieldDesc, ProcessCompletion, Record,
 };
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
+use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 use epics_ca_rs::server::blocking_serving::BlockingCaServing;
 use epics_ca_rs::server::stats::ServerStats;
@@ -178,22 +180,49 @@ async fn boot_on(axes: &str, presets: &[(&str, f64)], extra: &str) -> Flex {
     boot_in(IocBuilder::new(), axes, presets, extra).await
 }
 
-/// [`boot`] in mode 1 with the position on another IOC, which serves it on `port`.
-async fn boot_apart(port: u16, position: EpicsValue) -> (Flex, Arc<PvDatabase>, BlockingCaServing) {
-    let (there, _) = IocBuilder::new()
-        .pv("X:cap:pos", position)
-        .build_served()
-        .await
-        .unwrap();
+/// [`boot`] with the record `gone` on another IOC, that of `there`, which serves on `port`.
+async fn boot_apart(
+    port: u16,
+    there: IocBuilder,
+    gone: &str,
+    presets: &[(&str, f64)],
+) -> (Flex, Arc<PvDatabase>, BlockingCaServing) {
+    let (there, _) = there.build_served().await.unwrap();
     let serving =
         BlockingCaServing::start(port, 0, there.clone(), Arc::new(ServerStats::default())).unwrap();
     let reactor = task::Reactor::current().unwrap();
     let here = IocBuilder::new().register_link_type("ca", move |db| {
         epics_ca_rs::calink::calink_link_set_install(db, reactor)
     });
-    let axes = AXES.replace(POSITION, "");
-    let f = boot_in(here, &axes, &[("X:flex:mode", 1.0)], "").await;
+    let gone = format!(r##"record("#", "{gone}") {{ }}"##);
+    let f = boot_in(here, AXES, presets, &gone).await;
     (f, there, serving)
+}
+
+/// [`boot_apart`] in mode 1 with the position there.
+async fn boot_position(
+    port: u16,
+    position: EpicsValue,
+) -> (Flex, Arc<PvDatabase>, BlockingCaServing) {
+    let there = IocBuilder::new().pv("X:cap:pos", position);
+    boot_apart(port, there, "X:cap:pos", &[("X:flex:mode", 1.0)]).await
+}
+
+/// [`boot_apart`] in mode 1 with the coarse axis there: its fields, `lvio` as text, in a
+/// motion or not.
+async fn boot_coarse(
+    port: u16,
+    lvio: &str,
+    dmov: i16,
+) -> (Flex, Arc<PvDatabase>, BlockingCaServing) {
+    let mut there = IocBuilder::new().pv("X:cm.LVIO", EpicsValue::String(lvio.into()));
+    for (field, v) in [("RLV", 0.0), ("RBV", 0.0), ("MRES", 0.001)] {
+        there = there.pv(&format!("X:cm.{field}"), EpicsValue::Double(v));
+    }
+    for (field, v) in [("DMOV", dmov), ("STOP", 0), ("HLS", 0), ("LLS", 0)] {
+        there = there.pv(&format!("X:cm.{field}"), EpicsValue::Short(v));
+    }
+    boot_apart(port, there, "X:cm", &[("X:flex:mode", 1.0)]).await
 }
 
 /// [`boot_on`] in the IOC of `builder`.
@@ -310,13 +339,15 @@ async fn holds(ioc: &PvDatabase, pv: &str, want: f64) {
     }
 }
 
-/// Put setPoint and wait until idle takes it, which its `PVPUT(retries, 0)` shows. init drops
-/// one, or takes it with busy at 0, so it is let pass; the state is not known before the
-/// program's thread runs.
+/// Put setPoint and wait until idle takes it, which its `PVPUT(retries, 0)` shows. The start
+/// drops one, or takes it with busy at 0, so it is let pass; the state is not known before
+/// the program's thread runs.
 async fn command(f: &Flex, sp: f64) {
     let deadline = task::deadline_from_now(FACT_BUDGET);
-    while seq_current_state(f.tid).is_none_or(|state| state == "init") {
-        assert!(task::Instant::now() < deadline, "still in init");
+    while seq_current_state(f.tid)
+        .is_none_or(|state| ["init", "resetStop", "waitReset", "resetBusy"].contains(&state))
+    {
+        assert!(task::Instant::now() < deadline, "not started");
         task::sleep(Duration::from_millis(10)).await;
     }
     put(&f.ioc, "X:flex:retries", -1.0).await;
@@ -1339,12 +1370,10 @@ async fn a_second_stop_voids_the_set_point_before_it() {
 }
 
 /// A CA put on this thread, which may hold the record's lock.
-fn put_now(f: &Flex, pv: &str, v: f64) {
+fn put_now(ioc: &PvDatabase, pv: &str, v: f64) {
     let v = EpicsValue::Double(v);
-    let held = f.ioc.lock_for_put(pv, "VAL", &v);
-    let put = f
-        .ioc
-        .put_record_field_from_ca_no_notify_already_locked(held, v);
+    let held = ioc.lock_for_put(pv, "VAL", &v);
+    let put = ioc.put_record_field_from_ca_no_notify_already_locked(held, v);
     put.unwrap();
 }
 
@@ -1354,17 +1383,17 @@ fn press_in_the_reset(f: &Flex, puts: &[(&str, f64)], once_more: bool) {
     std::thread::scope(|threads| {
         let stop = f.ioc.get_record("X:flex:stop").unwrap();
         let held = f.ioc.lock_instance(&stop);
-        put_now(f, "X:flex:stop", 1.0);
+        put_now(&f.ioc, "X:flex:stop", 1.0);
         let deadline = task::deadline_from_now(FACT_BUDGET);
         while seq_current_state(f.tid) != Some("resetStop") {
             assert!(task::Instant::now() < deadline, "no resetStop");
             std::thread::yield_now();
         }
         for (pv, v) in puts {
-            put_now(f, pv, *v);
+            put_now(&f.ioc, pv, *v);
         }
         if once_more {
-            threads.spawn(|| put_now(f, "X:flex:stop", 1.0));
+            threads.spawn(|| put_now(&f.ioc, "X:flex:stop", 1.0));
         }
         drop(held);
     });
@@ -1389,12 +1418,12 @@ async fn a_stop_pressed_as_the_reset_comes_counts() {
     press_in_the_reset(&f, &[far, press], false);
     stands(&f).await;
     assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0, "pressed again");
-    assert_eq!(ones(&mut coarse_stop), 1);
+    assert_eq!(ones(&mut coarse_stop), 2, "each press stops the axis");
 
     press_in_the_reset(&f, &[far, ("X:flex:stop", 0.0), press], false);
     stands(&f).await;
     assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 0.0, "released and pressed");
-    assert_eq!(ones(&mut coarse_stop), 1, "one press is served twice");
+    assert_eq!(ones(&mut coarse_stop), 2, "each press stops the axis once");
 
     press_in_the_reset(&f, &[press, ("X:flex:setPoint", 5.0)], false);
     reaches(&f.ioc, "X:fm.VAL", 5.0).await;
@@ -1416,9 +1445,12 @@ async fn a_stop_pressed_as_the_program_starts_counts() {
         return;
     }
     let f = boot(&[("X:flex:mode", 0.0), ("X:flex:stop", 1.0)]).await;
-    while seq_current_state(f.tid) != Some("idle") {
-        put_now(&f, "X:flex:setPoint", -60.0);
-        put_now(&f, "X:flex:stop", 1.0);
+    loop {
+        put_now(&f.ioc, "X:flex:setPoint", -60.0);
+        put_now(&f.ioc, "X:flex:stop", 1.0);
+        if seq_current_state(f.tid).is_some_and(|state| state != "init") {
+            break;
+        }
     }
     stands(&f).await;
     let at = f64_of(&f.ioc, "X:cm.RBV");
@@ -1552,13 +1584,13 @@ async fn a_stop_pressed_after_the_reset_is_served() {
         .unwrap();
     command(&f, 0.0).await;
     done(&f).await;
-    put_now(&f, "X:flex:stop", 1.0);
+    put_now(&f.ioc, "X:flex:stop", 1.0);
     let deadline = task::deadline_from_now(FACT_BUDGET);
     while f64_of(&f.ioc, "X:flex:stop") != 0.0 {
         assert!(task::Instant::now() < deadline, "no reset");
         std::thread::yield_now();
     }
-    put_now(&f, "X:flex:stop", 1.0);
+    put_now(&f.ioc, "X:flex:stop", 1.0);
     reaches(&f.ioc, "X:flex:stop", 0.0).await;
     holds(&f.ioc, "X:flex:stop", 0.0).await;
     let mut stops = 0;
@@ -1957,7 +1989,7 @@ async fn a_sensor_that_goes_away_moves_no_axis() {
     }) else {
         return;
     };
-    let (f, there, _serving) = boot_apart(port, EpicsValue::Double(0.0)).await;
+    let (f, there, _serving) = boot_position(port, EpicsValue::Double(0.0)).await;
     let mut dmov = DbSubscription::subscribe(&f.ioc, "X:cm.DMOV")
         .await
         .unwrap();
@@ -2167,7 +2199,7 @@ async fn a_failed_get_of_the_position_moves_no_axis() {
     }) else {
         return;
     };
-    let (f, there, _serving) = boot_apart(port, EpicsValue::String("0".into())).await;
+    let (f, there, _serving) = boot_position(port, EpicsValue::String("0".into())).await;
     command(&f, 30.0).await;
     coarse_moving(&f).await;
     let text = EpicsValue::String("no light".into());
@@ -2176,6 +2208,240 @@ async fn a_failed_get_of_the_position_moves_no_axis() {
     command(&f, 35.0).await;
     stands(&f).await;
     assert_eq!(f64_of(&f.ioc, "X:cm.VAL"), 30.0);
+    seq_stop(f.tid);
+}
+
+/// The CA of the program's client, and what it takes for a lost circuit.
+fn silent_for(tmo: &str, port: u16) -> Vec<(&'static str, String)> {
+    let mut vars = own_process::ca_search([port]);
+    vars.push(("EPICS_CA_CONN_TMO", tmo.into()));
+    vars
+}
+
+/// In a coarse move press the stop of the IOC `there`, which then gives no answer until the
+/// program is done with that stop or waits for the answer. Before it does, put `set_point`
+/// and press once more.
+async fn press_unanswered(f: &Flex, there: &Arc<PvDatabase>, set_point: Option<f64>) {
+    command(f, 200.0).await;
+    coarse_moving(f).await;
+    put(&f.ioc, "X:flex:retries", -1.0).await;
+    let (here, there, tid) = (f.ioc.clone(), there.clone(), f.tid);
+    let silence = std::thread::spawn(move || {
+        let stop = there.get_record("X:flex:stop").unwrap();
+        let _held = there.lock_instance(&stop);
+        put_now(&there, "X:flex:stop", 1.0);
+        let deadline = task::deadline_from_now(FACT_BUDGET);
+        while !["idle", "waitReset"].contains(&seq_current_state(tid).unwrap()) {
+            assert!(task::Instant::now() < deadline, "the stop is not served");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(sp) = set_point {
+            put_now(&here, "X:flex:setPoint", sp);
+            put_now(&there, "X:flex:stop", 1.0);
+        }
+    });
+    while !silence.is_finished() {
+        task::sleep(Duration::from_millis(10)).await;
+    }
+    silence.join().unwrap();
+}
+
+const STOP_THERE: &str = r#"record(bo, "X:flex:stop") { }"#;
+
+/// A press made while the stop's IOC does not answer the reset is not wiped by it.
+///
+/// C defect fixed: C's put of 0 waits at the other IOC, and takes a press made before it.
+#[epics_base_rs::epics_test]
+async fn a_stop_pressed_as_its_ioc_is_silent_counts() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+        silent_for("30", port)
+    }) else {
+        return;
+    };
+    let there = IocBuilder::new()
+        .db_string(STOP_THERE, &HashMap::new())
+        .unwrap();
+    let mode = [("X:flex:mode", 2.0), ("X:flex:maxRetries", 0.0)];
+    let (f, there, _serving) = boot_apart(port, there, "X:flex:stop", &mode).await;
+    press_unanswered(&f, &there, Some(-5.0)).await;
+    reaches(&there, "X:flex:stop", 0.0).await;
+    reaches(&f.ioc, "X:flex:retries", 0.0).await;
+    done(&f).await;
+    let to = f64_of(&f.ioc, "X:cm.VAL");
+    assert!(to >= 0.0, "the voided set point was served: {to}");
+    seq_stop(f.tid);
+}
+
+/// A stop whose circuit is lost before its reset goes back to 0 when it is there again, and
+/// the next press is served.
+///
+/// C defect fixed: C left it at 1 until a stop came in idle, and one that stands at 1 posts
+/// nothing.
+#[epics_base_rs::epics_test]
+async fn a_stop_is_reset_when_its_circuit_is_back() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+        silent_for("1", port)
+    }) else {
+        return;
+    };
+    let there = IocBuilder::new()
+        .db_string(STOP_THERE, &HashMap::new())
+        .unwrap();
+    let mode = [("X:flex:mode", 2.0)];
+    let (f, there, _serving) = boot_apart(port, there, "X:flex:stop", &mode).await;
+    press_unanswered(&f, &there, None).await;
+    reaches(&there, "X:flex:stop", 0.0).await;
+    in_state(&f, "idle").await;
+    command(&f, -300.0).await;
+    coarse_moving(&f).await;
+    put(&there, "X:flex:stop", 1.0).await;
+    reaches(&there, "X:flex:stop", 0.0).await;
+    let at = f64_of(&f.ioc, "X:cm.RBV");
+    assert!(at > -200.0, "went to {at}");
+    seq_stop(f.tid);
+}
+
+/// A limit that is not read, here text, is none: the limit of the move before ends no set
+/// point.
+#[epics_base_rs::epics_test]
+async fn a_limit_that_is_not_read_ends_no_set_point() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let (f, there, _serving) = boot_coarse(port, "1", 1).await;
+    command(&f, 30.0).await;
+    done(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:flex:retries"), 0.0);
+    let text = EpicsValue::String("no answer".into());
+    there.put_pv("X:cm.LVIO", text).await.unwrap();
+    command(&f, 30.0).await;
+    done(&f).await;
+    assert_eq!(f64_of(&f.ioc, "X:flex:retries"), 10.0);
+    seq_stop(f.tid);
+}
+
+/// A stop pressed while the coarse axis' STOP has no circuit is sent when it is back.
+///
+/// C defect fixed: it was lost.
+#[epics_base_rs::epics_test]
+async fn a_stop_is_sent_when_the_coarse_axis_is_back() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let (f, there, _serving) = boot_coarse(port, "0", 1).await;
+    put(&f.ioc, "X:flex:maxRetries", 1e6).await;
+    in_state(&f, "idle").await;
+    there.remove_simple_pv("X:cm.STOP").await.unwrap();
+    // A second round shows that the program knows: its circuit is the same.
+    command(&f, 30.0).await;
+    beyond(&f.ioc, "X:flex:retries", 2.0).await;
+    there
+        .put_pv_and_post("X:cm.DMOV", EpicsValue::Short(0))
+        .await
+        .unwrap();
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    in_state(&f, "waitStop").await;
+    there
+        .add_pv("X:cm.STOP", EpicsValue::Short(0))
+        .await
+        .unwrap();
+    reaches(&there, "X:cm.STOP", 1.0).await;
+    there
+        .put_pv_and_post("X:cm.DMOV", EpicsValue::Short(1))
+        .await
+        .unwrap();
+    done(&f).await;
+    in_state(&f, "idle").await;
+    seq_stop(f.tid);
+}
+
+/// The next put of `pv` is lost with its circuit, which ends as that of an IOC that dies: the
+/// panic ends its thread. Returns the count of puts.
+async fn lose_a_put(there: &PvDatabase, pv: &str) -> Arc<AtomicUsize> {
+    let Some(PvEntry::Simple(pv)) = there.find_entry(pv).await else {
+        panic!("no simple PV {pv}");
+    };
+    let puts = Arc::new(AtomicUsize::new(0));
+    let seen = puts.clone();
+    pv.set_write_hook(Arc::new(move |_, _| {
+        assert!(seen.fetch_add(1, Ordering::SeqCst) > 0, "a lost put");
+        Box::pin(async { Ok(forward_at_once(|_| Ok(()))) })
+    }));
+    puts
+}
+
+/// Wait until the put lost by [`lose_a_put`] is made again.
+async fn made_again(puts: &AtomicUsize) {
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    while puts.load(Ordering::SeqCst) < 2 {
+        let n = puts.load(Ordering::SeqCst);
+        assert!(task::Instant::now() < deadline, "{n} puts, the first lost");
+        task::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A coarse axis' STOP that is lost with its circuit is sent once more.
+///
+/// C defect fixed: a put that has been queued was taken for one that has arrived.
+#[epics_base_rs::epics_test]
+async fn a_stop_lost_with_its_circuit_is_sent_again() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let (f, there, _serving) = boot_coarse(port, "0", 1).await;
+    in_state(&f, "idle").await;
+    there
+        .put_pv_and_post("X:cm.DMOV", EpicsValue::Short(0))
+        .await
+        .unwrap();
+    let stops = lose_a_put(&there, "X:cm.STOP").await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    made_again(&stops).await;
+    there
+        .put_pv_and_post("X:cm.DMOV", EpicsValue::Short(1))
+        .await
+        .unwrap();
+    reaches(&f.ioc, "X:flex:stop", 0.0).await;
+    in_state(&f, "idle").await;
+    seq_stop(f.tid);
+}
+
+/// So is the reset of stop, without which no further press posts anything.
+#[epics_base_rs::epics_test]
+async fn a_reset_of_stop_lost_with_its_circuit_is_made_again() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |port| {
+        own_process::ca_search(port)
+    }) else {
+        return;
+    };
+    let there = IocBuilder::new()
+        .pv("X:flex:stop", EpicsValue::Short(0))
+        .pv("X:flex:stop.VAL", EpicsValue::Short(0));
+    let (f, there, _serving) = boot_apart(port, there, "X:flex:stop", &[]).await;
+    in_state(&f, "idle").await;
+    let mut coarse_stop = DbSubscription::subscribe(&f.ioc, "X:cm.STOP")
+        .await
+        .unwrap();
+    ones(&mut coarse_stop);
+    let resets = lose_a_put(&there, "X:flex:stop").await;
+    // With a stamp that stays, as a record's: the circuit's return is no press.
+    let pressed = Snapshot::new(EpicsValue::Short(1), 0, 0, std::time::SystemTime::now());
+    there
+        .put_pv_and_post_snapshot("X:flex:stop.VAL", pressed)
+        .await
+        .unwrap();
+    made_again(&resets).await;
+    in_state(&f, "idle").await;
+    command(&f, 5.0).await;
+    done(&f).await;
+    assert_eq!(ones(&mut coarse_stop), 1, "one press, one STOP");
+    assert_eq!(f64_of(&f.ioc, "X:fm.VAL"), 5.0);
     seq_stop(f.tid);
 }
 

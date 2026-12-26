@@ -1,11 +1,11 @@
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PidGainKind, PollFailure};
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
 use epics_base_rs::runtime::time::deadline_after;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 
 use crate::poll_loop::{PollCommand, thread_create_refused};
 

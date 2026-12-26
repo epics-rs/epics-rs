@@ -1,6 +1,7 @@
 pub mod filter_drive;
 pub mod flex_combined_motion;
 pub mod hr_ctl;
+mod hsc1;
 pub mod io;
 pub mod kohzu_ctl;
 pub mod kohzu_ctl_soft;

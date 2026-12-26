@@ -173,6 +173,7 @@ default-filter = """
     (binary(integration) & test(/^reference_/)) |
     package(epics-oracle-rs) |
     (binary(integration) & test(=rt_priority_default::the_default_gets_fifo_where_the_process_may_have_it)) |
+    (binary(integration) & test(/^a_receiver_above_its_sender::/)) |
     (package(epics-ca-rs) & test(=repeater::tests::a_daemon_started_from_a_fifo_thread_runs_sched_other)) |
     (package(epics-libcom-rs) & test(=runtime::task::tests::an_above_99_priority_is_refused_by_the_fifo_scheduler)) |
     (package(asyn-rs) & test(=runtime::port::tests::a_refused_port_thread_fails_registration))
@@ -318,7 +319,7 @@ test-group = 'ioc_unthrottled'
 # 240 s deadline, so a hang fails with the program's report rather than a
 # bare SIGTERM. Sets no test group, so first-match leaves those alone.
 [[profile.default.overrides]]
-filter = 'package(seq-validate) & (test(=ioc::pv_get_async) | test(=ioc::pv_get_complete))'
+filter = 'package(seq-validate) & (test(=validate::ioc::pv_get_async) | test(=validate::ioc::pv_get_complete))'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # A cold `cargo check` of the generated crates and what they depend on: 30 s

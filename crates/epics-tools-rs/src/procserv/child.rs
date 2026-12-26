@@ -317,7 +317,7 @@ impl ProcessTree {
     }
 }
 
-type ChildEnds = tokio::signal::unix::Signal;
+type ChildEnds = epics_base_rs::runtime::signal::Signal;
 
 /// The `SIGCHLD`s from here on, also in a process that was started with that
 /// signal ignored or blocked.
@@ -325,7 +325,7 @@ fn child_ends() -> io::Result<ChildEnds> {
     let mut sigchld = SigSet::empty();
     sigchld.add(Signal::SIGCHLD);
     sigchld.thread_unblock()?;
-    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+    epics_base_rs::runtime::signal::signal(tokio::signal::unix::SignalKind::child())
 }
 
 /// Whether the child `pid` has ended. It is left to be reaped.
@@ -1014,6 +1014,52 @@ mod tests {
         let deadline = epics_base_rs::runtime::task::deadline_from_now(Duration::from_secs(3));
         let exit = drain_for_exit(&mut rx, deadline).await;
         assert_eq!(exit, Some(ChildExit::Exited(3)), "got: {exit:?}");
+    }
+
+    /// A child of this process that tokio waits for, by the same signal where
+    /// it has no pidfd, with tokio's handler set before ours or after.
+    async fn beside_a_child_of_tokio(theirs_first: bool) {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        #[expect(clippy::disallowed_methods, reason = "a listener not ours")]
+        let listen =
+            || tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+        let before = theirs_first.then(listen);
+        let spec = ChildSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "exit 3".into()],
+            cwd: None,
+            ignore_chars: Vec::new(),
+            core_size: None,
+            child_exec: None,
+        };
+        let mut ends = child_ends().unwrap();
+        let mut theirs = before.unwrap_or_else(listen);
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let told = async { tokio::join!(theirs.recv(), ends.recv(), child.wait()) };
+        let (.., ended) = tokio::time::timeout(fact_budget::FACT_BUDGET, told)
+            .await
+            .expect("not told of tokio's child");
+        assert!(ended.unwrap().success());
+
+        let (_handle, mut rx) = ChildHandle::spawn(&spec).expect("spawn");
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
+        let exit = drain_for_exit(&mut rx, deadline).await;
+        assert_eq!(exit, Some(ChildExit::Exited(3)));
+        tokio::time::timeout(fact_budget::FACT_BUDGET, theirs.recv())
+            .await
+            .expect("tokio's listener is not told of ours");
+    }
+
+    #[tokio::test]
+    async fn a_child_ends_beside_one_of_tokio_from_before() {
+        beside_a_child_of_tokio(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_child_ends_beside_one_of_tokio_from_after() {
+        beside_a_child_of_tokio(false).await;
     }
 
     /// A signal death is classified `Signaled(sig)` — NOT folded into a

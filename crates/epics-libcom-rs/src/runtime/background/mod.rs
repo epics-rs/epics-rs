@@ -47,6 +47,7 @@ pub mod timer_sleep;
 
 use std::time::Duration;
 
+pub(crate) use callback_executor::on_worker as on_callback_worker;
 pub use callback_executor::{
     Callback, CallbackBody, CallbackCell, CallbackError, CallbackHandle, CallbackPool,
     CallbackPriority, CallbackQueueStats, DEFAULT_QUEUE_SIZE, DEFAULT_THREADS_PER_PRIORITY,

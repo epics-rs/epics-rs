@@ -6,6 +6,9 @@
 //! answered `<prefix><a> <b> <c> <d>\n`, the line `sncqxbpm.st` scans from
 //! its second character on (`s_ainp+1`, then `"%u%u%u%u"`). Every other
 //! command gets no reply, as the program reads none.
+//!
+//! The mock has no thread: [`Qxbpm::serve_next`] does what one command asks,
+//! on the thread that wrote it in a test and in a loop for the C IOC.
 
 #![allow(dead_code)]
 
@@ -25,17 +28,22 @@ struct State {
     seen: Vec<String>,
 }
 
+struct Connection {
+    stream: TcpStream,
+    unread: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct Qxbpm {
     state: Arc<Mutex<State>>,
-    port: u16,
+    listener: Arc<TcpListener>,
+    connection: Arc<Mutex<Option<Connection>>>,
 }
 
 impl Qxbpm {
     /// Raw counts 0, prefix `>`, listening on a free local port.
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(State {
             raw: [0; 4],
             prefix: ">".to_string(),
@@ -44,21 +52,16 @@ impl Qxbpm {
             delay: Duration::ZERO,
             seen: Vec::new(),
         }));
-        let bpm = Qxbpm { state, port };
-        let served = bpm.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                let served = served.clone();
-                std::thread::spawn(move || served.serve(stream));
-            }
-        });
-        bpm
+        Qxbpm {
+            state,
+            listener: Arc::new(listener),
+            connection: Arc::default(),
+        }
     }
 
     /// `host:port` for `drvAsynIPPortConfigure`.
     pub fn host_info(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
+        self.listener.local_addr().unwrap().to_string()
     }
 
     /// The counts of diodes A, B, C and D.
@@ -95,42 +98,27 @@ impl Qxbpm {
         self.state.lock().unwrap().seen.clear();
     }
 
-    fn serve(&self, stream: TcpStream) {
-        let mut out = stream.try_clone().unwrap();
-        let mut input = stream;
-        input
-            .set_read_timeout(Some(Duration::from_millis(30)))
-            .unwrap();
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 256];
+    /// Wait for the next command, on a new connection if the last one is
+    /// gone, and send its reply.
+    pub fn serve_next(&self) {
+        let mut connection = self.connection.lock().unwrap();
         loop {
-            let quiet = match input.read(&mut chunk) {
-                Ok(0) => return,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    false
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
-                Err(_) => return,
+            let peer = connection.get_or_insert_with(|| Connection::accept(&self.listener));
+            let Some(cmd) = peer.command() else {
+                *connection = None;
+                continue;
             };
-            loop {
-                let end = match buf.iter().position(|&b| b == b'\n') {
-                    Some(i) => i,
-                    None if quiet && !buf.is_empty() => buf.len(),
-                    None => break,
-                };
-                let cmd: Vec<u8> = buf.drain(..end).collect();
-                if buf.first() == Some(&b'\n') {
-                    buf.remove(0);
-                }
-                let cmd = String::from_utf8_lossy(&cmd).to_string();
-                if let Some((reply, delay)) = self.answer(&cmd) {
-                    std::thread::sleep(delay);
-                    if out.write_all(format!("{reply}\n").as_bytes()).is_err() {
-                        return;
-                    }
+            if let Some((reply, delay)) = self.answer(&cmd) {
+                std::thread::sleep(delay);
+                if peer
+                    .stream
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .is_err()
+                {
+                    *connection = None;
                 }
             }
+            return;
         }
     }
 
@@ -148,5 +136,49 @@ impl Qxbpm {
             }
         };
         Some((line, st.delay))
+    }
+}
+
+impl Connection {
+    fn accept(listener: &TcpListener) -> Self {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        Connection {
+            stream,
+            unread: Vec::new(),
+        }
+    }
+
+    /// The next command, `None` once the peer is gone.
+    fn command(&mut self) -> Option<String> {
+        let mut chunk = [0u8; 256];
+        let mut quiet = false;
+        loop {
+            let end = match self.unread.iter().position(|&b| b == b'\n') {
+                Some(i) => Some(i),
+                None if quiet && !self.unread.is_empty() => Some(self.unread.len()),
+                None => None,
+            };
+            if let Some(end) = end {
+                let cmd: Vec<u8> = self.unread.drain(..end).collect();
+                if self.unread.first() == Some(&b'\n') {
+                    self.unread.remove(0);
+                }
+                return Some(String::from_utf8_lossy(&cmd).to_string());
+            }
+            quiet = match self.stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => {
+                    self.unread.extend_from_slice(&chunk[..n]);
+                    false
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
+                // A stopped process that goes on, whatever its handlers say.
+                Err(e) if e.kind() == ErrorKind::Interrupted => false,
+                Err(_) => return None,
+            };
+        }
     }
 }

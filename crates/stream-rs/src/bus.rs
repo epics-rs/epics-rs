@@ -131,11 +131,17 @@ impl std::fmt::Debug for Expiry {
 pub struct DriverCallback {
     step: Box<dyn FnMut() -> bool + Send>,
     pub(crate) kind: DriverCallbackKind,
+    /// The bytes it takes while it waits.
+    pub(crate) size: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverCallbackKind {
     Input,
+    /// Tells of input that was lost.
+    Gap,
+    /// The last of what was lost, behind a [`Self::Gap`].
+    GapEnd,
     Event,
     Connect,
 }
@@ -144,10 +150,14 @@ impl DriverCallback {
     /// `step`, which calls [`Client::read_callback`] at most once and answers
     /// whether it is to be called again. Any number of them may come.
     pub fn input(step: impl FnMut() -> bool + Send + 'static) -> Self {
-        Self {
-            step: Box::new(step),
-            kind: DriverCallbackKind::Input,
-        }
+        Self::new(DriverCallbackKind::Input, step)
+    }
+
+    /// `self`, whose step keeps `bytes` outside itself: a client bounds what
+    /// waits by its size.
+    pub fn holding(mut self, bytes: usize) -> Self {
+        self.size += bytes;
+        self
     }
 
     /// `call`, of which one at most waits for each request of the client's:
@@ -156,19 +166,29 @@ impl DriverCallback {
         Self::once(DriverCallbackKind::Event, call)
     }
 
-    /// `call`, of [`Client::async_connect_callback`]: one that waits stands
-    /// for those that come after it.
+    /// `call`, for a connection that opened or was lost:
+    /// [`Client::input_ends`] and [`Client::async_connect_callback`], or
+    /// [`Client::async_disconnect_callback`]. The last of those that come one
+    /// after another stands for all.
     pub fn connect(call: impl FnMut() + Send + 'static) -> Self {
         Self::once(DriverCallbackKind::Connect, call)
     }
 
     fn once(kind: DriverCallbackKind, mut call: impl FnMut() + Send + 'static) -> Self {
+        Self::new(kind, move || {
+            call();
+            false
+        })
+    }
+
+    pub(crate) fn new(
+        kind: DriverCallbackKind,
+        step: impl FnMut() -> bool + Send + 'static,
+    ) -> Self {
         Self {
-            step: Box::new(move || {
-                call();
-                false
-            }),
             kind,
+            size: size_of::<Self>() + size_of_val(&step),
+            step: Box::new(step),
         }
     }
 
@@ -211,12 +231,19 @@ pub trait Client: Send + Sync {
         0
     }
     fn event_callback(&self, _status: StreamIoStatus) {}
+    /// The connection is a new one: input that came by the last gets no rest.
+    /// True when the read asked for has some, which a timeout is then to end.
+    fn input_ends(&self) -> bool {
+        false
+    }
     fn connect_callback(&self, _status: StreamIoStatus) {}
-    /// `connectCallback()` for a connect no request asked for
-    /// (AsynDriverInterface.cc:1283-1284), which belongs to no run.
+    /// `connectCallback()` for a connect the run did not ask for
+    /// (AsynDriverInterface.cc:1283-1284), whether one is under way or not.
     fn async_connect_callback(&self, status: StreamIoStatus) {
         self.connect_callback(status)
     }
+    /// The connection was lost, the run did not ask for it.
+    fn async_disconnect_callback(&self) {}
     fn disconnect_callback(&self, _status: StreamIoStatus) {}
     /// The bus's answer to a request, as the callback for it: nothing once
     /// `current` says that the run which made the request has ended
@@ -232,6 +259,8 @@ pub trait Client: Send + Sync {
             Entry::Event(status) => self.event_callback(status),
             Entry::Connect(status) => self.connect_callback(status),
             Entry::Disconnect(status) => self.disconnect_callback(status),
+            Entry::AsyncConnect(status) => self.async_connect_callback(status),
+            Entry::AsyncDisconnect => self.async_disconnect_callback(),
             Entry::Timer | Entry::Exec(_) | Entry::LinkPut(_) | Entry::BusTimer(_) => {}
         }
         0
@@ -269,6 +298,19 @@ pub trait StreamBusInterface: Send + Sync {
         _async_: bool,
     ) -> bool {
         false
+    }
+    /// An asynchronous [`Self::read_request`] for the rest of input that has
+    /// begun: it times out `readtimeout_ms` from now. Unless the
+    /// `timeout_ends` the input, for want of a terminator of the bus too, the
+    /// bus is first looked at once more, however long it is busy.
+    fn read_more_request(
+        &self,
+        replytimeout_ms: u64,
+        readtimeout_ms: u64,
+        expected_length: isize,
+        _timeout_ends: bool,
+    ) -> bool {
+        self.read_request(replytimeout_ms, readtimeout_ms, expected_length, true)
     }
     fn supports_event(&self) -> bool {
         false
@@ -420,6 +462,15 @@ pub trait ClientBus {
         expected_length: isize,
         async_: bool,
     ) -> bool;
+    fn bus_read_more_request(
+        &self,
+        replytimeout_ms: u64,
+        readtimeout_ms: u64,
+        expected_length: isize,
+        _timeout_ends: bool,
+    ) -> bool {
+        self.bus_read_request(replytimeout_ms, readtimeout_ms, expected_length, true)
+    }
     fn bus_finish(&self);
     fn bus_connect_request(&self, timeout_ms: u64) -> bool;
     fn bus_disconnect(&self) -> bool;
@@ -466,6 +517,22 @@ impl ClientBus for Option<Arc<BusInterface>> {
         self.as_ref().is_some_and(|b| {
             b.bus
                 .read_request(replytimeout_ms, readtimeout_ms, expected_length, async_)
+        })
+    }
+    fn bus_read_more_request(
+        &self,
+        replytimeout_ms: u64,
+        readtimeout_ms: u64,
+        expected_length: isize,
+        timeout_ends: bool,
+    ) -> bool {
+        self.as_ref().is_some_and(|b| {
+            b.bus.read_more_request(
+                replytimeout_ms,
+                readtimeout_ms,
+                expected_length,
+                timeout_ends,
+            )
         })
     }
     fn bus_finish(&self) {

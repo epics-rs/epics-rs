@@ -59,6 +59,10 @@ Start and stop
 - dual-gateway-rs: an unknown or misspelt key in the TOML file stops the start. Correct it; the message names it.
 - mqtt: `mqttDriverConfigure` refuses a broker URL whose scheme is not `mqtt://` or `tcp://`, or whose port is no number from 1 to 65535, with an error line, and creates no port; it kept trying an address nobody wrote. A path after the port is ignored; it turned the port into 1883. Look at the URLs in `st.cmd`.
 - optics `filterDrive`: an IOC start leaves the blades where they are; C drives them to the saved `FilterMaskSetpoint`. To have that, put the setpoint after `iocInit`, once `Message` reads `OK`: one put before the program runs counts as saved.
+- optics `xia_slit`, `xiahsc`: `stop` goes back to 0 at once and drops every put made before it. Wait for `hBusy` and `vBusy` to be 0 for the end of a move.
+- optics `xiahsc`: after a stop the targets of a slit that was not at rest show their value 0.000000001 off until its next position is read, and a put of the stopped value that comes before the program has written them, a few ms after the stop, is lost, as in C.
+- optics `xia_slit`, `xiahsc`: a slit whose origin or limits were not read does not move and shows error 18; it was moved by default ones. With one module and a dummy `vID`, `xia_slit` shows error 18 all the time, and H still moves.
+- optics `xia_slit`, `xiahsc`: a controller whose origin is at or above its outer limit is refused with error 18 and a message with both numbers; its slit moved before, but could not open. Set the right one in the controller, then put 1 to `init`.
 
 Autosave
 
@@ -78,6 +82,7 @@ Puts
 - asyn record: a put to `PORT`, `ADDR` or `DRVINFO`, or of 1 to `PCNCT`, ends I/O Intr, as in C: `SCAN` becomes Passive. Set `SCAN` again after it.
 - modbus: the N of a string type counts the terminating zero, as in C: `STRING_HIGH=6` reads five characters, where it read six, and a ZSTRING type sends its zero as one of the N. Raise an N that is the number of characters by one.
 - stream: the bytes 0x01, 0x02 and 0x1b in a `Separator`, such as `STX`, are sent and expected as they stand. In C and in 0.38.2 they stood for nothing, for blanks and for an escape: write `\_` where a protocol means blanks and `\?` where it means any byte.
+- stream: a record's `@init` runs after every reconnect of its port, before the record sends or reads anything else. An I/O Intr record never got one, as in C, and a put or scan cut a running one off. Look at `@init` handlers that write a start value or reset the device: one that makes the device drop the link is sent twice for one outage. A connection that a record's own output opens again runs none for that record, as in C.
 
 Sequencer programs
 
@@ -128,6 +133,7 @@ Command lines
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
+- libcom, Database, asyn and motor: `runtime::sync::mpsc` is a module of our own, no longer tokio's. Make the channel that `DeviceSupport::io_intr_receiver`, `QueuedSubscription::new`, `MotorAxis::new`, `MotorDeviceSupport::new` or `AxisSubscribers::attach` takes or gives by `epics_base_rs::runtime::sync::mpsc`, not by tokio's name. `Permit::send` returns the message when the receiver has gone, and `recv_many`, `send_timeout`, `reserve_many`, `reserve_owned`, `same_channel` and `weak_count` are not there. For `sender_strong_count` ask a weak sender's `strong_count`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
 - PVA data: a field `timestamp` or `time_stamp` of a `#[derive(NTScalar)]` struct is the member `timeStamp`, and `value_alarm` is `valueAlarm`, where they went out under their Rust names. A client built with this version reads time 0, without an error, from a server of an older one with such a field: rebuild the server too. A field that is no member of NTScalar needs `#[nt(meta, rename = "...")]`; an unknown `#[nt(...)]` argument, or an NTTable column that is no `Vec<T>`, does not compile.
 - PVA server: `SharedPV::on_put` handlers take a marked `pvdata::Value`: post it with `post_value`. `attach_channel` and `detach_channel` take a `ChannelControl`. After `SharedPV::close` a monitor is told Disconnected and connects again, where it was told Finished; `SharedSource::remove` disconnects clients.
@@ -139,6 +145,7 @@ Command lines
 - PVA gateway: `ChannelCache::lookup_with_request`, `subscribe` and `subscribe_raw` take an `Option<&PvRequest>`, and `ChannelContext::pv_request` is an `Option<PvRequest>`. `PvListSyntax` gains `channel_modifiers`.
 - CA gateway: a PV put into `GatewayServer::shadow_database()` under the statistics prefix is no longer served.
 - CA gateway: SIGTERM or SIGINT ends the process once the gateway has stopped, and `GatewayServer::run` does not return, as it did at SIGINT; a program with work to do after the gateway runs `GatewayServer::run_to_end`, which returns.
+- QSRV and seq: `GroupPvDef::atomic_write_lock` is an `Arc<HandOverMutex<UnlistedPriorityInheritanceMutex<()>>>` and `Program::dynamic` a `Dynamic`. Both are locked with `lock()` as before.
 - QSRV: `RecordPutKind::decide` takes no descriptor.
 - QSRV: `group_config::merge_group_defs` is removed: load the sources through `BridgeProvider`.
 - QSRV: `GroupMonitor::poll` returns `None` and ends the monitor when its client may no longer read a member.
@@ -163,6 +170,7 @@ Command lines
 - mqtt: `MqttConfig::parse_broker_url` returns a `MqttResult`, and `MqttError` gains `InvalidBrokerUrl`.
 - libcom and stream: `cfmt`'s print functions write to an `impl Sink`, which `Vec<u8>` is, and those of `cprintf` return whether they printed.
 - stream: `StreamRecordType::init_record` runs once and returns nothing; the `StreamInitArgs` come from the new `init_args`, which does not get the record. `StreamCoreHooks` gains `put_off`, `StreamCoreLock::dispatch` returns an `isize`, and `core::Dispatch` and `core::Resume` are removed.
+- stream: `StreamCoreLock::timer_callback` and `exec_callback` take the `RunId` of the run whose timer or command ended, from `StreamCore::run_id`. `core::Entry` gains `AsyncConnect` and `AsyncDisconnect`.
 - procserv: `ChildSpec::args` and `ChildConfig::args` are `Vec<OsString>`; `ProcServError::ListenerBind` has `role`, `endpoint` and `source`; `sidecar::LogFile::new` takes the `LoggingConfig` and replaces `open`, `reopen` is no longer async, and `write_chunk` takes `&mut self`; `WelcomeCtx` has `log` in place of `log_path`, `info_message1` takes an `Option<LogLine>`, and `daemon::fork_and_go` returns a `Launcher` for `ProcServ::with_launcher`.
 
 ### Fixed
@@ -170,15 +178,28 @@ Command lines
 - CA client: a put accepted before the program ends is sent before it ends; tools that put and exit at once lost it. Text goes to the server as text, so `1.5e3` and `0x10` store what C stores and not 1 and 0. A name server that answers without an address, as the C gateway does, is used.
 - CA client: requests that wait because the server reads too slowly go out in the order they were made, and a new one no longer passes them, so a start command cannot arrive before its setpoint. A request made in a callback does not wait and still passes them, as in C.
 - CA client: a program held up in the middle of a large put no longer reports the IOC as unresponsive while the put goes on.
+- CA client: a PV whose IOC was away for 8 to 16 s is back within 4 s of the IOC's return; it stayed away for up to 17 s. A PV lost alone is searched at least every 4.1 s until 16.4 s after its loss, over a slow link too, and then as before; many lost at once take turns. 10,000 names lost at once still send the most datagrams in their first second, 126.
+- CA client: once one PV of a lost IOC is found again, the others lost with it are searched at once and not each at its own next turn. Of 1,000 PVs whose IOC was away for 3 minutes the last was back up to 68 s after the IOC, and is now within 9 s; of 20 IOCs with 1,000 PVs each that came back together the last PV took 4 to 9 s, and now takes 1.3 s at most.
+- CA client: when several IOCs come back together and some of their PVs stay gone, the writes that follow at once through `CP` and CA `OUT` links all arrive; about half of them were lost.
+- CA client: a search answered late sends every other name still searched for once more, at once, so names that were waiting for an IOC that was never seen come with its first one, as with libca. Of 1,000 PVs whose IOC started 5 minutes after the client the last connected up to 100 s later, and now does within 10 s; with 500 names beside them that nobody has, within 37 s instead of 120 s.
+- CA client: when thousands of names come back at once, none waits 4 or 8 s longer because the IOC answered several search datagrams in one reply.
 - CA client: an IOC in `EPICS_CA_NAME_SERVERS` that restarts has its PVs back within seconds; they stayed away for 50 s. A lost name server is dialled again after 1, 2, 4 s, up to `EPICS_CA_CONN_TMO`, and from 1 s again once it has answered.
 - CA client: a name server that sends without end no longer grows the client without limit (up to 3.9 GB in 30 s).
 - CA client: `EPICS_CA_DISCOVERY=dnssd:<zone>` repeats a lookup that failed, with the host's DNS settings of that time. An IOC whose lookup failed, or every one if the host had no DNS server yet, was not searched until a restart.
 - CA server: a client that opens circuits, floods the search port or never reads its replies no longer holds the others or grows the server without limit; a flood of 20,000 searches a second made gets take 3.4 s.
 - CA server: an access hook that grants write but not read gives no access, where the client could read. Rights that return bring a monitor its value at once. A reload over HTTP or a host-name refresh keeps the policy in force instead of an older one.
+- CA server: an access security input (`INP`) that changes fast no longer holds clients off. With 1,000 channels and an input record that posts without pause `caget` took 40 s and lost its circuit; it takes 0.2 s. An input's value that changes no rule costs a client nothing.
+- CA server: a read right that goes off and on faster than the server follows no longer leaves a monitor on the wrong last event. Where the right stayed off, the monitor kept a valid value instead of `no read access`; where it came back, it kept `no read access`.
+- CA server: with more than 35 monitors on one connection, updates that come as fast as they are sent no longer keep back the later monitors, put-callback answers, access-rights notices and the notice that a PV is gone. They waited until the updates paused, as they do in C.
+- CA server: what a client sent before it went is performed, as a C IOC does. Puts behind a put callback that still waited for its record were dropped; on the thread backend each was written a minute late. On tokio two things differ from C: a request held by a gateway PV ends with the client at once, as in pcas, and replies are sent for `EPICS_CAS_SEND_TMO` (5 s) at most after the client has gone, where C goes on.
+- CA server on tokio: a get or monitor of a record that is held for long no longer stops clients that ask for something else. With one record held for 2 s at a time they waited up to 2 s; only the clients that ask for that record wait now, as in C. The same holds for PVA puts to a group with `+atomic` that wait for one another, and for a put of a sequencer program that ends while the program waits for a record. The limit is tokio's 512 blocking threads per process: with more connections than that waiting for held records at once, the others wait too.
+- CA server: a client that monitors and reads the same PV no longer gets, for its get, a value older than an event it already has. A `caget` beside a monitor could leave the client with the old value.
+- CA gateway: with `--no-cache` a get no longer returns a value older than an event the client already has. About one get in ten did while the PV changed fast.
+- CA gateway: a client that puts and then gets the same PV reads its own put or something newer, and after a put callback what the record made of it, such as an `Acquire` gone back to 0. The cache answered with the value from before. Such a get now costs one get on the IOC; gets of clients that do not put are still served from the cache. It also waits for the IOC, as every get does with `--no-cache`: while the IOC stands still, or another client's put callback holds a slow record, a `caget` with a short timeout can fail where it got the old value before.
 - CA server: a stop, SIGTERM or `iocPause` first sends the replies a client is owed, and ends a TLS connection in order; they were lost.
 - CA server: the audit file gets each put when it ends, and alarm acknowledgements are in the put log and the audit.
 - CA server and client TLS, PVA TLS: a session is never resumed, so a client whose certificate has expired no longer gets back in on an old session.
-- IOC and gateways: a SIGTERM that arrives while another wait begins is no longer missed.
+- IOC, gateways, PVA servers and procserv-rs: a SIGTERM or SIGINT that arrives while the program begins to listen for it is no longer missed. The program ran on.
 - IOC: SIGTERM and SIGINT run the exit callbacks to their end, with autosave stopped in order; no further line of `st.cmd` runs after one. A terminal or log pipe that is gone no longer ends a thread of the CA server or softioc-rs that writes a message, and softioc-rs shows warnings and errors on the console.
 - IOC: device calls and ports that do not return no longer keep `exit`, SIGTERM and SIGINT from ending the process. They wait about 8 s for all such calls together, name each record or port on the console and go on. A record held in a call keeps no other record from closing its links.
 - IOC: a second SIGINT or SIGTERM, a second or more after the first, ends the process at once, also while an exit callback runs. The first one says so on the console if the process is still there after 1 s.
@@ -245,6 +266,17 @@ Command lines
 - stream: a `Separator` of `\0`, `\?` or `,\0` ends with the input; every read of the array was INVALID with "18446744073709551615 bytes surplus input". `%B\x00\xff` no longer runs without end.
 - stream: an `&` in the text that `\U`, `\L`, `\u` or `\l` of a `%#/…/…/` converts stays an `&`; it was replaced by the match, and a reply with ESC U in it could grow without end.
 - stream: a `#` after a variable in a quoted string, as in `"\$1#"`, is text; it began a comment. Several blanks there still become one, as in C, with a message at the load.
+- stream: input that comes while a record is held, by its `FLNK` chain, a put or a reload, is kept and read in order, up to 1 MiB for each record, some 9000 short lines. What does not fit is lost with one INVALID and one message, and the line it cuts is skipped.
+- stream: a protocol starts only after the record has shown how the last one ended. A reload, `iocPause` or `SCAN` change between the two sent an output twice, as in C, or gave a value the last run's alarm.
+- stream: a message that only `ReadTimeout` ends does end while the port is busy with other records, or while its record still processes the last one. 0.38.2 kept it and added the next message to it, without an alarm.
+- stream: an I/O Intr record without `InTerminator` ends its lines at the terminator of its port. It took one that another record's read had set for itself: a line was then torn in two, or a "34" and a later "78" were read as 3478. What comes in a read without a terminator is a line of its own, as in C.
+- stream: the first bytes of a new connection are not added to a line that the last one cut, nor input to a piece from before other input that no `in` took: a "1" and a later "8" were read as 18.
+- stream: a request the port refuses, as when it is disabled or disconnected, ends the protocol with an alarm. In its middle the record stayed active for good, and in an `@init` `iocInit` never ended.
+- stream: an output to a port the record polls, or that has just answered it, is sent: it was refused as "already queued" or ran into `WriteTimeout`, as in C.
+- stream: after a read that a disabled or disconnected port refused, the port has its own input terminator again. Records of a protocol without `InTerminator` timed out from then on.
+- stream: `exec` runs its line in the iocsh shell; every one ended its protocol with an error. `streamReload` and `streamReloadSub` work as `SNAM` of a sub or aSub record.
+- stream: an I/O Intr record with an `@init` handler takes input again after a `streamReload`, and a reload ends an `@init` that never ends.
+- stream: no reply ends the thread of its port, and with it every record there: a `TIME` before 1990 or a checksum behind a `%#/…/…/` that makes the line longer did.
 - mqtt: an IOC that ends while it is connecting to its broker sends the DISCONNECT too, so the broker does not take it for lost. If the broker does not answer, the exit takes up to half a second longer for each port.
 - mqtt: a message of any size from the broker is taken. One over 10 KiB, or one that took longer than the keep-alive to arrive, ended the connection, and a retained one did so again after every reconnect. The connection is also kept while a message to the broker that is longer than the system's send buffer goes into it, however long that takes.
 - mqtt: a broker that goes silent without closing the connection is noticed also while puts go on, two and a half keep-alives after its last sign: the connected PV went on showing 1 and the puts were lost without a word. Puts already handed over then fail with the `onFailCb` error line and are not sent again, as in C.
@@ -279,6 +311,13 @@ Command lines
 - optics `orient`: a good orientation matrix is no longer refused because a rounding made `errAngle` NaN.
 - std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
 - std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
+- optics `xia_slit`, `xiahsc`: a put made while the slit moves, is read or was just stopped is no longer lost, and in `xiahsc` two axes put together both move.
+- optics `xia_slit`, `xiahsc`: a late or doubled reply of the controller no longer gives an axis a wrong origin or limit, with every later move off by it and `error` 0.
+- optics `xia_slit`: the busy records end when a move is stopped or refused.
+- optics `xia_slit`, `xiahsc`: a stop, move or calibration that the port could not write is no longer taken as sent with `error` 0. It goes out when the port is back, a stop first, or is dropped with `error` 18.
+- optics `xia_slit`, `xiahsc`: a stop lost with a dying connection is sent again to a slit that still moves, for up to 5 minutes, and no stop waits 30 s behind an `init` that was put again.
+- optics `xia_slit`, `xiahsc`: a client that goes on putting `locate` no longer holds a move back, or fills the program's queue until it shows `error` 18 with the blades still moving.
+- optics `xiahsc`: a move, stop or calibration is no longer lost or sent twice while the asyn record is still busy. After a communications error it keeps `error` 18 and tries again every 30 s, also with a port that was dead at the start; it took 10 minutes, or for good.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
 - optics: a table record whose motors are on another IOC checks their limits also at the first move after a start or an outage; it moved past them.
 - optics: a table takes commands again after a motor refused to take its own speed back; it ignored every one until a restart, and a put-callback never ended. The alarm stays, a message names the links, and the next move that can puts the speed back.
@@ -325,8 +364,8 @@ Command lines
 - pvalink: with `retry`, a value whose answer was lost with the connection is sent again, so its record may process twice.
 - pvalink: a write without `retry` is now taken once the target's server is found; it was refused until the first value had come. The record keeps its LINK alarm until then. A write lost because the connection went away prints `<pv> PVA link put ERROR: channel disconnected`.
 - pvalink: an array written right after a start or a restart arrives whole, where its first element did, and a long string is no longer lost. The same holds for CA links.
-- CA and PVA links: an output link no longer loses its first write when the IOC starts or the target's IOC restarts. A record's links are opened, and searched again after a loss, in the order C's `iocInit` adds them. Above 2,000 PVA links lost at once some writes can still be lost, as with pvxs.
-- CA links: the first value of a `CP` or `CPP` link waits until the links opened with it are connected, 1 s at most, so that a record it processes no longer loses its write. With a PV in the database that no IOC serves, first values come about 0.2 s later than in 0.38.2.
+- CA and PVA links: an output link no longer loses its first write when the IOC starts or the target's IOC restarts. A record's links are opened, and searched again after a loss, in the order C's `iocInit` adds them. Above 2,000 PVA links lost at once, or where CA searches are dropped or answered late, some writes can still be lost, as with pvxs and C.
+- CA links: the first value of a `CP` or `CPP` link waits until the links opened with it are connected, so that a record it processes no longer loses its write: at most 1 s and 0.25 ms for each CA link of the IOC after the first of them is found. With a PV in the database that no IOC serves, first values come about 0.5 s later than in 0.38.2.
 - CA links: the updates of one server reach the records in the order it sent them. After its restart a `CP` link could process its record while another input from it still held the old value, without an alarm.
 - CA links: after a reconnect a link's value is invalid until the first new one has come, as in C; the one from before the outage was read as good.
 - Database: a record's links are opened, checked and removed as in C when their text changes, calc's inputs included. `transform` sees a value that its own outputs write back: optics' `2slit.db` did not move its blades after a size put. A database with such a loop may show other values at start than under 0.38.2, as C does: in optics' `SGM.db`, the wavelength and the grating angle are no longer 0.
@@ -358,6 +397,7 @@ Command lines
 - A record processed while its device support is initialized no longer stays active (`PACT` 1) until a restart. The process is refused with an error, a value put stays in the field, and the next process reaches the device.
 - A driver that interrupts as fast as its records process no longer stops all other records of that `PRIO`. The same holds for links, swait, sscan, scaler and the puts of sequencer programs.
 - IOC with `callbackParallelThreads` of 3 or more, on RTEMS too: a record's processing, or another callback, requested as one thread of its priority woke for an earlier one, could wait without end beside an idle thread while the others were held up. With one thread per priority, the default, or with two it does not happen; 0.38.2 has the fault.
+- IOC with real-time priorities, which every one on RTEMS has: an I/O Intr record no longer stops for good, and the callback thread with it, when the thread that wakes it is interrupted half-way on the same CPU. A PVA connection, a gateway and saveData could stop the same way.
 - iocsh: `callbackSetQueueSize`, `callbackParallelThreads` and `scanOnceSetQueueSize` take effect after a motor or Modbus port in `st.cmd` too; the first two were refused there and the third did nothing.
 - Database: a `TSEL` that names a record's `.TIME` through a CA link (a record on another IOC, or `CA`, `CP` or `CPP`) takes that record's time, and one that names a simple PV of the same IOC takes that PV's; neither ever did.
 - Database: a CHAR or UCHAR read through a CA link is signed, as in C: 200 reads as -56, where 0.38.2 read 200. Clients such as caget-rs and the gateway read it as before.
@@ -418,11 +458,13 @@ Command lines
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Database: `AsyncDbHandle::db_get_addr` and its `DbGetAddr`, which reads the value of one name again and again, without its metadata.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
+- Database: `SubroutineContext::pend`, with which a subroutine leaves its record active until its work is done, as C's `pact = TRUE` does, and `AsyncDbHandle::iocsh_cmd`.
 - Device support: `AsyncDbHandle::db_get_value`, C's `dbGet` without options. It takes the value alone, so it may read a field whose link leads back to the calling record.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
 - asyn: `SyncIOHandle::queue_lock_port`, with which a driver keeps a port over several calls.
 - asyn: `PortDriverBase::leave_port`, with which a driver does the slow work of a write beside its port, `hold_answer`, with which the write is answered when work it left to another thread is done, and `PortHandle::serve`, which marks a thread that works for a port.
 - modbus: `OctetTransport::hold` and `read_on`, with which a transport of your own keeps its link over an exchange and skips another slave's reply.
+- stream: for a bus of your own, `StreamBusInterface::read_more_request`, which asks for the rest of a message that has begun, `Client::input_ends` and `Client::async_disconnect_callback`; `DriverCallback::holding` counts the input a callback keeps.
 - PVA server: `server::Openings` and `PvDatabase::find_opening`, with which a source of your own ends a channel with the name it was opened by.
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
@@ -432,8 +474,10 @@ Command lines
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
+- libcom: `runtime::signal::signal`, tokio's Unix signal listener that also tells of a signal that comes while it is set up.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
+- libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue` and `PortHandle::own_input_eos`, the terminator a port has when nobody holds it.
 
 ### Performance
 

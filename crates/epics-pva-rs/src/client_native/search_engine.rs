@@ -27,8 +27,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 // The v4 UDP SEARCH/beacon transport is bound on **every** backend, through
@@ -41,7 +43,6 @@ use std::time::Duration;
 // same receive pump.
 use crate::config::Endpoint;
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
@@ -55,8 +56,8 @@ use tokio::sync::{mpsc, oneshot};
 // actually runs on — hosted that is tokio's, which is virtual under
 // `start_paused`. Taking `Instant` from the seam alongside the timer is what
 // keeps the two from being different timelines.
-use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::restart::RestartPause;
+use epics_base_rs::runtime::sync::mpsc as our_mpsc;
 use epics_base_rs::runtime::task::{
     Instant, Period, Sleep, deadline_after, deadline_from_now, interval, sleep,
 };
@@ -820,7 +821,7 @@ impl SearchTransport {
 /// Public handle to the engine. Cheap to clone (it's just a sender).
 #[derive(Clone)]
 pub struct SearchEngine {
-    cmd_tx: answered::Sender<SearchCommand>,
+    cmd_tx: our_mpsc::Sender<SearchCommand>,
     /// Unbounded, so a channel can enter the ring from a lock it holds.
     watch_tx: mpsc::UnboundedSender<Watch>,
     pub beacons: Arc<BeaconTracker>,
@@ -1020,7 +1021,7 @@ impl SearchEngine {
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
-        let (cmd_tx, cmd_rx) = answered::bounded::<SearchCommand>(256);
+        let (cmd_tx, cmd_rx) = our_mpsc::channel::<SearchCommand>(256);
         let (watch_tx, watch_rx) = mpsc::unbounded_channel::<Watch>();
         let closed = tokio_util::sync::CancellationToken::new();
 
@@ -1801,7 +1802,7 @@ pub(super) struct NameServerConfig {
 
 async fn run_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
-    mut cmd_rx: answered::BoundedReceiver<SearchCommand>,
+    mut cmd_rx: our_mpsc::Receiver<SearchCommand>,
     mut watch_rx: mpsc::UnboundedReceiver<Watch>,
     // Either a bound UDP socket plus its destination policy, or
     // `NameServersOnly` — in which case every UDP arm below parks forever
@@ -1836,8 +1837,8 @@ async fn run_engine(
     let mut pending: HashMap<u32, Pending> = HashMap::new(); // by search_id
     let mut reply_windows = ReplyWindows::default();
     let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
-    // Yields as a subscriber's reader goes.
-    let mut unsubscribed = FuturesUnordered::new();
+    // Each ends as a subscriber's reader goes.
+    let mut readers: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
     // Search bucket ring (pvxs client.cpp searchBuckets[30]). Each
     // bucket holds the search_ids whose retry slot is "this bucket"
     // on the rotating cursor. Tick advances the cursor and processes
@@ -2043,7 +2044,7 @@ async fn run_engine(
                 Some(SearchCommand::Subscribe { responder }) => {
                     let (tx, rx) = mpsc::unbounded_channel::<Discovered>();
                     let reader = tx.clone();
-                    unsubscribed.push(async move { reader.closed().await });
+                    readers.push(Box::pin(async move { reader.closed().await }));
                     subscribers.push(tx);
                     let _ = responder.send(rx);
                 }
@@ -2080,7 +2081,7 @@ async fn run_engine(
                 None => break,
             },
 
-            Some(()) = unsubscribed.next() => subscribers.retain(|tx| !tx.is_closed()),
+            () = one_gone(&mut readers) => subscribers.retain(|tx| !tx.is_closed()),
 
             Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
                 // A search of its own, as for Find.
@@ -2836,6 +2837,20 @@ fn flush_expired_pending(pending: &mut HashMap<u32, Pending>, search_buckets: &m
             // caller (already-cancelled).
         }
     }
+}
+
+/// Waits until one of `readers` ended, and takes out those that did.
+async fn one_gone(readers: &mut Vec<Pin<Box<dyn Future<Output = ()> + Send>>>) {
+    std::future::poll_fn(|cx| {
+        let before = readers.len();
+        readers.retain_mut(|reader| reader.as_mut().poll(cx).is_pending());
+        if readers.len() < before {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// Deliver a discovery event to every live subscriber.
@@ -9163,14 +9178,14 @@ mod tests {
     // suite (the runtime only mints the tokio Reactor and is cfg(tokio_backend)).
     fn idle_engine(
         on_thread: impl FnOnce() + Send + 'static,
-    ) -> (answered::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+    ) -> (our_mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
         idle_engine_until(Default::default(), on_thread)
     }
 
     fn idle_engine_until(
         closed: tokio_util::sync::CancellationToken,
         on_thread: impl FnOnce() + Send + 'static,
-    ) -> (answered::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
+    ) -> (our_mpsc::Sender<SearchCommand>, std::thread::JoinHandle<()>) {
         #[cfg(tokio_backend)]
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -9182,7 +9197,7 @@ mod tests {
         };
         #[cfg(exec_backend)]
         let reactor = crate::test_reactor();
-        let (cmd_tx, cmd_rx) = answered::bounded(256);
+        let (cmd_tx, cmd_rx) = our_mpsc::channel(256);
         let engine = std::thread::spawn(move || {
             #[cfg(tokio_backend)]
             let _rt = rt;
@@ -9205,17 +9220,18 @@ mod tests {
         (cmd_tx, engine)
     }
 
-    fn tell(cmd_tx: &answered::Sender<SearchCommand>, command: SearchCommand) {
+    fn tell(cmd_tx: &our_mpsc::Sender<SearchCommand>, command: SearchCommand) {
         epics_base_rs::runtime::task::block_on_sync(cmd_tx.send(command))
             .expect("a plain thread parks")
             .expect("the engine runs")
     }
 
     /// The send of the last search is under way when the engine ends: it is
-    /// stalled in the growth of the queue, which the engine has not emptied.
+    /// stalled as it gets the memory for its message, with the others still in
+    /// the queue.
     #[test]
     fn a_search_asked_for_as_the_engine_ends_is_answered() {
-        const ROOM: usize = 32;
+        const BEFORE: usize = 32;
 
         let closed = tokio_util::sync::CancellationToken::new();
         let (go, held) = std::sync::mpsc::channel::<()>();
@@ -9226,22 +9242,24 @@ mod tests {
         let asker = {
             let cmd_tx = cmd_tx.clone();
             std::thread::spawn(move || {
-                gate.arm_this_thread((ROOM + 1) * size_of::<SearchCommand>());
-                let ask = |_| {
+                let ask = |n| {
                     let (responder, answer) = oneshot::channel();
                     let find = SearchCommand::Find {
                         pv_name: "dut".into(),
                         responder,
                         reason: SearchReason::Reconnect,
                     };
+                    if n == BEFORE {
+                        gate.arm_this_thread(size_of::<SearchCommand>());
+                    }
                     let _ = epics_base_rs::runtime::task::block_on_sync(cmd_tx.send(find))
                         .expect("a plain thread parks");
                     answer
                 };
-                (0..=ROOM).map(ask).collect::<Vec<_>>()
+                (0..=BEFORE).map(ask).collect::<Vec<_>>()
             })
         };
-        gate.wait_stalled("no search grew the channel");
+        gate.wait_stalled("the search allocated nothing");
         closed.cancel();
         drop(go);
         alloc_count::stall::wait_for(|| cmd_tx.is_closed(), "the engine never ended");

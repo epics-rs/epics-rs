@@ -15,7 +15,8 @@ use crate::sim_motor::SimMotor;
 /// of its port, reached by DTYP `asynMotor` and OUT `@asyn(port,0)`
 /// ([`crate::devices`]).
 pub struct SimMotorHolder {
-    poll_senders: Mutex<Vec<tokio::sync::mpsc::Sender<crate::poll_loop::PollCommand>>>,
+    poll_senders:
+        Mutex<Vec<epics_base_rs::runtime::sync::mpsc::Sender<crate::poll_loop::PollCommand>>>,
 }
 
 impl SimMotorHolder {

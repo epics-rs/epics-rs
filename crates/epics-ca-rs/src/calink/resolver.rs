@@ -311,7 +311,8 @@ struct LinkConnState {
     /// default; [`Self::sync`] stores a connect's rights before the flag.
     read_access: AtomicBool,
     /// C `pca->hasWriteAccess` (`dbCa.c:832`, `:1028`) — the write half of
-    /// the same rights event, a put's second operand.
+    /// the same rights event, kept for the link's report. A put asks
+    /// [`CaChannel::put_target`].
     ///
     /// `true` at rest for the same reason as `read_access` above.
     write_access: AtomicBool,
@@ -511,16 +512,17 @@ impl CaLink {
     /// `connectionCallback` sets and clears. Whether a value is cached is
     /// [`Self::value`]'s question; an OUT link never caches one.
     ///
-    /// Moved in the circuit's order (`LinkIntake`): a record another link's
-    /// later event processed finds the connect here when it puts to this one.
+    /// Moved in the circuit's order (`LinkIntake`): what another link's later
+    /// event makes a record read finds the connect here. A put asks
+    /// `CaChannel::put_target` instead.
     pub fn is_connected(&self) -> bool {
         self.connected.is_set()
     }
 
-    /// The channel's write right — `dbCaPutLinkCallback`'s second operand
-    /// (`dbCa.c:529`). Separate from [`Self::is_connected`] because C tests
-    /// them separately and a write-denied link is still connected: it keeps
-    /// serving values to `dbCaGetLink`, which does not consult this.
+    /// The write right the channel's receivers have been told of, for the
+    /// link's report. Separate from [`Self::is_connected`] because a
+    /// write-denied link is still connected: it keeps serving values to
+    /// `dbCaGetLink`.
     pub fn has_write_access(&self) -> bool {
         self.is_connected() && self.connected.has_write_access()
     }
@@ -646,9 +648,10 @@ impl CaLink {
 
     /// C `getDBFtype` / `getElements` (`dbCa.c:666`, `:633`): the channel's
     /// own type and count, set at connect (`dbCa.c:862-864`), not the CTRL
-    /// reply [`Self::link_metadata`] waits on.
+    /// reply [`Self::link_metadata`] waits on. Known as soon as a put is
+    /// admitted: the owning record picks by it what it puts.
     pub fn link_shape(&self) -> Option<LinkShape> {
-        let (native, count) = self.connected.native()?;
+        let (native, count, _) = self.channel.put_target().ok()?;
         Some(LinkShape {
             dbf_type: Some(native.into()),
             element_count: Some(i64::from(count)),
@@ -1344,8 +1347,11 @@ impl LinkSet for CaLinkResolver {
 
     /// C `dbCaPutLinkCallback`'s `if (!pca->isConnected || !pca->hasWriteAccess)
     /// return -1;` (`dbCa.c:529-532`), answered from the links map and the
-    /// channel's state. No I/O — the database asks this on the
-    /// record-processing thread, inside the record's advisory write gate.
+    /// state the put would be issued from. What the link itself was told is
+    /// behind it: channels that lose a circuit together are told in turn, and
+    /// a record that the first one's loss processes may put to the last one.
+    /// No I/O — the database asks this on the record-processing thread, inside
+    /// the record's advisory write gate.
     ///
     /// BOTH of C's operands are tested here, not just the first. A
     /// write-denied but connected link that passed this gate was staged and
@@ -1361,7 +1367,9 @@ impl LinkSet for CaLinkResolver {
     /// refuses its puts until it connects.
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
         match self.cached_link(link) {
-            Some(link) if link.is_connected() && link.has_write_access() => PutAdmission::Connected,
+            Some(link) if link.channel.put_target().is_ok_and(|(.., r)| r.write) => {
+                PutAdmission::Connected
+            }
             _ => PutAdmission::Refused,
         }
     }
@@ -1976,13 +1984,12 @@ mod tests {
         assert_eq!(tasks(), before, "the removed link's open started a task");
     }
 
-    /// A put is admitted from the channel's connect on: a record that a
-    /// later event of the circuit processes finds its `OUT` connected, as
-    /// every `connectionCallback` before that event has set `isConnected`
-    /// (`dbCa.c:832`), and the type with it (`:862`): a record that picks what
-    /// it puts by the target's type has it.
+    /// A put is admitted, and its target's type known, by the state it would
+    /// be issued from, whatever the channel's receivers have been told: from
+    /// the connect on, though another channel's value processes the record
+    /// first, and no longer once the circuit is lost.
     #[epics_base_rs::epics_test]
-    async fn a_put_is_admitted_from_the_channels_connect_on() {
+    async fn a_put_is_admitted_by_the_state_it_is_issued_from() {
         let db = PvDatabase::new();
         db.add_record(
             "H",
@@ -2002,7 +2009,9 @@ mod tests {
             (true, PutAdmission::Connected),
             (false, PutAdmission::Refused),
         ] {
-            opened.intake.connection(up((true, write)));
+            let rights = AccessRights { read: true, write };
+            opened.channel.publish_double(rights);
+            assert!(!opened.is_connected(), "told of the connect");
             assert_eq!(resolver.put_admission(link), admission, "write {write}");
             assert_eq!(
                 resolver.link_shape(link),
@@ -2012,6 +2021,17 @@ mod tests {
                 })
             );
         }
+
+        opened.channel.publish_double(AccessRights {
+            read: true,
+            write: true,
+        });
+        opened.intake.connection(up(RW));
+        assert_eq!(resolver.put_admission(link), PutAdmission::Connected);
+        opened.channel.unpublish();
+        assert!(opened.is_connected(), "told of the loss");
+        assert_eq!(resolver.put_admission(link), PutAdmission::Refused);
+        assert_eq!(resolver.link_shape(link), None);
     }
 
     /// A first event whose pass ran before the link's CP edge was published

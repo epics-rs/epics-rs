@@ -26,7 +26,7 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_ca_rs::protocol::{CA_PROTO_ECHO, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader};
 use fact_budget::FACT_BUDGET;
-use raw_ca::{Circuit, connect_and_handshake, create_channel, write_frame};
+use raw_ca::{Circuit, connect_and_handshake, create_channel, wait_for_callbacks, write_frame};
 
 const ACF: &str = "ASG(DEFAULT) { RULE(1, WRITE) }\nASG(RO) { RULE(1, READ) }\n";
 
@@ -117,10 +117,7 @@ fn put_past_answers_in_the_queue(addr: SocketAddr, banded: u32, hold: Hold) -> P
     );
     hold.running.recv_timeout(FACT_BUDGET).unwrap();
     drop(band);
-    // The band takes its callbacks in turn, so this one runs behind them.
-    let (ended_tx, ended) = mpsc::channel();
-    request_callback(CallbackPriority::Low, move || ended_tx.send(()).unwrap()).unwrap();
-    ended.recv_timeout(FACT_BUDGET).unwrap();
+    wait_for_callbacks();
     drop(hold.release);
     Puts {
         circuit: c,

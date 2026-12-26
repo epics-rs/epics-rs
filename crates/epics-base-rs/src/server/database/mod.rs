@@ -1311,10 +1311,11 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Whether this thread is inside a [`RegistrationGate`] window — the L46
+/// Whether this thread is inside a `RegistrationGate` window — the L46
 /// half of the check a fresh lock-set acquisition makes in debug builds
-/// (`record_lock.rs`, `LockSet::acquire`).
-pub(super) fn registration_gate_held() -> bool {
+/// (`record_lock.rs`, `LockSet::acquire`), and of the CA server's before it
+/// asks for a client's send lock, whose holder may wait for a record.
+pub fn registration_gate_held() -> bool {
     REGISTRATION_GATE_HELD.with(|h| h.get().is_some())
 }
 

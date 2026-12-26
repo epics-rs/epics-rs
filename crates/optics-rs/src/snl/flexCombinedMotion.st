@@ -55,7 +55,7 @@ double known_time;
 int answered;
 int is_new;
 evflag asked;    /* a set point was put */
-evflag known;    /* the program knows what its record shows */
+evflag known;    /* resetBusy is to look at the set point's record */
 char* stopName;
 char* setPointName;
 
@@ -112,6 +112,9 @@ PV(short,   busy_put,        "{P}{M}:busy.VAL",          NoMon);
     }
 /* C defect fixed: C sends an axis also a target that is not a number. */
 #define SENDABLE(target) ((target) - (target) == 0.)
+
+/* Whether a get has told anything, if only that the record may not be read. */
+#define ANSWERED(status) ((status) != pvStatDISCONN && (status) != pvStatTIMEOUT)
 
 /* Asks the sensor and the fine axis, as a monitored value may be from before a loss. A get
 ** that fails leaves the variable and its alarm as they are, so the last position goes first. */
@@ -182,7 +185,7 @@ int readStop(void)
     stop_new = 1;
     stop_time = secs(pvTimeStamp(stop_put));
   }
-  return status != pvStatDISCONN && status != pvStatTIMEOUT;
+  return ANSWERED(status);
 }
 
 /* Whether stop was pressed once more while it still stands at 1. */
@@ -850,17 +853,22 @@ ss combinedMotionMain
     /* A put to a record that is away is lost. */
     when ( pvConnected(set_point_now) && pvConnected(busy_put) )
     {
+      int status;
+
       /* Process the reset-busy calcout */
       /*PVPUT(reset_busy_put, 1);*/
       /* Reset the busy record. C defects fixed: not under a set point that
       ** has come during this move, whose busy it is, and with a put that does
       ** not wait: a set point put with callback holds the record until busy
       ** is 0. None comes between the get and the put, and the event of one that has
-      ** come may still be on its way. */
+      ** come may still be on its way. Without an answer idle comes back here. */
       %{dbScanLockGuard held(setPointName);}%
       efClear(known);
-      if ((pvGet(set_point_now, SYNC) != pvStatOK || secs(pvTimeStamp(set_point_now)) == known_time)
-          && !efTest(asked))
+      status = pvGet(set_point_now, SYNC);
+      if (!ANSWERED(status))
+        efSet(known);
+      else if ((status != pvStatOK || secs(pvTimeStamp(set_point_now)) == known_time)
+               && !efTest(asked))
       {
         busy_put = 0;
         pvPut(busy_put);

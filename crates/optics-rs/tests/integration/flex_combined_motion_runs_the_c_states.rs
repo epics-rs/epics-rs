@@ -3475,6 +3475,36 @@ async fn a_move_goes_on_while_the_set_points_record_is_away() {
     seq_stop(t.f.tid);
 }
 
+/// A move ends while the IOC of the program's records gives no answer for longer than a get waits.
+/// Silence is no word that no set point has come: busy stays 1 for the one put in it, `next`.
+async fn ends_in_a_silence(next: Option<f64>) {
+    let Some(t) = Told::boot(0.0, "WRITE").await else {
+        return;
+    };
+    command(&t.f, 15.0).await;
+    reaches(&t.axes, "X:cm.DMOV", 0.0).await;
+    t.records.line.1.store(true, Ordering::Relaxed);
+    in_state(&t.f, "resetBusy").await;
+    if let Some(next) = next {
+        put(&t.f.ioc, "X:flex:setPoint", next).await;
+    }
+    // absence-window: past the 10 s of a get
+    holds_for(&t.f.ioc, "X:flex:busy", 1.0, Duration::from_secs(11)).await;
+    t.records.line.1.store(false, Ordering::Relaxed);
+    t.stands_at(next.unwrap_or(15.0)).await;
+    seq_stop(t.f.tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_set_point_put_as_its_ioc_is_silent_keeps_busy() {
+    ends_in_a_silence(Some(-20.0)).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn busy_gets_its_0_after_a_silence() {
+    ends_in_a_silence(None).await;
+}
+
 /// The 0 of busy waits for its record, whose channel may be the last that is back.
 #[epics_base_rs::epics_test]
 async fn a_busy_that_is_away_gets_its_0_when_it_is_back() {

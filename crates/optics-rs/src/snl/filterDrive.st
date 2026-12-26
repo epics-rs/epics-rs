@@ -63,6 +63,12 @@ option +r;
 #define MAX_PERMS 65536
 #define SMALL_FRAC 1e-8
 
+/* A get or put the pass is void without. A refusal counts as an answer:
+** asking again would not help. */
+#define NEED(call) \
+  got = call; \
+  if((got == pvStatDISCONN) || (got == pvStatTIMEOUT)) lost = 1
+
 /* Reads request n, except the one chosen by the look before. When the get
 ** fails, what the last event brought counts, unless it is older. */
 #define LOOK(n, req, event, pressed) \
@@ -249,7 +255,9 @@ double   transMin;
 int      i;
 int      j;
 int      k;
-int      myAction;   /* the request to carry out; -1 for none */
+int      myAction;   /* the request to carry out; -1 for none, 4 for one whose
+                     ** pattern is chosen: fltrsSetpt, 5 for one whose pattern
+                     ** was put, until the blades are read */
 int      fltrsReq;
 int      fltrsSetpt;
 char     *transmName;
@@ -264,7 +272,8 @@ double   due[4];     /* asked, without what waits for the next look */
 double   latest;
 double   patience;   /* for a get of a request, in seconds */
 int      got;
-int      lost;       /* a get found its channel lost; the count drops later */
+int      lost;       /* a get or put of this pass found its channel lost or
+                     ** silent; the count of the connected ones drops later */
 int      looks;
 int      maxMask;
 char     str[64];
@@ -484,6 +493,11 @@ static double secs(epicsTimeStamp stamp)
       when(pvConnectCount() != pvAssignCount()) {
         printf ("%s: channel connection lost.\n", name);
       } state init
+
+      /* An outage left a request to carry out: a newer one can replace it */
+      when((myAction >= 0)
+           && (efTest(EvFlgTRANSM_SETPT) || efTest(EvFlgFILTERMASK_SETPT))) {
+      } state request
       
       /* Energy changed */
       when(efTestAndClear(newEnergy)) {
@@ -528,6 +542,7 @@ static double secs(epicsTimeStamp stamp)
         efClear(EvFlgTRANSM_SETPT);
         efClear(EvFlgFILTERMASK_SETPT);
         {
+          int owed = myAction;
           /* No press comes between the get and the put that takes it back; in
           ** another IOC it cannot be held off. */
           %{dbScanLockManyGuard held(transmName, upName, dnName, maskName);}%
@@ -552,7 +567,8 @@ static double secs(epicsTimeStamp stamp)
             if((due[3] > due[0]) && (MASK_REQ >= 0) && (MASK_REQ <= maxMask)) {
               myAction = 3;
             }
-            if(myAction < 0) {
+            /* What makes nothing void waits behind the one owed. */
+            if((myAction < 0) && (owed < 0)) {
               for(i = 1; i < 4; i++) {
                 if((due[i] != 0.)
                    && ((myAction < 0) || (due[i] < due[myAction]))) myAction = i;
@@ -572,6 +588,9 @@ static double secs(epicsTimeStamp stamp)
             }
             served[myAction] = asked[myAction];
             asked[myAction] = 0.;
+            if(myAction == 3) fltrsSetpt = MASK_REQ;
+          } else {
+            myAction = owed;
           }
 
           if(UP_REQ && (asked[1] == 0.)) {
@@ -618,27 +637,52 @@ static double secs(epicsTimeStamp stamp)
 
         /* Make sure the physical binary PVs of the actuators
         ** are in sync with the SET bo PVs */
-        for(i = 0; i < nFltrs; i++) {
-          pvGet(OUTGET[i]);
+        k = lost;
+        lost = 0;
+        for(i = 0; (i < nFltrs) && !lost; i++) {
+          NEED(pvGet(OUTGET[i]));
           efClear(externalIO);  /* Is this needed?  It probably should not be. */
-          pvGet(SET[i]);
-          if (SET[i] != OUTGET[i]) {
+          if(!lost) { NEED(pvGet(SET[i])); }
+          if (!lost && (SET[i] != OUTGET[i])) {
             /* We mustn't write to SET[i] unless OUTGET[i] is different, because
 	     * writing processes, which sets STATUS_UPDATE, which brings us back
              * here, causing an infinite loop.
              */
             SET[i] = OUTGET[i];
-            pvPut(SET[i]);
+            NEED(pvPut(SET[i]));
             sprintf(MSGE, "Filter state set by external agent.");
             pvPut(MSGE);
           }
         }
-        /* The clear above also takes the event of a blade already read. */
-        efClear(externalIO);
-        for(i = 0; i < nFltrs; i++) {
-          if(SET[i] != OUTGET[i]) efSet(externalIO);
+        /* A pass that did not reach every blade did not happen: nothing is
+        ** shown, a move is made again, any other request stays. */
+        if(lost) {
+          sprintf(MSGE, "ERROR: Filter %d does not answer", i);
+          pvPut(MSGE);
+          efSet(needRecalc);
+          if(myAction == 5) myAction = 4;
+        } else {
+          /* The clear above also takes the event of a blade already read. */
+          efClear(externalIO);
+          for(i = 0; i < nFltrs; i++) {
+            if(SET[i] != OUTGET[i]) efSet(externalIO);
+          }
+          if(k) pvPut(MSGE);
+          if(myAction == 5) myAction = -1;
         }
+      }
 
+      when(lost) {
+      } state waiting
+
+      when() {
+      } state update_table
+    }
+
+
+/*--------------------*/
+    state update_table {
+      entry {
         /* Update the readback values, with one look at what a change can reach:
         ** a request may be served by them right after. */
         energy = ENERGY;
@@ -907,13 +951,12 @@ static double secs(epicsTimeStamp stamp)
             name, cvtToBin(buff1, fltrsIn[ind], nFltrs), transMis[ind]);
           }
 
-        } else if(myAction == 3){
+        } else {
 
           /* Set filter according to the requested filtermask */
-          fltrsSetpt = MASK_REQ;
 
           /* Check validity of filterMask */
-          if( (fltrsSetpt < 0) | (fltrsSetpt > maxMask) ){
+          if( (myAction == 3) & ((fltrsSetpt < 0) | (fltrsSetpt > maxMask)) ){
             ind = indNow;
 	    strcpy(MSGE, "ERROR! Invalid mask.");
             pvPut(MSGE);
@@ -952,6 +995,10 @@ static double secs(epicsTimeStamp stamp)
           }
         }
         myAction = -1;
+        if(ind >= 0) {
+          myAction = 4;
+          fltrsSetpt = fltrsIn[ind];
+        }
 
       } state change_filters
     }
@@ -959,47 +1006,50 @@ static double secs(epicsTimeStamp stamp)
 /*----------------------*/
     state change_filters {
       when() {
+        lost = 0;
         if(ind >=0){
 
-          /* OUTGET goes with SET: where its get fails, the next pass must not
-          ** take the blade back. */
           /* Start by putting in enabled filters */
           doWait = 0;
           for(j = 0; j < nFltrs; j++) {
             if(ENBL[j] && (fltrsEnbl & (1 << j))){
               if(fltrsIn[ind] & (1 << j)) {
                 if(SET[j] == 0) doWait = 1;
-                SET[j] = 1; pvPut(SET[j]);
-                OUTGET[j] = 1;
+                SET[j] = 1; NEED(pvPut(SET[j]));
               }
             }
           }
 
           /* Give them time to get in if something changed */
           if(doWait){
-            pvGet(FILTER_WAIT_TIME);
+            /* From the IOC of the blades any answer says that the puts before
+            ** it have arrived. */
+            NEED(pvGet(FILTER_WAIT_TIME));
             epicsThreadSleep(FILTER_WAIT_TIME);
           }
 
           /* Then take out the other enabled filters */
           doWait = 0;
-          for(j = 0; j < nFltrs; j++) {
+          for(j = 0; (j < nFltrs) && !lost; j++) {
             if(ENBL[j] && (fltrsEnbl & (1 << j))){
               if((fltrsIn[ind] & (1 << j)) == 0) {
                 if(SET[j] == 1) doWait = 1;
-                SET[j] = 0; pvPut(SET[j]);
-                OUTGET[j] = 0;
+                SET[j] = 0; NEED(pvPut(SET[j]));
               }
             }
           }
 
           /* Give them time to get out if something changed*/
           if(doWait){
-            pvGet(FILTER_WAIT_TIME);
+            NEED(pvGet(FILTER_WAIT_TIME));
             epicsThreadSleep(FILTER_WAIT_TIME);
           }
+          /* A move cut off is made again, in full. */
+          if(!lost) myAction = 5;
         }
-      } state waiting
+        /* The busy record brought C to the pass after a move. */
+        if (DEBUG & 0x1) printf("%s: Busy record was set\n", name);
+      } state update_filters
     }
   }
 

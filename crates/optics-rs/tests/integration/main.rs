@@ -5,6 +5,7 @@
 //! share are declared once below.
 
 mod c_axis;
+mod cut_line;
 mod guarded_motor;
 mod hsc1_mock;
 #[path = "hsc1_mock/rig.rs"]

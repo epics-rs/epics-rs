@@ -948,6 +948,8 @@ struct LinkCell {
     /// The `pvlOptInpNative` `dbInitLink`/`dbAddLink` set (`dbLink.c:125-126`,
     /// `:180-181`): a `DBF_INLINK`.
     input: bool,
+    /// Of a `pva` link that made a put.
+    pva_target: std::sync::OnceLock<crate::server::database::PvaTarget>,
 }
 
 impl LinkCell {
@@ -982,6 +984,14 @@ impl OpenLatch {
     /// monitored from its first read (`dbCa.c:455-457`).
     pub fn is_input(&self) -> bool {
         self.0.input
+    }
+
+    /// The target of a `pva` link's puts, found with `find` once.
+    pub(crate) fn pva_target(
+        &self,
+        find: impl FnOnce() -> crate::server::database::PvaTarget,
+    ) -> &crate::server::database::PvaTarget {
+        self.0.pva_target.get_or_init(find)
     }
 
     pub(crate) fn is_set(&self) -> bool {
@@ -2104,29 +2114,47 @@ pub enum ExternalForward<'a> {
 /// every `&ParsedLink`, and dfanout's link read paid +5.9 instr/cycle in
 /// reloads across calls (wpab2, c54f1c92d).
 #[derive(Clone, Default)]
-pub struct ForwardSlot(std::sync::Arc<std::sync::OnceLock<Handle>>);
+pub struct ForwardSlot(std::sync::Arc<std::sync::OnceLock<Bound>>);
+
+struct Bound {
+    forwards: crate::server::database::LinkForwards,
+    handle: Handle,
+}
 
 type Handle = Box<dyn crate::server::database::LinkForward>;
 
 impl ForwardSlot {
-    /// Open the link with `open` unless it is open already.
-    pub(crate) fn bind(&self, open: impl FnOnce() -> Handle) {
-        self.0.get_or_init(open);
+    /// Open the link to `target` with `open` unless it is open already.
+    pub(crate) fn bind(
+        &self,
+        target: crate::server::database::PvaTarget,
+        open: impl FnOnce() -> Handle,
+    ) {
+        self.0.get_or_init(|| Bound {
+            forwards: crate::server::database::LinkForwards::to(target),
+            handle: open(),
+        });
+    }
+
+    /// `None` if no lset opened the link.
+    pub(crate) fn forwards(&self) -> Option<&crate::server::database::LinkForwards> {
+        self.0.get().map(|bound| &bound.forwards)
     }
 
     /// What a forward of the link gets, `None` if no lset opened it.
     #[inline]
     pub(crate) fn admission(&self) -> Option<crate::server::database::PutAdmission> {
-        self.0.get().map(|handle| handle.admission())
+        self.0.get().map(|bound| bound.handle.admission())
     }
 
     pub(crate) fn forward(&self) {
-        if let Some(handle) = self.0.get() {
-            handle.forward();
+        if let Some(bound) = self.0.get() {
+            bound.handle.forward();
         }
     }
 
     /// The link's own while a clone of it lives.
+    #[cfg(test)]
     pub(crate) fn id(&self) -> usize {
         std::sync::Arc::as_ptr(&self.0).addr()
     }

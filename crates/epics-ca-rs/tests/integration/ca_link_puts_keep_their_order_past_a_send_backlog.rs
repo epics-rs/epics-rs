@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use epics_base_rs::runtime::log::ErrlogCapture;
-use epics_base_rs::server::database::{LinkRef, PvDatabase};
+use epics_base_rs::server::database::{
+    LinkDbfType, LinkForward, LinkMetadata, LinkPutOp, LinkRef, LinkSet, PutAdmission, PvDatabase,
+};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::calink_link_set_install;
@@ -187,6 +189,56 @@ fn serve(
     }
 }
 
+/// What left through `pva` links, by target.
+static PVA: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// A `pva` link set whose puts and forwards end in [`PVA`].
+struct Pva;
+
+fn leaves(target: &[u8]) {
+    PVA.lock().push(String::from_utf8_lossy(target).into());
+}
+
+#[epics_base_rs::async_trait]
+impl LinkSet for Pva {
+    fn is_connected(&self, _: LinkRef<'_>) -> bool {
+        true
+    }
+    async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+        None
+    }
+    async fn put_value(
+        &self,
+        link: LinkRef<'_>,
+        _: EpicsValue,
+        _: LinkPutOp,
+    ) -> Result<(), String> {
+        leaves(link.name);
+        Ok(())
+    }
+    fn link_metadata(&self, _: LinkRef<'_>) -> Option<LinkMetadata> {
+        Some(LinkMetadata {
+            dbf_type: Some(LinkDbfType::Double),
+            element_count: Some(1),
+            ..Default::default()
+        })
+    }
+    fn forward_handle(&self, link: LinkRef<'_>) -> Box<dyn LinkForward> {
+        Box::new(PvaForward(link.name.to_vec()))
+    }
+}
+
+struct PvaForward(Vec<u8>);
+
+impl LinkForward for PvaForward {
+    fn admission(&self) -> PutAdmission {
+        PutAdmission::Connected
+    }
+    fn forward(&self) {
+        leaves(&self.0);
+    }
+}
+
 async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let deadline = deadline_from_now(FACT_BUDGET);
     while !holds() {
@@ -224,6 +276,10 @@ async fn ioc_with(servers: &[&Server], targets: &[String], more: &str) -> Arc<Pv
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
     let ioc = IocBuilder::new()
         .register_link_type("ca", move |db| calink_link_set_install(db, reactor))
+        .register_link_type("pva", |db| async move {
+            db.register_link_set("pva", Arc::new(Pva)).await;
+            Vec::new()
+        })
         .db_string(&records, &HashMap::new())
         .unwrap()
         .build_ioc()
@@ -448,6 +504,53 @@ fn a_full_circuit_holds_up_no_put_to_another_server() {
             read,
             sent.map(|(name, value)| (name.to_string(), false, value))
         );
+    });
+}
+
+/// The CA put before a PVA value and forward goes to a server that reads
+/// nothing, or to one that is not there.
+#[test]
+fn a_ca_put_its_server_does_not_take_holds_up_no_pva_put_behind_it() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
+        return;
+    };
+    on_the_runtime_of_an_ioc(async {
+        let server = Server::start(port, false);
+        let more: String = [("FULL", "SP"), ("AWAY", "NOWHERE")]
+            .map(|(source, target)| {
+                format!(
+                    r#"
+record(ao, "{source}") {{ field(OUT, "{target} CA") field(FLNK, "{source}V") }}
+record(ao, "{source}V") {{ field(OUT, {{pva:"{source}T"}}) field(FLNK, {{pva:"{source}T"}}) }}"#
+                )
+            })
+            .concat();
+        let db = ioc_with(&[&server], &["SP".to_string()], &more).await;
+        let puts = async || {
+            for source in ["FULL", "AWAY"] {
+                PVA.lock().clear();
+                db.process_record(source).await.unwrap();
+                until("the PVA put and the forward leave", || {
+                    PVA.lock()
+                        .iter()
+                        .filter(|t| **t == format!("{source}T"))
+                        .count()
+                        == 2
+                })
+                .await;
+            }
+        };
+        server.past_the_bound(&db, puts).await;
+        assert!(
+            server
+                .writes
+                .lock()
+                .iter()
+                .all(|(name, _, v)| name == FILL || *v == OPENED)
+        );
+        server.reads(&[("SP", 0.0)]).await;
     });
 }
 

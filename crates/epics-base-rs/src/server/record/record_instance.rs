@@ -2953,6 +2953,10 @@ pub struct RecordCell {
     /// This record's slot in the database's record table, given at
     /// registration; `None` for a cell no database registered.
     index: Option<crate::server::database::RecordIdx>,
+    /// The `ca` puts of the run that left this record active or of its
+    /// `special()`, for the pass that follows
+    /// ([`crate::server::database::ProcStack::begin_run`]).
+    pub(crate) chain_puts: crate::server::database::LeftPuts,
     /// C `dbCommon::rdes` — the record type's description, reachable without
     /// a borrow of the record because a cell's type never changes. What a
     /// link target's field address ([`FieldAddr`]) is resolved against.
@@ -3932,6 +3936,7 @@ impl RecordCell {
             in_process: AtomicBool::new(false),
             once_queued: AtomicBool::new(false),
             lent: std::sync::atomic::AtomicU32::new(0),
+            chain_puts: Default::default(),
             string_typed: std::sync::atomic::AtomicU64::new(string_typed_mask(&instance)),
             cvt_pending_more: (0..dbaddr_counts.len().saturating_sub(1) / 64)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -13783,6 +13788,7 @@ mod record_cell_layout_tests {
             once_queued,
             lent,
             index,
+            chain_puts,
             rdes,
             slots,
             put_facts,

@@ -24,6 +24,10 @@ pub struct ProcStack {
     rest: Vec<CellId>,
     /// The cycles of this chain parked at a hop.
     conts: Conts,
+    /// What the run of this chain put through `ca` links so far.
+    puts: ChainPuts,
+    /// The innermost frame's record was active, in the run of another chain.
+    refused: bool,
 }
 
 /// A record cell's address, compared and never dereferenced. It stays unique
@@ -69,6 +73,51 @@ impl ProcStack {
             self.rest.remove(i);
         } else if self.head == Some(id) {
             self.head = None;
+        }
+    }
+
+    pub(super) fn puts(&mut self) -> &mut ChainPuts {
+        &mut self.puts
+    }
+
+    /// `rec`'s frame begins under its set: its run goes on with the puts
+    /// [`Self::leave_puts`] left on `rec`, which `goes_on` with the cycle that
+    /// left them or begins its own.
+    #[inline(always)]
+    pub(super) fn begin_run(&mut self, rec: InFrame<'_>, goes_on: bool) {
+        if rec.unframed().chain_puts.any() {
+            self.take_puts(rec, goes_on);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_puts(&mut self, rec: InFrame<'_>, goes_on: bool) {
+        if goes_on || !rec.read().holds_pact() {
+            self.puts = self.puts.and(rec.unframed().chain_puts.take(goes_on));
+        }
+    }
+
+    /// `rec`'s frame ends: what goes on with its cycle, a completion or a put's
+    /// callback, goes on with the run's puts.
+    #[inline(always)]
+    pub(super) fn end_run(&mut self, rec: InFrame<'_>) {
+        if self.puts.any() {
+            let refused = std::mem::take(&mut self.refused);
+            self.leave_puts(rec, !refused, true);
+        }
+    }
+
+    /// `rec` `keeps` this run's puts, `to_go_on` or for its next pass too; with
+    /// the outermost frame the run is over.
+    #[cold]
+    #[inline(never)]
+    fn leave_puts(&mut self, rec: InFrame<'_>, keeps: bool, to_go_on: bool) {
+        if keeps {
+            rec.unframed().chain_puts.leave(self.puts, to_go_on);
+        }
+        if self.rest.is_empty() {
+            self.puts = ChainPuts::default();
         }
     }
 
@@ -140,7 +189,7 @@ use crate::server::record::{
 use crate::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
 use super::links::ReadDest;
-use super::{FrameGate, InFrame, PvDatabase, debug_armed};
+use super::{ChainPuts, FrameGate, InFrame, PvDatabase, debug_armed};
 
 /// C `sCalcoutRecord.c` `STRING_SIZE` (:198) — the 40-byte buffer behind every
 /// string field a string-input link writes into: a DBR_STRING read carries at
@@ -1331,7 +1380,14 @@ impl<'a> HeldInstance<'a> {
     pub fn fwd_link(&self) {
         let name = self.rec.unframed().name().as_bytes();
         let visited = &mut **self.visited.borrow_mut();
+        let goes_on = visited.is_empty();
+        if goes_on {
+            visited.begin_run(self.rec, true);
+        }
         self.db.rec_gbl_fwd_link_in(name, self.rec, visited);
+        if goes_on {
+            visited.end_run(self.rec);
+        }
     }
 }
 
@@ -4635,6 +4691,8 @@ impl PvDatabase {
             Self::arm_readback_callback(record_gate.frame(rec));
         }
 
+        visited.begin_run(record_gate.frame(rec), is_continuation);
+
         // NO `.await` may appear below this line while `_record_gate` is
         // live — see the module note on `process_record_with_links_body`.
         let parked = visited.parked();
@@ -4675,6 +4733,7 @@ impl PvDatabase {
         // The unwind. C `dbDbLink.c:521-526`, `if (claim_dst)
         // dbRec2Pvt(pdst)->procThread = NULL;` — after `dbProcess`, whatever
         // it returned.
+        visited.end_run(record_gate.frame(rec));
         visited.release(rec);
         result
     }
@@ -4858,6 +4917,7 @@ impl PvDatabase {
             }
             frame.trace_exit();
         }
+        visited.end_run(frame);
         visited.release(&rec);
     }
 
@@ -5186,6 +5246,7 @@ impl PvDatabase {
     /// line and no `monitor()`; the record's own marks carry its posts, stamp
     /// and alarm reset.
     fn value_put_in(&self, name: &[u8], rec: InFrame<'_>, visited: &mut ProcStack) {
+        visited.begin_run(rec, true);
         let actions = rec.write().record.delayed_value_put();
         self.execute_process_actions_in(name, rec, actions, visited);
         super::field_io::emit_cycle_posts(&mut rec.write());
@@ -5200,6 +5261,7 @@ impl PvDatabase {
             instance.evaluate_alarms();
         }
         self.post_value_put_tail(rec, visited);
+        visited.end_run(rec);
     }
 
     /// [`Record::take_value_put_tail`](crate::server::record::Record::take_value_put_tail)
@@ -5717,6 +5779,7 @@ impl PvDatabase {
         // `processCallback` holds `dbScanLock`: a link another client clears
         // in between would name a record outside that set.
         self.with_frame(&rec, |frame| {
+            visited.begin_run(frame, true);
             let (src_putf, parsed) = {
                 let inst = frame.read();
                 let parsed = inst
@@ -5741,6 +5804,7 @@ impl PvDatabase {
                     &mut visited,
                 );
             }
+            visited.end_run(frame);
         });
         // Release the initiator's own count (C `dbProcessNotify` holds one
         // count for the requester and drops it after issuing the put). The
@@ -7318,6 +7382,7 @@ impl PvDatabase {
         };
         if active {
             guard.release();
+            visited.refused = visited.puts.any();
             self.count_refused_active_entry(rec);
             return Ok(());
         }
@@ -9223,7 +9288,7 @@ impl PvDatabase {
                                     // where the dset writes nothing, is
                                     // `Completion::Put`'s and never this one.
                                     use super::links::AsyncPutStatus;
-                                    match self.put_out_async(rec, instance) {
+                                    match self.put_out_async(rec, instance, visited.puts()) {
                                         AsyncPutStatus::Taken => {
                                             // `pact = TRUE`, and `process()`
                                             // returns before `monitor()`; the
@@ -10251,7 +10316,7 @@ impl PvDatabase {
                 notify,
             } => self.scan_forward_db(rec, target, putf, notify, visited),
             crate::server::record::record_instance::ForwardTarget::External => {
-                self.scan_forward_external(rec, ForwardLink::Flnk);
+                self.scan_forward_external(rec, ForwardLink::Flnk, visited.puts());
             }
             crate::server::record::record_instance::ForwardTarget::None => {}
         }
@@ -10316,7 +10381,12 @@ impl PvDatabase {
     /// The link is read here, under the frame's shared borrow, and the lset
     /// is called under it: neither lset touches a record, and no parse is
     /// cloned for the dispatch.
-    pub(super) fn scan_forward_external(&self, rec: InFrame<'_>, link: ForwardLink) {
+    pub(super) fn scan_forward_external(
+        &self,
+        rec: InFrame<'_>,
+        link: ForwardLink,
+        chain: &mut ChainPuts,
+    ) {
         let failed = {
             let instance = rec.read();
             let (field, link) = match link {
@@ -10328,7 +10398,7 @@ impl PvDatabase {
                 field,
             };
             link.external_forward()
-                .is_some_and(|fwd| self.scan_forward_external_pv(id, fwd).is_err())
+                .is_some_and(|fwd| self.scan_forward_external_pv(id, fwd, chain).is_err())
         };
         if failed {
             let mut instance = rec.write();
@@ -11152,6 +11222,7 @@ impl PvDatabase {
         if !visited.claim(rec.unframed()) {
             return Ok(()); // Already on this stack, skip
         }
+        visited.begin_run(rec, true);
         // To the end of the function: C clears `pact` after `recGblFwdLink`,
         // `leave_pact` below runs before it.
         let _in_process = rec.unframed().hold_in_process();
@@ -11463,6 +11534,7 @@ impl PvDatabase {
 
         // The unwind for the seed above: this frame is leaving the stack, so
         // its marker goes with it (C `dbDbLink.c:521-526`).
+        visited.end_run(rec);
         visited.release(rec.unframed());
         Ok(())
     }
@@ -11819,7 +11891,7 @@ impl PvDatabase {
     /// With no frame of its own on the chain, the record is claimed for the
     /// actions as C `processTarget` claims its source (`psrc->pact = TRUE`,
     /// `dbDbLink.c:457`), so a link they process that leads back to it finds
-    /// it active.
+    /// it active. The pass the put then starts goes on with their puts.
     pub(super) fn execute_process_actions(
         &self,
         record_name: &[u8],
@@ -11830,6 +11902,10 @@ impl PvDatabase {
         let claimed = visited.claim(rec);
         let gate = FrameGate::Taken(self.lock_instance(rec));
         self.execute_process_actions_in(record_name, gate.frame(rec), actions, visited);
+        if claimed && visited.rest.is_empty() && visited.puts.any() {
+            let frame = gate.frame(rec);
+            visited.leave_puts(frame, true, frame.read().holds_pact());
+        }
         drop(gate);
         if claimed {
             visited.release(rec);

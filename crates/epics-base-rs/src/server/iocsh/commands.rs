@@ -7718,6 +7718,7 @@ mod tests {
             up,
             EpicsValue::Double(1.0).into(),
             crate::server::database::ExternalDone::None,
+            &mut crate::server::database::ChainPuts::default(),
         )
         .unwrap();
         entered.recv().expect("the first write reached the lset");
@@ -7727,6 +7728,7 @@ mod tests {
             up,
             EpicsValue::Double(2.0).into(),
             crate::server::database::ExternalDone::None,
+            &mut crate::server::database::ChainPuts::default(),
         )
         .unwrap();
         assert_eq!(
@@ -7739,6 +7741,7 @@ mod tests {
             up,
             EpicsValue::Double(3.0).into(),
             crate::server::database::ExternalDone::None,
+            &mut crate::server::database::ChainPuts::default(),
         )
         .unwrap();
         assert_eq!(

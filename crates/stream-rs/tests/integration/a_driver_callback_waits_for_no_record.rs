@@ -24,6 +24,7 @@ use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags, QueuePriority};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::request::{CellBody, OctetReadOp, PortCalls, RequestCell, RequestOp, Unrun};
 use asyn_rs::user::AsynUser;
+use epics_base_rs::error::CaError;
 use epics_base_rs::runtime::background::callback_executor::set_parallel_threads;
 use epics_base_rs::runtime::task::{
     CallbackPriority, background_arm, sleep, spawn_background, test_block_on,
@@ -347,17 +348,18 @@ impl Ioc {
             .expect("the driver's callback waits for the record");
     }
 
+    /// C `dbPutField`: on a record in a cycle, a second cycle follows. That a
+    /// cycle failed is for the test to look at.
     pub(super) fn put(&self, record: &str, field: &str, value: &str) {
         let value = EpicsValue::String(value.into());
         let hold = self.db.lock_for_put(record, field, &value);
-        drop(
-            self.db
-                .put_record_field_from_ca_already_locked(hold, value)
-                .unwrap(),
-        );
+        self.db
+            .put_record_field_from_ca_no_notify_already_locked(hold, value)
+            .or_else(CaError::unless_process_status)
+            .unwrap();
     }
 
-    /// C `dbPut`, which waits for no cycle in progress as [`Self::put`] does.
+    /// C `dbPut`, which starts no cycle.
     pub(super) fn db_put(&self, record: &str, field: &str, value: &str) {
         let value = EpicsValue::String(value.into());
         let hold = self.db.lock_for_put(record, field, &value);

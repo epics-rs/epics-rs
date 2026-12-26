@@ -6,6 +6,7 @@
 #[global_allocator]
 static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
+mod a_sender_half_way_into_the_line_holds_up_nobody;
 mod a_stalled_queue_growth_holds_up_nobody;
 mod an_accepted_message_is_answered;
 

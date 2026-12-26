@@ -4292,7 +4292,6 @@ dependencies = [
  "epics-pva-rs",
  "epics-seq-rs",
  "fact-budget",
- "futures-util",
  "libc",
  "named-port",
  "own-process",

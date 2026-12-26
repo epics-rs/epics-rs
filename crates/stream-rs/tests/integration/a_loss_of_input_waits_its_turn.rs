@@ -463,7 +463,10 @@ fn in_an_init_before_a_run_that_waits_for_an_event() {
         shows(ioc, "03");
         let (_go, wait) = channel();
         *ioc.go.lock().unwrap() = Some(wait);
-        ioc.driver(reconnect);
+        ioc.driver(|port| {
+            port.submit_blocking(RequestOp::Disconnect, AsynUser::new(0))
+                .unwrap();
+        });
         ioc.in_a_read();
         ioc.put("REC", "PROC", "1");
         held(ioc, |port| too_much(port, "HELL", "4\n"));

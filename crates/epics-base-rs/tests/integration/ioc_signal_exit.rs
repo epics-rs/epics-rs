@@ -6,9 +6,9 @@
 //! A reactor-free build installs no handler either, so there the signal's
 //! default action ends the process with no callbacks, which is C exactly.
 //!
-//! Linux only: whether the child has a handler yet is read from
-//! `/proc/<pid>/status`.
-#![cfg(target_os = "linux")]
+//! The tests of an inherited `SIG_IGN` are Linux only: they read what the child
+//! does with a signal from `/proc/<pid>/status`.
+#![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use epics_base_rs::server::ioc_app::IocApplication;
 
-const READY: &str = "iocRun: All initialization complete";
+const SERVING: &str = "ioc-signal-exit: serving";
 const AT_EXIT: &str = "ioc-signal-exit: at exit";
 
 /// The child IOC, killed when dropped so a failed assertion does not leave
@@ -97,12 +97,14 @@ fn lines(child: &mut Ioc) -> std::sync::mpsc::Receiver<String> {
     rx
 }
 
-/// Its lines once iocInit is done.
+/// Its lines once its server runs. `iocInit`'s last line is too early: the
+/// handlers are set between the two.
 fn wait_ready(child: &mut Ioc) -> std::sync::mpsc::Receiver<String> {
-    wait_line(child, READY)
+    wait_line(child, SERVING)
 }
 
 /// `sig`'s bit in the child's `field` line (`SigCgt`, `SigIgn`).
+#[cfg(target_os = "linux")]
 fn sig_bit(child: &Ioc, field: &str, sig: i32) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.pid)).unwrap();
     let mask = status
@@ -110,16 +112,6 @@ fn sig_bit(child: &Ioc, field: &str, sig: i32) -> bool {
         .find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))
         .unwrap();
     u64::from_str_radix(mask.trim(), 16).unwrap() & (1 << (sig - 1)) != 0
-}
-
-/// Wait until the child catches `sig`: the handler is installed when the
-/// post-init wait first polls, after iocInit has reported.
-fn wait_caught(child: &Ioc, sig: i32) {
-    let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while !sig_bit(child, "SigCgt", sig) {
-        assert!(Instant::now() < deadline, "the child never caught {sig}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn kill(child: &Ioc, sig: i32) {
@@ -146,6 +138,7 @@ async fn child_ioc() {
     IocApplication::new()
         .port(0)
         .run(|_config| async move {
+            println!("{SERVING}");
             // As a server's `rsrv_run` would: iocInit waits for it.
             epics_base_rs::server::db_server::announce_serving("probe");
             // Waits on a waker someone holds, as a server's socket does; the
@@ -164,9 +157,6 @@ async fn child_ioc() {
 fn stopped_by(test: &str, sig: i32) {
     let mut child = spawn_child(test, None);
     let rx = wait_ready(&mut child);
-    if cfg!(tokio_backend) {
-        wait_caught(&child, sig);
-    }
     kill(&child, sig);
     let st = ended(&mut child, fact_budget::FACT_BUDGET).expect("the IOC outlived the signal");
     assert_eq!(st.signal(), Some(sig), "{st:?}");
@@ -361,12 +351,10 @@ mod while_it_is_set_up {
 
 /// Start a child IOC with `ignored` at `SIG_IGN`: it keeps ignoring it, as
 /// C does, and `other` still ends it.
+#[cfg(target_os = "linux")]
 fn ignores_inherited(test: &str, ignored: i32, other: i32) {
     let mut child = spawn_child(test, Some(ignored));
     let _rx = wait_ready(&mut child);
-    if cfg!(tokio_backend) {
-        wait_caught(&child, other);
-    }
     assert!(
         !sig_bit(&child, "SigCgt", ignored),
         "a handler replaced SIG_IGN"
@@ -379,6 +367,7 @@ fn ignores_inherited(test: &str, ignored: i32, other: i32) {
     assert_eq!(st.signal(), Some(other), "{st:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[epics_base_rs::epics_test]
 async fn an_inherited_sig_ign_sigint_is_kept() {
     if own_process::is_child() {
@@ -391,6 +380,7 @@ async fn an_inherited_sig_ign_sigint_is_kept() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[epics_base_rs::epics_test]
 async fn an_inherited_sig_ign_sigterm_is_kept() {
     if own_process::is_child() {
@@ -672,12 +662,7 @@ mod with_another_run {
                                     typed.write_all(b"exit\n").unwrap();
                                 }
                                 if !in_the_callbacks {
-                                    let out = ioc.process().stdout.take().unwrap();
-                                    let mut lines = BufReader::new(out).lines();
-                                    lines
-                                        .find(|line| line.as_ref().unwrap().contains(RETURNED))
-                                        .unwrap_or_else(|| panic!("{case}: never returned"))
-                                        .unwrap();
+                                    wait_line(&mut ioc, RETURNED);
                                     kill(&ioc, sig);
                                 }
                                 let ended = ended(&mut ioc, fact_budget::FACT_BUDGET)
@@ -717,9 +702,6 @@ mod with_another_run {
         let mut ioc = spawn_child(&format!("ioc_signal_exit::with_another_run::{name}"), None);
         // iocInit's last line, on the other stream, comes before or after it.
         let rx = wait_line(&mut ioc, REFUSED);
-        if cfg!(tokio_backend) {
-            wait_caught(&ioc, libc::SIGTERM);
-        }
         kill(&ioc, libc::SIGTERM);
         let ended = ended(&mut ioc, fact_budget::FACT_BUDGET).expect("the first outlived it");
         assert_eq!(ended.signal(), Some(libc::SIGTERM), "{ended:?}");

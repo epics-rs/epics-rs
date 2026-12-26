@@ -89,6 +89,12 @@ option -w;  /* Suppress SNC warnings */
 %%#include <math.h>
 %%#include <string.h>
 %% #include <epicsThread.h>
+%% #include <epicsTime.h>
+
+%% static double putTime(epicsTimeStamp at) { return at.secPastEpoch + at.nsec / 1e9; }
+%% static double timeNow(void) { epicsTimeStamp now; epicsTimeGetCurrent(&now); return putTime(now); }
+%% static double upTime(void) { return epicsMonotonicGet() / 1e9; }
+#include "hsc1Answer.h"
 #include "seqPVmacros.h"
 
 
@@ -123,7 +129,7 @@ option -w;  /* Suppress SNC warnings */
 #define BUSY                (1)
 #define SUPPORTED           (1)
 #define STEPS_PER_mm        (400.0)
-#define FIFO_SIZE           40      /* this requires *no* brackets */
+#define FIFO_SIZE           200     /* this requires *no* brackets */
 
 #define MOVE_TIMEOUT                (5*60.0)
 #define IDLE_POLL_INTERVAL          (30)
@@ -139,7 +145,12 @@ option -w;  /* Suppress SNC warnings */
 #define ERROR_UNKNOWN       (16)
 #define ERROR_BAD_ID        (17)
 #define ERROR_COMM_ERROR    (18)
-#define COMM_ERROR_LOCATES  (3)     /* locates in a row without a reply */
+#define COMM_ERROR_LOCATES  (3)     /* in a row, then an axis is lost */
+#define STRANGE_TEXTS       (10)    /* in a row, then there is no answer */
+#define LATE_ANSWER         (5.0)   /* seconds until a late one has come */
+#define KILL_TIME           (0.5)   /* seconds until a stopped axis stands */
+#define KILL_POLL_INTERVAL  (1)     /* for an axis that has not answered since */
+#define KILL_OPEN   (kill_due || h_killed || v_killed)
 #define TIMEOUT_TICKS       (30)    /*15*/   /* wait up to 0.5 (was 0.25) seconds */
 
 /* HSC memory write commands (WR) */
@@ -178,6 +189,7 @@ option -w;  /* Suppress SNC warnings */
  * Asyn record (was "generic serial record")
  */
 PV(string,s_ainp,"{S}.AINP",EvFlag);        /* ASCII input */
+PV(string,s_answer,"{S}.AINP",NoMon);       /* the same, for PROCESS_HSC */
 PV(string,s_tinp,"{S}.TINP",Monitor);       /* Translated input */
 PV(string,s_aout,"{S}.AOUT",NoMon);         /* ASCII output */
 PV(string,s_ieos,"{S}.IEOS",NoMon);         /* Input EOS */
@@ -190,8 +202,8 @@ PV(short,s_ifmt,"{S}.IFMT",NoMon);          /* Input EOS format */
 PV(short,s_port,"{S}.PORT",NoMon);          /* Asyn port name */
 PV(short,s_tmod,"{S}.TMOD",NoMon);          /* Transfer mode */
 PV(short,s_scan,"{S}.SCAN",NoMon);          /* Scan */
-PV(short,s_nord,"{S}.NORD",Monitor);        /* Actual length returned */
 PV(short,s_nrrd,"{S}.NRRD",NoMon);          /* Requested return length */
+PV(int,s_nawt,"{S}.NAWT",NoMon);            /* Length written */
 
 PV(short,s_proc,"{S}.PROC",NoMon);          /* Processing */
 
@@ -220,14 +232,18 @@ PV(short,  vOrient, "{P}{HSC}vOrient", EvFlag);
 PV(short,  hBusy,         "{P}{HSC}hBusy",          NoMon);
 PV(short,  h_Busy,        "{P}{HSC}h_Busy",         Monitor);
 PV(short,  h_BusyOff,     "{P}{HSC}h_BusyOff.PROC", NoMon);
+PV(short,  h_BusyOn,      "{P}{HSC}h_BusyOn.PROC",  NoMon);
 PV(short,  h_BusyDisable, "{P}{HSC}h_BusyDisable",  NoMon);
 
 PV(short,  vBusy,         "{P}{HSC}vBusy",          NoMon);
 PV(short,  v_Busy,        "{P}{HSC}v_Busy",         Monitor);
 PV(short,  v_BusyOff,     "{P}{HSC}v_BusyOff.PROC", NoMon);
+PV(short,  v_BusyOn,      "{P}{HSC}v_BusyOn.PROC",  NoMon);
 PV(short,  v_BusyDisable, "{P}{HSC}v_BusyDisable",  NoMon);
 
-PV(short,  stop,      "{P}{HSC}stop",   EvFlag);
+PV(short,  stop,      "{P}{HSC}stop",   Monitor);
+evflag stop_mon;
+syncQ stop to stop_mon 100;    /* also a stop that is released at once */
 PV(short,  locate,    "{P}{HSC}locate", Monitor);
 PV(short,  init,      "{P}{HSC}init",   Monitor);
 PV(short,  enable,    "{P}{HSC}enable", Monitor);
@@ -276,64 +292,90 @@ PV(int,    vStText,     "{P}{HSC}vStatTextBI",  Monitor);
  * have to distinguish client events from our write-back events.  The database
  * is constructed so we can write to, e.g., load_l, which will disable l_event,
  * write to l, and then re-enable l_event. 
+ * The values are queued: a client's put just before a write of ours is not
+ * lost behind it. 
  */ 
 /* C defect: the *_RB readbacks were monitored, so update_positions and
- * new_H_RB (new_V_RB) could read back a late echo of an earlier locate's
- * put in place of the reading they had just put. They are only put now:
+ * the targets it loads could read back a late echo of an earlier locate's
+ * put in place of the reading just put. They are only put now:
  * a client's *_RB write inside a locate, which C took too, is dropped. */
 PV(double, t,            "{P}{HSC}t",        Monitor);
+syncQ t 100;
 PV(double, t_event,      "{P}{HSC}t_event",  EvFlag);
 PV(double, t_hi,         "{P}{HSC}t.HOPR",   Monitor);
 PV(double, t_lo,         "{P}{HSC}t.LOPR",   Monitor);
+PV(double, t_drvh,       "{P}{HSC}t.DRVH",   NoMon);
+PV(double, t_drvl,       "{P}{HSC}t.DRVL",   NoMon);
 PV(double, t_RB,         "{P}{HSC}tRB",      NoMon);
 PV(double, load_t,       "{P}{HSC}load_t.B", NoMon);
 
 PV(double, l,            "{P}{HSC}l",        Monitor);
+syncQ l 100;
 PV(double, l_event,      "{P}{HSC}l_event",  EvFlag);
 PV(double, l_hi,         "{P}{HSC}l.HOPR",   Monitor);
 PV(double, l_lo,         "{P}{HSC}l.LOPR",   Monitor);
+PV(double, l_drvh,       "{P}{HSC}l.DRVH",   NoMon);
+PV(double, l_drvl,       "{P}{HSC}l.DRVL",   NoMon);
 PV(double, l_RB,         "{P}{HSC}lRB",      NoMon);
 PV(double, load_l,       "{P}{HSC}load_l.B", NoMon);
 
 PV(double, b,            "{P}{HSC}b",        Monitor);
+syncQ b 100;
 PV(double, b_event,      "{P}{HSC}b_event",  EvFlag);
 PV(double, b_hi,         "{P}{HSC}b.HOPR",   Monitor);
 PV(double, b_lo,         "{P}{HSC}b.LOPR",   Monitor);
+PV(double, b_drvh,       "{P}{HSC}b.DRVH",   NoMon);
+PV(double, b_drvl,       "{P}{HSC}b.DRVL",   NoMon);
 PV(double, b_RB,         "{P}{HSC}bRB",      NoMon);
 PV(double, load_b,       "{P}{HSC}load_b.B", NoMon);
 
 PV(double, r,            "{P}{HSC}r",        Monitor);
+syncQ r 100;
 PV(double, r_event,      "{P}{HSC}r_event",  EvFlag);
 PV(double, r_hi,         "{P}{HSC}r.HOPR",   Monitor);
 PV(double, r_lo,         "{P}{HSC}r.LOPR",   Monitor);
+PV(double, r_drvh,       "{P}{HSC}r.DRVH",   NoMon);
+PV(double, r_drvl,       "{P}{HSC}r.DRVL",   NoMon);
 PV(double, r_RB,         "{P}{HSC}rRB",      NoMon);
 PV(double, load_r,       "{P}{HSC}load_r.B", NoMon);
 
 PV(double, h0,           "{P}{HSC}h0",        Monitor);
+syncQ h0 100;
 PV(double, h0_event,     "{P}{HSC}h0_event",  EvFlag);
 PV(double, h0_hi,        "{P}{HSC}h0.HOPR",   Monitor);
 PV(double, h0_lo,        "{P}{HSC}h0.LOPR",   Monitor);
+PV(double, h0_drvh,      "{P}{HSC}h0.DRVH",   NoMon);
+PV(double, h0_drvl,      "{P}{HSC}h0.DRVL",   NoMon);
 PV(double, h0_RB,        "{P}{HSC}h0RB",      NoMon);
 PV(double, load_h0,      "{P}{HSC}load_h0.B", NoMon);
 
 PV(double, v0,           "{P}{HSC}v0",        Monitor);
+syncQ v0 100;
 PV(double, v0_event,     "{P}{HSC}v0_event",  EvFlag);
 PV(double, v0_hi,        "{P}{HSC}v0.HOPR",   Monitor);
 PV(double, v0_lo,        "{P}{HSC}v0.LOPR",   Monitor);
+PV(double, v0_drvh,      "{P}{HSC}v0.DRVH",   NoMon);
+PV(double, v0_drvl,      "{P}{HSC}v0.DRVL",   NoMon);
 PV(double, v0_RB,        "{P}{HSC}v0RB",      NoMon);
 PV(double, load_v0,      "{P}{HSC}load_v0.B", NoMon);
 
 PV(double, width,        "{P}{HSC}width",        Monitor);
+syncQ width 100;
 PV(double, width_event,  "{P}{HSC}width_event",  EvFlag);
 PV(double, width_hi,     "{P}{HSC}width.HOPR",   Monitor);
 PV(double, width_lo,     "{P}{HSC}width.LOPR",   Monitor);
+PV(double, width_drvh,   "{P}{HSC}width.DRVH",   NoMon);
+PV(double, width_drvl,   "{P}{HSC}width.DRVL",   NoMon);
 PV(double, width_RB,     "{P}{HSC}widthRB",      NoMon);
 PV(double, load_width,   "{P}{HSC}load_width.B", NoMon);
 
 PV(double, height,       "{P}{HSC}height",        Monitor);
+syncQ height 100;
 PV(double, height_event, "{P}{HSC}height_event",  EvFlag);
 PV(double, height_hi,    "{P}{HSC}height.HOPR",   Monitor);
 PV(double, height_lo,    "{P}{HSC}height.LOPR",   Monitor);
+PV(double, height_drvh,  "{P}{HSC}height.DRVH",   NoMon);
+PV(double, height_drvl,  "{P}{HSC}height.DRVL",   NoMon);
 PV(double, height_RB,    "{P}{HSC}heightRB",      NoMon);
 PV(double, load_height,  "{P}{HSC}load_height.B", NoMon);
 
@@ -355,58 +397,118 @@ string  word3;
 string  word4;
 string  word5;
 string  word6;
-int     hCSW;
-int     vCSW;
-int     h_isMoving;
-int     v_isMoving;
+int     step_delay;
+int     backlash;
+int     csw;
+int     told;
+int     h_state;
+int     v_state;
+int     h_silent;           /* locates in a row without a position or BUSY of the axis */
+int     v_silent;
+double  h_again;            /* the target in force was asked again then, or 0 */
+double  v_again;
+int     refused;
+int     arrived;
+int     was;
+int     seen;
+int     count;
 /*long    pos_a;*/
 /*long    pos_b;*/
 int    pos_a;
 int    pos_b;
 double  pos_ag;
 double  pos_bg;
+double  center;
+double  gap;
+double  cut;
+double  shown;
+double  wrote;
+double  made;
+double  ours;
+double  first;
+double  voided;
+double  zero_at;            /* the calibration tried and not done, or 0 */
 /*
 long    l_raw;
 long    r_raw;
 long    t_raw;
 long    b_raw;
 */
-int    l_raw;
-int    r_raw;
-int    t_raw;
-int    b_raw;
+int    raw_a;
+int    raw_b;
 string  id;
 short   hasID;
 string  hscErrors[14];
-evflag  start_H_move;
-evflag  start_V_move;
-evflag  wait_H_input;
-evflag  wait_V_input;
-evflag  new_H_RB;
-evflag  new_V_RB;
-evflag  move_h;
-evflag  move_v;
+double  t_set;
+double  t_ask;
+double  t_at;
+double  t_own_at;
 double  t_old;
+double  l_set;
+double  l_ask;
+double  l_at;
+double  l_own_at;
 double  l_old;
+double  b_set;
+double  b_ask;
+double  b_at;
+double  b_own_at;
 double  b_old;
+double  r_set;
+double  r_ask;
+double  r_at;
+double  r_own_at;
 double  r_old;
+double  width_set;
+double  width_ask;
+double  width_at;
+double  width_own_at;
 double  width_old;
+double  height_set;
+double  height_ask;
+double  height_at;
+double  height_own_at;
 double  height_old;
+double  h0_set;
+double  h0_ask;
+double  h0_at;
+double  h0_own_at;
 double  h0_old;
+double  v0_set;
+double  v0_ask;
+double  v0_at;
+double  v0_own_at;
 double  v0_old;
 int     i;
 int     delta;
 int     init_delay;
 int     ainp_fifo_write;
 int     ainp_fifo_read;
-int     ainp_replies;       /* replies put into the FIFO */
-int     silent_locates;     /* locates in a row without a reply */
-int     hsc_silent_reads;   /* WRITE_READ_HSC reads without a reply */
+int     h_last;             /* place of the last answer of h in the full FIFO */
+int     v_last;
+int     hsc_silent_reads;   /* questions without any text for an answer */
+int     asking;             /* the questions to this axis were answered yet */
+int     written;            /* the port wrote the last command */
+double  kill_at;            /* upTime when all were to stop last */
+int     kill_due;           /* a stop of all is still to be written */
+double  h_killed;           /* when h was stopped last, or 0 when it stood or */
+double  v_killed;           /* was sent a move since */
+int     denied;             /* the last one was, with an ERROR */
+int     got;                /* the last processing of the record gave a text */
+int     texts;
+double  before;
+double  h_missed;           /* when h did not answer all questions, or 0 */
+double  v_missed;
+int     h_early;            /* LOST, and an init found it too early to ask: its puts
+                            ** wait until it is asked. 0 in every other state */
+int     v_early;
+int     h_crossed;          /* the origin just read was not below the outer limit */
+int     v_crossed;
+int     crossed;
 string  ainp_fifo[FIFO_SIZE];
 string  scratch;
 
 /* for single response commands <40 chars */
-int     hsc_timeout;
 string  hsc_command;
 string  hsc_response;
 
@@ -428,6 +530,19 @@ string  hsc_response;
         printf(FMT,V1,V2,V3);                   \
         printf("\n");                           \
     }
+/* PUT has the asyn record process and returns when it is done. The record gave
+** no text if it is in alarm, or if it is disabled, which keeps its time and its
+** old text. s_ainp does not tell: a monitor of before can still come. */
+#define PROCESS_HSC(PUT)                                    \
+{                                                           \
+    pvGet(s_answer);                                        \
+    before = putTime(pvTimeStamp(s_answer));                \
+    PUT;                                                    \
+    pvGet(s_answer);                                        \
+    got = !pvSeverity(s_answer)                             \
+          && putTime(pvTimeStamp(s_answer)) != before;      \
+}
+/* A command that the port could not write is no alarm of the asyn record. */
 #define WRITE_HSC(MODE, HSC_ID,HSC_COMMAND)             \
 {                                                       \
     sprintf(hsc_command, "!%s %s",HSC_ID,HSC_COMMAND);  \
@@ -436,38 +551,81 @@ string  hsc_response;
     PVPUT(s_tmod,  MODE);                               \
     PVPUTSTR(s_ieos,  IEOS);                            \
     PVPUTSTR(s_oeos,  OEOS);                            \
-    PVPUTSTR(s_aout,  hsc_command);                     \
+    PROCESS_HSC(PVPUTSTR(s_aout,  hsc_command));        \
+    pvGet(s_nawt);                                      \
+    written = !pvSeverity(s_answer)                     \
+              && s_nawt >= strlen(hsc_command);         \
 }
-#define WAIT_HSC_RESPONSE(TICKS)                                                \
-{                                                                               \
-    for (i = TICKS; i; i--)                                                     \
-    {                                                                           \
-        if (efTest(s_ainp_mon))                                                 \
-        {                                                                       \
-            hsc_timeout = 0;    /* Aha! Got a response. Thus, no timeout */     \
-            break;              /* input is ready */                            \
-        }                                                                       \
-        epicsThreadSleep(0.02);                                                 \
-    }                                                                           \
-    if (hsc_timeout == 1)                                                       \
-    {                                                                           \
-        strcpy(hsc_response, "");                                               \
-        DEBUG_PRINT1(10,"\nWAIT_HSC_RESPONSE: <%s> -> <<< TIMEOUT >>>",s_tinp); \
-    }                                                                           \
-    else                                                                        \
-    {                                                                           \
-        strcpy(hsc_response, s_ainp);                                           \
-        DEBUG_PRINT3(10,"\nWAIT_HSC_RESPONSE: <%s> -> NORD=%d  TINP=%s",hsc_command,s_nord,s_tinp); \
-    }                                                                           \
-    /* a read timeout posts an emptied AINP, so hsc_timeout misses it */       \
-    if (!hsc_response[0]) ++hsc_silent_reads;                                   \
+/* The one place that stops every axis: due until the port wrote it. */
+#define KILL_ALL()                                      \
+{                                                       \
+    kill_at = upTime();                                 \
+    KILL_AGAIN();                                       \
 }
-#define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)                             \
-{                                                                       \
-    efClear(s_ainp_mon);    /* will wait for the record to process */   \
-    hsc_timeout = 1;        /* assume a timeout */                      \
-    WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);                    \
-    WAIT_HSC_RESPONSE(TIMEOUT_TICKS);                                   \
+#define KILL_AGAIN()                                    \
+{                                                       \
+    WRITE_HSC(TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);   \
+    kill_due = !written;                                \
+    if (written) h_killed = v_killed = timeNow();       \
+    epicsThreadSleep(.1);   /* wait for record to process */    \
+}
+/* The axis still moves. A stop that went into a connection that had just died
+** counts as written and is lost: then this axis alone is stopped again. */
+#define STILL_MOVES(AXIS,ID)                                \
+{                                                           \
+    if (AXIS##_killed && (AXIS##_killed + KILL_TIME < timeNow() \
+                          || AXIS##_killed > timeNow()))    \
+    {                                                       \
+        WRITE_HSC(TMOD_WRITE, ID, HSC1_KILL_MOVEMENT);      \
+        if (written) AXIS##_killed = timeNow();             \
+    }                                                       \
+}
+#define CALIBRATED()                                    \
+{                                                       \
+    zero_at = 0;                                        \
+    PVPUT(calibrate, CALIBRATE_DONE);                   \
+}
+/* a new request is tried at once, and a failed one with a locate */
+#define ZERO_TRIED  (zero_at == putTime(pvTimeStamp(calibrate)))
+/* what goes to every axis before a position is asked or a move is sent */
+#define ALL_DUE     (kill_due || calibrate)
+/* neither axis answers: the idle poll tries again, and after a stop its own */
+#define BOTH_LOST   (h_state == TARGET_LOST && v_state == TARGET_LOST)
+/* no answer to a locate either: the next one tries again */
+#define NOT_LOCATED()       \
+{                           \
+    ++h_silent;             \
+    ++v_silent;             \
+    PVPUT(locate, 0);       \
+}
+/* A text that is not the answer is a late one, or of the other axis: it is
+** read away. After a question without an answer the next one could get that
+** answer, so the axis is asked nothing more now. An ERROR is no value, and no
+** answer is to come after it.
+** C defect fixed: C took any text for the answer. */
+#define WRITE_READ_HSC(HSC_ID, HSC_COMMAND)                                 \
+{                                                                           \
+    strcpy(hsc_response, "");                                               \
+    denied = 0;                                                             \
+    if (asking)                                                             \
+    {                                                                       \
+        WRITE_HSC(TMOD_WRITE_READ, HSC_ID, HSC_COMMAND);                    \
+        if (!got) ++hsc_silent_reads;                                       \
+        for (texts = 1; got && !isAnswer(hsc_command, s_answer); texts++)   \
+        {                                                                   \
+            DEBUG_PRINT2(10,"<%s> dropped %s",hsc_command,s_answer);        \
+            if (isRefusal(hsc_command, s_answer)) denied = 1;               \
+            got = 0;                                                        \
+            if (!denied && texts < STRANGE_TEXTS)                           \
+            {                                                               \
+                PVPUT(s_tmod, TMOD_READ);                                   \
+                PROCESS_HSC(PVPUT(s_proc, 1));                              \
+            }                                                               \
+        }                                                                   \
+        if (got)          strcpy(hsc_response, s_answer);                   \
+        else if (!denied) asking = 0;                                       \
+        DEBUG_PRINT2(10,"<%s> -> <%s>",hsc_command,hsc_response);           \
+    }                                                                       \
 }
 #define READ_HSC()                                      \
 {                                                       \
@@ -488,13 +646,33 @@ string  hsc_response;
 {                                       \
     if ((PTR) >= FIFO_SIZE) (PTR) = 0;  \
 }
+/* C defect fixed: a FIFO that was full counted as empty. The oldest answer
+** goes now, but never the last one of an axis: the line can have more modules
+** than the FIFO has places. */
+#define DROP_ANSWER()                                                       \
+{                                                                           \
+    h_last = v_last = -1;                                                   \
+    for (i = 0; i < FIFO_SIZE; i++)                                         \
+    {                                                                       \
+        id[0] = 0;                                                          \
+        sscanf(ainp_fifo[(ainp_fifo_write + i) % FIFO_SIZE], "%%%s", id);   \
+        if (!strcmp(id, hID)) h_last = i;                                   \
+        if (!strcmp(id, vID)) v_last = i;                                   \
+    }                                                                       \
+    for (i = 0; i == h_last || i == v_last; i++) ;                          \
+    for (; i > 0; i--)                                                      \
+        strcpy(ainp_fifo[(ainp_fifo_write + i) % FIFO_SIZE],                \
+               ainp_fifo[(ainp_fifo_write + i - 1) % FIFO_SIZE]);           \
+    ainp_fifo_write++;                                                      \
+    FIFO_PTR_CHECK(ainp_fifo_write);                                        \
+}
 #define INPUT_TO_FIFO()                                                     \
 {                                                                           \
     if (efTest(s_ainp_mon))                                                 \
     {                                                                       \
-        ++ainp_replies;                                                     \
         strcpy(ainp_fifo[ainp_fifo_read++], s_ainp);                        \
         FIFO_PTR_CHECK(ainp_fifo_read);                                     \
+        if (ainp_fifo_read == ainp_fifo_write) DROP_ANSWER();               \
         delta = ainp_fifo_read-ainp_fifo_write;                             \
         if (delta < 0) delta += FIFO_SIZE;                                  \
         DEBUG_PRINT2(10,"FIFO_IN: adding msg %d:\n ->'%s'",delta,s_ainp);   \
@@ -509,25 +687,27 @@ string  hsc_response;
     FIFO_PTR_CHECK(ainp_fifo_write);                                    \
 }
 /* C defect fixed: C never reported a silent controller (comm_error is
-** unreachable), so error stayed 0 and a move stayed busy. The next reply
-** clears the error through its "if (error)" path. */
-#define REPORT_COMM_ERROR()                             \
+** unreachable), so error stayed 0 and a move stayed busy. */
+#define REPORT_COMM_ERROR(MSG)                          \
 {                                                       \
-    if (hBusy || h_Busy)                                \
-    {                                                   \
-        PVPUT(hBusy, MOTOR_IDLE);                       \
-        PVPUT(h_BusyOff, 0);                            \
-    }                                                   \
-    if (vBusy || v_Busy)                                \
-    {                                                   \
-        PVPUT(vBusy, MOTOR_IDLE);                       \
-        PVPUT(v_BusyOff, 0);                            \
-    }                                                   \
     if (error != ERROR_COMM_ERROR)                      \
     {                                                   \
         PVPUT(error, ERROR_COMM_ERROR);                 \
-        PVPUTSTR(errMsg, "communications error");       \
+        PVPUTSTR(errMsg, MSG);                          \
     }                                                   \
+}
+/* what error shows when nothing was refused last */
+#define REST_ERROR()                                            \
+{                                                               \
+    if (h_state == TARGET_LOST || v_state == TARGET_LOST)       \
+    {                                                           \
+        REPORT_COMM_ERROR("origin or limits not read");         \
+    }                                                           \
+    else if (error)                                             \
+    {                                                           \
+        PVPUT(error, NO_ERROR);                                 \
+        PVPUTSTR(errMsg, "no error");                           \
+    }                                                           \
 }
 #define S_PORT_CONFIG(BAUD,DBIT,SBIT,PRTY,FCTL) \
 {                                               \
@@ -541,57 +721,45 @@ string  hsc_response;
         PVPUT(s_fctl,  FCTL);                   \
     }                                           \
 }
-#define READ_HSC_CSW(ID,CSW,SP,SL,SB,SE,SK,SA,ST)           \
-{                                                           \
-    WRITE_READ_HSC(ID,HSC1_RD_CONTROL_WORD);                \
-    if( sscanf(hsc_response,"%*s %*s %d",&CSW) == 1 )       \
-    {                                                       \
-        DEBUG_PRINT2(10,"%s cntrl word data %d",ID,CSW);    \
-        PVPUT(SP, (HSC1_CSW_PWRLVL & CSW) );                \
-        PVPUT(SL,((HSC1_CSW_LIMITS & CSW)?1:0) );           \
-        PVPUT(SB,((HSC1_CSW_BANNER & CSW)?1:0) );           \
-        PVPUT(SE,((HSC1_CSW_ECHO   & CSW)?1:0) );           \
-        PVPUT(SK,((HSC1_CSW_LOCK   & CSW)?1:0) );           \
-        PVPUT(SA,((HSC1_CSW_ALIAS  & CSW)?1:0) );           \
-        PVPUT(ST,((HSC1_CSW_TEXT   & CSW)?1:0) );           \
-    }                                                       \
-    else                                                    \
-    {                                                       \
-        ++error;                                            \
-        DEBUG_PRINT1(1,"%s cntrl word format error",ID);    \
-    }                                                       \
+/* What the program only shows. What the controller does not tell is 0, not the
+** value of a module that had the axis before. Each is asked twice, the second
+** time backwards: an answer that comes twice is taken for the one after it,
+** and so on, and then the two rounds agree only if all three are the same. If
+** they do not, none is taken and they are asked again, as after a miss. */
+#define READ_SHOWN(ID,QUESTION,VALUE)                                       \
+{                                                                           \
+    WRITE_READ_HSC(ID, QUESTION);                                           \
+    if (sscanf(hsc_response, "%*s %*s %d", &VALUE) != 1) VALUE = 0;         \
 }
-#define READ_HSC_BACKLASH(ID,BL)                         \
-{                                                        \
-    WRITE_READ_HSC(ID,HSC1_RD_GEAR_BACKLASH);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&BL) == 1)      \
-    {                                                    \
-        DEBUG_PRINT2(10,"%s backlash %d",ID,BL);         \
-        pvPut(BL,SYNC);                                  \
-    }                                                    \
-    else                                                 \
-    {                                                    \
-        ++error;                                         \
-        DEBUG_PRINT1(1,"%s backlash format error",ID);   \
-    }                                                    \
+#define READ_SHOWN_AGAIN(ID,QUESTION,VALUE)                                 \
+{                                                                           \
+    READ_SHOWN(ID, QUESTION, told);                                         \
+    if (told != VALUE) asking = 0;                                          \
 }
-#define READ_HSC_STEPDELAY(ID,SD)                           \
-{                                                           \
-    WRITE_READ_HSC(ID,HSC1_RD_MOTOR_STEP_DELAY);            \
-    if (sscanf(hsc_response,"%*s %*s %d",&SD) == 1)         \
-    {                                                       \
-        DEBUG_PRINT2(10,"%s step delay %d",ID,SD);          \
-        pvPut(SD,SYNC);                                     \
-    }                                                       \
-    else                                                    \
-    {                                                       \
-        ++error;                                            \
-        DEBUG_PRINT1(1,"%s step delay format error",ID);    \
-    }                                                       \
+#define READ_ALL_SHOWN(ID,SD,BL,SP,SL,SB,SE,SK,SA,ST)                       \
+{                                                                           \
+    READ_SHOWN(ID, HSC1_RD_MOTOR_STEP_DELAY, step_delay);                   \
+    READ_SHOWN(ID, HSC1_RD_GEAR_BACKLASH, backlash);                        \
+    READ_SHOWN(ID, HSC1_RD_CONTROL_WORD, csw);                              \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_CONTROL_WORD, csw);                        \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_GEAR_BACKLASH, backlash);                  \
+    READ_SHOWN_AGAIN(ID, HSC1_RD_MOTOR_STEP_DELAY, step_delay);             \
+    if (!asking)                                                            \
+    {                                                                       \
+        DEBUG_PRINT1(1, "Could not read the parameters of %s", ID);         \
+        step_delay = backlash = csw = 0;                                    \
+    }                                                                       \
+    PVPUT(SD, step_delay);                                                  \
+    PVPUT(BL, backlash);                                                    \
+    PVPUT(SP, (HSC1_CSW_PWRLVL & csw));                                     \
+    PVPUT(SL, ((HSC1_CSW_LIMITS & csw)?1:0));                               \
+    PVPUT(SB, ((HSC1_CSW_BANNER & csw)?1:0));                               \
+    PVPUT(SE, ((HSC1_CSW_ECHO   & csw)?1:0));                               \
+    PVPUT(SK, ((HSC1_CSW_LOCK   & csw)?1:0));                               \
+    PVPUT(SA, ((HSC1_CSW_ALIAS  & csw)?1:0));                               \
+    PVPUT(ST, ((HSC1_CSW_TEXT   & csw)?1:0));                               \
 }
 
-#define SMALL                   (1.e-9)
-#define DIFFERENT(A,B)          (fabs((A)-(B))>(SMALL))
 #define MIN(A,B,C)              {if ((A)<(B)) {(C)=(A);} else {(C)=(B);}}
 #define MAX(A,B,C)              {if ((A)>(B)) {(C)=(A);} else {(C)=(B);}}
 
@@ -599,6 +767,484 @@ string  hsc_response;
 #define DIAL_TO_RAW(A,ORIGIN)   ((A)*(STEPS_PER_mm)+(0.5)+(ORIGIN))
 
 #define LIMIT_TEST(LO,VAL,HI)   (((LO)<=(VAL))&&((VAL)<=(HI)))
+
+/*
+ * The targets of an axis: LOW and HIGH are its blades (l and r, b and t),
+ * CENTER and GAP the same two said otherwise (h0 and width, v0 and height).
+ *   x        what the record holds: the last value seen, or our own
+ *   x_set    the target in force; h_state or v_state says what it is.
+ *            Only this is ever sent.
+ *   x_ask    a client's put that is not in the target yet, made at the time
+ *            x_at; there is none while x_at is 0
+ *   x_own_at the time of the record behind our last write: SHOW knows its
+ *            puts until then
+ *   x_old    as read back
+ */
+#define TARGET_LOST     (0)     /* origin or outer limit not read: no moves */
+#define TARGET_STALE    (1)     /* the next position read is the target: puts wait */
+#define TARGET_READ     (2)     /* as read back */
+#define TARGET_ASKED    (3)     /* taken from a client, not sent */
+#define TARGET_UNSENT   (4)     /* not written: sent again when the axis answers */
+#define TARGET_SENT     (5)     /* sent, the end of the move not seen */
+#define TARGET_BESIDE   (6)     /* sent, and one position beside it was read */
+
+/* a move is to be sent, and nothing is due before it */
+#define SEND_DUE(AXIS)                                                      \
+    ((AXIS##_state == TARGET_ASKED                                          \
+      || (AXIS##_state == TARGET_UNSENT && !AXIS##_silent))                 \
+     && !ALL_DUE && ainp_fifo_read == ainp_fifo_write)
+
+#define PUT_SEEN(LOW,HIGH,CENTER,GAP)                       \
+    (efTest(LOW##_event_mon) || efTest(HIGH##_event_mon)    \
+     || efTest(CENTER##_event_mon) || efTest(GAP##_event_mon))
+#define WAITS(LOW,HIGH,CENTER,GAP)                          \
+    (LOW##_at || HIGH##_at || CENTER##_at || GAP##_at)
+#define ASKED(AXIS,LOW,HIGH,CENTER,GAP)                     \
+    (PUT_SEEN(LOW,HIGH,CENTER,GAP) || AXIS##_again          \
+     || WAITS(LOW,HIGH,CENTER,GAP))
+
+/* the next answer of the axis says what its target is */
+#define ANSWER_DUE(AXIS)    \
+    (AXIS##_state == TARGET_STALE || AXIS##_state == TARGET_BESIDE)
+
+/* no put is taken yet: the target is to come, or the limits */
+#define PUTS_WAIT(AXIS)     (AXIS##_state == TARGET_STALE || AXIS##_early)
+
+/* also set by a release and by our own putting back: idle looks */
+#define STOP_SEEN       efTest(stop_mon)
+
+#define FIRST(VAR)                                                            \
+{                                                                             \
+    pvGet(VAR,SYNC);                                                          \
+    VAR##_set = VAR##_old = VAR;                                              \
+}
+#define KEEP(VAR)                                                             \
+{                                                                             \
+    VAR##_ask = VAR;                                                          \
+    VAR##_at = putTime(pvTimeStamp(VAR));                                     \
+}
+/* A monitor of a target is a put if the value is another than the one that
+** the target variable has from before: a change of alarm alone, as at the first
+** processing, posts too. Our own writes are taken out of the queue in SHOW. */
+#define NEWS(VAR)                                                             \
+{                                                                             \
+    if (VAR != shown) KEEP(VAR);                                              \
+    shown = VAR;                                                              \
+}
+#define PUTS(VAR)                                                             \
+{                                                                             \
+    shown = VAR;                                                              \
+    while (pvGetQ(VAR)) NEWS(VAR);                                            \
+}
+/* made after the last stop or calibration, or the clock was set back since */
+#define SINCE_VOID(AT)  ((AT) > voided || voided > timeNow())
+/* Each processing of a target posts its event. An event alone is a put of the
+** value that the record held, or no put at all (SCAN, FLNK, PP link): the two
+** look the same. It counts as in C, where the record differs from what was
+** read back. One that shows the target in force asks for all of that again;
+** another one must not overrule a put that waits (A and B: the targets that
+** VAR would change). When a put of VAR waits, the time says if it is one that
+** SHOW knows, or one more. Another value in the record comes as a monitor yet,
+** with its own event, and counts then. One of before the last stop is void.
+** Our own load disables the event. */
+#define TAKE(AXIS,VAR,A,B)                                                    \
+{                                                                             \
+    if (efTestAndClear(VAR##_event_mon))                                      \
+    {                                                                         \
+        PUTS(VAR);                                                            \
+        if (pvStatus(VAR##_event) != pvStatDISABLE)                           \
+        {                                                                     \
+            pvGet(VAR,SYNC);                                                  \
+            if (VAR == shown && (VAR##_at                                     \
+                ? putTime(pvTimeStamp(VAR)) != VAR##_own_at                   \
+                : VAR != VAR##_old && SINCE_VOID(putTime(pvTimeStamp(VAR))))) \
+            {                                                                 \
+                if (VAR == VAR##_set && VAR != VAR##_old)                     \
+                    AXIS##_again = putTime(pvTimeStamp(VAR));                 \
+                if ((VAR != VAR##_set || VAR##_at) && !A##_at && !B##_at)     \
+                    KEEP(VAR);                                                \
+            }                                                                 \
+            VAR = shown;    /* a put since PUTS is still in the queue */      \
+        }                                                                     \
+    }                                                                         \
+}
+#define TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP)                                   \
+{                                                                             \
+    TAKE(AXIS,LOW,CENTER,GAP);                                                \
+    TAKE(AXIS,HIGH,CENTER,GAP);                                               \
+    TAKE(AXIS,CENTER,LOW,HIGH);                                               \
+    TAKE(AXIS,GAP,LOW,HIGH);                                                  \
+}
+#define TAKE_PUTS(VAR)  { if (efTest(VAR##_event_mon)) PUTS(VAR); }
+/* A put that an earlier round did not see is taken before a later one of
+** another target. */
+#define TAKE_ALL(AXIS,LOW,HIGH,CENTER,GAP)                                    \
+{                                                                             \
+    while (PUT_SEEN(LOW,HIGH,CENTER,GAP) && !STOP_SEEN)                       \
+    {                                                                         \
+        TAKE_PUTS(LOW);                                                       \
+        TAKE_PUTS(HIGH);                                                      \
+        TAKE_PUTS(CENTER);                                                    \
+        TAKE_PUTS(GAP);                                                       \
+        TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP);                                  \
+    }                                                                         \
+}
+#define DROP(VAR)                                                             \
+{                                                                             \
+    efClear(VAR##_event_mon);                                                 \
+    while (pvGetQ(VAR)) {}                                                    \
+    VAR##_at = 0;                                                             \
+}
+#define DROP_ALL(AXIS,LOW,HIGH,CENTER,GAP)  \
+{                                       \
+    AXIS##_again = 0;                   \
+    DROP(LOW);                          \
+    DROP(HIGH);                         \
+    DROP(CENTER);                       \
+    DROP(GAP);                          \
+}
+/* What the record makes of a value: it limits it to DRVL..DRVH, if there are
+** such limits. */
+#define CUT(VAR,PLACE)                                                  \
+{                                                                       \
+    pvGet(VAR##_drvh,SYNC);                                             \
+    pvGet(VAR##_drvl,SYNC);                                             \
+    cut = PLACE;                                                        \
+    if (VAR##_drvh > VAR##_drvl)                                        \
+    {                                                                   \
+        MIN(cut, VAR##_drvh, cut);                                      \
+        MAX(cut, VAR##_drvl, cut);                                      \
+    }                                                                   \
+}
+#define SHOW_TICKS      (100)
+/* Put the target in force into its record, unless a client's put is there. It
+** is written only if that changes what the record shows: then it comes back as
+** a monitor, and is waited for here. A client can put the same value just then:
+** ours is the last one of that value made before the time of load_x, which is
+** taken after its outputs. If the last processing of the record left no
+** monitor, it was of the value that the record held: a client's put just before
+** our write, and the monitor is that put's, or just after it. A mere processing
+** counts as one too, as in TAKE. */
+#define SHOW(VAR)                                                       \
+{                                                                       \
+    if (!VAR##_at) PUTS(VAR);                                           \
+    if (!VAR##_at && VAR != VAR##_set)                                  \
+    {                                                                   \
+        CUT(VAR, VAR##_set);                                            \
+        if (VAR != cut)                                                 \
+        {                                                               \
+            shown = VAR;                                                \
+            PVPUT(load_##VAR, cut);                                     \
+            pvGet(load_##VAR,SYNC);                                     \
+            wrote = putTime(pvTimeStamp(load_##VAR));                   \
+            pvGet(VAR,SYNC);                                            \
+            VAR##_own_at = putTime(pvTimeStamp(VAR));                   \
+            ours = 0;                                                   \
+            seen = 0;                                                   \
+            for (i = 0; !seen && i < SHOW_TICKS; i++)                   \
+            {                                                           \
+                while (pvGetQ(VAR))                                     \
+                {                                                       \
+                    made = putTime(pvTimeStamp(VAR));                   \
+                    if (VAR == cut && (!ours || made <= wrote))         \
+                    {                                                   \
+                        ours = made;                                    \
+                        shown = cut;                                    \
+                    }                                                   \
+                    else NEWS(VAR);                                     \
+                    if (made >= VAR##_own_at) seen = 1;                 \
+                }                                                       \
+                if (!seen) epicsThreadSleep(0.002);                     \
+            }                                                           \
+            VAR = shown;                                                \
+            if (!seen && !ours) VAR = cut;  /* MDEL held it back */     \
+            else if (!seen && VAR == cut)                               \
+            {                                                           \
+                VAR##_ask = cut;                                        \
+                VAR##_at = VAR##_own_at <= wrote ? ours : VAR##_own_at; \
+            }                                                           \
+        }                                                               \
+    }                                                                   \
+}
+#define SHOW_ALL(LOW,HIGH,CENTER,GAP)   \
+{                                       \
+    SHOW(LOW);                          \
+    SHOW(HIGH);                         \
+    SHOW(CENTER);                       \
+    SHOW(GAP);                          \
+}
+/* Every end of a move ends here, once the targets show it. A put that waits
+** keeps the busy record for its own move. */
+#define BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP)                              \
+{                                                                       \
+    if (!ASKED(AXIS,LOW,HIGH,CENTER,GAP)) PVPUT(AXIS##_BusyOff, 0);     \
+}
+/* A move is sent to what the records take, but a blade that stands past its
+** limit stays. */
+#define ORDER(VAR,PLACE)                                                    \
+{                                                                           \
+    if (VAR##_set != PLACE) { CUT(VAR, PLACE);  VAR##_set = cut; }          \
+}
+/* The one place that changes the state of an axis' targets. READ takes them
+** from what was read, ASKED from pos_ag, pos_bg, center and gap. The axis is
+** busy from ASKED until a position is READ or it is LOST. */
+#define ENTER(AXIS,STATE,LOW,HIGH,CENTER,GAP)                               \
+{                                                                           \
+    was = AXIS##_state;                                                     \
+    AXIS##_state = STATE;                                                   \
+    if (AXIS##_state == TARGET_READ)                                        \
+    {                                                                       \
+        LOW##_set = LOW##_old;                                              \
+        HIGH##_set = HIGH##_old;                                            \
+        CENTER##_set = CENTER##_old;                                        \
+        GAP##_set = GAP##_old;                                              \
+        SHOW_ALL(LOW,HIGH,CENTER,GAP);                                      \
+    }                                                                       \
+    if (AXIS##_state == TARGET_ASKED)                                       \
+    {                                                                       \
+        ORDER(LOW, pos_ag);                                                 \
+        ORDER(HIGH, pos_bg);                                                \
+        ORDER(CENTER, center);                                              \
+        ORDER(GAP, gap);                                                    \
+        /* The move before may have ended after this put raised it.         \
+        ** Not SYNC: that waits for the busy record to go off. */           \
+        AXIS##_BusyOn = 1;                                                  \
+        pvPut(AXIS##_BusyOn);                                               \
+    }                                                                       \
+    if (AXIS##_state == TARGET_LOST                                         \
+    || (AXIS##_state == TARGET_READ && was != TARGET_READ))                 \
+        BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
+}
+/* the controller does not answer for this axis any more */
+#define LOSE(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)        \
+{                                                       \
+    AXIS##_silent = 0;                                  \
+    REPORT_COMM_ERROR("communications error");          \
+    PVPUT(AXIS_BUSY, MOTOR_IDLE);                       \
+    ENTER(AXIS,TARGET_LOST,LOW,HIGH,CENTER,GAP);        \
+}
+/* Killed or calibrated at the time "voided": what was read or sent, and what
+** was asked until then, is void. A later put waits for the next position. One
+** that is dated in the future was made before the clock was set back. */
+#define IS_VOID(AT) ((AT) <= voided || (AT) > timeNow())
+#define VOID(AT)    { if (IS_VOID(AT)) AT = 0; }
+#define VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP)         \
+{                                                   \
+    VOID(LOW##_at);                                 \
+    VOID(HIGH##_at);                                \
+    VOID(CENTER##_at);                              \
+    VOID(GAP##_at);                                 \
+    VOID(AXIS##_again);                             \
+}
+#define VOID_ORDERS(AXIS,LOW,HIGH,CENTER,GAP)       \
+{                                                   \
+    if (AXIS##_state != TARGET_LOST || AXIS##_early) \
+    {                                               \
+        PUTS(LOW);                                  \
+        PUTS(HIGH);                                 \
+        PUTS(CENTER);                               \
+        PUTS(GAP);                                  \
+        VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
+        /* the same put again after it is an event alone */ \
+        TAKE_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
+        VOID_EACH(AXIS,LOW,HIGH,CENTER,GAP);        \
+        ENTER(AXIS,(AXIS##_early ? TARGET_LOST : TARGET_STALE),LOW,HIGH,CENTER,GAP);\
+    }                                               \
+}
+/* A position was read: the axis stands, and the position is the target unless
+** one waits to be sent. One beside the target of a move can be of before the
+** move, or the move is over (command lost, killed at the front panel): it goes
+** on until the next answer says. One beside a target that was asked again since
+** it was void has it sent again, with the puts that wait. */
+#define TARGETS_READ(AXIS,AXIS_BUSY,LOW,HIGH,CENTER,GAP)            \
+{                                                                   \
+    if ((AXIS##_state == TARGET_SENT                                \
+         || (AXIS##_state == TARGET_STALE && AXIS##_again))         \
+    &&  !arrived)                                                   \
+        ENTER(AXIS,TARGET_BESIDE,LOW,HIGH,CENTER,GAP)               \
+    else if (AXIS##_state != TARGET_UNSENT)                         \
+    {                                                               \
+        PVPUT(AXIS_BUSY, MOTOR_IDLE);                               \
+        if (AXIS##_state != TARGET_LOST                             \
+        &&  AXIS##_state != TARGET_ASKED)                           \
+            ENTER(AXIS,TARGET_READ,LOW,HIGH,CENTER,GAP);            \
+    }                                                               \
+}
+#define EARLIER(A,B)    (((A) > 0) && (((B) == 0) || ((A) < (B))) ? (A) : (B))
+#define OBEY(VAR,PLACE,FOLLOW)                              \
+{                                                           \
+    if (VAR##_at == first)                                  \
+    {                                                       \
+        VAR##_at = 0;                                       \
+        if (PLACE != VAR##_ask)                             \
+        {                                                   \
+            PLACE = VAR##_ask;                              \
+            FOLLOW                                          \
+        }                                                   \
+    }                                                       \
+}
+#define SLIT_FOLLOWS    center = (pos_bg - pos_ag) / 2;  gap = pos_bg + pos_ag;
+#define BLADES_FOLLOW   pos_ag = gap / 2 - center;  pos_bg = gap / 2 + center;
+/* Take the puts of an axis in the order of their times: all four targets
+** change, or none does. A put of the target in force asks for nothing, unless
+** the move to it may be over. */
+#define TAKE_ORDER(AXIS,LOW,HIGH,CENTER,GAP,NAME)                           \
+{                                                                           \
+    TAKE_ALL(AXIS,LOW,HIGH,CENTER,GAP);                                     \
+    pos_ag = LOW##_set;                                                     \
+    pos_bg = HIGH##_set;                                                    \
+    center = CENTER##_set;                                                  \
+    gap = GAP##_set;                                                        \
+    first = 0;                                                              \
+    if (!STOP_SEEN)                                                         \
+    {                                                                       \
+        first = AXIS##_again;                                               \
+        AXIS##_again = 0;                                                   \
+        while (WAITS(LOW,HIGH,CENTER,GAP))                                  \
+        {                                                                   \
+            first = EARLIER(LOW##_at, HIGH##_at);                           \
+            first = EARLIER(first, CENTER##_at);                            \
+            first = EARLIER(first, GAP##_at);                               \
+            OBEY(LOW, pos_ag, SLIT_FOLLOWS);                                \
+            OBEY(HIGH, pos_bg, SLIT_FOLLOWS);                               \
+            OBEY(CENTER, center, BLADES_FOLLOW);                            \
+            OBEY(GAP, gap, BLADES_FOLLOW);                                  \
+        }                                                                   \
+    }                                                                       \
+    if (pos_ag != LOW##_set || pos_bg != HIGH##_set                         \
+    ||  center != CENTER##_set || gap != GAP##_set                          \
+    ||  (first && AXIS##_state == TARGET_BESIDE))                           \
+    {                                                                       \
+        if (AXIS##_state == TARGET_LOST)                                    \
+        {                                                                   \
+            refused = ERROR_COMM_ERROR;                                     \
+            PVPUTSTR(errMsg, NAME " origin or limits not read");            \
+            /* puts that go on keep idle from its own poll */               \
+            PVPUT(locate, 1);                                               \
+        }                                                                   \
+        else if (LIMIT_TEST(LOW##_lo, pos_ag, LOW##_hi)                     \
+             &&  LIMIT_TEST(HIGH##_lo, pos_bg, HIGH##_hi)                   \
+             &&  LIMIT_TEST(CENTER##_lo, center, CENTER##_hi)               \
+             &&  LIMIT_TEST(GAP##_lo, gap, GAP##_hi))                       \
+        {                                                                   \
+            ENTER(AXIS,TARGET_ASKED,LOW,HIGH,CENTER,GAP);                   \
+        }                                                                   \
+        else                                                                \
+        {                                                                   \
+            refused = ERROR_SOFT_LIMITS;                                    \
+            PVPUTSTR(errMsg, NAME " soft limits exceeded");                 \
+        }                                                                   \
+        if (refused) { PVPUT(error, refused); } else { REST_ERROR(); }      \
+    }                                                                       \
+    SHOW_ALL(LOW,HIGH,CENTER,GAP);                                          \
+    if (AXIS##_state < TARGET_ASKED)                                        \
+        BUSY_OFF(AXIS,LOW,HIGH,CENTER,GAP);                                 \
+}
+/* Send pos_ag and pos_bg in raw (motor) coordinates, unless a stop came. If the
+** port did not write the move, or the kill before it, both are sent again. */
+#define SEND_MOVE(AXIS,ID,ORIGIN,LOW,HIGH,CENTER,GAP)       \
+{                                                           \
+    if (!STOP_SEEN)                                         \
+    {                                                       \
+        if (written)                                        \
+        {                                                   \
+            pos_a = DIAL_TO_RAW(pos_ag, ORIGIN);            \
+            pos_b = DIAL_TO_RAW(pos_bg, ORIGIN);            \
+            sprintf(scratch, "M %d %d", pos_a, pos_b);      \
+            WRITE_HSC(TMOD_WRITE, ID, scratch);             \
+        }                                                   \
+        if (written)                                        \
+        {                                                   \
+            AXIS##_killed = 0;                              \
+            ENTER(AXIS,TARGET_SENT,LOW,HIGH,CENTER,GAP);    \
+        }                                                   \
+        else                                                \
+        {                                                   \
+            ++AXIS##_silent;                                \
+            ENTER(AXIS,TARGET_UNSENT,LOW,HIGH,CENTER,GAP);  \
+            PVPUT(locate, 1);                               \
+        }                                                   \
+    }                                                       \
+}
+/* Not all questions to the axis were answered, and it is time to ask again: not
+** before, for a client's init either. */
+#define RETRY_DUE(AXIS)                                     \
+    ((AXIS##_state == TARGET_LOST || AXIS##_missed)         \
+     && (AXIS##_missed + LATE_ANSWER < timeNow()            \
+         || AXIS##_missed > timeNow()))
+/* An answer that did not come may still come, in front of that to the next
+** question, and the answers to R 1, 2, 5, 6 and 7 look alike: then each value
+** would be that of the question before. So one more is asked first, and all is
+** read away until nothing comes. An ERROR may be a late one too. */
+#define EMPTY_LINE(AXIS,ID)                                                 \
+{                                                                           \
+    if (AXIS##_missed)                                                      \
+    {                                                                       \
+        WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                     \
+        if (denied) got = 1;                                                \
+        for (texts = 1; got && texts < STRANGE_TEXTS; texts++)              \
+        {                                                                   \
+            PVPUT(s_tmod, TMOD_READ);                                       \
+            PROCESS_HSC(PVPUT(s_proc, 1));                                  \
+        }                                                                   \
+        if (got) asking = 0;                                                \
+    }                                                                       \
+}
+/* Read the outer limit and the origin of an axis. Without both neither its
+** position nor its limits are known, and neither changes. An answer that comes
+** later than EMPTY_LINE waits, or twice, is taken for the one after it. So the
+** outer limit is asked again after the origin, and has to be the same, and the
+** origin has to be below it. A controller set up otherwise has a slit that
+** cannot open. */
+#define READ_LIMITS(AXIS,NAME,ID,OUTER,ORIGIN,LOW,HIGH,CENTER,GAP)          \
+{                                                                           \
+    count = 0;                                                              \
+    WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                         \
+    if (sscanf(hsc_response, "%*s %*s %d", &pos_b) == 1) ++count;           \
+    WRITE_READ_HSC(ID, HSC1_RD_ORIGIN_POSITION);                            \
+    if (sscanf(hsc_response, "%*s %*s %d", &pos_a) == 1) ++count;           \
+    if (count == 2)                                                         \
+    {                                                                       \
+        WRITE_READ_HSC(ID, HSC1_RD_OUTER_MOTION_LIMIT);                     \
+        if (sscanf(hsc_response, "%*s %*s %d", &texts) != 1 || texts != pos_b) count = 0; \
+    }                                                                       \
+    crossed = (count == 2 && pos_a >= pos_b);                               \
+    if (crossed && (!error || error == ERROR_COMM_ERROR))                   \
+    {                                                                       \
+        sprintf(scratch, NAME " origin %d >= outer limit %d", pos_a, pos_b); \
+        PVPUT(error, ERROR_COMM_ERROR);                                     \
+        PVPUTSTR(errMsg, scratch);                                          \
+    }                                                                       \
+    else if (AXIS##_crossed && error == ERROR_COMM_ERROR)                   \
+    {                                                                       \
+        PVPUTSTR(errMsg, "origin or limits not read");                      \
+    }                                                                       \
+    AXIS##_crossed = crossed;                                               \
+    if (count == 2 && !crossed)                                             \
+    {                                                                       \
+        PVPUT(OUTER, pos_b);                                                \
+        PVPUT(ORIGIN, pos_a);                                               \
+        pos_ag = RAW_TO_DIAL(0, ORIGIN);                                    \
+        pos_bg = RAW_TO_DIAL(OUTER, ORIGIN);                                \
+        PVPUT(LOW##_lo, pos_ag);                                            \
+        PVPUT(LOW##_hi, pos_bg);                                            \
+        PVPUT(HIGH##_lo, pos_ag);                                           \
+        PVPUT(HIGH##_hi, pos_bg);                                           \
+        /* The absolute limits of gap and center. The actual ones also      \
+        ** depend on the blades, whose own limits trap these cases. */      \
+        MAX(pos_ag, 0.0, dScratch);                                         \
+        PVPUT(GAP##_lo, dScratch);                                          \
+        PVPUT(GAP##_hi, pos_bg + pos_bg);                                   \
+        PVPUT(CENTER##_hi, (pos_bg - pos_ag)/2);                            \
+        PVPUT(CENTER##_lo, (pos_ag - pos_bg)/2);                            \
+        ENTER(AXIS,TARGET_STALE,LOW,HIGH,CENTER,GAP);                       \
+    }                                                                       \
+    else                                                                    \
+    {                                                                       \
+        asking = 0;                                                         \
+        DEBUG_PRINT1(5, "Could not read outer limit and origin of %s", ID); \
+    }                                                                       \
+}
 
 
 /* 
@@ -640,18 +1286,8 @@ ss xiahsc {
       pvGet (hID,SYNC);
       pvGet (vID,SYNC);
 
-      /*
-       * keep track of last known good value
-       * to impose motor limits
-       */
-      t_old = t;	b_old = b;
-      l_old = l;	r_old = r;
-      h0_old = h0;	width_old = width;
-      v0_old = v0;	height_old = height;
-
-      /* controller default settings */
-      hOrigin = vOrigin = 400;  		/* origin position */
-      hOuterLimit = vOuterLimit = 4400;		/* outer limit (inner limit always 0) */
+      FIRST(l);  FIRST(r);  FIRST(h0);  FIRST(width);
+      FIRST(b);  FIRST(t);  FIRST(v0);  FIRST(height);
 
       PVPUT(enable,       1);
       PVPUT(s_tmot,    .250); /* seconds (generic serial used milliseconds) */
@@ -669,7 +1305,7 @@ ss xiahsc {
   }
 
   /* C's comm_error state is left out: nothing enters it since optics
-  ** b414555, and rs reports faults from idle with REPORT_COMM_ERROR(). */
+  ** b414555, and rs reports faults with REPORT_COMM_ERROR(). */
 
  /*  */
   state init {
@@ -686,12 +1322,14 @@ ss xiahsc {
        * make a quick check after user has changed an ID
        */
       init_delay = 0;
+      init = 1;
       efClear (hID_mon); 
       efClear (vID_mon); 
       efClear (hOrient_mon);
       efClear (vOrient_mon);
     } state init
     when (init && delay(init_delay)) { 
+      if (kill_due) KILL_AGAIN();
       /*
        * verify that the ID strings look OK
        */
@@ -738,14 +1376,12 @@ ss xiahsc {
       efClear (hID_mon); 
       efClear (vID_mon); 
       /* recheck every 30 seconds for appropriate ID strings */
-      init_delay = 30;
+      init_delay = error ? 30 : 0;	/* a client can put init again at once */
     } state init
     when (!init && delay(0.1)) {
       PVPUT(hBusy,   MOTOR_IDLE);
       PVPUT(vBusy,   MOTOR_IDLE);
       PVPUT(error,   NO_ERROR);
-      PVPUT(h_BusyOff,   0);
-      PVPUT(v_BusyOff,   0);
       /*
        * serial port configuration
        */
@@ -764,23 +1400,15 @@ ss xiahsc {
 
       efClear (s_ainp_mon);	/* watch serial record process */
 
-      efClear (wait_H_input);   /* flag to watch for H axis input */
-      efClear (wait_V_input);   /* flag to watch for V axis input */
-
-      efClear (move_h);		/* flag H axis to be moved */
-      efClear (move_v);		/* flag V axis to be moved */
-      efClear (new_H_RB);	/* new readback data available */
-      efClear (new_V_RB);	/* new readback data available */
-
       PVPUT(stop, STOP_IDLE);	/* presume the motors are stopped */
-      epicsThreadSleep(.02);	/* allow the command to process */
-      efClear (stop_mon);
+      while (pvGetQ(stop)) {}
 
-      efClear (t_event_mon);  efClear (l_event_mon);
-      efClear (b_event_mon);  efClear (r_event_mon);
-      efClear (h0_event_mon); efClear (width_event_mon);
-      efClear (v0_event_mon); efClear (height_event_mon);
-      PVPUT(calibrate, CALIBRATE_DONE);	/* don't reset pos. to zero */
+      h_silent = v_silent = 0;
+      DROP_ALL(h, l, r, h0, width);
+      DROP_ALL(v, b, t, v0, height);
+      ENTER(h, TARGET_LOST, l, r, h0, width);
+      ENTER(v, TARGET_LOST, b, t, v0, height);
+      CALIBRATED();	/* don't reset pos. to zero */
 
       efClear (hID_mon);
       efClear (vID_mon);
@@ -791,8 +1419,7 @@ ss xiahsc {
        * Now, everything is initialized
        * stop all the motors and ask where are we
        */
-      WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-      epicsThreadSleep(.1);	/* wait for record to process */
+      KILL_ALL();
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_POSITION_INQUIRY);
       epicsThreadSleep(.1);	/* wait for record to process */
       ainp_fifo_read = 0;	/* next FIFO position to store input */
@@ -813,96 +1440,39 @@ ss xiahsc {
          What to do when each of these fails?
        */
       hsc_silent_reads = 0;
-      error = 0;
-      READ_HSC_STEPDELAY(hID,hStepDelay);
-      READ_HSC_BACKLASH(hID,hGearBacklash);
-      READ_HSC_CSW(hID,hCSW,hStPwr,hStLmts,hStBan,hStEcho,hStLock,hStAlias,hStText);
-
-      WRITE_READ_HSC(hID, HSC1_RD_OUTER_MOTION_LIMIT);
-      if (sscanf (hsc_response, "%*s %*s %d", &hOuterLimit) == 1)
-      {
-        pvPut(hOuterLimit,SYNC);
+      /* The program works without the parameters it only shows: they are read
+      ** after the limits, and one without an answer is no error. */
+      if (RETRY_DUE(h)) {
+        asking = 1;
+        EMPTY_LINE(h, hID);
+        if (h_state == TARGET_LOST) {
+          READ_LIMITS(h, "H", hID, hOuterLimit, hOrigin, l, r, h0, width);
+        }
+        READ_ALL_SHOWN(hID, hStepDelay, hGearBacklash,
+                       hStPwr, hStLmts, hStBan, hStEcho, hStLock, hStAlias, hStText);
+        h_missed = (asking && h_state != TARGET_LOST) ? 0 : timeNow();
+        h_early = 0;
+      } else {
+        h_early = (h_state == TARGET_LOST);
       }
-      else
-      {
-        error++;
-        DEBUG_PRINT(5, "Could not read horizontal outer limit");
-      }
-      WRITE_READ_HSC(hID, HSC1_RD_ORIGIN_POSITION);
-      if (sscanf (hsc_response, "%*s %*s %d", &hOrigin) == 1)
-      {
-        pvPut(hOrigin,SYNC);
-      }
-      else
-      {
-        error++;
-        DEBUG_PRINT(5, "Could not read horizontal origin position");
-      }
-      if (!error) {
-        pos_ag = RAW_TO_DIAL(0,           hOrigin);
-        pos_bg = RAW_TO_DIAL(hOuterLimit, hOrigin);
-        PVPUT(l_lo, pos_ag);  PVPUT(l_hi, pos_bg);
-        PVPUT(r_lo, pos_ag);  PVPUT(r_hi, pos_bg);
-          /*
-           * Calculate the absolute limits of gap and center.
-           * (Note the actual limits are also dependent on
-           *  current values of l and r!  However, these
-           *  situations will be trapped by the limits
-           *  on the corresponding axes.)
-           */
-        MAX(l_lo, r_lo, dScratch);
-        MAX(dScratch, 0.0, width_lo);  pvPut(width_lo);
-        PVPUT(width_hi, l_hi + r_hi);
-        PVPUT(h0_hi, (r_hi - l_lo)/2);
-        PVPUT(h0_lo, (r_lo - l_hi)/2);
+      if (RETRY_DUE(v)) {
+        asking = 1;
+        EMPTY_LINE(v, vID);
+        if (v_state == TARGET_LOST) {
+          READ_LIMITS(v, "V", vID, vOuterLimit, vOrigin, b, t, v0, height);
+        }
+        READ_ALL_SHOWN(vID, vStepDelay, vGearBacklash,
+                       vStPwr, vStLmts, vStBan, vStEcho, vStLock, vStAlias, vStText);
+        v_missed = (asking && v_state != TARGET_LOST) ? 0 : timeNow();
+        v_early = 0;
+      } else {
+        v_early = (v_state == TARGET_LOST);
       }
 
-      error = 0;
-      READ_HSC_CSW(vID,vCSW,vStPwr,vStLmts,vStBan,vStEcho,vStLock,vStAlias,vStText);
-      READ_HSC_BACKLASH(vID,vGearBacklash);
-      READ_HSC_STEPDELAY(vID,vStepDelay);
-
-      WRITE_READ_HSC(vID, HSC1_RD_OUTER_MOTION_LIMIT);
-      if (sscanf (hsc_response, "%*s %*s %d", &vOuterLimit) == 1)
-      {
-        pvPut(vOuterLimit,SYNC);
+      if (h_state == TARGET_LOST || v_state == TARGET_LOST) {
+        if (hsc_silent_reads) REPORT_COMM_ERROR("communications error");
+        REST_ERROR();
       }
-      else
-      {
-        error++;
-        DEBUG_PRINT(5, "Could not read vertical outer limit");
-      }
-
-      WRITE_READ_HSC(vID, HSC1_RD_ORIGIN_POSITION);
-      if (sscanf (hsc_response, "%*s %*s %d", &vOrigin) == 1)
-      {
-        pvPut(vOrigin,SYNC);
-      }
-      else
-      {
-        error++;
-        DEBUG_PRINT(5, "Could not read vertical origin position");
-      }
-      if (!error) {
-        pos_ag = RAW_TO_DIAL(0,           vOrigin);
-        pos_bg = RAW_TO_DIAL(vOuterLimit, vOrigin);
-        PVPUT(t_lo, pos_ag);    PVPUT(t_hi, pos_bg);
-        PVPUT(b_lo, pos_ag);    PVPUT(b_hi, pos_bg);
-          /*
-           * Calculate the absolute limits of gap and center.
-           * (Note the actual limits are also dependent on 
-           *  current values of t and b!  However, these
-           *  situations will be trapped by the limits
-           *  on the corresponding axes.)
-           */
-        MAX(t_lo, b_lo, dScratch);
-        MAX(dScratch, 0.0, height_lo);  pvPut(height_lo);
-        PVPUT(height_hi, t_hi + b_hi);
-
-        PVPUT(v0_hi, (t_hi - b_lo)/2);
-        PVPUT(v0_lo, (t_lo - b_hi)/2);
-      }
-      if (hsc_silent_reads) REPORT_COMM_ERROR();
       PVPUT(locate, 1);  /* update the positions from the controller */
 
     } state idle
@@ -920,6 +1490,16 @@ ss xiahsc {
     /*
      * user can re-initialize this program
      */
+    when (efTest (hID_mon)     || efTest (vID_mon)
+    ||    efTest (hOrient_mon) || efTest (vOrient_mon)) {
+      /* init may wait for a good ID, and takes no stop */
+      KILL_ALL();
+      PVPUT(hBusy, MOTOR_IDLE);  PVPUT(h_BusyOff, 0);
+      PVPUT(vBusy, MOTOR_IDLE);  PVPUT(v_BusyOff, 0);
+      /* a late answer to the old ID is none to the new one */
+      if (efTest (hID_mon)) h_missed = 0;
+      if (efTest (vID_mon)) v_missed = 0;
+    } state init
     when (init) {
       init_delay = 1; PVPUT(init, 1); PVPUT(h_BusyOff, 0);  PVPUT(v_BusyOff, 0);
     } state init
@@ -927,49 +1507,122 @@ ss xiahsc {
     /*
      * user can stop the motors
      */
-    when (efTest (stop_mon) && stop) { 
-      WRITE_HSC (TMOD_WRITE, "ALL", HSC1_KILL_MOVEMENT);
-      epicsThreadSleep(.1);
-      efClear (stop_mon);
+    when (STOP_SEEN) { 
+      count = 0;
+      while (pvGetQ(stop)) {
+        if (stop) { ++count;  voided = putTime(pvTimeStamp(stop)); }
+      }
+      if (count) {
+        /* a 1 put over a 1 is a stop too, and only the record's time shows it */
+        pvGet(stop,SYNC);
+        if (stop) voided = putTime(pvTimeStamp(stop));
+        /* back at once: only a change of stop is seen, and each counts */
+        PVPUT(stop, STOP_IDLE);
+        /* nothing asked before the stop is sent after it */
+        VOID_ORDERS(h, l, r, h0, width);
+        VOID_ORDERS(v, b, t, v0, height);
+        if (calibrate) {
+          pvGet(calibrate,SYNC);	/* a second one over a 1 posts nothing */
+          if (IS_VOID(putTime(pvTimeStamp(calibrate)))) CALIBRATED();
+        }
+        KILL_ALL();
+        ainp_fifo_read = ainp_fifo_write = 0;	/* positions before the stop */
+        PVPUT(locate, 1);
+      }
+    } state idle
+
+    /*
+     * process the input data: before all that a client can ask again and again,
+     * or the answers fill the FIFO
+     */
+    when (ainp_fifo_read != ainp_fifo_write) { 
+      FIFO_TO_OUTPUT(scratch);
+      id[0] = word1[0] = word2[0] = word3[0] = word4[0] = 
+        word5[0] = word6[0] = 0;
+      numWords = sscanf (scratch, "%s %s %s %s %s %s", 
+          word1, word2, word3, word4, word5, word6);
+      hasID = sscanf (word1, "%%%s", id);
+      if (debug_flag >= 5 && (numWords>0)) {
+        printf("xia_slit:fifo_read: (%d words)...\n'%s'\n", numWords, scratch);
+      }
+    } state process_response
+
+    /* no move runs that long: neither sent nor looked after any more */
+    when (KILL_OPEN && kill_at + MOVE_TIMEOUT < upTime()) {
+      kill_due = h_killed = v_killed = 0;
+    } state idle
+
+    when (kill_due && (locate || (calibrate && !ZERO_TRIED))) {
+      if (calibrate) zero_at = putTime(pvTimeStamp(calibrate));
+      KILL_AGAIN();
+      if (kill_due) {
+        NOT_LOCATED();
+      } else {
+        zero_at = 0;
+      }
+    } state idle
+
+    /* where the blades are when the controller is back, nobody can say */
+    when (calibrate && ZERO_TRIED && BOTH_LOST) {
+      CALIBRATED();
+      REPORT_COMM_ERROR("communications error");
+    } state idle
+
+    when (calibrate && !kill_due && (locate || !ZERO_TRIED)) {
+      /*
+       * user requested a device calibration
+       * ASSUME the user has closed the slits down
+       * all the way.
+       */
+      zero_at = putTime(pvTimeStamp(calibrate)); /* a client may take it back */
+      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
+      epicsThreadSleep(.1);		/* wait for record to process */
+      if (!written) {
+        NOT_LOCATED();
+      } else {
+        ainp_fifo_read = ainp_fifo_write = 0;
+        voided = zero_at;
+        /* one asked meanwhile is done too, and only the record's time shows it */
+        pvGet(calibrate,SYNC);
+        if (calibrate) voided = putTime(pvTimeStamp(calibrate));
+        CALIBRATED();	/* OK, we're done here */
+        /* what was asked before is in the old coordinates */
+        VOID_ORDERS(h, l, r, h0, width);
+        VOID_ORDERS(v, b, t, v0, height);
+        PVPUT(locate, 1);	/* update with new controller positions */
+      }
     } state idle
 
     /*
      * target value has changed
      */
-    when ( efTest (l_event_mon) ) {
-      DEBUG_PRINT1(2,"efTest(l_event_mon) -> premove, l=%f", l);
-    } state premove
-
-    when ( efTest (l_event_mon)     || efTest (r_event_mon) 
-    ||     efTest (t_event_mon)     || efTest (b_event_mon) 
-    ||     efTest (h0_event_mon)    || efTest (height_event_mon) 
-    ||     efTest (v0_event_mon)    || efTest (width_event_mon)   ) {
+    when (!calibrate	/* one still owed voids what is taken before it */
+    &&    ((ASKED(h, l, r, h0, width) && !PUTS_WAIT(h))
+    ||     (ASKED(v, b, t, v0, height) && !PUTS_WAIT(v)))) {
       DEBUG_PRINT(2,"efTest() -> premove");
     } state premove
 
     /*
      * send a MOVE command to HSC
      */
-    when (efTest (start_H_move)) {
+    when (SEND_DUE(h)) {
+      written = 1;
       if (hBusy) { 		/* allow an active move to be interrupted */
-        DEBUG_PRINT(2,"efTest(start_H_move) and hBusy");
+        DEBUG_PRINT(2,"H target asked and hBusy");
         WRITE_HSC (TMOD_WRITE, hID, HSC1_KILL_MOVEMENT);
         epicsThreadSleep(.5);		/* wait for it to happen */
       } else {
         PVPUT(hBusy, MOTOR_BUSY);	/* tell the world we are busy */
       }
       if (hOrient == ORIENT_LEFT_RIGHT) { 
-        pos_ag = l;  pos_bg = r;
+        pos_ag = l_set;  pos_bg = r_set;
       } else { 
-        pos_ag = r;  pos_bg = l;
+        pos_ag = r_set;  pos_bg = l_set;
       }
-      h_isMoving = 1;
-      efSet (wait_H_input);		/* could enable a timeout on the move */
-      efClear (start_H_move);		/* OK, we told it to move now */
-/*if (ainp_fifo_read != ainp_fifo_write) printf("start_H_move: fifo not empty\n"); */
       while (!s_sevr) {		/* read until no more input data */
         READ_HSC();		/* process generic serial port */
         /* discard possibly outdated messages involving hID */
+        id[0] = 0;
         sscanf(s_ainp, "%%%s", id);
         if (!strcmp(id, hID)) {
           DEBUG_PRINT2(2,"discarding hID message '%s' id='%s'\n", s_tinp, id);
@@ -977,14 +1630,11 @@ ss xiahsc {
           INPUT_TO_FIFO();
         }
       }
-      pos_a = DIAL_TO_RAW (pos_ag, hOrigin);	/* convert to raw (motor) coordinates */
-      pos_b = DIAL_TO_RAW (pos_bg, hOrigin);	/* convert to raw (motor) coordinates */
-      sprintf (scratch, "M %d %d", pos_a, pos_b);
-      DEBUG_PRINT(2,"start_H_move: writing to motor");
-      WRITE_HSC(TMOD_WRITE, hID, scratch);
+      SEND_MOVE(h, hID, hOrigin, l, r, h0, width);
     } state idle
 
-    when (efTest (start_V_move)) {
+    when (SEND_DUE(v)) {
+      written = 1;
       if (vBusy) {  		/* allow an active move to be interrupted */
         WRITE_HSC (TMOD_WRITE, vID, HSC1_KILL_MOVEMENT);
         epicsThreadSleep(.5);		/* wait for it to happen */
@@ -992,17 +1642,14 @@ ss xiahsc {
         PVPUT(vBusy, MOTOR_BUSY);	/* tell the world we are busy */
       }
       if (vOrient == ORIENT_TOP_BOTTOM) { 
-        pos_ag = t;  pos_bg = b;
+        pos_ag = t_set;  pos_bg = b_set;
       } else { 
-        pos_ag = b;  pos_bg = t;
+        pos_ag = b_set;  pos_bg = t_set;
       }
-      v_isMoving = 1;
-      efSet (wait_V_input);		/* could enable a timeout on the move */
-      efClear (start_V_move);
-/*if (ainp_fifo_read != ainp_fifo_write) printf("start_V_move: fifo not empty\n"); */
       while (!s_sevr) {		/* read until no more input data */
         READ_HSC();		/* process generic serial port */
         /* discard possibly outdated messages involving vID */
+        id[0] = 0;
         sscanf(s_ainp, "%%%s", id);
         if (!strcmp(id, vID)) {
           DEBUG_PRINT2(2,"discarding vID message '%s' id='%s'\n", s_tinp, id);
@@ -1010,11 +1657,18 @@ ss xiahsc {
           INPUT_TO_FIFO();
         }
       }
-      pos_a = DIAL_TO_RAW (pos_ag, vOrigin);	/* convert to raw (motor) coordinates */
-      pos_b = DIAL_TO_RAW (pos_bg, vOrigin);	/* convert to raw (motor) coordinates */
-      sprintf (scratch, "M %d %d", pos_a, pos_b);
-      WRITE_HSC(TMOD_WRITE, vID, scratch);
+      SEND_MOVE(v, vID, vOrigin, b, t, v0, height);
     } state idle
+
+    /*
+     * an axis that was not read is, before its position: a read may wait, so
+     * not beside a move
+     */
+    when ((locate || h_early || v_early) && !hBusy && !vBusy
+    &&    (RETRY_DUE(h) || RETRY_DUE(v))) {
+    } state init_limits
+    when ((h_early || v_early) && !hBusy && !vBusy && delay(LATE_ANSWER)) {
+    } state init_limits
 
     /*
      * user can request device to resend coordinates
@@ -1029,100 +1683,35 @@ ss xiahsc {
       PVPUT(locate, 0);
       WRITE_HSC (TMOD_WRITE, "ALL", HSC1_POSITION_INQUIRY);
       epicsThreadSleep(.1);
-      ainp_replies = 0;
+      ++h_silent;
+      ++v_silent;
       while (!s_sevr) {		/* read until no more input data */
         DEBUG_PRINT(10,"locate: calling READ_HSC");
         READ_HSC();		/* process generic serial port */
         if (!s_sevr) INPUT_TO_FIFO();	/* put input string into FIFO */
       }
       DEBUG_PRINT(10,"locate: s_sevr = TRUE");
-      /* Every read ends in a timeout, so only a locate with no reply at all
-      ** counts; one alone can be a read loop skipped on a stale SEVR. */
-      if (ainp_replies) {
-        silent_locates = 0;
-      } else if (++silent_locates >= COMM_ERROR_LOCATES) {
-        REPORT_COMM_ERROR();
-      }
-    } state idle
-
-    when (calibrate) {
-      /*
-       * user requested a device calibration
-       * ASSUME the user has closed the slits down
-       * all the way.
-       */
-      WRITE_HSC(TMOD_WRITE, "ALL", HSC1_CALIBRATE_IMMEDIATE)  
-      epicsThreadSleep(.1);		/* wait for record to process */
-      PVPUT(calibrate, CALIBRATE_DONE);	/* OK, we're done here */
-      PVPUT(locate, 1);	/* update with new controller positions */
-    } state idle
-
-
-    /*
-     * process the input data
-     */
-    when (ainp_fifo_read != ainp_fifo_write) { 
-      FIFO_TO_OUTPUT(scratch);
-      id[0] = word1[0] = word2[0] = word3[0] = word4[0] = 
-        word5[0] = word6[0] = 0;
-      numWords = sscanf (scratch, "%s %s %s %s %s %s", 
-          word1, word2, word3, word4, word5, word6);
-      hasID = sscanf (word1, "%%%s", id);
-      if (debug_flag >= 5 && (numWords>0)) {
-        printf("xia_slit:fifo_read: (%d words)...\n'%s'\n", numWords, scratch);
-      }
-    } state process_response
-
-    /*
-     * new H axis readback data is available
-     */
-    when (efTest (new_H_RB)) { 
-      efClear (new_H_RB);
-      /*
-       * update the target positions
-       * but only if we have not interrupted a move-in-progress
-       */
-      DEBUG_PRINT3(2,"efTest(new_H_RB)==1; h_Busy|hBusy=%d, l=%f,l_RB=%f", h_Busy|hBusy, l, l_RB);
-      if (!hBusy && !h_Busy) {
-        if (DIFFERENT(l, l_RB)) PVPUT(load_l, l_RB);
-        if (DIFFERENT(r, r_RB)) PVPUT(load_r, r_RB);
-        if (DIFFERENT(h0, h0_RB)) PVPUT(load_h0, h0_RB);
-        if (DIFFERENT(width, width_RB)) PVPUT(load_width, width_RB);
-        efClear (wait_H_input);
-      }
     } state idle
 
     /*
-     * new V axis readback data is available
+     * an axis gave no position in the last locates
+     * One can be a read loop skipped on a stale SEVR.
      */
-    when (efTest (new_V_RB)) { 
-      efClear (new_V_RB);
-      /*
-       * update the target positions
-       * but only if we have not interrupted a move-in-progress
-       */
-      if (!vBusy && !v_Busy) {
-        if (DIFFERENT(t, t_RB)) PVPUT(load_t, t_RB);
-        if (DIFFERENT(b, b_RB)) PVPUT(load_b, b_RB);
-        if (DIFFERENT(v0, v0_RB)) PVPUT(load_v0, v0_RB);
-        if (DIFFERENT(height, height_RB)) PVPUT(load_height, height_RB);
-        efClear (wait_V_input);
-      }
-    } state idle
-
-    /*
-     * signal that the KILL command has finished
-     */
-    when (stop && !efTest (wait_H_input) && !efTest (wait_V_input)) { 
-      PVPUT(stop, STOP_IDLE);
-      efClear (stop_mon);
+    when (h_silent >= COMM_ERROR_LOCATES || v_silent >= COMM_ERROR_LOCATES) {
+      if (h_silent >= COMM_ERROR_LOCATES) LOSE(h, hBusy, l, r, h0, width);
+      if (v_silent >= COMM_ERROR_LOCATES) LOSE(v, vBusy, b, t, v0, height);
     } state idle
 
     /*
      * things to do in the background ...
      */
-    when ((hBusy || vBusy) && delay (MOVING_POLL_INTERVAL)) { 
+    when ((hBusy || vBusy || ANSWER_DUE(h) || ANSWER_DUE(v)
+           || (ALL_DUE && !BOTH_LOST))
+    &&    delay (MOVING_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */
+    } state idle
+    when (KILL_OPEN && delay (KILL_POLL_INTERVAL)) {
+      PVPUT(locate, 1);
     } state idle
     when (delay (IDLE_POLL_INTERVAL)) { 
       PVPUT(locate, 1);		/* signal for a position update */
@@ -1133,137 +1722,12 @@ ss xiahsc {
  /* 
  */
   state premove { 
-    /*
-     * ignore any non-movement monitors
-     */
-    when (efTest (l_event_mon) && (l == l_old)) {
-      efClear (l_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "l==l_old: ->h_BusyOff");
-    } state idle
-    when (efTest (r_event_mon) && (r == r_old)) {
-      efClear (r_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "r==r_old: ->h_BusyOff");
-    } state idle
-    when (efTest (t_event_mon) && (t == t_old)) {
-      efClear (t_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "t==t_old: ->v_BusyOff");
-    } state idle
-    when (efTest (b_event_mon) && (b == b_old)) {
-      efClear (b_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "b==b_old: ->v_BusyOff");
-    } state idle
-    when (efTest (h0_event_mon) && (h0 == h0_old)) {
-      efClear (h0_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "h0==h0_old: ->h_BusyOff");
-    } state idle
-    when (efTest (v0_event_mon) && (v0 == v0_old)) {
-      efClear (v0_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "v0==v0_old: ->v_BusyOff");
-    } state idle
-    when (efTest (width_event_mon) && (width == width_old)) {
-      efClear (width_event_mon);
-      PVPUT(h_BusyOff, 0);
-      DEBUG_PRINT(2, "width==width_old: ->h_BusyOff");
-    } state idle
-    when (efTest (height_event_mon) && (height == height_old)) {
-      efClear (height_event_mon);
-      PVPUT(v_BusyOff, 0);
-      DEBUG_PRINT(2, "height==height_old: ->v_BusyOff");
-    } state idle
     when () { 
-      /*
-       * horizontal axis
-       */
-      if (efTest (l_event_mon) || efTest (r_event_mon) ||
-          efTest (h0_event_mon) || efTest (width_event_mon)) { 
-        /* find out which coordinate scheme changed, calc the other */
-        if (efTest (l_event_mon) || efTest (r_event_mon)) {
-          width = r + l;
-          h0 = (r - l) / 2;
-        } else {
-          l = width / 2 - h0;
-          r = width / 2 + h0;
-        }
-        /* check the limits */
-        error = 0;
-        if (!LIMIT_TEST (l_lo, l, l_hi)) { l = l_old; error++; }
-        if (!LIMIT_TEST (r_lo, r, r_hi)) { r = r_old; error++; }
-        if (!LIMIT_TEST (h0_lo, h0, h0_hi)) { h0 = h0_old; error++; }
-        if (!LIMIT_TEST (width_lo, width, width_hi)) { 
-           width = width_old; error++; }
-        if (error) { 
-          /* reset values if there was an error */
-          if (efTest (l_event_mon)) PVPUT(load_l, l);
-          if (efTest (r_event_mon)) PVPUT(load_r, r);
-          if (efTest (h0_event_mon)) PVPUT(load_h0, h0);
-          if (efTest (width_event_mon)) PVPUT(load_width, width);
-          error = ERROR_SOFT_LIMITS;
-          PVPUTSTR(errMsg, "H soft limits exceeded");
-          PVPUT(h_BusyOff, 0);
-        } else { 
-          PVPUTSTR(errMsg, "no error");
-          /* update the new coordinates */
-          efSet (start_H_move);
-          DEBUG_PRINT(2, "premove: efSet(start_H_move)");
-          if (efTest (l_event_mon) || efTest (r_event_mon)) {
-            PVPUT(load_h0, h0);  PVPUT(load_width, width);
-          } else {
-            PVPUT(load_l, l);  PVPUT(load_r, r);
-          }
-        }
-        pvPut(error);
-        efClear(l_event_mon);   efClear(r_event_mon);
-        efClear(h0_event_mon);  efClear(width_event_mon);
-      }
-      /*
-       * vertical axis
-       */
-      if (efTest (t_event_mon) || efTest (b_event_mon) 
-      ||  efTest (v0_event_mon) || efTest (height_event_mon)) { 
-        /* find out which coordinate scheme changed, calc the other */
-        if (efTest (t_event_mon) || efTest (b_event_mon)) {
-          height = t + b;
-          v0 = (t - b) / 2;
-        } else {
-          t = height / 2 + v0;
-          b = height / 2 - v0;
-        }
-        /* check the limits */
-        error = 0;
-        if (!LIMIT_TEST (t_lo, t, t_hi)) { t = t_old; error++; }
-        if (!LIMIT_TEST (b_lo, b, b_hi)) { b = b_old; error++; }
-        if (!LIMIT_TEST (v0_lo, v0, v0_hi)) { v0 = v0_old; error++; }
-        if (!LIMIT_TEST (height_lo, height, height_hi)) { 
-           height = height_old; error++; }
-        if (error) { 
-          /* reset values if there was an error */
-          if (efTest (t_event_mon)) PVPUT(load_t, t);
-          if (efTest (b_event_mon)) PVPUT(load_b, b);
-          if (efTest (v0_event_mon)) PVPUT(load_v0, v0);
-          if (efTest (height_event_mon)) PVPUT(load_height, height);
-          error = ERROR_SOFT_LIMITS;
-          PVPUTSTR(errMsg, "V soft limits exceeded");
-          PVPUT(v_BusyOff, 0);
-        } else { 
-          PVPUTSTR(errMsg, "no error");
-          /* update the new coordinates */
-          efSet (start_V_move);
-          if (efTest (t_event_mon) || efTest (b_event_mon)) {
-            PVPUT(load_v0, v0);  PVPUT(load_height, height);
-          } else {
-            PVPUT(load_t, t);  PVPUT(load_b, b);
-          }
-        }
-        pvPut(error);
-        efClear(t_event_mon);   efClear(b_event_mon);
-        efClear(v0_event_mon);  efClear(height_event_mon);
-      }
+      refused = NO_ERROR;
+      if (ASKED(h, l, r, h0, width) && !PUTS_WAIT(h))
+        TAKE_ORDER(h, l, r, h0, width, "H");
+      if (ASKED(v, b, t, v0, height) && !PUTS_WAIT(v))
+        TAKE_ORDER(v, b, t, v0, height, "V");
     } state idle
   }
 
@@ -1304,15 +1768,11 @@ ss xiahsc {
           pvPut(errMsg);
         }
       }
-      if (!strcmp(word1, hID)) {
-        DEBUG_PRINT1(2, "'%s' reported an error: ->h_BusyOff", hID);
-        PVPUT(h_BusyOff, 0);
-        h_isMoving = 0;
-      } else if (!strcmp(word1, vID)) {
-        DEBUG_PRINT1(2, "'%s' reported an error: ->v_BusyOff", vID);
-        PVPUT(v_BusyOff, 0);
-        v_isMoving = 0;
-      }
+      /* the next position says where a refused move left the blades */
+      if (!strcmp(id, hID) && h_state >= TARGET_SENT)
+        ENTER(h, TARGET_STALE, l, r, h0, width);
+      if (!strcmp(id, vID) && v_state >= TARGET_SENT)
+        ENTER(v, TARGET_STALE, b, t, v0, height);
     } state idle
     /*
      * controller is busy
@@ -1320,14 +1780,19 @@ ss xiahsc {
     when ( (numWords == 2) && (!strcmp(word2, "BUSY;")) ) { 
       /* axes are moving */
       if (!strcmp(id, hID)) { 
+        h_silent = 0;
         PVPUT(hBusy,   MOTOR_BUSY);
-      } else {
+        if (h_state == TARGET_BESIDE)
+          ENTER(h, TARGET_SENT, l, r, h0, width);
+        STILL_MOVES(h, hID);
+      } else if (!strcmp(id, vID)) {
+        v_silent = 0;
         PVPUT(vBusy,   MOTOR_BUSY);
+        if (v_state == TARGET_BESIDE)
+          ENTER(v, TARGET_SENT, b, t, v0, height);
+        STILL_MOVES(v, vID);
       }
-      if (error) { /* don't update unless previous error exists */
-        PVPUT(error, 0);
-        PVPUTSTR(errMsg, "no error");
-      }
+      REST_ERROR();
     } state idle
 
     /*
@@ -1337,55 +1802,14 @@ ss xiahsc {
       /* position info received */
       sscanf (word2, "%d", &pos_a);
       sscanf (word3, "%d", &pos_b);
-      if (error) { /* don't update unless previous error exists */
-        PVPUT(error, 0);
-        PVPUTSTR(errMsg, "no error");
-      }
-      /* did we get where we want to go? */
-      if (!strcmp(id, hID)) {
-        DEBUG_PRINT2(5,"hDONE: pos_a = %d, pos_b = %d", pos_a, pos_b);
-        pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
-        pos_bg = RAW_TO_DIAL(pos_b, hOrigin);
-        h_isMoving = 0;
-        l_raw = DIAL_TO_RAW(l, hOrigin);
-        r_raw = DIAL_TO_RAW(r, hOrigin);
-        DEBUG_PRINT2(10,"hRaw; l=%d, r=%d", l_raw, r_raw);
-        if (hOrient == ORIENT_LEFT_RIGHT) { 
-          if ((pos_a == l_raw) && (pos_b == r_raw)) PVPUT(h_BusyOff, 0);
-        } else { 
-          if ((pos_a == r_raw) && (pos_b == l_raw)) PVPUT(h_BusyOff, 0);
-        }
-      } else if (!strcmp(id, vID)){
-        DEBUG_PRINT2(5,"vDONE: pos_a = %d, pos_b = %d", pos_a, pos_b);
-        pos_ag = RAW_TO_DIAL(pos_a, vOrigin);
-        pos_bg = RAW_TO_DIAL(pos_b, vOrigin);
-        v_isMoving = 0;
-        t_raw = DIAL_TO_RAW(t, vOrigin);
-        b_raw = DIAL_TO_RAW(b, vOrigin);
-        DEBUG_PRINT2(10,"vRaw; t=%d, b=%d", t_raw, b_raw);
-        if (vOrient == ORIENT_TOP_BOTTOM) { 
-          if ((pos_a == t_raw) && (pos_b == b_raw)) PVPUT(v_BusyOff, 0);
-        } else { 
-          if ((pos_a == b_raw) && (pos_b == t_raw)) PVPUT(v_BusyOff, 0);
-        }
-      }
+      REST_ERROR();
     } state update_positions
 
     when ( (numWords == 5) && (!strcmp(word2, "OK")) ) { 
       /* position info received */
       sscanf (word3, "%d", &pos_a);
       sscanf (word4, "%d", &pos_b);
-      if (error) { /* don't update unless previous error exists */
-        PVPUT(error, 0);
-        PVPUTSTR(errMsg, "no error");
-      }
-      if (!strcmp(id, hID)) {
-        pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
-        pos_bg = RAW_TO_DIAL(pos_b, hOrigin);
-      } else {
-        pos_ag = RAW_TO_DIAL(pos_a, vOrigin);
-        pos_bg = RAW_TO_DIAL(pos_b, vOrigin);
-      }
+      REST_ERROR();
     } state update_positions
 
     when () {
@@ -1400,46 +1824,60 @@ ss xiahsc {
  */
   state update_positions {
     when () {
+      /* did we get where we want to go? */
       /* horizontal */
       if (!strcmp(id, hID)) { 
-        if (hOrient == ORIENT_LEFT_RIGHT) { 
-          PVPUT(l_RB, pos_ag);
-          PVPUT(r_RB, pos_bg);
-        } else { 
-          PVPUT(r_RB, pos_ag);
-          PVPUT(l_RB, pos_bg);
+        h_silent = 0;
+        h_killed = 0;
+        if (h_state != TARGET_LOST) {
+          if (h_state == TARGET_STALE) TAKE_ALL(h, l, r, h0, width);
+          pos_ag = RAW_TO_DIAL(pos_a, hOrigin);
+          pos_bg = RAW_TO_DIAL(pos_b, hOrigin);
+          if (hOrient == ORIENT_LEFT_RIGHT) { 
+            l_old = pos_ag;	r_old = pos_bg;
+            raw_a = DIAL_TO_RAW(l_set, hOrigin);
+            raw_b = DIAL_TO_RAW(r_set, hOrigin);
+          } else { 
+            r_old = pos_ag;	l_old = pos_bg;
+            raw_a = DIAL_TO_RAW(r_set, hOrigin);
+            raw_b = DIAL_TO_RAW(l_set, hOrigin);
+          }
+          h0_old = (r_old-l_old)/2;	width_old = l_old+r_old;
+          arrived = (pos_a == raw_a) && (pos_b == raw_b);
+          DEBUG_PRINT3(5,"hDONE: pos_a = %d, pos_b = %d, arrived = %d", pos_a, pos_b, arrived);
+          PVPUT(l_RB, l_old);
+          PVPUT(r_RB, r_old);
+          PVPUT(width_RB, width_old);
+          PVPUT(h0_RB, h0_old);
         }
-        PVPUT(width_RB, l_RB+r_RB);
-        PVPUT(h0_RB, (r_RB-l_RB)/2);
-        DEBUG_PRINT(2,"update_positions: efSet(new_H_RB)");
-        efSet (new_H_RB);	/* new readback data available */
-        PVPUT(hBusy,   MOTOR_IDLE);
-        /*
-         * keep track of last known good values
-         * to impose motor limits
-         */
-        l_old = l_RB;	r_old = r_RB;
-        h0_old = h0_RB;	width_old = width_RB;
+        TARGETS_READ(h, hBusy, l, r, h0, width);
       }
       /* vertical */
       if (!strcmp(id, vID)) { 
-        if (vOrient == ORIENT_TOP_BOTTOM) { 
-          PVPUT(t_RB, pos_ag);
-          PVPUT(b_RB, pos_bg);
-        } else { 
-          PVPUT(b_RB, pos_ag);
-          PVPUT(t_RB, pos_bg);
+        v_silent = 0;
+        v_killed = 0;
+        if (v_state != TARGET_LOST) {
+          if (v_state == TARGET_STALE) TAKE_ALL(v, b, t, v0, height);
+          pos_ag = RAW_TO_DIAL(pos_a, vOrigin);
+          pos_bg = RAW_TO_DIAL(pos_b, vOrigin);
+          if (vOrient == ORIENT_TOP_BOTTOM) { 
+            t_old = pos_ag;	b_old = pos_bg;
+            raw_a = DIAL_TO_RAW(t_set, vOrigin);
+            raw_b = DIAL_TO_RAW(b_set, vOrigin);
+          } else { 
+            b_old = pos_ag;	t_old = pos_bg;
+            raw_a = DIAL_TO_RAW(b_set, vOrigin);
+            raw_b = DIAL_TO_RAW(t_set, vOrigin);
+          }
+          v0_old = (t_old-b_old)/2;	height_old = t_old+b_old;
+          arrived = (pos_a == raw_a) && (pos_b == raw_b);
+          DEBUG_PRINT3(5,"vDONE: pos_a = %d, pos_b = %d, arrived = %d", pos_a, pos_b, arrived);
+          PVPUT(t_RB, t_old);
+          PVPUT(b_RB, b_old);
+          PVPUT(height_RB, height_old);
+          PVPUT(v0_RB, v0_old);
         }
-        PVPUT(height_RB, t_RB+b_RB);
-        PVPUT(v0_RB, (t_RB-b_RB)/2);
-        efSet (new_V_RB);	/* new readback data available */
-        PVPUT(vBusy,   MOTOR_IDLE);
-        /*
-         * keep track of last known good values
-         * to impose motor limits
-         */
-        t_old = t_RB;	b_old = b_RB;
-        v0_old = v0_RB;	height_old = height_RB;
+        TARGETS_READ(v, vBusy, b, t, v0, height);
       }
     } state idle
   }

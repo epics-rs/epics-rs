@@ -2,11 +2,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asyn_rs::interfaces::motor::AsynMotor;
-use epics_base_rs::runtime::answered;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
-use tokio::sync::mpsc;
 
 use motor_rs::builder::MotorBuilder;
 use motor_rs::flags::*;
@@ -314,7 +313,7 @@ async fn test_poll_loop_lifecycle() {
     let poll_loop = motor_rs::poll_loop::MotorPollLoop::new(
         motor_rs::poll_loop::PollerInbox {
             poll: poll_cmd_rx,
-            commands: answered::channel().1,
+            commands: mpsc::unbounded_channel().1,
         },
         motor,
         {
@@ -365,7 +364,7 @@ async fn test_zero_idle_interval_is_event_only_not_busy_spin() {
     let poll_loop = motor_rs::poll_loop::MotorPollLoop::new(
         motor_rs::poll_loop::PollerInbox {
             poll: poll_cmd_rx,
-            commands: answered::channel().1,
+            commands: mpsc::unbounded_channel().1,
         },
         motor,
         {
@@ -435,7 +434,7 @@ async fn test_idle_poll_change_detection_suppresses_unchanged_reposts() {
     let poll_loop = motor_rs::poll_loop::MotorPollLoop::new(
         motor_rs::poll_loop::PollerInbox {
             poll: poll_cmd_rx,
-            commands: answered::channel().1,
+            commands: mpsc::unbounded_channel().1,
         },
         motor,
         {
@@ -770,7 +769,7 @@ async fn failed_poll_posts_comms_error_status() {
     let poll_loop = motor_rs::poll_loop::MotorPollLoop::new(
         motor_rs::poll_loop::PollerInbox {
             poll: poll_cmd_rx,
-            commands: answered::channel().1,
+            commands: mpsc::unbounded_channel().1,
         },
         motor,
         {
@@ -949,7 +948,7 @@ fn failing_poll_loop(
     let poll_loop = motor_rs::poll_loop::MotorPollLoop::new(
         motor_rs::poll_loop::PollerInbox {
             poll: poll_cmd_rx,
-            commands: answered::channel().1,
+            commands: mpsc::unbounded_channel().1,
         },
         motor,
         {
@@ -1463,7 +1462,7 @@ async fn the_axis_polls_with_no_record_request() {
     let poll_loop = motor_rs::poll_loop::MotorPollLoop::new(
         motor_rs::poll_loop::PollerInbox {
             poll: poll_cmd_rx,
-            commands: answered::channel().1,
+            commands: mpsc::unbounded_channel().1,
         },
         motor.clone(),
         subscribers,
@@ -1550,7 +1549,7 @@ async fn force_poll_does_not_reload_the_forced_fast_polls() {
     let polls = Arc::new(AtomicUsize::new(0));
     let motor: Arc<Mutex<dyn AsynMotor>> = Arc::new(Mutex::new(Counting(polls.clone())));
     let (poll_cmd_tx, poll_cmd_rx) = mpsc::channel(16);
-    let (motor_cmd_tx, motor_cmd_rx) = answered::channel();
+    let (motor_cmd_tx, motor_cmd_rx) = mpsc::unbounded_channel();
     let (io_intr_tx, mut io_intr_rx) = mpsc::channel::<()>(64);
     tokio::spawn(async move { while io_intr_rx.recv().await.is_some() {} });
     let poll_loop = motor_rs::poll_loop::MotorPollLoop::new(

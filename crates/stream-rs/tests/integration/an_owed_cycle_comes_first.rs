@@ -468,7 +468,13 @@ fn before_a_line_that_comes_to_a_halt() {
     test_block_on(async {
         let (ioc, go) = asked_behind_slow(LF, 100_000, "5|TIMEOUT|TIMEOUT").await;
         timers_due(Duration::from_millis(100));
+        let (read, waits) = channel();
+        *ioc.go.lock().unwrap() = Some(waits);
         go.send(()).unwrap();
+        // REC takes the 5 within the port's read only while no cycle holds it
+        ioc.until("SLOW.PACT", "0").await;
+        ioc.while_held("REC", || ());
+        read.send(()).unwrap();
         driver(&ioc, Ioc::port_idle);
         let time = *ioc.read_time.lock().unwrap();
         assert!(time < Duration::from_secs(50), "{time:?}");

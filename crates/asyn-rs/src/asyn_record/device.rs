@@ -88,7 +88,7 @@ impl DeviceSupport for AsynRecordDevice {
 
     /// C `getIoIntInfo`'s `*iopvt = pasynRecPvt->ioScanPvt` (asynRecord.c:595) —
     /// the scan list the driver callbacks fire into.
-    fn io_intr_receiver(&mut self) -> Option<tokio::sync::mpsc::Receiver<()>> {
+    fn io_intr_receiver(&mut self) -> Option<epics_libcom_rs::runtime::sync::mpsc::Receiver<()>> {
         self.scan.as_ref()?.take_receiver()
     }
 

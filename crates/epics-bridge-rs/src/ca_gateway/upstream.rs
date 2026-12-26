@@ -641,7 +641,7 @@ impl Wait {
 #[cfg(tokio_backend)]
 #[derive(Default)]
 struct Wakes {
-    task: futures_util::task::AtomicWaker,
+    task: epics_base_rs::runtime::sync::AtomicWaker,
     woken: std::sync::atomic::AtomicU16,
 }
 

@@ -19,7 +19,6 @@
 //! can pin its own copy of the predicate to it.
 
 pub mod accept;
-pub mod answered;
 pub mod background;
 pub mod blocking_io;
 pub mod build_info;

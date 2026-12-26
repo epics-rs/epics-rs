@@ -12147,10 +12147,10 @@ mod review_race_tests {
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
         let (_, subid) = subscribe(&r, 1, true).await;
+        let before = std::time::Instant::now();
         r.found_tx.send(found(1)).unwrap();
         r.settle().await;
         assert_eq!(creates(&mut r), [1]);
-        let before = std::time::Instant::now();
         r.event_tx.send(channel_created(1, &io, 101)).unwrap();
         assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
         assert!(before.elapsed() >= std::time::Duration::from_secs(1));

@@ -190,6 +190,20 @@ int	kind;
 #define STAMP(VAR)	monoMove_seconds(pvTimeStamp(VAR))
 #define ARRIVED(VAR)	(2 + STAMP(VAR))
 
+/* Where a request stands to a press of STOP that is told now. Its PV may be read
+ * before its event is told. The events come in the order of the puts, so one that
+ * is not told as a press is was typed behind it. A look that hears no press ends
+ * that: the event may never come, as a record need not tell every value. */
+#define BEHIND	1	/* a press, or first seen now, and not told yet */
+#define OVERDUE	2	/* seen at the look before, which heard no press; not told yet */
+#define LATE	4	/* was BEHIND, and told since the look */
+#define NEW	8	/* told now, or since the look before: on either side */
+#define WAITED	16	/* at the look before */
+#define HELD	32	/* when the motors were stopped, so its pass only shows it */
+int	stands[KINDS];	/* [0] is a tweak */
+int	standing;	/* one or more of those that wait stand so */
+#define IS_HELD	(stands[serving] == HELD || (!serving && (standing & HELD)))
+
 /* What the events told last, and when it was typed: a motor record tells a value
  * again, with a new time, when it turns towards it, and a limit that draws one
  * in makes no new request of it. */
@@ -204,6 +218,10 @@ double	toldAt[KINDS];
 			toldAt[WHAT] = ARRIVED(SEEN); \
 		} \
 		told[WHAT] = SEEN; \
+		if (IS_TOLD(WHAT, typed[WHAT], LO, HI)) { \
+			if (stands[WHAT] == BEHIND) stands[WHAT] = LATE; \
+			if (stands[WHAT] == OVERDUE) stands[WHAT] = WAITED; \
+		} \
 	}
 
 #define GIVE(WHAT, VAR, X) \
@@ -224,15 +242,12 @@ double	shown;
 		pvPut(VAR); \
 	}
 
-/* It waited when the motors were stopped. */
-int	held;
-
 /* The PV is read, as an event may be the late echo of an earlier put; the
  * events of its monitored twin SEEN tell when it was typed, as a record that
  * is processed later has a new time. A request that a limit draws in is not a
- * new one: it stays held, and as old as it was. An ECHO is the readback, put
- * back by the PV's own record, and nobody's request: it is taken over as it is
- * AT_RDBK, or else by a pass that sends no motor. */
+ * new one: it stands as it did, and is as old as it was. An ECHO is the
+ * readback, put back by the PV's own record, and nobody's request: it is taken
+ * over as it is AT_RDBK, or else by a pass that sends no motor. */
 double	own;
 int	echo;
 int	fresh;
@@ -253,7 +268,8 @@ int	fresh;
 				DROP(WHAT); \
 			} else { \
 				if (!WAITS(WHAT) || !SAME(VAR, CLAMPED(typed[WHAT], LO, HI))) { \
-					held = echo; \
+					if (serving == WHAT && stands[WHAT] == HELD) stands[0] = HELD; \
+					stands[WHAT] = (echo ? HELD : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? NEW : BEHIND); \
 				} \
 				typedAt[WHAT] = (echo ? AN_ECHO : fresh && IS_TOLD(WHAT, VAR, LO, HI) ? toldAt[WHAT] : ARRIVED(VAR)); \
 				typed[WHAT] = VAR; \
@@ -284,30 +300,34 @@ int	fresh;
 /* Those that remain are taken in the order they were typed. */
 #define FIND_NEXT \
 	if (asked != ASKED_AGAIN) asked = 0; \
+	standing = 0; \
 	for (kind = KINDS - 1; kind; kind--) { \
-		if (WAITS(kind) && (typedAt[asked] == 0 || BEATS(asked, kind))) asked = kind; \
+		if (WAITS(kind)) { \
+			standing = standing | stands[kind]; \
+			if (typedAt[asked] == 0 || BEATS(asked, kind)) asked = kind; \
+		} \
 	}
 int	looks;	/* the start is over, which writes the setpoints itself */
 #define REQUESTS	if (looks) { SETPOINTS; FIND_NEXT; }
 
-/* Between two moves: a hold ends with the request it was for. */
+/* Between two moves. */
 #define BY_TYPING	1
 #define BY_TWEAK	2
 #define BY_PUT	4
 #define WAITING \
-	(BY_TYPING*(asked != 0) + BY_TWEAK*(TWEAKED != 0) + BY_PUT*(putVals != 0))
+	(BY_TYPING*((standing & (NEW | WAITED | HELD)) != 0) + BY_TWEAK*(TWEAKED != 0) \
+	+ BY_PUT*(putVals != 0))
 int	waits;	/* at this look */
 int	waited;	/* at the look before, and since then */
 #define LOOK \
 	LISTEN; \
 	if (pressed && (waited & waits)) { \
-		HOLD(waited & waits); \
+		HOLD(waited & waits, NEW | WAITED | HELD); \
 		TELL_STOPPED; \
 	} \
 	HEARD; \
-	if (!asked && !(TWEAKED)) held = 0
-#define UNSEEN \
-	(looks && ((WAITING & ~waited) || (!(waited & BY_TYPING) && SETPOINTS_TOLD)))
+	if (!(TWEAKED)) stands[0] = NEW
+#define UNSEEN	(looks && ((WAITING & ~waited) || SETPOINTS_TOLD))
 /* STOP pressed in the start holds what waited as it was heard. What was typed
  * cannot be told from the start's own puts there, so all of it is held, or
  * nothing when Put came behind the press. */
@@ -323,6 +343,10 @@ int	stopped;	/* what such a press holds */
 			waited = (putVals && !(stopped & BY_PUT) ? 0 : stopped); \
 		} \
 		looks = 1; \
+		REQUESTS; \
+		for (kind = KINDS - 1; kind; kind--) { \
+			if (stands[kind] == BEHIND) stands[kind] = NEW; \
+		} \
 	} \
 	pvGet(movingNow); \
 	LOOK; \
@@ -395,9 +419,16 @@ int	button;	/* the tweak that is served */
 	sprintf(seqMsg2, "Command ignored"); \
 	pvPut(seqMsg2)
 
-/* What waited is not done any more, so Moving ends: its pass only shows it. */
-#define HOLD(WHAT) \
-	held = (((WHAT) & ~BY_PUT) != 0); \
+/* What waited is not done any more, so Moving ends: its pass only shows it. Of
+ * the setpoints that is so for those that stand as in WHICH. */
+#define HOLD(WHAT, WHICH) \
+	for (kind = KINDS - 1; kind; kind--) { \
+		if (((WHAT) & BY_TYPING) && WAITS(kind) && (stands[kind] & (WHICH))) { \
+			stands[kind] = HELD; \
+			standing = standing | HELD; \
+		} \
+	} \
+	if ((WHAT) & BY_TWEAK) stands[0] = HELD; \
 	DONE = 1; \
 	if ((WHAT) & BY_PUT) { \
 		TAKE_PUT; \
@@ -414,8 +445,8 @@ int	button;	/* the tweak that is served */
  * where it was sent, or rests, tells of it in no other way. The monitored twin
  * of its STOP is TOLD every press, also one that comes while the program is
  * busy, and the program's own; a press holds what waited at the look before it,
- * and what is typed after it is done. So what waits is read before the presses:
- * one that is older than what was typed is told before it. */
+ * and what is typed after it is done. What waits is read before the presses, so
+ * that one is told which is older than an event that was read. */
 int	pressed;
 
 /* The motor's IOC says whether a press came before the setpoint of the move: it
@@ -449,8 +480,16 @@ int	sentAgain;
 	waits = (looks ? WAITING : 0); \
 	HEAR_STOPS
 #define HEARD \
+	for (kind = KINDS - 1; kind; kind--) { \
+		if (stands[kind] == BEHIND || (stands[kind] == OVERDUE && pressed)) { \
+			stands[kind] = (pressed ? BEHIND : OVERDUE); \
+		} else if (stands[kind] != HELD) { \
+			stands[kind] = WAITED; \
+		} \
+	} \
+	FIND_NEXT; \
 	pressed = 0; \
-	waited = (waits & WAITING)
+	waited = ((waits | BY_TYPING) & WAITING)
 
 /* A press that is not heard yet may be why. It is told before the setpoint that
  * went back by it, so each is read once, and then its press is heard. */
@@ -466,13 +505,16 @@ int	lost;
 		} \
 	}
 
-/* On the way to the motors: the drive is held, and what was typed behind it. */
+/* On the way to the motors: the drive is held, and what was typed behind it,
+ * but for a request that is not told as the press is. */
 #define LOOK_FOR_STOP \
 	HEAR_STOPS; \
 	if (pressed) { \
 		REQUESTS; \
-		if (putVals || (autoMode && !held)) { \
-			HOLD(BY_TYPING | BY_PUT); \
+		if (putVals || (autoMode && (WAITING || (standing & LATE) \
+		|| !(stands[serving] & (BEHIND | OVERDUE | HELD))))) { \
+			if (!(stands[serving] & (BEHIND | OVERDUE))) stands[serving] = HELD; \
+			HOLD(WAITING | BY_TYPING | BY_PUT, LATE | NEW | WAITED | HELD); \
 			TELL_STOPPED; \
 		} \
 		pressed = 0; \
@@ -493,10 +535,11 @@ int	lost;
  * SPMG or another client, or a STOP whose event was lost with the line. */
 #define STRAYED(MOTOR, CMD, TARGET) \
 	((sent & (MOTOR)) && pvGet(CMD) == pvStatOK && CMD != TARGET)
+#define ALL_THAT_WAIT	(BEHIND | OVERDUE | LATE | NEW | WAITED | HELD)
 #define HOLD_REQUESTS(ANY_STRAYED) \
 	LISTEN; \
-	if (waits && (refused || limitStop != NO_LIMIT || pressed || ANY_STRAYED)) { \
-		HOLD(waits); \
+	if ((waits || asked) && (refused || limitStop != NO_LIMIT || pressed || ANY_STRAYED)) { \
+		HOLD(waits | BY_TYPING, ALL_THAT_WAIT); \
 		if (!refused && limitStop == NO_LIMIT) { \
 			TELL_STOPPED; \
 		} \
@@ -507,7 +550,7 @@ int	lost;
 #define HOLD_PUT \
 	LISTEN; \
 	if (pressed && (waits & BY_PUT)) { \
-		HOLD(waits); \
+		HOLD(waits | BY_TYPING, ALL_THAT_WAIT); \
 		TELL_STOPPED; \
 	} \
 	HEARD

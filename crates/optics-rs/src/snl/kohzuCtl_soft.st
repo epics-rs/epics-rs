@@ -1133,7 +1133,7 @@ state moveKohzu {
 			KEEP_SETPOINTS;
 		}
 	}
-	when (held && putPass == NO_PUT && !willViolateLimit) {
+	when (IS_HELD && putPass == NO_PUT && !willViolateLimit) {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 

@@ -1272,7 +1272,7 @@ state moveKohzu {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 
-	when (held && putPass == NO_PUT) {
+	when (IS_HELD && putPass == NO_PUT) {
 		kohzuDone = 1;
 	} state waitForCmndEnter
 

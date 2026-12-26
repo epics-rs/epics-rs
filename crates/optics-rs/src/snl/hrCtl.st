@@ -1503,7 +1503,7 @@ ss hr_Ctl
 			LOOK_FOR_PUT;
 			LOOK_FOR_STOP;
 		}
-		when (held && putPass == NO_PUT) {
+		when (IS_HELD && putPass == NO_PUT) {
 			hr_Done = 1;
 		} state waitForCmndEnter
 

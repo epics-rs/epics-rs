@@ -1626,8 +1626,15 @@ impl Scene {
     async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
         r.rests().await;
         self.assert_held_in(r, e, mode);
-        assert!(self.at(r) < 10.9, "{}", r.shown());
+        self.assert_stopped_short_of(r, r.f(r.prog.theta));
         self.stays(r).await;
+    }
+
+    /// Stopped on the way to 11 degrees, and not sent on to `held` after that.
+    fn assert_stopped_short_of(&self, r: &Rig, held: f64) {
+        let at = self.at(r);
+        let short = at < 10.9 && (at - held).abs() > 1e-3;
+        assert!(short, "{at} {held} {}", r.shown());
     }
 
     fn assert_held_in(&self, r: &Rig, e: f64, mode: f64) {
@@ -1717,9 +1724,24 @@ impl Scene {
     /// `target`, a setpoint of the motors, can hold the program in calcMovements,
     /// `put1` in the drive, behind the motors' puts, and a motor behind its own.
     async fn start_held_by(&self, target: &str) -> (Rig, Arc<Mutex<Option<Hold>>>) {
+        self.start_held_by_each(&[target]).await
+    }
+
+    async fn start_held_by_each(&self, targets: &[&str]) -> (Rig, Arc<Mutex<Option<Hold>>>) {
+        let (builder, records, hold) = self.holding(IocBuilder::new(), targets);
+        let r = local_on(builder, self.prog, &self.axes, &records).await;
+        self.auto(&r).await;
+        (r, hold)
+    }
+
+    fn holding(
+        &self,
+        builder: IocBuilder,
+        targets: &[&str],
+    ) -> (IocBuilder, String, Arc<Mutex<Option<Hold>>>) {
         let hold = Arc::<Mutex<Option<Hold>>>::default();
         let held = hold.clone();
-        let builder = IocBuilder::new().register_subroutine("hold", move |_| {
+        let builder = builder.register_subroutine("hold", move |_| {
             let here =
                 |h: &mut Hold| seq_current_state(h.tid).is_some_and(|now| now.starts_with(h.state));
             let hold = held.lock().unwrap().take_if(here);
@@ -1728,20 +1750,23 @@ impl Scene {
             }
             Ok(0)
         });
-        let rtyp = if target == self.put1() {
-            "bo"
-        } else if self.prog.motors.contains(&target) {
-            "motor"
-        } else {
-            "ao"
+        let rtyp = |target: &str| {
+            if target == self.put1() {
+                "bo"
+            } else if target == self.prog.msg1 {
+                "stringin"
+            } else if self.prog.motors.contains(&target) {
+                "motor"
+            } else {
+                "ao"
+            }
         };
-        let records = format!(
-            "record({rtyp}, \"{target}\") {{ field(FLNK, \"M:hold\") }}\n\
-             record(sub, \"M:hold\") {{ field(SNAM, \"hold\") }}\n"
-        );
-        let r = local_on(builder, self.prog, &self.axes, &records).await;
-        self.auto(&r).await;
-        (r, hold)
+        let mut records = String::from("record(sub, \"M:hold\") { field(SNAM, \"hold\") }\n");
+        for target in targets {
+            let rtyp = rtyp(target);
+            records += &format!("record({rtyp}, \"{target}\") {{ field(FLNK, \"M:hold\") }}\n");
+        }
+        (builder, records, hold)
     }
 
     /// The encoder of the first motor creeps on while the program shows the end
@@ -2203,17 +2228,32 @@ impl Scene {
     /// `factor` times the energy, typed in the start and then `go`, Put or Auto,
     /// sends no motor when STOP was pressed in it, too. The next Put does.
     async fn a_stop_in_the_start(self, by: &str, go: &str, factor: f64) {
+        let r = self.stopped_in_the_start(by, go, factor, "").await;
+        self.starts_held(&r, factor).await;
+    }
+
+    /// The same for an energy that the program hears nothing of.
+    async fn a_stop_in_the_start_of_a_request_never_told(self, factor: f64) {
+        let untold = format!("record(ao, \"{}\") {{ field(DISA, \"1\") }}\n", self.prog.e);
         let r = self
-            .typed_in_the_start(
-                by,
-                &[
-                    (self.prog.e, &format!("(B<11)*A*{factor}")),
-                    (go, "B<11"),
-                    (&self.first("STOP"), "B<11"),
-                    ("M:told.A", "B<11"),
-                ],
-            )
+            .stopped_in_the_start(self.prog.ack, self.prog.mode, factor, &untold)
             .await;
+        self.starts_held(&r, factor).await;
+    }
+
+    async fn stopped_in_the_start(&self, by: &str, go: &str, factor: f64, more: &str) -> Rig {
+        let typed = [
+            (self.prog.e, &*format!("(B<11)*A*{factor}")),
+            (go, "B<11"),
+            (&*self.first("STOP"), "B<11"),
+            ("M:told.A", "B<11"),
+        ];
+        let r = self.typing_in_the_start(by, &typed, more).await;
+        r.all_typed(typed.len()).await;
+        r
+    }
+
+    async fn starts_held(&self, r: &Rig, factor: f64) {
         r.rests().await;
         for a in self.axes.iter() {
             let sent = r.f(&format!("M:{}.VAL", a.name));
@@ -2222,7 +2262,7 @@ impl Scene {
         assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
         r.ready(0.0).await;
         let degrees = (10_f64.to_radians().sin() / factor).asin().to_degrees();
-        self.put_to(&r, degrees).await;
+        self.put_to(r, degrees).await;
     }
 
     /// STOP is pressed while the start waits for the first motor to be within
@@ -2768,7 +2808,7 @@ impl Scene {
         assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
-        assert!(self.at(&r) < 10.9, "{shown}");
+        self.assert_stopped_short_of(&r, 10.6);
         self.stays(&r).await;
         self.put_to(&r, 10.6).await;
         r.rests().await;
@@ -2803,7 +2843,7 @@ impl Scene {
         r.until("the tweak taken", |r| r.f("M:HR1_worldIncBO") == 0.0)
             .await;
         r.rests().await;
-        assert!(self.at(&r) < 10.9, "{}", r.shown());
+        self.assert_stopped_short_of(&r, r.f("M:HR1_phi1SetAO") / self.degree);
         self.stays(&r).await;
     }
 
@@ -2851,7 +2891,7 @@ impl Scene {
         self.completes(&r, put).await;
         r.rests().await;
         self.assert_told_of_the_stop(&r, 1.0);
-        assert!(self.at(&r) < 10.9, "{}", r.shown());
+        self.assert_stopped_short_of(&r, 10.6);
         self.stays(&r).await;
         // C defect kept: the soft program's Lambda and Theta records, which were
         // not sent, can take their readback at the end, and E follows them.
@@ -3459,27 +3499,39 @@ impl Scene {
         }
     }
 
-    /// The second is typed while the program writes what the first one gives.
-    /// `put_moving` is processed with every setpoint.
-    async fn one_behind_another(self, put_moving: &str, state: &'static str, kinds: &str) {
+    /// `M:type.B` is typed into `pv` as the program writes a setpoint in `state`,
+    /// once, after its thread is given. `put_moving` is processed with every
+    /// setpoint.
+    fn typing(
+        builder: IocBuilder,
+        put_moving: &str,
+        state: &'static str,
+        pv: &str,
+    ) -> (IocBuilder, String, Arc<Mutex<Option<SeqThreadId>>>) {
         let waits = Arc::<Mutex<Option<SeqThreadId>>>::default();
         let second = waits.clone();
-        let builder = IocBuilder::new().register_subroutine("second", move |record| {
+        let builder = builder.register_subroutine("second", move |record| {
             let here = |tid: &mut SeqThreadId| seq_current_state(*tid) == Some(state);
             let now = second.lock().unwrap().take_if(here).is_some();
             record.put_field("VAL", EpicsValue::Double(f64::from(now)))?;
             Ok(0)
         });
-        let kind = "ELT".find(&kinds[1..]).unwrap();
-        let p = self.prog;
         let records = format!(
             "record(bo, \"{put_moving}\") {{ field(FLNK, \"M:second\") }}\n\
              record(sub, \"M:second\") {{ field(SNAM, \"second\") field(FLNK, \"M:type\") }}\n\
              record(calcout, \"M:type\") {{ field(INPA, \"M:second\") field(CALC, \"A\")\
              field(OOPT, \"When Non-zero\") field(DOPT, \"Use OCAL\") field(OCAL, \"B\")\
-             field(OUT, \"{} PP\") }}\n",
-            [p.e, p.lambda, p.theta][kind]
+             field(OUT, \"{pv} PP\") }}\n"
         );
+        (builder, records, waits)
+    }
+
+    /// The second is typed while the program writes what the first one gives.
+    async fn one_behind_another(self, put_moving: &str, state: &'static str, kinds: &str) {
+        let kind = "ELT".find(&kinds[1..]).unwrap();
+        let p = self.prog;
+        let second = [p.e, p.lambda, p.theta][kind];
+        let (builder, records, waits) = Self::typing(IocBuilder::new(), put_moving, state, second);
         let r = local_on(builder, p, &self.axes, &records).await;
         self.auto(&r).await;
         let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
@@ -3918,6 +3970,163 @@ impl Scene {
         self.settled(&r).await;
     }
 
+    /// `e` stands in its PV, and its event is not told before `tell`: a record
+    /// that is disabled tells its value once, as it goes into that alarm.
+    async fn type_untold(&self, r: &Rig, e: f64) {
+        r.put(&self.of_e("DISA"), 1.0).await;
+        r.put(&self.of_e("PROC"), 1.0).await;
+        r.put(self.prog.e, e).await;
+        assert_eq!(r.f(self.prog.e), e);
+    }
+
+    async fn tell(&self, r: &Rig) {
+        r.put(&self.of_e("DISA"), 0.0).await;
+        r.put(&self.of_e("PROC"), 1.0).await;
+    }
+
+    fn of_e(&self, field: &str) -> String {
+        format!("{}.{field}", self.prog.e.trim_end_matches(".VAL"))
+    }
+
+    /// Events are told in the order of the puts: STOP is told, the energy is not,
+    /// so it was typed behind it. The program finds it in its PV at that look
+    /// all the same, which holds `older`; then the next motor's STOP is told.
+    async fn a_request_behind_a_stop_told_late(self, echo: &str, older: (&str, f64)) {
+        let (r, hold) = self.start_held_by_each(&[echo, self.prog.msg1]).await;
+        let mut told = DbSubscription::subscribe(&r.ioc, self.prog.msg1)
+            .await
+            .unwrap();
+        let e = self.energy(&r, 10.5);
+        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
+        r.put(older.0, older.1).await;
+        r.until("the move over", |_| hold.lock().unwrap().is_none())
+            .await;
+        let [first, .., last] = self.prog.motors else {
+            unreachable!()
+        };
+        r.put(&format!("{first}.STOP"), 1.0).await;
+        self.type_untold(&r, e).await;
+        let in_the_look = self.hold(&r, &hold, "waitForCmndReady");
+        drop(behind_the_move);
+        r.until("the first STOP told", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.put(&format!("{last}.STOP"), 1.0).await;
+        self.tell(&r).await;
+        drop(in_the_look);
+        self.reached(&r, e).await;
+        let told = std::iter::from_fn(|| told.try_recv_event().ok());
+        let stopped = EpicsValue::String("Move stopped, new request not done".into());
+        assert!(
+            told.into_iter()
+                .any(|m| m.value().as_value() == Some(&stopped)),
+            "{}",
+            r.shown()
+        );
+    }
+
+    /// The same with the energy on its way to the motors.
+    async fn a_drive_behind_a_stop_told_late(self, target: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        let e = self.energy(&r, 11.0);
+        self.type_untold(&r, e).await;
+        let go = self.hold(&r, &hold, "calcMovements");
+        r.put(self.prog.moving, 1.0).await;
+        r.until("calcMovements", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.stop(&r).await;
+        drop(go);
+        self.reached(&r, e).await;
+        self.tell(&r).await;
+        r.idle().await;
+        self.put_to(&r, 11.0).await;
+    }
+
+    /// Told before the STOP, and seen before that: it is held.
+    async fn a_stop_behind_a_request_told_late(self, target: &str) {
+        let (r, hold) = self.start_held_by(target).await;
+        let e = self.energy(&r, 11.0);
+        self.type_untold(&r, e).await;
+        let go = self.hold(&r, &hold, "calcMovements");
+        r.put(self.prog.moving, 1.0).await;
+        r.until("calcMovements", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.tell(&r).await;
+        self.stop(&r).await;
+        drop(go);
+        self.held(&r, e).await;
+        assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
+    }
+
+    /// The energy, typed behind the STOP, is driven. A tweak pressed ahead of it
+    /// is held all the same.
+    async fn a_tweak_and_a_stop_ahead_of_a_drive(
+        self,
+        target: &str,
+        (step, unit, up): (&str, f64, &str),
+    ) {
+        let (r, hold) = self.start_held_by(target).await;
+        let e = self.energy(&r, 11.0);
+        let to = self.energy(&r, 10.6);
+        r.put(step, (to - e) * unit).await;
+        self.type_untold(&r, e).await;
+        let go = self.hold(&r, &hold, "calcMovements");
+        r.put(self.prog.moving, 1.0).await;
+        r.until("calcMovements", |_| hold.lock().unwrap().is_none())
+            .await;
+        r.put(up, 1.0).await;
+        self.stop(&r).await;
+        drop(go);
+        r.until("the tweak shown", |r| {
+            r.f(up) == 0.0 && (r.f(self.prog.e) / to - 1.0).abs() < 1e-6
+        })
+        .await;
+        r.idle().await;
+        r.rests().await;
+        assert!((self.at(&r) - 11.0).abs() < 1e-3, "{}", r.shown());
+        self.stays(&r).await;
+    }
+
+    async fn reached(&self, r: &Rig, e: f64) {
+        r.until("the energy reached", |r| {
+            (r.f(self.prog.e_rdbk) / e - 1.0).abs() < 1e-5
+        })
+        .await;
+        r.rests().await;
+        r.moving_ends().await;
+        assert!(
+            (r.f(self.prog.e_rdbk) / e - 1.0).abs() < 1e-5,
+            "{}",
+            r.shown()
+        );
+    }
+
+    /// An event that never comes says nothing of a STOP: the energy is seen at
+    /// one look after the other and counts like any that is told.
+    async fn a_stop_behind_a_request_never_told(self, echo: &str) {
+        let (r, hold) = self.start_held_by(echo).await;
+        let e = self.energy(&r, 10.5);
+        let go = self.to_be_held_behind_the_move(&r, &hold).await;
+        self.type_untold(&r, e).await;
+        r.until("the move over", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.stop(&r).await;
+        drop(go);
+        self.held(&r, e).await;
+        self.settled(&r).await;
+    }
+
+    /// The end of a move that was stopped holds all that is typed by then.
+    async fn a_stop_in_the_move_of_a_request_never_told(self) {
+        let (r, _) = self.start().await;
+        let e = self.energy(&r, 10.5);
+        let _moving = self.sent_to(&r, 11.0).await;
+        self.under_way(&r).await;
+        self.type_untold(&r, e).await;
+        self.stop(&r).await;
+        self.held(&r, e).await;
+        self.put_to(&r, 10.5).await;
+    }
+
     async fn a_stop_before_the_drive(self, target: &str, auto: bool) {
         let (r, hold) = self.start_held_by(target).await;
         r.ready(f64::from(auto)).await;
@@ -3989,6 +4198,35 @@ impl Scene {
         r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
             .await;
         self.ends_at(&r, e, 10.5).await;
+    }
+
+    /// Typed in that pass itself: it is driven, and the held one never.
+    async fn a_request_in_the_pass_of_a_held_one(self, echo: &str, put_moving: &str) {
+        let (builder, holds, hold) = self.holding(IocBuilder::new(), &[echo]);
+        let (builder, types, waits) = Self::typing(builder, put_moving, "eChanged", self.prog.e);
+        let r = local_on(builder, self.prog, &self.axes, &(holds + &types)).await;
+        self.auto(&r).await;
+        let mut sent = DbSubscription::subscribe(&r.motors, &self.first("VAL"))
+            .await
+            .unwrap();
+        let behind_the_move = self.to_be_held_behind_the_move(&r, &hold).await;
+        let (held, e) = (self.energy(&r, 11.0), self.energy(&r, 10.5));
+        r.put("M:type.B", e).await;
+        r.put(self.prog.e, held).await;
+        r.until("the move over", |_| hold.lock().unwrap().is_none())
+            .await;
+        self.stop(&r).await;
+        *waits.lock().unwrap() = Some(r.tid);
+        drop(behind_the_move);
+        r.until("the new one typed", |_| waits.lock().unwrap().is_none())
+            .await;
+        self.reached(&r, e).await;
+        let sent = std::iter::from_fn(|| sent.try_recv_event().ok());
+        let sent: Vec<f64> = sent
+            .filter_map(|val| val.value().as_value()?.to_f64())
+            .collect();
+        let on_to_it = |val: &f64| (val / self.degree - 11.0).abs() < 0.1;
+        assert!(!sent.iter().any(on_to_it), "{sent:?} {}", r.shown());
     }
 
     /// Put waits until the program has stood 0.1 s: STOP comes in that time.
@@ -5073,6 +5311,13 @@ cases! {
     kohzu_a_request_behind_a_stop_at_rest: kohzu().free().a_request_behind_a_stop_at_rest();
     kohzu_a_request_behind_a_stop_behind_the_move: kohzu().free().a_request_behind_a_stop_behind_the_move("M:KohzuThetaCmdAO");
     kohzu_a_request_behind_a_stop_behind_a_held_one: kohzu().free().a_request_behind_a_stop_behind_a_held_one("M:KohzuThetaCmdAO");
+    kohzu_a_request_in_the_pass_of_a_held_one: kohzu().free().a_request_in_the_pass_of_a_held_one("M:KohzuThetaCmdAO", "M:KohzuPutMoving");
+    kohzu_a_request_behind_a_stop_told_late: kohzu().free().a_request_behind_a_stop_told_late("M:KohzuThetaCmdAO", ("M:KohzuPutBO", 1.0));
+    kohzu_a_drive_behind_a_stop_told_late: kohzu().free().a_drive_behind_a_stop_told_late("M:KohzuThetaSetAO");
+    kohzu_a_stop_behind_a_request_told_late: kohzu().free().a_stop_behind_a_request_told_late("M:KohzuThetaSetAO");
+    kohzu_a_tweak_and_a_stop_ahead_of_a_drive: kohzu().free().a_tweak_and_a_stop_ahead_of_a_drive("M:KohzuThetaSetAO", ("M:BraggETweakAI", 1.0, "M:BraggEIncBO"));
+    kohzu_a_stop_behind_a_request_never_told: kohzu().free().a_stop_behind_a_request_never_told("M:KohzuThetaCmdAO");
+    kohzu_a_stop_in_the_move_of_a_request_never_told: kohzu().free().a_stop_in_the_move_of_a_request_never_told();
     kohzu_a_stop_in_the_drive: kohzu().free().a_stop_in_the_drive();
     kohzu_a_stop_in_a_drive_to_where_it_stands: kohzu().free().a_stop_in_a_drive_to_where_it_stands();
     kohzu_a_refusal_and_a_stop_in_the_drive: kohzu().free().a_refusal_and_a_stop_in_the_drive();
@@ -5091,6 +5336,13 @@ cases! {
     kohzu_soft_a_request_behind_a_stop_at_rest: kohzu_soft().free().a_request_behind_a_stop_at_rest();
     kohzu_soft_a_request_behind_a_stop_behind_the_move: kohzu_soft().free().a_request_behind_a_stop_behind_the_move("M:m:ThetaCmd");
     kohzu_soft_a_request_behind_a_stop_behind_a_held_one: kohzu_soft().free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_request_in_the_pass_of_a_held_one: kohzu_soft().free().a_request_in_the_pass_of_a_held_one("M:m:ThetaCmd", "M:m:PutMoving");
+    kohzu_soft_a_request_behind_a_stop_told_late: kohzu_soft().free().a_request_behind_a_stop_told_late("M:m:ThetaCmd", ("M:m:Put", 1.0));
+    kohzu_soft_a_drive_behind_a_stop_told_late: kohzu_soft().free().a_drive_behind_a_stop_told_late("M:m:ThetaSet");
+    kohzu_soft_a_stop_behind_a_request_told_late: kohzu_soft().free().a_stop_behind_a_request_told_late("M:m:ThetaSet");
+    kohzu_soft_a_stop_behind_a_request_never_told: kohzu_soft().free().a_stop_behind_a_request_never_told("M:m:ThetaCmd");
+    kohzu_soft_a_stop_in_the_move_of_a_request_never_told: kohzu_soft().free().a_stop_in_the_move_of_a_request_never_told();
     kohzu_soft_a_stop_in_the_drive: kohzu_soft().free().a_stop_in_the_drive();
     kohzu_soft_a_stop_in_a_drive_to_where_it_stands: kohzu_soft().free().a_stop_in_a_drive_to_where_it_stands();
     kohzu_soft_a_refusal_and_a_stop_in_the_drive: kohzu_soft().free().a_refusal_and_a_stop_in_the_drive();
@@ -5110,6 +5362,14 @@ cases! {
     ml_mono_a_request_behind_a_stop_at_rest: ml_mono().free().a_request_behind_a_stop_at_rest();
     ml_mono_a_request_behind_a_stop_behind_the_move: ml_mono().free().a_request_behind_a_stop_behind_the_move("M:ml_monoThetaCmd");
     ml_mono_a_request_behind_a_stop_behind_a_held_one: ml_mono().free().a_request_behind_a_stop_behind_a_held_one("M:ml_monoThetaCmd");
+    ml_mono_a_request_in_the_pass_of_a_held_one: ml_mono().free().a_request_in_the_pass_of_a_held_one("M:ml_monoThetaCmd", "M:ml_monoPutMoving");
+    ml_mono_a_request_behind_a_stop_told_late: ml_mono().free().a_request_behind_a_stop_told_late("M:ml_monoThetaCmd", ("M:ml_monoPut", 1.0));
+    ml_mono_a_drive_behind_a_stop_told_late: ml_mono().free().a_drive_behind_a_stop_told_late("M:ml_monoThetaSet");
+    ml_mono_a_stop_behind_a_request_told_late: ml_mono().free().a_stop_behind_a_request_told_late("M:ml_monoThetaSet");
+    ml_mono_a_tweak_and_a_stop_ahead_of_a_drive: ml_mono().free().a_tweak_and_a_stop_ahead_of_a_drive("M:ml_monoThetaSet", ("M:ml_monoETweak", 1.0, "M:ml_monoEInc"));
+    ml_mono_a_stop_in_the_start_of_a_request_never_told: ml_mono().free().a_stop_in_the_start_of_a_request_never_told(0.95);
+    ml_mono_a_stop_behind_a_request_never_told: ml_mono().free().a_stop_behind_a_request_never_told("M:ml_monoThetaCmd");
+    ml_mono_a_stop_in_the_move_of_a_request_never_told: ml_mono().free().a_stop_in_the_move_of_a_request_never_told();
     ml_mono_a_stop_in_the_drive: ml_mono().free().a_stop_in_the_drive();
     ml_mono_a_stop_in_a_drive_to_where_it_stands: ml_mono().free().a_stop_in_a_drive_to_where_it_stands();
     ml_mono_a_refusal_and_a_stop_in_the_drive: ml_mono().free().a_refusal_and_a_stop_in_the_drive();
@@ -5128,6 +5388,15 @@ cases! {
     hr_a_request_behind_a_stop_at_rest: hr().free().a_request_behind_a_stop_at_rest();
     hr_a_request_behind_a_stop_behind_the_move: hr().free().a_request_behind_a_stop_behind_the_move("M:HR1_phi1CmdAO");
     hr_a_request_behind_a_stop_behind_a_held_one: hr().free().a_request_behind_a_stop_behind_a_held_one("M:HR1_phi1CmdAO");
+    hr_a_request_in_the_pass_of_a_held_one: hr().free().a_request_in_the_pass_of_a_held_one("M:HR1_phi1CmdAO", "M:HR1_PutMoving");
+    hr_a_request_behind_a_stop_told_late: hr().free().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_PutBO", 1.0));
+    hr_a_request_behind_a_stop_that_holds_the_world: hr().free().a_request_behind_a_stop_told_late("M:HR1_phi1CmdAO", ("M:HR1_worldOffAO", 2_000.0));
+    hr_a_drive_behind_a_stop_told_late: hr().free().a_drive_behind_a_stop_told_late("M:HR1_phi1SetAO");
+    hr_a_stop_behind_a_request_told_late: hr().free().a_stop_behind_a_request_told_late("M:HR1_phi1SetAO");
+    hr_a_tweak_and_a_stop_ahead_of_a_drive: hr().free().a_tweak_and_a_stop_ahead_of_a_drive("M:HR1_phi1SetAO", ("M:HR1_ETweakAI", 1e6, "M:HR1_EIncBO"));
+    hr_a_stop_in_the_start_of_a_request_never_told: hr().free().a_stop_in_the_start_of_a_request_never_told(0.95);
+    hr_a_stop_behind_a_request_never_told: hr().free().a_stop_behind_a_request_never_told("M:HR1_phi1CmdAO");
+    hr_a_stop_in_the_move_of_a_request_never_told: hr().free().a_stop_in_the_move_of_a_request_never_told();
     hr_a_stop_behind_a_put: hr().free().a_stop_behind_a_put();
     hr_a_put_in_somebody_else_s_motion_then_a_stop: hr().free().a_put_in_somebody_else_s_motion_then_a_stop();
     hr_a_stop_put_to_0: hr().free().a_stop_put_to_0();

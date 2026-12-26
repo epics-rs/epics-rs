@@ -1184,7 +1184,7 @@ state move_ml_mono {
 		LOOK_FOR_PUT;
 		LOOK_FOR_STOP;
 	}
-	when (held && putPass == NO_PUT) {
+	when (IS_HELD && putPass == NO_PUT) {
 		ml_monoDone = 1;
 	} state waitForCmndEnter
 

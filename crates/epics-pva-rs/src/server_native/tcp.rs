@@ -26661,6 +26661,17 @@ mod reply_order_tests {
         assert_eq!(wire.written(3).await, [2, 1, 3]);
     }
 
+    /// The PUT's update is the last that the ended monitor sends.
+    #[epics_macros_rs::epics_test]
+    async fn the_updates_of_an_ended_monitor_keep_their_place_before_an_answer() {
+        let mut wire = Wire::new(8);
+        let (_monitor, post) = wire.monitor(0).await;
+        post.send(1).unwrap();
+        drop(post);
+        let _end = wire.put(2);
+        assert_eq!(wire.written(2).await, [1, 2]);
+    }
+
     /// A poster gives its PUT's answer once its wake has returned: the monitor
     /// is in the line then, also when another poster's wake was first.
     #[test]
@@ -30731,6 +30742,18 @@ mod hosted_subscriber_tests {
             self.served
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        }
+        /// Without the default's read of the old value, which would count as a
+        /// GET.
+        async fn put_delta_checked(
+            &self,
+            _: crate::server_native::source::AccessChecked,
+            _: Arc<FieldDesc>,
+            _: crate::proto::BitSet,
+            delta: &PvField,
+            _: crate::server_native::source::ChannelContext,
+        ) -> Result<(), OpError> {
+            self.put_value(b"dut", delta.clone()).await
         }
         async fn rpc(&self, _: &[u8], _: FieldDesc, _: PvField) -> Result<RpcReply, OpError> {
             self.served

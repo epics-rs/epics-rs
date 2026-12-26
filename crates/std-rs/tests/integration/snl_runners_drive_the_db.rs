@@ -980,6 +980,7 @@ async fn femto_a_bit_is_followed_whatever_its_clock_says() {
     };
     general_time::register_event_provider("other IOCs", 50, |event| match event {
         7 => Some(WallTime::now().saturating_sub(Duration::from_secs(5))),
+        // not-a-wait: a clock that is ahead
         8 => Some(WallTime::now() + Duration::from_secs(5)),
         _ => None,
     });

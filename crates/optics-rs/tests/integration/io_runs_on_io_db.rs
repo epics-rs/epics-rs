@@ -402,6 +402,7 @@ async fn the_last_of_a_tick_and_the_efficiency_it_has_counts() {
 fn other_clocks() {
     general_time::register_event_provider("other IOCs", 50, |event| match event {
         7 => Some(WallTime::now().saturating_sub(Duration::from_secs(5))),
+        // not-a-wait: a clock that is ahead
         8 => Some(WallTime::now() + Duration::from_secs(5)),
         _ => None,
     });

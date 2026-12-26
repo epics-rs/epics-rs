@@ -50,6 +50,7 @@ pub use circuit_breaker::{BreakerConfig, BreakerState};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::NonZeroU64;
 
 use std::time::Duration;
 
@@ -3194,6 +3195,18 @@ impl CaChannel {
         self.with_snapshot(|s| Ok((s.native_type, s.element_count, s.access_rights)))
     }
 
+    /// The connection a put admitted now is for, `None` when it is not
+    /// admitted. [`Self::put_link`] tells `take` the one it issues on.
+    pub(crate) fn put_connection(&self) -> Option<NonZeroU64> {
+        self.with_snapshot(|s| s.permit_write().map(|()| s.connection))
+            .ok()?
+    }
+
+    /// The circuit a request issued now goes out on.
+    pub(crate) fn circuit(&self) -> CaResult<Arc<types::CircuitIo>> {
+        self.with_snapshot(|snap| Ok(snap.writer.io.clone()))
+    }
+
     /// `ca_array_get` of the native type under `ca_pend_io(timeout)`: an
     /// answer not in by then gives `CaError::Timeout`. Every awaitable get
     /// takes its bound; [`Self::get_callback`] is the one without.
@@ -4025,17 +4038,18 @@ impl CaChannel {
         self.admitted_blocking(|snap| self.write_as(snap, dbr_type, value))
     }
 
-    /// The put of a database link: `take` gives its value as the circuit
-    /// queues it, for the channel's name, native type and element count, and it
-    /// goes out under its own type, the native one or `DBR_STRING` for a string
-    /// put to an enum channel. `Some` awaits a put callback's completion.
+    /// The put of a database link on `io`, the channel's [`Self::circuit`]:
+    /// `take` gives its value as the circuit queues it, for the channel's name
+    /// and the state the put is issued from, and it goes out under its own
+    /// type, the native one or `DBR_STRING` for a string put to an enum
+    /// channel. `Some` awaits a put callback's completion.
     pub(crate) async fn put_link<E: Send + 'static>(
         &self,
-        take: impl FnOnce(&[u8], DbFieldType, u32) -> Result<(EpicsValue, LinkPutOp), E>
+        io: Arc<types::CircuitIo>,
+        take: impl FnOnce(&[u8], &ChannelSnapshotPublic) -> Result<(EpicsValue, LinkPutOp), E>
         + Send
         + 'static,
     ) -> CaResult<Result<Option<PendingWrite>, E>> {
-        let io = self.with_snapshot(|snap| Ok(snap.writer.io.clone()))?;
         let mut left = Some(take);
         let mut put = |admission: &types::Admission<'_>| {
             let take = left.take().expect("a put is issued once");
@@ -4055,9 +4069,9 @@ impl CaChannel {
     fn issue_link<E>(
         &self,
         snap: &Admitted<'_>,
-        take: impl FnOnce(&[u8], DbFieldType, u32) -> Result<(EpicsValue, LinkPutOp), E>,
+        take: impl FnOnce(&[u8], &ChannelSnapshotPublic) -> Result<(EpicsValue, LinkPutOp), E>,
     ) -> CaResult<Result<Option<PendingWrite>, E>> {
-        let (value, op) = match take(&self.pv_name, snap.native_type, snap.element_count) {
+        let (value, op) = match take(&self.pv_name, snap) {
             Ok(put) => put,
             Err(unsent) => return Ok(Err(unsent)),
         };
@@ -4556,7 +4570,14 @@ impl CaChannel {
     /// what it tells the channel's receivers.
     #[cfg(test)]
     pub(crate) fn publish_double(&self, access_rights: AccessRights) {
-        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, types::CircuitIo::new());
+        self.publish_on(&TestCircuit::new(0), 1, ChannelState::Connected);
+        let mut published = self.snapshots.get_mut(&self.cid).expect("published");
+        published.access_rights = access_rights;
+    }
+
+    /// The channel's `connection`th, with every right, on `circuit`.
+    #[cfg(test)]
+    pub(crate) fn publish_on(&self, circuit: &TestCircuit, connection: u64, state: ChannelState) {
         self.snapshots.insert(
             self.cid,
             ChannelSnapshotPublic {
@@ -4564,9 +4585,10 @@ impl CaChannel {
                 native_type: DbFieldType::Double,
                 element_count: 1,
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
-                access_rights,
-                state: ChannelState::Connected,
-                writer,
+                access_rights: AccessRights::from_u32(3),
+                state,
+                connection: NonZeroU64::new(connection),
+                writer: circuit.writer.clone(),
                 server_minor: 13,
             },
         );
@@ -4923,6 +4945,7 @@ async fn run_coordinator(
                             server_addr: None,
                             access_rights: AccessRights::from_u32(0),
                             conn_tx,
+                            connections: 0,
                             last_connected_at: None,
                         });
                     }
@@ -5226,6 +5249,7 @@ async fn run_coordinator(
                                 server_addr,
                                 access_rights: access,
                                 state: ChannelState::Connected,
+                                connection: None,
                                 writer,
                                 server_minor,
                             };
@@ -6355,6 +6379,44 @@ impl AddrEntry {
             resolve,
             ..Self::new(SocketAddr::from((ip, port)), Some(name.into()), port)
         }
+    }
+}
+
+/// A circuit without a transport.
+#[cfg(test)]
+pub(crate) struct TestCircuit {
+    writer: DirectServerWriter,
+    frames: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl TestCircuit {
+    /// With `queued` bytes not sent yet.
+    pub(crate) fn new(queued: usize) -> Self {
+        let (write_tx, mut frames) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(write_tx, types::CircuitIo::new());
+        if queued > 0 {
+            writer.send_frame(vec![0; queued]).expect("queued");
+            frames.try_recv().expect("the backlog");
+        }
+        Self { writer, frames }
+    }
+
+    /// Queued past what a request is sent at once behind.
+    pub(crate) fn full() -> Self {
+        Self::new(SEND_BACKLOG_WAIT_ABOVE + 1)
+    }
+
+    pub(crate) fn drain(&self) {
+        self.writer.io.sent(SEND_BACKLOG_WAIT_ABOVE + 1);
+    }
+
+    /// The DOUBLE scalars written since it was asked last.
+    pub(crate) fn written(&mut self) -> Vec<f64> {
+        std::iter::from_fn(|| self.frames.try_recv().ok())
+            .filter(|frame| frame[..2] == CA_PROTO_WRITE.to_be_bytes())
+            .map(|frame| f64::from_be_bytes(frame[16..24].try_into().expect("a DOUBLE")))
+            .collect()
     }
 }
 
@@ -8017,6 +8079,7 @@ mod disconnect_transition_tests {
                 write: true,
             },
             conn_tx,
+            connections: 0,
             last_connected_at: None,
         };
         // Its receivers hold the connect, so a disconnect is an edge.
@@ -8697,6 +8760,7 @@ mod deadline_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 access_rights: AccessRights::from_u32(3),
                 state: ChannelState::Connected,
+                connection: NonZeroU64::new(1),
                 writer: DirectServerWriter::new(write_tx, types::CircuitIo::new()),
                 server_minor: 13,
             },
@@ -9619,6 +9683,7 @@ mod held_put_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 access_rights: AccessRights::from_u32(rights),
                 state: ChannelState::Connected,
+                connection: NonZeroU64::new(1),
                 writer,
                 server_minor: 13,
             },
@@ -9886,6 +9951,7 @@ mod held_put_tests {
                     server_addr: None,
                     access_rights: AccessRights::from_u32(3),
                     conn_tx,
+                    connections: 0,
                     last_connected_at: None,
                 },
             )]);
@@ -10246,6 +10312,7 @@ mod refused_before_queueing_tests {
                 server_addr: "127.0.0.1:5064".parse().unwrap(),
                 access_rights: AccessRights::from_u32(rights),
                 state: ChannelState::Connected,
+                connection: NonZeroU64::new(1),
                 writer: DirectServerWriter::new(write_tx, types::CircuitIo::new()),
                 server_minor: 13,
             },
@@ -10551,25 +10618,9 @@ mod blocking_backlog_tests {
         ch: &CaChannel,
         queued: usize,
     ) -> (Arc<types::CircuitIo>, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (write_tx, mut frames) = mpsc::unbounded_channel();
-        let io = types::CircuitIo::new();
-        let writer = DirectServerWriter::new(write_tx, io.clone());
-        writer.send_frame(vec![0; queued]).expect("queued");
-        frames.try_recv().expect("the backlog");
-        ch.snapshots.insert(
-            ch.cid,
-            ChannelSnapshotPublic {
-                sid: 1,
-                native_type: DbFieldType::Double,
-                element_count: 1,
-                server_addr: "127.0.0.1:5064".parse().unwrap(),
-                access_rights: AccessRights::from_u32(3),
-                state: ChannelState::Connected,
-                writer,
-                server_minor: 13,
-            },
-        );
-        (io, frames)
+        let circuit = TestCircuit::new(queued);
+        ch.publish_on(&circuit, 1, ChannelState::Connected);
+        (circuit.writer.io.clone(), circuit.frames)
     }
 
     /// `form` called from a thread no executor runs on.
@@ -10792,7 +10843,7 @@ mod blocking_backlog_tests {
             let (ch, io, mut frames) = backlogged(queued);
             let link = Arc::new(parking_lot::Mutex::new(vec![1.0]));
             let held = link.clone();
-            let mut put = Box::pin(ch.put_link(move |_, _, _| {
+            let mut put = Box::pin(ch.put_link(ch.circuit().unwrap(), move |_, _| {
                 let newest = held.lock().drain(..).next_back().expect("a value");
                 Ok::<_, ()>((EpicsValue::Double(newest), LinkPutOp::Plain))
             }));

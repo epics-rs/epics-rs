@@ -613,8 +613,7 @@ fn completion_puts_through_one_link_are_read_in_the_order_made() {
         let puts = async || {
             let mut made: Vec<(f64, oneshot::Receiver<()>)> = Vec::new();
             let deadline = deadline_from_now(FACT_BUDGET);
-            let (mut value, mut complete) = (0.0, 0);
-            let displaced = db.external_link_puts_coalesced();
+            let mut value = 0.0;
             while made.len() < 10 {
                 assert!(Instant::now() < deadline, "{} puts wait", made.len());
                 value += 1.0;
@@ -627,12 +626,9 @@ fn completion_puts_through_one_link_are_read_in_the_order_made() {
                 made.push((value, put));
                 // not-a-wait: pacing, so that the link may take a put
                 sleep(Duration::from_millis(5)).await;
-                let waiting = made.len();
-                made.retain_mut(|(_, done)| matches!(done.try_recv(), Err(TryRecvError::Empty)));
-                complete += waiting - made.len();
             }
-            let displaced = db.external_link_puts_coalesced() - displaced;
-            assert!(complete <= displaced as usize, "a put completes unread");
+            let unread = made.iter_mut().all(|(_, done)| done.try_recv().is_err());
+            assert!(unread, "a put completes unread");
             made
         };
         let made = server.past_the_bound(&db, puts).await;

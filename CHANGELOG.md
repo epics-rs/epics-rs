@@ -330,6 +330,7 @@ Command lines
 - sscan: a put-callback on a scanparm record ends also when the last of its links refuses the value; it waited for good.
 - CA gateway: puts accepted before a stop reach the upstream and the put log, and `--putlog-all` logs refused puts too, as DENIED. A slow name service or a reload no longer holds clients.
 - CA gateway: a flood of searches for unknown names no longer grows it without limit (18 GB in a minute); at most 32,768 lookups, 32,768 missed names and 100,000 names no client uses are kept, and a search past that is answered when it is asked again.
+- CA gateway: a PV whose client went, or ended its monitor, while an update was still queued is freed; the gateway kept it in memory for good. A program that drops a subscription of its in-process CA client drops the callback at once, on the thread that does it, also with an update still queued.
 - CA gateway: without the cache, changed units, limits and state strings upstream reach every client. A real of precision 0 and a number without a state name are shown as the IOC shows them.
 - CA gateway: with `-no_cache` a client's first value is the IOC's, however long it takes; after 500 ms it was a 0 of the gateway's own.
 - CA gateway: a put goes to the IOC in the type the client sent, and only the IOC converts it, so it stores or refuses what it does without the gateway: "abc" was stored in an array of CHAR that refuses it, and an mbbo took 0 for a state's name.

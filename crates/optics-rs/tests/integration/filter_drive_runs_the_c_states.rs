@@ -575,6 +575,98 @@ async fn a_button_channel_that_comes_back_moves_no_blade() {
     .await;
 }
 
+/// The lock of `record`, held until it is dropped.
+#[cfg(tokio_backend)]
+struct Hold(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>);
+
+#[cfg(tokio_backend)]
+impl Hold {
+    fn of(db: &Arc<PvDatabase>, record: &'static str) -> Hold {
+        let db = db.clone();
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = db.lock_record(record);
+            held.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_held.recv().unwrap();
+        Hold(release, holder)
+    }
+
+    fn release(self) {
+        self.0.send(()).unwrap();
+        self.1.join().unwrap();
+    }
+}
+
+/// With a request record in another IOC no lock holds off a put between the
+/// gets of the four: one that shows without an older one beside it is not
+/// served before that.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn requests_put_between_the_gets_are_served_in_their_order() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    const UP: &str = "F:f:TransmissionStepUp";
+    const DOWN: &str = "F:f:TransmissionStepDown";
+    const SETPOINT: &str = "F:f:TransmissionSetpoint";
+    const MASK: &str = "F:f:FilterMaskSetpoint";
+    let there = load(r#"record(bo, "F:f:TransmissionStepUp") {}"#).await;
+    let server = serve(port, &there).await;
+    let f = boot_without("TransmissionStepUp").await;
+    assert!(is_in(&f, "waiting").await);
+    let ask = async |pv: &str, value: f64| put(&f.ioc, pv, EpicsValue::Double(value)).await;
+    let reads = async || {
+        let reads = async || epics_seq_rs::seq_current_state(f.tid) == Some("request");
+        assert!(once(reads).await);
+        // not-a-wait: the program goes on to the get of the held record
+        task::sleep(Duration::from_millis(100)).await;
+    };
+
+    let mut ends = Vec::new();
+    let up = Hold::of(&there, UP);
+    ask(DOWN, 1.0).await;
+    reads().await;
+    ask(SETPOINT, 1.0).await;
+    ask(MASK, 3.0).await;
+    up.release();
+    assert!(is_in(&f, "waiting").await);
+    ends.push(blades(&f.ioc).await);
+
+    let up = Hold::of(&there, UP);
+    ask("F:f:TransmissionSetpoint.TSE", -2.0).await;
+    ask("F:f:TransmissionSetpoint.PROC", 1.0).await;
+    ask("F:f:TransmissionSetpoint.TSE", 0.0).await;
+    reads().await;
+    ask(SETPOINT, 1.0).await;
+    ask(DOWN, 1.0).await;
+    up.release();
+    assert!(is_in(&f, "waiting").await);
+    ends.push(blades(&f.ioc).await);
+    assert_eq!(ends, [BOTH_IN, FIRST_IN]);
+
+    // Both are put behind the setpoint's get of the second look.
+    let up = Hold::of(&there, UP);
+    ask(SETPOINT, 1.0).await;
+    reads().await;
+    let mask = Hold::of(&f.ioc, MASK);
+    up.release();
+    reads().await;
+    let up = Hold::of(&there, UP);
+    mask.release();
+    reads().await;
+    ask(SETPOINT, 1.0).await;
+    ask(MASK, 3.0).await;
+    up.release();
+    assert!(is_in(&f, "waiting").await);
+    assert_eq!(blades(&f.ioc).await, BOTH_IN);
+
+    server.shutdown_background();
+    seq_stop(f.tid);
+}
+
 /// `sync THICK needRecalc`: a thickness change recomputes that blade.
 #[epics_base_rs::epics_test]
 async fn a_thickness_change_recomputes_the_blade() {

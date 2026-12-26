@@ -63,6 +63,13 @@ option +r;
 #define MAX_PERMS 65536
 #define SMALL_FRAC 1e-8
 
+/* Reads request n, except the one chosen by the look before. */
+#define LOOK(n, req, pressed) \
+  if(myAction != n) { \
+    pvGet(req, SYNC); \
+    asked[n] = (pressed) ? secs(pvTimeStamp(req)) : 0.; \
+    if(asked[n] == served[n]) asked[n] = 0.; \
+  }
 
 /*----------------------------------------------------------------------------
 **  Declare variables and assign them to channels
@@ -236,6 +243,9 @@ char     *dnName;
 char     *maskName;
 double   asked[4];   /* by myAction, when it was put; 0 for nothing to do */
 double   served[4];  /* by myAction, the last one done or made void */
+double   due[4];     /* asked, without what waits for the next look */
+double   latest;
+int      looks;
 int      maxMask;
 char     str[64];
 double   transMis[MAX_PERMS];
@@ -500,29 +510,33 @@ static double secs(epicsTimeStamp stamp)
           /* No press comes between the get and the put that takes it back; in
           ** another IOC it cannot be held off. */
           %{dbScanLockManyGuard held(transmName, upName, dnName, maskName);}%
-          pvGet(TRANSM_REQ, SYNC);
-          pvGet(UP_REQ, SYNC);
-          pvGet(DN_REQ, SYNC);
-          pvGet(MASK_REQ, SYNC);
-          asked[0] = secs(pvTimeStamp(TRANSM_REQ));
-          asked[1] = UP_REQ ? secs(pvTimeStamp(UP_REQ)) : 0.;
-          asked[2] = DN_REQ ? secs(pvTimeStamp(DN_REQ)) : 0.;
-          asked[3] = secs(pvTimeStamp(MASK_REQ));
-          for(i = 0; i < 4; i++) {
-            if(asked[i] == served[i]) asked[i] = 0.;
-          }
-
+          /* There a request can show without an older one, put behind that
+          ** one's get. So all but the one chosen are read again: what is older
+          ** than it shows now, and what is newer waits. */
           myAction = -1;
-          if(asked[0] != 0.) myAction = 0;
-          /* An invalid mask changes nothing, so it makes nothing void. */
-          if((asked[3] > asked[0]) && (MASK_REQ >= 0) && (MASK_REQ <= maxMask)) {
-            myAction = 3;
-          }
-          if((myAction < 0) && !efTest(externalIO)) {
-            for(i = 1; i < 4; i++) {
-              if((asked[i] != 0.)
-                 && ((myAction < 0) || (asked[i] < asked[myAction]))) myAction = i;
+          for(looks = 0; looks < 2; looks++) {
+            LOOK(0, TRANSM_REQ, 1);
+            LOOK(1, UP_REQ, UP_REQ);
+            LOOK(2, DN_REQ, DN_REQ);
+            LOOK(3, MASK_REQ, 1);
+            for(i = 0; i < 4; i++) {
+              due[i] = ((looks == 0) || (asked[i] <= latest)) ? asked[i] : 0.;
             }
+
+            myAction = -1;
+            if(due[0] != 0.) myAction = 0;
+            /* An invalid mask changes nothing, so it makes nothing void. */
+            if((due[3] > due[0]) && (MASK_REQ >= 0) && (MASK_REQ <= maxMask)) {
+              myAction = 3;
+            }
+            if((myAction < 0) && !efTest(externalIO)) {
+              for(i = 1; i < 4; i++) {
+                if((due[i] != 0.)
+                   && ((myAction < 0) || (due[i] < due[myAction]))) myAction = i;
+              }
+            }
+            if(myAction < 0) break;
+            latest = due[myAction];
           }
           if(myAction >= 0) {
             for(i = 0; i < 4; i++) {

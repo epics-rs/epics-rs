@@ -117,13 +117,14 @@ pub fn exempt<T>(f: impl FnOnce() -> T) -> T {
 /// A thread held up inside an allocation.
 pub mod stall {
     use std::cell::Cell;
+    use std::ops::Range;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use fact_budget::FACT_BUDGET;
 
     thread_local! {
-        static ARMED: Cell<Option<(&'static Gate, usize)>> = const { Cell::new(None) };
+        static ARMED: Cell<Option<(&'static Gate, usize, usize)>> = const { Cell::new(None) };
     }
 
     /// One stall, owned by one test.
@@ -142,7 +143,13 @@ pub mod stall {
         /// Stall this thread's next allocation of `size` bytes or more until
         /// [`Gate::release`].
         pub fn arm_this_thread(&'static self, size: usize) {
-            ARMED.with(|armed| armed.set(Some((self, size))));
+            self.arm_this_thread_within(size..usize::MAX);
+        }
+
+        /// [`Gate::arm_this_thread`] for the next allocation of one of
+        /// `sizes`, where the thread makes larger ones before it.
+        pub fn arm_this_thread_within(&'static self, sizes: Range<usize>) {
+            ARMED.with(|armed| armed.set(Some((self, sizes.start, sizes.end))));
         }
 
         /// # Panics
@@ -170,8 +177,8 @@ pub mod stall {
 
     pub(super) fn pass(size: usize) {
         ARMED.with(|armed| {
-            if let Some((gate, least)) = armed.get()
-                && size >= least
+            if let Some((gate, least, over)) = armed.get()
+                && (least..over).contains(&size)
             {
                 armed.set(None);
                 gate.stalled.store(true, Ordering::Release);

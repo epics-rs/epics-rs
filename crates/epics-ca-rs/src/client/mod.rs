@@ -53,11 +53,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use std::time::Duration;
 
-use epics_base_rs::runtime::answered;
 use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
-use epics_base_rs::runtime::task::ThreadPriority;
+use epics_base_rs::runtime::task::{ThreadPriority, join_all};
 use futures_util::FutureExt;
 use parking_lot::Mutex;
 
@@ -439,7 +438,7 @@ pub use types::{CaException, CaExceptionHandler, CaExceptionKind, CaOp, Exceptio
 /// CA client with persistent channels and auto-reconnection.
 pub struct CaClient {
     search_tx: mpsc::UnboundedSender<SearchRequest>,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Bounded cache used by by-name one-shot bulk reads.
     ///
     /// `create_channel` remains uncached so persistent user channels
@@ -854,9 +853,9 @@ impl CaClient {
         let (search_resp_tx, search_resp_rx) = mpsc::unbounded_channel();
 
         let (transport_tx, transport_rx) = mpsc::unbounded_channel();
-        let (transport_evt_tx, transport_evt_rx) = answered::channel();
+        let (transport_evt_tx, transport_evt_rx) = mpsc::unbounded_channel();
 
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
 
         let search_attempts: types::SearchAttempts = Arc::new(dashmap::DashMap::new());
         let client_identity: types::ClientIdentitySlot =
@@ -1363,7 +1362,7 @@ impl CaClient {
             return results;
         }
 
-        let connected = futures_util::future::join_all(retry_indices.iter().map(|&idx| {
+        let connected = join_all(retry_indices.iter().map(|&idx| {
             let channel = channels[idx].clone();
             async move { (idx, channel.wait_connected(timeout).await) }
         }))
@@ -1519,7 +1518,7 @@ impl Drop for CaClient {
 /// `CaChannel: Clone` does NOT trigger a tear-down on every clone.
 struct ChannelLifecycle {
     cid: u32,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
 }
 
 impl Drop for ChannelLifecycle {
@@ -2458,7 +2457,7 @@ fn validate_put_strings(value: &EpicsValue) -> CaResult<()> {
 pub struct CaChannel {
     cid: u32,
     pv_name: Arc<[u8]>,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     subids: Subids,
     /// Shared in-flight registry for reads and writes (Option C
     /// Phase A). The gets and puts insert their reply oneshots
@@ -2556,7 +2555,7 @@ impl CaChannel {
     /// [`MonitorHandle::channel`] field but never exercise the channel
     /// itself. Wires the provided `coord_tx` (so the lifecycle guard
     /// targets a live receiver) and leaves every sidecar empty.
-    fn for_test(coord_tx: answered::UnboundedSender<CoordRequest>) -> Self {
+    fn for_test(coord_tx: mpsc::UnboundedSender<CoordRequest>) -> Self {
         let conn_tx = state::ConnEvents::new(1, 256, callbacks::CallbackLane::inline())
             .0
             .view();
@@ -3062,11 +3061,7 @@ impl CaChannel {
             }
             settled
         });
-        for (index, result) in futures_util::future::join_all(circuits)
-            .await
-            .into_iter()
-            .flatten()
-        {
+        for (index, result) in join_all(circuits).await.into_iter().flatten() {
             results[index] = result;
         }
 
@@ -3190,6 +3185,13 @@ impl CaChannel {
     /// `Err(Disconnected)` unless the channel is installed in its server.
     pub fn element_count(&self) -> CaResult<u32> {
         self.with_installed(|s| Ok(s.element_count))
+    }
+
+    /// The native type and count a put issued now would go out for, and the
+    /// rights it would meet: the state [`Self::put_link`] issues from, which
+    /// is ahead of the connection events still to be delivered.
+    pub(crate) fn put_target(&self) -> CaResult<(DbFieldType, u32, AccessRights)> {
+        self.with_snapshot(|s| Ok((s.native_type, s.element_count, s.access_rights)))
     }
 
     /// `ca_array_get` of the native type under `ca_pend_io(timeout)`: an
@@ -4543,6 +4545,33 @@ impl CaChannel {
         self.conn_tx.subscribe()
     }
 
+    /// Takes the snapshot back, as a lost circuit does ahead of what it
+    /// tells the channel's receivers.
+    #[cfg(test)]
+    pub(crate) fn unpublish(&self) {
+        self.snapshots.remove(&self.cid);
+    }
+
+    /// Publishes a DOUBLE scalar's snapshot, as its connect does ahead of
+    /// what it tells the channel's receivers.
+    #[cfg(test)]
+    pub(crate) fn publish_double(&self, access_rights: AccessRights) {
+        let writer = DirectServerWriter::new(mpsc::unbounded_channel().0, types::CircuitIo::new());
+        self.snapshots.insert(
+            self.cid,
+            ChannelSnapshotPublic {
+                sid: 1,
+                native_type: DbFieldType::Double,
+                element_count: 1,
+                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                access_rights,
+                state: ChannelState::Connected,
+                writer,
+                server_minor: 13,
+            },
+        );
+    }
+
     /// The owning client's reactor.
     pub(crate) fn reactor(&self) -> &epics_base_rs::runtime::task::Reactor {
         &self.reactor
@@ -4665,7 +4694,7 @@ pub struct MonitorHandle {
     /// under-pressure snapshot is always delivered. See
     /// [`subscription::MonitorQueue`].
     queue: subscription::QueueRx,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Parent channel — kept so [`MonitorHandle::channel`] can return
     /// the same handle libca's `ca_evid_to_chid(evid)` would. Cheap to
     /// clone (CaChannel is Arc-internally).
@@ -4766,7 +4795,7 @@ pub struct CallbackMonitor {
     /// 0 until it is subscribed; never a live subid.
     subid: u32,
     gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    coord_tx: answered::UnboundedSender<CoordRequest>,
+    coord_tx: mpsc::UnboundedSender<CoordRequest>,
     /// Keeps the channel, and so the subscription, alive.
     _channel: CaChannel,
 }
@@ -4818,11 +4847,20 @@ fn monitor_queue_size() -> usize {
 /// from a lost circuit.
 type Channels = BTreeMap<u32, ChannelInner>;
 
+/// Whether links may have been heard of that the coordinator does not know yet.
+fn any_unread(
+    requests: &mpsc::UnboundedReceiver<CoordRequest>,
+    searches: &mpsc::UnboundedReceiver<SearchResponse>,
+    circuits: &mpsc::UnboundedReceiver<TransportEvent>,
+) -> bool {
+    !(requests.is_empty() && searches.is_empty() && circuits.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
-    mut coord_rx: answered::Receiver<CoordRequest>,
+    mut coord_rx: mpsc::UnboundedReceiver<CoordRequest>,
     mut search_rx: mpsc::UnboundedReceiver<SearchResponse>,
-    mut transport_rx: answered::Receiver<TransportEvent>,
+    mut transport_rx: mpsc::UnboundedReceiver<TransportEvent>,
     search_tx: mpsc::UnboundedSender<SearchRequest>,
     transport_tx: mpsc::UnboundedSender<TransportCommand>,
     in_flight: types::InFlightOps,
@@ -4847,8 +4885,12 @@ async fn run_coordinator(
             subscribe_released(cid, &channels, &mut subscriptions, &transport_tx);
         }
         tokio::select! {
-            _ = search::sleep_until_due(link_sets.deadline()) => {
-                released = link_sets.expire(std::time::Instant::now());
+            _ = search::sleep_until_due(
+                link_sets.deadline(any_unread(&coord_rx, &search_rx, &transport_rx)),
+            ) => {
+                // Asked again: the wait may have been long.
+                let unread = any_unread(&coord_rx, &search_rx, &transport_rx);
+                released = link_sets.expire(std::time::Instant::now(), unread);
             }
             req = coord_rx.recv() => {
                 let Some(req) = req else { return };
@@ -4864,7 +4906,7 @@ async fn run_coordinator(
                                 reason: search,
                             });
                             if search == SearchReason::Link {
-                                link_sets.opened(cid, pass);
+                                link_sets.opened(cid, pass, std::time::Instant::now());
                             }
                             Link::Searching
                         } else {
@@ -4885,9 +4927,9 @@ async fn run_coordinator(
                         });
                     }
                     CoordRequest::EndLinkPass { pass } => {
-                        let (held, sought) = link_sets.end_pass(pass);
+                        let (held, ask) = link_sets.end_pass(pass);
                         released = held;
-                        seek(sought, &search_tx);
+                        seek(ask, &search_tx);
                     }
                     CoordRequest::WaitConnected { cid, reply } => {
                         if let Some(ch) = channels.get(&cid) {
@@ -5087,7 +5129,7 @@ async fn run_coordinator(
                         }
                         seek(link_sets.found(cid, std::time::Instant::now()), &search_tx);
                     }
-                    SearchResponse::Unanswered { cid } => released = link_sets.left(cid),
+                    SearchResponse::Unanswered { cid } => link_sets.unanswered(cid),
                     // deliver ECA_DBLCHNL via the registered
                     // exception handler so library users see the
                     // multiply-defined-PV condition the same way they
@@ -5228,7 +5270,7 @@ async fn run_coordinator(
                                 );
                             }
 
-                            released = link_sets.connected(cid);
+                            released = link_sets.connected(cid, std::time::Instant::now());
                             // Restore subscriptions
                             let (restored, stale) = subscriptions.restore_for_channel(
                                 cid,
@@ -6116,9 +6158,9 @@ fn subscribe_released(
     }
 }
 
-fn seek(cids: Vec<u32>, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
-    if !cids.is_empty() {
-        let _ = search_tx.send(SearchRequest::Seek { cids });
+fn seek(ask: link_sets::Ask, search_tx: &mpsc::UnboundedSender<SearchRequest>) {
+    if ask != link_sets::Ask::default() {
+        let _ = search_tx.send(SearchRequest::Seek(ask));
     }
 }
 
@@ -7639,7 +7681,7 @@ mod user_data_tests {
     // channel will spawn on; the `user_data` slot itself is synchronous.
     #[epics_macros_rs::epics_test]
     async fn set_get_downcast_clone_share_and_clear() {
-        let (coord_tx, _rx) = answered::channel();
+        let (coord_tx, _rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
 
         // Empty slot to start.
@@ -7673,7 +7715,7 @@ mod wait_connected_tests {
     /// itself; it is refused at once, as libca's `ca_pend_io` is.
     #[epics_macros_rs::epics_test]
     async fn a_callback_waiting_for_a_channel_not_connected_is_refused_at_once() {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (done, answered) = std::sync::mpsc::channel();
         callbacks::CallbackLane::inline().run(move || {
@@ -7708,7 +7750,7 @@ mod monitor_pause_tests {
     #[epics_macros_rs::epics_test]
     async fn pause_holds_value_resume_releases_after_backlog() {
         let (tx, queue) = subscription::MonitorQueue::pair(4);
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let mut handle = MonitorHandle {
             subid: 1,
             queue,
@@ -7791,7 +7833,7 @@ mod monitor_pause_tests {
     #[epics_macros_rs::epics_test]
     async fn pause_does_not_hide_errors() {
         let (tx, queue) = subscription::MonitorQueue::pair(4);
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let mut handle = MonitorHandle {
             subid: 1,
             queue,
@@ -7840,9 +7882,9 @@ mod receive_watchdog_delay_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_delay_is_the_time_left_on_the_channels_circuit() {
         let addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = answered::channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
@@ -8272,9 +8314,9 @@ mod disconnect_transition_tests {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_create_reply_read_after_its_circuits_close_connects_nothing() {
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = answered::channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -8643,7 +8685,7 @@ mod deadline_tests {
     /// returned receiver and are never answered unless the test answers
     /// them.
     fn connected() -> (CaChannel, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (write_tx, frames) = mpsc::unbounded_channel();
         ch.snapshots.insert(
@@ -9585,7 +9627,7 @@ mod held_put_tests {
 
     /// A connected ENUM channel, and what goes out on its circuit.
     fn connected() -> (CaChannel, Frames) {
-        let ch = CaChannel::for_test(answered::channel().0);
+        let ch = CaChannel::for_test(mpsc::unbounded_channel().0);
         let frames = connect(&ch, 3);
         (ch, frames)
     }
@@ -9705,7 +9747,7 @@ mod held_put_tests {
         let (ch, mut frames) = connected();
         ch.put_no_callback(&EpicsValue::String("010".into()))
             .unwrap();
-        let mut other = CaChannel::for_test(answered::channel().0);
+        let mut other = CaChannel::for_test(mpsc::unbounded_channel().0);
         other.cid = 1;
         let writer = ch.with_snapshot(|s| Ok(s.writer.clone())).unwrap();
         connect_to(&other, 3, writer);
@@ -10192,7 +10234,7 @@ mod refused_before_queueing_tests {
 
     /// A connected DOUBLE channel granted `rights`.
     fn connected(rights: u32) -> (CaChannel, Wire) {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (write_tx, direct) = mpsc::unbounded_channel();
         ch.snapshots.insert(
@@ -10498,7 +10540,7 @@ mod blocking_backlog_tests {
         Arc<types::CircuitIo>,
         mpsc::UnboundedReceiver<Vec<u8>>,
     ) {
-        let (coord_tx, _coord_rx) = answered::channel();
+        let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let ch = CaChannel::for_test(coord_tx);
         let (io, frames) = connect(&ch, queued);
         (ch, io, frames)
@@ -10814,9 +10856,9 @@ mod review_race_tests {
     }
 
     struct Rig {
-        coord_tx: answered::UnboundedSender<CoordRequest>,
+        coord_tx: mpsc::UnboundedSender<CoordRequest>,
         found_tx: mpsc::UnboundedSender<SearchResponse>,
-        event_tx: answered::UnboundedSender<TransportEvent>,
+        event_tx: mpsc::UnboundedSender<TransportEvent>,
         commands: mpsc::UnboundedReceiver<TransportCommand>,
         subids: Subids,
         snapshots: ChannelSnapshots,
@@ -10939,9 +10981,9 @@ mod review_race_tests {
 
     /// A rig and its coordinator, which nothing runs yet.
     fn unstarted() -> (Rig, impl Future<Output = ()> + Send + 'static) {
-        let (coord_tx, coord_rx) = answered::channel();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = answered::channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (search_tx, search_rx) = mpsc::unbounded_channel();
         let (transport_tx, commands) = mpsc::unbounded_channel();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
@@ -10998,14 +11040,14 @@ mod review_race_tests {
         (rig, coordinator)
     }
 
-    /// What a queue holds before it grows.
-    const ROOM: usize = 32;
+    /// How many are in the queue before the last one.
+    const BEFORE: usize = 32;
 
     /// End `coordinator`, which has its `Shutdown`, while the send of `last`
-    /// on `queue`, which is full, is under way.
+    /// on `queue` is under way: it is stalled as it gets the memory for it.
     fn end_during_a_send<M: Send + 'static>(
         coordinator: impl Future<Output = ()>,
-        queue: &answered::UnboundedSender<M>,
+        queue: &mpsc::UnboundedSender<M>,
         last: M,
     ) {
         use alloc_count::stall::{Gate, wait_for};
@@ -11013,10 +11055,10 @@ mod review_race_tests {
         let gate = Gate::leaked();
         let sender = queue.clone();
         let sends = std::thread::spawn(move || {
-            gate.arm_this_thread((ROOM + 1) * size_of::<M>());
+            gate.arm_this_thread(size_of::<M>());
             sender.send(last).is_ok()
         });
-        gate.wait_stalled("the send did not grow the queue");
+        gate.wait_stalled("the send allocated nothing");
         let sender = queue.clone();
         let releases = std::thread::spawn(move || {
             wait_for(|| sender.is_closed(), "the coordinator never ended");
@@ -11032,7 +11074,7 @@ mod review_race_tests {
     #[test]
     fn a_request_sent_as_the_coordinator_ends_is_answered() {
         let (r, coordinator) = unstarted();
-        for _ in 1..ROOM {
+        for _ in 1..BEFORE {
             let (reply, _) = oneshot::channel();
             let count = CoordRequest::GetIocConnectionCount { reply };
             assert!(r.coord_tx.send(count).is_ok());
@@ -11051,7 +11093,7 @@ mod review_race_tests {
     #[test]
     fn an_event_sent_as_the_coordinator_ends_is_applied() {
         let (r, coordinator) = unstarted();
-        for _ in 0..ROOM {
+        for _ in 0..BEFORE {
             let failed = TransportEvent::DialFailed {
                 server_addr: addr(),
             };
@@ -11923,6 +11965,13 @@ mod review_race_tests {
         settle_requests(r).await;
     }
 
+    /// So many links beside a set's that the client may hold it for eleven
+    /// seconds: no slow machine lets it go before the test does.
+    async fn open_many(r: &Rig) {
+        (100_000..140_000).for_each(|cid| open_link(r, cid, None));
+        settle_requests(r).await;
+    }
+
     async fn create(r: &mut Rig, cid: u32, io: &Arc<CircuitIo>) {
         r.found_tx.send(found(cid)).unwrap();
         r.settle().await;
@@ -11945,11 +11994,19 @@ mod review_race_tests {
             .collect()
     }
 
+    /// [`event_adds`] by cid: a link's own goes ahead of those held for it
+    /// only if its set still waits by then.
+    async fn released(r: &mut Rig) -> Vec<u32> {
+        let mut cids = event_adds(r).await;
+        cids.sort_unstable();
+        cids
+    }
+
     /// The names the coordinator has the search engine ask for at once.
     fn sought(r: &mut Rig) -> Vec<u32> {
         std::iter::from_fn(|| r.search_rx.try_recv().ok())
             .filter_map(|request| match request {
-                SearchRequest::Seek { cids } => Some(cids),
+                SearchRequest::Seek(ask) => Some([ask.awaited, ask.rest].concat()),
                 _ => None,
             })
             .flatten()
@@ -11961,6 +12018,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=4).await;
+        open_many(&r).await;
         subscribe(&r, 1, true).await;
         subscribe(&r, 2, false).await;
         create(&mut r, 1, &io).await;
@@ -11982,6 +12040,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
+        open_many(&r).await;
         subscribe(&r, 1, true).await;
         create(&mut r, 1, &io).await;
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
@@ -11996,16 +12055,6 @@ mod review_race_tests {
 
     #[epics_macros_rs::epics_test]
     async fn a_link_that_leaves_its_set_counts_as_answered() {
-        assert_eq!(
-            released_as_2_leaves(async |r, _| {
-                r.found_tx
-                    .send(SearchResponse::Unanswered { cid: 2 })
-                    .unwrap();
-            })
-            .await,
-            [1],
-            "unanswered"
-        );
         assert_eq!(
             released_as_2_leaves(async |r, _| {
                 r.coord_tx
@@ -12093,14 +12142,55 @@ mod review_race_tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn a_set_holds_a_link_one_second_at_most() {
+    async fn a_set_holds_a_link_one_second_in_silence() {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
         let (_, subid) = subscribe(&r, 1, true).await;
+        r.found_tx.send(found(1)).unwrap();
+        r.settle().await;
+        assert_eq!(creates(&mut r), [1]);
+        let before = std::time::Instant::now();
+        r.event_tx.send(channel_created(1, &io, 101)).unwrap();
+        assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
+        assert!(before.elapsed() >= std::time::Duration::from_secs(1));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_set_holds_an_unanswered_link_for_a_short_silence() {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        open_many(&r).await;
+        let (_, subid) = subscribe(&r, 1, true).await;
         create(&mut r, 1, &io).await;
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
+        let before = std::time::Instant::now();
+        r.found_tx
+            .send(SearchResponse::Unanswered { cid: 2 })
+            .unwrap();
         assert!(Arc::ptr_eq(&subscribed_on(&mut r, subid).await, &io));
+        assert!(before.elapsed() < std::time::Duration::from_secs(8));
+    }
+
+    /// The coordinator is back late, to a link created in the meantime. Only
+    /// on tokio does it share the thread this test blocks.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_set_waits_for_an_answer_not_read_yet() {
+        let mut r = rig();
+        let io = types::CircuitIo::new();
+        open_pass(&r, 1..=2).await;
+        open_many(&r).await;
+        subscribe(&r, 1, true).await;
+        subscribe(&r, 2, true).await;
+        create(&mut r, 1, &io).await;
+        r.found_tx.send(found(2)).unwrap();
+        r.settle().await;
+        // not-a-wait: the coordinator's stall, longer than a set's second.
+        std::thread::sleep(std::time::Duration::from_millis(1010));
+        r.event_tx.send(channel_created(2, &io, 102)).unwrap();
+        assert_eq!(event_adds(&mut r).await, [2, 1], "1 was let go before 2");
     }
 
     #[epics_macros_rs::epics_test]
@@ -12125,13 +12215,15 @@ mod review_race_tests {
         let lost = types::CircuitIo::new();
         let stays = types::CircuitIo::new();
         open_pass(&r, 1..=3).await;
+        open_many(&r).await;
         for cid in 1..=3 {
             subscribe(&r, cid, true).await;
         }
         create(&mut r, 1, &lost).await;
         create(&mut r, 2, &lost).await;
+        assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
         create(&mut r, 3, &stays).await;
-        assert_eq!(event_adds(&mut r).await, [3, 1, 2]);
+        assert_eq!(released(&mut r).await, [1, 2, 3]);
         assert_eq!(sought(&mut r), [2, 3]);
 
         r.event_tx.send(closed(&lost)).unwrap();
@@ -12143,7 +12235,43 @@ mod review_race_tests {
         assert_eq!(sought(&mut r), [2]);
         assert_eq!(event_adds(&mut r).await, Vec::<u32>::new());
         create(&mut r, 2, &next).await;
-        assert_eq!(event_adds(&mut r).await, [2, 1]);
+        assert_eq!(released(&mut r).await, [1, 2]);
+    }
+
+    /// Two servers behind one address: an answer speaks for the circuit its
+    /// channel was lost with, once, and not for the address it came from.
+    #[epics_macros_rs::epics_test]
+    async fn an_answer_asks_for_the_rest_of_the_lost_circuit() {
+        let mut r = rig();
+        let [one, two] = [(); 2].map(|()| types::CircuitIo::new());
+        for cid in 1..=6 {
+            register(&r, cid, &format!("LOST:{cid}"));
+        }
+        settle_requests(&r).await;
+        for cid in 1..=6 {
+            create(&mut r, cid, if cid < 4 { &one } else { &two }).await;
+        }
+        assert_eq!(sought(&mut r), Vec::<u32>::new());
+        r.event_tx.send(closed(&one)).unwrap();
+        r.event_tx.send(closed(&two)).unwrap();
+        r.settle().await;
+
+        let next = types::CircuitIo::new();
+        create(&mut r, 2, &next).await;
+        assert_eq!(sought(&mut r), [1, 3]);
+        create(&mut r, 3, &next).await;
+        assert_eq!(sought(&mut r), Vec::<u32>::new());
+
+        r.coord_tx
+            .send(CoordRequest::DropChannel { cid: 5 })
+            .unwrap();
+        settle_requests(&r).await;
+        r.event_tx.send(closed(&next)).unwrap();
+        r.settle().await;
+        create(&mut r, 6, &two).await;
+        assert_eq!(sought(&mut r), [4]);
+        create(&mut r, 3, &two).await;
+        assert_eq!(sought(&mut r), [2], "1 was not on the circuit lost last");
     }
 
     #[epics_macros_rs::epics_test]
@@ -12151,6 +12279,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
+        open_many(&r).await;
         create(&mut r, 1, &io).await;
         let (_, subid) = subscribe(&r, 1, true).await;
         r.coord_tx
@@ -12166,6 +12295,7 @@ mod review_race_tests {
         let mut r = rig();
         let io = types::CircuitIo::new();
         open_pass(&r, 1..=2).await;
+        open_many(&r).await;
         subscribe(&r, 1, true).await;
         subscribe(&r, 1, false).await;
         create(&mut r, 1, &io).await;
@@ -12292,12 +12422,12 @@ mod review_race_tests {
 
         struct Subscriber {
             ch: CaChannel,
-            held: answered::Receiver<CoordRequest>,
+            held: mpsc::UnboundedReceiver<CoordRequest>,
         }
 
         impl Subscriber {
             fn new(r: &Rig) -> Self {
-                let (coord_tx, held) = answered::channel();
+                let (coord_tx, held) = mpsc::unbounded_channel();
                 let mut ch = CaChannel::for_test(coord_tx);
                 ch.cid = 1;
                 ch.subids = r.subids.clone();

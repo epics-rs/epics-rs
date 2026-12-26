@@ -1,14 +1,14 @@
 //! An array published to a plugin whose data loop ends at that moment does
 //! not stay in the queue while its driver lives on: a blocking publish comes
 //! back, a queued array is counted off its driver. The send is stalled
-//! meanwhile in the growth of the queue, which the data loop, held in a frame,
-//! has left full.
+//! meanwhile as it gets the memory for its message, with others in the queue,
+//! which the data loop, held in a frame, has left there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use ad_core_rs::ndarray::{NDArray, NDDataType, NDDimension};
-use ad_core_rs::ndarray_pool::{DriverArray, DriverPool, NDArrayPool};
+use ad_core_rs::ndarray_pool::{DriverArray, DriverPool, NDArrayPool, PublishedArray};
 use ad_core_rs::plugin::channel::PublishOutcome;
 use ad_core_rs::plugin::runtime::{
     ASYN_CANBLOCK, DEFAULT_PLUGIN_THREADS, NDPluginProcess, ProcessResult, create_plugin_runtime,
@@ -19,9 +19,10 @@ use asyn_rs::port::{InterfaceMask, PortFlags};
 use epics_libcom_rs::runtime::task::test_block_on;
 use fact_budget::FACT_BUDGET;
 
-/// What the queue holds before it grows; a message has more than 64 bytes.
-const ROOM: usize = 32;
-const LARGER: usize = (ROOM + 1) * 64;
+/// How many are in the queue before it.
+const BEFORE: usize = 32;
+/// A message has more than this, and the place for its answer less.
+const MESSAGE: usize = 80;
 const QUEUE_SIZE: i32 = 100;
 
 struct Frames {
@@ -97,7 +98,7 @@ fn an_array_in_flight(name: &str, end: End, blocking: bool) {
     inside.recv_timeout(FACT_BUDGET).expect("no frame ran");
     port.write_int32_blocking(of.blocking_callbacks, 0, 0)
         .unwrap();
-    for _ in 0..ROOM {
+    for _ in 0..BEFORE {
         let queued = test_block_on(sender.publish(frame(&driver)));
         assert_eq!(queued, PublishOutcome::Delivered);
     }
@@ -106,15 +107,15 @@ fn an_array_in_flight(name: &str, end: End, blocking: bool) {
 
     let gate = Gate::leaked();
     let (published, back) = mpsc::channel();
-    let (publisher, last) = (sender.clone(), frame(&driver));
+    let (publisher, last) = (sender.clone(), PublishedArray::from(frame(&driver)));
     std::thread::spawn(move || {
         let outcome = test_block_on(async {
-            gate.arm_this_thread(LARGER);
+            gate.arm_this_thread(MESSAGE);
             publisher.publish(last).await
         });
         let _ = published.send(outcome);
     });
-    gate.wait_stalled("the array did not grow the queue");
+    gate.wait_stalled("the publish allocated nothing");
     if end == End::Stopped {
         plugin.port_runtime().shutdown_and_wait();
         drop((port, plugin));

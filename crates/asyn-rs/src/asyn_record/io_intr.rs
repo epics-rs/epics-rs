@@ -56,7 +56,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_libcom_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
-use tokio::sync::mpsc;
+use epics_libcom_rs::runtime::sync::mpsc;
 
 use super::InterfaceType;
 use crate::adapter::RecordGate;

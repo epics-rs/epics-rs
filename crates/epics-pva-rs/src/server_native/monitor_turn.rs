@@ -26,7 +26,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use futures_util::task::AtomicWaker;
+use epics_base_rs::runtime::sync::AtomicWaker;
 
 /// pvxs `ServerOp::state`, with the end split by what pvxs's loop still
 /// runs after it.

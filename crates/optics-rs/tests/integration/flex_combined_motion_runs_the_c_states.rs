@@ -207,20 +207,24 @@ async fn holds(ioc: &PvDatabase, pv: &str, want: f64) {
     }
 }
 
-/// Put setPoint until idle takes it, which its `PVPUT(retries, 0)` shows.
-/// A put landing before init's efClear is dropped, so it is repeated.
+/// Put setPoint and wait until idle takes it, which its `PVPUT(retries, 0)` shows. init drops
+/// one, or takes it with busy at 0, so it is let pass; the state is not known before the
+/// program's thread runs.
 async fn command(f: &Flex, sp: f64) {
-    put(&f.ioc, "X:flex:retries", -1.0).await;
-    for _ in 0..10 {
-        put(&f.ioc, "X:flex:setPoint", sp).await;
-        for _ in 0..100 {
-            if f64_of(&f.ioc, "X:flex:retries") != -1.0 {
-                return;
-            }
-            task::sleep(Duration::from_millis(10)).await;
-        }
+    let deadline = task::deadline_from_now(FACT_BUDGET);
+    while seq_current_state(f.tid).is_none_or(|state| state == "init") {
+        assert!(task::Instant::now() < deadline, "still in init");
+        task::sleep(Duration::from_millis(10)).await;
     }
-    panic!("setPoint {sp} was never taken");
+    put(&f.ioc, "X:flex:retries", -1.0).await;
+    put(&f.ioc, "X:flex:setPoint", sp).await;
+    while f64_of(&f.ioc, "X:flex:retries") == -1.0 {
+        assert!(
+            task::Instant::now() < deadline,
+            "setPoint {sp} was never taken"
+        );
+        task::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Wait until the coarse axis is moving.

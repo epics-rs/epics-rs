@@ -50,8 +50,9 @@ struct Request {
     step: Step,
     ioid: u32,
     subcmd: u8,
-    /// The fields of a DATA, as bits.
+    /// The fields of a DATA, as bits, and the values of them.
     fields: u8,
+    values: [f64; 3],
 }
 
 struct Circuit {
@@ -114,6 +115,11 @@ fn serve(
                 ioid,
                 subcmd,
                 fields: if step == Step::Data { p[10] } else { 0 },
+                values: std::array::from_fn(|at| {
+                    let value = p.get(11 + 8 * at..19 + 8 * at);
+                    let value = value.filter(|_| step == Step::Data);
+                    value.map_or(0.0, |v| f64::from_le_bytes(v.try_into().unwrap()))
+                }),
             });
         };
         match Command::from_code(header[3]) {
@@ -140,6 +146,15 @@ fn serve(
             _ => {}
         }
     }
+}
+
+fn encode_type(fields: [&str; 3], out: &mut Vec<u8>) {
+    let double = |name: &str| (name.into(), FieldDesc::Scalar(ScalarType::Double));
+    let intro = FieldDesc::Structure {
+        struct_id: "epics:nt/NTScalar:1.0".into(),
+        fields: fields.map(double).to_vec().into(),
+    };
+    crate::pvdata::encode::encode_type_desc(&intro, ORDER, out);
 }
 
 /// `f`'s output, or a failure at [`FACT_BUDGET`].
@@ -218,22 +233,27 @@ impl Server {
         let mut reply = Vec::new();
         Status::ok().write_into(ORDER, &mut reply);
         match to.step {
-            Step::Init => {
-                let intro = FieldDesc::Structure {
-                    struct_id: "epics:nt/NTScalar:1.0".into(),
-                    fields: ["value", "b", "c"]
-                        .map(|name| (name.into(), FieldDesc::Scalar(ScalarType::Double)))
-                        .to_vec()
-                        .into(),
-                };
-                crate::pvdata::encode::encode_type_desc(&intro, ORDER, &mut reply);
-            }
+            Step::Init => encode_type(["value", "b", "c"], &mut reply),
             Step::Get => {
                 reply.extend([1, 2]);
                 reply.extend(value.to_le_bytes());
             }
             Step::Data => {}
             Step::Destroy => panic!("a DESTROY_REQUEST has no reply"),
+        }
+        self.reply(to, &reply);
+    }
+
+    /// [`Self::answer`] of a target whose fields, in the order c, value, b,
+    /// have `values`.
+    fn answer_turned(&self, to: &Request, values: [f64; 3]) {
+        let mut reply = Vec::new();
+        Status::ok().write_into(ORDER, &mut reply);
+        if to.step == Step::Init {
+            encode_type(["c", "value", "b"], &mut reply);
+        } else {
+            reply.extend([1, 0b1110]);
+            reply.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         }
         self.reply(to, &reply);
     }
@@ -862,6 +882,72 @@ async fn a_forward_with_a_readback_older_than_the_forward_before_it_asks_again()
     a.let_go();
     let again = [(A, Step::Destroy), (A, Step::Init)];
     bench.server.read_of(again).await;
+}
+
+/// [`sent`] to `field` of a target that has the channel's fields in another
+/// order by now, and `values` in them.
+async fn sent_turned(
+    bench: &mut Bench,
+    field: &str,
+    staged: StagedPut,
+    values: [f64; 3],
+) -> (Task, Request) {
+    let mut put = bench.start_with(A, field, staged);
+    for step in [Step::Init, Step::Get] {
+        put.run();
+        let [request] = bench.server.read_of([(A, step)]).await;
+        bench.server.answer_turned(&request, values);
+        put.woken().await;
+    }
+    put.run();
+    let [data] = bench.server.read_of([(A, Step::Data)]).await;
+    (put, data)
+}
+
+fn six() -> StagedPut {
+    staged(QueuedPut::Str("6".into()), ProcMode::Npp, false)
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_forward_leaves_a_newer_value_there_that_was_put_to_another_type() {
+    let mut bench = up(1, NEVER).await;
+    let _older = sent(&mut bench, five(ProcMode::Pp, false)).await;
+    let newer = sent_turned(&mut bench, "", six(), [0.0, 5.0, 0.0]).await;
+    answered(&mut bench, newer).await;
+    let (_forward, data) = sent_turned(&mut bench, "", forward(), [1.0, 6.0, 2.0]).await;
+    assert_eq!((data.fields, data.values), (0b1110, [1.0, 6.0, 2.0]));
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_forward_with_a_readback_as_new_as_puts_to_two_types_asks_once() {
+    let mut bench = up(1, NEVER).await;
+    let older = sent(&mut bench, five(ProcMode::Pp, false)).await;
+    let newer = sent_turned(&mut bench, "", six(), [0.0, 5.0, 0.0]).await;
+    let mut a = bench.start_with(A, "", forward());
+    a.run();
+    let [init] = bench.server.read_of([(A, Step::Init)]).await;
+    bench.server.answer_turned(&init, [0.0; 3]);
+    a.woken().await;
+    a.run();
+    let [get] = bench.server.read_of([(A, Step::Get)]).await;
+    answered(&mut bench, older).await;
+    answered(&mut bench, newer).await;
+    bench.server.answer_turned(&get, [1.0, 6.0, 2.0]);
+    a.let_go();
+    bench.finish(A, Step::Data).await;
+}
+
+/// Its field has the place the other field had.
+#[epics_macros_rs::epics_test]
+async fn a_put_ends_no_unanswered_one_to_another_field_of_another_type() {
+    let mut bench = up(1, NEVER).await;
+    let mut b = bench.start_with(A, "b", six());
+    for step in [Step::Init, Step::Get] {
+        bench.step(step, [(A, &mut b)]).await;
+    }
+    b.run();
+    bench.server.read_of([(A, Step::Data)]).await;
+    sent_turned(&mut bench, "value", six(), [0.0; 3]).await;
 }
 
 /// Its INIT asked `block` for the writer of the value it was to replace, which

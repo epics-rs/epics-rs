@@ -536,7 +536,8 @@ pub(crate) struct Outbox {
     unanswered: Vec<Unanswered>,
     /// The channel's one put, pvxs's `op_put`.
     put: Option<Slot>,
-    /// The type the last DATA that wrote a field went to.
+    /// The type the channel's last INIT gave: every bit kept of its DATAs is
+    /// one of it ([`Self::number_by`]).
     target: Option<Arc<TargetType>>,
 }
 
@@ -841,8 +842,6 @@ struct Data {
 /// the writes still in it: the server may have stored it, whoever left.
 struct Unanswered {
     data: Data,
-    /// The type its INIT gave.
-    target: Arc<TargetType>,
     /// The values it writes, but for those newer ones of it cover.
     carries: Vec<Carried>,
     /// The values of others then unanswered that it sends back, over a
@@ -1182,7 +1181,7 @@ impl Outbox {
                 .collect(),
         };
         if !next.asks.block
-            && let Some(target) = next.live.first().map(|u| &u.target)
+            && let Some(target) = self.target.as_ref().filter(|_| !next.live.is_empty())
         {
             let mut writes = BitSet::new();
             (next.going.iter())
@@ -1266,14 +1265,11 @@ impl Outbox {
         mut put: P,
         pv_name: &str,
     ) -> Build<P::Sent, P::Claim> {
+        let target = self.number_by(put.intro());
         // Read once: a binding that ends meanwhile adds writes this DATA
         // has not.
         let Some(mut next) = self.next(op) else {
             return Build::Ended;
-        };
-        let target = match &self.target {
-            Some(kept) if !next.is_forward() && *kept.intro == **put.intro() => kept.clone(),
-            _ => Arc::new(TargetType::new(put.intro().clone())),
         };
         let waited = next.asks.block;
         let filled = loop {
@@ -1312,9 +1308,6 @@ impl Outbox {
             on: put.life(),
             at: self.built + 1,
         };
-        if !next.is_forward() {
-            self.target = Some(target.clone());
-        }
         let ops: Vec<OpLife> = ending.iter().map(|data| data.on.clone()).collect();
         match put.send(&filled.marks, &ops) {
             Ok(sent) => {
@@ -1329,7 +1322,6 @@ impl Outbox {
                 (self.unanswered).retain(|u| ending.iter().all(|e| e.at != u.data.at));
                 self.unanswered.push(Unanswered {
                     data: data.clone(),
-                    target,
                     carries: filled.carries,
                     returns: filled.returns,
                     processes,
@@ -1345,6 +1337,38 @@ impl Outbox {
                 self.sent_none()
             }
         }
+    }
+
+    /// The target of type `intro`, by whose bits the outbox keeps what it
+    /// knows of the DATAs out and answered from now on.
+    fn number_by(&mut self, intro: &Arc<FieldDesc>) -> Arc<TargetType> {
+        if let Some(kept) = &self.target
+            && *kept.intro == **intro
+        {
+            return kept.clone();
+        }
+        let target = Arc::new(TargetType::new(intro.clone()));
+        if let Some(was) = self.target.replace(target.clone()) {
+            let mut to = Vec::new();
+            places_in(&was.intro, "", intro, &mut to);
+            let gone = intro.total_bits();
+            let renumber = |bits: &mut BitSet| {
+                let mut now = BitSet::new();
+                (bits.iter()).for_each(|bit| now.set(to.get(bit).copied().unwrap_or(gone)));
+                *bits = now;
+            };
+            let answered = (self.put.iter_mut()).flat_map(|slot| &mut slot.answered);
+            let mut carried: Vec<_> = answered.collect();
+            for u in &mut self.unanswered {
+                renumber(&mut u.processes);
+                carried.extend(u.carries.iter_mut().chain(&mut u.returns));
+            }
+            for c in carried {
+                renumber(&mut c.bits);
+                renumber(&mut c.stored);
+            }
+        }
+        target
     }
 
     /// Whether `put`'s readback, of type `intro`, may be older than a write to
@@ -1544,6 +1568,21 @@ impl TargetType {
             walk(&self.intro, 0, &mut records);
             records
         })
+    }
+}
+
+/// The bit in `now` of the field at each bit of `was`, which is at `path`: one
+/// that `now` lacks past its last, where no DATA writes or marks any.
+fn places_in(was: &FieldDesc, path: &str, now: &FieldDesc, out: &mut Vec<usize>) {
+    out.push(now.bit_for_path(path).unwrap_or(now.total_bits()));
+    if let FieldDesc::Structure { fields, .. } = was {
+        for (name, member) in fields {
+            let path = match path {
+                "" => name.clone(),
+                _ => format!("{path}.{name}"),
+            };
+            places_in(member, &path, now, out);
+        }
     }
 }
 

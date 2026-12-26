@@ -245,14 +245,16 @@ double	shown;
 /* The PV is read, as an event may be the late echo of an earlier put; the
  * events of its monitored twin SEEN tell when it was typed, as a record that
  * is processed later has a new time. A request that a limit draws in is not a
- * new one: it stands as it did, and is as old as it was. An ECHO is the
- * readback, put back by the PV's own record, and nobody's request: it is taken
- * over as it is AT_RDBK, or else by a pass that sends no motor. */
+ * new one: it stands as it did, and is as old as it was. An ECHO is a
+ * readback, put back by the PV's own record, and nobody's request. */
+#define OF_THE_TARGET	1	/* taken over as it is */
+#define OF_A_REST	2	/* somewhere else: by a pass that sends no motor */
+#define OF_THE_WAY	3	/* the PV goes back to what was typed there, or driven */
 double	own;
 int	echo;
 int	fresh;
-#define ASK(WHAT, VAR, SEEN, FLAG, LO, HI)	ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, 0, 0)
-#define ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, ECHO, AT_RDBK) \
+#define ASK(WHAT, VAR, SEEN, FLAG, LO, HI)	ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, 0)
+#define ASK_OF(WHAT, VAR, SEEN, FLAG, LO, HI, ECHO) \
 	VAR = CLAMPED(VAR, LO, HI); \
 	fresh = efTestAndClear(FLAG); \
 	HEAR(WHAT, SEEN, LO, HI); \
@@ -264,7 +266,16 @@ int	fresh;
 			echo = (ECHO); \
 			kind = KINDS - 1; \
 			while (kind && (kind == WHAT || typedAt[kind] == 0)) kind--; \
-			if (echo && (AT_RDBK || kind)) { \
+			if (echo == OF_THE_WAY) { \
+				VAR = own; \
+				if (WAITS(WHAT)) VAR = typed[WHAT]; \
+				VAR = TAKEN(WHAT, BACK_TO(WHAT, VAR)); \
+				pvPut(VAR); \
+				if (WAITS(WHAT)) { \
+					typed[WHAT] = VAR; \
+					VAR = own; \
+				} \
+			} else if (echo && (echo == OF_THE_TARGET || kind)) { \
 				DROP(WHAT); \
 			} else { \
 				if (!WAITS(WHAT) || !SAME(VAR, CLAMPED(typed[WHAT], LO, HI))) { \

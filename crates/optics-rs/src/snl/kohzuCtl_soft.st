@@ -576,13 +576,35 @@ int willViolateLimit;
 #define DONE	kohzuDone
 #define STARTED	(initSeqDone && thetaLo > 0)
 /* E, Lambda and Theta are motor records: one that was not sent itself takes its
- * readback, in whole steps, for its value when Moving goes to 0. */
+ * readback, in whole steps, for its value when Moving goes to 0. One that was
+ * sent as a move ended does so at the first readback of the next, and is seen
+ * before or behind the readback after that. Where the last move ended is not
+ * told again: over what the pass itself put there, that was typed. */
+double	thetaRest;
+double	thetaWas, thetaHad;
+double	lambdaWas, lambdaHad;
+double	EWas, EHad;
+#define FORGET_THE_WAY	thetaWas = thetaRdbk; lambdaWas = lambdaRdbk; EWas = ERdbk
+#define SHOW_RDBK \
+	FORGET_THE_WAY; \
+	thetaRdbk = thetaMotRdbk; \
+	lambdaRdbk = D * sin(thetaRdbk/radConv); \
+	ERdbk = hc/lambdaRdbk; \
+	pvPut(thetaRdbk); \
+	pvPut(lambdaRdbk); \
+	pvPut(ERdbk)
 int	atRdbk;
 #define IS_RDBK(VAR, RDBK, STEP)	(fabs(VAR - fabs(STEP)*floor(RDBK/fabs(STEP) + .5)) < 1e-6*fabs(STEP))
+#define ECHO_OF(VAR, RDBK, WAS, HAD, STEP) \
+	(!IS_RDBK(VAR, RDBK, STEP) \
+	? (IS_RDBK(VAR, WAS, STEP) && thetaWas != thetaRest ? OF_THE_WAY : 0) \
+	: atRdbk ? OF_THE_TARGET \
+	: atRest && (!serving || IS_HELD || own == HAD) ? OF_A_REST \
+	: thetaRdbk != thetaRest ? OF_THE_WAY : 0)
 #define SETPOINTS	atRdbk = (fabs(theta - thetaRdbk) <= fabs(thetaStep)); \
-	ASK_OF(ASKED_THETA, theta, thetaReq, theta_mon, 0, 0, IS_RDBK(theta, thetaRdbk, thetaStep), atRdbk); \
-	ASK_OF(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, 0, 0, IS_RDBK(lambda, lambdaRdbk, lambdaStep), atRdbk); \
-	ASK_OF(ASKED_E, E, EReq, E_mon, 0, 0, IS_RDBK(E, ERdbk, EStep), atRdbk); \
+	ASK_OF(ASKED_THETA, theta, thetaReq, theta_mon, 0, 0, ECHO_OF(theta, thetaRdbk, thetaWas, thetaHad, thetaStep)); \
+	ASK_OF(ASKED_LAMBDA, lambda, lambdaReq, lambda_mon, 0, 0, ECHO_OF(lambda, lambdaRdbk, lambdaWas, lambdaHad, lambdaStep)); \
+	ASK_OF(ASKED_E, E, EReq, E_mon, 0, 0, ECHO_OF(E, ERdbk, EWas, EHad, EStep)); \
 	THE_LAST_COUNTS
 #define LATTICE_TYPED	(efTest(H_mon) || efTest(K_mon) || efTest(L_mon) || efTest(A_mon))
 #define SETPOINTS_TOLD	(efTest(E_mon) || efTest(lambda_mon) || efTest(theta_mon))
@@ -777,17 +799,14 @@ state waitForCmndReady {
 		zDmovEcho = zDmov;
 		pvPut(zDmovEcho);
 		if (autoMode || useSetMode) {
-			thetaRdbk = thetaMotRdbk;
-			pvPut(thetaRdbk);
-			lambdaRdbk = D*sin(thetaRdbk/radConv);
-			pvPut(lambdaRdbk);
-			ERdbk = hc/lambdaRdbk;
-			pvPut(ERdbk);
+			SHOW_RDBK;
 		}
 		opAck = 0;
 		pvPut(opAck);
 		if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: kohzuMoving=%d; kohzuDone=%d\n", kohzuMoving, kohzuDone);
 		READY_FOR_REQUESTS;
+		FORGET_THE_WAY;
+		thetaRest = thetaRdbk; thetaHad = theta; lambdaHad = lambda; EHad = E;
 		if (MOVING_ENDS) {
 			if (kohzuCtlDebug) %%printf("kohzuCtl:waitForCmndEnter: asserting 'done'.\n");
 			kohzuMoving=0;
@@ -1004,12 +1023,7 @@ state thChanged {
 		SHOW(ASKED_E, E, hc/lambda);
 
 		/* Update the readback values as well */
-		thetaRdbk = thetaMotRdbk;
-		lambdaRdbk = D * sin(thetaRdbk/radConv);
-		ERdbk = hc/lambdaRdbk;
-		pvPut(thetaRdbk);
-		pvPut(lambdaRdbk);
-		pvPut(ERdbk);
+		SHOW_RDBK;
 	} state calcMovements
 }
 
@@ -1248,12 +1262,8 @@ state updateRdbk {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:updateRdbk:*Dmov (done=%d,moving=%d)\n", kohzuDone, kohzuMoving);
 		/* C defect: cleared behind the puts, and with it a readback told during them. */
 		efClear(thetaMotRdbk_mon);
-		thetaRdbk = thetaMotRdbk;
-		lambdaRdbk = D * sin(thetaRdbk/radConv);
-		ERdbk = hc/lambdaRdbk;
-		pvPut(thetaRdbk);
-		pvPut(lambdaRdbk);
-		pvPut(ERdbk);
+		REQUESTS;
+		SHOW_RDBK;
 		kohzuDone = 1;
 		LS_REST;
 		efSet(thetaMotRdbkPseudo_mon);
@@ -1308,12 +1318,8 @@ state updateRdbk {
 	when (!MOTORS_DONE && delay(.1)) {
 		if (kohzuCtlDebug>1) %%printf("kohzuCtl:updateRdbk:moving\n");
 		LS_MOVING;
-		thetaRdbk = thetaMotRdbk;
-		lambdaRdbk = D * sin(thetaRdbk/radConv);
-		ERdbk = hc/lambdaRdbk;
-		pvPut(thetaRdbk);
-		pvPut(lambdaRdbk);
-		pvPut(ERdbk);
+		REQUESTS;
+		SHOW_RDBK;
 	} state updateRdbk
 }
 
@@ -1371,12 +1377,7 @@ state chkMotorLimits {
 	when () {
 		if (kohzuCtlDebug) %%printf("kohzuCtl:chkMotorLimits\n");
 		opAlert = 0;
-		thetaRdbk = thetaMotRdbk;
-		lambdaRdbk = D * sin(thetaRdbk/radConv);
-		ERdbk = hc/lambdaRdbk;
-		pvPut(thetaRdbk);
-		pvPut(lambdaRdbk);
-		pvPut(ERdbk);
+		SHOW_RDBK;
 
 		if (ccMode != 1 && ccMode != 3) {
 			if (yMotRdbk == 0) {

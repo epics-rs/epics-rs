@@ -228,7 +228,7 @@ fn kohzuCtl_calc2dSpacing() -> f64 {
     s.store(&v.opAlert, &v.avg, &v.nint, &v.seqMsg1)
 }
 
-/// initSequence's block (`kohzuCtl.st:696-719`, `kohzuCtl_soft.st:659-682`):
+/// initSequence's block (`kohzuCtl.st:696-719`, `kohzuCtl_soft.st:681-704`):
 /// each motor is `{P}{M_x}`, or "??????" when either macro is undefined,
 /// and geom is 2 only for a GEOM whose first character is '2'.
 pub(crate) fn name_motors<V: ProgramVars>(

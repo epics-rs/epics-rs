@@ -3578,6 +3578,136 @@ impl Scene {
         self.stays(&r).await;
     }
 
+    /// Stopped, and a second one takes its readback for its value only while the
+    /// first, typed at rest, is served: the first goes, as nobody typed the other.
+    async fn one_that_falls_in_the_pass(self, put_moving: &str, state: &'static str, kinds: &str) {
+        let kind = |i| "ELT".find(&kinds[i..=i]).unwrap();
+        let p = self.prog;
+        let falls = [p.e, p.lambda, p.theta][kind(1)];
+        let (builder, records, waits) = Self::typing(IocBuilder::new(), put_moving, state, falls);
+        let r = local_on(builder, p, &self.axes, &records).await;
+        self.auto(&r).await;
+        let shown = self.all_for(&r, 10.6);
+        let (first, v) = shown[kind(0)];
+        self.sent_by(&r, true).await;
+        self.stop(&r).await;
+        r.rests().await;
+        self.stays(&r).await;
+        let motor = falls.trim_end_matches(".VAL");
+        let step = r.f(&format!("{motor}.MRES"));
+        let fallen = (r.f(&format!("{motor}Rdbk")) / step).round() * step;
+        r.put("M:type.B", fallen).await;
+        *waits.lock().unwrap() = Some(r.tid);
+        r.put(first, v).await;
+        r.until("the other one fallen", |_| waits.lock().unwrap().is_none())
+            .await;
+        r.until("the first done", |r| (self.at(r) - 10.6).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, shown[0].1, 10.6).await;
+        self.shows(&r, &shown);
+        self.stays(&r).await;
+    }
+
+    /// Soft E, Lambda and Theta are motor records: one that was sent as a move
+    /// ended takes for its value, once in the next move, the readback that was
+    /// told, or the one `before` it. Nobody asks for that, and each shows again
+    /// what it was sent to, or what was `typed` there.
+    async fn setpoints_that_fall_on_the_way(self, before: bool, typed: Option<char>) {
+        let p = self.prog;
+        let mut records = String::from("record(ao, \"M:fall\") {}\n");
+        for (i, pv) in [p.e, p.lambda, p.theta].iter().enumerate() {
+            let motor = pv.trim_end_matches(".VAL");
+            let to = if before { "D" } else { "A" };
+            records += &format!(
+                "record(ao, \"{motor}Rdbk\") {{ field(FLNK, \"M:fall{i}\") }}\n\
+                 record(calcout, \"M:fall{i}\") {{ field(INPA, \"{motor}Rdbk\")\
+                 field(INPB, \"{motor}.MRES\") field(INPC, \"M:fall\") field(INPD, \"M:was{i}\")\
+                 field(CALC, \"C\") field(OOPT, \"Transition To Non-zero\")\
+                 field(DOPT, \"Use OCAL\") field(OCAL, \"NINT({to}/B)*B\")\
+                 field(OUT, \"{pv} PP\") field(FLNK, \"M:was{i}\") }}\n\
+                 record(calc, \"M:was{i}\") {{ field(INPA, \"{motor}Rdbk\") field(CALC, \"A\") }}\n"
+            );
+        }
+        let r = local_on(IocBuilder::new(), p, &self.axes, &records).await;
+        self.auto(&r).await;
+        self.crawls(&r).await;
+        let (sent, later) = (self.all_for(&r, 11.0), self.all_for(&r, 10.6));
+        self.request(&r, 11.0).await;
+        self.under_way(&r).await;
+        let mut shown = sent;
+        if let Some(kind) = typed {
+            let i = "ELT".find(kind).unwrap();
+            r.put(later[i].0, later[i].1).await;
+            shown[i] = later[i];
+            for _ in 0..2 {
+                let was = r.f(p.e_rdbk);
+                r.until("a look on the way", |r| r.f(p.e_rdbk) != was).await;
+            }
+        }
+        r.put("M:fall", 1.0).await;
+        r.until("all fallen", |r| {
+            (0..3).all(|i| r.f(&format!("M:fall{i}.OVAL")) != 0.0)
+        })
+        .await;
+        r.until("each back", |r| {
+            let back = |(pv, v): &(&str, f64)| (r.f(pv) / v - 1.0).abs() < 1e-4;
+            shown.iter().all(back)
+        })
+        .await;
+        assert!(self.at(&r) < 10.9, "{}", r.shown());
+        let (all, degrees) = match typed {
+            Some(_) => (later, 10.6),
+            None => (sent, 11.0),
+        };
+        r.until("the last one done", |r| (self.at(r) - degrees).abs() < 1e-3)
+            .await;
+        self.ends_at(&r, all[0].1, degrees).await;
+        self.shows(&r, &all);
+        self.stays(&r).await;
+    }
+
+    /// Typed as the first readback of a move is told: back to where it began,
+    /// which is a readback too.
+    async fn back_on_the_way(self) {
+        let (r, _) = self.start().await;
+        self.crawls(&r).await;
+        let (e_rdbk, back) = (self.prog.e_rdbk, self.all_for(&r, 10.0));
+        let rest = r.f(e_rdbk);
+        self.request(&r, 11.0).await;
+        r.until("a readback on the way", |r| r.f(e_rdbk) != rest)
+            .await;
+        r.put(self.prog.theta, 10.0).await;
+        r.rests().await;
+        self.stays(&r).await;
+        self.there(&r, 10.0);
+        self.shows(&r, &back);
+    }
+
+    /// Auto: each energy as Moving goes to 0, behind a Put, moves to where it says.
+    async fn a_scan_behind_puts(self) {
+        let (r, _) = self.start().await;
+        for m in r.prog.motors {
+            r.put(&format!("{m}.VELO"), 2.0 * self.degree).await;
+        }
+        let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
+            .await
+            .unwrap();
+        let mut moved = async || {
+            for moves in [1.0, 0.0] {
+                while moving.recv_f64().await != Some(moves) {}
+            }
+        };
+        self.request(&r, 10.4).await;
+        moved().await;
+        for to in [10.0, 10.4].repeat(8) {
+            r.put(r.prog.put, 1.0).await;
+            moved().await;
+            self.request(&r, to).await;
+            moved().await;
+            self.there(&r, to);
+        }
+    }
+
     /// They are typed while the program makes ready to drive the first.
     async fn the_last_before_the_drive_counts(self, target: &str, orders: &[&str]) {
         let (r, hold) = self.start_held_by(target).await;
@@ -5315,6 +5445,19 @@ cases! {
     kohzu_soft_a_theta_behind_an_energy: kohzu_soft().free().one_behind_another("M:m:PutMoving", "eChanged", "ET");
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_an_energy_behind_a_lambda: kohzu_soft().free().one_behind_another("M:m:PutMoving", "lChanged", "LE");
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_theta_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "eChanged", "ET");
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_an_energy_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "lChanged", "LE");
+    kohzu_soft_setpoints_that_fall: kohzu_soft().free().setpoints_that_fall_on_the_way(false, None);
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_back_on_the_way: kohzu_soft().free().back_on_the_way();
+    kohzu_soft_setpoints_that_fall_late: kohzu_soft().free().setpoints_that_fall_on_the_way(true, None);
+    kohzu_soft_a_typed_energy_that_falls: kohzu_soft().free().setpoints_that_fall_on_the_way(false, Some('E'));
+    kohzu_soft_a_typed_lambda_that_falls_late: kohzu_soft().free().setpoints_that_fall_on_the_way(true, Some('L'));
+    kohzu_soft_a_typed_theta_that_falls: kohzu_soft().free().setpoints_that_fall_on_the_way(false, Some('T'));
+    #[ignore = "needs devMotorSoft (devSoft.cc)"]
+    kohzu_soft_a_scan_behind_puts: kohzu_soft().free().a_scan_behind_puts();
     #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_stop_behind_two: kohzu_soft().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
     #[ignore = "needs devMotorSoft (devSoft.cc)"]

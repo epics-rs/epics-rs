@@ -466,10 +466,19 @@ int	pressed;
  * nor older than the press is where a motor was stopped, by this press in this
  * move or before it in somebody else's; CMD, read behind the put, tells which.
  * MON says nothing if the motor WAS sent there before, and may have left it: a
- * STOP too many ends before the next setpoint, which goes behind it. */
-#define AHEAD(TOLD, CMD, MON, TARGET, WAS) \
-	(WAS == TARGET || (MON == TARGET) == (STAMP(TOLD) < STAMP(MON)) \
-	|| (MON != TARGET && pvGet(CMD) == pvStatOK && CMD == TARGET))
+ * STOP too many ends before the next setpoint, which goes behind it. As an event
+ * can fall between the reads of MON and of its time, SEE takes both from one. */
+double	seen;
+double	seenAt;
+#define SEE(MON) \
+	seenAt = -1; \
+	while (seenAt != STAMP(MON)) { \
+		seenAt = STAMP(MON); \
+		seen = MON; \
+	}
+#define AHEAD(TOLD, CMD, TARGET, WAS) \
+	(WAS == TARGET || (seen == TARGET) == (STAMP(TOLD) < seenAt) \
+	|| (seen != TARGET && pvGet(CMD) == pvStatOK && CMD == TARGET))
 
 /* The first press of a move that is told ends the motion of its motor, if need
  * be by a STOP of the program's own, which goes behind the setpoint on the same
@@ -478,7 +487,8 @@ int	sentAgain;
 #define HEAR_STOP(MOTOR, TOLD, STOP, CMD, MON, TARGET, WAS, RESTED) \
 	while (pvGetQ(TOLD)) { \
 		if (TOLD && (!(sent & (MOTOR)) || STAMP(TOLD) >= RESTED)) { \
-			if ((sent & ~pressed & ~stopping & (MOTOR)) && !atRest && AHEAD(TOLD, CMD, MON, TARGET, WAS)) { \
+			SEE(MON); \
+			if ((sent & ~pressed & ~stopping & (MOTOR)) && !atRest && AHEAD(TOLD, CMD, TARGET, WAS)) { \
 				STOP_MOTOR(MOTOR, STOP); \
 				sentAgain = 1; \
 			} \

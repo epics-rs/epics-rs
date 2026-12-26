@@ -2853,38 +2853,54 @@ fn a_reply_from_an_ended_binding_takes_no_value_from_the_next_ones_data() {
 }
 
 /// A write another covered in one refused DATA is nothing the server may have
-/// stored: a readback without it is no older one.
+/// stored: a readback without it is no older one. The DATA has both as its
+/// own, or as a forward sends them back.
 #[test]
 fn a_write_covered_in_a_refused_data_has_no_put_asked_again() {
-    let mut driver = Driver::scripted();
-    driver.contents = Some(2);
-    for (fields, outcome) in [
-        (&["alarm"][..], Outcome::Ok),
-        (&["alarm.severity"], Outcome::Ok),
-        (&["alarm", "alarm.severity"], Outcome::Refused("no".into())),
-    ] {
-        for field in fields {
-            driver.writes(field, false, false);
+    fn send(driver: &mut Driver, fields: &[&'static str]) -> u64 {
+        for &field in fields {
+            let value = value_of(driver.model.written + 1, driver.contents);
+            driver.writes_value(field, (!field.is_empty()).then_some(value), false, false);
         }
         driver.holder_reads();
         driver.poll(driver.holder_task());
         while driver.read(&mut Rng(0)) {}
-        let at = driver.world.lock().datas.len() as u64;
-        if outcome == Outcome::Ok {
-            driver.store(at);
-        } else {
-            driver.writes_value("", None, false, false);
-            driver.holder_reads();
-        }
+        driver.world.lock().datas.len() as u64
+    }
+    fn tell(driver: &mut Driver, at: u64, outcome: Outcome) {
         driver.answer(at, outcome);
         driver.deliver();
         let told = |t: &Task| t.phase == Phase::Sent(at);
         driver.poll(driver.tasks.iter().position(told).expect("its op"));
         driver.compare();
     }
-    driver.poll(driver.holder_task());
-    assert_eq!(driver.world.lock().datas.len(), 4);
-    driver.drain(&mut Rng(0));
+    const BOTH: [&str; 2] = ["alarm", "alarm.severity"];
+    let refused = || Outcome::Refused("no".into());
+    for sent_back in [false, true] {
+        let mut driver = Driver::scripted();
+        driver.contents = Some(2);
+        for field in BOTH {
+            let at = send(&mut driver, &[field]);
+            driver.store(at);
+            tell(&mut driver, at, Outcome::Ok);
+        }
+        let last = if sent_back {
+            let covered = BOTH.map(|field| send(&mut driver, &[field]));
+            let last = send(&mut driver, &[""]);
+            for at in covered {
+                tell(&mut driver, at, refused());
+            }
+            last
+        } else {
+            send(&mut driver, &BOTH)
+        };
+        driver.writes_value("", None, false, false);
+        driver.holder_reads();
+        tell(&mut driver, last, refused());
+        driver.poll(driver.holder_task());
+        assert_eq!(driver.world.lock().datas.len() as u64, last + 1);
+        driver.drain(&mut Rng(0));
+    }
 }
 
 /// What a DATA sent back of a structure is what goes back again of it.

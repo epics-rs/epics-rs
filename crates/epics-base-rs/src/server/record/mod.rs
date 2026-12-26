@@ -63,7 +63,7 @@ pub use link::{
 };
 pub(crate) use link::{
     DbLinkAnswer, LinkList, LinkLookup, ReportLine, check_json_link_text_in, implemented_jlif,
-    names_proc, trim_link_text, warn_discarded_cp,
+    trim_link_text, warn_discarded_cp,
 };
 pub use menu_choices::{
     Ftype, MENU_ALARM_SEVR, MENU_ALARM_STAT, MENU_CONVERT, MENU_FTYPE, MENU_IVOA, MENU_OMSL,

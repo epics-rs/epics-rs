@@ -71,6 +71,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Weak;
 
+use super::DbNameParts;
+use super::filters::parse_channel_name;
 use super::link_set::{
     DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, QueuedValue, StagedValue,
 };
@@ -111,10 +113,18 @@ impl Channel {
         self.link.is_removed()
     }
 
-    /// A `ca` put to a `PROC` is a forward: a forward link's
-    /// (`dbCa.c:614-619`), or another link's that asks for the same.
+    /// A `ca` put to the field `PROC` is a forward: a forward link's
+    /// (`dbCa.c:614-619`), or another link's that asks for the same. A name
+    /// that only has `PROC` in it, which makes a forward link put
+    /// ([`ca_forward_flag`](crate::server::record::ca_forward_flag)), may be
+    /// a server's own for a value.
     fn is_ca_forward(&self) -> bool {
-        self.scheme == "ca" && crate::server::record::names_proc(&self.name)
+        // The last byte of `PROC` or of a modifier, which few names have.
+        self.scheme == "ca" && matches!(self.name.last(), Some(b'C' | b'$' | b']' | b'}')) && {
+            let name = DbNameParts::of(&self.name);
+            name.field == "PROC"
+                && (name.tail.is_empty() || parse_channel_name(&self.name).field == "PROC")
+        }
     }
 }
 
@@ -2315,27 +2325,49 @@ mod tests {
         assert!(q.is_idle());
     }
 
-    /// A put is a forward where a forward link of that name is one.
+    /// Only the field `PROC` is asked for processing alone: a server with
+    /// names of its own may keep a value at any other that has it in.
     #[test]
-    fn a_forward_is_told_by_its_name_as_a_forward_link_is() {
-        use crate::server::record::{LinkFieldType, ca_forward_flag};
-        for name in ["T.PROC", "T.PROC{}", "T.A", "PROC", "T.PROC.A"] {
+    fn a_put_is_a_forward_to_the_field_proc_alone() {
+        for (name, forward) in [
+            ("T.PROC", true),
+            ("T.PROC$", true),
+            ("T.PROC{}", true),
+            ("T.PROC[1]", true),
+            (r#"T.PROC$[0:2]{"dbnd":{"d":1.5}}"#, true),
+            ("TANK.PROCESS_SP", false),
+            ("X.PROC_TEMP", false),
+            ("T.PROCX", false),
+            ("T.PROC.A", false),
+            ("A.B.PROC", false),
+            ("T.proc", false),
+            ("T.A", false),
+            ("T.DESC", false),
+            (r#"T.A{"dbnd":{"d":1.5},"PROC":1}"#, false),
+            ("PROC", false),
+            ("T:PROC", false),
+            ("T:PROC.A", false),
+        ] {
             let q = LinkPutQueue::default();
-            put(&q, name, 1);
-            put(&q, "U.A", 2);
-            put(&q, name, 3);
+            for pass in [1, 2] {
+                put(&q, name, pass);
+                put(&q, "GO", pass);
+            }
             let left = std::iter::from_fn(|| {
-                let (key, turn, _) = issue_next(&q)?;
+                let (key, turn, value) = issue_next(&q)?;
                 q.finish(&turn, written(false));
-                Some(key.channel.name.to_string())
+                Some((key.channel.name.to_string(), value))
             });
-            let forward = ca_forward_flag(LinkFieldType::Fwd, name.as_bytes());
-            let places: &[_] = if forward {
-                &[name, "U.A", name]
+            let left: Vec<_> = left.collect();
+            let sent: &[(&str, i32)] = if forward {
+                &[(name, 1), ("GO", 2), (name, 2)]
             } else {
-                &[name, "U.A"]
+                &[(name, 2), ("GO", 2)]
             };
-            assert_eq!(left.collect::<Vec<_>>(), places);
+            let sent: Vec<_> = (sent.iter())
+                .map(|&(name, value)| (name.to_string(), EpicsValue::Long(value)))
+                .collect();
+            assert_eq!(left, sent);
         }
     }
 

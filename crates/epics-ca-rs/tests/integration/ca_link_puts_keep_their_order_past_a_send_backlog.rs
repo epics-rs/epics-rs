@@ -188,9 +188,18 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
-/// An IOC with a record `<name>_` for each target, every link open, and
+/// The record whose `OUT` names `target`.
+fn holder(target: &str) -> String {
+    target.replace(['.', '$', '{', '}'], "-") + "_"
+}
+
+/// An IOC with a [`holder`] of each target, every link open, and
 /// `LOCAL_`, whose target `LOCAL` waits 10 s as it processes.
 async fn ioc_of(servers: &[&Server], targets: &[String]) -> Arc<PvDatabase> {
+    ioc_with(servers, targets, "").await
+}
+
+async fn ioc_with(servers: &[&Server], targets: &[String], more: &str) -> Arc<PvDatabase> {
     own_process::assert_alone("an IOC");
     let mut records = format!(
         "record(aao, \"{FILL}_\") {{ field(NELM, \"{ELEMENTS}\") field(FTVL, \"DOUBLE\") \
@@ -201,8 +210,10 @@ async fn ioc_of(servers: &[&Server], targets: &[String]) -> Arc<PvDatabase> {
          record(ao, \"PASS\") {{ field(OUT, \"NEAR.LOPR CA\") field(FLNK, \"FAR.PROC CA\") }}\n"
     );
     for name in targets {
-        records += &format!("record(ao, \"{name}_\") {{ field(OUT, \"{name} CA\") }}\n");
+        let holder = holder(name);
+        records += &format!("record(ao, \"{holder}\") {{ field(OUT, \"{name} CA\") }}\n");
     }
+    records += more;
     let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
     let ioc = IocBuilder::new()
         .register_link_type("ca", move |db| calink_link_set_install(db, reactor))
@@ -232,7 +243,7 @@ async fn ioc_of(servers: &[&Server], targets: &[String]) -> Arc<PvDatabase> {
 }
 
 async fn put(db: &PvDatabase, name: &str, value: EpicsValue) {
-    db.put_record_field_from_ca(format!("{name}_"), "VAL", value)
+    db.put_record_field_from_ca(holder(name), "VAL", value)
         .await
         .expect("put");
 }
@@ -481,6 +492,85 @@ fn forwards_do_not_add_up_at_a_full_circuit() {
             server.writes.lock().iter().filter(|put| far(put)).count() == 2
         })
         .await;
+    });
+}
+
+/// `PROC` behind a dot makes a forward link one that puts
+/// (`dbLink.c:129-134`), but only the field `PROC` has no value of its own to
+/// be read behind: the server may have any name.
+#[test]
+fn a_value_under_a_name_with_proc_in_it_keeps_its_place() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
+        return;
+    };
+    // The name, whether a forward link to it puts, and whether that is the
+    // field.
+    const NAMES: [(&str, bool, bool); 7] = [
+        ("TANK.PROCESS_SP", true, false),
+        ("X.PROC_TEMP", true, false),
+        ("T.PROC", true, true),
+        ("T.PROC$", true, true),
+        ("T.PROC{}", true, true),
+        ("T.PROCX", true, false),
+        ("T:PROC", false, false),
+    ];
+    on_the_runtime_of_an_ioc(async {
+        let server = Server::start(port, false);
+        let targets: Vec<_> = (NAMES.iter().map(|(name, ..)| *name))
+            .chain(["GO"])
+            .map(String::from)
+            .collect();
+        let forwards: String = (NAMES.iter().enumerate())
+            .map(|(n, (name, ..))| {
+                format!("record(ao, \"F{n}\") {{ field(FLNK, \"{name} CA\") }}\n")
+            })
+            .collect();
+        let db = ioc_with(&[&server], &targets, &forwards).await;
+        let forward = async |n: usize| {
+            let value = EpicsValue::Double(0.0);
+            let put = db.put_record_field_from_ca(format!("F{n}"), "VAL", value);
+            put.await.expect("put");
+        };
+        let deadline = deadline_from_now(FACT_BUDGET);
+        for (n, (name, puts, _)) in NAMES.iter().enumerate() {
+            let read = |put: &Put| put.0 == *name && put.2 == 1.0;
+            while *puts && !server.writes.lock().iter().any(read) {
+                assert!(Instant::now() < deadline, "no forward to {name}");
+                forward(n).await;
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        db.sync_external_link_puts().await;
+        let puts = async || {
+            for pass in [2.0, 3.0] {
+                for (n, (name, ..)) in NAMES.iter().enumerate() {
+                    forward(n).await;
+                    put(&db, name, EpicsValue::Double(pass)).await;
+                }
+                put(&db, "GO", EpicsValue::Double(pass)).await;
+            }
+        };
+        server.past_the_bound(&db, puts).await;
+        server.writes.lock().clear();
+        let last: Vec<_> = (NAMES.iter().map(|(name, ..)| (*name, 3.0)))
+            .chain([("GO", 3.0)])
+            .collect();
+        let read = server.reads(&last).await;
+        let mut sent = Vec::new();
+        for (name, puts, field) in NAMES {
+            sent.extend(puts.then_some((name, 1.0)));
+            sent.push((name, if field { 2.0 } else { 3.0 }));
+        }
+        sent.push(("GO", 3.0));
+        for (name, ..) in NAMES.iter().filter(|(.., field)| *field) {
+            sent.extend([(*name, 1.0), (*name, 3.0)]);
+        }
+        let sent: Vec<_> = (sent.into_iter())
+            .map(|(name, value)| (name.to_string(), false, value))
+            .collect();
+        assert_eq!(read, sent);
     });
 }
 

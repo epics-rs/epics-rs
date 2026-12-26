@@ -2066,16 +2066,14 @@ pub struct CaLink {
     pub json: bool,
 }
 
-/// C's `pvlOptFWD` test for a CA link in a field of type `ftype`.
-pub fn ca_forward_flag(ftype: LinkFieldType, pv: &[u8]) -> bool {
-    ftype == LinkFieldType::Fwd && names_proc(pv)
-}
-
+/// C's `pvlOptFWD` test for a CA link in a field of type `ftype`:
 /// `strrchr(pvname, '.')` then `strstr(pperiod, "PROC")`.
-pub(crate) fn names_proc(pv: &[u8]) -> bool {
-    pv.iter()
-        .rposition(|&b| b == b'.')
-        .is_some_and(|dot| has_modifier(&pv[dot..], b"PROC"))
+pub fn ca_forward_flag(ftype: LinkFieldType, pv: &[u8]) -> bool {
+    ftype == LinkFieldType::Fwd
+        && pv
+            .iter()
+            .rposition(|&b| b == b'.')
+            .is_some_and(|dot| has_modifier(&pv[dot..], b"PROC"))
 }
 
 /// What C `dbScanFwdLink` hands an external forward link's lset, borrowed

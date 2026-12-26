@@ -1133,6 +1133,7 @@ enum Mono {
     Late,
 }
 
+const SAVED_5: &str = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "5") }"#;
 const SAVED_LOCAL: &str = r#"record(ao, "PF:pf:E:local") { field(VAL, "8") }"#;
 
 /// Its `useMono` and `E:local`, `fPosA`, and its [`blades`].
@@ -1191,6 +1192,7 @@ async fn before_the_mono(goes_on: bool, mono: Mono, puts: &[(&str, EpicsValue)],
 }
 
 const BLADE_1: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(1));
+const BLADE_1_OUT: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(0));
 const BLADE_2: (&str, EpicsValue) = ("PF:A2", EpicsValue::Enum(1));
 const POSITION_5: (&str, EpicsValue) = ("PF:pf:fPosA", EpicsValue::Enum(5));
 const ENERGY_20: (&str, EpicsValue) = ("PF:pf:E:local", EpicsValue::Double(20.0));
@@ -1339,6 +1341,49 @@ async fn a_blade_right_behind_a_position_stays() {
     puts_during_init(&[POSITION_5, BLADE_2], ((1.0, 12.0), 2.0, 0b0010)).await;
 }
 
+#[epics_base_rs::epics_test]
+async fn a_blade_put_in_and_out_during_init_stays_out() {
+    puts_during_init(&[POSITION_5, BLADE_1, BLADE_1_OUT], ((1.0, 12.0), 0.0, 0)).await;
+}
+
+/// `puts` made with the bank off, before it ever calculated.
+async fn puts_with_the_bank_off(saved: &str, puts: &[(&str, EpicsValue)], want: Bank) {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let hw = HW.replace("10", "0");
+    let (ioc, _scan) = pf4_ioc(IocBuilder::new(), &hw, &format!("{SAVED_ON}{saved}")).await;
+    let tid = start(&ioc, "A");
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some("idle")).await, Some("idle"));
+    let bank = |on| ("PF:pf:bankA", EpicsValue::Enum(on));
+    for put in [&[bank(0)], puts, &[MONO_12, bank(1)]].concat() {
+        put_all(&ioc, &[put]).await;
+        settle().await;
+    }
+    ends_with(&ioc, want).await;
+    for i in 0..4 {
+        let shown = f64_of(&ioc, &format!("PF:pf:displayBit{}A", i + 1)).await;
+        assert_eq!(shown as i16, want.2 >> i & 1, "blade {}", i + 1);
+    }
+    seq_stop(tid);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_with_the_bank_off_stays() {
+    puts_with_the_bank_off("", &[POSITION_5, BLADE_2], ((1.0, 12.0), 2.0, 0b0010)).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_position_behind_a_blade_with_the_bank_off_is_taken() {
+    puts_with_the_bank_off("", &[BLADE_1, POSITION_5], ((1.0, 12.0), 5.0, 0b0101)).await;
+}
+
+#[epics_base_rs::epics_test]
+async fn a_blade_put_in_and_out_with_the_bank_off_stays_out() {
+    puts_with_the_bank_off(SAVED_5, &[BLADE_1, BLADE_1_OUT], ((1.0, 12.0), 0.0, 0)).await;
+}
+
 /// [`SAVED_ON`] at `mono` keV and the bank's program, its fourth blade on an
 /// IOC that is away: [`blade_4`] on the port.
 #[cfg(tokio_backend)]
@@ -1407,8 +1452,7 @@ async fn a_position_behind_a_blade_while_another_ones_ioc_is_away_is_taken() {
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_blade_that_is_in_as_its_ioc_comes_late_is_no_move() {
-    let saved = r#"record(mbbo, "PF:pf:fPosA") { field(VAL, "5") }"#;
-    let Some((port, ioc, _scan, tid)) = blade_4_away("0", saved).await else {
+    let Some((port, ioc, _scan, tid)) = blade_4_away("0", SAVED_5).await else {
         return;
     };
     let state = async || seq_current_state(tid);

@@ -155,27 +155,24 @@ short pos;
 #define ASKED (efTest(b1_mon) || efTest(b2_mon) || efTest(b3_mon) || \
 	efTest(b4_mon) || efTest(filpos_mon))
 short met;                      /* those that have come */
-short known;                    /* the blades by their last events */
 short bladesLast;
 short first;
 
 /* the blades that have an event */
 int asked(void)
 {
-	short came, now;
+	short came;
 
 	came = 0;
 	if (efTestAndClear(b1_mon)) came |= 1;
 	if (efTestAndClear(b2_mon)) came |= 2;
 	if (efTestAndClear(b3_mon)) came |= 4;
 	if (efTestAndClear(b4_mon)) came |= 8;
-	now = BLADES;
 	if (efTestAndClear(filpos_mon)) {
 		if ((met & FPOS) && LEGAL_POS(filpos)) bladesLast = 0;
 		met |= FPOS;
 	}
-	if (came & met & (now ^ known)) bladesLast = 1;
-	known = (known & ~came) | (now & came);
+	if (came & met) bladesLast = 1;
 	met |= came;
 	return came;
 }
@@ -544,6 +541,8 @@ ss pf4
             sprintf(msg,"filter bank switched on (%d)",bankctl);
             DEBUG_PRINT(2,msg);
         } state recalcBank
+
+        when( !CALCULATED && ASKED ) { if( asked() ) SHOW_BITS } state bankOff
 
         when( delay(IDLE_WAIT) ) { judgeLocal(); } state bankOff
     }

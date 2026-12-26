@@ -4173,10 +4173,9 @@ fn a_value_dol_gives_while_a_stop_slows_the_axis_is_dropped_for_good() {
     assert_eq!(axis.pass(), [Move(7.0)]);
 }
 
-/// What DOL gives when the stopped axis rests is an order the stop did not give
-/// up, so it is served when nothing holds it back any more.
+/// C has loaded it by the end of the delay.
 #[test]
-fn a_value_dol_gives_in_the_delay_of_a_stop_is_served_once_it_can_be() {
+fn set_mode_uses_up_a_value_dol_gives_in_the_delay_of_a_stop() {
     for (moving, case) in STOP_COMES {
         let mut axis = stop_waits_out_the_delay(Axis::led_to_five(), moving, 4.0);
         axis.source(6.0);
@@ -4186,7 +4185,10 @@ fn a_value_dol_gives_in_the_delay_of_a_stop_is_served_once_it_can_be() {
         assert_eq!(delay_over(&mut axis, 4.0), [], "{case}");
         assert_eq!(axis.pass(), [], "{case}");
         axis.set("SET", 0);
-        assert_eq!(axis.pass(), [Move(6.0)], "{case}");
+        assert_eq!(axis.pass(), [], "{case}");
+        assert_eq!(axis.rec.pos.val, 6.0, "{case}");
+        axis.source(7.0);
+        assert_eq!(axis.pass(), [Move(7.0)], "{case}");
     }
 }
 

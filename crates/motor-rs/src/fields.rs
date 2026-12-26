@@ -528,8 +528,8 @@ impl LoadSent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DolGave {
     pub(crate) value: f64,
-    /// Given up by a stop: at the STOP, or read before the motion it stopped has
-    /// ended, and no order until DOL gives another value.
+    /// No order until DOL gives another value: a stop gave it up, at the STOP or
+    /// read before the motion it stopped has ended, or SET mode used it up.
     pub(crate) given_up: bool,
 }
 

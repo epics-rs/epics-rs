@@ -160,9 +160,11 @@ impl MotorRecord {
             && self.internal.pp != 0
             && !self.motion_ended();
         let again = (self.internal.dol).is_some_and(|dol| dol.given_up && dol.value == value);
+        // SET mode uses the value up, or it would start the axis once SET is 0.
+        let used = self.in_set_mode() && self.internal.sent.phase != Phase::Running;
         self.internal.dol = Some(DolGave {
             value,
-            given_up: slows || again,
+            given_up: slows || again || used,
         });
         if new {
             self.note(Drive::Dol, value, waits);
@@ -1517,18 +1519,45 @@ impl MotorRecord {
     }
 
     /// Where the axis moves to no target.
-    fn in_set_mode(&self) -> bool {
+    pub(super) fn in_set_mode(&self) -> bool {
         self.conv.set != 0 && self.conv.igset == 0
     }
 
     /// A target, a paused one or a retry met in SET mode is given up once
-    /// nothing is under way that may still end after SET is 0 again.
+    /// nothing is under way that may still end after SET is 0 again, and at once
+    /// while DOL drives the record.
     fn stay_in_set_mode(&mut self) {
-        if !(self.stat.mip.is_empty() || self.stat.mip == MipFlags::RETRY) {
+        let ended = self.stat.mip.is_empty() || self.stat.mip == MipFlags::RETRY;
+        if ended || self.closed_loop_dol_collection() {
+            self.give_up_in_set_mode();
+        }
+        if ended {
+            self.refuse_move_restore_lasts();
+        }
+    }
+
+    /// In a closed loop the target stays, and only the next value, which names
+    /// the place, takes that.
+    pub(super) fn give_up_in_set_mode(&mut self) {
+        if !self.closed_loop_dol_collection() {
+            self.leave_paused_target();
             return;
         }
-        self.leave_paused_target();
-        self.refuse_move_restore_lasts();
+        let sent = self.internal.sent;
+        let waits = self.target_waits() && sent.phase != Phase::Running;
+        if waits || sent.is_held() {
+            self.internal.asked.end();
+            if !sent.is_over() || sent.phase == Phase::Left {
+                self.internal.sent.phase = Phase::Refused;
+            }
+            if let Some(dol) = &mut self.internal.dol {
+                dol.given_up = true;
+            }
+            self.stand_down();
+            if self.stat.dmov != 0 {
+                self.internal.sent.end_refusal();
+            }
+        }
     }
 
     fn leave_paused_target(&mut self) {
@@ -1556,7 +1585,7 @@ impl MotorRecord {
     fn take_back_target(&mut self) -> bool {
         let refused = self.pos.dval;
         if self.in_set_mode() {
-            self.leave_paused_target();
+            self.give_up_in_set_mode();
         }
         let goes_on = match self.internal.sent.phase {
             Phase::Running => true,
@@ -2548,6 +2577,14 @@ impl MotorRecord {
                         None => self.pos.drbv,
                     };
                     self.set_last_target(place);
+                }
+                // The place it slows down to is not taken, or DOL's value would
+                // be an order to go back.
+                if self.closed_loop_dol_collection()
+                    && !self.at_rest()
+                    && self.internal.sent.phase == Phase::Left
+                {
+                    self.internal.sent.phase = Phase::Refused;
                 }
                 self.pos.dval
             }

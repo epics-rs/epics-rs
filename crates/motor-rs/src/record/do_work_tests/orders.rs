@@ -338,12 +338,12 @@ fn a_put_is_the_position_or_target_it_was_made_as() {
         // Nor does SET mode of a target DOL gave before.
         (
             "LOOP;FOFF 1;dol 5;half;SPMG 1;settle;SET 1;SPMG 3;settle;scan;settle",
-            [3.13, 3.13, 0.0],
+            [5.0, 3.13, 0.0],
             none,
         ),
         (
             "LOOP;dol 5;half;SPMG 1;settle;SET 1;SPMG 3;settle;scan;settle",
-            [3.13, 3.13, 0.0],
+            [5.0, 3.13, 0.0],
             none,
         ),
         // VAL names the position that waits.
@@ -853,16 +853,10 @@ fn dol_goes_back_to_the_value_before_the_one_that_waits() {
             -6.0,
             &[2.5, -6.5, -6.0],
         ),
-        // Out of SET mode a steady value is gone to again.
         (
             "dol 7.5;dol 3;SPMG 1;half;SET 1;SPMG 3;SET 0;dol 7.5",
             7.5,
             &[7.5, 7.5],
-        ),
-        (
-            "dol 6;half;SET 1;SPMG 1;SPMG 3;scan;settle;SET 0",
-            6.0,
-            &[6.0, 6.0],
         ),
     ] {
         let mut stage = Stage::run("RTRY 9;LOOP");
@@ -880,11 +874,131 @@ fn a_waiting_jog_retries_no_target_go_refused() {
     for orders in [
         "LOOP;dol 5;half;SPMG 1;DHLM 4;settle;SPMG 3;settle;JOGF 1;settle;DHLM 100",
         "LOOP;dol 5;half;SPMG 1;settle;DHLM 4;SPMG 3;settle;JOGF 1;DHLM 100",
+        "FOFF 0;LOOP;dol 5;SPMG 1;half;SET 1;SPMG 3;settle;JOGF 1;SET 0",
+        "FOFF 1;LOOP;dol 5;half;SPMG 1;settle;SET 1;SPMG 3;settle;JOGF 1;SET 0",
     ] {
         let mut stage = Stage::run(&format!("RTRY 3;{orders}"));
         stage.go_on("poll;scan;settle;poll;scan;settle");
         assert_eq!(stage.moves, [5.0], "{orders}");
         assert_eq!(stage.axis.rec.stat.dmov, 1, "{orders}");
+    }
+}
+
+/// Go in SET mode moves to no target, so in a closed loop DOL's value is given
+/// up with it, and only its next change is an order.
+#[test]
+fn go_in_set_mode_starts_no_axis_dol_drives_once_set_is_0() {
+    for (orders, dol) in [
+        ("dol 5;half;SPMG 1;SET 1;SPMG 3", 5.0),
+        ("dol 5;half;SPMG 1;SET 1;SPMG 2", 5.0),
+        ("dol 5;half;SPMG 1;end;SET 1;SPMG 3", 5.0),
+        ("dol 5;half;SPMG 1;end;delay;SET 1;SPMG 3", 5.0),
+        ("dol 5;half;SPMG 1;dol 3;SET 1;SPMG 3", 3.0),
+        ("dol 5;half;SPMG 1;settle;dol 3;SET 1;SPMG 3", 3.0),
+        ("dol 5;settle;SPMG 1;dol 3;SET 1;SPMG 3", 3.0),
+        ("dol 5;half;SET 1;SPMG 1;SPMG 3;scan", 5.0),
+    ] {
+        for (setting, after) in [("", "SET 0"), ("DLY 0.5;", "SET 0"), ("", "settle;SET 0")] {
+            for frozen in [0, 1] {
+                let orders = format!("RTRY 9;FOFF {frozen};{setting}LOOP;{orders};{after}");
+                let mut stage = Stage::run(&orders);
+                stage.go_on("SPMG 3;scan;settle;scan;settle");
+                assert_eq!(stage.moves, [5.0], "{orders}");
+                assert_eq!(stage.ends()[0], dol, "{orders}");
+                assert_eq!(stage.axis.rec.stat.dmov, 1, "{orders}");
+                stage.go_on("dol 6;settle");
+                assert_eq!(stage.moves, [5.0, 6.0], "{orders}");
+                assert_eq!(stage.ends(), [6.0, 6.0, 0.0], "{orders}");
+            }
+        }
+    }
+}
+
+/// What waited outside SET mode is no order after it either: in the delay of a
+/// STOP, behind a STOP of a paused motion, or used up by the end of that motion.
+#[test]
+fn a_dol_value_that_waits_in_set_mode_starts_no_axis_once_set_is_0() {
+    for orders in [
+        "RTRY 0;DLY 1;BDST 1;LOOP;dol 5;end;STOP 1;dol 3;SET 1;settle",
+        "LOOP;dol 5;SPMG 1;STOP 1;dol 3;SET 1;poll;SPMG 3;end",
+        "RTRY 9;NTM 1;LOOP;dol 5;SPMG 1;STOP 1;dol 3;scan;SET 1;end;end;SPMG 3",
+        "RTRY 3;DLY 1;NTM 1;LOOP;dol 5;half;scan;dol 3;SPMG 1;SET 1;poll;settle;SPMG 3",
+    ] {
+        let mut stage = Stage::run(orders);
+        let moves = stage.moves.clone();
+        stage.go_on("SET 0;scan;settle;scan;settle");
+        assert_eq!(stage.moves, moves, "{orders}");
+        assert_eq!(stage.ends()[0], 3.0, "{orders}");
+        stage.go_on("dol 4;settle");
+        assert_eq!(stage.ends(), [4.0, 4.0, 0.0], "{orders}");
+    }
+}
+
+/// C counts it from the target kept: OFF 3.
+#[test]
+fn dol_names_the_place_after_go_in_set_mode_kept_the_target() {
+    let mut stage = Stage::run("FOFF 0;LOOP;dol 5;half;SPMG 1;end;SET 1;SPMG 3;settle");
+    let place = stage.place;
+    assert!(place < 4.0, "{place}");
+    assert_eq!(stage.ends(), [5.0, place, 0.0]);
+    stage.go_on("dol 8;settle");
+    assert_eq!(stage.ends(), [8.0, place, 8.0 - place]);
+    stage.go_on("SET 0;scan;settle");
+    assert_eq!((stage.ends()[1], &stage.moves[..]), (place, &[5.0][..]));
+}
+
+/// DOL named the place while the axis still slowed down, and it came to rest
+/// short of that: no scan, Go or open loop sends it there.
+#[test]
+fn an_axis_stays_beside_the_place_dol_named_while_it_slowed_down() {
+    let named = || {
+        let stage = Stage::run("RTRY 9;FOFF 0;LOOP;dol 5;SPMG 1;half;SET 1;dol 3;settle");
+        let off = stage.axis.rec.pos.off;
+        assert_eq!(stage.ends(), [3.0, 1.25, off]);
+        assert!(near(off, 2.37), "{off}");
+        (stage, off)
+    };
+    let (mut stage, _) = named();
+    stage.go_on("dol 8;settle");
+    assert_eq!(stage.ends(), [8.0, 1.25, 6.75]);
+    for orders in [
+        "SET 0;scan;settle;poll;SPMG 1;SPMG 3;settle;LOOPOFF;scan;settle",
+        "SPMG 3;settle;SET 0;scan;settle;SPMG 3;scan;settle",
+        "SET 0;SPMG 3;scan;settle",
+    ] {
+        let (mut stage, off) = named();
+        stage.go_on(orders);
+        assert_eq!(stage.ends(), [3.0, 1.25, off], "{orders}");
+        assert_eq!(stage.moves, [5.0], "{orders}");
+    }
+    // An offset that rounds is no new value either.
+    let stage = Stage::run(
+        "BVEL 0.5;BDST 0.5;FOFF 0;LOOP;dol 7.5;SPMG 1;SET 1;STOP 1;half;dol -0.11;SPMG 3;settle;\
+         SET 0;scan;settle",
+    );
+    assert_eq!(stage.moves, [7.0]);
+    let (mut stage, off) = named();
+    stage.go_on("SPMG 3;SET 0;scan;dol 4;settle");
+    let [val, place, _] = stage.ends();
+    assert!(val == 4.0 && near(place, 4.0 - off), "{val} {place}");
+}
+
+/// The place a readback link did not give while DOL named it is taken once the
+/// link gives it.
+#[test]
+fn a_place_dol_named_without_its_readback_is_taken_with_it() {
+    for orders in ["end;dead;SET 1", "dead;end;SET 1", "settle;SET 1;dead"] {
+        let mut stage = Stage::run("FOFF 0;LOOP;live");
+        stage.axis.write("RRES", 1.0);
+        stage.go_on("dol 5;half;live;SPMG 1");
+        stage.go_on(orders);
+        stage.go_on("dol 8;settle");
+        assert_eq!(stage.axis.target(), [8.0, 5.0, 8.0, 5.0], "{orders}");
+        stage.go_on("live;scan;settle");
+        let (place, dval) = (stage.place, stage.axis.rec.pos.dval);
+        assert!(place < 4.0 && near(dval, place), "{orders}: {dval} {place}");
+        stage.go_on("SET 0;scan;settle");
+        assert_eq!(stage.moves, [5.0], "{orders}");
     }
 }
 
@@ -1140,10 +1254,16 @@ fn val_in_set_mode_names_the_place_of_a_refused_motion() {
 #[test]
 fn dol_names_the_place_of_a_target_a_pause_in_set_mode_gave_up() {
     let mut stage = Stage::run("BVEL 0.5;BDST 0.5;DLY 0.5;LOOP;DVAL -12.4;SET 1;SPMG 1");
-    stage.go_on("dol -6;end");
+    // It names the place met while the axis still slowed down.
+    stage.go_on("dol -6");
     let pos = &stage.axis.rec.pos;
-    assert!(near(pos.dval, stage.place), "{} {}", pos.dval, stage.place);
-    assert!(near(pos.val, stage.place - 6.0), "{}", pos.val);
+    let (named, off) = (pos.dval, pos.off);
+    assert!(near(named, stage.place), "{named} {}", stage.place);
+    assert!(near(off, -6.0 - named), "{off} {named}");
+    stage.go_on("end;SPMG 3;SET 0;scan;settle");
+    let pos = &stage.axis.rec.pos;
+    assert_eq!((pos.val, pos.dval, pos.off), (-6.0, named, off));
+    assert_eq!(stage.moves.len(), 1, "{:?}", stage.moves);
 }
 
 #[test]
@@ -1905,6 +2025,15 @@ fn a_closed_loop_goes_to_dol_beside_new_resolutions() {
     any_led_resolution(0x1f83_d9ab_fb41_bd6b, 4000);
 }
 
+/// SET mode leaves no order to go to the value DOL holds, but to a motion that
+/// still runs.
+fn gives_up(stage: &Stage, dol: f64) -> bool {
+    let rec = &stage.axis.rec;
+    let dial = user_to_dial(dol, rec.conv.dir, rec.pos.off);
+    let there = stage.to.is_none() && near(stage.place, dial);
+    rec.conv.set != 0 && rec.internal.sent.phase != crate::fields::Phase::Running && !there
+}
+
 fn any_led_resolution(seed: u64, orders: usize) {
     let mut draw = random(seed);
     for _ in 0..orders {
@@ -1952,7 +2081,10 @@ fn any_led_resolution(seed: u64, orders: usize) {
                     due &= in_set || rec.internal.asked.is_none();
                     "SET 1".into()
                 }
-                12 => "SET 0".into(),
+                12 => {
+                    due &= !gives_up(&stage, dol);
+                    "SET 0".into()
+                }
                 13 if stage.to.is_none() && rec.internal.in_flight != InFlight::Nothing => {
                     due &= rec.internal.loads.is_empty();
                     "refuse".into()
@@ -1961,6 +2093,7 @@ fn any_led_resolution(seed: u64, orders: usize) {
             };
             stage.go_on(&order);
         }
+        due &= !gives_up(&stage, dol);
         stage.go_on("SET 0;SPMG 3;scan;settle");
         for new in [dol, 11.0] {
             if new != dol {
@@ -2037,7 +2170,12 @@ fn any_dol(seed: u64, orders: usize) {
                     stage.go_on("faildol");
                 }
                 5 | 6 => stage.go_on("SET 1"),
-                7 => stage.go_on("SET 0"),
+                7 => {
+                    if gives_up(&stage, dol) {
+                        held.push(dol);
+                    }
+                    stage.go_on("SET 0");
+                }
                 8 => {
                     slowing = stage.to.is_some();
                     if slowing && stage.axis.rec.retry.bdst != 0.0 {
@@ -2078,10 +2216,15 @@ fn any_dol(seed: u64, orders: usize) {
                 "{val}: {orders}"
             );
         }
+        let (moves, in_set) = (stage.moves.len(), stage.axis.rec.conv.set != 0);
+        if gives_up(&stage, dol) {
+            held.push(dol);
+        }
         stage.go_on("SET 0;scan;settle");
         targets.push(dial(&stage, dol));
         let orders = stage.orders.join(";");
         let [val, place, off] = stage.ends();
+        assert!(!in_set || stage.moves.len() == moves, "{orders}");
         if !held.contains(&dol) {
             assert!(near(val, dol) && near(place, dial(&stage, dol)), "{orders}");
         }

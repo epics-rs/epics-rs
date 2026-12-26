@@ -186,6 +186,8 @@ impl MotorRecord {
         self.internal.sent.end_pause();
         if self.links.omsl != 1 {
             self.take_place();
+        } else if self.in_set_mode() && self.closed_loop_dol_collection() {
+            self.give_up_in_set_mode();
         }
         self.stand_down();
     }

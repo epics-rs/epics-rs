@@ -494,17 +494,25 @@ record(mbbo, "PF:pf:bankA") { field(VAL, "1") }
 /// The label of the position without a blade, once it is calculated.
 const OPEN: &str = "1.000e+00";
 
-/// The records of a bank saved on, and its program held in its first put to
-/// `rec`. Such a put is held while `PF:hold` is 1; `PF:puts` counts them.
-async fn held_in_its_put(rec: &str) -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
-    let held = format!(
+/// A put to `rec` is held while `PF:hold` is 1, as at the start; `PF:puts`
+/// counts them.
+fn holding(rec: &str) -> String {
+    format!(
         r#"
-record(mbbo, "PF:pf:bankA") {{ field(VAL, "1") }}
 record({rec}) {{ field(FLNK, "PF:held") }}
 record(fanout, "PF:held") {{ field(LNK1, "PF:hold") field(LNK2, "PF:puts") }}
 record(busy, "PF:hold") {{ field(VAL, "1") }}
 record(calc, "PF:puts") {{ field(INPA, "PF:puts NPP") field(CALC, "A+1") }}
 "#
+    )
+}
+
+/// The records of a bank saved on, and its program held in its first put to
+/// `rec`.
+async fn held_in_its_put(rec: &str) -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
+    let held = format!(
+        r#"record(mbbo, "PF:pf:bankA") {{ field(VAL, "1") }}{}"#,
+        holding(rec)
     );
     let (ioc, scan) = pf4_ioc(IocBuilder::new(), HW, &held).await;
     let tid = start(&ioc, "A");
@@ -1279,4 +1287,70 @@ async fn a_start_with_use_mono_off_keeps_the_saved_energy() {
     assert_eq!(once(label, OPEN.into()).await, OPEN);
     assert_eq!(energy(&ioc).await, (0.0, 8.0));
     seq_stop(tid);
+}
+
+/// The bank's program, no energy given, on records [`holding`] `rec`.
+async fn without_an_energy(rec: &str) -> (Arc<PvDatabase>, ScanOwner, SeqThreadId) {
+    let hw = HW.replace("10", "0");
+    let held = format!("{SAVED_ON}{}", holding(rec));
+    let (ioc, scan) = pf4_ioc(IocBuilder::new(), &hw, &held).await;
+    let tid = start(&ioc, "A");
+    settle().await;
+    (ioc, scan, tid)
+}
+
+const MONO_12: (&str, EpicsValue) = ("PF:mono", EpicsValue::Double(12.0));
+
+/// The bank ends with `want`, and stays there.
+async fn ends_with(ioc: &PvDatabase, want: Bank) {
+    let read = async || bank_a(ioc).await;
+    assert_eq!(once(read, want).await, want);
+    settle().await;
+    assert_eq!(read().await, want);
+}
+
+/// A blade put in during a put of `init`, whose display bit is written behind
+/// that.
+#[epics_base_rs::epics_test]
+async fn a_blade_that_init_itself_shows_stays() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan, tid) = without_an_energy(DISPLAY_BIT).await;
+    assert_eq!(seq_current_state(tid), Some("init"));
+    for put in [BLADE_2, RELEASE, MONO_12] {
+        put_all(&ioc, &[put]).await;
+        settle().await;
+    }
+    ends_with(&ioc, ((1.0, 12.0), 2.0, 0b0010)).await;
+    seq_stop(tid);
+}
+
+/// A blade put in while `init` waits for the IOC of another one.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_while_another_ones_ioc_is_away_stays() {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let (ioc, _scan) = pf4_ioc(guarded_motor::client(), HW, SAVED_ON).await;
+    let args = "P=PF:,H=pf:,B=A,BP=PF:,B1=A1,B2=A2,B3=A3,B4=away,M=PF:mono";
+    let tid = seq(&pf4, args, 0, &ioc).expect("pf4 starts");
+    settle().await;
+    let (pv, v) = BLADE_1;
+    put(&ioc, pv, v).await;
+    settle().await;
+    assert_eq!(seq_current_state(tid), Some("init"));
+    let server = epics_ca_rs::server::CaServer::builder()
+        .port(port)
+        .tcp_port(0)
+        .db_string(r#"record(bo, "PF:away") {}"#, &macros(&[]))
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let serving = tokio::spawn(async move { server.run().await });
+    ends_with(&ioc, ((1.0, 10.0), 1.0, 0b0001)).await;
+    seq_stop(tid);
+    serving.abort();
 }

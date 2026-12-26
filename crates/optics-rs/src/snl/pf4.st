@@ -142,9 +142,12 @@ short pos;
 #define LEGAL_POS(p) ((p) >= 0 && (p) < 16)
 /* C defect fixed: until the first calculation bits is all 0. C took a blade
 ** put in by then for position 0, and drove a position with it. What was asked
-** last, the blades or a position, is carried out after that calculation. */
+** last, the blades or a position, is carried out after that calculation. The
+** blades were if they are not those seen before, first by the gets of init. */
 #define CALCULATED (bits[0] != bits[1])
+#define BLADES ((b4<<3)|(b3<<2)|(b2<<1)|b1)
 short bladesLast;
+short bladesSeen;
 double energytimeout;
 
 /* C defect fixed: C clears localenergy_mon a moment after its own put to
@@ -275,10 +278,10 @@ ss pf4
             energytimeout = 0.0;
             SNLtaskName = macValueGet("name");
 
-            pvGet(b1,SYNC);
-            pvGet(b2,SYNC);
-            pvGet(b3,SYNC);
-            pvGet(b4,SYNC);
+            pvGet(b1,SYNC); bladesSeen = b1;
+            pvGet(b2,SYNC); bladesSeen |= b2<<1;
+            pvGet(b3,SYNC); bladesSeen |= b3<<2;
+            pvGet(b4,SYNC); bladesSeen |= b4<<3;
             pvGet(filpos,SYNC);
             pvGet(bankctl,SYNC);
             pvGet(selectenergy,SYNC);
@@ -318,6 +321,7 @@ ss pf4
             efClear(bankctl_mon);
             efClear(selectenergy_mon);
             efClear(debug_flag_mon);
+            if (BLADES != bladesSeen) efSet(b1_mon);
             shown[0] = displayEnergy;
             nShown = 1;
 
@@ -335,8 +339,11 @@ ss pf4
     {
         when( !CALCULATED )
         {
-            if (b1 != displayBit1 || b2 != displayBit2 ||
-                b3 != displayBit3 || b4 != displayBit4) bladesLast = 1;
+            if (BLADES != bladesSeen)
+            {
+                bladesLast = 1;
+                bladesSeen = BLADES;
+            }
             PVPUT(displayBit1, b1);
             PVPUT(displayBit2, b2);
             PVPUT(displayBit3, b3);

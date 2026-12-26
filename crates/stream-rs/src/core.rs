@@ -729,11 +729,9 @@ enum Fit {
 enum Begins {
     /// The next input, which is [`StreamCore::one`].
     Input,
-    /// A line of something else.
-    Other,
-    /// What the `in` reads on in at the next line. A match from there on is a
-    /// part of it.
-    Unread,
+    /// A line of something else. A match behind a line end that the `in` has
+    /// read `over` is a part of it.
+    Other { over: bool },
 }
 
 /// The state of a dry match: what a real one does to the record's side.
@@ -767,6 +765,19 @@ fn ends_spelt(terminator: &[u8], mut literals: &[Option<u8>]) -> (usize, bool) {
         }
     }
     (count, false)
+}
+
+/// The length of the lines of white space that `text` begins with.
+fn blank_lines(terminator: &[u8], text: &[u8]) -> usize {
+    let mut length = 0;
+    for end in memchr::memmem::find_iter(text, terminator) {
+        let mut line = text[length..end].iter();
+        if !line.all(|&byte| c_isspace(byte as i8 as i32)) {
+            break;
+        }
+        length = end + terminator.len();
+    }
+    length
 }
 
 /// What an input came to.
@@ -3899,19 +3910,28 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let spelt = self.lines_spelt(terminator);
         let mut left = whole;
         let mut skipped = StreamBuffer::new();
+        // what is left at the last line an input can begin with
+        let mut last = None;
         if !self.rest.get() && self.is_one_input(terminator, spelt, whole) {
             return (true, skipped);
         }
         loop {
             match self.begins_with(terminator, spelt, left, far) {
                 Begins::Input => return (true, skipped),
-                Begins::Other => {}
-                Begins::Unread => break,
+                Begins::Other { over: true } if last.is_none() => {
+                    let input = self.input_buffer.borrow();
+                    let blank = blank_lines(terminator, &input.bytes()[..left.text]);
+                    last = Some(left.text - blank);
+                }
+                Begins::Other { .. } => {}
             }
             let line = self.first_line(terminator, left.text);
             let Some(Line { line, .. }) = line.filter(|line| line.line < left.text) else {
                 break;
             };
+            if last.is_some_and(|last| left.text - line < last) {
+                break;
+            }
             let mut input = self.input_buffer.borrow_mut();
             skipped.append(&input.bytes()[..line]);
             input.remove_front(line);
@@ -3962,9 +3982,19 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             }
             lines = lines.max(spelt.0.saturating_mul(2));
         }
+        // a format that has read over a line end may fail at what is behind it
+        let mut over = false;
         loop {
             let ahead = self.first_lines(terminator, (lines, true), left);
             let fit = self.fit(terminator, ahead);
+            over |= match fit {
+                Fit::No { over, .. } | Fit::Lines { over, .. } => over,
+                Fit::All { .. } => {
+                    let code = self.code.borrow();
+                    let code = CPtr::at_offset(code.bytes(), self.command_index.get());
+                    self.reads_over(terminator, &literals(code), false)
+                }
+            };
             let all = match fit {
                 Fit::All { .. } => true,
                 Fit::Lines { read: None, .. } => self.has(IGNORE_EXTRA_INPUT),
@@ -3976,7 +4006,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 || self.consumed_input.get() > ahead.text / 2;
             if ahead.text < left.text && reads_on {
                 if *far == 0 {
-                    return Begins::Unread;
+                    return Begins::Other { over: true };
                 }
                 lines = lines.saturating_mul(2);
                 *far = far.saturating_sub(ahead.text.saturating_mul(2));
@@ -3988,24 +4018,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 Fit::Lines {
                     read: Some(read), ..
                 } if matches!(self.fit(terminator, read), Fit::All { .. }) => Begins::Input,
-                Fit::No { over, .. } | Fit::Lines { over, .. } => {
-                    // the message of a format that skips it begins behind it
-                    if over && !self.begins_blank(terminator, left) {
-                        Begins::Unread
-                    } else {
-                        Begins::Other
-                    }
-                }
+                _ => Begins::Other { over },
             };
         }
-    }
-
-    fn begins_blank(&self, terminator: &[u8], left: Line) -> bool {
-        self.first_line(terminator, left.text).is_some_and(|line| {
-            let input = self.input_buffer.borrow();
-            let mut text = input.bytes()[..line.text].iter();
-            text.all(|&byte| c_isspace(byte as i8 as i32))
-        })
     }
 
     /// Whether `line`, the first of the input, waits for [`MAX_LAG`].
@@ -4178,7 +4193,8 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     }
 
     /// Whether the `in` has read a line end that is not among its `literals`
-    /// up to there, or `rewritten` one.
+    /// up to there, or `rewritten` one. Those of the blank lines in front do
+    /// not count: the message of a format that skips them begins behind them.
     fn reads_over(&self, terminator: &[u8], literals: &[Option<u8>], rewritten: bool) -> bool {
         if terminator.is_empty() {
             return false;
@@ -4186,10 +4202,12 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let ends = |text: &[u8]| memchr::memmem::find_iter(text, terminator).count();
         let line = self.input_line.borrow();
         let read = &line.bytes()[..self.consumed_input.get().min(line.length())];
-        ends(read) > ends_spelt(terminator, literals).0
-            || rewritten
-                && ends(line.bytes())
-                    != ends(&self.input_buffer.borrow().bytes()[..self.one.get().text])
+        if ends(&read[blank_lines(terminator, read)..]) > ends_spelt(terminator, literals).0 {
+            return true;
+        }
+        let input = self.input_buffer.borrow();
+        let input = &input.bytes()[..self.one.get().text];
+        rewritten && ends(line.bytes()) != ends(input) && blank_lines(terminator, input) == 0
     }
 
     /// The [`Fit`] of an input line that matches up to `consumed_input`.

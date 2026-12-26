@@ -262,6 +262,21 @@ mod of_a_format_that_reads_over_the_end_of_a_line_is_whole_blocks {
             "in '%d';", ["\n15 F\n16\n", "\n\n17 F\n\n18\n"], "1618";
         behind_an_empty_line_and_one_with_a_wrong_checksum:
             "in '%d;%0<sum8>';", ["\n12;XX\n13;9F\n"], "13";
+        behind_empty_lines_and_one_it_cannot_take:
+            "in '%d;';", ["\n\n15\n\n16;\n", "\n\n17\n18;\n"], "1618";
+        behind_more_empty_lines_than_it_has:
+            "in '\\n%d;';", ["\n\n\n15\n\n\n16;\n"], "16";
+        of_a_width_behind_an_empty_line:
+            "in '%*3[^;];%d;';", ["\nA\nB;12;\n"], "12";
+        that_begin_with_the_last_of_the_empty_lines:
+            "in '\\n%*3[^;];%d;';", ["\n\n\nA\nB;12;\n"], "12";
+        that_begin_with_some_of_the_empty_lines:
+            "in '%*4[^;]%d;';", ["\n\n\nab15;\n"], "15";
+        that_begin_with_many_of_the_empty_lines:
+            "in '%*100[^;]%d;';", [format!("{}ab15;\n", "\n".repeat(200)).leak()], "15";
+        of_raw_bytes_that_begin_with_many_of_the_empty_lines:
+            "in '%*200c;%d;';",
+            [format!("{}{};15;\n", "\n".repeat(150), "x".repeat(100)).leak()], "15";
         of_many_lines_within_the_width_of_the_one_before:
             "in '%d%*1000/[A-Z]+/';",
             [format!("5\n{}7\n{}END\n", "y\n".repeat(200), "y\n".repeat(400)).leak()], "7";
@@ -275,6 +290,10 @@ mod of_a_format_that_reads_over_the_end_of_a_line_is_whole_blocks {
             "in '%d%*1000/[A-Z]+/';", [super::many_lines_behind(&"x\n".repeat(600))], "7";
         of_many_lines_behind_a_zero_byte:
             "in '%d%*/[A-Z]+/';", [super::many_lines_behind("\0\n")], "7";
+        behind_an_empty_line_where_the_ends_are_rewritten:
+            "in '%#/\\n/,/%d%*39[^;];';", ["\n11\n21;\n"], "11";
+        behind_an_empty_line_that_is_rewritten_and_one_it_cannot_take:
+            "in '%#/^\\n//%d;';", ["\nx\n11;\n12;\n"], "1112";
         cut_in_a_line: "in '%d%*39[^;];';", ["11\n21;\n12\n2", "2;\n13\n23;\n"], "111213";
         cut_before_an_end: "in '%d%*39[^;];';", ["11\n21;\n12\n22", ";\n"], "1112";
     }
@@ -287,6 +306,8 @@ mod of_a_format_that_reads_over_the_end_of_a_line_is_nothing {
             "in '%d%*4[^;];';", ["11\n21\n31;\n12\n22;\n", "13\n23;\n"], "13";
         where_the_text_has_no_end:
             "in '%d%*39[^;];';", ["11\n21;\n12\n22\n", "13\n23;\n"], "1113";
+        where_the_text_of_an_empty_line_goes_on:
+            "in '\\n%*9[^;];%d';", ["\nA\nB\nC;x\n\nA;11\n", "\nA\nB;12\n"], "12";
         where_a_line_ends_early:
             "in '%d,%*d;%?*d';", ["11,\n21;\n31,4;\n", "12,2;\n"], "12";
         where_the_ends_are_rewritten:

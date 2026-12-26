@@ -530,14 +530,12 @@ impl Model {
         }
         carries.reverse();
         let mut written = Values::new();
-        carries.retain(|c| {
-            let new: Vec<_> = (c.leaves.iter())
-                .filter(|leaf| !written.contains_key(*leaf))
-                .collect();
-            for leaf in &new {
+        carries.retain_mut(|c| {
+            (c.leaves).retain(|leaf| !written.contains_key(leaf));
+            for leaf in &c.leaves {
                 written.insert(leaf, c.value.clone());
             }
-            !new.is_empty()
+            !c.leaves.is_empty()
         });
         let mut on_the_way: BTreeMap<&str, (u64, String)> = BTreeMap::new();
         for (_, data) in self.in_the_way() {
@@ -2852,6 +2850,41 @@ fn a_reply_from_an_ended_binding_takes_no_value_from_the_next_ones_data() {
     driver.compare();
     driver.drain(&mut Rng(0));
     assert_eq!(driver.world.lock().store["value"], "1");
+}
+
+/// A write another covered in one refused DATA is nothing the server may have
+/// stored: a readback without it is no older one.
+#[test]
+fn a_write_covered_in_a_refused_data_has_no_put_asked_again() {
+    let mut driver = Driver::scripted();
+    driver.contents = Some(2);
+    for (fields, outcome) in [
+        (&["alarm"][..], Outcome::Ok),
+        (&["alarm.severity"], Outcome::Ok),
+        (&["alarm", "alarm.severity"], Outcome::Refused("no".into())),
+    ] {
+        for field in fields {
+            driver.writes(field, false, false);
+        }
+        driver.holder_reads();
+        driver.poll(driver.holder_task());
+        while driver.read(&mut Rng(0)) {}
+        let at = driver.world.lock().datas.len() as u64;
+        if outcome == Outcome::Ok {
+            driver.store(at);
+        } else {
+            driver.writes_value("", None, false, false);
+            driver.holder_reads();
+        }
+        driver.answer(at, outcome);
+        driver.deliver();
+        let told = |t: &Task| t.phase == Phase::Sent(at);
+        driver.poll(driver.tasks.iter().position(told).expect("its op"));
+        driver.compare();
+    }
+    driver.poll(driver.holder_task());
+    assert_eq!(driver.world.lock().datas.len(), 4);
+    driver.drain(&mut Rng(0));
 }
 
 /// What a DATA sent back of a structure is what goes back again of it.

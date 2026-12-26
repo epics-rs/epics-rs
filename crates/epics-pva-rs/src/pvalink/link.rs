@@ -842,10 +842,10 @@ struct Data {
 /// the writes still in it: the server may have stored it, whoever left.
 struct Unanswered {
     data: Data,
-    /// The values it writes, but for those newer ones of it cover.
+    /// The values it writes, each bit the newest's.
     carries: Vec<Carried>,
     /// The values of others then unanswered that it sends back, over a
-    /// readback that may be older.
+    /// readback that may be older, each bit the newest's.
     returns: Vec<Carried>,
     /// What it has the server process ([`Next::processes`]), as `proc` asks.
     processes: BitSet,
@@ -882,6 +882,13 @@ impl Carried {
             bits,
             stored: BitSet::new(),
         }
+    }
+
+    /// Drops its bits but those to `stay`: whether any does.
+    fn keep(&mut self, stay: impl Fn(usize) -> bool) -> bool {
+        let bits = std::mem::take(&mut self.bits);
+        (bits.iter().filter(|&bit| stay(bit))).for_each(|bit| self.bits.set(bit));
+        !self.bits.is_empty()
     }
 
     /// The bits no reply says the server has.
@@ -1085,14 +1092,14 @@ impl<'a> Next<'a> {
         (self.sends(target, &writes).iter())
             .filter(|&bit| present.get(bit) && !writes.get(bit))
             .for_each(|bit| back.set(bit));
-        returns.retain_mut(|c| {
-            let kept = c.bits.clone();
-            (kept.iter().filter(|&bit| !back.get(bit))).for_each(|bit| c.bits.clear(bit));
-            !c.bits.is_empty()
-        });
         marks.union_with(&back);
         let mut read = back;
-        (returns.iter().flat_map(|c| c.bits.iter())).for_each(|bit| read.clear(bit));
+        returns.reverse();
+        returns.retain_mut(|c| {
+            let any = c.keep(|bit| read.get(bit));
+            c.bits.iter().for_each(|bit| read.clear(bit));
+            any
+        });
         Filled {
             marks,
             writes,
@@ -1640,7 +1647,7 @@ fn mark_members(desc: &FieldDesc, at: usize, marks: &mut BitSet) {
     }
 }
 
-/// Assign `going` to `put`, in write order: the values no newer one covers,
+/// Assign `going` to `put`, in write order: the values, each bit the newest's,
 /// the bits they assigned, and the links without one ([`Filled::unput`]), but
 /// for one whose field a newer one took.
 fn assign_writes(
@@ -1662,10 +1669,10 @@ fn assign_writes(
     }
     let mut writes = BitSet::new();
     carries.reverse();
-    carries.retain(|c| {
-        let covered = writes.covers(&c.bits);
+    carries.retain_mut(|c| {
+        let any = c.keep(|bit| !writes.get(bit));
         writes.union_with(&c.bits);
-        !covered
+        any
     });
     let unput = unput
         .into_iter()

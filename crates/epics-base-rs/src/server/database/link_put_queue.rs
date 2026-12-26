@@ -72,6 +72,7 @@ use std::sync::Weak;
 use super::link_set::{
     DynLinkSet, HeldValue, LinkPutDone, LinkPutOp, LinkRef, QueuedValue, StagedValue,
 };
+use crate::server::record::ForwardSlot;
 
 /// The channel an external link addresses: the scheme of the one lset it
 /// belongs to, the name that lset is addressed with, and the link itself.
@@ -408,6 +409,33 @@ impl Drop for TakenPut {
     }
 }
 
+/// A forward off the line. However it drops, it is over, and then its turn
+/// passes.
+struct TakenForward {
+    queue: Arc<LinkPutQueue>,
+    slot: ForwardSlot,
+    turn: PutTurn,
+}
+
+impl TakenForward {
+    async fn issue(self) {
+        self.turn.reached().await;
+        self.queue.start_forward(&self.slot, &self.turn);
+        self.slot.forward();
+    }
+}
+
+impl Drop for TakenForward {
+    fn drop(&mut self) {
+        self.queue.finish_forward(&self.slot, &self.turn);
+    }
+}
+
+enum Taken {
+    Put(TakenPut),
+    Forward(TakenForward),
+}
+
 /// A link off [`QueueInner::ready_opens`], its open over as this drops: it
 /// returned, or a panic or its task's end cut it short.
 struct TakenOpen {
@@ -444,6 +472,15 @@ enum OpenState {
     Done,
 }
 
+/// What has a place in [`QueueInner::ready`].
+enum Ready {
+    /// The value its link has when its turn comes.
+    Put(LinkKey),
+    /// A `pva` link's `scanForward`; a `ca` one's is a value, 1
+    /// (`dbCa.c:614-619`).
+    Forward(ForwardSlot),
+}
+
 /// An open with what rides on it: iocInit's wait and its pass.
 type ReadyOpen = (Channel, Option<super::CaLinkInit>, Option<super::OpenPass>);
 
@@ -453,9 +490,17 @@ struct QueueInner {
     /// waits for its turn with it, its put is `in_flight` and has not taken
     /// it, or its turn came while it was `held`: exactly one of these.
     links: HashMap<LinkKey, StagedPut>,
-    ready: VecDeque<LinkKey>,
-    /// How many puts were given a turn: the last one's number.
-    turns: u64,
+    /// Each with its number, which rises.
+    ready: VecDeque<(u64, Ready)>,
+    /// How many places `ready` gave: the last one's number.
+    places: u64,
+    /// The last place `ready` gave a `pva` value.
+    last_pva_put: u64,
+    /// The place of each link's last forward that is not issued, by
+    /// [`ForwardSlot::id`].
+    forwards: HashMap<usize, u64>,
+    /// Forwards that have a place and are not over.
+    forwarding: usize,
     /// Puts whose turn came and that are not finished, by
     /// [`PutTurn::number`].
     in_flight: HashMap<u64, InFlight>,
@@ -495,10 +540,27 @@ impl QueueInner {
     fn is_idle(&self) -> bool {
         self.links.is_empty()
             && self.in_flight.is_empty()
+            && self.forwarding == 0
             && !self
                 .opens
                 .values()
                 .any(|s| matches!(s, OpenState::Queued | OpenState::InFlight))
+    }
+
+    /// Behind everything that has a place.
+    fn place_put(&mut self, key: LinkKey) {
+        self.places += 1;
+        if key.channel.scheme != "ca" {
+            self.last_pva_put = self.places;
+        }
+        self.ready.push_back((self.places, Ready::Put(key)));
+    }
+
+    /// The forward at `place` is one staged later no more.
+    fn forward_leaves(&mut self, slot: &ForwardSlot, place: u64) {
+        if self.forwards.get(&slot.id()) == Some(&place) {
+            self.forwards.remove(&slot.id());
+        }
     }
 }
 
@@ -680,7 +742,7 @@ impl LinkPutQueue {
             } else {
                 // Only now: C's `callAdd` is false for a link already on the
                 // list (`dbCa.c:135`).
-                inner.ready.push_back(key.clone());
+                inner.place_put(key.clone());
             }
             inner.links.insert(key, staged);
             !queued
@@ -703,20 +765,57 @@ impl LinkPutQueue {
         }
     }
 
-    /// Owner-only: the next link with a value staged, and its place in the
-    /// line. The value stays where a later put on the link finds it, as
-    /// `pputNative` does until `dbCaTask` pops the link
-    /// (`dbCa.c:1115-1132`).
-    fn take_ready(&self) -> Option<(LinkKey, PutTurn)> {
+    /// Stage a `pva` link's forward behind every value staged before it. It
+    /// is one with the link's last while no value has a place behind that
+    /// one, so there are never more of a link's than values waiting, and one.
+    /// pvxs's `put(true)` cancels the forward before it
+    /// (`pvxs/ioc/pvalink_channel.cpp:266-280`), whose place would be ahead
+    /// of the value this one is to process.
+    pub(crate) fn stage_forward(&self, slot: &ForwardSlot) {
+        {
+            let inner = &mut *self.inner.lock();
+            let last = inner.forwards.get(&slot.id());
+            if last.is_some_and(|place| *place > inner.last_pva_put) {
+                return;
+            }
+            inner.places += 1;
+            inner.forwards.insert(slot.id(), inner.places);
+            inner.forwarding += 1;
+            inner
+                .ready
+                .push_back((inner.places, Ready::Forward(slot.clone())));
+        }
+        self.work.signal();
+    }
+
+    /// The forward's turn came: one staged from here on is another.
+    fn start_forward(&self, slot: &ForwardSlot, turn: &PutTurn) {
+        self.inner.lock().forward_leaves(slot, turn.number);
+    }
+
+    fn finish_forward(&self, slot: &ForwardSlot, turn: &PutTurn) {
+        let idle = {
+            let inner = &mut *self.inner.lock();
+            inner.forward_leaves(slot, turn.number);
+            inner.forwarding -= 1;
+            inner.is_idle()
+        };
+        if idle {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// Owner-only: what is next, and its place in the line. A value stays
+    /// where a later put on the link finds it, as `pputNative` does until
+    /// `dbCaTask` pops the link (`dbCa.c:1115-1132`).
+    fn take_ready(&self) -> Option<(Ready, PutTurn)> {
         let mut inner = self.inner.lock();
-        let key = inner.ready.pop_front()?;
-        let line = match key.channel.scheme {
-            "ca" => &self.ca_line,
+        let (place, next) = inner.ready.pop_front()?;
+        let line = match &next {
+            Ready::Put(key) if key.channel.scheme == "ca" => &self.ca_line,
             _ => &self.pva_line,
         };
-        inner.turns += 1;
-        let turn = PutTurn::last(line, inner.turns);
-        Some((key, turn))
+        Some((next, PutTurn::last(line, place)))
     }
 
     /// The link's put reached `turn`: what it is, its value still on the link.
@@ -807,7 +906,7 @@ impl LinkPutQueue {
             }
         }
         if wake_work {
-            inner.ready.push_back(key);
+            inner.place_put(key);
         }
         let wake_idle = inner.is_idle();
         drop(guard);
@@ -1105,19 +1204,25 @@ impl LinkPutQueue {
             })
     }
 
-    /// Owner-only: the puts to issue now. One that becomes ready while these
-    /// are served waits for the owner's next pass, as C's `addAction` appends
-    /// it behind what is on `workList`: nothing queued waits for a list that
-    /// refills.
-    fn ready_puts(self: &Arc<Self>) -> impl Iterator<Item = TakenPut> + '_ {
+    /// Owner-only: the puts and forwards to issue now. One that becomes ready
+    /// while these are served waits for the owner's next pass, as C's
+    /// `addAction` appends it behind what is on `workList`: nothing queued
+    /// waits for a list that refills.
+    fn ready_puts(self: &Arc<Self>) -> impl Iterator<Item = Taken> + '_ {
         let ready = self.inner.lock().ready.len();
         std::iter::from_fn(|| self.take_ready())
             .take(ready)
-            .map(|(key, turn)| TakenPut {
-                queue: self.clone(),
-                key,
-                turn,
-                stage: PutStage::Waiting,
+            .map(|(next, turn)| {
+                let queue = self.clone();
+                match next {
+                    Ready::Put(key) => Taken::Put(TakenPut {
+                        queue,
+                        key,
+                        turn,
+                        stage: PutStage::Waiting,
+                    }),
+                    Ready::Forward(slot) => Taken::Forward(TakenForward { queue, slot, turn }),
+                }
             })
     }
 
@@ -1253,7 +1358,14 @@ async fn owner_loop(
                             drop(open);
                         });
                     }
-                    for mut put in q.ready_puts() {
+                    for taken in q.ready_puts() {
+                        let mut put = match taken {
+                            Taken::Put(put) => put,
+                            Taken::Forward(forward) => {
+                                reactor.reactor().spawn(forward.issue());
+                                continue;
+                            }
+                        };
                         let key = &put.key;
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.channel.scheme);
@@ -1308,8 +1420,10 @@ async fn owner_loop(
                 // than left pending until teardown.
                 None => {
                     q.ready_opens().for_each(drop);
-                    for mut put in q.ready_puts() {
-                        if put.start().is_some() {
+                    for taken in q.ready_puts() {
+                        if let Taken::Put(mut put) = taken
+                            && put.start().is_some()
+                        {
                             let refused = refuse_for_want_of_a_reactor(&put.key);
                             put.finish(refused);
                         }
@@ -1647,9 +1761,16 @@ mod tests {
         }
     }
 
+    fn take_put(q: &LinkPutQueue) -> Option<(LinkKey, PutTurn)> {
+        match q.take_ready()? {
+            (Ready::Put(key), turn) => Some((key, turn)),
+            (Ready::Forward(_), _) => panic!("a forward"),
+        }
+    }
+
     /// The next put at its turn: its link, the turn and the value.
     fn issue(q: &LinkPutQueue) -> Option<(LinkKey, PutTurn, EpicsValue)> {
-        let (key, turn) = q.take_ready()?;
+        let (key, turn) = take_put(q)?;
         q.start(&key, &turn)?;
         let (value, _) = q.take(turn.number, true)?;
         Some((key, turn, value.for_target(None)?))
@@ -1928,7 +2049,7 @@ mod tests {
         let q = LinkPutQueue::default();
         put(&q, "A", 1);
         put(&q, "B", 2);
-        let (a, turn) = q.take_ready().expect("ready");
+        let (a, turn) = take_put(&q).expect("ready");
         put(&q, "A", 3);
 
         q.start(&a, &turn).expect("A's turn");
@@ -1941,7 +2062,7 @@ mod tests {
 
     /// The next put at its turn, its value not taken yet.
     fn start(q: &LinkPutQueue) -> (LinkKey, PutTurn) {
-        let (key, turn) = q.take_ready().expect("ready");
+        let (key, turn) = take_put(q).expect("ready");
         q.start(&key, &turn).expect("its turn");
         (key, turn)
     }
@@ -2051,7 +2172,10 @@ mod tests {
                 put(&q, "B", 1);
                 let [mut a, mut b] = {
                     let mut ready = q.ready_puts();
-                    std::array::from_fn(|_| ready.next().expect("ready"))
+                    std::array::from_fn(|_| match ready.next().expect("ready") {
+                        Taken::Put(put) => put,
+                        Taken::Forward(_) => panic!("a forward"),
+                    })
                 };
                 if at != At::Waiting {
                     a.start().expect("A's turn");
@@ -2189,7 +2313,7 @@ mod tests {
         assert!(reached(&d));
         a.pass();
         put(&q, "E", 1);
-        let (_, late) = q.take_ready().expect("ready");
+        let (_, late) = take_put(&q).expect("ready");
         assert!(!reached(&late), "a turn passes once");
         drop(d);
         assert!(reached(&late));
@@ -2200,13 +2324,9 @@ mod tests {
     #[test]
     fn a_pva_puts_turn_comes_beside_a_ca_puts() {
         let q = LinkPutQueue::default();
-        let pva = |name| LinkKey {
-            channel: Channel::new("pva", str::as_bytes(name), &latch(name)),
-            ..key(name)
-        };
         put(&q, "A", 1);
         for name in ["P", "Q"] {
-            q.stage_put(pva(name), EpicsValue::Long(1), PutWaiter::None);
+            q.stage_put(pva_key(name), EpicsValue::Long(1), PutWaiter::None);
         }
         put(&q, "B", 1);
         let [a, p, next_p, b] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
@@ -2215,6 +2335,133 @@ mod tests {
         assert!(reached(&next_p) && !reached(&b));
         a.pass();
         assert!(reached(&b));
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Logs its link's name, behind a `>`, at each forward.
+    struct Forwards(&'static str, Log);
+
+    impl super::super::LinkForward for Forwards {
+        fn admission(&self) -> super::super::PutAdmission {
+            super::super::PutAdmission::Connected
+        }
+
+        fn forward(&self) {
+            self.1.lock().unwrap().push(format!(">{}", self.0));
+        }
+    }
+
+    fn forward_slot(name: &'static str, log: &Log) -> ForwardSlot {
+        let slot = ForwardSlot::default();
+        slot.bind(|| Box::new(Forwards(name, log.clone())));
+        slot
+    }
+
+    fn pva_key(name: &str) -> LinkKey {
+        LinkKey {
+            channel: Channel::new("pva", name.as_bytes(), &latch(name)),
+            ..key(name)
+        }
+    }
+
+    /// Boundary: a forward leaves behind every `pva` value staged before it,
+    /// a newer one too, and is one with its link's last only if none has a
+    /// place behind that. `.` is what is next leaving, `ca 1` a `ca` value,
+    /// `P 1` a `pva` link's and `>F` a link's forward.
+    #[test]
+    fn a_forward_leaves_behind_every_value_before_it() {
+        for (staged, left) in [
+            ("P 1, >F", "P 1, >F"),
+            ("P 1, >F, P 2", "P 2, >F"),
+            ("P 1, >F, P 2, >F", "P 2, >F"),
+            ("P 1, >F, ., P 2, >F", "P 1, >F, P 2, >F"),
+            ("P 1, ., >F, P 2, >F, P 3, >F", "P 1, >F, P 3, >F"),
+            ("P 1, >F, Q 1, >F", "P 1, >F, Q 1, >F"),
+            (">F, >F", ">F"),
+            (">F, ., >F", ">F, >F"),
+            (">F, ca 1, >F", ">F, ca 1"),
+            (">F, >G, >F, >G", ">F, >G"),
+        ] {
+            let q = LinkPutQueue::default();
+            let log = Log::default();
+            let slots = ["F", "G"].map(|name| forward_slot(name, &log));
+            let leave = || {
+                let Some((next, turn)) = q.take_ready() else {
+                    return false;
+                };
+                match next {
+                    Ready::Put(key) => {
+                        q.start(&key, &turn).expect("its turn");
+                        let (value, _) = q.take(turn.number, true).expect("its value");
+                        let Some(EpicsValue::Long(v)) = value.for_target(None) else {
+                            panic!("not the value staged");
+                        };
+                        let left = format!("{} {v}", key.channel.name);
+                        log.lock().unwrap().push(left);
+                        q.finish(&turn, written(false));
+                    }
+                    Ready::Forward(slot) => {
+                        q.start_forward(&slot, &turn);
+                        slot.forward();
+                        q.finish_forward(&slot, &turn);
+                    }
+                }
+                true
+            };
+            for step in staged.split(", ") {
+                match step.split_once(' ') {
+                    Some(("ca", _)) => put(&q, "ca", 1),
+                    Some((link, v)) => {
+                        let v = EpicsValue::Long(v.parse().unwrap());
+                        q.stage_put(pva_key(link), v, PutWaiter::None);
+                    }
+                    None if step == "." => assert!(leave()),
+                    None => q.stage_forward(&slots[usize::from(step == ">G")]),
+                }
+            }
+            while leave() {}
+            assert_eq!(log.lock().unwrap().join(", "), left, "{staged}");
+            assert!(q.is_idle(), "{staged}");
+        }
+    }
+
+    /// Boundary: a forward whose task runs before that of the value ahead of
+    /// it waits for that one's issue, and one that ends without its turn
+    /// leaves its place.
+    #[test]
+    fn a_forwards_task_waits_for_the_value_before_it() {
+        let q = Arc::new(LinkPutQueue::default());
+        let log = Log::default();
+        let slot = forward_slot("F", &log);
+        for link in ["P", "Q", "R"] {
+            q.stage_put(pva_key(link), EpicsValue::Long(1), PutWaiter::None);
+            q.stage_forward(&slot);
+        }
+        let mut taken = q.ready_puts();
+        let mut next = || match (taken.next(), taken.next()) {
+            (Some(Taken::Put(value)), Some(Taken::Forward(forward))) => (value, forward),
+            _ => panic!("no value and its forward"),
+        };
+        let [(p, p_forward), (q_value, q_forward), (r, r_forward)] =
+            std::array::from_fn(|_| next());
+        let cx = &mut Context::from_waker(Waker::noop());
+        let mut first = Box::pin(p_forward.issue());
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(log.lock().unwrap().is_empty());
+        drop(p);
+        assert!(first.as_mut().poll(cx).is_ready());
+        assert_eq!(*log.lock().unwrap(), [">F"]);
+
+        drop(q_value);
+        assert!(!reached(&r.turn));
+        drop(q_forward);
+        assert!(reached(&r.turn));
+        drop(r);
+        assert!(!q.is_idle());
+        drop(r_forward);
+        assert!(q.is_idle());
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     /// Boundary: a task whose turn has not come is woken by the put before
@@ -2230,8 +2477,8 @@ mod tests {
         let q = LinkPutQueue::default();
         put(&q, "A", 1);
         put(&q, "B", 1);
-        let (_, a) = q.take_ready().expect("ready");
-        let (_, b) = q.take_ready().expect("ready");
+        let (_, a) = take_put(&q).expect("ready");
+        let (_, b) = take_put(&q).expect("ready");
         let woken = Arc::new(Woken(false.into()));
         let waker = Waker::from(woken.clone());
         let mut wait = std::pin::pin!(b.reached());
@@ -2443,6 +2690,97 @@ mod tests {
             *lset.0.lock().unwrap(),
             [EpicsValue::Double(1.0), EpicsValue::Double(2.0)]
         );
+    }
+
+    /// Boundary: what records send through `pva` links leaves in the order
+    /// they ask for it, a put callback's record forwards once that is
+    /// answered, and another's forward does not wait for the answer.
+    #[epics_macros_rs::epics_test]
+    async fn records_values_and_forwards_leave_in_their_order() {
+        struct Target {
+            log: Log,
+            answer: tokio::sync::Semaphore,
+        }
+        #[async_trait::async_trait]
+        impl super::super::LinkSet for Target {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                true
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            async fn put_value(
+                &self,
+                _: LinkRef<'_>,
+                value: EpicsValue,
+                op: LinkPutOp,
+            ) -> Result<(), String> {
+                let EpicsValue::Double(v) = value else {
+                    panic!("{value:?} from an ao");
+                };
+                self.log.lock().unwrap().push(v.to_string());
+                if op == LinkPutOp::Async {
+                    self.answer.acquire().await.unwrap().forget();
+                }
+                Ok(())
+            }
+            fn forward_handle(&self, _: LinkRef<'_>) -> Box<dyn super::super::LinkForward> {
+                Box::new(Forwards("T", self.log.clone()))
+            }
+        }
+        const DB: &str = r#"
+record(ao, "ONE") { field(OUT, {pva:"T"}) field(FLNK, {pva:"T"}) }
+record(ao, "TWO") { field(OUT, {pva:"T"}) field(FLNK, "TWO:F") }
+record(ao, "TWO:F") { field(FLNK, {pva:"T"}) }
+record(ao, "ASYNC") { field(DTYP, "Async Soft Channel") field(OUT, {pva:"T"})
+                      field(FLNK, {pva:"T"}) }
+"#;
+        let target = Arc::new(Target {
+            log: Log::default(),
+            answer: tokio::sync::Semaphore::new(0),
+        });
+        let lset = target.clone();
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", lset).await;
+                Vec::new()
+            })
+            .db_string(DB, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        db.ioc_init().await;
+        let pass = async |rec: &str, v: i32| {
+            db.put_pv_no_process(&format!("{rec}.VAL"), EpicsValue::Double(v.into()))
+                .await
+                .unwrap();
+            db.process_record(rec).await.unwrap();
+        };
+        let logged = async |want: &[&str]| {
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while target.log.lock().unwrap().len() < want.len() {
+                assert!(std::time::Instant::now() < deadline, "never: {want:?}");
+                crate::runtime::task::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(*std::mem::take(&mut *target.log.lock().unwrap()), *want);
+        };
+        for n in 1..=50 {
+            for rec in ["ONE", "TWO"] {
+                pass(rec, n).await;
+                logged(&[&n.to_string(), ">T"]).await;
+            }
+        }
+        pass("ASYNC", 60).await;
+        logged(&["60"]).await;
+        pass("ONE", 61).await;
+        logged(&["61", ">T"]).await;
+        target.answer.add_permits(1);
+        logged(&[">T"]).await;
+        db.sync_external_link_puts().await;
+        assert!(target.log.lock().unwrap().is_empty());
     }
 
     /// What a CP link processes runs on the `dbCaLink` thread, and may exit

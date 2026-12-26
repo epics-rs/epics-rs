@@ -1948,10 +1948,41 @@ impl MotorRecord {
         } else {
             by_val || !held || mip.contains(MipFlags::DELAY_REQ)
         };
-        if !kept && self.in_set_mode() && self.links.omsl != 1 {
-            self.internal.asked.end();
+        if self.end_recalibrated(kept) {
             self.internal.sent.phase = Phase::Owed;
         }
+    }
+
+    /// C goes on from what it holds with a new OFF or DIR: DVAL for a VAL no
+    /// pass has seen, as on a disabled record (2786-2793), and LDVL at the end
+    /// of a motion (2206-2226). At rest it goes to the target but with a frozen
+    /// offset, where it loads it (2257-2263), and so for what a Pause holds. The
+    /// axis ends where it was going, or where a stop leaves it.
+    pub(super) fn end_target_of_old_frame(&mut self) {
+        let Some(Order::Target { from, dial, .. }) = self.internal.asked.get() else {
+            return;
+        };
+        let kept = if self.internal.disabled {
+            !matches!(from, Drive::Val | Drive::Dol) || self.pos.dval == dial
+        } else {
+            !self.can_accept_command() || self.stands() && !self.conv.foff.is_frozen()
+        };
+        if self.end_recalibrated(kept) {
+            if self.stat.mip.contains(MipFlags::STOP) {
+                self.internal.sent.phase = Phase::Owed;
+            } else {
+                self.set_last_target(self.internal.ldvl);
+            }
+        }
+    }
+
+    /// The one end of a target by a recalibration, in SET mode and open loop.
+    fn end_recalibrated(&mut self, kept: bool) -> bool {
+        let ends = !kept && self.in_set_mode() && self.links.omsl != 1;
+        if ends {
+            self.internal.asked.end();
+        }
+        ends
     }
 
     /// The controller's counts are right, whatever they are worth now.

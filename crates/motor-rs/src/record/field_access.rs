@@ -262,6 +262,7 @@ pub(crate) fn motor_put_field(
                     if !v.is_finite() {
                         return Err(refused(name, "offset is not finite"));
                     }
+                    rec.end_target_of_old_frame();
                     rec.collect_put();
                     for load in &mut rec.internal.loads {
                         load.off = v;
@@ -293,6 +294,7 @@ pub(crate) fn motor_put_field(
             match value {
                 EpicsValue::Short(v) => {
                     let dir = MotorDir(v);
+                    rec.end_target_of_old_frame();
                     rec.collect_put();
                     // C: branch on FOFF
                     if rec.conv.foff.is_frozen() {

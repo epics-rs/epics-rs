@@ -132,7 +132,10 @@ impl Stage {
                 axis.enabled_pass()
             }
             "scan" => axis.enabled_pass(),
-            "OFF" => return axis.write("OFF", value),
+            "OFF" => {
+                axis.put("OFF", EpicsValue::Double(value));
+                axis.enabled_pass()
+            }
             "DISA" => {
                 axis.common.disa = value as i16;
                 if value == 0.0 {
@@ -548,6 +551,120 @@ fn a_new_resolution_put_in_set_mode_ends_a_tweak_put_before_it() {
     let stage = Stage::run("VAL 2;settle;SPMG 1;TWF 1;SET 1;MRES 0.02;SET 0;settle;SPMG 3;settle");
     assert_eq!(stage.ends(), [4.0, 4.0, 0.0]);
     assert_eq!(stage.moves, [2.0]);
+}
+
+/// Where C goes on from what it holds (2206-2226, 2786-2793): a target meant in
+/// the frame before a new OFF or DIR is given up behind a motion, and as a VAL
+/// on a disabled record. The axis ends where it was going.
+#[test]
+fn a_new_frame_put_in_set_mode_ends_the_target_put_before_it() {
+    const NONE: [bool; 3] = [false; 3];
+    const DIAL: [bool; 3] = [false, true, true];
+    const ALL: [bool; 3] = [true; 3];
+    for (hold, go, kept, rest) in [
+        ("VAL 6;half;PUT", "poll", NONE, 6.0),
+        ("HOMF 1;half;PUT", "poll", NONE, -20.0),
+        ("NTM 1;VAL -6;half;PUT;poll", "poll", NONE, -3.0),
+        ("RTRY 3;NTM 1;VAL -6;half;PUT;poll", "poll", NONE, -3.0),
+        ("SPMG 1;PUT", "SPMG 3", ALL, 0.0),
+        ("SPMG 0;PUT", "SPMG 3", ALL, 0.0),
+        ("VAL 6;half;SPMG 1;PUT", "SPMG 3", ALL, 0.0),
+        ("VAL 6;half;SPMG 1;settle;PUT", "SPMG 3", ALL, 0.0),
+        ("VAL 6;half;PUT;SPMG 1", "SPMG 3", ALL, 0.0),
+        ("VAL 6;half;PUT;SPMG 1;settle", "SPMG 3", ALL, 0.0),
+        ("VAL 6;half;SPMG 0;settle;PUT", "SPMG 3", ALL, 0.0),
+        ("DLY 1;VAL 6;end;SPMG 1;PUT", "SPMG 3", ALL, 0.0),
+        ("DISA 1;PUT", "DISA 0", DIAL, 2.0),
+        ("VAL 6;half;DISA 1;PUT", "DISA 0", DIAL, 6.0),
+        ("HOMF 1;half;DISA 1;PUT", "DISA 0", DIAL, -20.0),
+        ("DLY 1;VAL 6;end;DISA 1;PUT", "DISA 0", DIAL, 6.0),
+        ("SPMG 1;DISA 1;PUT", "DISA 0;SPMG 3", DIAL, 2.0),
+        (
+            "VAL 6;half;SPMG 1;settle;DISA 1;PUT",
+            "DISA 0;SPMG 3",
+            DIAL,
+            6.0,
+        ),
+        ("VAL 6;half;PUT;DISA 1", "DISA 0", ALL, 0.0),
+        ("HOMF 1;half;PUT;DISA 1", "DISA 0", ALL, 0.0),
+        ("SPMG 1;PUT;DISA 1", "DISA 0;SPMG 3", ALL, 0.0),
+        (
+            "VAL 6;half;SPMG 1;settle;PUT;DISA 1",
+            "DISA 0;SPMG 3",
+            ALL,
+            0.0,
+        ),
+    ] {
+        for new in ["OFF 3", "DIR 1", "FOFF 1;OFF 3", "FOFF 1;DIR 1"] {
+            beside_a_new_frame(hold, new, go, kept, rest);
+        }
+    }
+}
+
+/// At rest C ends nothing with a variable offset (2206-2226) and loads the
+/// target with a frozen one (2257-2263), which starts no motion either.
+#[test]
+fn a_new_frame_put_at_rest_in_set_mode_ends_a_target_by_a_frozen_offset_alone() {
+    for (hold, rest) in [
+        ("DLY 1;VAL 6;end;PUT", 6.0),
+        ("DLY 1;RTRY 3;VAL 6;end;PUT", 6.0),
+        ("DLY 1;HOMF 1;end;PUT", -20.0),
+        ("ERES 0.02;PUT", 2.0),
+    ] {
+        for (new, kept) in [
+            ("OFF 3", true),
+            ("DIR 1", true),
+            ("FOFF 1;OFF 3", false),
+            ("FOFF 1;DIR 1", false),
+        ] {
+            beside_a_new_frame(hold, new, "poll", [kept; 3], rest);
+        }
+    }
+}
+
+fn beside_a_new_frame(hold: &str, new: &str, go: &str, kept: [bool; 3], rest: f64) {
+    let before = format!("ERES 0.03;VAL 2;settle;{hold}");
+    let recalibrate = format!("SET 1;{new};SET 0");
+    for (put, kept) in ["VAL 10", "DVAL 10", "RVAL 1000"].into_iter().zip(kept) {
+        let mut stage = Stage::run(&before.replace("PUT", put));
+        stage.go_on(&format!("{recalibrate};{go};settle"));
+        let [val, place, off] = stage.ends();
+        let to = if kept { 10.0 } else { rest };
+        let shown = dial_to_user(to, stage.axis.rec.conv.dir, off);
+        assert_eq!([place, val], [to, shown], "{:?}", stage.orders);
+        assert_eq!(stage.moves.contains(&10.0), kept, "{:?}", stage.orders);
+    }
+    // One put after it is meant in the new one.
+    let mut stage = Stage::run(&before.replace(";PUT", ""));
+    stage.go_on(&format!("{recalibrate};VAL 10;{go};settle"));
+    let [val, place, off] = stage.ends();
+    assert_eq!(val, 10.0, "{:?}", stage.orders);
+    let shown = dial_to_user(place, stage.axis.rec.conv.dir, off);
+    assert_eq!(shown, 10.0, "{:?}", stage.orders);
+}
+
+#[test]
+fn a_new_frame_in_use_mode_or_a_refused_one_ends_no_target() {
+    for frame in ["OFF 3", "DIR 1", ""] {
+        for put in ["VAL 10", "DVAL 10", "RVAL 1000"] {
+            for hold in ["VAL 6;half;PUT", "HOMF 1;half;PUT", "DISA 1;PUT"] {
+                let hold = hold.replace("PUT", put);
+                let mut stage = Stage::run(&format!("VAL 2;settle;{hold}"));
+                if frame.is_empty() {
+                    let rec = &mut stage.axis.rec;
+                    rec.conv.set = 1;
+                    let refused = rec.put_field("OFF", EpicsValue::Double(f64::NAN));
+                    assert!(refused.is_err());
+                    rec.conv.set = 0;
+                } else {
+                    stage.go_on(frame);
+                }
+                stage.go_on("DISA 0;settle");
+                stage.ends();
+                assert_eq!(stage.place, 10.0, "{:?}", stage.orders);
+            }
+        }
+    }
 }
 
 /// SET mode at the answer to a load drops what waited for it, also behind an
@@ -1584,6 +1701,187 @@ fn any_resolution(seed: u64, orders: usize) {
             assert!(near(rec.pos.off, off), "{off} {}: {orders}", rec.pos.off);
         }
     }
+}
+
+/// A target that waits as a new resolution, offset or direction is put in SET
+/// mode ends where C stands still for it. From any other state the axis goes to
+/// it as without that put.
+#[test]
+fn a_recalibration_ends_or_leaves_the_target_put_before_it() {
+    any_recalibration(0xa54f_f53a_5f1d_36f1, 6000);
+}
+
+/// A target put, by its dial number, which no other put has.
+struct Due {
+    dial: f64,
+    val: bool,
+    /// Put under a Pause or an SPMG Stop.
+    held: bool,
+}
+
+impl Stage {
+    fn disabled(&self) -> bool {
+        self.axis.common.disa == self.axis.common.disv
+    }
+
+    /// Puts the next target; none is another one in counts of a new MRES.
+    fn aim(&mut self, field: &str, puts: usize) -> Due {
+        let dial = [1.0, -1.0][puts % 2] * ((8 + 2 * puts) as f64 + 0.3);
+        let rec = &self.axis.rec;
+        let held = !rec.can_accept_command();
+        let value = match field {
+            "VAL" => dial_to_user(dial, rec.conv.dir, rec.pos.off),
+            "RVAL" => (dial / rec.conv.mres).round(),
+            _ => dial,
+        };
+        self.go_on(&format!("{field} {value}"));
+        let val = field == "VAL";
+        Due { dial, val, held }
+    }
+
+    fn waits(&self, due: &Due) -> bool {
+        let asked = self.axis.rec.internal.asked.dial();
+        asked.is_some_and(|dial| near(dial, due.dial))
+    }
+
+    fn moves(&self) -> bool {
+        let rec = &self.axis.rec;
+        rec.stat.movn != 0 || rec.internal.in_flight == InFlight::Motion
+    }
+
+    fn goes_on(&self) -> bool {
+        self.moves() && !self.disabled() && self.axis.rec.can_accept_command()
+    }
+
+    /// Whether a new resolution or, in `frame`, OFF or DIR leaves `due`.
+    fn keeps(&self, due: &Due, frame: bool) -> bool {
+        let rec = &self.axis.rec;
+        let (moves, free) = (self.moves(), rec.can_accept_command());
+        match frame {
+            true if self.disabled() => !due.val || near(rec.pos.dval, due.dial),
+            true => !free || !moves && !rec.conv.foff.is_frozen(),
+            false if rec.stat.mip.contains(MipFlags::STOP) => false,
+            false if moves => true,
+            false if rec.internal.in_flight == InFlight::Load => due.val,
+            false => !self.disabled() && (due.val || !due.held || rec.settles()),
+        }
+    }
+}
+
+fn any_recalibration(seed: u64, orders: usize) {
+    let mut draw = random(seed);
+    let mut met = [[0; 2]; 2];
+    for _ in 0..orders {
+        let mut stage = Stage::run(&format!(
+            "DHLM 1000;DLLM -1000;ERES 0.03;VAL 2;settle;FOFF {};NTM {};RTRY {};DLY {}",
+            draw(2),
+            draw(2),
+            draw(2) * 99,
+            draw(2)
+        ));
+        let fields = ["VAL", "DVAL", "RVAL"];
+        let mut due = None;
+        let mut puts = 0;
+        // Nobody puts a new resolution while the axis is on its way.
+        let new = |stage: &Stage, draw: &mut dyn FnMut(usize) -> usize| match draw(8) {
+            4.. if stage.goes_on() => format!("OFF {}", [3, -1, 0][draw(3)]),
+            0 | 1 => format!("OFF {}", [3, -1, 0][draw(3)]),
+            2 | 3 => format!("DIR {}", u8::from(stage.axis.rec.conv.dir == MotorDir::POS)),
+            4 | 5 => format!("MRES {}", [0.02, 0.01, 0.005][draw(3)]),
+            6 => format!("ERES {}", [0.02, 0.01][draw(2)]),
+            _ => "UEIP 1".to_string(),
+        };
+        for _ in 0..4 + draw(8) {
+            let in_set = stage.axis.rec.conv.set != 0;
+            let word = match draw(14) {
+                0..=4 if !in_set => {
+                    due = Some(stage.aim(fields[draw(3)], puts));
+                    puts += 1;
+                    continue;
+                }
+                0..=2 => new(&stage, &mut draw),
+                // A disabled record takes them with its enable, or not at all.
+                3..=5 if stage.disabled() => "poll".to_string(),
+                3 | 4 => ["SPMG 0", "SPMG 1", "SPMG 1"][draw(3)].to_string(),
+                5 => "SPMG 3".to_string(),
+                6 => ["DISA 0", "DISA 1"][draw(2)].to_string(),
+                7 => ["poll", "settle"][draw(2)].to_string(),
+                8 | 9 => "half".to_string(),
+                10 => "end".to_string(),
+                _ => format!("SET {}", u8::from(!in_set)),
+            };
+            stage.go_on(&word);
+        }
+        stage.go_on("SET 1");
+        // The same without the last recalibration.
+        let mut plain = Stage::run(&stage.orders.join(";"));
+        let (before, sent_to) = (stage.moves.len(), stage.axis.rec.internal.ldvl);
+        let new = new(&stage, &mut draw);
+        let frame = new.starts_with("OFF") || new.starts_with("DIR");
+        let mut due = due.filter(|due| stage.waits(due));
+        let mut ended = false;
+        if let Some(due) = &due {
+            let keeps = stage.keeps(due, frame);
+            met[usize::from(frame)][usize::from(keeps)] += 1;
+            ended = !keeps;
+        }
+        stage.go_on(&new);
+        let old = due.as_ref().filter(|_| ended).map(|due| due.dial);
+        let mut later = false;
+        if draw(3) == 0 {
+            let (field, back) = (fields[draw(3)], ["SET 0", "SET 1"][draw(2)]);
+            for stage in [&mut plain, &mut stage] {
+                stage.go_on("SET 0");
+                due = Some(stage.aim(field, puts));
+                stage.go_on(back);
+            }
+            (ended, later) = (false, true);
+        }
+        let last = ["SET 0;DISA 0", "DISA 0;SET 0"][draw(2)];
+        for stage in [&mut plain, &mut stage] {
+            stage.go_on(last);
+            stage.go_on("SPMG 3;settle");
+        }
+        let orders = stage.orders.join(";");
+        let went =
+            |stage: &Stage, dial: f64| stage.moves[before..].iter().any(|&to| near(to, dial));
+        assert!(
+            !old.is_some_and(|dial| went(&stage, dial)),
+            "{old:?} ended: {orders}"
+        );
+        if let Some(due) = due.filter(|_| !ended) {
+            let went = [&plain, &stage].map(|stage| went(stage, due.dial));
+            // The end of a stop, which a load then holds up, may drop a later one.
+            assert!(
+                went[0] == went[1] || later && went[1],
+                "{}: {orders}",
+                due.dial
+            );
+        }
+        let rec = &stage.axis.rec;
+        // Its counts stay where no load came before SET was 1.
+        let place = stage.place * rec.conv.mres / stage.counts;
+        assert!(near(rec.pos.drbv, place), "{place}: {orders}");
+        let done = (rec.stat.dmov, rec.stat.mip);
+        assert_eq!(done, (1, MipFlags::empty()), "{orders}");
+        let dval = rec.pos.dval;
+        assert!(
+            !old.is_some_and(|dial| near(dval, dial)),
+            "{old:?} shown: {orders}"
+        );
+        // As in C, a target the axis was sent to stays shown where a Pause or a
+        // new MRES leaves the axis off it.
+        let stays = stage.moves.len() == before && near(dval, sent_to);
+        let moved = stage.orders.iter().any(|order| order.starts_with("MRES"));
+        assert!(
+            moved || stays || near(dval, place),
+            "{dval} {place}: {orders}"
+        );
+    }
+    assert!(
+        met.iter().flatten().all(|&met| met > orders / 100),
+        "{met:?}"
+    );
 }
 
 /// The same with every order read from DOL: in SET mode only its changes.

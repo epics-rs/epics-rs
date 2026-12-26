@@ -14,7 +14,7 @@ use epics_base_rs::server::record::{FieldDesc, ProcessOutcome, Record};
 use epics_base_rs::server::records::{ao::AoRecord, bo::BoRecord, mbbo::MbboRecord};
 use epics_base_rs::types::{DbFieldType, EpicsValue, WallTime};
 use epics_seq_rs::{seq, seq_current_state, seq_stop};
-use named_port::HeldPort;
+use named_port::{HeldPort, ca_relay::CaRelay};
 use optics_rs::snl::io::Io;
 
 use crate::other_ioc::{self, Hold};
@@ -689,5 +689,154 @@ record(sub, "slow") { field(SNAM, "stall") field(SDIS, "typed") field(DISV, "1")
         put(&io.there, EFFICIENCY, 0.75).await;
         io.shows("0.75 typed", |ticked, eff| ticked == 0.0 && eff == 0.75)
             .await;
+    });
+}
+
+const ENERGY: &str = "io:E_using";
+
+/// Io and the monochromator, with Io's own records in another IOC, which the
+/// test can put out of reach.
+struct Apart {
+    here: Arc<PvDatabase>,
+    there: Arc<PvDatabase>,
+    way: CaRelay,
+    /// The port of `there` and of an IOC that takes its place.
+    servers: [u16; 2],
+    /// `io:ionAbs` at each of [`Self::ENERGIES`].
+    ion_abs: Vec<f64>,
+    tid: epics_seq_rs::SeqThreadId,
+    _serving: epics_ca_rs::server::RsrvServing,
+}
+
+impl Apart {
+    const ENERGIES: [f64; 4] = [6.0, 7.0, 8.0, 10.0];
+
+    /// Runs `body` with Io at 10 keV, in a process of its own.
+    fn run(body: impl AsyncFnOnce(&Apart)) {
+        let Some([way, there, restarted]) = named_port::rerun_holding_ports(
+            [HeldPort::tcp, HeldPort::tcp_and_udp, HeldPort::tcp_and_udp],
+            |[way, ..]| own_process::ca_name_servers([way]),
+        ) else {
+            return;
+        };
+        other_ioc::on_threads(async {
+            let io = Apart::start(way, [there, restarted]).await;
+            body(&io).await;
+            seq_stop(io.tid);
+        });
+    }
+
+    async fn start(way: u16, servers: [u16; 2]) -> Apart {
+        let there = Self::records().await;
+        let _serving = other_ioc::rsrv(servers[0], &there).await;
+        let way = CaRelay::start(way, servers[0]);
+        let here = ioc_on("").await;
+        let tid = start(&here);
+        let mut ion_abs = Vec::new();
+        for energy in Self::ENERGIES {
+            put(&here, "mono", energy).await;
+            assert!(eventually(60, || f64_of(&there, ENERGY) == energy).await);
+            // not-a-wait: the display of that energy
+            sleep(Duration::from_secs(1)).await;
+            ion_abs.push(f64_of(&there, "io:ionAbs"));
+        }
+        assert!(ion_abs.is_sorted_by(|a, b| a < b), "{ion_abs:?}");
+        Apart {
+            here,
+            there,
+            way,
+            servers,
+            ion_abs,
+            tid,
+            _serving,
+        }
+    }
+
+    /// Io's own records, with `io:puts` counting what is put to the energy.
+    async fn records() -> Arc<PvDatabase> {
+        ioc_with(&format!(
+            r#"
+record(ao, "{ENERGY}") {{ field(FLNK, "io:puts") }}
+record(calc, "io:puts") {{ field(INPA, "io:puts") field(CALC, "A+1") }}"#
+        ))
+        .await
+    }
+
+    async fn mono(&self, energy: f64) {
+        put(&self.here, "mono", energy).await;
+    }
+
+    async fn typed(&self, energy: f64) {
+        put(&self.there, ENERGY, energy).await;
+    }
+
+    async fn away(&self, during: &[f64], ms: u64) {
+        self.way.cut();
+        for &energy in during {
+            self.mono(energy).await;
+        }
+        // not-a-wait: how long the other IOC is away
+        sleep(Duration::from_millis(ms)).await;
+    }
+
+    /// `energy` is used and stays, and the display is that of it.
+    async fn shows(&self, energy: f64, when: &str) {
+        let at = Self::ENERGIES.iter().position(|e| *e == energy).unwrap();
+        let shown = || {
+            (
+                f64_of(&self.there, ENERGY),
+                f64_of(&self.there, "io:ionAbs"),
+            )
+        };
+        let is = || shown() == (energy, self.ion_abs[at]);
+        assert!(eventually(60, is).await, "{when}: {energy}, {:?}", shown());
+        // absence-window: nothing changes it afterwards
+        sleep(Duration::from_secs(1)).await;
+        assert!(is(), "{when}: {energy} did not stay, {:?}", shown());
+    }
+}
+
+/// C put it to the channel that was away, and stayed at the old energy.
+#[test]
+fn the_mono_is_followed_at_the_return_of_the_energy() {
+    Apart::run(async |io| {
+        for (moves, ms) in [(&[7.0][..], 1500), (&[7.0, 8.0, 6.0], 3000)] {
+            let before = f64_of(&io.there, "io:puts");
+            io.away(moves, ms).await;
+            io.way.mend(io.servers[0]);
+            io.shows(moves[moves.len() - 1], "moved while it was away")
+                .await;
+            assert_eq!(f64_of(&io.there, "io:puts") - before, 1.0);
+            io.typed(10.0).await;
+            io.shows(10.0, "typed after its return").await;
+        }
+        io.mono(8.0).await;
+        io.shows(8.0, "moved after its return").await;
+    });
+}
+
+/// Nobody can tell whether it was typed before the monochromator moved.
+#[test]
+fn an_energy_typed_while_the_program_is_cut_off_stays() {
+    Apart::run(async |io| {
+        io.away(&[7.0], 1500).await;
+        io.typed(8.0).await;
+        io.way.mend(io.servers[0]);
+        io.shows(8.0, "typed while it was away").await;
+        io.mono(6.0).await;
+        io.shows(6.0, "moved after its return").await;
+    });
+}
+
+/// What a restarted IOC comes up with, nobody has typed.
+#[test]
+fn the_mono_is_followed_by_a_restarted_ioc() {
+    Apart::run(async |io| {
+        let restarted = Apart::records().await;
+        let _serving = other_ioc::rsrv(io.servers[1], &restarted).await;
+        io.away(&[7.0], 1500).await;
+        io.way.mend(io.servers[1]);
+        let ok = eventually(60, || f64_of(&restarted, ENERGY) == 7.0).await;
+        assert!(ok, "mono at 7, E_using {}", f64_of(&restarted, ENERGY));
     });
 }

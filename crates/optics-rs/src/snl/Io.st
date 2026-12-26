@@ -122,6 +122,11 @@ char	*SNLtaskName;
 short	Io_debug;
 double	ownEff;				/* the last efficiency this program put */
 double	ownTime;			/* its time, 0: not told yet */
+#define UNSENT	1
+#define SENT	2
+int	owed;				/* Emono to E_using: UNSENT, SENT but not confirmed, 0 when it has it */
+double	stood;				/* what E_using held before it was owed */
+double	given;				/* the energy last SENT */
 
 %% #include <stdlib.h>
 %% #include <math.h>
@@ -155,11 +160,29 @@ static double secs(epicsTimeStamp stamp)
 }
 }%
 
-/* Put the energy of the monochromator. */
+/* Put the energy of the monochromator.
+ * C defect fixed: one put while E_using was away was lost.  It is put at the
+ * return, unless another energy has been typed by then. */
 void monoEnergy(void)
 {
+	if (owed) {
+		if (pvGet(E_now) == pvStatOK) {
+			owed = 0;
+			if (E_now == Emono) return;
+			if (E_now != stood && E_now != given &&
+				secs(pvTimeStamp(E_now)) != 0) return;	/* typed; 0: restarted */
+		} else if (pvStatus(E_now) == pvStatTIMEOUT) {
+			E_now = Emono;
+			return;
+		}
+	}
 	E_now = Emono;
-	pvPut(E_now);
+	if (pvPut(E_now) == pvStatOK) {
+		owed = SENT;
+		given = E_now;
+	} else {
+		owed = UNSENT;
+	}
 }
 
 void putEfficiency(double eff)
@@ -269,6 +292,7 @@ ss ionChamber {
 			PVPUT(detector,0.)
 
 			efClear(Emono_mon);
+			stood = E_using;
 			monoEnergy();
 			efClear(E_using_mon);
 			efClear(VperA_mon);
@@ -308,6 +332,7 @@ ss ionChamber {
 			DEBUG_PRINT(1, "monochromator energy (pretend) changed");
 			pvGet(E_using);
 			efClear(E_using_mon);
+			if (!owed) stood = E_using;
 		} state UpdateDisplay
 
 		when (efTestAndClear(Emono_mon)) {
@@ -392,6 +417,12 @@ ss ionChamber {
 			DEBUG_PRINT(1, new_msg);
 		} state UpdateDisplay
 
+		/* Behind the events a silent E_using would hold up. */
+		when (owed && pvConnected(E_now)) {
+			monoEnergy();
+			efClear(E_using_mon);
+		} state UpdateDisplay
+
 		when (efTestAndClear(cnt_mon) || efTestAndClear(ticks_mon)) {
 			efClear(cnt_mon);
 			efClear(ticks_mon);
@@ -408,7 +439,12 @@ ss ionChamber {
 	state UpdateDisplay {
 		when() {
 			efClear(E_using_mon);
-			pvGet(E_now);
+			if (pvGet(E_now) != pvStatOK) {
+				if (owed) owed = UNSENT;
+			} else if (owed != UNSENT) {
+				owed = 0;
+				stood = given = E_now;
+			}
 			E_using = E_now;
 			EvalFlux(activeLen,deadFront,deadRear,HePath,airPath,Be,E_using);
 			if (icChannel==2) { pvGet(nm2); PVPUTSTR(icName,nm2) }

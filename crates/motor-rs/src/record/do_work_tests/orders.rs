@@ -103,7 +103,7 @@ impl Stage {
                 axis.put(word, EpicsValue::Long(value as i32));
                 axis.enabled_pass()
             }
-            "SPMG" | "STOP" | "JOGF" | "JOGR" | "DIR" | "STUP" | "HOMF" => {
+            "SPMG" | "STOP" | "SYNC" | "JOGF" | "JOGR" | "DIR" | "STUP" | "HOMF" => {
                 axis.put(word, EpicsValue::Short(value as i16));
                 axis.enabled_pass()
             }
@@ -457,10 +457,10 @@ fn dol_orders_a_position_by_a_changed_value_only() {
             [5.0, 3.13, 0.0],
             none,
         ),
-        // Out of SET mode it is a target again.
+        // Out of SET mode it is shown, and no target again.
         (
             "FOFF 1;dol 5;settle;SET 1;DVAL 8;settle;SET 0;scan;settle",
-            [5.0, 5.0, 0.0],
+            [5.0, 8.0, 0.0],
             &[8.0],
         ),
     ] {
@@ -931,6 +931,280 @@ fn a_dol_value_that_waits_in_set_mode_starts_no_axis_once_set_is_0() {
         assert_eq!(stage.ends()[0], 3.0, "{orders}");
         stage.go_on("dol 4;settle");
         assert_eq!(stage.ends(), [4.0, 4.0, 0.0], "{orders}");
+    }
+}
+
+/// C loads DOL's steady value over the place an operator loads in SET mode.
+/// Here that place stays, and DOL's next value is the next order.
+#[test]
+fn a_place_loaded_beside_a_steady_dol_stays_once_set_is_0() {
+    for orders in [
+        "SET 1;DVAL 2",
+        "SET 1;DVAL 2;scan",
+        "SET 1;DVAL 2;settle;scan",
+        "DVAL 2;SET 1;settle",
+        "SET 1;settle;DVAL 9;settle;DVAL 2;settle",
+        "SET 1;DVAL 2;settle;OFF 7;scan",
+    ] {
+        for setting in ["", "RTRY 9;", "DLY 0.5;", "RTRY 3;BDST 1;NTM 1;"] {
+            for frozen in [0, 1] {
+                let orders = format!("{setting}FOFF {frozen};LOOP;dol 5;settle;{orders}");
+                let mut stage = Stage::run(&orders);
+                let moves = stage.moves.clone();
+                stage.go_on("SET 0;scan;settle;poll;scan;settle");
+                let off = stage.axis.rec.pos.off;
+                assert_eq!(stage.ends(), [5.0, 2.0, off], "{orders}");
+                stage.go_on("SPMG 1;SPMG 3;scan;settle;STOP 1;settle;SPMG 1;SPMG 3;scan;settle");
+                stage.go_on("LOOPOFF;scan;settle;SPMG 1;SPMG 3;settle");
+                assert_eq!(stage.ends(), [5.0, 2.0, off], "{orders}");
+                assert_eq!(stage.moves, moves, "{orders}");
+
+                let mut stage = Stage::run(&orders);
+                stage.go_on("SET 0;scan;settle;dol 6;settle");
+                assert_eq!(stage.ends(), [6.0, 6.0 - off, off], "{orders}");
+            }
+        }
+    }
+}
+
+/// DOL's value comes before both puts are read, as in C.
+#[test]
+fn val_and_rval_name_no_place_beside_a_steady_dol() {
+    for put in ["VAL 2", "RVAL 200"] {
+        for orders in ["SET 1", "SET 1;settle"] {
+            for frozen in [0, 1] {
+                let orders = format!("FOFF {frozen};LOOP;dol 5;settle;{orders};{put};settle");
+                let mut stage = Stage::run(&orders);
+                assert_eq!(stage.ends(), [5.0, 5.0, 0.0], "{orders}");
+                stage.go_on("SET 0;scan;settle;poll;scan;settle");
+                assert_eq!(stage.ends(), [5.0, 5.0, 0.0], "{orders}");
+                assert_eq!(stage.moves, [5.0], "{orders}");
+            }
+        }
+    }
+}
+
+/// Neither a load that waits for SET 0, a limit, nor a read that fails makes
+/// the steady value an order again. A put outside SET mode does, as in C.
+#[test]
+fn a_steady_dol_stays_used_up_until_the_axis_is_moved() {
+    for (orders, place) in [
+        ("SPMG 1;SET 1;DVAL 2;SET 0;SPMG 3", 2.0),
+        ("SPMG 0;SET 1;DVAL 2;SET 0;SPMG 3;settle", 2.0),
+        ("dol 6;half;STOP 1;SET 1;DVAL 7;SET 0;dol 6;settle", 7.0),
+        ("SET 1;DVAL 2;settle;DHLM 4;SET 0;scan;settle;DHLM 100", 2.0),
+        ("SET 1;DVAL 2;settle;SET 0;DHLM 4;scan;settle;DHLM 100", 2.0),
+        ("faildol;SET 1;DVAL 2;settle;SET 0;scan", 2.0),
+        ("SET 1;DVAL 2;faildol;SET 0;scan;settle", 2.0),
+    ] {
+        for setting in ["", "RTRY 9;", "DLY 0.5;"] {
+            let orders = format!("{setting}FOFF 1;LOOP;dol 5;settle;{orders}");
+            let mut stage = Stage::run(&orders);
+            let moves = stage.moves.clone();
+            let dol = *moves.last().unwrap();
+            stage.go_on(&format!("dol {dol};settle;poll;scan;settle"));
+            assert_eq!(stage.moves, moves, "{orders}");
+            assert_eq!(stage.ends(), [dol, place, 0.0], "{orders}");
+            stage.go_on("DVAL 3;settle;scan;settle");
+            assert_eq!(stage.moves[moves.len()..], [3.0, dol], "{orders}");
+        }
+    }
+}
+
+/// Something else moves the axis; the retry after that is for the place loaded,
+/// never for DOL's value.
+#[test]
+fn an_axis_pushed_beside_a_used_up_dol_does_not_go_to_it() {
+    for (orders, back) in [
+        ("SET 1;DVAL 2;settle;SET 0;scan", None),
+        ("SET 1;DVAL 2;settle;SET 0", Some(2.0)),
+        (
+            "dol 6;half;SPMG 1;settle;SET 1;SPMG 3;settle;SET 0;scan",
+            None,
+        ),
+    ] {
+        for setting in ["RTRY 3", "RTRY 3;DLY 0.5", "RTRY 3;BDST 1;NTM 1"] {
+            let mut stage = Stage::run(&format!("{setting};FOFF 1;LOOP;dol 5;settle;{orders}"));
+            let moves = stage.moves.len();
+            stage.go_on("away 0.5;end");
+            let place = back.unwrap_or(stage.place);
+            stage.go_on("scan;settle;scan;settle");
+            assert_eq!(stage.ends()[1], steps(place), "{setting};{orders}");
+            let bdst = stage.axis.rec.retry.bdst;
+            let sent = &stage.moves[moves..];
+            assert!(
+                sent.iter()
+                    .all(|&to| back.is_some_and(|b| to == b || to == b - bdst)),
+                "{setting};{orders}: {sent:?}"
+            );
+        }
+    }
+}
+
+/// The axis is where DOL wants it again, and follows it to another dial place.
+#[test]
+fn a_used_up_dol_is_followed_again_once_an_order_took_the_axis_to_it() {
+    for setting in ["RTRY 0", "RTRY 3", "RTRY 3;DLY 0.5"] {
+        for order in ["VAL 31", "DVAL 5", "away 0.5;DVAL 5;end"] {
+            let orders = format!(
+                "{setting};FOFF 1;LOOP;dol 5;settle;SET 1;DVAL 2;settle;SET 0;scan;{order};settle"
+            );
+            let mut stage = Stage::run(&orders);
+            assert_eq!(stage.ends(), [5.0, 5.0, 0.0], "{orders}");
+            stage.go_on("OFF 1;scan;settle");
+            assert_eq!(stage.ends(), [5.0, 4.0, 1.0], "{orders}");
+        }
+    }
+}
+
+/// SET mode uses up no value whose place the axis is at, whether something has
+/// pushed the axis since or not.
+#[test]
+fn dol_is_followed_after_set_mode_left_the_axis_at_its_value() {
+    for setting in ["RTRY 0", "RTRY 3", "RTRY 0;DLY 0.5;BDST 1;NTM 1"] {
+        for place in [
+            "scan",
+            "DVAL 5",
+            "DVAL 2;settle;DVAL 5",
+            "away 0.5;end;settle;DVAL 5",
+        ] {
+            for push in ["", "away 0.5;end;settle;"] {
+                let orders = format!(
+                    "{setting};FOFF 1;LOOP;dol 5;settle;SET 1;{place};settle;scan;SET 0;{push}scan;settle"
+                );
+                let mut stage = Stage::run(&orders);
+                stage.go_on("OFF 1;scan;settle");
+                assert_eq!(stage.ends(), [5.0, 4.0, 1.0], "{orders}");
+            }
+        }
+    }
+}
+
+/// A limit refuses the retry to the loaded place, and DOL's value is no order
+/// again once the limit lets it.
+#[test]
+fn a_refused_retry_beside_a_used_up_dol_leaves_it_used_up() {
+    for go in ["SPMG 3", "SPMG 2", "SPMG 1;SPMG 3"] {
+        for setting in ["RTRY 3", "RTRY 3;DLY 0.5", "RTRY 3;BDST 1;NTM 1"] {
+            let orders = format!(
+                "{setting};FOFF 1;LOOP;dol 5;settle;SET 1;DVAL 2;settle;SET 0;away 0.5;end;SPMG 1;settle;DHLM 1;{go};settle"
+            );
+            let mut stage = Stage::run(&orders);
+            let moves = stage.moves.clone();
+            stage.go_on("DHLM 100;SPMG 3;scan;settle;scan;settle");
+            assert!(
+                !stage.moves[moves.len()..].contains(&5.0),
+                "{orders}: {:?}",
+                stage.moves
+            );
+        }
+    }
+}
+
+/// A VAL put in a closed loop sends the axis to its last target again, and
+/// that motion ends there.
+#[test]
+fn a_val_put_beside_a_used_up_dol_starts_one_motion() {
+    for setting in ["RTRY 0", "RTRY 3", "RTRY 0;DLY 0.5", "RTRY 0;BDST 1;NTM 1"] {
+        let orders = format!(
+            "{setting};FOFF 1;LOOP;dol 5;settle;SET 1;DVAL 2;settle;away 0.5;end;settle;SET 0"
+        );
+        let mut stage = Stage::run(&orders);
+        let moves = stage.moves.len();
+        stage.go_on("VAL 31;settle;scan;settle;scan;settle");
+        assert_eq!(stage.ends(), [5.0, 2.0, 0.0], "{orders}");
+        assert_eq!(stage.moves[moves..].last(), Some(&2.0), "{orders}");
+    }
+}
+
+/// A Pause loads nothing, so SET mode beside it uses no value up.
+#[test]
+fn set_mode_under_a_pause_leaves_dol_its_order() {
+    for setting in [
+        "RTRY 0;FOFF 0",
+        "RTRY 0;FOFF 1",
+        "RTRY 9;FOFF 0",
+        "RTRY 9;FOFF 1",
+    ] {
+        for orders in [
+            "dol 3;half;STOP 1;settle;DVAL -5;faildol;half;SPMG 1;settle;SET 1;dol 3;SET 0;scan",
+            "dol 5;half;SPMG 1;settle;dol 3;SET 1;scan;SET 0;scan",
+        ] {
+            let orders = format!("{setting};LOOP;{orders}");
+            let mut stage = Stage::run(&orders);
+            assert_eq!(stage.axis.target()[..2], [3.0, 3.0], "{orders}");
+            stage.go_on("SPMG 3;settle;scan;settle");
+            assert_eq!(stage.ends(), [3.0, 3.0, 0.0], "{orders}");
+        }
+    }
+}
+
+/// The two other ways out of SET mode.
+#[test]
+fn suse_and_igset_end_set_mode_as_set_does() {
+    for field in ["SUSE", "IGSET"] {
+        let mut stage = Stage::run("FOFF 1;LOOP;dol 5;settle;SET 1;DVAL 2;settle");
+        stage.axis.set(field, 1);
+        stage.go_on("scan;settle");
+        assert_eq!(stage.ends(), [5.0, 2.0, 0.0], "{field}");
+        assert_eq!(stage.moves, [5.0], "{field}");
+    }
+}
+
+/// The first value of a loop closed in SET mode and every changed one there
+/// name the place, and count from it.
+#[test]
+fn a_new_dol_value_names_the_place_loaded_beside_a_steady_one() {
+    let loaded = "LOOP;dol 5;settle;SET 1;DVAL 2;settle";
+    for (orders, ends, loads) in [
+        (
+            format!("FOFF 1;{loaded};dol 8;settle"),
+            [8.0, 8.0, 0.0],
+            &[2.0, 8.0][..],
+        ),
+        (
+            format!("FOFF 1;{loaded};FOFF 0;dol 8;settle"),
+            [8.0, 2.0, 6.0],
+            &[2.0],
+        ),
+        (
+            format!("FOFF 1;{loaded};SET 0;scan;FOFF 0;SET 1;scan;dol 8;settle"),
+            [8.0, 2.0, 6.0],
+            &[2.0],
+        ),
+        (
+            "FOFF 1;SET 1;VAL 2;settle;LOOP;dol 5;settle".to_string(),
+            [5.0, 5.0, 0.0],
+            &[2.0, 5.0],
+        ),
+        (
+            "FOFF 0;SET 1;DVAL 2;settle;LOOP;dol 5;settle".to_string(),
+            [5.0, 2.0, 3.0],
+            &[2.0],
+        ),
+    ] {
+        let mut stage = Stage::run(&orders);
+        assert_eq!(stage.ends(), ends, "{orders}");
+        assert_eq!(stage.loads, loads, "{orders}");
+        let moves = stage.moves.clone();
+        stage.go_on("SET 0;scan;settle");
+        assert_eq!(stage.ends(), ends, "{orders}");
+        assert_eq!(stage.moves, moves, "{orders}");
+    }
+}
+
+/// A new resolution loads where the axis is, not the value DOL gives.
+#[test]
+fn a_new_resolution_loads_the_place_beside_a_steady_dol() {
+    for resolution in ["MRES 0.02", "UEIP 1;ERES 0.02"] {
+        for orders in ["{};SET 0;scan;settle", "SET 0;{};scan;settle"] {
+            let orders = orders.replace("{}", resolution);
+            let mut stage = Stage::run("FOFF 1;LOOP;dol 5;settle;SET 1;DVAL 2;settle");
+            stage.go_on(&orders);
+            assert!(!stage.loads.contains(&5.0), "{orders}: {:?}", stage.loads);
+            assert_eq!(stage.axis.val(), 5.0, "{orders}");
+            assert_eq!(stage.moves, [5.0], "{orders}");
+        }
     }
 }
 
@@ -2297,4 +2571,69 @@ fn any_name(draw: &mut impl FnMut(usize) -> usize) {
     let seen = (pos.val, pos.rbv, pos.off);
     assert!(ends || named, "VAL {val}: {seen:?} {:?}", stage.orders);
     assert_eq!(stage.axis.rec.stat.dmov, 1, "{:?}", stage.orders);
+}
+
+/// A pass in SET mode that leaves the last target at DOL's value has not used
+/// it up: an OFF put is followed once SET is 0.
+#[test]
+fn dol_is_followed_after_set_mode_kept_the_last_target_at_its_value() {
+    for (order, put, ends) in [
+        ("FOFF 0;SET 1;dol 6;settle;SET 0", "OFF 2", [6.0, 4.0, 2.0]),
+        (
+            "FOFF 1;SET 1;DVAL 1e300;settle;SET 0",
+            "OFF 1",
+            [5.0, 4.0, 1.0],
+        ),
+        (
+            "FOFF 1;SET 1;DVAL 2;settle;DVAL 5;DVAL 5;settle;SET 0",
+            "OFF 1",
+            [5.0, 4.0, 1.0],
+        ),
+        (
+            "FOFF 1;SET 1;OFF 1;scan;settle;OFF 0;scan;settle;SET 0",
+            "OFF 1",
+            [5.0, 4.0, 1.0],
+        ),
+    ] {
+        let mut stage = Stage::run("LOOP;dol 5;settle");
+        stage.go_on(order);
+        stage.go_on(&format!("scan;settle;{put};scan;settle"));
+        let at = stage.ends();
+        assert!((0..3).all(|i| near(at[i], ends[i])), "{order}: {at:?}");
+    }
+    // The last target, though no motion was sent for it.
+    for (gave, place) in [("settle;dol 5.004", 3.0), ("half;STOP 1;dol 8", 6.0)] {
+        let mut stage = Stage::run(&format!("FOFF 1;LOOP;dol 5;{gave};settle;SET 1;scan"));
+        stage.go_on("SET 0;scan;OFF 2;scan;settle");
+        assert!(near(stage.place, place), "{gave}: {}", stage.place);
+    }
+    // Rounding keeps the dial of 5.3 apart from the last target, the second
+    // time over half a motor step.
+    for dval in [0.27, 0.355] {
+        let mut stage = Stage::run(&format!("DVAL {dval};settle;SET 1;VAL 5.3;settle;SET 0"));
+        stage.go_on("LOOP;dol 5.3;settle;SET 1;scan;SET 0;OFF 5;scan;settle");
+        assert!(near(stage.place, 0.3), "{dval}: {}", stage.place);
+    }
+}
+
+/// VAL shows a value SET mode used up, but the axis was not sent there.
+#[test]
+fn a_used_up_dol_starts_no_axis_once_val_shows_it() {
+    for again in ["", "SET 1;scan;settle;SET 0;scan;settle;"] {
+        for order in ["SYNC 1", "OFF 1", "scan"] {
+            let mut stage = Stage::run("FOFF 1;LOOP;dol 5;settle;SET 1;DVAL 2;settle");
+            stage.go_on(&format!(
+                "SET 0;scan;settle;{again}{order};settle;scan;settle"
+            ));
+            assert_eq!(
+                (&stage.moves[..], stage.place),
+                (&[5.0][..], 2.0),
+                "{again}{order}"
+            );
+        }
+    }
+    // LVAL is still of the frame before the DIR put.
+    let mut stage = Stage::run("FOFF 1;LOOP;dol 5;settle;SET 1;DIR 1;scan;SET 0;scan;SYNC 1");
+    stage.go_on("scan;settle;scan;settle");
+    assert_eq!(stage.moves, [5.0]);
 }

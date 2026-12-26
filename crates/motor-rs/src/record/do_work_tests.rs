@@ -992,12 +992,18 @@ fn a_position_put_beside_a_stop_is_loaded_where_the_axis_stops() {
                         }
                         assert_eq!(sent, [Load(7.0)], "{case}");
                         assert_eq!(axis.rec.stat.dmov, 0, "{case}");
-                        if (frozen, omsl) == (1, 1) {
+                        // No pass in SET mode has used DOL's value up: the stop
+                        // was the last one, and the axis still moved.
+                        if (frozen, omsl, stop_first) == (1, 1, false) {
                             assert_eq!(axis.stopped(7.0), [Move(5.0)], "{case}");
                             continue;
                         }
                         assert_eq!(axis.stopped(7.0), [], "{case}");
                         assert_eq!(axis.rec.stat.dmov, 1, "{case}");
+                        if (frozen, omsl) == (1, 1) {
+                            assert_eq!(axis.target(), [5.0; 4], "{case}");
+                            continue;
+                        }
                         let val = match (frozen, omsl) {
                             (1, _) => 7.0,
                             (_, 1) => 5.0,

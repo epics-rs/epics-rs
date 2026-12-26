@@ -528,9 +528,21 @@ impl LoadSent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DolGave {
     pub(crate) value: f64,
-    /// No order until DOL gives another value: a stop gave it up, at the STOP or
-    /// read before the motion it stopped has ended, or SET mode used it up.
-    pub(crate) given_up: bool,
+    pub(crate) order: DolOrder,
+}
+
+/// What the value is until DOL gives another one. Only a motion, a refusal or an
+/// axis sent to the value last makes less of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DolOrder {
+    /// A target, wherever it is not the last one.
+    Open,
+    /// VAL stays there, but no motion goes on to it: a stop gave it up, at the
+    /// STOP or read before the motion it stopped has ended.
+    GivenUp,
+    /// No target, whatever limit was set since: SET mode used it up beside
+    /// another place.
+    UsedUp,
 }
 
 /// What one count of the motor and of the encoder is worth.

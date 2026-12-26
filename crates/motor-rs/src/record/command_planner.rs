@@ -95,19 +95,41 @@ impl MotorRecord {
         };
         let failed = read == LinkRead::Failed;
         self.internal.dol_udf = Some(failed);
+        // #231: the VAL put's refusal, for the VAL a source gives.
+        if let LinkRead::Value(value) = read
+            && let Some(value) = value.to_f64()
+            && field_access::check_loadpos(self, "VAL").is_ok()
+        {
+            self.collect_dol(value);
+        }
         if failed && !self.loads_position() {
             self.leave_at_failed_dol(&mut effects);
         } else {
-            // #231: the VAL put's refusal, for the VAL a source gives.
-            if let LinkRead::Value(value) = read
-                && let Some(value) = value.to_f64()
-                && field_access::check_loadpos(self, "VAL").is_ok()
-            {
-                self.collect_dol(value);
-            }
             self.finish_do_work(&mut effects, reason);
         }
+        self.use_dol_up();
         self.opened = Some(effects);
+    }
+
+    /// SET mode uses up a value that is not the last target, or it would start
+    /// the axis once SET is 0. Under a Stop or a Pause only a position does,
+    /// which waits for its end. A value used up is the last target too once SET
+    /// is 0, but no order again before the axis was sent there.
+    fn use_dol_up(&mut self) {
+        let loads = self.loads_position();
+        let last = !loads && self.dol_is_last_target();
+        let sent = last && self.internal.sent.to == self.internal.ldvl;
+        let up = !last
+            && self.in_set_mode()
+            && self.internal.sent.phase != Phase::Running
+            && (loads || self.can_accept_command());
+        if let Some(dol) = &mut self.internal.dol {
+            if up {
+                dol.order = DolOrder::UsedUp;
+            } else if sent {
+                dol.order = dol.order.min(DolOrder::GivenUp);
+            }
+        }
     }
 
     /// A value the port refused is no target: VAL and LVAL are the last one's,
@@ -132,6 +154,13 @@ impl MotorRecord {
         // apart from the value that gave it.
         let last = self.internal.lval;
         let for_positions = self.in_set_mode() || self.loads_position();
+        let order = match self.internal.dol {
+            Some(dol) if dol.value == value => dol.order,
+            _ => DolOrder::Open,
+        };
+        // C has loaded it in SET mode (2257), over the place an operator had just
+        // named.
+        let used_up = order == DolOrder::UsedUp && !for_positions;
         let new = if for_positions {
             let settled = self.settled();
             refused.is_none() && value != seen.unwrap_or(last) && !(settled && value == last)
@@ -142,10 +171,10 @@ impl MotorRecord {
             } else {
                 value == last || dial == self.internal.ldvl
             };
-            !last
+            !(last || used_up)
         };
         let waits = if new { self.leave_other_kind() } else { None };
-        let val = if new || !for_positions {
+        let val = if new || !(for_positions || used_up) {
             value
         } else {
             self.internal.lval
@@ -159,15 +188,23 @@ impl MotorRecord {
         let slows = self.internal.sent.phase == Phase::Stopping
             && self.internal.pp != 0
             && !self.motion_ended();
-        let again = (self.internal.dol).is_some_and(|dol| dol.given_up && dol.value == value);
-        // SET mode uses the value up, or it would start the axis once SET is 0.
-        let used = self.in_set_mode() && self.internal.sent.phase != Phase::Running;
         self.internal.dol = Some(DolGave {
             value,
-            given_up: slows || again || used,
+            order: if slows {
+                order.max(DolOrder::GivenUp)
+            } else {
+                order
+            },
         });
         if new {
             self.note(Drive::Dol, value, waits);
+        } else if used_up
+            && self.stat.dmov != 0
+            && self.at_rest()
+            && !self.target_waits()
+            && self.dial_of(Drive::Dol, value) != self.internal.ldvl
+        {
+            self.keep_dol_target();
         }
     }
 
@@ -440,6 +477,11 @@ impl MotorRecord {
         // 2280-2281) measure from DRBV.
         let place = self.place();
         self.internal.sent = Sent::running(self.pos.dval);
+        if (self.pos.dval != self.internal.ldvl || self.dol_is_last_target())
+            && let Some(dol) = &mut self.internal.dol
+        {
+            dol.order = DolOrder::Open;
+        }
 
         // C parity (motorRecord.cc:2469-2471, in do_work's move dispatch —
         // load_pos latches the same three at 3776-3780, but on the LOAD_POS
@@ -662,7 +704,7 @@ impl MotorRecord {
             self.pos.dval = last;
             if let Some(DolGave {
                 value,
-                given_up: true,
+                order: DolOrder::GivenUp | DolOrder::UsedUp,
             }) = self.internal.dol
             {
                 self.pos.val = value;
@@ -1255,8 +1297,10 @@ impl MotorRecord {
                     End::LimitSwitch if driven && !stopped => Phase::Barred,
                     _ => Phase::Stopping,
                 };
-                if let Some(dol) = &mut self.internal.dol {
-                    dol.given_up = sent.phase == Phase::Stopping;
+                if let Some(dol) = &mut self.internal.dol
+                    && sent.phase == Phase::Stopping
+                {
+                    dol.order = dol.order.max(DolOrder::GivenUp);
                 }
                 self.internal.asked.admit(None);
             }
@@ -1546,17 +1590,22 @@ impl MotorRecord {
         let sent = self.internal.sent;
         let waits = self.target_waits() && sent.phase != Phase::Running;
         if waits || sent.is_held() {
-            self.internal.asked.end();
-            if !sent.is_over() || sent.phase == Phase::Left {
-                self.internal.sent.phase = Phase::Refused;
-            }
-            if let Some(dol) = &mut self.internal.dol {
-                dol.given_up = true;
-            }
-            self.stand_down();
-            if self.stat.dmov != 0 {
-                self.internal.sent.end_refusal();
-            }
+            self.keep_dol_target();
+        }
+    }
+
+    fn keep_dol_target(&mut self) {
+        self.internal.asked.end();
+        let sent = self.internal.sent;
+        if !sent.is_over() || sent.phase == Phase::Left {
+            self.internal.sent.phase = Phase::Refused;
+        }
+        if let Some(dol) = &mut self.internal.dol {
+            dol.order = dol.order.max(DolOrder::GivenUp);
+        }
+        self.stand_down();
+        if self.stat.dmov != 0 {
+            self.internal.sent.end_refusal();
         }
     }
 
@@ -1667,8 +1716,10 @@ impl MotorRecord {
                     Phase::GivenUp if mip.contains(MipFlags::STOP) && !retried => Phase::GivenUp,
                     _ => Phase::Refused,
                 };
-                if let Some(dol) = &mut self.internal.dol {
-                    dol.given_up = false;
+                if let Some(dol) = &mut self.internal.dol
+                    && dol.order == DolOrder::GivenUp
+                {
+                    dol.order = DolOrder::Open;
                 }
             }
             if !(stays || sent.is_rested()) {
@@ -2656,6 +2707,16 @@ impl MotorRecord {
     /// was replaced is marked too.
     fn derive_from_dval(&mut self) {
         self.show_target(self.steps_of(self.pos.dval).unwrap_or(self.pos.rval));
+    }
+
+    /// As `collect_dol` asks it, but a LVAL a DIR put left in the old frame is
+    /// not the last target's.
+    fn dol_is_last_target(&self) -> bool {
+        self.internal.dol.is_some_and(|dol| {
+            let (dial, last) = (self.dial_of(Drive::Dol, dol.value), self.internal.ldvl);
+            let half_step = self.conv.mres.abs() / 2.0;
+            dial == last || dol.value == self.internal.lval && (dial - last).abs() <= half_step
+        })
     }
 
     fn steps_of(&self, dial: f64) -> Option<i32> {

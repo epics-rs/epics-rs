@@ -502,7 +502,9 @@ impl MotorRecord {
         // and when RDBD is 0 `fabs(diff) >= 0` is trivially true.
         let sent = &self.internal.sent;
         // A jog request that waits ends no motion: with DMOV 1 none is retried.
-        let stood = sent.phase == Phase::Short && self.stat.dmov != 0;
+        // Nor is a target of DOL's that is given up, whatever has moved the axis.
+        let kept = matches!(self.internal.dol, Some(dol) if dol.order != DolOrder::Open);
+        let stood = sent.phase == Phase::Short && (self.stat.dmov != 0 || kept);
         let over = sent.is_over() || stood && !newer;
         let settled = diff < self.retry.rdbd;
         if !over && !settled && self.retry.rtry != 0 {

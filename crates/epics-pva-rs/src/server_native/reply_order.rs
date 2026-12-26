@@ -3,24 +3,33 @@
 //! the read's reply. Beside a monitor the answer of a PUT or an RPC may come
 //! behind replies to later requests.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::types::RecordName;
 use fact_budget::FACT_BUDGET;
 
 use super::crossed_exec::op;
-use super::read_race::{Client, driven_by, nt_scalar, op_reply};
+use super::generated_orders::cancel;
+use super::read_race::{Client, driven_by, driven_with, nt_scalar, op_reply};
 use crate::codec::PvaCodec;
 use crate::proto::Command;
 use crate::pv_request::build_pv_request_value_only;
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, TypedScalarArray};
+use crate::pvdata::encode::{encode_pv_field, encode_type_desc};
+use crate::pvdata::{
+    FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray,
+};
+use crate::server_native::blocking::tests::isolated_config;
+use crate::server_native::config::PvaServerConfig;
 use crate::server_native::driver::DriverKind;
 use crate::server_native::source::{
     AccessChecked, ChannelContext, ChannelSource, DynSource, MonitorStream, OpError, PutSink,
 };
+use crate::server_native::{SharedPV, SharedSource};
 
 fn nt_scalar_desc() -> Option<FieldDesc> {
     Some(FieldDesc::Structure {
@@ -282,6 +291,173 @@ fn no_event_passes_a_read_older_than_it<S>(serve: impl FnOnce(DynSource) -> (S, 
         "ioid, its value, the event ahead of it; {} such replies",
         late.len()
     );
+}
+
+/// The answers of an op's EXECs, told apart.
+#[derive(Clone, Copy, Debug)]
+enum Exec {
+    Put,
+    Readback,
+    Rpc,
+}
+
+const AGAIN: f64 = 1000.0;
+/// More bytes than a connection may have unwritten.
+const LONG: usize = 1 << 20;
+
+/// While the client reads nothing and as many answers wait as may, it cancels
+/// ops whose answer waits too and uses them again.
+fn an_exec_after_a_cancel_is_answered<S>(
+    serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr),
+) {
+    for (first, second) in [
+        (Exec::Put, Exec::Put),
+        (Exec::Put, Exec::Readback),
+        (Exec::Rpc, Exec::Rpc),
+    ] {
+        println!("{second:?} after a cancelled {first:?}");
+        an_op_is_used_again(&serve, first, second);
+    }
+}
+
+fn an_op_is_used_again<S>(
+    serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr),
+    first: Exec,
+    second: Exec,
+) {
+    const LONG_RPCS: std::ops::RangeInclusive<u32> = 2..=5;
+    const OPS: std::ops::Range<u32> = 10..74;
+    let ran = Arc::new(parking_lot::Mutex::new(HashSet::new()));
+    let runs = |values: &mut dyn Iterator<Item = f64>| {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        for value in values {
+            while !ran.lock().contains(&(value as u32)) {
+                assert!(Instant::now() < deadline, "{value} never ran");
+                std::thread::yield_now();
+            }
+        }
+    };
+    let (short, long) = (SharedPV::new(), SharedPV::new());
+    let desc = nt_scalar_desc().expect("a type");
+    short.open(desc.clone(), nt_scalar(0.0)).expect("open");
+    let running = ran.clone();
+    short.on_put(move |_, value| {
+        let value: f64 = value.get_as("value").expect("a number");
+        running.lock().insert(value as u32);
+        match value < AGAIN {
+            true => Ok(()),
+            false => Err("again".into()),
+        }
+    });
+    let running = ran.clone();
+    short.on_rpc(move |_, desc, arg| {
+        let PvField::Structure(sent) = &arg else {
+            panic!("no structure: {arg:?}");
+        };
+        let Some(&ScalarValue::Double(value)) = sent.get_value() else {
+            panic!("no number: {arg:?}");
+        };
+        running.lock().insert(value as u32);
+        Ok(RpcReply::Value(desc, arg))
+    });
+    let long_desc = FieldDesc::Structure {
+        struct_id: "epics:nt/NTScalarArray:1.0".into(),
+        fields: vec![("value".into(), FieldDesc::ScalarArray(ScalarType::Double))].into(),
+    };
+    let mut array = PvStructure::new("epics:nt/NTScalarArray:1.0");
+    let value = TypedScalarArray::Double(vec![0.0; LONG].into());
+    array.set("value", PvField::ScalarArrayTyped(value));
+    let array = PvField::Structure(array);
+    long.open(long_desc.clone(), array.clone()).expect("open");
+    let running = ran.clone();
+    long.on_rpc(move |_, _, _| {
+        let mut ran = running.lock();
+        let nth = LONG_RPCS.start() + ran.len() as u32;
+        ran.insert(nth);
+        Ok(RpcReply::Value(long_desc.clone(), array.clone()))
+    });
+    let source = SharedSource::new();
+    source.add("dut", short);
+    source.add("long", long);
+    let config = PvaServerConfig {
+        write_queue_depth: 1,
+        ..isolated_config()
+    };
+    let (_server, addr) = serve(Arc::new(source), config);
+    let mut client = Client::connect(addr);
+    let (sid, long) = (client.sid, client.create(2, "long"));
+    let req = build_pv_request_value_only(false);
+    client.send(&PvaCodec::new().build_get_init(long, 1, &req));
+    client.next();
+    let mut init = |command, sid, ioid| {
+        client.send(&op(command, sid, ioid, 0x08, &[&req]));
+        assert_eq!(op_reply(&client.next().1), (ioid, 0x08, true));
+    };
+    LONG_RPCS.for_each(|ioid| init(Command::Rpc, long, ioid));
+    OPS.for_each(|ioid| match first {
+        Exec::Rpc => init(Command::Rpc, sid, ioid),
+        _ => init(Command::Put, sid, ioid),
+    });
+    let exec = |exec, ioid, value: f64| match exec {
+        Exec::Put => op(
+            Command::Put,
+            sid,
+            ioid,
+            0,
+            &[&[1, 0b10], &value.to_le_bytes()],
+        ),
+        Exec::Readback => op(Command::Put, sid, ioid, 0x40, &[]),
+        Exec::Rpc => {
+            let (mut arg, order) = (Vec::new(), crate::proto::ByteOrder::Little);
+            encode_type_desc(&desc, order, &mut arg);
+            encode_pv_field(&nt_scalar(value), &desc, order, &mut arg).expect("it fits");
+            op(Command::Rpc, sid, ioid, 0, &[&arg])
+        }
+    };
+
+    client.send(&PvaCodec::new().build_get(long, 1));
+    LONG_RPCS.for_each(|ioid| client.send(&op(Command::Rpc, long, ioid, 0, &[&[0xFF]])));
+    runs(&mut LONG_RPCS.map(f64::from));
+    let old = OPS.flat_map(|ioid| exec(first, ioid, ioid.into()));
+    client.send(&old.collect::<Vec<u8>>());
+    runs(&mut OPS.map(f64::from));
+    for ioid in OPS {
+        client.send(&cancel(sid, ioid));
+        client.send(&exec(second, ioid, AGAIN + f64::from(ioid)));
+    }
+    if !matches!(second, Exec::Readback) {
+        runs(&mut OPS.map(|ioid| AGAIN + f64::from(ioid)));
+    }
+    let mut owed: HashSet<u32> = OPS.collect();
+    while !owed.is_empty() {
+        let body = client.next().1;
+        let (ioid, subcmd, ok) = op_reply(&body);
+        let of_second = match second {
+            Exec::Put => !ok,
+            Exec::Readback => ok && subcmd == 0x40,
+            Exec::Rpc => body.ends_with(&(AGAIN + f64::from(ioid)).to_le_bytes()),
+        };
+        if of_second {
+            owed.remove(&ioid);
+        }
+    }
+}
+
+#[test]
+fn the_blocking_driver_answers_an_exec_after_a_cancel() {
+    an_exec_after_a_cancel_is_answered(driven_with(DriverKind::Blocking));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reactor_driver_answers_an_exec_after_a_cancel() {
+    an_exec_after_a_cancel_is_answered(driven_with(DriverKind::Reactor));
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn the_tokio_driver_answers_an_exec_after_a_cancel() {
+    an_exec_after_a_cancel_is_answered(super::read_race::driven_by_tokio_with);
 }
 
 #[test]

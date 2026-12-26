@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::crossed_exec::op;
-use super::read_race::{Client, driven_by, nt_scalar, op_reply};
+use super::read_race::{Client, driven_with_buffers, nt_scalar, op_reply};
 use crate::codec::PvaCodec;
 use crate::proto::Command;
 use crate::pv_request::{build_pv_request_fields, build_pv_request_pipeline};
@@ -16,12 +16,14 @@ use crate::pvdata::encode::{encode_pv_field, encode_type_desc};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray,
 };
+use crate::server_native::blocking::tests::isolated_config;
+use crate::server_native::config::PvaServerConfig;
 use crate::server_native::driver::DriverKind;
 use crate::server_native::source::DynSource;
 use crate::server_native::{SharedPV, SharedSource};
 
 const LE: crate::proto::ByteOrder = crate::proto::ByteOrder::Little;
-const SEEDS: std::ops::Range<u64> = 0..24;
+const SEEDS: std::ops::Range<u64> = 0..32;
 const PVS: [&str; 2] = ["x", "y"];
 const ROUNDS: usize = 3;
 const IOIDS: u32 = 16;
@@ -118,10 +120,10 @@ impl Counters {
                     }
                     counters.run(at, told)?;
                     let reply = match told.fract() {
-                        0.0 => nt_scalar(told),
+                        0.0 => counters.rpc_value(told),
                         _ => PvField::Scalar(ScalarValue::Int(1)),
                     };
-                    Ok(RpcReply::Value(reply_desc(), reply))
+                    Ok(RpcReply::Value(rpc_desc(), reply))
                 }
             });
         }
@@ -132,6 +134,14 @@ impl Counters {
         let mut value = PvStructure::new("counter_t");
         value.set("value", PvField::Scalar(ScalarValue::Double(newest)));
         value.set("fill", PvField::ScalarArrayTyped(self.fill.clone()));
+        PvField::Structure(value)
+    }
+
+    /// Ends in `told`.
+    fn rpc_value(&self, told: f64) -> PvField {
+        let mut value = PvStructure::new("told_t");
+        value.set("fill", PvField::ScalarArrayTyped(self.fill.clone()));
+        value.set("value", PvField::Scalar(ScalarValue::Double(told)));
         PvField::Structure(value)
     }
 
@@ -152,7 +162,18 @@ impl Counters {
     }
 }
 
-fn reply_desc() -> FieldDesc {
+fn rpc_desc() -> FieldDesc {
+    let fields = vec![
+        ("fill".into(), FieldDesc::ScalarArray(ScalarType::Double)),
+        ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+    ];
+    FieldDesc::Structure {
+        struct_id: "told_t".into(),
+        fields: fields.into(),
+    }
+}
+
+fn arg_desc() -> FieldDesc {
     FieldDesc::Structure {
         struct_id: "epics:nt/NTScalar:1.0".into(),
         fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
@@ -185,7 +206,16 @@ struct Asked {
     at: u32,
     pv: usize,
     what: What,
-    dropped: Option<u32>,
+    dropped: Option<Dropped>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dropped {
+    /// By this request: the replies to later ones are behind its answer.
+    At(u32),
+    /// By the DESTROY of an op that may have ended before: only what uses its
+    /// ioid again is behind its answer, and sends it off at once.
+    Over,
 }
 
 /// An op as the server has it once it has read all that was sent.
@@ -218,6 +248,8 @@ struct Shown {
 
 #[derive(Default)]
 struct Session {
+    /// Whether the client has monitors.
+    monitors_too: bool,
     /// The requests sent so far.
     at: u32,
     ops: HashMap<u32, Op>,
@@ -247,9 +279,9 @@ impl Session {
     }
 
     /// The server gives up what `ioid` asked before.
-    fn drop_asked(&mut self, ioid: u32) {
+    fn drop_asked(&mut self, ioid: u32, dropped: Dropped) {
         for asked in self.asked.entry(ioid).or_default() {
-            asked.dropped.get_or_insert(self.at);
+            asked.dropped.get_or_insert(dropped);
             if let What::Exec { tag, .. } = asked.what {
                 self.sure.remove(&tag);
             }
@@ -270,8 +302,13 @@ impl Session {
         };
         let (pv, sid) = (op_.pv, sids[op_.pv]);
         if dice.one_in(12) {
-            self.drop_asked(ioid);
             let at = self.at;
+            let dropped = if op_.over {
+                Dropped::Over
+            } else {
+                Dropped::At(at)
+            };
+            self.drop_asked(ioid, dropped);
             if let Some(monitor) = self.monitor(ioid) {
                 (monitor.runs, monitor.ended) = (None, Some(at));
             }
@@ -296,7 +333,7 @@ impl Session {
             if op_.last {
                 return Vec::new();
             }
-            self.drop_asked(ioid);
+            self.drop_asked(ioid, Dropped::At(self.at));
             (op_.busy, op_.cancelled) = (false, true);
             self.ops.insert(ioid, op_);
             return cancel(sid, ioid);
@@ -338,8 +375,8 @@ impl Session {
             );
         }
         let mut arg = Vec::new();
-        encode_type_desc(&reply_desc(), LE, &mut arg);
-        encode_pv_field(&nt_scalar(told), &reply_desc(), LE, &mut arg).expect("it fits");
+        encode_type_desc(&arg_desc(), LE, &mut arg);
+        encode_pv_field(&nt_scalar(told), &arg_desc(), LE, &mut arg).expect("it fits");
         op(Command::Rpc, sid, ioid, last, &[&arg])
     }
 
@@ -351,7 +388,8 @@ impl Session {
 
     fn init(&mut self, dice: &mut Dice, sids: [u32; 2], ioid: u32) -> Vec<u8> {
         let (codec, pv) = (PvaCodec::new(), dice.below(2) as usize);
-        let kind = match dice.below(8) {
+        let kinds = if self.monitors_too { 8 } else { 5 };
+        let kind = match dice.below(kinds) {
             0 | 1 => Kind::Get,
             2 | 3 => Kind::Put,
             4 => Kind::Rpc,
@@ -438,8 +476,10 @@ impl Session {
             }
             assert!(asked.dropped.is_some(), "{asked:?} has another's reply");
         };
+        let hurried = asked.dropped == Some(Dropped::Over)
+            && queue.iter().any(|next| matches!(next.what, What::Init(_)));
         assert!(
-            asked.dropped.is_none_or(|dropped| dropped > self.answered),
+            !matches!(asked.dropped, Some(Dropped::At(at)) if at <= self.answered),
             "{asked:?} behind the reply to {}",
             self.answered
         );
@@ -449,7 +489,7 @@ impl Session {
                 let started = monitor.runs.is_some_and(|at| at < asked.at);
                 let told = started && monitor.credit.is_none() && monitor.pv == asked.pv;
                 assert!(
-                    !told || monitor.value >= posted,
+                    hurried || !told || monitor.value >= posted,
                     "{asked:?} ahead of its own update {posted}: {monitor:?}"
                 );
             }
@@ -495,7 +535,9 @@ impl Session {
 
     /// Every reply is in: what the client knows of each op.
     fn end_round(&mut self) {
-        self.asked.clear();
+        for asked in self.asked.values_mut() {
+            asked.retain(|asked| asked.dropped == Some(Dropped::Over));
+        }
         self.sure.clear();
         self.ops.retain(|_, op_| !op_.over);
         for op_ in self.ops.values_mut() {
@@ -521,18 +563,20 @@ impl Session {
     }
 }
 
-fn cancel(sid: u32, ioid: u32) -> Vec<u8> {
+pub(super) fn cancel(sid: u32, ioid: u32) -> Vec<u8> {
     let mut frame = PvaCodec::new().build_destroy_request(sid, ioid);
     frame[3] = Command::CancelRequest.code();
     frame
 }
 
-fn a_generated_order(addr: SocketAddr, counters: &Arc<Counters>, dice: &mut Dice) {
-    let mut client = Client::connect(addr);
+fn a_generated_order(mut client: Client, counters: &Arc<Counters>, dice: &mut Dice) {
     let sids = [client.create(2, PVS[0]), client.create(3, PVS[1])];
     let codec = PvaCodec::new();
     let req = build_pv_request_fields(&["value"], false);
-    let mut session = Session::default();
+    let mut session = Session {
+        monitors_too: dice.one_in(2),
+        ..Session::default()
+    };
     session.at += 1;
     session.ask(FENCE, 0, What::Init(Kind::Get));
     client.send(&codec.build_get_init(sids[0], FENCE, &req));
@@ -593,7 +637,9 @@ fn a_generated_order(addr: SocketAddr, counters: &Arc<Counters>, dice: &mut Dice
     session.end(&mut client, sids, counters);
 }
 
-fn generated_orders_keep_the_rules<S>(serve: impl Fn(DynSource) -> (S, SocketAddr)) {
+fn generated_orders_keep_the_rules<S>(
+    serve: impl Fn(DynSource, PvaServerConfig, Option<usize>) -> (S, SocketAddr),
+) {
     let seeds = match std::env::var("PVA_ORDER_SEEDS") {
         Ok(seeds) => {
             let (from, to) = seeds.split_once("..").expect("from..to");
@@ -604,31 +650,46 @@ fn generated_orders_keep_the_rules<S>(serve: impl Fn(DynSource) -> (S, SocketAdd
     for seed in seeds {
         println!("seed {seed}");
         let mut dice = Dice(seed);
-        let width = [0, 1000, 16_000][dice.below(3) as usize];
+        // Little is unwritten before a small client is held up.
+        let small = dice.one_in(2);
+        let widths = if small {
+            [1000, 1000, 16_000]
+        } else {
+            [0, 1000, 16_000]
+        };
+        let width = widths[dice.below(3) as usize];
         let counters = Counters::new(width);
         let source = SharedSource::new();
         for (name, pv) in PVS.iter().zip(&counters.pvs) {
             source.add(*name, pv.clone());
         }
         source.add("dut", counters.pvs[0].clone());
-        let (_server, addr) = serve(Arc::new(source));
-        a_generated_order(addr, &counters, &mut dice);
+        let mut config = isolated_config();
+        if small {
+            config.write_queue_depth = 1 + dice.below(4) as usize;
+        }
+        let (_server, addr) = serve(Arc::new(source), config, small.then_some(4096));
+        let client = match small {
+            true => Client::connect_small(addr),
+            false => Client::connect(addr),
+        };
+        a_generated_order(client, &counters, &mut dice);
     }
 }
 
 #[test]
 fn the_blocking_driver_keeps_the_rules_in_generated_orders() {
-    generated_orders_keep_the_rules(driven_by(DriverKind::Blocking));
+    generated_orders_keep_the_rules(driven_with_buffers(DriverKind::Blocking));
 }
 
 #[cfg(unix)]
 #[test]
 fn the_reactor_driver_keeps_the_rules_in_generated_orders() {
-    generated_orders_keep_the_rules(driven_by(DriverKind::Reactor));
+    generated_orders_keep_the_rules(driven_with_buffers(DriverKind::Reactor));
 }
 
 #[cfg(tokio_backend)]
 #[test]
 fn the_tokio_driver_keeps_the_rules_in_generated_orders() {
-    generated_orders_keep_the_rules(super::read_race::driven_by_tokio);
+    generated_orders_keep_the_rules(super::read_race::driven_by_tokio_with_buffers);
 }

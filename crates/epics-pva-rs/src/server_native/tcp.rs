@@ -1736,22 +1736,20 @@ enum ExecState {
 /// `Executing` (pvxs `serverget.cpp:511-514`: log + drop, do NOT abort the
 /// in-flight task), the op no longer exists, or the source ended the channel:
 /// the client sends the EXEC again on its next one. An op whose answers fill
-/// the line counts as still `Executing` ([`ReplyLine::has_room`]). The
+/// the line counts as still `Executing` ([`ReplyLine::make_room`]). The
 /// returned `op_id`
 /// (`OpState::monitor_op_id`, minted per op at INIT) tags this exec instance
 /// for the [`ExecFinished`] ABA guard.
 fn begin_exec(ch: &mut ChannelState, ioid: u32, replies: &ReplyLine) -> Option<u64> {
-    if ch.control.is_closed() || !replies.has_room(ioid) {
+    if ch.control.is_closed() {
         return None;
     }
-    match ch.op_mut(&ioid) {
-        Some(op) if op.exec_state == ExecState::Executing => None,
-        Some(op) => {
-            op.exec_state = ExecState::Executing;
-            Some(op.monitor_op_id)
-        }
-        None => None,
+    let op = ch.op_mut(&ioid)?;
+    if op.exec_state == ExecState::Executing || !replies.make_room(op.monitor_op_id) {
+        return None;
     }
+    op.exec_state = ExecState::Executing;
+    Some(op.monitor_op_id)
 }
 
 /// terminal signal a spawned data-phase task sends to its read-loop
@@ -1971,6 +1969,7 @@ impl OpAnswer {
         Some(Answer {
             sid: fin.sid,
             ioid: fin.ioid,
+            op: Some(fin.op_id),
             body,
         })
     }
@@ -2122,9 +2121,8 @@ impl std::task::Wake for PutWatch {
 ///
 /// An op is over once its answer is given, so a client that reads nothing can
 /// give one op any number of them: past `limit` bytes an op with an answer in
-/// line runs no other EXEC ([`begin_exec`]). The end of an op or a CANCEL takes
-/// back what is still in line, for the client may give the ioid to another
-/// request ([`Self::take_back`]).
+/// line runs no other EXEC ([`begin_exec`]). What the client no longer waits for
+/// keeps none from running ([`Self::take_back`], [`Self::make_room`]).
 #[derive(Default)]
 struct ReplyLine {
     waiting: parking_lot::Mutex<WaitingReplies>,
@@ -2175,6 +2173,9 @@ struct WaitingAnswer {
 struct Answer {
     sid: u32,
     ioid: u32,
+    /// The [`OpState::monitor_op_id`] that waits for it. `None` once the client
+    /// has cancelled or ended that op.
+    op: Option<u64>,
     body: AnswerBody,
 }
 
@@ -2304,6 +2305,31 @@ enum Due {
     Answer(Answer),
 }
 
+impl Due {
+    fn answer(&self) -> Option<&Answer> {
+        match self {
+            Self::Answer(answer) => Some(answer),
+            Self::Events(_) => None,
+        }
+    }
+
+    fn answer_mut(&mut self) -> Option<&mut Answer> {
+        match self {
+            Self::Answer(answer) => Some(answer),
+            Self::Events(_) => None,
+        }
+    }
+}
+
+fn take_out<T>(queue: &mut VecDeque<T>, mut of: impl FnMut(&T) -> bool) -> VecDeque<T> {
+    if !queue.iter().any(&mut of) {
+        return VecDeque::new();
+    }
+    let (gone, others) = std::mem::take(queue).into_iter().partition(of);
+    *queue = others;
+    gone
+}
+
 impl WaitingReplies {
     fn number(&mut self) -> u64 {
         self.last += 1;
@@ -2415,21 +2441,19 @@ impl ReplyLine {
         }
     }
 
-    /// Drop the answers of op `ioid` that have not left the line.
-    fn take_back(&self, ioid: u32) {
+    /// The client no longer waits for the answers of `op`. Those still in line
+    /// are dropped; one that has left it is sent, if there is room.
+    fn take_back(&self, op: u64) {
         if self.held.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let of = AnswersOf::Op(ioid);
+        let has = |answer: &Answer| answer.op == Some(op);
         let mut line = self.waiting.lock();
-        let (answers, others): (VecDeque<_>, _) = std::mem::take(&mut line.answers)
-            .into_iter()
-            .partition(|waiting| of.has(&waiting.answer));
-        line.answers = others;
-        let (numbered, others): (VecDeque<_>, _) = std::mem::take(&mut line.numbered)
-            .into_iter()
-            .partition(|(_, answer)| of.has(answer));
-        line.numbered = others;
+        let answers = take_out(&mut line.answers, |waiting| has(&waiting.answer));
+        let numbered = take_out(&mut line.numbered, |(_, answer)| has(answer));
+        let due = line.due.iter_mut().filter_map(|(_, due)| due.answer_mut());
+        due.filter(|answer| has(answer))
+            .for_each(|answer| answer.op = None);
         let gone = answers.iter().map(|waiting| &waiting.answer);
         let gone = gone.chain(numbered.iter().map(|(_, answer)| answer));
         self.held
@@ -2444,20 +2468,26 @@ impl ReplyLine {
         Queued(reply.frame.into(), None)
     }
 
-    /// Whether op `ioid` may have another answer.
-    fn has_room(&self, ioid: u32) -> bool {
+    /// Whether `op` may have another answer. A full line first drops those that
+    /// no op waits for.
+    fn make_room(&self, op: u64) -> bool {
         if self.held.load(Ordering::Relaxed) < self.limit {
             return true;
         }
-        let line = self.waiting.lock();
-        let due = line.due.iter().filter_map(|(_, due)| match due {
-            Due::Answer(answer) => Some(answer),
-            Due::Events(_) => None,
+        let mut line = self.waiting.lock();
+        let gone = take_out(&mut line.due, |(_, due)| {
+            due.answer().is_some_and(|answer| answer.op.is_none())
         });
+        let held = gone.iter().filter_map(|(_, due)| due.answer());
+        self.held
+            .fetch_sub(held.map(Answer::held).sum(), Ordering::Relaxed);
+        let due = line.due.iter().filter_map(|(_, due)| due.answer());
         let numbered = line.numbered.iter().map(|(_, answer)| answer);
         let answers = line.answers.iter().map(|waiting| &waiting.answer);
         let mut all = due.chain(numbered).chain(answers);
-        !all.any(|answer| answer.ioid == ioid)
+        let has_one = all.any(|answer| answer.op == Some(op));
+        drop(line);
+        !has_one || self.held.load(Ordering::Relaxed) < self.limit
     }
 
     /// Bring the line up to date with what changed in it, and wake whoever has
@@ -6231,6 +6261,7 @@ impl SrvTx {
         Answer {
             sid,
             ioid,
+            op,
             mut body,
         }: Answer,
     ) {
@@ -6251,7 +6282,13 @@ impl SrvTx {
                 slot.send(reply.frame.into(), |queued| Outbound::Reply(queued, None));
             }
             (_, body) => {
-                replies.join_line(line, Answer { sid, ioid, body }, true);
+                let answer = Answer {
+                    sid,
+                    ioid,
+                    op,
+                    body,
+                };
+                replies.join_line(line, answer, true);
             }
         }
     }
@@ -6765,7 +6802,7 @@ impl SubscriberSet {
             line = replies.waiting.lock();
         }
         let first = line.advance();
-        // The rest stays where [`ReplyLine::has_room`] finds it.
+        // The rest stays where [`ReplyLine::make_room`] finds it.
         if self.due.is_empty() {
             std::mem::swap(&mut self.due, &mut line.due);
         }
@@ -9672,8 +9709,8 @@ async fn handle_cancel_request(
         if op.exec_state == ExecState::Executing {
             all_ended(op.end_task().into_iter().collect()).await;
         }
+        replies.take_back(op.monitor_op_id);
     }
-    replies.take_back(ioid);
     if let Some(mut ch) = channels.get_mut(&osid) {
         // A cancelled GET_FIELD never answers (`serverintrospect.cpp:26-27`),
         // which leaves its one-shot op nothing to do.
@@ -9803,17 +9840,18 @@ async fn handle_destroy_request(
     // mis-addressed DESTROY would otherwise leak.
     let _ = sid;
     let Some(osid) = channels.ioid_owner(ioid) else {
-        // Its last request may have ended it, the answer still in line.
-        replies.take_back(ioid);
         return Ok(());
     };
     if let Some(ch) = channels.get(&osid) {
-        if let Some(op) = ch.ops().get(&ioid) {
+        let op = ch.ops().get(&ioid);
+        if let Some(op) = op {
             op.destroy();
         }
         all_ended(ch.end_op_tasks(ioid)).await;
+        if let Some(op) = op {
+            replies.take_back(op.monitor_op_id);
+        }
     }
-    replies.take_back(ioid);
     if let Some(mut ch) = channels.get_mut(&osid) {
         ch.remove_op(ioid);
         // One still parked is erased as pvxs's `conn->onClose` erases it from
@@ -25977,7 +26015,13 @@ mod put_answer_line_tests {
 
     fn answer(sid: u32, ioid: u32) -> Answer {
         let body = AnswerBody::Encoded(ExecReply::done(vec![ioid as u8]));
-        Answer { sid, ioid, body }
+        let op = Some(ioid.into());
+        Answer {
+            sid,
+            ioid,
+            op,
+            body,
+        }
     }
 
     fn next(line: &ReplyLine) -> Option<u8> {
@@ -26068,16 +26112,68 @@ mod put_answer_line_tests {
         let host = HostQueue::new(1, limit);
         let line = &host.replies;
         let key = line.join(answer(1, 1), false).unwrap();
-        assert!(line.has_room(1), "a line that is not full");
+        assert!(line.make_room(1), "a line that is not full");
         line.join(answer(1, 2), true);
-        assert_eq!(
-            [1, 2, 3].map(|ioid| line.has_room(ioid)),
-            [false, false, true]
-        );
+        assert_eq!([1, 2, 3].map(|op| line.make_room(op)), [false, false, true]);
         line.updates_delivered(key);
-        assert!(!line.has_room(1), "on its way");
+        assert!(!line.make_room(1), "on its way");
         assert_eq!(next(line), Some(1));
-        assert!(line.has_room(2), "room again");
+        assert!(line.make_room(2), "room again");
+    }
+
+    /// An answer given is sent, though its op was cancelled since, up to where a
+    /// client that cancels and reads nothing would fill the line with them.
+    #[test]
+    fn a_full_line_drops_what_no_op_waits_for() {
+        let limit = 3 * answer(1, 1).held();
+        let host = HostQueue::new(1, limit);
+        let line = &host.replies;
+        for id in [1, 2] {
+            line.join(answer(1, id), true);
+        }
+        line.take_back(1);
+        assert!(line.make_room(1));
+        assert_eq!(line.held.load(Ordering::Relaxed), 2 * answer(1, 1).held());
+        for _ in 0..3 {
+            line.join(answer(1, 1), true);
+            line.take_back(1);
+            assert!(line.make_room(1));
+        }
+        let left: Vec<u8> = std::iter::from_fn(|| next(line)).collect();
+        assert_eq!(left, [2]);
+        assert_eq!(line.held.load(Ordering::Relaxed), 0);
+    }
+
+    /// The last request of an op may leave its answer in line when the next op
+    /// has its ioid.
+    #[test]
+    fn an_op_has_no_part_in_the_answers_of_the_last_with_its_ioid() {
+        let host = HostQueue::new(1, 1);
+        let line = &host.replies;
+        line.join(answer(1, 1), true);
+        assert!(line.make_room(2));
+        line.take_back(2);
+        assert!(line.make_room(2));
+        assert!(!line.make_room(1), "still waited for");
+        line.take_back(1);
+        assert!(line.make_room(1));
+        assert_eq!(next(line), None);
+    }
+
+    /// The answer of an op's last request may be in line when the client has used
+    /// its ioid again and destroys that op, which has ended too.
+    #[epics_macros_rs::epics_test]
+    async fn a_destroy_of_an_ended_op_gives_up_no_answer() {
+        let host = HostQueue::new(1, 1);
+        let line = &host.replies;
+        line.join(answer(1, 1), true);
+        let destroy = crate::codec::PvaCodec::new().build_destroy_request(1, 1);
+        let (frame, _) = crate::decode::try_parse_frame(&destroy).unwrap().unwrap();
+        handle_destroy_request(&frame, &mut ChannelTable::new(), line)
+            .await
+            .unwrap();
+        assert!(line.make_room(2));
+        assert_eq!(next(line), Some(1));
     }
 }
 
@@ -26129,7 +26225,7 @@ mod reply_order_tests {
             let fin = ExecFinished {
                 sid: 1,
                 ioid: id.into(),
-                op_id: 1,
+                op_id: id.into(),
                 success: true,
                 scratch: None,
             };
@@ -26379,7 +26475,7 @@ mod reply_order_tests {
         let mut unwritten = 0;
         for _ in 0..20 {
             for id in (1..=66).rev() {
-                if wire.tx.tx.host.replies.has_room(id.into()) {
+                if wire.tx.tx.host.replies.make_room(id.into()) {
                     let reply = if id == 66 { long.clone() } else { frame(id) };
                     let answer = AnswerBody::Encoded(ExecReply::done(reply));
                     wire.answer(id).here(answer);
@@ -26391,6 +26487,29 @@ mod reply_order_tests {
         }
     }
 
+    /// The client read a little and stopped, so the writer has answers left
+    /// from before and takes no newer one.
+    #[epics_macros_rs::epics_test]
+    async fn an_op_that_ends_behind_a_busy_writer_gives_its_ioid_free() {
+        let mut wire = Wire::full().await;
+        for id in 2..=4 {
+            let mut long = vec![0; 1 << 20];
+            long[PvaHeader::SIZE..][..2].copy_from_slice(&frame(id));
+            let answer = AnswerBody::Encoded(ExecReply::done(long));
+            wire.answer(id).here(answer);
+        }
+        assert_eq!(wire.batch(None).await, [2]);
+        wire.put(1);
+        assert!(!wire.queues.subscribers.due.is_empty());
+        let replies = &wire.tx.tx.host.replies;
+        assert_eq!(replies.waiting.lock().due.len(), 1);
+        assert!(!replies.make_room(1));
+        replies.take_back(1);
+        assert!(replies.make_room(1), "the next op of ioid 1");
+        wire.put(1);
+        assert_eq!(wire.written(4).await, [3, 4, 1, 0]);
+    }
+
     #[epics_macros_rs::epics_test]
     async fn an_answer_whose_updates_are_not_out_holds_no_other_reply() {
         let mut wire = Wire::full().await;
@@ -26398,6 +26517,7 @@ mod reply_order_tests {
             let answer = Answer {
                 sid: 1,
                 ioid: id.into(),
+                op: Some(id.into()),
                 body: body(id),
             };
             let line = &wire.tx.tx.host.replies;

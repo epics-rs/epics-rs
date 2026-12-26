@@ -9727,3 +9727,16 @@ fn a_sync_takes_the_readback_and_leaves_the_place_loaded() {
     axis.set("TWF", 1);
     assert_eq!(axis.pass(), [Move(21.0)]);
 }
+
+#[test]
+fn a_pass_beside_a_load_refuses_no_move() {
+    let mut axis = Axis::by_encoder(3);
+    axis.write("DLLM", 11.0);
+    axis.pass();
+    axis.write("ERES", 0.02);
+    assert_eq!(axis.pass(), [Load(10.0)]);
+    assert_eq!(axis.pass(), []);
+    assert_eq!((axis.rec.limits.lvio, axis.rec.stat.dmov), (0, 0));
+    assert_eq!(axis.read(1000.0, 500.0, false), []);
+    assert_eq!((axis.rec.limits.lvio, axis.rec.stat.dmov), (0, 1));
+}

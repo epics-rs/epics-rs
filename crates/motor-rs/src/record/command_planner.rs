@@ -240,10 +240,13 @@ impl MotorRecord {
         }
         self.derive_from_dval();
         // C too_small (2309-2348). C asks it of an axis that passes by too, and
-        // saves a target the motion then leaves behind.
+        // saves a target the motion then leaves behind, and ahead of what an
+        // encoder reads after a load.
         let mip = self.stat.mip;
         let ended = mip.is_empty() || mip == MipFlags::RETRY;
+        let loading = self.internal.in_flight == InFlight::Load;
         let passes = self.internal.place_hangs_on_a_load()
+            || loading && self.conv.ueip != 0 && self.target_waits()
             || sent.phase == Phase::Running
             || !self.stands() && (self.target_waits() || !sent.is_rested());
         if !passes && self.too_close(self.pos.dval, mip.contains(MipFlags::RETRY)) {
@@ -339,8 +342,14 @@ impl MotorRecord {
         // C 2455: under any other motion (a home, a jog, an external
         // move) the target stays parked in VAL/DVAL with the lasts
         // untouched, and that motion's completion dispatches it.
-        if !(self.stat.mip.is_empty() || self.stat.mip == MipFlags::RETRY) {
+        if loading || !(self.stat.mip.is_empty() || self.stat.mip == MipFlags::RETRY) {
             self.keep_waiting();
+            // C sends no move ahead of the answer to a load (3802, 1405); what a
+            // Pause held is taken up behind it.
+            if self.stat.mip.is_empty() && !self.target_waits() {
+                self.stat.mip = MipFlags::RETRY;
+                self.mark(m::MIP);
+            }
             return;
         }
 

@@ -380,9 +380,11 @@ impl MotorRecord {
         }
     }
 
-    /// A retry counted as it was asked for, which a Pause keeps until Go.
+    /// A retry counted as it was asked for, which a Pause keeps until Go, and a
+    /// load on its way then until the answer.
     fn retry_held(&self) -> bool {
-        self.stat.mip == MipFlags::RETRY && !self.can_accept_command()
+        self.stat.mip == MipFlags::RETRY
+            && (self.internal.sent.phase == Phase::Paused || !self.can_accept_command())
     }
 
     /// C process() retry test (motorRecord.cc:1405-1456), the single owner
@@ -489,7 +491,8 @@ impl MotorRecord {
         let over = self.internal.sent.is_over();
         let settled = diff < self.retry.rdbd;
         if !over && !settled && self.retry.rtry != 0 {
-            if self.retry_held() && !newer && self.retry.rcnt <= self.retry.rtry {
+            let counted = (1..=self.retry.rtry).contains(&self.retry.rcnt);
+            if self.retry_held() && !newer && counted {
                 return;
             }
             // C gives up a target put on the last retry with it (1066-1068).

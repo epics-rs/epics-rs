@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 // These `tokio::io` traits/wrappers are used only by the async accept/read
 // front-end (`handle_client`, `run_circuit_writer`); the shared read helper takes
 // a `tokio::io::AsyncReadExt` bound by full path. Gated to `tokio_backend`,
@@ -3162,12 +3162,6 @@ where
                     note_sent(&mut input, writer.flushed(&outbox).await);
                     continue;
                 }
-                // The reply to a parked GET ends the circuit.
-                e = state.parked_reads.failed() => {
-                    let _ = writer.flushed(&outbox).await;
-                    print_forcing_disconnect(peer);
-                    break 'client_loop Err(e);
-                }
                 // The postponing PV ended an IO: serve the held request again
                 // (`casStreamIOWakeup::expire` → `processMsg`). A destroy's
                 // signal can beat its broadcast, so its channels retire
@@ -3399,7 +3393,7 @@ where
         }
     };
     // Its gets end with the circuit, not with the time the writer has left.
-    drop(std::mem::take(&mut state.parked_reads));
+    state.free_parked_reads();
     writer.stop().await;
 
     // Cleanup: cancel all subscriptions. PR #592 dbServerStats —
@@ -3519,7 +3513,6 @@ fn destroy_channel(
     if !entry.writes.is_empty() {
         entry.writes.clear();
     }
-    #[cfg(tokio_backend)]
     state.parked_reads.free_channel(sid);
 
     // Before the caller queues CLEAR_CHANNEL's delete-confirmed echo (or
@@ -3863,33 +3856,26 @@ pub(crate) fn on_read(
     // meanwhile. A channel with a read still parked parks this one
     // too, so one channel's replies leave in request order. So does a read
     // behind a write of this client's that the stored value may not show yet.
-    let refresh = cfg!(tokio_backend) && state.own_writes.awaited(&entry.target);
+    let refresh = state.own_writes.awaited(&entry.target);
     if !refresh && !state.parked_reads.holds(sid) {
         let minor = state.client_minor_version();
         if let Some(answered) = read_and_answer(writer, db, &read, entry.read_channel(), minor) {
             return answered.map(|()| ReadStep::Done);
         }
     }
-    #[cfg(tokio_backend)]
-    {
-        Ok(ReadStep::Park(Arc::new(ParkedRead {
-            read,
-            refresh,
-            cid: entry.cid,
-            target: entry.target.clone(),
-            rights: entry.rights.clone(),
-            filter_suffix: entry.filter_suffix.clone(),
-            long_string_mode: entry.long_string_mode,
-            field_element_count: entry.field_element_count,
-            minor: state.minor.clone(),
-            db: db.clone(),
-            outbox: writer.clone(),
-        })))
-    }
-    #[cfg(not(tokio_backend))]
-    {
-        Err(read_has_no_completion_owner())
-    }
+    Ok(ReadStep::Park(Arc::new(ParkedRead {
+        read,
+        refresh,
+        cid: entry.cid,
+        target: entry.target.clone(),
+        rights: entry.rights.clone(),
+        filter_suffix: entry.filter_suffix.clone(),
+        long_string_mode: entry.long_string_mode,
+        field_element_count: entry.field_element_count,
+        minor: state.minor.clone(),
+        db: db.clone(),
+        outbox: writer.clone(),
+    })))
 }
 
 #[allow(clippy::too_many_arguments)] // the `delivery` model is the 8th
@@ -4339,13 +4325,7 @@ pub(crate) async fn dispatch_message(
 
         CA_PROTO_READ | CA_PROTO_READ_NOTIFY => match on_read(hdr, state, db, writer)? {
             ReadStep::Done => {}
-            #[cfg(tokio_backend)]
-            ReadStep::Park(read) => {
-                let Some(reactor) = delivery.spawn_on() else {
-                    return Err(read_has_no_completion_owner());
-                };
-                state.parked_reads.park(reactor, hdr.cid, read).await;
-            }
+            ReadStep::Park(read) => state.park_read(&delivery, hdr.cid, read).await,
         },
 
         CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY => {
@@ -6275,10 +6255,10 @@ impl std::task::Wake for WriteWatch {
     }
 }
 
-/// Who delivers a circuit's monitors and answers its async put callbacks. The
-/// async TCP server starts the circuit's tasks ([`run_circuit_monitors`]); the
-/// blocking (RTEMS) driver has no async runtime, so its one event thread does
-/// both.
+/// Who delivers a circuit's monitors, answers its async put callbacks and sends
+/// its parked reads on. The async TCP server starts the circuit's tasks
+/// ([`run_circuit_monitors`], [`ReadOwner::Reactor`]); the blocking (RTEMS)
+/// driver has no async runtime, so its one event thread does all three.
 #[derive(Clone)]
 pub(crate) enum SubscriptionDelivery {
     /// C `event_add_action` async path: the circuit's event task, started on
@@ -7020,7 +7000,9 @@ impl<S: EventSink> Drop for FlushOnExit<S> {
 /// under the send lock. So there is no third socket writer — monitors and
 /// write completions share this one owner. A destroyed channel's retirement
 /// is queued the same way, through [`ChannelTable`], behind the writes it
-/// owes, and an access change's `CA_PROTO_ACCESS_RIGHTS` is staged here.
+/// owes, and an access change's `CA_PROTO_ACCESS_RIGHTS` is staged here. A
+/// parked read ([`ParkedReads`]) waits here too, and what completes it from
+/// another thread has this one send the reply it staged ([`ReadOwner`]).
 ///
 /// Frames are staged into the client's send buffer and sent at the end of a
 /// drained queue, or once nothing more is ready (see [`EventSink`]). It ends
@@ -7114,10 +7096,20 @@ pub(crate) async fn run_event_task(
                 else {
                     unreachable!("a reply step leaves its reply in the slot")
                 };
-                // Staged in the buffer the dispatch thread shares, so the
-                // successor its hold releases stages behind it.
-                let to = StageNow::new(&mut sink.0);
-                stage_reply(frame, hold, &to, minor.get());
+                match hold.map(|hold| hold.downcast::<Arc<ReadWatch>>()) {
+                    // The source's own code runs here: what is staged waits
+                    // neither for it nor for a queue that it keeps full.
+                    Some(Ok(read)) => {
+                        sink.0.send();
+                        read.send_on();
+                    }
+                    // Staged in the buffer the dispatch thread shares, so the
+                    // successor its hold releases stages behind it.
+                    other => {
+                        let to = StageNow::new(&mut sink.0);
+                        stage_reply(frame, other.and_then(Result::err), &to, minor.get());
+                    }
+                }
             }
         }
     }
@@ -8915,19 +8907,8 @@ pub(crate) enum ReadStep {
     /// Answered, or refused, now; any reply is queued to the outbox.
     Done,
     /// The PV cannot answer now, or an earlier read of its channel is still
-    /// parked: the driver parks it on [`ParkedReads`] or refuses it. Only
-    /// where an async front-end exists, as with `SubscriptionDelivery::AsyncSpawn`.
-    #[cfg(tokio_backend)]
+    /// parked: the driver parks it ([`ClientState::park_read`]).
     Park(Arc<ParkedRead>),
-}
-
-/// Only gateway PVs (read hook, pending) park, and the gateway is tokio-only
-/// as C's is PROD_HOST (ca-gateway/src/Makefile:93), so a driver with nowhere
-/// to park a read it cannot answer now refuses it.
-pub(crate) fn read_has_no_completion_owner() -> epics_base_rs::error::CaError {
-    epics_base_rs::error::CaError::Protocol(
-        "READ went async on a hand-off driver, which has no completion owner".into(),
-    )
 }
 
 /// A GET's snapshot, as `get_read_snapshot` gives it.
@@ -8945,23 +8926,10 @@ type ReadResult =
 /// of an earlier one on its channel waits for it. A channel retired with reads
 /// still parked takes them unanswered, as `casChannelI`'s destructor does with
 /// `destroyAllIO`.
-#[cfg(tokio_backend)]
+#[derive(Default)]
 pub(crate) struct ParkedReads {
     parked: Arc<Parked>,
-    failed: tokio::sync::mpsc::UnboundedReceiver<epics_base_rs::error::CaError>,
     next_token: u64,
-}
-
-/// The embedded targets have no async front-end, so no read parks there.
-#[cfg(not(tokio_backend))]
-#[derive(Default)]
-pub(crate) struct ParkedReads {}
-
-#[cfg(not(tokio_backend))]
-impl ParkedReads {
-    fn holds(&self, _sid: u32) -> bool {
-        false
-    }
 }
 
 /// The PVs that followed a source when this client last heard of a write of
@@ -9016,23 +8984,17 @@ impl OwnWrites {
 }
 
 /// The parked reads as those who complete them see them.
-#[cfg(tokio_backend)]
+#[derive(Default)]
 struct Parked {
     /// Per channel, in request order. Never held while a lock is waited for:
     /// the connection loop takes it for every read. A read answered leaves
     /// under the send lock that its reply is appended under, so whoever finds
     /// its channel empty and takes that lock is behind the reply.
     channels: parking_lot::Mutex<HashMap<u32, std::collections::VecDeque<ParkedSlot>>>,
-    failed: FailedReads,
 }
-
-/// Takes the error of a reply that ends the circuit.
-#[cfg(tokio_backend)]
-type FailedReads = tokio::sync::mpsc::UnboundedSender<epics_base_rs::error::CaError>;
 
 /// A read [`on_read`] left to be answered later, with all its reply takes from
 /// the channel and the circuit.
-#[cfg(tokio_backend)]
 pub(crate) struct ParkedRead {
     read: ReadRequest,
     /// The stored value may not show the client's own write yet, so it is
@@ -9049,14 +9011,14 @@ pub(crate) struct ParkedRead {
     outbox: Outbox,
 }
 
-#[cfg(tokio_backend)]
 struct ParkedSlot {
     token: u64,
     read: Arc<ParkedRead>,
+    owner: ReadOwner,
     /// Keeps the read asked for; a record's needs none.
     _asker: Option<epics_base_rs::server::pv::ReadAsker>,
     /// Sends the read, where that could not be done at once.
-    sender: Option<epics_base_rs::runtime::task::TaskAbortHandle>,
+    sender: Option<ReadSender>,
     /// The result, held while an earlier read of the channel is still
     /// unanswered.
     settled: Option<ReadResult>,
@@ -9067,30 +9029,130 @@ struct ParkedSlot {
 /// kept for the read elsewhere: its sender stops here, and its
 /// [`ReadAsker`](epics_base_rs::server::pv::ReadAsker) takes it out of the
 /// line it waits in.
-#[cfg(tokio_backend)]
 impl Drop for ParkedSlot {
     fn drop(&mut self) {
-        if let Some(sender) = &self.sender {
-            sender.abort();
+        if let Some(ReadSender::Task(task)) = &self.sender {
+            task.abort();
         }
     }
 }
 
-#[cfg(tokio_backend)]
+/// What is left of sending a parked read once its first poll has given it its
+/// place.
+type ReadSending = futures_util::future::BoxFuture<'static, ()>;
+
+enum ReadSender {
+    Task(epics_base_rs::runtime::task::TaskAbortHandle),
+    /// Polled by the event thread, which has it out of here meanwhile.
+    Waiting(ReadSending),
+}
+
+/// Who sends a circuit's parked reads on, and puts their replies on the wire.
+#[derive(Clone)]
+enum ReadOwner {
+    /// The async server: a task for each, and the circuit's writer.
+    Reactor(epics_base_rs::runtime::task::Reactor),
+    /// The blocking driver: its event thread does both, so that no source
+    /// holds up the client's requests.
+    EventThread(std::sync::Weak<epics_base_rs::server::event_queue::EventUser>),
+}
+
+impl ReadOwner {
+    /// Go on with `sending` until it is done or its read is gone.
+    fn send_on(&self, parked: &Arc<Parked>, sid: u32, token: u64, sending: ReadSending) {
+        match self {
+            Self::Reactor(reactor) => {
+                let task = reactor.spawn(sending).abort_handle();
+                parked.with_slot(sid, token, |slot| {
+                    slot.sender = Some(ReadSender::Task(task));
+                });
+            }
+            Self::EventThread(events) => {
+                parked.with_slot(sid, token, |slot| {
+                    slot.sender = Some(ReadSender::Waiting(sending));
+                });
+                let watch = ReadWatch {
+                    events: events.clone(),
+                    parked: Arc::downgrade(parked),
+                    sid,
+                    token,
+                    joined: AtomicBool::new(false),
+                };
+                Arc::new(watch).join();
+            }
+        }
+    }
+
+    /// Put the replies appended to `outbox` on the wire.
+    fn flush(&self, outbox: &Outbox) {
+        match self {
+            Self::Reactor(_) => outbox.flush(),
+            // The event thread sends what is staged before it waits again.
+            Self::EventThread(events) => {
+                if let Some(events) = events.upgrade() {
+                    events.post_io_reply(Vec::new(), None);
+                }
+            }
+        }
+    }
+}
+
+/// The waker of a read the event thread sends on: it queues the read among the
+/// circuit's replies, behind the monitor updates queued before, so that a
+/// source that keeps waking itself does not hold them up. It holds the circuit
+/// and its reads weakly, as [`WriteWatch`] does.
+struct ReadWatch {
+    events: std::sync::Weak<epics_base_rs::server::event_queue::EventUser>,
+    parked: std::sync::Weak<Parked>,
+    sid: u32,
+    token: u64,
+    joined: AtomicBool,
+}
+
+impl ReadWatch {
+    fn join(self: Arc<Self>) {
+        if self.joined.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(events) = self.events.upgrade() {
+            events.post_reply(Vec::new(), Some(Box::new(self)));
+        }
+    }
+
+    fn send_on(self: Arc<Self>) {
+        // Cleared before the poll, so a wake-up during it joins again.
+        self.joined.store(false, Ordering::Release);
+        let sender = self.with_slot(|slot| slot.sender.take()).flatten();
+        let Some(ReadSender::Waiting(mut sending)) = sender else {
+            return;
+        };
+        let waker = std::task::Waker::from(self.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        if sending.as_mut().poll(&mut cx).is_pending() {
+            self.with_slot(|slot| slot.sender = Some(ReadSender::Waiting(sending)));
+        }
+    }
+
+    fn with_slot<R>(&self, f: impl FnOnce(&mut ParkedSlot) -> R) -> Option<R> {
+        self.parked.upgrade()?.with_slot(self.sid, self.token, f)
+    }
+}
+
+impl std::task::Wake for ReadWatch {
+    fn wake(self: Arc<Self>) {
+        self.join();
+    }
+}
+
 impl ParkedRead {
     /// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: the reply, from the channel and
     /// its rights as they stand now. Rights lost since the request refuse it,
     /// since the notice may have left already.
-    fn answer(
-        self: &Arc<Self>,
-        sink: &crate::server::outbox::SendLocked<'_>,
-        fetched: ReadResult,
-        failed: &FailedReads,
-    ) -> CaResult<()> {
+    fn answer(self: &Arc<Self>, sink: &crate::server::outbox::SendLocked<'_>, fetched: ReadResult) {
         // C's `delete vc` drops the read unanswered (gatePv.cc:599), and
         // the channel retires with SERVER_DISCONN.
         if self.target.is_destroyed() {
-            return Ok(());
+            return;
         }
         let minor = self.minor.get();
         let result = self.rights.can_read().then(|| {
@@ -9100,27 +9162,27 @@ impl ParkedRead {
         if sink.has_room_for(self.reply_len(&result)) {
             return self.reply(sink, sink.pool(), result, minor);
         }
-        let (read, failed) = (self.clone(), failed.clone());
+        let read = self.clone();
         sink.push_unbuilt(Box::new(move |sink| {
-            if let Err(e) = read.reply(sink, sink.pool(), result, minor) {
-                let _ = failed.send(e);
-            }
+            read.reply(sink, sink.pool(), result, minor)
         }));
-        Ok(())
     }
 
-    /// Without a `result` the read is refused: its access is gone.
+    /// Without a `result` the read is refused: its access is gone. Nothing
+    /// ends the circuit here: only a request type that no reply can carry
+    /// does, and [`on_read`] parks none.
     fn reply(
         &self,
         writer: &impl FrameSink,
         pool: &Arc<crate::server::frame::FramePool>,
         result: Option<ReadResult>,
         minor: u16,
-    ) -> CaResult<()> {
-        match result {
+    ) {
+        let answered = match result {
             Some(read) => answer_read(writer, pool, &self.read, self.channel(), read, minor),
             None => refuse_read(writer, &self.read, self.channel(), ECA_NORDACCESS, minor),
-        }
+        };
+        debug_assert!(answered.is_ok(), "{answered:?}");
     }
 
     fn channel(&self) -> ReadChannel<'_> {
@@ -9148,7 +9210,6 @@ impl ParkedRead {
     }
 }
 
-#[cfg(tokio_backend)]
 impl Parked {
     /// Record a read's `result`, and answer every read of its channel that
     /// lets answer, in request order. The caller holds no lock.
@@ -9159,16 +9220,14 @@ impl Parked {
         let answered = outbox.with_send_lock(|sink| {
             let mut answered = self.take_settled(sid);
             for slot in &mut answered {
-                if let Some(result) = slot.settled.take()
-                    && let Err(e) = slot.read.answer(sink, result, &self.failed)
-                {
-                    let _ = self.failed.send(e);
+                if let Some(result) = slot.settled.take() {
+                    slot.read.answer(sink, result);
                 }
             }
             answered
         });
-        if !answered.is_empty() {
-            outbox.flush();
+        if let Some(slot) = answered.first() {
+            slot.owner.flush(&outbox);
         }
     }
 
@@ -9180,6 +9239,20 @@ impl Parked {
         slot.settled = Some(result);
         let next = queue.front()?;
         next.settled.is_some().then(|| next.read.outbox.clone())
+    }
+
+    /// Run `f` on the read `token` of `sid`, if it is still kept. If not, `f`
+    /// drops off the lock: a dropped sending may answer its read.
+    fn with_slot<R>(
+        &self,
+        sid: u32,
+        token: u64,
+        f: impl FnOnce(&mut ParkedSlot) -> R,
+    ) -> Option<R> {
+        let mut channels = self.channels.lock();
+        let queue = channels.get_mut(&sid)?;
+        let slot = queue.iter_mut().find(|slot| slot.token == token)?;
+        Some(f(slot))
     }
 
     /// The reads of `sid` that let answer, off the channel.
@@ -9198,39 +9271,40 @@ impl Parked {
     }
 }
 
-#[cfg(tokio_backend)]
-impl Default for ParkedReads {
-    fn default() -> Self {
-        let (failed_tx, failed) = tokio::sync::mpsc::unbounded_channel();
-        Self {
-            parked: Arc::new(Parked {
-                channels: parking_lot::Mutex::default(),
-                failed: failed_tx,
-            }),
-            failed,
-            next_token: 0,
-        }
+impl ClientState {
+    /// Park the `read` of channel `sid` that [`on_read`] could not answer.
+    pub(crate) async fn park_read(
+        &mut self,
+        delivery: &SubscriptionDelivery,
+        sid: u32,
+        read: Arc<ParkedRead>,
+    ) {
+        let owner = match delivery.spawn_on() {
+            Some(reactor) => ReadOwner::Reactor(reactor.clone()),
+            None => ReadOwner::EventThread(Arc::downgrade(&self.event_user)),
+        };
+        self.parked_reads.park(owner, sid, read).await;
+    }
+
+    /// The circuit ends: its parked reads go unanswered.
+    pub(crate) fn free_parked_reads(&mut self) {
+        drop(std::mem::take(&mut self.parked_reads));
     }
 }
 
-#[cfg(tokio_backend)]
 impl ParkedReads {
-    /// Whether a read of `sid` is still unanswered.
+    /// Whether a read of `sid` is still unanswered. A circuit that never
+    /// parked one takes no lock.
     fn holds(&self, sid: u32) -> bool {
-        self.parked.channels.lock().contains_key(&sid)
+        self.next_token != 0 && self.parked.channels.lock().contains_key(&sid)
     }
 
     /// Park `read` at the tail of its channel, and send it. The first poll,
     /// made here, gives it its place in the source's send order
     /// ([`read_with`](epics_base_rs::server::pv::ProcessVariable::read_with)),
-    /// so requests are sent in the order the client made them; what is left to
-    /// wait for runs on `reactor`.
-    async fn park(
-        &mut self,
-        reactor: &epics_base_rs::runtime::task::Reactor,
-        sid: u32,
-        read: Arc<ParkedRead>,
-    ) {
+    /// so requests are sent in the order the client made them; `owner` sends
+    /// what is left.
+    async fn park(&mut self, owner: ReadOwner, sid: u32, read: Arc<ParkedRead>) {
         let token = self.next_token;
         self.next_token += 1;
         let parked = Arc::downgrade(&self.parked);
@@ -9255,6 +9329,7 @@ impl ParkedReads {
             .push_back(ParkedSlot {
                 token,
                 read,
+                owner: owner.clone(),
                 _asker: asker,
                 sender: None,
                 settled: None,
@@ -9270,35 +9345,16 @@ impl ParkedReads {
                 pv.read_with(dbr_type, done).await
             }
         };
-        let mut sending = Box::pin(
-            epics_base_rs::runtime::background::facility::contain_future(
-                std::panic::AssertUnwindSafe(fetch),
-            ),
-        );
+        let mut sending = epics_base_rs::runtime::background::facility::contain_future(
+            std::panic::AssertUnwindSafe(fetch),
+        )
+        .map(drop)
+        .boxed();
         let sent =
             std::future::poll_fn(|cx| std::task::Poll::Ready(sending.as_mut().poll(cx).is_ready()))
                 .await;
-        if sent {
-            return;
-        }
-        let sender = reactor.spawn(async move {
-            let _ = sending.await;
-        });
-        let mut channels = self.parked.channels.lock();
-        if let Some(slot) = channels
-            .get_mut(&sid)
-            .and_then(|queue| queue.iter_mut().find(|slot| slot.token == token))
-        {
-            slot.sender = Some(sender.abort_handle());
-        }
-    }
-
-    /// The next reply that ends the circuit. Cancel-safe.
-    async fn failed(&mut self) -> epics_base_rs::error::CaError {
-        match self.failed.recv().await {
-            Some(e) => e,
-            // The sender lives in `self`, so the channel never closes.
-            None => std::future::pending().await,
+        if !sent {
+            owner.send_on(&self.parked, sid, token, sending);
         }
     }
 
@@ -18099,35 +18155,6 @@ mod destroyed_channel_teardown_tests {
         let asked = outbox.asked_for_send_buffer();
         assert!(db.remove_simple_pv("AR4:pending").await.is_some());
         assert_eq!(outbox.asked_for_send_buffer(), asked);
-        assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
-    }
-
-    /// A driver with no loop to answer a parked GET refuses it rather than
-    /// leave it unanswered, as it refuses an async WRITE_NOTIFY.
-    #[cfg(tokio_backend)]
-    #[tokio::test]
-    async fn a_hand_off_driver_refuses_a_get_that_must_park() {
-        let (db, _pending) = parked_read_db().await;
-        let (mut state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
-
-        let frame = read_notify_frame(sid, 1);
-        let (hdr, hdr_size) =
-            CaHeader::from_bytes_for_peer(&frame, state.client_minor_version()).unwrap();
-        let res = dispatch_message(
-            &hdr,
-            &frame[hdr_size..],
-            &mut state,
-            &db,
-            &outbox,
-            "127.0.0.1:55306".parse().unwrap(),
-            None,
-            SubscriptionDelivery::HandOff,
-        )
-        .await;
-        assert!(
-            matches!(res, Err(epics_base_rs::error::CaError::Protocol(_))),
-            "refused"
-        );
         assert_eq!(read_notify_ioids(&mut drain), Vec::<u32>::new());
     }
 

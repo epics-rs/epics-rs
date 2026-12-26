@@ -796,7 +796,7 @@ fn callers_delivering_two_contexts_dropping_each_others_subscription_return() {
 /// `CAC-event`, outside every callback, drops a subscription whose callback
 /// runs on another context's `CAC-event`: the drop returns only once that
 /// callback has. The subscription is owned by a route `CAC-event` lets go of
-/// when it drains the entry its own subscription had queued when dropped.
+/// after the callback that dropped its own subscription.
 #[test]
 fn a_drop_on_cac_event_outside_every_callback_waits_for_a_running_callback() {
     let Some([port]) =
@@ -807,7 +807,7 @@ fn a_drop_on_cac_event_outside_every_callback_waits_for_a_running_callback() {
     on_a_blocking_thread(move || {
         let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let (ctx, other) = (iocs.downstream.ca_client(), iocs.downstream.ca_client());
-        let (y_held, z_held) = (Arc::new(Held::default()), Arc::new(Held::default()));
+        let y_held = Arc::new(Held::default());
         let (tx, first) = mpsc::channel();
         let (h, f) = (y_held.clone(), tx.clone());
         let y = monitor_in_process(&other, "C", DBR_DOUBLE, move |v| {
@@ -823,28 +823,24 @@ fn a_drop_on_cac_event_outside_every_callback_waits_for_a_running_callback() {
             began: began_tx,
             returned: returned_tx,
         };
-        let f = tx.clone();
-        // X's callback owns Y, which drops with X's route.
+        let me = Arc::new(Mutex::new(None::<InProcessSubscription>));
+        let m = me.clone();
+        // X's callback owns Y, which drops with X's route; on 1.0 it drops
+        // X's subscription.
         let x = monitor_in_process(&ctx, "B", DBR_DOUBLE, move |v| {
             let _owns = &owned;
-            let _ = f.send(v);
-        });
-        assert_eq!(first.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
-        let h = z_held.clone();
-        let _z = monitor_in_process(&ctx, "D", DBR_DOUBLE, move |v| {
+            if v == 1.0 {
+                let mine = m.lock().unwrap().take();
+                drop(mine);
+            }
             let _ = tx.send(v);
-            h.on(v, 5.0);
         });
         assert_eq!(first.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
-        let (release_y, release_z) = (Release(&y_held.gate), Release(&z_held.gate));
-        // `CAC-event` holds in Z's callback while X's entry queues behind it.
-        iocs.post_downstream("D", 5.0);
-        z_held.gate.until_held();
-        iocs.post_downstream("B", 1.0);
+        *me.lock().unwrap() = Some(x);
+        let release_y = Release(&y_held.gate);
         iocs.post_downstream("C", 5.0);
         y_held.gate.until_held();
-        drop(x);
-        drop(release_z);
+        iocs.post_downstream("B", 1.0);
         began
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("X's route never let go of Y");
@@ -1053,28 +1049,24 @@ fn an_in_process_callbacks_drop_returns_while_a_network_callback_runs() {
     });
 }
 
-/// Where `CAC-event` holds the last owner of X's route when it lets go.
-enum LastOwner {
-    /// The entry it delivered to X's callback, which dropped X.
-    Entry,
-    /// X's queue slot, freed when it drains the entry X's subscription had
-    /// queued when dropped.
-    Slot,
-}
-
 /// `CAC-event`, outside every callback, lets go of X's route, whose
 /// closure owns N, another context's network subscription, while N's
 /// callback runs: N's drop waits for that callback, and meanwhile a
 /// caller's delivery of X's context, outside every callback, gets through.
-fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(
-    port: u16,
-    last: LastOwner,
-) {
+/// The entry it delivered to X's callback, which dropped X, is the route's
+/// last owner.
+#[test]
+fn a_delivery_gets_through_while_cac_event_drops_the_last_entry_of_a_route() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
+        return;
+    };
     on_a_blocking_thread(move || {
         let iocs = Iocs::start(port, &Arc::new(Gate::default()));
         let (ctx, other) = (iocs.downstream.ca_client(), iocs.downstream.ca_client());
         let net = connect(&other, "DROPWAIT:AO");
-        let (n_held, z_held) = (Arc::new(Held::default()), Arc::new(Held::default()));
+        let n_held = Arc::new(Held::default());
         let (tx, first) = mpsc::channel();
         let (h, f) = (n_held.clone(), tx.clone());
         let n = monitor(&*net, move |v| {
@@ -1092,24 +1084,19 @@ fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(
             returned: returned_tx,
         };
         let me = Arc::new(Mutex::new(None::<InProcessSubscription>));
-        let (m, f) = (me.clone(), tx.clone());
+        let m = me.clone();
         // X's callback owns N, which drops with X's route; on 1.0 it drops
-        // X's subscription, if it holds it.
+        // X's subscription.
         let x = monitor_in_process(&ctx, "B", DBR_DOUBLE, move |v| {
             let _owns = &owned;
             if v == 1.0 {
                 let mine = m.lock().unwrap().take();
                 drop(mine);
             }
-            let _ = f.send(v);
-        });
-        assert_eq!(first.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
-        let h = z_held.clone();
-        let _z = monitor_in_process(&ctx, "D", DBR_DOUBLE, move |v| {
             let _ = tx.send(v);
-            h.on(v, 5.0);
         });
         assert_eq!(first.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
+        *me.lock().unwrap() = Some(x);
         let (w_tx, w) = mpsc::channel();
         let _w = monitor_in_process(&ctx, "E", DBR_DOUBLE, move |v| {
             let on = thread::current().name().unwrap_or_default().to_string();
@@ -1120,22 +1107,7 @@ fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(
         let release_n = Release(&n_held.gate);
         iocs.post_upstream(5.0);
         n_held.gate.until_held();
-        match last {
-            LastOwner::Entry => {
-                *me.lock().unwrap() = Some(x);
-                iocs.post_downstream("B", 1.0);
-            }
-            LastOwner::Slot => {
-                let release_z = Release(&z_held.gate);
-                // `CAC-event` holds in Z's callback while X's entry queues
-                // behind it.
-                iocs.post_downstream("D", 5.0);
-                z_held.gate.until_held();
-                iocs.post_downstream("B", 1.0);
-                drop(x);
-                drop(release_z);
-            }
-        }
+        iocs.post_downstream("B", 1.0);
         began
             .recv_timeout(fact_budget::FACT_BUDGET)
             .expect("X's route never let go of N");
@@ -1163,24 +1135,41 @@ fn a_delivery_gets_through_while_cac_event_drops_a_running_subscription(
     });
 }
 
-/// The entry `CAC-event` delivered is the last owner of X's route.
+/// A drop takes the callback with it although an event is still queued and
+/// `CAC-event`, held in another callback, drains none.
 #[test]
-fn a_delivery_gets_through_while_cac_event_drops_the_last_entry_of_a_route() {
+fn a_drop_with_an_event_queued_drops_its_callback() {
     let Some([port]) =
         named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
     else {
         return;
     };
-    a_delivery_gets_through_while_cac_event_drops_a_running_subscription(port, LastOwner::Entry);
-}
-
-/// The queue slot `CAC-event` freed is the last owner of X's route.
-#[test]
-fn a_delivery_gets_through_while_cac_event_frees_the_last_slot_of_a_route() {
-    let Some([port]) =
-        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
-    else {
-        return;
-    };
-    a_delivery_gets_through_while_cac_event_drops_a_running_subscription(port, LastOwner::Slot);
+    on_a_blocking_thread(move || {
+        let iocs = Iocs::start(port, &Arc::new(Gate::default()));
+        let ctx = iocs.downstream.ca_client();
+        let held = Arc::new(Held::default());
+        let owned = Arc::new(());
+        let left = Arc::downgrade(&owned);
+        let (tx, first) = mpsc::channel();
+        let f = tx.clone();
+        let x = monitor_in_process(&ctx, "B", DBR_DOUBLE, move |v| {
+            let _owns = &owned;
+            let _ = f.send(v);
+        });
+        assert_eq!(first.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
+        let h = held.clone();
+        let _z = monitor_in_process(&ctx, "D", DBR_DOUBLE, move |v| {
+            let _ = tx.send(v);
+            h.on(v, 5.0);
+        });
+        assert_eq!(first.recv_timeout(fact_budget::FACT_BUDGET), Ok(0.0));
+        let release = Release(&held.gate);
+        iocs.post_downstream("D", 5.0);
+        held.gate.until_held();
+        iocs.post_downstream("B", 1.0);
+        drop(x);
+        let kept = left.strong_count();
+        drop(release);
+        assert_eq!(kept, 0, "what X's callback owned outlived X");
+    });
 }

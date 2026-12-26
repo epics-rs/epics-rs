@@ -442,8 +442,10 @@ struct SubQ {
     /// [`EventUser::poll_next`] has reported this monitor's end of stream.
     end_reported: bool,
     /// C `user_sub`/`user_arg`, fixed at attach as `db_add_event` fixes them:
-    /// handed to the circuit consumer with each entry.
-    context: DeliveryContext,
+    /// handed to the circuit consumer with each entry. `None` once the reader
+    /// is gone, as C's `user_sub` is then: it can own the PV, whose list can
+    /// still hold this queue.
+    context: Option<DeliveryContext>,
 }
 
 impl SubQ {
@@ -475,8 +477,15 @@ impl SubQ {
             ncollapse: 0,
             gone: 0,
             end_reported: false,
-            context,
+            context: Some(context),
         }
+    }
+
+    /// C `pevent->user_sub = NULL`: the reader is gone, and its context with
+    /// it.
+    fn end_reader(&mut self) -> Option<DeliveryContext> {
+        self.gone |= Self::READER_GONE;
+        self.context.take()
     }
 }
 
@@ -619,11 +628,11 @@ impl QueInner {
     /// C `event_remove`'s accounting for one entry of `id` leaving the ring
     /// (`dbEvent.c:542-558`), and `db_cancel_event`'s deferred free once a
     /// cancelled subscription's last entry has left (`dbEvent.c:999-1002`).
-    /// The ONLY place `npend` falls. `true` when the entry is to be delivered.
-    fn release(&mut self, id: AttachId, retired: &mut Retired) -> bool {
+    /// The ONLY place `npend` falls.
+    fn release(&mut self, id: AttachId) {
         let Some(sub) = self.sub_mut(id) else {
             debug_assert!(false, "a slot is held while it has entries");
-            return false;
+            return;
         };
         sub.npend -= 1;
         let (duplicate, gone, drained) = (sub.npend > 0, sub.reader_gone(), sub.npend == 0);
@@ -632,42 +641,62 @@ impl QueInner {
             self.n_duplicates -= 1;
         }
         if gone && drained {
-            self.free_slot(id, retired);
+            self.free_slot(id);
         }
-        !gone
     }
 
-    /// Detach `id`'s subscription into `retired`. Its context can own the
-    /// last reference to a PV whose subscribers close their sinks on this
-    /// queue, so it is dropped after the lock, never here (C frees the
-    /// `evSubscrip` under `LOCKEVQUE`, but it runs no destructor).
-    fn free_slot(&mut self, id: AttachId, retired: &mut Retired) {
+    /// End `id`'s reader, handing back what its slot and its entries held.
+    /// The context can own the last reference to a PV whose subscribers close
+    /// their sinks on this queue, so the caller drops it after the lock (C
+    /// frees no user state under `LOCKEVQUE`). The entries keep their places,
+    /// and the slot its quota, until a drain passes them.
+    #[must_use]
+    fn end_reader(&mut self, id: AttachId) -> (Option<DeliveryContext>, Vec<LogData>) {
+        let Some(sub) = self.sub_mut(id) else {
+            return Default::default();
+        };
+        let (context, npend) = (sub.end_reader(), sub.npend);
+        let mut values = Vec::with_capacity(npend);
+        for k in 0..self.used {
+            if values.len() == npend {
+                break;
+            }
+            let at = self.ix(k);
+            let entry = self.ring[at].as_mut().expect("occupied");
+            if entry.id == id {
+                values.push(std::mem::replace(&mut entry.log.value, LogData::Ref));
+            }
+        }
+        if npend == 0 {
+            self.free_slot(id);
+        }
+        (context, values)
+    }
+
+    /// Detach `id`'s subscription, which its reader's end has emptied.
+    fn free_slot(&mut self, id: AttachId) {
         let sub = self.subs[usize::from(id.slot())].take();
-        if sub
-            .as_ref()
-            .is_some_and(|s| s.producer_gone() && !s.end_reported)
-        {
+        if sub.is_some_and(|s| s.producer_gone() && !s.end_reported) {
             self.unreported_ends -= 1;
         }
-        retired.retire_sub(sub);
         self.free.push(id.slot());
         self.quota -= EVENT_ENTRIES;
     }
 
     /// Retire the ring's head entry, whoever it belongs to: the slot it
-    /// sits in, its monitor, and whether it is to be delivered. The entry
-    /// is left in that slot for the caller to take before it lets go of
-    /// `self`, so its log moves once, straight into what the caller builds.
-    fn advance(&mut self, retired: &mut Retired) -> (usize, AttachId, bool) {
+    /// sits in and its monitor. The entry is left in that slot for the caller
+    /// to take before it lets go of `self`, so its log moves once, straight
+    /// into what the caller builds.
+    fn advance(&mut self) -> (usize, AttachId) {
         let at = self.getix;
         let id = self.ring[at].as_ref().expect("occupied").id;
         self.getix = self.ix(1);
         self.used -= 1;
         self.taken += 1;
-        let live = self.release(id, retired);
+        self.release(id);
         // C's drain loop ends at `EVENTQEMPTY`.
         self.draining = self.used > 0;
-        (at, id, live)
+        (at, id)
     }
 
     /// The log of the entry [`Self::advance`] retired from slot `at`.
@@ -684,23 +713,19 @@ impl QueInner {
     /// one the pass counted and the EVENTS_OFF gate lets it go; a cancelled
     /// subscription's entries are dropped on the way, as C frees them
     /// (`dbEvent.c:969-1002`). Written into `out`; `false` if there is none.
-    fn take_oldest(
-        &mut self,
-        flow_ctrl_on: bool,
-        retired: &mut Retired,
-        out: &mut Option<CircuitEvent>,
-    ) -> bool {
+    fn take_oldest(&mut self, flow_ctrl_on: bool, out: &mut Option<CircuitEvent>) -> bool {
         if !self.may_drain(flow_ctrl_on) {
             return false;
         }
         while self.taken < self.counted {
-            let (at, id, live) = self.advance(retired);
-            if !live {
+            let (at, id) = self.advance();
+            let live = self
+                .sub(id)
+                .and_then(|sub| Some((sub.sid, sub.context.clone()?)));
+            let Some((sid, context)) = live else {
                 self.ring[at] = None;
                 continue;
-            }
-            let sub = self.sub(id).expect("a delivered entry's slot is attached");
-            let (sid, context) = (sub.sid, sub.context.clone());
+            };
             // Emptied first: no drop of a previous value between the take
             // and the store, so the log is copied from its slot into `out`
             // once.
@@ -724,13 +749,13 @@ impl QueInner {
     /// subscription's entries at the head go first, as the circuit consumer
     /// would drop them; an entry further back is moved to the head, the
     /// entries ahead of it one place down.
-    fn take_for(&mut self, id: AttachId, retired: &mut Retired) -> Option<PostLog> {
+    fn take_for(&mut self, id: AttachId) -> Option<PostLog> {
         while self.used > 0 {
             let head = self.ring[self.getix].as_ref().expect("occupied").id;
             if self.sub(head).is_some_and(|s| !s.reader_gone()) {
                 break;
             }
-            let (at, _, _) = self.advance(retired);
+            let (at, _) = self.advance();
             self.ring[at] = None;
         }
         let k =
@@ -747,8 +772,8 @@ impl QueInner {
                 }
             }
         }
-        let (at, taken, live) = self.advance(retired);
-        debug_assert!(taken == id && live);
+        let (at, taken) = self.advance();
+        debug_assert!(taken == id);
         Some(self.take_log(at))
     }
 
@@ -828,119 +853,6 @@ pub struct EvQue {
     /// the lock.
     slab: usize,
 }
-
-/// The only way to a [`Retired`]: its fields and its guard's are private to
-/// this module, so nothing but [`EvQue::lock_retiring`] can build one, and
-/// every one drops after the lock it was filled under.
-mod retiring {
-    use super::{DeliveryContext, EvQue, FlowCtrl, QueInner, SubQ};
-
-    /// What a holder of a queue's lock displaced: subscriptions freed from
-    /// their slots and a parked waker replaced. Either can own user state
-    /// whose drop takes this lock again, so it is dropped only by
-    /// [`QueGuard`], after the lock.
-    ///
-    /// Nothing is displaced on almost every lock, so that case must be one
-    /// inline null test: an inline `Vec<SubQ>`, or a plain `Option<Box<_>>`,
-    /// left the drop an out-of-line glue call with a full prologue. The
-    /// `ManuallyDrop` has no glue; [`Drop`] below empties it.
-    pub(super) struct Retired(std::mem::ManuallyDrop<Option<Box<Displaced>>>);
-
-    impl Drop for Retired {
-        #[inline]
-        fn drop(&mut self) {
-            if let Some(displaced) = self.0.take() {
-                release(displaced);
-            }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn release(displaced: Box<Displaced>) {
-        drop(displaced);
-    }
-
-    #[derive(Default)]
-    struct Displaced {
-        subs: Vec<SubQ>,
-        waker: Option<std::task::Waker>,
-    }
-
-    impl Retired {
-        fn displaced(&mut self) -> &mut Displaced {
-            self.0.get_or_insert_default()
-        }
-
-        pub(super) fn retire_sub(&mut self, sub: Option<SubQ>) {
-            if let Some(sub) = sub {
-                self.displaced().subs.push(sub);
-            }
-        }
-    }
-
-    /// [`EvQue`]'s lock, carrying the [`Retired`] its holder displaced.
-    pub(super) struct QueGuard<'a> {
-        // Fields drop in declaration order: the lock is released before
-        // `retired` drops.
-        q: crate::runtime::sync::PriorityInheritanceMutexGuard<'a, QueInner>,
-        retired: Retired,
-        flow: &'a FlowCtrl,
-    }
-
-    impl QueGuard<'_> {
-        pub(super) fn parts(&mut self) -> (&mut QueInner, &mut Retired) {
-            (&mut self.q, &mut self.retired)
-        }
-
-        /// The contexts of the subscriptions this holder freed, moved to
-        /// `freed` for a caller that drops them after a lock of its own.
-        pub(super) fn hand_over(&mut self, freed: &mut Vec<DeliveryContext>) {
-            if let Some(displaced) = self.retired.0.as_mut() {
-                freed.extend(displaced.subs.drain(..).map(|sub| sub.context));
-            }
-        }
-
-        /// Park `cx` as the consumer. Taken under the polled queue's lock, so
-        /// a post landing after the consumer's check finds it parked. The
-        /// waker it displaces goes to `retired`: the last waker of a task
-        /// drops its future. Consuming the guard makes this the one
-        /// displacement it carries, so none is overwritten under the lock.
-        pub(super) fn park(mut self, cx: &std::task::Context<'_>) {
-            let mut pend = self.flow.ppendsem();
-            if let Some(old) = pend.park(cx) {
-                self.retired.displaced().waker = Some(old);
-            }
-        }
-    }
-
-    impl std::ops::Deref for QueGuard<'_> {
-        type Target = QueInner;
-        fn deref(&self) -> &QueInner {
-            &self.q
-        }
-    }
-
-    impl std::ops::DerefMut for QueGuard<'_> {
-        fn deref_mut(&mut self) -> &mut QueInner {
-            &mut self.q
-        }
-    }
-
-    impl EvQue {
-        /// [`Self::lock`] for a holder that may free a slot or displace a
-        /// parked waker; the post path takes the plain lock and pays nothing
-        /// for it.
-        pub(super) fn lock_retiring(&self) -> QueGuard<'_> {
-            QueGuard {
-                q: self.lock(),
-                retired: Retired(std::mem::ManuallyDrop::new(None)),
-                flow: &self.flow,
-            }
-        }
-    }
-}
-use retiring::Retired;
 
 impl EvQue {
     fn new(flow: Arc<FlowCtrl>, at: usize) -> Pin<Arc<Self>> {
@@ -1121,9 +1033,8 @@ impl EvQue {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<MonitorEvent>> {
         use std::task::Poll;
-        let mut guard = self.lock_retiring();
+        let mut q = self.lock();
         let flow_on = self.flow.is_on();
-        let (q, retired) = guard.parts();
         let Some(sub) = q.sub(id) else {
             return Poll::Ready(None);
         };
@@ -1132,14 +1043,16 @@ impl EvQue {
         if has_entry {
             if q.may_drain(flow_on) {
                 q.draining = true;
-                return Poll::Ready(q.take_for(id, retired).map(MonitorEvent::of_log));
+                return Poll::Ready(q.take_for(id).map(MonitorEvent::of_log));
             }
             // Suspended by EVENTS_OFF: park, C's event_read returns without
             // delivering.
         } else if producer_gone {
             return Poll::Ready(None);
         }
-        guard.park(cx);
+        let displaced = self.flow.ppendsem().park(cx);
+        drop(q);
+        drop(displaced);
         Poll::Pending
     }
 
@@ -1152,28 +1065,24 @@ impl EvQue {
         flow: &'f FlowCtrl,
         count: bool,
         out: &mut Option<CircuitEvent>,
-        freed: &mut Vec<DeliveryContext>,
     ) -> CircuitTake<'f> {
-        let mut guard = self.lock_retiring();
+        let mut q = self.lock();
         let flow_on = flow.is_on();
-        let (q, retired) = guard.parts();
         if count {
             q.count();
         }
-        let taken = q.take_oldest(flow_on, retired, out);
-        guard.hand_over(freed);
-        if taken {
+        if q.take_oldest(flow_on, out) {
             return CircuitTake::Taken;
         }
-        if let Some(ended) = guard.take_ended() {
+        if let Some(ended) = q.take_ended() {
             *out = Some(ended);
             return CircuitTake::Taken;
         }
-        guard.counted = 0;
-        if guard.used > 0 && guard.may_drain(flow_on) {
+        q.counted = 0;
+        if q.used > 0 && q.may_drain(flow_on) {
             return CircuitTake::PassOver;
         }
-        guard.listed = false;
+        q.listed = false;
         let mut pend = flow.ppendsem();
         pend.set(self.at, false);
         CircuitTake::Empty(pend)
@@ -1181,9 +1090,8 @@ impl EvQue {
 
     /// Non-blocking [`Self::poll_next`]: same gate, no suspension.
     fn try_next(&self, id: AttachId) -> Result<MonitorEvent, TryRecvError> {
-        let mut guard = self.lock_retiring();
+        let mut q = self.lock();
         let flow_on = self.flow.is_on();
-        let (q, retired) = guard.parts();
         let Some(sub) = q.sub(id) else {
             return Err(TryRecvError::Disconnected);
         };
@@ -1199,7 +1107,7 @@ impl EvQue {
             return Err(TryRecvError::Empty);
         }
         q.draining = true;
-        q.take_for(id, retired)
+        q.take_for(id)
             .map(MonitorEvent::of_log)
             .ok_or(TryRecvError::Empty)
     }
@@ -1228,20 +1136,11 @@ impl EvQue {
     }
 
     /// C `db_cancel_event` (`dbEvent.c:601-640`): the reader for `id` is gone.
-    /// Its queued entries stay in the ring until a drain drops them, and the
-    /// slot keeps its quota until the last has gone.
+    /// Its queued entries stay in the ring, emptied, until a drain passes
+    /// them, and the slot keeps its quota until the last has gone.
     fn close_reader(&self, id: AttachId) {
-        {
-            let mut guard = self.lock_retiring();
-            let (q, retired) = guard.parts();
-            let Some(sub) = q.sub_mut(id) else {
-                return;
-            };
-            sub.gone |= SubQ::READER_GONE;
-            if sub.npend == 0 {
-                q.free_slot(id, retired);
-            }
-        }
+        let held = self.lock().end_reader(id);
+        drop(held);
         self.wake_readers();
     }
 
@@ -1573,34 +1472,21 @@ impl EventUser {
         cx: &mut std::task::Context<'_>,
         out: &mut Option<CircuitEvent>,
     ) -> std::task::Poll<()> {
-        self.poll_next_freeing(cx, out, &mut Vec::new())
-    }
-
-    /// [`Self::poll_next_into`], the contexts of the subscriptions it frees
-    /// moved to `freed` instead of dropped, for a caller polling under a
-    /// lock of its own: a context can own client code.
-    pub(crate) fn poll_next_freeing(
-        &self,
-        cx: &mut std::task::Context<'_>,
-        out: &mut Option<CircuitEvent>,
-        freed: &mut Vec<DeliveryContext>,
-    ) -> std::task::Poll<()> {
         if out.is_some() {
             return std::task::Poll::Ready(());
         }
-        let (poll, displaced) = self.take_or_park(cx, out, freed);
+        let (poll, displaced) = self.take_or_park(cx, out);
         drop(displaced);
         poll
     }
 
-    /// [`Self::poll_next_freeing`] under the chain lock, handing back the
+    /// [`Self::poll_next_into`] under the chain lock, handing back the
     /// waker parking displaced: the last waker of a task drops its future,
     /// whose drop may take the chain lock.
     fn take_or_park(
         &self,
         cx: &mut std::task::Context<'_>,
         out: &mut Option<CircuitEvent>,
-        freed: &mut Vec<DeliveryContext>,
     ) -> (std::task::Poll<()>, Option<std::task::Waker>) {
         let mut chain = self.ques.lock();
         chain.staging = false;
@@ -1612,7 +1498,7 @@ impl EventUser {
         let displaced = loop {
             let mut pend = match chain.pass.last() {
                 None => self.flow.ppendsem(),
-                Some(&at) => match chain.ques[at].circuit_take(&self.flow, count, out, freed) {
+                Some(&at) => match chain.ques[at].circuit_take(&self.flow, count, out) {
                     CircuitTake::Taken => return (std::task::Poll::Ready(()), None),
                     CircuitTake::PassOver => {
                         count = self.read_on(at, &mut chain);
@@ -1769,7 +1655,7 @@ impl EventUser {
             // can differ in slot count.
             let q = que.lock();
             (usize::from(id.slot()) < q.subs.len())
-                .then(|| q.sub(id).map(|sub| sub.context.clone()))
+                .then(|| q.sub(id)?.context.clone())
                 .flatten()
         })
     }
@@ -2486,9 +2372,9 @@ mod subscriber_list_tests {
         assert!(list.is_empty());
     }
 
-    /// A removed monitor's last reference sits in the map the removal
-    /// replaced; the store that frees that map drops it after the writer
-    /// mutex is released, from `add` and from `retain` alike.
+    /// The last reference to a monitor removed while a reader had the map sits
+    /// in the map the removal replaced; the store that frees that map drops it
+    /// after the writer mutex is released, from `add` and from `retain` alike.
     #[test]
     fn a_freed_map_drops_after_the_writer_mutex_is_released() {
         struct Chk;
@@ -2504,16 +2390,22 @@ mod subscriber_list_tests {
         let list = *LIST.get_or_init(|| Box::leak(Box::default()));
         // add's store frees the map that held the first.
         list.add(0, Arc::new(Chk), || ());
+        let guard = list.load();
         drop(list.retain(|_, _| false));
+        drop(guard);
+        assert_eq!(LOCKED_AT_DROP.lock().unwrap().len(), 0);
         list.add(0, Arc::new(Chk), || ());
         assert_eq!(LOCKED_AT_DROP.lock().unwrap().len(), 1);
-        // A guard keeps the second's map past add's sweep, so retain frees it.
+        // A guard keeps the second's map past add's sweep, so retain frees it,
+        // before its caller drops the third.
         let guard = list.load();
         drop(list.retain(|_, _| false));
         list.add(0, Arc::new(Chk), || ());
         drop(guard);
-        drop(list.retain(|_, _| false));
+        let third = list.retain(|_, _| false);
         assert_eq!(*LOCKED_AT_DROP.lock().unwrap(), [false, false]);
+        drop(third);
+        assert_eq!(LOCKED_AT_DROP.lock().unwrap().len(), 3);
     }
 
     #[test]
@@ -2601,9 +2493,9 @@ mod subscriber_list_tests {
         }
     }
 
-    /// The close's removed monitors reach the caller alive, and the map the
-    /// close frees — the last owner of a monitor an earlier retain removed —
-    /// drops after the writer mutex is released.
+    /// The close's removed monitors reach the caller alive and as their only
+    /// owner, and the map the close frees — the last owner of a monitor an
+    /// earlier retain removed — drops after the writer mutex is released.
     #[test]
     fn close_drops_after_the_writer_mutex_is_released() {
         struct Chk(u16);
@@ -2623,17 +2515,15 @@ mod subscriber_list_tests {
         list.add(0, Arc::new(Chk(1)), || ());
         list.add(0, Arc::new(Chk(2)), || ());
         // 1's last owner is now the map this retain displaced.
+        let guard = list.load();
         drop(list.retain(|_, c| c.0 != 1));
+        drop(guard);
         assert!(DROPS.lock().unwrap().is_empty());
         let gone = list.close().expect("the first close");
         assert_eq!(*DROPS.lock().unwrap(), [(1, false)], "close freed the map");
         assert_eq!(gone.iter().map(|g| g.0).collect::<Vec<_>>(), [2]);
         drop(gone);
-        assert_eq!(
-            *DROPS.lock().unwrap(),
-            [(1, false)],
-            "2 is still in a retired map"
-        );
+        assert_eq!(*DROPS.lock().unwrap(), [(1, false), (2, false)]);
     }
 
     /// CANCEL / circuit close: the removed monitor's drop is its end of
@@ -2663,7 +2553,9 @@ mod subscriber_list_tests {
         drop(gone);
         // A removed monitor's last owner can be a map version the next
         // store frees.
+        let guard = list.load();
         drop(list.retain(|_, _| false));
+        drop(guard);
         list.add(0, Arc::new(Chk(3)), || ());
         assert_eq!(*DROPS.lock().unwrap(), [(1, false), (2, false)]);
     }
@@ -3354,11 +3246,10 @@ mod tests {
         (owner, other)
     }
 
-    /// The circuit consumer drops a cancelled monitor's last entry and frees
-    /// its slot, whose context held the last PV reference (`circuit_take` ->
-    /// `take_oldest` -> `advance` -> `release` -> `free_slot`).
+    /// A monitor cancelled with an update queued gives up its context, which
+    /// held the last PV reference, and its slot stays for the drain.
     #[test]
-    fn a_slot_freed_by_the_circuit_drops_its_context_after_the_lock() {
+    fn a_slot_kept_for_its_entries_drops_its_context_after_the_lock() {
         let user = EventUser::new();
         let (owner, other) = pv_owned_by_its_slot(&user);
         let pv = user.context(owner.id()).unwrap();
@@ -3368,16 +3259,15 @@ mod tests {
             .expect("a value of the PV's type");
         drop(pv);
         assert_eq!(owner.npend(), 1);
-        drop(owner);
         finishes(move || {
+            drop(owner);
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             while user.poll_next(&mut cx).is_ready() {}
             drop(other);
         });
     }
 
-    /// A monitor cancelled with nothing queued frees its slot at once
-    /// (`close_reader` -> `free_slot`).
+    /// A monitor cancelled with nothing queued frees its slot at once.
     #[test]
     fn a_slot_freed_by_its_reader_drops_its_context_after_the_lock() {
         let user = EventUser::new();
@@ -3510,7 +3400,7 @@ mod tests {
         let (sink, _reader) = attach(&user, 1, LogKind::Val);
         let (counter, waker) = count_waker();
         let cx = std::task::Context::from_waker(&waker);
-        sink.que.lock_retiring().park(&cx);
+        drop(sink.que.flow.ppendsem().park(&cx));
         sink.post(ev(1));
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
@@ -3518,7 +3408,7 @@ mod tests {
             "empty ring: first post wakes"
         );
         for v in 2..10 {
-            sink.que.lock_retiring().park(&cx);
+            drop(sink.que.flow.ppendsem().park(&cx));
             sink.post(ev(v));
         }
         assert_eq!(
@@ -4054,23 +3944,19 @@ mod tests {
     }
 
     /// What a lock displaces is released once the lock is let go, not
-    /// leaked: a freed slot's context, whether the drain of its last entry or
-    /// its reader's drop freed it, and a parked waker the next park replaced.
+    /// leaked: an ended reader's context, whether its slot stays for an entry
+    /// or is freed, and a parked waker the next park replaced.
     #[epics_macros_rs::epics_test]
     async fn a_displaced_context_or_waker_is_released() {
         let user = EventUser::new();
         let ctx: DeliveryContext = Arc::new(7u32);
-        // Freed by the drain of its last entry.
+        // Its slot stays for the drain of its last entry.
         let (a, ra) = attach_with(&user, 1, LogKind::Val, &ctx);
         a.post(ev(10));
         drop(ra);
         drop(a);
+        assert_eq!(Arc::strong_count(&ctx), 1, "a kept slot kept its context");
         assert!(circuit_now(&user).is_pending());
-        assert_eq!(
-            Arc::strong_count(&ctx),
-            1,
-            "a drained slot kept its context"
-        );
         // Freed by its reader's drop with nothing queued.
         let (b, rb) = attach_with(&user, 2, LogKind::Val, &ctx);
         drop(rb);
@@ -4850,13 +4736,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<AttachId>(), 8);
     }
 
-    /// An empty [`Retired`] — every lock that displaced nothing — is one
-    /// pointer, so its drop is a null test, not a call.
-    #[test]
-    fn an_empty_retired_is_one_pointer() {
-        assert_eq!(std::mem::size_of::<Retired>(), 8);
-    }
-
     fn free_slots(sink: &EventSink) -> usize {
         sink.que.lock().free.len()
     }
@@ -4891,6 +4770,129 @@ mod tests {
         assert_eq!(sink.que.n_duplicates(), 0);
         drop(sink);
         assert_eq!(free_slots_of(&user), free + 1);
+    }
+
+    /// 8000 doubles in a log of their own, and what tells whether it is held.
+    fn holding(held: &Arc<EpicsValue>) -> MonitorEvent {
+        let mut log = ev(0).into_log();
+        log.value = LogData::Held(held.clone());
+        MonitorEvent::of_log(log)
+    }
+
+    /// Cancelled with entries still queued, which nothing may ever drain: the
+    /// slot keeps the monitor's quota and the entries their places, and that
+    /// is all either keeps.
+    #[test]
+    fn a_cancelled_monitor_leaves_its_quota_and_nothing_else() {
+        let user = EventUser::new();
+        let ctx: DeliveryContext = Arc::new(7u32);
+        let held = Arc::new(EpicsValue::DoubleArray(vec![1.5; 8000].into()));
+        let (a, ra) = attach(&user, 1, LogKind::Val);
+        let (b, rb) = attach_with(&user, 2, LogKind::Val, &ctx);
+        let (que, id) = (rb.queue(), rb.id());
+        a.post(ev(1));
+        b.post(ev(10));
+        a.post(ev(2));
+        b.post(holding(&held));
+        b.post(holding(&held));
+        assert_eq!((que.npend(id), que.nreplace(id)), (2, 1));
+        assert_eq!((Arc::strong_count(&ctx), Arc::strong_count(&held)), (2, 2));
+
+        drop(rb);
+        assert_eq!(Arc::strong_count(&ctx), 1, "the slot kept its context");
+        assert_eq!(Arc::strong_count(&held), 1, "an entry kept its value");
+        assert_eq!(b.post(holding(&held)), PostOutcome::Closed);
+        assert_eq!((que.npend(id), que.nreplace(id)), (2, 1));
+        assert_eq!((que.npend(ra.id()), que.n_duplicates()), (2, 2));
+        assert_eq!(que.quota(), 2 * EVENT_ENTRIES);
+
+        assert_eq!(circuit_event(&user), (1, 1));
+        assert_eq!((que.npend(id), que.n_duplicates()), (2, 1));
+        assert_eq!(circuit_event(&user), (1, 2));
+        assert!(circuit_now(&user).is_pending());
+        assert_eq!((que.npend(id), que.n_duplicates()), (0, 0));
+        assert_eq!(que.quota(), EVENT_ENTRIES);
+        a.post(ev(3));
+        assert_eq!(circuit_event(&user), (1, 3));
+    }
+
+    /// A removed PV whose client left it an update to send, as EVENTS_OFF or
+    /// a full socket does, goes with its last owner, whichever side ended
+    /// first: no later monitor, post or drain is waited for.
+    #[test]
+    fn a_removed_pv_is_freed_with_an_update_still_queued() {
+        use crate::server::pv::ProcessVariable;
+        use crate::types::DbFieldType;
+        #[derive(Clone, Copy, Debug)]
+        enum Ends {
+            ClientFirst,
+            PvFirst,
+            CancelOnly,
+        }
+        let mask = (EventMask::VALUE | EventMask::LOG).bits();
+        for ends in [Ends::ClientFirst, Ends::PvFirst, Ends::CancelOnly] {
+            for len in [1, 8000] {
+                let of = |v: f64| match len {
+                    1 => EpicsValue::Double(v),
+                    n => EpicsValue::DoubleArray(vec![v; n].into()),
+                };
+                let new = |name| Arc::new(ProcessVariable::new(name, of(1.0)));
+                let user = EventUser::new();
+                let monitor = |pv: &Arc<ProcessVariable>, sid| {
+                    let ctx: DeliveryContext = Arc::new(pv.clone());
+                    pv.add_subscriber_on(&user, sid, DbFieldType::Double, mask, &ctx)
+                        .expect("a live PV")
+                };
+                // The same client watches a PV that stays.
+                let (stays, goes) = (new("EVQ:STAYS"), new("EVQ:GOES"));
+                let (of_stays, of_goes) = (monitor(&stays, 1), monitor(&goes, 2));
+                user.flow_ctrl_on();
+                for v in [2.0, 3.0] {
+                    stays.set(of(v)).expect("a value of the PV's type");
+                    goes.set(of(v)).expect("a value of the PV's type");
+                }
+                assert_eq!(of_goes.npend(), 1);
+                let weak = Arc::downgrade(&goes);
+                let queues = Arc::downgrade(&user.flow);
+                let mut user = Some(user);
+                match ends {
+                    Ends::ClientFirst => {
+                        drop((of_stays, of_goes, user.take()));
+                        goes.destroy();
+                    }
+                    Ends::PvFirst => {
+                        goes.destroy();
+                        drop((of_stays, of_goes, user.take()));
+                    }
+                    Ends::CancelOnly => {
+                        drop(of_goes);
+                        goes.destroy();
+                    }
+                }
+                drop(goes);
+                assert!(weak.upgrade().is_none(), "{ends:?}, {len} elements");
+                // Nor does the PV that stays keep a gone client's queues.
+                let kept = queues.upgrade().is_some();
+                assert_eq!(kept, user.is_some(), "{ends:?}, {len} elements");
+            }
+        }
+    }
+
+    /// A PV that lives on after its last monitor left keeps nothing of that
+    /// monitor's queue.
+    #[test]
+    fn an_idle_pv_keeps_no_queue_of_a_monitor_that_left() {
+        use crate::server::pv::ProcessVariable;
+        use crate::types::DbFieldType;
+        let pv = Arc::new(ProcessVariable::new("EVQ:IDLE", EpicsValue::Double(1.0)));
+        let mask = (EventMask::VALUE | EventMask::LOG).bits();
+        let reader = pv
+            .add_subscriber(1, DbFieldType::Double, mask)
+            .expect("a live PV");
+        pv.set(EpicsValue::Double(2.0)).expect("the PV's type");
+        let queue = Arc::downgrade(&reader.que.flow);
+        drop(reader);
+        assert!(queue.upgrade().is_none(), "the PV kept the queue");
     }
 
     fn free_slots_of(user: &EventUser) -> usize {

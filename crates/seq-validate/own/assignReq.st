@@ -6,7 +6,10 @@ int x;
 assign x to "assignReqSlow.A";
 
 int synced;
-assign synced to "assignReqSlow.A";
+assign synced to "assignReqSync.A";
+int seen;
+assign seen to "assignReqSync.A";
+monitor seen;
 
 evflag ended;
 
@@ -34,6 +37,11 @@ ss assigner {
             x = 0;
             testOk1(pvGet(x, SYNC, 10.0)==pvStatOK);
             testOk1(x==2);
+        } state unassign
+    }
+    state unassign {
+        /* The value shows that waiter's put is pending. */
+        when (seen == 1) {
             pvAssign(synced, "");
         } state wait
     }

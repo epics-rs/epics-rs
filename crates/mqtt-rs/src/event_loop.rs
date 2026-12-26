@@ -3501,12 +3501,12 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut up = std::time::Instant::now();
         let (runtime, ev, _tx) = start_loop::<ReleasedTimer<5>, PahoDial>(
             "MQSILENT",
             listener.local_addr().unwrap().port(),
         );
         for begun in [&[][..], &[0x30, 0x7F, 0x00]] {
-            let up = std::time::Instant::now();
             let mut sock = tokio::time::timeout(FACT_BUDGET, accept_connect(&listener))
                 .await
                 .expect("the loop did not connect");
@@ -3526,6 +3526,7 @@ mod tests {
                 up.elapsed()
             );
             if begun.is_empty() {
+                up = std::time::Instant::now();
                 ReleasedTimer::<5>::release();
             }
         }
@@ -3831,8 +3832,8 @@ mod tests {
         .expect("no PINGREQ between the reads");
         assert_eq!(ping, PINGREQ);
 
-        let (mut link, mut sock) = kept_link().await;
         let up = std::time::Instant::now();
+        let (mut link, mut sock) = kept_link().await;
         let mut tick = tokio::time::interval(Duration::from_millis(5));
         let writes = async move {
             loop {

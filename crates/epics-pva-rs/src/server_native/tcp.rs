@@ -6459,6 +6459,15 @@ impl HostedTurns {
         self.unwritten.0 < WRITER_PASS_FRAMES && self.unwritten.1 < self.share
     }
 
+    /// Put `seat` in the line, unless it is there; the writer to wake for it.
+    fn queue(&mut self, seat: &Seat) -> Option<std::task::Waker> {
+        if seat.queued.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.line.push_back(seat.key);
+        self.writer.take()
+    }
+
     /// Whom to poll next, and whether its op has ended; `None` with no room
     /// or once `left` of the line have had their turn.
     fn next(&mut self, left: &mut usize) -> Option<(SeatKey, bool)> {
@@ -6534,7 +6543,7 @@ impl std::fmt::Debug for HostQueue {
 struct Seat {
     host: std::sync::Weak<HostQueue>,
     key: SeatKey,
-    /// Whether `key` is in the line.
+    /// Whether `key` is in the line; set under the line's lock.
     queued: std::sync::atomic::AtomicBool,
 }
 
@@ -6544,17 +6553,14 @@ impl std::task::Wake for Seat {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if self.queued.swap(true, Ordering::AcqRel) {
+        // A load could still read a mark that the writer has cleared.
+        if self.queued.fetch_or(false, Ordering::AcqRel) {
             return;
         }
         let Some(host) = self.host.upgrade() else {
             return;
         };
-        let writer = {
-            let mut turns = host.lock();
-            turns.line.push_back(self.key);
-            turns.writer.take()
-        };
+        let writer = host.lock().queue(self);
         if let Some(writer) = writer {
             writer.wake();
         }
@@ -6702,11 +6708,12 @@ impl SubscriberSet {
         let seat = Arc::new(Seat {
             host: Arc::downgrade(&self.host),
             key,
-            queued: std::sync::atomic::AtomicBool::new(true),
+            queued: std::sync::atomic::AtomicBool::new(false),
         });
         let HostedSubscriber { task, hosted } = subscriber;
         let _ = hosted.end.0.seat.set(key);
         hosted.end.0.set(OpEndState::ADOPTED);
+        self.host.lock().queue(&seat);
         seated[at] = Some(Seated {
             task,
             hosted,
@@ -6714,7 +6721,6 @@ impl SubscriberSet {
             seat,
             debt: 0,
         });
-        self.host.lock().line.push_back(key);
         self.unpolled = true;
         // The writer holds nothing of the op that had this one's ioid before.
         self.host.replies.waiting.lock().ended.clear();
@@ -26653,6 +26659,33 @@ mod reply_order_tests {
         assert!(polled(ended.as_mut()).is_ready());
         let _ends = (wire.get(3), wire.reply(read, 2));
         assert_eq!(wire.written(3).await, [2, 1, 3]);
+    }
+
+    /// A poster gives its PUT's answer once its wake has returned: the monitor
+    /// is in the line then, also when another poster's wake was first.
+    #[test]
+    fn a_wake_returns_with_the_monitor_in_the_line() {
+        let host = Arc::new(HostQueue::new(1, 1));
+        let seat = Arc::new(Seat {
+            host: Arc::downgrade(&host),
+            key: SeatKey { at: 0, adoption: 0 },
+            queued: false.into(),
+        });
+        let at_the_line = |wakes: usize| Arc::strong_count(&host) == 1 + wakes;
+        std::thread::scope(|threads| {
+            let turns = host.lock();
+            let first = threads.spawn(|| seat.wake_by_ref());
+            while !at_the_line(1) {
+                std::thread::yield_now();
+            }
+            let second = threads.spawn(|| seat.wake_by_ref());
+            while !at_the_line(2) && !second.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(!first.is_finished() && !second.is_finished());
+            drop(turns);
+        });
+        assert_eq!(host.lock().line.len(), 1);
     }
 
     /// Reads that go on beginning keep no event from the client: it waits for

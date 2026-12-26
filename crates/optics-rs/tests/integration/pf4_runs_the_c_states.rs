@@ -13,6 +13,8 @@ use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::records::transform::TransformRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
+#[cfg(tokio_backend)]
+use epics_ca_rs::server::CaServer;
 use epics_seq_rs::{SeqThreadId, SeqVar, seq, seq_current_state, seq_stop};
 use fact_budget::FACT_BUDGET;
 use optics_rs::snl::pf4::{RecalcFilters, numInArray, pf4};
@@ -20,6 +22,8 @@ use raw_ca::scripted::Server;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(tokio_backend)]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const DB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/db/");
@@ -1384,44 +1388,97 @@ async fn a_blade_put_in_and_out_with_the_bank_off_stays_out() {
     puts_with_the_bank_off(SAVED_5, &[BLADE_1, BLADE_1_OUT], ((1.0, 12.0), 0.0, 0)).await;
 }
 
-/// [`SAVED_ON`] at `mono` keV and the bank's program, its fourth blade on an
-/// IOC that is away: [`blade_4`] on the port.
+/// [`SAVED_ON`] at `mono` keV and the bank's program, each blade of `away` on
+/// an IOC of its own that is away: a [`Blade`] on its port.
 #[cfg(tokio_backend)]
-async fn blade_4_away(
+async fn blades_away<const N: usize>(
+    away: [u8; N],
     mono: &str,
     extra: &str,
-) -> Option<(u16, Arc<PvDatabase>, ScanOwner, SeqThreadId)> {
-    let port = guarded_motor::rerun()?;
+) -> Option<([u16; N], Arc<PvDatabase>, ScanOwner, SeqThreadId)> {
+    let hold: fn() -> named_port::HeldPort = named_port::HeldPort::udp;
+    let ports = named_port::rerun_holding_ports([hold; N], own_process::ca_search)?;
     let hw = HW.replace("10", mono);
     let records = format!("{SAVED_ON}{extra}");
     let (ioc, scan) = pf4_ioc(guarded_motor::client(), &hw, &records).await;
-    let args = "P=PF:,H=pf:,B=A,BP=PF:,B1=A1,B2=A2,B3=A3,B4=away,M=PF:mono";
-    let tid = seq(&pf4, args, 0, &ioc).expect("pf4 starts");
-    Some((port, ioc, scan, tid))
+    let mut args = String::from("P=PF:,H=pf:,B=A,BP=PF:,M=PF:mono");
+    for n in 1..=4 {
+        let on = if away.contains(&n) { "away" } else { "A" };
+        args.push_str(&format!(",B{n}={on}{n}"));
+    }
+    let tid = seq(&pf4, &args, 0, &ioc).expect("pf4 starts");
+    Some((ports, ioc, scan, tid))
+}
+
+/// A database on a CA server, for the program that runs beside it.
+#[cfg(tokio_backend)]
+struct Served {
+    db: Arc<PvDatabase>,
+    port: u16,
+    serving: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(tokio_backend)]
-async fn blade_4(port: u16, val: u8) -> (Arc<PvDatabase>, tokio::task::JoinHandle<()>) {
-    let record = format!(r#"record(bo, "PF:away") {{ field(VAL, "{val}") }}"#);
-    let server = epics_ca_rs::server::CaServer::builder()
-        .port(port)
-        .tcp_port(0)
-        .db_string(&record, &macros(&[]))
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
-    let db = server.database().clone();
-    let serving = tokio::spawn(async move {
-        let _ = server.run().await;
-    });
-    (db, serving)
+impl Served {
+    async fn start(db: Arc<PvDatabase>, port: u16) -> Self {
+        let server = CaServer::from_parts(db.clone(), port, Some(0), None, None)
+            .await
+            .unwrap();
+        let stats = server.stats();
+        let serving = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        let found = async || stats.connects_total.load(Ordering::Relaxed) > 0;
+        assert!(once(found, true).await);
+        settle().await;
+        Self { db, port, serving }
+    }
+
+    /// The IOC goes, and comes back with `db`.
+    async fn restart(&mut self, db: Arc<PvDatabase>) {
+        self.stop().await;
+        *self = Self::start(db, self.port).await;
+    }
+
+    async fn stop(&mut self) {
+        self.serving.abort();
+        let _ = (&mut self.serving).await;
+    }
+}
+
+/// The IOC of blade `n`.
+#[cfg(tokio_backend)]
+struct Blade(Served, u8);
+
+#[cfg(tokio_backend)]
+impl Blade {
+    async fn start(port: u16, n: u8, val: u8) -> Self {
+        Self(Served::start(Self::db(n, val).await, port).await, n)
+    }
+
+    async fn restart(&mut self, val: u8) {
+        self.0.restart(Self::db(self.1, val).await).await;
+    }
+
+    async fn db(n: u8, val: u8) -> Arc<PvDatabase> {
+        let record = format!(r#"record(bo, "PF:away{n}") {{ field(VAL, "{val}") }}"#);
+        let builder = IocBuilder::new().db_string(&record, &macros(&[])).unwrap();
+        builder.build_served().await.unwrap().0
+    }
+
+    async fn is_in(&self) -> bool {
+        f64_of(&self.0.db, &format!("PF:away{}", self.1)).await == 1.0
+    }
+
+    async fn stop(mut self) {
+        self.0.stop().await;
+    }
 }
 
 /// `puts` made while the program waits for the IOC of blade 4.
 #[cfg(tokio_backend)]
 async fn puts_with_blade_4_away(puts: &[(&str, EpicsValue)], want: Bank) {
-    let Some((port, ioc, _scan, tid)) = blade_4_away("10", "").await else {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", "").await else {
         return;
     };
     for (pv, v) in puts {
@@ -1430,10 +1487,10 @@ async fn puts_with_blade_4_away(puts: &[(&str, EpicsValue)], want: Bank) {
     }
     settle().await;
     assert_ne!(seq_current_state(tid), Some("idle"));
-    let (_blade, serving) = blade_4(port, 0).await;
+    let blade = Blade::start(port, 4, 0).await;
     ends_with(&ioc, want).await;
     seq_stop(tid);
-    serving.abort();
+    blade.stop().await;
 }
 
 #[cfg(tokio_backend)]
@@ -1452,19 +1509,199 @@ async fn a_position_behind_a_blade_while_another_ones_ioc_is_away_is_taken() {
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_test]
 async fn a_blade_that_is_in_as_its_ioc_comes_late_is_no_move() {
-    let Some((port, ioc, _scan, tid)) = blade_4_away("0", SAVED_5).await else {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "0", SAVED_5).await else {
         return;
     };
     let state = async || seq_current_state(tid);
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
-    let (blade, serving) = blade_4(port, 1).await;
+    let blade = Blade::start(port, 4, 1).await;
     let shown = async || f64_of(&ioc, "PF:pf:displayBit4A").await;
     assert_eq!(once(shown, 1.0).await, 1.0);
     put_all(&ioc, &[MONO_12]).await;
     ends_with(&ioc, ((1.0, 12.0), 5.0, 0b0101)).await;
-    assert_eq!(f64_of(&blade, "PF:away").await, 0.0);
+    assert!(!blade.is_in().await);
     seq_stop(tid);
-    serving.abort();
+    blade.stop().await;
+}
+
+/// What is done around a restart of blade 4's IOC, before the bank ever
+/// calculated.
+#[cfg(tokio_backend)]
+enum Step {
+    Put((&'static str, EpicsValue)),
+    /// The blade by hand, at its own IOC.
+    Hand(u8),
+    /// The IOC comes back with the blade as it was.
+    Restart,
+}
+
+/// `steps`, the mono's first energy, then the bank on: it ends with `want`,
+/// and blade 4 `in_` or out.
+#[cfg(tokio_backend)]
+async fn around_a_restart(steps: &[Step], want: Bank, in_: bool) {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "0", "").await else {
+        return;
+    };
+    let mut blade = Blade::start(port, 4, 1).await;
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some("idle")).await, Some("idle"));
+    let on = ("PF:pf:bankA", EpicsValue::Enum(1));
+    for step in steps.iter().chain(&[Step::Put(MONO_12), Step::Put(on)]) {
+        match step {
+            Step::Put(put) => put_all(&ioc, std::slice::from_ref(put)).await,
+            Step::Hand(val) => {
+                let val = EpicsValue::Enum(u16::from(*val));
+                put(&blade.0.db, "PF:away4", val).await;
+            }
+            Step::Restart => blade.restart(u8::from(blade.is_in().await)).await,
+        }
+        settle().await;
+    }
+    ends_with(&ioc, want).await;
+    assert_eq!(blade.is_in().await, in_);
+    seq_stop(tid);
+    blade.stop().await;
+}
+
+/// The IOC sends where its blade is once more: nobody moved it.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_asked_for_before_a_blades_ioc_restarts_is_taken() {
+    let steps = [Step::Put(POSITION_5), Step::Restart];
+    around_a_restart(&steps, ((1.0, 12.0), 5.0, 0b0101), false).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_asked_for_before_a_restart_with_the_bank_off_is_taken() {
+    let off = ("PF:pf:bankA", EpicsValue::Enum(0));
+    let steps = [Step::Put(off), Step::Put(POSITION_5), Step::Restart];
+    around_a_restart(&steps, ((1.0, 12.0), 5.0, 0b0101), false).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_moved_before_its_ioc_restarts_stays() {
+    let steps = [
+        Step::Hand(0),
+        Step::Put(POSITION_5),
+        Step::Hand(1),
+        Step::Restart,
+    ];
+    around_a_restart(&steps, ((1.0, 12.0), 8.0, 0), true).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_moved_after_its_ioc_restarted_stays() {
+    let steps = [
+        Step::Hand(0),
+        Step::Put(POSITION_5),
+        Step::Restart,
+        Step::Hand(1),
+    ];
+    around_a_restart(&steps, ((1.0, 12.0), 8.0, 0), true).await;
+}
+
+/// Blade 1's IOC restarts while the program waits for that of blade 4.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_asked_for_before_a_restart_with_another_blade_away_is_taken() {
+    let Some((ports, ioc, _scan, tid)) = blades_away([1, 4], "10", "").await else {
+        return;
+    };
+    let mut first = Blade::start(ports[0], 1, 0).await;
+    put_all(&ioc, &[POSITION_5]).await;
+    settle().await;
+    first.restart(0).await;
+    assert_ne!(seq_current_state(tid), Some("idle"));
+    let last = Blade::start(ports[1], 4, 0).await;
+    ends_with(&ioc, ((1.0, 10.0), 5.0, 0b0100)).await;
+    assert!(first.is_in().await);
+    seq_stop(tid);
+    first.stop().await;
+    last.stop().await;
+}
+
+/// The program is in a put as the IOC goes and as it comes.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_asked_for_before_a_restart_nobody_waits_for_is_taken() {
+    let held = holding(DISPLAY_BIT);
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "0", &held).await else {
+        return;
+    };
+    let mut blade = Blade::start(port, 4, 1).await;
+    let puts = async || f64_of(&ioc, "PF:puts").await;
+    assert_eq!(once(puts, 1.0).await, 1.0);
+    put_all(&ioc, &[POSITION_5]).await;
+    blade.restart(1).await;
+    assert_eq!(puts().await, 1.0);
+    put_all(&ioc, &[RELEASE]).await;
+    settle().await;
+    put_all(&ioc, &[MONO_12]).await;
+    ends_with(&ioc, ((1.0, 12.0), 5.0, 0b0101)).await;
+    assert!(!blade.is_in().await);
+    seq_stop(tid);
+    blade.stop().await;
+}
+
+/// The program and the blades on one IOC at `mono` keV, the bank on another:
+/// it restarts with `saved` once `before` is put at the program's, and is
+/// given back with the blades after `then` is put there.
+#[cfg(tokio_backend)]
+async fn the_banks_ioc_restarts(
+    mono: &str,
+    before: Option<(&str, EpicsValue)>,
+    saved: &str,
+    then: Option<(&str, EpicsValue)>,
+    want: Bank,
+) {
+    let Some(port) = guarded_motor::rerun() else {
+        return;
+    };
+    let hw = HW.replace("10", mono);
+    let builder = guarded_motor::client()
+        .db_string(&hw, &macros(&[]))
+        .unwrap();
+    let (ioc, _) = builder.build_served().await.unwrap();
+    let _scan = ScanOwner::start(ioc.clone());
+    let tid = start(&ioc, "A");
+    let (bank, _) = pf4_ioc(IocBuilder::new(), "", SAVED_ON).await;
+    let mut bank = Served::start(bank, port).await;
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some("idle")).await, Some("idle"));
+    settle().await;
+    put_all(&ioc, before.as_slice()).await;
+    settle().await;
+    let (restarted, _scan) = pf4_ioc(IocBuilder::new(), "", &format!("{SAVED_ON}{saved}")).await;
+    bank.restart(restarted).await;
+    put_all(&ioc, then.as_slice()).await;
+    let now = async || {
+        let pos = f64_of(&bank.db, "PF:pf:fPosA").await;
+        (energy(&bank.db).await, pos, blades(&ioc).await)
+    };
+    assert_eq!(once(now, want).await, want);
+    settle().await;
+    assert_eq!(now().await, want);
+    seq_stop(tid);
+    bank.stop().await;
+}
+
+/// Its saved position is where it was, and nobody asked for it again.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_moved_before_the_banks_ioc_restarts_stays() {
+    let want = ((1.0, 12.0), 1.0, 0b0001);
+    the_banks_ioc_restarts("0", Some(BLADE_1), SAVED_5, Some(MONO_12), want).await;
+}
+
+/// The energy a restarted IOC has saved is no operator's.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn use_mono_stays_on_as_the_banks_ioc_restarts() {
+    let want = ((1.0, 10.0), 0.0, 0);
+    the_banks_ioc_restarts("10", None, SAVED_LOCAL, None, want).await;
 }
 
 /// `position` asked for behind a blade, as the first calculation begins: in

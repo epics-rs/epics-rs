@@ -145,36 +145,47 @@ short pos;
 /* C defect fixed: until the first calculation bits is all 0. C took a blade
 ** put in by then for position 0, and drove a position with it. What was asked
 ** last, the blades or a position, is carried out after that calculation, and
-** until then asked() alone takes their events. The first event of each is
-** where it is: nobody asked for that. Of two at once the blades count, as in
-** filterBits. */
-#define CALCULATED (bits[0] != bits[1])
-#define FPOS 16                 /* beside the blades' bits */
+** until then meet() alone takes their events. The first event of each after
+** every connect is where it is: nobody asked for that. Of two at once the
+** blades count, as in filterBits. A connection that goes and comes while an
+** action waits leaves no trace for its state set, so one that never waits, ss
+** links, looks at them. */
+#define FPOS  16                /* beside the blades' bits */
+#define LOCAL 32
 #define GET_WAIT 10.0           /* that of a pvGet */
-#define AWAY(_BIT_) (!(met & (_BIT_)))
-#define ASKED (efTest(b1_mon) || efTest(b2_mon) || efTest(b3_mon) || \
-	efTest(b4_mon) || efTest(filpos_mon))
-short met;                      /* those that have come */
+#define AWAY(_BIT_) (!(linked & (_BIT_)))
+#define ASKED (!calculated && (efTest(b1_mon) || efTest(b2_mon) || \
+	efTest(b3_mon) || efTest(b4_mon) || efTest(filpos_mon)))
+#define CONNECTED ((pvConnected(localenergy)<<5)|(pvConnected(filpos)<<4)| \
+	(pvConnected(b4)<<3)|(pvConnected(b3)<<2)|(pvConnected(b2)<<1)| \
+	pvConnected(b1))
+int   linked;                   /* those that have come, and are connected */
 short bladesLast;
-short first;
+short calculated;
+evflag gathered;                /* all have come, or their time is up */
+evflag moved;                   /* blades have come since they were shown */
+%%static epicsMutex meeting;
 
-/* the blades that have an event */
-int asked(void)
+/* Of met the caller has taken the event; last ends the time before the first
+** calculation. */
+void meet(int met, int last)
 {
-	short came;
+	%{epicsGuard<epicsMutex> look(meeting);}%
+	int came;
 
 	came = 0;
-	if (efTestAndClear(b1_mon)) came |= 1;
-	if (efTestAndClear(b2_mon)) came |= 2;
-	if (efTestAndClear(b3_mon)) came |= 4;
-	if (efTestAndClear(b4_mon)) came |= 8;
-	if (efTestAndClear(filpos_mon)) {
-		if ((met & FPOS) && LEGAL_POS(filpos)) bladesLast = 0;
-		met |= FPOS;
+	if (!calculated) {
+		if (efTestAndClear(b1_mon)) came |= 1;
+		if (efTestAndClear(b2_mon)) came |= 2;
+		if (efTestAndClear(b3_mon)) came |= 4;
+		if (efTestAndClear(b4_mon)) came |= 8;
+		if (came) efSet(moved);
+		if (efTestAndClear(filpos_mon)) came |= FPOS;
+		if ((came & linked & FPOS) && LEGAL_POS(filpos)) bladesLast = 0;
+		if (came & linked & ~FPOS) bladesLast = 1;
 	}
-	if (came & met) bladesLast = 1;
-	met |= came;
-	return came;
+	linked = (linked | came | met) & CONNECTED;
+	if (last) calculated = 1;
 }
 #define SHOW_BITS { \
 	PVPUT(displayBit1, b1); \
@@ -219,7 +230,6 @@ double energytimeout;
 }
 #define SAME(a,b) ((a) == (b) || ((a) != (a) && (b) != (b)))
 
-short  found;                   /* E:local's first event is what was there */
 short  heard;                   /* there were E:locals to judge, */
 short  typed;                   /* an operator's among them; */
 double typedEnergy;             /* the last of these */
@@ -261,8 +271,10 @@ void judgeLocal(void)
 	while (pvGetQ(localenergy)) {
 		takeShown();
 		n++;
-		if (!found) {
-			found = 1;
+		if (!(linked & LOCAL)) {
+			meet(LOCAL,0);
+			/* The mono's goes over what a restarted IOC has saved. */
+			if (selectenergy && monoenergy != 0.0) efSet(monoenergy_mon);
 			continue;
 		}
 		best = NO_WAY;
@@ -312,20 +324,9 @@ static void RecalcFilters(double,short*,double*,int,int,int,int,int,int,double,d
 ss pf4
 {
 
-    /* C defect fixed: C waited in gets of these, and forgot what was asked in
-    ** that time. */
-    state gather
-    {
-        option -t;
-
-        when( ASKED ) { asked(); } state gather
-
-        when( delay(GET_WAIT * (AWAY(1) + AWAY(2) + AWAY(4) + AWAY(8) + AWAY(FPOS))) ) {} state init
-    }
-
     state init
     {
-        when()
+        when( efTest(gathered) )
         {
             energytimeout = 0.0;
             SNLtaskName = macValueGet("name");
@@ -365,10 +366,8 @@ ss pf4
             shown[0] = displayEnergy;
             nShown = 1;
 
-            PVPUT(displayBit1, b1);
-            PVPUT(displayBit2, b2);
-            PVPUT(displayBit3, b3);
-            PVPUT(displayBit4, b4);
+            efClear(moved);
+            SHOW_BITS
             DEBUG_PRINT(2,"init complete");
 
         } state idle
@@ -464,7 +463,7 @@ ss pf4
                 if( z1==2 || z2==2 || z3==2 || z4==2 ) PVPUT(filterGl,thickZ(2,bankctl,b1,b2,b3,b4,z1,z2,z3,z4,f1,f2,f3,f4));
 
                 pos = filpos;
-                if( CALCULATED && LEGAL_POS(pos) )
+                if( calculated && LEGAL_POS(pos) )
                 {
                     PVPUT(trans,xmit[pos]);
                     if( trans > 0.0 ) PVPUT(invtrans,1/trans);
@@ -485,13 +484,13 @@ ss pf4
                 if( keV != 0.0 )
                 {
                     energytimeout = 0.0;    /* this is the newest energy */
-                    first = !CALCULATED;
                     RecalcFilters(keV,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
 
                     /* One asked from here on is later than these puts. */
-                    if( first )
+                    if( !calculated )
                     {
-                        if( asked() ) SHOW_BITS
+                        meet(0,1);
+                        if( efTestAndClear(moved) ) SHOW_BITS
                         if( bladesLast ) SHOW_BLADES
                         else efSet(filpos_mon);
                     }
@@ -542,7 +541,7 @@ ss pf4
             DEBUG_PRINT(2,msg);
         } state recalcBank
 
-        when( !CALCULATED && ASKED ) { if( asked() ) SHOW_BITS } state bankOff
+        when( efTestAndClear(moved) ) { SHOW_BITS } state bankOff
 
         when( delay(IDLE_WAIT) ) { judgeLocal(); } state bankOff
     }
@@ -659,18 +658,15 @@ ss pf4
             pvPut(bankctl,SYNC);
         } state idle
 
-        when( !CALCULATED && ASKED )
+        when( efTestAndClear(moved) )
         {
-            if( asked() )
-            {
-                SHOW_BITS
-                bankctl = (bankctl) ? 2 : 0;
-                pvPut(bankctl,SYNC);
-            }
+            SHOW_BITS
+            bankctl = (bankctl) ? 2 : 0;
+            pvPut(bankctl,SYNC);
         } state idle
 
         /* Filter bit change */
-        when( CALCULATED && (efTestAndClear(b4_mon) || efTestAndClear(b3_mon) ||
+        when( calculated && (efTestAndClear(b4_mon) || efTestAndClear(b3_mon) ||
 			efTestAndClear(b2_mon) || efTestAndClear(b1_mon)) )
         {
             sprintf(msg,"filter bits changed to (%1.1d%1.1d%1.1d%1.1d), going to state filterBits",
@@ -679,7 +675,7 @@ ss pf4
         } state filterBits
 
         /* Filter position change */
-        when( CALCULATED && efTestAndClear(filpos_mon) && bankctl )
+        when( calculated && efTestAndClear(filpos_mon) && bankctl )
         {
             pos = filpos;
             sprintf(msg,"filter position changed to %d, going to state filterPos",pos);
@@ -707,6 +703,26 @@ ss pf4
 				pvPut(showTransmission);
 			}
 		} state idle
+    }
+
+}
+
+ss links
+{
+
+    /* C defect fixed: C waited in gets of the blades and fPos, and forgot what
+    ** was asked in that time. */
+    state links
+    {
+        option -t;
+
+        when( ASKED || (linked & ~CONNECTED) ) { meet(0,0); } state links
+
+        when( !efTest(gathered) &&
+			delay(GET_WAIT * (AWAY(1) + AWAY(2) + AWAY(4) + AWAY(8) + AWAY(FPOS))) )
+        {
+            efSet(gathered);
+        } state links
     }
 
 }

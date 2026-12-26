@@ -380,9 +380,16 @@ ss femto
         } state idle
 
         /* C tested the bits first, and updateGain then wrote over the request. */
-        when( efTestAndClear(gainidx_mon) )
+        when( pvConnected(idxNow) && efTestAndClear(gainidx_mon) )
         {
-            lookAtIdx();
+            /* C defect fixed: a request was dropped when the record did not
+               answer in time.  One lost with its connection comes again. */
+            if( pvGet(idxNow,SYNC) != pvStatOK )
+            {
+                if( pvStatus(idxNow) == pvStatTIMEOUT ) efSet(gainidx_mon);
+                state idle;
+            }
+            idxSeen = idxNow;
             req = idxNow;
             DEBUG_PRINT(2,"gain change");
         } state changeGain

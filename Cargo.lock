@@ -4343,6 +4343,7 @@ dependencies = [
  "epics-libcom-rs",
  "epics-seq-rs",
  "fact-budget",
+ "named-port",
  "own-process",
  "raw-ca",
  "record-seam-gate",

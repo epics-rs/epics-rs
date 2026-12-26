@@ -218,7 +218,6 @@ loop {
     let read = select! {
         ACF reload              => { re-send changed ACCESS_RIGHTS; continue }
         a PV left the database  => { retire its channels; continue }
-        a parked read settled   => { answer it; continue }
         a postponed request can go on => None,
         read = reader.read(&mut buf)  => Some(read?), // or EPICS_CAS_INACTIVITY_TMO passed
         the writer failed       => break,

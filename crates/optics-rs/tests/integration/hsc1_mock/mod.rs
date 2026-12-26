@@ -91,15 +91,21 @@ struct State {
     replies: HashMap<String, Vec<String>>,
     /// The command whose next reply comes late, and by how much.
     late: Option<(String, Duration)>,
-    /// The command whose next replies come late, and each by how much.
-    late_each: Option<(String, Vec<u64>)>,
+    /// The command whose next replies come late, and each after how many reads.
+    late_each: Option<(String, Vec<usize>)>,
     /// The port wrote that command and has not read since.
     late_asked: bool,
     late_in_time: bool,
     stall: Option<Stall>,
     stall_is_over: bool,
-    /// The texts of a stall that is over came too far apart for one.
+    /// The texts of a stall that is over are on their way.
+    stall_ends: bool,
+    /// The port read nothing while they were.
     end_of_stall_was_slow: bool,
+    /// The port is in a read that no text was sent for.
+    awaited: bool,
+    /// The port's reads in a row that got nothing.
+    empty_reads: usize,
     /// The next command with this start finds the record behind.
     behind: Option<(String, Behind, Duration)>,
     /// The next command with this start is not written.
@@ -197,7 +203,7 @@ impl State {
 #[derive(Clone)]
 pub struct Hsc1 {
     state: Arc<Mutex<State>>,
-    /// `unanswered`, `replies_take_time` or `link` changed.
+    /// `unanswered`, `replies_take_time`, `link` or `awaited` changed.
     answered: Arc<Condvar>,
     // leased: no other test takes the number while the power is off
     port: Arc<HeldPort>,
@@ -299,10 +305,19 @@ impl Hsc1 {
         st.replies.insert(cmd.to_string(), replies);
     }
 
+    /// The IOC's port begins a read.
+    pub fn read_begins(&self) {
+        self.state.lock().unwrap().awaited = true;
+        self.answered.notify_all();
+    }
+
     /// A read of the IOC's port is over.
     pub fn read_ended(&self, got_a_text: bool) {
         let mut st = self.state.lock().unwrap();
+        st.awaited = false;
+        st.end_of_stall_was_slow |= st.stall_ends && !got_a_text;
         let of_late = std::mem::take(&mut st.late_asked);
+        st.empty_reads = if got_a_text { 0 } else { st.empty_reads + 1 };
         if got_a_text {
             st.unread = st.unread.saturating_sub(1);
             st.late_in_time |= of_late;
@@ -320,10 +335,10 @@ impl Hsc1 {
         self.state.lock().unwrap().unread == 0
     }
 
-    /// Give the next replies to `cmd` late, each by its own time in `ms` after
-    /// the reply before it.
-    pub fn replies_late_to(&self, cmd: &str, ms: &[u64]) {
-        self.state.lock().unwrap().late_each = Some((cmd.to_string(), ms.to_vec()));
+    /// Give the next replies to `cmd` late, each in a read of the port that comes
+    /// after its own number in `reads` of such that got nothing.
+    pub fn replies_late_to(&self, cmd: &str, reads: &[usize]) {
+        self.state.lock().unwrap().late_each = Some((cmd.to_string(), reads.to_vec()));
     }
 
     /// Give the next reply to `cmd`, and with it all that follow, `ms` late.
@@ -335,8 +350,8 @@ impl Hsc1 {
     /// Keep the reply to the command with the start `from` and all that follow
     /// to commands with the start `of` ("!" for the line, "!H-1" for a module)
     /// back until one with the start `until` comes after it. Then they come,
-    /// that to `until` the last, and from there on each text takes 50 ms: more
-    /// than a program needs from an answer to the flush of its next question.
+    /// that to `until` the last, and from there on each text comes when the
+    /// port waits for one: none is there yet at the flush of the next question.
     pub fn stall(&self, of: &str, from: &str, until: &str) {
         self.state.lock().unwrap().stall = Some(Stall {
             of: of.to_string(),
@@ -346,8 +361,8 @@ impl Hsc1 {
         });
     }
 
-    /// On a starved machine the texts at the end of a stall can come as far
-    /// apart as if the line stalled again.
+    /// On a starved machine a text at the end of a stall can come as late as if
+    /// the line stalled again.
     pub fn end_of_stall_was_slow(&self) -> bool {
         self.state.lock().unwrap().end_of_stall_was_slow
     }
@@ -498,20 +513,20 @@ impl Hsc1 {
                     .to_string();
                 let (replies, slowly) = self.answer(&cmd);
                 let mut late = self.lateness(&cmd);
-                self.takes_time(slowly || late.is_some(), 0);
-                let mut last: Option<Instant> = None;
+                let mut reads = self.reads_before(&cmd);
+                self.takes_time(slowly || late.is_some() || reads.is_some(), 0);
                 let own = replies.len().saturating_sub(1);
                 for (i, reply) in replies.into_iter().enumerate() {
                     if let Some(by) = late.take_if(|_| i == own) {
                         Self::be_late(by);
                     }
-                    if slowly {
-                        self.take_time(last);
+                    let reads = reads.take_if(|_| i == own);
+                    if slowly || reads.is_some() {
+                        self.until_awaited(reads.unwrap_or(0));
                     }
                     if out.write_all(format!("{reply}\r\n").as_bytes()).is_err() {
                         return;
                     }
-                    last = Some(Instant::now());
                 }
                 self.takes_time(false, asked);
             }
@@ -521,6 +536,7 @@ impl Hsc1 {
     fn takes_time(&self, on: bool, answered: usize) {
         let mut st = self.state.lock().unwrap();
         st.replies_take_time = on;
+        st.stall_ends &= on;
         st.unanswered = st.unanswered.saturating_sub(answered);
         self.answered.notify_all();
     }
@@ -530,25 +546,25 @@ impl Hsc1 {
         std::thread::sleep(by);
     }
 
-    /// The time a reply takes after a stall; `last` is when the one before went.
-    fn take_time(&self, last: Option<Instant>) {
-        // not-a-wait: the time to a reply
-        std::thread::sleep(Duration::from_millis(50));
-        let slow = last.is_some_and(|l| l.elapsed() > Duration::from_millis(150));
-        self.state.lock().unwrap().end_of_stall_was_slow |= slow;
+    /// Until the port waits for a text, after `reads` that got nothing. One that
+    /// nobody reads comes too.
+    fn until_awaited(&self, reads: usize) {
+        let limit = Duration::from_millis(if reads == 0 { 200 } else { 10_000 });
+        let st = self.state.lock().unwrap();
+        let waits = |st: &mut State| !st.awaited || st.empty_reads < reads;
+        let (mut st, _) = self.answered.wait_timeout_while(st, limit, waits).unwrap();
+        st.awaited = false;
     }
 
     fn lateness(&self, cmd: &str) -> Option<Duration> {
-        let mut st = self.state.lock().unwrap();
-        if let Some((_, ms)) = st
-            .late_each
-            .as_mut()
-            .filter(|(of, ms)| of == cmd && !ms.is_empty())
-        {
-            return Some(Duration::from_millis(ms.remove(0)));
-        }
-        let late = &mut st.late;
+        let late = &mut self.state.lock().unwrap().late;
         late.take_if(|(of, _)| of == cmd).map(|(_, by)| by)
+    }
+
+    fn reads_before(&self, cmd: &str) -> Option<usize> {
+        let mut st = self.state.lock().unwrap();
+        let (of, reads) = st.late_each.as_mut()?;
+        (of == cmd && !reads.is_empty()).then(|| reads.remove(0))
     }
 
     /// What to send at `cmd`, and whether slowly.
@@ -571,6 +587,7 @@ impl Hsc1 {
         stall.kept.extend(replies);
         if began && cmd.starts_with(&stall.until) {
             st.stall_is_over = true;
+            st.stall_ends = true;
             return (st.stall.take().unwrap().kept, true);
         }
         (Vec::new(), false)

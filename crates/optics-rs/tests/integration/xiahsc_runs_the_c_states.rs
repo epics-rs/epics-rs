@@ -2343,7 +2343,7 @@ async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
     let asked = || rig.hsc.seen()[n..].iter().any(|c| c.contains(" R "));
     let missed = || asked() && rig.state() == Some("comm_error");
     assert!(eventually(|| read() || missed()).await);
-    rig::run_again_if(!read() && !rig.hsc.end_of_stall_was_slow());
+    rig::run_again_if(!read());
     settled(&rig, &[("error", 0.0)]).await;
     h_axis(&rig, 1.0, 2.0).await;
     v_axis(&rig, 1.5, 0.5).await;
@@ -2361,16 +2361,12 @@ async fn the_answers_of_a_long_stall_are_none_to_the_next_questions() {
 /// the error would go, and the blades stand 10 mm beside what is shown.
 #[epics_base_rs::epics_test]
 async fn a_late_outer_limit_is_not_the_origin() {
-    let Some(&(id, pv, late)) = rig::case_of(&[
-        ("H-1", "stop", [550, 300, 40]),
-        ("V-1", "stop", [550, 300, 40]),
-        ("H-1", "init", [1700, 300, 40]),
-    ]) else {
+    let Some(&(id, pv)) = rig::case_of(&[("H-1", "stop"), ("V-1", "stop"), ("H-1", "init")]) else {
         return;
     };
     let setup = |hsc: &Hsc1| {
         unlike_axes(hsc);
-        hsc.replies_late_to(&format!("!{id} R 1"), &late);
+        hsc.replies_late_to(&format!("!{id} R 1"), &[1, 1, 0]);
     };
     let mut rig = rig::start(&xiahsc, "xiahsc.db", HV, setup, IDS).await;
     rig.expect_missed_reply();

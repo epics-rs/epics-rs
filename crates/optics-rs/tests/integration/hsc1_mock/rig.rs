@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
+use std::panic::Location;
 use std::pin::pin;
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -224,10 +225,12 @@ pub fn exit_if_reply_missed() {
 }
 
 /// Run the child again if the start missed a reply that the test needs.
+#[track_caller]
 pub fn run_again_if(missed: bool) {
     if missed {
         let repeated = REPEATED.load(Ordering::Relaxed);
         assert!(repeated, "a reply was missed, and only a child runs again");
+        epics_base_rs::stderr_println!("runs again: {}", Location::caller());
         std::process::exit(MISSED_REPLY);
     }
 }
@@ -242,6 +245,7 @@ impl OctetInterpose for Slowed {
         buf: &mut [u8],
         next: &mut dyn OctetNext,
     ) -> OctetReadResult {
+        self.0.read_begins();
         let read = next.read(user, buf);
         self.0.read_ended(read.nbytes_transferred > 0);
         read

@@ -20,6 +20,7 @@
 use crate::hsc1_mock;
 use crate::hsc1_mock_rig as rig;
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task;
@@ -967,7 +968,7 @@ async fn an_outer_limit_is_not_the_origin() {
         h1(hsc);
         if late {
             hsc.stall("!H-1 R", "!H-1 R 1", "!H-1 R 1");
-            hsc.replies_late_to("!H-1 R 1", &[0, 350, 100]);
+            hsc.replies_late_to("!H-1 R 1", &[0, 1, 0]);
         } else {
             hsc.reply_to("!H-1 R 2", "%H-1 OK 4800\r\n%H-1 OK 800");
         }
@@ -1384,6 +1385,17 @@ async fn a_late_error_leaves_an_axis_its_limits() {
     settled(&rig, &limits).await;
 }
 
+/// Sets the wall clock, by which an axis is asked again after 5 s, to a pace at
+/// which they outlast each wait of a test. The clock goes on by what is added.
+fn slow_clock() -> Arc<Mutex<Duration>> {
+    let (began, start) = (WallTime::now(), Instant::now());
+    let added = Arc::new(Mutex::new(Duration::ZERO));
+    let more = added.clone();
+    let now = move || Some(began + start.elapsed() / 20 + *more.lock().unwrap());
+    general_time::register_current_provider("slow", 1, now);
+    added
+}
+
 /// A client that starts the program again does not have to ask for the next try
 /// at an axis that was not read, but it comes when a late answer must be there.
 /// One that gives an axis its right ID does not wait: an answer to the other ID
@@ -1404,13 +1416,15 @@ async fn an_axis_that_was_not_read_is_asked_after_init() {
         hsc.reply_to("!H-1 R 1", "");
         hsc.reply_to("!H-1 R 5", "");
     };
+    if pv == "hID" {
+        slow_clock();
+    }
     let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, &ids).await;
     rig.expect_missed_reply();
     assert!(eventually(|| v(&rig, "error") == 18.0).await);
     assert!(eventually(|| rig.state() == Some("idle")).await);
     rig.hsc.reply_to("!H-1 R 1", "%H-1 OK 4800");
     rig.hsc.reply_to("!H-1 R 5", "%H-1 OK 0");
-    let put_at = Instant::now();
     put_hsc(&rig, pv, value).await;
     if pv == "init" {
         let asked = || rig.hsc.seen_at("!H-1 R 1");
@@ -1420,10 +1434,6 @@ async fn an_axis_that_was_not_read_is_asked_after_init() {
         assert!(after < Duration::from_secs(20), "{after:?}");
     } else {
         assert!(eventually(|| !rig.hsc.seen_at("!H-1 R 1").is_empty()).await);
-        let missed = *rig.hsc.seen_at("!H-7 R 1").last().unwrap();
-        rig::run_again_if(put_at - missed > Duration::from_millis(3000));
-        let after = rig.hsc.seen_at("!H-1 R 1")[0] - missed;
-        assert!(after < Duration::from_millis(4900), "{after:?}");
     }
     h_at(&rig, 1.0, 2.0).await;
     settled(&rig, &[("error", 0.0)]).await;
@@ -1440,12 +1450,15 @@ async fn a_move_put_before_an_axis_is_asked_again_is_kept() {
         h1(hsc);
         hsc.reply_to("!H-1 R 1", "");
     };
+    let clock = slow_clock();
     let mut rig = rig::start(&xia_slit, "xia_slit.db", HV, setup, IDS).await;
     rig.expect_missed_reply();
     assert!(eventually(|| v(&rig, "error") == 18.0).await);
-    let missed = rig.hsc.seen_at("!H-1 R 1")[0];
     rig.hsc.reply_to("!H-1 R 1", "%H-1 OK 4800");
     put_hsc(&rig, "init", "1").await;
+    // It pauses for 1.1 s before it starts.
+    assert!(eventually(|| rig.state() == Some("init")).await);
+    *clock.lock().unwrap() += Duration::from_millis(1200);
     assert!(eventually(|| rig.hsc.seen_at("!V-1 R 5").len() == 4).await);
     assert!(eventually(|| rig.state() == Some("idle")).await);
     put_hsc(&rig, "l", "2").await;
@@ -1458,8 +1471,8 @@ async fn a_move_put_before_an_axis_is_asked_again_is_kept() {
     } else {
         settled(&rig, &[("l", 2.0), ("h_Busy", 1.0), ("error", 18.0)]).await;
     }
-    rig::run_again_if(missed.elapsed() > Duration::from_millis(4500));
-    assert_eq!(rig.hsc.seen_at("!H-1 R 1"), [missed]);
+    assert_eq!(rig.hsc.seen_at("!H-1 R 1").len(), 1);
+    *clock.lock().unwrap() += Duration::from_secs(10);
     if stopped {
         h_at(&rig, 1.0, 2.0).await;
         settled(&rig, &[("l", 1.0), ("h_Busy", 0.0), ("error", 0.0)]).await;

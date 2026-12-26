@@ -9,13 +9,13 @@ option +r;
 
 #include "seqPVmacros.h"
 
-#define STOP_QUEUE 100
+#define EVENT_QUEUE 100
 
 /* EvFlag, with every event queued for pvGetQ */
 #define EvQueue(_VAR_) ; \
   monitor _VAR_; \
   evflag _VAR_##_mon; \
-  syncq _VAR_ to _VAR_##_mon STOP_QUEUE
+  syncq _VAR_ to _VAR_##_mon EVENT_QUEUE
 
 %%#include <math.h>
 
@@ -40,6 +40,7 @@ double pos_error;
 double act_db;
 int num_retries;
 int coarse_sent;
+int coarse_seen;
 int coarse_limit;
 int stop_looks;
 int pos_looks;
@@ -58,7 +59,7 @@ PV(double,  pos,             "{P}{C}:pos",               NoMon);
 PV(double,  fine_val_put,    "{P}{FM}.VAL",              NoMon);
 PV(double,  fine_rbv,        "{P}{FM}.RBV",              Monitor);
 PV(double,  coarse_rel_put,  "{P}{CM}.RLV",              NoMon);
-PV(double,  coarse_rel,      "{P}{CM}.RLV",              EvFlag);
+PV(double,  coarse_rel,      "{P}{CM}.RLV",              EvQueue);
 PV(double,  coarse_rbv,      "{P}{CM}.RBV",              Monitor);
 PV(double,  coarse_mres,     "{P}{CM}.MRES",             Monitor);
 PV(short,   coarse_dmov,     "{P}{CM}.DMOV",             EvFlag);
@@ -163,11 +164,22 @@ int stopPressedAgain(void)
   return pressed;
 }
 
-/* Whether the motor has taken the RLV of the program's open put since the stop,
-** and not another client's move. */
-int stoppedMoveBegun(void)
+/* Whether since the last call the motor has taken an RLV that may be the program's
+** own, and the put of that is still open. The program knows its own by the value;
+** once it has seen that, an RLV of another value is another client's. */
+int coarseBegun(void)
 {
-  return efTest(coarse_rel_mon) && !pvPutComplete(coarse_rel_put);
+  int begun;
+
+  begun = 0;
+  while (pvGetQ(coarse_rel))
+  {
+    if (coarse_rel == coarse_rel_put || !coarse_seen)
+      begun = 1;
+    if (coarse_rel == coarse_rel_put)
+      coarse_seen = 1;
+  }
+  return begun && !pvPutComplete(coarse_rel_put);
 }
 
 ss combinedMotionMain
@@ -205,7 +217,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "idle -> abort");
     } state abort
 
-    when ( stoppedMoveBegun() )
+    when ( efTest(coarse_rel_mon) && coarseBegun() )
     {
       DEBUG_PRINT(3, "idle -> abort: the move has begun");
     } state abort
@@ -274,7 +286,7 @@ ss combinedMotionMain
       DEBUG_PRINT(3, "readPos -> abort");
     } state abort
 
-    when ( stoppedMoveBegun() )
+    when ( efTest(coarse_rel_mon) && coarseBegun() )
     {
       efSet(set_point_mon);
       DEBUG_PRINT(3, "readPos -> abort: the move has begun");
@@ -455,6 +467,8 @@ ss combinedMotionMain
 
       DEBUG_PRINT1(5, "coarse_disp=%f", coarse_disp);
 
+      coarseBegun();
+      coarse_seen = 0;
       coarse_rel_put = coarse_disp;
       pvPut(coarse_rel_put, ASYNC);
       coarse_sent = 1;
@@ -493,7 +507,7 @@ ss combinedMotionMain
       /* stop the coarse motor -- the fine motor should not be moving right now */
       /* C defect fixed: a put with callback waits until the move it is to
       ** stop has ended. */
-      efClear(coarse_rel_mon);
+      coarseBegun();
       stop_looks = 0;
       coarse_stop_put = 1;
       pvPut(coarse_stop_put);
@@ -507,7 +521,7 @@ ss combinedMotionMain
   ** after 10 s all the same, as in C. */
   state waitStop
   {
-    when ( stoppedMoveBegun() )
+    when ( efTest(coarse_rel_mon) && coarseBegun() )
     {
       DEBUG_PRINT(3, "waitStop -> abort: the move has begun");
     } state abort

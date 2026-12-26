@@ -680,6 +680,13 @@ async fn ends(put: ProcessCompletion) {
     }
 }
 
+/// The values `sub` has seen since the last call.
+fn values(sub: &mut DbSubscription) -> Vec<f64> {
+    std::iter::from_fn(|| sub.try_recv_event().ok())
+        .filter_map(|event| event.value().as_value().and_then(EpicsValue::to_f64))
+        .collect()
+}
+
 /// How often `sub` saw a 1.
 fn ones(sub: &mut DbSubscription) -> usize {
     let mut n = 0;
@@ -1136,13 +1143,39 @@ async fn a_stop_spares_other_moves_while_the_programs_put_is_held() {
     assert_eq!(f64_of(&f.ioc, "X:cm.RBV"), 5.0);
     assert_eq!(f64_of(&f.ioc, "X:flex:stop"), 1.0);
     done(&f).await;
-    put(&f.ioc, "X:cm", -10.0).await;
-    coarse_moving(&f).await;
-    reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
-    assert_eq!(f64_of(&f.ioc, "X:cm.RBV"), -10.0);
+    for (field, value, target) in [("X:cm", -10.0, -10.0), ("X:cm.RLV", 25.0, 15.0)] {
+        put(&f.ioc, field, value).await;
+        coarse_moving(&f).await;
+        reaches(&f.ioc, "X:cm.DMOV", 1.0).await;
+        assert_eq!(f64_of(&f.ioc, "X:cm.RBV"), target);
+    }
     put(&f.ioc, "X:hold", 0.0).await;
     in_state(&f, "idle").await;
     stands(&f).await;
+    seq_stop(f.tid);
+}
+
+/// The program's own move is stopped also when another client has asked for one as far before it.
+#[epics_base_rs::epics_test]
+async fn a_stop_holds_behind_a_move_as_far_as_the_programs() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let f = boot(&[("X:flex:mode", 2.0)]).await;
+    let mut val = DbSubscription::subscribe(&f.ioc, "X:cm.VAL").await.unwrap();
+    let mut rlv = DbSubscription::subscribe(&f.ioc, "X:cm.RLV").await.unwrap();
+    let before = queued(&f, 150.0).await;
+    put(&f.ioc, "X:cm.RLV", 150.0).await;
+    put(&f.ioc, "X:flex:stop", 1.0).await;
+    ends(before).await;
+    stands(&f).await;
+    let taken = values(&mut rlv).into_iter().filter(|&by| by == 150.0);
+    assert_eq!(taken.count(), 2);
+    let targets = values(&mut val);
+    let [.., ours, last] = targets[..] else {
+        panic!("{targets:?}")
+    };
+    assert!(last < ours - 100.0, "{targets:?}");
     seq_stop(f.tid);
 }
 

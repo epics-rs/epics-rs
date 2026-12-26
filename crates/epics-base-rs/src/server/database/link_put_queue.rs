@@ -372,6 +372,45 @@ impl LeftPuts {
     }
 }
 
+/// The last `ca` put of a chain that has come to a record, for the runs asked
+/// for in its wake: an RPRO's, or a local CP link's whose event the chain
+/// posted. Never cleared: places only rise, and one served holds nothing up.
+#[derive(Debug, Default)]
+pub(crate) struct CameWith(AtomicU64);
+
+impl CameWith {
+    pub(super) fn came(&self, puts: ChainPuts) {
+        self.0.fetch_max(puts.last_ca, Ordering::Relaxed);
+    }
+
+    pub(super) fn puts(&self) -> ChainPuts {
+        ChainPuts {
+            last_ca: self.0.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Whether a `scanOnce` of a record waits, and the puts its process stays
+/// behind: 0 with none, else the last one's place over a set bit.
+#[derive(Debug, Default)]
+pub(crate) struct OnceRequest(AtomicU64);
+
+impl OnceRequest {
+    /// `true` for the request that queues the process, `false` for one merged
+    /// into it.
+    pub(crate) fn ask(&self, puts: ChainPuts) -> bool {
+        self.0.fetch_max(puts.last_ca << 1 | 1, Ordering::AcqRel) == 0
+    }
+
+    /// The process begins, and serves every request made before. A
+    /// read-modify-write, so it sees what each of them wrote before asking.
+    pub(crate) fn take(&self) -> ChainPuts {
+        ChainPuts {
+            last_ca: self.0.swap(0, Ordering::AcqRel) >> 1,
+        }
+    }
+}
+
 /// The `ca` place the last `pva` put to one target stays behind, for every
 /// link to it. Used under [`LinkPutQueue::inner`].
 #[derive(Clone, Debug, Default)]
@@ -2391,6 +2430,19 @@ mod tests {
         ) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
             self.stage_put(key, value, waiter, None, &mut ChainPuts::default())
         }
+    }
+
+    #[test]
+    fn a_scan_once_of_several_requests_stays_behind_the_puts_of_each() {
+        let once = OnceRequest::default();
+        let [none, third, fifth] = [0, 3, 5].map(|last_ca| ChainPuts { last_ca });
+        assert_eq!(
+            [third, fifth, none].map(|puts| once.ask(puts)),
+            [true, false, false]
+        );
+        assert_eq!(once.take().last_ca, 5);
+        assert!(once.ask(none));
+        assert_eq!(once.take().last_ca, 0);
     }
 
     thread_local! {

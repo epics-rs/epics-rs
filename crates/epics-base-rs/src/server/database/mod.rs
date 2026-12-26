@@ -46,7 +46,9 @@ pub(crate) use field_io::{
     PutSrc, db_access_debug_putf, render_for_string_target, set_db_access_debug_putf,
 };
 pub use link_put_queue::CpWorker;
-pub(crate) use link_put_queue::{ChainPuts, LeftPuts, LinkForwards, LinkId, PvaTarget};
+pub(crate) use link_put_queue::{
+    CameWith, ChainPuts, LeftPuts, LinkForwards, LinkId, OnceRequest, PvaTarget,
+};
 #[cfg(test)]
 pub(crate) use link_set::HearsBuilds;
 pub use link_set::{

@@ -9,7 +9,7 @@ use crate::server::record::{
 use crate::server::snapshot::Snapshot;
 use crate::types::{EpicsValue, PvString, RecordName};
 
-use super::{InFrame, PvDatabase};
+use super::{ChainPuts, InFrame, ProcStack, PvDatabase};
 
 /// pvxs's `record._options.process` term (`ioc/iocsource.cpp:426-448`)
 /// as the database sees it: how much processing an EXTERNAL client put
@@ -4414,6 +4414,7 @@ impl PvDatabase {
                 &held,
                 notify,
                 NotifyArrival::Fresh,
+                ChainPuts::default(),
             )?;
             (installed, callback)
         };
@@ -4539,6 +4540,11 @@ impl PvDatabase {
             let Some(queued) = rec.write().take_next_notify_restart() else {
                 return;
             };
+            // The read of an async soft input, which its chain asked for.
+            let puts = match queued {
+                DeferredNotify::ProcessGet { .. } => rec.came_with.puts(),
+                _ => ChainPuts::default(),
+            };
             match queued {
                 DeferredNotify::Put(crate::server::record::DeferredNotifyPut {
                     field,
@@ -4581,6 +4587,7 @@ impl PvDatabase {
                             &held,
                             notify,
                             NotifyArrival::Replay,
+                            puts,
                         );
                         (rec, false, None)
                     }
@@ -4607,11 +4614,14 @@ impl PvDatabase {
     /// across the `precord->ppn` assignment and the `dbProcess` it arms
     /// (`:257-262`). Being an `_already_locked` body this contains no `.await`,
     /// so the gate cannot be held across a suspension.
+    ///
+    /// The cycle stays behind `puts`, those of the chain that asked for it.
     fn install_notify_and_process_already_locked(
         &self,
         held: &GatedRecord,
         notify: std::sync::Arc<NotifyWaitSet>,
         arrival: NotifyArrival,
+        puts: ChainPuts,
     ) -> CaResult<NotifyInstall> {
         // The gated cell, not the caller's name: C addresses a notify by
         // `dbCommon *`, so an alias is the same record (`dbNotify.c:492-499`
@@ -4635,7 +4645,7 @@ impl PvDatabase {
             }
             arrival.raise_putf(&mut guard.common);
         }
-        let mut visited = crate::server::database::ProcStack::new();
+        let mut visited = ProcStack::behind(puts);
         self.process_record_with_links_already_locked(&held.name, &mut visited)
             .or_else(CaError::unless_process_status)?;
         Ok(NotifyInstall::Armed)
@@ -6392,7 +6402,8 @@ mod tests {
                 &db.gate_record(b"REPLAY:TAKEN", "", None)
                     .expect("the record is loaded"),
                 NotifyWaitSet::new(client_tx),
-                NotifyArrival::Replay
+                NotifyArrival::Replay,
+                super::ChainPuts::default(),
             )
             .expect("the record is loaded")
             .is_queued(),
@@ -6765,7 +6776,8 @@ mod tests {
                 &db.gate_record(b"REPLAY:FREE", "", None)
                     .expect("the record is loaded"),
                 NotifyWaitSet::new(client_tx),
-                NotifyArrival::Replay
+                NotifyArrival::Replay,
+                super::ChainPuts::default(),
             )
             .expect("the record is loaded")
             .is_armed(),

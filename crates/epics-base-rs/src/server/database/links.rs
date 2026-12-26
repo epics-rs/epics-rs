@@ -4314,6 +4314,9 @@ impl PvDatabase {
         // `notifyCallback`'s `recGblFwdLink`, is active to its targets too.
         let claimed = src.rec.filter(|src| visited.claim(src));
         let status = self.process_admitted_target(src, target_rec, gate, held, visited);
+        if let Some(src) = src.rec {
+            visited.comes_to(src);
+        }
         if let Some(src) = claimed {
             visited.release(src);
         }
@@ -4504,7 +4507,10 @@ impl PvDatabase {
                 DbLinkAnswer::SimplePv { pv, .. } => (None, Some(pv)),
                 DbLinkAnswer::Absent { .. } => (None, None),
                 DbLinkAnswer::External => {
-                    return self.write_db_external(frame, db, src, src_out, out.visited.puts());
+                    let rec = frame.map(|frame| frame.unframed());
+                    return out.visited.stage(rec, |chain| {
+                        self.write_db_external(frame, db, src, src_out, chain)
+                    });
                 }
             },
         };
@@ -4558,6 +4564,7 @@ impl PvDatabase {
     ) -> DbLinkWrite {
         let ls_str = src.ls_string(|| takes_chars(held, to.rec, to.at, to.field));
         let mut tail = super::field_io::PutTail::default();
+        out.visited.comes_to(to.rec);
         let put = self.db_put_at(
             held,
             to,
@@ -5472,14 +5479,9 @@ impl PvDatabase {
             };
             if waits {
                 let mut instance = rec.write();
-                match self.put_link_async(
-                    rec,
-                    &mut instance,
-                    link_field,
-                    &parsed,
-                    val,
-                    visited.puts(),
-                ) {
+                match visited.stage(Some(rec.unframed()), |chain| {
+                    self.put_link_async(rec, &mut instance, link_field, &parsed, val, chain)
+                }) {
                     AsyncPutStatus::Taken => {
                         instance.enter_pact_for_output();
                         return true;
@@ -5572,7 +5574,9 @@ impl PvDatabase {
                 };
                 let link_id = src.link_id(Some(src_rec));
                 let done = src.external_done();
-                match self.put_external(link_id, external, value, done, visited.puts()) {
+                match visited.stage(Some(src_rec.unframed()), |chain| {
+                    self.put_external(link_id, external, value, done, chain)
+                }) {
                     Ok(_) => Ok(()),
                     // `dbCaPutLinkCallback`'s and pvalink's `-1`.
                     Err(()) => Err(DbStatus::FAILED),
@@ -6193,11 +6197,13 @@ impl PvDatabase {
                         }
                         // An external link goes to its lset's `scanForward`
                         // (`dbLink.c:473-479`), the FLNK's own owner.
-                        None => self.scan_forward_external(
-                            rec,
-                            super::processing::ForwardLink::Row(idx),
-                            visited.puts(),
-                        ),
+                        None => visited.stage(Some(rec.unframed()), |chain| {
+                            self.scan_forward_external(
+                                rec,
+                                super::processing::ForwardLink::Row(idx),
+                                chain,
+                            )
+                        }),
                     }
                 }
             }
@@ -6491,11 +6497,11 @@ impl PvDatabase {
     /// `SCAN="Event"` records whose `EVNT` resolves to that name.
     /// No-op for any other record type, or when `VAL` is empty /
     /// resolves to event 0 (`eventNameToHandle` returns NULL).
-    pub(crate) fn dispatch_event_record(&self, rec: InFrame<'_>) {
+    pub(crate) fn dispatch_event_record(&self, rec: InFrame<'_>, puts: ChainPuts) {
         let Some(event) = rec.read().record.software_event().cloned() else {
             return;
         };
-        self.request_event_post(event.into_name());
+        self.request_event_post(event.into_name(), puts);
     }
 
     fn canonical_name(&self, name: impl AsRef<[u8]>) -> RecordName {

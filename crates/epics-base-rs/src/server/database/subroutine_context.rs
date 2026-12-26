@@ -5,7 +5,7 @@
 use std::any::Any;
 use std::sync::{Arc, Weak};
 
-use super::{ProcStack, ProcessCallback, PvDatabase, PvDatabaseInner};
+use super::{ChainPuts, ProcStack, ProcessCallback, PvDatabase, PvDatabaseInner};
 use crate::types::RecordName;
 
 /// The database a record lives in, held weakly so the record never keeps it
@@ -93,17 +93,21 @@ impl PvDatabase {
     /// ends `onceTask` behind what was queued before it (`dbScan.c:179-181`,
     /// :717).
     pub fn scan_once(&self, name: &[u8]) {
+        self.scan_once_behind(name, ChainPuts::default());
+    }
+
+    /// [`Self::scan_once`] on behalf of a run with `puts` behind it.
+    pub(super) fn scan_once_behind(&self, name: &[u8], puts: ChainPuts) {
         let Some((record, cell)) = self.lookup_record(name) else {
             return;
         };
         self.scan_control().admit_once(|| {
-            let Some(ticket) = cell.queue_once() else {
+            let Some(ticket) = cell.queue_once(puts) else {
                 return;
             };
             let db = self.clone();
             crate::runtime::task::background_scan_once_record(Box::new(move || {
-                drop(ticket);
-                let mut visited = ProcStack::new();
+                let mut visited = ProcStack::behind(ticket.start());
                 let _ = db.process_record_with_links_sync(record.as_bytes(), &mut visited);
             }));
         });

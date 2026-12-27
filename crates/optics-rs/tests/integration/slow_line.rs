@@ -9,7 +9,7 @@ use epics_ca_rs::protocol::{
 };
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedReadHalf;
@@ -22,8 +22,6 @@ use tokio::time::{Instant, sleep_until};
 pub const LAG: Duration = Duration::from_millis(200);
 /// More than a program asks between its puts and its look at the motors.
 pub const EVENT_LAG: Duration = Duration::from_secs(2);
-/// More than a short move takes, with every read at its end.
-const MOVE_LAG: Duration = Duration::from_secs(6);
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 pub struct SlowLine {
@@ -36,7 +34,9 @@ struct Fault {
     /// While any is named, reads fail and these are not found.
     lost: watch::Sender<Vec<String>>,
     refused: watch::Sender<usize>,
-    events_lag: OnceLock<Duration>,
+    events_late: AtomicBool,
+    events_kept: watch::Sender<bool>,
+    quick: AtomicBool,
     /// What the client says takes [`LAG`] too.
     both_ways: AtomicBool,
     /// The puts until the one from which on what the client says is kept.
@@ -73,14 +73,20 @@ impl SlowLine {
         self.fault.lost.send_replace(pvs);
     }
 
-    /// What a monitor says arrives long after what a read behind it says.
-    pub fn events_late(&self) {
-        self.fault.events_lag.set(EVENT_LAG).unwrap();
+    /// Whether what the server says takes [`LAG`], as it does from the start.
+    pub fn lags(&self, on: bool) {
+        self.fault.quick.store(!on, Ordering::Relaxed);
     }
 
-    /// What a monitor says of one move arrives in the next.
-    pub fn events_behind_a_move(&self) {
-        self.fault.events_lag.set(MOVE_LAG).unwrap();
+    /// What a monitor says arrives long after what a read behind it says.
+    pub fn events_late(&self) {
+        self.fault.events_late.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether what a monitor says is kept: all of it arrives, in its order, when
+    /// this is over.
+    pub fn keeps_events(&self, on: bool) {
+        self.fault.events_kept.send_replace(on);
     }
 
     pub fn both_ways(&self) {
@@ -284,12 +290,24 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
     };
     let hear = async {
         while let Some((header, said)) = message(&mut from_server).await {
-            let _ = match fault.events_lag.get() {
-                Some(&lag) if header.cmmd == CA_PROTO_EVENT_ADD => {
-                    later.send((deadline_from_now(lag), said))
-                }
-                _ => late.send((deadline_from_now(LAG), said)),
+            let event = header.cmmd == CA_PROTO_EVENT_ADD;
+            let _ = if event && fault.events_late.load(Ordering::Relaxed) {
+                later.send((deadline_from_now(EVENT_LAG), said))
+            } else if event && *fault.events_kept.borrow() {
+                later.send((deadline_from_now(LAG), said))
+            } else if fault.quick.load(Ordering::Relaxed) {
+                late.send((deadline_from_now(Duration::ZERO), said))
+            } else {
+                late.send((deadline_from_now(LAG), said))
             };
+        }
+    };
+    let mut events_kept = fault.events_kept.subscribe();
+    let (kept, mut told) = mpsc::unbounded_channel();
+    let tell_events = async {
+        while let Some(said) = told.recv().await {
+            let _ = events_kept.wait_for(|kept| !*kept).await;
+            let _ = now.send(said);
         }
     };
     let tell = async {
@@ -305,7 +323,8 @@ async fn circuit(near: TcpStream, server: u16, fault: Arc<Fault>) {
         _ = ask => {}
         _ = hear => {}
         _ = lag(answers, now.clone()) => {}
-        _ = lag(events, now.clone()) => {}
+        _ = lag(events, kept) => {}
+        () = tell_events => {}
         _ = tell => {}
     }
 }

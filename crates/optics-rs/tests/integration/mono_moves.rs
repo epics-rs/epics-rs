@@ -69,6 +69,13 @@ static KOHZU: Prog = Prog {
     motors: &["M:th", "M:y", "M:z"],
 };
 
+/// Of a motor's ACCL.
+const AT_ONCE: f64 = 0.01;
+const SLOWLY: f64 = 100.0;
+
+/// Of [`SOFT`], each of them with a readback.
+const SETPOINTS: [&str; 3] = ["E", "Lambda", "Theta"];
+
 static SOFT: Prog = Prog {
     db: concat!(env!("CARGO_MANIFEST_DIR"), "/db/kohzuSeq_soft.db"),
     #[cfg(tokio_backend)]
@@ -329,8 +336,7 @@ async fn remote(prog: &'static Prog, axes: &[Axis], port: u16) -> (Rig, Server) 
     let motors_scan = ScanOwner::start(motors.clone());
     motors.wait_for_pini().await;
     let server = Server::of(&motors, port).await;
-    let (name, factory) = motor_rs::motor_record_factory();
-    let client = super::guarded_motor::client().register_record_type(name, factory);
+    let (client, _) = with_motors(super::guarded_motor::client(), &[]);
     let (ioc, tid, scan) = start(prog, client).await;
     let rig = Rig {
         prog,
@@ -371,9 +377,12 @@ async fn load(prog: &'static Prog, builder: IocBuilder) -> (Arc<PvDatabase>, Sca
     .collect();
     let mut builder = builder.register_record_type("busy", || Box::new(BusyRecord::default()));
     if std::ptr::eq(prog, &SOFT) {
-        builder = builder
-            .db_string("record(bo, \"M:m:SpeedCtrl\") {}\n", &HashMap::new())
-            .unwrap();
+        let records = "record(bo, \"M:m:SpeedCtrl\") {}\n\
+            record(ao, \"M:m:LastRdbk\") {}\n\
+            record(motor, \"M:m:Last\") { field(DTYP, \"Soft Channel\") \
+            field(RDBL, \"M:m:LastRdbk NPP MS\") field(MRES, \"1\") \
+            field(RRES, \"1\") field(URIP, \"Yes\") }\n";
+        builder = builder.db_string(records, &HashMap::new()).unwrap();
     }
     let ioc = builder
         .db_file(prog.db, &macros)
@@ -640,17 +649,31 @@ impl Rig {
     /// Every motor and the program are at rest.
     async fn rests(&self) {
         self.until("all at rest", |r| {
-            r.prog
-                .motors
-                .iter()
-                .all(|m| r.f(&format!("{m}.DMOV")) == 1.0)
+            let motors = r.prog.motors.iter();
+            motors
+                .map(|m| r.f(&format!("{m}.DMOV")))
+                .all(|at| at == 1.0)
+                && r.f(r.prog.moving) == 0.0
+                && r.setpoints_rest()
+                && seq_idle_state(r.tid) == Some("waitForCmnd")
         })
         .await;
-        self.moving_ends().await;
-        self.until("waitForCmnd", |r| {
-            seq_idle_state(r.tid) == Some("waitForCmnd")
-        })
-        .await;
+    }
+
+    /// The soft program's are motor records; a disabled one keeps its DMOV.
+    fn setpoints_rest(&self) -> bool {
+        let rests = |of| ["DMOV", "DISA"].map(|field| self.f(&format!("M:m:{of}.{field}")));
+        !std::ptr::eq(self.prog, &SOFT) || SETPOINTS.iter().all(|of| rests(of).contains(&1.0))
+    }
+
+    /// The soft program's setpoints have done with all they were sent before
+    /// this: soft motors are told in the order of the posts, on one thread, and
+    /// run in that order on another.
+    async fn setpoints_told(&self) {
+        let n = self.f("M:m:LastRdbk") + 1.0;
+        self.put("M:m:LastRdbk", n).await;
+        self.until("the setpoints told", |r| r.f("M:m:Last.RBV") == n)
+            .await;
     }
 
     /// The limit switches of motor `name` stand at `low` and `high` now.
@@ -1031,7 +1054,7 @@ impl Scene {
         r.put(&self.first("BDST"), -self.degree).await;
         r.ready(1.0).await;
         self.request(&r, 14.0).await;
-        self.refused(&r).await;
+        self.refused(&r, 14.0).await;
         assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
         r.put(&self.first("BDST"), 0.0).await;
         self.put_again(&r).await;
@@ -1186,7 +1209,7 @@ impl Scene {
         .await;
         let target = r.f(&format!("{goes}.VAL"));
         line.mend();
-        self.refused(&r).await;
+        self.refused(&r, 14.0).await;
         let off = (r.f(&format!("{goes}.RBV")) - target).abs();
         assert!(off > 0.1 * self.degree, "{}", r.shown());
     }
@@ -1200,21 +1223,22 @@ impl Scene {
     }
 
     /// What a move that a motor did not take leaves for the operator.
-    async fn refused(&self, r: &Rig) {
-        self.not_sent(r, "A motor refused the move").await;
+    async fn refused(&self, r: &Rig, degrees: f64) {
+        self.not_sent(r, degrees, "A motor refused the move").await;
     }
 
-    async fn not_sent(&self, r: &Rig, why: &str) {
-        r.until("the refusal shown", |r| r.s(r.prog.msg1) == why)
-            .await;
-        r.rests().await;
+    async fn not_sent(&self, r: &Rig, degrees: f64, why: &str) {
+        let waits = ("Theta", degrees);
+        r.until("the refusal shown", |r| {
+            r.s(r.prog.msg1) == why || self.lost(r, waits)
+        })
+        .await;
+        self.rests_with(r, waits).await;
         let shown = r.shown();
         assert_eq!(r.s(r.prog.msg1), why, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Set to Manual Mode", "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.mode), 0.0, "{shown}");
-        // devMotorSoft can start the soft E once more when Moving is 0.
-        r.rests().await;
     }
 
     /// The energy still stands as requested, and Put moves there.
@@ -1223,7 +1247,7 @@ impl Scene {
     }
 
     async fn put_to(&self, r: &Rig, degrees: f64) {
-        self.unless_lost(r, self.energy(r, degrees));
+        self.waits_for_put(r, ("Theta", degrees)).await;
         let mut moving = DbSubscription::subscribe(&r.ioc, r.prog.moving)
             .await
             .unwrap();
@@ -1234,7 +1258,7 @@ impl Scene {
     }
 
     /// A motor's limits leave its target out, and Put moves none of them.
-    async fn put_moves_none(&self, r: &Rig, why: &str) {
+    async fn put_moves_none(&self, r: &Rig, degrees: f64, why: &str) {
         let motors = |r: &Rig| -> Vec<f64> {
             let of = |m: &&str| ["VAL", "RBV", "VELO"].map(|f| r.f(&format!("{m}.{f}")));
             r.prog.motors.iter().flat_map(of).collect()
@@ -1242,7 +1266,7 @@ impl Scene {
         r.idle().await;
         let before = motors(r);
         r.put(r.prog.put, 1.0).await;
-        self.not_sent(r, why).await;
+        self.not_sent(r, degrees, why).await;
         assert_eq!(motors(r), before, "{}", r.shown());
     }
 
@@ -1255,7 +1279,7 @@ impl Scene {
         r.idle().await;
         let (was, e) = (r.f(limit), r.f(self.prog.e));
         r.put(limit, at).await;
-        self.put_moves_none(&r, why).await;
+        self.put_moves_none(&r, 14.0, why).await;
         r.put(limit, was).await;
         r.idle().await;
         r.put(self.prog.e, e).await;
@@ -1391,8 +1415,12 @@ impl Scene {
             .an_energy_whose_wavelength_is_refused(&r, "LLM", 9.1)
             .await;
         r.put(self.prog.e, refused).await;
-        r.until("the refusal", |r| r.s(r.prog.msg2) == "Command ignored")
-            .await;
+        let limit = ("E", r.f("M:m:E.LLM"));
+        r.until("the refusal", |r| {
+            r.s(r.prog.msg2) == "Command ignored" || self.lost(r, limit)
+        })
+        .await;
+        self.rests_with(&r, limit).await;
         r.acknowledged("Command ignored").await;
         self.stays(&r).await;
         let (shown, limit) = (r.f(self.prog.e), r.f("M:m:E.LLM"));
@@ -1407,7 +1435,7 @@ impl Scene {
         self.request(&r, 14.0).await;
         r.idle().await;
         r.put("M:th.HLM", 12.0).await;
-        self.put_moves_none(&r, "Theta will exceed soft limits")
+        self.put_moves_none(&r, 14.0, "Theta will exceed soft limits")
             .await;
         r.put("M:th.HLM", 90.0).await;
         self.put_again(&r).await;
@@ -1428,7 +1456,8 @@ impl Scene {
             r.s(r.prog.msg1) == "Z will exceed soft limits"
         })
         .await;
-        self.put_moves_none(&r, "Z will exceed soft limits").await;
+        self.put_moves_none(&r, 7.0, "Z will exceed soft limits")
+            .await;
         r.put("M:z.HLM", 500.0).await;
         self.put_to(&r, 7.0).await;
     }
@@ -1489,7 +1518,7 @@ impl Scene {
     async fn disabled(&self, r: &Rig, motor: &str) {
         r.put(&format!("{motor}.DISP"), 1.0).await;
         self.request(r, 14.0).await;
-        self.refused(r).await;
+        self.refused(r, 14.0).await;
         r.put(&format!("{motor}.DISP"), 0.0).await;
         self.put_again(r).await;
     }
@@ -1510,6 +1539,9 @@ impl Scene {
         for a in &mut self.axes {
             if a.name == last {
                 a.asg = "SHUT";
+            } else if a.name == first {
+                // Not there while the line or the program gets no CPU.
+                a.velo /= 40.0;
             }
         }
         let _line = SlowLine::lay(ports).await;
@@ -1518,7 +1550,7 @@ impl Scene {
         let first = format!("M:{first}.RBV");
         let from = r.f(&first);
         self.request(&r, 14.0).await;
-        self.refused(&r).await;
+        self.refused(&r, 14.0).await;
         let gone = (r.f(&first) - from) / self.degree;
         assert!(gone.abs() < 2.0, "it went on alone; {}", r.shown());
     }
@@ -1583,7 +1615,7 @@ impl Scene {
         r.until("the motors gone", |_| lost_channels() == of_motors)
             .await;
         self.request(&r, 14.0).await;
-        self.refused(&r).await;
+        self.refused(&r, 14.0).await;
         let _line = SlowLine::lay(ports).await;
         r.until("the motors back", |_| lost_channels() == 0).await;
         self.put_again(&r).await;
@@ -1596,6 +1628,12 @@ impl Scene {
             a.accl = 0.01;
         }
         self
+    }
+
+    /// The first motor takes 5 s to a degree: a STOP that comes 3.5 s late still
+    /// finds it short of 10.9.
+    fn goes_slowly(&mut self) {
+        self.axes[0].velo /= 5.0;
     }
 }
 
@@ -1639,46 +1677,80 @@ impl Scene {
     }
 
     async fn held_in(&self, r: &Rig, e: f64, mode: f64) {
-        r.rests().await;
+        self.rests_with(r, ("E", e)).await;
         self.assert_told_of_the_stop(r, mode);
         self.stays(r).await;
         assert!(self.at(r) < 10.9, "{}", r.shown());
         self.assert_shown(r, e);
-        self.assert_stopped_short_of(r, r.f(r.prog.theta));
+        self.assert_not_sent_on(r, r.f(r.prog.theta));
     }
 
     fn assert_shown(&self, r: &Rig, e: f64) {
-        self.unless_lost(r, e);
         assert!(self.e_is(r, e), "not {e}: {}", r.shown());
     }
 
-    /// Ends a round in which the soft program has lost `e`: [`rounds`] makes
-    /// another.
-    fn unless_lost(&self, r: &Rig, e: f64) {
-        if self.lost(r, e) {
+    /// At rest with `waits` still shown, which nothing was sent to.
+    async fn rests_with(&self, r: &Rig, waits: (&str, f64)) {
+        r.rests().await;
+        self.unless_lost(r, waits).await;
+    }
+
+    /// The program is idle with `waits` still shown; one typed in Manual can
+    /// keep Moving 1 until Put.
+    async fn waits_for_put(&self, r: &Rig, waits: (&str, f64)) {
+        if !std::ptr::eq(self.prog, &SOFT) {
+            return;
+        }
+        r.until("Put waited for", |r| {
+            seq_idle_state(r.tid) == Some("waitForCmnd")
+                && (r.f(r.prog.moving) == 1.0 || r.setpoints_rest())
+        })
+        .await;
+        self.unless_lost(r, waits).await;
+    }
+
+    /// Ends a round in which the soft program has lost what `waits`: [`rounds`]
+    /// makes another. A setpoint can be at rest because it has yet to be told of
+    /// the move; once all are told one has fallen or none will, and the program
+    /// puts the others behind it.
+    async fn unless_lost(&self, r: &Rig, waits: (&str, f64)) {
+        if !std::ptr::eq(self.prog, &SOFT) {
+            return;
+        }
+        r.setpoints_told().await;
+        r.until("all fallen or none", |r| {
+            [0, SETPOINTS.len()].contains(&self.fallen(r, waits))
+        })
+        .await;
+        if self.lost(r, waits) {
             tell(LOST);
             std::process::exit(0);
         }
     }
 
-    /// C defect kept: the soft program's E, Lambda and Theta are motor records,
-    /// and those that were not sent can take their readbacks when the motors
-    /// stop.
-    fn lost(&self, r: &Rig, e: f64) -> bool {
-        let at_its_readback = |setpoint| {
-            let [to, at] = ["", "Rdbk"].map(|of| r.f(&format!("M:m:{setpoint}{of}")));
-            (to / at - 1.0).abs() < 1e-4
-        };
-        std::ptr::eq(self.prog, &SOFT)
-            && !self.e_is(r, e)
-            && ["E", "Lambda", "Theta"].into_iter().all(at_its_readback)
+    fn lost(&self, r: &Rig, waits: (&str, f64)) -> bool {
+        self.fallen(r, waits) == SETPOINTS.len()
     }
 
-    /// Stopped on the way to 11 degrees, and not sent on to `held` after that.
-    fn assert_stopped_short_of(&self, r: &Rig, held: f64) {
-        let at = self.at(r);
-        let short = at < 10.9 && (at - held).abs() > 1e-3;
-        assert!(short, "{at} {held} {}", r.shown());
+    /// C defect kept: the soft program's setpoints are motor records, and those
+    /// that were not sent can take their readbacks when the motors stop. How many
+    /// have, with `v` waiting elsewhere in setpoint `of`.
+    fn fallen(&self, r: &Rig, (of, v): (&str, f64)) -> usize {
+        let stands_at = |of: &str, v: f64| (v / r.f(&format!("M:m:{of}Rdbk")) - 1.0).abs() < 1e-4;
+        if !std::ptr::eq(self.prog, &SOFT) || stands_at(of, v) {
+            return 0;
+        }
+        let shown = |of: &&&str| stands_at(of, r.f(&format!("M:m:{of}")));
+        SETPOINTS.iter().filter(shown).count()
+    }
+
+    /// Short of 11 degrees, and not sent on to `held` after the stop. The stop can
+    /// catch the motor just there; it puts VAL to the readback, which no setpoint
+    /// of a program is to the last digit.
+    fn assert_not_sent_on(&self, r: &Rig, held: f64) {
+        let [to, at] = ["VAL", "RBV"].map(|of| r.f(&self.first(of)));
+        let sent_on = to != at && (to / self.degree - held).abs() < 1e-3;
+        assert!(!sent_on && self.at(r) < 10.9, "{held}: {}", r.shown());
     }
 
     fn e_is(&self, r: &Rig, e: f64) -> bool {
@@ -1992,6 +2064,7 @@ impl Scene {
         })
         .await;
         r.idle().await;
+        self.waits_for_put(&r, ("E", typed[1])).await;
         r.put(self.prog.put, 1.0).await;
         self.ends_at(&r, typed[1], 10.6).await;
         self.stays(&r).await;
@@ -2495,7 +2568,8 @@ impl Scene {
     }
 
     /// The Put that waits for the end of the move goes with the stop.
-    async fn a_stop_with_a_manual_put_waiting(self) {
+    async fn a_stop_with_a_manual_put_waiting(mut self) {
+        self.goes_slowly();
         let (r, _) = self.start().await;
         r.ready(0.0).await;
         self.request(&r, 11.0).await;
@@ -2761,7 +2835,8 @@ impl Scene {
         assert_eq!(r.speeds(), speeds, "{}", r.shown());
     }
 
-    async fn a_stop_with_a_request_waiting(self) {
+    async fn a_stop_with_a_request_waiting(mut self) {
+        self.goes_slowly();
         let (r, _) = self.on_the_way().await;
         let e = self.energy(&r, 10.6);
         r.put(self.prog.e, e).await;
@@ -2772,7 +2847,8 @@ impl Scene {
     }
 
     /// Not Put but a new value asks again.
-    async fn a_new_request_after_the_held_one(self) {
+    async fn a_new_request_after_the_held_one(mut self) {
+        self.goes_slowly();
         let (r, _) = self.on_the_way().await;
         let e = self.energy(&r, 10.6);
         r.put(self.prog.e, e).await;
@@ -2802,7 +2878,8 @@ impl Scene {
         self.at_when_done(&r, moving, 10.6).await;
     }
 
-    async fn a_put_before_the_stop(self) {
+    async fn a_put_before_the_stop(mut self) {
+        self.goes_slowly();
         let (r, _) = self.on_the_way().await;
         let e = r.f(self.prog.e);
         r.put(self.prog.put, 1.0).await;
@@ -2837,7 +2914,8 @@ impl Scene {
     }
 
     /// The tweak is shown and told, and not done until Put or a new press.
-    async fn a_stop_with_a_tweak_waiting(self, from: f64, step: &str, unit: f64, up: &str) {
+    async fn a_stop_with_a_tweak_waiting(mut self, from: f64, step: &str, unit: f64, up: &str) {
+        self.goes_slowly();
         let (r, e) = self.tweaked_on_the_way(from, step, unit, up).await;
         self.stop(&r).await;
         r.until("the tweak taken", |r| r.f(up) == 0.0).await;
@@ -2847,7 +2925,7 @@ impl Scene {
         assert_eq!(r.f(r.prog.mode), 1.0, "{shown}");
         assert_eq!(r.f(r.prog.alert), 1.0, "{shown}");
         assert_eq!(r.s(r.prog.msg2), "Hit MOVE to do it", "{shown}");
-        self.assert_stopped_short_of(&r, 10.6);
+        self.assert_not_sent_on(&r, 10.6);
         self.stays(&r).await;
         self.put_to(&r, 10.6).await;
         r.rests().await;
@@ -2862,7 +2940,8 @@ impl Scene {
 
     /// What else the program looks at, set in the move, moves no motor after
     /// the stop.
-    async fn a_stop_with_a_setting_waiting(self, pv: &str, by: f64) {
+    async fn a_stop_with_a_setting_waiting(mut self, pv: &str, by: f64) {
+        self.goes_slowly();
         let (r, _) = self.on_the_way().await;
         r.put(pv, r.f(pv) + by).await;
         self.stop(&r).await;
@@ -2872,7 +2951,8 @@ impl Scene {
         self.stays(&r).await;
     }
 
-    async fn a_stop_with_a_world_tweak_waiting(self) {
+    async fn a_stop_with_a_world_tweak_waiting(mut self) {
+        self.goes_slowly();
         let (r, _) = self.start().await;
         r.put("M:HR1_worldTweakAI", 2_000.0).await;
         let _moving = self.sent_to(&r, 11.0).await;
@@ -2882,7 +2962,7 @@ impl Scene {
         r.until("the tweak taken", |r| r.f("M:HR1_worldIncBO") == 0.0)
             .await;
         r.rests().await;
-        self.assert_stopped_short_of(&r, r.f("M:HR1_phi1SetAO") / self.degree);
+        self.assert_not_sent_on(&r, r.f("M:HR1_phi1SetAO") / self.degree);
         self.stays(&r).await;
     }
 
@@ -2970,18 +3050,16 @@ impl Scene {
         assert!((self.at(&r) - 10.5).abs() < 1e-3, "{}", r.shown());
     }
 
-    /// The first motor takes 5 s to a degree: a STOP that is late by 3.5 s still
-    /// finds it short of 10.9.
     async fn a_put_callback_over_a_stop(mut self) {
-        self.axes[0].velo /= 5.0;
+        self.goes_slowly();
         let (r, _) = self.on_the_way().await;
         let e = self.energy(&r, 10.6);
         let put = self.put_callback(&r, 10.6).await;
         self.stop(&r).await;
         self.completes(&r, put).await;
-        r.rests().await;
+        self.rests_with(&r, ("E", e)).await;
         self.assert_told_of_the_stop(&r, 1.0);
-        self.assert_stopped_short_of(&r, 10.6);
+        self.assert_not_sent_on(&r, 10.6);
         self.stays(&r).await;
         self.assert_shown(&r, e);
     }
@@ -3037,7 +3115,8 @@ impl Scene {
     /// Theta takes a step below 0 from its motor, before the limits are set.
     /// Lambda's and E's records are held in the STOP: the program goes by the
     /// last echo it sees, and theirs moves nothing.
-    async fn a_stop_with_a_negative_step(self) {
+    async fn a_stop_with_a_negative_step(mut self) {
+        self.goes_slowly();
         let (r, _) = self.start().await;
         let field = |name: &str| self.prog.theta.replace(".VAL", name);
         let limits = [".HLM", ".LLM"].map(|m| (field(m), r.f(&field(m))));
@@ -3050,13 +3129,14 @@ impl Scene {
         self.stop(&r).await;
         r.rests().await;
         self.put_goes_on(&r).await;
-        let others = ["M:m:Lambda.DISA", "M:m:E.DISA"];
+        let others = ["M:m:Lambda", "M:m:E"];
         for pv in others {
-            r.put(pv, 1.0).await;
+            r.put(&format!("{pv}.DISA"), 1.0).await;
         }
         self.stop_ends_it(&r).await;
         for pv in others {
-            r.put(pv, 0.0).await;
+            r.put(&format!("{pv}.DISA"), 0.0).await;
+            r.put(&format!("{pv}.PROC"), 1.0).await;
         }
         self.put_to(&r, r.f(self.prog.theta)).await;
     }
@@ -3105,7 +3185,8 @@ impl Scene {
     }
 
     /// A record of the site that processes the energy to read it.
-    async fn a_site_that_reads_the_energy(self) {
+    async fn a_site_that_reads_the_energy(mut self) {
+        self.goes_slowly();
         let site = format!(
             r#"record(calc, "T:reads") {{
                 field(INPA, "{} PP NMS") field(CALC, "A") field(SCAN, ".1 second")
@@ -3201,7 +3282,7 @@ impl Scene {
         r.put(self.prog.e, e).await;
         r.until("the first motor on its switch", |r| self.on_switch(r))
             .await;
-        r.rests().await;
+        self.rests_with(&r, ("E", e)).await;
         self.assert_switch_told(&r, &[self.hit]);
         self.assert_shown(&r, e);
         // A soft motor typed at while it moved raises Moving once more at Done.
@@ -3217,7 +3298,7 @@ impl Scene {
         let go = self.held_before_the_drive(&r, &hold, 11.0).await;
         self.request(&r, 10.6).await;
         drop(go);
-        self.refused(&r).await;
+        self.refused(&r, 10.6).await;
         self.stays(&r).await;
         r.put(&last, 0.0).await;
         self.put_to(&r, 10.6).await;
@@ -3231,7 +3312,7 @@ impl Scene {
         let _moving = self.sent_to(&r, 11.0).await;
         self.under_way(&r).await;
         self.request(&r, 10.6).await;
-        self.refused(&r).await;
+        self.refused(&r, 10.6).await;
         self.stays(&r).await;
         r.put(&last, 0.0).await;
         self.put_to(&r, 10.6).await;
@@ -3693,7 +3774,8 @@ impl Scene {
     }
 
     /// Each soft setpoint takes the readback A, or the one before it, D, for its
-    /// value when `calc` turns true, in which C is M:fall.
+    /// value when `calc` turns true, in which C is M:fall, D and E are the
+    /// readbacks before A, and F says whether it was true.
     fn falling(&self, calc: &str, to: &str) -> String {
         let of = |(i, pv): (usize, &&str)| {
             let motor = pv.trim_end_matches(".VAL");
@@ -3701,10 +3783,12 @@ impl Scene {
                 "record(ao, \"{motor}Rdbk\") {{ field(FLNK, \"M:fall{i}\") }}\n\
                  record(calcout, \"M:fall{i}\") {{ field(INPA, \"{motor}Rdbk\")\
                  field(INPB, \"{motor}.MRES\") field(INPC, \"M:fall\") field(INPD, \"M:was{i}\")\
+                 field(INPE, \"M:was{i}.A\") field(INPF, \"M:fall{i}\")\
                  field(CALC, \"{calc}\") field(OOPT, \"Transition To Non-zero\")\
                  field(DOPT, \"Use OCAL\") field(OCAL, \"NINT({to}/B)*B\")\
                  field(OUT, \"{pv} PP\") field(FLNK, \"M:was{i}\") }}\n\
-                 record(calc, \"M:was{i}\") {{ field(INPA, \"{motor}Rdbk\") field(CALC, \"A\") }}\n"
+                 record(calc, \"M:was{i}\") {{ field(INPA, \"M:was{i}\")\
+                 field(INPB, \"{motor}Rdbk\") field(CALC, \"B\") }}\n"
             )
         };
         let setpoints = [self.prog.e, self.prog.lambda, self.prog.theta];
@@ -3717,11 +3801,16 @@ impl Scene {
     /// Soft E, Lambda and Theta are motor records: one that was sent as a move
     /// ended takes for its value, once in the next move, the readback that was
     /// told, or the one `before` it. Nobody asks for that, and each shows again
-    /// what it was sent to, or what was `typed` there.
+    /// what it was sent to, or what was `typed` there. A record hears only of a
+    /// readback that changed.
     async fn setpoints_that_fall_on_the_way(self, before: bool, typed: Option<char>) {
         let p = self.prog;
-        let to = if before { "D" } else { "A" };
-        let records = self.falling("C", to);
+        let (calc, to) = if before {
+            ("F||(C&&A#D&&D#E)", "D")
+        } else {
+            ("F||(C&&A#D)", "A")
+        };
+        let records = self.falling(calc, to);
         let r = local_on(IocBuilder::new(), p, &self.axes, &records).await;
         self.auto(&r).await;
         self.crawls(&r).await;
@@ -3904,7 +3993,8 @@ impl Scene {
     }
 
     /// The older one is not done after the stop, and the newer one is.
-    async fn a_stop_between_two(self, orders: &[&str]) {
+    async fn a_stop_between_two(mut self, orders: &[&str]) {
+        self.goes_slowly();
         let (r, _) = self.start().await;
         for kinds in orders {
             let (older, shown) = (self.all_for(&r, 10.5), self.all_for(&r, 10.6));
@@ -3925,7 +4015,8 @@ impl Scene {
     }
 
     /// Neither is done, and the last one is what Put does.
-    async fn a_stop_behind_two(self, orders: &[&str]) {
+    async fn a_stop_behind_two(mut self, orders: &[&str]) {
+        self.goes_slowly();
         let (r, _) = self.start().await;
         for kinds in left(orders) {
             let (typed, shown) = (self.typed(&r, kinds), self.all_for(&r, 10.6));
@@ -4001,9 +4092,8 @@ impl Scene {
             .await;
             // Until then the program goes on giving the motor its speed.
             r.put(&last, 0.0).await;
-            self.refused(&r).await;
+            self.refused(&r, 10.6).await;
             self.stays(&r).await;
-            self.unless_lost(&r, shown[0].1);
             self.shows(&r, &shown);
             assert_eq!(r.speeds(), speeds, "{}", r.shown());
             self.put_to(&r, 10.6).await;
@@ -4477,7 +4567,8 @@ impl Scene {
     }
 
     /// The end of a move that was stopped holds all that is typed by then.
-    async fn a_stop_in_the_move_of_a_request_never_told(self) {
+    async fn a_stop_in_the_move_of_a_request_never_told(mut self) {
+        self.goes_slowly();
         let (r, _) = self.start().await;
         let e = self.energy(&r, 10.5);
         let _moving = self.sent_to(&r, 11.0).await;
@@ -4551,21 +4642,27 @@ impl Scene {
         let mut behind_the_pass = self.hold(&r, &hold, "waitForCmndReady");
         drop(behind_the_move);
         loop {
-            r.until("held behind a pass", |_| hold.lock().unwrap().is_none())
-                .await;
-            self.unless_lost(&r, waits);
-            if (r.f(self.prog.theta) - 11.0).abs() < 1e-3 {
+            r.until("held behind a pass", |r| {
+                hold.lock().unwrap().is_none() || self.lost(r, ("E", waits))
+            })
+            .await;
+            if self.lost(&r, ("E", waits)) {
+                self.unless_lost(&r, ("E", waits)).await;
+            }
+            if (r.f(self.prog.theta) - 11.0).abs() < 1e-3 && r.f(self.prog.e) == waits {
                 break;
             }
             // STOP, told to be 0 again, takes the program there once more.
             behind_the_pass = self.hold(&r, &hold, "waitForCmndReady");
         }
-        assert_eq!(r.f(self.prog.e), waits, "{}", r.shown());
         self.stop_all(&r).await;
         r.put(self.prog.e, e).await;
         drop(behind_the_pass);
-        r.until("10.5 degrees", |r| (self.at(r) - 10.5).abs() < 1e-3)
-            .await;
+        r.until("10.5 degrees", |r| {
+            (self.at(r) - 10.5).abs() < 1e-3 || self.lost(r, ("E", e))
+        })
+        .await;
+        self.unless_lost(&r, ("E", e)).await;
         self.ends_at(&r, e, 10.5).await;
     }
 
@@ -4607,17 +4704,17 @@ impl Scene {
         *waits.lock().unwrap() = Some(r.tid);
         drop(behind_the_move);
         r.until("the new one typed", |r| {
-            waits.lock().unwrap().is_none() || self.lost(r, held)
+            waits.lock().unwrap().is_none() || self.lost(r, ("E", held))
         })
         .await;
         if waits.lock().unwrap().is_some() {
-            self.unless_lost(&r, held);
+            self.unless_lost(&r, ("E", held)).await;
         }
         r.until("the energy reached", |r| {
-            (r.f(self.prog.e_rdbk) / e - 1.0).abs() < 1e-5 || self.lost(r, e)
+            (r.f(self.prog.e_rdbk) / e - 1.0).abs() < 1e-5 || self.lost(r, ("E", e))
         })
         .await;
-        self.unless_lost(&r, e);
+        self.unless_lost(&r, ("E", e)).await;
         self.reached(&r, e).await;
         let sent = std::iter::from_fn(|| sent.try_recv_event().ok());
         let sent: Vec<f64> = sent
@@ -4639,16 +4736,18 @@ impl Scene {
             self.request(&r, 11.0).await;
             r.idle().await;
             let stands = task::Instant::now();
-            r.idle().await;
             r.put(self.prog.put, 1.0).await;
-            // not-a-wait: the operator's gap, under test.
-            task::sleep(Duration::from_millis(20)).await;
+            // The program does not tell the order of two it hears in one look. It
+            // answers OperAck behind the one that finds Put.
+            r.put(self.prog.ack, 1.0).await;
+            r.until("OperAck taken", |r| r.f(r.prog.ack) == 0.0).await;
             self.stop(&r).await;
             // not-a-wait: whether the STOP came in that time; if not, once more.
-            in_time = stands.elapsed() < Duration::from_millis(90);
+            in_time = stands.elapsed() < Duration::from_millis(50);
             r.until("Put taken", |r| r.f(r.prog.put) == 0.0).await;
             r.rests().await;
         }
+        self.unless_lost(&r, ("Theta", 11.0)).await;
         assert!((self.at(&r) - 10.0).abs() < 1e-3, "{}", r.shown());
         let told = r.s(r.prog.msg1);
         assert_eq!(told, "Move stopped, new request not done", "{}", r.shown());
@@ -4656,14 +4755,15 @@ impl Scene {
         self.put_to(&r, 11.0).await;
     }
 
-    async fn a_put_in_somebody_else_s_motion_then_a_stop(self) {
+    async fn a_put_in_somebody_else_s_motion_then_a_stop(mut self) {
+        self.goes_slowly();
         let (r, _) = self.start().await;
         self.drive(&r, 12.0).await;
         self.under_way(&r).await;
         self.request(&r, 11.8).await;
         r.put(self.prog.put, 1.0).await;
         self.stop(&r).await;
-        r.rests().await;
+        self.rests_with(&r, ("Theta", 11.8)).await;
         assert_eq!(r.f(self.prog.put), 0.0, "{}", r.shown());
         assert!(self.at(&r) < 11.7, "{}", r.shown());
         self.stays(&r).await;
@@ -4686,6 +4786,13 @@ impl Scene {
             r.put(&format!("{m}.VELO"), way / 5.0).await;
         }
         there
+    }
+
+    /// Motor `i` takes `accl` seconds to its speed, which no program looks at.
+    /// [`SLOWLY`] it is far from its end also when the test got no CPU for longer
+    /// than [`Self::crawls`] lets a motor take.
+    async fn starts_in(&self, r: &Rig, i: usize, accl: f64) {
+        r.put(&format!("{}.ACCL", self.prog.motors[i]), accl).await;
     }
 
     /// Motor `i` was stopped on its way, and the others are `there`.
@@ -4714,6 +4821,8 @@ impl Scene {
             self.put_to(r, 10.0).await;
             self.request(r, degrees).await;
             r.idle().await;
+            let last = self.prog.motors.len() - 1;
+            self.starts_in(r, last, SLOWLY).await;
             let mut stops = Stops::of(r).await;
             let go = self.hold(r, hold, "move");
             r.put(self.prog.put, 1.0).await;
@@ -4725,7 +4834,8 @@ impl Scene {
             task::sleep(hearing).await;
             hearing *= 4;
             drop(go);
-            r.rests().await;
+            self.rests_with(r, ("Theta", degrees)).await;
+            self.starts_in(r, last, AT_ONCE).await;
             if r.s(self.prog.msg1) == "Move stopped, new request not done" {
                 return stops.so_far();
             }
@@ -4818,6 +4928,7 @@ impl Scene {
         } else {
             r.until("the program told", |r| slipped(r.f(told))).await;
         }
+        self.starts_in(r, last, SLOWLY).await;
         there
     }
 
@@ -4850,6 +4961,8 @@ impl Scene {
         task::sleep(Duration::from_millis(300)).await;
         drop(go);
         r.rests().await;
+        let [_, last] = self.sent_last_two();
+        self.starts_in(&r, last, AT_ONCE).await;
         self.assert_stopped_where_it_slipped(&r, &there, &mut stops);
         self.put_to(&r, 11.0).await;
     }
@@ -4863,9 +4976,11 @@ impl Scene {
         next: f64,
     ) {
         let line = SlowLine::lay(ports).await;
+        line.lags(false);
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;
         let there = self.one_slipped(&r).await;
+        line.lags(true);
         let mut stops = Stops::of(&r).await;
         line_is(&line);
         line.keep_from_put(there.len());
@@ -4878,6 +4993,7 @@ impl Scene {
         task::sleep(hearing).await;
         line.pass_on();
         r.rests().await;
+        self.starts_in(&r, last, AT_ONCE).await;
         self.assert_stopped_where_it_slipped(&r, &there, &mut stops);
         if next == 11.0 {
             self.put_to(&r, next).await;
@@ -4916,12 +5032,15 @@ impl Scene {
         typed_behind: Option<f64>,
     ) {
         let line = SlowLine::lay(ports).await;
+        line.lags(false);
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;
         let there = self.crawls(&r).await;
+        line.lags(true);
         let mut stops = Stops::of(&r).await;
         line_is(&line);
         let last = self.sent_last();
+        self.starts_in(&r, last, SLOWLY).await;
         line.keep_from_put(self.prog.motors.len());
         self.request(&r, 11.0).await;
         line.keeps().await;
@@ -4933,8 +5052,9 @@ impl Scene {
         // not-a-wait: the way of the event to the program.
         task::sleep(hearing).await;
         line.pass_on();
-        r.rests().await;
         let shown = typed_behind.unwrap_or(11.0);
+        self.rests_with(&r, ("Theta", shown)).await;
+        self.starts_in(&r, last, AT_ONCE).await;
         self.assert_told_of_the_stop(&r, 1.0);
         self.assert_only_this_one_stopped(&r, last, &there);
         let mut told = vec![0; self.prog.motors.len()];
@@ -4978,12 +5098,15 @@ impl Scene {
     #[cfg(tokio_backend)]
     async fn a_stop_ahead_of_ours_ends_theirs(self, ports: [u16; 2]) {
         let line = SlowLine::lay(ports).await;
+        line.lags(false);
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;
         let there = self.crawls(&r).await;
+        line.lags(true);
         let mut stops = Stops::of(&r).await;
         line.events_late();
         let last = self.sent_last();
+        self.starts_in(&r, last, SLOWLY).await;
         let of_last = |field: &str| format!("{}.{field}", self.prog.motors[last]);
         line.keep_from_put(self.prog.motors.len());
         self.request(&r, 11.0).await;
@@ -4998,7 +5121,8 @@ impl Scene {
         // not-a-wait: STOP and the VAL it set back are told before ours arrives.
         task::sleep(EVENT_LAG).await;
         line.pass_on();
-        r.rests().await;
+        self.rests_with(&r, ("Theta", 11.0)).await;
+        self.starts_in(&r, last, AT_ONCE).await;
         self.assert_told_of_the_stop(&r, 1.0);
         self.assert_only_this_one_stopped(&r, last, &there);
         let mut told = vec![0; self.prog.motors.len()];
@@ -5014,12 +5138,15 @@ impl Scene {
     #[cfg(tokio_backend)]
     async fn a_stop_behind_its_setpoint(self, ports: [u16; 2]) {
         let line = SlowLine::lay(ports).await;
+        line.lags(false);
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;
         let there = self.crawls(&r).await;
+        line.lags(true);
         let mut stops = Stops::of(&r).await;
         line.events_late();
         let last = self.sent_last();
+        self.starts_in(&r, last, SLOWLY).await;
         let of_last = |field: &str| format!("{}.{field}", self.prog.motors[last]);
         let said = r.s(self.prog.msg1);
         let _moving = self.sent_to(&r, 11.0).await;
@@ -5027,6 +5154,7 @@ impl Scene {
             .await;
         r.put(&of_last("STOP"), 1.0).await;
         r.rests().await;
+        self.starts_in(&r, last, AT_ONCE).await;
         self.assert_only_this_one_stopped(&r, last, &there);
         let mut told = vec![0; self.prog.motors.len()];
         told[last] = 1;
@@ -5041,9 +5169,11 @@ impl Scene {
     #[cfg(tokio_backend)]
     async fn a_stop_ahead_to_where_it_stands(self, ports: [u16; 2]) {
         let line = SlowLine::lay(ports).await;
+        line.lags(false);
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;
         self.crawls(&r).await;
+        line.lags(true);
         let mut stops = Stops::of(&r).await;
         line.events_late();
         let last = self.sent_last();
@@ -5065,20 +5195,28 @@ impl Scene {
     #[cfg(tokio_backend)]
     async fn a_stop_told_in_the_next_move(self, ports: [u16; 2]) {
         let line = SlowLine::lay(ports).await;
+        line.lags(false);
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;
         self.crawls(&r).await;
+        line.lags(true);
         let mut stops = Stops::of(&r).await;
-        line.events_behind_a_move();
+        line.keeps_events(true);
         let last = self.sent_last();
         let of_last = |field: &str| format!("{}.{field}", self.prog.motors[last]);
+        self.starts_in(&r, last, SLOWLY).await;
         let moving = self.sent_to(&r, 10.05).await;
         r.until("the last one under way", |r| r.f(&of_last("DMOV")) == 0.0)
             .await;
         r.put(&of_last("STOP"), 1.0).await;
         let mut moving = moving;
         while moving.recv_f64().await != Some(0.0) {}
+        self.starts_in(&r, last, AT_ONCE).await;
+        let was = r.f(&of_last("VAL"));
         let moving = self.sent_to(&r, 11.0).await;
+        r.until("the last one sent", |r| r.f(&of_last("VAL")) != was)
+            .await;
+        line.keeps_events(false);
         self.at_when_done(&r, moving, 11.0).await;
         let mut told = vec![0; self.prog.motors.len()];
         told[last] = 1;
@@ -5103,7 +5241,7 @@ impl Scene {
         // not-a-wait: the way of the event to the program, which is held.
         task::sleep(Duration::from_millis(300)).await;
         drop(go);
-        self.refused(&r).await;
+        self.refused(&r, 11.0).await;
         r.put(&format!("{first}.DISP"), 0.0).await;
         self.put_to(&r, 11.0).await;
     }
@@ -5119,7 +5257,7 @@ impl Scene {
         })
         .await;
         r.put("M:p2.STOP", 1.0).await;
-        self.refused(&r).await;
+        self.refused(&r, 14.0).await;
         r.put("M:p1.DISP", 0.0).await;
         self.put_again(&r).await;
     }
@@ -5162,7 +5300,8 @@ impl Scene {
     /// The same for hrCtl, which only asks its motors on the way: phi 1 is
     /// stopped before it is sent.
     #[cfg(tokio_backend)]
-    async fn a_stop_in_hr_s_drive(self, ports: [u16; 2]) {
+    async fn a_stop_in_hr_s_drive(mut self, ports: [u16; 2]) {
+        self.goes_slowly();
         let _line = SlowLine::lay(ports).await;
         let (r, _server) = remote(self.prog, &self.axes, ports[1]).await;
         self.auto(&r).await;

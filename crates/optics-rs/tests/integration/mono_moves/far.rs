@@ -248,7 +248,7 @@ impl Scene {
         r.put(r.prog.put, 1.0).await;
         far.back(async |r| self.request(r, 10.7).await).await;
         r.until("Put taken back", |r| r.f(r.prog.put) == 0.0).await;
-        r.rests().await;
+        self.rests_with(r, ("Theta", 10.7)).await;
         assert!(self.at(r) < 10.601, "{}", r.shown());
         r.put(r.prog.put, 1.0).await;
         self.ends_there(r, 10.7).await;

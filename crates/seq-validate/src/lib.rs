@@ -136,7 +136,17 @@ program!(assign_monitor, "assignMonitor");
 program!(assign_req, "assignReq");
 program!(cond_first, "condFirst");
 program!(cond_text, "condText"; use epics_seq_rs::c::{strcmp, strcpy, strlen};);
-program!(flush_queue, "flushQueue");
+program!(flush_queue, "flushQueue",
+    r#"#include <sched.h>"# => {},
+    r#"#include <time.h>"# => {},
+    r#"static int yield_us(void) { struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); sched_yield(); clock_gettime(CLOCK_MONOTONIC, &b); return (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000; }"# => {
+        fn yield_us() -> i32 {
+            let began = std::time::Instant::now();
+            std::thread::yield_now();
+            began.elapsed().as_micros() as i32
+        }
+    }
+);
 program!(for_scope, "forScope");
 program!(hidden_names, "hiddenNames",
     r#"static int count = 5;"# => {},

@@ -190,8 +190,8 @@ fn mask_addresses(diag: &str) -> String {
 /// threads were scheduled, so they vary in C too: safeMonitor's `cnt` as
 /// `read` enters, and how many puts `write` makes before the `exit` (3 of
 /// 768 C runs, 384 at a time, differ), and how many rounds flushQueue makes
-/// in its time. Their texts are held to C's with each number masked, the
-/// diagnostics as a set.
+/// in its time and how long its yields take. Their texts are held to C's with
+/// each number masked, the diagnostics as a set.
 const SCHEDULED: &[&str] = &["safeMonitor", "flushQueue"];
 
 /// `text` with each number, `26.0` say, as `#`.

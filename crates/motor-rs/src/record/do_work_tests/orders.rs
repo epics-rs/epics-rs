@@ -914,6 +914,36 @@ fn go_in_set_mode_starts_no_axis_dol_drives_once_set_is_0() {
     }
 }
 
+/// Go in SET mode ends a paused motion whichever leg it stopped in, inside the
+/// delay and after it. Neither SET mode nor the end of that leg does.
+#[test]
+fn only_go_in_set_mode_ends_a_paused_leg() {
+    for (backlash, leg) in [(0, "half"), (1, "half"), (1, "end;half")] {
+        for (halt, goes_on) in [("SPMG 1", true), ("SPMG 0", false), ("STOP 1", false)] {
+            for halted in ["SET 1;HALT;end", "HALT;SET 1;end", "HALT;end;SET 1"] {
+                for delay in ["scan", "delay"] {
+                    for (go, after) in [
+                        ("SPMG 3;SET 0", false),
+                        ("SPMG 2;SET 0", false),
+                        ("SET 0;SPMG 3", goes_on),
+                    ] {
+                        let halted = halted.replace("HALT", halt);
+                        let orders = format!(
+                            "RTRY 3;DLY 1;BDST {backlash};LOOP;dol -5;{leg};{halted};{delay}"
+                        );
+                        let mut stage = Stage::run(&orders);
+                        let place = if after { -5.0 } else { steps(stage.place) };
+                        stage.go_on(&format!("{go};settle;scan;settle"));
+                        assert_eq!(stage.ends(), [-5.0, place, 0.0], "{orders};{go}");
+                        stage.go_on("SPMG 3;dol 6;settle");
+                        assert_eq!(stage.ends(), [6.0, 6.0, 0.0], "{orders};{go}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What waited outside SET mode is no order after it either: in the delay of a
 /// STOP, behind a STOP of a paused motion, or used up by the end of that motion.
 #[test]

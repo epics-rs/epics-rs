@@ -641,9 +641,10 @@ impl MotorRecord {
             // "Just in case" (C 1870): a servo may still be settling. VAL stays
             // where the last move left it, and Go does not try it again.
             if !self.internal.sent.is_over() && self.misses_target() {
-                self.internal.sent.phase = match self.internal.sent.phase {
-                    Phase::Paused | Phase::GivenUp | Phase::Short => Phase::Dropped,
-                    _ => Phase::Missed,
+                self.internal.sent.phase = if self.internal.sent.ended_short() {
+                    Phase::Dropped
+                } else {
+                    Phase::Missed
                 };
             }
             // The Go this pass brought too ends an idle Pause.
@@ -1593,7 +1594,7 @@ impl MotorRecord {
         }
         let sent = self.internal.sent;
         let waits = self.target_waits() && sent.phase != Phase::Running;
-        if waits || sent.is_held() {
+        if waits || sent.ended_short() {
             self.keep_dol_target();
         }
     }
@@ -1614,7 +1615,7 @@ impl MotorRecord {
     }
 
     fn leave_paused_target(&mut self) {
-        if self.internal.sent.is_held() || self.internal.sent.phase == Phase::Short {
+        if self.internal.sent.ended_short() {
             self.take_place();
         }
     }

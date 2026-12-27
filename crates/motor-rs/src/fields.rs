@@ -671,6 +671,11 @@ impl Sent {
         matches!(self.phase, Phase::Paused | Phase::GivenUp)
     }
 
+    /// Ended short of the target, whether or not anything is to take it up again.
+    pub(crate) fn ended_short(&self) -> bool {
+        self.is_held() || self.phase == Phase::Short
+    }
+
     pub(crate) fn rest(&mut self) {
         if self.phase == Phase::Running {
             self.phase = Phase::Rested;

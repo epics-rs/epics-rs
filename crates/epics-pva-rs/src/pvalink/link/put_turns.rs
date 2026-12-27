@@ -424,10 +424,20 @@ async fn away(channels: usize, bound: Duration) -> Bench {
 }
 
 async fn on(server: Server, channels: usize, bound: Duration) -> Bench {
+    let client = PvaClient::builder().server_addr(server.addr);
+    of(server, client.timeout(bound).build(), channels).await
+}
+
+/// `channels` of a client that searches at `nobody`, for the test to answer.
+async fn searching(nobody: &std::net::UdpSocket, channels: usize) -> Bench {
     let client = PvaClient::builder()
-        .server_addr(server.addr)
-        .timeout(bound)
-        .build();
+        .auto_addr_list(false)
+        .addr_list(vec![nobody.local_addr().unwrap().into()]);
+    let client = client.timeout(NEVER).build();
+    of(Server::start(true), client, channels).await
+}
+
+async fn of(server: Server, client: PvaClient, channels: usize) -> Bench {
     let mut links = Vec::new();
     for pv in (0..channels).map(pv_name) {
         client.channel(&pv).await.unwrap();
@@ -488,6 +498,18 @@ impl Bench {
             let channel = self.connect(pv).await;
             until("server found", || channel.is_to_create()).await;
         }
+    }
+
+    /// Answers `pv`'s search with the server, once it searches.
+    async fn found(&self, pv: usize) {
+        let channel = self.channel(pv).await;
+        let hit = crate::client_native::search_engine::SearchHit {
+            server: self.server.addr,
+            guid: [7; 12],
+            proto: "tcp".into(),
+            peer_version: 2,
+        };
+        until("search", || channel.answer_search(&hit)).await;
     }
 
     async fn log_in(&mut self) {
@@ -1613,6 +1635,47 @@ async fn a_channel_that_is_not_created_holds_no_other_back() {
             bench.finish(A, Step::Init).await;
             done(a).await;
         }
+    }
+}
+
+/// A link that comes to a PV whose CREATE_CHANNEL has no reply has it search
+/// again, and the same server answers, or another one.
+#[epics_macros_rs::epics_test]
+async fn a_channel_found_twice_holds_no_other_back() {
+    for (elsewhere, refused) in [(false, false), (false, true), (true, false), (true, true)] {
+        let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut bench = searching(&nobody, 2).await;
+        let [a, b] = value_and_forward(&bench).map(Task::let_go);
+        bench.found(A).await;
+        bench.log_in().await;
+        let [create] = bench.server.read_of([(A, Step::Create)]).await;
+        let mut first = elsewhere.then(|| {
+            let other = Server::start(true);
+            std::mem::replace(&mut bench.server, other)
+        });
+        let link = bench.client.connect(&pv_name(A)).exec().await.unwrap();
+        bench.found(A).await;
+        bench.found(B).await;
+        if elsewhere {
+            bench.log_in().await;
+        }
+        bench.answer_each(Step::Create, &[B]).await;
+        bench.finish(B, Step::Init).await;
+        done(b).await;
+
+        let asked = first.as_ref().unwrap_or(&bench.server);
+        if refused {
+            asked.refuse(&create);
+            bench.answer_each(Step::Create, &[A]).await;
+        } else {
+            asked.answer(&create);
+            if let Some(first) = &mut first {
+                std::mem::swap(first, &mut bench.server);
+            }
+        }
+        bench.finish(A, Step::Init).await;
+        done(a).await;
+        drop(link);
     }
 }
 

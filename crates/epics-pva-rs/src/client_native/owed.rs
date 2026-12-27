@@ -20,7 +20,13 @@ use super::turns::Number;
 pub(super) struct Owed {
     puts: Vec<Put>,
     stand: Stand,
+    holders: u64,
 }
+
+/// Who a stand is of: an answer to the channel's search, or its attempt with
+/// a server. It ends with that one, unless an attempt takes it over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Holder(u64);
 
 struct Put {
     number: Number,
@@ -32,13 +38,15 @@ struct Put {
 
 #[derive(Default)]
 enum Stand {
-    /// No server is found, or the CREATE_CHANNEL has its place and the reply
-    /// is not read.
+    /// No server is found.
     #[default]
     Apart,
     /// The channel makes its CREATE_CHANNEL: the place of the oldest put is
     /// open.
-    Create(Arc<Line>),
+    Create(Arc<Line>, Holder),
+    /// The CREATE_CHANNEL is made, which has that place for itself, and the
+    /// reply is not read.
+    Creating(Holder),
     /// Created: each put had its place opened, or has claimed it.
     Up {
         line: Arc<Line>,
@@ -56,8 +64,8 @@ impl Owed {
             claimed: false,
         });
         match &self.stand {
-            Stand::Apart => {}
-            Stand::Create(line) => self.move_create(line, oldest),
+            Stand::Apart | Stand::Creating(_) => {}
+            Stand::Create(line, _) => self.move_create(line, oldest),
             Stand::Up { line, .. } => line.open(number),
         }
     }
@@ -86,8 +94,8 @@ impl Owed {
         let put = self.puts.swap_remove(at);
         match &self.stand {
             Stand::Up { line, .. } if !put.claimed => line.give_back(number),
-            Stand::Apart | Stand::Up { .. } => {}
-            Stand::Create(line) => self.move_create(line, oldest),
+            Stand::Apart | Stand::Creating(_) | Stand::Up { .. } => {}
+            Stand::Create(line, _) => self.move_create(line, oldest),
         }
     }
 
@@ -109,8 +117,8 @@ impl Owed {
         let claimed = put.claimed;
         match &self.stand {
             Stand::Up { line, .. } if !claimed => line.renumber(from, to),
-            Stand::Apart | Stand::Up { .. } => {}
-            Stand::Create(line) => self.move_create(line, oldest),
+            Stand::Apart | Stand::Creating(_) | Stand::Up { .. } => {}
+            Stand::Create(line, _) => self.move_create(line, oldest),
         }
     }
 
@@ -132,23 +140,44 @@ impl Owed {
         }
     }
 
-    /// The channel's server is found: its circuit is to keep, or keeps, its
-    /// order on `line`.
-    pub(super) fn found(&mut self, line: &Arc<Line>) {
-        if matches!(&self.stand, Stand::Create(l) if Arc::ptr_eq(l, line)) {
-            return;
+    /// A server answered the channel's search: its circuit is to keep, or
+    /// keeps, its order on `line`. A link that comes to an unbound channel has
+    /// it search again, so an attempt may be on its way, or done, by now.
+    pub(super) fn found(&mut self, line: &Arc<Line>) -> Holder {
+        let by = self.holder();
+        if matches!(self.stand, Stand::Apart) {
+            self.stand_on(line, by);
         }
-        self.part();
-        self.move_create(line, None);
-        self.stand = Stand::Create(Arc::clone(line));
+        by
     }
 
-    /// The channel makes its CREATE_CHANNEL on `line` now: the place it goes
-    /// out in, and how long it may wait there. None if the channel owes
+    /// The channel tries the server of `line`. It has no SID, and no other
+    /// attempt.
+    pub(super) fn attempt(&mut self, line: &Arc<Line>) -> Holder {
+        let by = self.holder();
+        self.stand_on(line, by);
+        by
+    }
+
+    fn holder(&mut self) -> Holder {
+        self.holders += 1;
+        Holder(self.holders)
+    }
+
+    fn stand_on(&mut self, line: &Arc<Line>, by: Holder) {
+        if !matches!(&self.stand, Stand::Create(l, _) if Arc::ptr_eq(l, line)) {
+            self.part();
+            self.move_create(line, None);
+        }
+        self.stand = Stand::Create(Arc::clone(line), by);
+    }
+
+    /// The attempt `by` makes the CREATE_CHANNEL on `line` now: the place it
+    /// goes out in, and how long it may wait there. None if the channel owes
     /// nothing.
-    pub(super) fn create(&mut self, line: &Arc<Line>) -> Option<(Number, Duration)> {
-        self.found(line);
-        self.stand = Stand::Apart;
+    pub(super) fn create(&mut self, line: &Arc<Line>, by: Holder) -> Option<(Number, Duration)> {
+        self.stand_on(line, by);
+        self.stand = Stand::Creating(by);
         let oldest = self.puts.iter().min_by_key(|put| put.number)?;
         Some((oldest.number, oldest.bound))
     }
@@ -176,22 +205,22 @@ impl Owed {
         }
     }
 
-    /// The attempt with the server that was found is over.
-    pub(super) fn lapse(&mut self) {
-        if matches!(self.stand, Stand::Create(_)) {
+    /// The answer or the attempt `by` is over.
+    pub(super) fn lapse(&mut self, by: Holder) {
+        if matches!(self.stand, Stand::Create(_, of) | Stand::Creating(of) if of == by) {
             self.part();
         }
     }
 
     #[cfg(test)]
     pub(super) fn is_to_create(&self) -> bool {
-        matches!(self.stand, Stand::Create(_))
+        matches!(self.stand, Stand::Create(..))
     }
 
     fn part(&mut self) {
         match std::mem::take(&mut self.stand) {
-            Stand::Apart => {}
-            Stand::Create(line) => {
+            Stand::Apart | Stand::Creating(_) => {}
+            Stand::Create(line, _) => {
                 if let Some(oldest) = self.oldest() {
                     line.give_back(oldest);
                 }
@@ -237,7 +266,8 @@ mod tests {
         assert_eq!(line.places(), []);
         owed.enter(third, BOUND);
         assert_eq!(line.places(), [third], "one that entered since");
-        assert_eq!(owed.create(&line), Some((third, BOUND)));
+        let by = owed.attempt(&line);
+        assert_eq!(owed.create(&line, by), Some((third, BOUND)));
         assert_eq!(line.places(), [third], "it is the CREATE_CHANNEL's now");
     }
 
@@ -245,9 +275,9 @@ mod tests {
     fn a_channel_that_owes_nothing_creates_at_once() {
         let line = Arc::default();
         let mut owed = Owed::default();
-        assert_eq!(owed.create(&line), None);
         owed.found(&line);
-        assert_eq!(owed.create(&line), None);
+        let by = owed.attempt(&line);
+        assert_eq!(owed.create(&line, by), None);
         assert_eq!(line.places(), []);
     }
 
@@ -257,6 +287,7 @@ mod tests {
         let line = Arc::default();
         let mut owed = owed(&[second, first]);
         let binding = Arc::default();
+        let by = owed.attempt(&line);
         owed.created(&line, 1, &binding);
         assert_eq!(line.places(), [first, second]);
         owed.enter(third, BOUND);
@@ -264,8 +295,8 @@ mod tests {
         assert_eq!(line.places(), [second, third]);
         owed.ended(&Binding::default());
         assert_eq!(line.places(), [second, third], "another SID's end");
-        owed.lapse();
-        assert_eq!(line.places(), [second, third], "that is of an attempt");
+        owed.lapse(by);
+        assert_eq!(line.places(), [second, third], "that of the attempt");
         owed.ended(&binding);
         assert_eq!(line.places(), []);
         owed.enter(first, BOUND);
@@ -344,12 +375,64 @@ mod tests {
         let [one, other] = [Arc::default(), Arc::default()];
         let mut owed = owed(&[put]);
         owed.found(&one);
-        owed.found(&other);
+        let by = owed.attempt(&other);
         assert_eq!((one.places(), other.places()), (vec![], vec![put]));
-        owed.lapse();
+        owed.lapse(by);
         assert_eq!(other.places(), []);
-        owed.found(&one);
-        assert_eq!(owed.create(&other), Some((put, BOUND)));
+        let by = owed.attempt(&one);
+        assert_eq!(owed.create(&other, by), Some((put, BOUND)));
         assert_eq!((one.places(), other.places()), (vec![], vec![put]));
+    }
+
+    /// `give_back` stands for the CREATE_CHANNEL, which fills its place.
+    #[test]
+    fn a_further_answer_opens_no_place_until_the_channel_is_apart_again() {
+        let [put] = numbers();
+        let [line, other] = [Arc::default(), Arc::default()];
+        for answered in [&line, &other] {
+            let mut owed = owed(&[put]);
+            let further = |owed: &mut Owed, open: &[Number], at: &str| {
+                let by = owed.found(answered);
+                assert_eq!(line.places(), open, "{at}");
+                owed.lapse(by);
+                assert_eq!(line.places(), open, "{at}, and is given up");
+                assert_eq!(other.places(), [], "{at}");
+            };
+            let answer = owed.found(&line);
+            further(&mut owed, &[put], "comes before the attempt");
+            let attempt = owed.attempt(&line);
+            owed.lapse(answer);
+            further(&mut owed, &[put], "comes before the CREATE_CHANNEL");
+            owed.create(&line, attempt);
+            line.give_back(put);
+            further(&mut owed, &[], "comes before the reply");
+            let binding = Arc::default();
+            owed.created(&line, 1, &binding);
+            further(&mut owed, &[put], "comes once it is created");
+            owed.lapse(attempt);
+            assert_eq!(line.places(), [put]);
+            owed.ended(&binding);
+            assert_eq!(line.places(), []);
+        }
+    }
+
+    #[test]
+    fn a_create_that_failed_leaves_the_channel_to_the_next_answer() {
+        let [first, second, third] = numbers();
+        let line = Arc::default();
+        let mut owed = owed(&[second]);
+        let attempt = owed.attempt(&line);
+        owed.create(&line, attempt);
+        line.give_back(second);
+        owed.enter(first, BOUND);
+        owed.renumber(second, third);
+        owed.leave(first);
+        assert_eq!(Line::places(&line), [], "the CREATE_CHANNEL is out");
+        owed.lapse(attempt);
+        assert_eq!(line.places(), []);
+        let answer = owed.found(&line);
+        assert_eq!(line.places(), [third]);
+        owed.lapse(answer);
+        assert_eq!(line.places(), []);
     }
 }

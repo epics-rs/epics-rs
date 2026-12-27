@@ -38,7 +38,7 @@ use super::beacon_throttle::BeaconTracker;
 use super::login::{CertificateRequired, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::ops_v2::PutClaim;
-use super::owed::Owed;
+use super::owed::{Holder, Owed};
 use super::search_engine::{
     Entry, RING_HOLDOFF, SearchEngine, SearchHit, SearchReason, SearchWaiter,
 };
@@ -411,20 +411,30 @@ impl OwedPut {
     }
 }
 
-/// An attempt with the servers found, over when it drops.
-struct Attempting(Arc<Link>);
+/// An answer to the channel's search, or its attempt with a server, over when
+/// it drops.
+struct Attempting(Arc<Link>, Holder);
 
 impl Attempting {
-    /// The circuit to the server found keeps its order on `line`.
+    /// By an answer of the server whose circuit keeps its order on `line`.
+    fn found(link: &Arc<Link>, line: &Arc<Line>) -> Self {
+        Self(Arc::clone(link), link.owed.lock().found(line))
+    }
+
+    /// With that server. Whoever tries holds the transition lock.
     fn on(link: &Arc<Link>, line: &Arc<Line>) -> Self {
-        link.owed.lock().found(line);
-        Self(Arc::clone(link))
+        Self(Arc::clone(link), link.owed.lock().attempt(line))
+    }
+
+    /// See [`Owed::create`].
+    fn create(&self, line: &Arc<Line>) -> Option<(Number, std::time::Duration)> {
+        self.0.owed.lock().create(line, self.1)
     }
 }
 
 impl Drop for Attempting {
     fn drop(&mut self) {
-        self.0.owed.lock().lapse();
+        self.0.owed.lock().lapse(self.1);
     }
 }
 
@@ -772,7 +782,7 @@ impl Coming {
         ch.coming.fetch_add(1, Ordering::Release);
         Self {
             ch: ChannelRef::new(ch),
-            _attempting: Attempting::on(&ch.link, line),
+            _attempting: Attempting::found(&ch.link, line),
         }
     }
 }
@@ -2168,7 +2178,7 @@ impl Channel {
                     this.tcp_timeout,
                 )
             };
-            let _attempting = Attempting::on(&link, &pool.line_to(cand));
+            let attempting = Attempting::on(&link, &pool.line_to(cand));
             let server = match pool.candidate(&reactor, cand, login, tcp_timeout).await {
                 Ok(server) => server,
                 Err(e) => {
@@ -2179,7 +2189,7 @@ impl Channel {
                     continue;
                 }
             };
-            let bound = match Self::create_channel(ch, &server).await {
+            let bound = match Self::create_channel(ch, &server, &attempting).await {
                 // A channel closed meanwhile ends the connect (`?`), as every
                 // other refused transition here does.
                 Ok((this, created, binding)) => this
@@ -2530,6 +2540,7 @@ impl Channel {
     async fn create_channel(
         ch: &std::sync::Weak<Self>,
         server: &Arc<ServerConn>,
+        attempting: &Attempting,
     ) -> PvaResult<(Arc<Self>, CreatedSid, Arc<Binding>)> {
         use crate::codec::PvaCodec;
 
@@ -2545,7 +2556,7 @@ impl Channel {
             // pvxs counts the request and its reply against the channel before
             // it has a SID (clientconn.cpp:113, :366).
             let req_len = req.len() as u64;
-            let place = this.link.owed.lock().create(server.line());
+            let place = attempting.create(server.line());
             let waits = match place {
                 None => {
                     server.send_sync(req)?;
@@ -2693,6 +2704,16 @@ impl Channel {
     /// Whether its server is found and its CREATE_CHANNEL still to be made.
     pub(crate) fn is_to_create(&self) -> bool {
         self.link.owed.lock().is_to_create()
+    }
+
+    /// Answers its search with `hit`: false if none is in the ring.
+    pub(crate) fn answer_search(&self, hit: &SearchHit) -> bool {
+        let ticket = match &*self.search.lock() {
+            Search::Pending { ticket, .. } => ticket.clone(),
+            _ => return false,
+        };
+        ticket.found(hit.clone());
+        true
     }
 
     /// Whether it ever made a CREATE_CHANNEL, which may wait its turn.
@@ -4151,14 +4172,13 @@ mod tests {
     #[cfg(tokio_backend)]
     async fn answer_search(ch: &Channel, hit: super::super::search_engine::SearchHit) {
         let start = std::time::Instant::now();
-        while !matches!(*ch.search.lock(), Search::Pending { .. }) {
+        while !ch.answer_search(&hit) {
             assert!(
                 start.elapsed() < fact_budget::FACT_BUDGET,
                 "the channel never searched"
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        pending_ticket(ch).found(hit);
     }
 
     /// The search after a pass whose circuit was lost while creating rides
@@ -4677,7 +4697,9 @@ mod tests {
                 .get_or_connect(&ch.reactor, hit.server, b"u", b"h", ch.tcp_timeout)
                 .await
                 .unwrap();
-            let (_, created, binding) = Channel::create_channel(&Arc::downgrade(&ch), &server)
+            let attempting = Attempting::on(&ch.link, server.line());
+            let weak = Arc::downgrade(&ch);
+            let (_, created, binding) = Channel::create_channel(&weak, &server, &attempting)
                 .await
                 .unwrap();
             binding.end(&DeliveryFence::new(), || ());

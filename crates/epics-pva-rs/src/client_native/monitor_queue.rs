@@ -47,7 +47,7 @@ use std::task::{Context, Poll, Waker};
 use epics_base_rs::runtime::background::JoinFuture;
 use epics_base_rs::runtime::task::Reactor;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use crate::decode::Frame;
 use crate::proto::PvaHeader;
@@ -55,6 +55,7 @@ use crate::pvdata::FieldDesc;
 use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
 
 use super::channel::{Channel, ClientThread, ThreadWork};
+use super::server_conn::Reply;
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -646,24 +647,42 @@ impl Fence for DeliveryFence {
     }
 
     fn leave(&self, at: u64) {
-        let mut ready = self.ready.lock();
-        if let Some(left) = ready.replies.get_mut(&at) {
-            *left -= 1;
-            if *left == 0 {
-                ready.replies.remove(&at);
-            }
+        leave(&mut self.ready.lock().replies, at);
+    }
+}
+
+/// How many replies wait behind the entry of each number: each has its
+/// [`Place`], or stands in [`Ready::waiting`].
+type Replies = BTreeMap<u64, usize>;
+
+fn leave(replies: &mut Replies, at: u64) {
+    if let Some(left) = replies.get_mut(&at) {
+        *left -= 1;
+        if *left == 0 {
+            replies.remove(&at);
         }
     }
 }
 
-/// How many replies wait behind the entry of each number ([`Place`]).
-type Replies = BTreeMap<u64, usize>;
+/// A reply not sent yet: its caller is woken once the entry `at` is handed on.
+struct Waiting {
+    at: u64,
+    frame: Frame,
+    to: oneshot::Sender<Reply>,
+}
 
 #[derive(Default)]
 struct Ready {
     entries: VecDeque<Arc<MonitorBacklog>>,
     appended: u64,
     replies: Replies,
+    /// In wire order.
+    waiting: VecDeque<Waiting>,
+    /// How many of `waiting` there may be before those whose caller has gone
+    /// are dropped from it.
+    sweep_at: usize,
+    /// One taken from `waiting` is being sent: a later one goes behind it.
+    sending: bool,
     /// The task, while it waits for entries.
     parked: Option<Waker>,
     started: bool,
@@ -674,6 +693,21 @@ impl Ready {
         self.entries.push_back(backlog);
         self.appended += 1;
         self.appended
+    }
+
+    fn wait(&mut self, reply: Waiting) {
+        if self.waiting.len() >= self.sweep_at {
+            self.waiting.retain(|gone| {
+                let kept = !gone.to.is_closed();
+                if !kept {
+                    leave(&mut self.replies, gone.at);
+                }
+                kept
+            });
+            self.sweep_at = 2 * self.waiting.len().max(2);
+        }
+        *self.replies.entry(reply.at).or_default() += 1;
+        self.waiting.push_back(reply);
     }
 }
 
@@ -721,6 +755,33 @@ impl DeliveryFence {
             fence: self.clone(),
             at,
         })))
+    }
+
+    /// Wakes the caller behind `to` with `frame`, once every entry appended so
+    /// far is handed on.
+    pub(super) fn wake_behind(&self, frame: Frame, to: oneshot::Sender<Reply>) {
+        let mut ready = self.ready.lock();
+        let at = ready.appended;
+        let sent = ready.waiting.is_empty() && !ready.sending;
+        if !sent || self.progress.handed.load(Ordering::Acquire) < at {
+            return ready.wait(Waiting { at, frame, to });
+        }
+        drop(ready);
+        let _ = to.send(Reply::new(frame, FencePoint::default()));
+    }
+
+    /// Sends every reply that waited for an entry up to `handed`.
+    fn wake_due(&self, handed: u64) {
+        let mut ready = self.ready.lock();
+        while ready.waiting.front().is_some_and(|next| next.at <= handed) {
+            let Waiting { at, frame, to } = ready.waiting.pop_front().expect("the front");
+            leave(&mut ready.replies, at);
+            ready.sending = true;
+            drop(ready);
+            let _ = to.send(Reply::new(frame, FencePoint::default()));
+            ready = self.ready.lock();
+        }
+        ready.sending = false;
     }
 
     /// Every entry appended so far into `batch`, or the task's waker kept
@@ -771,6 +832,7 @@ impl DeliveryFence {
                 progress.awaited.store(u64::MAX, Ordering::SeqCst);
                 progress.released.notify_waiters();
             }
+            self.wake_due(at);
         }
     }
 
@@ -1165,6 +1227,173 @@ mod tests {
         fence.hand_on_ready();
         assert_eq!(log.taken(), ["q 120"]);
         assert!(ready(reached.as_mut()));
+    }
+
+    /// A caller waiting for `frame`, whose wake runs `woken`.
+    struct Caller(oneshot::Receiver<Reply>, Waker);
+
+    impl Caller {
+        fn new(woken: impl Fn() + Send + Sync + 'static) -> (oneshot::Sender<Reply>, Self) {
+            struct Runs<F>(F);
+            impl<F: Fn() + Send + Sync> std::task::Wake for Runs<F> {
+                fn wake(self: Arc<Self>) {
+                    (self.0)();
+                }
+            }
+            let (to, reply) = oneshot::channel();
+            let mut caller = Self(reply, Waker::from(Arc::new(Runs(woken))));
+            assert!(caller.poll().is_pending());
+            (to, caller)
+        }
+
+        fn poll(&mut self) -> Poll<Option<i32>> {
+            std::pin::Pin::new(&mut self.0)
+                .poll(&mut Context::from_waker(&self.1))
+                .map(|reply| reply.ok().map(|reply| read(reply.frame()).1))
+        }
+    }
+
+    /// Each waiting caller is woken once the updates read before its reply
+    /// are handed on, before those read after it; with none before it, as the
+    /// reply is read.
+    #[test]
+    fn a_caller_is_woken_between_the_updates_before_its_reply_and_those_after() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, stream) = armed_on(&fence, 4, false);
+        stream.attach_unrun(log.step("a"));
+        let call = |name: &'static str, a: i32| {
+            let log = log.clone();
+            let (to, caller) = Caller::new(move || log.0.lock().push(name.into()));
+            fence.wake_behind(data(&["a"], (a, 0, 0)), to);
+            caller
+        };
+        let mut first = call("first", 1);
+        assert_eq!(log.taken(), ["first"]);
+        sink.push(data(&["a"], (1, 0, 0)));
+        let mut second = call("second", 2);
+        let mut third = call("third", 3);
+        sink.push(data(&["a"], (2, 0, 0)));
+        let mut fourth = call("fourth", 4);
+        sink.push(data(&["a"], (3, 0, 0)));
+        assert!(log.taken().is_empty());
+        fence.hand_on_ready();
+        assert_eq!(
+            log.taken(),
+            ["a 100", "second", "third", "a 200", "fourth", "a 300"]
+        );
+        let mut fifth = call("fifth", 5);
+        assert_eq!(log.taken(), ["fifth"]);
+        let replies = [&mut first, &mut second, &mut third, &mut fourth, &mut fifth]
+            .map(|caller| caller.poll());
+        assert_eq!(replies, [1, 2, 3, 4, 5].map(|a| Poll::Ready(Some(a))));
+        assert!(fence.ready.lock().replies.is_empty());
+    }
+
+    /// The reader may route a reply while the task still wakes the caller of
+    /// an earlier one.
+    #[test]
+    fn a_reply_read_while_an_earlier_caller_is_woken_goes_behind_it() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, stream) = armed_on(&fence, 4, false);
+        stream.attach_unrun(log.step("a"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        let (to_later, mut later) = Caller::new({
+            let log = log.clone();
+            move || log.0.lock().push("later".into())
+        });
+        let to_later = Mutex::new(Some(to_later));
+        let (to_earlier, mut earlier) = Caller::new({
+            let (fence, log) = (fence.clone(), log.clone());
+            move || {
+                let to = to_later.lock().take().expect("woken once");
+                fence.wake_behind(data(&["a"], (2, 0, 0)), to);
+                log.0.lock().push("earlier".into());
+            }
+        });
+        fence.wake_behind(data(&["a"], (1, 0, 0)), to_earlier);
+        fence.hand_on_ready();
+        assert_eq!(log.taken(), ["a 100", "earlier", "later"]);
+        assert_eq!(earlier.poll(), Poll::Ready(Some(1)));
+        assert_eq!(later.poll(), Poll::Ready(Some(2)));
+    }
+
+    /// Callers that give up while a callback keeps the fence from handing on
+    /// leave no more replies in it than twice those that still wait, and hold
+    /// no update back.
+    #[test]
+    fn a_reply_whose_caller_has_gone_is_dropped_from_the_fence() {
+        let fence = DeliveryFence::new();
+        let log = Log::default();
+        let (sink, stream) = armed_on(&fence, 1, false);
+        stream.attach_unrun(log.step("a"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        let held = || {
+            let ready = fence.ready.lock();
+            (ready.waiting.len(), ready.replies.values().sum::<usize>())
+        };
+        let mut callers = Vec::new();
+        for i in 1..=6 {
+            let (to, caller) = Caller::new(|| ());
+            fence.wake_behind(data(&["a"], (i, 0, 0)), to);
+            callers.push(caller);
+            for _ in 0..100 {
+                fence.wake_behind(data(&["a"], (0, 0, 0)), oneshot::channel().0);
+                let most = 2 * callers.len().max(2);
+                assert!(held().0 <= most, "{} replies stand", held().0);
+                assert_eq!(held().0, held().1);
+            }
+            sink.push(data(&["a"], (i + 1, 0, 0)));
+        }
+        assert_eq!(stream.counters().2, 7);
+        fence.hand_on_ready();
+        assert_eq!(held(), (0, 0));
+        assert_eq!(
+            callers.iter_mut().map(Caller::poll).collect::<Vec<_>>(),
+            (1..=6).map(|i| Poll::Ready(Some(i))).collect::<Vec<_>>()
+        );
+    }
+
+    /// Whatever ends the subscription an entry belongs to, the entry is
+    /// passed, and a fence that goes ends the wait of its callers.
+    #[test]
+    fn a_caller_is_woken_though_the_updates_before_its_reply_reach_no_one() {
+        let fence = DeliveryFence::new();
+        let mut callers = Vec::new();
+        let mut call = |a| {
+            let (to, caller) = Caller::new(|| ());
+            fence.wake_behind(data(&["a"], (a, 0, 0)), to);
+            callers.push(caller);
+        };
+        let (dropped_sink, dropped) = armed_on(&fence, 4, false);
+        dropped.attach_unrun(Log::default().step("a"));
+        dropped_sink.push(data(&["a"], (1, 0, 0)));
+        call(1);
+        drop(dropped);
+        let (ended_sink, ended) = armed_on(&fence, 4, false);
+        ended.attach_unrun(Box::new(Recorder {
+            name: "b",
+            log: Log::default(),
+            ends_after: 1,
+        }));
+        ended_sink.push(data(&["a"], (2, 0, 0)));
+        ended_sink.push(data(&["a"], (3, 0, 0)));
+        call(2);
+        drop(ended_sink);
+        call(3);
+        fence.hand_on_ready();
+        ended.cancel();
+        let (sink, stream) = armed_on(&fence, 4, false);
+        stream.attach_unrun(Log::default().step("c"));
+        sink.push(data(&["a"], (4, 0, 0)));
+        call(4);
+        drop((sink, stream, dropped_sink, ended));
+        drop(fence);
+        assert_eq!(
+            callers.iter_mut().map(Caller::poll).collect::<Vec<_>>(),
+            [Some(1), Some(2), Some(3), None].map(Poll::Ready)
+        );
     }
 
     /// A reply takes the updates behind it apart from those before it, on

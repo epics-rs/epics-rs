@@ -270,18 +270,20 @@ impl GprOp {
 /// handed the reply once the guard is gone, so the waiter it wakes does not
 /// find the table still locked.
 enum Recipient {
+    /// A caller that waits for this reply: woken behind the updates read
+    /// before it, so what the caller does with it comes after them.
     Once(oneshot::Sender<Reply>),
+    /// An op that takes its replies when it looks for them: there at once,
+    /// with their place, so that it finds every one that was read.
     Stream(mpsc::UnboundedSender<Reply>),
 }
 
 impl Recipient {
-    fn send(self, reply: Reply) {
+    fn send(self, frame: Frame, fence: &Arc<DeliveryFence>) {
         match self {
-            Self::Once(tx) => {
-                let _ = tx.send(reply);
-            }
+            Self::Once(tx) => fence.wake_behind(frame, tx),
             Self::Stream(tx) => {
-                let _ = tx.send(reply);
+                let _ = tx.send(Reply::new(frame, fence.point()));
             }
         }
     }
@@ -295,6 +297,10 @@ pub struct Reply {
 }
 
 impl Reply {
+    pub(super) fn new(frame: Frame, after: FencePoint) -> Self {
+        Self { frame, after }
+    }
+
     /// The frame, ahead of what [`Self::settle`] waits for.
     pub(super) fn frame(&self) -> &Frame {
         &self.frame
@@ -2822,10 +2828,6 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
             "frame command {cmd} does not match IOID {ioid}'s command {expected}"
         )));
     }
-    let reply = |frame| Reply {
-        frame,
-        after: fence.point(),
-    };
     let recipient = match entry.value_mut() {
         IoidSlot::Gpr(op) => match gpr {
             Some((subcmd, ok)) if op.answer(ioid, subcmd, ok)? => op.recipient(),
@@ -2852,7 +2854,7 @@ fn route_op_reply(frame: Frame, ioid: u32, circuit: &Circuit) -> Result<(), Fram
     };
     drop(entry);
     if let Some(to) = recipient {
-        to.send(reply(frame));
+        to.send(frame, fence);
     }
     Ok(())
 }
@@ -6912,9 +6914,10 @@ pub(crate) mod tests {
 
     /// A reply settles once the monitor frame its connection routed before
     /// it is handed on, as pvxs runs the update's and the reply's callbacks
-    /// on one loop in wire order.
+    /// on one loop in wire order: a caller is woken then, though the circuit
+    /// ended, and an op that takes its replies itself has it before.
     #[test]
-    fn a_reply_settles_after_the_monitor_frame_routed_before_it() {
+    fn a_monitor_frame_holds_a_waiting_caller_and_leaves_a_put_op_its_reply() {
         struct Count(Arc<std::sync::atomic::AtomicUsize>);
         impl crate::client_native::monitor_queue::Deliver for Count {
             fn deliver(&mut self, _: &Frame) -> bool {
@@ -6961,9 +6964,19 @@ pub(crate) mod tests {
         put.state = GprState::Exec;
         by_ioid.insert(2, IoidSlot::Gpr(put));
         ioid_to_cmd.insert(2, Command::Put.code());
+        let (tx, mut caller) = oneshot::channel::<Reply>();
+        by_ioid.insert(3, IoidSlot::Info(Some(tx)));
+        ioid_to_cmd.insert(3, Command::GetField.code());
 
         route(1, Command::Monitor);
+        route(3, Command::GetField);
         route(2, Command::Put);
+        circuit.end();
+        assert!(
+            caller
+                .try_recv()
+                .is_err_and(|e| e == oneshot::error::TryRecvError::Empty)
+        );
         let reply = rx.try_recv().expect("the reply is routed");
         let mut settled = std::pin::pin!(reply.settle());
         let mut poll = || {
@@ -6976,6 +6989,7 @@ pub(crate) mod tests {
         fence.hand_on_ready();
         assert_eq!(handed.load(Ordering::SeqCst), 1);
         assert!(poll());
+        assert!(caller.try_recv().is_ok());
     }
 
     /// pvxs runs `handle_CONNECTION_VALIDATION` whenever the frame arrives

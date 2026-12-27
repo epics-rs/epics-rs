@@ -76,7 +76,7 @@ impl StreamFormatConverter for RawConverter {
         if fmt.width.max(1) > input.rest().len() as u64 {
             Wants::Rest
         } else {
-            Wants::Nothing
+            Wants::Nothing(0..0)
         }
     }
 

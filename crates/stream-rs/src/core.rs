@@ -36,6 +36,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -765,6 +766,8 @@ struct Dry<'a> {
     /// A format has rewritten the input line.
     rewritten: bool,
     looks_on: LooksOn,
+    /// The part of the input line that a format takes, and has no value for.
+    refused: Range<usize>,
 }
 
 /// How many `terminator`s are spelt out in `literals`, and whether one is at
@@ -4211,6 +4214,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 read.pop();
             }
             self.reads_over(terminator, &read, dry.rewritten)
+                || self.refuses_over(terminator, &dry.refused)
         };
         let fit = if matches {
             self.fit_up_to(terminator, dry.unsure, dry.rewritten, over)
@@ -4242,6 +4246,17 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let input = self.input_buffer.borrow();
         let input = &input.bytes()[..self.one.get().text];
         rewritten && ends(line.bytes()) != ends(input) && blank_lines(terminator, input) == 0
+    }
+
+    /// Whether a format has `refused` a line end, like [`Self::reads_over`].
+    fn refuses_over(&self, terminator: &[u8], refused: &Range<usize>) -> bool {
+        if terminator.is_empty() {
+            return false;
+        }
+        let line = self.input_line.borrow();
+        let read = &line.bytes()[..refused.end];
+        let begin = blank_lines(terminator, read).max(refused.start);
+        memchr::memmem::find(&read[begin..], terminator).is_some()
     }
 
     /// The [`Fit`] of an input line that matches up to `consumed_input`.
@@ -4461,13 +4476,17 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         let line = self.input_line.borrow();
         let input = line.ptr(self.consumed_input.get() as isize);
         match converter::find(fmt.conv).map(|conv| conv.converter.wants(fmt, input)) {
+            Some(Wants::Nothing(Range { start, end })) => {
+                let from = self.consumed_input.get();
+                dry.refused = from + start..from + end;
+            }
             Some(Wants::Rest) => self.consumed_input.set(line.length()),
             Some(Wants::Match { begun: false }) => dry.looks_on = LooksOn::Begin,
             Some(Wants::Match { begun: true }) => {
                 self.consumed_input.set(line.length());
                 dry.looks_on = LooksOn::Rest;
             }
-            Some(Wants::Nothing) | None => {}
+            None => {}
         }
     }
 

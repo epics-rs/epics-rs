@@ -17,6 +17,7 @@
 //! registered with the table; the converter files are ported on top of this
 //! and registered with [`register_converter`].
 
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use parking_lot::RwLock;
@@ -32,15 +33,14 @@ use crate::protocol::FormatType;
 pub const ESC: u8 = 0x1b;
 
 /// What a format that does not match an input could do with more behind it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wants {
-    Nothing,
+    /// Nothing: this part of the input is all it takes.
+    Nothing(Range<usize>),
     /// It has read all of the input and goes on.
     Rest,
     /// Its match may begin anywhere behind, or has `begun` with the input.
-    Match {
-        begun: bool,
-    },
+    Match { begun: bool },
 }
 
 pub trait StreamFormatConverter: Send + Sync {
@@ -137,7 +137,7 @@ pub trait StreamFormatConverter: Send + Sync {
 
     /// Asked where a scan of `input` has not matched.
     fn wants(&self, _fmt: &StreamFormat, _input: CPtr<'_>) -> Wants {
-        Wants::Nothing
+        Wants::Nothing(0..0)
     }
 
     /// `scanPseudo`

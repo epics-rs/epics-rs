@@ -78,17 +78,20 @@ mod pcre {
     /// What `code` wants behind a `subject` without a match, or with one that
     /// is no value; no more is behind one that `ends`.
     pub(super) fn wants(code: Code, subject: &[u8], ends: bool) -> Wants {
-        if ends || exec(code, subject).rc != PCRE_ERROR_NOMATCH {
-            return Wants::Nothing;
+        let found = exec(code, subject);
+        if found.rc != PCRE_ERROR_NOMATCH {
+            return Wants::Nothing(found.range(0).unwrap_or(0..0));
         }
         let begin = (PCRE_ANCHORED | PCRE_PARTIAL_SOFT) as i32;
         let begun = exec_with(code, subject, begin).rc == PCRE_ERROR_PARTIAL;
-        if code.options & PCRE_ANCHORED == 0 {
+        if ends {
+            Wants::Nothing(0..if begun { subject.len() } else { 0 })
+        } else if code.options & PCRE_ANCHORED == 0 {
             Wants::Match { begun }
         } else if begun {
             Wants::Rest
         } else {
-            Wants::Nothing
+            Wants::Nothing(0..0)
         }
     }
 

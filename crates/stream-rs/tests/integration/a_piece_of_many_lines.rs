@@ -387,6 +387,39 @@ record(mbbi, "WORD") { field(DTYP, "stream") field(INP, "@p.proto word DEV 0")
     });
 }
 
+/// A value that is too long is not looked for in its last line.
+#[test]
+fn gives_no_part_of_a_text_that_is_refused() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let (mut records, mut protocol) = (String::new(), "p { in 'NONE'; } ".to_string());
+    for (name, regex) in [
+        ("A", "/[^;]+;/"),
+        ("B", "/^[^;]+;/"),
+        ("C", "/[A-Z][^;]+;/"),
+        ("D", "39/[^;]+;/"),
+    ] {
+        protocol += &format!("{name} {{ in '%{regex}'; }} ");
+        records += &format!(
+            r#"
+record(stringin, "{name}") {{ field(DTYP, "stream") field(INP, "@p.proto {name} DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "{name}:COUNT") }}
+record(calc, "{name}:COUNT") {{ field(CALC, "VAL+1") }}
+"#
+        );
+    }
+    with_ioc(&protocol, &records, async |ioc| {
+        let long = format!("{}\n{};\n", "A".repeat(30), "B".repeat(30));
+        ioc.driver(move |port| input(port, &long));
+        piece(ioc, "Cc\nDd;\n");
+        for name in ["A", "B", "C", "D"] {
+            ioc.until(name, "Cc\nDd;").await;
+            ioc.until(&format!("{name}:COUNT"), "1").await;
+        }
+    });
+}
+
 /// Both records are offered each line that is not in a text they have read.
 #[test]
 fn of_texts_of_two_records_is_whole_blocks() {

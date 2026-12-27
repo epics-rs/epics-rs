@@ -571,7 +571,11 @@ impl MotorRecord {
                 if std::mem::take(&mut self.retry.miss) != 0 {
                     self.mark(m::MISS);
                 }
-                self.restore_spmg_move_to_pause();
+                // Where a stop reached no target, Move still has its one to make.
+                let stopped = self.stat.mip == MipFlags::STOP;
+                if !stopped || !newer && self.closed_loop_dol_collection() {
+                    self.restore_spmg_move_to_pause();
+                }
             }
             if !newer {
                 // With RTRY 0 Go does not resume the target a Pause held.

@@ -548,6 +548,10 @@ impl MotorRecord {
         if stop {
             self.mark(m::STOP);
         }
+        // Go and Move take back what a stop under way would drop at its end.
+        if !stop && self.can_accept_command() && self.internal.sent.phase == Phase::Stopping {
+            self.internal.pp = i16::from(self.internal.queued_motion.is_some());
+        }
         match self.ctrl.spmg {
             mode if stop || mode == SpmgMode::STOP => {
                 let held = matches!(before, SpmgMode::STOP | SpmgMode::PAUSE);

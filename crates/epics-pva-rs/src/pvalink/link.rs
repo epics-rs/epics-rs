@@ -1474,8 +1474,8 @@ impl Outbox {
         self.holds(op) && self.fail(&init.going, why, |_| true)
     }
 
-    /// A put failing before it sent the writes of `links` ends their writers'
-    /// waits with its failure, and those `over` picks leave.
+    /// A put failed with `why` before it sent the writes of `links`: those
+    /// `over` picks leave with it, and nobody waits for the others any more.
     fn fail(
         &mut self,
         links: &[LinkSerial],
@@ -1487,10 +1487,12 @@ impl Outbox {
             let Some(w) = self.writes.get_mut(link) else {
                 continue;
             };
-            if let Some((write, _)) = &mut w.taken {
+            if let Some((mut write, _)) = w.taken.take_if(|(w, _)| over(w)) {
                 write.end(&Err(retell(why)));
+                left = true;
+            } else if let Some((write, _)) = &mut w.taken {
+                write.waiters.clear();
             }
-            left |= w.taken.take_if(|(w, _)| over(w)).is_some();
         }
         self.writes.retain(|_, w| !w.is_empty());
         left
@@ -3063,13 +3065,13 @@ impl PvaLink {
         let Some(waited) = written.waited else {
             return Ok(1);
         };
-        match waited.await.unwrap_or(Err(PvaError::Disconnected)) {
-            Ok(()) => Ok(1),
-            // A disconnect keeps a retry write ([`Outbox::lose_put`]): only
-            // its link's leaving and the loss of a forward sent end its wait
-            // so, and only a non-retry link's record alarms for it.
-            Err(e) if is_disconnect(&e) && retry => Ok(0),
-            Err(e) => Err(PvaLinkError::Pva(e)),
+        match waited.await {
+            Ok(Ok(())) => Ok(1),
+            Ok(Err(e)) => Err(PvaLinkError::Pva(e)),
+            // Dropped with no result: a retry write is kept for the next
+            // circuit ([`Outbox::fail`]), or its link left.
+            Err(_) if retry => Ok(0),
+            Err(_) => Err(PvaLinkError::Pva(PvaError::Disconnected)),
         }
     }
 
@@ -5971,8 +5973,9 @@ mod tests {
         assert_eq!(writes, ["2", "9"]);
     }
 
-    /// A put dropped before its result ends its block writers' waits
-    /// disconnected, and its writes stay for the next put.
+    /// A put dropped before its result ends its block writers' waits: a write
+    /// that is over with it is told Disconnected, a retry write that stays for
+    /// the next put is told nothing.
     #[test]
     fn a_put_dropped_before_its_result_ends_its_writers_waits() {
         for retry in [false, true] {
@@ -5994,7 +5997,12 @@ mod tests {
                 channel.start(&mut out).expect("a put starts")
             };
             drop(sending);
-            assert!(matches!(waited.try_recv(), Ok(Err(PvaError::Disconnected))));
+            let told = waited.try_recv();
+            if retry {
+                assert!(matches!(told, Err(oneshot::error::TryRecvError::Closed)));
+            } else {
+                assert!(matches!(told, Ok(Err(PvaError::Disconnected))));
+            }
             let left = channel.outbox.lock().going().count();
             assert_eq!(left, usize::from(retry), "retry {retry}");
         }
@@ -7083,6 +7091,82 @@ mod tests {
             .unwrap();
         assert_eq!(sent, 1, "the re-sent put's result, not the disconnect");
         assert_eq!(obs.lock().unwrap().put_datas, 1);
+    }
+
+    #[cfg(tokio_backend)]
+    /// The record waiting for a `retry` write alarms once the write is given
+    /// up: lost with its circuit, and a newer one, lost too, went out over it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_retry_write_given_up_fails() {
+        for proc in [ProcMode::Npp, ProcMode::Pp] {
+            let (link, obs) = link_to_script(
+                ConnSwitchObs {
+                    unanswered_datas: 1,
+                    close_at_data: 2,
+                    ..ConnSwitchObs::default()
+                },
+                true,
+            )
+            .await;
+            let link = Arc::new(link);
+            let kept = PvaLinkConfig {
+                proc,
+                ..link.config().clone()
+            };
+            let newer = PvaLinkConfig {
+                retry: false,
+                ..kept.clone()
+            };
+            let waiter = tokio::spawn({
+                let link = link.clone();
+                async move { link.put_out_str(own_link(), &kept, "3", true).await }
+            });
+            until_server_saw(&obs, |o| o.put_datas == 1).await;
+            link.put_out_str(new_link(), &newer, "5", false)
+                .await
+                .unwrap();
+            let told = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
+                .await
+                .expect("the wait ends")
+                .unwrap();
+            assert!(told.is_err(), "{proc:?}: the server may have neither");
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// The record waiting for a `retry` write goes on without an alarm once its
+    /// put ends unsent: the write stays for the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_retry_write_that_stays_is_no_failure() {
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                hold_init_replies: 1,
+                release: Some(Arc::new(tokio::sync::Notify::new())),
+                ..ConnSwitchObs::default()
+            },
+            true,
+        )
+        .await;
+        let link = Arc::new(link);
+        let waiter = tokio::spawn({
+            let link = link.clone();
+            async move {
+                let cfg = link.config().clone();
+                link.put_out_str(own_link(), &cfg, "3", true).await
+            }
+        });
+        until_server_saw(&obs, |o| o.put_inits == 1).await;
+        let op = link.channel.outbox.lock().put.as_ref().unwrap().op.clone();
+        let next = link
+            .channel
+            .land(&op, Landing::Unsent(PvaError::Timeout), "T");
+        assert!(next.is_none());
+        let told = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
+            .await
+            .expect("the wait ends")
+            .unwrap();
+        assert!(told.is_ok(), "{told:?}");
+        assert_eq!(taken(&link), ["3"]);
     }
 
     #[cfg(tokio_backend)]

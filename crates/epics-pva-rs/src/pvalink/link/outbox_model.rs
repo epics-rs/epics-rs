@@ -59,7 +59,12 @@ enum Outcome {
     Unsent,
     /// Its own value, this one, did not convert.
     Unconverted(String),
+    /// It is given up: a newer one went out to its fields, and no reply tells
+    /// that the server had that.
     Disconnected,
+    /// Nobody waits for it any more: it is kept, or lost with its circuit or
+    /// its link.
+    Dropped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -479,7 +484,7 @@ impl Model {
         w.waiters.extend(waiter);
         let l = self.links.entry(link).or_default();
         if let Some(mut old) = l.staged.replace(w) {
-            Self::end(&mut self.waiters, &mut old, &Outcome::Disconnected);
+            Self::end(&mut self.waiters, &mut old, &Outcome::Dropped);
         }
         let op = if defer { None } else { self.start() };
         Ok((op, waiter))
@@ -793,8 +798,10 @@ impl Model {
         for link in links {
             let taken = self.links.get_mut(&link).and_then(|l| l.taken.as_mut());
             let Some((w, _)) = taken else { continue };
-            Self::end(&mut self.waiters, w, why);
-            if over(w) {
+            let leaves = over(w);
+            let told = if leaves { why } else { &Outcome::Dropped };
+            Self::end(&mut self.waiters, w, told);
+            if leaves {
                 self.links.get_mut(&link).unwrap().taken = None;
             }
         }
@@ -914,10 +921,10 @@ impl Model {
     fn lose(&mut self) -> Option<usize> {
         for l in self.links.values_mut() {
             if let Some(mut w) = l.staged.take_if(|w| !w.retry) {
-                Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
+                Self::end(&mut self.waiters, &mut w, &Outcome::Dropped);
             }
             if let Some((mut w, _)) = l.taken.take_if(|(w, _)| !w.retry) {
-                Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
+                Self::end(&mut self.waiters, &mut w, &Outcome::Dropped);
             }
         }
         self.tidy();
@@ -947,7 +954,7 @@ impl Model {
         for l in self.links.values_mut() {
             let over = |(w, state): &mut (MWrite, State)| !w.goes_again() && state.sent_in(at);
             if let Some((mut w, _)) = l.taken.take_if(over) {
-                Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
+                Self::end(&mut self.waiters, &mut w, &Outcome::Dropped);
             }
         }
         self.tidy();
@@ -976,10 +983,10 @@ impl Model {
     fn detach(&mut self, link: usize) -> Option<usize> {
         if let Some(mut l) = self.links.remove(&link) {
             if let Some(mut w) = l.staged.take() {
-                Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
+                Self::end(&mut self.waiters, &mut w, &Outcome::Dropped);
             }
             if let Some((mut w, _)) = l.taken.take() {
-                Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
+                Self::end(&mut self.waiters, &mut w, &Outcome::Dropped);
             }
         }
         self.left()
@@ -2132,7 +2139,7 @@ impl Driver {
                 match rx.try_recv() {
                     Ok(r) => self.waited[id].1 = Some(outcome_of(&r)),
                     Err(oneshot::error::TryRecvError::Closed) => {
-                        self.waited[id].1 = Some(Outcome::Disconnected)
+                        self.waited[id].1 = Some(Outcome::Dropped)
                     }
                     Err(oneshot::error::TryRecvError::Empty) => {}
                 }

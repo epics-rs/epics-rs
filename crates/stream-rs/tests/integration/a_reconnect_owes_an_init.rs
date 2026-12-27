@@ -3015,13 +3015,14 @@ fn a_line_that_fits_in_part(ends: Ends) {
 }
 
 async fn fails(ioc: &Ioc, stat: &str) {
-    ioc.until("REC.STAT", stat).await;
     ioc.until("N", "2").await;
+    assert_eq!(ioc.get("REC.STAT"), stat);
     assert_eq!(ioc.get("REC.SEVR"), "3");
 }
 
 const CALC: &str = "12";
 const TIMEOUT: &str = "10";
+const READ: &str = "1";
 
 /// Its time over, what was no answer to it is the record's.
 fn lines_and_no_answer(ends: Ends) {
@@ -3656,13 +3657,13 @@ fn an_answer_long_after_what_the_emptying_leaves(ends: Ends) {
     what_another_protocol_leaves(ends, pieces, init, &["1", "2", "3", "4", "5"]);
 }
 
-/// A time-out gives what is left of a line again.
+/// A time-out gives what is left of a line again. The line is no answer.
 fn no_answer_behind_what_the_emptying_leaves(ends: Ends) {
     let init = format!("WriteTimeout = 0; {SLOW} @init {{ out \"S\"; in \"HELLO\"; }}");
     let pieces = "PAGAIN1\\n|2\\n3\\n45|TIMEOUT|6";
     another_protocol_leaves(ends, pieces, &init, async |ioc| {
-        ioc.until("REC.STAT", TIMEOUT).await;
         ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), CALC);
         shows_all(ioc, 2, &["1", "2", "3", "456"]).await;
     });
 }
@@ -3724,10 +3725,108 @@ fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
         let data = b"UNOTHING".to_vec();
         asks(ioc, [RequestOp::OctetWrite { data }]);
         ioc.driver(reconnect);
-        ioc.until("REC.STAT", TIMEOUT).await;
+        ioc.until("N", "1").await;
+        assert_eq!(ioc.get("REC.STAT"), TIMEOUT);
         piece(ioc, "1\n");
         shows_all(ioc, 2, &["1"]).await;
         ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// A record's own `in` waits there, however short its time.
+fn waits_without_time(ends: Ends, settings: &str) {
+    let protocol = format!("h {{ {settings} in \"%s\"; }} p {{ in \"%s\"; }}");
+    with_lines_and(ends, &[PASSIVE, H].concat(), &protocol, async |ioc| {
+        let data = b"QNOTHING|NOTHING|NOTHING|5\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.put("H", "PROC", "1");
+        ioc.until("H", "5").await;
+        ioc.until("H.SEVR", "0").await;
+    });
+}
+
+fn no_read_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    waits_without_time(ends, "ReadTimeout = 0;");
+}
+
+fn no_reply_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    waits_without_time(ends, "ReplyTimeout = 0;");
+}
+
+/// `asks_it` makes the record read; the driver's thread calls `text` back then.
+fn hears_in_a_read_without_end(
+    ends: Ends,
+    asks_it: fn(&Ioc),
+    text: &'static str,
+    then: impl AsyncFnOnce(&Ioc),
+) {
+    let (run, init) = ("in \"%s\";", "@init { in \"HELLO\"; }");
+    hears(ends, run, init, async |ioc, reload| {
+        reload.output();
+        listens(ioc);
+        ioc.driver(Ioc::port_idle);
+        let data = b"UNOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let before = ioc.reads.load(Ordering::Relaxed);
+        asks_it(ioc);
+        let reads = || ioc.reads.load(Ordering::Relaxed) > before;
+        wait_until("a read of the record", reads);
+        piece(ioc, text);
+        then(ioc).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// As one that was I/O Intr does.
+fn asks_as_it_hears(ioc: &Ioc) {
+    ioc.db_put("REC", "SCAN", "Passive");
+    ioc.put("REC", "PROC", "1");
+}
+
+fn a_line_at_a_driver_that_never_times_out(ends: Ends) {
+    hears_in_a_read_without_end(ends, asks_as_it_hears, "5\n", async |ioc| {
+        ioc.until("REC", "5").await;
+    });
+}
+
+/// The time of the line begun ends the read. The port's own terminator lets
+/// `5` be a whole input.
+#[test]
+fn a_line_begun_at_a_driver_that_never_times_out() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    hears_in_a_read_without_end(Ends::OfProtocol, asks_as_it_hears, "5", async |ioc| {
+        ioc.until("REC.STAT", READ).await;
+    });
+}
+
+/// The first read gives nothing while a line is on its way to the record.
+fn an_answer_behind_a_line_from_a_driver_that_never_times_out(ends: Ends) {
+    at_an_owed_init(ends, "in \"HELLO\";", async |ioc| {
+        let data = b"U|NOTHING".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        let read = holds_read(ioc);
+        go_on(ioc);
+        ioc.in_a_read();
+        held(ioc, || {
+            piece(ioc, "4\n");
+            read.send(()).unwrap();
+            ioc.driver(Ioc::port_idle);
+        });
+        piece(ioc, "HELLO\n");
+        shows_all(ioc, 2, &["4"]).await;
+        ioc.driver(Ioc::port_idle);
+    });
+}
+
+/// The next run's poll is queued behind the read of the `@init`.
+fn only_an_answer_from_a_driver_that_never_times_out(ends: Ends) {
+    let go = |ioc: &Ioc| ioc.driver(reconnect);
+    hears_in_a_read_without_end(ends, go, "HELLO\n", async |ioc| {
+        ioc.driver(Ioc::port_idle);
+        piece(ioc, "1\n");
+        ioc.until("REC", "1").await;
     });
 }
 
@@ -3736,6 +3835,11 @@ both_ends! {
     a_late_answer_from_a_driver_that_never_times_out
     a_poll_of_a_driver_that_never_times_out
     no_answer_from_a_driver_that_never_times_out
+    no_read_timeout_at_a_driver_that_never_times_out
+    no_reply_timeout_at_a_driver_that_never_times_out
+    a_line_at_a_driver_that_never_times_out
+    an_answer_behind_a_line_from_a_driver_that_never_times_out
+    only_an_answer_from_a_driver_that_never_times_out
     lines_that_another_protocol_leaves
     an_open_line_that_another_protocol_leaves
     a_line_that_the_emptying_leaves

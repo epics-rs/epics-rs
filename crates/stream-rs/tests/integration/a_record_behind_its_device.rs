@@ -44,6 +44,15 @@ fn caught_up(ioc: &Ioc) {
     }
 }
 
+/// The runs give `seen`. [`caught_up`] alone may be before a run that takes
+/// what a thread is still to hand over.
+fn takes(ioc: &Ioc, seen: &str) {
+    wait_until(seen, || {
+        caught_up(ioc);
+        ioc.get("SEEN") == seen
+    });
+}
+
 /// The device's next read finds `text` there.
 fn in_the_device(ioc: &Ioc, text: &str) {
     let write = RequestOp::OctetWrite {
@@ -61,8 +70,7 @@ async fn old(ioc: &Ioc, pieces: &[&'static str], seen: &str) {
         piece(ioc, text);
     }
     a_second();
-    caught_up(ioc);
-    ioc.until("SEEN", seen).await;
+    takes(ioc, seen);
     assert_eq!(ioc.get("AL"), "0");
 }
 
@@ -130,8 +138,7 @@ fn a_line_begun_waits_for_its_rest() {
     with_ioc(P, "", async |ioc| {
         old(ioc, &["E11\n", "E12\n", "E13\n", "E1"], "1113").await;
         piece(ioc, "4\n");
-        caught_up(ioc);
-        ioc.until("SEEN", "111314").await;
+        takes(ioc, "111314");
     });
 }
 
@@ -143,8 +150,7 @@ fn where_none_is_its_own_it_waits() {
     with_ioc(P, "", async |ioc| {
         old(ioc, &["E11\n", "OK\n", "OK\nOK\n"], "11").await;
         piece(ioc, "E12\n");
-        caught_up(ioc);
-        ioc.until("SEEN", "1112").await;
+        takes(ioc, "1112");
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -187,8 +193,7 @@ fn at_a_line_whose_rest_is_young() {
         piece(ioc, "E12\nE1");
         a_second();
         piece(ioc, "3\n");
-        caught_up(ioc);
-        ioc.until("SEEN", "1113").await;
+        takes(ioc, "1113");
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -202,8 +207,7 @@ fn loses_nothing_behind_an_old_line_it_waited_for() {
     with_ioc(P, "", async |ioc| {
         old(ioc, &["E11\n", "E1"], "11").await;
         piece(ioc, "2\nE13\n");
-        caught_up(ioc);
-        ioc.until("SEEN", "111213").await;
+        takes(ioc, "111213");
         assert_eq!(ioc.get("AL"), "0");
     });
 }
@@ -274,8 +278,7 @@ fn until_it_has_waited() {
         in_the_device(ioc, "E17\nE18\n");
         ioc.driver(event);
         ioc.until("SEEN", "111316").await;
-        caught_up(ioc);
-        ioc.until("SEEN", "11131618").await;
+        takes(ioc, "11131618");
         within_a_second(ioc, &["E21\n", "E22\nE23\n", "E24\n"], "21222324").await;
     });
 }
@@ -294,7 +297,7 @@ async fn within_a_second(ioc: &Ioc, pieces: &[&'static str], seen: &str) {
         wait_until("a while", || begun.elapsed() >= OLD * 7 / 10);
         caught_up(ioc);
         if begun.elapsed() < OLD {
-            ioc.until("SEEN", seen).await;
+            takes(ioc, seen);
             return;
         }
     }
@@ -346,7 +349,7 @@ fn loses_nothing_behind_a_line_cut_in_two() {
             wait_until("a second", || begun.elapsed() >= OLD);
             caught_up(ioc);
             if ended.elapsed() < OLD {
-                ioc.until("SEEN", "11121314").await;
+                takes(ioc, "11121314");
                 return;
             }
         }
@@ -379,7 +382,7 @@ async fn takes_what_is_young(
         }
         caught_up(ioc);
         if begun.elapsed() < OLD {
-            ioc.until("SEEN", "111213").await;
+            takes(ioc, "111213");
             return;
         }
     }
@@ -452,7 +455,7 @@ fn counts_on_behind_a_line_that_time_ends() {
             wait_until("a while", || taken.elapsed() >= OLD * 6 / 10);
             caught_up(ioc);
             if in_time {
-                ioc.until("SEEN", "111214").await;
+                takes(ioc, "111214");
                 return;
             }
         }
@@ -478,8 +481,7 @@ fn counts_the_time_it_is_held_behind_a_line_begun() {
         caught_up(ioc);
         piece(ioc, "E12\nE1");
         held(ioc, &["3\nE14\n"]);
-        caught_up(ioc);
-        ioc.until("SEEN", "14").await;
+        takes(ioc, "14");
     });
 }
 
@@ -493,8 +495,7 @@ fn counts_the_time_it_is_held_before_it_waits() {
         held(ioc, &["E12\nE1"]);
         caught_up(ioc);
         piece(ioc, "3\nE14\n");
-        caught_up(ioc);
-        ioc.until("SEEN", "14").await;
+        takes(ioc, "14");
     });
 }
 
@@ -507,8 +508,7 @@ fn counts_the_time_it_is_held_in_a_run() {
         piece(ioc, "E11\n");
         waits(ioc);
         held(ioc, &["E12\n", "E13\nE14\n"]);
-        caught_up(ioc);
-        ioc.until("SEEN", "1114").await;
+        takes(ioc, "1114");
     });
 }
 
@@ -537,7 +537,7 @@ fn until_it_has_waited_for_the_rest_of_a_line() {
             piece(ioc, "4\nE15\nE16\n");
             caught_up(ioc);
             if begun.elapsed() < OLD {
-                ioc.until("SEEN", "1113141516").await;
+                takes(ioc, "1113141516");
                 return;
             }
         }
@@ -573,7 +573,7 @@ fn loses_nothing_one_line_behind() {
             }
             caught_up(ioc);
             if longest < OLD {
-                ioc.until("SEEN", "1112131415161718").await;
+                takes(ioc, "1112131415161718");
                 return;
             }
         }
@@ -596,8 +596,7 @@ fn loses_nothing_with_a_line_at_every_look() {
             ioc.driver(event);
             ioc.until("SEEN", seen).await;
         }
-        caught_up(ioc);
-        ioc.until("SEEN", "11121314").await;
+        takes(ioc, "11121314");
     });
 }
 
@@ -668,7 +667,6 @@ fn loses_nothing_during_the_init_of_a_record_that_was_behind() {
         piece(ioc, "E14\n");
         piece(ioc, "E15\n");
         ioc.driver(event);
-        caught_up(ioc);
-        ioc.until("SEEN", "11131415").await;
+        takes(ioc, "11131415");
     });
 }

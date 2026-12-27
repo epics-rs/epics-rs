@@ -34,7 +34,8 @@ option -w;
 #define FILTER_WAIT (0.20)
 #define ENERGY_QUEUE 100
 
-/* EvFlag, with every event queued for pvGetQ */
+/* EvFlag, with every event queued for pvGetQ: a flag would hide a put right
+** behind the connect */
 #define EvQueue(_VAR_) ; \
 	monitor _VAR_; \
 	evflag _VAR_##_mon; \
@@ -44,10 +45,10 @@ option -w;
 /*****************************************************************************
  ***                            Passed parameters                          ***
  *****************************************************************************/
-PV(int,b1,"{BP}{B1}",EvFlag);			/* filter control bit0 */
-PV(int,b2,"{BP}{B2}",EvFlag);			/* filter control bit1 */
-PV(int,b3,"{BP}{B3}",EvFlag);			/* filter control bit2 */
-PV(int,b4,"{BP}{B4}",EvFlag);			/* filter control bit3 */
+PV(int,b1,"{BP}{B1}",EvQueue);			/* filter control bit0 */
+PV(int,b2,"{BP}{B2}",EvQueue);			/* filter control bit1 */
+PV(int,b3,"{BP}{B3}",EvQueue);			/* filter control bit2 */
+PV(int,b4,"{BP}{B4}",EvQueue);			/* filter control bit3 */
 PV(double,monoenergy,"{M}",EvFlag);	/* monochromator energy */
 
 PV(int,displayBit1,"{P}{H}displayBit1{B}",NoMon);		/* filter display bit0 */
@@ -63,9 +64,8 @@ PV(double,displayPosted,"{P}{H}displayEnergy",EvQueue);
  *****************************************************************************/
 PV(int,selectenergy,"{P}{H}useMono",Monitor);   /* energy select */
 PV(int,useMono,"{P}{H}useMono",NoMon);	/* selectenergy as it is now */
-/* Each event of useMono, for asked(): a flag would hide a put right behind the
-** connect. It comes before localPosted, so that a useMono put behind an energy
-** heard there is never the first. */
+/* The events of useMono, for asked(). It comes before localPosted, so that a
+** useMono put behind an energy heard there is never the first. */
 PV(int,monoPosted,"{P}{H}useMono",EvQueue);
 PV(double,localenergy,"{P}{H}E:local",NoMon); /* local energy */
 PV(double,localPosted,"{P}{H}E:local",EvQueue);
@@ -88,7 +88,7 @@ PV(int,bitflg,"{P}{H}bitFlag{B}",NoMon);
 PV(short,bitsts,"{P}{H}status{B}",NoMon);
 PV(short,bankctl,"{P}{H}bank{B}",EvFlag);
 
-PV(short,filpos,"{P}{H}fPos{B}",EvFlag);
+PV(short,filpos,"{P}{H}fPos{B}",EvQueue);
 PV(string,a00,"{P}{H}fPos{B}.ZRST",NoMon);
 PV(string,a01,"{P}{H}fPos{B}.ONST",NoMon);
 PV(string,a02,"{P}{H}fPos{B}.TWST",NoMon);
@@ -141,7 +141,7 @@ short bits[16];             /* bit patterns for each of the thicknesses */
 double xmit[16];            /* transmission of all of the filter combinations */
 /* C defect fixed: C took an fPos outside 0..15, which the mbbo accepts, as
 ** an index into bits/xmit and as a shift count; such a position selects
-** nothing. pf4 runs without +s, so a monitor can rewrite filpos between a
+** nothing. pf4 runs without +s, so ss links can rewrite filpos between a
 ** check and its use. The state set copies it once into pos, which only it
 ** writes, and checks and indexes the copy. */
 short pos;
@@ -326,41 +326,52 @@ void posIs(int at)
 	knownPos = at;
 }
 
+/* Not the first event since the connect: later */
+#define HEAR(_VAR_,_BIT_) { \
+	efClear(_VAR_##_mon); \
+	while (pvGetQ(_VAR_)) { \
+		if ((linked | event) & (_BIT_)) later |= (_BIT_); \
+		event |= (_BIT_); \
+	} \
+}
+
 /* last ends the time before the first calculation. */
 void asked(int last)
 {
 	%{epicsGuard<epicsMutex> look(meeting);}%
-	int up, event, first, differ, at, changes;
+	int up, event, first, later, differ;
 
 	up = CONNECTED;
 	judgeLocal();
-	efClear(monoPosted_mon);
-	changes = 0;
-	while (pvGetQ(monoPosted)) changes++;
-	event = efTestAndClear(b1_mon)|(efTestAndClear(b2_mon)<<1)|
-		(efTestAndClear(b3_mon)<<2)|(efTestAndClear(b4_mon)<<3)|
-		(efTestAndClear(filpos_mon)<<4)|(heard<<5)|
-		((changes > 0)<<6)|(efTestAndClear(bankctl_mon)<<7);
+	event = heard<<5;
+	later = 0;
+	HEAR(filpos,FPOS)
+	HEAR(b1,1)
+	HEAR(b2,2)
+	HEAR(b3,4)
+	HEAR(b4,8)
+	HEAR(monoPosted,SWITCH)
+	event |= efTestAndClear(bankctl_mon)<<7;
 	first = event & ~linked;
 	linked = ((linked & up) | event) & CONNECTED;
-	if (first & SWITCH) changes--;
 
-	if (event & FPOS) {
-		at = filpos;
-		if (first & FPOS) {
-			/* A restarted IOC shows what it has saved, or nothing. */
-			efSet(moved);
-			if (calculated) efSet(bladesAsked);
-		} else if (calculated && at == knownPos) {
+	if (first & FPOS) {
+		/* A restarted IOC shows what it has saved, or nothing. */
+		efSet(moved);
+		if (calculated) efSet(bladesAsked);
+		knownPos = -1;
+	}
+	if (later & FPOS) {
+		if (calculated && filpos == knownPos) {
 			efSet(posted);
-		} else if (LEGAL_POS(at)) {
+		} else if (LEGAL_POS(filpos)) {
 			efClear(bladesAsked);
 			efSet(posAsked);
 		}
-		knownPos = at;
 	}
+	if (event & FPOS) knownPos = filpos;
 	differ = event & (BLADES ^ known);
-	if (event & ~first & (calculated ? differ : FPOS-1)) {
+	if (later & (calculated ? differ : FPOS-1)) {
 		efClear(posAsked);
 		efSet(bladesAsked);
 	}
@@ -375,7 +386,7 @@ void asked(int last)
 		efClear(switched);
 		efSet(energyAsked);
 	} else if (heard) efSet(energyHeard);
-	if (changes) {
+	if (later & SWITCH) {
 		if (monoPosted) efClear(energyAsked);
 		efSet(switched);
 	}

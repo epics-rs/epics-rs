@@ -1647,6 +1647,41 @@ async fn a_blade_that_is_in_as_its_ioc_comes_late_is_no_move() {
     blade.stop().await;
 }
 
+/// The blades' IOC comes back and one goes in at once, before the bank ever
+/// calculated: the client delivers both events in one go.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_put_right_behind_its_reconnect_stays() {
+    let Some(server) = Server::start(None) else {
+        return;
+    };
+    let stall = server.stall('m');
+    let reactor = task::Reactor::current().unwrap();
+    let client = IocBuilder::new().register_link_type("ca", move |db| {
+        epics_ca_rs::calink::calink_link_set_install(db, reactor)
+    });
+    let (ioc, _scan) = pf4_ioc(client, HW, &format!("{SAVED_ON}{SAVED_5}")).await;
+    let args = "P=PF:,H=pf:,B=A,BP=,B1=A,B2=B,B3=C,B4=D,M=m";
+    let tid = seq(&pf4, args, 0, &ioc).expect("pf4 starts");
+    server.monitored("ABCD").await.close();
+    {
+        let blades = server.reconnected("ABCD").await;
+        let at = |name, val| blades.event(name, val);
+        blades.segment([at("B", 0.0), at("C", 0.0), at("D", 0.0)]);
+        blades.segment([at("A", 0.0), at("A", 1.0)]);
+    }
+    settle().await;
+    drop(stall);
+    let mono = server.monitored("m").await;
+    mono.segment([mono.event("m", 12.0)]);
+    drop(mono);
+    let pos = async || f64_of(&ioc, "PF:pf:fPosA").await;
+    assert_eq!(once(pos, 1.0).await, 1.0);
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some("idle")).await, Some("idle"));
+    seq_stop(tid);
+}
+
 /// What is done around a restart of blade 4's IOC, before the bank ever
 /// calculated.
 #[cfg(tokio_backend)]

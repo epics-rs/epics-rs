@@ -215,7 +215,8 @@ fn shadow_pv(
     channel: &CaChannel,
 ) -> epics_base_rs::server::pv::ProcessVariable {
     let pv = epics_base_rs::server::pv::ProcessVariable::new(name, channel_placeholder(channel))
-        .under_whole_name();
+        .under_whole_name()
+        .relaying();
     let elements = channel_elements(channel);
     match long_string {
         true => pv.announcing(elements),
@@ -6268,6 +6269,75 @@ ASG(NewGroup) {
             (true, false),
             "the connected client was never told L2's ASG"
         );
+        mgr.shutdown().await;
+    }
+
+    /// The upstream posts the event of a changed right, and it reaches a
+    /// client of the gateway once.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_the_upstreams_rights_reaches_a_client_as_one_event() {
+        let Some(ports) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let (upstream, mgr, _client, channel, mut events) = gateway_enforcing(
+            ports,
+            "ASG(DEFAULT) { RULE(1,READ) RULE(1,WRITE) }",
+            &[("AS:pv", 0.0)],
+            "AS:pv",
+        )
+        .await;
+        let rights = Arc::new(parking_lot::Mutex::new((true, true)));
+        upstream
+            .database()
+            .find_pv("AS:pv")
+            .expect("upstream PV")
+            .set_access_hook({
+                let rights = rights.clone();
+                Arc::new(move |_user, _host| {
+                    let (read, write) = *rights.lock();
+                    AccessDecision { read, write }
+                })
+            });
+        assert_eq!(next_rights(&mut events).await, (true, true));
+        let mut monitor = channel.subscribe().await.expect("downstream monitor");
+        let mut next = async || {
+            tokio::time::timeout(fact_budget::FACT_BUDGET, monitor.recv())
+                .await
+                .expect("an event inside the bound")
+                .expect("monitor open")
+                .expect("a value")
+                .value
+        };
+        assert_eq!(next().await, EpicsValue::Double(0.0));
+        for (round, now) in [(true, false), (true, true)]
+            .into_iter()
+            .cycle()
+            .take(6)
+            .enumerate()
+        {
+            *rights.lock() = now;
+            upstream.notify_access_change();
+            assert_eq!(next_rights(&mut events).await, now);
+            let (held, put) = (round as f64, round as f64 + 1.0);
+            upstream
+                .put("AS:pv", EpicsValue::Double(put))
+                .await
+                .expect("upstream put");
+            assert_eq!(
+                next().await,
+                EpicsValue::Double(held),
+                "the change to {now:?}"
+            );
+            assert_eq!(
+                next().await,
+                EpicsValue::Double(put),
+                "the change to {now:?} came twice"
+            );
+        }
         mgr.shutdown().await;
     }
 

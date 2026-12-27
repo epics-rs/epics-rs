@@ -1626,6 +1626,8 @@ pub struct ProcessVariable {
     elements: Elements,
     /// See [`Self::under_whole_name`].
     whole_name: bool,
+    /// See [`Self::relaying`].
+    relay: bool,
     /// The PV was built with a count of its own, [`Self::with_no_elements`] or
     /// [`Self::announcing`].
     either_shape: bool,
@@ -1738,6 +1740,7 @@ impl ProcessVariable {
         Self {
             elements: Elements::AtLeast(initial.count() as u32),
             whole_name: false,
+            relay: false,
             either_shape: false,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
@@ -1805,6 +1808,19 @@ impl ProcessVariable {
     /// ([`Self::under_whole_name`]).
     pub fn has_whole_name(&self) -> bool {
         self.whole_name
+    }
+
+    /// This PV relaying another one's events: a proxy's PV, whose source posts
+    /// an event of its own when the rights it grants change. A server so posts
+    /// none here for a change of the write right.
+    pub fn relaying(mut self) -> Self {
+        self.relay = true;
+        self
+    }
+
+    /// Whether the PV relays another one's events ([`Self::relaying`]).
+    pub fn is_relay(&self) -> bool {
+        self.relay
     }
 
     /// C `dbAddr.no_elements`: what a channel to this PV advertises at create
@@ -2913,7 +2929,8 @@ impl ProcessVariable {
     }
 
     /// `fresh`, LIVE, given this PV's identity: its name, whole
-    /// ([`Self::under_whole_name`]) if it is, and each of its
+    /// ([`Self::under_whole_name`]) if it is, whether it relays
+    /// ([`Self::relaying`]), and each of its
     /// write / access / read / attach hooks, display, control and enum
     /// metadata that `fresh` has none of its own for.
     ///
@@ -2930,6 +2947,7 @@ impl ProcessVariable {
         }
         fresh.name = self.name.clone();
         fresh.whole_name |= self.whole_name;
+        fresh.relay |= self.relay;
         fill(fresh.write_hook.get_mut(), self.write_hook());
         fill(fresh.access_hook.get_mut(), self.access_hook());
         fill(fresh.read_source.get_mut(), self.read_source());
@@ -4482,7 +4500,7 @@ mod destruction_tests {
 
     #[epics_macros_rs::epics_test]
     async fn respawn_carries_the_hooks_and_metadata_onto_a_live_pv() {
-        let pv = ProcessVariable::new("D:respawn", EpicsValue::Double(1.0));
+        let pv = ProcessVariable::new("D:respawn", EpicsValue::Double(1.0)).relaying();
         pv.set_write_hook(Arc::new(|_v, _ctx| {
             Box::pin(async {
                 let sent: WriteForward = forward_at_once(|_| Ok(()));
@@ -4517,6 +4535,7 @@ mod destruction_tests {
         let fresh = pv.respawn(ProcessVariable::new("D:respawn", EpicsValue::Double(5.0)));
         assert!(!fresh.is_destroyed(), "the replacement is live");
         assert!(pv.is_destroyed(), "the corpse stays a corpse");
+        assert!(fresh.is_relay(), "a relay's replacement relays");
         assert!(fresh.write_hook().is_some(), "write hook carried");
         assert!(fresh.access_hook().is_some(), "access hook carried");
         assert!(fresh.read_hook().is_some(), "read hook carried");

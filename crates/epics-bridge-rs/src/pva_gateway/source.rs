@@ -4795,7 +4795,7 @@ ASG(LOCKED) {
         let trapped = "ASG(DEFAULT) {\n RULE(1, WRITE, TRAPWRITE)\n}\n";
         src.set_acf(Some(parse_acf(trapped).unwrap())).await;
         let ctx = make_ctx("h", "alice", "ca");
-        let checked = check(&src, "NEW", &ctx).await;
+        let checked = check(&src, "SLOW", &ctx).await;
         let mut op = src
             .open_put(checked.clone(), double_desc(), ctx.clone())
             .await
@@ -4804,12 +4804,12 @@ ASG(LOCKED) {
         let (value, changed) = nt_double(5.0);
         let mut put = op.put(checked, changed, &value, ctx);
         let first = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
-        assert!(first.is_pending(), "the upstream's answer takes a turn");
+        assert!(first.is_pending(), "the upstream does not answer");
         drop(put);
         let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while !std::fs::read_to_string(log.path())
             .unwrap()
-            .ends_with("NEW as NEW -> double = 5\n")
+            .ends_with("SLOW as SLOW -> double = 5\n")
         {
             assert!(Instant::now() < deadline, "the put is not in the log");
             tokio::time::sleep(Duration::from_millis(5)).await;

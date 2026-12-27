@@ -1868,6 +1868,44 @@ async fn a_put_during_a_locate_is_taken() {
     }
 }
 
+/// `enable` put to 0 while the start waits for the serial record: the start is
+/// no later put of 1.
+#[epics_base_rs::epics_test]
+async fn a_disable_as_the_start_waits_for_the_serial_record_stays() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    // `stop` is subscribed to after the serial record, before the first statement
+    let connects = rig.start_again(&xia_slit, "T:hsc1:stop");
+    quiet().await;
+    let held = rig.hold_port();
+    drop(connects);
+    quiet().await;
+    put_hsc(&rig, "enable", "0").await;
+    drop(held);
+    assert!(eventually(|| rig.state() == Some("disable")).await);
+    assert_eq!(v(&rig, "enable"), 0.0);
+}
+
+/// An ID typed while init waits for the serial record is looked at.
+#[epics_base_rs::epics_test]
+async fn an_id_typed_as_init_waits_for_the_serial_record_is_checked() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    let in_init = rig.start_again(&xia_slit, "T:hsc1:hBusy");
+    assert!(eventually(|| rig.state() == Some("init") && v(&rig, "init") == 0.0).await);
+    let held = rig.hold_port();
+    drop(in_init);
+    quiet().await;
+    rig.expect_missed_reply();
+    put_hsc(&rig, "hID", "bad").await;
+    drop(held);
+    said(&rig, "H ID not a valid HSC ID").await;
+}
+
 /// More puts than the program's queue holds, all inside one pass: one move, to
 /// the last of them.
 #[epics_base_rs::epics_test]
@@ -2758,6 +2796,42 @@ async fn a_stop_on_a_dead_port_is_sent_when_it_is_back() {
     assert_eq!(seen[0], "!ALL K");
     seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
     assert_eq!(seen, ["!ALL K", "!H-1 M 1400 1600"]);
+}
+
+/// A disabled asyn record takes no command, and is in no alarm for it. A stop
+/// is sent once it is enabled, a calibration is dropped with an error.
+///
+/// C defect fixed: C took both as sent.
+#[epics_base_rs::epics_test]
+async fn a_disabled_asyn_record_takes_no_stop_and_no_calibration() {
+    // Put to a slit at rest or right after a move, sent when enabled.
+    let Some(&(pv, moving, want)) = rig::case_of(&[
+        ("stop", false, &["!ALL K"] as &[&str]),
+        ("stop", true, &["!ALL K"]),
+        ("calib", true, &[]),
+    ]) else {
+        return;
+    };
+    let mut rig = boot(|_| {}).await;
+    // The length of the move would count as that of the next command.
+    let held = moving.then(|| rig.hold("locate"));
+    if moving {
+        put_hsc(&rig, "l", "1.5").await;
+        assert!(eventually(|| !orders(&rig, BOOT_SEEN.len()).is_empty()).await);
+    }
+    rig.expect_missed_reply();
+    put(&rig.db, "T:asyn.DISA", "1").await;
+    let from = rig.hsc.seen().len();
+    put_hsc(&rig, pv, "1").await;
+    drop(held);
+    settled(&rig, &[(pv, 0.0), ("error", 18.0), ("hBusy", 0.0)]).await;
+    assert_eq!(rig.hsc.seen()[from..], [""; 0]);
+    put(&rig.db, "T:asyn.DISA", "0").await;
+    read_again(&rig).await;
+    quiet().await;
+    let mut seen = rig.hsc.seen().split_off(from);
+    seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
+    assert_eq!(seen, want);
 }
 
 /// One asked before the port was tried again brings the owed stop on.

@@ -28,6 +28,7 @@ use crate::var::{ChanCell, SeqVar, Zeroed};
 
 mod circuit;
 mod failed_event;
+mod first_circuit;
 mod late_client;
 mod lock;
 mod order;
@@ -233,6 +234,7 @@ fn program_over(
                 time_entered: Mutex::new(0.0),
                 wakeup_time: Mutex::new(f64::INFINITY),
                 sync_sem: SyncSem::default(),
+                circuit: SeqEvent::default(),
                 dead: SeqEvent::default(),
                 get_req: per_chan(nch, Mutex::default),
                 put_req: per_chan(nch, Mutex::default),
@@ -1974,7 +1976,7 @@ fn served_db() -> &'static PvDatabase {
 }
 
 fn until(what: &str, f: impl Fn() -> bool) {
-    let end = epics_libcom_rs::runtime::time::deadline_from_now(std::time::Duration::from_secs(5));
+    let end = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while !f() {
         assert!(std::time::Instant::now() < end, "{what}");
         std::thread::sleep(std::time::Duration::from_millis(2));

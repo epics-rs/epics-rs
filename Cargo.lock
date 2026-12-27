@@ -4340,6 +4340,7 @@ dependencies = [
  "epics-seq-rs",
  "fact-budget",
  "own-process",
+ "raw-ca",
  "record-seam-gate",
  "scaler-rs",
  "tempfile",

@@ -321,6 +321,7 @@ Command lines
 - optics `orient`: a good orientation matrix is no longer refused because a rounding made `errAngle` NaN.
 - std `femto`: a gain asked for, or a bit changed from outside, while the program writes its bits is taken; it was dropped, and the gain shown was not the amplifier's.
 - std `delayDo`: a wait cut by a disable is over; the first standby after the next enable ran the action with no activity.
+- std `delayDo`: an action put while the line to its records was cut is done when it is back; it was lost, as in C. A line that comes back in standby is no activity.
 - optics `xia_slit`, `xiahsc`: a put made while the slit moves, is read or was just stopped is no longer lost, and in `xiahsc` two axes put together both move.
 - optics `xia_slit`, `xiahsc`: a late or doubled reply of the controller no longer gives an axis a wrong origin or limit, with every later move off by it and `error` 0.
 - optics `xia_slit`: the busy records end when a move is stopped or refused.

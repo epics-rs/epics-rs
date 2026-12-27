@@ -166,13 +166,16 @@ short pos;
 #define LOCAL  32
 #define SWITCH 64
 #define BANK   128
+#define SHOWS  256              /* all display bits: only their connects count */
 #define GET_WAIT 10.0           /* that of a pvGet */
 #define AWAY(_BIT_) (!(linked & (_BIT_)))
 #define EVENT (efTest(b1_mon) || efTest(b2_mon) || efTest(b3_mon) || \
 	efTest(b4_mon) || efTest(filpos_mon) || efTest(localPosted_mon) || \
 	efTest(displayPosted_mon) || efTest(monoPosted_mon) || \
 	efTest(bankctl_mon))
-#define CONNECTED ((pvConnected(bankctl)<<7)|(pvConnected(monoPosted)<<6)| \
+#define CONNECTED (((pvConnected(displayBit1) && pvConnected(displayBit2) && \
+	pvConnected(displayBit3) && pvConnected(displayBit4))<<8)| \
+	(pvConnected(bankctl)<<7)|(pvConnected(monoPosted)<<6)| \
 	(pvConnected(localPosted)<<5)|(pvConnected(filpos)<<4)| \
 	(pvConnected(b4)<<3)|(pvConnected(b3)<<2)|(pvConnected(b2)<<1)| \
 	pvConnected(b1))
@@ -353,12 +356,12 @@ void asked(int last)
 	HEAR(monoPosted,SWITCH)
 	event |= efTestAndClear(bankctl_mon)<<7;
 	first = event & ~linked;
-	linked = ((linked & up) | event) & CONNECTED;
+	if (up & ~linked & SHOWS) efSet(moved);
+	linked = ((linked & up) | event | (up & SHOWS)) & CONNECTED;
 
 	if (first & FPOS) {
 		/* A restarted IOC shows what it has saved, or nothing; one asked for
 		** and shown again still is. */
-		efSet(moved);
 		if (calculated) {
 			if (filpos != knownPos) efClear(posAsked);
 			if (!efTest(posAsked)) efSet(bladesAsked);
@@ -753,7 +756,8 @@ ss pf4
             DEBUG_PRINT(2,msg);
         } state filterBits
 
-        when( efTestAndClear(moved) )
+        /* A restarted IOC's bank comes first: the put would go over it. */
+        when( (linked & BANK) && efTestAndClear(moved) )
         {
             SHOW_BITS
             bankctl = (bankctl) ? 2 : 0;
@@ -804,7 +808,10 @@ ss links
     {
         option -t;
 
-        when( EVENT || (linked & ~CONNECTED) ) { asked(0); } state links
+        when( EVENT || (linked & ~CONNECTED) || (CONNECTED & ~linked & SHOWS) )
+        {
+            asked(0);
+        } state links
 
         when( !efTest(gathered) &&
 			delay(GET_WAIT * (AWAY(1) + AWAY(2) + AWAY(4) + AWAY(8) + AWAY(FPOS) +

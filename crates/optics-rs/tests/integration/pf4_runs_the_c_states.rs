@@ -1809,8 +1809,8 @@ async fn a_position_asked_for_before_a_restart_nobody_waits_for_is_taken() {
 }
 
 /// The program and the blades on one IOC at `mono` keV, the bank on another:
-/// it restarts with `saved` once `before` is put at the program's, and is
-/// given back with the blades after `then` is put there.
+/// it restarts with `saved` once `before` is put at the program's. With the
+/// blades it ends with `want` after `then` is put there. Gives `bankA`.
 #[cfg(tokio_backend)]
 async fn the_banks_ioc_restarts(
     mono: &str,
@@ -1818,10 +1818,8 @@ async fn the_banks_ioc_restarts(
     saved: &str,
     then: &[(&str, EpicsValue)],
     want: Bank,
-) {
-    let Some(port) = guarded_motor::rerun() else {
-        return;
-    };
+) -> Option<f64> {
+    let port = guarded_motor::rerun()?;
     let hw = HW.replace("10", mono);
     let builder = guarded_motor::client()
         .db_string(&hw, &macros(&[]))
@@ -1865,8 +1863,10 @@ async fn the_banks_ioc_restarts(
     assert_eq!(once(now, want).await, want);
     settle().await;
     assert_eq!(now().await, want);
+    let on = f64_of(&bank.db, "PF:pf:bankA").await;
     seq_stop(tid);
     bank.stop().await;
+    Some(on)
 }
 
 /// Its saved position is where it was, and nobody asked for it again.
@@ -1912,6 +1912,54 @@ async fn a_position_that_waits_for_the_bank_and_comes_back_is_taken() {
     let saved = format!("{SAVED_5}{SAVED_OFF}");
     let want = ((1.0, 10.0), 5.0, 0b0101);
     the_banks_ioc_restarts("10", &before, &saved, &[BANK_ON], want).await;
+}
+
+/// It shows the blades that are in, and is not put on for that.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_bank_saved_off_stays_off_as_its_ioc_restarts() {
+    let saved = format!("{SAVED_3}{SAVED_OFF}");
+    let want = ((1.0, 10.0), 3.0, 0b0001);
+    let on = the_banks_ioc_restarts("10", &[BLADE_1], &saved, &[], want).await;
+    assert!(on.is_none_or(|on| on == 0.0));
+}
+
+/// The display bits are on an IOC of their own, so that they connect without
+/// `fPosA`. It restarts with the bank on, and with it off.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn display_bits_that_connect_alone_show_the_blades() {
+    let hold: fn() -> named_port::HeldPort = named_port::HeldPort::udp;
+    let Some([port]) = named_port::rerun_holding_ports([hold], own_process::ca_search) else {
+        return;
+    };
+    let bit = |n| format!("PF:pf:displayBit{n}A");
+    let records = |of: &str| -> String {
+        (1..=4)
+            .map(|n| format!("record({of}, \"{}\") {{}}\n", bit(n)))
+            .collect()
+    };
+    let displays = async || {
+        let builder = IocBuilder::new().db_string(&records("bo"), &macros(&[]));
+        builder.unwrap().build_served().await.unwrap().0
+    };
+    let without = format!("{SAVED_ON}{}", records("\"#\""));
+    let (ioc, _scan) = pf4_ioc(guarded_motor::client(), HW, &without).await;
+    let tid = start(&ioc, "A");
+    let mut bits = Served::start(displays().await, port).await;
+    let state = async || seq_current_state(tid);
+    assert_eq!(once(state, Some("idle")).await, Some("idle"));
+    put_all(&ioc, &[BLADE_1]).await;
+    let shown = async |db: &PvDatabase| f64_of(db, &bit(1)).await;
+    assert_eq!(once(async || shown(&bits.db).await, 1.0).await, 1.0);
+    settle().await;
+    bits.restart(displays().await).await;
+    assert_eq!(once(async || shown(&bits.db).await, 1.0).await, 1.0);
+    bank_off(&ioc, tid).await;
+    bits.restart(displays().await).await;
+    assert_eq!(once(async || shown(&bits.db).await, 1.0).await, 1.0);
+    seq_stop(tid);
+    bits.stop().await;
 }
 
 /// The energy a restarted IOC has saved is no operator's.

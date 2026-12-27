@@ -245,6 +245,7 @@ Command lines
 - asyn record: AOUT, AINP, OEOS and IEOS keep bytes that are not UTF-8, such as a Latin-1 `°` or `µ`; the device and the clients got three other bytes for each.
 - asyn: a waveform with `asynOctetWrite` or `asynOctetWriteBinary` and `asyn:READBACK` keeps the driver's value; it wrote its old one back, processed without end or stayed busy after a put. Array outputs write every put and keep a callback that comes during a write.
 - asyn: an output with `asyn:READBACK` and `TSE` -2 posts each value with the driver's time of that update, not of the one before, and one whose queued write ends in simulation or by `IVOA` follows the driver again at once.
+- asyn: an output with `asyn:READBACK` shows the value its driver reports from inside a queued write also with `asyn:FIFO` 1, or with as many updates waiting as `asyn:FIFO` holds; it kept the value put.
 - asyn: records that C sets Passive at `SCAN` "I/O Intr" (a scaler, the time-series waveforms, an output with `asyn:READBACK`) hear their driver again, so a count ends and a time series does not stay BUSY.
 - asyn IP server port: a broadcast reaches every client, also while one of them is being read or does not read; a write that no client took fails. The next client's first line no longer begins with what the one before it left unfinished.
 - asyn: with `asynInterposeEosConfig` on a port that has an EOS layer already, the output terminator is sent once, not twice.
@@ -355,7 +356,7 @@ Command lines
 - PVA server: when an address of the host moves, replies leave from the new one within 15 s, where they failed until a restart; group and link-local addresses use the interface they name, and a search is answered only from an address the server listens on.
 - PVA client: a repeated `pvget` of a server that answers with changes only, as pvDatabase does, no longer reads 0 or empty for the rest. The typed readers read arrays and enums, which failed against every server, and report a member of another type instead of reading 0 (an alarm severity became NO_ALARM). An untyped array of mixed numbers is sent as a type that holds them all: `[1, 2.5]` went out as `1, 2`. A server that refused the first connection is asked again after 2 s.
 - PVA client with TLS required: pvxs servers are found by UDP search.
-- PVA and CA clients, gateways: a program with a few async layers around a `PvaClient`, a `CaClient` or `GatewayServer::run`, or with its own layers on a `PvaGateway`'s source, no longer gets the warning `recursion_depth_exceeding_limit` from rustc 1.102, which is to become an error.
+- PVA and CA clients, gateways: a program with a few async layers around a `PvaClient`, a `CaClient` or `GatewayServer::run`, or with its own layers on a `PvaGateway`'s source, no longer gets the warning `recursion_depth_exceeding_limit` from rustc 1.102, which is to become an error. Nor does one that spawns a boxed `GatewayServer::run` or `run_to_end`.
 - PVA TLS: a renewed certificate may follow the expired one in a PEM keychain. It takes the place of an expired one if it is valid now, is made for the same use, and comes from a root CA in the file or from the same issuer; the server fell back to plaintext.
 - QSRV: a put of an enum index above 65535 is refused, not cut to another state. A put of the alarm alone processes the record and leaves VAL as it is.
 - QSRV: a put of a `long[]` keeps its 64-bit integers; 9007199254740993 was stored as 9007199254740992. The same holds for texts put to an INT64 array and for a JSON array of integers and decimals.
@@ -403,6 +404,7 @@ Command lines
 - PVA server that a program starts itself with `server_native::serving`, on the tokio backend: with a monitor whose events never paused and a client that read them all, the connection's requests could stay unread until its idle timeout closed it. The IOCs, tools and gateways of this repository do not serve this way on tokio.
 - Database: a chain stopped at a breakpoint goes on with its records locked although a link was changed meanwhile, and a put to one of its records is processed when it goes on; it never was, and a put-callback was never answered.
 - Database: `dbc`, or removing the last breakpoint, right as a record stops at a breakpoint is no longer lost.
+- Database: while a breakpoint stops a record, an output with `asyn:READBACK` keeps the value its driver reported, and `dbc` no longer writes the old value to the device again. A put made meanwhile on a blocking port outlasts that value.
 - Events posted faster than their records process no longer take memory without limit: beyond the callback queue of a `PRIO` they are dropped with a message, as in C.
 - Database: `iocInit` no longer hangs for good when a driver or a callback processes a record with links while it runs.
 - iocsh: `dbpf`, `dbgf`, `dbtr`, `dbtgf` and `dbtpf` work while `iocInit` initializes the records, as in C: a StreamDevice `@init` with `exec "dbpf t 5"` failed its record. `dbLoadRecords` is refused from then on, as in C; the links it loaded were not locked together.
@@ -439,6 +441,7 @@ Command lines
 - areaDetector file plugins: a slow file that a put writes no longer holds up the frames of the source, and a callback may read or write the plugin's port meanwhile; both ports hung.
 - areaDetector: a callback of a blocking plugin that reads the plugin's source during a frame gets its value; both ports hung.
 - areaDetector: a restart or another put to ROI, ROIStat, Process, Codec, CircularBuff, FFT, TimeSeries, Pos or AttrPlot keeps its value when a frame is processed at that moment; the frame set the older one again, so a restarted acquisition read 0 while it ran.
+- areaDetector plugins: a put to `QueueSize` or to one of a plugin's counters is no longer undone by the frame processed beside it.
 - areaDetector plugins with several threads: the values that stay are those of the frame that came last, as in C; an older frame that ended later left its `UniqueId`, dimensions, time stamps or statistics.
 - areaDetector Pos plugin with an attributes file: a put to one of its parameters during a frame no longer stops the plugin for good.
 - areaDetector: the JPEG decompression of the Codec plugin and ColorConvert keep each dimension's offset, binning and reverse, as in C; BadPixel behind them corrected the wrong pixels of a cut or binned frame, and files and NTNDArray gave offset 0 and binning 1.
@@ -470,6 +473,7 @@ Command lines
 - Database: `PvDatabase::reopen_simple_pv` and `set_whole_name_resolver`.
 - Database: `AsyncDbHandle::db_get_addr` and its `DbGetAddr`, which reads the value of one name again and again, without its metadata.
 - Device support: `DeviceSupport::land_callback` with `AsyncDbHandle::owe_landing`, with which a driver's callback leaves its value without the record's lock, and `DeviceSupport::pact_released`.
+- Device support: `DeviceSupport::put_off_readback_callback`, called when a breakpoint puts off the pass of a driver's callback. By default the pass counts as given up.
 - Database: `SubroutineContext::pend`, with which a subroutine leaves its record active until its work is done, as C's `pact = TRUE` does, and `AsyncDbHandle::iocsh_cmd`.
 - Device support: `AsyncDbHandle::db_get_value`, C's `dbGet` without options. It takes the value alone, so it may read a field whose link leads back to the calling record.
 - asyn: `OctetInterpose::get_option`, `set_option` and `interfaces`.
@@ -487,7 +491,7 @@ Command lines
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.
 - libcom: `iface_indexes`, `runtime::env::unset`, `Getopt::options` and `install_console_subscriber_from`.
 - libcom: `runtime::fs::close`, which gives the error of a file's close.
-- libcom: `runtime::signal::signal`, tokio's Unix signal listener that also tells of a signal that comes while it is set up.
+- libcom: `runtime::signal::signal`, tokio's Unix signal listener that also tells of a signal that comes while it is set up. `Seen` tells a program that hears of signals in two ways which of them it has been told.
 - libcom: `runtime::background::QueueTurns` and `Turn`, which serve a queue without keeping its priority's worker from other callbacks.
 - libcom: `runtime::task::SelfSuspension`, which is `suspend_self` in two steps: a resume between them counts.
 - libcom: `runtime::task::on_callback_thread` and `OffloadPool::with_stack`. asyn: `RequestCell::unqueue` and `PortHandle::own_input_eos`, the terminator a port has when nobody holds it.

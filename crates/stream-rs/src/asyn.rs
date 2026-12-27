@@ -1457,17 +1457,6 @@ impl Inner {
                 Ok(()) => (AsynStatus::Success, String::new()),
                 Err(e) => (e.status(), e.message()),
             };
-            // Nothing where more is only asked for, or no time is left, is a
-            // time-out, also from a driver that calls it a success, as the UDP
-            // server port does.
-            if status == AsynStatus::Success
-                && buffer.is_empty()
-                && taken_back == 0
-                && eom_reason.is_empty()
-                && (poll || timeout == 0.0)
-            {
-                status = AsynStatus::Timeout;
-            }
             let heard = self.heard();
             let (io_action, connected, superseded, between) = {
                 let state = self.state.lock();
@@ -1478,6 +1467,18 @@ impl Inner {
                     state.run == run && state.io_action == IoAction::None,
                 )
             };
+            let own = io_action == IoAction::Read && !heard && !superseded;
+            // Some drivers, as the UDP server port's, never time out: a read
+            // of nothing is a success there. It ends a poll, and once its time
+            // is over a read that no `in` waits for and the `@init`'s behind a
+            // copy. Any other `in` waits on, as in C.
+            if status == AsynStatus::Success
+                && buffer.is_empty()
+                && eom_reason.is_empty()
+                && (poll || timeout == 0.0 && (!own || copied.is_some()))
+            {
+                status = AsynStatus::Timeout;
+            }
             let received = buffer.len() as isize - taken_back as isize;
             let drained = drains && status == AsynStatus::Timeout;
             if !(status == AsynStatus::Timeout && timeout == 0.0 && received == 0) {
@@ -1515,7 +1516,6 @@ impl Inner {
             if copied.is_some() && status != AsynStatus::Success {
                 buffer.clear();
             }
-            let own = io_action == IoAction::Read && !heard && !superseded;
             let copy = copied.filter(|_| own && status == AsynStatus::Success);
             match status {
                 AsynStatus::Success => {

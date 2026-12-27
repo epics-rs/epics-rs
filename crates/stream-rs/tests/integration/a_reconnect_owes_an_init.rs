@@ -3731,11 +3731,33 @@ fn no_answer_from_a_driver_that_never_times_out(ends: Ends) {
     });
 }
 
+/// A record's own `in` waits there, however short its time.
+fn waits_without_time(ends: Ends, settings: &str) {
+    let protocol = format!("h {{ {settings} in \"%s\"; }} p {{ in \"%s\"; }}");
+    with_lines_and(ends, &[PASSIVE, H].concat(), &protocol, async |ioc| {
+        let data = b"QNOTHING|NOTHING|NOTHING|5\n".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        ioc.put("H", "PROC", "1");
+        ioc.until("H", "5").await;
+        ioc.until("H.SEVR", "0").await;
+    });
+}
+
+fn no_read_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    waits_without_time(ends, "ReadTimeout = 0;");
+}
+
+fn no_reply_timeout_at_a_driver_that_never_times_out(ends: Ends) {
+    waits_without_time(ends, "ReplyTimeout = 0;");
+}
+
 both_ends! {
     lines_read_before_their_callback
     a_late_answer_from_a_driver_that_never_times_out
     a_poll_of_a_driver_that_never_times_out
     no_answer_from_a_driver_that_never_times_out
+    no_read_timeout_at_a_driver_that_never_times_out
+    no_reply_timeout_at_a_driver_that_never_times_out
     lines_that_another_protocol_leaves
     an_open_line_that_another_protocol_leaves
     a_line_that_the_emptying_leaves

@@ -47,7 +47,7 @@ pub(crate) use field_io::{
 };
 pub use link_put_queue::CpWorker;
 pub(crate) use link_put_queue::{
-    CameWith, ChainPuts, LeftPuts, LinkForwards, LinkId, OnceRequest, PutTarget,
+    ChainPuts, KeptPuts, LeftPuts, LinkForwards, LinkId, OnceRequest, OwnRun, PutTarget, Putting,
 };
 #[cfg(test)]
 pub(crate) use link_set::HearsBuilds;

@@ -21,15 +21,27 @@ pub struct ProcStack {
     /// Depth one.
     head: Option<CellId>,
     /// Depth two and beyond.
-    rest: Vec<CellId>,
+    rest: ManuallyDrop<Vec<CellId>>,
     /// The cycles of this chain parked at a hop.
-    conts: Conts,
+    conts: ManuallyDrop<Conts>,
     /// What the run of this chain put through `ca` links so far.
-    puts: ChainPuts,
+    puts: ManuallyDrop<ChainPuts>,
     /// The innermost frame's record was active, in the run of another chain.
     refused: bool,
     /// The record whose device's hold lives beneath the outermost frame.
     held: Option<CellId>,
+}
+
+impl Drop for ProcStack {
+    /// Whether anything is left to free is seen in place.
+    #[inline(always)]
+    fn drop(&mut self) {
+        let buffers = self.rest.capacity() | self.conts.0.capacity();
+        if buffers != 0 || self.puts.any() {
+            // SAFETY: called here alone, once.
+            unsafe { self.free() }
+        }
+    }
 }
 
 /// A record cell's address, compared and never dereferenced. It stays unique
@@ -49,25 +61,34 @@ impl ProcStack {
         Self::default()
     }
 
+    /// # Safety
+    /// As [`ManuallyDrop::drop`].
+    #[inline(never)]
+    unsafe fn free(&mut self) {
+        // SAFETY: the caller's.
+        unsafe {
+            ManuallyDrop::drop(&mut self.rest);
+            ManuallyDrop::drop(&mut self.conts);
+            ManuallyDrop::drop(&mut self.puts);
+        }
+    }
+
     /// The chain of a run asked for by one with `puts` behind it.
     pub(super) fn behind(puts: ChainPuts) -> Self {
-        Self {
-            puts,
-            ..Self::default()
-        }
+        let mut visited = Self::default();
+        visited.stay_behind(&puts);
+        visited
     }
 
     /// The chain of a hold on `rec`, which goes on with what the holds before
     /// it put, and when another record it processes is done.
     fn of_hold(rec: InFrame<'_>) -> Self {
-        let mut visited = Self {
-            held: Some(CellId::of(rec.unframed())),
-            ..Self::default()
-        };
+        let mut visited = Self::default();
+        visited.held = Some(CellId::of(rec.unframed()));
         if rec.read().holds_pact() {
             visited.begin_run(rec, true);
         } else {
-            visited.puts = rec.unframed().chain_puts.take_next();
+            visited.stay_behind(&rec.unframed().chain_puts.take_next());
         }
         visited
     }
@@ -75,13 +96,13 @@ impl ProcStack {
     /// `rec`'s cycle, or what it does next, goes on with the hold's puts.
     fn end_hold(self, rec: InFrame<'_>) {
         if self.puts.any() {
-            self.leave_puts(rec, rec.read().holds_pact());
+            self.leave_puts(rec);
         }
     }
 
     /// [`Self::behind`] for the next record of a list, each its own run.
-    pub(super) fn stay_behind(&mut self, puts: ChainPuts) {
-        self.puts = puts;
+    pub(super) fn stay_behind(&mut self, puts: &ChainPuts) {
+        self.puts.join(puts);
     }
 
     /// Claim `name` for the calling frame. `false` when it is already on the
@@ -114,8 +135,8 @@ impl ProcStack {
         }
     }
 
-    pub(super) fn puts(&self) -> ChainPuts {
-        self.puts
+    pub(super) fn puts(&self) -> &ChainPuts {
+        &self.puts
     }
 
     /// A put `rec` makes, or one made with no record, by its place in line.
@@ -123,9 +144,10 @@ impl ProcStack {
     pub(super) fn stage<T>(
         &mut self,
         rec: Option<&Arc<RecordCell>>,
-        put: impl FnOnce(&mut ChainPuts) -> T,
+        put: impl FnOnce(&mut Putting<'_>) -> T,
     ) -> T {
-        let staged = put(&mut self.puts);
+        let own = rec.map(|rec| &rec.own_run);
+        let staged = put(&mut Putting::new(&mut self.puts, own));
         if let Some(rec) = rec {
             self.comes_to(rec);
         }
@@ -137,23 +159,23 @@ impl ProcStack {
     /// now on stays behind the chain's puts.
     #[inline(always)]
     pub(super) fn comes_to(&self, rec: &Arc<RecordCell>) {
-        if self.puts.any() && !rec.came_with.has(self.puts) {
-            self.mark(rec);
+        if self.puts.any() {
+            rec.came_with.add(&self.puts);
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn mark(&self, rec: &Arc<RecordCell>) {
-        rec.came_with.came(self.puts);
-    }
-
     /// `rec`'s frame begins under its set: its run goes on with the puts
-    /// [`Self::leave_puts`] left on `rec`, which `goes_on` with the cycle that
-    /// left them or begins its own.
+    /// left on `rec`, of which those of a cycle are for what `goes_on` with it.
     #[inline(always)]
     pub(super) fn begin_run(&mut self, rec: InFrame<'_>, goes_on: bool) {
-        if rec.unframed().chain_puts.any(goes_on) {
+        let left = &rec.unframed().chain_puts;
+        if !left.any() || !goes_on && rec.read().holds_pact() {
+            return;
+        }
+        if !goes_on {
+            left.begin_cycle(|| !rec.read().record.should_fire_forward_link());
+        }
+        if goes_on || left.any_next() {
             self.take_puts(rec, goes_on);
         }
     }
@@ -161,9 +183,11 @@ impl ProcStack {
     #[cold]
     #[inline(never)]
     fn take_puts(&mut self, rec: InFrame<'_>, goes_on: bool) {
-        if goes_on || !rec.read().holds_pact() {
-            self.puts = self.puts.and(rec.unframed().chain_puts.take(goes_on));
-        }
+        let left = &rec.unframed().chain_puts;
+        self.puts.go_on_with(match goes_on {
+            true => left.take(),
+            false => left.take_next(),
+        });
     }
 
     /// `rec`'s frame ends: what goes on with its cycle, a completion or a put's
@@ -171,18 +195,20 @@ impl ProcStack {
     #[inline(always)]
     pub(super) fn end_run(&mut self, rec: InFrame<'_>) {
         if self.puts.any() && !std::mem::take(&mut self.refused) {
-            if !rec.unframed().chain_puts.are_run_of(self.puts) {
-                self.leave_puts(rec, true);
-            }
+            let active = rec.read().holds_pact();
+            (rec.unframed().chain_puts).leave(&self.puts, active);
             self.end_chain(rec);
         }
     }
 
-    /// `rec` keeps this run's puts, `to_go_on` or for its next pass too.
-    #[cold]
-    #[inline(never)]
-    fn leave_puts(&self, rec: InFrame<'_>, to_go_on: bool) {
-        rec.unframed().chain_puts.leave(self.puts, to_go_on);
+    /// `rec` keeps this run's puts, for its cycle or what it does next.
+    fn leave_puts(&self, rec: InFrame<'_>) {
+        let left = &rec.unframed().chain_puts;
+        if rec.read().holds_pact() {
+            left.leave(&self.puts, true);
+        } else {
+            left.leave_next(&self.puts);
+        }
     }
 
     /// With the outermost frame, `rec`'s, the run is over.
@@ -192,7 +218,7 @@ impl ProcStack {
             .held
             .is_some_and(|held| held != CellId::of(rec.unframed()));
         if self.rest.is_empty() && !held {
-            self.puts = ChainPuts::default();
+            *self.puts = ChainPuts::default();
         }
     }
 
@@ -264,7 +290,7 @@ use crate::server::record::{
 use crate::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
 use super::links::ReadDest;
-use super::{ChainPuts, FrameGate, InFrame, PvDatabase, debug_armed};
+use super::{ChainPuts, FrameGate, InFrame, Putting, PvDatabase, debug_armed};
 
 /// C `sCalcoutRecord.c` `STRING_SIZE` (:198) — the 40-byte buffer behind every
 /// string field a string-input link writes into: a DBR_STRING read carries at
@@ -2117,7 +2143,7 @@ impl AsyncDbHandle {
                 }
                 // An event of its own: behind what `f` put, not behind the
                 // chains that came to the record.
-                IoIntrAction::ScanOnce => Some(held.visited.borrow().puts()),
+                IoIntrAction::ScanOnce => Some(held.visited.borrow().puts().clone()),
                 IoIntrAction::Skip => None,
             }
         });
@@ -5752,7 +5778,6 @@ impl PvDatabase {
             let mut tg = at.rec.write();
             if tg.notify_put_is_owned() || visited.holds(&at.rec) {
                 visited.comes_to(&at.rec);
-                at.rec.asked_by.ask(visited.puts());
                 tg.queue_notify_put(crate::server::record::DeferredNotify::ProcessGet {
                     notify,
                     requester,
@@ -10405,7 +10430,7 @@ impl PvDatabase {
     }
 
     fn scan_once_for_rpro(&self, name: &[u8], rec: InFrame<'_>) {
-        let puts = rec.unframed().puts_of_asker();
+        let puts = rec.unframed().came_with.puts();
         if let Some((_, cell)) = self.lookup_record(name) {
             self.scan_once_behind(&cell, puts);
         }
@@ -10497,7 +10522,7 @@ impl PvDatabase {
         &self,
         rec: InFrame<'_>,
         link: ForwardLink,
-        chain: &mut ChainPuts,
+        chain: &mut Putting<'_>,
     ) {
         let failed = {
             let instance = rec.read();
@@ -11684,7 +11709,6 @@ impl PvDatabase {
             rec,
             gate.set(),
             super::field_io::ProcessDriver::Put(super::field_io::PutSplit::DbPutField),
-            visited.puts(),
         ) {
             let _ = self.process_record_with_links_recursive_at(name, rec, visited);
         } else {
@@ -12025,7 +12049,7 @@ impl PvDatabase {
         self.execute_process_actions_in(record_name, gate.frame(rec), actions, visited);
         if claimed && visited.rest.is_empty() && visited.puts.any() {
             let frame = gate.frame(rec);
-            visited.leave_puts(frame, frame.read().holds_pact());
+            visited.leave_puts(frame);
             visited.end_chain(frame);
         }
         drop(gate);

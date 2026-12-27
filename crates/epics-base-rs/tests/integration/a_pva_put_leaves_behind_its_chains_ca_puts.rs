@@ -766,6 +766,13 @@ record(sub, "LATER") {{ field(SNAM, "held") }}
         self.db.put_pv(name, value).await.unwrap();
     }
 
+    /// By a client, whose put a record that is active runs again for.
+    async fn process(&self, name: &str) {
+        let one = EpicsValue::Double(1.0);
+        let answer = self.db.put_record_field_from_ca(name, "PROC", one).await;
+        drop(answer.unwrap().into_handle());
+    }
+
     fn targets(&self) -> Vec<String> {
         let reached = self.reached.lock().unwrap();
         reached.iter().map(|(target, _)| target.clone()).collect()
@@ -789,30 +796,31 @@ record(sub, "LATER") {{ field(SNAM, "held") }}
     }
 }
 
-/// `V` puts to `T0` in the pass that made the CA put to `HELD`, then alone to
-/// `T1`, and to `T3` and `T4` as no chain asks for its run, nor its device's
-/// event behind a CA put.
+/// `V` puts to `T0` in the pass that made the CA put to `HELD`, or once a delay
+/// in it is over, then alone to `T1`, and to `T3` and `T4` as no chain asks for
+/// its run, nor its device's event behind a CA put.
 #[cfg(tokio_backend)]
-#[test]
-fn a_chains_ca_put_holds_up_no_other_chain_nor_its_records_next_run() {
+fn a_later_run_waits_for_nothing(on: &str) {
     use epics_base_rs::server::device_support::{IoIntrAction, IoIntrRun};
 
     on_the_runtime_of_an_ioc(async {
-        let ioc = Held::beside(
-            r#"
-record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "V") }
-record(dfanout, "V") { field(SELM, "Specified") field(OUTA, {pva:"T0"}) field(OUTB, {pva:"T1"}) field(OUTC, {pva:"T3"}) field(OUTD, {pva:"T4"}) }
+        let ioc = Held::beside(&(format!(
+            r#"record(ao, "FIRST") {{ field(OUT, "HELD.PROC CA") field(FLNK, "{on}") }}"#
+        ) + r#"
+record(calcout, "DELAY") { field(CALC, "1") field(OOPT, "Every Time") field(ODLY, ".05") field(FLNK, "V") }
+record(dfanout, "V") { field(SELM, "Specified") field(OUTA, {pva:"T0"}) field(OUTB, {pva:"T1"}) field(OUTC, {pva:"T3"}) field(OUTD, {pva:"T4"}) field(FLNK, "COUNT") }
+record(calc, "COUNT") { field(CALC, "VAL+1") }
 record(ao, "OTHER") { field(OUT, {pva:"T2"}) }
 record(calc, "T0") { field(INPB, "HELD") }
 record(calc, "T1") { field(INPB, "HELD") }
 record(calc, "T2") { field(INPB, "HELD") }
 record(calc, "T3") { field(INPB, "HELD") }
-record(calc, "T4") { field(INPB, "HELD") }"#,
-        )
+record(calc, "T4") { field(INPB, "HELD") }"#))
         .await;
         ioc.put("V.SELN", 1.0).await;
         ioc.db.process_record("FIRST").await.unwrap();
         until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
+        until("V has run", || number(&ioc.db, "COUNT") == 1.0).await;
         ioc.put("V.SELN", 2.0).await;
         ioc.db.process_record("V").await.unwrap();
         ioc.db.process_record("OTHER").await.unwrap();
@@ -825,10 +833,22 @@ record(calc, "T4") { field(INPB, "HELD") }"#,
         let ran = device.run_io_intr_callback_with("V", |_| IoIntrAction::ScanOnce);
         assert_eq!(ran, IoIntrRun::Ran);
         until("the event's leaves", || ioc.targets().len() >= 4).await;
-        assert_eq!(ioc.targets(), ["T1", "T2", "T3", "T4"]);
+        assert_eq!(ioc.targets(), ["T1", "T2", "T3", "T4"], "by {on}");
         ioc.go_on.send(()).unwrap();
         until("the one behind it leaves", || ioc.targets().len() == 5).await;
     });
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn a_chains_ca_put_holds_up_no_other_chain_nor_its_records_next_run() {
+    a_later_run_waits_for_nothing("V");
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn nor_the_next_run_of_a_record_the_chain_reached_after_a_delay() {
+    a_later_run_waits_for_nothing("DELAY");
 }
 
 /// `FIRST#`, of a chain whose CA put is to `HELD`, and of one whose CA put is
@@ -1182,6 +1202,34 @@ record(calc, "COUNT") { field(CALC, "VAL+1") }"#,
     );
 }
 
+/// The put is still out when `NEXT` runs once more, of itself.
+#[cfg(tokio_backend)]
+#[test]
+fn a_forward_link_from_a_swaits_put_callback_after_its_next_run() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "NEXT") }
+record(swait, "NEXT") { field(CALC, "VAL+1") field(OUTN, "OUT.PROC") field(FLNK, "BOTH") }
+record(calcout, "OUT") { field(CALC, "1") field(ODLY, ".5") }
+record(fanout, "BOTH") { field(LNK1, {pva:"T0"}) field(LNK2, "COUNT") }
+record(calc, "COUNT") { field(CALC, "VAL+1") }
+record(calc, "T0") { field(INPB, "HELD") }"#,
+        )
+        .await;
+        ioc.db.process_record("FIRST").await.unwrap();
+        until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
+        until("NEXT has put", || number(&ioc.db, "OUT.DLYA") == 1.0).await;
+        ioc.db.process_record("NEXT").await.unwrap();
+        assert_eq!(number(&ioc.db, "NEXT"), 2.0);
+        assert_eq!(number(&ioc.db, "COUNT"), 0.0);
+        until("the callback", || number(&ioc.db, "COUNT") != 0.0).await;
+        ioc.stays(&[], "behind the CA put").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["T0"]).await;
+    });
+}
+
 #[cfg(tokio_backend)]
 #[test]
 fn a_put_a_record_makes_when_its_delay_ends() {
@@ -1295,9 +1343,7 @@ record(calc, "T1") {{ field(INPB, "HELD") }}"#
         } else {
             until("the run of the start", || ioc.targets() == ["T0"]).await;
         }
-        let one = EpicsValue::Double(1.0);
-        let answer = ioc.db.put_record_field_from_ca("FIRST", "PROC", one).await;
-        drop(answer.unwrap().into_handle());
+        ioc.process("FIRST").await;
         until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
         until("both runs are over", || number(&ioc.db, "COUNT") == 2.0).await;
         ioc.db.process_record("OTHER").await.unwrap();
@@ -1796,4 +1842,76 @@ fn a_run_by_the_output_event_of_the_record_that_made_the_put() {
 record(calcout, "FIRST") { field(CALC, "VAL+1") field(OUT, "HELD.PROC CA") field(OEVT, "go") }
 record(calc, "R") { field(SCAN, "Event") field(EVNT, "go") field(PINI, "RUNNING") field(FLNK, "PUTS") }"#,
     );
+}
+
+/// The puts of one run of a record for two chains: `FIRST`'s, whose put to `A`
+/// waits for its CA put, and `SECOND`'s, whose put to `Q` leaves at once.
+#[cfg(tokio_backend)]
+const TWO_CHAINS: &str = r#"
+record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "PUTS_A") }
+record(calc, "A") { field(INPB, "HELD") }
+record(calc, "Q") { }
+record(calc, "B") { }
+record(calc, "COUNT") { field(CALC, "VAL+1") }"#;
+
+#[cfg(tokio_backend)]
+#[test]
+fn a_run_two_chains_ask_of_a_busy_record() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(&format!(
+            r#"{TWO_CHAINS}
+record(ao, "PUTS_A") {{ field(OUT, {{pva:"A"}}) field(FLNK, "BUSY") }}
+record(ao, "SECOND") {{ field(OUT, {{pva:"Q"}}) field(FLNK, "BUSY") }}
+record(calcout, "BUSY") {{
+    field(CALC, "VAL+1") field(OOPT, "Every Time") field(ODLY, ".3")
+    field(OUT, {{pva:"B"}}) field(FLNK, "COUNT")
+}}"#
+        ))
+        .await;
+        ioc.db.process_record("BUSY").await.unwrap();
+        ioc.process("FIRST").await;
+        until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
+        ioc.process("SECOND").await;
+        assert_eq!(number(&ioc.db, "COUNT"), 0.0);
+        until("both runs are over", || number(&ioc.db, "COUNT") == 2.0).await;
+        ioc.stays(&["Q", "B"], "behind the first chain's").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["Q", "B", "A", "B"]).await;
+    });
+}
+
+/// Both chains have written the field before the thread that serves the CP
+/// links turns to it.
+#[cfg(tokio_backend)]
+#[test]
+fn a_run_by_a_cp_link_to_a_field_two_chains_write() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(&format!(
+            r#"{TWO_CHAINS}
+record(ao, "PUTS_A") {{ field(OUT, {{pva:"A"}}) field(FLNK, "WRITES_1") }}
+record(ao, "SECOND") {{ field(OUT, {{pva:"Q"}}) field(FLNK, "WRITES_2") }}
+record(calcout, "WRITES_1") {{ field(CALC, "1") field(OUT, "S.B NPP") }}
+record(calcout, "WRITES_2") {{ field(CALC, "2") field(OUT, "S.B NPP") }}
+record(calc, "S") {{ }}
+record(calc, "R") {{ field(INPA, "S.B CP") field(FLNK, "PUTS") }}
+record(fanout, "PUTS") {{ field(LNK1, {{pva:"B"}}) field(LNK2, "COUNT") }}"#
+        ))
+        .await;
+        ioc.leaves(&["B"]).await;
+        let (stops, stopped) = std::sync::mpsc::channel();
+        let (go_on, told) = std::sync::mpsc::channel::<()>();
+        let _worker = ioc.db.spawn_cp_worker(async move {
+            stops.send(()).unwrap();
+            let _ = told.recv();
+        });
+        until("the thread stops", || stopped.try_recv().is_ok()).await;
+        ioc.db.process_record("FIRST").await.unwrap();
+        ioc.db.process_record("SECOND").await.unwrap();
+        go_on.send(()).unwrap();
+        until("both have run", || number(&ioc.db, "COUNT") == 2.0).await;
+        assert_eq!(number(&ioc.db, "R.A"), 2.0);
+        ioc.stays(&["B", "Q"], "behind the first chain's").await;
+        ioc.go_on.send(()).unwrap();
+        ioc.leaves(&["B", "Q", "A", "B"]).await;
+    });
 }

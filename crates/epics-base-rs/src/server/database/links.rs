@@ -15,7 +15,8 @@ use super::link_set::QueuedValue;
 use super::processing::ProcStack;
 use super::record_lock::InFrame;
 use super::{
-    ChainPuts, PutTarget, PvDatabase, PvEntry, SelmKind, SelmResult, select_link_indices_ex,
+    ChainPuts, PutTarget, Putting, PvDatabase, PvEntry, SelmKind, SelmResult,
+    select_link_indices_ex,
 };
 
 /// The `record[.FIELD]` name a link target is addressed by in the local
@@ -4404,7 +4405,7 @@ impl PvDatabase {
                     ));
                 }
                 tg.common.rpro = 1;
-                target_rec.asked_by.ask(visited.puts());
+                visited.comes_to(target_rec);
                 tg.common.putf = false;
             } else if let Some(src) = traced {
                 super::processing::trace_dbprocess(format_args!(
@@ -4456,7 +4457,7 @@ impl PvDatabase {
         db: &crate::server::record::DbLink,
         src: super::field_io::PutSrc<'_>,
         src_out: &OutLinkSrc<'_>,
-        chain: &mut ChainPuts,
+        chain: &mut Putting<'_>,
     ) -> DbLinkWrite {
         let external = db.external();
         // C's CA link is opened before any put reaches it (`dbCaAddLink`,
@@ -4751,7 +4752,6 @@ impl PvDatabase {
                 &rec,
                 frame.set(),
                 super::field_io::ProcessDriver::Put(super::field_io::PutSplit::DbPutField),
-                visited.puts(),
             )
         {
             return self
@@ -4902,7 +4902,7 @@ impl PvDatabase {
         external: crate::server::record::ExternalRef<'_>,
         src: super::field_io::PutSrc<'_>,
         done: ExternalDone<'_>,
-        chain: &mut ChainPuts,
+        chain: &mut Putting<'_>,
     ) -> Result<bool, ()> {
         let Some(value) = self.external_put_value(external, src) else {
             return Ok(false);
@@ -4981,7 +4981,7 @@ impl PvDatabase {
         external: crate::server::record::ExternalRef<'_>,
         value: QueuedValue,
         done: ExternalDone<'_>,
-        chain: &mut ChainPuts,
+        chain: &mut Putting<'_>,
     ) -> Result<(), ExternalPutRefusal> {
         use super::link_put_queue::{Channel, LinkKey, PutWaiter};
 
@@ -5128,7 +5128,7 @@ impl PvDatabase {
         &self,
         link: super::LinkId,
         target: crate::server::record::ExternalForward<'_>,
-        chain: &mut ChainPuts,
+        chain: &mut Putting<'_>,
     ) -> Result<(), super::LinkForwardRefused> {
         use super::link_set::PutAdmission;
         use crate::server::record::ExternalForward;
@@ -5647,7 +5647,7 @@ impl PvDatabase {
         &self,
         rec: InFrame<'_>,
         instance: &mut crate::server::record::RecordInstance,
-        chain: &mut ChainPuts,
+        chain: &mut Putting<'_>,
     ) -> AsyncPutStatus {
         let link = Arc::clone(instance.parsed_out.shared());
         let Some(src) = super::field_io::PutSrc::of_output_held(instance, true) else {
@@ -5668,7 +5668,7 @@ impl PvDatabase {
         link_field: &'static str,
         link: &crate::server::record::ParsedLink,
         src: super::field_io::PutSrc<'_>,
-        chain: &mut ChainPuts,
+        chain: &mut Putting<'_>,
     ) -> AsyncPutStatus {
         let Some(external) = self.external_view(link) else {
             return AsyncPutStatus::NoLset;
@@ -6503,7 +6503,7 @@ impl PvDatabase {
     /// `SCAN="Event"` records whose `EVNT` resolves to that name.
     /// No-op for any other record type, or when `VAL` is empty /
     /// resolves to event 0 (`eventNameToHandle` returns NULL).
-    pub(crate) fn dispatch_event_record(&self, rec: InFrame<'_>, puts: ChainPuts) {
+    pub(crate) fn dispatch_event_record(&self, rec: InFrame<'_>, puts: &ChainPuts) {
         let Some(event) = rec.read().record.software_event().cloned() else {
             return;
         };
@@ -7554,7 +7554,7 @@ mod nonlocal_db_link_write_tests {
         db.scan_forward_external_pv(
             flnk,
             link.external_forward().unwrap(),
-            &mut crate::server::database::ChainPuts::default(),
+            &mut super::Putting::new(&mut super::ChainPuts::default(), None),
         )
         .expect("a connected forward must succeed");
         db.sync_external_link_puts().await;

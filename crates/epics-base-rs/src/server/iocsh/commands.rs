@@ -7713,12 +7713,13 @@ mod tests {
             .cloned()
             .unwrap();
         let up = held.external().unwrap();
+        use crate::server::database::{ChainPuts, Putting};
         db.write_external_pv(
             inp.clone(),
             up,
             EpicsValue::Double(1.0).into(),
             crate::server::database::ExternalDone::None,
-            &mut crate::server::database::ChainPuts::default(),
+            &mut Putting::new(&mut ChainPuts::default(), None),
         )
         .unwrap();
         entered.recv().expect("the first write reached the lset");
@@ -7728,7 +7729,7 @@ mod tests {
             up,
             EpicsValue::Double(2.0).into(),
             crate::server::database::ExternalDone::None,
-            &mut crate::server::database::ChainPuts::default(),
+            &mut Putting::new(&mut ChainPuts::default(), None),
         )
         .unwrap();
         assert_eq!(
@@ -7741,7 +7742,7 @@ mod tests {
             up,
             EpicsValue::Double(3.0).into(),
             crate::server::database::ExternalDone::None,
-            &mut crate::server::database::ChainPuts::default(),
+            &mut Putting::new(&mut ChainPuts::default(), None),
         )
         .unwrap();
         assert_eq!(

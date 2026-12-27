@@ -2946,9 +2946,6 @@ pub struct RecordCell {
     in_process: AtomicBool,
     /// A `scanOnce` of this record waits on the ring ([`Self::queue_once`]).
     once: crate::server::database::OnceRequest,
-    /// The puts of the chains that found this record active and left it a run to
-    /// make: its own pass goes on after them and is `came_with` last.
-    pub(crate) asked_by: crate::server::database::OnceRequest,
     /// How many dset calls hold this record lent, its device out
     /// ([`Self::lend_to_dset`]). Touched only by the set's holder, as
     /// `borrow` is.
@@ -2960,7 +2957,11 @@ pub struct RecordCell {
     /// or of its `special()`, for what follows
     /// ([`crate::server::database::ProcStack::begin_run`]).
     pub(crate) chain_puts: crate::server::database::LeftPuts,
-    pub(crate) came_with: crate::server::database::CameWith,
+    /// The puts of the chains that have come to this record, for the runs asked
+    /// for in their wake: its own, or a local CP link's whose event the chain
+    /// posted.
+    pub(crate) came_with: crate::server::database::KeptPuts,
+    pub(crate) own_run: crate::server::database::OwnRun,
     /// C `dbCommon::rdes` — the record type's description, reachable without
     /// a borrow of the record because a cell's type never changes. What a
     /// link target's field address ([`FieldAddr`]) is resolved against.
@@ -3823,12 +3824,6 @@ impl RecordCell {
         self.once.ask(puts).then(|| OnceTicket(Some(self.clone())))
     }
 
-    /// The puts the run that `asked_by` waits for stays behind, those of the
-    /// record's own last chain where none asked.
-    pub(crate) fn puts_of_asker(&self) -> crate::server::database::ChainPuts {
-        self.asked_by.take().and(self.came_with.puts())
-    }
-
     /// Whether this thread is inside the record: it holds the record's set
     /// and has the record [`Self::in_use`]. A driver callback for it cannot
     /// run until it is let go.
@@ -3957,10 +3952,10 @@ impl RecordCell {
             chain_pact: AtomicBool::new(false),
             in_process: AtomicBool::new(false),
             once: Default::default(),
-            asked_by: Default::default(),
             lent: std::sync::atomic::AtomicU32::new(0),
             chain_puts: Default::default(),
             came_with: Default::default(),
+            own_run: Default::default(),
             string_typed: std::sync::atomic::AtomicU64::new(string_typed_mask(&instance)),
             cvt_pending_more: (0..dbaddr_counts.len().saturating_sub(1) / 64)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -13810,11 +13805,11 @@ mod record_cell_layout_tests {
             chain_pact,
             in_process,
             once,
-            asked_by,
             lent,
             index,
             chain_puts,
             came_with,
+            own_run,
             rdes,
             slots,
             put_facts,

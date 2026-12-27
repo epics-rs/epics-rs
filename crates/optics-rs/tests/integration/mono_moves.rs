@@ -4561,10 +4561,17 @@ impl Scene {
         r.until("the move over", |_| hold.lock().unwrap().is_none())
             .await;
         self.stop(&r).await;
-        let behind_the_pass = self.hold(&r, &hold, "waitForCmndReady");
+        let mut behind_the_pass = self.hold(&r, &hold, "waitForCmndReady");
         drop(behind_the_move);
-        r.until("the energy shown", |_| hold.lock().unwrap().is_none())
-            .await;
+        loop {
+            r.until("held behind a pass", |_| hold.lock().unwrap().is_none())
+                .await;
+            if (r.f(self.prog.theta) - 11.0).abs() < 1e-3 {
+                break;
+            }
+            // STOP, told to be 0 again, takes the program there once more.
+            behind_the_pass = self.hold(&r, &hold, "waitForCmndReady");
+        }
         assert_eq!(r.f(self.prog.e), waits, "{}", r.shown());
         self.stop_all(&r).await;
         r.put(self.prog.e, e).await;

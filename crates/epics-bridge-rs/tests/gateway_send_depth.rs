@@ -19,9 +19,19 @@ mod ca {
         }
     }
 
+    async fn run_held(gateway: GatewayServer) {
+        let mut run = Box::pin(gateway.run_to_end());
+        tokio::select! {
+            ended = &mut run => return drop(ended),
+            () = std::future::pending() => {}
+        }
+        drop(run.await);
+    }
+
     #[test]
     fn a_gateway_run_leaves_its_wrapper_room_in_the_recursion_limit() {
         assert_send(run_beside);
+        assert_send(run_held);
     }
 }
 

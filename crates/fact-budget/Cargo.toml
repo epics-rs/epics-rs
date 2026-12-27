@@ -9,3 +9,7 @@ repository.workspace = true
 # Never published. Every consumer takes it as a `path`-only dev-dependency,
 # which `cargo package` drops from the uploaded manifest.
 publish = false
+
+[dev-dependencies]
+ctor = { workspace = true }
+own-process = { path = "../own-process" }

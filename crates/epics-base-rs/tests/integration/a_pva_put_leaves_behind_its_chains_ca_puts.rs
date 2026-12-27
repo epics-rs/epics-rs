@@ -658,7 +658,7 @@ record(calc, "T4") { field(INPB, "HELD") }"#,
 /// `FIRST#`, of a chain whose CA put is to `HELD`, and of one whose CA put is
 /// to another IOC and stands behind a stranger's to `HELD`: a PVA put waits for
 /// it, as long as it takes, if its own target may see that one, and leaves at
-/// once if not.
+/// once if neither that nor a PVA put before it on its side does.
 #[cfg(tokio_backend)]
 #[test]
 fn a_pva_put_waits_for_the_ca_puts_its_target_may_see() {
@@ -669,19 +669,21 @@ record(ao, "FIRST1") { field(OUT, "HELD.PROC CA") field(FLNK, "V") }
 record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
 record(ao, "FIRST2") { field(OUT, "ELSE CA") field(FLNK, "V2") }
 record(fanout, "V") {
-    field(LNK1, {pva:"READS_HELD"}) field(LNK2, {pva:"HELD"}) field(LNK3, {pva:"ALONE"})
-    field(LNK4, {pva:"AWAY"})
+    field(LNK1, {pva:"ALONE"}) field(LNK2, {pva:"READS_HELD"}) field(LNK3, {pva:"HELD"})
+    field(LNK4, {pva:"AWAY"}) field(LNK5, {pva:"ALONE2"})
 }
 record(fanout, "V2") { field(LNK1, {pva:"ALONE"}) field(LNK2, {pva:"AWAY"}) }
 record(calc, "READS_HELD") { field(INPB, "HELD") }
-record(calc, "ALONE") { }"#,
+record(calc, "ALONE") { }
+record(calc, "ALONE2") { }"#,
         )
         .await;
         ioc.db.process_record("FIRST1").await.unwrap();
         until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
         ioc.stays(&["ALONE", "AWAY"], "behind HELD").await;
         ioc.go_on.send(()).unwrap();
-        ioc.leaves(&["ALONE", "AWAY", "READS_HELD", "HELD"]).await;
+        let last = ["READS_HELD", "HELD", "ALONE2"];
+        ioc.leaves(&[&["ALONE", "AWAY"], &last[..]].concat()).await;
         ioc.reached.lock().unwrap().clear();
 
         ioc.db.process_record("STRANGER").await.unwrap();
@@ -690,6 +692,67 @@ record(calc, "ALONE") { }"#,
         ioc.stays(&["ALONE"], "behind ELSE").await;
         ioc.go_on.send(()).unwrap();
         ioc.leaves(&["ALONE", "ELSE", "AWAY"]).await;
+    });
+}
+
+/// `A` may see `HELD`, which a CA put of the chain processes, `B` sees neither:
+/// what the chain puts to `B` after `A` stays behind it, by value, by forward
+/// and with callback.
+#[cfg(tokio_backend)]
+#[test]
+fn the_pva_puts_of_a_chain_leave_in_its_order() {
+    const RECORDS: &str = r#"
+record(calc, "A") { field(INPB, "HELD") }
+record(calc, "B") { }
+record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "V") }"#;
+    const PUT_A: &str = r#"record(ao, "V") { field(OUT, {pva:"A"}) field(FLNK, "W") }"#;
+    const PUT_B: &str = r#"record(ao, "W") { field(OUT, {pva:"B"}) }"#;
+    let shapes = [
+        [PUT_A, PUT_B],
+        [
+            r#"record(ao, "V") { field(OUT, {pva:"A"}) field(FLNK, {pva:"B"}) }"#,
+            "",
+        ],
+        [
+            r#"record(fanout, "V") { field(LNK1, {pva:"A"}) field(LNK2, "W") }"#,
+            PUT_B,
+        ],
+        [
+            r#"record(fanout, "V") { field(LNK1, {pva:"A"}) field(LNK2, {pva:"B"}) }"#,
+            "",
+        ],
+        [
+            PUT_A,
+            r#"record(sseq, "W") { field(DO1, "1") field(LNK1, {pva:"B"}) field(WAIT1, "Wait") }"#,
+        ],
+        [
+            r#"record(sseq, "V") {
+    field(DO1, "1") field(LNK1, {pva:"A"}) field(WAIT1, "After2")
+    field(DO2, "1") field(LNK2, {pva:"B"}) field(WAIT2, "Wait")
+}"#,
+            "",
+        ],
+    ];
+    on_the_runtime_of_an_ioc(async {
+        let of_shape = |(n, shape): (usize, &[&str; 2])| {
+            let text = [&[RECORDS], &shape[..]].concat().join("\n");
+            ["A", "B", "FIRST", "V", "W"]
+                .iter()
+                .fold(text, |text, name| {
+                    text.replace(&format!("\"{name}\""), &format!("\"{name}{n}\""))
+                })
+        };
+        let records: Vec<_> = shapes.iter().enumerate().map(of_shape).collect();
+        let ioc = Held::beside(&records.join("\n")).await;
+        for n in 0..shapes.len() {
+            let first = format!("FIRST{n}");
+            ioc.db.process_record(&first).await.unwrap();
+            until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
+            ioc.stays(&[], &first).await;
+            ioc.go_on.send(()).unwrap();
+            ioc.leaves(&[&format!("A{n}"), &format!("B{n}")]).await;
+            ioc.reached.lock().unwrap().clear();
+        }
     });
 }
 
@@ -729,7 +792,7 @@ fn a_link_put_moves_the_ca_puts_a_pva_put_waits_for() {
 record(ao, "STRANGER") { field(OUT, "HELD.PROC CA") }
 record(ao, "FIRST") { field(OUT, "U.A CA") field(FLNK, "MORE") }
 record(ao, "MORE") { field(OUT, "LATER.PROC CA") field(FLNK, "V") }
-record(fanout, "V") { field(LNK1, {pva:"T0"}) field(LNK2, {pva:"T1"}) }
+record(fanout, "V") { field(LNK1, {pva:"T1"}) field(LNK2, {pva:"T0"}) }
 record(calc, "U") { }
 record(calc, "T0") { field(INPB, "U") }
 record(calc, "T1") { field(INPB, "U") }"#,

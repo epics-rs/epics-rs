@@ -715,6 +715,11 @@ impl LinkSerial {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
+
+    /// Never 0.
+    pub(super) fn number(self) -> u64 {
+        self.0
+    }
 }
 
 /// A fresh serial, like [`Self::new`]: a defaulted latch is a new link.

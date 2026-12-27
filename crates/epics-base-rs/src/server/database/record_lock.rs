@@ -546,6 +546,12 @@ impl LockRecord {
         })
     }
 
+    /// Of a record with a lock set of its own.
+    #[cfg(test)]
+    pub(super) fn alone() -> Arc<Self> {
+        Self::new(new_set(0))
+    }
+
     /// Hint the lock set this record names and what its next cycle reads.
     #[inline(always)]
     pub(crate) fn prefetch_targets(&self) {

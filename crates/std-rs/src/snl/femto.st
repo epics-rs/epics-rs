@@ -309,7 +309,7 @@ ss femto
 
     state changeGain
     {
-        when( unmet() & BITS ) {} state meet
+        when( owed < 0 && (unmet() & BITS) ) {} state meet
 
         /* C: until a gain is applied curgain is -1, and the reject clauses
            below index powers[curgain], an out-of-bounds read. A request

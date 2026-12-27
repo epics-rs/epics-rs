@@ -12,7 +12,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::calink_link_set_install;
 use epics_ca_rs::server::{RsrvServing, rsrv_init};
-use epics_seq_rs::{SeqThreadId, seq, seq_current_state};
+use epics_seq_rs::{SeqThreadId, seq, seq_current_state, seq_gather_stats};
 use fact_budget::FACT_BUDGET;
 use named_port::HeldPort;
 use named_port::ca_relay::CaRelay;
@@ -532,6 +532,47 @@ fn a_request_no_bit_answers_is_served_after_a_loss() {
         relay.mend(replaced);
         eventually("the bit at 0", || number(&there, "T:b0") == 0.0).await;
         eventually("index 0", || shown() == (0.0, 1e5)).await;
+    });
+}
+
+/// A request the program has heard is shown though a bit comes just then and
+/// is silent.
+#[test]
+fn a_request_heard_as_a_silent_bit_comes_is_shown() {
+    let Some([way, server, _]) = rerun_with_a_way() else {
+        return;
+    };
+    on_threads(async {
+        let there = load(&bits(1)).await;
+        let _serving = serve(server, &there).await;
+        let relay = CaRelay::start(way, server);
+        let records = format!("record(mbbo, \"T:debug\") {{}}\n{}{GAIN}", index(3));
+        let here = load(&records).await;
+        run_with(&here, "G1=T:b0,G2=T:b1,G3=,NO=");
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("index 1", || shown() == (1.0, 1e6)).await;
+
+        let away = || {
+            let stats = seq_gather_stats();
+            stats.n_chans - stats.n_conn
+        };
+        relay.cut();
+        eventually("the loss", || away() == 2).await;
+        let serving = Held::of(&here, "T:gain");
+        ask(&here, 2).await;
+        // not-a-wait: femto waits for its put of gain
+        sleep(Duration::from_secs(1)).await;
+        ask(&here, 3).await;
+        let index = Held::of(&here, INDEX);
+        serving.release();
+        relay.mend(server);
+        eventually("the bits connected", || away() == 0).await;
+        let bit = Held::of(&there, "T:b0");
+        index.release();
+        eventually("index 3", || shown() == (3.0, 1e8)).await;
+        bit.release();
+        eventually("the bits at 3", || bits_of(&there) == 3).await;
+        assert_eq!(shown(), (3.0, 1e8));
     });
 }
 

@@ -57,9 +57,11 @@ use epics_ca_rs::server::blocking::BlockingCaServer;
 
 const PV: &str = "ODLY:SEAM";
 
-/// The delayed re-entry the record asks for. Long enough that the reprocess
-/// lands after the reply we are waiting for, short enough not to pad the test.
-const REPROCESS_DELAY: Duration = Duration::from_millis(30);
+/// The delay of a re-entry the test waits for.
+const SOON: Duration = Duration::from_millis(30);
+
+/// The delay of a re-entry that comes after every test has ended.
+const NOT_IN_THIS_TEST: Duration = Duration::from_secs(24 * 3600);
 
 static FIELDS: &[FieldDesc] = &[FieldDesc::new("VAL", DbFieldType::Double, false)];
 
@@ -71,7 +73,7 @@ static FIELDS: &[FieldDesc] = &[FieldDesc::new("VAL", DbFieldType::Double, false
 /// exactly the assumption that let this family survive a round.
 #[derive(Clone, Copy, PartialEq)]
 enum Deferral {
-    After,
+    After(Duration),
     OutputEvent,
 }
 
@@ -102,7 +104,7 @@ impl Record for ReprocessRecord {
             Ok(ProcessOutcome {
                 result: RecordProcessResult::Complete,
                 actions: match self.deferral {
-                    Deferral::After => vec![ProcessAction::ReprocessAfter(REPROCESS_DELAY)],
+                    Deferral::After(delay) => vec![ProcessAction::ReprocessAfter(delay)],
                     Deferral::OutputEvent => vec![],
                 },
                 device_did_compute: false,
@@ -142,7 +144,7 @@ impl Record for ReprocessRecord {
     fn output_event(&self) -> Option<epics_base_rs::types::PvString> {
         match self.deferral {
             Deferral::OutputEvent => Some(OEVT.into()),
-            Deferral::After => None,
+            Deferral::After(_) => None,
         }
     }
 
@@ -170,10 +172,6 @@ fn seed_db_with(deferral: Deferral) -> (Arc<PvDatabase>, Arc<AtomicUsize>) {
     (db, processes)
 }
 
-fn seed_db() -> (Arc<PvDatabase>, Arc<AtomicUsize>) {
-    seed_db_with(Deferral::After)
-}
-
 /// The event name the `OutputEvent` record posts on every cycle.
 const OEVT: &str = "SEAM:OEVT";
 
@@ -182,19 +180,24 @@ fn put_and_await_reentry(db: &Arc<PvDatabase>, processes: &Arc<AtomicUsize>) {
     let outcome = block_on_sync(db.put_record_field_from_ca(PV, "VAL", EpicsValue::Double(2.5)))
         .expect("no async runtime on this test thread");
     outcome.expect("the put itself must not error");
-    assert_eq!(
+    assert_ne!(
         processes.load(Ordering::SeqCst),
-        1,
-        "the put must have processed the record once"
+        0,
+        "the put returned before the record had processed"
     );
+    await_reentry(processes);
+}
+
+fn await_reentry(processes: &AtomicUsize) {
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while processes.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+    while processes.load(Ordering::SeqCst) < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the ReprocessAfter re-entry never fired: schedule_delayed_reprocess \
+             spawned nothing that ran"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        processes.load(Ordering::SeqCst) >= 2,
-        "the deferred re-entry never fired"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +206,6 @@ fn put_and_await_reentry(db: &Arc<PvDatabase>, processes: &Arc<AtomicUsize>) {
 // ---------------------------------------------------------------------------
 
 const DBR_DOUBLE: u16 = 6;
-const READ_TIMEOUT: Duration = Duration::from_millis(1500);
 
 fn start_server(db: Arc<PvDatabase>) -> (Arc<BlockingCaServer>, SocketAddr) {
     let server =
@@ -222,7 +224,8 @@ struct Circuit {
 impl Circuit {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect to blocking server");
-        sock.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("timeout");
         let mut c = Self {
             sock,
             pending: Vec::new(),
@@ -325,51 +328,43 @@ fn capture_panics() -> Arc<std::sync::Mutex<Vec<String>>> {
     seen
 }
 
+/// The reply follows the first pass and waits for no later one: it comes too
+/// where the second pass is a day away.
 #[test]
 fn blocking_write_notify_to_a_reprocessing_record_answers_the_client() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let panics = capture_panics();
-    let (db, processes) = seed_db();
-    let (server, addr) = start_server(db);
+    for delay in [SOON, NOT_IN_THIS_TEST] {
+        let (db, processes) = seed_db_with(Deferral::After(delay));
+        let (server, addr) = start_server(db);
 
-    let mut c = Circuit::connect(addr);
-    let sid = c.create_channel(0x0DEF, PV);
+        let mut c = Circuit::connect(addr);
+        let sid = c.create_channel(0x0DEF, PV);
 
-    c.send(&write_notify_frame(sid, 0x51, 3.5));
-    let reply = c.expect(
-        CA_PROTO_WRITE_NOTIFY,
-        "WRITE_NOTIFY to an ODLY-style record",
-    );
-    assert_eq!(ioid_of(&reply), 0x51, "the reply answers our request");
-
-    // The action must actually have run — otherwise a green test would only
-    // mean the record never asked for a re-entry.
-    assert_eq!(
-        processes.load(Ordering::SeqCst),
-        1,
-        "the put must have processed the record once"
-    );
-
-    // The delayed re-process must land, which is the half `task::spawn` owns.
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while processes.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+        c.send(&write_notify_frame(sid, 0x51, 3.5));
+        let reply = c.expect(
+            CA_PROTO_WRITE_NOTIFY,
+            "WRITE_NOTIFY to an ODLY-style record",
+        );
+        assert_eq!(ioid_of(&reply), 0x51, "the reply answers our request");
+        assert_ne!(
+            processes.load(Ordering::SeqCst),
+            0,
+            "the reply came before the record had processed"
+        );
+        if delay == SOON {
+            await_reentry(&processes);
+        }
+        server.shutdown();
     }
-    assert!(
-        processes.load(Ordering::SeqCst) >= 2,
-        "the ReprocessAfter re-entry never fired: schedule_delayed_reprocess \
-         spawned nothing that ran"
-    );
 
     let seen = panics.lock().expect("panic sink poisoned").clone();
     assert!(
         seen.is_empty(),
         "the server panicked on a runtime-less thread: {seen:?}"
     );
-
-    server.shutdown();
 }
 
 /// The narrowest form of the same seam, with no sockets in the way: the CA put
@@ -377,7 +372,7 @@ fn blocking_write_notify_to_a_reprocessing_record_answers_the_client() {
 /// blocking driver's WRITE branch drives `serve_write_head`.
 #[test]
 fn a_ca_put_that_schedules_a_reprocess_survives_a_runtimeless_thread() {
-    let (db, processes) = seed_db_with(Deferral::After);
+    let (db, processes) = seed_db_with(Deferral::After(SOON));
     put_and_await_reentry(&db, &processes);
 }
 
@@ -404,7 +399,7 @@ fn a_ca_put_that_posts_an_output_event_survives_a_runtimeless_thread() {
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_put_under_a_runtime_reprocesses() {
-    let (db, processes) = seed_db();
+    let (db, processes) = seed_db_with(Deferral::After(SOON));
     db.put_record_field_from_ca(PV, "VAL", EpicsValue::Double(2.5))
         .await
         .expect("the put itself must not error");

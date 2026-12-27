@@ -91,9 +91,40 @@ pub async fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     blocking(move || std::fs::canonicalize(path)).await
 }
 
+/// Close `file` and give what the close returned, which a drop throws away:
+/// a file system may say only there that it could not keep the data. `file` is
+/// closed either way.
+pub fn close(file: std::fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    // SAFETY: the descriptor came out of the `File`, so it is closed once.
+    let closed = unsafe { libc::close(std::os::fd::IntoRawFd::into_raw_fd(file)) } == 0;
+    #[cfg(windows)]
+    // SAFETY: as above, of the handle.
+    let closed = unsafe {
+        windows_sys::Win32::Foundation::CloseHandle(
+            std::os::windows::io::IntoRawHandle::into_raw_handle(file),
+        )
+    } != 0;
+    if closed {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn close_gives_the_error_of_the_close() {
+        use std::os::fd::FromRawFd;
+        assert!(close(tempfile::tempfile().unwrap()).is_ok());
+        // SAFETY: no process may have this many descriptors, so it is nobody's.
+        let none = unsafe { std::fs::File::from_raw_fd(i32::MAX) };
+        assert_eq!(close(none).unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
 
     #[epics_macros_rs::epics_test]
     async fn a_round_trip_goes_through_the_seam() {

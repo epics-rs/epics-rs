@@ -112,3 +112,59 @@ async fn a_name_another_ioc_serves_is_an_input() {
         "RM:W VAL SEVR STAT and RM:Y after RM:W processed"
     );
 }
+
+/// The start of the swait's output counts from its search, which waits for a
+/// client the program installs after `iocRun`: the input's first value is put
+/// nowhere, its next one is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_client_s_first_value_is_not_put() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
+        return;
+    };
+    let none = HashMap::new();
+    let server = CaServer::builder()
+        .port(port)
+        .tcp_port(0)
+        .db_string(
+            r#"record(ao, "RL:X") { field(VAL, "11") field(PINI, "YES") }
+               record(ao, "RL:Y") { field(FLNK, "RL:PUTS") }
+               record(calc, "RL:PUTS") { field(INPA, "RL:PUTS") field(INPB, "RL:Y") field(CALC, "A+1") }"#,
+            &none,
+        )
+        .unwrap()
+        .build()
+        .await
+        .expect("CA server");
+    let remote = Arc::clone(server.database());
+    let _server = tokio::spawn(async move { server.run().await });
+    let ioc = IocBuilder::new()
+        .register_record_type("swait", || Box::new(SwaitRecord::default()))
+        .db_string(
+            r#"record(swait, "RL:W") { field(SCAN, "I/O Intr") field(INAN, "RL:X") field(OUTN, "RL:Y") field(CALC, "A") field(OOPT, "Every Time") }"#,
+            &none,
+        )
+        .unwrap()
+        .build_ioc()
+        .await
+        .unwrap();
+    let db = Arc::clone(ioc.database());
+    assert!(ioc.run().await);
+    // not-a-wait: the client comes later than a start's put is withheld for.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let reactor = epics_base_rs::runtime::task::Reactor::current().expect("test runtime");
+    let _resolver = install_calink_resolver(&db, reactor).await;
+    settle(&db, |db| num(db, "RL:W.VAL") == 11.0).await;
+    assert_eq!(num(&db, "RL:W.VAL"), 11.0, "RL:W after RL:X's first value");
+    remote
+        .put_record_field_from_ca_no_notify("RL:X", "VAL", EpicsValue::Double(12.0))
+        .await
+        .unwrap();
+    settle(&remote, |db| num(db, "RL:PUTS.B") == 12.0).await;
+    assert_eq!(
+        (num(&remote, "RL:PUTS.B"), num(&remote, "RL:PUTS")),
+        (12.0, 1.0),
+        "RL:Y and the puts it took"
+    );
+}

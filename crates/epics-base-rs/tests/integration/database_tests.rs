@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use epics_base_rs::error::CaError;
 use epics_base_rs::server::database::{PvDatabase, RecordLoad};
+use epics_base_rs::server::device_support::DeviceSlot;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::*;
 use epics_base_rs::server::records::ai::AiRecord;
@@ -2094,7 +2095,7 @@ async fn test_sim_mode_input_nonlocal_db_siol() {
         fn get_cached_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
             let name = link.name;
             // The bare non-local SIOL record name reaches the CA lset
-            // via the read-locality fallback `resolve_external_pv`.
+            // via the read-locality fallback `read_external`.
             (name == b"REMOTE:SIM").then_some(EpicsValue::Double(self.0))
         }
         async fn get_value(&self, link: LinkRef<'_>) -> Option<EpicsValue> {
@@ -2586,7 +2587,7 @@ async fn test_ca_put_no_double_device_write() {
     if let Some(rec) = db.get_record("AO_REC") {
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(mock));
+        inst.device = DeviceSlot::Here(Box::new(mock));
     }
     db.put_record_field_from_ca("AO_REC", "VAL", EpicsValue::Double(42.0))
         .await
@@ -2612,7 +2613,7 @@ async fn test_readback_cycle_runs_device_write_without_callback_contract() {
     if let Some(rec) = db.get_record("AO_CB1") {
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(mock));
+        inst.device = DeviceSlot::Here(Box::new(mock));
     }
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_readback("AO_CB1", &mut visited)
@@ -2643,7 +2644,7 @@ async fn test_readback_cycle_suppresses_device_write_with_callback_contract() {
     if let Some(rec) = db.get_record("AO_CB2") {
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(mock));
+        inst.device = DeviceSlot::Here(Box::new(mock));
     }
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_readback("AO_CB2", &mut visited)
@@ -2709,7 +2710,7 @@ async fn test_readback_cycle_sets_val_after_the_alarm_check() {
     if let Some(rec) = db.get_record("LO_RB") {
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(ReadbackDevice {
+        inst.device = DeviceSlot::Here(Box::new(ReadbackDevice {
             values: [10, 20, 24].into(),
         }));
     }
@@ -2748,7 +2749,7 @@ async fn test_readback_cycle_obeys_oopt() {
         let mut inst = rec.write();
         inst.record.put_field("OOPT", EpicsValue::Short(2)).unwrap();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(ReadbackDevice {
+        inst.device = DeviceSlot::Here(Box::new(ReadbackDevice {
             values: [10, 20, 24].into(),
         }));
     }
@@ -2788,7 +2789,7 @@ async fn test_ivoa_dont_drive_skips_the_readback() {
         let rec = db.get_record("LO_IVOA").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(ReadbackDevice {
+        inst.device = DeviceSlot::Here(Box::new(ReadbackDevice {
             values: [10].into(),
         }));
         inst.record.put_field("IVOA", EpicsValue::Short(1)).unwrap();
@@ -2866,7 +2867,7 @@ async fn test_input_record_no_device_write() {
     if let Some(rec) = db.get_record("AI_REC") {
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(mock));
+        inst.device = DeviceSlot::Here(Box::new(mock));
     }
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("AI_REC", &mut visited)
@@ -2918,7 +2919,7 @@ async fn test_device_support_utag_adopted_into_common() {
     if let Some(rec) = db.get_record("AI_UTAG") {
         let mut inst = rec.write();
         inst.common.dtyp = "UtagDev".into();
-        inst.device = Some(Box::new(UtagDeviceSupport { utag: 0x9000_0000 }));
+        inst.device = DeviceSlot::Here(Box::new(UtagDeviceSupport { utag: 0x9000_0000 }));
     }
     let mut visited = epics_base_rs::server::database::ProcStack::new();
     db.process_record_with_links("AI_UTAG", &mut visited)
@@ -2950,7 +2951,7 @@ async fn test_non_passive_output_ca_put_defers_write_until_scan() {
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
         inst.common.scan = ScanType::SEC1;
-        inst.device = Some(Box::new(mock));
+        inst.device = DeviceSlot::Here(Box::new(mock));
     }
     db.put_record_field_from_ca("AO_NP", "VAL", EpicsValue::Double(42.0))
         .await
@@ -2985,7 +2986,7 @@ async fn test_proc_triggers_device_write() {
     if let Some(rec) = db.get_record("AO_PROC") {
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(mock));
+        inst.device = DeviceSlot::Here(Box::new(mock));
     }
     db.put_record_field_from_ca("AO_PROC", "PROC", EpicsValue::Char(1))
         .await

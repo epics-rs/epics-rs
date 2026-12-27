@@ -131,6 +131,11 @@ impl DevSup {
     pub fn has_get_ioint_info(&self) -> bool {
         self.dset.funcs().contains(&3)
     }
+
+    /// Whether ai/ao's `special_linconv` slot of this dset is filled.
+    pub(crate) fn has_special_linconv(&self) -> bool {
+        self.dset.funcs().contains(&5)
+    }
 }
 
 /// One contributed device menu: the `device()` lines a downstream crate's
@@ -427,14 +432,22 @@ fn object_rows() -> &'static [&'static DevSup] {
 /// [`register_device_row`] for a support that also registers the device
 /// object serving `row`.
 pub fn register_device_object_row(record_type: &str, row: &'static DevSup) {
-    publish_rows(record_type, std::slice::from_ref(row));
+    register_device_object_menu(record_type, std::slice::from_ref(row));
+}
+
+/// [`register_device_menu`] for a support that also registers the device
+/// objects serving `rows`.
+pub(crate) fn register_device_object_menu(record_type: &str, rows: &'static [DevSup]) {
+    publish_rows(record_type, rows);
     let _publish = PUBLISH.lock().expect("device-menu registry lock poisoned");
-    if object_rows().iter().any(|r| std::ptr::eq(*r, row)) {
-        return;
-    }
     let mut next = object_rows().to_vec();
-    next.push(row);
-    OBJECT_ROWS.store(Box::into_raw(Box::new(next)), Ordering::Release);
+    next.extend(
+        rows.iter()
+            .filter(|row| !object_rows().iter().any(|r| std::ptr::eq(*r, *row))),
+    );
+    if next.len() > object_rows().len() {
+        OBJECT_ROWS.store(Box::into_raw(Box::new(next)), Ordering::Release);
+    }
 }
 
 /// Whether the row `dtyp` selects for `record_type` is served by a

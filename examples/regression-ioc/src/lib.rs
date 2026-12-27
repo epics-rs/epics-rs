@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use asyn_rs::interfaces::motor::AsynMotor;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::PvDatabase;
 use epics_ca_rs::client::CaClient;
 use epics_ca_rs::server::CaServer;
@@ -34,7 +35,6 @@ use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use motor_rs::builder::{AxisSetup, MotorBuilder};
 use motor_rs::poll_loop::PollCommand;
 use motor_rs::sim_motor::SimMotor;
-use tokio::sync::mpsc;
 
 /// The regression record database, embedded so the harness and the runnable
 /// `regression-ioc` binary serve byte-identical records.
@@ -107,6 +107,9 @@ impl RegressionIoc {
             })
             .poll_interval(Duration::from_millis(50))
             .build_axis();
+        let reporter = axis
+            .status_reporter(&sim)
+            .expect("the axis was built on sim");
         // Registered before the IOC exists, so no interruptAccept gate yet.
         motor_rs::devices::register_controller_port(
             &asyn_rs::registry::open_owner(),
@@ -116,7 +119,7 @@ impl RegressionIoc {
         )?;
         motor_rs::devices::register_axis(axis)?;
         tokio::spawn(poll_loop.start());
-        SimMotor::start_task(&sim, &poll_cmd_tx);
+        SimMotor::start_task(reporter);
         let (motor_type, motor_record_factory) = motor_rs::motor_record_factory();
 
         // dbCa, which every C IOC links, and pvxs's `lsetPVX`.

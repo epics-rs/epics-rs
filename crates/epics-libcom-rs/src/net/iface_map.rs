@@ -755,9 +755,8 @@ mod tests {
     }
 
     /// `spawn_refresh` actually fires the periodic refresh — verify
-    /// the snapshot's `last_refresh` advances at least once in the
-    /// poll window. Mirrors pvxs `IfMapDaemon` 15 s behaviour at a
-    /// short test cadence (50 ms × ~3 ticks ≈ 150 ms total).
+    /// the snapshot's `last_refresh` advances. Mirrors pvxs `IfMapDaemon`
+    /// 15 s behaviour at a short test cadence (50 ms).
     #[epics_macros_rs::epics_test]
     async fn spawn_refresh_advances_last_refresh() {
         let map = IfaceMap::new().expect("getifaddrs must succeed on the host");
@@ -768,12 +767,14 @@ mod tests {
             &reactor,
             crate::runtime::task::Period::new(Duration::from_millis(50)).unwrap(),
         );
-        crate::runtime::task::sleep(Duration::from_millis(200)).await;
-        let after = map.inner.lock().last_refresh;
-        assert!(
-            after > initial,
-            "background refresh must update last_refresh"
-        );
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while map.inner.lock().last_refresh <= initial {
+            assert!(
+                Instant::now() < deadline,
+                "background refresh must update last_refresh"
+            );
+            crate::runtime::task::sleep(Duration::from_millis(10)).await;
+        }
         handle.abort();
     }
 }

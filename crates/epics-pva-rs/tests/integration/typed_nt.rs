@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use epics_pva_rs::nt::derive::{NTScalar, NTTable};
 use epics_pva_rs::nt::typed::EnumValue;
-use epics_pva_rs::nt::{Alarm, NTScalar as NTScalarBuilder, TypedNT, meta};
+use epics_pva_rs::nt::{Alarm, NTScalar as NTScalarBuilder, TimeStamp, TypedNT, meta};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
@@ -156,6 +156,69 @@ async fn pvget_typed_against_local_server() {
     assert_eq!(pos.value, 42.5);
     assert_eq!(pos.alarm.severity, 0);
     assert_eq!(pos.alarm.message, "");
+}
+
+#[derive(Debug, Clone, NTScalar, PartialEq)]
+struct Stamped {
+    value: f64,
+    #[nt(meta)]
+    alarm: Alarm,
+    #[nt(meta)]
+    timestamp: TimeStamp,
+}
+
+/// `value` 1.5 with a time, as the runtime builder makes it.
+fn standard_double() -> PvField {
+    let mut whole = NTScalarBuilder::new(ScalarType::Double).create();
+    let PvField::Structure(s) = &mut whole else {
+        panic!("expected structure value, got {whole:?}");
+    };
+    s.set("value", PvField::Scalar(ScalarValue::Double(1.5)));
+    s.set("timeStamp", OPENED.to_pv_field());
+    whole
+}
+
+const OPENED: TimeStamp = TimeStamp {
+    seconds_past_epoch: 1_800_000_000,
+    nanoseconds: 5,
+    user_tag: 7,
+};
+
+#[test]
+fn a_time_field_is_the_members_time_stamp() {
+    assert_eq!(
+        Stamped::descriptor(),
+        NTScalarBuilder::new(ScalarType::Double).build()
+    );
+    let stamped = Stamped::from_pv_field(&standard_double()).expect("a standard NTScalar");
+    assert_eq!((stamped.value, &stamped.timestamp), (1.5, &OPENED));
+    assert_eq!(stamped.to_pv_field(), standard_double());
+}
+
+/// A server's time is read into the field, and a server opened with the
+/// derived type stamps its puts like one opened with the standard type.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_time_field_holds_the_servers_time() {
+    let source = SharedSource::new();
+    for (name, desc) in [
+        ("STANDARD", NTScalarBuilder::new(ScalarType::Double).build()),
+        ("DERIVED", Stamped::descriptor()),
+    ] {
+        let pv = SharedPV::build_mailbox();
+        pv.open(desc, standard_double()).unwrap();
+        source.add(name, pv);
+    }
+    let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
+    let client = server.client_config();
+    for name in ["STANDARD", "DERIVED"] {
+        let first: Stamped = client.pvget_typed(name).await.expect("typed get");
+        assert_eq!((first.value, &first.timestamp), (1.5, &OPENED), "{name}");
+        client.pvput_typed(name, &2.5).await.expect("typed put");
+        let put: Stamped = client.pvget_typed(name).await.expect("typed get");
+        assert_eq!(put.value, 2.5, "{name}");
+        assert_ne!(put.timestamp, OPENED, "{name}: a put is stamped");
+    }
 }
 
 /// Same NTScalar derive, value field is `Vec<f64>` — wrapper struct_id
@@ -334,7 +397,7 @@ struct Tracks {
 #[derive(Debug, Clone, NTScalar, PartialEq)]
 struct Track {
     value: f64,
-    #[nt(meta)]
+    #[nt(meta, rename = "ref")]
     r#ref: Alarm,
 }
 
@@ -503,7 +566,7 @@ fn with_member(f: &PvField, path: &[&str], value: Option<PvField>) -> PvField {
 /// the member's default: `long severity = 3` is not NO_ALARM.
 #[test]
 fn a_missing_or_mistyped_member_is_an_error() {
-    use epics_pva_rs::nt::{TimeStamp, TypedNTError};
+    use epics_pva_rs::nt::TypedNTError;
 
     fn refuses<T: TypedNT + std::fmt::Debug>(whole: &PvField, path: &[&str], other: PvField) {
         let leaf = *path.last().unwrap();

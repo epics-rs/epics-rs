@@ -811,6 +811,23 @@ mod tests {
         assert!(init.contains("start_dhcpcd();"));
     }
 
+    /// dhcpcd gives the hook an option as `new_<name>` only when it knows the
+    /// name, and 129 is not in its own table.
+    #[test]
+    fn dhcpcd_is_told_the_name_the_hook_reads_the_command_line_by() {
+        let init = include_str!("../csrc/rtems_init.c");
+        assert!(init.contains("\"new_rtems_cmdline=\""));
+        let cfg = init
+            .split_once("static const char cfg[] =")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .expect("the dhcpcd configuration")
+            .0;
+        assert!(
+            cfg.contains("\"define 129 string rtems_cmdline\\n\""),
+            "{cfg}"
+        );
+    }
+
     /// The shim's whole purpose is to reach Rust; base's own contract is the
     /// `main(argc, argv)` call at `posix/rtems_init.c:1184`.
     #[test]

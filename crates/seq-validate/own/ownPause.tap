@@ -1,0 +1,4 @@
+1..3
+ok  1 - another state set's event flag
+ok  2 - another channel's event
+ok  3 - the end of a delay

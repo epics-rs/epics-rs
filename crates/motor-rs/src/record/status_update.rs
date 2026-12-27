@@ -1,6 +1,10 @@
 use super::*;
 use epics_libcom_rs::cfmt::CFloat;
 
+fn is_load(command: &MotorCommand) -> bool {
+    matches!(command, MotorCommand::SetPosition { .. })
+}
+
 impl MotorRecord {
     /// C `update_values`'s line (devMotorAsyn.c:445-447), which every
     /// process prints.
@@ -22,50 +26,189 @@ impl MotorRecord {
     /// with `needUpdate`, the settle delay's expiry, a model-1 driver's
     /// `mr->cdir` — so the callback's own later pass reads nothing new.
     pub(crate) fn determine_event(&mut self) -> Option<MotorEvent> {
-        let (cdir, delay_id, update) = self.device_state.as_ref().and_then(|state| {
-            let mut ds = state.lock().ok()?;
-            Some((
-                ds.driver_cdir.take(),
-                ds.expired_delay_id.take(),
-                ds.update_values().map(MotorEvent::DeviceUpdate),
-            ))
-        })?;
+        let mut ds = self.device_state.as_ref()?.lock().ok()?;
+        let update = ds.update_values();
+        let refused = update.as_ref().and_then(|_| ds.take_refused());
+        let (cdir, delay_id) = (ds.driver_cdir.take(), ds.expired_delay_id.take());
+        drop(ds);
+        if refused.as_ref().is_some_and(Vec::is_empty) {
+            self.internal.loads.clear();
+        }
+        self.internal.refused = refused.unwrap_or_default();
+        self.unload_refused();
         if let Some(cdir) = cdir {
             self.stat.cdir = i16::from(cdir);
         }
         self.trace_update_values(update.is_some());
-        // A stale delay (its wait rescinded by a later dispatch) is ignored.
-        let delay = delay_id.is_some_and(|id| id == self.next_delay_id.wrapping_sub(1));
 
         // The GET_INFO response has arrived. STUP itself stays BUSY until
         // process_exit (`after_outputs`).
         self.internal.stup_ack = update.is_some() && self.stat.stup == 2;
-        if delay {
-            // The callback block reads the status before the delay's ACK
-            // (C 1299, 1416).
-            if let Some(MotorEvent::DeviceUpdate(status)) = &update {
-                self.process_motor_info(status);
-            }
+        if delay_id.is_some() {
+            self.delay_update = update;
             return Some(MotorEvent::DelayExpired);
         }
         // C process_reason == CALLBACK_DATA, whatever the record is doing.
-        update
+        update.map(MotorEvent::DeviceUpdate)
+    }
+
+    /// The settle delay the record waits out: the last one asked for, until
+    /// whatever takes MIP over.
+    pub(super) fn settling(&self) -> Option<u64> {
+        let waits = self.stat.mip.contains(MipFlags::DELAY_REQ);
+        waits.then(|| self.next_delay_id.wrapping_sub(1))
     }
 
     /// Convert ProcessEffects to DeviceActions for the shared mailbox.
-    pub(crate) fn effects_to_actions(&mut self, effects: &ProcessEffects) -> DeviceActions {
+    pub(crate) fn effects_to_actions(&mut self, effects: &mut ProcessEffects) -> DeviceActions {
+        let commands = std::mem::take(&mut effects.commands);
+        let commands = if commands.is_empty() {
+            commands
+        } else {
+            self.send(commands, effects)
+        };
         let schedule_delay = effects.schedule_delay.map(|dur| {
             let id = self.next_delay_id;
             self.next_delay_id += 1;
             DelayRequest { id, duration: dur }
         });
-
         DeviceActions {
-            commands: self
-                .transaction(effects.commands.clone())
-                .unwrap_or_default(),
+            commands,
             force_poll: effects.request_poll,
             schedule_delay,
+        }
+    }
+
+    /// What the port takes of a pass's `commands`.
+    fn send(
+        &mut self,
+        commands: Vec<MotorCommand>,
+        effects: &mut ProcessEffects,
+    ) -> Vec<MotorCommand> {
+        let load = commands.iter().any(is_load);
+        let acts = commands.iter().any(MotorCommand::acts_on_axis);
+        let new = commands.iter().map(MotorCommand::in_flight).max();
+        let refused = match self.transaction(commands, true) {
+            Ok(built) => {
+                self.internal.in_flight = self.internal.in_flight.max(new.unwrap_or_default());
+                if new == Some(InFlight::Motion) {
+                    self.internal.asked.motion_sent();
+                    self.internal.load_sent = None;
+                    self.internal.motor_counter = None;
+                }
+                if acts {
+                    self.internal.refusal_stands = false;
+                }
+                return built;
+            }
+            Err((BuildError::Queue, refused)) => refused,
+            Err((BuildError::CommAlarm, refused)) if load => refused,
+            Err(_) => return Vec::new(),
+        };
+        self.internal.refused.extend_from_slice(&refused);
+        self.unload_refused();
+        if self.end_refused(&refused) {
+            if self.give_up_waiting_target() {
+                self.mark_missed_target();
+            }
+        } else if self.at_rest() && load {
+            // Of the place: what waited for its answer goes on.
+            let rest = self.check_completion();
+            effects.request_poll |= rest.request_poll;
+            effects.schedule_delay = rest.schedule_delay.or(effects.schedule_delay);
+            effects.process_exit = rest.process_exit;
+            if !rest.commands.is_empty() {
+                return self.send(rest.commands, effects);
+            }
+        }
+        Vec::new()
+    }
+
+    /// `end_refused` for what the port refused since the last pass.
+    pub(super) fn end_answered(&mut self) -> bool {
+        if self.internal.refused.is_empty() {
+            return false;
+        }
+        let refused = self.internal.refused.clone();
+        self.end_refused(&refused)
+    }
+
+    /// The port's queue refused `commands`, so no callback of theirs will end
+    /// what they were to begin. C leaves such a record with DMOV FALSE for
+    /// good. Whether the record is done here: an axis in motion ends it by
+    /// coming to rest.
+    pub(super) fn end_refused(&mut self, commands: &[MotorCommand]) -> bool {
+        let refused = |test: fn(&MotorCommand) -> bool| commands.iter().any(test);
+        let asked = refused(|c| matches!(c, MotorCommand::Poll));
+        if asked && self.stat.stup == 2 {
+            self.stat.stup = 0;
+            self.mark(m::STUP);
+        }
+        let undone = self.undo_loads(commands);
+        let place = !undone && refused(is_load);
+        if refused(|c| matches!(c, MotorCommand::Stop { .. })) {
+            self.drop_button_behind_stop();
+        }
+        // The update after a limit switch leaves the stop to post-process, the
+        // one after DLY its ACK.
+        let mip = self.stat.mip;
+        let waits = asked
+            && !place
+            && self.stat.dmov == 0
+            && (mip.is_empty() && self.internal.pp != 0 || mip.contains(MipFlags::DELAY_ACK));
+        let begun = refused(|c| c.in_flight() == InFlight::Motion);
+        let ends = self.at_rest() && (waits || undone || begun);
+        if ends {
+            self.end_where_the_axis_rests();
+        }
+        // After the end, which clears it.
+        if refused(MotorCommand::acts_on_axis) {
+            self.internal.refusal_stands = true;
+        }
+        ends
+    }
+
+    /// A move keeps its target, as where maybeRetry gives up (motorRecord.cc:
+    /// 1059-1073); anything else takes the readback, as in postProcess
+    /// (827-849). A held button would start again by itself.
+    fn end_where_the_axis_rests(&mut self) {
+        let pursued = self.pursues_target();
+        self.internal.sent.end_pause();
+        if pursued {
+            if self.internal.sent.phase == Phase::Running {
+                self.internal.sent.phase = Phase::Short;
+            }
+            self.mark_missed_target();
+        } else if !self.newer_target() {
+            self.take_readback();
+        }
+        self.internal.pp = 0;
+        self.clear_buttons();
+        self.stat.mip = MipFlags::empty();
+        self.mark(m::MIP);
+        self.finalize_motion();
+    }
+
+    /// The last target: DVAL may hold one put behind it.
+    pub(super) fn mark_missed_target(&mut self) {
+        if self.misses_target() {
+            self.retry.miss = 1;
+            self.mark(m::MISS);
+        }
+    }
+
+    /// Whether legs or retries are still to bring the axis to its target.
+    pub(super) fn pursues_target(&self) -> bool {
+        self.stat.mip.intersects(MipFlags::TARGETED) && !self.internal.sent.is_over()
+    }
+
+    pub(super) fn misses_target(&self) -> bool {
+        (self.internal.ldvl - self.readback_place()).abs() >= self.retry.rdbd
+    }
+
+    pub(super) fn leave_for_newer_target(&mut self) {
+        if self.internal.sent.phase == Phase::Rested && self.misses_target() {
+            self.internal.sent.phase = Phase::Short;
         }
     }
 
@@ -94,9 +237,84 @@ impl MotorRecord {
         self.process_motor_info_fields(initcall);
     }
 
+    /// The controller counts in the record's resolution, or does so after the
+    /// load on its way: what is there keeps its number of counts. MRES
+    /// keeps the raw limits, a limit sent before that does not.
+    pub(super) fn count_as_shown(&mut self) {
+        let Some(counts) = self.internal.other_counts else {
+            return;
+        };
+        let shown = self.resolution();
+        let after = counts.loading.unwrap_or(Loading {
+            taken: counts.now,
+            refused: counts.now,
+        });
+        let taken = shown.mres / after.taken.mres;
+        let refused = shown.mres / after.refused.mres;
+        self.internal.sent.recount(taken);
+        // Of counts worth something else now RBV alone tells the place.
+        self.internal.load_sent.take_if(|_| shown != after.taken);
+        self.internal
+            .motor_counter
+            .take_if(|_| shown != after.refused);
+        for load in &mut self.internal.loads {
+            load.to *= taken;
+            load.dval *= refused;
+            load.sent *= refused;
+        }
+        self.internal.other_counts = counts.loading.map(|_| OtherCounts {
+            now: Resolution {
+                mres: counts.now.mres * taken,
+                eres: counts.now.eres * (shown.eres / after.taken.eres),
+            },
+            loading: Some(Loading {
+                taken: shown,
+                refused: shown,
+            }),
+            limits: false,
+        });
+        if counts.limits {
+            self.set_dial_limit(true);
+            self.set_dial_limit(false);
+        }
+    }
+
+    /// The load on its way was taken, or refused by the port.
+    fn end_loading(&mut self, taken: bool) {
+        let shown = self.resolution();
+        let Some(counts) = &mut self.internal.other_counts else {
+            return;
+        };
+        if let Some(loading) = counts.loading.take() {
+            if taken {
+                counts.now = loading.taken;
+            } else {
+                let recount = loading.refused.mres / counts.now.mres;
+                self.internal.sent.recount(recount);
+                counts.now = loading.refused;
+            }
+            if counts.now == shown {
+                self.count_as_shown();
+            }
+        }
+    }
+
+    fn unload_refused(&mut self) {
+        if self.internal.load_refused() {
+            self.end_loading(false);
+            let refused = &self.internal.refused;
+            self.internal.load_sent.take_if(|sent| {
+                let position = sent.position();
+                refused.contains(&MotorCommand::SetPosition { position })
+            });
+        }
+    }
+
     /// devMotorAsyn `update_values`' copy of the driver status into RMP,
     /// REP, MSTA and RVEL (devMotorAsyn.c:449-476).
     fn store_status(&mut self, status: &asyn_rs::interfaces::motor::MotorStatus) {
+        self.internal.in_flight = InFlight::Nothing;
+        self.end_loading(true);
         // `(epicsInt32)floor(x + 0.5)`, half toward +inf and INT_MIN out of
         // range (x86) — not NINT, which the other raw conversions in this
         // file (rdif, rval, URIP rrbv) use.
@@ -117,6 +335,14 @@ impl MotorRecord {
             self.mark(m::MSTA);
         }
         self.stat.msta = msta;
+        let contact = !msta.contains(MstaFlags::COMM_ERR);
+        if let Some(sent) = self.internal.load_sent.take_if(|_| contact) {
+            // One of its own reads what it did or the place at ERES, to a count.
+            let off = |count: f64| (f64::from(rep) - count).abs();
+            let own = off(f64::from(sent.rep)) + 1.0;
+            let own = own.min(off(sent.place / self.encoder_resolution()));
+            self.internal.motor_counter = (off(sent.position()) < own).then_some(sent.mres);
+        }
         self.stat.vbas_unsupported = !status.vbas_supported;
         // C devMotorAsyn.c:469-474.
         let rvel = epics_base_rs::types::c_cast::f64_to_i32(status.velocity().floor());
@@ -151,8 +377,12 @@ impl MotorRecord {
             && !self.stat.mip.is_empty()
         {
             self.clear_buttons();
-            self.ctrl.stop = 1;
-            self.mark(m::STOP);
+            // At rest there is nothing to stop, and a STOP would give up the
+            // position that waits for it.
+            if self.reports_motion(msta) || !self.loads_position() {
+                self.ctrl.stop = 1;
+                self.mark(m::STOP);
+            }
         }
 
         // RBV from DRBV
@@ -175,8 +405,8 @@ impl MotorRecord {
         let high_limit = msta.contains(MstaFlags::PLUS_LS);
         let low_limit = msta.contains(MstaFlags::MINUS_LS);
         let problem = msta.contains(MstaFlags::PROBLEM);
-        let ls_active = (high_limit && self.stat.cdir != 0) || (low_limit && self.stat.cdir == 0);
-        self.stat.movn = i16::from(!(ls_active || msta.contains(MstaFlags::DONE) || problem));
+        let ls_active = self.limit_struck(msta);
+        self.stat.movn = i16::from(self.reports_motion(msta));
         if self.stat.movn != old_movn {
             self.mark(m::MOVN);
         }
@@ -208,8 +438,7 @@ impl MotorRecord {
         // hls = ((dir == Pos) == (mres >= 0)) ? rhls : rlls).
         self.limits.rhls = i16::from(high_limit);
         self.limits.rlls = i16::from(low_limit);
-        let same_polarity = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
-        if same_polarity {
+        if self.same_polarity() {
             self.limits.hls = self.limits.rhls;
             self.limits.lls = self.limits.rlls;
         } else {
@@ -242,13 +471,6 @@ impl MotorRecord {
             self.mark(m::ATHM);
         }
 
-        // LVIO is NOT recomputed here. C re-evaluates it only at
-        // enter_do_work (1463-1484: jog from live RBV, home disabled,
-        // everything else preserves the latched value) — ported in
-        // check_completion's still-moving path — and in the do_work move
-        // block / soft-limit puts, ported in plan_absolute_move and
-        // detect_inverted_limits.
-
         if initcall {
             // C init_record 721-724, right after its process_motor_info(true):
             // DMOV starts done and MOVN clear whatever the driver reports; a
@@ -259,9 +481,22 @@ impl MotorRecord {
         }
     }
 
+    fn limit_struck(&self, msta: MstaFlags) -> bool {
+        msta.contains(if self.stat.cdir != 0 {
+            MstaFlags::PLUS_LS
+        } else {
+            MstaFlags::MINUS_LS
+        })
+    }
+
+    /// C's MOVN for a status (3741-3748).
+    pub(super) fn reports_motion(&self, msta: MstaFlags) -> bool {
+        !(self.limit_struck(msta) || msta.intersects(MstaFlags::DONE | MstaFlags::PROBLEM))
+    }
+
     /// DIFF and RDIF from DVAL and DRBV (C 3764-3767, init_record
     /// 727-730), marked whether or not they moved.
-    fn derive_diff(&mut self) {
+    pub(super) fn derive_diff(&mut self) {
         self.pos.diff = self.pos.dval - self.pos.drbv;
         // C: rdif = NINT(diff / mres) -- raw step difference
         self.pos.rdif = if self.conv.mres != 0.0 {
@@ -270,6 +505,104 @@ impl MotorRecord {
             0
         };
         self.mark(m::DIFF | m::RDIF);
+    }
+
+    /// MOVN is 0 too between a command and the first status after it.
+    pub(super) fn at_rest(&self) -> bool {
+        self.stat.movn == 0 && self.internal.in_flight == InFlight::Nothing
+    }
+
+    /// The same beside a load on its way.
+    pub(super) fn stands(&self) -> bool {
+        self.stat.movn == 0 && self.internal.in_flight != InFlight::Motion
+    }
+
+    pub(super) fn resolution(&self) -> Resolution {
+        Resolution {
+            mres: self.conv.mres,
+            eres: self.conv.eres,
+        }
+    }
+
+    /// The resolution of RMP and REP.
+    pub(super) fn counted_in(&self) -> Resolution {
+        let other = self.internal.other_counts.as_ref();
+        other.map_or_else(|| self.resolution(), |c| c.now)
+    }
+
+    /// MRES where there is no usable ERES.
+    pub(super) fn encoder_resolution(&self) -> f64 {
+        let Resolution { mres, eres } = self.counted_in();
+        if eres.is_finite() && eres != 0.0 {
+            eres
+        } else {
+            mres
+        }
+    }
+
+    /// Whether the user's high limit switch is the controller's.
+    pub(crate) fn same_polarity(&self) -> bool {
+        (self.conv.dir == MotorDir::POS) == (self.counted_in().mres >= 0.0)
+    }
+
+    /// CDIR of a dial stroke.
+    pub(super) fn raw_forward(&self, stroke: f64) -> bool {
+        stroke / self.sent_in().mres >= 0.0
+    }
+
+    /// CDIR of the whole steps left (C 2526, 1331): less than half a step
+    /// down is forward.
+    pub(super) fn raw_error_forward(&self) -> bool {
+        self.pos.rdif == 0 || self.raw_forward(self.pos.diff)
+    }
+
+    /// The resolution the controller counts in when a command gets to it.
+    pub(super) fn sent_in(&self) -> Resolution {
+        let other = self.internal.other_counts.as_ref();
+        other.map_or_else(
+            || self.resolution(),
+            |c| c.loading.map_or(c.now, |loading| loading.taken),
+        )
+    }
+
+    /// Nothing is gone to any more: the targets take the place of the axis.
+    pub(super) fn take_place(&mut self) {
+        self.internal.asked.admit(None);
+        self.leave_for_place();
+        self.settle_place();
+    }
+
+    /// What a stop under way leaves behind is for `end_stop` to say.
+    pub(super) fn leave_for_place(&mut self) {
+        if self.internal.sent.phase != Phase::Stopping {
+            self.internal.sent.phase = Phase::Left;
+        }
+    }
+
+    /// The only way a readback becomes a target after init: never that of a
+    /// moving axis, nor one that cannot be read. A command whose first status is
+    /// still to come may move the axis yet, so there it stays owed, as it does in
+    /// a settle delay, which has nothing to retry then, and it ends no stop.
+    pub(super) fn settle_place(&mut self) {
+        let phase = self.internal.sent.phase;
+        if matches!(phase, Phase::Stopping | Phase::Left)
+            && self.stat.movn == 0
+            && !self.readback_fails()
+        {
+            self.sync_positions();
+            if phase == Phase::Stopping || !self.at_rest() || self.settles() {
+                self.internal.sent.phase = phase;
+            }
+            self.mark(m::DIFF | m::RDIF);
+        }
+    }
+
+    /// Between the callbacks, which derive it themselves.
+    pub(super) fn refresh_readback(&mut self) {
+        if self.derive_readback(self.conv.ueip != 0, self.conv.urip != 0) {
+            self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
+            self.mark(m::RRBV | m::DRBV | m::RBV);
+        }
     }
 
     /// Sync all positions from readback.
@@ -290,16 +623,15 @@ impl MotorRecord {
         if urip && self.conv.rdbl_error {
             return false;
         }
+        let mres = self.counted_in().mres;
         self.pos.rrbv = if encoder { self.pos.rep } else { self.pos.rmp };
         if let Some(rdbl_value) = self.conv.rdbl_value.filter(|_| urip) {
-            self.pos.rrbv =
-                coordinate::to_long(((rdbl_value * self.conv.rres) / self.conv.mres).round());
+            self.pos.rrbv = coordinate::to_long(((rdbl_value * self.conv.rres) / mres).round());
         }
-        let eres_valid = self.conv.eres.is_finite() && self.conv.eres != 0.0;
-        let resolution = if encoder && eres_valid {
-            self.conv.eres
+        let resolution = if encoder {
+            self.encoder_resolution()
         } else {
-            self.conv.mres
+            mres
         };
         self.pos.drbv = coordinate::raw_to_dial(self.pos.rrbv, resolution);
         true
@@ -314,26 +646,17 @@ impl MotorRecord {
         // which is encoder counts under UEIP=Yes (or the RDBL scaling
         // under URIP) and differs whenever ERES != MRES.
         self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
-        self.internal.lval = self.pos.val;
-        self.internal.ldvl = self.pos.dval;
-        self.internal.lrvl = self.pos.rval;
+        self.save_lasts();
+        self.internal.sent = Sent::rested(self.pos.dval);
         self.mark(m::VAL | m::DVAL | m::RVAL);
     }
 
-    /// Motion-completion drive resync (C postProcess 827-849).
-    ///
-    /// C gates the resync on `omsl != menuOmslclosed_loop` (827): under
-    /// closed-loop OMSL the drive values belong to the DOL cascade, and a
-    /// stop or completion must not overwrite them with the readback. The
-    /// remaining C conjuncts — `!(mip & (MIP_MOVE | MIP_MOVE_BL |
-    /// MIP_JOG_BL1 | MIP_JOG_BL2))` — hold structurally at the call
-    /// sites: the state machine reaches them only at genuine completions,
-    /// never with a move/backlash continuation still pending.
-    pub(crate) fn postprocess_sync(&mut self) {
-        if self.links.omsl != 1 {
-            self.sync_positions();
-            self.mark(m::DIFF | m::RDIF);
-        }
+    /// What the drive fields hold is no longer new to do_work.
+    pub(crate) fn save_lasts(&mut self) {
+        self.internal.asked.end();
+        self.internal.set_lval(self.pos.val);
+        self.internal.ldvl = self.pos.dval;
+        self.internal.lrvl = self.pos.rval;
     }
 
     /// C `init_record`'s device half (motorRecord.cc:645-733 with
@@ -579,8 +902,15 @@ impl MotorRecord {
             }
         }
         self.derive_diff();
-        self.internal.lval = self.pos.val;
-        self.internal.ldvl = self.pos.dval;
-        self.internal.lrvl = self.pos.rval;
+        self.save_lasts();
+        self.internal.sent = Sent::rested(self.pos.dval);
+        self.internal.other_counts = loaded.map(|_| OtherCounts {
+            limits: false,
+            now: self.resolution(),
+            loading: Some(Loading {
+                taken: self.resolution(),
+                refused: self.resolution(),
+            }),
+        });
     }
 }

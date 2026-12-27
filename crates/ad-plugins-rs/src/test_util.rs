@@ -1,6 +1,64 @@
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use parking_lot::Mutex;
+
+type AtOpen = Box<dyn FnOnce() + Send>;
+static AT_OPEN: Mutex<Vec<(PathBuf, usize, AtOpen)>> = Mutex::new(Vec::new());
+
+/// Runs `f` inside the `nth` open from now, counted from 0, that reads `path`
+/// through [`crate::named_file::open`].
+pub(crate) fn at_open(path: &Path, nth: usize, f: impl FnOnce() + Send + 'static) {
+    AT_OPEN.lock().push((path.into(), nth, Box::new(f)));
+}
+
+/// Holds the next open that reads `path`. The receiver hears of it, and it
+/// goes on once the sender is gone.
+pub(crate) fn hold_open(path: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, held) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    at_open(path, 0, move || {
+        let _ = entered.send(());
+        let _ = released.recv();
+    });
+    (held, release)
+}
+
+/// Runs `f` with a FIFO whose reader would get `text`, a device, and a
+/// directory.
+#[cfg(unix)]
+pub(crate) fn with_irregular_files(text: &'static [u8], f: impl Fn(&Path)) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path in a directory this function owns.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let name = fifo.clone();
+    let writer = std::thread::spawn(move || std::fs::write(name, text));
+    f(&fifo);
+    // The writer's open waits for a reader.
+    let mut reader = std::fs::OpenOptions::new();
+    reader.read(true).custom_flags(libc::O_NONBLOCK);
+    let _reader = reader.open(&fifo).unwrap();
+    writer.join().unwrap().unwrap();
+    f(Path::new("/dev/null"));
+    f(dir.path());
+}
+
+pub(crate) fn opening(path: &Path) {
+    let mut all = AT_OPEN.lock();
+    let Some(at) = all.iter().position(|(p, ..)| p == path) else {
+        return;
+    };
+    if all[at].1 > 0 {
+        all[at].1 -= 1;
+        return;
+    }
+    let (.., f) = all.swap_remove(at);
+    drop(all);
+    f();
+}
 
 /// Whether `dir`'s filesystem holds a name that is not UTF-8. APFS, the
 /// macOS default, refuses one with EILSEQ, so a byte-path test has nothing
@@ -40,6 +98,54 @@ pub(crate) fn returns_while_busy<W>(writer: &Mutex<W>, write: impl FnOnce() + Se
         drop(busy);
         returned
     })
+}
+
+/// Whether a write of 1 to `param` of `port` is answered after the callback of
+/// `posted` it brings about, on `posts`, has run to its end.
+pub(crate) fn answered_after_the_callback(
+    (port, param): (&asyn_rs::port_handle::PortHandle, &str),
+    (posts, posted): (&asyn_rs::port_handle::PortHandle, &str),
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reason = |port: &asyn_rs::port_handle::PortHandle, name| {
+        port.drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+            .unwrap()
+            .reason
+    };
+    // What changed before the write, which the port's boot flush could post.
+    posts.call_param_callbacks_blocking(0).unwrap();
+    let (fired, firing) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let _binding = posts
+        .interrupts()
+        .register_sync_callback(
+            asyn_rs::interrupt::InterruptFilter {
+                reason: Some(reason(posts, posted)),
+                addr: Some(0),
+                ..Default::default()
+            },
+            move |_| {
+                let _ = fired.send(());
+                let _ = wait.lock().recv();
+            },
+        )
+        .unwrap();
+    // Goes before the binding, which waits for a running callback.
+    let go = go;
+    let ended = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, answer) = mpsc::channel();
+    let (writer, reason, seen) = (port.clone(), reason(port, param), ended.clone());
+    std::thread::spawn(move || {
+        let written = writer.write_int32_blocking(reason, 0, 1);
+        tx.send((written, seen.load(Ordering::SeqCst)))
+    });
+    firing.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    ended.store(true, Ordering::SeqCst);
+    drop(go);
+    let (written, after) = answer.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    written.unwrap();
+    after
 }
 
 /// A running `processor` with `xml` loaded as its `NDAttributesFile`: the
@@ -114,11 +220,9 @@ pub(crate) fn auto_save_to(
     assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
 }
 
-/// Wait until a file plugin has taken `n` frames and finished writing them.
-/// ArrayCounter is posted with WriteFile 1, before the write, as C's is
-/// (NDPluginFile.cpp:239-240), so the drained queue is what says the write
-/// ended.
-pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle, n: i32) {
+/// Wait until a file plugin has taken `n` frames. ArrayCounter is posted with
+/// WriteFile 1, before the write, as C's is (NDPluginFile.cpp:239-240).
+pub(crate) fn wait_taken(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle, n: i32) {
     let port = handle.port_runtime().port_handle();
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while port
@@ -126,10 +230,104 @@ pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHand
         .unwrap()
         < n
     {
-        assert!(std::time::Instant::now() < deadline, "frame {n} not saved");
+        assert!(std::time::Instant::now() < deadline, "frame {n} not taken");
         std::thread::yield_now();
     }
+}
+
+/// [`wait_taken`], and the writes ended: the drained queue says so.
+pub(crate) fn wait_saved(handle: &ad_core_rs::plugin::runtime::PluginRuntimeHandle, n: i32) {
+    wait_taken(handle, n);
     assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+}
+
+/// Capture=1 while a Stream capture of a `processor` runs closes the running
+/// file under its own name and opens the next, LazyOpen or not, with a
+/// TempSuffix or without; `frames` counts the frames in a closed file.
+pub(crate) fn capture_again_while_streaming<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    name: &str,
+    processor: impl Fn() -> P,
+    frames: impl Fn(&std::path::Path) -> usize,
+) {
+    for (lazy, suffix) in [(0, ""), (0, ".tmp"), (1, ""), (1, ".tmp")] {
+        let what = format!("{name} lazy {lazy} suffix {suffix:?}");
+        let dir = std::env::temp_dir().join(format!(
+            "again-{}-{name}-{lazy}{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (handle, _rx, _jh) = running(&format!("{name}_{lazy}{suffix}"), processor());
+        let port = handle.port_runtime().port_handle();
+        let p = &handle.ndarray_params;
+        let octet = |reason, value: &str| {
+            port.submit_blocking(
+                asyn_rs::request::RequestOp::OctetWrite {
+                    data: value.as_bytes().to_vec(),
+                },
+                asyn_rs::user::AsynUser::new(reason),
+            )
+            .unwrap();
+        };
+        let put = |reason, value| port.write_int32_blocking(reason, 0, value).unwrap();
+        let read = |reason| {
+            assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+            port.read_int32_blocking(reason, 0).unwrap()
+        };
+
+        // A Single save leaves the frame a Stream capture opens on.
+        let single = dir.join("single");
+        auto_save_to(&handle, &single);
+        publish(&handle, &frame(0));
+        wait_saved(&handle, 1);
+        std::fs::remove_file(&single).unwrap();
+        octet(p.file_name, "old");
+        octet(p.file_template, "%s%s_%d");
+        octet(p.temp_suffix, suffix);
+        for (reason, value) in [
+            (p.auto_increment, 1),
+            (p.file_number, 0),
+            (p.num_capture, 0),
+            (p.lazy_open, lazy),
+            (
+                p.file_write_mode,
+                ad_core_rs::plugin::file_base::NDFileMode::Stream as i32,
+            ),
+        ] {
+            put(reason, value);
+        }
+        put(p.capture, 1);
+        for id in 1..=2 {
+            publish(&handle, &frame(id));
+            wait_saved(&handle, id + 1);
+        }
+        assert_eq!(read(p.num_captured), 2, "{what}");
+
+        octet(p.file_name, "new");
+        put(p.capture, 1);
+        assert_eq!(read(p.capture), 1, "{what}");
+        assert_eq!(read(p.num_captured), 0, "{what}");
+        for id in 3..=5 {
+            publish(&handle, &frame(id));
+            wait_saved(&handle, id + 1);
+        }
+        assert_eq!(read(p.num_captured), 3, "{what}");
+        put(p.capture, 0);
+        assert_eq!(read(p.capture), 0, "{what}");
+        assert_eq!(read(p.file_write_status), 0, "{what}");
+
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().into_string().unwrap(), frames(&e.path())))
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [("new_1".to_string(), 3), ("old_0".to_string(), 2)],
+            "{what}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// A running `processor` with callbacks on: the handle, what its address-0
@@ -479,6 +677,39 @@ pub(crate) fn frame(id: i32) -> ad_core_rs::ndarray::NDArray {
     );
     arr.unique_id = id;
     arr
+}
+
+/// One accepted write, as the port runs a plugin's `writeInt32` override.
+pub(crate) fn write_int32<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    plugin: &P,
+    reason: usize,
+    value: i32,
+) -> ad_core_rs::plugin::runtime::WriteOutcome<i32> {
+    use ad_core_rs::plugin::runtime::{WritePort, WriteVerdict};
+    let mut base = scratch_port();
+    let mut port = WritePort::new(&mut base);
+    plugin.validate_int32(reason, 0, value, WriteVerdict::Accept(value), &mut port)
+}
+
+/// [`write_int32`] for a `writeFloat64` override.
+pub(crate) fn write_float64<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    plugin: &P,
+    reason: usize,
+    value: f64,
+) -> ad_core_rs::plugin::runtime::WriteOutcome<f64> {
+    use ad_core_rs::plugin::runtime::WriteVerdict;
+    let base = scratch_port();
+    plugin.validate_float64(reason, 0, value, WriteVerdict::Accept(value), &base)
+}
+
+fn scratch_port() -> asyn_rs::port::PortDriverBase {
+    asyn_rs::port::PortDriverBase::new(
+        "SCRATCH",
+        1,
+        asyn_rs::port::PortFlags::default(),
+        asyn_rs::port::InterfaceMask::NONE,
+        asyn_rs::port::InterfaceMask::NONE,
+    )
 }
 
 /// Write ReadFile 1 to `processor` with FilePath, FileName and FileTemplate

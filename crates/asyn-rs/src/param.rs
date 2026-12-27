@@ -336,8 +336,14 @@ pub struct ParamList {
     /// flag to disagree with it. Capacity is reserved to the parameter count
     /// at creation (`createParam`, :135) so a set never allocates.
     flags: Vec<FlagList>,
-    /// Per address, C `paramList::findParam`'s name lookup.
+    /// Per address, the first parameter of each [`name_key`].
     names: Vec<HashMap<String, usize>>,
+}
+
+/// C `paramVal::nameEquals` (paramVal.cpp:119-122) compares with
+/// `epicsStrCaseCmp`: two names are one when their keys are.
+fn name_key(name: &str) -> String {
+    name.to_ascii_uppercase()
 }
 
 impl ParamList {
@@ -440,6 +446,8 @@ impl ParamList {
     /// `list` alone: appended at that list's end, so its index is its place
     /// in that list. A name the list has is refused; another list may hold
     /// the same name at another index and type (omsMAXvEncFunc.cpp:71-72).
+    /// Unlike C, a name the list has only in another case is a parameter of
+    /// its own: MQTT topics are case-sensitive.
     pub fn create_param_in_list(
         &mut self,
         list: i32,
@@ -447,7 +455,10 @@ impl ParamList {
         param_type: ParamType,
     ) -> AsynResult<usize> {
         let a = self.validate_addr(list)?;
-        if self.names[a].contains_key(name) {
+        if self
+            .find_in_list(a, name)
+            .is_some_and(|i| self.params[a][i].name == name)
+        {
             return Err(AsynError::ParamAlreadyExists(name.to_string()));
         }
         let index = self.params[a].len();
@@ -456,20 +467,29 @@ impl ParamList {
         // the list, so it never allocates.
         let flags = &mut self.flags[a].0;
         flags.reserve((index + 1).saturating_sub(flags.len()));
-        self.names[a].insert(name.to_string(), index);
+        self.names[a].entry(name_key(name)).or_insert(index);
         Ok(index)
     }
 
+    /// The parameter of list `a` spelled `name`, else the first that differs
+    /// from it in case only.
+    fn find_in_list(&self, a: usize, name: &str) -> Option<usize> {
+        let first = *self.names[a].get(&name_key(name))?;
+        let spelled = self.params[a][first..].iter().position(|e| e.name == name);
+        Some(first + spelled.unwrap_or(0))
+    }
+
     /// C `findParam(name)` (asynPortDriver.cpp:1036-1039): list 0's index.
+    /// Case is ignored, but the exact spelling comes first.
     pub fn find_param(&self, name: &str) -> Option<usize> {
-        self.names[0].get(name).copied()
+        self.find_in_list(0, name)
     }
 
     /// C `findParam(list, name)` (asynPortDriver.cpp:1046-1051): the index
     /// only where list `addr` has the parameter.
     pub fn find_param_in(&self, addr: i32, name: &str) -> Option<usize> {
         let a = self.validate_addr(addr).ok()?;
-        self.names[a].get(name).copied()
+        self.find_in_list(a, name)
     }
 
     /// Get parameter name by index.
@@ -1843,6 +1863,47 @@ mod tests {
         assert_eq!(b, 1);
         assert_eq!(pl.find_param("A"), Some(0));
         assert_eq!(pl.find_param("B"), Some(1));
+    }
+
+    /// C `findParam` compares with `epicsStrCaseCmp`: ASCII case only.
+    #[test]
+    fn a_name_is_found_in_any_ascii_case_and_keeps_its_spelling() {
+        let mut pl = ParamList::new(2);
+        pl.create_param_in_list(1, "Only_One", ParamType::Int32)
+            .unwrap();
+        let i = pl
+            .create_param_in_list(0, "Motor_É", ParamType::Int32)
+            .unwrap();
+        for name in ["Motor_É", "MOTOR_É", "motor_É"] {
+            assert_eq!(pl.find_param(name), Some(i), "{name}");
+            assert_eq!(pl.find_param_in(0, name), Some(i), "{name}");
+            assert_eq!(pl.find_param_in(1, name), None, "{name}");
+        }
+        assert_eq!(pl.find_param("Motor_é"), None);
+        assert_eq!(pl.find_param("Motor-É"), None);
+        assert_eq!(pl.find_param("ONLY_ONE"), None);
+        assert_eq!(pl.find_param_in(1, "ONLY_ONE"), Some(0));
+        assert_eq!(pl.param_name(i), Some("Motor_É"));
+        let mut out = String::new();
+        pl.report(&mut out, 0);
+        assert!(out.contains("name=Motor_É"), "{out}");
+    }
+
+    #[test]
+    fn of_names_that_differ_in_case_the_exact_one_is_found_then_the_first() {
+        let mut pl = ParamList::new(1);
+        let ids = ["Other", "Topic", "TOPIC", "topic"]
+            .map(|n| pl.create_param(n, ParamType::Int32).unwrap());
+        assert_eq!(ids, [0, 1, 2, 3]);
+        for (name, index) in [("Topic", 1), ("TOPIC", 2), ("topic", 3), ("tOPIC", 1)] {
+            assert_eq!(pl.find_param(name), Some(index), "{name}");
+        }
+        for name in ["Topic", "TOPIC", "topic"] {
+            match pl.create_param(name, ParamType::Int32) {
+                Err(AsynError::ParamAlreadyExists(refused)) => assert_eq!(refused, name),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
     }
 
     #[test]

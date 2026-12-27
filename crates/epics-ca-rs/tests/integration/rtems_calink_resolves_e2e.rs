@@ -42,7 +42,7 @@
 //! # Synchronization
 //!
 //! Bounded polls against a deadline, no bare sleeps-then-assert: first for
-//! the link registering in the resolver (staged by `setup_cp_links`,
+//! the link registering in the resolver (staged by `setup_external_link_opens`,
 //! completed on the link work owner after a real subscribe round-trip),
 //! then for the upstream value appearing in the downstream record. The
 //! budget is generous for a loaded CI box; the poll interval keeps the
@@ -126,8 +126,8 @@ fn a_ca_link_resolves_end_to_end_on_the_exec_backend() {
 
     // Downstream: mount the resolver, then iocInit's link phases in
     // `realtime-ca-ioc`'s order — locality first (a no-op for the CA
-    // spelling, kept for order fidelity), then the CP warm-up that stages
-    // this link's open, then the stage for everything else.
+    // spelling, kept for order fidelity), then the CP edges and the stage
+    // of every link's open.
     let downstream = build_db(DOWNSTREAM_DB);
     let resolver = block_on_sync(install_calink_resolver(
         &downstream,
@@ -145,7 +145,7 @@ fn a_ca_link_resolves_end_to_end_on_the_exec_backend() {
 
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(RESOLVE_BUDGET);
 
-    // Stage 1 — the link registers. `setup_cp_links` only STAGES the open;
+    // Stage 1 — the link registers. iocInit only STAGES the open;
     // the registration lands after a real subscribe round-trip to the
     // upstream server, so this wait is the search + dial + CREATE_CHAN +
     // EVENT_ADD leg of the proof.

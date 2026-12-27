@@ -1,0 +1,5 @@
+1..4
+ok 1 - a put is not made again without end by its value
+ok 2 - nor by what its record's forward link changes
+ok 3 - the first condition sees another's put
+ok 4 - the second one too

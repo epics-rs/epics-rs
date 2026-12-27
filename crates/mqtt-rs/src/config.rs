@@ -1,3 +1,7 @@
+use epics_libcom_rs::runtime::stdlib::atoi;
+
+use crate::error::{MqttError, MqttResult};
+
 /// MQTT Quality of Service level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QoS {
@@ -53,19 +57,29 @@ impl Default for MqttConfig {
 }
 
 impl MqttConfig {
-    /// Parse a broker URL like "mqtt://host:port" or "host:port" or just "host".
-    pub fn parse_broker_url(url: &str) -> (String, u16) {
-        let stripped = url
-            .strip_prefix("mqtt://")
-            .or_else(|| url.strip_prefix("tcp://"))
-            .unwrap_or(url);
-
-        match stripped.rsplit_once(':') {
-            Some((host, port_str)) => {
-                let port = port_str.parse().unwrap_or(1883);
-                (host.to_string(), port)
+    /// Parse a broker URL like `mqtt://host:port`, `tcp://[::1]` or just `host`;
+    /// a path is ignored and the port is 1883 if absent.
+    pub fn parse_broker_url(url: &str) -> MqttResult<(String, u16)> {
+        let refused = |why: String| Err(MqttError::InvalidBrokerUrl(format!("\"{url}\": {why}")));
+        let address = match url.split_once("://") {
+            Some(("mqtt" | "tcp", address)) => address,
+            Some((scheme, _)) => {
+                return refused(format!("scheme \"{scheme}\" is not mqtt or tcp"));
             }
-            None => (stripped.to_string(), 1883),
+            None => url,
+        };
+        let address = address.split_once('/').map_or(address, |(a, _)| a);
+        let (host, port) = match address.rsplit_once(':') {
+            Some((_, tail)) if address.starts_with('[') && tail.contains(']') => (address, ""),
+            Some(split) => split,
+            None => (address, ""),
+        };
+        if port.is_empty() {
+            return Ok((host.to_string(), 1883));
+        }
+        match u16::try_from(atoi(port)) {
+            Ok(number) if number > 0 => Ok((host.to_string(), number)),
+            _ => refused(format!("port \"{port}\" is not in 1..65535")),
         }
     }
 }
@@ -75,31 +89,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_broker_url_full() {
-        let (host, port) = MqttConfig::parse_broker_url("mqtt://broker.local:1884");
-        assert_eq!(host, "broker.local");
-        assert_eq!(port, 1884);
+    fn a_broker_url_gives_its_host_and_port() {
+        for (url, host, port) in [
+            ("mqtt://broker.local:1884", "broker.local", 1884),
+            ("tcp://myhost:9883", "myhost", 9883),
+            ("192.168.1.10:1883", "192.168.1.10", 1883),
+            ("localhost", "localhost", 1883),
+            ("mqtt://localhost:", "localhost", 1883),
+            ("mqtt://localhost/", "localhost", 1883),
+            ("mqtt://localhost:1884/", "localhost", 1884),
+            ("localhost:1884/a:b/c", "localhost", 1884),
+            ("mqtt://localhost/a:1885", "localhost", 1883),
+            ("mqtt://localhost:1884 ", "localhost", 1884),
+            ("mqtt://localhost:1", "localhost", 1),
+            ("mqtt://localhost:65535", "localhost", 65535),
+            ("mqtt://[::1]", "[::1]", 1883),
+            ("mqtt://[::1]/a", "[::1]", 1883),
+            ("mqtt://[::1]:1884", "[::1]", 1884),
+            ("::1:1884", "::1", 1884),
+        ] {
+            let parsed = MqttConfig::parse_broker_url(url);
+            assert_eq!(parsed.unwrap(), (host.to_string(), port), "{url}");
+        }
     }
 
     #[test]
-    fn parse_broker_url_no_scheme() {
-        let (host, port) = MqttConfig::parse_broker_url("192.168.1.10:1883");
-        assert_eq!(host, "192.168.1.10");
-        assert_eq!(port, 1883);
-    }
-
-    #[test]
-    fn parse_broker_url_host_only() {
-        let (host, port) = MqttConfig::parse_broker_url("localhost");
-        assert_eq!(host, "localhost");
-        assert_eq!(port, 1883);
-    }
-
-    #[test]
-    fn parse_broker_url_tcp_scheme() {
-        let (host, port) = MqttConfig::parse_broker_url("tcp://myhost:9883");
-        assert_eq!(host, "myhost");
-        assert_eq!(port, 9883);
+    fn a_broker_url_of_another_scheme_or_a_bad_port_is_refused() {
+        for (url, named) in [
+            ("ws://localhost:1884", "\"ws\""),
+            ("mqtts://localhost", "\"mqtts\""),
+            ("MQTT://localhost", "\"MQTT\""),
+            ("://localhost", "\"\""),
+            ("mqtt://localhost:0", "\"0\""),
+            ("mqtt://localhost:65536", "\"65536\""),
+            ("mqtt://localhost:-1", "\"-1\""),
+            ("mqtt://localhost:mqtt/a", "\"mqtt\""),
+            ("[::1]:x", "\"x\""),
+        ] {
+            let error = MqttConfig::parse_broker_url(url).unwrap_err().to_string();
+            assert!(error.contains(url) && error.contains(named), "{error}");
+        }
     }
 
     #[test]

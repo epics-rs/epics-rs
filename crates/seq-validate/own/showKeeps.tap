@@ -1,0 +1,5 @@
+1..2
+# n as set by this state set: 5
+ok  1 - n==5
+# the record after pvPut(n): 5
+ok  2 - n==5

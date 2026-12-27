@@ -26,8 +26,8 @@ use std::sync::Arc;
 use crate::pvdata::{PvField, ScalarValue, TypedScalarArray};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
-    LinkForward, LinkForwardRefused, LinkHolder, LinkOpen, LinkPutOp, LinkRead, LinkRef, LinkSet,
-    LinkWant, PutAdmission, PvDatabase,
+    LinkForward, LinkHolder, LinkOpen, LinkPutDone, LinkPutOp, LinkRead, LinkRef, LinkSet,
+    LinkWant, PutAdmission, PutForms, PvDatabase,
 };
 use epics_base_rs::server::record::{
     JlinkValue, PVAJSON_IDENTITY_SEP, pvajson_identity_key, pvajson_identity_parts,
@@ -275,11 +275,9 @@ impl PvaLinkResolver {
 
     /// Attach the database handle the B3 scan-on-update pass
     /// uses to process owning records. Called by
-    /// [`install_pvalink_resolver`]. From here a channel's monitor waits for
-    /// the database's [`LinkSet::ioc_built`].
+    /// [`install_pvalink_resolver`].
     pub fn attach_database(&self, db: PvDatabase) {
         *self.db.write() = Some(db);
-        self.registry.serve_ioc();
     }
 
     /// Master enable / disable. When disabled, the link set
@@ -593,6 +591,30 @@ impl PvaLinkResolver {
         link_cfg(&self.link_options, full, LinkDirection::Inp)
     }
 
+    /// What an OUT write of `link` goes with: its own config, whose
+    /// `field`/`proc`/`defer`/`retry` the write is staged with so sibling
+    /// fields coalesce into one upstream PUT, and the SHARED channel the link
+    /// is attached to, as pvxs `pvaPutValueX` puts through `self->lchan`
+    /// (`pvalink_lset.cpp:608-661`): one removed meanwhile is not reopened.
+    fn out_channel(&self, link: LinkRef<'_>) -> Result<(LinkCfg, Arc<PvaLink>), String> {
+        if !self.is_enabled() {
+            return Err("pvalink disabled".into());
+        }
+        let full = link_text(link.name).ok_or_else(|| {
+            format!(
+                "pvalink: link name is not UTF-8: {}",
+                String::from_utf8_lossy(link.name)
+            )
+        })?;
+        let cfg = self.out_cfg_for(full);
+        let channel = self
+            .opener
+            .attached(&cfg)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("pvalink: no link is attached to {}", cfg.pv_name))?;
+        Ok((cfg, channel))
+    }
+
     /// The OUT config of the link `full` names (see [`link_cfg`]).
     fn out_cfg_for(&self, full: &str) -> LinkCfg {
         link_cfg(&self.out_link_options, full, LinkDirection::Out)
@@ -751,9 +773,9 @@ impl PvaLinkResolver {
         }
     }
 
-    /// What [`LinkSet::forward_handle`]'s handle shares with its worker, on
-    /// the channel `link` attached to; `None` when it attached to none.
-    fn forward_shared(&self, link: LinkRef<'_>) -> Option<Arc<ForwardShared>> {
+    /// The forward of `link` on the channel it attached to; `None` when it
+    /// attached to none.
+    fn forward_of(&self, link: LinkRef<'_>) -> Option<PvaForward> {
         let Some(full) = link_text(link.name) else {
             epics_base_rs::runtime::log::errlog_vprintf(format_args!(
                 "pvalink: link name is not UTF-8: {}\n",
@@ -770,15 +792,13 @@ impl PvaLinkResolver {
         let Ok(Some(link)) = self.opener.attached(&cfg) else {
             return None;
         };
-        Some(Arc::new(ForwardShared {
+        Some(PvaForward {
             enabled: self.enabled.clone(),
             retry: cfg.retry,
             latch,
             link,
-            pending: std::sync::atomic::AtomicBool::new(false),
-            wake: tokio::sync::Notify::new(),
-            closed: std::sync::atomic::AtomicBool::new(false),
-        }))
+            reactor: self.reactor.clone(),
+        })
     }
 }
 
@@ -1008,6 +1028,14 @@ fn scan_once(
     }
 }
 
+/// An `Async` op is a writer that waits for the downstream put
+/// (`dbPutLinkAsync`), so the PUT must carry the block option
+/// (`record._options.block`) — pvxs `pvaPutValueAsync`. A plain OUT write is
+/// fire-and-forget (`pvaPutValue`, block off).
+fn blocks(op: LinkPutOp) -> bool {
+    matches!(op, LinkPutOp::Async)
+}
+
 #[epics_base_rs::async_trait]
 impl LinkSet for PvaLinkResolver {
     fn is_connected(&self, link: LinkRef<'_>) -> bool {
@@ -1232,6 +1260,10 @@ impl LinkSet for PvaLinkResolver {
         self.detach(&HeldLink::new(&holder.into(), link), &cfg);
     }
 
+    fn ioc_building(&self) {
+        self.registry.ioc_building();
+    }
+
     /// pvxs `linkGlobal_t::init` (`pvxs/ioc/pvalink.cpp:66-77`).
     fn ioc_built(&self) {
         self.registry.ioc_built(&self.reactor);
@@ -1253,10 +1285,8 @@ impl LinkSet for PvaLinkResolver {
     /// database asks this on the record-processing thread, inside the
     /// record's advisory write gate.
     ///
-    /// Reads the OUT link's own config for `retry`, and its channel's
-    /// connection, which the channel monitor keeps
-    /// (`pvxs/ioc/pvalink_channel.cpp:342-363`): pvxs gates the write on
-    /// `valid() = connected && root` (`pvxs/ioc/pvalink_lset.cpp:609`).
+    /// Reads the OUT link's own config for `retry`, and its channel's state
+    /// (`PvaLink::admission`).
     ///
     /// A link attached to no channel is refused, retry or not: `put_value`
     /// opens none.
@@ -1277,14 +1307,9 @@ impl LinkSet for PvaLinkResolver {
         // connection gate, and its put's op waits for the channel. Refusing it
         // here would delete that whole mechanism, so a retry link is
         // admitted and `PvaLink::put` sends it.
-        match self
-            .registry
+        self.registry
             .try_get_channel(&cfg.pv_name, cfg.pipeline, cfg.queue_size)
-        {
-            None => PutAdmission::Refused,
-            Some(link) if cfg.retry || link.is_connected() => PutAdmission::Connected,
-            Some(_) => PutAdmission::Refused,
-        }
+            .map_or(PutAdmission::Refused, |link| link.admission(cfg.retry))
     }
 
     async fn put_value(
@@ -1293,55 +1318,44 @@ impl LinkSet for PvaLinkResolver {
         value: EpicsValue,
         op: LinkPutOp,
     ) -> Result<(), String> {
-        if !self.is_enabled() {
-            return Err("pvalink disabled".into());
-        }
-        // An `Async` op is a writer that waits for the downstream put
-        // (`dbPutLinkAsync`), so the PUT must carry the block option
-        // (`record._options.block`) — pvxs `pvaPutValueAsync`. A plain
-        // OUT write is fire-and-forget (`pvaPutValue`, block off).
-        let block = matches!(op, LinkPutOp::Async);
-        let full = link_text(link.name).ok_or_else(|| {
-            format!(
-                "pvalink: link name is not UTF-8: {}",
-                String::from_utf8_lossy(link.name)
-            )
-        })?;
-        // the full string keys the per-link OUT config.
-        let cfg = self.out_cfg_for(full);
+        let (cfg, channel) = self.out_channel(link)?;
         // pvxs `pvaPutValueX` stages the DBR payload typed and
         // `linkBuildPut` assigns it into the channel's field, which
         // converts it (`pvalink_lset.cpp:608`, `pvalink_channel.cpp:147-178`).
         let pv_field = crate::epics_convert::epics_to_pv_field(&value);
-        // The SHARED channel the link is attached to, as pvxs
-        // `pvaPutValueX` puts through `self->lchan`
-        // (`pvalink_lset.cpp:608-661`): one removed meanwhile is not
-        // reopened. THIS link's write is staged with its own
-        // `field`/`proc`/`defer`/`retry` so sibling fields coalesce into
-        // one upstream PUT.
-        let channel = self
-            .opener
-            .attached(&cfg)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("pvalink: no link is attached to {}", cfg.pv_name))?;
         channel
-            .put_out_field(link, &cfg, &pv_field, block)
+            .put_out_field(link, &cfg, &pv_field, blocks(op))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn put_forms_done(
+        &self,
+        link: LinkRef<'_>,
+        _holder: Option<&[u8]>,
+        forms: PutForms,
+        op: LinkPutOp,
+    ) -> (LinkPutDone, Result<(), String>) {
+        let put = async {
+            let (cfg, channel) = self.out_channel(link)?;
+            channel
+                .put_out_forms(link, &cfg, forms, blocks(op))
+                .await
+                .map_err(|e| e.to_string())
+        };
+        (LinkPutDone::Callback, put.await)
     }
 
     /// The forward of a link [`LinkSet::open_link`] attached: the config
     /// resolved once and the channel it attached to held, as pvxs
     /// `pvaScanForward` forwards through `self->lchan`
-    /// (`pvxs/ioc/pvalink_lset.cpp:683`), so a `PvaForward` dispatch only
-    /// gates and signals and its worker opens nothing. A link attached to
-    /// no channel forwards nothing.
+    /// (`pvxs/ioc/pvalink_lset.cpp:683`), so a forward opens nothing. A link
+    /// attached to no channel forwards nothing.
     fn forward_handle(&self, link: LinkRef<'_>) -> Box<dyn LinkForward> {
-        let Some(shared) = self.forward_shared(link) else {
-            return Box::new(RefusedForward);
-        };
-        self.reactor.spawn(run_forward(shared.clone()));
-        Box::new(PvaForward(shared))
+        match self.forward_of(link) {
+            Some(forward) => Box::new(forward),
+            None => Box::new(RefusedForward),
+        }
     }
 
     fn alarm_message(&self, link: LinkRef<'_>) -> Option<Arc<str>> {
@@ -1528,28 +1542,14 @@ impl LinkSet for PvaLinkResolver {
 
 /// A `pva` forward link, opened by [`PvaLinkResolver::forward_handle`].
 ///
-/// C `dbCa.c:614-619` `scanForward`: the FWD link is a
-/// `dbCaPutLink(plink, DBR_SHORT, &fwdLinkValue, 1)`, i.e. it stages a
-/// `CA_WRITE_NATIVE` action and **returns** — the upstream round trip is the
-/// `dbCaTask`'s work, never the record thread's. Here the staged action is
-/// `pending`, and the link's own worker ([`run_forward`]) is the `dbCaTask`.
-/// Forwards staged before the worker runs coalesce into one put, as pvxs's
-/// `put(true)` cancels a put still in progress
-/// (`pvxs/ioc/pvalink_channel.cpp:220-280`).
-///
-/// The gate before staging is C's
-/// `if (!pca->isConnected || !pca->hasWriteAccess) return -1`
-/// (`dbCa.c:529-532`), which pvxs surfaces as `pvaScanForward`'s
-/// `if(!self->retry && !self->valid())` (`pvxs/ioc/pvalink_lset.cpp:677`); a
-/// link not yet open is refused too, as a cache miss on the value-read path
-/// is. A refusal is LINK/INVALID on the source record — pvxs's
-/// `recGblSetSevrMsg(..., "Disconn")` at `:678`. A failure of the put itself
-/// stays a console diagnostic and raises no alarm, because pvxs's is one
-/// too: `linkPutDone` reports it with `errlogPrintf` and carries an explicit
-/// `// TODO: signal INVALID_ALARM ?` (`pvxs/ioc/pvalink_channel.cpp:192-195`).
-struct PvaForward(Arc<ForwardShared>);
-
-struct ForwardShared {
+/// Its gate is pvxs's `if(!self->retry && !self->valid())`
+/// (`pvxs/ioc/pvalink_lset.cpp:677`). A forward taken from a channel still
+/// opening ([`PutAdmission::Opening`]) is kept where pvxs drops it. A failure
+/// of the put itself stays a console diagnostic and raises no alarm, because
+/// pvxs's is one too: `linkPutDone` reports it with `errlogPrintf` and carries
+/// an explicit `// TODO: signal INVALID_ALARM ?`
+/// (`pvxs/ioc/pvalink_channel.cpp:192-195`).
+struct PvaForward {
     enabled: Arc<std::sync::atomic::AtomicBool>,
     /// This link's own, pvxs `self->retry`: the channel is shared by every
     /// link to the PV, so its config holds whichever opened it first.
@@ -1558,38 +1558,23 @@ struct ForwardShared {
     /// database removed writes nothing, whichever clone of its parse forwards.
     latch: epics_base_rs::server::record::OpenLatch,
     link: Arc<PvaLink>,
-    pending: std::sync::atomic::AtomicBool,
-    wake: tokio::sync::Notify,
-    /// The handle dropped: the worker exits.
-    closed: std::sync::atomic::AtomicBool,
+    reactor: task::Reactor,
 }
 
 impl LinkForward for PvaForward {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
-        use std::sync::atomic::Ordering;
-        let shared = &*self.0;
-        if !shared.enabled.load(Ordering::Relaxed) {
-            return Err(LinkForwardRefused);
+    fn admission(&self) -> PutAdmission {
+        if self.enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            self.link.admission(self.retry)
+        } else {
+            PutAdmission::Refused
         }
-        // A retry link falls through and the client holds the put until the
-        // channel connects.
-        if !shared.retry && !shared.link.is_connected() {
-            return Err(LinkForwardRefused);
-        }
-        // A forward already pending has its wake on the way.
-        if !shared.pending.swap(true, Ordering::AcqRel) {
-            shared.wake.notify_one();
-        }
-        Ok(())
     }
-}
 
-impl Drop for PvaForward {
-    fn drop(&mut self) {
-        self.0
-            .closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.0.wake.notify_one();
+    fn forward(&self) {
+        // A failed put is printed by the channel's put, as pvxs
+        // `linkPutDone` prints it; a link that went down prints nothing.
+        let link = Writer::Link(LinkRef::new(b"", &self.latch));
+        let _ = self.link.forward(link, self.retry, &self.reactor);
     }
 }
 
@@ -1597,26 +1582,11 @@ impl Drop for PvaForward {
 struct RefusedForward;
 
 impl LinkForward for RefusedForward {
-    fn scan_forward(&self) -> Result<(), LinkForwardRefused> {
-        Err(LinkForwardRefused)
+    fn admission(&self) -> PutAdmission {
+        PutAdmission::Refused
     }
-}
 
-/// [`PvaForward`]'s worker: puts once per wake that found a forward staged.
-async fn run_forward(shared: Arc<ForwardShared>) {
-    use std::sync::atomic::Ordering;
-    loop {
-        if shared.closed.load(Ordering::Acquire) {
-            return;
-        }
-        while shared.pending.swap(false, Ordering::AcqRel) {
-            // A failed put is printed by the channel's put, as pvxs
-            // `linkPutDone` prints it; a link that went down prints nothing.
-            let link = Writer::Link(LinkRef::new(b"", &shared.latch));
-            let _ = shared.link.forward(link, shared.retry).await;
-        }
-        shared.wake.notified().await;
-    }
+    fn forward(&self) {}
 }
 
 /// The link name as text: PVA names are text until the PVA name layer.
@@ -1833,18 +1803,18 @@ mod tests {
     #[epics_base_rs::epics_test]
     async fn an_open_before_the_ioc_is_built_holds_its_monitor() {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
-        resolver.attach_database(PvDatabase::new());
+        LinkSet::ioc_building(&resolver);
         let link = resolver.open("ZZ:BUILT:PVXR").await.unwrap();
         assert!(!link.monitor_started());
         LinkSet::ioc_built(&resolver);
-        assert!(link.monitor_started());
+        crate::pvalink::registry::until_monitor_started(&link).await;
     }
 
-    /// A resolver attached to no database serves no IOC, so its open starts
-    /// the channel's monitor at once.
+    /// Outside a build an open starts the channel's monitor at once.
     #[epics_base_rs::epics_test]
-    async fn an_open_of_a_resolver_with_no_database_starts_its_monitor() {
+    async fn an_open_outside_a_build_starts_its_monitor() {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
+        resolver.attach_database(PvDatabase::new());
         let link = resolver.open("ZZ:BUILT:FREE").await.unwrap();
         assert!(link.monitor_started());
     }
@@ -1905,6 +1875,7 @@ mod tests {
     ) -> (PvaLinkResolver, Arc<PvaLink>) {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         resolver.attach_database(PvDatabase::new());
+        LinkSet::ioc_building(&resolver);
         let cfg = resolver.out_cfg_for(link_text(name).unwrap());
         let link = Arc::new(PvaLink::held((*cfg).clone(), client));
         resolver.registry.insert_for_test(&cfg, link.clone());
@@ -1995,6 +1966,519 @@ mod tests {
         assert!(!link.put_in_flight());
         assert_eq!(link.staged_count(), 0);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[cfg(tokio_backend)]
+    /// A write and a forward without `retry` are kept from their channel's
+    /// server found on, before its monitor's first value, and the write
+    /// reaches the target once that opens; their link is not connected before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_without_retry_is_kept_before_the_first_value() {
+        let (_server, client, pv, seen) = recording_server("RT:EARLY", false);
+        let (name, forwarding) = (b"RT:EARLY", b"RT:EARLY?sevr=MS");
+        let (resolver, link) = out_link_while_building(name, client);
+        assert_eq!(
+            LinkSet::open_link(
+                &resolver,
+                LinkHolder::new("ao", b"RT:SRC", "FLNK"),
+                lref(forwarding)
+            ),
+            LinkOpen::Lset
+        );
+        let forward = resolver.forward_handle(lref(forwarding));
+        assert_eq!(forward.admission(), PutAdmission::Refused, "no server yet");
+        LinkSet::ioc_built(&resolver);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while LinkSet::put_admission(&resolver, lref(name)) == PutAdmission::Refused {
+            assert!(std::time::Instant::now() < deadline, "never admitted");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            LinkSet::put_admission(&resolver, lref(name)),
+            PutAdmission::Opening,
+            "the target is not open"
+        );
+        assert_eq!(forward.admission(), PutAdmission::Opening);
+        LinkSet::put_value(
+            &resolver,
+            lref(name),
+            EpicsValue::Double(5.0),
+            LinkPutOp::Plain,
+        )
+        .await
+        .unwrap();
+        open_double(&pv);
+        until_seen(&seen, 1).await;
+        link.put_landed().await;
+        assert!(seen.lock().unwrap().contains(&5.0));
+        until_connected(&link).await;
+        assert_eq!(
+            LinkSet::put_admission(&resolver, lref(name)),
+            PutAdmission::Connected
+        );
+        assert_eq!(forward.admission(), PutAdmission::Connected);
+    }
+
+    #[cfg(tokio_backend)]
+    /// Each pass of a record whose OUT link has a server and no value yet is
+    /// in LINK alarm, as softIocPVX's is, with DTYP `Async Soft Channel` too,
+    /// which waits for no completion then. `retry` skips pvxs's gate and the
+    /// alarm with it (`pvxs/ioc/pvalink_lset.cpp:617`). The writes are kept,
+    /// and the pass after the first value clears the alarm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_record_alarms_until_its_out_links_first_value() {
+        const DB: &str = r#"
+record(ao, "OA:PLAIN") { field(DOL, "1") field(OUT, {pva:{pv:"RT:OPENING"}}) }
+record(ao, "OA:ASYNC") { field(DOL, "2") field(OUT, {pva:{pv:"RT:OPENING"}})
+                         field(DTYP, "Async Soft Channel") }
+record(ao, "OA:RETRY") { field(DOL, "3") field(OUT, {pva:{pv:"RT:OPENING", retry:true}}) }
+record(ao, "OA:FLNK") { field(DOL, "4") field(FLNK, {pva:{pv:"RT:OPENING"}}) }
+"#;
+        let (_server, client, pv, seen) = recording_server("RT:OPENING", false);
+        let cfg = PvaLinkConfig::defaults_for("RT:OPENING", LinkDirection::Out);
+        let link = Arc::new(PvaLink::held(cfg.clone(), client));
+        let held = link.clone();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| {
+                let (cfg, held) = (cfg.clone(), held.clone());
+                async move {
+                    let resolver = install_pvalink_resolver(&db).await;
+                    resolver.registry.insert_for_test(&cfg, held);
+                    Vec::new()
+                }
+            })
+            .db_string(DB, &std::collections::HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        let state = |rec: &str| {
+            let rec = db.get_record(rec).unwrap();
+            let inst = rec.read();
+            let failed = inst.common.stat
+                == epics_base_rs::server::recgbl::alarm_status::LINK_ALARM
+                && inst.common.sevr == epics_base_rs::server::record::AlarmSeverity::Invalid;
+            (failed, inst.is_processing())
+        };
+        let pass = async |rec: &str| {
+            let _ = db.process_record(rec).await;
+            state(rec)
+        };
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while link.admission(false) != PutAdmission::Opening {
+            assert!(std::time::Instant::now() < deadline, "no server found");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A forward's alarm is raised past the pass's own alarm stage: the
+        // next one shows it.
+        pass("OA:FLNK").await;
+        for n in 0..3 {
+            assert_eq!(pass("OA:RETRY").await, (false, false), "pass {n}");
+            for rec in ["OA:FLNK", "OA:PLAIN", "OA:ASYNC"] {
+                assert_eq!(pass(rec).await, (true, false), "{rec}, pass {n}");
+            }
+        }
+        db.sync_external_link_puts().await;
+        open_double(&pv);
+        until_connected(&link).await;
+        link.put_landed().await;
+        let arrived = seen.lock().unwrap().last().copied();
+        assert!(matches!(arrived, Some(1.0..=3.0)), "{arrived:?}");
+        pass("OA:FLNK").await;
+        for rec in ["OA:PLAIN", "OA:ASYNC", "OA:RETRY", "OA:FLNK"] {
+            pass(rec).await;
+            // Async Soft Channel's pass ends with its put.
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while state(rec) != (false, false) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{rec}, connected: {:?}",
+                    state(rec)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// A target its record's forward processes has the value the record put
+    /// before it, however late that put's task runs: pvxs does both under the
+    /// channel's lock as the record processes
+    /// (`pvxs/ioc/pvalink_lset.cpp:661,691`). The target is the IOC's own.
+    #[test]
+    fn a_forward_processes_the_value_put_before_it() {
+        use crate::server::PvDatabaseSource;
+        use crate::server_native::PvaServer;
+        const DB: &str = r#"
+record(ao, "T") { field(FLNK, "T:SAW") }
+record(calc, "T:SAW") { field(INPA, "T") field(CALC, "A") field(FLNK, "T:N") }
+record(calc, "T:N") { field(CALC, "VAL+1") }
+record(ao, "NPP") { field(OUT, {pva:{pv:"T", proc:"NPP"}}) field(FLNK, {pva:"T"}) }
+record(ao, "PP") { field(OUT, {pva:{pv:"T", proc:"PP"}}) field(FLNK, {pva:"T"}) }
+record(ao, "RETRY") { field(OUT, {pva:{pv:"T", proc:"NPP", retry:true}})
+                      field(FLNK, {pva:{pv:"T", retry:true}}) }
+record(ao, "TWO") { field(OUT, {pva:{pv:"T", proc:"NPP"}}) field(FLNK, "TWO:F") }
+record(ao, "TWO:F") { field(FLNK, {pva:"T"}) }
+record(ao, "ASYNC") { field(DTYP, "Async Soft Channel")
+                      field(OUT, {pva:{pv:"T", proc:"NPP"}}) field(FLNK, {pva:"T"}) }
+"#;
+        let threads = |n| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(n)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        // The puts' tasks run on `ioc`'s one thread, which the test holds.
+        let (wire, ioc) = (threads(4), threads(1));
+        let on_wire = wire.handle().clone();
+        let (kept, keep) = std::sync::mpsc::channel();
+        let build = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| {
+                let kept = kept.clone();
+                let installed = on_wire.spawn(async move {
+                    let source = Arc::new(PvDatabaseSource::new(db.clone()));
+                    let server = PvaServer::isolated(source).expect("test PVA server must start");
+                    let client = crate::client_native::context::PvaClient::builder()
+                        .server_addr(server.tcp_addr())
+                        .timeout(fact_budget::FACT_BUDGET)
+                        .build();
+                    let cfg = PvaLinkConfig::defaults_for("T", LinkDirection::Out);
+                    let link = Arc::new(PvaLink::held(cfg.clone(), client));
+                    let resolver = install_pvalink_resolver(&db).await;
+                    resolver.registry.insert_for_test(&cfg, link.clone());
+                    kept.send((server, link)).unwrap();
+                });
+                async move {
+                    installed.await.unwrap();
+                    Vec::new()
+                }
+            })
+            .db_string(DB, &std::collections::HashMap::new())
+            .unwrap()
+            .build();
+        let (db, _) = ioc.block_on(build).unwrap();
+        let (_server, link) = keep.recv().unwrap();
+        wire.block_on(async {
+            db.ioc_init().await;
+            until_connected(&link).await;
+            let number = |pv: &str| match db.get_pv(pv).unwrap() {
+                EpicsValue::Double(v) => v,
+                other => panic!("{pv}: {other:?}"),
+            };
+            for (n, rec) in ["NPP", "PP", "RETRY", "TWO", "ASYNC"].iter().enumerate() {
+                let processed = number("T:N");
+                let (go, held) = std::sync::mpsc::channel::<()>();
+                let (holds, holding) = tokio::sync::oneshot::channel();
+                ioc.spawn(async move {
+                    holds.send(()).unwrap();
+                    let _ = held.recv();
+                });
+                holding.await.unwrap();
+                let first = 10.0 * (n + 1) as f64;
+                // An ASYNC pass is not over before its put is answered.
+                let passes = if *rec == "ASYNC" { 1 } else { 2 };
+                for pass in 0..passes {
+                    let v = EpicsValue::Double(first + f64::from(pass));
+                    db.put_pv_no_process(&format!("{rec}.VAL"), v)
+                        .await
+                        .unwrap();
+                    db.process_record(rec).await.unwrap();
+                }
+                // absence-window: a forward sent ahead of the values held
+                // would process the target in it.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert_eq!(number("T:N"), processed, "{rec}");
+                drop(go);
+                let deadline =
+                    epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while number("T:SAW") != first + f64::from(passes - 1) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{rec}: never processed"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                db.sync_external_link_puts().await;
+                link.put_landed().await;
+            }
+        });
+    }
+
+    #[cfg(tokio_backend)]
+    /// A `retry` value and forward for a target no server has yet hold no
+    /// other link's put back, and go in their order once one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_value_and_forward_kept_for_their_target_hold_nothing_back() {
+        use crate::server::PvDatabaseSource;
+        use crate::server_native::{CompositeSource, PvaServer, SharedPV, SharedSource};
+        use epics_base_rs::server::ioc_builder::IocBuilder;
+        const TARGET: &str = r#"
+record(ao, "T") { field(FLNK, "T:SAW") }
+record(calc, "T:SAW") { field(INPA, "T") field(CALC, "A") }
+"#;
+        const DB: &str = r#"
+record(ao, "RETRY") { field(OUT, {pva:{pv:"T", proc:"NPP", retry:true}})
+                      field(FLNK, {pva:{pv:"T", retry:true}}) }
+record(ao, "OTHER") { field(OUT, {pva:{pv:"U"}}) }
+"#;
+        let no_macros = std::collections::HashMap::new();
+        let target = IocBuilder::new().db_string(TARGET, &no_macros).unwrap();
+        let (target, _) = target.build().await.unwrap();
+        target.ioc_init().await;
+
+        let (served, other) = (CompositeSource::new(), Arc::new(SharedSource::new()));
+        let u = SharedPV::build_mailbox();
+        open_double(&u);
+        other.add("U", u.clone());
+        served.add_source("other", other, 0).unwrap();
+        let server = PvaServer::isolated(served.clone()).expect("test PVA server must start");
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let link = |pv: &str, retry| {
+            let cfg = PvaLinkConfig {
+                retry,
+                ..PvaLinkConfig::defaults_for(pv, LinkDirection::Out)
+            };
+            (cfg.clone(), Arc::new(PvaLink::held(cfg, client.clone())))
+        };
+        let links = [link("T", true), link("U", false)];
+        let (to_t, to_u) = (links[0].1.clone(), links[1].1.clone());
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                let resolver = install_pvalink_resolver(&db).await;
+                for (cfg, link) in links {
+                    resolver.registry.insert_for_test(&cfg, link);
+                }
+                Vec::new()
+            })
+            .db_string(DB, &no_macros)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        until_connected(&to_u).await;
+
+        let put = async |rec: &str, v: f64| {
+            let v = EpicsValue::Double(v);
+            db.put_pv_no_process(&format!("{rec}.VAL"), v)
+                .await
+                .unwrap();
+            db.process_record(rec).await.unwrap();
+        };
+        let until = async |what: &str, there: &dyn Fn() -> bool| {
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !there() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        put("RETRY", 1.0).await;
+        put("RETRY", 2.0).await;
+        put("OTHER", 5.0).await;
+        until("the other link's put is held back", &|| {
+            u.current() == Some(PvField::Scalar(ScalarValue::Double(5.0)))
+        })
+        .await;
+        assert!(!to_t.is_connected() && to_t.put_in_flight());
+
+        let source = Arc::new(PvDatabaseSource::new(target.clone()));
+        served.add_source("target", source, 0).unwrap();
+        until("the target never processed with the last value", &|| {
+            target.get_pv("T:SAW").unwrap() == EpicsValue::Double(2.0)
+        })
+        .await;
+    }
+
+    #[cfg(tokio_backend)]
+    /// A write kept until the link has a type is the one its record puts to
+    /// a target of that type: string, characters, scalar, array or none. The
+    /// LINK alarm is there for the records C has put to a link without one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_before_the_first_value_is_the_one_for_the_targets_type() {
+        use crate::pvdata::{FieldDesc, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use epics_base_rs::server::recgbl::alarm_status::LINK_ALARM;
+        use epics_base_rs::server::records::{acalcout, sseq};
+        const TEXT: &str = "a long string of more than forty characters, whole";
+        const DB: &str = r#"
+record(acalcout, "OT:A:ARR") { field(NELM, "3") field(CALC, "IX+1") field(OUT, {pva:{pv:"OT:ARR"}}) }
+record(acalcout, "OT:A:NUM") { field(NELM, "3") field(CALC, "IX+1") field(OUT, {pva:{pv:"OT:NUM"}}) }
+record(acalcout, "OT:A:RETRY") { field(NELM, "3") field(CALC, "IX+1")
+                                 field(OUT, {pva:{pv:"OT:RETRY", retry:true}}) }
+record(lso, "OT:L:CHR") { field(SIZV, "80") field(OUT, {pva:{pv:"OT:CHR"}}) }
+record(lso, "OT:L:STR") { field(SIZV, "80") field(OUT, {pva:{pv:"OT:STR"}}) }
+record(sseq, "OT:S") { field(DO1, "7.5") field(LNK1, {pva:{pv:"OT:S:NUM"}})
+                       field(STR2, "text") field(LNK2, {pva:{pv:"OT:S:STR"}})
+                       field(DO3, "7.5") field(LNK3, {pva:{pv:"OT:S:LONG"}})
+                       field(STR4, "1") field(LNK4, {pva:{pv:"OT:S:ENUM"}}) }
+"#;
+        const PASSES: [(&str, bool); 5] = [
+            ("OT:A:ARR", true),
+            ("OT:A:NUM", true),
+            ("OT:L:CHR", false),
+            ("OT:L:STR", false),
+            ("OT:S", false),
+        ];
+        let chars = EpicsValue::UCharArray([TEXT.as_bytes(), b"\0"].concat().into());
+        let ones = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
+        let choice = FieldDesc::Structure {
+            struct_id: "enum_t".into(),
+            fields: vec![
+                ("index".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("choices".into(), FieldDesc::ScalarArray(ScalarType::String)),
+            ]
+            .into(),
+        };
+        let doubles = || PvField::scalar_array_double(vec![7.0, 8.0, 9.0]);
+        let of = |v: PvField| (v.descriptor(), v);
+        let targets = [
+            ("OT:ARR", of(doubles())),
+            ("OT:NUM", of(PvField::Scalar(ScalarValue::Double(7.0)))),
+            ("OT:RETRY", of(doubles())),
+            ("OT:CHR", of(PvField::scalar_array_ubyte(vec![7, 8, 9]))),
+            (
+                "OT:STR",
+                of(PvField::Scalar(ScalarValue::String("".into()))),
+            ),
+            ("OT:S:NUM", of(PvField::Scalar(ScalarValue::Double(7.0)))),
+            (
+                "OT:S:STR",
+                of(PvField::Scalar(ScalarValue::String("".into()))),
+            ),
+            ("OT:S:LONG", of(PvField::Scalar(ScalarValue::Long(7)))),
+            (
+                "OT:S:ENUM",
+                (
+                    choice.clone(),
+                    crate::pvdata::encode::default_value_for(&choice),
+                ),
+            ),
+        ];
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+            &str,
+            Vec<EpicsValue>,
+        >::new()));
+        let source = SharedSource::new();
+        let pvs: Vec<_> = (targets.iter())
+            .map(|(name, _)| {
+                let (pv, seen, name) = (SharedPV::new(), seen.clone(), *name);
+                pv.on_put(move |_, v| {
+                    let index = match v.field() {
+                        PvField::Structure(s) => s.get_field("index"),
+                        _ => None,
+                    };
+                    let got = pvfield_to_epics_value(index.unwrap_or(v.field())).unwrap();
+                    seen.lock().unwrap().entry(name).or_default().push(got);
+                    Ok(())
+                });
+                source.add(name, pv.clone());
+                pv
+            })
+            .collect();
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = crate::client_native::context::PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let links: Vec<_> = (targets.iter())
+            .map(|(name, _)| {
+                let mut cfg = PvaLinkConfig::defaults_for(name, LinkDirection::Out);
+                cfg.retry = *name == "OT:RETRY";
+                (cfg.clone(), Arc::new(PvaLink::held(cfg, client.clone())))
+            })
+            .collect();
+        let held = links.clone();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_record_type("acalcout", || Box::<acalcout::AcalcoutRecord>::default())
+            .register_record_type("sseq", || Box::<sseq::SseqRecord>::default())
+            .register_link_type("pva", move |db| {
+                let held = held.clone();
+                async move {
+                    let resolver = install_pvalink_resolver(&db).await;
+                    for (cfg, link) in held {
+                        resolver.registry.insert_for_test(&cfg, link);
+                    }
+                    Vec::new()
+                }
+            })
+            .db_string(DB, &std::collections::HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        db.process_record("OT:A:RETRY").await.unwrap();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        for (cfg, link) in &links {
+            while link.admission(false) != PutAdmission::Opening {
+                assert!(std::time::Instant::now() < deadline, "{}", cfg.pv_name);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        for rec in ["OT:L:CHR", "OT:L:STR"] {
+            db.put_pv_no_process(
+                &format!("{rec}.VAL$"),
+                EpicsValue::CharArray(TEXT.as_bytes().to_vec().into()),
+            )
+            .await
+            .unwrap();
+        }
+        // The steps of an sseq put from callbacks, behind its first pass.
+        let sequence_ended = async || {
+            let deadline =
+                epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while db.get_record("OT:S").unwrap().read().is_processing() {
+                assert!(std::time::Instant::now() < deadline, "OT:S never ends");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        for (rec, alarms) in PASSES {
+            db.process_record(rec).await.unwrap();
+            let rec = db.get_record(rec).unwrap();
+            let common = &rec.read().common;
+            assert_eq!(common.stat == LINK_ALARM, alarms, "{}", rec.read().name);
+        }
+        sequence_ended().await;
+        db.sync_external_link_puts().await;
+        for (pv, (_, (desc, initial))) in pvs.iter().zip(&targets) {
+            pv.open(desc.clone(), initial.clone()).unwrap();
+        }
+        for (_, link) in &links {
+            until_connected(link).await;
+            link.put_landed().await;
+        }
+        let first = std::mem::take(&mut *seen.lock().unwrap());
+        let text = |s: &str| EpicsValue::String(s.into());
+        let want = [
+            ("OT:ARR", ones.clone()),
+            ("OT:CHR", chars),
+            ("OT:NUM", EpicsValue::Double(1.0)),
+            ("OT:RETRY", ones),
+            ("OT:S:ENUM", EpicsValue::Long(1)),
+            ("OT:S:NUM", EpicsValue::Double(7.5)),
+            ("OT:S:STR", text("text")),
+            ("OT:STR", text(TEXT)),
+        ];
+        assert_eq!(first, want.map(|(name, v)| (name, vec![v])).into());
+
+        for (rec, _) in PASSES.into_iter().chain([("OT:A:RETRY", false)]) {
+            db.process_record(rec).await.unwrap();
+            let rec = db.get_record(rec).unwrap();
+            assert_ne!(rec.read().common.stat, LINK_ALARM, "{}", rec.read().name);
+        }
+        sequence_ended().await;
+        db.sync_external_link_puts().await;
+        for (_, link) in &links {
+            link.put_landed().await;
+        }
+        assert_eq!(*seen.lock().unwrap(), first, "connected");
     }
 
     #[cfg(tokio_backend)]
@@ -2414,8 +2898,8 @@ mod tests {
     }
 
     /// Bind [`scan_pass`] for `monitor_key` to `link` on a pvxlink worker
-    /// and return once every scan `link` owes has run: a dropped executor
-    /// drains its queue before its worker exits.
+    /// and return once every scan `link` owes has run: each takes a turn of
+    /// its own, and a dropped executor ends the one that is running.
     fn run_owed_scans(
         link: &PvaLink,
         monitor_key: MonitorKey,
@@ -2429,6 +2913,20 @@ mod tests {
         )
         .unwrap();
         link.bind_scan_pass(scan_pass(worker.handle(), monitor_key, scan_targets, db));
+        while link.owes_scans_for_test() {
+            let (ran, turn) = std::sync::mpsc::channel();
+            let turn_over = Box::new(move || {
+                let _ = ran.send(());
+            });
+            worker
+                .handle()
+                .request(
+                    epics_base_rs::runtime::task::CallbackPriority::Medium,
+                    turn_over,
+                )
+                .unwrap();
+            turn.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        }
         drop(worker);
     }
 
@@ -2581,9 +3079,6 @@ mod tests {
         .await
         .unwrap();
         let dest = db.get_record("DEST").unwrap();
-        // Off the bootstrap set onto its own, as `iocInit` leaves it, so
-        // every hold below is of the one set.
-        drop(db.lock_records(["DEST"]));
 
         let mut fanout = ScanFanout::default();
         fanout.records.push(ScanTarget {
@@ -3087,11 +3582,6 @@ mod tests {
     /// removed forwards nothing ([`a_forward_of_a_removed_link_sends_nothing`]).
     #[epics_base_rs::epics_test]
     async fn a_forward_after_the_last_link_left_opens_no_channel() {
-        #[derive(Debug)]
-        struct Seen {
-            links: usize,
-            staged: bool,
-        }
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let holder = LinkHolder::new("ao", b"O", "FLNK");
         let name = b"GONE:FWD?retry=true";
@@ -3104,29 +3594,10 @@ mod tests {
         let forward = resolver.forward_handle(lref(name));
         LinkSet::remove_link(&resolver, holder, lref(name));
         assert_eq!(resolver.link_count(), 0);
-        assert!(forward.scan_forward().is_ok());
-        fact_budget::barrier::until_async(
-            "a forward after its link left",
-            |seen: &Seen| seen.links > 0,
-            |seen: &Seen| seen.staged,
-            async |within| {
-                let deadline = task::deadline_from_now(within);
-                loop {
-                    let seen = Seen {
-                        links: resolver.link_count(),
-                        staged: held.put_in_flight(),
-                    };
-                    if seen.links > 0 || seen.staged {
-                        return Some(seen);
-                    }
-                    if task::Instant::now() >= deadline {
-                        return None;
-                    }
-                    task::sleep(std::time::Duration::from_millis(1)).await;
-                }
-            },
-        )
-        .await;
+        assert_eq!(forward.admission(), PutAdmission::Connected);
+        forward.forward();
+        assert!(held.put_in_flight());
+        assert_eq!(resolver.link_count(), 0);
     }
 
     /// A forward link leaving its channel takes its forward along: a retry
@@ -3143,12 +3614,8 @@ mod tests {
         let cfg = resolver.inp_cfg_for("LEFT:FWD?retry=true");
         let held = resolver.opener.attached(&cfg).unwrap().unwrap();
         let forward = resolver.forward_handle(lref(name));
-        assert!(forward.scan_forward().is_ok());
-        let deadline = task::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !held.put_in_flight() {
-            assert!(task::Instant::now() < deadline, "the forward never started");
-            task::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        forward.forward();
+        assert!(held.put_in_flight(), "the forward never started");
         LinkSet::remove_link(&resolver, holder, lref(name));
         assert!(!held.put_in_flight(), "kept for nothing");
     }
@@ -3177,20 +3644,14 @@ mod tests {
         assert_eq!(LinkSet::open_link(&resolver, holder, link), LinkOpen::Lset);
         let cfg = resolver.inp_cfg_for("GONE:FWD?retry=true");
         let held = resolver.opener.attached(&cfg).unwrap().unwrap();
-        let shared = resolver.forward_shared(link).expect("attached");
+        let forward = resolver.forward_of(link).expect("attached");
         db.put_pv_no_process("R.OUT", EpicsValue::String("".into()))
             .await
             .unwrap();
         assert!(link.is_removed());
         LinkSet::remove_link(&resolver, holder, link);
-        let forward = PvaForward(shared.clone());
-        assert!(forward.scan_forward().is_ok());
-        let worker = futures_util::FutureExt::now_or_never(run_forward(shared.clone()));
-        assert!(worker.is_none(), "the worker waits for the next forward");
-        assert!(
-            !shared.pending.load(std::sync::atomic::Ordering::Acquire),
-            "never forwarded"
-        );
+        assert_eq!(forward.admission(), PutAdmission::Connected);
+        forward.forward();
         assert!(!held.put_in_flight());
         assert_eq!(resolver.link_count(), 0);
     }
@@ -3688,7 +4149,7 @@ mod tests {
     /// On the OUT side that is a dropped write, not just a
     /// missing diagnostic: `PvaLink::open` is what starts the
     /// channel monitor, and the non-retry write gate refuses a
-    /// put while `is_connected()` is false, so the first put through a
+    /// put to a channel that has no server yet, so the first put through a
     /// lazily-opened OUT link was always discarded.
     ///
     /// Measured on the RTEMS target (stage 5):
@@ -4002,7 +4463,7 @@ mod tests {
         // options are registered under the per-link IDENTITY KEY — the
         // string epics-base-rs hands the lset for a PvaJson link
         // (`external_pv_name()` → `link_identity_key()` →
-        // `resolve_external_pv(&key)`), so the steady-state hot path
+        // `read_external`), so the steady-state hot path
         // resolves the config by that same key. Computing it from the
         // same `(pv, options)` proves base and bridge agree.
         let key = pvajson_identity_key(&j.pv, &j.options);
@@ -4189,7 +4650,7 @@ mod tests {
     ///
     /// Before the fix the JSON path keyed `link_options` by the bare PV
     /// (`j.pv`), so the second link's config overwrote the first
-    /// (last-writer-wins) and `resolve_external_pv(&j.pv)` returned the
+    /// (last-writer-wins) and a read of `j.pv` returned the
     /// same config for both records. The structural fix mints a per-link
     /// identity key (`pvajson_identity_key`) on BOTH sides of the lset
     /// boundary — base via `external_pv_name()` → `link_identity_key()`,

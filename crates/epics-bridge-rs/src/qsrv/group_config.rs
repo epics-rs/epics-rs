@@ -22,6 +22,8 @@
 //! ```
 
 use epics_base_rs::json5::{self, Number, Value};
+use epics_base_rs::runtime::sync::{HandOverMutex, UnlistedPriorityInheritanceMutex};
+use epics_base_rs::types::PvString;
 use epics_pva_rs::pvdata::PvField;
 use epics_pva_rs::pvdata::convert::parse_to_i64;
 use std::collections::BTreeMap;
@@ -74,8 +76,7 @@ pub struct GroupPvDef {
     ///
     /// Unlisted: pvxs has no per-group lock (`ioc/group.h:78` is the one
     /// `groupMapMutex`), so `epicsMutexShowAll` has no entry for it.
-    pub atomic_write_lock:
-        std::sync::Arc<epics_base_rs::runtime::sync::UnlistedPriorityInheritanceMutex<()>>,
+    pub atomic_write_lock: std::sync::Arc<HandOverMutex<UnlistedPriorityInheritanceMutex<()>>>,
     /// One bound [`MemberChannel`] per entry of [`Self::members`], in the
     /// same order — the port's `Group::fields` (`ioc/group.h:44`).
     ///
@@ -571,7 +572,7 @@ impl RawField {
             "+channel" => set(
                 &mut self.channel,
                 site.read(key, value, |v| {
-                    json_value_as_string(v).map(|c| [channel_prefix, c.as_bytes()].concat())
+                    json_value_as_bytes(v).map(|c| [channel_prefix, c.as_bytes()].concat())
                 }),
             ),
             "+id" => set(&mut self.id, site.read(key, value, json_value_as_string)),
@@ -655,9 +656,9 @@ fn json_value_as_bool(v: &Value) -> Option<bool> {
         Value::Bool(b) => Some(*b),
         Value::Number(Number::Int(i)) => Some(*i != 0),
         Value::Number(Number::Float(f)) => Some(*f != 0.0),
-        Value::String(s) => match s.as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
+        Value::String(s) => match s.as_bytes() {
+            b"true" => Some(true),
+            b"false" => Some(false),
             _ => None,
         },
         _ => None,
@@ -665,12 +666,17 @@ fn json_value_as_bool(v: &Value) -> Option<bool> {
 }
 
 /// `as<std::string>`: a bool or a number in its printed form.
-fn json_value_as_string(v: &Value) -> Option<String> {
+fn json_value_as_bytes(v: &Value) -> Option<PvString> {
     match v {
         Value::String(s) => Some(s.clone()),
-        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
+        Value::Bool(_) | Value::Number(_) => Some(v.to_string().into()),
         _ => None,
     }
+}
+
+/// [`json_value_as_bytes`] for what is a name here.
+fn json_value_as_string(v: &Value) -> Option<String> {
+    json_value_as_bytes(v).map(|s| json5::name_text(s.as_bytes()))
 }
 
 /// `as<int64_t>`: a real truncates, a string is [`parse_to_i64`].
@@ -679,7 +685,7 @@ fn json_value_as_i64(v: &Value) -> Option<i64> {
         Value::Number(Number::Int(i)) => Some(*i),
         Value::Number(Number::Float(f)) => Some(*f as i64),
         Value::Bool(b) => Some(*b as i64),
-        Value::String(s) => parse_to_i64(s).ok(),
+        Value::String(s) => parse_to_i64(&s.as_str_lossy()).ok(),
         _ => None,
     }
 }
@@ -698,7 +704,7 @@ fn json_to_const(v: &Value) -> Option<PvField> {
         Value::Bool(b) => PvField::Scalar(ScalarValue::Boolean(*b)),
         Value::Number(Number::Int(i)) => PvField::Scalar(ScalarValue::Long(*i)),
         Value::Number(Number::Float(f)) => PvField::Scalar(ScalarValue::Double(*f)),
-        Value::String(s) => PvField::Scalar(ScalarValue::String(s.clone().into())),
+        Value::String(s) => PvField::Scalar(ScalarValue::String(s.clone())),
         Value::Null => PvField::Null,
         Value::Array(_) | Value::Object(_) => return None,
     })
@@ -794,9 +800,9 @@ fn raw_to_group_def(
         atomic,
         atomic_is_set,
         members,
-        atomic_write_lock: std::sync::Arc::new(
-            epics_base_rs::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
-        ),
+        atomic_write_lock: std::sync::Arc::new(HandOverMutex::new(
+            UnlistedPriorityInheritanceMutex::new(()),
+        )),
         // Bound by the `finalize()` below, once `members` is settled.
         channels: std::sync::Arc::new(Vec::new()),
         record_locks: std::sync::Arc::new(GroupRecordLocks::of(&[])),
@@ -2259,6 +2265,53 @@ mod tests {
         } else {
             panic!("expected String(\"hello\")");
         }
+    }
+
+    /// pvxs takes a string as the bytes yajl decodes
+    /// (groupconfigprocessor.cpp:716-721), so `\xHH` is one byte of a
+    /// `+const` and of a member's record name.
+    #[test]
+    fn a_hex_escape_is_one_byte_of_a_const_and_a_channel() {
+        use epics_pva_rs::pvdata::{PvField, ScalarValue};
+
+        let json = r#"{"g": {
+            "c": {"+type": "const", "+const": "\xb0C"},
+            "f": {"+channel": "R\xb5.VAL"}
+        }}"#;
+        let groups = parse_group_config(json).unwrap();
+        let member = |name| {
+            let named = |m: &&GroupMember| m.field_name == name;
+            groups[0].members.iter().find(named).unwrap()
+        };
+        assert_eq!(
+            member("c").const_value,
+            Some(PvField::Scalar(ScalarValue::String(b"\xb0C"[..].into())))
+        );
+        assert_eq!(member("f").channel, b"R\xb5.VAL");
+    }
+
+    /// Names that differ in one byte are two groups and two fields, and a
+    /// `+trigger` finds the field its bytes name.
+    #[test]
+    fn names_of_other_bytes_stay_apart() {
+        let json = r#"{
+            "G\xb0": {"f\xb0": {"+channel": "A", "+trigger": "f\xb1"},
+                       "f\xb1": {"+channel": "B"}},
+            "G\xb1": {"f": {"+channel": "C"}}
+        }"#;
+        let groups = parse_group_config(json).unwrap();
+        let fields = |g: &GroupPvDef| {
+            let names = g.members.iter().map(|m| m.field_name.clone());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0].name, groups[1].name);
+        let two = fields(&groups[0]);
+        assert_eq!(two.len(), 2);
+        assert_eq!(
+            groups[0].members[0].triggers,
+            TriggerDef::Fields(vec![two[1].clone()])
+        );
     }
 
     /// pvxs's group JSON parser registers no array callbacks

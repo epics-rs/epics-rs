@@ -137,7 +137,11 @@ impl DbAccessChannel {
         .ok()?;
         let mut buf = Vec::new();
         encode_dbr_into(&mut buf, dbr_type, &snapshot).ok()?;
-        decode_counted(dbr_type, buf, snapshot.value.count(), count)
+        let mut got = decode_counted(dbr_type, buf, snapshot.value.count(), count);
+        if let Some(got) = &mut got {
+            got.place = snapshot.place;
+        }
+        got
     }
 
     /// C `dbChannel_put` (`db_access.c:833`), a `dbPutField`: the put
@@ -524,8 +528,8 @@ pub async fn get_read_snapshot(
 /// - `None` — a gateway `-no_cache` [`ReadHook`](crate::server::pv::ReadHook) is installed, whose upstream
 ///   GET is genuine network I/O, or the PV is
 ///   [`pending`](crate::server::pv::ProcessVariable::pending); the caller must
-///   fall back to the async [`get_read_snapshot`]. Only `SimplePv` can reach
-///   this.
+///   fall back to [`read_with`](crate::server::pv::ProcessVariable::read_with).
+///   Only `SimplePv` can reach this.
 ///
 /// This is the item-3 sans-io boundary: local-record READ reply production
 /// never touches this crate's async runtime, while the gateway-upstream read

@@ -1,11 +1,12 @@
-//! **The process-global callback pool MUST NOT be constructed before the
-//! `iocInit` line performs the build.**
+//! **The sizes of the callback bands and of the `scanOnce` ring MUST NOT be
+//! fixed before the `iocInit` line performs the build**, whatever a driver
+//! has waited for or spawned by then.
 //!
-//! C builds it in exactly one place — `iocState = iocBuilding; taskwdInit();
+//! C builds the pool in exactly one place — `iocState = iocBuilding; taskwdInit();
 //! callbackInit();` inside `iocBuild_1` (`iocInit.c:148-152`) — and that
 //! position is the whole contract of `callbackSetQueueSize` and
-//! `callbackParallelThreads`: the pool reads their knobs once, when it is
-//! constructed, so both refuse afterwards (`callback.c:106-109`, `:162-165`)
+//! `callbackParallelThreads`: `callbackInit` reads their knobs once, so both
+//! refuse afterwards (`callback.c:106-109`, `:162-165`)
 //! and their usage strings say "Must be called before iocInit()".
 //!
 //! GROUND TRUTH — the built C `softIoc` (7.0.10.1-DEV) and `softioc-rs` on the
@@ -23,7 +24,8 @@
 //! `background_init()` at the top of `IocApplication::run_to_completion`, and
 //! — the reason moving that alone changed nothing — the ASG `INP*` watcher and
 //! the HAG DNS refresher, both of which `spawn_background`, and both of which
-//! were started with the ACF cell before the script.
+//! were started with the ACF cell before the script. A motor's or a Modbus
+//! port's poll timer did the same from a script line of its own.
 //!
 //! This file pins the invariant from the shell's side, which is where it is
 //! observable: the state of the pool on the line before `iocInit` and on the
@@ -34,11 +36,11 @@ use std::sync::{Arc, Mutex};
 use epics_base_rs::server::ioc_app::IocApplication;
 use epics_base_rs::server::iocsh::registry::{ArgValue, CommandDef, CommandOutcome};
 
-/// What the pool looks like from a startup-script line: whether it exists at
-/// all (the predicate `callbackSetQueueSize` refuses on, C's
-/// `epicsAtomicGetIntT(&cbState) != cbInit`) and, if it does, the queue depth
-/// it was constructed with.
-type PoolProbe = (bool, Option<usize>);
+/// What the pool looks like from a startup-script line: whether it is sized
+/// (the predicate `callbackSetQueueSize` refuses on, C's
+/// `epicsAtomicGetIntT(&cbState) != cbInit`) and, if it is, the bands' queue
+/// depth and the `scanOnce` ring's.
+type PoolProbe = (bool, Option<usize>, Option<usize>);
 
 fn probe(into: Arc<Mutex<Vec<PoolProbe>>>) -> CommandDef {
     CommandDef::new(
@@ -49,7 +51,9 @@ fn probe(into: Arc<Mutex<Vec<PoolProbe>>>) -> CommandDef {
             let started = epics_base_rs::runtime::task::background_started();
             let size = epics_base_rs::runtime::task::background_callback_stats(false)
                 .map(|bands| bands[0].size);
-            into.lock().unwrap().push((started, size));
+            let once = epics_base_rs::runtime::task::background_scan_once_stats(false)
+                .map(|ring| ring.size);
+            into.lock().unwrap().push((started, size, once));
             Ok(CommandOutcome::Continue)
         },
     )
@@ -69,14 +73,23 @@ fn st_cmd(name: &str, lines: &[&str]) -> String {
 /// The last two lines are the refusal's proof: under `on error break` C stops
 /// the script on a `callbackSetQueueSize` after `iocInit` — measured,
 /// `Callback system already initialized` / `iocsh Error: Break` / `ERROR:
-/// Error in brk2.cmd`, with the following line never run — so line 6 must
-/// break the script and the `probeCallbackPool` on line 7 must not record a
+/// Error in brk2.cmd`, with the following line never run — so line 7 must
+/// break the script and the `probeCallbackPool` on line 8 must not record a
 /// third entry.
 #[epics_macros_rs::epics_test]
 async fn the_script_owns_the_queue_size_until_ioc_init_builds_the_pool() {
+    use epics_base_rs::runtime::background::CallbackPriority;
+    use epics_base_rs::runtime::task::{sleep_background, spawn_background};
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
+    // What a driver configured above the size lines leaves running.
+    spawn_background(CallbackPriority::Low, async {
+        // not-a-wait: the timer's use before `iocInit` is what is under test
+        sleep_background(std::time::Duration::from_millis(1)).await
+    })
+    .await
+    .expect("a timer wait before `iocInit`");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let script = st_cmd(
         "callback_pool.cmd",
@@ -84,6 +97,7 @@ async fn the_script_owns_the_queue_size_until_ioc_init_builds_the_pool() {
             "on error break",
             "probeCallbackPool",
             "callbackSetQueueSize 5000",
+            "scanOnceSetQueueSize 5001",
             "iocInit",
             "probeCallbackPool",
             "callbackSetQueueSize 6000",
@@ -98,8 +112,8 @@ async fn the_script_owns_the_queue_size_until_ioc_init_builds_the_pool() {
         .await
         .expect_err("`on error break` on a refused line ends the script");
     assert!(
-        failure.to_string().ends_with(":6"),
-        "line 6 is the `callbackSetQueueSize` after `iocInit`, and it is the \
+        failure.to_string().ends_with(":7"),
+        "line 7 is the `callbackSetQueueSize` after `iocInit`, and it is the \
          line that must break the script: {failure}"
     );
 
@@ -107,18 +121,18 @@ async fn the_script_owns_the_queue_size_until_ioc_init_builds_the_pool() {
     assert_eq!(
         seen.len(),
         2,
-        "the line-7 probe runs only if the post-`iocInit` \
+        "the line-8 probe runs only if the post-`iocInit` \
          `callbackSetQueueSize` was accepted, which C refuses: {seen:?}"
     );
     assert_eq!(
         seen[0],
-        (false, None),
-        "the line before `iocInit` must find no pool — anything that built one \
-         has already eaten this script's `callbackSetQueueSize`"
+        (false, None, None),
+        "the line before `iocInit` must find no sizes — anything that fixed \
+         them has already eaten this script's `callbackSetQueueSize`"
     );
     assert_eq!(
         seen[1],
-        (true, Some(5000)),
-        "the build must construct the pool at the size the script asked for"
+        (true, Some(5000), Some(5001)),
+        "the build must take the sizes the script asked for"
     );
 }

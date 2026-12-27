@@ -280,8 +280,8 @@ async fn test_scaler_soft_counting_simulation() {
     let soft = SoftScalerDriver::new(8);
     let shared = soft.shared_counts();
     let mut support = ScalerAsynDeviceSupport::new(Box::new(soft));
-    support.init(&mut ScalerRecord::default()).unwrap();
-    let mut done_pulses = support.io_intr_receiver().unwrap();
+    let mut scaler = ScalerRecord::default();
+    support.init(&mut scaler).unwrap();
     let driver = support.driver();
 
     // Configure preset on channel 0
@@ -312,10 +312,10 @@ async fn test_scaler_soft_counting_simulation() {
     assert_eq!(counts[0], 1000, "Channel 0 should reach 1000");
     assert_eq!(counts[1], 500, "Channel 1 should be 500");
     driver.read(&mut counts).unwrap();
-    assert!(
-        done_pulses.try_recv().is_ok(),
-        "Should be done — channel 0 reached preset"
-    );
+    drop(driver);
+    scaler.ss = 2; // COUNTING
+    epics_base_rs::server::record::Record::process(&mut scaler).unwrap();
+    assert_eq!(scaler.ss, 0, "Should be done — channel 0 reached preset");
 }
 
 // ============================================================
@@ -529,8 +529,11 @@ async fn test_epid_sub_mdt_edge_cycle_does_not_seed_i() {
         .unwrap();
     let db = server.database().clone();
 
-    // OFF->ON edge, then process immediately: dt since the record's CT was
-    // stamped is a few ms — far below MDT=0.5 s.
+    // A pass with feedback off, then the OFF->ON edge a few ms later: far
+    // below MDT=0.5 s.
+    db.put_record_field_from_ca("PID", "PROC", EpicsValue::Short(1))
+        .await
+        .unwrap();
     db.put_record_field_from_ca("PID", "FBON", EpicsValue::Short(1))
         .await
         .unwrap();

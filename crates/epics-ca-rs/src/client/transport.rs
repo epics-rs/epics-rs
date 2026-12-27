@@ -169,6 +169,24 @@ fn answer_ordered(
     io.release(delivery);
 }
 
+/// Complete the put-callback `ioid` read off `io`, an ordered one as
+/// [`answer_ordered`] does a get.
+fn answer_write(
+    io: &CircuitIo,
+    fence: &std::sync::Arc<super::types::DeliveryFence>,
+    ioid: u32,
+    result: impl FnOnce() -> epics_base_rs::error::CaResult<()>,
+) {
+    let Some(waiter) = io.claim_write(ioid) else {
+        return;
+    };
+    let delivery = waiter.is_ordered().then(|| fence.forward());
+    waiter.send(Answer::new(result(), fence.point()));
+    if let Some(delivery) = delivery {
+        io.release(delivery);
+    }
+}
+
 /// Send the event `make` builds and read on only once the coordinator has
 /// applied it, so nothing read after it is delivered before it.
 async fn send_applied(
@@ -725,7 +743,7 @@ where
     W: AsyncWrite + Unpin,
     S: SendWatch,
 {
-    use epics_base_rs::runtime::task::sleep;
+    use epics_base_rs::runtime::{task::sleep, turn};
     use std::task::Poll;
     let mut written = 0usize;
     // One chunk per pass, then the flush as a last, empty one.
@@ -744,6 +762,8 @@ where
         let mut blocked = false;
         let flushed = loop {
             let step = std::future::poll_fn(|cx| {
+                // Before the write: its last unit may find the socket full.
+                let refused = turn::spent(cx);
                 let ready = if written < chunk_end {
                     std::pin::Pin::new(&mut *writer)
                         .poll_write(cx, &bytes[written..chunk_end])
@@ -756,7 +776,7 @@ where
                 if ready.is_ready() {
                     return ready.map(Some);
                 }
-                blocked = true;
+                blocked |= !refused;
                 if watchdog
                     .as_mut()
                     .as_pin_mut()
@@ -777,6 +797,7 @@ where
                     if written == chunk_end {
                         break false;
                     }
+                    blocked = true;
                 }
                 Some(Ok(SendStep::Flushed)) => break true,
                 None => match watch.stalled() {
@@ -942,11 +963,11 @@ impl Claim {
 fn connect_event(
     cid: u32,
     sid: Option<u32>,
-    data_type: u16,
-    element_count: u32,
+    (data_type, element_count): (u16, u32),
     access: AccessRights,
     (server_addr, priority): CircuitKey,
     writer: &DirectServerWriter,
+    applied: super::types::Applied,
 ) -> TransportEvent {
     match DbFieldType::from_u16(data_type) {
         Ok(native_type) => TransportEvent::ChannelCreated(Box::new(super::types::ChannelCreated {
@@ -958,15 +979,18 @@ fn connect_event(
             server_addr,
             priority,
             writer: writer.clone(),
+            claim: None,
+            applied,
         })),
-        Err(_) => TransportEvent::ChannelRefused {
+        Err(_) => TransportEvent::ChannelRefused(Box::new(super::types::ChannelRefused {
             cid,
             sid,
             data_type,
             server_addr,
             priority,
             circuit: writer.io.clone(),
-        },
+            applied,
+        })),
     }
 }
 
@@ -2625,15 +2649,25 @@ fn process_command(
                 return;
             };
             let claim = Claim::for_minor(conn.writer.io.server_minor());
-            // Ahead of the claim, so ahead of any frame its server answers.
+            let mut frame = Some(claim.frame(cid, pv_name.as_bytes(), set_up));
+            // Ahead of the claim, so ahead of any frame its server answers;
+            // the coordinator sends a claim that connects its channel, so
+            // that nothing asked of the channel is ahead of it.
             if let Claim::Connects(access) = claim {
-                let (type_code, count) = (set_up.type_code, set_up.count);
-                let event =
-                    connect_event(cid, None, type_code, count, access, circuit, &conn.writer);
-                let _ = event_tx.send(event);
+                let native = (set_up.type_code, set_up.count);
+                // Nothing is read for the channel before its claim is sent.
+                let _ = send_owing(event_tx, |applied| {
+                    let mut event =
+                        connect_event(cid, None, native, access, circuit, &conn.writer, applied);
+                    if let TransportEvent::ChannelCreated(created) = &mut event {
+                        created.claim = frame.take();
+                    }
+                    event
+                });
             }
-            let frame = claim.frame(cid, pv_name.as_bytes(), set_up);
-            send_frame(connections, circuit, frame);
+            if let Some(frame) = frame {
+                send_frame(connections, circuit, frame);
+            }
         }
         TransportCommand::SubscriptionUpdate {
             sid,
@@ -2671,30 +2705,15 @@ fn process_command(
                 return;
             }
             let peer_minor = circuit.server_minor();
-            let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
-            hdr.postsize = 16;
-            hdr.data_type = data_type;
-            hdr.cid = sid;
-            hdr.available = subid;
-            // C parity (`comQueSend.cpp:285`): extended form for
-            // `nElem >= 0xffff`. Same boundary as READ_NOTIFY above.
-            if count >= 0xFFFF {
-                if hdr.set_payload_size(16, count, peer_minor).is_err() {
-                    epics_libcom_rs::stderr_println!(
-                        "CA: {server_addr}: dropping EVENT_ADD for sid {sid}: \
-                         extended header needed but peer speaks CA minor \
-                         {peer_minor} (< 9) — ECA_BADCOUNT"
-                    );
-                    return;
-                }
-            } else {
-                hdr.count = count as u16;
-            }
-
-            let mut mask_payload = [0u8; 16];
-            mask_payload[12..14].copy_from_slice(&mask.to_be_bytes());
-
-            let frame = [&hdr.to_bytes_extended()[..], &mask_payload[..]].concat();
+            let Some(frame) = event_add_frame(sid, data_type, count, subid, mask, peer_minor)
+            else {
+                epics_libcom_rs::stderr_println!(
+                    "CA: {server_addr}: dropping EVENT_ADD for sid {sid}: \
+                     extended header needed but peer speaks CA minor \
+                     {peer_minor} (< 9) — ECA_BADCOUNT"
+                );
+                return;
+            };
             send_frame(connections, (server_addr, priority), frame);
         }
         TransportCommand::Unsubscribe {
@@ -2817,6 +2836,31 @@ fn read_notify_frame(
         hdr.count = count as u16;
     }
     Some(hdr.to_bytes_extended().to_vec())
+}
+
+/// A `CA_PROTO_EVENT_ADD`, its header extended as [`read_notify_frame`]'s;
+/// `None` when the peer predates that form.
+pub(super) fn event_add_frame(
+    sid: u32,
+    data_type: u16,
+    count: u32,
+    subid: u32,
+    mask: u16,
+    peer_minor: u16,
+) -> Option<Vec<u8>> {
+    let mut hdr = CaHeader::new(CA_PROTO_EVENT_ADD);
+    hdr.postsize = 16;
+    hdr.data_type = data_type;
+    hdr.cid = sid;
+    hdr.available = subid;
+    if count >= 0xFFFF {
+        hdr.set_payload_size(16, count, peer_minor).ok()?;
+    } else {
+        hdr.count = count as u16;
+    }
+    let mut mask_payload = [0u8; 16];
+    mask_payload[12..14].copy_from_slice(&mask.to_be_bytes());
+    Some([&hdr.to_bytes_extended()[..], &mask_payload[..]].concat())
 }
 
 /// Whether `circuit` still holds `key`. A sid names a channel only on the
@@ -4060,8 +4104,10 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             let msg = &accumulated[offset..offset + msg_len];
             let body = &msg[hdr_size..];
 
-            if !matches!(hdr.cmmd, CA_PROTO_ACCESS_RIGHTS | CA_PROTO_SERVER_DISCONN)
-                && let Some(owed) = owed.take()
+            if !matches!(
+                hdr.cmmd,
+                CA_PROTO_CREATE_CHAN | CA_PROTO_ACCESS_RIGHTS | CA_PROTO_SERVER_DISCONN
+            ) && let Some(owed) = owed.take()
             {
                 owed.wait().await;
             }
@@ -4153,23 +4199,25 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         .remove(&hdr.cid)
                         .unwrap_or(AccessRights::from_u32(0));
                     let sid = Claim::for_minor(io.server_minor()).reply_sid(&hdr);
-                    let event = connect_event(
-                        hdr.cid,
-                        sid,
-                        hdr.data_type,
-                        hdr.actual_count(),
-                        access,
-                        (server_addr, priority),
-                        &writer,
-                    );
-                    if matches!(event, TransportEvent::ChannelCreated(_)) {
-                        // now that the server has named this cid,
-                        // subsequent ACCESS_RIGHTS frames for it are
-                        // legitimate post-create updates that must fire
-                        // AccessRightsChanged.
-                        known_cids.insert(hdr.cid);
-                    }
-                    let _ = event_tx.send(event);
+                    owed = Some(send_owing(&event_tx, |applied| {
+                        let event = connect_event(
+                            hdr.cid,
+                            sid,
+                            (hdr.data_type, hdr.actual_count()),
+                            access,
+                            (server_addr, priority),
+                            &writer,
+                            applied,
+                        );
+                        if matches!(event, TransportEvent::ChannelCreated(_)) {
+                            // now that the server has named this cid,
+                            // subsequent ACCESS_RIGHTS frames for it are
+                            // legitimate post-create updates that must fire
+                            // AccessRightsChanged.
+                            known_cids.insert(hdr.cid);
+                        }
+                        event
+                    }));
                 }
                 CA_PROTO_READ_NOTIFY => {
                     // Direct dispatch to the in-flight read registry
@@ -4253,22 +4301,20 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // rather than parity. A caller that wants the text calls
                     // `protocol::eca_message(status)`, the same route
                     // `ca_message` gives a C caller.
-                    let ioid = hdr.available;
                     let status = hdr.cid;
-                    if let Some(reply_tx) = io.claim_write(ioid) {
+                    answer_write(io, &fence, hdr.available, || {
                         // `ECA_NORMAL` is `defmsg(CA_K_SUCCESS, 0) == 1`, so
                         // the `status == 1` this used to test alongside it was
                         // the same test written twice.
-                        let result = if status == ECA_NORMAL {
+                        if status == ECA_NORMAL {
                             Ok(())
                         } else {
                             Err(super::types::server_failure(
                                 status,
                                 epics_base_rs::error::CaError::WriteFailed,
                             ))
-                        };
-                        let _ = reply_tx.send(Answer::new(result, fence.point()));
-                    }
+                        }
+                    });
                 }
                 CA_PROTO_EVENT_ADD => {
                     // libca `cac::eventAddRespAction` (`cac.cpp:967-970`)
@@ -4443,15 +4489,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                             fail_read(io.claim_read(ioid), eca_status, io, &event_tx, &fence);
                         }
                         CA_PROTO_WRITE_NOTIFY => {
-                            if let Some(reply_tx) = io.claim_write(ioid) {
-                                let _ = reply_tx.send(Answer::new(
-                                    Err(super::types::server_failure(
-                                        eca_status,
-                                        epics_base_rs::error::CaError::ServerError,
-                                    )),
-                                    fence.point(),
-                                ));
-                            }
+                            answer_write(io, &fence, ioid, || {
+                                Err(super::types::server_failure(
+                                    eca_status,
+                                    epics_base_rs::error::CaError::ServerError,
+                                ))
+                            });
                         }
                         CA_PROTO_EVENT_ADD => {
                             // C `cac::eventAddExcep` (`cac.cpp:1027-1035`,
@@ -5037,8 +5080,8 @@ mod server_connection_drop_tests {
     //! tasks (coordinator / search / transport / beacon); this
     //! per-connection Drop is what makes the cascade complete.
     use super::*;
+    use epics_base_rs::runtime::sync::mpsc;
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     #[epics_macros_rs::epics_test]
     async fn drop_aborts_read_and_write_tasks() {
@@ -5240,6 +5283,43 @@ mod circuit_bound_command_tests {
             ],
             "B's own commands go out on B"
         );
+    }
+
+    /// Sent with the connect, for the coordinator to queue ahead of whatever
+    /// the connected channel is asked; a refused channel is asked nothing.
+    #[tokio::test]
+    async fn a_claim_that_connects_goes_with_its_connect() {
+        let (server_addr, priority) = key();
+        for (minor, type_code, with_the_connect) in [(1, 6, true), (1, 99, false), (2, 6, false)] {
+            let (mut connections, io, mut frames) = established();
+            io.set_server_minor(minor);
+            let (event_tx, mut events) = mpsc::unbounded_channel();
+            let create = TransportCommand::CreateChannel {
+                cid: 1,
+                pv_name: "X".into(),
+                server_addr,
+                priority,
+                set_up: ReplySetUp {
+                    minor,
+                    sid: 7,
+                    type_code,
+                    count: 1,
+                },
+            };
+            process_command(create, &mut connections, &event_tx);
+            let carried = match events.try_recv() {
+                Ok(TransportEvent::ChannelCreated(created)) => created.claim,
+                _ => None,
+            };
+            let sent = frames.try_recv().ok();
+            assert_eq!(
+                (carried.is_some(), sent.is_some()),
+                (with_the_connect, !with_the_connect),
+                "minor {minor}, type {type_code}"
+            );
+            let claim = carried.or(sent).unwrap();
+            assert_eq!(claim[..2], CA_PROTO_CREATE_CHAN.to_be_bytes());
+        }
     }
 
     /// Both pumps of a circuit report its death, and the second report can be
@@ -7570,6 +7650,91 @@ mod circuit_send_tests {
         );
     }
 
+    /// Takes one unit of its task's turn a write, as a socket does, and has
+    /// room for as many bytes as `room` says, the last first; then for all.
+    struct Socket {
+        room: Vec<usize>,
+    }
+
+    fn unit(cx: &mut Context<'_>) -> Poll<()> {
+        #[cfg(tokio_backend)]
+        return tokio::task::coop::poll_proceed(cx).map(|unit| unit.made_progress());
+        #[cfg(exec_backend)]
+        epics_base_rs::runtime::turn::poll(cx, |_| Poll::Ready(()))
+    }
+
+    impl AsyncWrite for Socket {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            std::task::ready!(unit(cx));
+            match self.room.pop() {
+                Some(0) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some(room) => Poll::Ready(Ok(room)),
+                None => Poll::Ready(Ok(buf.len())),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct Moved(usize);
+
+    impl SendWatch for Moved {
+        fn stalled(&mut self) -> OnStall {
+            OnStall::Stop
+        }
+
+        fn backlog_moved(&mut self) {
+            self.0 += 1;
+        }
+    }
+
+    /// A write its task's spent turn puts off is no backlog: the peer may be
+    /// dead, and the notice would give a running probe another window. Without
+    /// the notice of a full one, a live peer is taken for dead.
+    #[epics_macros_rs::epics_test]
+    async fn only_a_full_socket_is_backlog() {
+        use epics_base_rs::runtime::{task::Reactor, turn};
+        let reactor = Reactor::current().expect("reactor");
+        for (units, room, notices) in [
+            (0, vec![], 0),
+            (0, vec![0], 1),
+            (1, vec![], 0),
+            (1, vec![0], 1),
+            (1, vec![16], 1),
+            (2, vec![0], 1),
+        ] {
+            let case = format!("{units} units, room {room:?}");
+            let sent = reactor.spawn(async move {
+                std::future::poll_fn(|cx| {
+                    for _ in units..turn::UNITS {
+                        assert!(unit(cx).is_ready());
+                    }
+                    assert_eq!(turn::spent(cx), units == 0);
+                    Poll::Ready(())
+                })
+                .await;
+                let (mut writer, mut moved) = (Socket { room }, Moved(0));
+                let end = send_on_circuit(&mut writer, &[0; 32], TEST_CONN_TMO, &mut moved).await;
+                assert!(matches!(end, SendEnd::OnWire));
+                moved.0
+            });
+            assert_eq!(sent.await.expect("send"), notices, "{case}");
+        }
+    }
+
     /// A batch is on the wire only once `write_loop` has flushed the writer,
     /// and nothing later may be relied on to push it.
     ///
@@ -7716,6 +7881,59 @@ mod circuit_send_tests {
             "the last frame's write sees only itself still queued; {seen:?}"
         );
         assert_eq!(io.queued_bytes(), 0);
+    }
+
+    struct ResetWriter;
+
+    impl AsyncWrite for ResetWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The bytes of a failed write are lost, not sent: they make no room for
+    /// a request that waits, which its circuit's close then refuses.
+    #[epics_macros_rs::epics_test]
+    async fn a_failed_write_lets_no_waiting_request_go() {
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let io = crate::client::types::CircuitIo::new();
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
+        write_tx.send_frame(vec![0; 1 << 20]).expect("queued");
+        let mut wait = std::pin::pin!(io.send_backlog_drained());
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+        write_loop(
+            ResetWriter,
+            write_rx,
+            io.clone(),
+            CircuitSendWatch::new(
+                ("127.0.0.1:5064".parse().unwrap(), 0),
+                mpsc::unbounded_channel().0,
+                Arc::new(UnresponsiveGate::new(io.clone())),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
+            TEST_CONN_TMO,
+        )
+        .await;
+
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        io.close(crate::client::types::FencePoint::none());
+        assert!(matches!(
+            futures_util::poll!(wait),
+            Poll::Ready(Err(crate::client::types::Refused::Gone))
+        ));
     }
 }
 
@@ -10735,6 +10953,67 @@ mod reply_fence_tests {
 
         for update in run {
             update.applied.done();
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        c.io.insert_write(IOID, 0x2A, reply_tx);
+        send(&mut c.client, &[frame(CA_PROTO_WRITE_NOTIFY, IOID, None)]).await;
+        tokio::time::timeout(fact_budget::FACT_BUDGET, reply_rx)
+            .await
+            .expect("the write read after the update is answered")
+            .expect("answered, not dropped");
+        assert!(matches!(c.sub.rx.take_deliverable(), Some(Ok(_))));
+    }
+
+    /// So does a run of CREATE_CHAN replies, as a reconnect gets one per
+    /// channel: libca runs each channel's connection callback before it reads
+    /// on (`cac::createChannelRespAction`). A refused reply ends no wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_of_connects_waits_once_for_its_application() {
+        const NO_DBF_TYPE: u16 = 0xffff;
+        let (mut c, mut event_rx) = circuit();
+        c.io.set_server_minor(crate::protocol::CA_MINOR_VERSION);
+        let reply = |cid: u32, data_type: u16| {
+            let mut hdr = CaHeader::new(CA_PROTO_CREATE_CHAN);
+            hdr.data_type = data_type;
+            hdr.count = 1;
+            hdr.cid = cid;
+            hdr.available = cid + 70;
+            hdr.to_bytes().to_vec()
+        };
+        send(
+            &mut c.client,
+            &[
+                reply(1, epics_base_rs::types::DBR_DOUBLE),
+                reply(2, epics_base_rs::types::DBR_DOUBLE),
+                reply(3, NO_DBF_TYPE),
+                frame(CA_PROTO_EVENT_ADD, SUBID, Some(1.5)),
+            ],
+        )
+        .await;
+        let mut run = Vec::new();
+        for _ in 0..3 {
+            match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
+                Ok(Some(event)) => run.push(event),
+                Ok(None) => panic!("the circuit stays open"),
+                Err(_) => panic!("the run is handed on before any of it is applied"),
+            }
+        }
+        assert!(matches!(
+            run[..],
+            [
+                TransportEvent::ChannelCreated(_),
+                TransportEvent::ChannelCreated(_),
+                TransportEvent::ChannelRefused(_),
+            ]
+        ));
+        for (nth, mut event) in run.into_iter().enumerate() {
+            // absence-window: paused clock; it ends only once read_loop is parked, so an update it delivers before the run is applied is in.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            assert!(
+                c.sub.rx.take_deliverable().is_none(),
+                "the update waits for reply {nth} of the run to be applied"
+            );
+            event.apply();
         }
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         c.io.insert_write(IOID, 0x2A, reply_tx);

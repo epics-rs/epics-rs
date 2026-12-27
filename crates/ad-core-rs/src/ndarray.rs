@@ -5,6 +5,7 @@ use epics_libcom_rs::cfmt::CFloat;
 use crate::attributes::NDAttributeList;
 use crate::codec::Codec;
 use crate::error::{ADError, ADResult};
+use crate::memory::{checked_product, zeroed};
 use crate::ndarray_pool::{NDArrayPool, PoolOnly};
 use crate::timestamp::EpicsTimestamp;
 
@@ -234,13 +235,20 @@ impl NDDataBuffer {
         buf
     }
 
+    /// Panics on memory the system refuses: for a size the program chose. One
+    /// from a PV, a file or an array's dimensions goes through the pool.
     pub fn zeros(data_type: NDDataType, count: usize) -> Self {
-        Self {
+        Self::try_zeros(data_type, count).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub(crate) fn try_zeros(data_type: NDDataType, count: usize) -> ADResult<Self> {
+        let bytes = checked_product([count, data_type.element_size()])?;
+        Ok(Self {
             data_type,
             len: count,
-            storage: bytemuck::zeroed_vec(chunks_for(count * data_type.element_size())),
+            storage: zeroed(chunks_for(bytes))?,
             charge: None,
-        }
+        })
     }
 
     /// The elements in use as `T`, which the caller has matched to
@@ -814,12 +822,13 @@ impl Clone for NDArray {
 }
 
 impl NDArray {
-    /// Create a new NDArray with zeroed buffer matching dimensions.
+    /// Create a new NDArray with zeroed buffer matching dimensions; panics as
+    /// [`NDDataBuffer::zeros`] does.
     pub fn new(dims: Vec<NDDimension>, data_type: NDDataType) -> Self {
-        let num_elements: usize = if dims.is_empty() {
+        let num_elements = if dims.is_empty() {
             0
         } else {
-            dims.iter().map(|d| d.size).product()
+            checked_product(dims.iter().map(|d| d.size)).unwrap_or_else(|e| panic!("{e}"))
         };
         Self {
             unique_id: 0,

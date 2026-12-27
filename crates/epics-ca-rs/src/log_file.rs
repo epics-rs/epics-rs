@@ -133,7 +133,6 @@ fn names(_path: &Path, _file: &File) -> io::Result<bool> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
@@ -185,6 +184,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn a_full_disk_is_told_once_and_tears_no_later_record() {
         use epics_base_rs::runtime::log::{errlog_add_listener, errlog_flush};
+        use std::sync::{Arc, Mutex};
         if own_process::rerun_on_loopback() {
             return;
         }

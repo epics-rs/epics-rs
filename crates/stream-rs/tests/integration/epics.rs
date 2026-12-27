@@ -524,8 +524,8 @@ fn fixed_convert_text(l: &str) -> String {
     l.to_string()
 }
 
-/// The lines where the port fixes a C defect, C's line first. The `.log`
-/// stays C's.
+/// The lines where the port fixes a C defect, C's line first, each the last
+/// of its text in the `.log`, which stays C's.
 fn fixed_lines(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
         // devmbboStream.c:88 sets LALM before :89 compares it with VAL.
@@ -541,6 +541,15 @@ fn fixed_lines(name: &str) -> &'static [(&'static str, &'static str)] {
                 "StreamCore::scanValue(rec, format=%s, char*, size=7) input=\"banona\" value=\"banona<00>\"",
             ),
             ("VAL \"bonana\"", "VAL \"banona\""),
+        ],
+        // devmbboDirectStream.c:113 clears SEVR at a reload too, and leaves
+        // STAT and the monitors on the alarm.
+        "mbbod_reload_sevr" => &[
+            (
+                "streamInitRecord(rec): SEVR=0",
+                "streamInitRecord(rec): SEVR=2",
+            ),
+            ("SEVR \"NO_ALARM\"", "SEVR \"MAJOR\""),
         ],
         _ => &[],
     }
@@ -600,7 +609,7 @@ async fn run_case(name: &str) {
     let case = case(name);
     {
         let mut mock = common::MOCK.lock();
-        mock.lock_ok = case.table != "-";
+        mock.refused = if case.table == "-" { "lock" } else { "" };
         // asyn's octet ports take an interrupt user
         mock.async_read = true;
     }
@@ -612,7 +621,7 @@ async fn run_case(name: &str) {
 
     let mut logged = expected(name);
     for (c, port) in fixed_lines(name) {
-        let l = logged.iter_mut().find(|l| l.line == *c);
+        let l = logged.iter_mut().rfind(|l| l.line == *c);
         l.unwrap_or_else(|| panic!("{name}: C no longer shows its defect"))
             .line = port.to_string();
     }

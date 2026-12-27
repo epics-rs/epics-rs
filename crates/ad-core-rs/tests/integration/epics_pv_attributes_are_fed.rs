@@ -19,12 +19,11 @@
 #![cfg(feature = "ioc")]
 
 use asyn_rs::port::InterfaceMask;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ad_core_rs::attributes::{NDAttrValue, NDAttributeSource};
-use ad_core_rs::driver::ndarray_driver::{
-    ATTR_STATUS_OK, ATTR_STATUS_XML_SYNTAX_ERROR, NDArrayDriverBase,
-};
+use ad_core_rs::driver::ndarray_driver::{ATTR_STATUS_OK, NDArrayDriverBase};
 use ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
 use epics_base_rs::server::records::ai::AiRecord;
 use epics_ca_rs::EpicsValue;
@@ -65,10 +64,29 @@ fn status(drv: &NDArrayDriverBase) -> i32 {
         .expect("NDAttributesStatus")
 }
 
-/// Outside an IOC there is no feeder, and the port must keep saying so
-/// rather than reporting the file as loaded.
+/// What `port` traces from now on goes to the file returned.
+fn traced(port: &str) -> std::path::PathBuf {
+    let log = std::env::temp_dir().join(format!("{port}-{}", std::process::id()));
+    let file = std::fs::File::create(&log).unwrap();
+    let file = asyn_rs::trace::TraceFile::File(Arc::new(std::sync::Mutex::new(file)));
+    let services = asyn_rs::services::PortServices::global();
+    services.trace().set_trace_file(Some(port), file);
+    log
+}
+
+fn take_log(log: std::path::PathBuf) -> String {
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    text
+}
+
+/// Outside an IOC the attribute waits for one, undefined, and the file is OK
+/// as in C; the port names the attribute.
 #[test]
-fn an_epics_pv_attribute_outside_an_ioc_stays_undefined_and_says_so() {
+fn an_epics_pv_attribute_outside_an_ioc_waits_and_is_named() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
     let mut drv = NDArrayDriverBase::new(
         "ADATTR_NOCLIENT",
         1,
@@ -78,13 +96,15 @@ fn an_epics_pv_attribute_outside_an_ioc_stays_undefined_and_says_so() {
         InterfaceMask::NONE,
     )
     .expect("driver");
-
-    assert!(
-        load_attributes(&mut drv, &attributes_xml()).is_err(),
-        "an unfed EPICS_PV attribute is not a successful load"
-    );
-    assert_eq!(status(&drv), ATTR_STATUS_XML_SYNTAX_ERROR);
+    let log = traced("ADATTR_NOCLIENT");
+    load_attributes(&mut drv, &attributes_xml()).expect("the file is loaded");
+    assert_eq!(status(&drv), ATTR_STATUS_OK);
     assert_eq!(attribute_value(&drv, "Temp"), NDAttrValue::Undefined);
+    let text = take_log(log);
+    assert!(
+        text.contains("EPICS_PV attribute(s) Temp are undefined until iocInit"),
+        "{text}"
+    );
 }
 
 /// A name another IOC serves is monitored over CA.
@@ -182,8 +202,10 @@ async fn an_epics_pv_attribute_is_fed_from_its_own_ioc() {
         InterfaceMask::NONE,
     )
     .expect("driver");
+    let log = traced("ADATTR_LOCAL");
     load_attributes(&mut drv, &attributes_xml()).expect("a fed EPICS_PV attribute loads clean");
     assert_eq!(status(&drv), ATTR_STATUS_OK);
+    assert_eq!(take_log(log), "");
 
     temp_reaches(&drv, 7.25).await;
     db.put_pv_and_post(PV, EpicsValue::Double(8.5))

@@ -904,6 +904,35 @@ mod tests {
         assert_eq!(rx.recv_timeout(T), Ok(()), "the drop never returned");
     }
 
+    /// Tokio's driver calls the waker that hands a wait to this queue, on a
+    /// worker with nothing to give away: a wait for the queue is made in place.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_wait_is_handed_over_while_the_queue_is_held() {
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let timer = crate::runtime::task::background().timer().handle();
+        let (tx, rx) = mpsc::channel();
+        one.spawn({
+            let tx = tx.clone();
+            async move {
+                // not-a-wait: long enough to go through the driver's wheel.
+                crate::runtime::task::sleep(Duration::from_millis(60)).await;
+                tx.send(()).unwrap();
+            }
+        });
+        let held = timer.inner.state.lock();
+        // absence-window: the hand-over comes within it and must not panic.
+        std::thread::sleep(Duration::from_millis(120));
+        drop(held);
+        assert_eq!(rx.recv_timeout(T), Ok(()), "the sleep never ended");
+        one.spawn(async move { tx.send(()).unwrap() });
+        assert_eq!(rx.recv_timeout(T), Ok(()), "the worker is gone");
+    }
+
     /// Boundary: a caller panics while holding the state lock. With a
     /// `std::sync::Mutex` that poisoned the lock and every later scheduling
     /// path propagated it, so one caller's panic stopped all timed work; the

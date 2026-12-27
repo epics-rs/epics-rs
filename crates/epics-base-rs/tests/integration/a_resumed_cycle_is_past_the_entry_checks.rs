@@ -15,7 +15,7 @@ use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::iocsh::IocShell;
 use epics_base_rs::server::record::{
-    FieldDesc, ProcessAction, ProcessOutcome, Record, RecordProcessResult, ReturnPact,
+    FieldDesc, ProcessAction, ProcessOutcome, Record, RecordProcessResult,
 };
 use epics_base_rs::server::records::acalcout::AcalcoutRecord;
 use epics_base_rs::server::records::scalcout::ScalcoutRecord;
@@ -195,10 +195,20 @@ static FIELDS: &[FieldDesc] = &[
         declared_dbf: DbfCode::Outlink,
         ..FieldDesc::new("OUT", DbFieldType::String, false)
     },
+    FieldDesc {
+        declared_dbf: DbfCode::Outlink,
+        ..FieldDesc::new("OK", DbFieldType::String, false)
+    },
 ];
 
 const ENDS: &[&str] = &[
-    "complete", "error", "no emit", "notify", "return", "wait", "held",
+    "complete",
+    "error",
+    "no emit",
+    "notify",
+    "return",
+    "wait",
+    "return after a put",
 ];
 
 /// Waits, then ends its resumed pass as `ENDS[END]` says.
@@ -206,6 +216,7 @@ const ENDS: &[&str] = &[
 struct Scripted {
     end: i16,
     out: String,
+    ok: String,
     waiting: bool,
 }
 
@@ -218,12 +229,13 @@ impl Scripted {
             ..ProcessOutcome::async_pending()
         }
     }
-    fn put_or_return(pact: ReturnPact) -> ProcessOutcome {
-        ProcessOutcome::complete_with(vec![ProcessAction::WriteDbLinkOrReturn {
-            link_field: "OUT",
-            value: EpicsValue::Double(1.0),
-            pact,
-        }])
+    /// Puts 1, 2, … through `links`, returning at the first that fails.
+    fn put_or_return(links: &[&'static str]) -> ProcessOutcome {
+        let put = |(link_field, n): (&&'static str, i32)| ProcessAction::WriteDbLinkOrReturn {
+            link_field,
+            value: EpicsValue::Double(n.into()),
+        };
+        ProcessOutcome::complete_with(links.iter().zip(1..).map(put).collect::<Vec<_>>())
     }
 }
 
@@ -244,9 +256,9 @@ impl Record for Scripted {
                 result: RecordProcessResult::AsyncPendingNotify(Vec::new()),
                 ..ProcessOutcome::complete()
             }),
-            "return" => Ok(Self::put_or_return(ReturnPact::Clear)),
+            "return" => Ok(Self::put_or_return(&["OUT"])),
             "wait" => Ok(Self::wait()),
-            "held" => Ok(Self::put_or_return(ReturnPact::Held)),
+            "return after a put" => Ok(Self::put_or_return(&["OK", "OUT", "OK"])),
             end => unreachable!("{end}"),
         }
     }
@@ -255,6 +267,7 @@ impl Record for Scripted {
             "VAL" => Some(EpicsValue::Double(0.0)),
             "END" => Some(EpicsValue::Short(self.end)),
             "OUT" => Some(EpicsValue::String(self.out.clone().into())),
+            "OK" => Some(EpicsValue::String(self.ok.clone().into())),
             _ => None,
         }
     }
@@ -263,6 +276,7 @@ impl Record for Scripted {
             "VAL" => {}
             "END" => self.end = value.to_f64().unwrap_or(0.0) as i16,
             "OUT" => self.out = value.text_g(),
+            "OK" => self.ok = value.text_g(),
             _ => return Err(CaError::FieldNotFound(name.into())),
         }
         Ok(())
@@ -272,20 +286,26 @@ impl Record for Scripted {
     }
 }
 
-/// `ReturnPact::Held` is C's `return` after `pact = TRUE`.
 #[epics_macros_rs::epics_test]
 async fn a_resumed_pass_leaves_pact_set_only_to_wait_again() {
     for (end, how) in ENDS.iter().enumerate() {
         let db = ioc(&format!(
-            r#"record(scripted, "W") {{ field(END, "{end}") field(OUT, "FAIL PP") }}"#
+            r#"record(scripted, "W") {{ field(END, "{end}") field(OUT, "FAIL PP") field(OK, "T") }}"#
         ))
         .await;
         process(&db, "W").await;
         assert_eq!(num(&db, "W.PACT"), 1.0, "{how}: waits");
         let status = resume(&db, "W").await;
-        let failed = matches!(*how, "error" | "return" | "held");
+        let returned = how.starts_with("return");
+        let failed = returned || *how == "error";
         assert_eq!(status.is_err(), failed, "{how}: {status:?}");
-        let held = matches!(*how, "wait" | "held");
-        assert_eq!(num(&db, "W.PACT"), f64::from(u8::from(held)), "{how}");
+        let waits = *how == "wait";
+        assert_eq!(num(&db, "W.PACT"), f64::from(u8::from(waits)), "{how}");
+        let landed = *how == "return after a put";
+        assert_eq!(num(&db, "T"), f64::from(u8::from(landed)), "{how}");
+        if returned {
+            process(&db, "W").await;
+            assert_eq!(num(&db, "W.PACT"), 1.0, "{how}: waits again");
+        }
     }
 }

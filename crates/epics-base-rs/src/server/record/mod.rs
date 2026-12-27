@@ -48,7 +48,7 @@ pub use device_menu_registry::{
 pub(crate) use device_menu_registry::{
     contributed_device_rows, dev_sup_of, device_menu_choices, finish_dev_sup,
     has_contributed_device_menu, has_device_object, has_no_device_support, init_dev_sup,
-    load_dbd_device, merged_device_menu, served_choice,
+    load_dbd_device, merged_device_menu, register_device_object_menu, served_choice,
 };
 pub use epics_macros_rs::{RecordFields, record_impl};
 pub use link::{
@@ -95,12 +95,12 @@ pub use record_trait::{
     InputLinkRequest, LinkPutCallback, LinkRead, LinkReadAs, OutTarget, OutView, OwnFrame,
     OwnRecord, Pact, PostName, PostStage, PostTable, PostedValue, ProcessAction, ProcessActions,
     ProcessContext, ProcessOutcome, ProcessSnapshot, ProcessStatusRule, RawReadback, RawSoftEntry,
-    Record, RecordProcessResult, ResolvedInputLinks, ReturnPact, SeedGuard, SharedAfterWork,
-    SimmCells, SlotMut, SlotRef, SoftStatus, Special, StampPoint, Subroutine, SubroutineFn,
-    ValueView, arg_letter_offset, arg_link_field, calc_class_link_backed_metadata_field,
-    coerce_put_value, covers_every_slot, dbput_coerce_value, declared_field_ix,
-    declared_post_table, declared_set, field_at, input_link_slots_of, link_value_in_field_shape,
-    put_field_internal_default, put_value_in_field_shape, seed_input_links, uniform_post_table,
+    Record, RecordProcessResult, ResolvedInputLinks, SeedGuard, SharedAfterWork, SimmCells,
+    SlotMut, SlotRef, SoftStatus, Special, StampPoint, Subroutine, SubroutineFn, ValueView,
+    arg_letter_offset, arg_link_field, calc_class_link_backed_metadata_field, coerce_put_value,
+    covers_every_slot, dbput_coerce_value, declared_field_ix, declared_post_table, declared_set,
+    field_at, input_link_slots_of, link_value_in_field_shape, put_field_internal_default,
+    put_value_in_field_shape, seed_input_links, uniform_post_table,
 };
 pub(crate) use record_trait::{InitGetFailure, InitRead};
 pub(crate) use record_trait::{

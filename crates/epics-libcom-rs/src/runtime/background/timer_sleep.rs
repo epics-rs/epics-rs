@@ -71,6 +71,7 @@ use std::time::{Duration, Instant};
 
 use super::delayed_timer::{TimerHandle, WakeKey};
 use crate::runtime::task::Period;
+use crate::runtime::turn;
 
 /// Shared between a [`Sleep`] and its armed timer callback.
 struct SleepState {
@@ -96,6 +97,8 @@ pub struct Sleep {
     /// has to mean two things: "we tried" and "we hold one" are different
     /// facts, and it is the second that governs the memory.
     entry: Option<WakeKey>,
+    /// See [`turn::poll_due`].
+    put_off: bool,
 }
 
 /// A future completing `dur` from now — mirrors `tokio::time::sleep`. The
@@ -117,6 +120,7 @@ pub fn sleep_until(timer: &TimerHandle, deadline: Instant) -> Sleep {
         })),
         armed: false,
         entry: None,
+        put_off: false,
     }
 }
 
@@ -135,6 +139,7 @@ impl Sleep {
         }));
         self.deadline = deadline;
         self.armed = false;
+        self.put_off = false;
     }
 }
 
@@ -148,21 +153,15 @@ impl Future for Sleep {
 
         {
             let mut st = this.state.lock().unwrap();
-            if st.fired {
-                return Poll::Ready(());
-            }
-            if Instant::now() >= this.deadline {
+            if st.fired || Instant::now() >= this.deadline {
                 st.fired = true;
-                // A later poll is the clock crossing the deadline before the
-                // timer callback landed. A first one yields: see the module
-                // docs.
-                if this.armed {
-                    return Poll::Ready(());
-                }
-                this.armed = true;
                 drop(st);
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+                // The first poll yields: see the module docs.
+                if !std::mem::replace(&mut this.armed, true) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                return turn::poll_due(cx, &mut this.put_off);
             }
             st.waker = Some(cx.waker().clone());
         }
@@ -519,16 +518,23 @@ mod tests {
         let th_long = timer.handle();
         let tx_long = tx.clone();
         let long = std::thread::spawn(move || {
-            drive(sleep(&th_long, Duration::from_millis(150)), || false).unwrap();
+            // not-a-wait: a deadline that never comes; `expire_all` fires it.
+            drive(sleep(&th_long, Duration::MAX), || false).unwrap();
             tx_long.send("long").unwrap();
         });
         let th_short = timer.handle();
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while th_short.scheduled_count() == 0 {
+            assert!(Instant::now() < deadline, "the long sleep never armed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let short = std::thread::spawn(move || {
             drive(sleep(&th_short, Duration::from_millis(30)), || false).unwrap();
             tx.send("short").unwrap();
         });
 
         assert_eq!(rx.recv_timeout(T).unwrap(), "short");
+        timer.handle().expire_all();
         assert_eq!(rx.recv_timeout(T).unwrap(), "long");
         long.join().unwrap();
         short.join().unwrap();

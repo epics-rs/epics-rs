@@ -156,7 +156,7 @@ async fn main() {
     // accessible without restructuring ownership.
     let report_interval = Duration::from_secs(args.report_interval);
     let mut next = deadline_from_now(report_interval);
-    let interrupted = tokio::signal::ctrl_c();
+    let interrupted = epics_base_rs::runtime::signal::ctrl_c();
     tokio::pin!(interrupted);
     let finished = async {
         match stop_at {

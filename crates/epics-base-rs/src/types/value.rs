@@ -191,8 +191,11 @@ impl Scalar {
     #[inline]
     pub(crate) fn to_f32(self) -> f32 {
         match self {
+            // `putInt64Float` casts the integer itself: one rounding, not two.
+            Self::Int(i) => i as f32,
+            Self::U64(u) => u as f32,
             Self::F32(f) => f,
-            _ => c_cast::f64_to_f32(self.to_f64()),
+            Self::Float(f) => c_cast::f64_to_f32(f),
         }
     }
 
@@ -265,6 +268,36 @@ impl Scalar {
             DbFieldType::ULong => EpicsValue::ULong(self.to_u32()),
             DbFieldType::UChar => EpicsValue::UChar(self.to_u8()),
         })
+    }
+
+    /// `cvtInt64ToString` and its siblings; a float with no `get_precision`
+    /// to ask prints at 6.
+    fn text(self) -> PvString {
+        match self {
+            Self::Int(i) => i.to_string().into(),
+            Self::U64(u) => u.to_string().into(),
+            Self::F32(f) => super::codec::cvt_float_to_string(f, 6).into(),
+            Self::Float(f) => super::codec::cvt_double_to_string(f, 6).into(),
+        }
+    }
+
+    /// The elements in `target`'s array, each through the row of its own
+    /// type, as C's `putInt64Long` and its siblings.
+    pub(crate) fn gather(nums: impl Iterator<Item = Self>, target: DbFieldType) -> EpicsValue {
+        match target {
+            DbFieldType::String => EpicsValue::StringArray(nums.map(Self::text).collect()),
+            DbFieldType::Double => EpicsValue::DoubleArray(nums.map(Self::to_f64).collect()),
+            DbFieldType::Float => EpicsValue::FloatArray(nums.map(Self::to_f32).collect()),
+            DbFieldType::Short => EpicsValue::ShortArray(nums.map(Self::to_i16).collect()),
+            DbFieldType::Enum => EpicsValue::EnumArray(nums.map(Self::to_u16).collect()),
+            DbFieldType::Char => EpicsValue::CharArray(nums.map(|n| n.to_i8() as u8).collect()),
+            DbFieldType::Long => EpicsValue::LongArray(nums.map(Self::to_i32).collect()),
+            DbFieldType::Int64 => EpicsValue::Int64Array(nums.map(Self::to_i64).collect()),
+            DbFieldType::UInt64 => EpicsValue::UInt64Array(nums.map(Self::to_u64).collect()),
+            DbFieldType::UShort => EpicsValue::UShortArray(nums.map(Self::to_u16).collect()),
+            DbFieldType::ULong => EpicsValue::ULongArray(nums.map(Self::to_u32).collect()),
+            DbFieldType::UChar => EpicsValue::UCharArray(nums.map(Self::to_u8).collect()),
+        }
     }
 }
 
@@ -955,40 +988,32 @@ impl EpicsValue {
         );
     }
 
-    /// Extract every element of an array variant as `f64`. Returns
-    /// `None` for scalar variants. `CharArray` is not covered here —
-    /// its signed-`epicsInt8` conversion is handled separately in
-    /// `convert_to`.
-    fn as_f64_array(&self) -> Option<Vec<f64>> {
-        match self {
-            Self::ShortArray(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            Self::FloatArray(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            Self::EnumArray(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            Self::LongArray(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            Self::DoubleArray(a) => Some(a.clone().to_vec()),
-            Self::Int64Array(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            Self::UInt64Array(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            Self::UShortArray(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            Self::ULongArray(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            // DBF_UCHAR[] is unsigned-numeric (0..=255), so it takes the plain
-            // numeric view here — unlike the signed `CharArray`, which needs
-            // the epicsInt8 sign-reinterpret arm in `convert_to`.
-            Self::UCharArray(a) => Some(a.iter().map(|&v| v as f64).collect()),
-            // DBR_STRING → numeric IS an array conversion in C: the
-            // `putString*` family (`dbConvert.c:941-1147`) runs the SAME
-            // per-element scalar parse (`epicsParseInt32`/`epicsParseFloat64`,
-            // `dbConvertBase` = 0 so `"0x10"` is 16) over all `nRequest`
-            // elements. Taking the numeric view here makes the array path
-            // element-wise-identical to the scalar `String` tail below —
-            // one definition of string→numeric, not two. Without it a
-            // `caput -a WV 3 7 8 9` collapsed to a single `0.0`.
-            Self::StringArray(a) => Some(
-                a.iter()
-                    .map(|s| parse_string_to_f64(&s.as_str_lossy()).unwrap_or(0.0))
-                    .collect(),
-            ),
-            _ => None,
+    /// An array but `CharArray` (its signed `epicsInt8` rows stand in
+    /// `convert_other`) in `target`'s array; `None` for any other value.
+    /// A string array converts per element too: `putStringLong` and its
+    /// siblings run the scalar parse over all `nRequest` elements.
+    fn convert_array(&self, target: DbFieldType) -> Option<EpicsValue> {
+        macro_rules! ints {
+            ($a:expr) => {
+                Scalar::gather($a.iter().map(|&v| Scalar::Int(v as i64)), target)
+            };
         }
+        Some(match self {
+            Self::ShortArray(a) => ints!(a),
+            Self::EnumArray(a) | Self::UShortArray(a) => ints!(a),
+            Self::LongArray(a) => ints!(a),
+            Self::ULongArray(a) => ints!(a),
+            Self::Int64Array(a) => ints!(a),
+            Self::UCharArray(a) => ints!(a),
+            Self::UInt64Array(a) => Scalar::gather(a.iter().map(|&v| Scalar::U64(v)), target),
+            Self::FloatArray(a) => Scalar::gather(a.iter().map(|&v| Scalar::F32(v)), target),
+            Self::DoubleArray(a) => Scalar::gather(a.iter().map(|&v| Scalar::Float(v)), target),
+            Self::StringArray(a) => Scalar::gather(
+                a.iter().map(|s| text_num(&s.as_str_lossy(), target)),
+                target,
+            ),
+            _ => return None,
+        })
     }
 
     /// The value as `i64` when this is an integer-family scalar
@@ -1035,49 +1060,6 @@ impl EpicsValue {
             Self::UChar(v) => Scalar::Int(v as i64),
             _ => return None,
         })
-    }
-
-    /// Per-element `i64` view of an integer-family array
-    /// (`ShortArray`/`EnumArray`/`LongArray`/`Int64Array`/`UInt64Array`),
-    /// else `None`. Same truncation contract as [`Self::as_int_i64`].
-    /// `CharArray` is excluded — it carries its own signed-`epicsInt8`
-    /// conversion arm in `convert_to`.
-    fn as_int_i64_array(&self) -> Option<Vec<i64>> {
-        Some(match self {
-            Self::ShortArray(a) => a.iter().map(|&v| v as i64).collect(),
-            Self::EnumArray(a) => a.iter().map(|&v| v as i64).collect(),
-            Self::LongArray(a) => a.iter().map(|&v| v as i64).collect(),
-            Self::Int64Array(a) => a.clone().to_vec(),
-            Self::UInt64Array(a) => a.iter().map(|&v| v as i64).collect(),
-            Self::UShortArray(a) => a.iter().map(|&v| v as i64).collect(),
-            Self::ULongArray(a) => a.iter().map(|&v| v as i64).collect(),
-            // Unsigned-byte view (0..=255); `CharArray` stays excluded (signed).
-            Self::UCharArray(a) => a.iter().map(|&v| v as i64).collect(),
-            _ => return None,
-        })
-    }
-
-    /// Each element's text in its own type, never through the f64 view: an
-    /// int64/uint64 element above 2^53 does not survive it (C's
-    /// `cvtInt64ToString` prints the exact integer). A float element is
-    /// `putFloatString`/`putDoubleString` with no `get_precision` to ask, so
-    /// precision 6.
-    fn element_texts(&self) -> SharedArray<PvString> {
-        match self {
-            Self::UInt64Array(a) => a.iter().map(|v| v.to_string().into()).collect(),
-            Self::FloatArray(a) => a
-                .iter()
-                .map(|&v| super::codec::cvt_float_to_string(v, 6).into())
-                .collect(),
-            Self::DoubleArray(a) => a
-                .iter()
-                .map(|&v| super::codec::cvt_double_to_string(v, 6).into())
-                .collect(),
-            _ => match self.as_int_i64_array() {
-                Some(ints) => ints.iter().map(|v| v.to_string().into()).collect(),
-                None => unreachable!("a StringArray is its own String target"),
-            },
-        }
     }
 
     /// Coerce to a different native type — the PUT direction, plus the
@@ -1151,69 +1133,8 @@ impl EpicsValue {
             return self.clone();
         }
 
-        // Array → array conversion: map each element through the
-        // numeric-array view, then materialize the target variant.
-        // StringArray takes this path too — C's string→numeric is a
-        // per-element array conversion (`putStringLong` and siblings),
-        // not a scalar one. CharArray does NOT: it needs the signed
-        // `epicsInt8` reinterpret, and to String it decodes as text.
-        if let Some(nums) = self.as_f64_array() {
-            // Integer-family arrays also expose a lossless `i64` element
-            // view; route integer targets through it so narrowing truncates
-            // (C/pvxs `static_cast`: `uint32 0xffffffff -> int32 -1`)
-            // instead of saturating through f64 (which would clamp to
-            // `i32::MAX`). Float/Double/String targets keep the
-            // value-preserving f64 view — correct for unsigned widening
-            // such as `UInt64Array -> Double`.
-            let ints = self.as_int_i64_array();
-            return match target {
-                DbFieldType::Short => EpicsValue::ShortArray(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_i16()).collect(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_i16()).collect(),
-                }),
-                DbFieldType::Float => EpicsValue::FloatArray(
-                    nums.iter().map(|&v| Scalar::Float(v).to_f32()).collect(),
-                ),
-                DbFieldType::Enum => EpicsValue::EnumArray(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_u16()).collect(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_u16()).collect(),
-                }),
-                DbFieldType::Long => EpicsValue::LongArray(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_i32()).collect(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_i32()).collect(),
-                }),
-                DbFieldType::Double => EpicsValue::DoubleArray(nums.into()),
-                DbFieldType::Int64 => EpicsValue::Int64Array(match &ints {
-                    Some(v) => v.clone().into(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_i64()).collect(),
-                }),
-                DbFieldType::UInt64 => EpicsValue::UInt64Array(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_u64()).collect(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_u64()).collect(),
-                }),
-                DbFieldType::UShort => EpicsValue::UShortArray(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_u16()).collect(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_u16()).collect(),
-                }),
-                DbFieldType::ULong => EpicsValue::ULongArray(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_u32()).collect(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_u32()).collect(),
-                }),
-                DbFieldType::Char => EpicsValue::CharArray(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_i8() as u8).collect(),
-                    None => nums
-                        .iter()
-                        .map(|&v| Scalar::Float(v).to_i8() as u8)
-                        .collect(),
-                }),
-                // DBF_UCHAR[] narrows off the integer view (low 8 bits), the
-                // unsigned twin of the Char target.
-                DbFieldType::UChar => EpicsValue::UCharArray(match &ints {
-                    Some(v) => v.iter().map(|&x| Scalar::Int(x).to_u8()).collect(),
-                    None => nums.iter().map(|&v| Scalar::Float(v).to_u8()).collect(),
-                }),
-                DbFieldType::String => EpicsValue::StringArray(self.element_texts()),
-            };
+        if let Some(converted) = self.convert_array(target) {
+            return converted;
         }
         if let EpicsValue::CharArray(bytes) = self {
             return match target {
@@ -1288,27 +1209,14 @@ impl EpicsValue {
             (DbFieldType::UChar, EpicsValue::String(s)) => {
                 EpicsValue::UCharArray(s.as_bytes().to_vec().into())
             }
-            // `cvt_f_st`/`cvt_d_st` with no `get_precision` to ask print at 6.
-            (DbFieldType::String, EpicsValue::Float(v)) => {
-                EpicsValue::String(super::codec::cvt_float_to_string(*v, 6).into())
-            }
-            (DbFieldType::String, EpicsValue::Double(v)) => {
-                EpicsValue::String(super::codec::cvt_double_to_string(*v, 6).into())
-            }
-            // `cvtInt32ToString` and its siblings: an integer is its digits.
-            (DbFieldType::String, _) => EpicsValue::String(
-                match self.num() {
-                    Some(Scalar::Int(v)) => v.to_string(),
-                    Some(Scalar::U64(v)) => v.to_string(),
-                    other => unreachable!("{other:?} has its own String arm"),
-                }
-                .into(),
-            ),
-            _ => self
-                .num()
-                .unwrap_or_else(|| Scalar::Float(self.to_f64().unwrap_or(0.0)))
+            (_, EpicsValue::String(s)) => text_num(&s.as_str_lossy(), target)
                 .to_field(target)
-                .expect("only a String target has no scalar row"),
+                .expect("a String is its own String target"),
+            _ => EpicsValue::String(
+                self.num()
+                    .expect("an array and a String have their own arms")
+                    .text(),
+            ),
         }
     }
 
@@ -1717,6 +1625,36 @@ fn parse_string_to_f64(s: &str) -> Option<f64> {
         }
     }
     trimmed.parse::<f64>().ok()
+}
+
+/// The number a text stands for in a field of type `target`, 0 for none. An
+/// `f64` holds 53 bits, so a 64-bit field reads an integer's own digits, as
+/// `epicsParseInt64` does.
+fn text_num(s: &str, target: DbFieldType) -> Scalar {
+    let wide = matches!(target, DbFieldType::Int64 | DbFieldType::UInt64);
+    wide.then(|| parse_integer(s.trim()))
+        .flatten()
+        .unwrap_or_else(|| Scalar::Float(parse_string_to_f64(s).unwrap_or(0.0)))
+}
+
+/// The integers [`parse_string_to_f64`] reads, each with all its digits.
+fn parse_integer(text: &str) -> Option<Scalar> {
+    let (sign, body) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (radix, digits) = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) => (16, hex),
+        None => (10, body),
+    };
+    if !digits.starts_with(|c: char| c.is_digit(radix)) {
+        return None;
+    }
+    match i64::from_str_radix(&format!("{sign}{digits}"), radix) {
+        Ok(i) => Some(Scalar::Int(i)),
+        Err(_) if sign.is_empty() => u64::from_str_radix(digits, radix).ok().map(Scalar::U64),
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -2509,6 +2447,49 @@ mod wire_array_tests {
         assert_eq!(
             EpicsValue::from_bytes_array(DbFieldType::UShort, &shorts[..5], 3).unwrap(),
             EpicsValue::UShortArray(vec![5, 6].into())
+        );
+    }
+
+    /// `putStringInt64` and `putInt64Float` beside a detour through `f64`,
+    /// which holds 53 bits and rounds a second time into an `f32`.
+    #[test]
+    fn a_64_bit_integer_takes_no_detour_through_f64() {
+        use DbFieldType as T;
+        let texts = [
+            "9007199254740993",
+            "9223372036854775807",
+            "-0x20000000000001",
+        ];
+        let ints = vec![9007199254740993, i64::MAX, -9007199254740993];
+        for (text, &int) in texts.iter().zip(&ints) {
+            let s = EpicsValue::String((*text).into());
+            assert_eq!(s.convert_to(T::Int64), EpicsValue::Int64(int), "{text}");
+        }
+        let a = EpicsValue::StringArray(texts.map(PvString::from).to_vec().into());
+        assert_eq!(a.convert_to(T::Int64), EpicsValue::Int64Array(ints.into()));
+        let max = EpicsValue::String("18446744073709551615".into());
+        assert_eq!(max.convert_to(T::UInt64), EpicsValue::UInt64(u64::MAX));
+        for (text, int) in [
+            ("1e3", 1000),
+            (" +7 ", 7),
+            ("2.9", 2),
+            ("x", 0),
+            ("", 0),
+            ("-", 0),
+        ] {
+            let s = EpicsValue::String(text.into());
+            assert_eq!(s.convert_to(T::Int64), EpicsValue::Int64(int), "{text:?}");
+        }
+
+        let v = (1i64 << 60) + (1 << 36) + 1;
+        let up = f32::from_bits((v as f64 as f32).to_bits() + 1);
+        assert_eq!(
+            EpicsValue::Int64(v).convert_to(T::Float),
+            EpicsValue::Float(up)
+        );
+        assert_eq!(
+            EpicsValue::UInt64Array(vec![v as u64].into()).convert_to(T::Float),
+            EpicsValue::FloatArray(vec![up].into())
         );
     }
 

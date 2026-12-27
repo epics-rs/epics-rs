@@ -1,16 +1,14 @@
 //! When a driver's new enum table reaches the record, relative to the value
-//! callback the driver fires next.
+//! callback the driver fires next, or a put made after it.
 //!
 //! C applies the table on the driver's thread, under the record lock, before
-//! `doCallbacksEnum` returns: `interruptCallbackEnumMbbi` is `dbScanLock`,
-//! `setEnums`, `db_post_events(DBE_PROPERTY)`, `dbScanUnlock`
-//! (devAsynInt32.c:712-766, devAsynUInt32Digital.c:547-601, and
-//! devBusyAsyn.c's copy). A value callback fired after it, or a put made after
-//! it, converts through the new table.
+//! `doCallbacksEnum` returns (devAsynInt32.c:712-766,
+//! devAsynUInt32Digital.c:547-601, and devBusyAsyn.c's copy). Here the
+//! callback leaves it for the record's next holder, which stores it before the
+//! value or the put converts.
 //!
 //! Each test fires the table and then the value or put without yielding the
-//! test's runtime, and blocks the thread until the record processed. Anything
-//! that applies the table later than the callback itself has not run by then.
+//! test's runtime, and blocks the thread until the record processed.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::database::ProcStack;
-use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
+use epics_base_rs::server::device_support::{
+    DeviceReadOutcome, DeviceSlot, DeviceSupport, DeviceUdf,
+};
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::alarm_status::NO_ALARM;
 use epics_base_rs::server::record::{AlarmSeverity, Record};
@@ -59,7 +61,7 @@ async fn an_off_table_readback_leaves_the_record_as_it_was() {
         let rec = db.get_record("AO").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "MockDev".into();
-        inst.device = Some(Box::new(OffersOffTable {
+        inst.device = DeviceSlot::Here(Box::new(OffersOffTable {
             found: Arc::clone(&found),
         }));
     }

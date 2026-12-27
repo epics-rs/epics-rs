@@ -161,6 +161,9 @@ pub struct AsynUser {
     /// UnblockProcess and the drain-loop admission all read this one value; a
     /// user without one cannot block. Take a fresh one from [`next_block_token`].
     pub block_token: Option<u64>,
+    /// `PortActor`'s to set, on the user of a request that runs beside the
+    /// port's thread ([`crate::port::PortDriverBase::may_leave_port`]).
+    pub leave_pass: Option<LeavePass>,
     /// The port this user is connected to, and that port's trace config.
     ///
     /// C's `pasynUser` reaches the trace through its `userPvt → pport/pdevice`
@@ -182,6 +185,16 @@ pub struct AsynUser {
     /// Now using RTS/CTS." (and its mirror) in the buffer and carry on — which a
     /// `Result` has no way to carry.
     pub error_message: String,
+}
+
+/// One leave of the port ([`crate::port::PortDriverBase::leave_port`]).
+#[derive(Debug)]
+pub struct LeavePass(());
+
+impl LeavePass {
+    pub(crate) fn new() -> Self {
+        Self(())
+    }
 }
 
 /// The port context an [`AsynUser`] carries so the layers it passes through can
@@ -265,6 +278,7 @@ impl Default for AsynUser {
             user_data: None,
             drv_user: None,
             block_token: None,
+            leave_pass: None,
             trace: None,
             error_message: String::new(),
         }

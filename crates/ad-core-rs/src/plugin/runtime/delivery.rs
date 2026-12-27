@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use asyn_rs::interrupt::InterruptValue;
 use asyn_rs::param::ParamValue;
 use asyn_rs::port_handle::PortHandle;
-use asyn_rs::request::{CancelToken, ParamSetValue, RequestOp, SectionScope};
+use asyn_rs::request::{AnswerHold, CancelToken, ParamSetValue, RequestOp, SectionScope};
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
 use parking_lot::Mutex;
@@ -334,10 +334,11 @@ impl Delivery {
             .ready
     }
 
-    /// Deliver what [`Self::hand_on`] made ready before this returns. A
+    /// Deliver what [`Self::hand_on`] made ready before this returns, for the
+    /// write of `answer`. A
     /// blocking downstream runs it on this thread's behalf meanwhile, as C's
     /// `doCallbacksGenericPointer` runs it inline (NDPluginDriver.cpp:419).
-    pub(super) fn deliver(&self, ready: Frame<PublishedArray>) {
+    pub(super) fn deliver(&self, ready: Frame<PublishedArray>, answer: Option<&AnswerHold>) {
         if ready.is_empty() || !self.delivers() {
             return;
         }
@@ -347,19 +348,20 @@ impl Delivery {
         let scope = SectionScope::current();
         park_on(async {
             for array in &ready {
-                self.publish(&senders, array.clone(), scope).await;
+                self.publish(&senders, array.clone(), scope, answer).await;
             }
         });
     }
 
-    /// Hand `array` to each of `senders`.
+    /// Hand `array` to each of `senders`; a blocking one holds `answer`.
     pub(super) async fn publish(
         &self,
         senders: &[NDArraySender],
         array: PublishedArray,
         scope: SectionScope,
+        answer: Option<&AnswerHold>,
     ) {
-        self.count_refused(publish_each(senders, array, scope).await);
+        self.count_refused(publish_each(senders, array, scope, answer).await);
     }
 
     /// Hand `arrays` to every plugin fed, each at the pace its queue has room,

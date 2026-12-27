@@ -2,10 +2,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asyn_rs::interfaces::motor::AsynMotor;
-use epics_base_rs::server::device_support::DeviceSupport;
+use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
-use tokio::sync::mpsc;
 
 use motor_rs::builder::MotorBuilder;
 use motor_rs::flags::*;
@@ -523,7 +523,7 @@ async fn test_jog_held_through_a_move_strands_until_pressed_again() {
         let rec = db.get_record("M").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "simMotor".into();
-        inst.device = Some(Box::new(dev));
+        inst.device = DeviceSlot::Here(Box::new(dev));
     }
     let poll_handle = tokio::spawn(setup.poll_loop.start());
     crate::common::startup_pass_ended().await;
@@ -1677,8 +1677,8 @@ async fn init_commands_reach_the_device_build_trans() {
 }
 
 /// C set_dial_highlimit/lowlimit (4236-4325), run by init_record (717-718),
-/// re-derive HLM/LLM and set RHLM/RLLM to the raw limit they sent whether
-/// or not the device built it.
+/// re-derive HLM/LLM and set RHLM/RLLM whether or not the device built the
+/// limit, here from the dial limit the device left.
 #[tokio::test]
 async fn init_dial_limits_always_set_user_and_raw_limits() {
     use motor_rs::device_support::{BuildTrans, DialLimitReset, LimitBuild};
@@ -1712,7 +1712,7 @@ async fn init_dial_limits_always_set_user_and_raw_limits() {
         );
         assert_eq!(
             (rec.limits().rhlm, rec.limits().rllm),
-            (100.0 / 0.001, -100.0 / 0.001),
+            (hlm / 0.001, -100.0 / 0.001),
             "{refuse}"
         );
     }

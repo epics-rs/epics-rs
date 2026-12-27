@@ -99,7 +99,7 @@ fn monitor(
     let first = Mutex::new(Some(first));
     let sub = chan
         .subscribe(DBR_DOUBLE, 1, mask, move |s| {
-            let v = s.value.to_f64().unwrap();
+            let v = s.unwrap().value.to_f64().unwrap();
             match first.lock().unwrap().take() {
                 Some(first) => first.send(()).unwrap(),
                 None => value(v),

@@ -887,12 +887,11 @@ const ASG_INP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// This is that monitor: one `VALUE | ALARM` subscription per distinct channel
 /// name, in this database or through the IOC's CA client, each post delivered
 /// into the [`AsgState`] of every input naming it, then
-/// [`notify_asg_field_changed`]. That is the signal
+/// [`notify_asg_field_changed`] when that changed a rule. That is the signal
 /// [`AcfCell::store`] already raises, so the CA server's `reeval_access_rights`
-/// and the QSRV grant cache need no new plumbing. Like C's `asComputeAsg` this
-/// re-evaluates every client rather than only the ASGs reading the changed
-/// link; the downstream `oldaccess != access` gate keeps the wire cost at zero
-/// when no level moved.
+/// and the QSRV grant cache need no new plumbing. It re-evaluates every client,
+/// where C's `asComputeAsg` walks those of the changed group alone, so an event
+/// that leaves every rule as it was must not raise it.
 ///
 /// The task holds only `Weak`s to the cell and the database, and ends when the
 /// owning IOC drops either.
@@ -992,8 +991,14 @@ fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase
                         let (Some(cfg), Some(db)) = (&built_from, weak_db.upgrade()) else {
                             continue;
                         };
-                        watch.deliver(&db, cfg, posted);
-                        notify_asg_field_changed();
+                        if watch.deliver(&db, cfg, posted) {
+                            notify_asg_field_changed();
+                        }
+                        drop(db);
+                        // An input that never stops posting takes turns with
+                        // the band's callbacks: `asCaTask` is not on their
+                        // thread.
+                        crate::runtime::task::requeue_background().await;
                     }
                 }
             }
@@ -1155,8 +1160,9 @@ impl InpTarget {
                     1,
                     (EventMask::VALUE | EventMask::ALARM).bits(),
                     Box::new(move |update| {
-                        if let Some(event) = remote_inp_event(&name, update) {
-                            deliver_inp_event(&config, &inputs, event);
+                        if let Some(event) = remote_inp_event(&name, update)
+                            && deliver_inp_event(&config, &inputs, event)
+                        {
                             notify_asg_field_changed();
                         }
                     }),
@@ -1183,10 +1189,16 @@ impl InpTarget {
     }
 }
 
-fn deliver_inp_event(config: &AccessSecurityConfig, inputs: &[(Vec<u8>, u8)], event: InpEvent) {
-    for (asg, index) in inputs {
-        config.deliver_input(asg, *index, event);
-    }
+/// [`AccessSecurityConfig::deliver_input`] for each of `inputs`; true when any
+/// changed a rule.
+fn deliver_inp_event(
+    config: &AccessSecurityConfig,
+    inputs: &[(Vec<u8>, u8)],
+    event: InpEvent,
+) -> bool {
+    inputs.iter().fold(false, |changed, (asg, index)| {
+        config.deliver_input(asg, *index, event) | changed
+    })
 }
 
 /// `asCa.c` `eventCallback` for one callback of the CA client. A lost read
@@ -1302,10 +1314,12 @@ impl InpWatch {
             return false;
         }
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        for post in queued_asg_inp(&self.user, &mut cx) {
+        for post in queued_asg_inp(&self.user, &mut cx, usize::MAX) {
             match take_inp_event(&mut self.targets, db, post) {
                 Some((ix, event)) if fresh[ix] => first[ix] = Some(event),
-                Some((ix, event)) => deliver_inp_event(config, &self.targets[ix].inputs, event),
+                Some((ix, event)) => {
+                    deliver_inp_event(config, &self.targets[ix].inputs, event);
+                }
                 None => {}
             }
         }
@@ -1318,18 +1332,20 @@ impl InpWatch {
     }
 
     /// Events off the queue, in order, each into every input its target
-    /// feeds.
+    /// feeds; true when any changed a rule.
     fn deliver(
         &mut self,
         db: &crate::server::database::PvDatabase,
         config: &AccessSecurityConfig,
         posted: Vec<crate::server::event_queue::CircuitEvent>,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         for post in posted {
             if let Some((ix, event)) = take_inp_event(&mut self.targets, db, post) {
-                deliver_inp_event(config, &self.targets[ix].inputs, event);
+                changed |= deliver_inp_event(config, &self.targets[ix].inputs, event);
             }
         }
+        changed
     }
 }
 
@@ -1392,13 +1408,13 @@ fn report_asg_inp_refused(config: &AccessSecurityConfig, name: &str, channel: &D
     ));
 }
 
-/// Resolve once any watched link has posted, with every queued post in post
-/// order, so one wake covers a burst.
+/// Resolve once any watched link has posted, with the queued posts in post
+/// order, so one wake covers a burst; at most a full event queue of them.
 async fn drain_any_asg_inp(
     user: &crate::server::event_queue::EventUser,
 ) -> Vec<crate::server::event_queue::CircuitEvent> {
     std::future::poll_fn(|cx| {
-        let posted = queued_asg_inp(user, cx);
+        let posted = queued_asg_inp(user, cx, crate::server::event_queue::event_que_size());
         if posted.is_empty() {
             std::task::Poll::Pending
         } else {
@@ -1425,13 +1441,16 @@ async fn run_searches(targets: &mut [InpTarget]) -> std::convert::Infallible {
     .await
 }
 
-/// Every queued post, in post order.
+/// The queued posts in post order, at most `most` of them.
 fn queued_asg_inp(
     user: &crate::server::event_queue::EventUser,
     cx: &mut std::task::Context<'_>,
+    most: usize,
 ) -> Vec<crate::server::event_queue::CircuitEvent> {
     let mut posted = Vec::new();
-    while let std::task::Poll::Ready(event) = user.poll_next(cx) {
+    while posted.len() < most
+        && let std::task::Poll::Ready(event) = user.poll_next(cx)
+    {
         posted.push(event);
     }
     posted
@@ -2272,6 +2291,14 @@ impl AsgState {
     pub fn result(&self, index: usize) -> bool {
         self.results.get(index).copied().unwrap_or(false)
     }
+
+    /// C `asLibRoutines.c:1048`:
+    /// `!(pasg->inpBad & pasgrule->inpUsed) && (pasgrule->result==1)`.
+    /// A bad input the rule READS disables it; a bad input elsewhere in the
+    /// group is none of this rule's business.
+    fn calc_passes(&self, bad: u32, index: usize, rule: &AccessRule) -> bool {
+        rule.calc.is_none() || bad & rule.inp_used == 0 && self.result(index)
+    }
 }
 
 impl AccessSecurityGroup {
@@ -2313,14 +2340,32 @@ impl AccessSecurityGroup {
         self.state.load().bad(self.declared())
     }
 
-    /// Apply `event`, then `asComputeAsg` as `asCa.c:161` runs it.
-    fn deliver(&self, index: u8, event: InpEvent) {
-        self.state.rcu(|state| {
-            let mut state = AsgState::clone(state);
+    /// Apply `event`, then `asComputeAsg` as `asCa.c:161` runs it. True when
+    /// a rule's CALCs then let through what they did not, or the reverse.
+    fn deliver(&self, index: u8, event: InpEvent) -> bool {
+        let mut changed = false;
+        self.state.rcu(|before| {
+            let mut state = AsgState::clone(before);
             state.apply(index, event);
             state.compute(&self.rules);
+            changed = self.calcs_differ(before, &state);
             state
         });
+        changed
+    }
+
+    fn calcs_differ(&self, a: &AsgState, b: &AsgState) -> bool {
+        let declared = self.declared();
+        let (bad_a, bad_b) = (a.bad(declared), b.bad(declared));
+        let (in_a, in_b) = (self.p4p_inputs(a), self.p4p_inputs(b));
+        self.rules
+            .iter()
+            .enumerate()
+            .any(|(ix, rule)| a.calc_passes(bad_a, ix, rule) != b.calc_passes(bad_b, ix, rule))
+            || self
+                .p4p_rules
+                .iter()
+                .any(|rule| rule.calcs_hold(&in_a) != rule.calcs_hold(&in_b))
     }
 }
 
@@ -2468,12 +2513,16 @@ impl AccessSecurityConfig {
 
     /// Deliver `event` to input `index` of group `asg` and rerun the CALCs
     /// that read it: an `asCa.c` callback followed by `asComputeAsg`. The
-    /// single path into the inputs' state, whoever reads the link. The caller
-    /// then signals whatever holds rights computed from this policy.
-    pub fn deliver_input(&self, asg: &[u8], index: u8, event: InpEvent) {
-        if let Some(group) = self.asg.get(asg) {
-            group.deliver(index, event);
-        }
+    /// single path into the inputs' state, whoever reads the link.
+    ///
+    /// True when a rule then lets through what it did not, or the reverse: the
+    /// caller signals whatever holds rights computed from this policy. Any
+    /// other event leaves every right as it was, and C calls no client back
+    /// for it (`asComputePvt`'s `oldaccess != access`).
+    pub fn deliver_input(&self, asg: &[u8], index: u8, event: InpEvent) -> bool {
+        self.asg
+            .get(asg)
+            .is_some_and(|group| group.deliver(index, event))
     }
 
     /// Whether `other` is this same load of the file, whose input state it
@@ -2764,11 +2813,7 @@ impl AccessSecurityConfig {
             if !rule.method.holds(method) || !rule.authority.holds(authority) {
                 continue;
             }
-            // C `asLibRoutines.c:1048`:
-            // `!(pasg->inpBad & pasgrule->inpUsed) && (pasgrule->result==1)`.
-            // A bad input the rule READS disables it; a bad input elsewhere
-            // in the group is none of this rule's business.
-            if rule.calc.is_some() && (bad & rule.inp_used != 0 || !state.result(index)) {
+            if !state.calc_passes(bad, index, rule) {
                 continue;
             }
             // C `asLibRoutines.c:1041-1042`: a matching rule sets
@@ -7970,6 +8015,50 @@ mod as_ca_task_tests {
         }
     }
 
+    /// `asCaTask` is a thread of its own, so inputs that keep posting take
+    /// turns with the band: a callback behind the watcher finds one event
+    /// queue of the posts delivered, not all of them.
+    #[epics_macros_rs::epics_test]
+    async fn a_turn_delivers_one_event_queue_of_the_posts_waiting() {
+        use crate::runtime::task::{CallbackPriority, spawn_background};
+        let turn = crate::server::event_queue::event_que_size();
+        let inputs = turn + 50;
+        let db = Arc::new(PvDatabase::new());
+        let mut acf = String::new();
+        for i in 0..inputs {
+            db.add_record(&format!("rv{i}"), Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+            acf += &format!("ASG(G{i}) {{ INPA(rv{i}) RULE(1,READ) }}\n");
+        }
+        let cell = serve_acf(&db, Some(parse_acf(&acf).unwrap()));
+        cell.wait_served();
+        let delivered = || {
+            let cfg = cell.load_full().unwrap();
+            spawn_background(CallbackPriority::Medium, async move {
+                let states = cfg.asg.values().map(|group| group.state());
+                states.filter(|state| state.value(0) == 1.0).count()
+            })
+        };
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(CallbackPriority::Medium, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        for i in 0..inputs {
+            db.put_record_field_from_ca(&format!("rv{i}"), "VAL", EpicsValue::Double(1.0))
+                .await
+                .unwrap();
+        }
+        let behind = delivered();
+        drop(release);
+        assert_eq!(behind.await.unwrap(), turn);
+        assert_eq!(delivered().await.unwrap(), inputs);
+    }
+
     /// `read_acf` awaited from cbMedium leaves cbMedium free while the file is
     /// read: the fifo's writer waits for a second cbMedium future, which a read
     /// on the band never lets run. Under tokio the seam it replaced panicked
@@ -8143,7 +8232,7 @@ mod as_ca_task_tests {
             return;
         }
         let db = rv_db(0.0).await;
-        let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
+        let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A%2") } }"#).unwrap();
         let cell = serve_acf(&db, Some(cfg));
         cell.wait_served_async().await;
         for k in 1..=50 {
@@ -8331,7 +8420,7 @@ mod as_ca_task_tests {
             .unwrap();
         assert!(!watch.attach(&db, &cfg).await);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert_ne!(queued_asg_inp(&watch.user, &mut cx).len(), 0);
+        assert_ne!(queued_asg_inp(&watch.user, &mut cx, usize::MAX).len(), 0);
     }
 
     type Monitor = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;
@@ -8593,15 +8682,85 @@ mod as_ca_task_tests {
         let acf = r#"ASG(DEFAULT) { INPA("far:permit") RULE(1,READ) { CALC("A>1") } }"#;
         let (_cell, iocs) = served_beside_others(&db, acf).await;
         iocs.wait_monitored("far:permit").await;
-        for (update, signals) in [
-            (far(5.0, 0), 1),
-            (Err(CaError::ServerError(eca::ECA_GETFAIL)), 0),
-            (Err(CaError::Disconnected), 1),
+        for (what, update, signals) in [
+            ("a rule passes", far(5.0, 0), 1),
+            (
+                "a failed get",
+                Err(CaError::ServerError(eca::ECA_GETFAIL)),
+                0,
+            ),
+            ("it still passes", far(6.0, 0), 0),
+            ("its input is INVALID", far(6.0, 3), 1),
+            ("and stays so", far(7.0, 3), 0),
+            ("valid, and the rule fails", far(1.0, 0), 0),
+            ("it passes again", far(5.0, 0), 1),
+            ("disconnected", Err(CaError::Disconnected), 1),
         ] {
             let before = asg_change_generation();
             iocs.post("far:permit", update);
-            assert_eq!(asg_change_generation() - before, signals);
+            assert_eq!(asg_change_generation() - before, signals, "{what}");
         }
+    }
+
+    /// `asComputePvt` calls a client back when its access changed, not for
+    /// each event of an input.
+    #[epics_macros_rs::epics_test]
+    async fn a_record_that_changes_no_rule_signals_nothing() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let db = rv_db(0.0).await;
+        let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
+        let cell = serve_acf(&db, Some(cfg));
+        cell.wait_served_async().await;
+        wait_state(&cell, |s| s.bad(1) == 0).await;
+        let before = asg_change_generation();
+        // Seen in the state, a post is behind the signals of those before it.
+        for (value, signals) in [(5.0, None), (6.0, Some(1)), (7.0, Some(1)), (0.0, None)] {
+            db.put_record_field_from_ca("rv", "VAL", EpicsValue::Double(value))
+                .await
+                .unwrap();
+            wait_state(&cell, |s| s.value(0) == value).await;
+            if let Some(signals) = signals {
+                assert_eq!(asg_change_generation() - before, signals, "at {value}");
+            }
+        }
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while asg_change_generation() - before < 2 {
+            assert!(std::time::Instant::now() < deadline, "the loss unsignalled");
+            crate::runtime::task::sleep_background(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(asg_change_generation() - before, 2);
+    }
+
+    #[test]
+    fn an_input_event_tells_whether_it_changed_a_rule() {
+        let number = |number| InpEvent::Pva {
+            reading: None,
+            number: Some(number),
+        };
+        let cfg = parse_p4p_acf(
+            r#"ASG(G) { INPA(x) INPB(y) RULE(1,PUT) { CALC("A==0") } RULE(1,READ) }"#,
+            |_| Default::default(),
+        )
+        .unwrap();
+        for (what, index, event, changes) in [
+            ("p4p's rule had no number", 0, number(0.0), true),
+            ("the same number", 0, number(0.0), false),
+            ("another", 0, number(5.0), true),
+            ("which fails as well", 0, number(6.0), false),
+            (
+                "p4p's 0 for a lost channel",
+                0,
+                InpEvent::Disconnected,
+                true,
+            ),
+            ("an input no rule reads", 1, number(1.0), false),
+            ("an input the group has not", 7, number(1.0), false),
+        ] {
+            assert_eq!(cfg.deliver_input(b"G", index, event), changes, "{what}");
+        }
+        assert!(!cfg.deliver_input(b"H", 0, number(1.0)), "no such group");
     }
 
     #[epics_macros_rs::epics_test]

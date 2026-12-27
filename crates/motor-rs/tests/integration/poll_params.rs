@@ -15,6 +15,7 @@ use asyn_rs::port::InterfaceMask;
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::sync::mpsc;
 use motor_rs::builder::{AxisSetup, MotorBuilder};
 use motor_rs::controller_port::{
     AxisUser, ControllerParams, FinishedWrite, ParamDelta, ParamWrite, WriteHook, WriteOutcome,
@@ -25,7 +26,6 @@ use motor_rs::device_support::MotorAxis;
 use motor_rs::devices::{register_axis, register_controller_port};
 use motor_rs::poll_loop::MotorPollLoop;
 use motor_rs::trace::TraceUser;
-use tokio::sync::mpsc;
 
 struct Axis(Arc<Mutex<MotorStatus>>);
 

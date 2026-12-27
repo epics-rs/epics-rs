@@ -27,34 +27,48 @@ option -w;
 #include "seqPVmacros.h"
 
 %%#include "chantler.h"
+%%static epicsMutex energyPuts;
 
 #define IDLE_WAIT   (0.10)
-#define PVPUT_WAIT  (0.01)
 #define ENERGY_WAIT (1.50)
 #define FILTER_WAIT (0.20)
+#define ENERGY_QUEUE 100
+
+/* EvFlag, with every event queued for pvGetQ: a flag would hide a put right
+** behind the connect */
+#define EvQueue(_VAR_) ; \
+	monitor _VAR_; \
+	evflag _VAR_##_mon; \
+	syncq _VAR_ to _VAR_##_mon ENERGY_QUEUE
 
 
 /*****************************************************************************
  ***                            Passed parameters                          ***
  *****************************************************************************/
-PV(int,b1,"{BP}{B1}",EvFlag);			/* filter control bit0 */
-PV(int,b2,"{BP}{B2}",EvFlag);			/* filter control bit1 */
-PV(int,b3,"{BP}{B3}",EvFlag);			/* filter control bit2 */
-PV(int,b4,"{BP}{B4}",EvFlag);			/* filter control bit3 */
+PV(int,b1,"{BP}{B1}",EvQueue);			/* filter control bit0 */
+PV(int,b2,"{BP}{B2}",EvQueue);			/* filter control bit1 */
+PV(int,b3,"{BP}{B3}",EvQueue);			/* filter control bit2 */
+PV(int,b4,"{BP}{B4}",EvQueue);			/* filter control bit3 */
 PV(double,monoenergy,"{M}",EvFlag);	/* monochromator energy */
 
 PV(int,displayBit1,"{P}{H}displayBit1{B}",NoMon);		/* filter display bit0 */
 PV(int,displayBit2,"{P}{H}displayBit2{B}",NoMon);		/* filter display bit1 */
 PV(int,displayBit3,"{P}{H}displayBit3{B}",NoMon);		/* filter display bit2 */
 PV(int,displayBit4,"{P}{H}displayBit4{B}",NoMon);		/* filter display bit3 */
-PV(double,displayEnergy,"{P}{H}displayEnergy",Monitor);	/* monochromator energy */
+PV(double,displayEnergy,"{P}{H}displayEnergy",NoMon);	/* monochromator energy */
+PV(double,displayPosted,"{P}{H}displayEnergy",EvQueue);
 
 
 /*****************************************************************************
  ***                                Common PVs                             ***
  *****************************************************************************/
-PV(int,selectenergy,"{P}{H}useMono",EvFlag);    /* energy select */
-PV(double,localenergy,"{P}{H}E:local",EvFlag);  /* local energy */
+PV(int,selectenergy,"{P}{H}useMono",Monitor);   /* energy select */
+PV(int,useMono,"{P}{H}useMono",NoMon);	/* selectenergy as it is now */
+/* The events of useMono, for asked(). It comes before localPosted, so that a
+** useMono put behind an energy heard there is never the first. */
+PV(int,monoPosted,"{P}{H}useMono",EvQueue);
+PV(double,localenergy,"{P}{H}E:local",NoMon); /* local energy */
+PV(double,localPosted,"{P}{H}E:local",EvQueue);
 
 /* combined thickness (and units) of selected filters, by material, mm */
 PV(double,filterAl,"{P}{H}filterAl",NoMon);
@@ -74,7 +88,7 @@ PV(int,bitflg,"{P}{H}bitFlag{B}",NoMon);
 PV(short,bitsts,"{P}{H}status{B}",NoMon);
 PV(short,bankctl,"{P}{H}bank{B}",EvFlag);
 
-PV(short,filpos,"{P}{H}fPos{B}",EvFlag);
+PV(short,filpos,"{P}{H}fPos{B}",EvQueue);
 PV(string,a00,"{P}{H}fPos{B}.ZRST",NoMon);
 PV(string,a01,"{P}{H}fPos{B}.ONST",NoMon);
 PV(string,a02,"{P}{H}fPos{B}.TWST",NoMon);
@@ -127,22 +141,305 @@ short bits[16];             /* bit patterns for each of the thicknesses */
 double xmit[16];            /* transmission of all of the filter combinations */
 /* C defect fixed: C took an fPos outside 0..15, which the mbbo accepts, as
 ** an index into bits/xmit and as a shift count; such a position selects
-** nothing. pf4 runs without +s, so a monitor can rewrite filpos between a
+** nothing. pf4 runs without +s, so ss links can rewrite filpos between a
 ** check and its use. The state set copies it once into pos, which only it
 ** writes, and checks and indexes the copy. */
 short pos;
 #define LEGAL_POS(p) ((p) >= 0 && (p) < 16)
+#define BLADES ((b4<<3)|(b3<<2)|(b2<<1)|b1)
+
+/* C defect fixed: a state that had time for an operator's event took it for
+** what was asked last, or cleared it. Here asked() alone takes the events of
+** the blades, fPos, E:local, useMono and the bank, in a state set that waits
+** for nothing, so in the order they come, and says what they ask for:
+** - The first event of a PV after each connect is where it is: nobody asked for
+**   that. A blade that the last position put did not reach is put there then.
+** - A later one that brings what is known asks for nothing: the program put it,
+**   an alarm came or went, or the IOC was gone too shortly for ss links to see
+**   it. One that brings something else is an operator's; after such a gap that
+**   can be wrong.
+** - The last one counts: a position or the blades, an energy or the mono. Of
+**   two at once it is the blades, and the mono.
+** What is asked waits for the bank and for the first calculation: until then
+** bits is all 0, and C drove a position with a blade put in by then. */
+#define FPOS   16               /* beside the blades' bits */
+#define LOCAL  32
+#define SWITCH 64
+#define BANK   128
+#define SHOWS  256              /* all display bits: only their connects count */
+#define GET_WAIT 10.0           /* that of a pvGet */
+#define AWAY(_BIT_) (!(linked & (_BIT_)))
+#define BANK_ON (bankctl && !AWAY(BANK))
+#define EVENT (efTest(b1_mon) || efTest(b2_mon) || efTest(b3_mon) || \
+	efTest(b4_mon) || efTest(filpos_mon) || efTest(localPosted_mon) || \
+	efTest(displayPosted_mon) || efTest(monoPosted_mon) || \
+	efTest(bankctl_mon))
+#define CONNECTED (((pvConnected(displayBit1) && pvConnected(displayBit2) && \
+	pvConnected(displayBit3) && pvConnected(displayBit4))<<8)| \
+	(pvConnected(bankctl)<<7)|(pvConnected(monoPosted)<<6)| \
+	(pvConnected(localPosted)<<5)|(pvConnected(filpos)<<4)| \
+	(pvConnected(b4)<<3)|(pvConnected(b3)<<2)|(pvConnected(b2)<<1)| \
+	pvConnected(b1))
+int   linked;                   /* those that have come, and are connected */
+short known;                    /* the blades as last heard or put */
+short knownPos;                 /* and fPos */
+short owed;                     /* blades the last position did not reach */
+short calculated;
+evflag gathered;                /* all have come, or their time is up */
+evflag moved;                   /* the display bits are to follow the blades, */
+evflag bladesAsked;             /* and fPos too */
+evflag posAsked;                /* the blades are to follow fPos */
+evflag posted;                  /* fPos has come again, as it was */
+evflag energyAsked;             /* typedEnergy is to stand, without the mono */
+evflag energyHeard;             /* E:local has come */
+evflag switched;                /* useMono has been changed */
+evflag bankAsked;
+%%static epicsMutex meeting;
+
+#define SHOW_BITS { \
+	PVPUT(displayBit1, b1); \
+	PVPUT(displayBit2, b2); \
+	PVPUT(displayBit3, b3); \
+	PVPUT(displayBit4, b4); \
+}
+/* C defect fixed: C put the bank wherever it had to, so also on over the off
+** that a restarted IOC has saved. idle alone puts it, once it has been heard. */
+short bankTo;                   /* what it is to be, if it is on */
+#define PUT_BANK(_TO_) { if (bankTo < _TO_) bankTo = _TO_; }
+
+/* fPos for the blades as they are */
+#define SHOW_BLADES { \
+	pos = numInArray(16,bits,BLADES); \
+	posIs(pos); \
+	PVPUT(filpos,pos); \
+	PVPUT(bitflg,(1 << pos)); \
+	PVPUT(bitsts,bits[pos]); \
+}
+/* A blade as bits[pos] has it */
+#define PUT_BLADE(_VAR_,_BIT_,_DISPLAY_) { \
+	bladeIs(_BIT_,bits[pos]); \
+	_VAR_ = (bits[pos] & (_BIT_)) != 0; \
+	if (pvPut(_VAR_,SYNC) == pvStatOK) reached(_BIT_); \
+	PVPUT(_DISPLAY_,(bits[pos] & (_BIT_)) != 0); \
+}
 double energytimeout;
 
 /* C defect fixed: C clears localenergy_mon a moment after its own put to
 ** E:local, and an echo that comes later was taken for an operator's change,
 ** which switches useMono off. The two banks' programs also share E:local, so
-** a put of the other one comes at any time. Both put the monochromator energy
-** to displayEnergy first: an E:local equal to it, NaN included, is not an
-** operator's. */
-#define FOLLOW_MONO {PVPUT(displayEnergy,monoenergy); PVPUT(localenergy,displayEnergy);}
-#define LOCAL_IS_MONO (localenergy == displayEnergy || \
-	(localenergy != localenergy && displayEnergy != displayEnergy))
+** a put of the other one comes at any time. A program puts the mono's energy
+** to displayEnergy and then to E:local, under one lock for all of the IOC, so
+** the programs' E:locals come in the order displayEnergy has shown them:
+** judgeLocal() pairs off as many as it can, and the rest are an operator's.
+** An energy of 0 is none: the mono has not been heard yet, or nobody has given
+** an E:local. The bank then stays at the energy it has, and takes the mono's
+** only for its first one, so with useMono off it does not follow the mono. C
+** put a 0 to E:local and calculated with it, and at its start put the mono's
+** energy over an operator's E:local with useMono off. */
+#define SHOW_MONO { \
+	%{epicsGuard<epicsMutex> puts(energyPuts);}% \
+	PVPUT(displayEnergy,monoenergy); \
+	pvGet(useMono,SYNC); \
+	if (useMono && displayEnergy != 0.0) PVPUT(localenergy,displayEnergy); \
+}
+/* The operator's energy again if a mono's has come after it. */
+#define KEEP_LOCAL { \
+	%{epicsGuard<epicsMutex> puts(energyPuts);}% \
+	PVPUT(selectenergy,0); \
+	pvGet(localenergy,SYNC); \
+	pvGet(displayEnergy,SYNC); \
+	if (SAME(localenergy,displayEnergy)) PVPUT(localenergy,typedEnergy); \
+}
+#define SAME(a,b) ((a) == (b) || ((a) != (a) && (b) != (b)))
+
+short  heard;                   /* there were E:locals to judge, */
+short  typed;                   /* an operator's among them; */
+double typedEnergy;             /* the last of these */
+double keV;                     /* what the bank is calculated for */
+short  missed;                  /* a queue may have lost an event */
+double shown[ENERGY_QUEUE];     /* displayEnergy: the last one judged, */
+int    nShown;                  /* and those since */
+/* The best way to pair the E:locals so far, the last pair with shown[i]: a
+** NOT_PAIRED for each E:local left over, the last of them in left[i], and 1
+** for each shown energy passed over between two pairs. */
+int    cost[ENERGY_QUEUE];
+double left[ENERGY_QUEUE];
+#define NOT_PAIRED 1000
+#define NO_WAY     (ENERGY_QUEUE * NOT_PAIRED)
+
+void takeShown(void)
+{
+	while (pvGetQ(displayPosted)) {
+		if (nShown == ENERGY_QUEUE) {
+			missed = 1;
+			nShown = 0;
+		}
+		shown[nShown] = displayPosted;
+		cost[nShown] = nShown ? NO_WAY : 0;
+		nShown++;
+	}
+}
+
+void judgeLocal(void)
+{
+	int    i, best, n;
+	double bestLeft, last, was;
+
+	n = 0;
+	missed = 0;
+	if (!nShown) nShown = 1;
+	efClear(localPosted_mon);
+	efClear(displayPosted_mon);
+	takeShown();
+	for (was = localPosted; pvGetQ(localPosted); was = localPosted) {
+		takeShown();
+		if ((!n++ && AWAY(LOCAL)) || SAME(localPosted,was)) continue;
+		best = NO_WAY;
+		for (i = 0; i < nShown; i++) {
+			if (cost[i] <= best) {
+				best = cost[i];
+				bestLeft = left[i];
+			} else if (SAME(localPosted,shown[i])) {
+				cost[i] = best++;
+				left[i] = bestLeft;
+			} else best++;
+			if (!SAME(localPosted,shown[i])) {
+				cost[i] += NOT_PAIRED;
+				left[i] = localPosted;
+			}
+		}
+	}
+	best = NO_WAY;
+	for (i = 0; i < nShown; i++) {
+		if (cost[i] <= best) {
+			best = cost[i];
+			last = left[i];
+		} else if (i < nShown-1) best++;
+	}
+	heard = n > 0;
+	typed = best >= NOT_PAIRED && !missed && n < ENERGY_QUEUE;
+	if (typed) typedEnergy = last;
+	/* All but the last have had their E:local. */
+	shown[0] = shown[nShown-1];
+	nShown = 1;
+	cost[0] = 0;
+}
+
+void bladeIs(int bit, int all)
+{
+	%{epicsGuard<epicsMutex> look(meeting);}%
+	known = (known & ~bit) | (all & bit);
+	owed |= bit;
+}
+
+void reached(int bit)
+{
+	%{epicsGuard<epicsMutex> look(meeting);}%
+	owed &= ~bit;
+}
+
+void posIs(int at)
+{
+	%{epicsGuard<epicsMutex> look(meeting);}%
+	knownPos = at;
+}
+
+/* later: not the first event since the connect, and something else than _WAS_ */
+#define HEAR(_VAR_,_BIT_,_WAS_) { \
+	efClear(_VAR_##_mon); \
+	was = _WAS_; \
+	while (pvGetQ(_VAR_)) { \
+		if (((linked | event) & (_BIT_)) && _VAR_ != was) later |= (_BIT_); \
+		was = _VAR_; \
+		event |= (_BIT_); \
+	} \
+}
+
+/* Neither a position that waits nor one that did not reach all blades */
+#define DROP_POS { \
+	efClear(posAsked); \
+	owed = 0; \
+}
+
+/* last ends the time before the first calculation. */
+void asked(int last)
+{
+	%{epicsGuard<epicsMutex> look(meeting);}%
+	int up, event, first, later, differ, was;
+
+	up = CONNECTED;
+	judgeLocal();
+	event = heard<<5;
+	later = 0;
+	HEAR(filpos,FPOS,knownPos)
+	HEAR(b1,1,known & 1)
+	HEAR(b2,2,known>>1 & 1)
+	HEAR(b3,4,known>>2 & 1)
+	HEAR(b4,8,known>>3 & 1)
+	HEAR(monoPosted,SWITCH,monoPosted)
+	event |= efTestAndClear(bankctl_mon)<<7;
+	first = event & ~linked;
+	if (up & ~linked & SHOWS) efSet(moved);
+	linked = ((linked & up) | event | (up & SHOWS)) & CONNECTED;
+
+	if (first & FPOS) {
+		/* A restarted IOC shows what it has saved, or nothing; one asked for
+		** and shown again still is. */
+		if (calculated) {
+			if (filpos != knownPos) DROP_POS
+			if (!efTest(posAsked)) efSet(bladesAsked);
+		}
+		knownPos = -1;
+	}
+	if (calculated && (event & FPOS) && filpos == knownPos) {
+		efSet(posted);
+	} else if ((later & FPOS) && LEGAL_POS(filpos)) {
+		efClear(bladesAsked);
+		efSet(posAsked);
+	}
+	if (event & FPOS) knownPos = filpos;
+	differ = event & (BLADES ^ known);
+	if (later & (calculated ? differ : FPOS-1)) {
+		DROP_POS
+		efSet(bladesAsked);
+	}
+	if (differ) {
+		known ^= differ;
+		efSet(moved);
+		if (differ & owed) efSet(posAsked);
+		if (calculated) efSet(bladesAsked);
+	}
+	owed &= ~event;
+
+	/* With the bank off useMono stays, as in C. */
+	if (typed && monoPosted && (bankctl || AWAY(BANK))) {
+		efClear(switched);
+		efSet(energyAsked);
+	} else if (heard) efSet(energyHeard);
+	if (later & SWITCH) {
+		if (monoPosted) efClear(energyAsked);
+		efSet(switched);
+	}
+	/* The mono's goes over what a restarted IOC has saved. */
+	if ((first & (LOCAL|SWITCH)) && monoenergy != 0.0) efSet(monoenergy_mon);
+
+	/* init starts with the bank as it is then. */
+	if ((event & BANK) && efTest(gathered)) efSet(bankAsked);
+	if (last) calculated = 1;
+}
+
+/* pos for filterPos: what is asked for, or again what fPos has. No connect of
+** fPos comes between the flag and the copy. */
+int posTaken(int again)
+{
+	%{epicsGuard<epicsMutex> look(meeting);}%
+
+	if (again ? efTest(bladesAsked) || !efTestAndClear(posted) :
+		!efTestAndClear(posAsked)) return 0;
+	pos = filpos;
+	if (!again) owed |= (FPOS-1) & ~(linked & CONNECTED);
+	return 1;
+}
 
 %{
 static double TiAbsorptionLength(double);
@@ -163,18 +460,11 @@ ss pf4
 
     state init
     {
-        when()
+        when( efTest(gathered) )
         {
             energytimeout = 0.0;
             SNLtaskName = macValueGet("name");
 
-            pvGet(b1,SYNC); PVPUT(displayBit1, b1);
-            pvGet(b2,SYNC); PVPUT(displayBit2, b2);
-            pvGet(b3,SYNC); PVPUT(displayBit3, b3);
-            pvGet(b4,SYNC); PVPUT(displayBit4, b4);
-            pvGet(filpos,SYNC);
-            pvGet(bankctl,SYNC);
-            pvGet(monoenergy,SYNC);
             pvGet(debug_flag,SYNC);
 
             pvGet(f1,SYNC);
@@ -187,13 +477,11 @@ ss pf4
             pvGet(z3,SYNC);
             pvGet(z4,SYNC);
 
-            FOLLOW_MONO
-
-            efClear(b1_mon);
-            efClear(b2_mon);
-            efClear(b3_mon);
-            efClear(b4_mon);
-
+            /* C defect fixed: C clears the events after the puts, and forgets
+            ** what has changed since the gets. The gets set the events too, so
+            ** the place to clear them is between the two. The mono has no get:
+            ** its IOC may be away, and of two things an operator does while a
+            ** get waits nobody knows the later one. Its event brings it. */
             efClear(f1_mon);
             efClear(f2_mon);
             efClear(f3_mon);
@@ -204,12 +492,10 @@ ss pf4
             efClear(z3_mon);
             efClear(z4_mon);
 
-            efClear(filpos_mon);
-            efClear(bankctl_mon);
-            efClear(selectenergy_mon);
-            efClear(localenergy_mon);
-            efClear(monoenergy_mon);
             efClear(debug_flag_mon);
+
+            efClear(moved);
+            SHOW_BITS
             DEBUG_PRINT(2,"init complete");
 
         } state idle
@@ -220,20 +506,11 @@ ss pf4
     {
         when()
         {
-			PVPUT(displayBit1, b1);
-			PVPUT(displayBit2, b2);
-			PVPUT(displayBit3, b3);
-			PVPUT(displayBit4, b4);
+            SHOW_BLADES
+            efClear(moved);
+            SHOW_BITS
 
-            pos = numInArray(16,bits,((b4<<3)|(b3<<2)|(b2<<1)|b1));
-            PVPUT(filpos,pos);
-            PVPUT(bitflg,(1 << pos));
-            PVPUT(bitsts,bits[pos]);
-
-            bankctl = (bankctl) ? 2 : 0;
-            pvPut(bankctl,SYNC);
-
-            efClear(filpos_mon);
+            PUT_BANK(2)
         } state idle
 
     }
@@ -253,27 +530,22 @@ ss pf4
         when()
         {
             /* Put new filters in */
-            if (bits[pos] & 0x1) {PVPUT(b1,1); PVPUT(displayBit1,1);}
-            if (bits[pos] & 0x2) {PVPUT(b2,1); PVPUT(displayBit2,1);}
-            if (bits[pos] & 0x4) {PVPUT(b3,1); PVPUT(displayBit3,1);}
-            if (bits[pos] & 0x8) {PVPUT(b4,1); PVPUT(displayBit4,1);}
+            if (bits[pos] & 0x1) PUT_BLADE(b1,0x1,displayBit1)
+            if (bits[pos] & 0x2) PUT_BLADE(b2,0x2,displayBit2)
+            if (bits[pos] & 0x4) PUT_BLADE(b3,0x4,displayBit3)
+            if (bits[pos] & 0x8) PUT_BLADE(b4,0x8,displayBit4)
 
             /* Give time for filters to engage */
             epicsThreadSleep(FILTER_WAIT);
 
             /* Take old filters out */
-            if (!(bits[pos] & 0x1)) {PVPUT(b1,0); PVPUT(displayBit1,0);}
-            if (!(bits[pos] & 0x2)) {PVPUT(b2,0); PVPUT(displayBit2,0);}
-            if (!(bits[pos] & 0x4)) {PVPUT(b3,0); PVPUT(displayBit3,0);}
-            if (!(bits[pos] & 0x8)) {PVPUT(b4,0); PVPUT(displayBit4,0);}
+            if (!(bits[pos] & 0x1)) PUT_BLADE(b1,0x1,displayBit1)
+            if (!(bits[pos] & 0x2)) PUT_BLADE(b2,0x2,displayBit2)
+            if (!(bits[pos] & 0x4)) PUT_BLADE(b3,0x4,displayBit3)
+            if (!(bits[pos] & 0x8)) PUT_BLADE(b4,0x8,displayBit4)
 
             PVPUT(bitflg,(1 << pos));
             PVPUT(bitsts,bits[pos]);
-
-            efClear(b1_mon);
-            efClear(b2_mon);
-            efClear(b3_mon);
-            efClear(b4_mon);
         } state recalcBank
 
     }
@@ -284,8 +556,7 @@ ss pf4
         {
             DEBUG_PRINT(2,"recalcBank");
 
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
     }
 
@@ -308,7 +579,7 @@ ss pf4
                 if( z1==2 || z2==2 || z3==2 || z4==2 ) PVPUT(filterGl,thickZ(2,bankctl,b1,b2,b3,b4,z1,z2,z3,z4,f1,f2,f3,f4));
 
                 pos = filpos;
-                if( LEGAL_POS(pos) )
+                if( calculated && LEGAL_POS(pos) )
                 {
                     PVPUT(trans,xmit[pos]);
                     if( trans > 0.0 ) PVPUT(invtrans,1/trans);
@@ -317,37 +588,50 @@ ss pf4
                     PVPUT(bitflg,(1 << pos));
                 }
 
-                bankctl = (bankctl) ? 1 : 0;
-                pvPut(bankctl,SYNC);
-
-                sprintf(msg,"filter bank changed value to %d",bankctl);
+                PUT_BANK(1)
+                sprintf(msg,"filter bank changed value to %d",bankTo);
             }
             else if( bankctl == 3 )
             {
+                efClear(energyHeard);
                 pvGet(localenergy,SYNC);
-                efClear(localenergy_mon);
-                RecalcFilters(localenergy,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
+                if( localenergy != 0.0 ) keV = localenergy;
+                else if( keV == 0.0 ) keV = monoenergy;
+                if( keV != 0.0 )
+                {
+                    energytimeout = 0.0;    /* this is the newest energy */
+                    RecalcFilters(keV,bits,xmit,debug_flag,bankctl,z1,z2,z3,z4,f1,f2,f3,f4,other1,other2,other3,other4);
 
-                /* set button names to transmission factors */
-                sprintf(a00,"%.3e",xmit[0]); pvPut(a00,SYNC);
-                sprintf(a01,"%.3e",xmit[1]); pvPut(a01,SYNC);
-                sprintf(a02,"%.3e",xmit[2]); pvPut(a02,SYNC);
-                sprintf(a03,"%.3e",xmit[3]); pvPut(a03,SYNC);
-                sprintf(a04,"%.3e",xmit[4]); pvPut(a04,SYNC);
-                sprintf(a05,"%.3e",xmit[5]); pvPut(a05,SYNC);
-                sprintf(a06,"%.3e",xmit[6]); pvPut(a06,SYNC);
-                sprintf(a07,"%.3e",xmit[7]); pvPut(a07,SYNC);
-                sprintf(a08,"%.3e",xmit[8]); pvPut(a08,SYNC);
-                sprintf(a09,"%.3e",xmit[9]); pvPut(a09,SYNC);
-                sprintf(a10,"%.3e",xmit[10]); pvPut(a10,SYNC);
-                sprintf(a11,"%.3e",xmit[11]); pvPut(a11,SYNC);
-                sprintf(a12,"%.3e",xmit[12]); pvPut(a12,SYNC);
-                sprintf(a13,"%.3e",xmit[13]); pvPut(a13,SYNC);
-                sprintf(a14,"%.3e",xmit[14]); pvPut(a14,SYNC);
-                sprintf(a15,"%.3e",xmit[15]); pvPut(a15,SYNC);
+                    /* One asked from here on is later than these puts. fPos
+                    ** has to be right first: a put of what it shows is no
+                    ** event. */
+                    if( !calculated )
+                    {
+                        asked(1);
+                        if( efTestAndClear(bladesAsked) ) SHOW_BLADES
+                    }
 
-                PVPUT(bankctl,2);
-                sprintf(msg,"filter bank changed value to %d",bankctl);
+                    /* set button names to transmission factors */
+                    sprintf(a00,"%.3e",xmit[0]); pvPut(a00,SYNC);
+                    sprintf(a01,"%.3e",xmit[1]); pvPut(a01,SYNC);
+                    sprintf(a02,"%.3e",xmit[2]); pvPut(a02,SYNC);
+                    sprintf(a03,"%.3e",xmit[3]); pvPut(a03,SYNC);
+                    sprintf(a04,"%.3e",xmit[4]); pvPut(a04,SYNC);
+                    sprintf(a05,"%.3e",xmit[5]); pvPut(a05,SYNC);
+                    sprintf(a06,"%.3e",xmit[6]); pvPut(a06,SYNC);
+                    sprintf(a07,"%.3e",xmit[7]); pvPut(a07,SYNC);
+                    sprintf(a08,"%.3e",xmit[8]); pvPut(a08,SYNC);
+                    sprintf(a09,"%.3e",xmit[9]); pvPut(a09,SYNC);
+                    sprintf(a10,"%.3e",xmit[10]); pvPut(a10,SYNC);
+                    sprintf(a11,"%.3e",xmit[11]); pvPut(a11,SYNC);
+                    sprintf(a12,"%.3e",xmit[12]); pvPut(a12,SYNC);
+                    sprintf(a13,"%.3e",xmit[13]); pvPut(a13,SYNC);
+                    sprintf(a14,"%.3e",xmit[14]); pvPut(a14,SYNC);
+                    sprintf(a15,"%.3e",xmit[15]); pvPut(a15,SYNC);
+                }
+
+                PUT_BANK(2)
+                sprintf(msg,"filter bank changed value to %d",bankTo);
             }
             else
                 sprintf(msg,"invalid filter bank value of %d",bankctl);
@@ -360,21 +644,31 @@ ss pf4
     {
         when( bankctl )
         {
-            pvGet(selectenergy,SYNC);
-            pvGet(localenergy,SYNC);
-            pvGet(monoenergy,SYNC); PVPUT(displayEnergy, monoenergy);
+            efClear(switched);
+            efClear(monoenergy_mon);
 
-            efClear(localenergy_mon);
+            SHOW_MONO
 
             sprintf(msg,"filter bank switched on (%d)",bankctl);
             DEBUG_PRINT(2,msg);
         } state recalcBank
 
-        when( delay(IDLE_WAIT) ) {} state bankOff
+        when( efTestAndClear(moved) ) { SHOW_BITS } state bankOff
     }
 
     state idle
     {
+        option -e;
+
+        /* A bank just put to 3 is calculated before a position moves blades. */
+        entry { asked(0); }
+
+        when( bankTo && !AWAY(BANK) )
+        {
+            bankctl = (bankctl) ? bankTo : 0;
+            if( pvPut(bankctl,SYNC) != pvStatDISCONN ) bankTo = 0;
+        } state idle
+
         /* Debug level change */
         when( efTestAndClear(debug_flag_mon) )
         {
@@ -382,33 +676,36 @@ ss pf4
             DEBUG_PRINT(1,msg);
         } state idle
 
-        /* E:local follows the monochromator */
-        when( efTest(localenergy_mon) && selectenergy && LOCAL_IS_MONO )
+        /* Local energy change, by an operator */
+        when( efTestAndClear(energyAsked) )
         {
-            efClear(localenergy_mon);
-            energytimeout = ENERGY_WAIT;
-        } state idle
-
-        /* Local energy change */
-        when( efTestAndClear(localenergy_mon) )
-        {
-            PVPUT(selectenergy,0);
-            epicsThreadSleep(PVPUT_WAIT);
-            efClear(selectenergy_mon);
+            KEEP_LOCAL
 
             sprintf(msg,"local energy changed to %f",localenergy);
             DEBUG_PRINT(2,msg);
         } state recalcBank
 
+        when( !selectenergy && efTestAndClear(energyHeard) )
+        {
+            pvGet(localenergy,SYNC);
+            sprintf(msg,"local energy changed to %f",localenergy);
+            DEBUG_PRINT(2,msg);
+        } state recalcBank
+
+        /* E:local follows the monochromator */
+        when( efTestAndClear(energyHeard) )
+        {
+            energytimeout = ENERGY_WAIT;
+        } state idle
+
         /* Energy select (local/monochromator) change */
-        when( efTestAndClear(selectenergy_mon) )
+        when( efTestAndClear(switched) )
         {
             if( selectenergy )
             {
-                FOLLOW_MONO
+                SHOW_MONO
 
-                bankctl = (bankctl) ? 3 : 0;
-                pvPut(bankctl,SYNC);
+                PUT_BANK(3)
             }
 
             sprintf(msg,"using energy local/monochromator changed to %d",selectenergy);
@@ -417,18 +714,16 @@ ss pf4
 
         /* Monochromator energy change */
         when (efTestAndClear(monoenergy_mon)) {
-            if (selectenergy) {
-				FOLLOW_MONO
+            SHOW_MONO
+            if (selectenergy || keV == 0.0) {
 	            energytimeout = ENERGY_WAIT;
 	            sprintf(msg,"monochromator energy changed to %f",monoenergy);
 	            DEBUG_PRINT(2,msg);
-			} else {
-				PVPUT(displayEnergy,monoenergy);
 			}
 		} state idle
 
         /* Filter bank control change */
-        when( efTestAndClear(bankctl_mon) )
+        when( efTestAndClear(bankAsked) )
         {
             sprintf(msg,"filter bank changed to %d, going to state bankControl",bankctl);
             DEBUG_PRINT(2,msg);
@@ -441,8 +736,7 @@ ss pf4
             sprintf(msg,"filters thickness changed to f1=%g, f2=%g, f3=%g, f3=%g",f1,f2,f3,f4);
             DEBUG_PRINT(2,msg);
 
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
 
         /* Filter bank material index change */
@@ -452,8 +746,7 @@ ss pf4
             sprintf(msg,"filters material index changed to z1=%d, z2=%d, z3=%d, z4=%d",z1,z2,z3,z4);
             DEBUG_PRINT(2,msg);
 
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
 
         /* Filter bank "other" material index change */
@@ -467,33 +760,39 @@ ss pf4
 			PVPUT(otherLegal2, isLegalOther(other2));
 			PVPUT(otherLegal3, isLegalOther(other3));
 			PVPUT(otherLegal4, isLegalOther(other4));
-            bankctl = (bankctl) ? 3 : 0;
-            pvPut(bankctl,SYNC);
+            PUT_BANK(3)
         } state idle
 
+        /* Filter position change */
+        when( calculated && BANK_ON && (linked & FPOS) && posTaken(0) )
+        {
+            sprintf(msg,"filter position changed to %d, going to state filterPos",pos);
+            DEBUG_PRINT(2,msg);
+        } state filterPos
+
         /* Filter bit change */
-        when( efTestAndClear(b4_mon) || efTestAndClear(b3_mon) || efTestAndClear(b2_mon) ||
-			efTestAndClear(b1_mon) )
+        when( calculated && !efTest(posAsked) && efTestAndClear(bladesAsked) )
         {
             sprintf(msg,"filter bits changed to (%1.1d%1.1d%1.1d%1.1d), going to state filterBits",
 				b4,b3,b2,b1);
             DEBUG_PRINT(2,msg);
         } state filterBits
 
-        /* Filter position change */
-        when( efTestAndClear(filpos_mon) && bankctl )
+        when( efTestAndClear(moved) )
         {
-            pos = filpos;
-            sprintf(msg,"filter position changed to %d, going to state filterPos",pos);
-            DEBUG_PRINT(2,msg);
-        } state filterPos
+            SHOW_BITS
+            PUT_BANK(2)
+        } state idle
+
+        /* A write of its label posts the position, and as in C the blades go
+        ** where it is by the new calculation. */
+        when( calculated && BANK_ON && posTaken(1) ) {} state filterPos
 
         when( delay(IDLE_WAIT) )
         {
             if( energytimeout > 0.0 && (energytimeout = energytimeout - IDLE_WAIT) <= 0.0 )
             {
-                bankctl = (bankctl) ? 3 : 0;
-                pvPut(bankctl,SYNC);
+                PUT_BANK(3)
 
                 DEBUG_PRINT(2,"energy timeout expired, force recalculation");
             }
@@ -509,6 +808,36 @@ ss pf4
 				pvPut(showTransmission);
 			}
 		} state idle
+    }
+
+}
+
+ss links
+{
+
+    state start
+    {
+        /* The saved position is carried out, unless blades are asked for. */
+        when() { efSet(posAsked); } state links
+    }
+
+    /* C defect fixed: C waited in gets of the blades and fPos, and forgot what
+    ** was asked in that time. */
+    state links
+    {
+        option -t;
+
+        when( EVENT || (linked & ~CONNECTED) || (CONNECTED & ~linked & SHOWS) )
+        {
+            asked(0);
+        } state links
+
+        when( !efTest(gathered) &&
+			delay(GET_WAIT * (AWAY(1) + AWAY(2) + AWAY(4) + AWAY(8) + AWAY(FPOS) +
+				AWAY(SWITCH) + AWAY(BANK))) )
+        {
+            efSet(gathered);
+        } state links
     }
 
 }

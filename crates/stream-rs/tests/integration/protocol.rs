@@ -7,6 +7,7 @@ use std::io::Write;
 
 use stream_rs::converter::ESC;
 use stream_rs::core::{IGNORE_EXTRA_INPUT, commands};
+use stream_rs::error::{capture_stderr, take_captured};
 use stream_rs::protocol::{codes, print_string};
 
 fn proto_file(text: &str) -> (tempfile::TempDir, String) {
@@ -18,6 +19,22 @@ fn proto_file(text: &str) -> (tempfile::TempDir, String) {
         .unwrap();
     let path = path.to_str().unwrap().to_string();
     (dir, path)
+}
+
+/// The bytes of the protocol's one `out`, without their escapes.
+fn sent(core: &common::Core) -> String {
+    let code = core.lock().commands.borrow().clone();
+    let mut code = code.bytes().iter();
+    assert_eq!(code.next(), Some(&commands::OUT));
+    let mut sent = Vec::new();
+    while let Some(&c) = code.next() {
+        match c {
+            codes::EOS => break,
+            ESC => sent.push(*code.next().unwrap()),
+            c => sent.push(c),
+        }
+    }
+    String::from_utf8(sent).unwrap()
 }
 
 #[test]
@@ -89,4 +106,97 @@ fn a_record_reads_the_protocol_variables() {
     let c = core.lock();
     assert_eq!(c.in_terminator.borrow().bytes(), b"\r\n");
     assert_eq!(c.out_terminator.borrow().bytes(), b"\r\n");
+}
+
+/// A terminator is sent and looked for as it is stored.
+#[test]
+fn a_terminator_is_stored_as_the_bytes_written() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    common::setup();
+    let (_dir, path) = proto_file(
+        "p { interminator = 0x01 \"\\x02\" ESC \"\\r\"; outterminator = STX \"\\e\"; out \"a\"; }\n",
+    );
+    let (core, ok) = common::load(&path, "p", "rec", &[]);
+    assert!(ok);
+    let c = core.lock();
+    assert_eq!(c.in_terminator.borrow().bytes(), b"\x01\x02\x1b\r");
+    assert_eq!(c.out_terminator.borrow().bytes(), b"\x02\x1b");
+}
+
+#[test]
+fn a_reference_in_its_own_value_is_refused() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    common::setup();
+    let (_dir, path) = proto_file(
+        "y = $1;\n\
+         p { out $1; }\n\
+         twice { out $1 $1; }\n\
+         h { out $@init; @init { cr $@init; } }\n",
+    );
+    for (protocol, name) in [
+        ("p($1)", "1"),
+        ("p($2,$3,$1)", "1"),
+        ("p($y)", "1"),
+        ("h", "@init"),
+    ] {
+        capture_stderr();
+        let (_core, ok) = common::load(&path, protocol, "rec", &[]);
+        let said = String::from_utf8(take_captured()).unwrap();
+        assert!(!ok, "{protocol}");
+        let want = format!("The value of ${name} refers to itself\n");
+        assert!(said.contains(&want), "{protocol}: {said}");
+    }
+    for (protocol, bytes) in [("p($2,$3,65)", "A"), ("twice($2,65)", "AA")] {
+        let (core, ok) = common::load(&path, protocol, "rec", &[]);
+        assert!(ok, "{protocol}");
+        assert_eq!(sent(&core), bytes, "{protocol}");
+    }
+}
+
+#[test]
+fn text_after_a_variable_in_quotes_is_text_of_the_string() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    common::setup();
+    const FOLDED: &str = "t.proto line 3: Blanks after a variable in a quoted string";
+    for (string, bytes, told) in [
+        (r#""\$1#Y""#, "A#Y", false),
+        (r#""\$1 #Y""#, "A #Y", false),
+        (r#""\${x}#Y""#, "b#Y", false),
+        (r#""\$x#Y""#, "b#Y", false),
+        (r#""\$x #Y""#, "b #Y", false),
+        (r#""\$1 'Y'""#, "A 'Y'", false),
+        (r#""\$1 X""#, "A X", false),
+        (r#""\$1   X""#, "A X", true),
+        (r#""\${x}  X""#, "b X", true),
+        (r#""\$x  X""#, "b X", true),
+        ("\"\\$1\tX\"", "A X", true),
+        ("\"\\$x\n  X\"", "b X", true),
+        (r#""\$1  ""#, "A ", true),
+        (r#""\$1\x20\x20X   Y""#, "A  X   Y", false),
+        (r#""\$x\x20\x20X""#, "b  X", false),
+        (r#""\$x\r""#, "b\r", false),
+        (r#""\$x\"Y""#, "b\"Y", false),
+        (r#""\$x\$2""#, "bC", false),
+        (r#""\$1\$2   X""#, "AC X", true),
+        (r#""\$1" # Y"#, "A", false),
+    ] {
+        let (_dir, path) = proto_file(&format!("x = b;\n\np {{ out {string}\n; }}\n"));
+        capture_stderr();
+        let (core, ok) = common::load(&path, "p(A,C)", "rec", &[]);
+        let said = String::from_utf8(take_captured()).unwrap();
+        assert!(ok, "{string}: {said}");
+        assert_eq!(sent(&core), bytes, "{string}");
+        assert_eq!(
+            said.matches(FOLDED).count(),
+            told as usize,
+            "{string}: {said}"
+        );
+        assert_eq!(said.lines().count(), told as usize, "{string}: {said}");
+    }
 }

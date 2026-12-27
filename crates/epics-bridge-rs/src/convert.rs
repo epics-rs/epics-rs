@@ -274,9 +274,9 @@ pub fn enum_index_to_string(choices: &[String], index: u16) -> String {
 
 /// The `EpicsValue` carrier for a typed PVA array, one variant per wire
 /// element type so an empty and a populated array of the same type never
-/// drift apart. `long[]` and `boolean[]` have no dedicated carrier and land
-/// in `DoubleArray`, as the untyped per-element dispatch in
-/// [`pv_field_to_epics`] sends them; `uint[]` widens into `Int64Array`
+/// drift apart. `boolean[]` has no dedicated carrier and lands in
+/// `DoubleArray`, as the untyped per-element dispatch in
+/// [`pv_field_to_epics`] sends it; `uint[]` widens into `Int64Array`
 /// (`ts.rs` `DBF_ULONG` convention) and `ubyte[]` is `DBF_UCHAR[]`, never
 /// the signed `CharArray`.
 fn typed_array_to_epics(arr: &TypedScalarArray) -> EpicsValue {
@@ -293,7 +293,7 @@ fn typed_array_to_epics(arr: &TypedScalarArray) -> EpicsValue {
             EpicsValue::Int64Array(a.iter().map(|&v| i64::from(v)).collect())
         }
         TypedScalarArray::ULong(a) => EpicsValue::UInt64Array(a.to_shared()),
-        TypedScalarArray::Long(a) => EpicsValue::DoubleArray(a.iter().map(|&v| v as f64).collect()),
+        TypedScalarArray::Long(a) => EpicsValue::Int64Array(a.to_shared()),
         TypedScalarArray::Boolean(a) => {
             EpicsValue::DoubleArray(a.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect())
         }
@@ -388,8 +388,9 @@ pub fn pv_field_to_epics(field: &PvField) -> Option<EpicsValue> {
                 // `EpicsValue` variant exists), matching the `ts.rs`
                 // `DBF_ULONG` convention and the scalar `UInt` arm. The
                 // prior fallthrough folded `uint[]` into `DoubleArray`,
-                // losing the unsigned-32 element type.
-                ScalarValue::UInt(_) => Some(EpicsValue::Int64Array(
+                // losing the unsigned-32 element type. `long[]` is
+                // `Int64Array` itself.
+                ScalarValue::UInt(_) | ScalarValue::Long(_) => Some(EpicsValue::Int64Array(
                     arr.iter()
                         .map(scalar_to_i64)
                         .collect::<Result<_, _>>()

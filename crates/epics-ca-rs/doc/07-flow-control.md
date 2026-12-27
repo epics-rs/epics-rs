@@ -198,11 +198,21 @@ once; a round that lost a reply costs it a period, as in C. A fully
 answered round doubles `frames_per_try` up to the
 congestion threshold, then raises it by `1 / frames_per_try` a round
 while below 64; any loss halves the threshold and restarts
-from one datagram (`EarlyRung::rate_last_round`). A burst of new
-channels, or of the ring's searches a beacon anomaly moves to rung 8,
-is paced this way.
+from one datagram (`EarlyRung::end_round`). A search that leaves its
+round unanswered does not count in it (`Round::take_out`). A burst of new
+channels, or of the ring's searches a beacon anomaly or an answer sends to
+the recall rung, is paced this way. The channels lost with a circuit,
+or opened in one pass of links, are not once one of them is answered
+(`RequestLine::push_owed`): each is sent once in datagrams beside those
+of the first rung's `frames_per_try`, or of the second's if it was sent less
+than a round trip ago, 64 a round with them, and changes no rating; only
+`expire` ends a round. Those a link's record waits for are sent this way on
+each of the first three rungs, on the second and third only if one round
+takes them all (`may_ask_again`). The 64 bound one rung's round: two rungs
+due together send 65 to 67, IOCs restarting one after another draw up to
+128 within 32 ms.
 
-A search the top rung leaves unanswered moves to a fixed
+A search still unanswered on the last rung at a tick moves to a fixed
 `N_SEARCH_BUCKETS = 30` ring that advances one bucket per tick, each
 pending cid in exactly one bucket, so the per-tick datagram count is
 O(N / 30) rather than O(N): there the load shaping is

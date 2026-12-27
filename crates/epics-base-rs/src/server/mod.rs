@@ -12,8 +12,6 @@ pub mod event_queue;
 pub mod ioc_app;
 pub mod ioc_builder;
 pub mod iocsh;
-#[cfg(all(unix, not(epics_embedded_target)))]
-mod key_signals;
 pub mod pv;
 pub mod rec_dyn_link;
 pub mod recgbl;

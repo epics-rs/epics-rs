@@ -1838,6 +1838,7 @@ record(epid, "MDT:PID") {
         .await
         .unwrap();
     let db = server.database().clone();
+    assert!(db.process_record("MDT:PID").await.is_ok());
     let status = db.process_record("MDT:PID").await;
     assert!(
         matches!(status, Err(epics_base_rs::error::CaError::ProcessStatus(s)) if s.get() == 1),

@@ -36,6 +36,39 @@ record(ao, "e") { field(DTYP, "stream") field(OUT, "@redirect.proto chars R") }
     });
 }
 
+/// An lso's VAL is one `DBF_STRING` to `dbGet`: its text for `%s`, the
+/// number the text spells for the others, and no value for text without one.
+#[test]
+fn a_long_string_prints_its_text_or_the_number_in_it() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    epics_base_rs::runtime::task::test_block_on(async {
+        let db = ioc(r#"
+record(lso, "ls") { field(SIZV, "60") }
+record(ao, "s") { field(DTYP, "stream") field(OUT, "@redirect.proto ls_text R") }
+record(ao, "d") { field(DTYP, "stream") field(OUT, "@redirect.proto ls_long R") }
+record(ao, "f") { field(DTYP, "stream") field(OUT, "@redirect.proto ls_double R") }
+record(ao, "e") { field(DTYP, "stream") field(OUT, "@redirect.proto ls_enum R") }
+record(ao, "c") { field(DTYP, "stream") field(OUT, "@redirect.proto ls_chars R") }
+"#)
+        .await;
+        for (text, want) in [
+            ("2", ["2", "2", "2.00", "TWO", "2"]),
+            ("ON", ["ON", "", "", "", "ON"]),
+        ] {
+            db.put_pv("ls", EpicsValue::String(text.into()))
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            for r in ["s", "d", "f", "e", "c"] {
+                got.push(process(&db, r).await.join("|"));
+            }
+            assert_eq!(got, want, "{text}");
+        }
+    });
+}
+
 /// `%(PACT)` is C's `dbGet` of `prec->pact`: 0 in the `out` that
 /// `Stream::process` formats before it sets PACT, 1 in the next, which
 /// runs from the write's completion (StreamEpics.cc `process`).

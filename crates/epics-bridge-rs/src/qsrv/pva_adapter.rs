@@ -1220,12 +1220,11 @@ async fn serve_ca_pva_qsrv(
     // `IocApplication::register_link_type(...)`:
     //   * `"ca"`  — `calink_link_set_install`, by `run_qsrv_ioc_app`
     //   * `"pva"` — `register_pva_link_app`, by `run_qsrv_ioc_app`
-    // The hook fires BEFORE `setup_cp_links` (which warms Passive CA
-    // CP holders) and before record processing, so both link sets' CP
-    // links are opened while iocInit runs. Installing either set here in
-    // Phase 3 is too late: a Passive CA CP holder's
-    // `resolve_external_pv` warm would no-op, and a pva CP link would
-    // open only after record processing began.
+    // The hook fires BEFORE `setup_external_link_opens` and before record
+    // processing, so both link sets' CP links are opened while iocInit
+    // runs. Installing either set here in Phase 3 is too late: a CA link
+    // would find no link set to open it, and a pva CP link would open only
+    // after record processing began.
     //
     // Only the `"ca"` set's local-target links are then held by `dbCaRun`'s
     // wait; pva links connect in the background and never block

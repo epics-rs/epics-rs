@@ -16,9 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1");
         std::env::set_var("EPICS_CAS_BEACON_ADDR_LIST", "127.0.0.1");
     }
-    epics_base_rs::runtime::task::ioc_runtime_builder()
-        .build()?
-        .block_on(serve())
+    let runtime = epics_base_rs::runtime::task::ioc_runtime_builder().build()?;
+    epics_base_rs::runtime::exit::run_main(runtime, serve())
 }
 
 #[cfg(tokio_backend)]
@@ -42,7 +41,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         ioc.pva_search_port
     );
     println!("Ctrl-C to stop.");
-    tokio::signal::ctrl_c().await?;
+    epics_base_rs::runtime::signal::ctrl_c().await?;
     println!("shutting down.");
     Ok(())
 }

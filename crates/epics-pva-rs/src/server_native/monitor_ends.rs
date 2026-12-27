@@ -99,7 +99,8 @@ impl ChannelSource for Ends {
 
 /// 5,000 streams that end at every place against the START, the spent window,
 /// the ACK and the client's own end of the op: each of them that the client
-/// did not end itself sends all it held, then finishes.
+/// did not end itself sends all it held, then finishes, and none sends
+/// anything to the next one, on the same ioid.
 fn every_ended_stream_finishes<S>(serve: impl FnOnce(DynSource) -> (S, SocketAddr)) {
     let (source, opened) = Ends::new();
     let (_server, addr) = serve(source);
@@ -113,7 +114,8 @@ fn every_ended_stream_finishes<S>(serve: impl FnOnce(DynSource) -> (S, SocketAdd
         seed ^= seed << 17;
         (seed >> 33) as u32 % n
     };
-    for ioid in 1..=5_000u32 {
+    let ioid = 1;
+    for op in 1..=5_000u32 {
         let window = 1 + roll(3);
         let posts = roll(window + 3);
         // Frames the client reads before the source ends its stream; the
@@ -123,8 +125,14 @@ fn every_ended_stream_finishes<S>(serve: impl FnOnce(DynSource) -> (S, SocketAdd
         let client_ends = roll(8) == 0;
         let request = build_pv_request_pipeline(&["value"], 8, false);
         client.send(&codec.build_monitor_init(sid, ioid, &request, Some(window)));
-        let init = monitor_reply(&mut client, ioid);
-        assert_eq!(init[5], 0xff, "op {ioid}: {init:?}");
+        // What the last one sent before it knew of the client's end comes first.
+        let init = loop {
+            let reply = monitor_reply(&mut client, ioid);
+            if reply[4] == 0x08 {
+                break reply;
+            }
+        };
+        assert_eq!(init[5], 0xff, "op {op}: {init:?}");
         let mut updates = Some(opened.recv_timeout(FACT_BUDGET).expect("a subscriber"));
         for v in 1..=posts {
             let update = nt_scalar(f64::from(v)).into();
@@ -152,10 +160,10 @@ fn every_ended_stream_finishes<S>(serve: impl FnOnce(DynSource) -> (S, SocketAdd
             }
             let subcmd = monitor_reply(&mut client, ioid)[4];
             if subcmd == 0x10 {
-                assert_eq!(read, posts + 1, "op {ioid}: the seed and every update");
+                assert_eq!(read, posts + 1, "op {op}: the seed and every update");
                 break;
             }
-            assert_eq!(subcmd, 0x00, "op {ioid}");
+            assert_eq!(subcmd, 0x00, "op {op}");
             read += 1;
             if read % window == 0 {
                 client.send(&codec.build_monitor_ack(sid, ioid, window));

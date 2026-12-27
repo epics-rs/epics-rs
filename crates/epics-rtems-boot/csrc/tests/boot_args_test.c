@@ -1,5 +1,5 @@
 /*
- * The boundary set for `epics_rtems_build_boot_argv`, run by
+ * The boundary set for the functions of boot_args.h, run by
  * `scripts/csrc-check.sh` on every CI runner.
  *
  * Written in C rather than as a Rust `#[test]` on purpose: linking this
@@ -57,6 +57,57 @@ static void check_argv(const char *what, const char *cmdline, int cap,
     }
     if (argv[argc] != NULL) {
         printf("FAIL %s: argv[%d] is not NULL\n", what, argc);
+        ++failures;
+        return;
+    }
+    printf("ok   %s\n", what);
+}
+
+/* One boot: what the leases before and after the end of the wait bring. */
+static void check_dhcp_boot(const char *what, int bound, const char *before,
+                            const char *after, const char *want)
+{
+    static struct epics_rtems_dhcp_cmdline dhcp;
+    char compiled_in[] = "C=1 D=2";
+    char *cmdline = compiled_in;
+    char *argv[4];
+    int got;
+
+    memset(&dhcp, 0, sizeof(dhcp));
+    if (bound) {
+        epics_rtems_dhcp_bound(&dhcp, before);
+    }
+    got = epics_rtems_dhcp_is_bound(&dhcp);
+    if (got != bound || epics_rtems_dhcp_close(&dhcp, &cmdline) != bound) {
+        printf("FAIL %s: bound %d, want %d\n", what, got, bound);
+        ++failures;
+        return;
+    }
+    epics_rtems_build_boot_argv(cmdline, argv, 4);
+    epics_rtems_dhcp_bound(&dhcp, after);
+    if (strcmp(argv[1], want) != 0) {
+        printf("FAIL %s: argv[1] = [%s], want [%s]\n", what, argv[1], want);
+        ++failures;
+        return;
+    }
+    printf("ok   %s\n", what);
+}
+
+/* `want` is NULL when `value` must be refused for not fitting `cap`. */
+static void check_dhcp_string(const char *what, const char *value, size_t cap,
+                              const char *want, size_t want_len)
+{
+    char buf[64] = "before";
+    size_t len = epics_rtems_copy_dhcp_string(value, buf, cap);
+
+    if (len != want_len) {
+        printf("FAIL %s: length %zu, want %zu\n", what, len, want_len);
+        ++failures;
+        return;
+    }
+    if (strcmp(buf, want != NULL ? want : "before") != 0) {
+        printf("FAIL %s: [%s], want [%s]\n", what, buf,
+               want != NULL ? want : "before");
         ++failures;
         return;
     }
@@ -137,6 +188,43 @@ int main(void)
     {
         static const char *const want[] = {"rtems-ioc", "A=1", "B=2"};
         check_argv("a full argv is not an overflow", "A=1 B=2", 4, want, 3);
+    }
+
+    check_dhcp_string("a DHCP string without escapes is copied", "A=1 B=2", 64,
+                      "A=1 B=2", 7);
+    check_dhcp_string("dhcpcd's backslash before a quote goes",
+                      "L=\\\"10.0.2.2 10.0.2.3\\\"", 64,
+                      "L=\"10.0.2.2 10.0.2.3\"", 21);
+    check_dhcp_string("every character dhcpcd escapes comes back",
+                      "\\\"\\'\\$\\`\\\\\\|\\&", 64, "\"'$`\\|&", 7);
+    check_dhcp_string("a byte dhcpcd writes in octal comes back",
+                      "a\\011b\\303\\2511", 64, "a\tb\303\2511", 6);
+    check_dhcp_string("a sent backslash before digits is no octal byte",
+                      "\\\\011", 64, "\\011", 4);
+    check_dhcp_string("a string that fills the buffer fits", "\\\"ab\\\"", 5,
+                      "\"ab\"", 4);
+    check_dhcp_string("a string one too long leaves the buffer", "\\\"ab\\\"", 4,
+                      NULL, 4);
+
+    check_dhcp_boot("a DHCP line replaces the compiled-in one", 1, "X=1 Y=2",
+                    NULL, "X=1");
+    check_dhcp_boot("a lease without a line keeps the compiled-in one", 1, NULL,
+                    NULL, "C=1");
+    check_dhcp_boot("a second lease leaves argv alone", 1, "X=1 Y=2", "Z=3 W=4",
+                    "X=1");
+    check_dhcp_boot("a line of the second lease only is not taken", 1, NULL,
+                    "Z=3 W=4", "C=1");
+    check_dhcp_boot("a lease after the wait leaves argv alone", 0, NULL,
+                    "Z=3 W=4", "C=1");
+    {
+        static char line[EPICS_RTEMS_BOOT_CMDLINE_SIZE + 1];
+
+        memset(line, 'x', sizeof(line) - 1);
+        check_dhcp_boot("a DHCP line too long is not taken", 1, line, NULL,
+                        "C=1");
+        line[sizeof(line) - 2] = '\0';
+        check_dhcp_boot("a DHCP line that just fits is taken", 1, line, NULL,
+                        line);
     }
 
     if (failures != 0) {

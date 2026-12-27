@@ -44,8 +44,7 @@ async fn subscribe(
     let (tx, rx) = mpsc::unbounded_channel();
     let mask = (EventMask::VALUE | EventMask::ALARM).bits();
     let callback = Box::new(move |event: epics_base_rs::error::CaResult<_>| {
-        let s: epics_base_rs::server::snapshot::Snapshot =
-            event.expect("an in-process channel has no error event");
+        let s: epics_base_rs::server::snapshot::Snapshot = event.expect("WE converts");
         let _ = tx.send(s.value);
     });
     let sub = ch

@@ -28,7 +28,6 @@
 use std::ffi::{OsStr, OsString};
 
 use epics_base_rs::server::records::mbbo::MbboRecord;
-use epics_base_rs::server::records::stringout::StringoutRecord;
 use epics_ca_rs::server::CaServer;
 use serial_test::serial;
 
@@ -198,6 +197,7 @@ async fn a_hexadecimal_enum_index_is_put() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn a_value_that_is_not_utf8_is_put_as_its_bytes() {
+    use epics_base_rs::server::records::stringout::StringoutRecord;
     use std::os::unix::ffi::OsStrExt as _;
 
     let server = CaServer::builder()

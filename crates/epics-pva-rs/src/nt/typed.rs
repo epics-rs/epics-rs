@@ -6,13 +6,19 @@
 //! `#[derive(NTScalar)]` proc-macro from `epics-macros-rs` generates
 //! it from a struct definition like:
 //!
-//! ```ignore
+//! ```
+//! use epics_pva_rs::nt::{Alarm, TimeStamp, derive::NTScalar};
+//!
 //! #[derive(NTScalar)]
 //! struct MotorPos {
 //!     value: f64,
 //!     #[nt(meta)] alarm: Alarm,
 //!     #[nt(meta)] timestamp: TimeStamp,
 //! }
+//! # use epics_pva_rs::{nt::{self, TypedNT}, pvdata::ScalarType};
+//! # let standard = nt::NTScalar::new(ScalarType::Double);
+//! # assert_eq!(MotorPos::descriptor(), standard.build());
+//! # MotorPos::from_pv_field(&standard.create()).unwrap();
 //! ```
 //!
 //! ## Why this exists
@@ -186,7 +192,7 @@ impl TimeStamp {
             PvField::Structure(s) => s,
             _ => {
                 return Err(TypedNTError::WrongType {
-                    field: "timestamp".into(),
+                    field: "timeStamp".into(),
                     detail: "expected structure".into(),
                 });
             }
@@ -227,6 +233,18 @@ pub mod __rt {
     }
     pub fn get_string(s: &PvStructure, name: &str) -> Option<String> {
         super::get_str(s, name)
+    }
+
+    /// A field `#[derive(NTTable)]` sends as a column.
+    #[diagnostic::on_unimplemented(
+        message = "an NTTable column is a `Vec<T>`, not `{Self}`",
+        note = "every field of the struct is a column; the table's own `alarm` and `timeStamp` are not given"
+    )]
+    pub trait Column: TypedNT {}
+    impl<T> Column for ::std::vec::Vec<T> where ::std::vec::Vec<T>: TypedNT {}
+
+    pub fn column_descriptor<C: Column>() -> FieldDesc {
+        C::descriptor()
     }
 
     pub fn missing(name: &str) -> TypedNTError {

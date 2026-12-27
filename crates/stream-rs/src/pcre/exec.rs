@@ -1718,7 +1718,7 @@ fn run_match(md: &mut Md, stack: &mut Vec<Frame>, eptr: usize, mstart: usize) ->
                             while code[scode] == OP_ALT {
                                 scode += get(code, scode + 1);
                             }
-                            scode -= get(code, scode + 1);
+                            scode = scode.wrapping_sub(get(code, scode + 1));
                         }
                         if md.once_target == scode {
                             rrc = MATCH_NOMATCH;

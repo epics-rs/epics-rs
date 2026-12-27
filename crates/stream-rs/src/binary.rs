@@ -137,15 +137,30 @@ impl StreamFormatConverter for BinaryConverter {
                 consumed += 1;
             }
         }
-        if input.at(consumed) != zero && input.at(consumed) != one {
+        // C bug not copied: with 0x00 as one of the two, C reads digits on
+        // past the end of the input.
+        let data = input.rest();
+        let digit = |at: usize| match data.get(at) {
+            Some(&c) if c == one => Some(1),
+            Some(&c) if c == zero => Some(0),
+            _ => None,
+        };
+        if digit(consumed).is_none() {
+            // Behind the end a skipped width finds 0x00, as in C.
+            let nul_digit = zero == 0 || one == 0;
+            if fmt.flags & SKIP_FLAG != 0 && nul_digit && consumed >= data.len() && fmt.width > 0 {
+                return isize::try_from(fmt.width.saturating_add(consumed as u64)).unwrap_or(-1);
+            }
             return -1;
         }
         if fmt.flags & ALT_FLAG != 0 {
             // little endian (least significan bit first)
             let mut mask: i64 = 1;
-            while width != 0 && (input.at(consumed) == zero || input.at(consumed) == one) {
+            while width != 0
+                && let Some(bit) = digit(consumed)
+            {
                 width -= 1;
-                if input.at(consumed) == one {
+                if bit == 1 {
                     val |= mask;
                 }
                 consumed += 1;
@@ -153,12 +168,11 @@ impl StreamFormatConverter for BinaryConverter {
             }
         } else {
             // big endian (most significan bit first)
-            while width != 0 && (input.at(consumed) == zero || input.at(consumed) == one) {
+            while width != 0
+                && let Some(bit) = digit(consumed)
+            {
                 width -= 1;
-                val = val.wrapping_shl(1);
-                if input.at(consumed) == one {
-                    val |= 1;
-                }
+                val = val.wrapping_shl(1) | bit;
                 consumed += 1;
             }
         }

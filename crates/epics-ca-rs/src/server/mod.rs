@@ -374,7 +374,7 @@ mod spawn_capability_guard {
         // is about, say so instead of reporting a vacuous pass.
         let anchors = [
             ("ca_server.rs", "pub async fn run("),
-            ("tcp.rs", "fn write_notify_queue("),
+            ("tcp.rs", "fn start_circuit_monitors("),
             ("blocking.rs", "fn handle_client_blocking("),
             ("monitor.rs", "fn deliver_monitor_event"),
         ];

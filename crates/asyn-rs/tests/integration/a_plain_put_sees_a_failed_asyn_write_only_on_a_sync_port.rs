@@ -18,7 +18,7 @@ use asyn_rs::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::error::CaError;
 use epics_base_rs::server::database::PvDatabase;
-use epics_base_rs::server::device_support::DeviceSupport;
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
 use epics_base_rs::server::record::ScanType;
 use epics_base_rs::server::records::ao::AoRecord;
 use epics_base_rs::types::EpicsValue;
@@ -95,7 +95,7 @@ async fn ioc_gated(port: &str, can_block: bool, gate: Gate) -> PvDatabase {
     let mut inst = cell.write();
     inst.common.dtyp = "asynFloat64".into();
     inst.common.udf = 0;
-    inst.device = Some(Box::new(ads));
+    inst.device = DeviceSlot::Here(Box::new(ads));
     drop(inst);
     db
 }

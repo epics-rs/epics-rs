@@ -135,9 +135,11 @@ image).
 
 The image has no startup script and no filesystem to hold one, so its `st.cmd`
 is `argv` — `NAME=VALUE` is `epicsEnvSet`, anything else is a file to load
-(`src/boot_args.rs`). A DHCP site sets the `rtems_cmdline` option and the image
-takes it at boot. Everywhere else the line is compiled in, from the build
-environment:
+(`src/boot_args.rs`). A DHCP site sets option 129 (`rtems_cmdline`), a string,
+and the image takes it at boot. The image cannot ask for it, so the server has
+to send it unasked, with dnsmasq as
+`dhcp-option-force=129,"EPICS_CA_ADDR_LIST='10.0.2.2 10.0.2.3'"`. Everywhere else
+the line is compiled in, from the build environment:
 
 ```bash
 EPICS_RTEMS_CMDLINE="EPICS_CA_ADDR_LIST=10.0.2.2 EPICS_PVA_RS_DRIVER=reactor" \

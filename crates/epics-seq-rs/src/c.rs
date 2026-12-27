@@ -16,6 +16,7 @@
 //! byte short of it and keeps the terminator.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long};
 use std::io;
 use std::slice;
@@ -23,11 +24,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::runtime::{crt_errno, stdio, stdlib};
-use epics_libcom_rs::cfmt::{self, Directive, Length, Spec};
+use epics_libcom_rs::cfmt::{self, Bounded, Directive, Length, Sink, Spec};
 
 use crate::prog::seq_find_state_set;
 use crate::seq::SeqThreadId;
-use crate::types::{CharPtr, SeqString};
+use crate::types::{CharPtr, MAX_STRING_SIZE, SeqString};
 use crate::var::{Addr, At, Indexed, Place, Ptr, SeqVar, Zeroed};
 
 /// A variadic argument of `printf` / `sprintf`, after C's default argument
@@ -121,6 +122,13 @@ pub trait CSrc {
         false
     }
 
+    /// Whether it initializes as its characters in braces do, not as a text:
+    /// an array itself, not a reference to one, which is a `b"..."` too.
+    #[doc(hidden)]
+    fn is_row(&self) -> bool {
+        false
+    }
+
     /// The bytes, copied out of any lock.
     fn to_c_vec(&self) -> Vec<u8> {
         self.with_c_bytes(<[u8]>::to_vec)
@@ -173,9 +181,14 @@ fn char_bytes(s: &[c_char]) -> &[u8] {
     bytemuck::cast_slice(s)
 }
 
+// the one array: rustc takes the element type of a `[0; 8]` from it
 impl<const N: usize> CSrc for [c_char; N] {
     fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         f(char_bytes(self))
+    }
+
+    fn is_row(&self) -> bool {
+        true
     }
 }
 
@@ -294,6 +307,320 @@ pub fn strcpy(dst: impl CDst, src: impl CSrc) {
     let src = src.to_c_vec();
     dst.with_c_dst(|b| put_terminated(b, 0, &src))
 }
+
+/// What a string literal initializes: a character array or a `string`.
+pub trait InitText {
+    /// How many characters C's array has.
+    const LEN: usize;
+
+    /// Every byte of `src` that fits, those after a NUL too, then zeros; a
+    /// `string` keeps its terminator.
+    fn init_text(src: &[u8]) -> Self;
+}
+
+impl InitText for SeqString {
+    const LEN: usize = MAX_STRING_SIZE;
+
+    fn init_text(src: &[u8]) -> Self {
+        let mut s = SeqString::new();
+        let n = src.len().min(MAX_STRING_SIZE - 1);
+        s.as_buffer_mut()[..n].copy_from_slice(&src[..n]);
+        s
+    }
+}
+
+impl<const N: usize> InitText for [u8; N] {
+    const LEN: usize = N;
+
+    fn init_text(src: &[u8]) -> Self {
+        let mut a = [0; N];
+        let n = src.len().min(N);
+        a[..n].copy_from_slice(&src[..n]);
+        a
+    }
+}
+
+impl<const N: usize> InitText for [i8; N] {
+    const LEN: usize = N;
+
+    fn init_text(src: &[u8]) -> Self {
+        <[u8; N]>::init_text(src).map(|b| b as i8)
+    }
+}
+
+/// `char dst[N] = src;` of a text or, where only its Rust type tells, an
+/// array of characters.
+pub fn init_text<T: InitText>(src: impl InitValue<Char>) -> T {
+    let mut dst = T::init_text(&[]);
+    InitList::new().with(src).text(&mut dst);
+    dst
+}
+
+/// C's initializers of an array of `T` ([`Char`] for texts), with a value
+/// whose C type snc-rs does not know: its Rust type tells an array or a text
+/// from one element.
+pub struct InitList<T> {
+    items: VecDeque<Init<T>>,
+}
+
+enum Init<T> {
+    Value(T),
+    Text(Vec<u8>),
+    Braces(InitList<T>),
+}
+
+impl<T> Default for InitList<T> {
+    fn default() -> Self {
+        InitList {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> InitList<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append `v`.
+    pub fn with(mut self, v: impl InitValue<T>) -> Self {
+        v.push_to(&mut self);
+        self
+    }
+
+    /// The next array: its elements, each stored by `each`, take what is in
+    /// its own braces or, without them, what they hold of this list. An
+    /// element past the end of the list keeps its value.
+    pub fn array<E>(&mut self, elems: impl IntoIterator<Item = E>, each: impl Fn(&mut Self, E)) {
+        let mut own = self.braces();
+        let list = own.as_mut().unwrap_or(self);
+        for e in elems {
+            if list.items.is_empty() {
+                break;
+            }
+            each(list, e);
+        }
+    }
+
+    /// The next element.
+    pub fn value(&mut self, dst: &mut T) {
+        if let Some(v) = self.scalar() {
+            *dst = v;
+        }
+    }
+
+    fn braces(&mut self) -> Option<Self> {
+        match self.items.pop_front()? {
+            Init::Braces(l) => Some(l),
+            v => {
+                self.items.push_front(v);
+                None
+            }
+        }
+    }
+
+    /// The next element, whose own braces C lets hold more than it takes. A
+    /// text stays for the array after this one.
+    fn scalar(&mut self) -> Option<T> {
+        match self.items.pop_front()? {
+            Init::Value(v) => Some(v),
+            Init::Braces(mut l) => l.scalar(),
+            text => {
+                self.items.push_front(text);
+                None
+            }
+        }
+    }
+}
+
+impl<T> InitList<Exact<T>> {
+    /// The next element, a companion's struct or union.
+    pub fn exact(&mut self, dst: &mut T) {
+        if let Some(Exact(v)) = self.scalar() {
+            *dst = v;
+        }
+    }
+}
+
+impl InitList<Char> {
+    /// The next character array or `string`: a text, or its characters.
+    pub fn text<T: InitText>(&mut self, dst: &mut T) {
+        let mut own = self.braces();
+        let list = own.as_mut().unwrap_or(self);
+        if let Some(Init::Text(t)) = list.items.front() {
+            *dst = T::init_text(t);
+            list.items.pop_front();
+            return;
+        }
+        let chars = (0..T::LEN).map(|_| list.scalar().map_or(0, |Char(c)| c));
+        *dst = T::init_text(&chars.collect::<Vec<_>>());
+    }
+}
+
+/// An element of a text in an [`InitList`].
+pub struct Char(u8);
+
+/// An element of an [`InitList`] C converts nothing to.
+pub struct Exact<T>(T);
+
+/// A number C converts an initializer to.
+pub trait InitNum {
+    #[doc(hidden)]
+    fn from_int(i: i128) -> Self;
+    #[doc(hidden)]
+    fn from_float(f: f64) -> Self;
+}
+
+macro_rules! init_num {
+    ($($t:ty)*) => {$(
+        impl InitNum for $t {
+            fn from_int(i: i128) -> Self {
+                i as $t
+            }
+            fn from_float(f: f64) -> Self {
+                f as $t
+            }
+        }
+
+        impl InitElem for $t {}
+    )*};
+}
+
+init_num!(i8 u8 i16 u16 i32 u32 i64 u64 f32 f64);
+
+impl InitNum for Char {
+    fn from_int(i: i128) -> Self {
+        Char(i as u8)
+    }
+    fn from_float(f: f64) -> Self {
+        Char(f as i64 as u8)
+    }
+}
+
+/// An element an array in an [`InitList`] converts its own to; not
+/// [`Char`], since `[c_char; N]` is a [`CSrc`].
+pub trait InitElem {}
+
+impl<T> InitElem for Ptr<T> {}
+
+/// An initializer of a `T` or of an array of them in an [`InitList`].
+#[diagnostic::on_unimplemented(
+    message = "C does not initialize a `{T}` or an array of them with a `{Self}`",
+    note = "a character array or a `string` takes a text, a number or an array of numbers",
+    note = "an enum's constant that could be an array too needs a cast, `(int)RED`"
+)]
+pub trait InitValue<T> {
+    #[doc(hidden)]
+    fn push_to(self, list: &mut InitList<T>);
+}
+
+/// `elems` in braces.
+fn row<T>(elems: impl IntoIterator<Item = impl InitValue<T>>) -> InitList<T> {
+    elems.into_iter().fold(InitList::new(), InitList::with)
+}
+
+impl<T> InitValue<T> for InitList<T> {
+    fn push_to(self, list: &mut InitList<T>) {
+        list.items.push_back(Init::Braces(self));
+    }
+}
+
+impl<T: InitElem, V: InitValue<T>, const N: usize> InitValue<T> for [V; N] {
+    fn push_to(self, list: &mut InitList<T>) {
+        row(self).push_to(list);
+    }
+}
+
+impl<T, V> InitValue<Ptr<T>> for V
+where
+    Ptr<T>: From<V>,
+{
+    fn push_to(self, list: &mut InitList<Ptr<T>>) {
+        list.items.push_back(Init::Value(self.into()));
+    }
+}
+
+macro_rules! init_from_number {
+    ($($t:ty)* => $from:ident as $as:ty) => {$(
+        impl<T: InitNum> InitValue<T> for $t {
+            fn push_to(self, list: &mut InitList<T>) {
+                list.items.push_back(Init::Value(T::$from(self as $as)));
+            }
+        }
+    )*};
+}
+
+init_from_number!(i8 u8 i16 u16 i32 u32 i64 u64 isize usize bool char => from_int as i128);
+init_from_number!(f32 f64 => from_float as f64);
+
+impl<S: CSrc> InitValue<Char> for S {
+    fn push_to(self, list: &mut InitList<Char>) {
+        let bytes = self.with_c_buffer(<[u8]>::to_vec);
+        if self.is_row() {
+            row(bytes).push_to(list);
+        } else {
+            list.items.push_back(Init::Text(bytes));
+        }
+    }
+}
+
+// each element by name: `[V; N]` for any `V` could be a `CSrc`
+macro_rules! init_from_row {
+    ($([$($g:tt)*] $v:ty),* $(,)?) => {$(
+        impl<$($g)* const N: usize> InitValue<Char> for [$v; N] {
+            fn push_to(self, list: &mut InitList<Char>) {
+                row(self).push_to(list);
+            }
+        }
+    )*};
+}
+
+/// The byte of the sign `c_char` does not have.
+#[doc(hidden)]
+pub trait OtherSign {
+    type Byte;
+}
+
+impl OtherSign for i8 {
+    type Byte = u8;
+}
+
+impl OtherSign for u8 {
+    type Byte = i8;
+}
+
+init_from_row!([] <c_char as OtherSign>::Byte);
+init_from_row!([] i16, [] u16, [] i32, [] u32, [] i64, [] u64, [] isize, [] usize);
+init_from_row!([] bool, [] char, [] f32, [] f64);
+init_from_row!([] SeqString, [] Arc<[u8]>, [] CharPtr, [S: CSrc + ?Sized,] &S);
+
+impl<V, const M: usize, const N: usize> InitValue<Char> for [[V; M]; N]
+where
+    [V; M]: InitValue<Char>,
+{
+    fn push_to(self, list: &mut InitList<Char>) {
+        row(self).push_to(list);
+    }
+}
+
+impl<T> InitValue<Exact<T>> for T {
+    fn push_to(self, list: &mut InitList<Exact<T>>) {
+        list.items.push_back(Init::Value(Exact(self)));
+    }
+}
+
+// each depth by name: `[V; N]` for any `V` could be the `T` above
+macro_rules! init_from_exact {
+    ($([$($n:ident)*] $t:ty),* $(,)?) => {$(
+        impl<T, $(const $n: usize),*> InitValue<Exact<T>> for $t {
+            fn push_to(self, list: &mut InitList<Exact<T>>) {
+                row(self).push_to(list);
+            }
+        }
+    )*};
+}
+
+init_from_exact!([A] [T; A], [A B] [[T; A]; B], [A B C] [[[T; A]; B]; C]);
 
 /// `strncpy`: at most `n` bytes, NUL-padded to `n`, unterminated when
 /// `src` has `n` or more.
@@ -424,7 +751,7 @@ enum Refused {
 
 /// One directive of `printf`, its arguments taken from `args`.
 fn convert(
-    out: &mut Vec<u8>,
+    out: &mut impl Sink,
     d: &Directive,
     args: &mut slice::Iter<'_, CArg<'_>>,
     errno: &io::Error,
@@ -453,7 +780,7 @@ fn convert(
         ..s
     };
     match s.conv {
-        b'%' => out.push(b'%'),
+        b'%' => out.put(b"%"),
         b'm' => {
             let text = crt_errno::strerror(errno);
             cfmt::print_str(out, &Spec { conv: b's', ..s }, text.as_bytes());
@@ -461,23 +788,8 @@ fn convert(
         b'n' => {
             arg()?;
         }
-        b'd' | b'i' => {
-            let v = match d.length {
-                Length::None => int()? as c_int as i64,
-                Length::Hh => int()? as i8 as i64,
-                Length::H => int()? as i16 as i64,
-                _ => int()?,
-            };
-            cfmt::print_int(out, &s, v);
-        }
-        b'o' | b'u' | b'x' | b'X' => {
-            let v = match d.length {
-                Length::None => int()? as u32 as i64,
-                Length::Hh => int()? as u8 as i64,
-                Length::H => int()? as u16 as i64,
-                _ => int()?,
-            };
-            cfmt::print_int(out, &s, v);
+        b'd' | b'i' | b'o' | b'u' | b'x' | b'X' => {
+            cfmt::print_int(out, &s, d.int_arg(int()?));
         }
         b'c' | b'C' => {
             let v = int()?;
@@ -510,35 +822,33 @@ fn convert(
     Ok(())
 }
 
-/// `fmt` formatted with `args` as glibc's printf formats it, and what C
-/// returns: its length, or -1 with the text up to the directive that
-/// failed.
+/// `fmt` formatted with `args` into `out` as glibc's printf formats it, and
+/// what C returns: its length, or -1, where a directive failed with the text
+/// before it.
 ///
 /// glibc's undefined behaviour is not copied: a directive whose argument is
 /// missing or of a class C would misread (a double under `%d`, an integer
 /// under `%f`, a nonzero one under `%s`) is printed back as written; it
 /// takes the argument all the same. Positional `%n$` is not supported and
 /// prints back the same way. `%n` stores nothing.
-fn format(fmt: &[u8], args: &[CArg<'_>], errno: &io::Error) -> (Vec<u8>, c_int) {
-    let mut out = Vec::new();
+fn format(out: &mut Bounded<impl Sink>, fmt: &[u8], args: &[CArg<'_>], errno: &io::Error) -> c_int {
     let mut args = args.iter();
     let mut i = 0;
     while let Some(n) = fmt[i..].iter().position(|&c| c == b'%') {
-        out.extend_from_slice(&fmt[i..i + n]);
+        out.put(&fmt[i..i + n]);
         let d = Directive::parse(fmt, i + n);
         if d.base.conv == 0 {
-            return (out, -1);
+            return -1;
         }
-        match convert(&mut out, &d, &mut args, errno) {
+        match convert(out, &d, &mut args, errno) {
             Ok(()) => {}
-            Err(Refused::Verbatim) => out.extend_from_slice(&fmt[i + n..d.end]),
-            Err(Refused::Error) => return (out, -1),
+            Err(Refused::Verbatim) => out.put(&fmt[i + n..d.end]),
+            Err(Refused::Error) => return -1,
         }
         i = d.end;
     }
-    out.extend_from_slice(&fmt[i..]);
-    let len = c_int::try_from(out.len()).unwrap_or(-1);
-    (out, len)
+    out.put(&fmt[i..]);
+    out.c_len()
 }
 
 /// C's `s + n` read as a string, copied: from offset `n` of the buffer to
@@ -562,21 +872,41 @@ pub fn char_at(s: impl CSrc, n: isize) -> c_char {
     b.expect("string offset outside the buffer") as c_char
 }
 
+/// The IOC's stdout, in one write unless the text is past `BLOCK`.
+#[derive(Default)]
+struct Stdout(Vec<u8>);
+
+impl Stdout {
+    const BLOCK: usize = 64 * 1024;
+
+    fn flush(&mut self) {
+        stdio::stdout_bytes(&self.0);
+        self.0.clear();
+    }
+}
+
+impl Sink for Stdout {
+    fn put(&mut self, text: &[u8]) {
+        self.0.extend_from_slice(text);
+        if self.0.len() > Self::BLOCK {
+            self.flush();
+        }
+    }
+}
+
 /// `printf`, through the IOC's stdout.
 pub fn printf(fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
     let errno = io::Error::last_os_error();
-    let (text, len) = format(&fmt.to_c_vec(), args, &errno);
-    stdio::stdout_bytes(&text);
+    let mut out = Bounded::new(Stdout::default(), usize::MAX);
+    let len = format(&mut out, &fmt.to_c_vec(), args, &errno);
+    out.out.flush();
     len
 }
 
 /// `sprintf`, bounded by the destination; the length returned is C's, the
 /// text's whole length.
 pub fn sprintf(dst: impl CDst, fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
-    let errno = io::Error::last_os_error();
-    let (text, len) = format(&fmt.to_c_vec(), args, &errno);
-    dst.with_c_dst(|b| put_terminated(b, 0, &text));
-    len
+    epicsSnprintf(dst, usize::MAX, fmt, args)
 }
 
 /// `epicsSnprintf`, C99's `snprintf`: at most `size - 1` bytes and the
@@ -585,11 +915,20 @@ pub fn sprintf(dst: impl CDst, fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
 #[allow(non_snake_case)]
 pub fn epicsSnprintf(dst: impl CDst, size: usize, fmt: impl CSrc, args: &[CArg<'_>]) -> c_int {
     let errno = io::Error::last_os_error();
-    let (text, len) = format(&fmt.to_c_vec(), args, &errno);
-    if let Some(room) = size.checked_sub(1) {
-        dst.with_c_dst(|b| put_terminated(b, 0, &text[..text.len().min(room)]));
-    }
-    len
+    let fmt = fmt.to_c_vec();
+    let text = |room| {
+        let mut out = Bounded::new(Vec::new(), room);
+        let len = format(&mut out, &fmt, args, &errno);
+        (out.out, len)
+    };
+    let Some(room) = size.checked_sub(1) else {
+        return text(0).1;
+    };
+    dst.with_c_dst(|b| {
+        let (text, len) = text(room.min(b.len()));
+        put_terminated(b, 0, &text);
+        len
+    })
 }
 
 use epics_libcom_rs::runtime::scanf::{self, ScanNum};
@@ -737,6 +1076,137 @@ mod tests {
 
     fn text<const N: usize>(v: &SeqVar<[c_char; N]>) -> Vec<u8> {
         v.to_c_vec()
+    }
+
+    /// The bytes that fit, one shorter, as long and one longer than the
+    /// destination, zeros after them, and those past a NUL.
+    #[test]
+    fn init_text_fills_an_array_and_keeps_a_string_s_terminator() {
+        assert_eq!(init_text::<[u8; 4]>("abc"), *b"abc\0");
+        assert_eq!(init_text::<[u8; 4]>("abcd"), *b"abcd");
+        assert_eq!(init_text::<[u8; 4]>("abcde"), *b"abcd");
+        assert_eq!(init_text::<[i8; 3]>(&b"\xff"[..]), [-1, 0, 0]);
+        assert_eq!(init_text::<[u8; 6]>("a\0bc"), *b"a\0bc\0\0");
+        let s: SeqString = init_text("a\0bc");
+        assert_eq!(s.as_buffer()[..5], *b"a\0bc\0");
+        let long = [b'x'; MAX_STRING_SIZE + 1];
+        let s: SeqString = init_text(std::str::from_utf8(&long).unwrap());
+        assert_eq!(s.as_buffer()[MAX_STRING_SIZE - 2..], *b"x\0");
+    }
+
+    fn next_text<T: InitText>(l: &mut InitList<Char>) -> T {
+        let mut dst = T::init_text(&[]);
+        l.text(&mut dst);
+        dst
+    }
+
+    #[test]
+    fn init_list_gives_a_row_a_text_or_its_characters() {
+        let mut l = InitList::new().with(b'a').with(98).with('c').with("de");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"ab");
+        assert_eq!(next_text::<[i8; 2]>(&mut l), [b'c' as i8, 0]);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"de");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), [0; 2]);
+        let l = InitList::new().with(InitList::new().with(b'a')).with(b'b');
+        assert_eq!(init_text::<[u8; 3]>(l), *b"ab\0");
+        let mut l = InitList::new().with("abc").with(b'd');
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"ab");
+        assert_eq!(next_text::<SeqString>(&mut l).as_buffer()[..2], *b"d\0");
+        let mut l = (0..=MAX_STRING_SIZE).fold(InitList::new(), |l, _| l.with(b'x'));
+        let s: SeqString = next_text(&mut l);
+        assert_eq!(s.as_bytes().len(), MAX_STRING_SIZE - 1);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"x\0");
+    }
+
+    /// A companion's type is a text by its `CSrc` alone, in a variable, a row
+    /// and braces.
+    #[test]
+    fn every_c_src_initializes_a_text() {
+        struct Label(&'static str);
+        impl CSrc for Label {
+            fn with_c_buffer<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+                self.0.with_c_buffer(f)
+            }
+        }
+        assert_eq!(init_text::<[u8; 4]>(Label("abc")), *b"abc\0");
+        let braces = InitList::new().with(Label("cd"));
+        let mut l = InitList::new().with(b'a').with(Label("b")).with(braces);
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"a\0");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"b\0");
+        assert_eq!(next_text::<[u8; 2]>(&mut l), *b"cd");
+    }
+
+    /// As C's `{2, 3}`: a whole text, a row of it, and in the place of one
+    /// character the first, whatever their sign.
+    #[test]
+    fn an_array_of_characters_initializes_as_braces_do() {
+        fn check<B: Copy>(b: [B; 2])
+        where
+            [B; 2]: InitValue<Char>,
+        {
+            assert_eq!(init_text::<[u8; 3]>(b), [2, 3, 0]);
+            let mut rows = [[0u8; 2]; 2];
+            let mut l = InitList::new().with([b, b]);
+            l.array(rows.iter_mut(), |l, r| l.text(r));
+            assert_eq!(rows, [[2, 3]; 2]);
+            let mut l = InitList::new().with("a").with(b'c').with(b).with(b);
+            assert_eq!(next_text::<[u8; 2]>(&mut l), *b"a\0");
+            assert_eq!(next_text::<[u8; 2]>(&mut l), [b'c', 2]);
+            assert_eq!(next_text::<[u8; 2]>(&mut l), [2, 3]);
+        }
+        check::<u8>([2, 3]);
+        check::<i8>([2, 3]);
+        assert_eq!(init_text::<[u8; 2]>([-1i8, 5]), [255, 5]);
+        let pointer: &[c_char; 2] = &[2, 3];
+        let braces = InitList::new().with(pointer);
+        assert_eq!(init_text::<[u8; 3]>(braces), [2, 3, 0]);
+    }
+
+    /// A companion's `let mut buf = [0; 8];` is C's `char buf[8]`.
+    #[test]
+    fn a_c_function_tells_the_element_type_of_a_buffer() {
+        let mut buf = [0; 8];
+        buf[0] = 97;
+        let text = &buf;
+        assert_eq!((strcmp(text, "a"), strlen(buf)), (0, 1));
+    }
+
+    /// A value a row short, as long, one longer than the row, and one that
+    /// is an element; braces end with their row.
+    #[test]
+    fn init_list_gives_a_row_an_array_or_its_elements() {
+        fn fill(braces: InitList<i32>) -> [[i32; 2]; 3] {
+            let mut m = [[0; 2]; 3];
+            let mut l = InitList::new().with(braces);
+            l.array(&mut m, |l, row| l.array(row, InitList::value));
+            m
+        }
+        let l = || InitList::new();
+        assert_eq!(
+            fill(l().with([1u8]).with([2.9, 3.0])),
+            [[1, 0], [2, 3], [0; 2]]
+        );
+        assert_eq!(fill(l().with([1, 2, 3]).with(4)), [[1, 2], [4, 0], [0; 2]]);
+        assert_eq!(
+            fill(l().with(1).with(2).with([3, 4])),
+            [[1, 2], [3, 4], [0; 2]]
+        );
+        assert_eq!(
+            fill(l().with(1).with([2, 9]).with(3)),
+            [[1, 2], [3, 0], [0; 2]]
+        );
+        assert_eq!(
+            fill(l().with(l().with([[1, 2], [3, 4]]).with([5, 6]))),
+            [[1, 5], [0; 2], [0; 2]],
+        );
+        assert_eq!(fill(l().with([[1, 2], [3, 4]])), [[1, 3], [0; 2], [0; 2]]);
+    }
+
+    /// C's characters of a whole array, those after a 0 too.
+    #[test]
+    fn init_text_takes_an_array_of_characters() {
+        assert_eq!(init_text::<[u8; 4]>([1, 0, 3]), [1, 0, 3, 0]);
+        assert_eq!(init_text::<[i8; 2]>([255u8, 0, 7]), [-1, 0]);
     }
 
     #[test]
@@ -922,6 +1392,13 @@ mod tests {
         assert_eq!(&*s, b"m1m1");
     }
 
+    fn formatted(fmt: &str, args: &[CArg<'_>], errno: i32) -> (Vec<u8>, c_int) {
+        let mut out = Bounded::new(Vec::new(), usize::MAX);
+        let errno = io::Error::from_raw_os_error(errno);
+        let n = format(&mut out, fmt.as_bytes(), args, &errno);
+        (out.out, n)
+    }
+
     /// `format` against glibc's `snprintf`, each argument given as C passes
     /// it and as the port does.
     #[cfg(all(unix, target_env = "gnu"))]
@@ -938,8 +1415,7 @@ mod tests {
             };
             let len = buf.iter().position(|&b| b == 0).unwrap();
             let want = if n < 0 { &buf[..len] } else { &buf[..n as usize] };
-            let errno = io::Error::from_raw_os_error($errno);
-            let got = format($fmt.as_bytes(), &[$(CArg::from($rs)),*], &errno);
+            let got = formatted($fmt, &[$(CArg::from($rs)),*], $errno);
             assert_eq!((&got.0[..], got.1), (want, n), "{}", $fmt);
         }};
     }
@@ -978,11 +1454,12 @@ mod tests {
         same_as_glibc!(0, "ab%-5");
         same_as_glibc!(0, "ab%d%", 3 => 3);
         same_as_glibc!(0, "a%lc|", 0xe9 as std::ffi::c_uint => 0xe9);
+        same_as_glibc!(0, "ab%2147483648d|", 3 => 3);
+        same_as_glibc!(0, "ab%.99999999999999999999999d|", 3 => 3);
     }
 
     #[test]
     fn a_misread_or_missing_argument_prints_the_directive_back() {
-        let errno = io::Error::from_raw_os_error(0);
         let cases: [(&str, Vec<CArg<'_>>, &str); 7] = [
             (
                 "%d|%f|%s|",
@@ -1001,7 +1478,7 @@ mod tests {
             ("%p %x", vec![2.5.into(), (-1).into()], "%p ffffffff"),
         ];
         for (fmt, args, want) in cases {
-            let (out, n) = format(fmt.as_bytes(), &args, &errno);
+            let (out, n) = formatted(fmt, &args, 0);
             assert_eq!(
                 (&out[..], n),
                 (want.as_bytes(), want.len() as c_int),
@@ -1023,6 +1500,33 @@ mod tests {
         assert_eq!(text(&v), b"");
         assert_eq!(epicsSnprintf(&v, 40, "%s", &["abcdefghij".into()]), 10);
         assert_eq!(text(&v), b"abcdefg");
+    }
+
+    /// The counts are the program's own or an operator's, by a `*`.
+    #[test]
+    fn a_huge_count_fills_only_the_destination() {
+        let v = <SeqVar<[c_char; 8]>>::zeroed();
+        let max = c_int::MAX;
+        for (fmt, args, len, want) in [
+            (
+                "a%*d",
+                vec![2_000_000_000.into(), 7.into()],
+                2_000_000_001,
+                "a      ",
+            ),
+            ("%.*d", vec![max.into(), 7.into()], max, "0000000"),
+            (
+                "%.*f",
+                vec![2_000_000_000.into(), 1.5.into()],
+                2_000_000_002,
+                "1.50000",
+            ),
+            ("a%*d", vec![max.into(), 7.into()], -1, "a      "),
+            ("a%2147483648d", vec![7.into()], -1, "a"),
+        ] {
+            assert_eq!(epicsSnprintf(&v, 8, fmt, &args), len, "{fmt}");
+            assert_eq!(text(&v), want.as_bytes(), "{fmt}");
+        }
     }
 
     #[test]

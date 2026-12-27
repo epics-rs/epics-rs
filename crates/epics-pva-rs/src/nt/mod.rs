@@ -33,7 +33,7 @@ pub use uri::NTURI;
 /// `#[derive(NTScalar)]` macro doesn't collide with the runtime
 /// [`scalar::NTScalar`] builder type at `epics_pva_rs::nt::NTScalar`.
 ///
-/// ```ignore
+/// ```
 /// use epics_pva_rs::nt::derive::NTScalar;
 ///
 /// #[derive(NTScalar)]
@@ -42,6 +42,10 @@ pub use uri::NTURI;
 ///     #[nt(meta)] alarm: epics_pva_rs::nt::Alarm,
 ///     #[nt(meta)] timestamp: epics_pva_rs::nt::TimeStamp,
 /// }
+/// # use epics_pva_rs::{nt::{self, TypedNT}, pvdata::ScalarType};
+/// # let standard = nt::NTScalar::new(ScalarType::Double);
+/// # assert_eq!(MotorPos::descriptor(), standard.build());
+/// # MotorPos::from_pv_field(&standard.create()).unwrap();
 /// ```
 pub mod derive {
     pub use epics_macros_rs::{NTScalar, NTTable};

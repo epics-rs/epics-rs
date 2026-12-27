@@ -466,13 +466,14 @@ fn test_done_completes_the_user_count() {
 // Soft scaler driver
 // ============================================================
 
-/// A soft driver bound to a record as device support's `init` binds it;
-/// `fired` is whether a done callback has processed-requested the record.
+/// A soft driver bound to a record as device support's `init` binds it, and
+/// a second record on the port that counts on no driver: its next cycle ends
+/// its count when the port has made the done callback.
 struct SoftRig {
     rec: ScalerRecord,
     driver: std::sync::Arc<std::sync::Mutex<Box<dyn ScalerDriver>>>,
     counts: std::sync::Arc<std::sync::Mutex<[u32; MAX_SCALER_CHANNELS]>>,
-    pulses: epics_base_rs::runtime::sync::mpsc::Receiver<()>,
+    watcher: ScalerRecord,
 }
 
 impl SoftRig {
@@ -485,11 +486,16 @@ impl SoftRig {
         let mut support = ScalerAsynDeviceSupport::new(Box::new(driver));
         let mut rec = ScalerRecord::default();
         support.init(&mut rec).unwrap();
+        let mut watcher = ScalerRecord::default();
+        support.init(&mut watcher).unwrap();
+        watcher.bind_dset(std::sync::Arc::new(std::sync::Mutex::new(Box::new(
+            SoftScalerDriver::new(8),
+        ))));
         Self {
             rec,
             driver: support.driver(),
             counts,
-            pulses: support.io_intr_receiver().unwrap(),
+            watcher,
         }
     }
 
@@ -504,7 +510,9 @@ impl SoftRig {
     }
 
     fn fired(&mut self) -> bool {
-        self.pulses.try_recv().is_ok()
+        self.watcher.ss = 2; // COUNTING
+        cycle(&mut self.watcher);
+        self.watcher.ss == 0
     }
 }
 

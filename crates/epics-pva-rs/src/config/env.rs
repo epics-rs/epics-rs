@@ -1111,6 +1111,24 @@ pub fn server_tls_options() -> String {
     server_tls_options_and_variable().0
 }
 
+/// The variables a server's TLS identity is loaded from, as they read now.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ServerTlsEnv {
+    keychain: Option<OsString>,
+    password: Option<OsString>,
+    options: String,
+}
+
+impl ServerTlsEnv {
+    pub(crate) fn read() -> Self {
+        Self {
+            keychain: server_tls_keychain(),
+            password: server_tls_keychain_password(),
+            options: server_tls_options(),
+        }
+    }
+}
+
 fn server_tls_options_and_variable() -> (String, &'static str) {
     ["EPICS_PVAS_TLS_OPTIONS", "EPICS_PVA_TLS_OPTIONS"]
         .into_iter()

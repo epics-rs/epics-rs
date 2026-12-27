@@ -10,11 +10,11 @@ use std::time::Duration;
 use asyn_rs::error::{AsynError, AsynResult, AsynStatus};
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PidGainKind, StatusWrite};
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::sync::mpsc;
 use motor_rs::device_state::{AxisSubscribers, SharedDeviceState, new_shared_state};
 use motor_rs::flags::MotorCommand;
 use motor_rs::poll_loop::{CommandBatch, MotorPollLoop, PollerInbox};
 use motor_rs::trace::{MotorTrace, TraceUser};
-use tokio::sync::mpsc;
 
 use crate::passes;
 

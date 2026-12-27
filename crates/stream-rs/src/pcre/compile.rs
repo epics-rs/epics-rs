@@ -9,6 +9,7 @@
 use super::chartables::DEFAULT_TABLES;
 use super::internal::*;
 use std::cell::Cell;
+use std::num::Wrapping;
 
 // ---- Code parameters and static tables ----
 
@@ -908,7 +909,7 @@ fn find_fixedlength(
     recurses: Option<&RecurseCheck<'_>>,
 ) -> i32 {
     let mut length: i32 = -1;
-    let mut branchlength: i32 = 0;
+    let mut branchlength = Wrapping(0i32);
     let mut cc = at + 1 + LINK_SIZE;
 
     loop {
@@ -930,15 +931,15 @@ fn find_fixedlength(
             }
             OP_ALT | OP_KET | OP_END | OP_ACCEPT | OP_ASSERT_ACCEPT => {
                 if length < 0 {
-                    length = branchlength;
-                } else if length != branchlength {
+                    length = branchlength.0;
+                } else if length != branchlength.0 {
                     return -1;
                 }
                 if code[cc] != OP_ALT {
                     return length;
                 }
                 cc += 1 + LINK_SIZE;
-                branchlength = 0;
+                branchlength = Wrapping(0);
             }
             OP_RECURSE => {
                 if !atend {
@@ -2062,13 +2063,13 @@ impl Br<'_, '_> {
     }
 
     /// `*lengthptr += n` with the `OFLOW_MAX` check; false is ERR20.
-    fn add_length(&mut self, cd: &mut Cd, n: i32) -> bool {
+    fn add_length(&mut self, cd: &mut Cd, n: i64) -> bool {
         let len = self.lengthptr.as_deref_mut().expect("pass 1");
-        if OFLOW_MAX - *len < n {
+        if i64::from(OFLOW_MAX - *len) < n {
             cd.errorcode = ERR20;
             return false;
         }
-        *len += n;
+        *len += n as i32;
         true
     }
 
@@ -2144,7 +2145,7 @@ impl Br<'_, '_> {
             if self.code < self.last_code {
                 self.code = self.last_code;
             }
-            if !self.add_length(cd, (self.code - self.last_code) as i32) {
+            if !self.add_length(cd, (self.code - self.last_code) as i64) {
                 return Flow::Fail;
             }
             match self.previous {
@@ -2254,7 +2255,7 @@ impl Br<'_, '_> {
                 self.out.reqcharflags = self.reqcharflags;
                 self.out.code = self.code;
                 self.out.ptr = self.ptr;
-                if self.pass1() && !self.add_length(cd, (self.code - self.last_code) as i32) {
+                if self.pass1() && !self.add_length(cd, (self.code - self.last_code) as i64) {
                     return Flow::Fail;
                 }
                 Flow::Done
@@ -3032,14 +3033,10 @@ impl Br<'_, '_> {
         } else {
             if self.repeat_min > 1 {
                 if self.pass1() {
-                    let delta = (self.repeat_min - 1).wrapping_mul(self.length_prevgroup);
-                    if (self.repeat_min - 1) as i64 * self.length_prevgroup as i64 > i32::MAX as i64
-                        || OFLOW_MAX - **self.lengthptr.as_ref().unwrap() < delta
-                    {
-                        cd.errorcode = ERR20;
+                    let n = i64::from(self.repeat_min - 1) * i64::from(self.length_prevgroup);
+                    if !self.add_length(cd, n) {
                         return Some(Flow::Fail);
                     }
-                    **self.lengthptr.as_mut().unwrap() += delta;
                 } else {
                     if self.groupsetfirstchar && self.reqcharflags < 0 {
                         self.reqchar = self.firstchar;
@@ -3070,15 +3067,11 @@ impl Br<'_, '_> {
 
         if self.repeat_max >= 0 {
             if self.pass1() && self.repeat_max > 0 {
-                let per = self.length_prevgroup + 1 + 2 + 2 * LINK_SIZE as i32;
-                let delta = self.repeat_max.wrapping_mul(per) - 2 - 2 * LINK_SIZE as i32;
-                if self.repeat_max as i64 * per as i64 > i32::MAX as i64
-                    || OFLOW_MAX - **self.lengthptr.as_ref().unwrap() < delta
-                {
-                    cd.errorcode = ERR20;
+                let nest = 2 + 2 * LINK_SIZE as i64;
+                let per = i64::from(self.length_prevgroup) + 1 + nest;
+                if !self.add_length(cd, i64::from(self.repeat_max) * per - nest) {
                     return Some(Flow::Fail);
                 }
-                **self.lengthptr.as_mut().unwrap() += delta;
             } else {
                 for i in (0..self.repeat_max).rev() {
                     let this_hwm_offset = cd.hwm;
@@ -3238,9 +3231,11 @@ impl Br<'_, '_> {
         Flow::Next
     }
 
-    /// `*lengthptr += n` where C does it without the overflow check.
+    /// `*lengthptr += n` where C does it without the overflow check; the
+    /// next `add_length` refuses what this saturates.
     fn len_add_raw(&mut self, n: i32) {
-        **self.lengthptr.as_mut().expect("pass 1") += n;
+        let len = self.lengthptr.as_deref_mut().expect("pass 1");
+        *len = len.saturating_add(n);
     }
 
     fn is_word(cd: &Cd, c: u8) -> bool {
@@ -3630,7 +3625,7 @@ impl Br<'_, '_> {
                 self.recno = if self.refsign == b'-' as i32 {
                     cd.bracount as i32 - self.recno + 1
                 } else {
-                    self.recno + cd.bracount as i32
+                    self.recno.saturating_add(cd.bracount as i32)
                 };
             }
             if self.recno <= 0 || self.recno > cd.final_bracount {
@@ -3953,7 +3948,7 @@ impl Br<'_, '_> {
                 cd.errorcode = ERR58;
                 return Flow::Fail;
             }
-            self.recno += cd.bracount as i32;
+            self.recno = self.recno.saturating_add(cd.bracount as i32);
         }
         Flow::Goto(Lbl::HandleRecursion)
     }
@@ -4173,7 +4168,10 @@ impl Br<'_, '_> {
         }
 
         if self.pass1() {
-            if !self.add_length(cd, self.length_prevgroup - 2 - 2 * LINK_SIZE as i32) {
+            if !self.add_length(
+                cd,
+                i64::from(self.length_prevgroup) - 2 - 2 * LINK_SIZE as i64,
+            ) {
                 return Flow::Fail;
             }
             self.code += 1;

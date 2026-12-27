@@ -1,0 +1,1 @@
+record(ao, "nullName:x") { field(VAL, "1") }

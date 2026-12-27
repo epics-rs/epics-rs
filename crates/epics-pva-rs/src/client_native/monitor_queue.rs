@@ -615,12 +615,27 @@ impl DeliveryTask {
 /// routed after an entry waits until the task has handed it on.
 pub(crate) struct DeliveryFence {
     ready: Mutex<Ready>,
+    progress: Progress,
+}
+
+struct Progress {
     /// Entries handed on, every one in the order appended.
     handed: AtomicU64,
     /// The lowest point a reply waits for since `released` last woke the
     /// replies; `u64::MAX` while none does.
     awaited: AtomicU64,
     released: Notify,
+}
+
+/// A fence as a [`FencePoint`] holds it: kept alive, its queue unnamed.
+trait Fence: Send + Sync {
+    fn progress(&self) -> &Progress;
+}
+
+impl Fence for DeliveryFence {
+    fn progress(&self) -> &Progress {
+        &self.progress
+    }
 }
 
 #[derive(Default)]
@@ -643,9 +658,11 @@ impl DeliveryFence {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             ready: Mutex::new(Ready::default()),
-            handed: AtomicU64::new(0),
-            awaited: AtomicU64::new(u64::MAX),
-            released: Notify::new(),
+            progress: Progress {
+                handed: AtomicU64::new(0),
+                awaited: AtomicU64::new(u64::MAX),
+                released: Notify::new(),
+            },
         })
     }
 
@@ -671,7 +688,7 @@ impl DeliveryFence {
     /// appended so far.
     pub(crate) fn point(self: &Arc<Self>) -> FencePoint {
         let at = self.ready.lock().appended;
-        if self.handed.load(Ordering::Acquire) >= at {
+        if self.progress.handed.load(Ordering::Acquire) >= at {
             return FencePoint(None);
         }
         FencePoint(Some((self.clone(), at)))
@@ -718,10 +735,11 @@ impl DeliveryFence {
         for backlog in batch.drain(..) {
             backlog.hand_on();
             work.callback_returned();
-            let handed = self.handed.fetch_add(1, Ordering::SeqCst) + 1;
-            if handed >= self.awaited.load(Ordering::SeqCst) {
-                self.awaited.store(u64::MAX, Ordering::SeqCst);
-                self.released.notify_waiters();
+            let progress = &self.progress;
+            let handed = progress.handed.fetch_add(1, Ordering::SeqCst) + 1;
+            if handed >= progress.awaited.load(Ordering::SeqCst) {
+                progress.awaited.store(u64::MAX, Ordering::SeqCst);
+                progress.released.notify_waiters();
             }
         }
     }
@@ -758,13 +776,13 @@ async fn deliver_ready(fence: Weak<DeliveryFence>, work: Arc<ThreadWork>) {
 /// A reply's place in its connection's [`DeliveryFence`]; `None` when no
 /// entry was waiting to be handed on as it was routed.
 #[derive(Clone, Default)]
-pub(crate) struct FencePoint(Option<(Arc<DeliveryFence>, u64)>);
+pub(crate) struct FencePoint(Option<(Arc<dyn Fence>, u64)>);
 
 impl FencePoint {
     pub(crate) fn is_reached(&self) -> bool {
         self.0
             .as_ref()
-            .is_none_or(|(fence, at)| fence.handed.load(Ordering::Acquire) >= *at)
+            .is_none_or(|(fence, at)| fence.progress().handed.load(Ordering::Acquire) >= *at)
     }
 
     /// Once every entry appended before this point is handed on.
@@ -772,12 +790,13 @@ impl FencePoint {
         let Some((fence, at)) = self.0 else {
             return;
         };
+        let progress = fence.progress();
         loop {
-            let released = fence.released.notified();
+            let released = progress.released.notified();
             let mut released = std::pin::pin!(released);
             released.as_mut().enable();
-            fence.awaited.fetch_min(at, Ordering::SeqCst);
-            if fence.handed.load(Ordering::SeqCst) >= at {
+            progress.awaited.fetch_min(at, Ordering::SeqCst);
+            if progress.handed.load(Ordering::SeqCst) >= at {
                 return;
             }
             released.await;
@@ -1435,6 +1454,26 @@ mod tests {
         );
         drop(fence);
         assert_eq!(woken.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A waiting reply keeps a fence every other holder has dropped: the task
+    /// still hands the queue on and releases the reply, and ends with it.
+    #[test]
+    fn a_fence_only_a_waiting_reply_holds_releases_it_and_ends() {
+        let fence = DeliveryFence::new();
+        let (sink, q) = armed_on(&fence, 4, false);
+        q.attach_unrun(Log::default().step("q"));
+        sink.push(data(&["a"], (1, 0, 0)));
+        let held = Arc::downgrade(&fence);
+        let mut task = std::pin::pin!(deliver_ready(held.clone(), Arc::default()));
+        let mut reply = std::pin::pin!(fence.point().reached());
+        drop((sink, q, fence));
+        assert_eq!(held.strong_count(), 1);
+        assert!(!ready(reply.as_mut()));
+        assert!(!ready(task.as_mut()));
+        assert!(ready(reply.as_mut()));
+        assert_eq!(held.strong_count(), 0);
+        assert!(ready(task.as_mut()));
     }
 
     /// An entry never handed on keeps its backlog, but not its fence, however

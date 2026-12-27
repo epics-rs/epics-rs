@@ -532,3 +532,21 @@ fn fraction_digits_stop_at_12() {
     let line = run("pd\t%T(%2147483647f|%S)\t1700000000.5");
     assert_eq!(out_text(&line), "500000000000|20");
 }
+
+/// A number past what a time holds: no second is left to round up to, and
+/// no year is below the smallest.
+#[test]
+fn a_number_past_every_time_is_taken() {
+    if ran_in_own_zone() {
+        return;
+    }
+    for value in ["1.04e19", "1e300", "-1e300", "inf", "-inf", "nan"] {
+        assert!(
+            run(&format!("pd\t%T(%3f)\t{value}")).contains(" ok=1 "),
+            "{value}"
+        );
+    }
+    assert_eq!(out_text(&run("pd\t%T(%3f)\t1.04e19")), "000");
+    let year = hex(b"17 -2147483648");
+    assert!(run(&format!("sd\t%T(%C %y)\t{year}")).contains(" n="));
+}

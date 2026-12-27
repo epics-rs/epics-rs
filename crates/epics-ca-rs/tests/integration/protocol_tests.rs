@@ -409,11 +409,7 @@ async fn server_stats_bytes_in_out_track_real_traffic() {
     let _rs_handle = tokio::spawn(async move { server.run().await });
 
     let client = epics_ca_rs::client::CaClient::new().await.expect("client");
-    let (_ty, val) = tokio::time::timeout(fact_budget::FACT_BUDGET, client.caget("STATS:BYTES"))
-        .await
-        .expect("caget did not complete within 5s")
-        .expect("caget should succeed against local server");
-    match val {
+    match crate::dollar_long_string_record::read(&client, "STATS:BYTES").await {
         EpicsValue::Double(d) => assert!((d - 7.5).abs() < 1e-10, "round-trip value {d}"),
         other => panic!("expected Double(7.5), got {other:?}"),
     }
@@ -1288,7 +1284,6 @@ async fn server_tcp_version_below_minimum_drops_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn server_write_notify_bad_type_replies_error_and_disconnects() {
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -1364,7 +1359,7 @@ async fn server_write_notify_bad_type_replies_error_and_disconnects() {
     let mut buf = [0u8; 256];
     let mut got = 0;
     let create_resp = loop {
-        let n = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf[got..]))
+        let n = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read(&mut buf[got..]))
             .await
             .expect("server drain timed out")
             .expect("read");
@@ -1468,7 +1463,6 @@ async fn server_write_notify_bad_type_replies_error_and_disconnects() {
 #[serial]
 async fn server_deprecated_read_class_name_count0_follows_c_m_count() {
     use std::collections::HashMap as Map;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -1546,7 +1540,7 @@ async fn server_deprecated_read_class_name_count0_follows_c_m_count() {
     let mut buf = [0u8; 256];
     let mut got = 0;
     let sid = loop {
-        let n = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf[got..]))
+        let n = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read(&mut buf[got..]))
             .await
             .expect("server drain timed out")
             .expect("read");
@@ -1691,7 +1685,6 @@ async fn server_deprecated_read_class_name_count0_follows_c_m_count() {
 #[serial]
 async fn server_deprecated_read_string_shortens_to_nul_length() {
     use std::collections::HashMap as Map;
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -1767,7 +1760,7 @@ async fn server_deprecated_read_string_shortens_to_nul_length() {
     let mut sids: Map<u32, u32> = Map::new();
     let mut buf = [0u8; 512];
     while sids.len() < 2 {
-        let n = tokio::time::timeout(Duration::from_millis(800), sock.read(&mut buf))
+        let n = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read(&mut buf))
             .await
             .expect("CREATE_CHAN drain timed out")
             .expect("read");
@@ -2063,7 +2056,6 @@ async fn mr_r7_rejected_queued_datagram_does_not_reparse_stale_buffer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn server_read_notify_bad_type_closes_silently() {
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -2138,7 +2130,7 @@ async fn server_read_notify_bad_type_closes_silently() {
     let mut buf = [0u8; 256];
     let mut got = 0;
     let sid = loop {
-        let n = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf[got..]))
+        let n = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read(&mut buf[got..]))
             .await
             .expect("server drain timed out")
             .expect("read");

@@ -31,7 +31,7 @@ scaler-rs is a faithful Rust port of the C++ scalerRecord, including the full st
 ### Device Support
 - **Device support** (`scaler_asyn.rs`) — bridges the scaler record to a `ScalerDriver` trait with `reset`, `read`, `write_preset`, `arm` operations and a `SCALER_DONE` interrupt registration (`DoneInterrupt`, with `DoneParam` for an `asynPortDriver`-style driver and its boot replay), and exports the seven asyn `drvInfo` strings (`SCALER_RESET`, `SCALER_READ`, …) a port driver would match on. It implements `epics_base_rs`'s `DeviceSupport` directly; the crate does not depend on `asyn-rs`
 - **Software scaler** (`scaler_soft.rs`) — `SoftScalerDriver`, C `drvScalerSoft.c` over a `CountSource`: the input PVs, or an in-process array (`SharedCounts`) a test writes
-- **Soft scaler ports** (`soft_port.rs`) — `SoftScalerPorts::configure(port, max_chans, pv_template)`, C `drvScalerSoftConfigure`: counters read from the database PVs the template names, served to `Asyn Scaler` device support
+- **Soft scaler ports** (`soft_port.rs`) — `SoftScalerPorts::configure(port, max_chans, pv_template)`, and the iocsh command `drvScalerSoftConfigure`: counters read from the database PVs the template names, served to `Asyn Scaler` device support
 - **Synchronous dset** — device support binds the driver to the record at init; `process()` calls `arm`/`reset`/`write_preset`/`read` at the points C's `scalerRecord.c` does; completion arrives as the driver's done interrupt, which processes the record (`deviceCallbackFunc`)
 
 ### Database Templates (bundled)
@@ -104,6 +104,33 @@ use scaler_rs::device_support::scaler_soft::SoftScalerDriver;
 // The channel count alone; it is clamped to MAX_SCALER_CHANNELS (64).
 // Its counts are an in-process array: `driver.shared_counts()`.
 let driver = SoftScalerDriver::new(16);
+```
+
+### Soft Scaler Port (`drvScalerSoftConfigure`)
+
+```rust
+use std::sync::Arc;
+
+use scaler_rs::device_support::scaler_asyn::ASYN_SCALER_DEVICE;
+use scaler_rs::device_support::soft_port::SoftScalerPorts;
+
+let ports = Arc::new(SoftScalerPorts::default());
+let command = ports.configure_command();
+let app = app
+    .register_dynamic_device_support(
+        &[("scaler", std::slice::from_ref(&ASYN_SCALER_DEVICE))],
+        move |ctx| {
+            let link = asyn_rs::adapter::parse_asyn_link(ctx.out).ok()?;
+            Some(Box::new(ports.device_support(&link.port_name)?))
+        },
+    )
+    .register_startup_command(command);
+```
+
+The startup script then configures a port as C's does, before `dbLoadRecords`:
+
+```
+drvScalerSoftConfigure("SCALER1", 8, "$(P)count%d")
 ```
 
 ### Operating the Scaler (CA)

@@ -571,6 +571,12 @@ impl BoundPvaServer {
         &self.builtin
     }
 
+    /// Serve the PVs of `builtin`, another bound server's.
+    pub(crate) fn with_builtin(mut self, builtin: Arc<super::SharedSource>) -> Self {
+        self.builtin = builtin;
+        self
+    }
+
     /// The report of a server that has not started: pvxs's `Stopped`, with
     /// only the internal sources and no peers.
     pub fn report_handle(&self) -> ServerReportHandle {

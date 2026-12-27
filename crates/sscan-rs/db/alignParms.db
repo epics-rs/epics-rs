@@ -28,7 +28,7 @@ grecord(scanparm,"$(P)$(Q):alignParms") {
 	field(NP,"11")
 	field(ONP,"$(SCANREC).NPTS  CA NMS")
 	field(SC,"1")
-	field(OSC,"$(P)$(Q):do.A  PP MS")
+	field(OSC,"$(P)$(Q):alignGo.PROC  PP MS")
 	field(AQT,"1")
 	field(OAQT,"$(CT_TIME_PV) PP MS")
 	field(IMP,"$(SCANREC).MPTS  NPP NMS")
@@ -38,9 +38,21 @@ grecord(transform,"$(P)$(Q):alignPre") {
 	field(INPB,"$(CT_TIME_PV) NPP NMS")
 	field(OUTA,"$(SCANREC).CMND  CA NMS")
 }
-grecord(swait,"$(P)$(Q):do") {
-	field(DTYP,"Soft Channel")
+# EXSC leaves through a CA link, behind the settings above.  "do" is active
+# until the scan ends, for its FLNK; a start meanwhile goes out by LNK2, so
+# that it neither waits nor scans twice.
+grecord(seq,"$(P)$(Q):alignGo") {
+	field(SELM,"Specified")
+	field(SELL,"$(P)$(Q):do.PACT  NPP NMS")
+	field(OFFS,"1")
+	field(DOL1,"$(P)$(Q):alignParms.SC  NPP NMS")
+	field(LNK1,"$(P)$(Q):do.A  PP NMS")
+	field(DOL2,"$(P)$(Q):alignParms.SC  NPP NMS")
+	field(LNK2,"$(SCANREC).EXSC  CA NMS")
+}
+grecord(calcout,"$(P)$(Q):do") {
+	field(DTYP,"Async Soft Channel")
 	field(FLNK,"$(P)$(Q):timeRestore.VAL  PP MS")
-	field(OUTN,"$(SCANREC).EXSC")
+	field(OUT,"$(SCANREC).EXSC  CA NMS")
 	field(CALC,"a")
 }

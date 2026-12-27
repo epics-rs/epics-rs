@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
-use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::server::database::{DbAddr, InitHold, ProcessCallback, RecordBand};
 use epics_base_rs::server::device_support::{DeviceInitOutcome, DeviceSupport};
 use epics_base_rs::server::record::Record;
+use epics_base_rs::types::{EpicsValue, RecordName};
 
 use crate::records::scaler::{MAX_SCALER_CHANNELS, ScalerRecord};
 
@@ -33,6 +34,27 @@ pub const SCALER_DONE_COMMAND: &str = "SCALER_DONE";
 pub trait ScalerDriver: Send + Sync + 'static {
     fn reset(&mut self) -> CaResult<()>;
     fn read(&mut self, counts: &mut [u32; MAX_SCALER_CHANNELS]) -> CaResult<()>;
+    /// [`Self::read`] as `scaler`'s own `process()` makes it, that record
+    /// borrowed by the calling thread: a driver reading database fields must
+    /// leave `scaler`'s alone.
+    fn read_from(
+        &mut self,
+        scaler: &RecordName,
+        counts: &mut [u32; MAX_SCALER_CHANNELS],
+    ) -> CaResult<()> {
+        let _ = scaler;
+        self.read(counts)
+    }
+    /// The records a driver reads its counts from: device support puts each
+    /// scaler on the driver in one lock set with them.
+    fn input_records(&self) -> Vec<RecordName> {
+        Vec::new()
+    }
+    /// The `dbPutField`s a call of this driver owes, which the scaler makes
+    /// in the cycle that called it, ahead of its `COUT`.
+    fn take_puts(&mut self) -> Vec<(Arc<DbAddr>, EpicsValue)> {
+        Vec::new()
+    }
     /// Program `preset` for `channel` and return the count the hardware
     /// will actually use.
     ///
@@ -73,7 +95,7 @@ type OnAccept = Arc<dyn Fn() + Send + Sync + 'static>;
 /// gate once [`DeviceSupport::bind_interrupt_gate`] hands it over, closed
 /// until then.
 #[derive(Default)]
-struct AcceptSlot {
+pub(crate) struct AcceptSlot {
     gate: OnceLock<Arc<InterruptGate>>,
     pending: Mutex<Vec<OnAccept>>,
 }
@@ -125,21 +147,38 @@ impl AcceptSlot {
 #[derive(Clone)]
 pub struct DoneInterrupt {
     done: Arc<AtomicBool>,
-    pulse: mpsc::Sender<()>,
+    process: Option<ProcessCallback>,
+    band: RecordBand,
     accept: Arc<AcceptSlot>,
 }
 
 impl DoneInterrupt {
+    pub(crate) fn new(
+        done: Arc<AtomicBool>,
+        process: Option<ProcessCallback>,
+        band: RecordBand,
+        accept: Arc<AcceptSlot>,
+    ) -> Self {
+        Self {
+            done,
+            process,
+            band,
+            accept,
+        }
+    }
+
     /// C `interruptCallback`: a 0 is ignored; otherwise set `done` and
     /// `callbackRequest` the record's `deviceCallbackFunc`, which processes
-    /// it. A pulse already queued covers this one, as a pending
-    /// `callbackRequest` does.
+    /// it whatever its `SCAN` and `DISA` say. A request already queued covers
+    /// this one.
     pub fn callback(&self, value: i32) {
         if value == 0 {
             return;
         }
         self.done.store(true, Ordering::Release);
-        let _ = self.pulse.try_send(());
+        if let Some(process) = &self.process {
+            process.request(self.band.priority());
+        }
     }
 
     /// C `interruptAccept` for this user's database.
@@ -224,13 +263,11 @@ impl DoneParam {
 /// `process()`; `init` binds the driver to the record as that dset
 /// ([`ScalerRecord::bind_dset`]), so nothing is read before `process()` or
 /// commanded after it. Completion arrives the other way: `init` registers the
-/// record's [`DoneInterrupt`] with the driver, whose pulses process the record
-/// regardless of `SCAN` (`deviceCallbackFunc`, `scalerRecord.c:191-200`).
+/// record's [`DoneInterrupt`] with the driver, whose callback processes the
+/// record (`deviceCallbackFunc`, `scalerRecord.c:191-200`).
 pub struct ScalerAsynDeviceSupport {
     driver: Arc<Mutex<Box<dyn ScalerDriver>>>,
     accept: Arc<AcceptSlot>,
-    pulse: mpsc::Sender<()>,
-    pulses: Option<mpsc::Receiver<()>>,
 }
 
 impl ScalerAsynDeviceSupport {
@@ -241,12 +278,9 @@ impl ScalerAsynDeviceSupport {
     /// Device support on a driver other records may share — one asyn port
     /// serving several scaler records.
     pub fn shared(driver: Arc<Mutex<Box<dyn ScalerDriver>>>) -> Self {
-        let (pulse, pulses) = mpsc::channel(1);
         Self {
             driver,
             accept: Arc::default(),
-            pulse,
-            pulses: Some(pulses),
         }
     }
 
@@ -271,14 +305,20 @@ impl DeviceSupport for ScalerAsynDeviceSupport {
         // physical array bound so the record's fixed 64-element arrays are
         // never indexed out of range.
         scaler.nch = driver.num_channels().min(MAX_SCALER_CHANNELS) as i16;
-        driver.register_done_interrupt(DoneInterrupt {
-            done: scaler.done_latch(),
-            pulse: self.pulse.clone(),
-            accept: Arc::clone(&self.accept),
-        });
+        driver.register_done_interrupt(scaler.done_interrupt(Arc::clone(&self.accept)));
         drop(driver);
         scaler.bind_dset(self.driver());
         Ok(DeviceInitOutcome::ok())
+    }
+
+    fn lends_held(&self) -> bool {
+        true
+    }
+
+    fn init_held(&mut self, hold: &mut InitHold<'_>) -> CaResult<DeviceInitOutcome> {
+        let inputs = self.driver.lock().unwrap().input_records();
+        hold.set_lock_partners(inputs);
+        hold.held(|held| held.with(|record, common| self.init_common(record, common)))
     }
 
     fn write(&mut self, _record: &mut dyn Record) -> CaResult<()> {
@@ -287,14 +327,5 @@ impl DeviceSupport for ScalerAsynDeviceSupport {
 
     fn bind_interrupt_gate(&mut self, gate: &Arc<InterruptGate>) {
         self.accept.bind(gate);
-    }
-
-    fn io_intr_receiver(&mut self) -> Option<mpsc::Receiver<()>> {
-        self.pulses.take()
-    }
-
-    /// `deviceCallbackFunc` processes the record whatever its `SCAN`.
-    fn io_intr_scan_independent(&self) -> bool {
-        true
     }
 }

@@ -19,6 +19,10 @@
 //! from then on whenever none of these answers them, for as long as the runtime
 //! lives that the run was on.
 //!
+//! What waits here for a signal is on `own_runtime`: a device call that does
+//! not return may hold every worker of the program's. Once the way out has
+//! begun, the signal after the first has its default action, as in C.
+//!
 //! Each arrival is answered once. A process may answer one and go on, so
 //! [`received`] is for a `main` that waits as long as its process runs. Whoever
 //! begins to wait begins at what has been answered: an arrival that nobody has
@@ -26,8 +30,12 @@
 //!
 //! [`IocApplication`]: crate::server::ioc_app::IocApplication
 
-use crate::runtime::sync::Notify;
+#[cfg(all(unix, tokio_backend))]
+use crate::runtime::exit;
+use crate::runtime::sync::{Notify, oneshot};
 use crate::runtime::task::Reactor;
+#[cfg(tokio_backend)]
+use crate::runtime::task::own_runtime;
 use crate::runtime::time::{deadline_after, deadline_from_now};
 use std::convert::Infallible;
 use std::future::{Future, pending, ready};
@@ -172,7 +180,7 @@ fn since([terminate, interrupt]: Before) -> Option<ShutdownSignal> {
 pub fn restore_default_action() {
     #[cfg(all(unix, tokio_backend))]
     for sig in [ShutdownSignal::Terminate, ShutdownSignal::Interrupt] {
-        let _own = super::key_signals::own_action(sig.number());
+        let _own = crate::runtime::key_signals::own_action(sig.number());
         // SAFETY: a query into a local, and a disposition that runs no code
         // of ours.
         unsafe {
@@ -303,7 +311,7 @@ fn take(sig: ShutdownSignal, before: usize) {
 fn arrived_are_answered(signals: &[ShutdownSignal]) {
     #[cfg(all(unix, tokio_backend))]
     for &sig in signals {
-        answered(sig).fetch_max(caught::arrivals(sig), Ordering::AcqRel);
+        answered(sig).fetch_max(caught::arrivals_so_far(sig), Ordering::AcqRel);
     }
     #[cfg(not(all(unix, tokio_backend)))]
     let _ = signals;
@@ -393,6 +401,10 @@ impl Drop for UnderWay {
 /// the exit callbacks may wait as long again within the 10 s that
 /// `docker stop` gives.
 pub const TAKES_UP: Duration = Duration::from_secs(3);
+
+/// Signals this close together are one request: `timeout` signals its child
+/// and then the child's group.
+pub const ONE_REQUEST: Duration = Duration::from_secs(1);
 
 /// A server run alone, for as long as this is held: while there is no
 /// [`Application`] it answers SIGTERM and SIGINT itself.
@@ -489,7 +501,10 @@ impl RunAlone {
             && (!ends.is_empty() || run.drain.is_some())
             && let Some(reactor) = Reactor::current()
         {
-            reactor.spawn(run.clone().watch());
+            // Goes with its runtime, or when the watch does.
+            let (mut there, gone) = oneshot::channel();
+            reactor.spawn(async move { there.closed().await });
+            spawn_beside(run.clone().watch(gone));
         }
         RunAlone {
             run,
@@ -523,7 +538,7 @@ impl RunAlone {
             tracing::info!("drain grace expired; exiting");
             by
         };
-        let signalled = alone(|sig| async move {
+        let signalled = first_while(false, |sig| async move {
             if run.answers.contains(&sig) {
                 caught::install(sig);
                 let before = answered(sig).load(Ordering::Acquire);
@@ -583,30 +598,41 @@ impl Drop for RunAlone {
 }
 
 impl Run {
-    /// End the process when the run does not, while it is there and after it.
-    async fn watch(self: Arc<Self>) {
+    /// End the process when the run does not, while it is there and after it,
+    /// until its runtime has `gone`.
+    async fn watch(self: Arc<Self>, gone: oneshot::Receiver<Infallible>) {
+        let by = tokio::select! {
+            biased;
+            _ = gone => None,
+            by = self.not_ended() => by,
+        };
+        if let Some(by) = by {
+            exit_off_task(by).await;
+        }
+    }
+
+    /// Wait for a signal that ends the process and that the run does not end
+    /// it by. `None` when it has left none to.
+    async fn not_ended(&self) -> Option<ShutdownSignal> {
         let mut state = self.state.subscribe();
         let there = tokio::select! {
             biased;
             _ = state.wait_for(|state| state.gone) => None,
             by = self.end(TAKES_UP) => Some(by),
-            by = alone(|sig| self.not_taken_up(sig)) => Some(by),
+            by = first_while(false, |sig| self.not_taken_up(sig)) => Some(by),
             never = self.drain_not_taken_up() => match never {},
         };
-        let by = match there {
-            Some(by) => by,
-            None => {
-                let ends = matches!(state.borrow().leaves, Leaves::End(..));
-                if !ends && !ShutdownSignal::BOTH.iter().any(|&sig| self.outlives(sig)) {
-                    return;
-                }
-                tokio::select! {
-                    by = self.end(Duration::ZERO) => by,
-                    by = alone(|sig| self.left(sig)) => by,
-                }
-            }
-        };
-        exit_off_task(by).await;
+        if there.is_some() {
+            return there;
+        }
+        let ends = matches!(state.borrow().leaves, Leaves::End(..));
+        if !ends && !ShutdownSignal::BOTH.iter().any(|&sig| self.outlives(sig)) {
+            return None;
+        }
+        Some(tokio::select! {
+            by = self.end(Duration::ZERO) => by,
+            by = first_while(false, |sig| self.left(sig)) => by,
+        })
     }
 
     /// Wait until the end of the process that the run has begun is `late`.
@@ -706,9 +732,29 @@ async fn exit_off_task(by: ShutdownSignal) -> std::io::Error {
     }
 }
 
+/// Where a wait for a signal goes on beside the program's calls: without a
+/// descriptor for `own_runtime`, only where the caller is.
+#[cfg(tokio_backend)]
+fn beside() -> Option<tokio::runtime::Handle> {
+    let own = own_runtime().map(|own| own.handle().clone());
+    own.or_else(|_| tokio::runtime::Handle::try_current()).ok()
+}
+
+/// Run `task` `beside` the program. Elsewhere nothing is caught that would
+/// need it.
+fn spawn_beside(task: impl Future<Output = ()> + Send + 'static) {
+    #[cfg(all(unix, tokio_backend))]
+    if let Some(beside) = beside() {
+        beside.spawn(task);
+    }
+    #[cfg(not(all(unix, tokio_backend)))]
+    drop(task);
+}
+
 /// The turn of a caller that waits for a signal itself, beside a server's run,
-/// and drops that run: tokio tells every listener of a signal before it fires
-/// the next timer, and the yield lets the caller look.
+/// and drops that run: whichever runtime tells the listeners of a signal, it
+/// tells them all before it fires a timer or runs a task, and the yield lets
+/// the caller look.
 async fn callers_turn() {
     turn(CALLERS_TURN).await;
 }
@@ -717,22 +763,30 @@ const CALLERS_TURN: Duration = Duration::from_millis(1);
 
 async fn turn(within: Duration) {
     #[cfg(tokio_backend)]
-    tokio::time::sleep(within).await;
+    {
+        tokio::time::sleep(within).await;
+        if let Some(beside) = beside() {
+            let _ = beside.spawn(ready(())).await;
+        }
+    }
     #[cfg(not(tokio_backend))]
     let _ = within;
     crate::runtime::task::yield_now().await;
 }
 
-/// The first of both signals that `answer` returns for while there is no
-/// [`Application`].
-async fn alone<A: Future<Output = ()>>(answer: impl Fn(ShutdownSignal) -> A) -> ShutdownSignal {
+/// The first of both signals that `answer` returns for while there is an
+/// `application`, or while there is none.
+async fn first_while<A: Future<Output = ()>>(
+    application: bool,
+    answer: impl Fn(ShutdownSignal) -> A,
+) -> ShutdownSignal {
     let mut held = HELD.subscribe();
     loop {
         // Its sender is a static.
-        let _ = held.wait_for(|held| !held.is_held()).await;
+        let _ = held.wait_for(|held| held.is_held() == application).await;
         return tokio::select! {
             biased;
-            _ = held.wait_for(Held::is_held) => continue,
+            _ = held.wait_for(|held| held.is_held() != application) => continue,
             () = answer(ShutdownSignal::Terminate) => ShutdownSignal::Terminate,
             () = answer(ShutdownSignal::Interrupt) => ShutdownSignal::Interrupt,
         };
@@ -756,6 +810,39 @@ async fn nobody_answers(sig: ShutdownSignal, nobody: impl Fn(&Runs) -> bool, wit
             return take(sig, before);
         }
     }
+}
+
+/// Once a signal has come and the process is on its way out, or its
+/// [`Application`] does not take the signal up, leave the next one its default
+/// action: what is waited for may never end.
+#[cfg(all(unix, tokio_backend))]
+async fn leave_the_next_its_default_action() {
+    tokio::select! {
+        () = caught::arrived(ShutdownSignal::Terminate, 0) => {}
+        () = caught::arrived(ShutdownSignal::Interrupt, 0) => {}
+    }
+    let on_its_way_out = async {
+        loop {
+            exit::gets_under_way().await;
+            tokio::time::sleep(ONE_REQUEST).await;
+            if exit::under_way() {
+                return;
+            }
+        }
+    };
+    let not_taken_up = async {
+        first_while(true, |sig| nobody_answers(sig, |_| true, TAKES_UP)).await;
+        tokio::time::sleep(ONE_REQUEST).await;
+    };
+    tokio::select! {
+        () = on_its_way_out => {}
+        () = not_taken_up => {}
+    }
+    restore_default_action();
+    crate::stderr_println!(
+        "exit: a second SIGINT or SIGTERM ends the process at once, \
+         and what is not saved or closed by then is lost"
+    );
 }
 
 /// The SIGTERM and SIGINT one [`IocApplication`] goes by: those not answered
@@ -798,14 +885,14 @@ impl ApplicationSignals {
 
 #[cfg(all(unix, tokio_backend))]
 mod caught {
-    use super::ShutdownSignal;
+    use super::{ShutdownSignal, beside};
+    use crate::runtime::signal::{self, Seen};
     use crate::runtime::sync::Notify;
     use std::future::Future;
     use std::pin::pin;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
     use std::task::{Context, Wake, Waker};
-    use tokio::runtime::Handle;
-    use tokio::signal::unix::{Signal, SignalKind, signal};
+    use tokio::signal::unix::{Signal, SignalKind};
 
     /// What this process does with one signal.
     enum Catch {
@@ -821,10 +908,8 @@ mod caught {
             /// The one last looked at in vain, for its waker, and for the next
             /// look when no fresh one could be opened.
             parked: Option<Signal>,
+            seen: Seen,
             arrivals: usize,
-            /// Where to open more: where it was installed, and once that has
-            /// gone, where a look finds itself.
-            runtime: Handle,
         },
     }
 
@@ -840,25 +925,30 @@ mod caught {
         .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open(sig: ShutdownSignal) -> std::io::Result<Signal> {
-        let kind = match sig {
+    fn kind(sig: ShutdownSignal) -> SignalKind {
+        match sig {
             ShutdownSignal::Terminate => SignalKind::terminate(),
             ShutdownSignal::Interrupt => SignalKind::interrupt(),
-        };
-        signal(kind)
+        }
     }
 
-    fn open_on(runtime: &Handle, sig: ShutdownSignal) -> Option<Signal> {
-        let _entered = runtime.enter();
-        open(sig).ok()
+    fn open(sig: ShutdownSignal) -> std::io::Result<Signal> {
+        // tokio panics where there is no runtime.
+        let beside = beside().ok_or_else(|| std::io::Error::other("no runtime to listen on"))?;
+        let _entered = beside.enter();
+        signal::listen(kind(sig))
     }
 
     /// Catch `sig` from here on, unless the process started with it ignored.
     pub(super) fn install(sig: ShutdownSignal) {
         let mut state = catch(sig);
         if let Catch::Untouched = *state {
-            let _own = crate::server::key_signals::own_action(sig.number());
-            if super::disposition(sig.number()) == Some(libc::SIG_IGN) {
+            let mut seen = Seen::new(kind(sig), signal::arrivals(kind(sig)));
+            let ignored = {
+                let _own = crate::runtime::key_signals::own_action(sig.number());
+                super::disposition(sig.number()) == Some(libc::SIG_IGN)
+            };
+            if ignored {
                 *state = Catch::Ignored;
             } else if let Ok(stream) = open(sig).inspect_err(
                 |e| tracing::warn!(error = %e, ?sig, "cannot install the signal handler"),
@@ -866,10 +956,15 @@ mod caught {
                 *state = Catch::Installed {
                     fresh: Some(stream),
                     parked: None,
-                    arrivals: 0,
-                    runtime: Handle::current(),
+                    // One that came first may find no stream.
+                    arrivals: usize::from(seen.more()),
+                    seen,
                 };
                 ARRIVED.notify_waiters();
+                static FIRST: Once = Once::new();
+                FIRST.call_once(|| {
+                    super::spawn_beside(super::leave_the_next_its_default_action());
+                });
             }
         }
     }
@@ -888,16 +983,19 @@ mod caught {
     }
 
     /// How often `sig` has arrived since it was first caught, with every
-    /// arrival any listener has been told of, and [`ARRIVED`] is notified when
-    /// that goes up.
+    /// arrival any listener of tokio's has been told of, and [`ARRIVED`] is
+    /// notified when that goes up.
     pub(super) fn arrivals(sig: ShutdownSignal) -> usize {
-        let mut state = catch(sig);
+        told(sig, &mut catch(sig))
+    }
+
+    fn told(sig: ShutdownSignal, state: &mut Catch) -> usize {
         let Catch::Installed {
             fresh,
             parked,
+            seen,
             arrivals,
-            runtime,
-        } = &mut *state
+        } = state
         else {
             return 0;
         };
@@ -906,12 +1004,7 @@ mod caught {
         loop {
             // Opened before the look, so that neither misses an arrival. After
             // a parked one, which may be behind it, it could.
-            let next = fresh.as_ref().and_then(|_| {
-                open_on(runtime, sig).or_else(|| {
-                    *runtime = Handle::try_current().ok()?;
-                    open_on(runtime, sig)
-                })
-            });
+            let next = fresh.as_ref().and_then(|_| open(sig).ok());
             let Some(mut stream) = fresh.take().or_else(|| parked.take()) else {
                 return *arrivals;
             };
@@ -924,8 +1017,21 @@ mod caught {
                 return *arrivals;
             }
             *fresh = Some(stream);
-            *arrivals += 1;
+            *arrivals += usize::from(seen.is_new());
         }
+    }
+
+    /// [`arrivals`], and one that tokio has yet to tell of: a listener of
+    /// [`signal`]'s may have gone by the count alone. No wait ends by it before
+    /// tokio does tell.
+    pub(super) fn arrivals_so_far(sig: ShutdownSignal) -> usize {
+        let mut state = catch(sig);
+        told(sig, &mut state);
+        let Catch::Installed { seen, arrivals, .. } = &mut *state else {
+            return 0;
+        };
+        *arrivals += usize::from(seen.more());
+        *arrivals
     }
 
     /// Return once `sig` has arrived more than `before` times since it was
@@ -980,7 +1086,7 @@ mod caught {
     pub(super) async fn arrived(sig: ShutdownSignal, _before: usize) {
         if sig == ShutdownSignal::Interrupt {
             let _ = LEFT_ALONE.acquire().await;
-            if tokio::signal::ctrl_c().await.is_ok() {
+            if crate::runtime::signal::ctrl_c().await.is_ok() {
                 return;
             }
         }
@@ -1062,6 +1168,8 @@ mod tests {
         // SAFETY: as in `sigterm`.
         assert_eq!(unsafe { libc::raise(libc::SIGWINCH) }, 0);
         later.recv().await;
+        // Another runtime may still be handing it out.
+        beside().unwrap().spawn(ready(())).await.unwrap();
     }
 
     #[epics_macros_rs::epics_test]
@@ -1498,6 +1606,152 @@ mod tests {
         drop(claim);
         assert!(is_waiting(&mut left).await, "no turn after the claim");
         ends(left, "the one left").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_from_before_it_was_caught_ends_no_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use crate::runtime::signal::signal;
+        let mut the_program_s = signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        sigterm();
+        the_program_s.recv().await;
+        let mut wait = pin!(recv(Terminate));
+        assert!(is_waiting(&mut wait).await);
+        sigterm();
+        ends(wait, "the wait").await;
+    }
+
+    /// A listener may be told by the count, before tokio tells anybody.
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_the_program_took_before_tokio_told_ends_no_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use crate::runtime::signal::{arrivals, signal_after};
+        let kind = tokio::signal::unix::SignalKind::terminate();
+        catch(Terminate);
+        for _ in 0..50 {
+            let before = arrivals(kind);
+            sigterm();
+            signal_after(kind, before).unwrap().recv().await;
+            taken_by_the_program();
+            delivered().await;
+            let mut wait = pin!(recv(Terminate));
+            assert!(is_waiting(&mut wait).await, "the program took it");
+        }
+    }
+
+    /// Another action stood over tokio's handler when it was caught, and who
+    /// had saved that has put it back.
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_only_tokio_hears_of_ends_one_wait() {
+        use tokio::signal::unix::{SignalKind, signal};
+        const OVER: &str = "SHUTDOWN_SIGNAL_OVER";
+        extern "C" fn theirs(_: libc::c_int) {}
+        for over in ["default", "handler"] {
+            if !own_process::rerun_with_env(&[(OVER, over)]) {
+                break;
+            }
+        }
+        if !own_process::is_child() {
+            return;
+        }
+        let over = match std::env::var(OVER).unwrap().as_str() {
+            "default" => libc::SIG_DFL,
+            _ => theirs as *const () as libc::sighandler_t,
+        };
+        let mut the_program_s = signal(SignalKind::terminate()).unwrap();
+        // SAFETY: a zeroed `sigaction` to fill, and handlers that fit it.
+        let saved = unsafe {
+            let mut saved: libc::sigaction = std::mem::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut saved),
+                0
+            );
+            libc::signal(libc::SIGTERM, over);
+            saved
+        };
+        let mut wait = Box::pin(recv(Terminate));
+        assert!(is_waiting(&mut wait.as_mut()).await);
+        // SAFETY: the action it had.
+        unsafe { libc::sigaction(libc::SIGTERM, &saved, std::ptr::null_mut()) };
+        for _ in 0..3 {
+            sigterm();
+            ends(wait, "the wait").await;
+            delivered().await;
+            wait = Box::pin(recv(Terminate));
+            assert!(is_waiting(&mut wait.as_mut()).await, "it ended two");
+        }
+        drop(wait);
+        the_program_s.recv().await;
+        sigterm();
+        the_program_s.recv().await;
+        taken_by_the_program();
+        delivered().await;
+        assert!(
+            is_waiting(&mut pin!(recv(Terminate))).await,
+            "the program took it"
+        );
+    }
+
+    /// The process had no descriptor left for a runtime of its own.
+    #[test]
+    fn a_run_can_end_where_there_is_no_runtime() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let the_program_s = tokio::runtime::Runtime::new().unwrap();
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a plain call; the descriptors there are stay open.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &none) }, 0);
+        let run = server();
+        the_program_s.block_on(async { run.catch() });
+        assert!(beside().is_none());
+        sigterm();
+        drop(run);
+        let wait = async { is_waiting(&mut pin!(recv(Terminate))).await };
+        assert!(the_program_s.block_on(wait), "the run's");
+    }
+
+    /// A server that begins to serve, and one that is done, while the startup
+    /// script runs a command.
+    #[epics_macros_rs::epics_test]
+    async fn a_run_that_begins_or_ends_under_a_command_has_the_keys_after_it() {
+        use crate::runtime::key_signals::Command;
+        use libc::SIGINT;
+        use std::os::unix::process::ExitStatusExt;
+
+        // SAFETY: sends to this thread; its handlers are tokio's and `absorb`.
+        let interrupt = || assert_eq!(unsafe { libc::raise(SIGINT) }, 0);
+        let child = own_process::Child::of_this_test();
+        if own_process::is_child() {
+            let command = Command::begin();
+            let mut run = std::pin::pin!(recv(ShutdownSignal::Interrupt));
+            std::future::poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx).is_pending())).await;
+            interrupt();
+            // absence-window: what the command had shows nothing to wait for.
+            let told = tokio::time::timeout(Duration::from_millis(200), &mut run).await;
+            assert!(told.is_err(), "the run had the command's");
+            drop(command);
+            interrupt();
+            run.await;
+
+            let command = Command::begin();
+            restore_default_action();
+            interrupt();
+            drop(command);
+            println!("alive");
+            interrupt();
+            unreachable!("SIGINT ends it again");
+        }
+        let ended = child.output();
+        assert_eq!(ended.stdout, b"alive\n", "{ended:?}");
+        assert_eq!(ended.status.signal(), Some(SIGINT), "{ended:?}");
     }
 
     #[epics_macros_rs::epics_test]

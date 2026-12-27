@@ -909,10 +909,9 @@ mod exec_model {
         assert!(took < Duration::from_secs(1), "{took:?}");
     }
 
-    /// `build_ioc`'s link passes open the external links at init, before
-    /// anything processes: `setup_cp_links` warms the CP link of a Passive
-    /// holder, whose monitor is then the only thing that processes it, and
-    /// `setup_external_link_opens` opens a link no record ever reads.
+    /// `build_ioc` opens the external links at init, before anything
+    /// processes: the CP link of a Passive holder, whose monitor is then the
+    /// only thing that processes it, and a link no record ever reads.
     ///
     /// The upstream is an in-process database behind [`BlockingCaServer`], so
     /// both facts are read off it: DOWN:CP's OUT lands the CP value in

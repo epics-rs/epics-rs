@@ -8,6 +8,7 @@
 //! the transport-agnostic core and is fully unit-testable with a mock
 //! transport.
 
+use std::any::Any;
 use std::time::{Duration, Instant};
 
 use crate::datatype::ModbusDataType;
@@ -31,11 +32,17 @@ pub const WAGO_OFFSET: i32 = 0x200;
 /// fifth consecutive read failure gives up.
 const UDP_MAX_RETRIES: u32 = 5;
 
-/// Maximum number of stale (mismatched-transaction-ID) frames `transact`
-/// will skip before giving up. A peer that keeps sending mismatched-TXID
-/// frames would otherwise loop forever — each `read_frame` succeeds so the
-/// per-read timeout never fires.
+/// Maximum number of stale frames (another transaction's or another slave's)
+/// `transact` will skip before giving up. A peer that keeps sending them would
+/// otherwise loop forever — each read succeeds so its timeout never fires.
 const MAX_STALE_FRAMES: u32 = 32;
+
+/// Whether `reply` comes from another slave than the one `asked`, so late from
+/// an earlier request. Only 1..=247 name one slave: 0 is the broadcast, and
+/// what a device answers to the reserved 248..=255 is its own affair.
+fn other_slave_than(asked: u8, reply: Option<u8>) -> bool {
+    (1..=247).contains(&asked) && reply.is_some_and(|reply| reply != asked)
+}
 
 /// The Modbus operation a driver port is configured for.
 ///
@@ -470,7 +477,7 @@ impl WriteReadStatus {
 
 /// A byte-stream transport — the underlying `asyn-rs` octet port the framed
 /// Modbus messages travel over. One `write_frame` is followed by one or more
-/// `read_frame` calls per request.
+/// reads per request.
 pub trait OctetTransport: Send + Sync {
     /// Send a fully framed request.
     fn write_frame(&mut self, data: &[u8]) -> ModbusResult<()>;
@@ -492,20 +499,40 @@ pub trait OctetTransport: Send + Sync {
     /// spends the whole timeout before reporting one.
     fn read_frame(&mut self, expected: usize, timeout: Duration) -> ModbusResult<Vec<u8>>;
 
-    /// Send a framed request and receive its response as ONE locked,
-    /// flush-first exchange — C `asynOctetSyncIO.c:231-276`, which every
-    /// `drvModbusAsyn` transaction goes through
-    /// (`drvModbusAsyn.cpp:2177-2182` calls `pasynOctetSyncIO->writeRead`).
+    /// Read on after a frame that was not for this request, in what the last
+    /// read left of its timeout.
+    ///
+    /// The default starts the timeout again, for a transport that does not
+    /// keep the time.
+    fn read_on(&mut self, expected: usize) -> ModbusResult<Vec<u8>> {
+        self.read_frame(expected, READ_TIMEOUT)
+    }
+
+    /// Take the link for one whole transaction: until the returned value
+    /// drops, nobody else is served on it. C holds the octet port from
+    /// `writeRead`'s `queueLockPort` to its `queueUnlockPort`
+    /// (`asynOctetSyncIO.c:231-276`), over everything `modbusInterpose` does
+    /// between them: the write delay, a re-read after an old transaction ID
+    /// and a UDP resend (`modbusInterpose.c:246`, `:346-369`).
+    ///
+    /// The default holds nothing, for a transport that owns its link; one over
+    /// a shared asyn port MUST override it.
+    fn hold(&mut self) -> ModbusResult<Box<dyn Any>> {
+        Ok(Box::new(()))
+    }
+
+    /// Flush the link, send a framed request and receive its response — the
+    /// inside of C `asynOctetSyncIO.c:231-276`, which every `drvModbusAsyn`
+    /// transaction goes through (`drvModbusAsyn.cpp:2177-2182` calls
+    /// `pasynOctetSyncIO->writeRead`).
     ///
     /// The flush is what makes a Modbus link resynchronise: a reply that
     /// arrived after its own transaction timed out is discarded before the
-    /// next request goes out, instead of being handed to it. The lock is what
-    /// keeps two Modbus ports sharing one octet port from consuming each
-    /// other's replies.
+    /// next request goes out, instead of being handed to it.
     ///
-    /// The default is the unlocked, unflushed pair, which is correct only for
-    /// a transport that owns its link outright — in-crate test doubles. Any
-    /// transport over a shared asyn port MUST override it.
+    /// The default does not flush, which is correct only for a transport that
+    /// owns its link outright — in-crate test doubles. Any transport over a
+    /// shared asyn port MUST override it.
     fn write_read(
         &mut self,
         data: &[u8],
@@ -539,14 +566,14 @@ pub trait OctetTransport: Send + Sync {
         None
     }
 
-    /// Discard any partially received frame.
+    /// Discard any received bytes the transport still holds.
     ///
-    /// `ModbusEngine::transact` calls this whenever a transaction ends
-    /// without a matching reply. Modbus/TCP is strictly request/response, so
-    /// bytes still held at that point are the head of a reply nobody will
-    /// finish reading, and a stream transport that reassembles frames must
-    /// drop them or read the next reply at the wrong offset. The default is a
-    /// no-op for the message-oriented links that keep nothing between reads.
+    /// `ModbusEngine::transact` calls this before each request. Modbus/TCP is
+    /// strictly request/response, so bytes held at that point are the head of
+    /// a reply nobody will finish reading, or what followed the last one, and
+    /// a stream transport that reassembles frames must drop them or read the
+    /// next reply at the wrong offset. The default is a no-op for the
+    /// message-oriented links that keep nothing between reads.
     fn reset_stream(&mut self) {}
 }
 
@@ -838,7 +865,14 @@ impl ModbusEngine {
         // transport status (drvModbusAsyn.cpp:2204-2208) — it is the single
         // I/O-error site. A Modbus exception response or a malformed frame is
         // not a transport failure and must never reach it.
-        let outcome = self.transact(transport, &framed, expected_txid, is_udp, expected_reply);
+        let outcome = self.transact(
+            transport,
+            &framed,
+            pdu.slave(),
+            expected_txid,
+            is_udp,
+            expected_reply,
+        );
         let status = WriteReadStatus::of(&outcome);
         if status != self.prev_write_read {
             let line = match &outcome {
@@ -927,95 +961,46 @@ impl ModbusEngine {
         words.map(ModbusIoResponse::Data)
     }
 
-    /// Transmit `framed` and receive the matching response PDU. For TCP the
-    /// read loops until the MBAP transaction ID matches; for UDP a read
-    /// failure retransmits up to [`UDP_MAX_RETRIES`] times.
-    ///
-    /// A transaction that ends in error takes the transport's partial frame
-    /// with it. Doing it here rather than at each failing site is the point:
-    /// the inner loop has a write `?`, a resend `?`, a read error, a malformed
-    /// header and two stale-frame ceilings, and every one of them leaves the
-    /// same residue, so the single exit is what keeps the next fallible call
-    /// someone adds from re-opening it.
+    /// Transmit `framed` and receive the matching response PDU. A frame that
+    /// is not the reply to it is skipped: over TCP/UDP one with another
+    /// transaction ID, on a serial line one of another slave than `slave`. For
+    /// UDP a read failure retransmits up to [`UDP_MAX_RETRIES`] times.
     fn transact(
         &mut self,
         transport: &mut dyn OctetTransport,
         framed: &[u8],
+        slave: u8,
         expected_txid: Option<u16>,
         is_udp: bool,
         expected_reply: usize,
     ) -> ModbusResult<Vec<u8>> {
-        let result = self.transact_frame(transport, framed, expected_txid, is_udp, expected_reply);
-        if result.is_err() {
-            transport.reset_stream();
-        }
-        result
-    }
-
-    /// The body of [`Self::transact`] — every exit is routed through that
-    /// function so the partial-frame reset cannot be missed on a new one.
-    fn transact_frame(
-        &mut self,
-        transport: &mut dyn OctetTransport,
-        framed: &[u8],
-        expected_txid: Option<u16>,
-        is_udp: bool,
-        expected_reply: usize,
-    ) -> ModbusResult<Vec<u8>> {
-        // The request and its reply are ONE locked, flush-first exchange (C
-        // `asynOctetSyncIO.c:231-276`). Only the re-reads below — a stale TCP
-        // transaction ID, a short frame, a UDP retransmit — go back to the
-        // port separately, and each of those is entered only after this port's
-        // own reply failed to arrive, so there is nothing of ours left to
-        // steal.
-        let mut pending = Some(transport.write_read(framed, expected_reply, READ_TIMEOUT));
+        transport.reset_stream();
+        let _held = transport.hold()?;
+        let mut attempt = transport.write_read(framed, expected_reply, READ_TIMEOUT);
         let mut udp_retries = 0u32;
         let mut stale_frames = 0u32;
         loop {
-            let attempt = match pending.take() {
-                Some(first) => first,
-                None => transport.read_frame(expected_reply, READ_TIMEOUT),
-            };
-            match attempt {
-                Ok(raw) => {
-                    match self.framer.unwrap_response(&raw) {
-                        Ok(unwrapped) => match unwrapped.transaction_id {
-                            // TCP/UDP: a stale reply from an earlier request —
-                            // keep reading without retransmitting. Bound the
-                            // skip count so a peer that keeps sending
-                            // mismatched-TXID frames cannot trap us in an
-                            // unbounded loop (each `read_frame` succeeds, so the
-                            // timeout never fires).
-                            Some(tid) if Some(tid) != expected_txid => {
-                                stale_frames += 1;
-                                if stale_frames > MAX_STALE_FRAMES {
-                                    return Err(ModbusError::Timeout);
-                                }
-                                continue;
-                            }
-                            _ => return Ok(unwrapped.pdu),
-                        },
-                        // C's TCP/UDP read loop (modbusInterpose.c:366) only
-                        // breaks when the reply is >= 2 bytes AND its
-                        // transaction ID matches; a reply too short to yield a
-                        // matching TXID falls through and re-reads. Mirror that
-                        // for the MBAP-framed links: skip a too-short frame
-                        // (bounded by the same stale-frame guard) instead of
-                        // ending the transaction on a single spurious short
-                        // read. RTU/ASCII read once in C (no loop), so their
-                        // short-frame / CRC failures still propagate.
-                        Err(ModbusError::FrameTooShort { .. })
-                            if matches!(self.framer.link_type(), LinkType::Tcp | LinkType::Udp) =>
-                        {
-                            stale_frames += 1;
-                            if stale_frames > MAX_STALE_FRAMES {
-                                return Err(ModbusError::Timeout);
-                            }
-                            continue;
-                        }
-                        Err(e) => return Err(e),
+            let other_slave = match attempt {
+                Ok(raw) => match self.framer.unwrap_response(&raw) {
+                    Ok(reply) if reply.transaction_id != expected_txid => false,
+                    Ok(reply) if other_slave_than(slave, reply.slave) => true,
+                    Ok(reply) => return Ok(reply.pdu),
+                    // C's TCP/UDP read loop (modbusInterpose.c:366) only
+                    // breaks when the reply is >= 2 bytes AND its
+                    // transaction ID matches; a reply too short to yield a
+                    // matching TXID falls through and re-reads. Mirror that
+                    // for the MBAP-framed links: skip a too-short frame
+                    // (bounded by the same stale-frame guard) instead of
+                    // ending the transaction on a single spurious short
+                    // read. RTU/ASCII read once in C (no loop), so their
+                    // short-frame / CRC failures still propagate.
+                    Err(ModbusError::FrameTooShort { .. })
+                        if matches!(self.framer.link_type(), LinkType::Tcp | LinkType::Udp) =>
+                    {
+                        false
                     }
-                }
+                    Err(e) => return Err(e),
+                },
                 Err(e) => {
                     // C parity (modbusInterpose.c:356): a UDP read failure
                     // retransmits the frame while `++retries < 5` — increment
@@ -1031,12 +1016,25 @@ impl ModbusEngine {
                             // pre-write `writeDelay` pacing (:246) is skipped on
                             // a retransmit. `resend_frame` is the no-delay path.
                             transport.resend_frame(framed)?;
+                            attempt = transport.read_frame(expected_reply, READ_TIMEOUT);
                             continue;
                         }
                     }
                     return Err(e);
                 }
+            };
+            // Bound the skip count so a peer that keeps sending such frames
+            // cannot trap us in an unbounded loop (each read succeeds, so the
+            // timeout never fires).
+            stale_frames += 1;
+            if stale_frames > MAX_STALE_FRAMES {
+                return Err(ModbusError::Timeout);
             }
+            attempt = if other_slave {
+                transport.read_on(expected_reply)
+            } else {
+                transport.read_frame(expected_reply, READ_TIMEOUT)
+            };
         }
     }
 
@@ -1999,6 +1997,71 @@ mod tests {
         frame.push((crc & 0xFF) as u8);
         frame.push((crc >> 8) as u8);
         frame
+    }
+
+    fn framed_reply(link: LinkType, pdu: &[u8]) -> Vec<u8> {
+        ModbusFramer::new(link).frame_request(pdu).unwrap().bytes
+    }
+
+    /// A slave that answers after the master gave up leaves its reply on the
+    /// line, where the next slave's request finds it. An address of 1..=247
+    /// names the one slave whose reply counts; under the others, and behind
+    /// the unit identifier of an MBAP link, any address may answer.
+    #[test]
+    fn a_serial_reply_counts_only_from_the_slave_that_was_asked() {
+        use LinkType::{Ascii, Rtu, Tcp, Udp};
+        let cases = [
+            (Rtu, 1, 2, true),
+            (Rtu, 247, 1, true),
+            (Rtu, 1, 0, true),
+            (Ascii, 1, 2, true),
+            (Ascii, 247, 246, true),
+            (Rtu, 0, 2, false),
+            (Rtu, 248, 1, false),
+            (Rtu, 255, 1, false),
+            (Ascii, 0, 2, false),
+            (Ascii, 248, 1, false),
+            (Tcp, 1, 2, false),
+            (Udp, 1, 2, false),
+        ];
+        for (link, asked, other, skipped) in cases {
+            let config = ModbusConfig {
+                slave: asked,
+                ..read_config(ModbusFunctionCode::ReadHoldingRegisters, 1)
+            };
+            let mut engine = ModbusEngine::new(config, link).unwrap();
+            let mut transport = MockTransport::new(vec![
+                Ok(framed_reply(link, &[other, 0x03, 0x02, 0x22, 0x22])),
+                Ok(framed_reply(link, &[asked, 0x03, 0x02, 0x11, 0x11])),
+            ]);
+            engine.poll(&mut transport).unwrap();
+            let expected = if skipped { 0x1111 } else { 0x2222 };
+            assert_eq!(engine.data(), [expected], "{link:?} {asked} {other}");
+            assert_eq!(transport.written.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_line_with_only_other_slaves_replies_times_out() {
+        let config = read_config(ModbusFunctionCode::ReadHoldingRegisters, 1);
+        let late = || Ok(rtu_frame(&[0x02, 0x03, 0x02, 0x22, 0x22]));
+
+        let mut engine = ModbusEngine::new(config.clone(), LinkType::Rtu).unwrap();
+        let mut quiet_after_one = MockTransport::new(vec![late()]);
+        assert!(matches!(
+            engine.poll(&mut quiet_after_one),
+            Err(ModbusError::Timeout)
+        ));
+
+        let mut engine = ModbusEngine::new(config, LinkType::Rtu).unwrap();
+        let mut never_quiet = OneFrame {
+            frame: late().unwrap(),
+        };
+        assert!(matches!(
+            engine.poll(&mut never_quiet),
+            Err(ModbusError::Timeout)
+        ));
+        assert_eq!(engine.stats.io_errors, 1);
     }
 
     #[test]

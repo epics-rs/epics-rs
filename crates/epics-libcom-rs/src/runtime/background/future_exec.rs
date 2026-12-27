@@ -108,6 +108,7 @@ use super::callback_executor::{
 use super::delayed_timer::TimerHandle;
 use super::facility::contain;
 use crate::runtime::offload::{OffloadJob, OffloadPool};
+use crate::runtime::turn;
 
 /// Default band for a general spawned tail. C routes general deferred work
 /// through `callbackRequest` at `priorityMedium` (`callback.h:42`) — the middle
@@ -458,8 +459,7 @@ impl<T: Send + 'static> Task<T> {
         // callback.c:210-235 drain-loop invariant: a panicking future must not
         // tear down the band worker.
         let polled = contain(AssertUnwindSafe(|| {
-            let mut cx = Context::from_waker(&waker);
-            fut.as_mut().poll(&mut cx)
+            turn::run(&mut Context::from_waker(&waker), |cx| fut.as_mut().poll(cx))
         }));
 
         match polled {

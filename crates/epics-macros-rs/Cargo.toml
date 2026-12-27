@@ -23,3 +23,4 @@ proc-macro-crate = "3"
 ctor = { workspace = true }
 own-process = { path = "../own-process" }
 epics-base-rs = { path = "../epics-base-rs" }
+epics-pva-rs = { path = "../epics-pva-rs", default-features = false }

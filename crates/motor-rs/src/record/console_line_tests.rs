@@ -28,8 +28,8 @@ fn named_record() -> MotorRecord {
     rec.stat.msta = MstaFlags::DONE;
     rec.timing.ntm = 1;
 
-    let (poll_cmd_tx, poll_cmd_rx) = tokio::sync::mpsc::channel(16);
-    let (motor_cmd_tx, motor_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (poll_cmd_tx, poll_cmd_rx) = epics_base_rs::runtime::sync::mpsc::channel(16);
+    let (motor_cmd_tx, motor_cmd_rx) = epics_base_rs::runtime::sync::mpsc::unbounded_channel();
     std::mem::forget((poll_cmd_rx, motor_cmd_rx));
     let mut dev = MotorDeviceSupport::new(
         Default::default(),
@@ -95,6 +95,7 @@ fn run(scenario: &str) {
             rec.conv.urip = 1;
             rec.set_rdbl_error(true);
             rec.stat.mip = MipFlags::JOG_REQ;
+            rec.ctrl.stop = 1;
             rec.plan_motion(CommandSource::Stop);
         }
         other => panic!("unknown scenario {other}"),

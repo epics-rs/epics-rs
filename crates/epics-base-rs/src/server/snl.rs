@@ -21,7 +21,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::error::CaResult;
-use crate::runtime::task::BlockingBridge;
+use crate::runtime::background::Turn;
+use crate::runtime::task::{BlockingBridge, requeue_background};
+use crate::server::database::db_access::{read_f64, read_i16, read_i32};
 use crate::server::database::{PvDatabase, parse_pv_name};
 use crate::server::record::{ProcessCompletion, PutRefused, ambient_write_origin_scope};
 use crate::types::EpicsValue;
@@ -183,6 +185,9 @@ impl std::fmt::Display for PvStat {
 
 impl std::error::Error for PvStat {}
 
+/// How a [`Request::Get`] reads its name.
+type Read = fn(&PvDatabase, &str) -> CaResult<EpicsValue>;
+
 enum Request {
     Put {
         name: Arc<str>,
@@ -194,6 +199,7 @@ enum Request {
     },
     Get {
         name: Arc<str>,
+        read: Read,
         reply: oneshot::Sender<CaResult<EpicsValue>>,
     },
     /// A `string` variable's `pvGet`, which asks for `DBR_STRING`.
@@ -327,7 +333,9 @@ async fn serve(
     mut rx: mpsc::UnboundedReceiver<Request>,
     done: mpsc::UnboundedSender<Arc<str>>,
 ) {
+    let mut turn = None;
     while let Some(request) = rx.recv().await {
+        let run = turn.get_or_insert_with(|| Turn::of(1 + rx.len()));
         match request {
             Request::Put {
                 name,
@@ -379,8 +387,8 @@ async fn serve(
                     _ => finish(),
                 }
             }
-            Request::Get { name, reply } => {
-                let _ = reply.send(db.get_pv(&*name));
+            Request::Get { name, read, reply } => {
+                let _ = reply.send(read(&db, &name));
             }
             Request::GetText { name, reply } => {
                 let _ = reply.send(
@@ -390,6 +398,14 @@ async fn serve(
             }
             Request::Flush { reply } => {
                 let _ = reply.send(());
+            }
+        }
+        // rsrv serves the circuit on a thread of its own: a program that puts
+        // without a pause takes turns with the band's callbacks.
+        if run.is_over() {
+            turn = None;
+            if !rx.is_empty() {
+                requeue_background().await;
             }
         }
     }
@@ -523,9 +539,20 @@ impl SeqPv {
     /// once every request made before it has been served, or `None` when the
     /// record is not there or the get times out.
     pub async fn get(&self) -> Option<EpicsValue> {
+        self.read(|db, name| db.get_pv(name)).await
+    }
+
+    /// The value a number is read from ([`PvDatabase::get_pv_source`]).
+    async fn source(&self) -> Option<EpicsValue> {
+        self.read(|db, name| db.get_pv_source(name.as_bytes()))
+            .await
+    }
+
+    async fn read(&self, read: Read) -> Option<EpicsValue> {
         let (reply, rx) = oneshot::channel();
         let _ = self.tx.send(Request::Get {
             name: self.name.clone(),
+            read,
             reply,
         });
         match crate::runtime::task::timeout(DEFAULT_TIMEOUT, rx).await {
@@ -535,23 +562,18 @@ impl SeqPv {
     }
 
     pub async fn get_f64(&self) -> f64 {
-        self.get().await.and_then(|v| v.to_f64()).unwrap_or(0.0)
+        self.source()
+            .await
+            .and_then(|v| read_f64(&v))
+            .unwrap_or(0.0)
     }
 
     pub async fn get_i16(&self) -> i16 {
-        self.get().await.and_then(|v| v.to_dbf_i16()).unwrap_or(0)
+        self.source().await.and_then(|v| read_i16(&v)).unwrap_or(0)
     }
 
-    /// See `DbChannel::get_i32` for why a non-`Long` goes through
-    /// `to_dbf_i32`.
     pub async fn get_i32(&self) -> i32 {
-        self.get()
-            .await
-            .and_then(|v| match v {
-                EpicsValue::Long(i) => Some(i),
-                other => other.to_dbf_i32(),
-            })
-            .unwrap_or(0)
+        self.source().await.and_then(|v| read_i32(&v)).unwrap_or(0)
     }
 
     pub async fn get_string(&self) -> String {
@@ -772,6 +794,113 @@ mod tests {
         assert_eq!(f64_of(&db, "A"), 50.0);
     }
 
+    /// What a callback queued behind the circuit's first run finds in `A`,
+    /// with `puts` requested while the band was held.
+    async fn a_behind_the_first_run(db: &PvDatabase, puts: impl FnOnce()) -> f64 {
+        use crate::runtime::task::{CallbackPriority, spawn_background};
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(spawn_background(CallbackPriority::Medium, async move {
+            started_tx.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        started.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        puts();
+        let behind = {
+            let db = db.clone();
+            spawn_background(CallbackPriority::Medium, async move { f64_of(&db, "A") })
+        };
+        drop(release);
+        behind.await.unwrap()
+    }
+
+    /// A run ends early when the machine takes its thread away for 10 ms, so a
+    /// miss that took that long is tried again.
+    #[epics_macros_rs::epics_test]
+    async fn a_run_serves_all_the_puts_waiting() {
+        for puts in [1, 2, 50, 51] {
+            loop {
+                let (db, q) = circuit().await;
+                let a = q.pv("a", "A");
+                q.flush().await;
+                let put_all = || {
+                    for v in 1..=puts {
+                        a.put(EpicsValue::Double(f64::from(v))).unwrap();
+                    }
+                };
+                let began = std::time::Instant::now();
+                let served = a_behind_the_first_run(&db, put_all).await;
+                if served == f64::from(puts) {
+                    break;
+                }
+                assert!(
+                    // not-a-wait: how long a run goes on taking puts
+                    began.elapsed() >= Duration::from_millis(10),
+                    "{served} of {puts} puts served"
+                );
+            }
+        }
+    }
+
+    /// An `ao` `A` and a `sub` `S` that runs `body`.
+    async fn db_with_sub(body: impl Fn() + Send + Sync + 'static) -> Arc<PvDatabase> {
+        let (db, _) = crate::server::ioc_builder::IocBuilder::new()
+            .register_subroutine("body", move |_| {
+                body();
+                Ok(0)
+            })
+            .db_string(
+                r#"record(ao, "A") {} record(sub, "S") { field(SNAM, "body") }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db
+    }
+
+    /// rsrv serves the circuit on a thread of its own, so a program that puts
+    /// without a pause does not hold up what the band has queued.
+    #[epics_macros_rs::epics_test]
+    async fn a_put_made_during_a_run_waits_for_the_next() {
+        let a = Arc::new(std::sync::OnceLock::<SeqPv>::new());
+        let more = a.clone();
+        let db = db_with_sub(move || {
+            more.get().unwrap().put(EpicsValue::Double(2.0)).unwrap();
+        })
+        .await;
+        let q = PutQueue::new(&db, "ss");
+        let a = a.get_or_init(|| q.pv("a", "A"));
+        let s = q.pv("s", "S.PROC");
+        q.flush().await;
+        let puts = || {
+            a.put(EpicsValue::Double(1.0)).unwrap();
+            s.put(EpicsValue::Char(1)).unwrap();
+        };
+        assert_eq!(a_behind_the_first_run(&db, puts).await, 1.0);
+        q.flush().await;
+        assert_eq!(f64_of(&db, "A"), 2.0);
+    }
+
+    /// Nor do the puts of one run when they take long.
+    #[epics_macros_rs::epics_test]
+    async fn the_puts_behind_a_long_one_wait_for_the_next_run() {
+        // not-a-wait: longer than a run goes on taking puts
+        let db = db_with_sub(|| std::thread::sleep(Duration::from_millis(10))).await;
+        let q = PutQueue::new(&db, "ss");
+        let (a, s) = (q.pv("a", "A"), q.pv("s", "S.PROC"));
+        q.flush().await;
+        let puts = || {
+            a.put(EpicsValue::Double(1.0)).unwrap();
+            s.put(EpicsValue::Char(1)).unwrap();
+            a.put(EpicsValue::Double(2.0)).unwrap();
+        };
+        assert_eq!(a_behind_the_first_run(&db, puts).await, 1.0);
+        q.flush().await;
+        assert_eq!(f64_of(&db, "A"), 2.0);
+    }
+
     /// The state sets of a program share its circuit.
     #[epics_macros_rs::epics_test]
     async fn another_state_set_reads_behind_the_puts_of_the_first() {
@@ -825,6 +954,7 @@ mod tests {
         let (db, mut q) = circuit().await;
         let b = q.pv("b", "B");
         let resetter = db.clone();
+        let started = std::time::Instant::now();
         let reset = crate::runtime::task::spawn_background(
             crate::runtime::task::CallbackPriority::Medium,
             async move {
@@ -832,7 +962,6 @@ mod tests {
                 release(&resetter).await;
             },
         );
-        let started = std::time::Instant::now();
         assert_eq!(b.put_sync(EpicsValue::Short(1)).await, Ok(()));
         assert!(started.elapsed() >= Duration::from_millis(300));
         let _ = reset.await;

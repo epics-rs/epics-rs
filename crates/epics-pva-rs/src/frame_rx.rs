@@ -9,6 +9,7 @@
 //! payload costs at most one more copy of itself in reallocations.
 
 use bytes::{BufMut, Bytes};
+use epics_base_rs::runtime::turn;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::decode::{Frame, PeerRole, parse_header};
@@ -45,11 +46,12 @@ impl FrameRx {
     /// The next whole frame received, or `None` when more bytes are needed.
     /// `Err` is a protocol fault: the circuit must close.
     pub(crate) fn next_frame(&mut self) -> PvaResult<Option<Frame>> {
-        if let Some((header, payload)) = &self.partial {
-            if payload.len() < header.payload_length as usize {
-                return Ok(None);
-            }
-            let (header, payload) = self.partial.take().expect("checked above");
+        if !self.may_frame() {
+            return Ok(None);
+        }
+        // Not refused, for `None` is that a read is needed: that read is.
+        turn::take();
+        if let Some((header, payload)) = self.partial.take() {
             return Ok(Some(Frame {
                 header,
                 payload: Bytes::from(payload),
@@ -323,6 +325,59 @@ mod tests {
         );
         assert!(rx.next_frame().unwrap().is_some());
         assert_eq!(read_now(&mut rx, &mut reader), None, "nothing in hand");
+    }
+
+    /// One read may hold thousands of small frames: they count against the
+    /// turn, so the reader gives way before its next read, and never while a
+    /// frame is in hand.
+    #[test]
+    fn a_flood_of_small_frames_does_not_keep_the_worker() {
+        use epics_base_rs::runtime::background::{CallbackPool, CallbackPriority, spawn_future};
+        use epics_base_rs::runtime::task::block_on_sync;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Flood(Vec<u8>);
+        impl AsyncRead for Flood {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                turn::poll(cx, |_| {
+                    while buf.remaining() >= self.0.len() {
+                        buf.put_slice(&self.0);
+                    }
+                    std::task::Poll::Ready(Ok(()))
+                })
+            }
+        }
+
+        const BAND: CallbackPriority = CallbackPriority::Medium;
+        const ONE_READ: usize = STAGING / PvaHeader::SIZE;
+        let pool = CallbackPool::with_config(16, 1);
+        let (queued, both_queued) = std::sync::mpsc::channel::<()>();
+        pool.request(BAND, Box::new(move || both_queued.recv().expect("queued")))
+            .expect("request");
+        let taken = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = taken.clone();
+        let connection = spawn_future(&pool.handle(), BAND, async move {
+            let mut rx = FrameRx::new(PeerRole::Client, None);
+            let mut reader = Flood(control_frame(ControlCommand::EchoRequest.code(), 0));
+            while taken.load(Ordering::Relaxed) < 3 * ONE_READ {
+                while rx.next_frame().unwrap().is_some() {
+                    taken.fetch_add(1, Ordering::Relaxed);
+                }
+                rx.read_from(&mut reader).await.unwrap().expect("open");
+            }
+        });
+        let next = spawn_future(
+            &pool.handle(),
+            BAND,
+            async move { seen.load(Ordering::Relaxed) },
+        );
+        queued.send(()).expect("the worker waits");
+        assert_eq!(block_on_sync(next).unwrap().expect("next"), ONE_READ);
+        block_on_sync(connection).unwrap().expect("connection");
     }
 
     /// Reading ahead sees the peer close whatever frame is in hand, waits

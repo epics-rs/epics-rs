@@ -10,7 +10,7 @@
 
 use std::ops::{Add, BitAnd, BitOr, BitXor, Mul, Neg, Sub};
 
-use crate::Ptr;
+use crate::{CharPtr, Ptr};
 
 /// An arithmetic type, by its integer promotion (C11 6.3.1.1).
 pub trait Arith: Copy {
@@ -140,10 +140,12 @@ pub trait Pair<B> {
 }
 
 /// A type C's `?:` and comparisons take as it is beside one of its type: a
-/// struct, a union or a pointer, which C does not promote.
+/// struct, a union, a pointer or a text, which C does not promote.
 pub trait AsIs {}
 
 impl<T: 'static> AsIs for Ptr<T> {}
+impl AsIs for &str {}
+impl AsIs for &[u8] {}
 
 impl<A: AsIs> Pair<A> for A {
     type T = A;
@@ -153,6 +155,30 @@ impl<A: AsIs> Pair<A> for A {
     fn right(b: A) -> A {
         b
     }
+}
+
+/// Two texts of different Rust types, both `char *` to C.
+macro_rules! text_pair {
+    ($($a:ty, $b:ty;)*) => {$(
+        impl Pair<$b> for $a {
+            type T = CharPtr;
+            fn left(self) -> CharPtr {
+                self.into()
+            }
+            fn right(b: $b) -> CharPtr {
+                b.into()
+            }
+        }
+    )*};
+}
+
+text_pair! {
+    &str, CharPtr;
+    CharPtr, &str;
+    &[u8], CharPtr;
+    CharPtr, &[u8];
+    &str, &[u8];
+    &[u8], &str;
 }
 
 macro_rules! pair {
@@ -341,6 +367,17 @@ mod tests {
         let null = Ptr::<S>::default();
         assert_eq!(select(true, || null.clone(), Ptr::default), null);
         assert!(eq(null.clone(), Ptr::default()));
+    }
+
+    #[test]
+    fn two_texts_of_different_types_select_a_char_pointer() {
+        let p = CharPtr::from("ptr");
+        let bytes = |p: CharPtr| crate::c::CSrc::to_c_vec(&p);
+        assert_eq!(bytes(select(true, || "lit", || p.clone())), b"lit");
+        assert_eq!(select(false, || "lit", || p.clone()), p);
+        assert_eq!(select(true, || p.clone(), || &b"\xb0"[..]), p);
+        assert_eq!(bytes(select(false, || "lit", || &b"\xb0"[..])), b"\xb0");
+        assert_eq!(select(false, || "a", || "b"), "b");
     }
 
     #[test]

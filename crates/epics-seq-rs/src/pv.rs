@@ -8,45 +8,54 @@
 //!
 //! C's `(pvEventFunc, void *arg)` pairs are closures here, one per request.
 //!
-//! An in-process channel's request is made on the caller's thread, as
-//! `dbContext` makes it: the channel is connected inside
-//! [`PvVar::create`], and a get's callback, or a put callback's when the
-//! record's processing ends there, runs before the call returns, so the
-//! caller holds no lock that callback takes. A network channel's request
-//! goes to the system's one request queue, which issues each in the order
-//! made, whatever its channel, as libca queues each on its circuit when it
-//! is called; its completion runs on the database reactor, where C's runs
-//! on a CA auxiliary thread. A network channel's connection changes come
-//! from the reactor too, and its monitor events, in the order they arrive,
-//! from the system context's `CAC-callback` thread, as C's come from
-//! libca's receive thread. An in-process channel's monitor events come
-//! from the system's one queue, in post order, each after the system's
-//! puts on its record running on their callers when it is taken, on its
-//! `CAC-event` thread or at an [`EventGate`] point of a state set. None
-//! runs inside a call, so a caller may hold seq's locks across
-//! [`PvVar::monitor_on`], as C's connection handler holds `sp->lock` across
-//! `pvVarMonitorOn`.
+//! A request is made on the caller's thread, which holds no lock a callback
+//! takes. An in-process channel's runs to its end there, as `dbContext`
+//! makes it: the channel is connected inside [`PvVar::create`], and a get's
+//! callback runs before the call returns, as a put's may where the record's
+//! processing ends there. A network channel's is on its circuit when
+//! the call returns: past the circuit's send backlog the caller waits until
+//! that circuit drains or is lost, and no other circuit's requests wait
+//! with it (`ca_client_context.cpp:798-820`); `seqStop` ends no wait, as in
+//! C, so an action that runs at the stop runs to its end. Its completion,
+//! connection changes and monitor events come, in the order the circuit
+//! delivered them, from the system context's `CAC-callback` thread, as C's
+//! come from libca's receive thread; a request made there never waits
+//! (`tcpiiu.cpp:1719`). An in-process channel's monitor events
+//! come from the system's one queue, in post order, each after the
+//! system's puts on its record running on their callers when it is taken,
+//! on its `CAC-event` thread or at an [`EventGate`] point of a state set.
+//! No connection change or monitor event runs inside a call, so a caller
+//! may hold seq's locks across [`PvVar::monitor_on`], as C's connection
+//! handler holds `sp->lock` across `pvVarMonitorOn`.
 //!
 //! What libca refuses at once (disconnected, no access, too many elements)
-//! is refused here at once, before anything is queued. A get or put callback
-//! refused so returns [`PvStat::Error`] and is never called; `statFromCA`
-//! makes those warning-class codes OK, and C's seq then keeps the request
-//! pending for good. A request libca accepted is completed
-//! exactly once: by the server, or with `ECA_DISCONN` when the channel
-//! disconnects first, ahead of the connection handler's `false`.
+//! is refused here at once, before anything is queued, and so is a request
+//! whose circuit is lost while it waits. A get or put callback refused so
+//! is never called, and its request returns [`PvStat::Disconn`] or
+//! [`PvStat::Error`]; `statFromCA` makes those warning-class codes OK, and
+//! C's seq then keeps the request pending for good. A request libca
+//! accepted is completed exactly once: by the server, or with
+//! `ECA_DISCONN` when its circuit is lost, ahead of the connection
+//! handler's `false`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::future::Future;
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 
-use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::error::eca::{
+    CA_K_ERROR, CA_K_INFO, CA_K_SEVERE, CA_K_SUCCESS, CA_K_WARNING, ECA_BADCHID, ECA_BADCOUNT,
+    ECA_CHANDESTROY, ECA_DISCONN, ECA_GETFAIL, ECA_NORDACCESS, ECA_NORMAL, ECA_NOWTACCESS,
+    ECA_PUTFAIL, ECA_TIMEOUT, eca_message, eca_severity,
+};
+use epics_base_rs::error::{CaError, CaOp, CaResult};
 use epics_base_rs::runtime::general_time::{EPICS_EPOCH_UNIX_SECS, get_current};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
-use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::sync::HandOverMutex;
+use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessChannel,
-    InProcessEvents, IssuedGet, PutCompletion, PvDatabase,
+    CaClientContext, ClientChannel, Connection, InProcessChannel, InProcessEvents, PutCompletion,
+    PvDatabase,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::Snapshot;
@@ -75,7 +84,9 @@ pub struct PvEvent<'a> {
     pub ty: PvType,
     pub count: u32,
     pub value: Option<&'a Snapshot>,
-    /// `statFromCA` of the request's CA status.
+    /// Of a get or put, how it ended: `Ok` answered, `Disconn` lost with
+    /// its circuit, `Error` refused. Of a monitor, `statFromCA` of its CA
+    /// status.
     pub status: PvStat,
     /// `sevrFromCA` of the request's CA status; the value's own alarm is in
     /// `value`.
@@ -90,9 +101,6 @@ pub struct PvEvent<'a> {
 #[derive(Clone)]
 pub struct PvSystem {
     ctx: CaClientContext,
-    /// The network channels' request queue, its [`Dispatcher`] started
-    /// with the first network channel.
-    requests: Arc<Mutex<Option<mpsc::UnboundedSender<Request>>>>,
 }
 
 impl PvSystem {
@@ -100,7 +108,6 @@ impl PvSystem {
     pub fn create(db: &PvDatabase) -> PvSystem {
         PvSystem {
             ctx: db.ca_client(),
-            requests: Arc::default(),
         }
     }
 
@@ -110,27 +117,10 @@ impl PvSystem {
         PvStat::Ok
     }
 
-    /// `pvSysFlush`: send what the calling thread has queued. The
-    /// `Dispatcher` sends each request as it takes it, so nothing waits
-    /// for a flush.
+    /// `pvSysFlush`: send what the calling thread has queued. A request is
+    /// on its circuit when its call returns, so nothing waits for a flush.
     pub fn flush(&self) -> PvStat {
         PvStat::Ok
-    }
-
-    /// The network request queue; `None` when the database captured no
-    /// reactor to run its [`Dispatcher`] on.
-    fn requests(&self) -> Option<mpsc::UnboundedSender<Request>> {
-        let mut requests = self.requests.lock();
-        if requests.is_none() {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let dispatcher = Dispatcher {
-                ctx: self.ctx.clone(),
-                chans: HashMap::new(),
-            };
-            self.ctx.spawn(dispatcher.run(rx))?;
-            *requests = Some(tx);
-        }
-        requests.clone()
     }
 
     /// The CA client context underneath.
@@ -184,63 +174,46 @@ impl EventGate {
     }
 }
 
-/// The libca statuses this layer produces (`caerr.h`).
+/// A libca status (`caerr.h`): one this layer produces, or the one an event
+/// came with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Eca {
-    Normal,
-    GetFail,
-    PutFail,
-    BadCount,
-    Disconn,
-    NoRdAccess,
-    NoWtAccess,
-    BadChid,
-    Timeout,
-}
+struct Eca(u32);
 
 impl Eca {
+    const NORMAL: Eca = Eca(ECA_NORMAL);
+    const GETFAIL: Eca = Eca(ECA_GETFAIL);
+    const PUTFAIL: Eca = Eca(ECA_PUTFAIL);
+    const BADCOUNT: Eca = Eca(ECA_BADCOUNT);
+    const DISCONN: Eca = Eca(ECA_DISCONN);
+    const NORDACCESS: Eca = Eca(ECA_NORDACCESS);
+    const NOWTACCESS: Eca = Eca(ECA_NOWTACCESS);
+    const BADCHID: Eca = Eca(ECA_BADCHID);
+    const TIMEOUT: Eca = Eca(ECA_TIMEOUT);
+
     /// `ca_message`.
     fn text(self) -> &'static str {
-        match self {
-            Eca::Normal => "Normal successful completion",
-            Eca::GetFail => "Channel read request failed",
-            Eca::PutFail => "Channel write request failed",
-            Eca::BadCount => "Invalid element count requested",
-            Eca::Disconn => "Virtual circuit disconnect",
-            Eca::NoRdAccess => "Read access denied",
-            Eca::NoWtAccess => "Write access denied",
-            Eca::BadChid => "Invalid channel identifier",
-            Eca::Timeout => "User specified timeout on IO operation expired",
+        eca_message(self.0)
+    }
+
+    /// `ca_message` as the shared string `pvVarGetMess` hands out, so a
+    /// value does not allocate one.
+    fn message(self) -> Arc<str> {
+        static NORMAL: LazyLock<Arc<str>> = LazyLock::new(|| Eca::NORMAL.text().into());
+        if self == Eca::NORMAL {
+            NORMAL.clone()
+        } else {
+            self.text().into()
         }
     }
 
-    /// `ca_message` as the shared string `pvVarGetMess` hands out, so an
-    /// event does not allocate one.
-    fn message(self) -> Arc<str> {
-        static TEXTS: LazyLock<[Arc<str>; 9]> = LazyLock::new(|| {
-            [
-                Eca::Normal,
-                Eca::GetFail,
-                Eca::PutFail,
-                Eca::BadCount,
-                Eca::Disconn,
-                Eca::NoRdAccess,
-                Eca::NoWtAccess,
-                Eca::BadChid,
-                Eca::Timeout,
-            ]
-            .map(|e| Arc::from(e.text()))
-        });
-        TEXTS[self as usize].clone()
-    }
-
-    /// `sevrFromCA`: `ECA_NORMAL` is `CA_K_SUCCESS`, `ECA_BADCHID`
-    /// `CA_K_ERROR`, every other one here `CA_K_WARNING`.
+    /// `sevrFromCA`.
     fn severity(self) -> PvSevr {
-        match self {
-            Eca::Normal => PvSevr::None,
-            Eca::BadChid => PvSevr::Major,
-            _ => PvSevr::Minor,
+        match eca_severity(self.0) {
+            CA_K_INFO | CA_K_SUCCESS => PvSevr::None,
+            CA_K_WARNING => PvSevr::Minor,
+            CA_K_ERROR => PvSevr::Major,
+            CA_K_SEVERE => PvSevr::Invalid,
+            _ => PvSevr::Error,
         }
     }
 
@@ -252,11 +225,23 @@ impl Eca {
         }
     }
 
+    /// How a request with a callback ended with this status. By
+    /// [`Self::stat`] a refusal, a libca warning, is an answer.
+    fn ended(self) -> PvStat {
+        match self {
+            Eca::NORMAL => PvStat::Ok,
+            Eca::DISCONN => PvStat::Disconn,
+            _ => PvStat::Error,
+        }
+    }
+
     /// The errlog severity `INVOKE` prints with, `sevrFromCA` again.
     fn errlog_severity(self) -> ErrlogSevEnum {
         match self.severity() {
+            PvSevr::None => ErrlogSevEnum::Info,
+            PvSevr::Minor => ErrlogSevEnum::Minor,
             PvSevr::Major => ErrlogSevEnum::Major,
-            _ => ErrlogSevEnum::Minor,
+            PvSevr::Invalid | PvSevr::Error => ErrlogSevEnum::Fatal,
         }
     }
 }
@@ -322,20 +307,29 @@ struct Monitor {
 
 impl Monitor {
     /// `pvCaMonitorHandler` for one event, while this is still the
-    /// channel's monitor.
-    fn deliver(&self, shared: &Shared, snapshot: &Snapshot) {
+    /// channel's monitor. An event whose status is not `ECA_NORMAL` comes
+    /// without a value.
+    fn deliver(&self, shared: &Shared, event: CaResult<Snapshot>) {
+        let (value, eca) = match &event {
+            Ok(snapshot) => (Some(snapshot), Eca::NORMAL),
+            Err(e) => match e.to_eca_status(CaOp::Read) {
+                // The two `oldSubscription::exception` keeps from the callback.
+                ECA_DISCONN | ECA_CHANDESTROY => return,
+                status => (None, Eca(status)),
+            },
+        };
         shared.callback(
-            Some(Eca::Normal),
+            Some(eca),
             |st| st.monitor == self.monid,
             || {
                 (self.event)(PvEvent {
                     evt: PvEventType::Monitor,
                     ty: self.ty,
-                    count: event_count(self.count, Some(snapshot)),
-                    value: Some(snapshot),
-                    status: PvStat::Ok,
-                    severity: PvSevr::None,
-                    message: Some(Eca::Normal.text()),
+                    count: event_count(self.count, value),
+                    value,
+                    status: eca.stat(),
+                    severity: eca.severity(),
+                    message: Some(eca.text()),
                 })
             },
         )
@@ -364,63 +358,50 @@ struct State {
 }
 
 struct Shared {
-    chan: OnceLock<Arc<dyn ClientChannel>>,
     state: Mutex<State>,
     /// libca's `cbMutex`, per channel: held across every callback, and taken
-    /// by destroy and monitor-off, so none runs once they return. A get or
-    /// put callback leaves `pending` in the hold that runs it, and a
-    /// disconnect fails what is left and tells the handler in one hold, so
-    /// the handler never hears of it between the two. Reentrant, so a
-    /// callback may destroy its own channel.
-    callback: ReentrantMutex<()>,
+    /// by destroy and monitor-off, so none runs once they return. Reentrant,
+    /// so a callback may destroy its own channel.
+    callback: HandOverMutex<ReentrantMutex<()>>,
 }
 
 impl Shared {
     fn new() -> Shared {
         Shared {
-            chan: OnceLock::new(),
             state: Mutex::new(State {
                 next_id: 1,
                 ..State::default()
             }),
-            callback: ReentrantMutex::new(()),
+            callback: HandOverMutex::new(ReentrantMutex::new(())),
         }
     }
 
-    /// One connection change. A disconnect first completes each accepted get
-    /// and put with `ECA_DISCONN`, in the order they were made
-    /// (`cac::disconnectAllIO`), then calls the handler.
+    /// One connection change. A disconnect ends no request: the client
+    /// answers those of the lost circuit ahead of it (`cac::disconnectAllIO`),
+    /// and what is pending by now may be of the next circuit.
     fn connection_change(&self, connect: Option<u32>, conn: &dyn Fn(Option<u32>)) {
-        let _cb = self.callback.lock();
-        let up = connect.is_some();
-        let mut lost: Vec<_> = {
-            let mut st = self.state.lock();
-            st.connected = up;
-            if up {
-                Vec::new()
-            } else {
-                std::mem::take(&mut st.pending).into_iter().collect()
-            }
-        };
-        lost.sort_by_key(|(id, _)| *id);
-        for (_, p) in lost {
-            self.deliver(p, None, Eca::Disconn);
-        }
+        self.state.lock().connected = connect.is_some();
         self.callback(None, |_| true, || conn(connect));
     }
 
     /// Refuse a request as libca does before queueing it (`INVOKE`).
     fn refuse(&self, eca: Eca, expr: &str) -> PvStat {
+        self.refuse_for(eca, expr, eca.text())
+    }
+
+    /// [`Self::refuse`], the log saying `why`.
+    fn refuse_for(&self, eca: Eca, expr: &str, why: &str) -> PvStat {
         self.state.lock().message = Some(eca.message());
-        errlog_sev_printf(eca.errlog_severity(), &format!("{expr}: {}", eca.text()));
+        errlog_sev_printf(eca.errlog_severity(), &format!("{expr}: {why}"));
         eca.stat()
     }
 
     /// [`Self::refuse`] a request whose callback then never comes, which
-    /// [`PvStat::Ok`] would promise.
+    /// [`PvStat::Ok`] would promise: its caller is told what the callback
+    /// would be.
     fn refuse_callback(&self, eca: Eca, expr: &str) -> PvStat {
         self.refuse(eca, expr);
-        PvStat::Error
+        eca.ended()
     }
 
     /// Run `call` as a libca callback, unless the channel was destroyed or
@@ -445,31 +426,15 @@ impl Shared {
         call();
     }
 
-    fn is_pending(&self, id: u64) -> bool {
-        self.state.lock().pending.contains_key(&id)
-    }
-
-    /// The server's answer to request `id`, unless a disconnect or destroy
-    /// took the request first.
+    /// The answer to request `id`, unless a destroy took the request first.
     fn complete(&self, id: u64, result: Result<Option<Snapshot>, String>) {
-        if !self.is_pending(id) {
-            return;
-        }
-        let _cb = self.callback.lock();
-        let (pending, connected) = {
-            let mut st = self.state.lock();
-            (st.pending.remove(&id), st.connected)
-        };
+        let pending = self.state.lock().pending.remove(&id);
         let Some(p) = pending else { return };
-        // The client fails its waiters before it reports the disconnect, so
-        // the handler may not have heard of it yet; only the error's text
-        // says so, as `ClientChannel` errors are strings.
-        static DISCONNECTED: LazyLock<String> = LazyLock::new(|| CaError::Disconnected.to_string());
         let (value, eca) = match result {
-            Ok(value) => (value, Eca::Normal),
-            Err(e) if !connected || e == *DISCONNECTED => (None, Eca::Disconn),
-            Err(_) if p.evt == PvEventType::Get => (None, Eca::GetFail),
-            Err(_) => (None, Eca::PutFail),
+            Ok(value) => (value, Eca::NORMAL),
+            Err(e) if libca_status(&e) == Some(Eca::DISCONN) => (None, Eca::DISCONN),
+            Err(_) if p.evt == PvEventType::Get => (None, Eca::GETFAIL),
+            Err(_) => (None, Eca::PUTFAIL),
         };
         self.deliver(p, value.as_ref(), eca);
     }
@@ -485,7 +450,7 @@ impl Shared {
                     ty: p.ty,
                     count,
                     value,
-                    status: PvStat::Ok,
+                    status: eca.ended(),
                     severity: eca.severity(),
                     message: Some(eca.text()),
                 })
@@ -515,103 +480,335 @@ fn event_count(count: u32, value: Option<&Snapshot>) -> u32 {
     }
 }
 
-/// A network var's request to the [`Dispatcher`], under the var's key.
-type Request = (u64, Cmd);
-
-enum Cmd {
-    /// `ca_create_channel`.
-    Create {
-        name: Arc<str>,
-        shared: Arc<Shared>,
-        conn: ConnFn,
-    },
-    Chan(ChanCmd),
-    /// `ca_clear_channel`.
-    Clear,
+/// The status libca names for a [`ClientChannel`]'s error, a string, if any.
+fn libca_status(e: &str) -> Option<Eca> {
+    static NAMED: LazyLock<[(String, Eca); 4]> = LazyLock::new(|| {
+        [
+            (CaError::Disconnected, Eca::DISCONN),
+            (CaError::ServerError(ECA_NORDACCESS), Eca::NORDACCESS),
+            (CaError::WriteFailed(ECA_NOWTACCESS), Eca::NOWTACCESS),
+            (CaError::BadCount, Eca::BADCOUNT),
+        ]
+        .map(|(e, eca)| (e.to_string(), eca))
+    });
+    NAMED
+        .iter()
+        .find(|(text, _)| text == e)
+        .map(|(_, eca)| *eca)
 }
 
-/// A request to a created channel.
-enum ChanCmd {
-    Get {
-        id: u64,
-        dbr: u16,
-        count: u32,
-    },
-    /// `id` is the pending callback; `None` for `ca_array_put`.
-    Put {
-        id: Option<u64>,
-        value: EpicsValue,
-    },
-    MonitorOn(Monitor),
-    MonitorOff,
-}
-
-/// Why [`PvVar::create`] fails: the only way it can.
+/// Why [`PvVar::create`] fails: the only way it can on a program's thread.
 pub(crate) const NO_CONTEXT: &str = "the IOC's CA client context is gone";
 
-/// `pvVar`: one channel.
+/// Run `request` of `ctx` on the calling thread, or say why it cannot be.
+fn on_caller<F: Future>(ctx: &CaClientContext, request: F) -> Result<F::Output, String> {
+    match ctx.on_caller(request) {
+        Some(made) => made.map_err(|e| e.to_string()),
+        None => Err(NO_CONTEXT.into()),
+    }
+}
+
+/// A channel no [`PvVar`] has yet.
+pub(crate) enum NewChannel {
+    InProcess(InProcessChannel),
+    /// `None` until the program installs its CA client.
+    Network(Option<Arc<dyn ClientChannel>>),
+}
+
+impl NewChannel {
+    /// `ca_create_channel` without its connection handler. It may wait for
+    /// the CA client's start and for a record's lock, so the caller holds no
+    /// lock the client's threads or a record's routines take.
+    pub(crate) fn create(sys: &PvSystem, name: &str) -> Result<NewChannel, PvStat> {
+        if let Some(chan) = sys.ctx.create_in_process(name) {
+            return Ok(NewChannel::InProcess(chan));
+        }
+        on_caller(&sys.ctx, sys.ctx.create_network(name))
+            .map(NewChannel::Network)
+            .map_err(|e| {
+                create_refused(&e);
+                PvStat::Error
+            })
+    }
+}
+
+/// `pvVar`: one channel. A network channel's requests wait on the calling
+/// thread as libca's do: a get, a put or a monitor-on past its circuit's
+/// send backlog, a create until the client has started. A task of a
+/// current-thread runtime and a worker of the background facility cannot
+/// wait: a request that would have to fails there.
 pub struct PvVar {
     name: Arc<str>,
     shared: Arc<Shared>,
     link: Link,
 }
 
-/// Where a var's requests run.
+/// The two kinds of channel, both of whose requests are made on the
+/// caller's thread.
 enum Link {
     InProcess(InProcess),
-    Network(Network),
+    Network(Arc<Network>),
 }
 
-/// A network var's way to its system's [`Dispatcher`].
+/// A network channel.
 struct Network {
-    key: u64,
-    requests: mpsc::UnboundedSender<Request>,
+    ctx: CaClientContext,
+    /// Unset until the program has a CA client to look for the name.
+    chan: OnceLock<Arc<dyn ClientChannel>>,
+    /// What brings the connections: the subscription to them or, before
+    /// `chan` is set, the task that waits for the client.
+    connection: Mutex<Option<HeldSubscription>>,
+    monitor: MonitorSlot,
 }
 
-impl Network {
-    fn send(&self, cmd: Cmd) {
-        let _ = self.requests.send((self.key, cmd));
+/// Why a network request was not sent.
+enum Refusal {
+    /// With a status of libca's own.
+    Named(Eca),
+    Failed(String),
+}
+
+impl Refusal {
+    /// The request's status, `failed` for one libca names no reason of.
+    fn eca(&self, failed: Eca) -> Eca {
+        match self {
+            Refusal::Named(eca) => *eca,
+            Refusal::Failed(_) => failed,
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Refusal::Named(eca) => eca.text(),
+            Refusal::Failed(e) => e,
+        }
     }
 }
 
-/// An in-process channel, whose requests run on the caller's thread.
+impl Network {
+    /// Make `chan` this channel and tell `conn` of its connections, unless a
+    /// destroy came first.
+    fn open(self: &Arc<Self>, shared: &Arc<Shared>, chan: Arc<dyn ClientChannel>, conn: ConnFn) {
+        let mut connection = self.connection.lock();
+        if shared.state.lock().closed {
+            return;
+        }
+        let chan = self.chan.get_or_init(|| chan);
+        let handler = connection_handler(Arc::downgrade(self), shared.clone(), conn);
+        match chan.subscribe_connection(Box::new(handler)) {
+            Ok(sub) => *connection = Some(Box::new(sub)),
+            Err(e) => create_refused(&e),
+        }
+    }
+
+    /// [`Self::open`] the channel `name` once the program has installed its
+    /// CA client.
+    fn open_with_client(self: &Arc<Self>, shared: &Arc<Shared>, name: Arc<str>, conn: ConnFn) {
+        let (net, shared) = (Arc::downgrade(self), shared.clone());
+        let ctx = self.ctx.clone();
+        // Held until the task is stored, which may already have its client.
+        let mut connection = self.connection.lock();
+        let task = self.ctx.spawn(async move {
+            ctx.client_installed().await;
+            if let Some(chan) = ctx.create_network(&name).await
+                && let Some(net) = net.upgrade()
+            {
+                net.open(&shared, chan, conn);
+            }
+        });
+        *connection = task.map(|task| Box::new(AbortOnDrop(task)) as HeldSubscription);
+    }
+
+    /// Make `request`, one of the channel's, on the calling thread: until
+    /// its circuit has taken it or is lost.
+    fn request<T>(&self, request: impl Future<Output = Result<T, String>>) -> Result<T, Refusal> {
+        on_caller(&self.ctx, request)
+            .flatten()
+            .map_err(|e| match libca_status(&e) {
+                Some(eca) => Refusal::Named(eca),
+                None => Refusal::Failed(e),
+            })
+    }
+
+    fn get_callback(
+        &self,
+        shared: &Arc<Shared>,
+        id: u64,
+        dbr: u16,
+        count: u32,
+    ) -> Result<(), Refusal> {
+        let answered = Arc::downgrade(shared);
+        let done = Box::new(move |got: Result<Snapshot, String>| {
+            if let Some(shared) = answered.upgrade() {
+                shared.complete(id, got.map(Some))
+            }
+        });
+        self.request(self.admitted()?.get_callback(dbr, count, done))
+    }
+
+    fn put_callback(
+        &self,
+        shared: &Arc<Shared>,
+        id: u64,
+        value: EpicsValue,
+    ) -> Result<(), Refusal> {
+        let answered = Arc::downgrade(shared);
+        let done = Box::new(move |put: Result<(), String>| {
+            if let Some(shared) = answered.upgrade() {
+                shared.complete(id, put.map(|()| None))
+            }
+        });
+        self.request(self.admitted()?.put_callback(value, done))
+    }
+
+    fn put(&self, value: EpicsValue) -> Result<(), Refusal> {
+        let chan = self.admitted()?;
+        self.request(async {
+            match chan.put(value, false).await? {
+                Some(queued) => queued.await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// The channel of a request [`PvVar::admit`] let through.
+    fn admitted(&self) -> Result<&Arc<dyn ClientChannel>, Refusal> {
+        self.chan.get().ok_or(Refusal::Named(Eca::DISCONN))
+    }
+
+    /// `ca_create_subscription` for monitor `m`: with the channel's connect
+    /// when no client has made the channel yet.
+    fn monitor_on(&self, shared: &Arc<Shared>, m: Monitor) -> PvStat {
+        let Some((chan, m)) = self.monitor.channel_or_wait(shared, &self.chan, m) else {
+            return PvStat::Ok;
+        };
+        let mask = (EventMask::VALUE | EventMask::ALARM).bits();
+        let (monid, ty, count) = (m.monid, m.ty, m.count);
+        let handler = shared.clone();
+        let callback = Box::new(move |event| m.deliver(&handler, event));
+        match self.request(chan.subscribe(type_to_ca(ty), count, mask, callback)) {
+            Ok(sub) => self.monitor.keep(shared, monid, sub),
+            Err(refusal) => return subscribe_refused(shared, monid, refusal.text()),
+        }
+        PvStat::Ok
+    }
+
+    /// Subscribe the monitor turned on before the channel was made.
+    fn waited_monitor_on(&self, shared: &Arc<Shared>) {
+        if let Some(m) = self.monitor.take_waiting() {
+            self.monitor_on(shared, m);
+        }
+    }
+}
+
+/// Ends its task when dropped.
+struct AbortOnDrop(TaskHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A channel's monitor that is on, with its `monid`. No thread holds it
+/// while it subscribes or drops a subscription.
+#[derive(Default)]
+struct MonitorSlot(Mutex<Option<(u64, HeldMonitor)>>);
+
+enum HeldMonitor {
+    /// Until the channel is made and connects.
+    Waiting(Monitor),
+    /// Held only for its drop.
+    Subscribed { _sub: HeldSubscription },
+}
+
+impl MonitorSlot {
+    /// `chan` for `m` to subscribe to; none while it is not made, `m` then
+    /// kept for [`Self::take_waiting`] at its connect.
+    fn channel_or_wait<'c>(
+        &self,
+        shared: &Shared,
+        chan: &'c OnceLock<Arc<dyn ClientChannel>>,
+        m: Monitor,
+    ) -> Option<(&'c Arc<dyn ClientChannel>, Monitor)> {
+        // Locked before the look at `chan`: a connect that found nothing
+        // waiting here came after `chan` was set.
+        let mut slot = self.0.lock();
+        if let Some(chan) = chan.get() {
+            return Some((chan, m));
+        }
+        if shared.state.lock().monitor == m.monid {
+            *slot = Some((m.monid, HeldMonitor::Waiting(m)));
+        }
+        None
+    }
+
+    fn take_waiting(&self) -> Option<Monitor> {
+        let waiting =
+            (self.0.lock()).take_if(|(_, held)| matches!(held, HeldMonitor::Waiting(_)))?;
+        match waiting.1 {
+            HeldMonitor::Waiting(m) => Some(m),
+            HeldMonitor::Subscribed { .. } => None,
+        }
+    }
+
+    /// Keep monitor `monid`'s subscription, unless a monitor-off or destroy
+    /// came in while it was made.
+    fn keep(&self, shared: &Shared, monid: u64, sub: impl Send + 'static) {
+        let held = HeldMonitor::Subscribed {
+            _sub: Box::new(sub),
+        };
+        let unused = {
+            let mut slot = self.0.lock();
+            if shared.state.lock().monitor == monid {
+                slot.replace((monid, held))
+            } else {
+                Some((monid, held))
+            }
+        };
+        // Its drop waits for its running callback, which may wait on a
+        // monitor-off or destroy that waits on the slot.
+        drop(unused);
+    }
+
+    /// Monitor `monid`, not one turned on since.
+    fn take(&self, monid: u64) -> Option<HeldMonitor> {
+        self.0
+            .lock()
+            .take_if(|(kept, _)| *kept == monid)
+            .map(|(_, held)| held)
+    }
+}
+
+/// An in-process channel.
 struct InProcess {
     chan: InProcessChannel,
     ctx: CaClientContext,
-    monitor: Mutex<Option<HeldSubscription>>,
+    monitor: MonitorSlot,
 }
 
-/// An `InProcessSubscription`, held only for its drop. Erased so that a
+/// A subscription, held only for its drop. Erased so that a
 /// `Program`'s `Send`/`Sync`, which reaches it through every `PvVar`, stops
 /// here instead of walking the event queue's types past rustc's recursion
 /// limit.
 type HeldSubscription = Box<dyn Send>;
 
 impl InProcess {
-    /// `dbChannelIO::subscribe` for monitor `m`, kept unless a monitor-off
-    /// came in meanwhile.
-    fn monitor_on(&self, shared: &Arc<Shared>, m: Monitor) {
-        let mut slot = self.monitor.lock();
+    /// `dbChannelIO::subscribe` for monitor `m`.
+    fn monitor_on(&self, shared: &Arc<Shared>, m: Monitor) -> PvStat {
         let mask = (EventMask::VALUE | EventMask::ALARM).bits();
         let (monid, ty, count) = (m.monid, m.ty, m.count);
         let handler = shared.clone();
         let sub = self
             .chan
-            .subscribe(type_to_ca(ty), count, mask, move |snapshot| {
-                m.deliver(&handler, &snapshot)
+            .subscribe(type_to_ca(ty), count, mask, move |event| {
+                m.deliver(&handler, event)
             });
-        let unused: Option<HeldSubscription> = match sub {
-            Ok(sub) if shared.state.lock().monitor == monid => slot.replace(Box::new(sub)),
-            Ok(sub) => Some(Box::new(sub)),
-            Err(e) => {
-                subscribe_refused(shared, monid, &e);
-                None
-            }
-        };
-        // Its drop waits for its running callback, which may wait on a
-        // monitor-off or destroy that waits on `slot`.
-        drop(slot);
-        drop(unused);
+        match sub {
+            Ok(sub) => self.monitor.keep(shared, monid, sub),
+            Err(e) => return subscribe_refused(shared, monid, &e),
+        }
+        PvStat::Ok
     }
 
     /// The put callback's completion: here, when the record's processing
@@ -646,39 +843,54 @@ impl PvVar {
         name: &str,
         conn: impl Fn(Option<u32>) + Send + Sync + 'static,
     ) -> Result<PvVar, PvStat> {
+        Ok(PvVar::open(sys, name, NewChannel::create(sys, name)?, conn))
+    }
+
+    /// [`Self::create`] with its channel `chan` already made: waits for
+    /// nothing, so it may run under the lock `conn` takes.
+    pub(crate) fn open(
+        sys: &PvSystem,
+        name: &str,
+        chan: NewChannel,
+        conn: impl Fn(Option<u32>) + Send + Sync + 'static,
+    ) -> PvVar {
         let name: Arc<str> = Arc::from(name);
         let shared = Arc::new(Shared::new());
-        if let Some(chan) = sys.ctx.create_in_process(&name) {
-            shared.state.lock().connected = true;
-            let link = Link::InProcess(InProcess {
-                chan,
-                ctx: sys.ctx.clone(),
-                monitor: Mutex::new(None),
-            });
-            return Ok(PvVar { name, shared, link });
+        match chan {
+            NewChannel::InProcess(chan) => {
+                shared.state.lock().connected = true;
+                let link = Link::InProcess(InProcess {
+                    chan,
+                    ctx: sys.ctx.clone(),
+                    monitor: MonitorSlot::default(),
+                });
+                PvVar { name, shared, link }
+            }
+            NewChannel::Network(chan) => PvVar::network(sys, name, shared, chan, Arc::new(conn)),
         }
-        let Some(requests) = sys.requests() else {
-            errlog_sev_printf(
-                ErrlogSevEnum::Major,
-                &format!(
-                    "ca_create_channel(name, pvCaConnectionHandler, var, \
-                     CA_PRIORITY_DEFAULT, &var->chid): {NO_CONTEXT}"
-                ),
-            );
-            return Err(PvStat::Error);
-        };
-        static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
-        let net = Network {
-            key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
-            requests,
-        };
-        net.send(Cmd::Create {
-            name: name.clone(),
-            shared: shared.clone(),
-            conn: Arc::new(conn),
+    }
+
+    /// The var of network channel `chan` or, without one, of the channel
+    /// the CA client the program installs later makes of `name`.
+    fn network(
+        sys: &PvSystem,
+        name: Arc<str>,
+        shared: Arc<Shared>,
+        chan: Option<Arc<dyn ClientChannel>>,
+        conn: ConnFn,
+    ) -> PvVar {
+        let net = Arc::new(Network {
+            ctx: sys.ctx.clone(),
+            chan: OnceLock::new(),
+            connection: Mutex::new(None),
+            monitor: MonitorSlot::default(),
         });
+        match chan {
+            Some(chan) => net.open(&shared, chan, conn),
+            None => net.open_with_client(&shared, name.clone(), conn),
+        }
         let link = Link::Network(net);
-        Ok(PvVar { name, shared, link })
+        PvVar { name, shared, link }
     }
 
     /// Whether this is an in-process channel: connected inside
@@ -692,19 +904,20 @@ impl PvVar {
     /// holds no seq lock across it, as C unlocks `sp->lock` around it.
     pub fn destroy(&self) -> PvStat {
         let cb = self.shared.callback.lock();
-        self.shared.close();
-        // `ca_clear_channel`: the channel's monitor goes with it.
-        let monitor = match &self.link {
-            Link::InProcess(l) => l.monitor.lock().take(),
-            Link::Network(net) => {
-                net.send(Cmd::Clear);
-                None
-            }
-        };
-        // Its drop waits for its running callback, which takes `cb`.
+        let held = self.close();
+        // Their drops wait for their running callbacks, which take `cb`.
         drop(cb);
-        drop(monitor);
+        drop(held);
         PvStat::Ok
+    }
+
+    /// `ca_clear_channel`: the channel's monitor goes with it.
+    fn close(&self) -> impl Sized + use<> {
+        self.shared.close();
+        match &self.link {
+            Link::InProcess(l) => (None, l.monitor.0.lock().take()),
+            Link::Network(net) => (net.connection.lock().take(), net.monitor.0.lock().take()),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -714,18 +927,11 @@ impl PvVar {
     /// `pvVarGetCount`: the server's element count, 0 before the first
     /// connect.
     pub fn count(&self) -> u32 {
-        self.channel().map_or(0, |(count, _)| count)
-    }
-
-    /// `ca_element_count` and the channel's read and write access, `None`
-    /// before the first connect.
-    fn channel(&self) -> Option<(u32, (bool, bool))> {
         match &self.link {
-            Link::InProcess(l) => Some((l.chan.element_count(), (true, true))),
-            Link::Network(_) => {
-                let chan = self.shared.chan.get()?;
-                Some((chan.element_count().unwrap_or(0), chan.access()))
-            }
+            Link::InProcess(l) => l.chan.element_count(),
+            Link::Network(net) => (net.chan.get())
+                .and_then(|chan| chan.element_count())
+                .unwrap_or(0),
         }
     }
 
@@ -739,44 +945,31 @@ impl PvVar {
         self.shared.state.lock().monitor != 0
     }
 
-    /// A network var whose requests go to `requests` under `key`.
-    #[cfg(test)]
-    fn queued(name: &str, key: u64, requests: mpsc::UnboundedSender<Request>) -> PvVar {
-        PvVar {
-            name: Arc::from(name),
-            shared: Arc::new(Shared::new()),
-            link: Link::Network(Network { key, requests }),
-        }
-    }
-
-    /// A var whose channel never connects and whose requests go nowhere.
+    /// A var whose channel never connects.
     #[cfg(test)]
     pub(crate) fn unconnected(name: &str) -> PvVar {
-        PvVar::queued(name, 0, mpsc::unbounded_channel().0)
+        let sys = PvSystem::create(&PvDatabase::new());
+        let shared = Arc::new(Shared::new());
+        PvVar::network(&sys, Arc::from(name), shared, None, Arc::new(|_| {}))
     }
 
-    /// The checks `nciu::read` and `nciu::write` make before queueing.
-    fn admit(&self, write: bool, count: u32) -> Result<(), Eca> {
+    /// The checks `nciu::read` and `nciu::write` make before queueing. The
+    /// rights and count of a network channel are its client's to check: from
+    /// here they may be those of a circuit lost since, whose disconnect has
+    /// not been reported yet.
+    fn admit(&self, count: u32) -> Result<(), Eca> {
         let connected = {
             let st = self.shared.state.lock();
             if st.closed {
-                return Err(Eca::BadChid);
+                return Err(Eca::BADCHID);
             }
             st.connected
         };
-        let Some((elements, (read, written))) = self.channel().filter(|_| connected) else {
-            return Err(Eca::Disconn);
-        };
-        if write && !written {
-            return Err(Eca::NoWtAccess);
+        match &self.link {
+            _ if !connected => Err(Eca::DISCONN),
+            Link::InProcess(l) if count > l.chan.element_count() => Err(Eca::BADCOUNT),
+            _ => Ok(()),
         }
-        if !write && !read {
-            return Err(Eca::NoRdAccess);
-        }
-        if count > elements {
-            return Err(Eca::BadCount);
-        }
-        Ok(())
     }
 
     /// Queue a get or put callback as libca's `eventq` holds it, unless a
@@ -784,7 +977,7 @@ impl PvVar {
     fn accept(&self, evt: PvEventType, ty: PvType, count: u32, done: Done) -> Result<u64, Eca> {
         let mut st = self.shared.state.lock();
         if st.closed {
-            return Err(Eca::BadChid);
+            return Err(Eca::BADCHID);
         }
         let id = st.next_id;
         st.next_id += 1;
@@ -800,6 +993,30 @@ impl PvVar {
         Ok(id)
     }
 
+    /// What the caller of callback request `id` is told of one that was not
+    /// sent. A destroy may have taken it already, as one that was sent.
+    fn unsent(&self, id: u64, refusal: &Refusal, failed: Eca, expr: &str) -> PvStat {
+        let pending = self.shared.state.lock().pending.remove(&id);
+        if pending.is_none() {
+            return PvStat::Ok;
+        }
+        let eca = refusal.eca(failed);
+        self.shared.refuse_for(eca, expr, refusal.text());
+        eca.ended()
+    }
+
+    /// What the caller of a plain put is told of one that was not sent. No
+    /// callback tells it, and C's OK (`ECA_DISCONN` is a warning) hides that
+    /// the value is lost.
+    fn unsent_put(&self, refusal: &Refusal) -> PvStat {
+        let stat = (self.shared).refuse_for(refusal.eca(Eca::PUTFAIL), PUT_EXPR, refusal.text());
+        match refusal {
+            Refusal::Named(Eca::DISCONN) => PvStat::Disconn,
+            Refusal::Named(_) => stat,
+            Refusal::Failed(_) => PvStat::Error,
+        }
+    }
+
     /// `pvVarGetCallback`.
     pub fn get_callback(
         &self,
@@ -809,22 +1026,23 @@ impl PvVar {
     ) -> PvStat {
         assert!(ty.is_valid(), "pvVarGetCallback: {ty:?}");
         let id = match self
-            .admit(false, count)
+            .admit(count)
             .and_then(|()| self.accept(PvEventType::Get, ty, count, Box::new(done)))
         {
             Ok(id) => id,
             Err(eca) => {
-                return self.shared.refuse_callback(
-                    eca,
-                    "ca_array_get_callback( typeToCA(type), count, var->chid, pvCaGetHandler, arg)",
-                );
+                return self.shared.refuse_callback(eca, GET_CALLBACK_EXPR);
             }
         };
         let dbr = type_to_ca(ty);
         match &self.link {
             // `callReadNotify`: the callback runs before this returns.
             Link::InProcess(l) => self.shared.complete(id, l.chan.get(dbr, count).map(Some)),
-            Link::Network(net) => net.send(Cmd::Chan(ChanCmd::Get { id, dbr, count })),
+            Link::Network(net) => {
+                if let Err(refusal) = net.get_callback(&self.shared, id, dbr, count) {
+                    return self.unsent(id, &refusal, Eca::GETFAIL, GET_CALLBACK_EXPR);
+                }
+            }
         }
         PvStat::Ok
     }
@@ -832,8 +1050,8 @@ impl PvVar {
     /// `pvVarPutNoBlock`.
     pub fn put_no_block(&self, ty: PvType, count: u32, value: EpicsValue) -> PvStat {
         assert!(ty.is_simple(), "pvVarPutNoBlock: {ty:?}");
-        if let Err(eca) = self.admit(true, count) {
-            return self.shared.refuse(eca, PUT_EXPR);
+        if let Err(eca) = self.admit(count) {
+            return self.unsent_put(&Refusal::Named(eca));
         }
         let value = put_value(value, ty, count);
         match &self.link {
@@ -841,10 +1059,14 @@ impl PvVar {
             // `ca_array_put` answers with ECA_PUTFAIL.
             Link::InProcess(l) => {
                 if l.chan.put(value).is_err() {
-                    return self.shared.refuse(Eca::PutFail, PUT_EXPR);
+                    return self.shared.refuse(Eca::PUTFAIL, PUT_EXPR);
                 }
             }
-            Link::Network(net) => net.send(Cmd::Chan(ChanCmd::Put { id: None, value })),
+            Link::Network(net) => {
+                if let Err(refusal) = net.put(value) {
+                    return self.unsent_put(&refusal);
+                }
+            }
         }
         PvStat::Ok
     }
@@ -859,7 +1081,7 @@ impl PvVar {
     ) -> PvStat {
         assert!(ty.is_simple(), "pvVarPutCallback: {ty:?}");
         let id = match self
-            .admit(true, count)
+            .admit(count)
             .and_then(|()| self.accept(PvEventType::Put, ty, count, Box::new(done)))
         {
             Ok(id) => id,
@@ -877,16 +1099,17 @@ impl PvVar {
                 Err(e) => {
                     drop(self.shared.state.lock().pending.remove(&id));
                     let eca = match e {
-                        CaError::Timeout => Eca::Timeout,
-                        _ => Eca::PutFail,
+                        CaError::Timeout => Eca::TIMEOUT,
+                        _ => Eca::PUTFAIL,
                     };
                     return self.shared.refuse_callback(eca, PUT_CALLBACK_EXPR);
                 }
             },
-            Link::Network(net) => net.send(Cmd::Chan(ChanCmd::Put {
-                id: Some(id),
-                value,
-            })),
+            Link::Network(net) => {
+                if let Err(refusal) = net.put_callback(&self.shared, id, value) {
+                    return self.unsent(id, &refusal, Eca::PUTFAIL, PUT_CALLBACK_EXPR);
+                }
+            }
         }
         PvStat::Ok
     }
@@ -904,7 +1127,7 @@ impl PvVar {
             let mut st = self.shared.state.lock();
             if st.closed {
                 drop(st);
-                return self.shared.refuse(Eca::BadChid, MONITOR_EXPR);
+                return self.shared.refuse(Eca::BADCHID, MONITOR_EXPR);
             }
             if st.monitor != 0 {
                 return PvStat::Ok;
@@ -921,23 +1144,18 @@ impl PvVar {
         };
         match &self.link {
             Link::InProcess(l) => l.monitor_on(&self.shared, m),
-            Link::Network(net) => net.send(Cmd::Chan(ChanCmd::MonitorOn(m))),
+            Link::Network(net) => net.monitor_on(&self.shared, m),
         }
-        PvStat::Ok
     }
 
     /// `pvVarMonitorOff`: once this returns no event of the monitor runs, so
     /// it must not be called holding a lock the monitor callback takes.
     pub fn monitor_off(&self) -> PvStat {
         let cb = self.shared.callback.lock();
-        let was_on = std::mem::take(&mut self.shared.state.lock().monitor) != 0;
+        let monid = std::mem::take(&mut self.shared.state.lock().monitor);
         let monitor = match &self.link {
-            Link::InProcess(l) if was_on => l.monitor.lock().take(),
-            Link::Network(net) if was_on => {
-                net.send(Cmd::Chan(ChanCmd::MonitorOff));
-                None
-            }
-            _ => None,
+            Link::InProcess(l) => l.monitor.take(monid),
+            Link::Network(net) => net.monitor.take(monid),
         };
         // Its drop waits for its running callback, which takes `cb`.
         drop(cb);
@@ -947,32 +1165,43 @@ impl PvVar {
 }
 
 impl Drop for PvVar {
-    /// Closes the channel without waiting for a network callback in flight;
-    /// an in-process monitor still on waits for its running callback as in
-    /// [`PvVar::destroy`].
+    /// Waits for the running callbacks of its subscriptions as
+    /// [`PvVar::destroy`] does.
     fn drop(&mut self) {
-        self.shared.close();
-        if let Link::Network(net) = &self.link {
-            net.send(Cmd::Clear);
-        }
+        drop(self.close());
     }
 }
 
 const MONITOR_EXPR: &str = "ca_create_subscription(typeToCA(type), count, var->chid, \
      DBE_VALUE | DBE_ALARM, pvCaMonitorHandler, arg, &var->monid)";
 const PUT_EXPR: &str = "ca_array_put(typeToCA(type), count, var->chid, value)";
+const GET_CALLBACK_EXPR: &str =
+    "ca_array_get_callback( typeToCA(type), count, var->chid, pvCaGetHandler, arg)";
 const PUT_CALLBACK_EXPR: &str =
     "ca_array_put_callback( typeToCA(type), count, var->chid, value, pvCaPutHandler, arg)";
 
-/// A subscription the server refused: `monid` stays NULL, so the next
+/// The channel is not created, or never told of its connections.
+fn create_refused(e: &str) {
+    errlog_sev_printf(
+        ErrlogSevEnum::Major,
+        &format!(
+            "ca_create_channel(name, pvCaConnectionHandler, var, \
+             CA_PRIORITY_DEFAULT, &var->chid): {e}"
+        ),
+    );
+}
+
+/// A subscription that was not made: `monid` stays NULL, so the next
 /// monitor-on retries.
-fn subscribe_refused(shared: &Shared, monid: u64, e: &str) {
+fn subscribe_refused(shared: &Shared, monid: u64, e: &str) -> PvStat {
     let mut st = shared.state.lock();
     if st.monitor == monid {
         st.monitor = 0;
     }
+    st.message = Some(e.into());
     drop(st);
     errlog_sev_printf(ErrlogSevEnum::Minor, &format!("{MONITOR_EXPR}: {e}"));
+    PvStat::Error
 }
 
 /// The `count` elements `ca_array_put(typeToCA(type), ...)` sends of
@@ -984,160 +1213,23 @@ pub(crate) fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsV
     value.into_type(dbr.wire_carrier())
 }
 
-/// A system's network channels and their requests, issued one at a time in
-/// the order they were made, whatever the channel, as libca queues each on
-/// its circuit when it is called: a get made after a put to the same
-/// server reads what the put did.
-struct Dispatcher {
-    ctx: CaClientContext,
-    chans: HashMap<u64, Served>,
-}
-
-/// A created network channel, its connection handler and its
-/// subscription.
-struct Served {
-    chan: Arc<dyn ClientChannel>,
-    shared: Arc<Shared>,
-    _connection: ClientSubscription,
-    monitor: Option<ClientSubscription>,
-}
-
-impl Dispatcher {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Request>) {
-        while let Some((key, cmd)) = rx.recv().await {
-            self.handle(key, cmd).await;
-        }
-    }
-
-    /// Issue one request; it is on its way when this returns.
-    async fn handle(&mut self, key: u64, cmd: Cmd) {
-        match cmd {
-            Cmd::Create { name, shared, conn } => {
-                // A search nobody answers: the channel never connects, so
-                // every request is refused as disconnected; only monitors
-                // queue, and are dropped here.
-                if let Some(chan) = self.ctx.create_network(&name).await {
-                    self.attach(key, chan, shared, conn);
-                }
-            }
-            Cmd::Chan(cmd) => {
-                if let Some(served) = self.chans.get_mut(&key) {
-                    served.serve(&self.ctx, cmd).await;
-                }
-            }
-            Cmd::Clear => drop(self.chans.remove(&key)),
-        }
-    }
-
-    fn attach(
-        &mut self,
-        key: u64,
-        chan: Arc<dyn ClientChannel>,
-        shared: Arc<Shared>,
-        conn: ConnFn,
-    ) {
-        let _ = shared.chan.set(chan.clone());
-        let handler = connection_handler(shared.clone(), conn);
-        let connection = match chan.subscribe_connection(Box::new(handler)) {
-            Ok(connection) => connection,
-            Err(e) => {
-                errlog_sev_printf(
-                    ErrlogSevEnum::Major,
-                    &format!(
-                        "ca_create_channel(name, pvCaConnectionHandler, var, \
-                         CA_PRIORITY_DEFAULT, &var->chid): {e}"
-                    ),
-                );
-                return;
-            }
-        };
-        let served = Served {
-            _connection: connection,
-            chan,
-            shared,
-            monitor: None,
-        };
-        self.chans.insert(key, served);
-    }
-}
-
-impl Served {
-    async fn serve(&mut self, ctx: &CaClientContext, cmd: ChanCmd) {
-        let (chan, shared) = (&self.chan, &self.shared);
-        match cmd {
-            ChanCmd::Get { id, dbr, count } => {
-                if !shared.is_pending(id) {
-                    return;
-                }
-                // Sent here, past the send backlog once it drains; the answer
-                // is awaited off the dispatcher, so it holds up nothing.
-                match chan.issue_get(dbr, count, &mut GetSlot::default()).await {
-                    IssuedGet::Ready(got) => shared.complete(id, got.take().map(Some)),
-                    IssuedGet::Pending(reply) => {
-                        let shared = shared.clone();
-                        drop(ctx.spawn(async move { shared.complete(id, reply.await.map(Some)) }));
-                    }
-                }
-            }
-            ChanCmd::Put { id, value } => {
-                if id.is_some_and(|id| !shared.is_pending(id)) {
-                    return;
-                }
-                let put = match (chan.put(value, id.is_some()).await, id) {
-                    (Ok(Some(queued)), None) => queued.await.map(|()| None),
-                    (put, _) => put,
-                };
-                match (put, id) {
-                    (Ok(Some(done)), Some(id)) => {
-                        let shared = shared.clone();
-                        drop(
-                            ctx.spawn(
-                                async move { shared.complete(id, done.await.map(|()| None)) },
-                            ),
-                        );
-                    }
-                    (Ok(_), Some(id)) => shared.complete(id, Ok(None)),
-                    (Ok(_), None) => {}
-                    (Err(e), Some(id)) => shared.complete(id, Err(e)),
-                    (Err(e), None) => {
-                        // A put the disconnect overtook is lost unreported, as
-                        // one queued on a dead circuit is.
-                        if shared.state.lock().connected {
-                            errlog_sev_printf(ErrlogSevEnum::Minor, &format!("{PUT_EXPR}: {e}"));
-                        }
-                    }
-                }
-            }
-            ChanCmd::MonitorOn(m) => {
-                if shared.state.lock().monitor != m.monid {
-                    return;
-                }
-                let mask = (EventMask::VALUE | EventMask::ALARM).bits();
-                let (monid, ty, count) = (m.monid, m.ty, m.count);
-                let handler = shared.clone();
-                let callback = Box::new(move |event: CaResult<Snapshot>| {
-                    if let Ok(snapshot) = event {
-                        m.deliver(&handler, &snapshot)
-                    }
-                });
-                match chan.subscribe(type_to_ca(ty), count, mask, callback).await {
-                    Ok(sub) => drop(self.monitor.replace(sub)),
-                    Err(e) => subscribe_refused(shared, monid, &e),
-                }
-            }
-            ChanCmd::MonitorOff => drop(self.monitor.take()),
-        }
-    }
-}
-
 /// `pvCaConnectionHandler`, called where the monitor's events are, in its
 /// place among them, with the element count of the connect it reports:
 /// C's handler reads `ca_element_count` inside libca's callback, for that
 /// connection, which a handler run after it ended can no longer read.
-fn connection_handler(shared: Arc<Shared>, conn: ConnFn) -> impl Fn(Connection) + Send + Sync {
+fn connection_handler(
+    net: Weak<Network>,
+    shared: Arc<Shared>,
+    conn: ConnFn,
+) -> impl Fn(Connection) + Send + Sync {
     move |state| {
         let connect = match state {
-            Connection::Connected(connect) => Some(connect.element_count),
+            Connection::Connected(connect) => {
+                if let Some(net) = net.upgrade() {
+                    net.waited_monitor_on(&shared);
+                }
+                Some(connect.element_count)
+            }
             Connection::Disconnected => None,
         };
         shared.connection_change(connect, &*conn)
@@ -1156,15 +1248,16 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
 
-    use epics_base_rs::server::database::InProcessSubscription;
+    use epics_base_rs::runtime::sync::Notify;
+    use epics_base_rs::server::database::{
+        AnswerCallback, ClientSubscription, Connect, GetSlot, InProcessSubscription, IssuedGet,
+    };
 
     use super::*;
     use crate::own_errlog::OwnErrlog;
 
-    /// A var whose dispatcher is the returned receiver, never connected.
-    fn var() -> (PvVar, mpsc::UnboundedReceiver<Request>) {
-        let (requests, rx) = mpsc::unbounded_channel();
-        (PvVar::queued("T", 1, requests), rx)
+    fn var() -> PvVar {
+        PvVar::unconnected("T")
     }
 
     type Log = Arc<Mutex<Vec<String>>>;
@@ -1172,9 +1265,11 @@ mod tests {
     fn record(log: &Log, tag: &'static str) -> Done {
         let log = log.clone();
         Box::new(move |ev: PvEvent<'_>| {
-            assert_eq!(ev.status, PvStat::Ok);
-            log.lock()
-                .push(format!("{tag} {:?} {}", ev.severity, ev.message.unwrap()));
+            let (status, severity) = (ev.status, ev.severity);
+            log.lock().push(format!(
+                "{tag} {status:?} {severity:?} {}",
+                ev.message.unwrap()
+            ));
         })
     }
 
@@ -1183,77 +1278,51 @@ mod tests {
             .unwrap_or_else(|eca| panic!("{eca:?}"))
     }
 
+    /// Each request has its own answer, those behind the disconnect too.
     #[test]
-    fn a_disconnect_completes_accepted_requests_before_the_handler() {
-        let (var, _rx) = var();
+    fn a_disconnect_ends_no_accepted_request() {
+        let var = var();
         let log = Log::default();
-        accept(&var, PvEventType::Get, &log, "get");
-        accept(&var, PvEventType::Put, &log, "put");
+        let [lost, got, put] = [
+            (PvEventType::Put, "lost"),
+            (PvEventType::Get, "got"),
+            (PvEventType::Put, "put"),
+        ]
+        .map(|(evt, tag)| accept(&var, evt, &log, tag));
         let conn_log = log.clone();
-        var.shared.connection_change(None, &move |connect| {
-            conn_log.lock().push(format!("conn {}", connect.is_some()))
-        });
+        let conn =
+            move |connect: Option<u32>| conn_log.lock().push(format!("conn {}", connect.is_some()));
+        let failed = || Err(CaError::Timeout.to_string());
+        var.shared
+            .complete(lost, Err(CaError::Disconnected.to_string()));
+        assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
+        var.shared.connection_change(None, &conn);
+        var.shared.complete(put, failed());
+        var.shared.connection_change(Some(1), &conn);
+        var.shared.complete(got, Ok(None));
+        for answered in [lost, got, put] {
+            var.shared.complete(answered, failed());
+        }
         assert_eq!(
             *log.lock(),
             [
-                "get Minor Virtual circuit disconnect",
-                "put Minor Virtual circuit disconnect",
+                "lost Disconn Minor Virtual circuit disconnect",
                 "conn false",
+                "put Error Minor Channel write request failed",
+                "conn true",
+                "got Ok None Normal successful completion",
             ]
         );
-        assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
     }
 
+    /// The answer to a request a destroy already took returns without
+    /// waiting for a callback that is running.
     #[test]
-    fn a_completion_after_the_disconnect_runs_nothing() {
-        let (var, _rx) = var();
-        let log = Log::default();
-        let id = accept(&var, PvEventType::Get, &log, "get");
-        var.shared.connection_change(None, &|_| {});
-        var.shared.complete(id, Ok(None));
-        assert_eq!(*log.lock(), ["get Minor Virtual circuit disconnect"]);
-    }
-
-    /// A put's failure that comes in while the client's thread is reporting
-    /// the disconnect waits for it, and the report fails the put first: the
-    /// handler never hears of the disconnect ahead of the put's callback.
-    #[test]
-    fn a_completion_racing_the_disconnect_runs_before_the_handler() {
-        let (var, _rx) = var();
+    fn a_completion_of_a_taken_request_does_not_wait_for_a_callback() {
+        let var = var();
         let log = Log::default();
         let id = accept(&var, PvEventType::Put, &log, "put");
-        let reporting = var.shared.callback.lock();
-        let shared = var.shared.clone();
-        let (returned, completed) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            shared.complete(id, Err(CaError::Disconnected.to_string()));
-            let _ = returned.send(());
-        });
-        // absence-window: a completion waiting on the report gives no sign.
-        let early = completed.recv_timeout(SETTLE);
-        assert!(early.is_err(), "completed inside the report");
-        let conn_log = log.clone();
-        var.shared.connection_change(None, &move |connect| {
-            conn_log.lock().push(format!("conn {}", connect.is_some()))
-        });
-        drop(reporting);
-        completed
-            .recv_timeout(fact_budget::FACT_BUDGET)
-            .expect("the completion returned");
-        assert_eq!(
-            *log.lock(),
-            ["put Minor Virtual circuit disconnect", "conn false"]
-        );
-    }
-
-    /// The answer to a request a disconnect already failed returns without
-    /// waiting for a handler that is running.
-    #[test]
-    fn a_completion_of_a_taken_request_does_not_wait_for_a_handler() {
-        let (var, _rx) = var();
-        let log = Log::default();
-        let id = accept(&var, PvEventType::Put, &log, "put");
-        var.shared.connection_change(None, &|_| {});
+        var.shared.close();
         let running = var.shared.callback.lock();
         let shared = var.shared.clone();
         let (returned, completed) = std::sync::mpsc::channel();
@@ -1263,14 +1332,14 @@ mod tests {
         });
         completed
             .recv_timeout(fact_budget::FACT_BUDGET)
-            .expect("returned while the handler runs");
+            .expect("returned while the callback runs");
         drop(running);
-        assert_eq!(*log.lock(), ["put Minor Virtual circuit disconnect"]);
+        assert!(log.lock().is_empty());
     }
 
     #[test]
     fn nothing_runs_once_closed() {
-        let (var, _rx) = var();
+        let var = var();
         let log = Log::default();
         let id = accept(&var, PvEventType::Put, &log, "put");
         let ran = Arc::new(AtomicBool::new(false));
@@ -1283,7 +1352,7 @@ mod tests {
         var.shared
             .connection_change(Some(1), &|_| ran.store(true, Ordering::SeqCst));
         var.shared.callback(
-            Some(Eca::Normal),
+            Some(Eca::NORMAL),
             |_| true,
             || ran.store(true, Ordering::SeqCst),
         );
@@ -1293,17 +1362,17 @@ mod tests {
 
     #[test]
     fn a_stale_monitor_delivers_nothing() {
-        let (var, _rx) = var();
+        let var = var();
         var.shared.state.lock().monitor = 7;
         let ran = AtomicBool::new(false);
         var.shared.callback(
-            Some(Eca::Normal),
+            Some(Eca::NORMAL),
             |st| st.monitor == 3,
             || ran.store(true, Ordering::SeqCst),
         );
         assert!(!ran.load(Ordering::SeqCst));
         var.shared.callback(
-            Some(Eca::Normal),
+            Some(Eca::NORMAL),
             |st| st.monitor == 7,
             || ran.store(true, Ordering::SeqCst),
         );
@@ -1342,7 +1411,7 @@ mod tests {
 
     #[test]
     fn destroy_and_monitor_off_wait_for_a_callback_in_flight() {
-        let (var, _rx) = var();
+        let var = var();
         assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
         waits_for_a_running_callback(&var, PvVar::monitor_off);
         assert!(!var.monitor_is_on());
@@ -1545,6 +1614,51 @@ mod tests {
         });
     }
 
+    /// The answer of a put that ended later runs on the reactor. While another
+    /// callback of its PV runs, as one that waits for the program's lock, it
+    /// holds up no other task there.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_tasks_behind_a_waiting_put_callback_go_on() {
+        let one = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let db = one.block_on(async {
+            let db = PvDatabase::new();
+            let ao = epics_base_rs::server::records::ao::AoRecord::new(0.0);
+            db.add_record("g:w", Box::new(ao)).await.unwrap();
+            db
+        });
+        let sys = PvSystem::create(&db);
+        let var = PvVar::create(&sys, "g:w", |_| {}).unwrap();
+        let (tells, told) = std::sync::mpsc::channel();
+        let ended = tells.clone();
+        let done: Done = Box::new(move |_| ended.send("the callback").unwrap());
+        let id = var
+            .accept(PvEventType::Put, PvType::Double, 1, done)
+            .unwrap_or_else(|eca| panic!("{eca:?}"));
+        let Link::InProcess(link) = &var.link else {
+            panic!("in-process");
+        };
+        let ends_later = async move {
+            tokio::task::yield_now().await;
+            tokio::spawn(async move { tells.send("the task behind").unwrap() });
+            Ok(())
+        };
+        let next = || told.recv_timeout(fact_budget::FACT_BUDGET);
+        var.shared.callback(
+            None,
+            |_| true,
+            || {
+                link.complete_put(&var.shared, id, Box::pin(ends_later));
+                assert_eq!(next(), Ok("the task behind"));
+            },
+        );
+        assert_eq!(next(), Ok("the callback"));
+    }
+
     /// An event queued for a monitor turned off before it is taken is
     /// dropped, as `db_cancel_event` drops a queued one.
     #[test]
@@ -1651,6 +1765,16 @@ mod tests {
         queued_behind_a_callback_return(&[PvVar::destroy]);
     }
 
+    /// A monitor-off that comes to the slot behind the next monitor-on.
+    #[test]
+    fn a_late_monitor_off_leaves_the_next_monitors_subscription() {
+        let (var, slot) = (var(), MonitorSlot::default());
+        var.shared.state.lock().monitor = 6;
+        slot.keep(&var.shared, 6, ());
+        assert!(slot.take(5).is_none());
+        assert!(slot.take(6).is_some());
+    }
+
     /// A monitor-on whose subscription a monitor-off made unused while it
     /// subscribed returns, as does the monitor-off, with `CAC-event` inside
     /// that subscription's first event waiting on the monitor-off; and the
@@ -1663,7 +1787,16 @@ mod tests {
         let Link::InProcess(link) = &var.link else {
             panic!("g:i is in-process");
         };
-        let slot = link.monitor.lock();
+        let slot = link.monitor.0.lock();
+        let (holds, held) = std::sync::mpsc::channel();
+        let (go, goes) = std::sync::mpsc::channel::<()>();
+        let off = spawned(&var, move |var| {
+            let _cb = var.shared.callback.lock();
+            holds.send(()).unwrap();
+            let _ = goes.recv();
+            var.monitor_off()
+        });
+        held.recv().unwrap();
         let (event, events) = std::sync::mpsc::channel();
         let on = spawned(&var, move |var| {
             var.monitor_on(PvType::Double, 1, move |_| {
@@ -1671,19 +1804,14 @@ mod tests {
             })
         });
         until("monitor_on took its monid", || var.monitor_is_on());
-        // absence-window: monitor_on waiting on `slot` gives no sign; the
-        // window also queues it there ahead of the monitor-off.
+        // absence-window: monitor_on, subscribed, waiting on `slot`, and
+        // `CAC-event` inside the first event on the monitor-off's callback
+        // lock, give no sign; the window also queues monitor_on ahead of the
+        // monitor-off.
         assert!(on.recv_timeout(SETTLE).is_err(), "monitor_on returned");
-        let off = spawned(&var, PvVar::monitor_off);
+        go.send(()).unwrap();
         until("monitor_off took the monid", || !var.monitor_is_on());
-        let state = var.shared.state.lock();
         drop(slot);
-        // absence-window: monitor_on waiting on `state` with the unused
-        // subscription, and `CAC-event` inside it on the monitor-off's
-        // callback lock, give no sign.
-        let early = events.recv_timeout(SETTLE);
-        assert!(early.is_err(), "an event ran before monitor_on went on");
-        drop(state);
         let statuses = returned(vec![on, off], (var.clone(), sys, db));
         assert_eq!(statuses, [Some(PvStat::Ok); 2]);
         assert!(!var.monitor_is_on());
@@ -1737,181 +1865,94 @@ mod tests {
         poster.join().unwrap();
     }
 
-    /// A channel whose server refuses every subscription and put.
-    struct Refusing;
+    type OnConnection = Box<dyn Fn(Connection) + Send + Sync>;
+    type OnEvent = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;
 
-    #[async_trait::async_trait]
-    impl ClientChannel for Refusing {
-        fn native_type(&self) -> Option<DbFieldType> {
-            Some(DbFieldType::Double)
-        }
-
-        fn element_count(&self) -> Option<u32> {
-            Some(1)
-        }
-
-        fn access(&self) -> (bool, bool) {
-            (true, true)
-        }
-
-        fn subscribe_connection(
-            &self,
-            _: Box<dyn Fn(Connection) + Send + Sync>,
-        ) -> Result<ClientSubscription, String> {
-            Ok(ClientSubscription::new(()))
-        }
-
-        async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
-            unreachable!()
-        }
-
-        async fn subscribe(
-            &self,
-            _: u16,
-            _: u32,
-            _: u16,
-            _: Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>,
-        ) -> Result<ClientSubscription, String> {
-            Err("refused".into())
-        }
-
-        async fn put(
-            &self,
-            _: EpicsValue,
-            _: bool,
-        ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
-            Err("refused".into())
-        }
+    /// What a [`Scripted`] channel's circuit does with a request.
+    enum Circuit {
+        Takes,
+        /// Keeps its caller waiting, as one with a send backlog does.
+        Full,
+        Refuses(String),
     }
 
-    /// Run what `var` queued, then `cmds`, against a [`Refusing`] channel,
-    /// connected.
-    fn serve_refused(
-        errlog: &OwnErrlog,
-        var: &PvVar,
-        mut rx: mpsc::UnboundedReceiver<Request>,
-        cmds: Vec<ChanCmd>,
-    ) -> Vec<String> {
-        var.shared.state.lock().connected = true;
-        let Link::Network(net) = &var.link else {
-            unreachable!("var() is a network var")
-        };
-        for cmd in cmds {
-            net.send(Cmd::Chan(cmd));
-        }
-        let db = PvDatabase::new();
-        let mut d = Dispatcher {
-            ctx: db.ca_client(),
-            chans: HashMap::new(),
-        };
-        d.attach(
-            net.key,
-            Arc::new(Refusing),
-            var.shared.clone(),
-            Arc::new(|_| {}),
-        );
-        errlog.logged("refused", || {
-            epics_base_rs::runtime::task::test_block_on(async {
-                while let Ok((key, cmd)) = rx.try_recv() {
-                    d.handle(key, cmd).await;
-                }
-            })
-        })
-    }
-
-    #[test]
-    fn a_failed_subscribe_leaves_the_monitor_off_for_the_next_monitor_on() {
-        let Some(errlog) = OwnErrlog::rerun() else {
-            return;
-        };
-        let (var, rx) = var();
-        assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
-        assert_eq!(
-            serve_refused(&errlog, &var, rx, Vec::new()),
-            [format!("sevr=minor {MONITOR_EXPR}: refused")]
-        );
-        assert!(!var.monitor_is_on());
-        assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
-        assert!(var.monitor_is_on(), "retried, not a no-op");
-    }
-
-    #[test]
-    fn a_refused_put_logs_the_libca_call() {
-        let Some(errlog) = OwnErrlog::rerun() else {
-            return;
-        };
-        let (var, rx) = var();
-        let put = ChanCmd::Put {
-            id: None,
-            value: EpicsValue::Double(1.0),
-        };
-        assert_eq!(
-            serve_refused(&errlog, &var, rx, vec![put]),
-            ["sevr=minor ca_array_put(typeToCA(type), count, var->chid, value): refused"]
-        );
-    }
-
-    /// A channel that logs each get and put as it sends it.
-    struct Recording {
+    /// A network channel that logs each request its circuit takes, and whose
+    /// connection handler and monitor callback the test calls, as the
+    /// context's network thread calls them.
+    struct Scripted {
         name: &'static str,
         log: Log,
-    }
-
-    #[async_trait::async_trait]
-    impl ClientChannel for Recording {
-        fn native_type(&self) -> Option<DbFieldType> {
-            Some(DbFieldType::Double)
-        }
-
-        fn element_count(&self) -> Option<u32> {
-            Some(1)
-        }
-
-        fn access(&self) -> (bool, bool) {
-            (true, true)
-        }
-
-        fn subscribe_connection(
-            &self,
-            _: Box<dyn Fn(Connection) + Send + Sync>,
-        ) -> Result<ClientSubscription, String> {
-            Ok(ClientSubscription::new(()))
-        }
-
-        async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
-            self.log.lock().push(format!("get {}", self.name));
-            IssuedGet::Pending(Box::pin(std::future::pending()))
-        }
-
-        async fn subscribe(
-            &self,
-            _: u16,
-            _: u32,
-            _: u16,
-            _: Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>,
-        ) -> Result<ClientSubscription, String> {
-            unreachable!()
-        }
-
-        async fn put(
-            &self,
-            _: EpicsValue,
-            _: bool,
-        ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
-            self.log.lock().push(format!("put {}", self.name));
-            Ok(None)
-        }
-    }
-
-    type OnConnection = Box<dyn Fn(Connection) + Send + Sync>;
-    type OnEvent = Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>;
-
-    /// A channel whose connection handler and monitor callback the test
-    /// calls, as the context's network thread calls them.
-    #[derive(Default)]
-    struct Scripted {
+        circuit: Mutex<Circuit>,
+        changed: Notify,
+        waiting: AtomicU32,
         handler: Mutex<Option<Arc<OnConnection>>>,
         monitor: Mutex<Option<Arc<OnEvent>>>,
+    }
+
+    impl Scripted {
+        fn new(name: &'static str, log: &Log) -> Arc<Scripted> {
+            Arc::new(Scripted {
+                name,
+                log: log.clone(),
+                circuit: Mutex::new(Circuit::Takes),
+                changed: Notify::new(),
+                waiting: AtomicU32::new(0),
+                handler: Mutex::default(),
+                monitor: Mutex::default(),
+            })
+        }
+
+        fn circuit(&self, circuit: Circuit) {
+            *self.circuit.lock() = circuit;
+            self.changed.notify_waiters();
+        }
+
+        fn lose_circuit(&self) {
+            self.circuit(Circuit::Refuses(CaError::Disconnected.to_string()));
+        }
+
+        fn connected(&self, elements: u32) {
+            self.tell(Connection::Connected(Connect {
+                native_type: DbFieldType::Double,
+                element_count: elements,
+                access: (true, true),
+            }));
+        }
+
+        fn tell(&self, state: Connection) {
+            let handler = self.handler.lock().clone().expect("a connection handler");
+            handler(state);
+        }
+
+        /// `n` callers wait for the circuit.
+        fn holds(&self, n: u32) {
+            until("every caller waits for the circuit", || {
+                self.waiting.load(Ordering::SeqCst) == n
+            });
+        }
+
+        async fn take(&self, request: &str) -> Result<(), String> {
+            loop {
+                let mut changed = std::pin::pin!(self.changed.notified());
+                changed.as_mut().enable();
+                match &*self.circuit.lock() {
+                    Circuit::Takes => break,
+                    Circuit::Full => {}
+                    Circuit::Refuses(e) => return Err(e.clone()),
+                }
+                struct Waits<'a>(&'a AtomicU32);
+                impl Drop for Waits<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                let _waits = Waits(&self.waiting);
+                changed.await;
+            }
+            self.log.lock().push(format!("{request} {}", self.name));
+            Ok(())
+        }
     }
 
     #[async_trait::async_trait]
@@ -1924,8 +1965,10 @@ mod tests {
             Some(1)
         }
 
+        /// None once the circuit is lost, before its loss is reported.
         fn access(&self) -> (bool, bool) {
-            (true, true)
+            let live = !matches!(&*self.circuit.lock(), Circuit::Refuses(_));
+            (live, live)
         }
 
         fn subscribe_connection(
@@ -1937,7 +1980,20 @@ mod tests {
         }
 
         async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
-            IssuedGet::Pending(Box::pin(std::future::pending()))
+            unreachable!("a sequencer's gets have a callback")
+        }
+
+        async fn get_callback(
+            &self,
+            _: u16,
+            _: u32,
+            _: AnswerCallback<Snapshot>,
+        ) -> Result<(), String> {
+            self.take("get").await
+        }
+
+        async fn put_callback(&self, _: EpicsValue, _: AnswerCallback<()>) -> Result<(), String> {
+            self.take("put").await
         }
 
         async fn subscribe(
@@ -1947,17 +2003,204 @@ mod tests {
             _: u16,
             callback: OnEvent,
         ) -> Result<ClientSubscription, String> {
+            struct Unsubscribes(Log, &'static str);
+            impl Drop for Unsubscribes {
+                fn drop(&mut self) {
+                    self.0.lock().push(format!("off {}", self.1));
+                }
+            }
+            self.take("on").await?;
             *self.monitor.lock() = Some(Arc::new(callback));
-            Ok(ClientSubscription::new(()))
+            let unsubscribes = Unsubscribes(self.log.clone(), self.name);
+            Ok(ClientSubscription::new(unsubscribes))
         }
 
-        async fn put(
-            &self,
-            _: EpicsValue,
-            _: bool,
-        ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
-            Ok(None)
+        async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+            self.take("put").await.map(|()| None)
         }
+    }
+
+    /// The var of `chan`, connected, of the program `sys` is for.
+    fn over(sys: &PvSystem, chan: &Arc<Scripted>) -> Arc<PvVar> {
+        let var = scripted(sys, chan, Arc::new(|_| {}));
+        chan.connected(1);
+        Arc::new(var)
+    }
+
+    fn scripted(sys: &PvSystem, chan: &Arc<Scripted>, conn: ConnFn) -> PvVar {
+        let shared = Arc::new(Shared::new());
+        PvVar::network(sys, chan.name.into(), shared, Some(chan.clone()), conn)
+    }
+
+    #[test]
+    fn a_failed_subscribe_leaves_the_monitor_off_for_the_next_monitor_on() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let chan = Scripted::new("x", &Log::default());
+        let var = over(&sys, &chan);
+        chan.circuit(Circuit::Refuses("refused".into()));
+        let lines = errlog.logged("refused", || {
+            assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Error);
+        });
+        assert_eq!(lines, [format!("sevr=minor {MONITOR_EXPR}: refused")]);
+        assert_eq!(var.message().as_deref(), Some("refused"));
+        assert!(!var.monitor_is_on());
+        chan.circuit(Circuit::Takes);
+        assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
+        assert!(var.monitor_is_on(), "retried, not a no-op");
+        assert_eq!(*chan.log.lock(), ["on x"]);
+    }
+
+    /// A task of a current-thread runtime cannot wait: what it asks of a full
+    /// circuit fails, and says so.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_request_that_may_not_wait_fails() {
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let chan = Scripted::new("x", &Log::default());
+        let var = over(&sys, &chan);
+        chan.circuit(Circuit::Full);
+        assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Error);
+        let why = "cannot block a current-thread runtime";
+        assert!(var.message().unwrap().contains(why), "{:?}", var.message());
+        assert!(!var.monitor_is_on());
+        assert_eq!(put(&var), PvStat::Error);
+        assert!(chan.log.lock().is_empty());
+    }
+
+    #[test]
+    fn a_refused_put_logs_the_libca_call() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let chan = Scripted::new("x", &Log::default());
+        let var = over(&sys, &chan);
+        chan.circuit(Circuit::Refuses("refused".into()));
+        let lines = errlog.logged("refused", || {
+            assert_eq!(put(&var), PvStat::Error);
+        });
+        assert_eq!(
+            lines,
+            ["sevr=minor ca_array_put(typeToCA(type), count, var->chid, value): refused"]
+        );
+        assert_eq!(
+            var.message().as_deref(),
+            Some("Channel write request failed")
+        );
+    }
+
+    fn put(var: &PvVar) -> PvStat {
+        var.put_no_block(PvType::Double, 1, EpicsValue::Double(1.0))
+    }
+
+    /// The rule of the request path: a request waits for its own circuit.
+    #[test]
+    fn a_request_waits_for_no_other_channels_circuit() {
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let log = Log::default();
+        let (slow, good) = (Scripted::new("slow", &log), Scripted::new("good", &log));
+        let (to_slow, to_good) = (over(&sys, &slow), over(&sys, &good));
+        slow.circuit(Circuit::Full);
+        let waits = spawned(&to_slow, put);
+        slow.holds(1);
+        let get = spawned(&to_good, |var| var.get_callback(PvType::Double, 1, |_| {}));
+        let got = returned(vec![get], (to_slow.clone(), to_good.clone()));
+        assert_eq!(got, [Some(PvStat::Ok)]);
+        assert!(waits.try_recv().is_err(), "the put waits for its circuit");
+        slow.circuit(Circuit::Takes);
+        assert_eq!(returned(vec![waits], to_slow), [Some(PvStat::Ok)]);
+        assert_eq!(*log.lock(), ["get good", "put slow"]);
+    }
+
+    /// A caller waits while its circuit is lost: its request is refused, and
+    /// never called back, whether the disconnect is told before or after.
+    #[test]
+    fn a_request_whose_circuit_is_lost_meanwhile_is_refused() {
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        for told_first in [false, true] {
+            let log = Log::default();
+            let chan = Scripted::new("x", &log);
+            let var = over(&sys, &chan);
+            chan.circuit(Circuit::Full);
+            let asked = log.clone();
+            let get = spawned(&var, move |var| {
+                var.get_callback(PvType::Double, 1, record(&asked, "get"))
+            });
+            chan.holds(1);
+            let ended = match told_first {
+                true => {
+                    chan.tell(Connection::Disconnected);
+                    chan.lose_circuit();
+                    returned(vec![get], var.clone())
+                }
+                false => {
+                    chan.lose_circuit();
+                    let ended = returned(vec![get], var.clone());
+                    chan.tell(Connection::Disconnected);
+                    ended
+                }
+            };
+            assert_eq!(ended, [Some(PvStat::Disconn)]);
+            assert!(log.lock().is_empty(), "refused, so never called back");
+            assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
+        }
+    }
+
+    /// A plain put whose circuit is lost while it waits is a lost put: its
+    /// caller is told, where C's `pvPut` returns `pvStatOK`.
+    #[test]
+    fn a_put_whose_circuit_is_lost_meanwhile_is_refused_as_disconnected() {
+        let Some(errlog) = OwnErrlog::rerun() else {
+            return;
+        };
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let chan = Scripted::new("x", &Log::default());
+        let var = over(&sys, &chan);
+        chan.circuit(Circuit::Full);
+        let lines = errlog.logged("ca_array_put", || {
+            let waits = spawned(&var, put);
+            chan.holds(1);
+            chan.lose_circuit();
+            assert_eq!(returned(vec![waits], var.clone()), [Some(PvStat::Disconn)]);
+        });
+        let disconnect = Eca::DISCONN.text();
+        assert_eq!(lines, [format!("sevr=minor {PUT_EXPR}: {disconnect}")]);
+        assert!(chan.log.lock().is_empty());
+    }
+
+    /// A lost circuit's channels have no rights and are lost before their
+    /// handlers hear of it: a request in between has lost its circuit, as one
+    /// after it. A right the server denies on a live one is told as denied.
+    #[test]
+    fn a_request_is_refused_as_disconnected_before_it_is_as_denied() {
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let chan = Scripted::new("x", &Log::default());
+        let var = over(&sys, &chan);
+        let get = |var: &PvVar| var.get_callback(PvType::Double, 1, |_| {});
+        let refused = |e: CaError, request: &dyn Fn(&PvVar) -> PvStat| {
+            chan.circuit(Circuit::Refuses(e.to_string()));
+            (request(&var), var.message().as_deref().map(String::from))
+        };
+        let told = |stat, eca: Eca| (stat, Some(eca.text().to_string()));
+
+        let lost = || CaError::Disconnected;
+        assert_eq!(refused(lost(), &put), told(PvStat::Disconn, Eca::DISCONN));
+        assert_eq!(refused(lost(), &get), told(PvStat::Disconn, Eca::DISCONN));
+        let no_write = CaError::WriteFailed(ECA_NOWTACCESS);
+        assert_eq!(refused(no_write, &put), told(PvStat::Ok, Eca::NOWTACCESS));
+        let no_read = CaError::ServerError(ECA_NORDACCESS);
+        assert_eq!(refused(no_read, &get), told(PvStat::Error, Eca::NORDACCESS));
+        assert!(chan.log.lock().is_empty());
     }
 
     /// A disconnect reaches the connection handler before a monitor event
@@ -1965,43 +2208,88 @@ mod tests {
     /// events do.
     #[test]
     fn a_disconnect_reaches_the_handler_before_the_events_after_it() {
-        let db = PvDatabase::new();
-        let mut d = Dispatcher {
-            ctx: db.ca_client(),
-            chans: HashMap::new(),
-        };
-        let (var, mut rx) = var();
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
         let log = Log::default();
-        let chan = Arc::new(Scripted::default());
+        let chan = Scripted::new("x", &log);
         let conn_log = log.clone();
         let conn: ConnFn = Arc::new(move |connect: Option<u32>| {
             conn_log.lock().push(format!("conn {}", connect.is_some()))
         });
-        d.attach(1, chan.clone(), var.shared.clone(), conn);
-        let handler = chan.handler.lock().clone().expect("a connection handler");
-        handler(Connection::Connected(
-            epics_base_rs::server::database::Connect {
-                native_type: DbFieldType::Double,
-                element_count: 1,
-                access: (true, true),
-            },
-        ));
+        let var = scripted(&sys, &chan, conn);
+        chan.connected(1);
         let monitor_log = log.clone();
         let on = var.monitor_on(PvType::Double, 1, move |_| {
             monitor_log.lock().push("monitor".to_string())
         });
         assert_eq!(on, PvStat::Ok);
-        epics_base_rs::runtime::task::test_block_on(async {
-            while let Ok((key, cmd)) = rx.try_recv() {
-                d.handle(key, cmd).await;
-            }
-        });
         let monitor = chan.monitor.lock().clone().expect("a monitor");
 
-        handler(Connection::Disconnected);
+        chan.tell(Connection::Disconnected);
         let at = std::time::SystemTime::UNIX_EPOCH;
         monitor(Ok(Snapshot::new(EpicsValue::Double(1.0), 0, 0, at)));
-        assert_eq!(*log.lock(), ["conn true", "conn false", "monitor"]);
+        assert_eq!(*log.lock(), ["conn true", "on x", "conn false", "monitor"]);
+    }
+
+    /// `pvCaMonitorHandler` (`pv.c:76-98`) of each event libca calls back:
+    /// all but a disconnect and a destroy, which `oldSubscription::exception`
+    /// keeps to itself.
+    #[test]
+    fn a_failed_event_comes_without_a_value_and_with_its_status() {
+        use epics_base_rs::error::eca::{ECA_BADTYPE, ECA_INTERNAL};
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let chan = Scripted::new("x", &Log::default());
+        let var = over(&sys, &chan);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on = var.monitor_on(PvType::Double, 1, move |ev| {
+            assert_eq!((ev.evt, ev.count), (PvEventType::Monitor, 1));
+            let message = ev.message.unwrap().to_string();
+            tx.send((ev.value.is_some(), ev.status, ev.severity, message))
+                .unwrap();
+        });
+        assert_eq!(on, PvStat::Ok);
+        let monitor = chan.monitor.lock().clone().expect("a monitor");
+        for (status, stat, severity, message) in [
+            (
+                ECA_GETFAIL,
+                PvStat::Ok,
+                PvSevr::Minor,
+                "Channel read request failed",
+            ),
+            (
+                ECA_NORDACCESS,
+                PvStat::Ok,
+                PvSevr::Minor,
+                "Read access denied",
+            ),
+            (
+                ECA_BADTYPE,
+                PvStat::Error,
+                PvSevr::Major,
+                "The data type specified is invalid",
+            ),
+            (
+                ECA_INTERNAL,
+                PvStat::Error,
+                PvSevr::Error,
+                "Channel Access Internal Failure",
+            ),
+        ] {
+            monitor(Err(CaError::ServerError(status)));
+            let (value, got_stat, got_severity, text) = rx.try_recv().expect(message);
+            assert!(!value && text.starts_with(message), "{text}");
+            assert_eq!((got_stat, got_severity), (stat, severity), "{message}");
+            assert_eq!(var.message().as_deref(), Some(&*text));
+        }
+        monitor(Err(CaError::ServerError(ECA_DISCONN)));
+        monitor(Err(CaError::ServerError(ECA_CHANDESTROY)));
+        monitor(Err(CaError::Disconnected));
+        assert!(rx.try_recv().is_err());
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        monitor(Ok(Snapshot::new(EpicsValue::Double(1.0), 0, 0, at)));
+        let normal = "Normal successful completion".to_string();
+        assert_eq!(rx.try_recv(), Ok((true, PvStat::Ok, PvSevr::None, normal)));
     }
 
     /// The connection handler is given the element count of the connect
@@ -2009,26 +2297,15 @@ mod tests {
     /// can no longer read from the channel.
     #[test]
     fn a_connect_reaches_the_handler_with_its_own_element_count() {
-        let db = PvDatabase::new();
-        let mut d = Dispatcher {
-            ctx: db.ca_client(),
-            chans: HashMap::new(),
-        };
-        let (var, _rx) = var();
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
         let log = Log::default();
-        let chan = Arc::new(Scripted::default());
+        let chan = Scripted::new("x", &log);
         let conn_log = log.clone();
         let conn: ConnFn = Arc::new(move |connect| conn_log.lock().push(format!("{connect:?}")));
-        d.attach(1, chan.clone(), var.shared.clone(), conn);
-        let handler = chan.handler.lock().clone().expect("a connection handler");
-        handler(Connection::Connected(
-            epics_base_rs::server::database::Connect {
-                native_type: DbFieldType::Double,
-                element_count: 5,
-                access: (true, true),
-            },
-        ));
-        handler(Connection::Disconnected);
+        let _var = scripted(&sys, &chan, conn);
+        chan.connected(5);
+        chan.tell(Connection::Disconnected);
         assert_eq!(*log.lock(), ["Some(5)", "None"]);
     }
 
@@ -2036,31 +2313,13 @@ mod tests {
     /// the record the put processed only if it leaves after the put.
     #[test]
     fn a_request_leaves_after_those_made_before_it_on_other_channels() {
-        let db = PvDatabase::new();
-        let mut d = Dispatcher {
-            ctx: db.ca_client(),
-            chans: HashMap::new(),
-        };
-        let (requests, mut rx) = mpsc::unbounded_channel();
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
         let log = Log::default();
-        let [p, x] = [(1, "p"), (2, "x")].map(|(key, name)| {
-            let var = PvVar::queued(name, key, requests.clone());
-            var.shared.state.lock().connected = true;
-            let chan = Arc::new(Recording {
-                name,
-                log: log.clone(),
-            });
-            d.attach(key, chan, var.shared.clone(), Arc::new(|_| {}));
-            var
-        });
+        let [p, x] = ["p", "x"].map(|name| over(&sys, &Scripted::new(name, &log)));
         let put = p.put_callback(PvType::Double, 1, EpicsValue::Double(1.0), |_| {});
         assert_eq!(put, PvStat::Ok);
         assert_eq!(x.get_callback(PvType::Double, 1, |_| {}), PvStat::Ok);
-        epics_base_rs::runtime::task::test_block_on(async {
-            while let Ok((key, cmd)) = rx.try_recv() {
-                d.handle(key, cmd).await;
-            }
-        });
         assert_eq!(*log.lock(), ["put p", "get x"]);
     }
 
@@ -2084,7 +2343,7 @@ mod tests {
 
     #[test]
     fn a_failed_request_reports_its_own_direction() {
-        let (var, _rx) = var();
+        let var = var();
         var.shared.state.lock().connected = true;
         let log = Log::default();
         let get = accept(&var, PvEventType::Get, &log, "get");
@@ -2094,15 +2353,15 @@ mod tests {
         assert_eq!(
             *log.lock(),
             [
-                "get Minor Channel read request failed",
-                "put Minor Channel write request failed",
+                "get Error Minor Channel read request failed",
+                "put Error Minor Channel write request failed",
             ]
         );
     }
 
     #[test]
     fn a_callback_may_destroy_its_own_channel() {
-        let (var, _rx) = var();
+        let var = var();
         let shared = var.shared.clone();
         shared.callback(
             None,
@@ -2117,53 +2376,46 @@ mod tests {
 
     #[test]
     fn monitor_on_while_on_is_a_no_op() {
-        let (var, mut rx) = var();
+        let db = served(&[]);
+        let sys = PvSystem::create(&db);
+        let log = Log::default();
+        let var = over(&sys, &Scripted::new("x", &log));
         assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
         assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
         assert_eq!(var.monitor_off(), PvStat::Ok);
         assert_eq!(var.monitor_off(), PvStat::Ok);
         assert_eq!(var.monitor_on(PvType::TimeDouble, 1, |_| {}), PvStat::Ok);
-        let mut seen = Vec::new();
-        while let Ok((_, cmd)) = rx.try_recv() {
-            seen.push(match cmd {
-                Cmd::Chan(ChanCmd::MonitorOn(m)) => format!("on {}", m.monid),
-                Cmd::Chan(ChanCmd::MonitorOff) => "off".to_string(),
-                _ => "other".to_string(),
-            });
-        }
-        assert_eq!(seen, ["on 1", "off", "on 2"]);
+        assert_eq!(*log.lock(), ["on x", "off x", "on x"]);
     }
 
     #[test]
     fn a_refused_request_queues_nothing_and_drops_its_callback() {
-        let (var, mut rx) = var();
+        let var = var();
         let called = Arc::new(AtomicBool::new(false));
         let c = called.clone();
         let get = var.get_callback(PvType::TimeDouble, 1, move |_| {
             c.store(true, Ordering::SeqCst)
         });
-        assert_eq!(get, PvStat::Error);
+        assert_eq!(get, PvStat::Disconn);
         assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
         let c = called.clone();
         let put = var.put_callback(PvType::Double, 1, EpicsValue::Double(1.0), move |_| {
             c.store(true, Ordering::SeqCst)
         });
-        assert_eq!(put, PvStat::Error);
+        assert_eq!(put, PvStat::Disconn);
         assert_eq!(
             var.put_no_block(PvType::Double, 1, EpicsValue::Double(1.0)),
-            PvStat::Ok
+            PvStat::Disconn
         );
         assert_eq!(Arc::strong_count(&called), 1, "both callbacks dropped");
         assert!(!called.load(Ordering::SeqCst));
-        assert!(rx.try_recv().is_err());
         assert_eq!(var.count(), 0);
     }
 
     #[test]
     fn a_request_after_destroy_fails() {
-        let (var, mut rx) = var();
+        let var = var();
         assert_eq!(var.destroy(), PvStat::Ok);
-        assert!(matches!(rx.try_recv(), Ok((_, Cmd::Clear))));
         let log = Log::default();
         assert_eq!(
             var.get_callback(PvType::TimeDouble, 1, record(&log, "get")),
@@ -2192,10 +2444,9 @@ mod tests {
                 1,
                 record(&log, "late")
             ),
-            Err(Eca::BadChid)
+            Err(Eca::BADCHID)
         ));
         assert!(log.lock().is_empty());
-        assert!(rx.try_recv().is_err());
     }
 
     #[test]

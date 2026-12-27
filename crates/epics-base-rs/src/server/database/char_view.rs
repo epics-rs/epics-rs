@@ -190,9 +190,10 @@ pub(crate) fn char_view_of<R: ViewedRecord + ?Sized>(inst: &R, field: &str) -> O
                 _ => (width, width),
             }
         }
-        EpicsValue::CharArray(_) | EpicsValue::UCharArray(_) => {
-            (long_string_len(inst), long_string_sizv(inst))
-        }
+        EpicsValue::CharArray(_) | EpicsValue::UCharArray(_) => (
+            long_string_len(inst.record(), desc.name),
+            long_string_sizv(inst),
+        ),
         EpicsValue::StringArray(v) => (v.len(), MAX_STRING_SIZE),
         _ => return None,
     };
@@ -334,14 +335,12 @@ pub(crate) const MAX_STRING_SIZE: usize = 40;
 /// link field.
 pub(crate) const PVLINK_STRINGSZ: usize = 1024;
 
-/// lsi/lso/printf `LEN`, which their `get_array_info` reports as VAL's
-/// element count (`lsiRecord.c:154`, `lsoRecord.c:196`, `printfRecord.c:432`):
-/// 0 until VAL is first written, `strlen + 1` after.
-pub(crate) fn long_string_len<R: ViewedRecord + ?Sized>(inst: &R) -> usize {
-    match inst.resolve_field("LEN") {
-        Some(EpicsValue::ULong(n)) => n as usize,
-        _ => 0,
-    }
+/// The element count `dbGet` reads for a long string: `LEN` for lsi/lso/printf
+/// VAL and `OLEN` for OVAL (`lsiRecord.c:154`, `lsoRecord.c:196`,
+/// `printfRecord.c:432`). 0 until the field is first written, `strlen + 1`
+/// after, `strlen` from devEnviron.
+pub(crate) fn long_string_len(record: &dyn Record, field: &str) -> usize {
+    record.get_array_info(field).map_or(0, |n| n as usize)
 }
 
 /// lsi/lso/printf `SIZV`, the buffer their `cvt_dbaddr` serves VAL in.

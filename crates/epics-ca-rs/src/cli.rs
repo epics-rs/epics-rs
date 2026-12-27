@@ -43,8 +43,8 @@ pub const INDEFINITE_TIMEOUT: std::time::Duration = epics_base_rs::runtime::time
 /// caget -w -1 TST:AO   C: Channel connect timed out: 'TST:AO' not found.  (exit 1)
 /// ```
 ///
-/// A zero-length `Duration` reproduces that exactly (an armed `tokio::timeout`
-/// with it elapses at once) and cannot be confused with `-w 0`, which means
+/// A zero-length `Duration` stands for that ([`connect_pvs`] does not even
+/// look at the channels) and cannot be confused with `-w 0`, which means
 /// wait FOREVER and resolves to [`INDEFINITE_TIMEOUT`]. Naming it keeps
 /// "expired" a state a reader can see, rather than a magic zero.
 pub const EXPIRED_TIMEOUT: std::time::Duration = std::time::Duration::ZERO;
@@ -191,6 +191,10 @@ impl std::error::Error for ConnectPvsFailure {}
 /// barrier fits in one `timeout` window, exactly like C's single
 /// `ca_pend_io`. C's other failure mode — [`create_pvs`] rejecting a name —
 /// comes first and, when it fires, the wait never runs.
+///
+/// caget and cainfo run with preemptive callbacks off (`caget.c:539`,
+/// `cainfo.c:209`): no connect is seen until `ca_pend_io` blocks, which an
+/// expired deadline never lets it do.
 pub async fn connect_pvs(
     client: &CaClient,
     names: &[PvString],
@@ -200,15 +204,36 @@ pub async fn connect_pvs(
     // C `connect_pvs:625-626`: `create_pvs` first, and its non-zero return
     // is returned WITHOUT entering `ca_pend_io` — so a rejected name costs
     // no timeout and emits no "Channel connect timed out" line.
-    let channels: Vec<CaChannel> = create_pvs(client, names, priority)?
-        .into_iter()
-        .map(|(channel, _)| channel)
-        .collect();
-    let all_connected =
-        futures_util::future::join_all(channels.iter().map(|ch| ch.wait_connected(timeout)))
-            .await
-            .into_iter()
-            .all(|r| r.is_ok());
+    pend_connect(create_pvs(client, names, priority)?, names, timeout, false).await
+}
+
+/// [`connect_pvs`] of a tool that runs with preemptive callbacks, as caput
+/// does (`caput.c:389`): a channel connected by now passes an expired deadline.
+pub async fn connect_pvs_preemptive(
+    client: &CaClient,
+    names: &[PvString],
+    priority: u8,
+    timeout: std::time::Duration,
+) -> Result<Vec<CaChannel>, ConnectPvsFailure> {
+    pend_connect(create_pvs(client, names, priority)?, names, timeout, true).await
+}
+
+async fn pend_connect(
+    created: Vec<(CaChannel, broadcast::Receiver<ConnectionEvent>)>,
+    names: &[PvString],
+    timeout: std::time::Duration,
+    preemptive: bool,
+) -> Result<Vec<CaChannel>, ConnectPvsFailure> {
+    let channels: Vec<CaChannel> = created.into_iter().map(|(channel, _)| channel).collect();
+    let looks = preemptive || timeout != EXPIRED_TIMEOUT;
+    let all_connected = futures_util::future::join_all(
+        channels
+            .iter()
+            .map(async |ch| looks && ch.wait_connected(timeout).await.is_ok()),
+    )
+    .await
+    .into_iter()
+    .all(|connected| connected);
 
     if all_connected {
         Ok(channels)
@@ -1655,6 +1680,59 @@ mod tests {
     async fn indefinite_timeout_arms_tokio_timer_without_panic() {
         let r = tokio::time::timeout(INDEFINITE_TIMEOUT, async { 7 }).await;
         assert_eq!(r.unwrap(), 7);
+    }
+
+    /// Shown on the compiled tools with `ca_pend_io` held back for a second:
+    /// for a PV that has connected by then, `-w -1` fails caget and cainfo and
+    /// lets caput go on. In a callback `wait_connected` answers at its first
+    /// poll, so no timing decides here what an expired deadline sees.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_deadline_sees_a_connected_channel_only_with_preemptive_callbacks() {
+        use futures_util::FutureExt;
+
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let server = crate::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .pv("CLI:HELD", EpicsValue::Double(1.0))
+            .build()
+            .await
+            .expect("CA server");
+        tokio::spawn(async move { server.run().await });
+        let client = CaClient::new().await.expect("CA client");
+
+        let names = ["CLI:HELD".into()];
+        let channel = client.create_channel("CLI:HELD");
+        let connected = channel.clone();
+        let (seen, mut pended) = tokio::sync::mpsc::unbounded_channel();
+        let _monitor = channel
+            .subscribe_callback(crate::protocol::DBE_VALUE, move |_| {
+                let _ = seen.send(
+                    [
+                        (EXPIRED_TIMEOUT, false),
+                        (EXPIRED_TIMEOUT, true),
+                        (fact_budget::FACT_BUDGET, false),
+                    ]
+                    .map(|(timeout, preemptive)| {
+                        let created = vec![(connected.clone(), broadcast::channel(1).1)];
+                        pend_connect(created, &names, timeout, preemptive)
+                            .now_or_never()
+                            .map(|pended| pended.is_ok())
+                    }),
+                );
+            })
+            .await
+            .expect("a monitor");
+        let pended = tokio::time::timeout(fact_budget::FACT_BUDGET, pended.recv()).await;
+        assert_eq!(
+            pended.expect("a first update"),
+            Some([Some(false), Some(true), Some(true)])
+        );
     }
 
     /// The env path is the SAME timeout as `-w` and must fold the same way

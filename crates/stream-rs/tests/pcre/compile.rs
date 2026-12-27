@@ -438,3 +438,95 @@ fn deepest_nesting_compiles_as_c_on_a_default_stack() {
         }
     }
 }
+
+fn assert_all_compile_as_c(patterns: impl IntoIterator<Item = String>) {
+    let failed: Vec<String> = patterns
+        .into_iter()
+        .filter_map(|p| differ(p.as_bytes(), 0, None).err())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} differ:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// A pattern whose code is `n` bytes: `(?:a)` is 8, a group's ends 6, `\d` 1.
+fn pattern_of_length(n: i32) -> String {
+    const BLOCK: i32 = 8 * 65535 + 6;
+    let (blocks, left) = (n / BLOCK, n % BLOCK);
+    let mut p = String::new();
+    if blocks > 0 {
+        p += &format!("(?:(?:a){{65535}}){{{blocks}}}");
+    }
+    if left >= 8 {
+        p += &format!("(?:a){{{}}}", left / 8);
+    }
+    p + &"\\d".repeat((left % 8) as usize)
+}
+
+#[test]
+fn a_code_length_at_the_int_limit_is_too_large_as_in_c() {
+    let tails = [
+        "a".to_string(),
+        "\\k<n>".to_string(),
+        format!("(*MARK:{})", "m".repeat(255)),
+        format!("{}(*ACCEPT){}", "(".repeat(20), ")".repeat(20)),
+    ];
+    on_big_stack(move || {
+        assert_all_compile_as_c(tails.iter().flat_map(|tail| {
+            (0..400).map(move |below| {
+                format!("(?|(?<n>a))|{}{tail}", pattern_of_length(i32::MAX - below))
+            })
+        }));
+    });
+}
+
+#[test]
+fn a_group_repeated_to_the_int_limit_is_too_large_as_in_c() {
+    on_big_stack(|| {
+        assert_all_compile_as_c([2, 3, 4, 5, 32768].into_iter().flat_map(|times: i32| {
+            let per = (i32::MAX as i64 / times as i64) as i32;
+            (-20..20).flat_map(move |off| {
+                let group = pattern_of_length(per + off);
+                [
+                    format!("(?:{group}){{1,{}}}", times + 1),
+                    format!("(?:{group}){{0,{}}}", times + 1),
+                    format!("(?:{group}){{{}}}", times + 1),
+                ]
+            })
+        }));
+    });
+}
+
+/// Where the sum passes the int limit C wraps, and takes the number for
+/// another group or a lookbehind.
+#[test]
+fn a_relative_group_past_the_int_limit_does_not_exist() {
+    for groups in 0..12 {
+        let open = "(a)".repeat(groups);
+        for n in 2147483630..=2147483639 {
+            for p in [
+                format!("{open}(?+{n})"),
+                format!("{open}(?-{n})"),
+                format!("{open}(?(+{n})b)"),
+                format!("{open}(?(-{n})b)"),
+                format!("(?<=b){open}(?+{n})"),
+            ] {
+                let e = pcre_compile2(p.as_bytes(), 0, None).unwrap_err();
+                assert_eq!(e.text, "reference to non-existent subpattern", "{p}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lookbehind_length_past_the_int_limit_compiles_as_in_c() {
+    on_big_stack(|| {
+        assert_all_compile_as_c(
+            [127, 128, 129, 255, 256, 257]
+                .map(|calls| format!("({})(?<={})b", "a{65535}".repeat(256), "(?1)".repeat(calls))),
+        );
+    });
+}

@@ -153,14 +153,17 @@ impl SscanRecord {
                     if self.paus == 0 {
                         self.set_smsg("Scan pause rescinded");
                         if !self.any_callbacks() {
-                            if self.wtng != 0 || self.await_ != 0 {
+                            // C waits for AWAIT in every state, but its put of
+                            // 0 goes on only with the packing.
+                            let saving = self.dstate == dstate::SAVE_DATA_WAIT;
+                            if self.wtng != 0 || (self.await_ != 0 && saving) {
                                 self.set_smsg("Waiting for client");
                             } else {
                                 self.called_by = called_by::SPECIAL_PAUS;
                                 if self.rdly < 0.001 {
                                     self.scan_once();
                                 } else {
-                                    self.request_delay(self.rdly);
+                                    self.request_delay(Timer::Resume, self.rdly);
                                 }
                             }
                         }
@@ -285,10 +288,10 @@ impl SscanRecord {
                     self.nv[i] = PV_NC;
                     self.bad_input = true;
                     if self.links[i].is_added() {
-                        self.links[i].clear();
+                        self.clear_link(i);
                         if self.links[i + NUM_PVS].is_added() {
                             self.bad_output = true;
-                            self.links[i + NUM_PVS].clear();
+                            self.clear_link(i + NUM_PVS);
                         }
                     }
                     // C then waits for the clear to take; the port's clear
@@ -384,9 +387,9 @@ impl SscanRecord {
             self.nv[i] = NO_PV;
             self.post(NV0 + i);
             if self.links[i].is_added() {
-                self.links[i].clear();
+                self.clear_link(i);
                 if i < NUM_POS && self.links[i + NUM_PVS].is_added() {
-                    self.links[i + NUM_PVS].clear();
+                    self.clear_link(i + NUM_PVS);
                 }
             }
             self.lpvt[i].local = None;

@@ -41,7 +41,7 @@ use super::option_parse::{
 use super::serial_config::{
     DataBits, FlowControl, Parity, SerialConfig, StopBits, win32_device_name,
 };
-use super::{last_error_code, transfer_failure, wait_millis};
+use super::{comm_read_timeouts, last_error_code, transfer_failure, wait_millis};
 
 // --- DCB bitfield helpers ---
 //
@@ -234,40 +234,28 @@ impl SerialIoStateWin32 {
 
     /// Program the comm timeouts from the request timeout, matching C readIt's
     /// `SetCommTimeouts` policy. `timeout == 0` returns immediately with
-    /// whatever is already buffered; `timeout > 0` bounds the total read/write
-    /// by that many milliseconds; `None` — C's negative timeout — waits for the
-    /// device with no bound at all. The driver words a refusal
-    /// ([`DrvAsynSerialPort::set_comm_timeouts`]).
+    /// whatever is already buffered; `timeout > 0` bounds the wait for the first
+    /// byte of a read and each write by that many milliseconds; `None` — C's
+    /// negative timeout — waits for the device with no bound at all. The driver
+    /// words a refusal ([`DrvAsynSerialPort::set_comm_timeouts`]).
     fn apply_timeouts(&mut self, handle: HANDLE, timeout: Option<Duration>) -> std::io::Result<()> {
         if self.last_timeout == Some(timeout) {
             return Ok(());
         }
         let mut ct: COMMTIMEOUTS = unsafe { std::mem::zeroed() };
+        [
+            ct.ReadIntervalTimeout,
+            ct.ReadTotalTimeoutMultiplier,
+            ct.ReadTotalTimeoutConstant,
+        ] = comm_read_timeouts(timeout);
         match timeout {
-            // C leaves `SetCommTimeouts` uncalled for a negative timeout
-            // (`if (pasynUser->timeout >= 0)`, drvAsynSerialPortWin32.c:577)
-            // and starts no timer (`readTimeout > 0`, :607), so its
-            // one-byte `ReadFile` blocks until the device answers. This
-            // backend reads into the whole buffer rather than a byte at a
-            // time, so the same "return on the first byte, never time out"
-            // has to be programmed: MAXDWORD interval with a MAXDWORD
-            // multiplier and a below-MAXDWORD constant is the documented
-            // form of it. Zeroing the read fields instead would block until
-            // the buffer filled — a wait C never performs (DRV-42).
             None => {
-                ct.ReadIntervalTimeout = u32::MAX;
-                ct.ReadTotalTimeoutMultiplier = u32::MAX;
-                ct.ReadTotalTimeoutConstant = u32::MAX - 1;
                 // Zero totals are Windows' "no write timeout", which is C's
                 // untimed write loop for the same negative timeout (:508).
                 ct.WriteTotalTimeoutMultiplier = 0;
                 ct.WriteTotalTimeoutConstant = 0;
             }
             Some(t) if t.is_zero() => {
-                // MAXDWORD interval with zero totals = return immediately.
-                ct.ReadIntervalTimeout = u32::MAX;
-                ct.ReadTotalTimeoutMultiplier = 0;
-                ct.ReadTotalTimeoutConstant = 0;
                 ct.WriteTotalTimeoutMultiplier = 0;
                 // 0 would mean "no write timeout" (block forever); 1ms keeps a
                 // zero-timeout write near-immediate like the unix single-attempt
@@ -276,9 +264,6 @@ impl SerialIoStateWin32 {
             }
             Some(t) => {
                 let ms = wait_millis(t).min(u32::MAX as u128 - 1) as u32;
-                ct.ReadIntervalTimeout = ms;
-                ct.ReadTotalTimeoutMultiplier = 1;
-                ct.ReadTotalTimeoutConstant = ms;
                 ct.WriteTotalTimeoutMultiplier = 1;
                 ct.WriteTotalTimeoutConstant = ms;
             }

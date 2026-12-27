@@ -96,6 +96,25 @@ async fn a_negative_wait_fails_the_connect_even_when_the_pv_is_there() {
     assert!(out.contains("1.5"));
 }
 
+/// With no channel there is no connect to wait for: C prints the status.
+#[test]
+fn a_negative_wait_does_not_fail_a_status_report_without_a_pv() {
+    let out = own_process::command(env!("CARGO_BIN_EXE_cainfo-rs"))
+        .args(["-s", "1", "-w", "-1"])
+        .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
+        .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
+        .output()
+        .expect("spawn cainfo-rs");
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        (Some(0), "")
+    );
+    assert!(!out.stdout.is_empty());
+}
+
 /// The three states of C's `caTimeout`, at the boundary. Spelled with
 /// `Duration::ZERO` rather than `cli::EXPIRED_TIMEOUT` so the assertion is
 /// about the BEHAVIOUR — an expired deadline — and not about the name.

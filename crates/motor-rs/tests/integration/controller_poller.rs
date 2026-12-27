@@ -265,8 +265,11 @@ impl AsynMotor for Watching {
         PollFailure::PROBLEM_AND_COMMS_ERROR
     }
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
-        self.processes += self.reads.take().len() as u32;
         let polls = self.polls.load(std::sync::atomic::Ordering::SeqCst);
+        crate::common::wait_until_blocking(|| {
+            self.processes += self.reads.take().len() as u32;
+            self.processes >= polls
+        });
         self.seen.lock().unwrap().push((polls, self.processes));
         *status = MotorStatus::default();
         Ok(())
@@ -418,89 +421,42 @@ async fn a_move_write_posts_before_the_pass_it_wakes() {
     let port =
         motor_rs::devices::register_controller_port(&asyn_rs::registry::open_owner(), PORT, 2, ())
             .unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(Mutex::new(Vec::new()));
     let mut controller = ControllerBuilder::new();
-    let user = |addr| TraceUser::Asyn {
-        port: PORT.into(),
-        addr,
-    };
-    let mover = Arc::new(Mutex::new(Mover::default()));
-    let m0 = {
-        let watched = Arc::new(Mutex::new(None::<passes::Reads>));
-        let watcher = MoveWatcher {
-            reads: watched.clone(),
-            processes: 0,
-            seen: seen.clone(),
+    // m0 has a change to post at each poll.
+    let motors: [Arc<Mutex<dyn AsynMotor>>; 2] = [
+        Arc::new(Mutex::new(Creeping(Default::default()))),
+        Arc::new(Mutex::new(Mover::default())),
+    ];
+    let mut records = Vec::new();
+    for (addr, motor) in (0..).zip(motors) {
+        let user = TraceUser::Asyn {
+            port: PORT.into(),
+            addr,
         };
-        let m0 = controller.axis(Arc::new(Mutex::new(watcher)), user(0));
-        let m1 = controller.axis(mover, user(1));
-        let mut record = m1.axis.attach();
+        let m = controller.axis(motor, user);
+        let mut record = m.axis.attach();
         record.bind_dev_sup_gate(&InterruptGate::opened());
-        *watched.lock().unwrap() = Some(passes::bind_support(&mut record, None));
-        motor_rs::devices::register_axis(m0.axis.clone()).unwrap();
-        motor_rs::devices::register_axis(m1.axis.clone()).unwrap();
-        (m0, record)
-    };
-    let axes = controller.axes();
+        let db = passes::log_support(&mut record, addr, &log);
+        motor_rs::devices::register_axis(m.axis.clone()).unwrap();
+        records.push((m, record, db));
+    }
     let idle = Duration::from_secs(3600);
     let poller = tokio::spawn(controller.build(idle, idle, 0).start());
-    until("the startup pass", || axes.first_polls_pending() == 0).await;
+    until("the startup posts", || log.lock().unwrap().len() >= 2).await;
     tokio::task::spawn_blocking(move || port.write_float64_blocking(index::MOVE_ABS, 1, 3.0))
         .await
         .unwrap()
         .unwrap();
-    until("the woken pass", || seen.lock().unwrap().len() >= 2).await;
-    // m0 once more: every post m1's records had by now.
-    m0.0.poll_cmd_tx
-        .send(PollCommand::ForcePoll(None))
-        .await
-        .unwrap();
-    until("the forced poll", || seen.lock().unwrap().len() >= 3).await;
-    m0.0.poll_cmd_tx.send(PollCommand::Shutdown).await.unwrap();
+    until("the woken pass", || log.lock().unwrap().len() >= 5).await;
+    let shutdown = records[0].0.poll_cmd_tx.send(PollCommand::Shutdown);
+    shutdown.await.unwrap();
     poller.await.unwrap();
-    let seen = seen.lock().unwrap().clone();
-    // At the startup pass, the pass the move woke and the forced poll: m1's
-    // startup post to its record bound before the poller started (C's
-    // startup pass ends each axis poll in callParamCallbacks,
-    // asynMotorController.cpp:630, :658; asynMotorAxis.cpp:318-320), its
-    // move post (DMOV 0), then its poll's (MOVN 1).
-    assert_eq!(seen, [0, 2, 3]);
-}
-
-/// At each poll, the processes another axis's record had run.
-struct MoveWatcher {
-    reads: Arc<Mutex<Option<passes::Reads>>>,
-    processes: u32,
-    seen: Arc<Mutex<Vec<u32>>>,
-}
-
-impl AsynMotor for MoveWatcher {
-    fn move_absolute(&mut self, _: &AsynUser, _: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
-        Ok(())
-    }
-    fn move_relative(&mut self, _: &AsynUser, _: f64, _: f64, _: f64, _: f64) -> AsynResult<()> {
-        Ok(())
-    }
-    fn home(&mut self, _: &AsynUser, _: f64, _: f64, _: f64, _: bool) -> AsynResult<()> {
-        Ok(())
-    }
-    fn stop(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
-        Ok(())
-    }
-    fn set_position(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
-        Ok(())
-    }
-    fn poll_failure(&self) -> PollFailure {
-        PollFailure::PROBLEM_AND_COMMS_ERROR
-    }
-    fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
-        if let Some(reads) = self.reads.lock().unwrap().as_ref() {
-            self.processes += reads.take().len() as u32;
-        }
-        self.seen.lock().unwrap().push(self.processes);
-        *status = MotorStatus::default();
-        Ok(())
-    }
+    // The startup pass posts both (C's ends each axis poll in
+    // callParamCallbacks, asynMotorController.cpp:630, :658;
+    // asynMotorAxis.cpp:318-320). m1's move (DMOV 0) comes ahead of the
+    // woken pass's polls (m1: MOVN 1).
+    assert_eq!(*log.lock().unwrap(), [0, 1, 1, 0, 1]);
 }
 
 /// The startup pass runs on the poller thread (asynMotorController.cpp:630),

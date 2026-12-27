@@ -9,17 +9,18 @@
 //! written out.
 
 use std::collections::BTreeSet;
+use std::iter::Peekable;
 
 use crate::snc::builtin::{
     CONST_SYMBOLS, ConstType, FUNC_SYMBOLS, Param as BuiltinParam, ParamType,
 };
 use crate::snc::driver::{Exit, Snc};
 use crate::snc::gen_code::{
-    CClass, c_bracket_balance, c_classes, escaped_key, escaped_lit, gen_var_decl, line_comment,
-    rt_typename, value_type, vars,
+    CClass, c_bracket_balance, c_classes, escaped_key, escaped_lit, gen_var_decl, is_storage,
+    line_comment, rt_typename, value_type, var_ident, vars,
 };
 use crate::snc::gen_tables::var_place;
-use crate::snc::rust_out::{Arg, Arm, Expr, Fn, Item, Param, Stmt, c_unescape};
+use crate::snc::rust_out::{Arg, Arm, Expr, Fn, Item, Param, Stmt, c_unescape, ident};
 use crate::snc::seq_prim_types::PrimType;
 use crate::snc::type_check::type_is_function;
 use crate::snc::types::{
@@ -132,20 +133,23 @@ pub fn gen_funcdef(snc: &mut Snc, ast: &Ast, _prg: &Program, fp: NodeId) -> Vec<
     // the first is the implicit `seqg_env`, the env parameter
     for pd in ast.list(param_decls).skip(1) {
         let pv = ast[pd].e_decl().expect("parameter decl var");
-        let pname = ast[pv].name.as_deref().unwrap_or_default();
+        let pname = var_ident(ast, pv);
         let ty = param_type(ast, ast[pv].type_).unwrap_or_else(|unsupported| {
             g.snc.error_at_node(
                 &ast[pd],
-                format_args!("snc-rs does not support {unsupported} parameter '{pname}'\n"),
+                format_args!(
+                    "snc-rs does not support {unsupported} parameter '{}'\n",
+                    ast[pv].name.as_deref().unwrap_or_default()
+                ),
             );
             "()".into()
         });
         params.push(Param {
-            name: pname.into(),
+            name: pname.clone(),
             ty,
         });
         body.push(Stmt::Let {
-            pat: pname.into(),
+            pat: pname.clone(),
             ty: None,
             init: Some(Expr::call("seqg_rt::SeqVar::new", vec![Expr::atom(pname)])),
         });
@@ -171,7 +175,7 @@ pub fn gen_funcdef(snc: &mut Snc, ast: &Ast, _prg: &Program, fp: NodeId) -> Vec<
     out.extend(line_comment(g.snc, &ast[decl]).map(Item::Comment));
     out.push(Item::Fn(Fn {
         public: false,
-        name: name.into(),
+        name: var_ident(ast, vp),
         params,
         ret,
         body,
@@ -572,15 +576,17 @@ enum PlaceTy {
 /// How C's `.` reaches a member of a struct or union.
 #[derive(Clone, Copy, PartialEq)]
 enum Members {
-    /// by a reference into the struct, `field(|v| &mut v.a)`
+    /// by a reference into the struct, `field(|seqg_v| &mut seqg_v.a)`
     Struct,
-    /// by the companion's accessors, `view(|v| v.a(), |v, x| v.set_a(x))`,
+    /// by the companion's accessors,
+    /// `view(|seqg_v| seqg_v.a(), |seqg_v, seqg_x| seqg_v.set_a(seqg_x))`,
     /// as a union's members share its bytes
     Union,
 }
 
 /// A variable or an element of one: the expression naming its `SeqVar`
 /// (or `At`).
+#[derive(Clone)]
 struct Place {
     expr: Expr,
     ty: PlaceTy,
@@ -613,11 +619,10 @@ struct Gen<'a> {
 }
 
 /// What a `break` or `continue` binds to.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Frame {
-    /// an SNL loop, with what a `continue` runs first: a `for` loop's
-    /// iteration expression
-    Loop(Vec<Stmt>),
+    /// an SNL loop
+    Loop,
     /// a loop in escaped C, which the companion expands around the SNL
     /// block; a Rust `continue` there skips what runs between the body and
     /// the next test, so only a loop with nothing there `continues`
@@ -693,6 +698,41 @@ fn escaped_fn_uses(ast: &Ast, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
         }
     }
     uses
+}
+
+/// What each `#define` of `name` in the program's escaped C makes it, without
+/// blanks and parentheses; `None` for an `#undef`.
+fn escaped_defines(ast: &Ast, name: &str) -> Vec<Option<Vec<u8>>> {
+    let word = |s: &[u8]| {
+        let s = s.trim_ascii_start();
+        let end = s
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        let (word, rest) = s.split_at(end.unwrap_or(s.len()));
+        (word.to_vec(), rest.to_vec())
+    };
+    let mut values = Vec::new();
+    for n in ast.nodes.iter().filter(|n| n.tag == NodeTag::TText) {
+        for line in c_code(n.token.text()).split(|&b| b == b'\n') {
+            let Some(line) = line.trim_ascii_start().strip_prefix(b"#") else {
+                continue;
+            };
+            let (directive, rest) = word(line);
+            let (defined, mut value) = word(&rest);
+            if defined != name.as_bytes() {
+                continue;
+            }
+            match &*directive {
+                b"define" => {
+                    value.retain(|b| !b.is_ascii_whitespace() && !matches!(b, b'(' | b')'));
+                    values.push(Some(value));
+                }
+                b"undef" => values.push(None),
+                _ => {}
+            }
+        }
+    }
+    values
 }
 
 /// A function's declaration in the program's escaped C, in the Rust types
@@ -1022,59 +1062,337 @@ impl<'a> Gen<'a> {
         self.init_place(place, init, out);
     }
 
-    /// Store initializer `init` in `place`, an `E_INIT` element by element.
+    /// Store initializer `init` in `place`, C99 6.7.8: an `E_INIT` element by
+    /// element, a string literal as the bytes of a character array.
     fn init_place(&mut self, place: Place, init: NodeId, out: &mut Vec<Stmt>) {
         let ast = self.ast;
-        if ast[init].tag == NodeTag::EInit
-            && let PlaceTy::Snl(t) = place.ty
-            && self.members(place.ty).is_some()
-        {
-            // the companion's `From` takes C's braces as nested tuples
-            let ty = value_type(ast, t).expect("a foreign type");
-            let v = Expr::call(format!("{ty}::from"), vec![self.init_tuple(init)]);
+        if ast[init].tag == NodeTag::EInit && self.members(place.ty).is_some() {
+            let v = self.init_struct(place.ty, init);
             out.push(Stmt::Expr(place.expr.method("set", vec![v])));
             return;
         }
         if ast[init].tag == NodeTag::EInit {
-            let elem = self.elem_kind(place.ty, place.multi);
-            for (i, ep) in ast.list(ast[init].child(child::INIT_ELEMS)).enumerate() {
-                let Some(elem) = elem else {
-                    // C's compiler rejects braces around a scalar's value
-                    let v = self.expr(ep);
-                    out.push(Stmt::Expr(place.expr.clone().method("set", vec![v.e])));
-                    continue;
-                };
-                let index = Val {
-                    e: Expr::Atom(i.to_string()),
-                    ty: Ty::Int,
-                };
-                let sub = index_place(&place, elem, index);
-                self.init_place(sub, ep, out);
+            if self.init_unknown(&place, init, out) {
+                return;
+            }
+            let elems = ast[init].child(child::INIT_ELEMS);
+            let text = elems.filter(|&e| ast[e].next.is_none() && self.is_text_init(&place, e));
+            match text {
+                Some(text) => self.init_place(place, text, out),
+                None => self.init_elems(&place, &mut ast.list(elems).peekable(), out),
             }
             return;
         }
-        let is_text = match place.ty {
-            PlaceTy::Snl(t) => match &ast[t].kind {
-                TypeKind::Prim(PrimType::String) => true,
-                TypeKind::Array { elem_type, .. } => {
-                    ast[*elem_type].kind == TypeKind::Prim(PrimType::Char)
-                }
-                _ => false,
-            },
-            PlaceTy::Char | PlaceTy::Void | PlaceTy::Global(_) | PlaceTy::Member => false,
-        };
-        let store = if is_text && !place.multi {
+        let literal = ast[self.strip_parens(init)].tag == NodeTag::EString;
+        if self.is_text_init(&place, init) && literal && place.multi {
+            let elem = self.elem_kind(place.ty, true).expect("an array");
+            let bytes = c_unescape(ast[self.strip_parens(init)].token.text().as_bytes());
+            let len = self.elem_count(place.ty).expect("an array");
+            for (i, b) in bytes.into_iter().take(len).enumerate() {
+                let sub = index_place(&place, elem, int_val(i));
+                let v = conv(int_val(b.into()), &self.place_value_ty(&sub));
+                out.push(Stmt::Expr(sub.expr.method("set", vec![v])));
+            }
+            return;
+        }
+        let text = self.is_text(place.ty) && !place.multi;
+        let v = if text && (literal || self.is_unknown(init)) {
             let v = self.expr(init);
-            Expr::call(
-                "seqg_rt::c::strcpy",
-                vec![Expr::unary("&", place.expr), v.e],
-            )
+            if is_null_name(&v.e) {
+                self.refuse(init, "a null pointer as a text");
+            }
+            Expr::call("seqg_rt::c::init_text", vec![v.e])
+        } else if text {
+            // no initializer in C: snc-rs takes any string
+            let v = self.expr(init);
+            let dst = Expr::unary("&", place.expr);
+            out.push(Stmt::Expr(Expr::call("seqg_rt::c::strcpy", vec![dst, v.e])));
+            return;
         } else {
             let ty = self.place_value_ty(&place);
-            let v = self.stored(init, &ty);
-            place.expr.method("set", vec![v])
+            self.stored(init, &ty)
         };
-        out.push(Stmt::Expr(store));
+        out.push(Stmt::Expr(place.expr.method("set", vec![v])));
+    }
+
+    /// Fill the arrays in `place` from the brace list `init`, if a value in it
+    /// whose type only rustc knows stands where one of them starts: that type
+    /// tells whether it is the whole array or its first element.
+    fn init_unknown(&mut self, place: &Place, init: NodeId, out: &mut Vec<Stmt>) -> bool {
+        let ast = self.ast;
+        let arrays = match self.elem_kind(place.ty, place.multi) {
+            _ if self.is_text(place.ty) => !place.multi,
+            Some((elem, _)) => self.elem_kind(elem, false).is_some(),
+            None => false,
+        };
+        let mut elems = ast.list(ast[init].child(child::INIT_ELEMS));
+        if !arrays || !elems.any(|e| ast[e].tag != NodeTag::EInit && self.is_unknown(e)) {
+            return false;
+        }
+        let (item, leaf, cast) = self.init_leaf(place.ty);
+        let list = Expr::call(format!("seqg_rt::c::InitList::<{item}>::new"), Vec::new());
+        let items = self.init_list(place.ty, &leaf, cast.as_deref(), init);
+        out.push(Stmt::Let {
+            pat: "mut seqg_list".into(),
+            ty: None,
+            init: Some(list.method("with", vec![items])),
+        });
+        let take = if place.multi {
+            self.init_take(place.ty, true, Expr::unary("&", place.expr.clone()))
+        } else {
+            modify(
+                place.expr.clone(),
+                self.init_take(place.ty, false, Expr::atom("seqg_v")),
+            )
+        };
+        out.push(Stmt::Expr(take));
+        true
+    }
+
+    /// What a `c::InitList` for the arrays in a `t` holds, the type C
+    /// converts such a value to, [`Ty::Ref`] for texts, and the integer type
+    /// it makes of a foreign element.
+    fn init_leaf(&self, t: PlaceTy) -> (String, Ty, Option<String>) {
+        if self.is_text(t) {
+            return ("seqg_rt::c::Char".into(), Ty::Ref, Some("i64".into()));
+        }
+        if let Some((elem, _)) = self.elem_kind(t, false) {
+            return self.init_leaf(elem);
+        }
+        let PlaceTy::Snl(t) = t else {
+            unreachable!("an initialized variable holds SNL types");
+        };
+        let ty = value_type(self.ast, t).expect("a declared type");
+        match self.value_ty(t) {
+            Ty::Num(leaf) => {
+                let cast = (!is_float(&leaf)).then(|| leaf.clone());
+                (ty, Ty::Num(leaf), cast)
+            }
+            leaf @ Ty::Ptr(_) => (ty, leaf, None),
+            Ty::Foreign => (format!("seqg_rt::c::Exact<{ty}>"), Ty::Num(ty), None),
+            leaf => (format!("seqg_rt::c::Exact<{ty}>"), leaf, None),
+        }
+    }
+
+    /// The `c::InitList` of the brace list `init` of a `t`, braces within a
+    /// list too. A foreign value that can only be an element is made a
+    /// `cast`: an enum's constant has no other way to C's integer.
+    fn init_list(&mut self, t: PlaceTy, leaf: &Ty, cast: Option<&str>, init: NodeId) -> Expr {
+        let ast = self.ast;
+        let elem = self.elem_kind(t, false).map_or(t, |(elem, _)| elem);
+        let list = Expr::call("seqg_rt::c::InitList::new", Vec::new());
+        let element = cast.filter(|_| self.only_elements(t, init));
+        ast.list(ast[init].child(child::INIT_ELEMS))
+            .fold(list, |l, e| {
+                let v = match ast[e].tag {
+                    NodeTag::EInit if self.members(elem).is_some() => self.init_struct(elem, e),
+                    NodeTag::EInit => self.init_list(elem, leaf, cast, e),
+                    _ => match leaf {
+                        Ty::Ref => self.arg_value(e),
+                        Ty::Ptr(_) if !self.is_unknown(e) => self.stored(e, leaf),
+                        _ => match self.expr(e) {
+                            v if v.ty == Ty::Foreign => v.e,
+                            v => conv(v, leaf),
+                        },
+                    },
+                };
+                let v = match (leaf, element) {
+                    (Ty::Ptr(_), _) => v,
+                    // a number, never a text
+                    _ if is_null_name(&v) => v.cast("i32"),
+                    (_, Some(t)) if ast[e].tag != NodeTag::EInit && self.is_unknown(e) => v.cast(t),
+                    _ => v,
+                };
+                l.method("with", vec![v])
+            })
+    }
+
+    /// Whether each foreign value of the brace list `init` of a `t` can only
+    /// be an element of its innermost arrays: were one an array or a text
+    /// itself, the list would hold more than the `t`.
+    fn only_elements(&self, t: PlaceTy, init: NodeId) -> bool {
+        let ast = self.ast;
+        let array = |&t: &PlaceTy| self.elem_kind(t, false).is_some();
+        let arrays: Vec<PlaceTy> =
+            std::iter::successors(Some(t), |&t| Some(self.elem_kind(t, false)?.0))
+                .take_while(array)
+                .collect();
+        // elements in each array, the innermost first
+        let mut holds = 1;
+        let mut sizes: Vec<(usize, bool)> = Vec::new();
+        for &t in arrays.iter().rev() {
+            holds *= self.elem_count(t).expect("an array");
+            sizes.push((holds, self.is_text(t)));
+        }
+        let inner = &sizes[..sizes.len().saturating_sub(1)];
+        // `t` itself takes a text without braces
+        let values = if self.is_text(t) { &sizes } else { inner };
+
+        // how far C's walk is, and whether a foreign array was on the way
+        let mut walks = BTreeSet::from([(0, false)]);
+        for e in ast.list(ast[init].child(child::INIT_ELEMS)) {
+            let mut next = BTreeSet::new();
+            for (at, array) in walks {
+                let fits = |&&(n, _): &&(usize, bool)| at % n == 0;
+                if ast[e].tag == NodeTag::EInit {
+                    let n = inner.iter().rev().find(fits).map_or(1, |&(n, _)| n);
+                    next.insert((at + n, array));
+                } else if self.pointee(e).is_some() {
+                    let text = values.iter().find(|&&(_, text)| text).filter(fits);
+                    next.extend(text.map(|&(n, _)| (at + n, array)));
+                } else {
+                    next.insert((at + 1, array));
+                    if self.is_unknown(e) {
+                        next.extend(values.iter().filter(fits).map(|&(n, _)| (at + n, true)));
+                    }
+                }
+            }
+            next.retain(|&(at, _)| at <= holds);
+            walks = next;
+        }
+        !walks.is_empty() && walks.iter().all(|&(_, array)| !array)
+    }
+
+    /// `v`, a `t`, filled from `seqg_list`; a multi-PV array has a variable
+    /// per element.
+    fn init_take(&self, t: PlaceTy, multi: bool, v: Expr) -> Expr {
+        let take = |m, args| Expr::atom("seqg_list").method(m, args);
+        let Some((elem, _)) = self.elem_kind(t, multi).filter(|_| !self.is_text(t)) else {
+            let leaf = match t {
+                _ if self.is_text(t) => "text",
+                PlaceTy::Snl(t) if matches!(self.value_ty(t), Ty::Num(_) | Ty::Ptr(_)) => "value",
+                _ => "exact",
+            };
+            return take(leaf, vec![v]);
+        };
+        let each = self.init_take(elem, false, Expr::atom("seqg_v"));
+        let each = if multi {
+            modify(Expr::atom("seqg_v"), each)
+        } else {
+            each
+        };
+        let each = Expr::Closure("seqg_list, seqg_v".into(), Box::new(each));
+        take("array", vec![v, each])
+    }
+
+    /// The struct or union `t` of the brace list `init`, which the
+    /// companion's `From` takes as nested tuples.
+    fn init_struct(&mut self, t: PlaceTy, init: NodeId) -> Expr {
+        let PlaceTy::Snl(t) = t else {
+            unreachable!("an initialized variable holds SNL types");
+        };
+        let ty = value_type(self.ast, t).expect("a foreign type");
+        Expr::call(format!("{ty}::from"), vec![self.init_tuple(init)])
+    }
+
+    /// Whether the type of the value `ep`, or of one in the brace list `ep`,
+    /// is only known to rustc: a foreign name's, member's or call's.
+    fn is_unknown(&self, ep: NodeId) -> bool {
+        let ast = self.ast;
+        let node = &ast[ep];
+        let c = |i| node.child(i).is_some_and(|e| self.is_unknown(e));
+        match node.tag {
+            NodeTag::EInit => ast
+                .list(node.child(child::INIT_ELEMS))
+                .any(|e| self.is_unknown(e)),
+            NodeTag::EParen => c(child::PAREN_EXPR),
+            NodeTag::ETernop => c(child::TERNOP_THEN) || c(child::TERNOP_ELSE),
+            NodeTag::EFunc => node.child(child::FUNC_EXPR).is_some_and(|f| {
+                matches!(ast[f].extra, Extra::Var(vp) if ast[ast[vp].type_].kind == TypeKind::None)
+                    && c_prototype(ast, ast[f].token.text()).ret.is_none()
+            }),
+            NodeTag::EVar | NodeTag::ESubscr | NodeTag::ESelect => {
+                !matches!(
+                    self.place_kind(ep),
+                    Some((PlaceTy::Snl(_) | PlaceTy::Char, _))
+                ) && escaped_value_ty(ast, ep, 0) == Ty::Foreign
+            }
+            _ => false,
+        }
+    }
+
+    /// The elements of `place`, or a scalar's value, from the initializers
+    /// left in `elems`. An array among them without braces of its own takes
+    /// as many as it holds; C ignores what is left over at the end.
+    fn init_elems(
+        &mut self,
+        place: &Place,
+        elems: &mut Peekable<impl Iterator<Item = NodeId>>,
+        out: &mut Vec<Stmt>,
+    ) {
+        let Some(elem) = self.elem_kind(place.ty, place.multi) else {
+            if let Some(init) = elems.next() {
+                self.init_place(place.clone(), init, out);
+            }
+            return;
+        };
+        for i in 0..self.elem_count(place.ty).expect("an array") {
+            let Some(&init) = elems.peek() else {
+                return;
+            };
+            let sub = index_place(place, elem, int_val(i));
+            if self.ast[init].tag != NodeTag::EInit
+                && self.elem_kind(sub.ty, sub.multi).is_some()
+                && !self.is_text_init(&sub, init)
+            {
+                self.init_elems(&sub, elems, out);
+            } else {
+                elems.next();
+                self.init_place(sub, init, out);
+            }
+        }
+    }
+
+    /// Whether `t` is a `string` or an array of characters.
+    fn is_text(&self, t: PlaceTy) -> bool {
+        use PrimType::{Char, Int8T, String, UChar, UInt8T};
+        let PlaceTy::Snl(t) = t else {
+            return false;
+        };
+        match &self.ast[t].kind {
+            TypeKind::Prim(p) => *p == String,
+            TypeKind::Array { elem_type, .. } => matches!(
+                self.ast[*elem_type].kind,
+                TypeKind::Prim(Char | UChar | Int8T | UInt8T)
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether `init` is a text for the whole of `place` and not its first
+    /// character: a string literal or, which C does not take, another string.
+    fn is_text_init(&self, place: &Place, init: NodeId) -> bool {
+        self.is_text(place.ty) && self.pointee(init).is_some()
+    }
+
+    /// Whether a name gives `ep` its value.
+    fn is_name(&self, ep: NodeId) -> bool {
+        let node = &self.ast[self.strip_parens(ep)];
+        match node.tag {
+            NodeTag::EBinop if node.token.symbol == Tok::Comma => {
+                self.is_name(node.child(child::BINOP_RIGHT).expect("operand"))
+            }
+            tag => tag == NodeTag::EVar,
+        }
+    }
+
+    fn strip_parens(&self, mut ep: NodeId) -> NodeId {
+        while self.ast[ep].tag == NodeTag::EParen {
+            ep = self.ast[ep].child(child::PAREN_EXPR).expect("operand");
+        }
+        ep
+    }
+
+    /// The elements of an array or a `string`.
+    fn elem_count(&self, t: PlaceTy) -> Option<usize> {
+        let PlaceTy::Snl(t) = t else {
+            return None;
+        };
+        match &self.ast[t].kind {
+            TypeKind::Array { num_elems, .. } => Some(*num_elems as usize),
+            TypeKind::Prim(PrimType::String) => Some(type_size(self.ast, t)? as usize),
+            _ => None,
+        }
     }
 
     /// A foreign struct or union initializer `ep`, a brace a tuple.
@@ -1117,7 +1435,7 @@ impl<'a> Gen<'a> {
             let decl = var.decl.expect("local variables are declared");
             self.comment(decl, ctx, out);
             let ty = Some(gen_var_decl(self.snc, ast, vp));
-            let pat = var.name.as_deref().unwrap_or_default().to_owned();
+            let pat = var_ident(ast, vp);
             let zeroed = Expr::call("seqg_rt::Zeroed::zeroed", Vec::new());
             let init = ast[decl].child(child::DECL_INIT);
             let scalar = match &ast[var.type_].kind {
@@ -1223,7 +1541,7 @@ impl<'a> Gen<'a> {
                 self.comment(sp, ctx, out);
                 let line = line_comment(self.snc, node);
                 let cond = self.truth(c(child::WHILE_COND));
-                self.loops.push(Frame::Loop(Vec::new()));
+                self.loops.push(Frame::Loop);
                 let body = self.branch(c(child::WHILE_STMT), &line);
                 self.loops.pop();
                 out.push(Stmt::Expr(if is_true(&cond) {
@@ -1238,19 +1556,42 @@ impl<'a> Gen<'a> {
                 if let Some(init) = node.child(child::FOR_INIT) {
                     self.expr_stmt(init, out);
                 }
-                let cond = node.child(child::FOR_COND).map(|cond| self.truth(cond));
-                let cond = cond.filter(|c| !is_true(c));
-                let mut iter = Vec::new();
+                // The iteration expression runs before the condition, from
+                // the second turn on: outside the body's declarations, and
+                // reached by a `continue` of the body or of its escaped C.
+                let mut head = Vec::new();
                 if let Some(it) = node.child(child::FOR_ITER) {
+                    let mut iter = Vec::new();
                     self.expr_stmt(it, &mut iter);
+                    out.push(Stmt::Let {
+                        pat: "mut seqg_next".into(),
+                        ty: None,
+                        init: Some(Expr::atom("false")),
+                    });
+                    let next = Expr::unary("&mut ", Expr::atom("seqg_next"));
+                    head.push(Stmt::Expr(Expr::If(
+                        Box::new(Expr::call(
+                            "std::mem::replace",
+                            vec![next, Expr::atom("true")],
+                        )),
+                        iter,
+                        None,
+                    )));
                 }
-                self.loops.push(Frame::Loop(iter.clone()));
-                let mut body = self.branch(c(child::FOR_STMT), &line);
+                let cond = node.child(child::FOR_COND).map(|cond| self.truth(cond));
+                self.loops.push(Frame::Loop);
+                let body = self.branch(c(child::FOR_STMT), &line);
                 self.loops.pop();
-                body.extend(iter);
-                out.push(Stmt::Expr(match cond {
-                    Some(cond) => Expr::While(Box::new(cond), body),
-                    None => Expr::Loop(body),
+                out.push(Stmt::Expr(match cond.filter(|c| !is_true(c)) {
+                    Some(cond) if head.is_empty() => Expr::While(Box::new(cond), body),
+                    Some(cond) => {
+                        head.push(Stmt::Tail(cond));
+                        Expr::While(Box::new(Expr::Block(head)), body)
+                    }
+                    None => {
+                        head.extend(body);
+                        Expr::Loop(head)
+                    }
                 }));
             }
             NodeTag::SJump => {
@@ -1258,16 +1599,12 @@ impl<'a> Gen<'a> {
                 let frame = if is_continue {
                     // C's continue passes through a switch
                     let mut loops = self.loops.iter().rev();
-                    loops.find(|f| !matches!(f, Frame::EscapedSwitch)).cloned()
+                    loops.find(|f| !matches!(f, Frame::EscapedSwitch)).copied()
                 } else {
-                    self.loops.last().cloned()
+                    self.loops.last().copied()
                 };
                 self.comment(sp, ctx, out);
                 let jump = match frame {
-                    Some(Frame::Loop(iter)) if is_continue => {
-                        out.extend(iter);
-                        Expr::Continue
-                    }
                     Some(Frame::EscapedLoop { continues: false }) if is_continue => {
                         self.refuse(
                             sp,
@@ -1275,9 +1612,7 @@ impl<'a> Gen<'a> {
                         );
                         return;
                     }
-                    Some(Frame::Loop(_) | Frame::EscapedLoop { .. }) if is_continue => {
-                        Expr::Continue
-                    }
+                    Some(Frame::Loop | Frame::EscapedLoop { .. }) if is_continue => Expr::Continue,
                     Some(Frame::EscapedSwitch) => {
                         self.refuse(sp, "a break out of an escaped C switch");
                         return;
@@ -1476,7 +1811,7 @@ impl<'a> Gen<'a> {
     /// conversion on assignment.
     fn stored(&mut self, ep: NodeId, ty: &Ty) -> Expr {
         let v = match ty {
-            Ty::Ptr(_) => self.pointer_val(ep).or_else(|| self.member_ptr(ep, ty)),
+            Ty::Ptr(_) => self.pointer_val(ep),
             _ => None,
         };
         let v = match v {
@@ -1488,34 +1823,6 @@ impl<'a> Gen<'a> {
             self.refuse(ep, "a conversion to an enum");
         }
         conv(v, ty)
-    }
-
-    /// `&s.a` of a member snc-rs does not know the type of, as the pointer
-    /// `ty` its target is; `None` for anything else.
-    fn member_ptr(&mut self, mut ep: NodeId, ty: &Ty) -> Option<Val> {
-        let ast = self.ast;
-        while ast[ep].tag == NodeTag::EParen {
-            ep = ast[ep].child(child::PAREN_EXPR)?;
-        }
-        if ast[ep].tag != NodeTag::EPre || ast[ep].token.symbol != Tok::Ampersand {
-            return None;
-        }
-        let mut operand = ast[ep].child(child::PRE_OPERAND)?;
-        while ast[operand].tag == NodeTag::EParen {
-            operand = ast[operand].child(child::PAREN_EXPR)?;
-        }
-        let (PlaceTy::Member, _) = self.place_kind(operand)? else {
-            return None;
-        };
-        if self.holder(operand).and_then(|h| self.members(h)) == Some(Members::Union) {
-            // a union member is a copy with no address
-            self.refuse(ep, "a pointer to a union member");
-        }
-        let place = self.place(operand);
-        Some(Val {
-            e: place.expr.method("ptr", Vec::new()),
-            ty: ty.clone(),
-        })
     }
 
     /// What `ep` points to where C reads it as a pointer: a pointer, an
@@ -1625,13 +1932,31 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// [`Gen::pointer`] of `ep` and its type, if [`Gen::pointee`] reads it
-    /// as a pointer.
+    /// `ep` as a `seqg_rt::Ptr`, if [`Gen::pointee`] reads it as a pointer
+    /// or it is `&s.a` of a member whose type only rustc knows.
     fn pointer_val(&mut self, ep: NodeId) -> Option<Val> {
-        let ty = Ty::Ptr(self.pointee_type(self.pointee(ep)?));
+        if let Some(t) = self.pointee(ep) {
+            return Some(Val {
+                e: self.pointer(ep),
+                ty: Ty::Ptr(self.pointee_type(t)),
+            });
+        }
+        let ast = self.ast;
+        let addr = &ast[self.strip_parens(ep)];
+        if addr.tag != NodeTag::EPre || addr.token.symbol != Tok::Ampersand {
+            return None;
+        }
+        let operand = self.strip_parens(addr.child(child::PRE_OPERAND)?);
+        let (PlaceTy::Member, _) = self.place_kind(operand)? else {
+            return None;
+        };
+        if self.holder(operand).and_then(|h| self.members(h)) == Some(Members::Union) {
+            // a union member is a copy with no address
+            self.refuse(ep, "a pointer to a union member");
+        }
         Some(Val {
-            e: self.pointer(ep),
-            ty,
+            e: self.place(operand).expr.method("ptr", Vec::new()),
+            ty: Ty::Foreign,
         })
     }
 
@@ -1678,13 +2003,20 @@ impl<'a> Gen<'a> {
             }
             NodeTag::ETernop => {
                 let cond = self.truth(c(child::TERNOP_COND));
-                let a = self.stored(c(child::TERNOP_THEN), &ty);
-                let b = self.stored(c(child::TERNOP_ELSE), &ty);
-                Expr::If(
-                    Box::new(cond),
-                    vec![Stmt::Tail(a)],
-                    Some(Box::new(Expr::Block(vec![Stmt::Tail(b)]))),
-                )
+                let mut arm = |i| {
+                    let v = match self.pointer_val(c(i)) {
+                        Some(v) => v,
+                        None => self.expr(c(i)),
+                    };
+                    match v.ty {
+                        // a companion's text may be a `&str`
+                        Ty::Foreign => Expr::call(format!("{}::from", ptr_path(&ty)), vec![v.e]),
+                        _ => self.common_ptr(ep, v, &ty),
+                    }
+                };
+                let a = arm(child::TERNOP_THEN);
+                let b = arm(child::TERNOP_ELSE);
+                if_else(cond, a, b)
             }
             NodeTag::ECast => {
                 let operand = c(child::CAST_OPERAND);
@@ -1713,6 +2045,135 @@ impl<'a> Gen<'a> {
                 let v = self.expr(ep);
                 conv(v, &ty)
             }
+        }
+    }
+
+    /// C's `?:` as a value. Two arms of one Rust type stay as they are; two
+    /// other texts or pointers become the pointer type C gives them.
+    fn conditional(&mut self, ep: NodeId) -> Val {
+        let c = |i| self.ast[ep].child(i).expect("expression operand");
+        let (then, els) = (c(child::TERNOP_THEN), c(child::TERNOP_ELSE));
+        let cond = self.truth(c(child::TERNOP_COND));
+        let alike = self.lasting(ep).is_some();
+        let mut arm = |ep| {
+            let ptr = match !alike && self.is_place_ref(ep) {
+                true => self.pointer_val(ep),
+                false => None,
+            };
+            match ptr {
+                Some(p) => p,
+                None => self.expr(ep),
+            }
+        };
+        let a = arm(then);
+        let b = arm(els);
+        let foreign = a.ty == Ty::Foreign || b.ty == Ty::Foreign;
+        let (a, b, ty) = match common_ptr_ty(&a, &b) {
+            _ if alike => (a.e, b.e, a.ty),
+            Some(ty) if foreign => {
+                let held = matches!(a.ty, Ty::Ptr(_)) || matches!(b.ty, Ty::Ptr(_));
+                return Val {
+                    e: select(cond, a.e, b.e),
+                    ty: if held { ty } else { Ty::Foreign },
+                };
+            }
+            Some(ty) => (self.common_ptr(ep, a, &ty), self.common_ptr(ep, b, &ty), ty),
+            None if [&a.ty, &b.ty]
+                .iter()
+                .all(|t| is_numeric(t) || **t == Ty::Foreign) =>
+            {
+                match operands(a, b) {
+                    Operands::Known(a, b, ty) => (a, b, ty),
+                    // two foreign operands of one type, such as two structs,
+                    // `select` takes as they are
+                    Operands::Unknown(a, b) => {
+                        return Val {
+                            e: select(cond, a, b),
+                            ty: Ty::Foreign,
+                        };
+                    }
+                }
+            }
+            None => {
+                if a.ty != b.ty && !foreign {
+                    self.refuse(ep, NO_COMMON_TYPE);
+                }
+                (a.e, b.e, a.ty)
+            }
+        };
+        Val {
+            e: if_else(cond, a, b),
+            ty,
+        }
+    }
+
+    /// `v`, an operand of the `?:` `ep`, as the pointer type `ty` of its
+    /// value.
+    fn common_ptr(&mut self, ep: NodeId, v: Val, ty: &Ty) -> Expr {
+        let void = Ty::Ptr(C_VOID.into());
+        let fits = match &v.ty {
+            Ty::Ptr(_) => v.ty == *ty || v.ty == void || *ty == void,
+            Ty::Str => *ty == void || *ty == Ty::Ptr(C_CHAR.into()),
+            _ => is_null(&v),
+        };
+        if !fits {
+            self.refuse(ep, NO_COMMON_TYPE);
+        }
+        conv(v, ty)
+    }
+
+    /// Whether [`Gen::expr`] gives `ep` as a reference to a variable's place.
+    fn is_place_ref(&self, ep: NodeId) -> bool {
+        let node = &self.ast[ep];
+        match node.tag {
+            NodeTag::EParen => node
+                .child(child::PAREN_EXPR)
+                .is_some_and(|e| self.is_place_ref(e)),
+            NodeTag::EPre => node.token.symbol == Tok::Ampersand || self.array_elem(ep).is_some(),
+            NodeTag::ETernop => {
+                self.lasting(ep).is_some()
+                    && node
+                        .child(child::TERNOP_THEN)
+                        .is_some_and(|e| self.is_place_ref(e))
+            }
+            _ => self.array_elem(ep).is_some(),
+        }
+    }
+
+    /// The Rust type behind the reference [`Gen::expr`] gives `ep` as, if
+    /// that outlives a `?:` with `ep` in it: a string literal, a variable, or
+    /// a `?:` of two such of one type.
+    fn lasting(&self, ep: NodeId) -> Option<String> {
+        let ast = self.ast;
+        let node = &ast[ep];
+        match node.tag {
+            NodeTag::EParen => self.lasting(node.child(child::PAREN_EXPR)?),
+            NodeTag::EString => {
+                let is_str = matches!(Expr::c_str(node.token.text()), Expr::Atom(_));
+                Some(if is_str { "str" } else { "[u8]" }.into())
+            }
+            NodeTag::ETernop => {
+                let a = self.lasting(node.child(child::TERNOP_THEN)?)?;
+                let b = self.lasting(node.child(child::TERNOP_ELSE)?)?;
+                (a == b).then_some(a)
+            }
+            NodeTag::EPre if node.token.symbol == Tok::Ampersand => {
+                self.var_type(node.child(child::PRE_OPERAND)?)
+            }
+            _ => self.array_elem(ep).and_then(|_| self.var_type(ep)),
+        }
+    }
+
+    /// The Rust type of the variable `ep` names.
+    fn var_type(&self, ep: NodeId) -> Option<String> {
+        let node = &self.ast[ep];
+        match (node.tag, self.place_kind(ep)?) {
+            (NodeTag::EParen, _) => self.var_type(node.child(child::PAREN_EXPR)?),
+            (NodeTag::EVar, (PlaceTy::Snl(t), multi)) => {
+                let t = value_type(self.ast, t).ok()?;
+                Some(if multi { format!("[{t}]") } else { t })
+            }
+            _ => None,
         }
     }
 
@@ -1789,7 +2250,7 @@ impl<'a> Gen<'a> {
         match node.tag {
             NodeTag::EFunc | NodeTag::TText => true,
             NodeTag::EVar => {
-                matches!(node.extra, Extra::Var(vp) if self.is_storage(vp) || self.is_global(vp))
+                matches!(node.extra, Extra::Var(vp) if is_storage(self.ast, vp) || self.is_global(vp))
             }
             _ => node.children.iter().flatten().any(|&c| self.takes_locks(c)),
         }
@@ -1913,10 +2374,29 @@ impl<'a> Gen<'a> {
                     // seqCom.h:132-133 `#define ssId seqg_env`, `pVar seqg_var`
                     TypeKind::None if name == "ssId" => return self.implicit("seqg_env"),
                     TypeKind::None if name == "pVar" => return self.implicit("seqg_var"),
+                    TypeKind::None if name == "NULL" && escaped_defines(ast, name).is_empty() => {
+                        return Val {
+                            e: Expr::Macro(SEQG_NULL.into(), Vec::new()),
+                            ty: Ty::Foreign,
+                        };
+                    }
+                    // <stdbool.h>'s, or the program's own of the same value
+                    TypeKind::None
+                        if (matches!(name, "true" | "false")
+                            && escaped_defines(ast, name)
+                                .iter()
+                                .flatten()
+                                .all(|v| v == if name == "true" { b"1" } else { b"0" })) =>
+                    {
+                        return Val {
+                            e: Expr::atom(name),
+                            ty: Ty::Bool,
+                        };
+                    }
                     _ => escaped_value_ty(ast, ep, 0),
                 };
                 Val {
-                    e: Expr::atom(name),
+                    e: Expr::atom(var_ident(ast, vp)),
                     ty,
                 }
             }
@@ -2031,47 +2511,7 @@ impl<'a> Gen<'a> {
                 }
             }
             NodeTag::EPost => self.incdec_value(c(child::POST_OPERAND), sym, false),
-            NodeTag::ETernop => {
-                let cond = self.truth(c(child::TERNOP_COND));
-                let a = self.expr(c(child::TERNOP_THEN));
-                let b = self.expr(c(child::TERNOP_ELSE));
-                let void = Ty::Ptr(C_VOID.into());
-                let ptr = [&a.ty, &b.ty]
-                    .into_iter()
-                    .find(|t| **t == void)
-                    .or_else(|| [&a.ty, &b.ty].into_iter().find(|t| matches!(t, Ty::Ptr(_))))
-                    .cloned();
-                // seqg_rt::arith::select takes two foreign operands of one
-                // type, such as two structs, as they are
-                let arith = |t: &Ty| is_numeric(t) || *t == Ty::Foreign;
-                let (a, b, ty) = if arith(&a.ty) && arith(&b.ty) {
-                    match operands(a, b) {
-                        Operands::Known(a, b, ty) => (a, b, ty),
-                        Operands::Unknown(a, b) => {
-                            let lazy = |e| Expr::Closure(String::new(), Box::new(e));
-                            return Val {
-                                e: Expr::call(
-                                    "seqg_rt::arith::select",
-                                    vec![cond, lazy(a), lazy(b)],
-                                ),
-                                ty: Ty::Foreign,
-                            };
-                        }
-                    }
-                } else if let Some(ty) = ptr {
-                    (conv(a, &ty), conv(b, &ty), ty)
-                } else {
-                    (a.e, b.e, a.ty)
-                };
-                Val {
-                    e: Expr::If(
-                        Box::new(cond),
-                        vec![Stmt::Tail(a)],
-                        Some(Box::new(Expr::Block(vec![Stmt::Tail(b)]))),
-                    ),
-                    ty,
-                }
-            }
+            NodeTag::ETernop => self.conditional(ep),
             NodeTag::ECast => {
                 let decl = c(child::CAST_TYPE);
                 let t = ast[ast[decl].e_decl().expect("cast type")].type_;
@@ -2096,7 +2536,7 @@ impl<'a> Gen<'a> {
                 }
                 let member = ast[c(child::SELECT_RIGHT)].token.text();
                 Val {
-                    e: l.e.field(member),
+                    e: l.e.field(ident(member)),
                     ty: Ty::Foreign,
                 }
             }
@@ -2298,6 +2738,8 @@ impl<'a> Gen<'a> {
     fn arg_value(&mut self, ap: NodeId) -> Expr {
         let v = self.expr(ap);
         match v.ty {
+            // the parameter may be a `bool`
+            Ty::Bool if self.is_name(ap) => v.e,
             Ty::Bool => v.e.cast("i32"),
             Ty::Rt(r) => rt_int(v.e, r),
             _ => v.e,
@@ -2444,7 +2886,7 @@ impl<'a> Gen<'a> {
                 self.builtin_const(*i).e
             }
             (NodeTag::EVar, Extra::Var(vp)) if ast[ast[*vp].type_].kind == TypeKind::EvFlag => {
-                Expr::atom(ast[*vp].name.as_deref().unwrap_or_default())
+                Expr::atom(var_ident(ast, *vp))
             }
             // C reads the null e_const of a literal and crashes on efSet(0);
             // that defect is not copied
@@ -2555,13 +2997,6 @@ impl<'a> Gen<'a> {
                 .is_some_and(|n| self.globals.contains(n))
     }
 
-    fn is_storage(&self, vp: VarId) -> bool {
-        !matches!(
-            self.ast[self.ast[vp].type_].kind,
-            TypeKind::None | TypeKind::EvFlag | TypeKind::Function { .. }
-        )
-    }
-
     /// The place `vp` is: a field of `seqg_var` for a variable with
     /// program lifetime, a local `let` otherwise.
     fn var_place(&mut self, vp: VarId) -> Place {
@@ -2574,7 +3009,7 @@ impl<'a> Gen<'a> {
                 var_place(ast, vp, Expr::atom("seqg_var"))
             }
             // compound statement or function parameter
-            _ => Expr::atom(var.name.as_deref().unwrap_or_default()),
+            _ => Expr::atom(var_ident(ast, vp)),
         };
         Place {
             expr,
@@ -2589,7 +3024,7 @@ impl<'a> Gen<'a> {
         let node = &self.ast[ep];
         match node.tag {
             NodeTag::EVar => match node.extra {
-                Extra::Var(vp) if self.is_storage(vp) => {
+                Extra::Var(vp) if is_storage(self.ast, vp) => {
                     let var = &self.ast[vp];
                     Some((PlaceTy::Snl(var.type_), var.assign == Multiplicity::Multi))
                 }
@@ -2682,7 +3117,7 @@ impl<'a> Gen<'a> {
         match node.tag {
             NodeTag::EVar => match node.extra {
                 Extra::Var(vp) if self.is_global(vp) => Place {
-                    expr: Expr::atom(ast[vp].name.as_deref().unwrap_or_default()),
+                    expr: Expr::atom(var_ident(ast, vp)),
                     ty: PlaceTy::Global(vp),
                     multi: false,
                 },
@@ -2856,22 +3291,25 @@ impl<'a> Gen<'a> {
 
 /// Member `name` of what `base`, a place, holds.
 fn member(base: Expr, name: &str, kind: Members) -> Expr {
-    let v = || Expr::atom("v");
+    let v = || Expr::atom("seqg_v");
     match kind {
         Members::Struct => base.method(
             "field",
             vec![Expr::Closure(
-                "v".into(),
-                Box::new(Expr::unary("&mut ", v().field(name))),
+                "seqg_v".into(),
+                Box::new(Expr::unary("&mut ", v().field(ident(name)))),
             )],
         ),
         Members::Union => base.method(
             "view",
             vec![
-                Expr::Closure("v".into(), Box::new(v().method(name, Vec::new()))),
                 Expr::Closure(
-                    "v, x".into(),
-                    Box::new(v().method(format!("set_{name}"), vec![Expr::atom("x")])),
+                    "seqg_v".into(),
+                    Box::new(v().method(ident(name), Vec::new())),
+                ),
+                Expr::Closure(
+                    "seqg_v, seqg_x".into(),
+                    Box::new(v().method(format!("set_{name}"), vec![Expr::atom("seqg_x")])),
                 ),
             ],
         ),
@@ -2890,6 +3328,13 @@ fn index_place(place: &Place, (ty, by_index): (PlaceTy, bool), index: Val) -> Pl
         expr,
         ty,
         multi: false,
+    }
+}
+
+fn int_val(i: usize) -> Val {
+    Val {
+        e: Expr::Atom(i.to_string()),
+        ty: Ty::Int,
     }
 }
 
@@ -2913,17 +3358,20 @@ fn offset(op: Tok, n: Val) -> Expr {
 }
 
 fn modify(place: Expr, body: Expr) -> Expr {
-    place.method("modify", vec![Expr::Closure("v".into(), Box::new(body))])
+    place.method(
+        "modify",
+        vec![Expr::Closure("seqg_v".into(), Box::new(body))],
+    )
 }
 
 fn deref_v() -> Expr {
-    Expr::unary("*", Expr::atom("v"))
+    Expr::unary("*", Expr::atom("seqg_v"))
 }
 
 /// `*v` as a value of type `ty`, which a `Ptr` is only by a clone.
 fn current(ty: &Ty) -> Expr {
     match ty {
-        Ty::Ptr(_) => Expr::atom("v").method("clone", Vec::new()),
+        Ty::Ptr(_) => Expr::atom("seqg_v").method("clone", Vec::new()),
         _ => deref_v(),
     }
 }
@@ -2954,7 +3402,11 @@ fn compound(op: Tok, ty: &Ty, v: Val) -> Expr {
         Ty::Num(_) => {}
         Ty::Ptr(_) => {
             let step = offset(compound_binop(op), v);
-            return Expr::assign(deref_v(), "=", Expr::atom("v").method("offset", vec![step]));
+            return Expr::assign(
+                deref_v(),
+                "=",
+                Expr::atom("seqg_v").method("offset", vec![step]),
+            );
         }
         // converted back to the place's type, which only rustc knows
         Ty::Foreign if !matches!(op, Tok::Lsheq | Tok::Rsheq) => {
@@ -3310,6 +3762,13 @@ fn is_null(v: &Val) -> bool {
     is_integer(&v.ty) && int_value(&v.e) == Some(0)
 }
 
+/// C's `NULL`, of the companion or of the run time.
+const SEQG_NULL: &str = "seqg_rt::seqg_null";
+
+fn is_null_name(e: &Expr) -> bool {
+    matches!(e, Expr::Macro(name, _) if name == SEQG_NULL)
+}
+
 /// Whether integer type `t` holds `v`; `c_char` only where its sign does
 /// not matter.
 fn int_fits(v: i128, t: &str) -> bool {
@@ -3345,14 +3804,22 @@ fn conv(v: Val, target: &Ty) -> Expr {
             Ty::Foreign => v.e.cast("_"),
         },
         Ty::Ptr(t) => match v.ty {
-            Ty::Str if t == C_CHAR => {
-                let bytes = match v.e {
-                    e @ Expr::Atom(_) => e.method("as_bytes", Vec::new()),
-                    e => e,
+            Ty::Str => {
+                let p = match v.e {
+                    e @ Expr::Atom(_) => Expr::call(
+                        "seqg_rt::CharPtr::from_bytes",
+                        vec![e.method("as_bytes", Vec::new())],
+                    ),
+                    e => Expr::call("seqg_rt::CharPtr::from", vec![e]),
                 };
-                Expr::call("seqg_rt::CharPtr::from_bytes", vec![bytes])
+                match t == C_VOID {
+                    true => p.method("erase", Vec::new()),
+                    false => p,
+                }
             }
             _ if is_null(&v) => null_ptr(t),
+            // its Rust type tells what it is: `Null`, a text or a pointer
+            Ty::Foreign => Expr::call(format!("{}::from", ptr_path(target)), vec![v.e]),
             // C converts any pointer to and from `void *`
             Ty::Ptr(s) if s != *t && t == C_VOID => v.e.method("erase", Vec::new()),
             Ty::Ptr(s) if s == C_VOID && t != C_VOID => {
@@ -3364,7 +3831,8 @@ fn conv(v: Val, target: &Ty) -> Expr {
         // number to it
         Ty::Foreign => match v.ty {
             Ty::Num(_) | Ty::Float => v.e.cast("_"),
-            Ty::Bool => v.e.cast("i32").cast("_"),
+            Ty::Bool => v.e.method("into", Vec::new()),
+            _ if is_null_name(&v.e) => v.e.method("into", Vec::new()),
             _ => v.e,
         },
         _ => v.e,
@@ -3380,13 +3848,49 @@ fn composite(a: Option<PlaceTy>, b: Option<PlaceTy>) -> Option<PlaceTy> {
     }
 }
 
+const NO_COMMON_TYPE: &str = "a ?: of two operands without a common type";
+
+/// The pointer type of a `?:` of `a` and `b`, if one of them is a text or a
+/// pointer.
+fn common_ptr_ty(a: &Val, b: &Val) -> Option<Ty> {
+    let ptr = |v: &Val| match v.ty {
+        Ty::Ptr(_) => Some(v.ty.clone()),
+        Ty::Str => Some(Ty::Ptr(C_CHAR.into())),
+        _ => None,
+    };
+    let void = Ty::Ptr(C_VOID.into());
+    match (ptr(a), ptr(b)) {
+        (_, Some(b)) if b == void => Some(b),
+        (a, b) => a.or(b),
+    }
+}
+
+fn if_else(cond: Expr, a: Expr, b: Expr) -> Expr {
+    Expr::If(
+        Box::new(cond),
+        vec![Stmt::Tail(a)],
+        Some(Box::new(Expr::Block(vec![Stmt::Tail(b)]))),
+    )
+}
+
+/// `cond ? a : b` of operands whose types `seqg_rt::arith` finds.
+fn select(cond: Expr, a: Expr, b: Expr) -> Expr {
+    let lazy = |e| Expr::Closure(String::new(), Box::new(e));
+    Expr::call("seqg_rt::arith::select", vec![cond, lazy(a), lazy(b)])
+}
+
+/// Pointer type `ty` as the head of a path.
+fn ptr_path(ty: &Ty) -> String {
+    match ty {
+        Ty::Ptr(t) if t != C_CHAR => format!("seqg_rt::Ptr::<{t}>"),
+        _ => "seqg_rt::CharPtr".into(),
+    }
+}
+
 /// C's null pointer to a `t`.
 fn null_ptr(t: &str) -> Expr {
-    if t == C_CHAR {
-        Expr::call("seqg_rt::CharPtr::default", Vec::new())
-    } else {
-        Expr::call(format!("seqg_rt::Ptr::<{t}>::default"), Vec::new())
-    }
+    let path = ptr_path(&Ty::Ptr(t.into()));
+    Expr::call(format!("{path}::default"), Vec::new())
 }
 
 fn is_true(e: &Expr) -> bool {
@@ -3538,7 +4042,7 @@ fn other_arg(pp: &BuiltinParam, v: Val, func: &str, after_pv_array: bool) -> Exp
         Some("DEFAULT_TIMEOUT") => conv(v, &num("f64")),
         // the completion flags: an array variable, or NULL
         Some("NULL") => match v.ty {
-            _ if is_null(&v) => Expr::atom("None"),
+            _ if is_null(&v) || is_null_name(&v.e) => Expr::atom("None"),
             Ty::Ref => Expr::call("Some", vec![v.e]),
             _ => Expr::call("Some", vec![Expr::unary("&", v.e)]),
         },
@@ -3809,6 +4313,92 @@ mod tests {
     }
 
     #[test]
+    fn a_conditional_of_two_texts_is_a_pointer_unless_they_are_of_one_type() {
+        let when = |e: &str| {
+            let (code, diag) = translate(&format!(
+                "program p\nstring s;\nstring t;\nstring sa[2];\nchar c[4];\nchar d[4];\n\
+                 char e[9];\nint i;\nss a {{\nstate z {{\n\
+                 when () {{\nprintf(\"%s\", {e});\n}} state z\n}}\n}}\n"
+            ));
+            assert_eq!(diag, "");
+            words(&code)
+        };
+        for alike in [
+            "i ? s : t",
+            "i ? c : d",
+            "i ? \"a\" : \"b\"",
+            "i ? s : i ? t : s",
+        ] {
+            let code = when(alike);
+            assert!(!code.contains("Ptr::from"), "{alike}\n{code}");
+        }
+        for (mixed, arms) in [
+            (
+                "i ? s : c",
+                ["Ptr::from(&seqg_var.s)", "Ptr::from(&seqg_var.c)"],
+            ),
+            (
+                "i ? c : e",
+                ["Ptr::from(&seqg_var.c)", "Ptr::from(&seqg_var.e)"],
+            ),
+            (
+                "i ? s : \"b\"",
+                ["Ptr::from(&seqg_var.s)", "from_bytes(\"b\".as_bytes())"],
+            ),
+            (
+                "i ? \"b\" : c",
+                ["from_bytes(\"b\".as_bytes())", "Ptr::from(&seqg_var.c)"],
+            ),
+            (
+                "i ? \"b\" : \"\\377\"",
+                ["from_bytes(\"b\".as_bytes())", "Ptr::from(&b\"\\xff\"[..])"],
+            ),
+            (
+                "i ? sa[1] : sa[0]",
+                [
+                    "Ptr::from(&seqg_var.sa.at(1))",
+                    "Ptr::from(&seqg_var.sa.at(0))",
+                ],
+            ),
+            (
+                "i ? &s[1] : c + 1",
+                ["seqg_var.s.at(1).ptr()", "Ptr::from(&seqg_var.c).offset(1)"],
+            ),
+            (
+                "i ? (i ? s : t) : \"b\"",
+                ["Ptr::from(&seqg_var.t)", "from_bytes(\"b\".as_bytes())"],
+            ),
+        ] {
+            let code = when(mixed);
+            for arm in arms {
+                assert!(code.contains(arm), "{mixed}: {arm}\n{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conditional_without_a_common_type_is_refused() {
+        for (e, line) in [
+            ("i ? p : 5", true),
+            ("i ? s : 5", true),
+            ("i ? p : q", true),
+            ("i ? s : u", true),
+            ("i ? p : 0", false),
+            ("i ? 0 : s", false),
+            ("i ? p : v", false),
+            ("i ? s : v", false),
+        ] {
+            let (code, diag) = translate(&format!(
+                "program p\nstring s;\nchar *p;\nint *q;\nint u[2];\nvoid *v;\nint i;\n\
+                 ss a {{\nstate z {{\nwhen ({e}) {{\n}} state z\n}}\n}}\n"
+            ));
+            let want = "t.st:10: error: snc-rs does not support a ?: of two operands without \
+                        a common type\n";
+            assert_eq!(diag, if line { want } else { "" }, "{e}\n{code}");
+        }
+    }
+
+    #[test]
     fn a_store_through_a_pointer_writes_what_it_points_to() {
         // editSseq.st:161 `*s = '\0'`, opttVar.st:115 `xp++`
         let (code, diag) = translate(
@@ -3821,10 +4411,10 @@ mod tests {
         );
         for e in [
             "seqg_var.p.get().set(0);",
-            "seqg_var.p.modify(|v| *v = v.offset(1));",
-            "seqg_var.p.modify(|v| *v = v.offset(-(seqg_rhs as isize)));",
+            "seqg_var.p.modify(|seqg_v| *seqg_v = seqg_v.offset(1));",
+            "seqg_var.p.modify(|seqg_v| *seqg_v = seqg_v.offset(-(seqg_rhs as isize)));",
             "seqg_var.p.get().diff(&seqg_rt::Ptr::from(&seqg_var.s)) as i32",
-            "let seqg_old = v.clone();",
+            "let seqg_old = seqg_v.clone();",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -3974,16 +4564,16 @@ mod tests {
     #[test]
     fn unsigned_arithmetic_and_narrowing_stores_wrap_as_c() {
         // reviewer4's uwrap.st: each of these panics in a dev build when
-        // emitted as `*v -= 1`
+        // emitted as `*seqg_v -= 1`
         let (code, diag) = translate(
             "program uwrap\nunsigned int u;\nshort h = 32767;\nunsigned char c;\n\
              ss a {\nstate s {\nwhen () {\nu--;\nh += 1;\nc -= 1;\nu = u * 2 + 1;\n} state s\n}\n}\n",
         );
         assert_eq!(diag, "");
         for want in [
-            "seqg_var.u.modify(|v| *v = u32::wrapping_sub(*v, 1));",
-            "seqg_var.h.modify(|v| *v = (*v as i32 + 1) as i16);",
-            "seqg_var.c.modify(|v| *v = (*v as i32 - 1) as u8);",
+            "seqg_var.u.modify(|seqg_v| *seqg_v = u32::wrapping_sub(*seqg_v, 1));",
+            "seqg_var.h.modify(|seqg_v| *seqg_v = (*seqg_v as i32 + 1) as i16);",
+            "seqg_var.c.modify(|seqg_v| *seqg_v = (*seqg_v as i32 - 1) as u8);",
             "seqg_var.u.set(u32::wrapping_add(u32::wrapping_mul(seqg_var.u.get(), 2), 1));",
         ] {
             assert!(code.contains(want), "{want}\n{code}");
@@ -4066,8 +4656,8 @@ mod tests {
             "epicsMutexMustLock(mutex.get());",
             "shared.set(seqg_var.y.get());",
             "seqg_var.y.set(shared.get());",
-            "seqg_var.y.set( cnt.modify( |v| { let seqg_old = *v; *v = *v + 1; seqg_old }, ), );",
-            "shared.modify(|v| *v = *v + 2);",
+            "seqg_var.y.set( cnt.modify( |seqg_v| { let seqg_old = *seqg_v; *seqg_v = *seqg_v + 1; seqg_old }, ), );",
+            "shared.modify(|seqg_v| *seqg_v = *seqg_v + 2);",
             "mutex.set(seqg_var.y.get() as _);",
             // never assigned, so a constant
             "seqg_var.y.set(limit);",
@@ -4096,21 +4686,21 @@ mod tests {
         for e in [
             "seqg_var.s.set(struct_t::from((1, (0.1,))));",
             "seqg_var.u.set(union_t::from((13,)));",
-            "seqg_rt::arith::eq(seqg_var.s.field(|v| &mut v.i).get(), 1)",
-            "seqg_var.s.field(|v| &mut v.i).modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);",
-            "seqg_var.s.field(|v| &mut v.s).field(|v| &mut v.d).modify(|v| *v = (*v as f64 / 3.0) as _);",
-            "seqg_var.seqg_vars_a.ps.get().field(|v| &mut v.i).modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);",
-            "seqg_var.seqg_vars_a.pu.get().view(|v| v.p(), |v, x| v.set_p(x)).set(seqg_var.seqg_vars_a.ps.get());",
-            "seqg_var.seqg_vars_a.pu.get().view(|v| v.p(), |v, x| v.set_p(x)).get().field(|v| &mut v.s)\
-             .field(|v| &mut v.d).modify(|v| *v = seqg_rt::arith::mul(*v, 3) as _);",
-            "seqg_var.u.view(|v| v.i(), |v, x| v.set_i(x)).set(seqg_var.seqg_vars_a.pu.get()\
-             .view(|v| v.i(), |v, x| v.set_i(x)).get());",
-            "seqg_var.seqg_vars_a.q.set(seqg_var.s.field(|v| &mut v.i).ptr());",
+            "seqg_rt::arith::eq(seqg_var.s.field(|seqg_v| &mut seqg_v.i).get(), 1)",
+            "seqg_var.s.field(|seqg_v| &mut seqg_v.i).modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);",
+            "seqg_var.s.field(|seqg_v| &mut seqg_v.s).field(|seqg_v| &mut seqg_v.d).modify(|seqg_v| *seqg_v = (*seqg_v as f64 / 3.0) as _);",
+            "seqg_var.seqg_vars_a.ps.get().field(|seqg_v| &mut seqg_v.i).modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);",
+            "seqg_var.seqg_vars_a.pu.get().view(|seqg_v| seqg_v.p(), |seqg_v, seqg_x| seqg_v.set_p(seqg_x)).set(seqg_var.seqg_vars_a.ps.get());",
+            "seqg_var.seqg_vars_a.pu.get().view(|seqg_v| seqg_v.p(), |seqg_v, seqg_x| seqg_v.set_p(seqg_x)).get().field(|seqg_v| &mut seqg_v.s)\
+             .field(|seqg_v| &mut seqg_v.d).modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, 3) as _);",
+            "seqg_var.u.view(|seqg_v| seqg_v.i(), |seqg_v, seqg_x| seqg_v.set_i(seqg_x)).set(seqg_var.seqg_vars_a.pu.get()\
+             .view(|seqg_v| seqg_v.i(), |seqg_v, seqg_x| seqg_v.set_i(seqg_x)).get());",
+            "seqg_var.seqg_vars_a.q.set(seqg_rt::Ptr::<i32>::from(seqg_var.s.field(|seqg_v| &mut seqg_v.i).ptr()));",
         ] {
             assert!(code.contains(&words(e)), "{e}\n{code}");
         }
         // `p->a` and `(*p).a` are one place
-        let set = "seqg_var.seqg_vars_a.ps.get().field(|v| &mut v.i).set(2);";
+        let set = "seqg_var.seqg_vars_a.ps.get().field(|seqg_v| &mut seqg_v.i).set(2);";
         assert_eq!(code.matches(set).count(), 2, "{code}");
     }
 
@@ -4125,12 +4715,12 @@ mod tests {
         );
         assert_eq!(diag, "");
         let code = words(&code);
-        let d = "seqg_var.s.field(|v| &mut v.s).field(|v| &mut v.d)";
+        let d = "seqg_var.s.field(|seqg_v| &mut seqg_v.s).field(|seqg_v| &mut seqg_v.d)";
         for e in [
             format!("seqg_var.x.set(seqg_rt::arith::mul({d}.get(), seqg_var.l.get()) as _);"),
             format!("seqg_rt::arith::lt({d}.get(), seqg_var.l.get())"),
-            format!("{d}.modify(|v| *v = seqg_rt::arith::mul(*v, 3) as _);"),
-            "seqg_var.s.field(|v| &mut v.i).modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);"
+            format!("{d}.modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, 3) as _);"),
+            "seqg_var.s.field(|seqg_v| &mut seqg_v.i).modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);"
                 .into(),
             format!(
                 "seqg_rt::arith::select(seqg_var.i.get() != 0, || {d}.get(), || seqg_var.l.get())"
@@ -4154,9 +4744,13 @@ mod tests {
         );
         assert_eq!(diag, "");
         let code = words(&code);
-        let p = |u| format!("seqg_var.{u}.view(|v| v.p(), |v, x| v.set_p(x)).get()");
-        let i = "seqg_var.s.field(|v| &mut v.i)";
-        let d = "seqg_var.s.field(|v| &mut v.s).field(|v| &mut v.d)";
+        let p = |u| {
+            format!(
+                "seqg_var.{u}.view(|seqg_v| seqg_v.p(), |seqg_v, seqg_x| seqg_v.set_p(seqg_x)).get()"
+            )
+        };
+        let i = "seqg_var.s.field(|seqg_v| &mut seqg_v.i)";
+        let d = "seqg_var.s.field(|seqg_v| &mut seqg_v.s).field(|seqg_v| &mut seqg_v.d)";
         for e in [
             "seqg_var.s3.set(seqg_rt::arith::select(seqg_var.c.get() != 0, \
              || seqg_var.s.get(), || seqg_var.s2.get()));"
@@ -4166,11 +4760,11 @@ mod tests {
                 p("u"),
                 p("u2")
             ),
-            format!("{i}.modify(|v| *v = seqg_rt::arith::mul(*v, 3) as _);"),
+            format!("{i}.modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, 3) as _);"),
             format!("seqg_var.x.set(seqg_rt::arith::mul({d}.get(), {i}.get()) as _);"),
             format!(
                 "let seqg_rhs = {i}.get(); \
-                 {d}.modify(|v| *v = seqg_rt::arith::mul(*v, seqg_rhs) as _);"
+                 {d}.modify(|seqg_v| *seqg_v = seqg_rt::arith::mul(*seqg_v, seqg_rhs) as _);"
             ),
             format!("seqg_var.c.set(seqg_rt::arith::gt({d}.get(), {i}.get()) as i32);"),
             format!(
@@ -4194,7 +4788,7 @@ mod tests {
         );
         assert_eq!(diag, "");
         let code = words(&code);
-        let uc = "seqg_var.s.field(|v| &mut v.uc).get()";
+        let uc = "seqg_var.s.field(|seqg_v| &mut seqg_v.uc).get()";
         let sel =
             |b: &str| format!("seqg_rt::arith::select(seqg_var.c.get() != 0, || {uc}, || {b})");
         let u = sel("seqg_var.u.get()");
@@ -4211,7 +4805,7 @@ mod tests {
             format!("seqg_var.x.set(seqg_rt::arith::promote({uc}) as _);"),
             format!(
                 "seqg_var.x.set((seqg_rt::arith::promote({uc}) \
-                 << seqg_var.s.field(|v| &mut v.sh).get()) as _);"
+                 << seqg_var.s.field(|seqg_v| &mut seqg_v.sh).get()) as _);"
             ),
         ] {
             assert!(code.contains(&words(&e)), "{e}\n{code}");
@@ -4236,8 +4830,8 @@ mod tests {
         assert_eq!(diag, "");
         let code = words(&code);
         for e in [
-            "g.modify(|v| *v = seqg_rt::arith::add(*v, 1) as _);",
-            "seqg_var.y.set( g.modify( |v| { *v = seqg_rt::arith::sub(*v, 1) as _; *v }, ) as _, );",
+            "g.modify(|seqg_v| *seqg_v = seqg_rt::arith::add(*seqg_v, 1) as _);",
+            "seqg_var.y.set( g.modify( |seqg_v| { *seqg_v = seqg_rt::arith::sub(*seqg_v, 1) as _; *seqg_v }, ) as _, );",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -4595,7 +5189,7 @@ mod tests {
         let code = words(&code);
         for e in [
             "while seqg_rt::c::truth(x) {",
-            "while seqg_rt::c::truth(h()) {",
+            "seqg_rt::c::truth(h()) } { seqg_var.i.set(2); }",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }
@@ -4649,7 +5243,7 @@ mod tests {
             code.split_whitespace().collect::<Vec<_>>().join(" ")
         };
         // reviewer4's escont.st and esdefn.st: an escaped if is not a loop,
-        // so continue runs the SNL for loop's i++ (hrCtl.st:572's shape)
+        // so continue is the SNL for loop's (hrCtl.st:572's shape)
         for (head, line) in [("x = 0;\n", 10), ("", 9)] {
             let code = words(&format!(
                 "program p\nint i;\nint x;\nss a {{\nstate s {{\nwhen () {{\n\
@@ -4657,9 +5251,7 @@ mod tests {
                  }} state s\n}}\n}}\n"
             ));
             assert!(
-                code.contains(&format!(
-                    "// t.st:{line} seqg_var.i.modify(|v| *v = *v + 1); continue; }}, r#\"}}\"#"
-                )),
+                code.contains(&format!("// t.st:{line} continue; }}, r#\"}}\"#")),
                 "{code}"
             );
         }
@@ -4678,6 +5270,168 @@ mod tests {
             code.contains("{ // t.st:8 break; // t.st:9 continue; }"),
             "{code}"
         );
+    }
+
+    #[test]
+    fn a_for_loop_s_step_is_outside_its_body_s_scope() {
+        let (code, diag) = translate(
+            "program p\nss a {\nstate s {\nwhen () {\nint i;\n\
+             for (i = 0; i < 3; i++) {\nint i = 10;\nif (i) continue;\ni++;\n}\n\
+             for (;; i++) {\nint i = 10;\nbreak;\n}\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_local_i.set(0); let mut seqg_next = false; while { \
+             if std::mem::replace(&mut seqg_next, true) { seqg_local_i.modify(|seqg_v| *seqg_v = *seqg_v + 1); } \
+             seqg_local_i.get() < 3 } { // t.st:7 let seqg_local_i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
+            "if seqg_local_i.get() != 0 { continue; }",
+            "let mut seqg_next = false; loop { \
+             if std::mem::replace(&mut seqg_next, true) { seqg_local_i.modify(|seqg_v| *seqg_v = *seqg_v + 1); } \
+             // t.st:12 let seqg_local_i: seqg_rt::SeqVar<i32> = seqg_rt::SeqVar::new(10);",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    /// A literal's bytes where C takes it for a character array, C's walk
+    /// over a brace list, and the string C refuses copied as a string.
+    #[test]
+    fn a_block_s_initializers_are_placed_as_c_places_them() {
+        let (code, diag) = translate(
+            "program p\nstring s;\nss a {\nstate s {\nwhen () {\n\
+             char c[2] = \"ab\";\nchar d[2] = {(\"ab\")};\nchar e[4] = s;\n\
+             int m[2][2] = {1, {2}, 3};\nstring t[2] = {s, {s}};\n\
+             string f[2] = {'a', 'b'};\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_local_c.set(seqg_rt::c::init_text(\"ab\"));",
+            "seqg_local_d.set(seqg_rt::c::init_text(\"ab\"));",
+            "seqg_rt::c::strcpy(&seqg_local_e, &seqg_var.s);",
+            "seqg_local_m.at(0).at(0).set(1); seqg_local_m.at(0).at(1).set(2); \
+             seqg_local_m.at(1).at(0).set(3);",
+            "seqg_rt::c::strcpy(&seqg_local_t.at(0), &seqg_var.s); \
+             seqg_rt::c::strcpy(&seqg_local_t.at(1), &seqg_var.s);",
+            "seqg_local_f.at(0).at(0).set(97); seqg_local_f.at(0).at(1).set(98);",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    #[test]
+    fn rustc_tells_a_foreign_text_from_a_character() {
+        let (code, diag) = translate(
+            "program p\nss a {\nstate s {\nwhen () {\n\
+             string s = {ONE};\nchar c[3] = ONE;\nstring t[3] = {ONE, \"x\"};\n\
+             char m[2][2][2] = {CH, 'a', f(1)};\nchar n[2][2] = {{CH, 'a'}, ONE};\n\
+             char x[3][2] = {{'x', 'y'}, CH, 'b', {'c'}};\n\
+             char d[2][2][2] = {{{CH}, 'c'}, 'd'};\nchar r[2] = {CH, pvSevrMAJOR};\n\
+             int i[2] = {CH};\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "let mut seqg_list = seqg_rt::c::InitList::<seqg_rt::c::Char>::new()\
+             .with(seqg_rt::c::InitList::new().with(ONE)); \
+             seqg_local_s.modify(|seqg_v| seqg_list.text(seqg_v));",
+            "seqg_local_c.set(seqg_rt::c::init_text(ONE));",
+            "InitList::new().with(ONE).with(\"x\")); seqg_local_t.modify(|seqg_v| \
+             seqg_list.array(seqg_v, |seqg_list, seqg_v| seqg_list.text(seqg_v)));",
+            "InitList::new().with(CH).with(97).with(f(1)));",
+            "InitList::new().with(seqg_rt::c::InitList::new().with(CH as i64).with(97)).with(ONE));",
+            "InitList::new().with(seqg_rt::c::InitList::new().with(120).with(121)).with(CH)\
+             .with(98).with(seqg_rt::c::InitList::new().with(99)));",
+            "InitList::new().with(CH as i64).with(seqg_rt::PvSevr::Major as i32));",
+            "seqg_local_i.at(0).set(CH as _);",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_value_with_no_room_for_an_array_is_cast() {
+        let lists = [
+            ("int a[2][2] = {RED, 1, 2, 3}", ".with(RED as i32).with(1)"),
+            ("int a[2][2] = {RED, 1, 2}", ".with(RED).with(1)"),
+            ("int a[2][2] = {1, RED}", ".with(1).with(RED as i32)"),
+            ("int a[2][2] = {{1}, RED, 2}", ".with(RED as i32).with(2)"),
+            ("int a[2][2] = {{1}, RED}", ".with(RED)"),
+            ("int a[2][2] = {{1, 2}, {3}, RED}", ".with(RED)"),
+            (
+                "int a[2][2][2] = {RED, 1, {2}, 3, 4, 5}",
+                ".with(RED).with(1)",
+            ),
+            (
+                "int a[2][2][2] = {{1}, RED, 2, 3, 4}",
+                ".with(RED as i32).with(2)",
+            ),
+            (
+                "unsigned short a[1][2] = {RED, 1}",
+                ".with(RED as u16).with(1)",
+            ),
+            ("double a[2][2] = {RED, 1, 2, 3}", ".with(RED).with(1.0)"),
+            ("char a[2] = {RED}", ".with(RED)"),
+            ("char a[2] = {RED, 1}", ".with(RED as i64).with(1)"),
+            (
+                "char a[2][2] = {\"ab\", RED, 1}",
+                ".with(RED as i64).with(1)",
+            ),
+            (
+                "char a[2][2] = {RED, \"ab\", RED}",
+                ".with(RED).with(\"ab\").with(RED)",
+            ),
+            ("string a[2] = {RED, 1}", ".with(RED).with(1)"),
+        ];
+        for (list, code) in lists {
+            let (out, diag) = translate(&format!(
+                "program p\nss a {{\nstate s {{\nwhen () {{\n{list};\n}} state s\n}}\n}}\n"
+            ));
+            assert_eq!(diag, "");
+            assert!(words(&out).contains(code), "{list}: {code}\n{out}");
+        }
+    }
+
+    /// A list with a foreign value where a row starts goes by that value's
+    /// Rust type; one where C's walk is known keeps its elements.
+    #[test]
+    fn rustc_tells_a_foreign_row_from_its_first_element() {
+        let (code, diag) = translate(
+            "program p\n%%struct inn { int i; };\nint g[3][2] = {ROW, 1, 2.5};\n\
+             double v[2][2] = {ROW, {1, 2}};\nassign v to {\"\", \"\"};\n\
+             ss a {\nstate s {\nwhen () {\nint x;\n\
+             struct inn n[2][2] = {{{1}, INN}, INN};\nint *q[2][2] = {{&x}, PTR};\n\
+             int a[2] = {ROW};\nint b[2] = ROW;\nint c[2][2] = {{ROW, 1}, 2};\n\
+             unsigned char m[6] = MAC;\nint l[1][1][2] = {{ROW}};\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "let mut seqg_list = seqg_rt::c::InitList::<i32>::new()\
+             .with(seqg_rt::c::InitList::new().with(ROW).with(1).with(2.5 as i32)); \
+             seqg_var.g.modify(|seqg_v| seqg_list.array(seqg_v, |seqg_list, seqg_v| \
+             seqg_list.array(seqg_v, |seqg_list, seqg_v| seqg_list.value(seqg_v))));",
+            "InitList::<f64>::new()\
+             .with(seqg_rt::c::InitList::new().with(ROW)\
+             .with(seqg_rt::c::InitList::new().with(1.0).with(2.0))); \
+             seqg_list.array(&seqg_var.v, |seqg_list, seqg_v| seqg_v.modify(|seqg_v| \
+             seqg_list.array(seqg_v, |seqg_list, seqg_v| seqg_list.value(seqg_v))));",
+            "InitList::<seqg_rt::c::Exact<inn>>::new().with(seqg_rt::c::InitList::new()\
+             .with(seqg_rt::c::InitList::new().with(inn::from((1,))).with(INN)).with(INN));",
+            "seqg_list.exact(seqg_v)",
+            "InitList::<seqg_rt::Ptr<i32>>::new().with(seqg_rt::c::InitList::new()\
+             .with(seqg_rt::c::InitList::new().with(seqg_local_x.ptr())).with(PTR));",
+            "seqg_local_a.at(0).set(ROW as _);",
+            "seqg_local_b.set(ROW);",
+            "seqg_local_c.at(0).at(0).set(ROW as _); seqg_local_c.at(0).at(1).set(1); \
+             seqg_local_c.at(1).at(0).set(2);",
+            "seqg_local_m.set(seqg_rt::c::init_text(MAC));",
+            "InitList::<i32>::new().with(seqg_rt::c::InitList::new().with(ROW)); \
+             seqg_local_l.at(0).modify(",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
     }
 
     #[test]
@@ -4777,6 +5531,170 @@ mod tests {
             "seqg_var.d.set(b * 2.0)",
             "seqg_var.d.set(pow(10.0, powers[seqg_var.y.get() as usize] as f64))",
             "seqg_var.y.set(m[1][seqg_var.y.get() as usize] as i32 + 1)",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    /// As by C, whose arrays take a text there and a number only in braces.
+    #[test]
+    fn a_null_pointer_initializes_no_text() {
+        let (code, diag) = translate(
+            "program p\nstring s = NULL;\nchar *q = NULL;\nss a {\nstate s {\nwhen () {\n\
+             char c[3] = NULL;\nstring t = {NULL};\n} state s\n}\n}\n",
+        );
+        let refused = |line| {
+            format!("t.st:{line}: error: snc-rs does not support a null pointer as a text\n")
+        };
+        assert_eq!(diag, refused(2) + &refused(7), "{code}");
+    }
+
+    /// C's `NULL` comes with the headers of the generated code.
+    #[test]
+    fn null_is_the_run_time_s_unless_the_program_has_its_own() {
+        let (code, diag) = translate(
+            "program p\n%%static int f(char *a, long b);\nchar *q = NULL;\nint x[2];\nassign x to {};\n\
+             char *g(char *a);\nss a {\nstate s {\nwhen () {\nint i = NULL;\nchar c[3] = {'a', NULL, 'b'};\n\
+             if (q != NULL && NULL == g(NULL) && !NULL) q = i ? q : NULL;\n\
+             f(NULL, NULL);\nprintf(\"%p\", NULL);\nother = NULL;\npvAssign(x[0], NULL);\n\
+             pvArrayGetComplete(x, 2, FALSE, NULL);\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_var.q.set(seqg_rt::CharPtr::from(seqg_rt::seqg_null!()));",
+            "seqg_rt::SeqVar::new(seqg_rt::seqg_null!() as _);",
+            "seqg_var.q.get() != seqg_rt::seqg_null!() && seqg_rt::seqg_null!() == \
+             g(seqg_env, seqg_rt::CharPtr::from(seqg_rt::seqg_null!())) && \
+             !seqg_rt::c::truth(seqg_rt::seqg_null!())",
+            "f(seqg_rt::seqg_null!(), seqg_rt::seqg_null!() as _);",
+            "&[seqg_rt::c::CArg::from(seqg_rt::seqg_null!())]",
+            "other.set(seqg_rt::seqg_null!().into());",
+            "2, false, None, );",
+            ".with(97).with(seqg_rt::seqg_null!() as i32).with(98));",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+
+        let (code, diag) = translate(
+            "program p\nint x;\nss a {\nstate s {\nwhen () {\nint NULL = 3;\nx = NULL;\n\
+             } state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        assert!(
+            code.contains("seqg_var.x.set(seqg_local_NULL.get());"),
+            "{code}"
+        );
+        for own in [
+            "%%#define NULL 7",
+            "%{\n # undef NULL\nenum { NULL = 7 };\n}%",
+        ] {
+            let (code, diag) = translate(&format!(
+                "program p\n{own}\nint x;\nss a {{\nstate s {{\nwhen () {{\nx = NULL;\n\
+                 }} state s\n}}\n}}\n"
+            ));
+            assert_eq!(diag, "");
+            assert!(code.contains("seqg_var.x.set(NULL as _);"), "{code}");
+        }
+    }
+
+    /// `<stdbool.h>`'s, or a program's own of the same values, also where C
+    /// reads an integer.
+    #[test]
+    fn true_and_false_are_rust_s() {
+        let (code, diag) = translate(
+            "program p\n%{\n#undef true\n#define true ( 1 ) /* C89 */\n}%\nint x = true;\nint y[2] = {true, false};\n\
+             ss a {\nstate s {\nwhen (true) {\n\
+             x = false;\nx = !true + x * true;\nx = true < x;\nif (x == true) f(true);\n\
+             g = true;\nf(!0, (false), (x = 1, true));\nf((!\"a\"), !true, (x = 1, !0));\n\
+             } state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_var.x.set(true as i32);",
+            "seqg_var.y.at(0).set(true as i32); seqg_var.y.at(1).set(false as i32);",
+            "if true { *seqg_pnst = 0;",
+            "seqg_var.x.set(false as i32);",
+            "seqg_var.x.set(!true as i32 + seqg_var.x.get() * true as i32);",
+            "seqg_var.x.set(((true as i32) < seqg_var.x.get()) as i32);",
+            "if seqg_var.x.get() == true as i32 { f(true); }",
+            "g.set(true.into());",
+            "f( true as i32, false, { seqg_var.x.set(1); true }, );",
+            "f( false as i32, !true as i32, ({ seqg_var.x.set(1); true }) as i32, );",
+        ] {
+            assert!(code.contains(e), "{e}\n{code}");
+        }
+    }
+
+    /// Its own of another value is the companion's.
+    #[test]
+    fn a_program_s_own_true_is_not_rust_s() {
+        for own in ["%%#define true 2\n", "int true = 2;\n"] {
+            let (code, _) = translate(&format!(
+                "program p\n{own}int x;\nss a {{\nstate s {{\nwhen () {{\nx = true;\nx = false;\n\
+                 }} state s\n}}\n}}\n"
+            ));
+            let code = words(&code);
+            assert!(!code.contains("set(true"), "{code}");
+            assert!(code.contains("seqg_var.x.set(false as i32);"), "{code}");
+        }
+    }
+
+    /// `&s.i` beside another pointer in `?:` is one too, whatever the
+    /// member's type.
+    #[test]
+    fn a_foreign_member_s_address_is_a_pointer_in_a_condition() {
+        let (code, diag) = translate(
+            "program p\n%%struct foo { int i; int j; };\nstruct foo s;\nint x;\nint *q;\nint c;\n\
+             ss a {\nstate s {\nwhen (q == &s.i) {\nq = c ? &s.i : &x;\nq = c ? &x : (&(s.i));\n\
+             q = c ? &s.i : &s.j;\nf(c ? &s.i : &x);\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        let member = |m| format!("seqg_var.s.field(|seqg_v| &mut seqg_v.{m}).ptr()");
+        let (i, j) = (member("i"), member("j"));
+        let ptr = format!("seqg_rt::Ptr::<i32>::from({i})");
+        for e in [
+            format!("if seqg_var.q.get() == {ptr} {{"),
+            format!(
+                "seqg_var.q.set( if seqg_var.c.get() != 0 {{ {ptr} }} else {{ seqg_var.x.ptr() }}, );"
+            ),
+            format!(
+                "seqg_var.q.set( if seqg_var.c.get() != 0 {{ seqg_var.x.ptr() }} else {{ {ptr} }}, );"
+            ),
+            format!(
+                "seqg_var.q.set(seqg_rt::Ptr::<i32>::from(seqg_rt::arith::select(\
+                 seqg_var.c.get() != 0, || {i}, || {j})));"
+            ),
+            format!(
+                "f(seqg_rt::arith::select(seqg_var.c.get() != 0, || {i}, || seqg_var.x.ptr()));"
+            ),
+        ] {
+            assert!(code.contains(&e), "{e}\n{code}");
+        }
+    }
+
+    /// A foreign value's Rust type tells which pointer it is.
+    #[test]
+    fn a_foreign_value_becomes_a_pointer_where_c_wants_one() {
+        let (code, diag) = translate(
+            "program p\nchar *q = ONE;\nchar *list[2] = {ONE, \"lit\"};\ndouble *d;\nint i;\n\
+             char *g(char *a);\nss a {\nstate s {\nwhen () {\nchar *local = ONE;\nlocal = TWO;\n\
+             q = i ? ONE : TWO;\nd = malloc(8);\ng(ONE);\nf(ONE);\n} state s\n}\n}\n",
+        );
+        assert_eq!(diag, "");
+        let code = words(&code);
+        for e in [
+            "seqg_var.q.set(seqg_rt::CharPtr::from(ONE));",
+            "seqg_var.list.at(0).set(seqg_rt::CharPtr::from(ONE));",
+            "seqg_rt::SeqVar::new(seqg_rt::CharPtr::from(ONE));",
+            "seqg_local_local.set(seqg_rt::CharPtr::from(TWO));",
+            "seqg_var.q.set(seqg_rt::CharPtr::from(seqg_rt::arith::select(seqg_var.i.get() != 0, \
+             || ONE, || TWO)));",
+            "seqg_var.d.set(seqg_rt::Ptr::<f64>::from(malloc(8)));",
+            "g(seqg_env, seqg_rt::CharPtr::from(ONE));",
+            " f(ONE);",
         ] {
             assert!(code.contains(e), "{e}\n{code}");
         }

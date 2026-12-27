@@ -10,6 +10,7 @@ use std::time::Duration;
 use asyn_rs::error::AsynResult;
 use asyn_rs::interfaces::motor::{Model1Motor, MotorStatus, PollFailure, PostMessage};
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::DevSup;
@@ -22,7 +23,6 @@ use motor_rs::devices::{
 use motor_rs::flags::MotorCommand;
 use motor_rs::poll_loop::{ToAxis, execute_model1_commands};
 use motor_rs::trace::{MotorTrace, TraceUser};
-use tokio::sync::mpsc;
 
 static MODEL1: DevSup = model1_device("devTestStrings", "TestStrings");
 

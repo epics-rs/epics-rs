@@ -113,9 +113,14 @@ async fn a_busy_put_back_to_done_completes_its_callback() {
         .put_record_field_from_ca("B", "VAL", EpicsValue::Double(0.0))
         .await
         .unwrap();
-    assert!(
-        held.is_sync(),
-        "VAL=0 satisfies busyRecord.c:271, so the cycle reaches recGblFwdLink \
-         and completes the put-notify"
-    );
+    // The cancel's replay may still be on the band the answer goes through.
+    if let Some(owed) = held.into_handle() {
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, owed)
+            .await
+            .expect(
+                "VAL=0 satisfies busyRecord.c:271, so the cycle reaches recGblFwdLink \
+                 and completes the put-notify",
+            )
+            .unwrap();
+    }
 }

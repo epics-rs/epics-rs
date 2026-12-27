@@ -108,6 +108,7 @@
 //! ring supply empty ([`BandQueue::reclaim`]).
 
 use std::cell::UnsafeCell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -201,8 +202,8 @@ impl<T> Default for Node<T> {
 /// freed before [`Drop`], which is what makes resolving a stale index defined
 /// rather than a use-after-free.
 ///
-/// The arena is split by index at `ring_slots`: below it are the ring's slots,
-/// above it the nodes that serve run-queue entries. **That split is what
+/// One range of indices ([`Pool::ring`]) is the ring's slots, every other index
+/// a node that serves run-queue entries. **That split is what
 /// bounds the band.** A ring entry exists only if a ring node was free, so
 /// "the ring is full" is one fact in one place — not a counter a requester has
 /// to CAS and then reconcile with an arena that could also run out.
@@ -232,19 +233,14 @@ struct Pool<T> {
     free_task: AtomicU64,
     /// First index never handed out, claimed from once `free_task` is empty.
     fresh: AtomicUsize,
-    /// First index that is not a ring slot.
-    ring_slots: usize,
+    /// The ring's slots: the first one's index and, in the tag's half, their
+    /// number. One word, so no reader pairs one half with the other's past.
+    ring: AtomicU64,
 }
 
 impl<T> Pool<T> {
-    /// An arena whose ring supply is exactly `ring_slots` nodes, allocated up
-    /// front the way C allocates its whole ring in `callbackInit` — so neither
-    /// the request path nor a worker allocates once the band is running.
-    ///
-    /// Chunks are allocated whole, so the nodes past `ring_slots` in the last
-    /// chunk become the initial run-queue supply instead of being wasted. One
-    /// node costs more than C's one ring pointer, which is what a band of a
-    /// configured `callbackQueueSize` costs over C.
+    /// An arena whose ring supply is exactly `ring_slots` nodes; with none it
+    /// serves run-queue entries alone until [`Self::open_ring`].
     fn new(ring_slots: usize) -> Self {
         let pool = Pool {
             chunks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
@@ -252,17 +248,43 @@ impl<T> Pool<T> {
             ring_used: AtomicUsize::new(0),
             full_reported: AtomicBool::new(false),
             free_task: AtomicU64::new(pack(IDX_NONE, 0)),
-            fresh: AtomicUsize::new(ring_slots),
-            ring_slots,
+            fresh: AtomicUsize::new(0),
+            ring: AtomicU64::new(0),
         };
-        let mut c = 0;
-        while c < MAX_CHUNKS && chunk_base(c) < ring_slots {
-            pool.publish(c);
-            let base = chunk_base(c);
-            pool.link(&pool.free_ring, base, (base + chunk_len(c)).min(ring_slots));
-            c += 1;
-        }
+        pool.open_ring(ring_slots);
         pool
+    }
+
+    /// Give an arena without a ring one of exactly `slots` nodes, allocated up
+    /// front the way C allocates its whole ring in `callbackInit` — so neither
+    /// the request path nor a worker allocates once the band is running.
+    ///
+    /// Chunks are allocated whole, so the nodes past the ring in the last
+    /// chunk become run-queue supply instead of being wasted. One
+    /// node costs more than C's one ring pointer, which is what a band of a
+    /// configured `callbackQueueSize` costs over C.
+    ///
+    /// Run-queue nodes may be out already. A ring slot is only reached through
+    /// the link made here, so whoever holds one sees `ring`.
+    fn open_ring(&self, slots: usize) {
+        let base = self.fresh.fetch_add(slots, Ordering::Relaxed);
+        self.ring
+            .store(pack(base as u32, slots as u32), Ordering::Relaxed);
+        let (mut from, end) = (base, base + slots);
+        while from < end {
+            let (c, at) = locate(from as u32);
+            self.publish(c);
+            let to = (from - at + chunk_len(c)).min(end);
+            self.link(&self.free_ring, from, to);
+            from = to;
+        }
+    }
+
+    /// Whether node `i` is one of the ring's slots.
+    #[inline]
+    fn on_ring(&self, i: u32) -> bool {
+        let ring = self.ring.load(Ordering::Relaxed);
+        i.wrapping_sub(idx_of(ring)) < tag_of(ring)
     }
 
     /// Make chunk `c` resolvable. Whoever finds it unpublished allocates it
@@ -452,7 +474,7 @@ impl<T> Pool<T> {
     }
 
     fn dealloc(&self, i: u32) {
-        let ring = (i as usize) < self.ring_slots;
+        let ring = self.on_ring(i);
         let list = if ring {
             self.ring_used.fetch_sub(1, Ordering::AcqRel);
             &self.free_ring
@@ -502,6 +524,67 @@ impl<T> Drop for Pool<T> {
 #[repr(align(128))]
 struct Root(AtomicU64);
 
+impl Default for Root {
+    fn default() -> Self {
+        Root(AtomicU64::new(pack(IDX_NONE, 0)))
+    }
+}
+
+/// One `T` for each worker of a band. The first worker runs before the band's
+/// width is decided, so the others' are added in place, once, and no `T` moves.
+pub(super) struct Crew<T> {
+    first: T,
+    rest: OnceLock<Box<[T]>>,
+}
+
+impl<T: Default> Crew<T> {
+    pub(super) fn new(workers: usize) -> Self {
+        let crew = Crew {
+            first: T::default(),
+            rest: OnceLock::new(),
+        };
+        crew.widen(workers);
+        crew
+    }
+
+    /// Make a crew of one hold `workers`, before any but the first runs.
+    pub(super) fn widen(&self, workers: usize) {
+        if workers > 1 {
+            self.rest
+                .get_or_init(|| (1..workers).map(|_| T::default()).collect());
+        }
+    }
+}
+
+impl<T> Crew<T> {
+    #[inline]
+    fn rest(&self) -> &[T] {
+        self.rest.get().map_or(&[], |rest| rest)
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        1 + self.rest().len()
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.first).chain(self.rest())
+    }
+}
+
+impl<T> std::ops::Index<usize> for Crew<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, worker: usize) -> &T {
+        match worker.checked_sub(1) {
+            None => &self.first,
+            Some(j) => &self.rest()[j],
+        }
+    }
+}
+
 /// One band's queue: a LIFO inbox requesters push to, and a `ready` stack
 /// workers pop from, in submission order. See the module docs.
 pub(super) struct BandQueue<T> {
@@ -513,7 +596,7 @@ pub(super) struct BandQueue<T> {
     stalled_since: Root,
     /// Per worker, the tagged head of the nodes it has run and not yet given
     /// back — see [`Returns`].
-    held: Box<[Root]>,
+    held: Crew<Root>,
     epoch: Instant,
     nodes: Pool<T>,
 }
@@ -556,15 +639,24 @@ impl<T> BandQueue<T> {
     /// workers.
     pub(super) fn new(capacity: usize, workers: usize) -> Self {
         BandQueue {
-            inbox: Root(AtomicU64::new(pack(IDX_NONE, 0))),
-            ready: Root(AtomicU64::new(pack(IDX_NONE, 0))),
+            inbox: Root::default(),
+            ready: Root::default(),
             stalled_since: Root(AtomicU64::new(0)),
-            held: (0..workers.max(1))
-                .map(|_| Root(AtomicU64::new(pack(IDX_NONE, 0))))
-                .collect(),
+            held: Crew::new(workers),
             epoch: Instant::now(),
             nodes: Pool::new(capacity),
         }
+    }
+
+    /// What [`Self::new`] gives, for a queue made with no ring and one worker.
+    pub(super) fn open(&self, capacity: usize, workers: usize) {
+        self.held.widen(workers);
+        self.nodes.open_ring(capacity);
+    }
+
+    /// The ring's size, 0 while there is none.
+    pub(super) fn capacity(&self) -> usize {
+        tag_of(self.nodes.ring.load(Ordering::Relaxed)) as usize
     }
 
     /// Submit `v` into one of the band's `capacity` ring slots, answering with
@@ -611,7 +703,7 @@ impl<T> BandQueue<T> {
     /// only its worker adds to a chain, and that worker's next add or flush
     /// fails on the word this leaves, so it gives back none of what was taken.
     fn reclaim(&self) -> Option<(u32, usize)> {
-        for held in &self.held {
+        for held in self.held.iter() {
             let word = held.0.load(Ordering::Acquire);
             let kept = idx_of(word);
             if kept == IDX_NONE
@@ -1054,10 +1146,16 @@ impl<T> Returns<'_, T> {
         self.batch > 1
     }
 
+    /// Whether the band was widened after [`BandQueue::returns`] gave this
+    /// handle, so that a new one would chain and this one does not.
+    pub(super) fn is_outgrown(&self) -> bool {
+        self.batch != return_batch(self.queue.held.len())
+    }
+
     /// Chain node `i`, which this thread has just unlinked and emptied.
     #[inline]
     fn stage<const BATCHED: bool>(&mut self, i: u32) {
-        if !BATCHED || (i as usize) >= self.queue.nodes.ring_slots {
+        if !BATCHED || !self.queue.nodes.on_ring(i) {
             // A band that does not chain gives the node straight back, with
             // the test folded out of its loop entirely.
             //
@@ -1161,6 +1259,12 @@ impl<T> Drop for Returns<'_, T> {
 /// requester's load sees it parked. That pair is why [`BandQueue::publish`]
 /// and [`BandQueue::is_empty`] are both SeqCst.
 ///
+/// A claim that lands while its worker is leaving the park wakes nobody, and
+/// that worker may be about to take an older entry and block in it. It owes
+/// the band that wake ([`ParkSlot::park_until`]): after its next pop it wakes
+/// another worker if an entry is left, besides the wake [`Popped::more`] asks
+/// for, which is spent on `ready` alone.
+///
 /// A push that joins a batch cannot leave it to the wake its first push made:
 /// the worker that wake chose can be held off its CPU before it reaches the
 /// inbox, preempted where it cannot migrate, and every request behind it then
@@ -1205,9 +1309,9 @@ pub(super) struct Parking {
     /// band names its thread after. A worker therefore cannot end up sharing a
     /// slot with another, which would turn one worker's "I am awake" into the
     /// other's lost wake-up.
-    slots: Box<[Event]>,
+    slots: Crew<Event>,
     /// Per worker, what a requester reads of it besides its slot.
-    marks: Box<[Mark]>,
+    marks: Crew<Mark>,
     /// What [`Mark::claimed_at`] is measured from.
     epoch: Instant,
 }
@@ -1215,6 +1319,7 @@ pub(super) struct Parking {
 /// One worker's marks, in a 128-byte block of its own as C aligns `cbWorker`
 /// for its `busy` flag: its worker writes `in_callback` twice per callback. A
 /// band of one never reads them, so it never writes them.
+#[derive(Default)]
 #[repr(align(128))]
 struct Mark {
     /// Inside a callback ([`Parking::in_callback`]).
@@ -1236,18 +1341,19 @@ fn fresh(at: u64, now: impl FnOnce() -> u64) -> bool {
 
 impl Parking {
     pub(super) fn new(workers: usize) -> Self {
-        let workers = workers.max(1);
         Parking {
             sleepers: AtomicUsize::new(0),
-            slots: (0..workers).map(|_| Event::new()).collect(),
-            marks: (0..workers)
-                .map(|_| Mark {
-                    in_callback: AtomicBool::new(false),
-                    claimed_at: AtomicU64::new(0),
-                })
-                .collect(),
+            slots: Crew::new(workers),
+            marks: Crew::new(workers),
             epoch: Instant::now(),
         }
+    }
+
+    /// [`Crew::widen`] for the slots. The marks go first: a slot is looked up
+    /// in them.
+    pub(super) fn widen(&self, workers: usize) {
+        self.marks.widen(workers);
+        self.slots.widen(workers);
     }
 
     /// Mark worker `slot` inside a callback or out of it.
@@ -1280,15 +1386,21 @@ impl Parking {
 
     /// Every worker is parked and no wake is on its way to any of them, so
     /// the next wake goes to slot 0.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn every_slot_asleep(&self) -> bool {
         self.slots.iter().all(|s| s.announced_for_test())
     }
 
     /// Worker `slot` is parked and no wake is on its way to it.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn slot_asleep(&self, slot: usize) -> bool {
         self.slots[slot].announced_for_test()
+    }
+
+    /// The signals the band's workers have been sent.
+    #[cfg(test)]
+    pub(super) fn wakes_for_test(&self) -> u64 {
+        self.slots.iter().map(|s| s.wakes_for_test()).sum()
     }
 
     /// Claim worker `slot`'s park slot for as long as the worker runs. Holding
@@ -1311,8 +1423,8 @@ impl Parking {
     /// published — the earlier signaller's entry is what it is bound to find.
     /// Counting it would spend this entry's one recruitment on a worker that
     /// owes nothing to this entry and leave a genuinely parked worker asleep
-    /// beside it, which is the band's one way to strand an entry: a worker
-    /// that then blocks inside its callback never looks again.
+    /// beside it, which strands the entry: a worker that then blocks inside its
+    /// callback never looks again.
     ///
     /// Each slot is read before it is claimed, so the slots of running workers
     /// stay shared instead of being taken exclusive one compare-exchange at a
@@ -1383,7 +1495,7 @@ impl Parking {
     /// re-unpark the woken workers on each of those pushes.
     fn observers(&self) -> (usize, [u64; 2], Option<usize>) {
         let (mut observers, mut claims, mut asleep) = (0, [0u64; 2], None);
-        for (j, (slot, mark)) in self.slots.iter().zip(&self.marks).enumerate() {
+        for (j, (slot, mark)) in self.slots.iter().zip(self.marks.iter()).enumerate() {
             match slot.peek() {
                 Waiter::Running if !mark.in_callback.load(Ordering::Relaxed) => {
                     observers += 1;
@@ -1435,8 +1547,12 @@ impl Parking {
 
     /// Wake every parked worker — the shutdown path, where each has to re-test
     /// its own exit condition.
+    ///
+    /// Upward, as every claim goes: `wake` wipes a claim on a worker leaving
+    /// its park, and the claimed request is still found only because the
+    /// workers above are woken after that.
     pub(super) fn wake_all(&self) {
-        for slot in &self.slots {
+        for slot in self.slots.iter() {
             slot.wake();
         }
     }
@@ -1451,10 +1567,15 @@ pub(super) struct ParkSlot<'a> {
 impl ParkSlot<'_> {
     /// Park until `ready` holds, counted in `sleepers` for the whole sleep so
     /// a pusher's one-load fast path is only taken when nobody is there.
-    pub(super) fn park_until(&self, ready: impl FnMut() -> bool) {
+    ///
+    /// `true` when a claim landed as the park ended, which leaves the caller
+    /// owing the band a wake — see *Who wakes a worker* on [`Parking`].
+    #[must_use]
+    pub(super) fn park_until(&self, ready: impl FnMut() -> bool) -> bool {
         self.sleepers.fetch_add(1, Ordering::SeqCst);
-        self.waiter.wait_until(ready);
+        let claimed = self.waiter.wait_until_claimed(ready);
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
+        claimed
     }
 }
 
@@ -1538,6 +1659,37 @@ mod tests {
             assert_eq!(pop1(&q), Some(i), "entry {i} came back out of order");
         }
         assert!(q.is_empty());
+    }
+
+    /// A ring opened behind run-queue entries holds exactly its slots, at
+    /// either side of a chunk boundary, and no node changes supply later.
+    #[test]
+    fn a_ring_opened_late_holds_exactly_its_slots() {
+        let c = CHUNK0;
+        for capacity in [1, c - 1, c, c + 1, c * 3] {
+            for early in [0, 1, c - 1, c] {
+                let q = BandQueue::<usize>::new(0, 1);
+                assert!(q.push_ring(0, |_| {}).is_err(), "a ring before it is open");
+                (0..early).for_each(|i| q.push_task(i, |_| {}).unwrap());
+                q.open(capacity, 1);
+                assert_eq!(q.capacity(), capacity);
+                let mut from = 0;
+                for round in 0..3 {
+                    let end = early + capacity;
+                    for i in early..end {
+                        let taken = q.push_ring(i, |_| {}).is_ok();
+                        assert!(taken, "{i}: {capacity} behind {early}, round {round}");
+                    }
+                    assert!(
+                        q.push_ring(end, |_| {}).is_err(),
+                        "{capacity} behind {early}"
+                    );
+                    (from..end).for_each(|i| assert_eq!(pop1(&q), Some(i)));
+                    assert!(q.is_empty());
+                    from = early;
+                }
+            }
+        }
     }
 
     /// An arena sized well below the traffic recycles every node many
@@ -1680,10 +1832,10 @@ mod tests {
             s.spawn(move || {
                 let parked = p.waiter(0);
                 // Already true: returns without ever parking.
-                parked.park_until(|| gate.load(Ordering::SeqCst));
+                let _ = parked.park_until(|| gate.load(Ordering::SeqCst));
                 announced2.store(true, Ordering::SeqCst);
                 // False until the main thread flips it.
-                parked.park_until(|| go2.load(Ordering::SeqCst));
+                let _ = parked.park_until(|| go2.load(Ordering::SeqCst));
                 woke2.store(true, Ordering::SeqCst);
             });
             while !announced.load(Ordering::SeqCst) {
@@ -1805,7 +1957,7 @@ mod tests {
     /// requester reads it.
     fn band(of: usize, parked: usize) -> Parking {
         let parking = Parking::new(of);
-        for slot in &parking.slots[of - parked..] {
+        for slot in parking.slots.iter().skip(of - parked) {
             slot.announce_for_test();
         }
         parking.sleepers.store(parked, Ordering::SeqCst);

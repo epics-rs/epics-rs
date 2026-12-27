@@ -62,7 +62,9 @@ async fn a_post_after_the_attach_is_reevaluated() {
     // Let any notification the attach raises go by before the client listens.
     sleep(Duration::from_millis(200)).await;
     let mut client = subscribe_asg_changes();
-    db.put_pv_and_post("GATE", EpicsValue::Double(1.0))
+    // The put processes GATE: posted while still undefined, the value is a bad
+    // input (asCa.c:149) and opens no rule.
+    db.put_record_field_from_ca("GATE", "VAL", EpicsValue::Double(1.0))
         .await
         .unwrap();
     assert!(

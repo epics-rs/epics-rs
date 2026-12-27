@@ -226,6 +226,7 @@ async fn a_refused_put_callback_aborts_the_whole_sequence() {
 async fn an_aborted_finish_posts_aborting_once_even_when_it_never_rose() {
     for (prefix, admission, want) in [
         ("SS_ABG", PutAdmission::Refused, vec![EpicsValue::Short(0)]),
+        ("SS_ABO", PutAdmission::Opening, vec![EpicsValue::Short(0)]),
         ("SS_NAB", PutAdmission::Connected, vec![]),
     ] {
         let db = PvDatabase::new();

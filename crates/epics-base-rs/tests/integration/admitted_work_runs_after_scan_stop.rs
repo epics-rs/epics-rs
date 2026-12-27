@@ -21,7 +21,7 @@ use epics_base_rs::runtime::task::{
 };
 use epics_base_rs::server::database::{DeviceDone, DeviceDoneSource, ProcStack, PvDatabase};
 use epics_base_rs::server::device_support::{
-    DeviceReadOutcome, DeviceSupport, DeviceUdf, ReadStart,
+    DeviceReadOutcome, DeviceSlot, DeviceSupport, DeviceUdf, ReadStart,
 };
 use epics_base_rs::server::ioc_app::{ioc_pause, ioc_shutdown};
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -202,7 +202,7 @@ async fn queued_read(db: &PvDatabase) -> (DeviceDone, CallbackPriority, Arc<Atom
         let rec = db.get_record("AI").unwrap();
         let mut inst = rec.write();
         inst.common.dtyp = "Queues".into();
-        inst.device = Some(Box::new(Queues {
+        inst.device = DeviceSlot::Here(Box::new(Queues {
             pending: pending.clone(),
             reads: reads.clone(),
         }));

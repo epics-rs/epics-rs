@@ -16,6 +16,7 @@ use asyn_rs::port::{InterfaceMask, PortDriverBase};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::sync::mpsc;
 use motor_rs::controller_port::{AxisUser, ControllerParams, ParamWrite, index};
 use motor_rs::device_state::AxisSubscribers;
 use motor_rs::device_support::MotorAxis;
@@ -23,7 +24,6 @@ use motor_rs::devices::{register_axis, register_controller_port};
 use motor_rs::flags::MotorCommand;
 use motor_rs::poll_loop::{CommandBatch, MotorPollLoop, PollerInbox};
 use motor_rs::trace::{MotorTrace, TraceUser};
-use tokio::sync::mpsc;
 
 /// The acceleration of every move, home and stop the driver ran.
 struct Axis(Arc<Mutex<Vec<f64>>>, Arc<Mutex<Vec<(f64, f64)>>>);

@@ -74,11 +74,17 @@ mod closed_errors;
 #[cfg(test)]
 mod crossed_exec;
 #[cfg(test)]
+mod generated_orders;
+#[cfg(test)]
 mod monitor_ends;
+#[cfg(test)]
+mod put_answers;
 #[cfg(unix)]
 pub mod reactor;
 #[cfg(test)]
 mod read_race;
+#[cfg(test)]
+mod reply_order;
 pub mod search;
 #[cfg(test)]
 mod stopped_client;
@@ -131,6 +137,6 @@ pub use shared_pv::{AddPvError, MonitorOutbox, MonitorRing, SharedPV, SharedSour
 pub use source::{
     ChannelContext, ChannelControl, ChannelInvalidator, ChannelOwner, ChannelSource,
     ChannelSourceObj, DynSource, Marks, MonitorOptions, MonitorStream, MonitorUpdate, OpError,
-    OpErrorKind, PostValue, PutSink, RawMonitorEvent, ReadMarks, RegistryEntry, SourceShow,
-    UpstreamMonitor, plain_monitor_updates,
+    OpErrorKind, OwedPut, PostValue, PutSink, PutStarted, RawMonitorEvent, ReadMarks,
+    RegistryEntry, SourceShow, UpstreamMonitor, plain_monitor_updates,
 };

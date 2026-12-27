@@ -115,6 +115,27 @@ struct Registry {
     state: ServerState,
 }
 
+impl Registry {
+    /// C's list. C drops an ignored server as it registers, on a site IOC
+    /// from the `*_registerRecordDeviceDriver` line, after the `st.cmd` set
+    /// its environment. Ours register ahead of the script, so which are
+    /// ignored is open until [`Self::ignore_by_env`].
+    fn listed(&self) -> impl Iterator<Item = &DbServer> {
+        let open = self.state == ServerState::Registering;
+        (self.servers.iter()).filter(move |s| !(open && ignored_by_env(s.name)))
+    }
+
+    fn ignore_by_env(&mut self) {
+        self.servers.retain(|s| {
+            let ignored = ignored_by_env(s.name);
+            if ignored {
+                crate::stderr_println!("dbRegisterServer: Ignoring '{}', per environment", s.name);
+            }
+            !ignored
+        });
+    }
+}
+
 fn registry() -> &'static Mutex<Registry> {
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
@@ -140,8 +161,8 @@ fn ignored_by_env(name: &str) -> bool {
 }
 
 /// C `dbRegisterServer` (`dbServer.c:30-72`). Returns whether the layer was
-/// accepted; a name suppressed by `EPICS_IOC_IGNORE_SERVERS` is a success in
-/// C too (it returns 0), so the caller must not treat that as a failure.
+/// accepted. One that `EPICS_IOC_IGNORE_SERVERS` names is, as in C (it
+/// returns 0); `db_init_servers` drops it.
 ///
 /// Refuses outside the `registering` phase, on a name containing a space, and
 /// on a duplicate name — each with C's own diagnostic.
@@ -160,13 +181,6 @@ fn admit(reg: &mut Registry, server: DbServer) -> bool {
         crate::stderr_println!("dbRegisterServer: Bad server name '{}'", server.name);
         return false;
     }
-    if ignored_by_env(server.name) {
-        crate::stderr_println!(
-            "dbRegisterServer: Ignoring '{}', per environment",
-            server.name
-        );
-        return true;
-    }
     if reg.servers.iter().any(|s| s.name == server.name) {
         crate::stderr_println!("dbRegisterServer: Can't redefine '{}'.", server.name);
         return false;
@@ -181,7 +195,8 @@ fn admit(reg: &mut Registry, server: DbServer) -> bool {
 /// phase as it was; what each returned is the runner's, under its name.
 pub(crate) async fn db_init_servers(args: ServerInitArgs) -> CaResult<InitializedServers> {
     let inits: Vec<(&'static str, InitFn)> = {
-        let reg = registry().lock().unwrap();
+        let mut reg = registry().lock().unwrap();
+        reg.ignore_by_env();
         (reg.servers.iter())
             .filter_map(|s| Some((s.name, s.init.clone()?)))
             .collect()
@@ -349,12 +364,12 @@ pub fn dbsr(level: u32, out: &dyn Fn(&str)) {
 
 /// [`dbsr`] without the lock.
 fn render(reg: &Registry, level: u32, out: &dyn Fn(&str)) {
-    if reg.servers.is_empty() {
+    if reg.listed().next().is_none() {
         out("No server layers registered with IOC");
         return;
     }
     out(&format!("Server state: {}", reg.state.name()));
-    for srv in &reg.servers {
+    for srv in reg.listed() {
         out(&format!("Server '{}'", srv.name));
         if reg.state == ServerState::Running {
             if let Some(report) = &srv.report {

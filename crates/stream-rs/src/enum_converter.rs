@@ -164,6 +164,8 @@ impl StreamFormatConverter for EnumConverter {
         );
         let mut s = CPtr::new(fmt.info);
         let mut num_enums = extract_long(&mut s);
+        let length = input.rest().len();
+        let mut past_end = -1;
 
         // Only an output format has a default (a negative count), so this
         // ends.
@@ -175,33 +177,33 @@ impl StreamFormatConverter for EnumConverter {
                 s.cstr(),
                 b"\"\n"
             );
-            // A skip past the end of the input counts; StreamCore refuses
-            // a count longer than the input.
             let mut consumed = 0;
             let mut matched = true;
             while s.peek() != 0 {
-                if s.peek() == SKIP {
-                    s.advance(1);
-                    consumed += 1;
-                    continue;
-                }
+                let skip = s.peek() == SKIP;
                 if s.peek() == ESC {
                     s.advance(1);
                 }
-                if s.peek() != input.at(consumed) {
-                    matched = false;
-                }
+                matched &= skip || s.peek() == input.at(consumed);
                 s.advance(1);
                 consumed += 1;
             }
-            if matched {
+            // C bug not copied: a value's choice that goes on past the end of
+            // the input matches there, and no choice after it is tried.
+            if matched && consumed > length {
+                if fmt.flags & SKIP_FLAG != 0 && past_end < 0 {
+                    past_end = consumed as isize;
+                }
+            } else if matched {
                 debug!(format!("EnumConverter::scanLong: value {index} matches\n"));
                 *value = index;
                 return consumed as isize;
             }
             s.advance(1);
         }
-        debug!(b"EnumConverter::scanLong: no value matches\n");
-        -1
+        if past_end < 0 {
+            debug!(b"EnumConverter::scanLong: no value matches\n");
+        }
+        past_end
     }
 }

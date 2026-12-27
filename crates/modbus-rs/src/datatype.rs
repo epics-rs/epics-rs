@@ -468,19 +468,18 @@ pub fn write_int64(dt: ModbusDataType, value: i64) -> ModbusResult<Vec<u16>> {
             Ok(vec![v])
         }
         BcdUnsigned | BcdSigned => {
-            let mut magnitude = value;
             let negative = dt == BcdSigned && (value as i16) < 0;
-            if negative {
-                magnitude = negate_promoted_int16(value) as i64;
-            }
+            // C takes every digit from the low 32 bits: `(int)value / div`
+            // (drvModbusAsyn.cpp:2637).
+            let mut rest = if negative {
+                negate_promoted_int16(value)
+            } else {
+                value as i32
+            };
             let mut out: u16 = 0;
-            let mut div: i64 = 1000;
-            for _ in 0..4 {
-                out <<= 4;
-                let digit = (magnitude / div) as u16;
-                out |= digit & 0xF;
-                magnitude -= (digit as i64) * div;
-                div /= 10;
+            for div in [1000, 100, 10, 1] {
+                out = (out << 4) | (rest / div) as u16;
+                rest %= div;
             }
             if negative {
                 out |= 0x8000;
@@ -730,6 +729,42 @@ mod tests {
         assert_eq!(
             write_int64(ModbusDataType::BcdSigned, -32768).unwrap(),
             vec![0x8768]
+        );
+    }
+
+    /// The registers C's `writePlcInt64` gives for values four digits cannot
+    /// hold, on both sides of its 32-bit cut.
+    #[test]
+    fn a_bcd_value_past_four_digits_writes_c_s_registers() {
+        for (value, unsigned, signed) in [
+            (9999i64, 0x9999u16, 0x9999u16),
+            (10000, 0xa000, 0xa000),
+            (-1, 0xffff, 0x8001),
+            (-1234, 0xfffc, 0x9234),
+            (i32::MAX as i64, 0xb647, 0x8001),
+            (i32::MAX as i64 + 1, 0xfff8, 0xfff8),
+            (1 << 32, 0x0000, 0x0000),
+            ((1 << 32) + 5, 0x0005, 0x0005),
+            (i32::MIN as i64, 0xfff8, 0xfff8),
+            (i64::MAX, 0xffff, 0x8001),
+            (i64::MIN, 0x0000, 0x0000),
+            (i64::MIN + 808, 0x0808, 0x0808),
+        ] {
+            for (dt, reg) in [
+                (ModbusDataType::BcdUnsigned, unsigned),
+                (ModbusDataType::BcdSigned, signed),
+            ] {
+                assert_eq!(
+                    write_int64(dt, value).unwrap(),
+                    vec![reg],
+                    "{} {value}",
+                    dt.as_str()
+                );
+            }
+        }
+        assert_eq!(
+            write_float(ModbusDataType::BcdSigned, -1e30).unwrap(),
+            vec![0]
         );
     }
 

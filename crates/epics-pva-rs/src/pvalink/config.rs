@@ -188,8 +188,10 @@ pub struct PvaLinkConfig {
     /// OUT only.
     pub defer: bool,
     /// When true a `write` issued while the channel is down is held and
-    /// sent once it connects; a disconnect still cancels a put already
-    /// sent. Mirrors pvxs `pvaLinkConfig::retry`.
+    /// sent once it connects. A value whose put lost its circuit unanswered
+    /// goes again, so the target may take it twice; any answer, a refusal
+    /// too, ends it, and a forward goes out once. Mirrors pvxs
+    /// `pvaLinkConfig::retry`.
     /// Without it, a Put on a disconnected link fails immediately.
     /// OUT only.
     pub retry: bool,

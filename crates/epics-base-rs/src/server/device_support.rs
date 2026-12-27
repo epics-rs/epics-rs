@@ -1107,6 +1107,22 @@ pub trait DeviceSupport: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Stores in `record`, and in `common` as `precord->time`, what a driver's
+    /// callback left with the device since the last call, and returns the post
+    /// that goes with it. A callback that
+    /// comes with the driver's port locked must not wait for the record's
+    /// lock, whose holder may be waiting for the port: it leaves the value
+    /// with the device and calls
+    /// [`AsyncDbHandle::owe_landing`](crate::server::database::AsyncDbHandle::owe_landing),
+    /// which has this called. Default: nothing left.
+    fn land_callback(
+        &mut self,
+        _record: &mut dyn Record,
+        _common: &mut CommonFields,
+    ) -> Option<DevicePost> {
+        None
+    }
+
     /// Whether this device drives record processing from its own callback
     /// channel independently of the runtime `SCAN` menu.
     ///
@@ -1196,11 +1212,15 @@ pub trait DeviceSupport: Send + Sync + 'static {
     /// C's second `write_xxx` call: the pass that completes a
     /// [`WriteStart::Pending`] write runs it where `writeValue` runs, so
     /// IVOA can skip it (`boRecord.c:221-245`), and before `monitor()`. It
-    /// takes the write's result for [`Self::last_alarm`], raised next, may
-    /// set the record's fields (`devMW100_bo.c:192-200` drops a trigger's VAL to 0), and
-    /// requests a driver callback devAsyn deferred while the write held the
-    /// record (`devAsynInt32.c:1013-1018`). Default no-op.
+    /// takes the write's result for [`Self::last_alarm`], raised next, and may
+    /// set the record's fields (`devMW100_bo.c:192-200` drops a trigger's VAL to 0).
+    /// Default no-op.
     fn async_write_completed(&mut self, _record: &mut dyn Record) {}
+
+    /// The record's PACT is released, whichever way its processing ended:
+    /// IVOA and simulation end a [`WriteStart::Pending`] write without
+    /// [`Self::async_write_completed`]. Default no-op.
+    fn pact_released(&mut self) {}
 
     /// Whether a driver-callback (`asyn:READBACK`) processing cycle replaces
     /// this device's output stage with a value readback.
@@ -1446,7 +1466,7 @@ pub trait DeviceSupport: Send + Sync + 'static {
 /// derive the initial severity. A record whose device support has
 /// produced no value is still undefined, and says so.
 ///
-/// The device is attached (`instance.device = Some(dev)`) regardless
+/// The device is attached ([`DeviceSlot::Here`]) regardless
 /// of init outcome so the record is addressable; a failed init leaves
 /// the alarm set.
 ///
@@ -1484,9 +1504,109 @@ pub fn attach_device_to_record(instance: &mut RecordInstance, mut dev: Box<dyn D
     let name = instance.name.to_str_lossy().into_owned();
     dev.set_record_info(&name, instance.common.scan);
     dev.apply_record_info(instance.info());
-    instance.device = Some(dev);
+    instance.device = DeviceSlot::Here(dev);
     // `CycleFacts::device_posts` is the device's.
     instance.invalidate_plan();
+}
+
+/// A record's device object. One that is out is not "no device": what asks
+/// for the device of a record answers [`Self::Lent`] on its own.
+#[derive(Default)]
+pub enum DeviceSlot {
+    /// C's `dset` with no object of this port behind it: a soft dset, or NULL.
+    #[default]
+    Empty,
+    Here(Box<dyn DeviceSupport>),
+    /// Taken out for a call of its own, which puts it back.
+    Lent(LentTo),
+}
+
+/// The call a device object is out for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LentTo {
+    /// Its `init_record`: C's record is not initialised yet.
+    Init,
+    /// Any other dset call.
+    Call,
+}
+
+impl LentTo {
+    /// What refuses a request that needs the device meanwhile.
+    pub(crate) fn refusal(self) -> crate::error::DbStatus {
+        match self {
+            Self::Init => crate::error::DbStatus::NOT_INIT,
+            Self::Call => crate::error::DbStatus::BLOCKED,
+        }
+    }
+}
+
+impl DeviceSlot {
+    pub fn here(&self) -> Option<&dyn DeviceSupport> {
+        match self {
+            Self::Here(dev) => Some(&**dev),
+            Self::Empty | Self::Lent(_) => None,
+        }
+    }
+
+    pub fn here_mut(&mut self) -> Option<&mut (dyn DeviceSupport + 'static)> {
+        match self {
+            Self::Here(dev) => Some(&mut **dev),
+            Self::Empty | Self::Lent(_) => None,
+        }
+    }
+
+    pub fn lent(&self) -> Option<LentTo> {
+        match self {
+            Self::Lent(to) => Some(*to),
+            Self::Empty | Self::Here(_) => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Take the device out for a call, after which [`Self::give_back`] owes
+    /// it. `None`, with nothing moved, when it is not here.
+    pub(crate) fn lend(&mut self, to: LentTo) -> Option<Box<dyn DeviceSupport>> {
+        match std::mem::replace(self, Self::Lent(to)) {
+            Self::Here(dev) => Some(dev),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// The end of [`Self::lend`]'s call. A slot bound anew meanwhile has no
+    /// place for the device, whose C dset is `del_record`ed instead.
+    pub(crate) fn give_back(&mut self, mut dev: Box<dyn DeviceSupport>) {
+        match self {
+            Self::Lent(_) => *self = Self::Here(dev),
+            Self::Empty | Self::Here(_) => {
+                let _ = dev.del_record();
+            }
+        }
+    }
+
+    /// The end of a call that unwound and freed the device.
+    pub(crate) fn lose(&mut self, to: LentTo) {
+        if self.lent() == Some(to) {
+            *self = Self::Empty;
+        }
+    }
+
+    /// Unbind the device for good, leaving [`Self::Empty`]; a lent one stays
+    /// lent.
+    pub(crate) fn remove(&mut self) -> Option<Box<dyn DeviceSupport>> {
+        match std::mem::take(self) {
+            Self::Here(dev) => Some(dev),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
 }
 
 /// Which init leaves an [`OwedDeviceInit`]: pass 1's tail runs after it.
@@ -1542,6 +1662,7 @@ pub(crate) fn init_device_support(
     instance: &mut RecordInstance,
     stage: InitStage,
 ) -> Option<OwedDeviceInit> {
+    let InitLoan(instance) = &mut InitLoan(instance);
     let (mut dev, saved) = begin_device_init(instance)?;
     if dev.lends_held() {
         return Some(OwedDeviceInit { dev, saved, stage });
@@ -1549,6 +1670,17 @@ pub(crate) fn init_device_support(
     let outcome = dev.init_common(&mut *instance.record, &mut instance.common);
     finish_device_init(instance, dev, saved, outcome);
     None
+}
+
+/// Ends the loan of an init that unwinds with the record's borrow up.
+struct InitLoan<'a>(&'a mut RecordInstance);
+
+impl Drop for InitLoan<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.device.lose(LentTo::Init);
+        }
+    }
 }
 
 /// [`init_device_support`] up to the dset call: the device and the saved
@@ -1560,7 +1692,10 @@ fn begin_device_init(
     if let Some(soft) = instance.common.dtyp.soft() {
         instance.record.init_soft_dset(soft);
     }
-    let Some(mut dev) = instance.device.take() else {
+    if instance.device.lent().is_some() {
+        return None;
+    }
+    let Some(mut dev) = instance.device.lend(LentTo::Init) else {
         let row = crate::server::record::dev_sup_of(
             instance.record.record_type(),
             instance.common.dtyp.as_str(),
@@ -1646,7 +1781,7 @@ fn finish_device_init(
     } else {
         status
     };
-    instance.device = Some(dev);
+    instance.device.give_back(dev);
 }
 
 /// The dset's own write of `prec->udf` from inside its `init_record`.
@@ -1802,7 +1937,7 @@ mod tests {
             "C `bad: pr->pact = 1` — the record must be dead"
         );
         assert!(
-            instance.device.is_some(),
+            instance.device.here().is_some(),
             "a dead record is still addressable; only processing stops"
         );
     }
@@ -1852,7 +1987,7 @@ mod tests {
         assert_eq!(failed.common.stat, live.common.stat);
         assert_eq!(failed.dset_init, DsetInit::Failed);
         assert!(
-            failed.device.is_some(),
+            failed.device.here().is_some(),
             "device is still attached so the record is addressable"
         );
     }

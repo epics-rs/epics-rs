@@ -336,3 +336,36 @@ async fn an_unresolved_external_target_defaults_to_the_scalar_buffer() {
         "no cached element count ⇒ C's nelm=1 default ⇒ &oval ⇒ IVOV"
     );
 }
+
+/// A put admitted before the link knows its target takes the buffer of the
+/// target found when it is written.
+#[epics_macros_rs::epics_test]
+async fn a_put_admitted_without_a_shape_takes_the_buffer_of_the_target_it_meets() {
+    for (found, want) in [
+        (None, EpicsValue::Double(42.0)),
+        (Some(1), EpicsValue::Double(42.0)),
+        (Some(3), EpicsValue::DoubleArray(vec![7.0, 7.0, 7.0].into())),
+    ] {
+        let db = PvDatabase::new();
+        let last_put = Arc::new(Mutex::new(None));
+        let lset = |element_count| {
+            Arc::new(CountingLset {
+                element_count,
+                last_put: last_put.clone(),
+            })
+        };
+        db.register_link_set("ca", lset(None)).await;
+        db.process_cp_links_on_connect().await;
+        db.add_record("AC", Box::new(invalid_ivov_record(1, 3, "EXT CA")))
+            .await
+            .unwrap();
+        let mut v = epics_base_rs::server::database::ProcStack::new();
+        db.process_record_with_links("AC", &mut v).await.unwrap();
+        assert_eq!(*last_put.lock().unwrap(), None, "no worker runs yet");
+
+        db.register_link_set("ca", lset(found)).await;
+        db.ca_link_init();
+        db.sync_external_link_puts().await;
+        assert_eq!(*last_put.lock().unwrap(), Some(want), "{found:?}");
+    }
+}

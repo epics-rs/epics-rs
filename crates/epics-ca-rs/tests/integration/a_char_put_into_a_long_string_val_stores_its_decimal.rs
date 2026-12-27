@@ -16,7 +16,6 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use epics_base_rs::runtime::task::block_on_sync;
 use epics_base_rs::server::database::PvDatabase;
@@ -37,7 +36,6 @@ record(printf,"LS:P") { field(SIZV,"41") field(SCAN,"Event") field(EVNT,"99") }
 const DBR_STRING: u16 = 0;
 const DBR_CHAR: u16 = 4;
 const DBR_LONG: u16 = 5;
-const READ_TIMEOUT: Duration = Duration::from_millis(2000);
 
 struct Raw {
     sock: TcpStream,
@@ -46,7 +44,8 @@ struct Raw {
 impl Raw {
     fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).expect("connect");
-        sock.set_read_timeout(Some(READ_TIMEOUT)).expect("timeout");
+        sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("timeout");
         let mut raw = Self { sock };
         let mut h = CaHeader::new(CA_PROTO_VERSION);
         h.count = CA_MINOR_VERSION;

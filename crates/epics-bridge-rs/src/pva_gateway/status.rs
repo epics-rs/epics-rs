@@ -13,6 +13,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
     Instant, Period, Reactor, TaskHandle, deadline_after, sleep_until,
 };
@@ -29,7 +30,7 @@ use epics_pva_rs::server_native::source::{
     MonitorStream, MonitorUpdate, OpError, SourceRead,
 };
 use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use super::channel_cache::ChannelCache;
 use super::lookups::Lookups;

@@ -20,11 +20,12 @@ use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 
 use super::channel_io::{self, ChannelTarget, DbAccessChannel, decode_counted};
+use super::db_access::GetFailed;
 use super::dbr_delivery::{DeliveryStage, with_live_options};
 use super::filters::FilterChain;
 use super::link_set::{
     DynLinkSet, EnumString, LinkDbfType, LinkDiagnostics, LinkMetadata, LinkPutDone, LinkPutOp,
-    LinkRef, LinkSerial, LinkSet, LinkShape, PutAdmission, StagedValue,
+    LinkRef, LinkSerial, LinkSet, LinkShape, OpenPass, PutAdmission, StagedValue,
 };
 use super::{
     CaLinkGet, CaLinkInit, ExternalCpProcess, LinkEventStore, LinkHolder, LinkRead, LinkStamp,
@@ -63,6 +64,8 @@ pub(crate) struct CaLinks {
     /// one PV are two channels.
     routes: RwLock<HashMap<LinkSerial, (RecordName, Route)>>,
     network: RwLock<Option<DynLinkSet>>,
+    /// Told of each change of `network`.
+    network_changes: tokio::sync::watch::Sender<()>,
     /// [`Self::isolate`] ran: `network` stays empty.
     isolated: AtomicBool,
     /// `dbCaTask` connects no channel before `dbCaRun` (`dbCa.c:1106-1108`),
@@ -94,6 +97,7 @@ impl CaLinks {
             db,
             routes: RwLock::new(HashMap::new()),
             network: RwLock::new(None),
+            network_changes: tokio::sync::watch::Sender::new(()),
             isolated: AtomicBool::new(false),
             ca_run,
             events: Arc::new(LocalEvents {
@@ -109,6 +113,7 @@ impl CaLinks {
     pub(crate) fn set_network(&self, lset: DynLinkSet) {
         if !self.isolated.load(Ordering::Acquire) {
             *self.network.write() = Some(lset);
+            self.network_changes.send_replace(());
         }
     }
 
@@ -118,6 +123,7 @@ impl CaLinks {
     pub(crate) fn isolate(&self) {
         self.isolated.store(true, Ordering::Release);
         *self.network.write() = None;
+        self.network_changes.send_replace(());
     }
 
     /// Whether `link` has anything to connect to: a name this database
@@ -171,7 +177,7 @@ impl CaLinks {
             .map(|(_, route)| matches!(route, Route::Local(_)))
     }
 
-    fn network(&self) -> Option<DynLinkSet> {
+    pub(crate) fn network(&self) -> Option<DynLinkSet> {
         self.network.read().clone()
     }
 
@@ -183,6 +189,11 @@ impl CaLinks {
     /// No program installed a CA client, where one may be.
     pub(super) fn lacks_client(&self) -> bool {
         !self.isolated.load(Ordering::Acquire) && self.client_service().is_none()
+    }
+
+    /// Changes whenever [`Self::lacks_client`] may.
+    pub(super) fn network_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.network_changes.subscribe()
     }
 
     /// `local` over the link's local channel, else `net` over the network
@@ -478,16 +489,14 @@ impl LinkSet for CaLinks {
             // With no network half the link can never connect; dropping
             // `init` releases `dbCaRun` rather than holding it forever.
             None => match self.network() {
-                // `dbCaTask` services no `CA_CONNECT` before `dbCaRun`
-                // (`dbCa.c:1106-1108`), and by then `dbInitServers` has bound
-                // this IOC's own server: an earlier first search could be lost.
-                Some(net) => {
-                    self.ca_run.reached().await;
-                    net.connect_link(link, init).await
-                }
+                Some(net) => net.connect_link(link, init).await,
                 None => drop(init),
             },
         }
+    }
+
+    fn begin_open_pass(&self) -> Option<OpenPass> {
+        self.network()?.begin_open_pass()
     }
 
     /// A link not routed yet starts after this, from the routes lock
@@ -514,16 +523,9 @@ impl LinkSet for CaLinks {
         }
     }
 
-    fn ioc_built(&self) {
-        if let Some(net) = self.network() {
-            net.ioc_built();
-        }
-    }
-
     /// `dbCaPutLinkCallback`'s `!pca->isConnected || !pca->hasWriteAccess`
     /// (`dbCa.c:529-532`); a local channel has every right
-    /// (`cacChannel::accessRights`). An unopened link is staged, and its
-    /// put performs the open.
+    /// (`cacChannel::accessRights`).
     fn put_admission(&self, link: LinkRef<'_>) -> PutAdmission {
         if !self.ca_run.has_run() {
             return PutAdmission::Refused;
@@ -596,7 +598,10 @@ impl LinkSet for CaLinks {
         }
         match self.open(link).await {
             Some(local) => match value.take_to_wait() {
-                Ok((value, op)) => local.write(name, holder, value, op).await,
+                Ok((value, op)) => match value.for_target(self.link_shape(link)) {
+                    Some(value) => local.write(name, holder, value, op).await,
+                    None => (LinkPutDone::Callback, Ok(())),
+                },
                 Err(removed) => removed,
             },
             None => match self.network() {
@@ -1295,7 +1300,7 @@ impl LinkMonitor {
             Feed::Native(first) => {
                 // dbCa's native monitor is of count 0 (`dbCa.c:1225-1228`).
                 match self.notify.state_notify(event, 0) {
-                    Some(snapshot) => {
+                    Some(Ok(snapshot)) => {
                         let string_wanted = state.input_string.load(Ordering::Relaxed);
                         if state
                             .store
@@ -1306,8 +1311,8 @@ impl LinkMonitor {
                             state.process.request();
                         }
                     }
-                    // `callStateNotify`'s `ECA_GETFAIL`: dbCa keeps the last value.
-                    None => {
+                    // `ECA_GETFAIL`: dbCa keeps the last value.
+                    Some(Err(GetFailed)) | None => {
                         tracing::debug!("local CA link event not deliverable, keeping last value")
                     }
                 }
@@ -1322,6 +1327,7 @@ impl LinkMonitor {
                 if self
                     .notify
                     .state_notify(event, 1)
+                    .and_then(Result::ok)
                     .is_some_and(|s| state.store.note_string(&state.string, s))
                 {
                     state.process.request();
@@ -1651,20 +1657,36 @@ pub(super) struct StateNotify {
 
 impl StateNotify {
     /// `dbContext::callStateNotify` (`dbContext.cpp:141-189`): the event as
-    /// a `dbr_type` value of `count` elements, 0 for its current count.
-    pub(super) fn state_notify(&self, event: MonitorEvent, count: u32) -> Option<Snapshot> {
+    /// a `dbr_type` value of `count` elements, 0 for its current count, or
+    /// the failed get C reports as `ECA_GETFAIL`. `None` is no event: the
+    /// channel's filters dropped it, or the database is gone.
+    pub(super) fn state_notify(
+        &self,
+        event: MonitorEvent,
+        count: u32,
+    ) -> Option<Result<Snapshot, GetFailed>> {
         let mut read = None;
         let update = with_live_options(self.dbr_type, Cow::Owned(event), &mut read, || {
             let db = PvDatabase {
                 inner: self.db.upgrade()?,
             };
             channel_io::get_full_snapshot(&db, &self.target)
-        })?;
+        });
+        let Some(update) = update else {
+            return (self.db.strong_count() > 0).then_some(Err(GetFailed));
+        };
+        let place = update.place();
         let mut log = None;
         let delivery = update.prepare(&self.stage, count, &mut log)?;
         let mut buf = Vec::new();
-        delivery.encode_dbr_into(&mut buf, self.dbr_type).ok()?;
-        decode_counted(self.dbr_type, buf, delivery.count(), count)
+        let mut got = delivery
+            .encode_dbr_into(&mut buf, self.dbr_type)
+            .ok()
+            .and_then(|()| decode_counted(self.dbr_type, buf, delivery.count(), count));
+        if let Some(got) = &mut got {
+            got.place = place;
+        }
+        Some(got.ok_or(GetFailed))
     }
 }
 

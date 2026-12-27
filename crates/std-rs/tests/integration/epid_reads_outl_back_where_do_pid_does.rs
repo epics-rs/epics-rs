@@ -3,18 +3,19 @@
 //! processes the `PP` target nor takes its `MS` severity.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::alarm_status;
+use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 
 use crate::common::serve;
 
 const DSETS: &[&str] = &["Soft Channel", "Async Soft Channel"];
 
-/// One process of an epid on its feedback-on edge: how often the OUTL target
-/// processed, then the epid's STAT, SEVR and I.
-async fn edge(dtyp: &str, fmod: &str, fields: &str) -> [f64; 4] {
+async fn epid(dtyp: &str, fmod: &str, fields: &str) -> (Arc<PvDatabase>, ScanOwner) {
     std_rs::register_std_dbd();
     let records = format!(
         r#"
@@ -30,17 +31,28 @@ record(epid, "PID") {{
 }}
 "#
     );
-    let (db, _scan) = serve(
+    serve(
         IocBuilder::new()
             .register_record_type("epid", || Box::new(std_rs::EpidRecord::default()))
             .db_string(&records, &HashMap::new())
             .unwrap(),
     )
-    .await;
+    .await
+}
+
+/// Processes the epid: how often the OUTL target has processed, then the
+/// epid's STAT, SEVR and I.
+async fn process(db: &Arc<PvDatabase>) -> [f64; 4] {
     db.put_record_field_from_ca("PID", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     ["COUNT", "PID.STAT", "PID.SEVR", "PID.I"].map(|pv| db.get_pv(pv).unwrap().to_f64().unwrap())
+}
+
+/// One process of an epid on its feedback-on edge.
+async fn edge(dtyp: &str, fmod: &str, fields: &str) -> [f64; 4] {
+    let (db, _scan) = epid(dtyp, fmod, fields).await;
+    process(&db).await
 }
 
 async fn on_every_edge(fields: &str, want: [f64; 4]) {
@@ -62,11 +74,17 @@ async fn an_undefined_epid_reads_nothing_back() {
 
 #[epics_base_rs::epics_test]
 async fn a_pass_inside_mdt_reads_nothing_back() {
-    on_every_edge(
-        r#"field(STPL, "5") field(INP, "CV") field(MDT, "1000")"#,
-        [0.0, 0.0, 0.0, 0.0],
-    )
-    .await;
+    let fields = r#"field(STPL, "5") field(INP, "CV") field(MDT, "1000") field(FBON, "0")"#;
+    for dtyp in DSETS {
+        for fmod in ["PID", "Max/Min"] {
+            let (db, _scan) = epid(dtyp, fmod, fields).await;
+            process(&db).await;
+            db.put_record_field_from_ca("PID", "FBON", EpicsValue::Short(1))
+                .await
+                .unwrap();
+            assert_eq!(process(&db).await, [0.0; 4], "{dtyp}, {fmod}");
+        }
+    }
 }
 
 #[epics_base_rs::epics_test]

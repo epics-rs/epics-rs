@@ -1189,7 +1189,8 @@ impl InterruptManager {
     /// RAII [`SyncCallbackSubscription`]; dropping it unregisters the callback
     /// and waits out a call in progress on another thread.
     /// The callback must be cheap (it runs on the port-actor thread) and must
-    /// not call back into the interrupt system.
+    /// not call back into the interrupt system, nor wait for a port that sends
+    /// arrays to this one: that port's frame may be waiting for this thread.
     pub fn register_sync_callback<F>(
         &self,
         filter: InterruptFilter,

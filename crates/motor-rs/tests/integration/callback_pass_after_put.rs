@@ -8,12 +8,15 @@
 //! move in flight, with none it ends the move early.
 
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use asyn_rs::interfaces::motor::MotorStatus;
+use epics_base_rs::runtime::sync::mpsc;
+use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
-use epics_base_rs::server::device_support::DeviceSupport;
-use epics_base_rs::server::record::{Record, ScanType};
+use epics_base_rs::server::device_support::{DeviceSlot, DeviceSupport};
+use epics_base_rs::server::record::{ProcessCompletion, Record, ScanType};
 use epics_base_rs::types::EpicsValue;
 use motor_rs::MotorRecord;
 use motor_rs::device_state::{
@@ -23,7 +26,8 @@ use motor_rs::device_support::MotorDeviceSupport;
 use motor_rs::flags::{MotorCommand, MstaFlags};
 use motor_rs::poll_loop::ToAxis;
 use motor_rs::trace::{MotorTrace, TraceUser};
-use tokio::sync::mpsc;
+
+use crate::common::medium_band_held;
 
 /// The retries a stale pass would spend: with some left it retries the
 /// move, with none it ends it.
@@ -118,7 +122,7 @@ impl Rig {
             let arc = db.get_record("M1").unwrap();
             let mut inst = arc.write();
             inst.common.dtyp = "simMotor".into();
-            inst.device = Some(Box::new(dev));
+            inst.device = DeviceSlot::Here(Box::new(dev));
         }
         // The poller's startup post, before the gate.
         assert!(axis.post(at(0.0)).is_empty());
@@ -150,6 +154,12 @@ impl Rig {
         }
     }
 
+    /// The write of `mv` returned, and its `asynCallback` has run.
+    fn move_done(&self, mv: &MotorCommand) {
+        self.axis.move_done(self.record, mv);
+        self.axis.run_callbacks();
+    }
+
     async fn put_val(&self, val: f64) {
         self.db
             .put_record_field_from_ca_no_notify("M1", "VAL", EpicsValue::Double(val))
@@ -170,6 +180,26 @@ impl Rig {
         while self.io_intr.try_recv().is_ok() {
             self.pass().await;
         }
+    }
+
+    /// The motion sent last ends at `raw`, and its settle delay begins.
+    async fn motion_ends(&mut self, raw: f64) {
+        let mv = self.commands().into_iter().find(|c| c.is_move()).unwrap();
+        self.post(at(raw));
+        self.move_done(&mv);
+        self.serve_pulses().await;
+        medium_band_drained();
+    }
+
+    async fn delay_over(&mut self, raw: f64) {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, self.delay_pulse.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        self.pass().await;
+        self.post(at(raw));
+        self.serve_pulses().await;
+        medium_band_drained();
     }
 
     /// The commands the record's passes queued since the last call.
@@ -244,6 +274,23 @@ fn assert_in_flight(rtry: i16, moves: &[MotorCommand], raw: f64, fields: &str) {
     );
 }
 
+fn medium_band_drained() {
+    band_drained(CallbackPriority::Medium);
+}
+
+/// The band an answered put's callback runs on.
+fn low_band_drained() {
+    band_drained(CallbackPriority::Low);
+}
+
+fn band_drained(band: CallbackPriority) {
+    let (done, drained) = std::sync::mpsc::channel();
+    drop(spawn_background(band, async move {
+        let _ = done.send(());
+    }));
+    drained.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+}
+
 /// `statusCallback` for a post before the put.
 #[tokio::test]
 async fn a_status_pass_does_not_land_after_a_later_put() {
@@ -265,10 +312,50 @@ async fn a_move_done_pass_does_not_land_after_a_later_put() {
         // The write's own post lands while the move is pending, then the
         // write returns.
         rig.post(at(10000.0));
-        rig.axis.move_done(rig.record, &mv);
+        rig.move_done(&mv);
         assert_eq!(rig.field("DMOV"), EpicsValue::Short(1), "RTRY {rtry}");
         let (moves, fields) = rig.after_put(20.0).await;
         assert_in_flight(rtry, &moves, 20000.0, &fields);
+    }
+}
+
+/// The same post, its pass kept waiting until the put's move is queued:
+/// the pending move takes it as `dbScanLock` lets `statusCallback` in after
+/// the put (devMotorAsyn.c:755-762).
+#[tokio::test]
+async fn a_status_callback_that_waits_past_a_put_ends_no_move() {
+    for rtry in RTRY {
+        let mut rig = Rig::new(controller(), rtry).await;
+        let release = medium_band_held();
+        rig.post(at(0.0));
+        rig.put_val(10.0).await;
+        release.send(()).unwrap();
+        rig.axis.run_callbacks();
+        let (moves, fields) = rig.outcome();
+        assert_in_flight(rtry, &moves, 10000.0, &fields);
+    }
+}
+
+/// The write's post and its return, both waiting past the next put, reach
+/// the record in their order: the pass of the return reads the post, and
+/// goes on to the put's target.
+#[tokio::test]
+async fn callbacks_that_wait_past_a_put_keep_their_order() {
+    for rtry in RTRY {
+        let mut rig = Rig::new(controller(), rtry).await;
+        rig.put_val(10.0).await;
+        let mv = rig.commands().into_iter().find(|c| c.is_move()).unwrap();
+        let release = medium_band_held();
+        rig.post(at(10000.0));
+        rig.axis.move_done(rig.record, &mv);
+        rig.put_val(20.0).await;
+        assert_eq!(rig.field("DRBV"), EpicsValue::Double(0.0), "RTRY {rtry}");
+        release.send(()).unwrap();
+        rig.axis.run_callbacks();
+        let (moves, fields) = rig.outcome();
+        assert!(moved_to(&moves, 20000.0), "RTRY {rtry}: {moves:?}");
+        assert!(fields.starts_with("DMOV=Short(0)"), "RTRY {rtry}: {fields}");
+        assert_eq!(rig.field("DRBV"), EpicsValue::Double(10.0), "RTRY {rtry}");
     }
 }
 
@@ -370,7 +457,6 @@ async fn a_put_between_a_model1_copy_and_its_pass_reads_the_copy() {
 /// (motorRecord.cc:1487-1491); the callback's own pass stops the jog.
 #[tokio::test]
 async fn a_jog_release_that_read_a_model1_post_stops_on_its_pass() {
-    use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
     let mut rig = Rig::new(model1(), 0).await;
     for (field, value) in [
         ("JVEL", EpicsValue::Double(1.0)),
@@ -389,10 +475,7 @@ async fn a_jog_release_that_read_a_model1_post_stops_on_its_pass() {
     );
     // motordrvCom's band (motordrvCom.cc:347), held so that the post's
     // pass queues behind the release.
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    drop(spawn_background(CallbackPriority::Medium, async move {
-        let _ = held.recv();
-    }));
+    let release = medium_band_held();
     rig.post(MotorStatus {
         done: false,
         moving: true,
@@ -403,11 +486,7 @@ async fn a_jog_release_that_read_a_model1_post_stops_on_its_pass() {
         .await
         .unwrap();
     release.send(()).unwrap();
-    let (done, drained) = std::sync::mpsc::channel();
-    drop(spawn_background(CallbackPriority::Medium, async move {
-        let _ = done.send(());
-    }));
-    drained.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    medium_band_drained();
     let stop = rig.commands();
     assert!(
         stop.iter().any(|c| matches!(c, MotorCommand::Stop { .. })),
@@ -426,7 +505,7 @@ async fn a_put_after_the_settle_delay_expires_moves_on_the_expiry_pass() {
     rig.put_val(10.0).await;
     let mv = rig.commands().into_iter().find(|c| c.is_move()).unwrap();
     rig.post(at(10000.0));
-    rig.axis.move_done(rig.record, &mv);
+    rig.move_done(&mv);
     assert_eq!(rig.field("MIP"), EpicsValue::UShort(0x420));
     tokio::time::timeout(fact_budget::FACT_BUDGET, rig.delay_pulse.recv())
         .await
@@ -436,6 +515,56 @@ async fn a_put_after_the_settle_delay_expires_moves_on_the_expiry_pass() {
     rig.pass().await;
     let (moves, fields) = rig.outcome();
     assert_in_flight(10, &moves, 20000.0, &fields);
+}
+
+/// A put callback that waits is answered once no motion is to come: the target
+/// put again in the settle delay ends with the move (1054-1073), another one
+/// with its own.
+#[tokio::test]
+async fn a_put_callback_in_the_settle_delay_comes_after_the_last_motion() {
+    for user in [controller(), model1(), motor_sim()] {
+        for (rtry, val) in [(0, 10.0), (1, 10.0), (0, 20.0), (1, 20.0)] {
+            let case = format!("{user:?} RTRY {rtry} VAL {val}");
+            let mut rig = Rig::build(user.clone(), rtry, 0.1, false).await;
+            rig.put_val(10.0).await;
+            for retry in 0..=rtry {
+                if retry != 0 {
+                    rig.delay_over(5000.0).await;
+                }
+                rig.motion_ends(5000.0).await;
+            }
+            assert_eq!(rig.field("DMOV"), EpicsValue::Short(0), "{case}");
+            let put = rig
+                .db
+                .put_record_field_from_ca("M1", "VAL", EpicsValue::Double(val))
+                .await
+                .unwrap();
+            let ProcessCompletion::Async(put) = put else {
+                panic!("{case}: answered ahead of the end");
+            };
+            let mut put = Box::pin(async move { put.await.is_ok() });
+            assert!(rig.outcome().0.is_empty(), "{case}");
+            rig.delay_over(5000.0).await;
+            if val != 10.0 {
+                low_band_drained();
+                let answer = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
+                assert_eq!(answer, Poll::Pending, "{case}");
+                rig.motion_ends(20000.0).await;
+                rig.delay_over(20000.0).await;
+            }
+            assert_eq!(rig.field("DMOV"), EpicsValue::Short(1), "{case}");
+            let answer = tokio::time::timeout(fact_budget::FACT_BUDGET, put).await;
+            assert_eq!(answer, Ok(true), "{case}");
+            rig.pass().await;
+            rig.post(at(if val == 10.0 { 5000.0 } else { 20000.0 }));
+            rig.serve_pulses().await;
+            let (moves, fields) = rig.outcome();
+            assert!(moves.is_empty(), "{case}: {moves:?}");
+            assert!(fields.starts_with("DMOV=Short(1)"), "{case}: {fields}");
+            let missed = EpicsValue::Short(i16::from(rtry == 1 && val == 10.0));
+            assert_eq!(rig.field("MISS"), missed, "{case}");
+        }
+    }
 }
 
 /// Whether the settle delay's expiry asked for a pass, and MIP after one: C's
@@ -448,7 +577,7 @@ async fn the_settle_delay_expiry(stop: bool) -> (bool, EpicsValue) {
     rig.put_val(10.0).await;
     let mv = rig.commands().into_iter().find(|c| c.is_move()).unwrap();
     rig.post(at(10000.0));
-    rig.axis.move_done(rig.record, &mv);
+    rig.move_done(&mv);
     assert_eq!(rig.field("MIP"), EpicsValue::UShort(0x420));
     let pulsed = if stop {
         rig.db.scan_control().stop();
@@ -489,7 +618,7 @@ async fn the_settle_delay_requested_before_binding(stop: bool) -> (bool, EpicsVa
     rig.put_val(10.0).await;
     let mv = rig.commands().into_iter().find(|c| c.is_move()).unwrap();
     rig.post(at(10000.0));
-    rig.axis.move_done(rig.record, &mv);
+    rig.move_done(&mv);
     rig.pass().await;
     assert_eq!(rig.field("MIP"), EpicsValue::UShort(0x420));
     rig.state

@@ -1,0 +1,9 @@
+1..8
+ok  1 - initializers
+ok  2 - elements of an array
+ok  3 - assignments
+ok  4 - a ?: of two
+ok  5 - a value a function returns
+ok  6 - an argument of a function
+ok  7 - a cast
+ok  8 - a pointer without a type of its own

@@ -26,7 +26,7 @@ use std::time::Duration;
 use epics_base_rs::runtime::sync::oneshot;
 use epics_base_rs::server::snapshot::DbrClass;
 use epics_base_rs::types::EpicsValue;
-#[cfg(feature = "experimental-rust-tls")]
+#[cfg(all(target_os = "linux", feature = "experimental-rust-tls"))]
 use epics_ca_rs::client::CaClientConfig;
 use epics_ca_rs::client::{CaChannel, CaClient, DbrType};
 use epics_ca_rs::protocol::{
@@ -226,6 +226,11 @@ impl Mock {
     }
 }
 
+fn polled(socket: &TcpStream) -> impl Read + Write {
+    // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
+    fact_budget::with_read_timeout(socket, Duration::from_millis(50))
+}
+
 struct Circuit {
     halt: Arc<AtomicBool>,
     answering: Arc<AtomicBool>,
@@ -239,16 +244,12 @@ struct Circuit {
 
 impl Circuit {
     fn serve(self, socket: TcpStream) {
-        self.serve_over(&socket, &socket);
+        self.serve_over(&socket, polled(&socket));
     }
 
-    /// The circuit read and written through `stream`, which runs on `socket`
-    /// itself: on Windows a second handle has a read timeout of its own.
+    /// The circuit read and written through `stream`, which runs on
+    /// [`polled`] `socket`.
     fn serve_over(self, socket: &TcpStream, mut stream: impl Read + Write) {
-        socket
-            // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
         let mut pending = Vec::new();
         let mut chunk = vec![0u8; 1 << 16];
         let mut subscription = None;
@@ -263,7 +264,10 @@ impl Circuit {
                 match ask {
                     Ok(Ask::Unread(tx)) => {
                         let mut all = vec![0u8; 64 << 20];
-                        let _ = tx.send(socket.peek(&mut all).unwrap_or(0));
+                        socket.set_nonblocking(true).unwrap();
+                        let unread = socket.peek(&mut all).unwrap_or(0);
+                        socket.set_nonblocking(false).unwrap();
+                        let _ = tx.send(unread);
                     }
                     Ok(Ask::Post(tx)) => {
                         let subid = subscription.expect("subscribed before the post");
@@ -732,7 +736,7 @@ async fn a_shutdown_leaves_its_puts_to_a_tls_server_busy_for_seconds() {
         |_| (),
         move |circuit, socket| {
             let tls = ServerConnection::new(config.clone()).expect("a TLS server");
-            circuit.serve_over(&socket, StreamOwned::new(tls, &socket));
+            circuit.serve_over(&socket, StreamOwned::new(tls, polled(&socket)));
         },
     );
     let client = CaClient::new_with_config(CaClientConfig {

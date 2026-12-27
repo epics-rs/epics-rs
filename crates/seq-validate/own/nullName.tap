@@ -1,0 +1,10 @@
+1..9
+ok  1 - the macro is not defined
+ok  2 - pvAssignSubst of a null pointer
+ok  3 - unassigns the variable
+ok  4 - an element, by an unset variable
+ok  5 - the other element stays
+ok  6 - assigned again
+ok  7 - pvAssign of a null pointer
+ok  8 - a text of an undefined macro alone
+ok  9 - one variable stays assigned

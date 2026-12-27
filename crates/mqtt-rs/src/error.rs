@@ -2,6 +2,9 @@ use asyn_rs::error::AsynError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MqttError {
+    #[error("invalid broker URL {0}")]
+    InvalidBrokerUrl(String),
+
     #[error("invalid topic address: {0}")]
     InvalidAddress(String),
 

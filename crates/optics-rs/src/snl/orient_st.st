@@ -749,6 +749,11 @@ ss orient {
 				PVPUT(A0_state, CALC_FAILED);
 			} else {
 				/* C defect: a failed A0 stayed failed until the lattice was written. */
+				if (A0_state != CALC_SUCCEEDED && motPut_Auto) {
+					/* It may stand half typed. */
+					PVPUT(motPut_Auto, 0);
+					PUTALERT("New A0 is good; motPut_Auto now Manual");
+				}
 				PVPUT(A0_state, CALC_SUCCEEDED);
 			}
 		} state newA0

@@ -358,9 +358,10 @@ record(ai, "il") { field(DTYP, "stream") field(INP, "@redirect.proto intr_link R
     });
 }
 
-/// An entry made while the run waits for its link put waits too, as C's
-/// would for the stream's mutex, and goes in once the put's status took
-/// the run on: an asynchronous connect, which belongs to no run.
+/// An entry made while the run waits for its link put goes in once the put's
+/// status took the run on, as C's does that waits for the stream's mutex, but
+/// its thread waits for neither: an asynchronous connect, which belongs to no
+/// run.
 #[test]
 fn an_entry_during_the_link_put_goes_in_after_it() {
     if redirect::ran_in_own_process() {
@@ -383,10 +384,7 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link R"
         start(&db, "a").await;
         let mut out = suspended(&capture).await;
         let a = client("a");
-        let connect =
-            std::thread::spawn(move || a.async_connect_callback(StreamIoStatus::StreamIoSuccess));
-        sleep(Duration::from_millis(200)).await;
-        assert!(!connect.is_finished(), "the connect waits for the put");
+        a.async_connect_callback(StreamIoStatus::StreamIoSuccess);
         drop(release);
         let connected = "StreamCore::connectCallback(a, StreamIoSuccess)";
         out.push_str(&printed(&capture, |p| p.contains(connected)).await);
@@ -395,5 +393,31 @@ record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link R"
         let conn = out.find(connected);
         assert!(matches!((put, conn), (Some(p), Some(c)) if p < c), "{out}");
         assert_eq!(link(&db, "lk.OUT"), "tb NPP NMS");
+    });
+}
+
+/// A bus that answers inside the request, a timer callback's, and gives the
+/// lines after the link there as well: they go in after the put, in order.
+#[test]
+fn input_given_at_once_goes_in_after_the_link_put() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    REPLIES.lock().push(("HC", "tb\n\x1e5\n\x1e6"));
+    test_block_on(async {
+        let db = ioc(&format!(
+            r#"{TB}
+record(ao, "lk") {{ field(OUT, "t1") }}
+record(ao, "t1") {{}}
+record(longout, "t") {{}}
+record(longout, "u") {{}}
+record(ai, "a") {{ field(DTYP, "stream") field(INP, "@redirect.proto put_link_two RI") }}
+"#
+        ))
+        .await;
+        process(&db, "a").await;
+        assert_eq!(link(&db, "lk.OUT"), "tb NPP NMS");
+        assert_eq!((f(&db, "t"), f(&db, "u")), (5.0, 6.0));
+        assert_eq!(link(&db, "a.STAT"), "0");
     });
 }

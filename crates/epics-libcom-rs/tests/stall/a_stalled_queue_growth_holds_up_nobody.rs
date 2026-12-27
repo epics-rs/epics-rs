@@ -6,12 +6,15 @@
 
 use std::sync::{Arc, mpsc};
 
+use alloc_count::stall::Gate;
 use epics_libcom_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackPool, CallbackPriority,
 };
 use fact_budget::FACT_BUDGET;
 
-use crate::Gate;
+/// Nothing on the request path allocates this much but the run-queue chunk a
+/// growth makes: the first one past a 64-slot ring is 128 nodes.
+const CHUNK_SIZED: usize = 2048;
 
 /// Reports its own name each time it runs.
 struct Ran(mpsc::Sender<&'static str>, &'static str);
@@ -28,7 +31,7 @@ fn a_request_is_queued_and_run_while_another_requesters_growth_is_stalled() {
     // run-queue node to spare and its first cell request grows it.
     let pool = CallbackPool::with_config(64, 1);
     let handle = pool.handle();
-    let gate = Gate::new();
+    let gate = Gate::leaked();
     let (ran, runs) = mpsc::channel();
     let a = CallbackCell::new(Ran(ran.clone(), "A"));
     let b = CallbackCell::new(Ran(ran, "B"));
@@ -36,7 +39,7 @@ fn a_request_is_queued_and_run_while_another_requesters_growth_is_stalled() {
     let stalled_requester = {
         let (handle, a) = (handle.clone(), Arc::clone(&a));
         std::thread::spawn(move || {
-            gate.arm_this_thread();
+            gate.arm_this_thread(CHUNK_SIZED);
             handle.request_cell(CallbackPriority::High, &a)
         })
     };

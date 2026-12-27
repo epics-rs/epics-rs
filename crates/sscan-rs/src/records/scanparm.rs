@@ -15,8 +15,7 @@ use epics_base_rs::server::device_support::Dpvt;
 use epics_base_rs::server::record::{
     ConstantInitLink, CycleHooks, CycleMarks, CyclePostMask, CycleValue, FieldDesc, FieldIx,
     FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, LinkType, PostStage,
-    ProcessAction, ProcessActions, ProcessOutcome, ProcessStatusRule, Record, ReturnPact,
-    StampPoint,
+    ProcessAction, ProcessActions, ProcessOutcome, ProcessStatusRule, Record, StampPoint,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
@@ -184,11 +183,7 @@ impl ScanparmRecord {
         let value = self.get_field(field).expect("a declared scanparm field");
         self.in_flight = InFlight::Group { go, at, last };
         vec![if last {
-            ProcessAction::WriteDbLinkOrReturn {
-                link_field,
-                value,
-                pact: ReturnPact::Clear,
-            }
+            ProcessAction::WriteDbLinkOrReturn { link_field, value }
         } else {
             ProcessAction::WriteDbLink { link_field, value }
         }]

@@ -110,21 +110,24 @@ impl CommandHandler for MqttConfigHandler {
             _ => None,
         };
 
-        let (host, port) = MqttConfig::parse_broker_url(&broker_url);
-        let config = MqttConfig {
-            broker_host: host,
-            broker_port: port,
-            client_id,
-            qos,
-            ..MqttConfig::default()
-        };
-
         // `MqttDriver` derives from `Autoparam::Driver` and so from
         // `asynPortDriver` (drvMqtt.h:23, autoparamDriver.h:245): its base
         // registers the port before the body builds anything.
         let claim = match asyn_rs::manager::claim_port_driver(&port_name) {
             Ok(claim) => claim,
             Err(e) => return Ok(ctx.cxx_error(e)),
+        };
+
+        let (broker_host, broker_port) = match MqttConfig::parse_broker_url(&broker_url) {
+            Ok(address) => address,
+            Err(e) => return Ok(ctx.cxx_error(e)),
+        };
+        let config = MqttConfig {
+            broker_host,
+            broker_port,
+            client_id,
+            qos,
+            ..MqttConfig::default()
         };
 
         // Pre-bind config overlay (Z2M `normalize_on_off`); empty for generic

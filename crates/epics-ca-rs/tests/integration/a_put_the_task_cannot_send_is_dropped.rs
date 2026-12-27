@@ -237,7 +237,7 @@ async fn a_put_callback_not_sent_completes_its_record() {
     let (db, _h, sdb) = put_across_an_outage(port, "Async Soft Channel").await;
     let src = db.get_record("SRC").unwrap();
     assert!(
-        until(Duration::from_secs(5), || !src.read().is_processing()).await,
+        until(fact_budget::FACT_BUDGET, || !src.read().is_processing()).await,
         "SRC is still PACT after its put was dropped"
     );
     tokio::time::sleep(Duration::from_millis(500)).await;

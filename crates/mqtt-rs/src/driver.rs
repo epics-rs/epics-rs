@@ -106,9 +106,7 @@ pub struct MqttDriver {
 /// needs nothing from the caller. Ours needs the event-loop task to be
 /// scheduled and to get its param updates into the port actor's inbox, and the
 /// actor is this very thread; a full inbox would therefore never drain. So the
-/// wait is bounded, and it sits under asyn's five-second
-/// `PORT_EXIT_STOP_TIMEOUT` so the driver reports its own failure rather than
-/// being cut off mid-wait by the port-level one.
+/// wait is bounded here: the end of the process cuts no driver's teardown.
 pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// C parity (MQ4): `~MqttClient` disconnects (mqttClient.cpp:37-41). The port
@@ -447,7 +445,10 @@ impl PortDriver for MqttDriver {
             Ok(addr) => addr,
             Err(_) => {
                 let base = self.base();
-                let Some(reason) = base.params.find_param(drv_info) else {
+                // The name lookup ignores case, a topic does not.
+                let is_topic = |r: usize| self.reason_to_addr.get(r).is_some_and(Option::is_some);
+                let found = base.params.find_param(drv_info).filter(|r| !is_topic(*r));
+                let Some(reason) = found else {
                     // Autoparam/autoparamDriver.cpp:167-171.
                     base.trace_print(
                         asyn_rs::trace::TraceMask::ERROR,
@@ -739,6 +740,35 @@ mod tests {
             .unwrap()
             .reason;
         assert_ne!(a1, b, "a distinct address gets its own parameter");
+    }
+
+    #[test]
+    fn a_topic_keeps_its_case_and_the_ports_own_name_does_not() {
+        let (mut driver, _rx) = make_driver(&[]);
+        let mut bind = |drv_info: &str| {
+            driver
+                .drv_user_create(&DrvUserRequest::new(drv_info, 0))
+                .map(|info| info.reason)
+        };
+        let lower = bind("FLAT:INT a/temp").unwrap();
+        for refused in ["flat:int a/Temp", "flat:int a/temp"] {
+            assert!(
+                matches!(bind(refused), Err(AsynError::ParamNotFound(_))),
+                "{refused}"
+            );
+        }
+        let upper = bind("FLAT:INT a/Temp").unwrap();
+        assert_ne!(lower, upper);
+        assert_eq!(bind("FLAT:INT a/temp").unwrap(), lower);
+        assert_eq!(bind("FLAT:INT a/Temp").unwrap(), upper);
+        assert_eq!(
+            bind(&PARAM_CONNECTED.to_ascii_lowercase()).unwrap(),
+            driver.connected_param
+        );
+        assert_eq!(
+            [lower, upper].map(|r| driver.reason_to_addr[r].as_ref().unwrap().topic.as_str()),
+            ["a/temp", "a/Temp"]
+        );
     }
 
     #[test]

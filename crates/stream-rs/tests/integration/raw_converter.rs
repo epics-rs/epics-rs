@@ -5,6 +5,9 @@
 
 use std::fmt::Write;
 
+use crate::redirect::{self, REPLIES, get, ioc, process};
+
+use epics_base_rs::types::EpicsValue;
 use stream_rs::StreamBuffer;
 use stream_rs::converter::{find, parse_format};
 use stream_rs::cstr::CPtr;
@@ -153,6 +156,116 @@ fn raw_scan() {
         let (head, tail) = c_line.split_once(" n=").unwrap();
         let err = tail.split_once(" err=").unwrap().1;
         format!("{head} n={width} val={val} err={err}")
+    });
+}
+
+/// The `?` flag gives 0 for what does not match, not for input that is not
+/// there: an array would go on to NELM with it.
+#[test]
+fn a_raw_array_with_the_default_flag_ends_with_the_input() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    let cases = [
+        ("default_raw", "R1", "\0\x01\0\x02", vec![1, 2], 0),
+        ("default_raw", "R1", "\0\x01\0", vec![1], 3),
+        ("default_raw", "R1", "\0", vec![7], 3),
+        ("default_float", "R2", "@\0\0\0@@\0\0", vec![2, 3], 0),
+        ("default_float", "R2", "@\0\0\0@@\0", vec![2], 3),
+        ("default_bcd", "R3", "\x12\x34\x56\x78", vec![1234, 5678], 0),
+        ("default_bcd", "R3", "\x12\x34\x56", vec![1234], 3),
+    ];
+    let mut db_text =
+        String::from("record(waveform, \"w\") { field(FTVL, \"LONG\") field(NELM, \"5\") }\n");
+    for protocol in ["default_raw", "default_float", "default_bcd"] {
+        db_text += &format!(
+            "record(ao, \"{protocol}\") {{ field(DTYP, \"stream\") \
+             field(OUT, \"@redirect.proto {protocol} R\") }}\n"
+        );
+    }
+    epics_base_rs::runtime::task::test_block_on(async {
+        let db = ioc(&db_text).await;
+        for (protocol, request, reply, read, sevr) in cases {
+            *REPLIES.lock() = vec![(request, reply)];
+            db.put_pv("w", EpicsValue::LongArray(vec![7].into()))
+                .await
+                .unwrap();
+            process(&db, protocol).await;
+            assert_eq!(
+                (get(&db, "w"), get(&db, &format!("{protocol}.SEVR"))),
+                (EpicsValue::LongArray(read.into()), EpicsValue::Short(sevr)),
+                "{protocol} on {reply:?}"
+            );
+        }
+    });
+}
+
+/// Under `ExtraInput = Ignore` a skipped field may end behind the input, as
+/// in C; not under `Error`, and no value is read there.
+#[test]
+fn a_last_skip_may_end_behind_the_input() {
+    if redirect::ran_in_own_process() {
+        return;
+    }
+    let cases = [
+        ("past_enum", "S1", "7ab", 7., 0),
+        ("past_enum", "S1", "8a", 8., 0),
+        ("past_enum", "S1", "9b", 9., 0),
+        ("past_enum_error", "S2", "7ab", 7., 0),
+        ("past_enum_error", "S2", "8a", 8., 3),
+        ("past_enum_value", "S3", "7b", 1., 0),
+        ("past_enum_value", "S3", "7ax", 0., 0),
+        ("past_enum_value", "S3", "7a", 0., 3),
+        ("past_bits", "S4", "7\0\0\0\0\0\0\0\0", 7., 0),
+        ("past_bits", "S4", "8\0\0", 8., 0),
+        ("past_bits", "S4", "9", 9., 0),
+        ("past_bits_error", "S5", "8\0\0", 8., 0),
+        ("past_bits_error", "S5", "9", 9., 3),
+        ("past_bits_value", "S6", "7\0", 0., 0),
+        ("past_bits_value", "S6", "7", 0., 3),
+        ("past_regexp", "S7", "7ab", 7., 0),
+        ("past_regexp", "S7", "8a", 8., 0),
+        ("past_regexp", "S7", "9", 9., 0),
+        ("past_regexp_error", "S8", "7ab", 7., 0),
+        ("past_regexp_error", "S8", "8a", 8., 3),
+    ];
+    let mut db_text = String::from(
+        "record(stringin, \"past_regexp_value\") { field(DTYP, \"stream\") \
+         field(INP, \"@redirect.proto past_regexp_value R\") }\n",
+    );
+    let mut protocols: Vec<_> = cases.iter().map(|case| case.0).collect();
+    protocols.dedup();
+    for protocol in protocols {
+        db_text += &format!(
+            "record(longin, \"{protocol}\") {{ field(DTYP, \"stream\") \
+             field(INP, \"@redirect.proto {protocol} R\") }}\n"
+        );
+    }
+    epics_base_rs::runtime::task::test_block_on(async {
+        let db = ioc(&db_text).await;
+        let read = async |protocol: &str, request, reply| {
+            *REPLIES.lock() = vec![(request, reply)];
+            process(&db, protocol).await;
+            (
+                get(&db, protocol),
+                get(&db, &format!("{protocol}.SEVR")).to_f64(),
+            )
+        };
+        for (protocol, request, reply, value, sevr) in cases {
+            let (read, severity) = read(protocol, request, reply).await;
+            assert_eq!(
+                (read.to_f64(), severity),
+                (Some(value), Some(f64::from(sevr))),
+                "{protocol} on {reply:?}"
+            );
+        }
+        for (reply, value, sevr) in [("7ab", "ab", 0.), ("7a", "ab", 3.)] {
+            assert_eq!(
+                read("past_regexp_value", "S9", reply).await,
+                (EpicsValue::String(value.into()), Some(sevr)),
+                "{reply:?}"
+            );
+        }
     });
 }
 

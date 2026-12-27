@@ -25,7 +25,6 @@ record(ao, "TGT") { field(VAL, "7") }
         .unwrap();
     // No iocInit open pass: the link is not opened.
     db.initialize_link_locality().await;
-    db.setup_cp_links().await;
     db.scan_control().run();
     db.process_cp_links_on_connect().await;
 

@@ -178,6 +178,7 @@ record(ao, "R2") {}
         }
         assert!(round < 10, "the puts never beat a 1 s delay");
         put(&db, "R1", "VAL", EpicsValue::Double(0.0)).await;
+        put(&db, "R2", "VAL", EpicsValue::Double(0.0)).await;
     }
 }
 

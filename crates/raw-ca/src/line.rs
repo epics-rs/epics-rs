@@ -25,8 +25,8 @@ struct State {
     ends_at: Option<(String, End)>,
     /// The PVs whose reads are answered with an error.
     unread: Vec<String>,
-    /// The PV that connects behind the others.
-    late: Option<String>,
+    /// The PV that connects behind the others, and how far.
+    late: Option<(String, Duration)>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,9 +94,9 @@ impl Line {
         self.0.lock().unwrap().unread = pvs.iter().map(|pv| pv.to_string()).collect();
     }
 
-    /// `pv` connects behind the others from now on.
-    pub fn late(&self, pv: &str) {
-        self.0.lock().unwrap().late = Some(pv.to_owned());
+    /// `pv` connects `by` this much behind the others from now on.
+    pub fn late(&self, pv: &str, by: Duration) {
+        self.0.lock().unwrap().late = Some((pv.to_owned(), by));
     }
 
     pub fn mend(&self) {
@@ -210,13 +210,14 @@ fn asks(
             CA_PROTO_CREATE_CHAN => {
                 let pv = String::from_utf8_lossy(&said[CaHeader::SIZE..]);
                 let pv = pv.trim_end_matches('\0').to_owned();
-                let late = on.lock().unwrap().late.as_ref() == Some(&pv);
+                let late = on.lock().unwrap().late.clone();
+                let late = late.filter(|(name, _)| *name == pv);
                 names.lock().unwrap().asked.insert(header.cid, pv);
-                if late {
+                if let Some((_, by)) = late {
                     let mut far = far.try_clone()?;
                     thread::spawn(move || {
                         // not-a-wait: how far behind the others it connects.
-                        thread::sleep(Duration::from_millis(50));
+                        thread::sleep(by);
                         far.write_all(&said)
                     });
                     continue;

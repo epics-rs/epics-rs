@@ -63,7 +63,7 @@
  *	SETPOINTS_TOLD	an event of any setpoint is there
  *	TWEAKED	tweaks that were pressed and still wait
  *	SHOWN(EACH)	what it puts for the operator to read, limits first
- *	ASKED_FOR(EACH)	the setpoints and Moving
+ *	ASKED_FOR(EACH)	what it puts and the operator too: the setpoints, Moving
  *	BUTTONS(EACH)	Put and the tweaks, each with its number
  *	TYPED_AFTER(PASS)	the first kind behind PASS that is typed, or PUT_NOW
  *	MOTORS_DONE	AT_REST of every motor

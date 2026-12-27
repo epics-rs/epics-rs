@@ -285,7 +285,7 @@ async fn an_action_due_in_the_cut_is_done_behind_it() {
 async fn a_standby_in_the_cut_holds_the_action() {
     let Some(ports) = line::rerun() else { return };
     let far = Far::start(ports, 0.0, "0").await;
-    far.line.late("T:dd:standbyCalc");
+    far.line.late("T:dd:standbyCalc", Duration::from_millis(50));
     due_in_the_cut(&far, async |far| far.put("standbyCalc", 1.0).await).await;
     far.shows("standby").await;
     assert_eq!(far.runs(), 0.0);
@@ -297,7 +297,7 @@ async fn a_standby_in_the_cut_holds_the_action() {
 async fn a_disable_in_the_cut_drops_the_action() {
     let Some(ports) = line::rerun() else { return };
     let far = Far::start(ports, 0.0, "0").await;
-    far.line.late("T:dd:enable.VAL");
+    far.line.late("T:dd:enable.VAL", Duration::from_millis(50));
     due_in_the_cut(&far, async |far| far.put("enable", 0.0).await).await;
     far.shows("disable").await;
     far.put("enable", 1.0).await;

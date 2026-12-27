@@ -319,6 +319,23 @@ impl Scene {
         self.there(r, 10.6);
     }
 
+    /// An offset that Set put, lost with the line, is made up when its record
+    /// comes back last.
+    async fn an_offset_not_taken(self, ports: [u16; 2]) {
+        const OFF: &str = "M:HR1_phi1OffAO";
+        let far = self.far(ports).await;
+        let r = &far.r;
+        let was = r.f(OFF);
+        r.put("M:HR1_UseSetBO", 1.0).await;
+        r.idle().await;
+        far.line.late(OFF, Duration::from_millis(400));
+        far.line.cut_at_a_put_of(OFF);
+        self.request(r, 10.6).await;
+        far.back(async |_| ()).await;
+        r.until("the offset taken", |r| (r.f(OFF) - was - 0.1).abs() < 1e-3)
+            .await;
+    }
+
     /// The energy reached is shown once the line is back.
     async fn a_readback_not_shown(self, ports: [u16; 2]) {
         let far = self.far(ports).await;
@@ -437,6 +454,7 @@ remote_cases! {
     kohzu_a_tweak_not_taken_back: kohzu().free(), a_tweak_not_taken_back;
     ml_mono_a_tweak_not_taken_back: ml_mono().free(), a_tweak_not_taken_back;
     hr_a_tweak_not_taken_back: hr().free(), a_tweak_not_taken_back;
+    hr_an_offset_not_taken: hr().free(), an_offset_not_taken;
     kohzu_a_set_in_the_cut: kohzu().free(), a_set_in_the_cut;
     kohzu_soft_a_set_in_the_cut: kohzu_soft().free(), a_set_in_the_cut;
     ml_mono_a_set_in_the_cut: ml_mono().free(), a_set_in_the_cut;

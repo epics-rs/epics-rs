@@ -655,7 +655,9 @@ short	setUsed, opModeUsed, geomUsed;
 	EACH(phi2) EACH(phi1MotDesired) EACH(phi1Rdbk) EACH(theta1Rdbk) EACH(lambdaRdbk) \
 	EACH(ERdbk) EACH(phi1MotRdbkEcho) EACH(phi2MotRdbkEcho) EACH(phi1MotCmdEcho) EACH(phi2MotCmdEcho) \
 	EACH(phi1DmovEcho) EACH(phi2DmovEcho)
-#define ASKED_FOR(EACH)	EACH(E) EACH(lambda) EACH(theta1) EACH(theta2) EACH(worldOff) EACH(hr_Moving)
+#define ASKED_FOR(EACH) \
+	EACH(E) EACH(lambda) EACH(theta1) EACH(theta2) EACH(worldOff) \
+	EACH(phi1Off) EACH(phi2Off) EACH(hr_Moving)
 #define BUTTONS(EACH) \
 	EACH(PUT_BUTTON, putVals) EACH(E_INC, ETweakInc) EACH(E_DEC, ETweakDec) \
 	EACH(L_INC, LTweakInc) EACH(L_DEC, LTweakDec) EACH(TH_INC, th1TweakInc) \

@@ -4466,6 +4466,12 @@ impl PortCalls for ActorCalls<'_, '_> {
             None => result,
         }
     }
+
+    fn calls_back_octets(&mut self) -> bool {
+        self.0
+            .with(|actor| actor.driver.calls_back_octets())
+            .unwrap_or(false)
+    }
 }
 
 /// C `setXxxParam` of each update: one dispatch for every parameter type

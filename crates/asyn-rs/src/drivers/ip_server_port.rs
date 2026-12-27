@@ -1697,6 +1697,11 @@ impl PortDriver for DrvAsynIPServerPort {
         }
     }
 
+    /// `udp_recv_loop` calls each datagram back.
+    fn calls_back_octets(&self) -> bool {
+        self.config.protocol == IpServerProtocol::Udp
+    }
+
     fn write_octet(&mut self, user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
         if self.config.protocol == IpServerProtocol::Udp {
             // C asyn `writeIt` for UDP server is a one-line
@@ -3434,6 +3439,11 @@ mod tests {
             seen.lock().unwrap().as_slice(),
             [("telemetry".to_string(), EomReason::END)]
         );
+        // The read has it as well.
+        assert!(srv.calls_back_octets());
+        let mut buf = [0; 16];
+        let read = srv.io_read_octet(&AsynUser::default(), &mut buf);
+        assert_eq!(read.into_count().unwrap(), "telemetry".len());
 
         srv.disconnect(&AsynUser::default()).unwrap();
     }
@@ -3962,6 +3972,7 @@ mod tests {
             child.base().octet_interrupt_process,
             "a child fans its reads out to interrupt users, like every drvAsynIPPort"
         );
+        assert!(child.calls_back_octets() && !srv.calls_back_octets());
         assert_eq!(
             child.base().interpose_octet.len(),
             1,

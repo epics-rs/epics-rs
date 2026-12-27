@@ -3794,6 +3794,13 @@ pub trait PortDriver: Any + Send + Sync {
         self.read_octet(user, buf)
     }
 
+    /// Whether the octet interrupt users get all that [`Self::io_read_octet`]
+    /// gives: from the port as it is read (`octet_interrupt_process`), or from
+    /// the driver itself, which then has to say so.
+    fn calls_back_octets(&self) -> bool {
+        self.base().octet_interrupt_process
+    }
+
     fn io_write_octet(&mut self, user: &mut AsynUser, data: &[u8]) -> AsynResult<usize> {
         self.write_octet(user, data)
     }

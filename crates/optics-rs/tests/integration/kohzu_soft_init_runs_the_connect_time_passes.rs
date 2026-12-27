@@ -535,6 +535,20 @@ async fn an_e_put_below_1e_12_off_still_moves() {
     eventually_near(&ioc, "K:y.VAL", -17.77).await;
 }
 
+/// Once the last pass is over, E is the one for ThetaSet.
+async fn e_is_for_theta_set(ioc: &PvDatabase, d: f64) {
+    idle(ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
+    eventually(|| async {
+        let theta = f64_of(ioc, "K:m:ThetaSet").await;
+        let want = 12.3984244 / (d * (theta / RAD_CONV).sin());
+        match f64_of(ioc, "K:m:E").await {
+            e if (e - want).abs() <= 1e-4 * want => Ok(()),
+            e => Err(format!("E {e}, for ThetaSet {theta} {want}")),
+        }
+    })
+    .await;
+}
+
 /// A lambda request landing while an E pass puts lambda is taken by its own
 /// pass or dropped, never put as the E pass's lambda: E stays the one for
 /// ThetaSet.
@@ -549,9 +563,7 @@ async fn a_lambda_request_during_an_e_pass_leaves_e_for_theta_set() {
     post(&ioc, "K:m:E", EpicsValue::Double(12.0));
     eventually_near(&ioc, "K:m:Theta", RAD_CONV * (12.3984244 / 12.0 / d).asin()).await;
     post(&ioc, "K:m:Lambda", EpicsValue::Double(0.9));
-    task::sleep(Duration::from_secs(2)).await;
-    let theta = f64_of(&ioc, "K:m:ThetaSet").await;
-    assert_near(&ioc, "K:m:E", 12.3984244 / (d * (theta / RAD_CONV).sin())).await;
+    e_is_for_theta_set(&ioc, d).await;
 }
 
 /// A theta request landing between thChanged and calcMovements is taken by
@@ -568,9 +580,7 @@ async fn a_theta_request_during_a_theta_pass_leaves_e_for_theta_set() {
     post(&ioc, "K:m:Theta", EpicsValue::Double(20.0));
     eventually_near(&ioc, "K:m:Lambda", d * (20.0 / RAD_CONV).sin()).await;
     post(&ioc, "K:m:Theta", EpicsValue::Double(30.0));
-    task::sleep(Duration::from_secs(2)).await;
-    let theta = f64_of(&ioc, "K:m:ThetaSet").await;
-    assert_near(&ioc, "K:m:E", 12.3984244 / (d * (theta / RAD_CONV).sin())).await;
+    e_is_for_theta_set(&ioc, d).await;
 }
 
 /// kohzuMoving is a monitor variable (kohzuCtl_soft.st:83-85): a Moving
@@ -770,6 +780,8 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
         .unwrap();
     put_process(&ioc, "K:m:Theta", 20.0).await;
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
+    // Z's VAL is Move's last motor put.
+    eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
     post_dmov(&ioc, true);
@@ -888,9 +900,11 @@ async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
     eventually_near(&ioc, "K:m:ThetaSet", 20.0).await;
     // The 20 pass's echoes land between the 30 pass and Move.
     task::sleep(Duration::from_secs(1)).await;
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
     put_process(&ioc, "K:m:Theta", 30.0).await;
     eventually_near(&ioc, "K:m:ThetaSet", 30.0).await;
     task::sleep(Duration::from_millis(1500)).await;
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
     moves_to(&ioc, 30.0).await;
 }
 
@@ -912,7 +926,7 @@ async fn a_desired_edit_before_move_is_dropped() {
     ] {
         put_process(&ioc, pv, v).await;
     }
-    task::sleep(Duration::from_millis(500)).await;
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
     moves_to(&ioc, 20.0).await;
 }
 

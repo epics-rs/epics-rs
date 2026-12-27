@@ -342,6 +342,13 @@ fn moves() -> [(&'static str, ParamSetValue, EpicsValue); 5] {
     ]
 }
 
+/// `moved` in the driver, its callback on the way to the record.
+async fn driver_sets(rt: &PortRuntimeHandle, moved: ParamSetValue) {
+    let port = rt.port_handle();
+    port.set_params_blocking(0, vec![moved]).unwrap();
+    port.call_param_callbacks(0).await.unwrap();
+}
+
 /// C drops it and writes the old setpoint to the device again
 /// (devAsynInt32.c:632-640), which here would end the record at `Busy`'s idle
 /// value.
@@ -351,8 +358,8 @@ async fn a_readback_put_off_by_a_breakpoint_reaches_its_record() {
     db.build_lock_sets();
     for (name, moved, want) in moves() {
         shell(&db, format!("dbb {name}")).await;
-        let handle = rt.port_handle();
-        handle.set_params_and_notify(0, vec![moved]).await.unwrap();
+        driver_sets(&rt, moved).await;
+        drop(hold_band());
         shell(&db, format!("dbp {name}")).await;
         shell(&db, format!("dbc {name}")).await;
         assert_eq!(settled(&db, name, &want).await, want, "{name}");
@@ -414,8 +421,8 @@ async fn a_put_that_joins_a_put_off_readback_outlasts_it() {
             shell(&db, format!("dbb {name}")).await;
         }
         for ((name, moved, _), (_, value, _)) in moves().into_iter().zip(puts()) {
-            let handle = rt.port_handle();
-            handle.set_params_and_notify(0, vec![moved]).await.unwrap();
+            driver_sets(&rt, moved).await;
+            drop(hold_band());
             shell(&db, format!("dbp {name}")).await;
             db.put_record_field_from_ca_no_notify(name, "VAL", value)
                 .await
@@ -442,8 +449,7 @@ async fn a_write_by_the_breakpoints_thread_outlasts_the_readback_before_it() {
             .unwrap();
         shell(&db, "dbp B".into()).await;
         for ((name, moved, _), (_, value, _)) in moves().into_iter().zip(puts()) {
-            let handle = rt.port_handle();
-            handle.set_params_and_notify(0, vec![moved]).await.unwrap();
+            driver_sets(&rt, moved).await;
             db.put_pv(&format!("{name}.VAL"), value).await.unwrap();
         }
         drop(hold_band());
@@ -458,11 +464,10 @@ async fn a_refused_write_overtakes_no_readback() {
     let writes = Writes::default();
     let (db, rt) = ioc_with("RBKREFUSE", Some(writes.clone())).await;
     let band = hold_band();
-    let handle = rt.port_handle();
     for (_, moved, _) in moves() {
-        handle.set_params_and_notify(0, vec![moved]).await.unwrap();
+        driver_sets(&rt, moved).await;
     }
-    handle.set_enable(-1, false).unwrap();
+    rt.port_handle().set_enable(-1, false).unwrap();
     for (name, value, _) in puts() {
         let put = db.put_record_field_from_ca_no_notify(name, "VAL", value);
         let _ = put.await;

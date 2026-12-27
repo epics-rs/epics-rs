@@ -369,7 +369,8 @@ async fn keeps_what_came_inside_the_write(port: &str, stopped: bool) {
         }
     };
     timeout(FACT_BUDGET, begun).await.expect("the writes");
-    port.set_params_and_notify(0, vec![]).await.unwrap();
+    // Answered behind the last write, its callback sent.
+    port.call_param_callbacks(0).await.unwrap();
 
     drop(band);
     drop(hold_band());

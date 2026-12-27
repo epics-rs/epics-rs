@@ -33,9 +33,10 @@ option -w;
   {				\
     _VAR_ = ( _EXPR_ );		\
     if( pvPut(_VAR_,SYNC) != pvStatOK && pvAssigned(_VAR_) )	\
-      unput |= pvStatus(_VAR_) == pvStatDISCONN ? LOST : REFUSED;	\
+      unput |= pvStatus(_VAR_) == pvStatDISCONN ||	\
+               pvStatus(_VAR_) == pvStatTIMEOUT ? NO_ANSWER : REFUSED;	\
   }
-#define LOST          1
+#define NO_ANSWER     1
 #define REFUSED       2
 
 /* Channels, as links() gives them; one without a name, as "{NO}" may be,
@@ -86,7 +87,8 @@ char *idxName;
 /* The amplifier's bits or gainidx may be in an IOC that comes later, or goes
    and comes back.  What gainidx then holds beside the bits is no request: it
    follows them.  A request the program has heard is owed to the bits until
-   they have it, or until one that took it is changed by somebody else. */
+   they have it, or one refuses it, or one that took it is changed by somebody
+   else. */
 int met;           /* the channels whose coming has been taken account of */
 int lost;          /* those that were away since they were read last */
 int came;
@@ -255,6 +257,8 @@ ss femto
             }
             if( (met & BITS) != BITS || !readBits() ) state idle;
             curgain = -1;
+            /* A put without an answer may have been served all the same. */
+            if( ((tx << 3) | (t2 << 2) | (t1 << 1) | t0) == owed ) owed = -1;
             if( owed >= 0 )
             {
                 req = owed;
@@ -481,8 +485,8 @@ ss femto
             /* C defect fixed: bits that were not taken were shown as if. */
             took = met & BITS;
             if( unput ) met &= ~BITS;
-            if( !(unput & LOST) ) owed = -1;
-            if( unput == REFUSED ) state idle;
+            if( unput != NO_ANSWER ) owed = -1;
+            if( unput & REFUSED ) state idle;
 
             curgain = req;
             PVPUT(gain,pow(10,powers[req]));

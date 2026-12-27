@@ -504,6 +504,68 @@ fn a_request_half_taken_before_a_loss_is_served_after_it() {
     });
 }
 
+/// So is one whose put was given up after 10 s without an answer.
+#[test]
+fn a_request_no_bit_answers_is_served_after_a_loss() {
+    let Some([way, server, replaced]) = rerun_with_a_way() else {
+        return;
+    };
+    on_threads(async {
+        let there = load(&bits(1)).await;
+        let _serving = serve(server, &there).await;
+        let relay = CaRelay::start(way, server);
+        let records = format!("record(mbbo, \"T:debug\") {{}}\n{}{GAIN}", index(3));
+        let here = load(&records).await;
+        let task = run_with(&here, "G1=T:b0,G2=,G3=,NO=");
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("index 1", || shown() == (1.0, 1e6)).await;
+
+        let bit = Held::of(&there, "T:b0");
+        ask(&here, 0).await;
+        let puts = || seq_current_state(task) == Some("changeGain");
+        eventually("the put", puts).await;
+        eventually("the put given up", || !puts()).await;
+        relay.cut();
+        bit.release();
+        let there = load(&bits(1)).await;
+        let _serving = serve(replaced, &there).await;
+        relay.mend(replaced);
+        eventually("the bit at 0", || number(&there, "T:b0") == 0.0).await;
+        eventually("index 0", || shown() == (0.0, 1e5)).await;
+    });
+}
+
+/// A bit that has the request and answers after more than 10 s is not put
+/// again.
+#[test]
+fn a_bit_that_answers_late_is_put_once() {
+    let Some(_) = rerun() else {
+        return;
+    };
+    on_threads(async {
+        let slow = "record(calcout, \"T:slow\") {}\n";
+        let bits = bits(1).replace("field(CALC", "field(FLNK, \"T:slow\") field(CALC");
+        let records = format!("record(mbbo, \"T:debug\") {{}}\n{}{GAIN}", index(3));
+        let here = load(&(records + &bits + slow)).await;
+        let task = run_with(&here, "G1=T:b0,G2=,G3=,NO=");
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("index 1", || shown() == (1.0, 1e6)).await;
+        let puts = || seq_current_state(task) == Some("changeGain");
+        let served = |count| number(&here, "T:puts") == count && !puts();
+        eventually("the put of the start", || served(1.0)).await;
+
+        let delay = EpicsValue::Double(12.0);
+        here.put_pv("T:slow.ODLY", delay).await.unwrap();
+        ask(&here, 0).await;
+        eventually("the put", puts).await;
+        eventually("the put given up", || !puts()).await;
+        eventually("index 0", || shown() == (0.0, 1e5)).await;
+        // absence-window: a second put
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(number(&here, "T:puts"), 2.0);
+    });
+}
+
 /// So is one the program has heard, whether its record did not answer or the
 /// program had yet to look.
 #[test]

@@ -79,6 +79,10 @@ fn status_str(status: AsynStatus) -> &'static str {
 /// `ASYN_REASON_SIGNAL` (asynDriver.h:113), C's -1 as asyn-rs's reason.
 const ASYN_REASON_SIGNAL: usize = -1i32 as usize;
 
+/// How long an output waits for the end of a line that a device without a
+/// pause is sending.
+const LINE_ENDS: Duration = Duration::from_secs(1);
+
 /// `eomReasonToStr(eomReason)`
 fn eom_reason_str(eom: EomReason) -> &'static str {
     [
@@ -1021,7 +1025,9 @@ impl Inner {
                     break;
                 }
                 tail.extend_from_slice(received);
-                if last.is_some_and(|(.., end)| ended || tail.ends_with(end)) {
+                if last.is_some_and(|(began, _, end)| {
+                    ended || tail.ends_with(end) || began.elapsed() >= write_timeout + LINE_ENDS
+                }) {
                     break;
                 }
                 let end = kept.as_ref().map_or(0, |(.., end)| end.len());

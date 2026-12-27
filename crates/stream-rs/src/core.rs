@@ -500,6 +500,8 @@ impl Aside {
 #[derive(Clone, Copy)]
 struct Asks {
     since: Instant,
+    /// A read for it has brought what did not end it.
+    read: bool,
     /// Input came that was no answer to it.
     refused: bool,
 }
@@ -2437,6 +2439,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
             IN => {
                 let asks = Asks {
                     since: Instant::now(),
+                    read: false,
                     refused: false,
                 };
                 self.asks.set(self.aside.borrow().is_some().then_some(asks));
@@ -3747,12 +3750,11 @@ impl<H: StreamCoreHooks> StreamCore<H> {
         }
         let mut reply_timeout = self.reply_timeout.get();
         if let Some(asks) = self.asks.get() {
-            if reply_timeout > 0 {
-                reply_timeout = reply_timeout.saturating_sub(asks.waited());
-                if reply_timeout == 0 {
-                    return Err(self.no_answer());
-                }
+            let waited = asks.waited();
+            if (asks.read || reply_timeout > 0) && waited >= self.answer_time() {
+                return Err(self.no_answer());
             }
+            reply_timeout = reply_timeout.saturating_sub(waited);
             if begun && self.timeout_ends_input() {
                 let pause = match reply_timeout {
                     0 => self.read_timeout.get(),
@@ -3812,9 +3814,19 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 size
             }
             Taken::Restart => {
+                let asks = self.asks.get();
+                self.asks.set(asks.map(|asks| Asks { read: true, ..asks }));
                 self.started(self.eval_in());
                 0
             }
+        }
+    }
+
+    /// How long an `in` goes on past what is no answer to it, in ms.
+    fn answer_time(&self) -> u64 {
+        match self.reply_timeout.get() {
+            0 => self.read_timeout.get(),
+            time => time,
         }
     }
 
@@ -3831,7 +3843,7 @@ impl<H: StreamCoreHooks> StreamCore<H> {
                 format!(
                     "{}: {what} within {} ms to \"",
                     self.name(),
-                    self.reply_timeout.get() as i64
+                    self.answer_time() as i64
                 ),
                 self.output_line.borrow().expand(),
                 b"\"\n"
@@ -3843,10 +3855,9 @@ impl<H: StreamCoreHooks> StreamCore<H> {
     /// The port was too busy for the read of an `in` that has had its time, and
     /// was heard all the same.
     fn heard_no_answer(&self) -> bool {
-        let limit = self.reply_timeout.get();
         self.asks
             .get()
-            .is_some_and(|asks| asks.refused && limit > 0 && asks.waited() >= limit)
+            .is_some_and(|asks| asks.refused && asks.waited() >= self.answer_time())
     }
 
     fn take_input(&self, status: StreamIoStatus, given: ReadInput<'_>) -> Taken {

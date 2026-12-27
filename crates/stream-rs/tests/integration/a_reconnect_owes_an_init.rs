@@ -3047,6 +3047,24 @@ fn lines_without_end(ends: Ends) {
     });
 }
 
+/// Nor do they where it has no time of its own.
+fn lines_without_end_and_no_reply_timeout(ends: Ends) {
+    let times = "ReplyTimeout = 0; ReadTimeout = 500;";
+    answered(ends, times, "in \"HELLO\";", "COUNT1", async |ioc| {
+        fails(ioc, CALC).await;
+        shows_all(ioc, 3, &["1", "2", "3"]).await;
+    });
+}
+
+/// An answer that is there needs no time.
+fn an_answer_at_hand(ends: Ends) {
+    let times = "ReplyTimeout = 0; ReadTimeout = 0;";
+    let pieces = "HELLO\n|1\n|";
+    answered(ends, times, "in \"HELLO\";", pieces, async |ioc| {
+        shows_all(ioc, 2, &["1"]).await;
+    });
+}
+
 fn blank_lines_without_end(ends: Ends) {
     let run = "ReplyTimeout = 200;";
     answered(ends, run, "in \"HELLO\";", "TALK", async |ioc| {
@@ -3115,7 +3133,27 @@ fn a_line_without_a_pause_before_the_output(ends: Ends) {
     never_pauses(ends, "0", |lines| lines == 1);
 }
 
+/// But for a time only.
+fn a_line_without_end_before_the_output(ends: Ends) {
+    let run = format!("{SLOW} WriteTimeout = 10; in \"%s\"; event(4) 100000;");
+    let init = "@init { event(4) 100000; out \"QHELLO\\n\"; in \"HELLO\"; }";
+    behind_the_first(ends, &run, init, async |ioc| {
+        ioc.driver(reconnect);
+        go_on(ioc);
+        ioc.until("N", "1").await;
+        at_the_init(ioc);
+        let data = b"PENDLESS".to_vec();
+        asks(ioc, [RequestOp::OctetWrite { data }]);
+        go_on(ioc);
+        wait_until("the end", || !ioc.report("REC", "InitRun"));
+        polls(ioc);
+        piece(ioc, "last\n");
+        ioc.until("REC", "last").await;
+    });
+}
+
 both_ends! {
+    a_line_without_end_before_the_output
     lines_without_a_pause_before_the_output
     a_line_without_a_pause_before_the_output
 }
@@ -3216,6 +3254,8 @@ both_ends! {
     lines_and_no_answer
     no_line_and_no_answer
     lines_without_end
+    lines_without_end_and_no_reply_timeout
+    an_answer_at_hand
     blank_lines_without_end
     a_wrong_answer_to_the_init_of_a_polled_record
     a_line_begun_before_the_output

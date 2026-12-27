@@ -1322,8 +1322,8 @@ record(bo, "PF:pf:useMono") { field(VAL, "0") }
     for step in steps {
         match step {
             Off::Put((pv, v)) => put(&ioc, pv, v.clone()).await,
-            // absence-window: twice the time the program lets an energy settle.
             Off::Look => {
+                // absence-window: twice the time the program lets an energy settle.
                 task::sleep(Duration::from_secs(3)).await;
                 looks.push((blades(&ioc).await, energy(&ioc).await.1));
             }

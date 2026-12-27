@@ -1467,15 +1467,17 @@ impl Inner {
                     state.run == run && state.io_action == IoAction::None,
                 )
             };
-            let own = io_action == IoAction::Read && !heard && !superseded;
+            let awaited = io_action == IoAction::Read && !superseded;
+            let own = awaited && !heard;
             // Some drivers, as the UDP server port's, never time out: a read
             // of nothing is a success there. It ends a read that no `in` waits
-            // for, and the `@init`'s behind a copy once its time is over. Any
-            // other `in` waits on, as in C.
+            // for or whose `in` has input to take first, and the `@init`'s
+            // behind a copy once its time is over. Any other `in` waits on, as
+            // in C.
             if status == AsynStatus::Success
                 && buffer.is_empty()
                 && eom_reason.is_empty()
-                && (!own || copied.is_some() && timeout == 0.0)
+                && (!awaited || drains || copied.is_some() && timeout == 0.0)
             {
                 status = AsynStatus::Timeout;
             }
@@ -2842,12 +2844,41 @@ mod tests {
         }
     }
 
+    /// A device without input, which it says as a success. It tells of each
+    /// read, and ends it once let go.
+    struct Nothing(PortDriverBase, mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+
+    impl PortDriver for Nothing {
+        fn base(&self) -> &PortDriverBase {
+            &self.0
+        }
+        fn base_mut(&mut self) -> &mut PortDriverBase {
+            &mut self.0
+        }
+        fn read_octet(&mut self, _: &AsynUser, _: &mut [u8]) -> OctetReadResult {
+            let _ = self.1.send(());
+            let _ = self.2.lock().recv();
+            OctetReadResult::ok(0, EomReason::empty())
+        }
+    }
+
     /// Keeps its port until let go.
     struct Keeps(Mutex<mpsc::Receiver<()>>);
 
     impl CellBody for Keeps {
         fn process(&self, _: &mut dyn PortCalls) {
             let _ = self.0.lock().recv();
+        }
+        fn unrun(&self, _: Unrun) {}
+        fn done(self: Arc<Self>) {}
+    }
+
+    /// Tells when its port has come to it.
+    struct Tells(Mutex<mpsc::Sender<()>>);
+
+    impl CellBody for Tells {
+        fn process(&self, _: &mut dyn PortCalls) {
+            let _ = self.0.lock().send(());
         }
         fn unrun(&self, _: Unrun) {}
         fn done(self: Arc<Self>) {}
@@ -2866,6 +2897,20 @@ mod tests {
     struct Reads {
         ends: Mutex<mpsc::Sender<StreamIoStatus>>,
         behind: Mutex<Vec<DriverCallback>>,
+        /// Runs once as a driver's callback asks for the terminator.
+        asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Reads {
+        fn new() -> (Arc<Self>, mpsc::Receiver<StreamIoStatus>) {
+            let (ends, ended) = mpsc::channel();
+            let reads = Self {
+                ends: Mutex::new(ends),
+                behind: Mutex::default(),
+                asked: Mutex::default(),
+            };
+            (Arc::new(reads), ended)
+        }
     }
 
     impl Client for Reads {
@@ -2878,6 +2923,11 @@ mod tests {
         fn read_callback(&self, status: StreamIoStatus, _: ReadInput<'_>) -> isize {
             let _ = self.ends.lock().send(status);
             0
+        }
+        fn in_terminator_defined(&self) -> bool {
+            let asked = self.asked.lock().take();
+            asked.into_iter().for_each(|asked| asked());
+            false
         }
         fn lock_callback(&self, _: StreamIoStatus) {}
         fn interrupt_accept(&self) -> bool {
@@ -2894,8 +2944,11 @@ mod tests {
         }
     }
 
-    /// `port` with a device that replies `reply`, connected.
-    fn connected_port(port: &'static str, reply: &'static [u8]) -> PortHandle {
+    /// `port` with `device`, connected.
+    fn connected_port<D: PortDriver>(
+        port: &'static str,
+        device: impl FnOnce(PortDriverBase) -> D,
+    ) -> PortHandle {
         let interfaces = InterfaceMask::OCTET_TRANSPORT;
         let flags = PortFlags {
             can_block: true,
@@ -2907,7 +2960,7 @@ mod tests {
         let db = PvDatabase::new();
         let gate = db.scan_control().interrupt_gate();
         manager
-            .register_port(claim_port_driver(port).unwrap(), Replies(base, reply), gate)
+            .register_port(claim_port_driver(port).unwrap(), device(base), gate)
             .unwrap();
         let handle = manager.find_port_handle(port).unwrap();
         for addr in [-1, 0] {
@@ -2921,17 +2974,13 @@ mod tests {
     /// A read waits in the queue of `port` while `other` is called back for
     /// an older request: the read's own answer ends its wait.
     fn beside_a_queued_read(port: &'static str, other: impl FnOnce(&Arc<Inner>)) {
-        let handle = connected_port(port, b"7");
+        let handle = connected_port(port, |base| Replies(base, b"7"));
         let (go, gate) = mpsc::channel();
         let keeps = handle.new_cell(Arc::new(Keeps(Mutex::new(gate))));
         let first = AsynUser::new(0).with_priority(QueuePriority::High);
         handle.queue_request(&keeps, &first).unwrap();
 
-        let (ends, ended) = mpsc::channel();
-        let reads = Arc::new(Reads {
-            ends: Mutex::new(ends),
-            behind: Mutex::default(),
-        });
+        let (reads, ended) = Reads::new();
         let client: Arc<dyn Client> = reads.clone();
         let inner = Arc::new_cyclic(|me| {
             Inner::new(me, Arc::downgrade(&client), "rec".into(), port.into())
@@ -2947,6 +2996,54 @@ mod tests {
         // refused, but behind the read
         let last = AsynUser::new(0).with_priority(QueuePriority::Low);
         let _ = handle.submit_blocking(RequestOp::GetInputEos, last);
+        let ends: Vec<_> = ended.try_iter().collect();
+        assert_eq!(ends, [StreamIoStatus::StreamIoEnd]);
+    }
+
+    /// A driver's callback begins during the read of an `in` and is on its
+    /// way to the record's queue as that read ends.
+    #[test]
+    fn a_read_of_nothing_beside_a_callback_under_way_ends_no_wait() {
+        const PORT: &str = "UNDER_WAY";
+        let (tells, in_a_read) = mpsc::channel();
+        let (go, gate) = mpsc::channel();
+        let handle = connected_port(PORT, |base| Nothing(base, tells, Mutex::new(gate)));
+        let (reads, ended) = Reads::new();
+        let client: Arc<dyn Client> = reads.clone();
+        let inner = Arc::new_cyclic(|me| {
+            Inner::new(me, Arc::downgrade(&client), "rec".into(), PORT.into())
+        });
+        assert!(inner.connect_to_bus(PORT, 0));
+        let goes_on = {
+            let reads = reads.clone();
+            move || {
+                let (tells, behind_the_read) = mpsc::channel();
+                let tells = handle.new_cell(Arc::new(Tells(Mutex::new(tells))));
+                let last = AsynUser::new(0).with_priority(QueuePriority::Low);
+                handle.queue_request(&tells, &last).unwrap();
+                let told = behind_the_read.recv_timeout(fact_budget::FACT_BUDGET);
+                assert_eq!(told, Ok(()));
+                let behind = std::mem::take(&mut *reads.behind.lock());
+                for mut callback in behind {
+                    while callback.run() {}
+                }
+            }
+        };
+        assert!(inner.read_request(1_000_000, 1_000, 0, IoAction::Read, |_| ()));
+        in_a_read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+        *reads.asked.lock() = Some(Box::new({
+            let goes_on = goes_on.clone();
+            move || {
+                drop(go);
+                goes_on();
+            }
+        }));
+        inner.intr_callback_octet(&InterruptValue {
+            value: ParamValue::Octet(b"5".as_slice().into()),
+            eom_reason: EomReason::END,
+            ..Default::default()
+        });
+        goes_on();
         let ends: Vec<_> = ended.try_iter().collect();
         assert_eq!(ends, [StreamIoStatus::StreamIoEnd]);
     }
@@ -2990,7 +3087,7 @@ mod tests {
     #[test]
     fn a_poll_taken_as_a_command_is_asked_for() {
         const PORT: &str = "POLL_TAKEN";
-        let handle = connected_port(PORT, b"");
+        let handle = connected_port(PORT, |base| Replies(base, b""));
         let (ends, ended) = mpsc::channel();
         let client: Arc<dyn Client> = Arc::new(Commands(Mutex::new(ends)));
         let inner = Arc::new_cyclic(|me| {

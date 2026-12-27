@@ -437,6 +437,7 @@ int posTaken(int again)
 	if (again ? efTest(bladesAsked) || !efTestAndClear(posted) :
 		!efTestAndClear(posAsked)) return 0;
 	pos = filpos;
+	if (!again) owed |= (FPOS-1) & ~(linked & CONNECTED);
 	return 1;
 }
 

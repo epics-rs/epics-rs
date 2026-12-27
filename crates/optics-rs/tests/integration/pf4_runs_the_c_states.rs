@@ -1202,6 +1202,8 @@ async fn before_the_mono(goes_on: bool, mono: Mono, puts: &[(&str, EpicsValue)],
 const BLADE_1: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(1));
 const BLADE_1_OUT: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(0));
 const BLADE_2: (&str, EpicsValue) = ("PF:A2", EpicsValue::Enum(1));
+#[cfg(tokio_backend)]
+const BLADE_3: (&str, EpicsValue) = ("PF:A3", EpicsValue::Enum(1));
 const POSITION_5: (&str, EpicsValue) = ("PF:pf:fPosA", EpicsValue::Enum(5));
 #[cfg(tokio_backend)]
 const fn position(n: u16) -> (&'static str, EpicsValue) {
@@ -1872,6 +1874,12 @@ while_blade_4_is_gone! {
         [position(1), POSITION_5], [], [1] => ((1.0, 10.0), 13.0, 0b0101), true;
     a_blade_that_came_back_to_its_position_is_shown_where_it_is_next:
         [position(1)], [position(12)], [1, 0] => ((1.0, 10.0), 4.0, 0b0100), false;
+    a_position_the_other_blades_have_is_owed_to_the_one_that_is_away:
+        [], [BANK_OFF, BLADE_3, position(4), BANK_ON], [1] => ((1.0, 10.0), 4.0, 0b0100), false;
+    a_position_the_blades_have_already_is_owed_to_none:
+        [BANK_OFF, BLADE_3, position(4), BANK_ON], [], [1] => ((1.0, 10.0), 12.0, 0b0100), true;
+    a_label_written_while_a_blades_ioc_is_away_asks_for_no_position:
+        [position(4)], [("PF:pf:fPosA.FRST", EpicsValue::String("x".into()))], [1] => ((1.0, 10.0), 12.0, 0b0100), true;
 }
 
 /// The bank waited its time for the IOC and has gone to its position.
@@ -1885,6 +1893,23 @@ async fn a_blade_that_comes_late_to_a_position_is_put_there() {
     let blade = Blade::start(port, 4, 1).await;
     assert!(!once(async || blade.is_in().await, false).await);
     ends_with(&ioc, ((1.0, 10.0), 5.0, 0b0101)).await;
+    seq_stop(tid);
+    blade.stop().await;
+}
+
+/// All out is what the blades heard so far have.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_that_comes_in_late_to_all_out_is_taken_out() {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", "").await else {
+        return;
+    };
+    let label = async || string_of(&ioc, "PF:pf:fPosA.ZRST").await;
+    assert_eq!(once(label, OPEN.into()).await, OPEN);
+    settle().await;
+    let blade = Blade::start(port, 4, 1).await;
+    assert!(!once(async || blade.is_in().await, false).await);
+    ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
     seq_stop(tid);
     blade.stop().await;
 }

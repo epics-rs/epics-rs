@@ -75,14 +75,20 @@ mod pcre {
         }
     }
 
-    /// What `code` could match with more behind `subject`.
-    pub(super) fn wants(code: Code, subject: &[u8]) -> Wants {
-        if code.options & PCRE_ANCHORED == 0 {
-            return Wants::Match;
+    /// What `code` wants behind a `subject` without a match, or with one that
+    /// is no value; no more is behind one that `ends`.
+    pub(super) fn wants(code: Code, subject: &[u8], ends: bool) -> Wants {
+        if ends || exec(code, subject).rc != PCRE_ERROR_NOMATCH {
+            return Wants::Nothing;
         }
-        match exec_with(code, subject, PCRE_PARTIAL_SOFT as i32).rc {
-            PCRE_ERROR_PARTIAL => Wants::Rest,
-            _ => Wants::Nothing,
+        let begin = (PCRE_ANCHORED | PCRE_PARTIAL_SOFT) as i32;
+        let begun = exec_with(code, subject, begin).rc == PCRE_ERROR_PARTIAL;
+        if code.options & PCRE_ANCHORED == 0 {
+            Wants::Match { begun }
+        } else if begun {
+            Wants::Rest
+        } else {
+            Wants::Nothing
         }
     }
 
@@ -327,16 +333,13 @@ impl StreamFormatConverter for RegexpConverter {
     }
 
     fn wants(&self, fmt: &StreamFormat, input: CPtr<'_>) -> Wants {
-        let input = input.rest();
-        let ends = if fmt.width > 0 {
-            fmt.width <= input.len() as u64
-        } else {
-            input.contains(&0)
+        let length = match fmt.width {
+            0 => input.strlen(),
+            width => width as usize,
         };
-        if ends || input.len() > i32::MAX as usize {
-            return Wants::Nothing;
-        }
-        pcre::wants(code(fmt.info), input)
+        let subject = subject(input, length.min(i32::MAX as usize));
+        let ends = subject.len() < input.rest().len() || subject.len() == fmt.width as usize;
+        pcre::wants(code(fmt.info), subject, ends)
     }
 
     fn scan_pseudo(

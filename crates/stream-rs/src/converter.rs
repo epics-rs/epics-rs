@@ -37,8 +37,10 @@ pub enum Wants {
     Nothing,
     /// It has read all of the input and goes on.
     Rest,
-    /// Its match may begin anywhere behind.
-    Match,
+    /// Its match may begin anywhere behind, or has `begun` with the input.
+    Match {
+        begun: bool,
+    },
 }
 
 pub trait StreamFormatConverter: Send + Sync {

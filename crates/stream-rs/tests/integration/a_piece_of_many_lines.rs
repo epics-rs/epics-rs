@@ -283,6 +283,10 @@ mod of_a_format_that_reads_over_the_end_of_a_line_is_whole_blocks {
         of_many_lines_by_a_regex_for_their_begin:
             "in '%*/(?s)(?:^A|B).*?END/%d';",
             [format!("x\nA\n{}END15\n", "y\n".repeat(100)).leak()], "15";
+        of_one_line_by_its_begin_behind_many:
+            "in '%*/(?:^|;)V=/%d;';", [format!("{}V=15;\n", "x\n".repeat(200)).leak()], "15";
+        of_a_line_behind_many_blank_ones:
+            "in '%*s %d;';", [format!("{}zz yy\nab 15;\n", "\n".repeat(2000)).leak()], "15";
         of_many_lines_with_a_checksum_behind_an_empty_line:
             "in '%d%*/END/%0<sum8>';",
             [format!("\n15\n{}END73\n", "y\n".repeat(100)).leak()], "15";
@@ -347,6 +351,39 @@ record(calc, "COUNT") { field(CALC, "VAL+1") }
             ioc.until("COUNT", count).await;
             assert_eq!(ioc.get("TEXT"), last);
         }
+    });
+}
+
+/// Those for the record's value are too long, or no state of it.
+#[test]
+fn takes_the_line_behind_values_it_refuses() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let records = r#"
+record(stringin, "TEXT") { field(DTYP, "stream") field(INP, "@p.proto text DEV 0")
+    field(SCAN, "I/O Intr") field(FLNK, "COUNT") }
+record(calc, "COUNT") { field(CALC, "VAL+1") }
+record(stringin, "LINE") { field(DTYP, "stream") field(INP, "@p.proto line DEV 0")
+    field(SCAN, "I/O Intr") }
+record(mbbi, "STATE") { field(DTYP, "stream") field(INP, "@p.proto text DEV 0")
+    field(SCAN, "I/O Intr") field(ZRST, "OFF") field(ONST, "GOOD") }
+record(mbbi, "WORD") { field(DTYP, "stream") field(INP, "@p.proto word DEV 0")
+    field(SCAN, "I/O Intr") field(ZRST, "OFF") field(ONST, "GOOD") }
+"#;
+    let protocol = "p { in 'NONE'; } text { in '%/[A-Z ]+/;'; } line { in '%/[^;]+;/'; }
+        word { in '%/(?s)^.{4}/'; }";
+    with_ioc(protocol, records, async |ioc| {
+        let long = "LONG ".repeat(16) + ";\n";
+        let text = format!("\n{}x;\n{long}GOOD;\n", long.repeat(800));
+        ioc.driver(move |port| input(port, &text));
+        ioc.until("STATE", "1").await;
+        ioc.until("TEXT", "GOOD").await;
+        ioc.until("COUNT", "1").await;
+        ioc.until("LINE", "GOOD;").await;
+        assert_eq!(ioc.get("WORD"), "0");
+        piece(ioc, "BAD;\nGOOD\n");
+        ioc.until("WORD", "1").await;
     });
 }
 
@@ -953,11 +990,16 @@ fn is_not_joined_to_the_one_before() {
     });
 }
 
-/// 64 KiB of `line` and an `end` in a piece, and one line that matches.
-fn lines_before_one(protocol: &str, line: &str, end: &str, last: &'static str, seen: &str) {
+/// `length` bytes of `line` and an `end` in a piece, and one line that matches.
+fn lines_before_one(
+    length: usize,
+    protocol: &str,
+    (line, end, last): (&str, &str, &'static str),
+    seen: &str,
+) {
     with_ioc(&format!("p {{ {protocol} }}"), "", async |ioc| {
         let begin = Instant::now();
-        let lines = line.repeat((64 << 10) / line.len()) + end;
+        let lines = line.repeat(length / line.len()) + end;
         ioc.driver(move |port| input(port, &lines));
         piece(ioc, last);
         ioc.until("SEEN", seen).await;
@@ -969,17 +1011,18 @@ fn lines_before_one(protocol: &str, line: &str, end: &str, last: &'static str, s
 /// From each line a format reads on over others.
 mod takes_time_by_its_length_where_it_reads_on {
     macro_rules! takes_time {
-        ($($name:ident: $protocol:expr, $line:expr, $end:expr, $last:expr, $seen:expr;)*) => {$(
+        ($length:expr; $($name:ident:
+            $protocol:expr, $line:expr, $end:expr, $last:expr, $seen:expr;)*) => {$(
             #[test]
             fn $name() {
                 if crate::common::ran_in_own_process() {
                     return;
                 }
-                super::lines_before_one($protocol, $line, $end, $last, $seen);
+                super::lines_before_one($length, $protocol, ($line, $end, $last), $seen);
             }
         )*};
     }
-    takes_time! {
+    takes_time! { 64 << 10;
         a_number: "in '%d;';", "\n", "", "11;\n", "11";
         a_text: "in '%d%*[^;];';", "1\n", "", "11\n21;\n", "11";
         a_text_of_blank_lines: "in '%*[^;];%d';", "\n", ";x\n", "y;11\n", "11";
@@ -995,6 +1038,15 @@ mod takes_time_by_its_length_where_it_reads_on {
             "in '%*/^[^;]*;x/%d';", "\n", ";y\n", ";x11\n", "11";
         a_regex_that_ends_with_them: "in '%d%*/^[^;]+$/';", "1\n", ";\n", "11\ny\n", "11";
         a_rewritten_line: "in '%#/x/y/%d;';", "x\n", "", "11;\n", "11";
+    }
+    // which takes time by the square of it once
+    takes_time! { 4 << 10;
+        a_regex_that_begins_with_each:
+            "in '%*/(?s)A.*?END/%d;';", "A\n", "", "AEND11;\n", "11";
+        a_regex_that_begins_with_each_blank_line:
+            "in '%*/[^;]*;/%d';", "\n", "", "9;11\n", "11";
+        a_regex_that_begins_with_each_or_a_blank_line:
+            "in '%*/(?s)(?:\\n|A).*?END/%d;';", "\nA\n", "", "AEND11;\n", "11";
     }
 }
 

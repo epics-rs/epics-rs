@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use tokio::io::AsyncWriteExt;
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
@@ -1847,7 +1847,7 @@ impl ServerConn {
         frame: Vec<u8>,
         due: Instant,
     ) -> PvaResult<bool> {
-        let mut turns = self.circuit.line.turns.lock();
+        let mut turns = self.circuit.line.turns().ok_or(PvaError::Disconnected)?;
         let Some(frame) = turns.fill(ioid, frame, due) else {
             return Ok(true);
         };
@@ -1870,7 +1870,9 @@ impl ServerConn {
     /// Ends the link put on `ioid` by `end`, or, while its request waits its
     /// turn, right behind that request, which the circuit then sees to.
     pub(crate) fn end_in_turn(&self, ioid: u32, end: fn(&Self, u32)) {
-        let mut turns = self.circuit.line.turns.lock();
+        let Some(mut turns) = self.circuit.line.turns() else {
+            return end(self, ioid);
+        };
         if let Some(sid) = self.circuit.ioid_to_sid.sid_of(ioid)
             && let Some(made) = turns.waiting(ioid)
         {
@@ -1900,7 +1902,7 @@ impl ServerConn {
         frame: Vec<u8>,
         due: Instant,
     ) -> PvaResult<bool> {
-        let mut turns = self.circuit.line.turns.lock();
+        let mut turns = self.circuit.line.turns().ok_or(PvaError::Disconnected)?;
         let Some(frame) = turns.fill_at(number, frame, due) else {
             return Ok(true);
         };
@@ -1911,9 +1913,10 @@ impl ServerConn {
 
     /// As [`Self::pass_turns`], for the CREATE_CHANNEL at `number`.
     pub(super) fn pass_create(&self, number: Number) {
-        let mut turns = self.circuit.line.turns.lock();
-        turns.pass_at(number);
-        self.circuit.send_made(&mut turns);
+        if let Some(mut turns) = self.circuit.line.turns() {
+            turns.pass_at(number);
+            self.circuit.send_made(&mut turns);
+        }
     }
 
     pub(super) fn line(&self) -> &Arc<Line> {
@@ -2456,19 +2459,37 @@ fn handle_control_frame(frame: &Frame, out_order: &Arc<AtomicBool>) {
 
 /// The order a circuit's link puts go out in. It is there before the circuit
 /// is, for the CREATE_CHANNELs that wait for the dial.
-#[derive(Default)]
 pub(super) struct Line {
-    /// The places of the next requests. Taken ahead of every table of the
-    /// circuit, and never held across an encode.
-    turns: Mutex<Turns>,
+    /// The places of the next requests, none once the circuit has ended.
+    /// Taken ahead of every table of the circuit, and never held across an
+    /// encode.
+    turns: Mutex<Option<Turns>>,
     /// Unset until the circuit is up.
     circuit: OnceLock<std::sync::Weak<Circuit>>,
 }
 
+impl Default for Line {
+    fn default() -> Self {
+        Self {
+            turns: Mutex::new(Some(Turns::default())),
+            circuit: OnceLock::new(),
+        }
+    }
+}
+
 impl Line {
+    /// The one way to the places. None once [`Circuit::end`] took them: what
+    /// it wakes is what waited until then, and nothing would wake a request
+    /// that began to wait after.
+    fn turns(&self) -> Option<MappedMutexGuard<'_, Turns>> {
+        MutexGuard::try_map(self.turns.lock(), Option::as_mut).ok()
+    }
+
     /// Opens a place at `number` for a request that has no op.
     pub(super) fn open(&self, number: Number) {
-        self.turns.lock().open_at(number);
+        if let Some(mut turns) = self.turns() {
+            turns.open_at(number);
+        }
     }
 
     /// Closes the place [`Self::open`] opened, if no request took it.
@@ -2485,7 +2506,9 @@ impl Line {
 
     fn change(&self, change: impl FnOnce(&mut Turns)) {
         let circuit = self.circuit.get().and_then(std::sync::Weak::upgrade);
-        let mut turns = self.turns.lock();
+        let Some(mut turns) = self.turns() else {
+            return;
+        };
         change(&mut turns);
         if let Some(circuit) = &circuit {
             circuit.send_made(&mut turns);
@@ -2494,7 +2517,7 @@ impl Line {
 
     #[cfg(test)]
     pub(super) fn places(&self) -> Vec<Number> {
-        self.turns.lock().numbers()
+        self.turns().map_or(Vec::new(), |turns| turns.numbers())
     }
 }
 
@@ -2567,8 +2590,9 @@ impl Circuit {
     fn end(&self) {
         let _routing = self.route_gate.lock();
         self.outbox.close();
-        // A place opened from here on goes with its channel, below.
-        self.line.turns.lock().clear();
+        // Ahead of the waiters, so that each request that waits its turn has
+        // its own dropped below.
+        self.line.turns.lock().take();
         // Each channel ends here as at any other end, so its waiters wake
         // once, as pvxs runs every channel of a lost circuit, created or not,
         // through `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes
@@ -2676,7 +2700,9 @@ impl Circuit {
     /// channel's end took the op, and with it its places
     /// ([`Self::drop_turns`]).
     fn open_turn(&self, ioid: u32, number: Option<Number>) {
-        let mut turns = self.line.turns.lock();
+        let Some(mut turns) = self.line.turns() else {
+            return;
+        };
         if self.ioid_to_sid.sid_of(ioid).is_some() {
             match number {
                 Some(number) => turns.claim(ioid, number),
@@ -2687,7 +2713,9 @@ impl Circuit {
 
     /// Gives `to` the open place of `from`, by the same rule.
     fn hand_turn_over(&self, from: u32, to: u32) {
-        let mut turns = self.line.turns.lock();
+        let Some(mut turns) = self.line.turns() else {
+            return;
+        };
         if self.ioid_to_sid.sid_of(to).is_some() {
             turns.hand_over(from, to);
         }
@@ -2708,7 +2736,9 @@ impl Circuit {
     }
 
     fn pass_turns(&self, ioid: u32) {
-        let mut turns = self.line.turns.lock();
+        let Some(mut turns) = self.line.turns() else {
+            return;
+        };
         turns.pass(ioid);
         self.send_made(&mut turns);
     }
@@ -2716,7 +2746,9 @@ impl Circuit {
     /// Takes the places of the ops a channel's end unbound, and releases
     /// those whose owners ended them.
     fn drop_turns(&self, ioids: &[u32]) {
-        let mut turns = self.line.turns.lock();
+        let Some(mut turns) = self.line.turns() else {
+            return;
+        };
         for &ioid in ioids {
             if (turns.remove(ioid)).is_some_and(|made| made.destroy.is_some()) {
                 self.forget_ioid(ioid);
@@ -5067,6 +5099,21 @@ pub(crate) mod tests {
         .await
         .unwrap();
         (conn, server.await.unwrap())
+    }
+
+    /// One its server closed, ended by its reader, which is gone: a second
+    /// end would wake what began to wait after the first.
+    pub(crate) async fn lost_circuit() -> Arc<ServerConn> {
+        let (conn, sock) = validated_circuit().await;
+        drop(sock);
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while Arc::strong_count(&conn.circuit) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the reader never ended");
+        conn
     }
 
     /// 1 MiB GET replies arrive byte-exact through the reader however the
@@ -7435,6 +7482,103 @@ pub(crate) mod tests {
         assert!(matches!(get_init.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(get_data.try_recv(), Err(TryRecvError::Closed)));
         assert!(matches!(put.try_recv(), Err(Stream::Disconnected)));
+    }
+
+    /// Runs `during` inside the end of `conn`, which has SID 1: behind the
+    /// end of its line and ahead of its channels'.
+    fn while_ending(conn: &ServerConn, during: impl FnOnce()) {
+        conn.line().open(Number::of(0));
+        std::thread::scope(|threads| {
+            let held = conn.circuit.by_sid_close.get_mut(&1).unwrap();
+            threads.spawn(|| conn.close());
+            let begun = std::time::Instant::now();
+            while !conn.line().places().is_empty() {
+                assert!(begun.elapsed() < fact_budget::FACT_BUDGET, "no end");
+                std::thread::yield_now();
+            }
+            during();
+            drop(held);
+        });
+    }
+
+    /// A link's put on SID 1, its first request's place at `order`.
+    fn put_at(conn: &ServerConn, order: u64) -> (u32, mpsc::UnboundedReceiver<Reply>) {
+        conn.register_ioid_in_turn(1, Command::Put.code(), Some(Number::of(order)))
+    }
+
+    fn later() -> Instant {
+        epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET)
+    }
+
+    #[track_caller]
+    fn assert_refused(sent: PvaResult<bool>) {
+        assert!(matches!(sent, Err(PvaError::Disconnected)), "{sent:?}");
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ended_circuit_opens_no_place() {
+        let (conn, _sock) = validated_circuit().await;
+        conn.close();
+        conn.line().open(Number::of(1));
+        assert_eq!(conn.line().places(), []);
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_refuses_a_puts_init_behind_an_open_place() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        while_ending(&conn, || {
+            let [_ahead, (ioid, _replies)] = [1, 2].map(|order| put_at(&conn, order));
+            assert_refused(conn.send_in_turn(1, ioid, Vec::new(), later()));
+        });
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_refuses_a_puts_next_request_behind_an_open_place() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let (ioid, _replies) = put_at(&conn, 1);
+        let init = crate::codec::PvaCodec { big_endian: false }.build_put_init(1, ioid, &[]);
+        assert!(!conn.send_in_turn(1, ioid, init, later()).unwrap());
+        while_ending(&conn, || {
+            let _ahead = put_at(&conn, 2);
+            conn.circuit.open_turn(ioid, None);
+            assert_refused(conn.send_in_turn(1, ioid, Vec::new(), later()));
+        });
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_refuses_a_put_asked_again_behind_an_open_place() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        while_ending(&conn, || {
+            let [_ahead, (first, _replies)] = [1, 2].map(|order| put_at(&conn, order));
+            let (again, _replies) = conn.register_ioid_in_place_of(first, 1, Command::Put.code());
+            assert_refused(conn.send_in_turn(1, again, Vec::new(), later()));
+        });
+    }
+
+    /// Its request waits for no turn, so nothing else would see to its end.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_ending_circuit_ends_a_put_at_once() {
+        let (conn, _sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        while_ending(&conn, || {
+            let [_ahead, (ioid, _replies)] = [1, 2].map(|order| put_at(&conn, order));
+            let _ = conn.send_in_turn(1, ioid, Vec::new(), later());
+            conn.end_in_turn(ioid, ServerConn::unregister_ioid);
+            assert!(!conn.circuit.by_ioid.contains_key(&ioid));
+        });
     }
 
     /// A slot `queue_ioid_reply` adds takes the reply after the two

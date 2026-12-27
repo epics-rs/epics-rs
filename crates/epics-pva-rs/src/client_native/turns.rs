@@ -215,10 +215,6 @@ impl Turns {
         Some((ioid, self.take(number)?))
     }
 
-    pub(super) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
     #[cfg(test)]
     pub(super) fn numbers(&self) -> Vec<Number> {
         self.places.keys().copied().collect()

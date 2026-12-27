@@ -4716,6 +4716,34 @@ mod tests {
         assert!(ch.is_active());
     }
 
+    /// A CREATE_CHANNEL made on a circuit that has ended fails, though a put
+    /// written since keeps another channel's place ahead of it.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_create_on_an_ended_circuit_fails_behind_an_open_place() {
+        for other_owes in [false, true] {
+            let server = crate::client_native::server_conn::tests::lost_circuit().await;
+            let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let client = quiet_client(&sink);
+            let ch = client.channel("ENDED:CREATE:PV").await.unwrap();
+            let other = client.channel("ENDED:CREATE:OTHER").await.unwrap();
+            let attempting = Attempting::on(&ch.link, server.line());
+            let _others = Attempting::on(&other.link, server.line());
+            let bound = std::time::Duration::from_millis(200);
+            if other_owes {
+                (other.link.owed.lock()).enter(Number::of(1), bound);
+            }
+            ch.link.owed.lock().enter(Number::of(2), bound);
+            let weak = Arc::downgrade(&ch);
+            let made = Channel::create_channel(&weak, &server, &attempting);
+            let made = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, made)
+                .await
+                .expect("the CREATE_CHANNEL still waits");
+            assert!(matches!(made, Err(PvaError::Disconnected)));
+        }
+    }
+
     /// A connect handle's channel whose connect fails goes back in the ring,
     /// held off as pvxs holds off a channel whose connect failed.
     #[cfg(tokio_backend)]

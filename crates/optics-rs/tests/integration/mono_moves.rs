@@ -11,7 +11,7 @@ use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, PutCallback, register_device_row};
+use epics_base_rs::server::record::PutCallback;
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
@@ -354,13 +354,6 @@ async fn start(
 
 /// The IOC `prog` works on.
 async fn load(prog: &'static Prog, builder: IocBuilder) -> (Arc<PvDatabase>, ScanOwner) {
-    // devSoftMotor.dbd's line, which kohzuSeq_soft.db's motors name.
-    static SOFT_MOTOR: DevSup = DevSup {
-        name: "devMotorSoft",
-        choice: "Soft Channel",
-        link_type: DbLinkType::Constant,
-        dset: Dset::new(8, &[2, 4, 5, 6, 7], false),
-    };
     let macros = [
         ("P", "M:"),
         ("MONO", "m:"),
@@ -378,7 +371,6 @@ async fn load(prog: &'static Prog, builder: IocBuilder) -> (Arc<PvDatabase>, Sca
     .collect();
     let mut builder = builder.register_record_type("busy", || Box::new(BusyRecord::default()));
     if std::ptr::eq(prog, &SOFT) {
-        register_device_row("motor", &SOFT_MOTOR);
         builder = builder
             .db_string("record(bo, \"M:m:SpeedCtrl\") {}\n", &HashMap::new())
             .unwrap();
@@ -5258,7 +5250,6 @@ cases! {
     hr_the_last_motor_refuses: hr().free().a_disabled_motor("M:p1");
 
     kohzu_a_typed_energy_drawn_in: kohzu().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_typed_energy_past_a_new_limit: kohzu_soft().free().a_typed_energy_past_a_new_limit();
     ml_mono_a_typed_energy_drawn_in: ml_mono().free().a_typed_energy_drawn_in(&[("M:th.HLM", 12.0)]);
     ml_mono_a_typed_energy_drawn_in_by_theta2: ml_mono().free().a_typed_energy_drawn_in(&[("M:th2.HLM", 12.0)]);
@@ -5284,7 +5275,6 @@ cases! {
     kohzu_soft_an_energy_at_its_highest_after_a_stop: kohzu_soft().free().an_energy_at_its_limit_after_a_stop("LLM", 9.1);
     kohzu_soft_an_energy_at_its_lowest_after_a_stop: kohzu_soft().free().an_energy_at_its_limit_after_a_stop("HLM", 12.1);
     kohzu_soft_a_refused_energy_at_a_limit: kohzu_soft().free().a_refused_energy_goes_back_to_a_limit(17.2134, 17.2134);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_refused_energy_past_a_limit: kohzu_soft().free().a_refused_energy_goes_back_to_a_limit(17.2134, 16.0);
     kohzu_soft_a_z_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:z.LLM", 85.0, "Z will exceed soft limits");
     kohzu_soft_a_y_limit_drawn_in: kohzu_soft().free().a_limit_drawn_in("M:y.LLM", -17.9, "Y will exceed soft limits");
@@ -5365,7 +5355,6 @@ cases! {
     kohzu_soft_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put"]);
     kohzu_soft_put_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "energy"]);
     kohzu_soft_a_lattice_an_energy_then_put: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["lattice", "energy", "Put"]);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_an_energy_behind_an_energy: kohzu_soft().free().an_energy_behind_an_energy("M:m:PutMoving");
     kohzu_soft_an_energy_put_then_auto: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["energy", "Put", "Auto"]);
     kohzu_soft_put_auto_then_an_energy: kohzu_soft().free().one_put_for_all("M:m:ThetaSet", &["Put", "Auto", "energy"]);
@@ -5381,12 +5370,10 @@ cases! {
     kohzu_soft_a_put_in_a_stream_of_offsets: kohzu_soft().free().a_put_in_a_stream_of("M:m:ThetaSet", "M:m:yOffset", [17.4999999, 17.5]);
     kohzu_soft_a_stop_after_put_went_on: kohzu_soft().free().a_stop_after_put_went_on();
     kohzu_soft_a_stop_with_a_negative_step: kohzu_soft().free().a_stop_with_a_negative_step();
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_in_the_start: kohzu_soft().free().a_put_in_the_start();
     kohzu_soft_a_put_and_a_stop_before_the_first_look: kohzu_soft().free().a_stop_in_the_start(SOFT.ack, SOFT.put, 1.0);
     kohzu_soft_a_stop_while_the_start_waits: kohzu_soft().free().a_stop_while_the_start_waits(None, false);
     kohzu_soft_a_put_and_a_stop_while_the_start_waits: kohzu_soft().free().a_stop_while_the_start_waits(None, true);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_set_in_the_start: kohzu_soft().free().set_in_the_start("M:m:UseSet");
     kohzu_soft_auto_in_the_start: kohzu_soft().free().auto_in_the_start("M:m:ThetaSet");
     kohzu_soft_an_offset_in_a_stream_of_energies: kohzu_soft().free().an_offset_in_a_stream_of_energies("M:m:ThetaSet", "M:m:yOffset");
@@ -5395,7 +5382,6 @@ cases! {
     kohzu_soft_a_stop_with_a_manual_put_waiting: kohzu_soft().free().a_stop_with_a_manual_put_waiting();
     kohzu_soft_a_lattice_change_in_a_move: kohzu_soft().free().a_lattice_change_in_a_move();
     kohzu_soft_a_lattice_change_alone: kohzu_soft().free().a_lattice_change_alone();
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_typed_energy_waits_for_put: kohzu_soft().free().a_typed_energy_waits_for_put();
     kohzu_soft_speed_control_off_in_a_move: kohzu_soft().free().speed_control_off_in_a_move("M:m:SpeedCtrl");
     kohzu_soft_speed_control_on_in_a_move: kohzu_soft().free().speed_control_on_in_a_move("M:m:SpeedCtrl");
@@ -5407,17 +5393,13 @@ cases! {
     kohzu_soft_a_stop_with_an_offset_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:m:yOffset", 0.1);
     kohzu_soft_a_stop_with_a_lattice_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:m:A", 0.01);
     kohzu_soft_a_stop_with_a_soft_limit_waiting: kohzu_soft().free().a_stop_with_a_setting_waiting("M:th.HLM", -5.0);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_callback_in_a_move: kohzu_soft().free().a_put_callback_in_a_move();
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_put_callback_over_a_stop: kohzu_soft().free().a_put_callback_over_a_stop();
     kohzu_soft_a_switch_met_with_a_request_waiting: kohzu_soft().a_switch_met_with_a_request_waiting();
     kohzu_soft_a_refusal_with_a_request_waiting: kohzu_soft().free().a_refusal_at_the_drive_with_a_request_waiting("M:m:ThetaSet");
     kohzu_soft_a_setpoint_processed_after_a_stop: kohzu_soft().free().a_setpoint_processed_after_a_stop(&["M:m:E", "M:m:Lambda", "M:m:Theta"]);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_new_soft_limit_after_a_stop: kohzu_soft().free().a_new_soft_limit_after_a_stop();
     kohzu_soft_a_scan: kohzu_soft().free().a_scan();
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_limit_under_theta: kohzu_soft().free().a_limit_under_the_motor_in_auto("M:th.HLM");
     kohzu_soft_a_soft_motor_starts_again: kohzu_soft().free().a_soft_motor_starts_again();
 
@@ -5575,25 +5557,16 @@ cases! {
     kohzu_a_start_with_old_setpoints_then_a_lambda: kohzu().free().a_start_with_old_setpoints('L');
     kohzu_a_start_with_old_setpoints_then_a_theta: kohzu().free().a_start_with_old_setpoints('T');
 
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_the_last_of_two: kohzu_soft().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_the_last_of_two_with_put: kohzu_soft().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], false);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_the_last_of_three: kohzu_soft().free().the_last_typed_counts(&["ELT", "ETL", "LET", "LTE", "TEL", "TLE"], true);
     kohzu_soft_the_last_of_two_before_the_drive: kohzu_soft().free().the_last_before_the_drive_counts("M:m:ThetaSet", &["EL", "LE", "ET", "TE", "LT", "TL"]);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_theta_behind_an_energy: kohzu_soft().free().one_behind_another("M:m:PutMoving", "eChanged", "ET");
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_an_energy_behind_a_lambda: kohzu_soft().free().one_behind_another("M:m:PutMoving", "lChanged", "LE");
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_theta_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "eChanged", "ET");
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_an_energy_that_falls_in_the_pass: kohzu_soft().free().one_that_falls_in_the_pass("M:m:PutMoving", "lChanged", "LE");
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_lambda_that_falls_behind_an_energy: kohzu_soft().free().a_lambda_that_falls_behind_an_energy();
     kohzu_soft_setpoints_that_fall: kohzu_soft().free().setpoints_that_fall_on_the_way(false, None);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_back_on_the_way: kohzu_soft().free().back_on_the_way();
     kohzu_soft_setpoints_that_fall_in_a_short_move: kohzu_soft().free().setpoints_that_fall_in_a_short_move();
     kohzu_soft_a_readback_typed_where_theta_stands: kohzu_soft().free().a_readback_typed_where_theta_stands();
@@ -5601,21 +5574,13 @@ cases! {
     kohzu_soft_a_typed_energy_that_falls: kohzu_soft().free().setpoints_that_fall_on_the_way(false, Some('E'));
     kohzu_soft_a_typed_lambda_that_falls_late: kohzu_soft().free().setpoints_that_fall_on_the_way(true, Some('L'));
     kohzu_soft_a_typed_theta_that_falls: kohzu_soft().free().setpoints_that_fall_on_the_way(false, Some('T'));
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_scan_behind_puts: kohzu_soft().free().a_scan_behind_puts();
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_stop_behind_two: kohzu_soft().free().a_stop_behind_two(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_an_offset_between_two: kohzu_soft().free().an_offset_between_two(&["EL", "LE", "ET", "TE", "LT", "TL"], "M:m:yOffset");
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_an_older_one_processed: kohzu_soft().free().an_older_one_processed(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_the_last_of_two_refused: kohzu_soft().free().the_last_typed_is_refused(&["EL", "LE", "ET", "TE", "LT", "TL"]);
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_start_with_old_setpoints_then_an_energy: kohzu_soft().free().a_start_with_old_setpoints('E');
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_start_with_old_setpoints_then_a_lambda: kohzu_soft().free().a_start_with_old_setpoints('L');
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_start_with_old_setpoints_then_a_theta: kohzu_soft().free().a_start_with_old_setpoints('T');
 
     ml_mono_the_last_of_two: ml_mono().free().the_last_typed_counts(&["EL", "LE", "ET", "TE", "LT", "TL"], true);
@@ -5711,7 +5676,6 @@ cases! {
     kohzu_soft_a_request_behind_a_stop_at_rest: kohzu_soft().free().a_request_behind_a_stop_at_rest();
     kohzu_soft_a_request_behind_a_stop_behind_the_move: kohzu_soft().free().a_request_behind_a_stop_behind_the_move("M:m:ThetaCmd");
     kohzu_soft_a_request_behind_a_stop_behind_a_held_one: kohzu_soft().free().a_request_behind_a_stop_behind_a_held_one("M:m:ThetaCmd");
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_request_in_the_pass_of_a_held_one: kohzu_soft().free().a_request_in_the_pass_of_a_held_one("M:m:ThetaCmd", "M:m:PutMoving");
     kohzu_soft_a_request_behind_a_stop_told_late: kohzu_soft().free().a_request_behind_a_stop_told_late("M:m:ThetaCmd", ("M:m:Put", 1.0));
     kohzu_soft_a_drive_behind_a_stop_told_late: kohzu_soft().free().a_drive_behind_a_stop_told_late("M:m:ThetaSet");
@@ -5722,7 +5686,6 @@ cases! {
     kohzu_soft_a_stop_in_the_drive: kohzu_soft().free().a_stop_in_the_drive();
     kohzu_soft_a_stop_in_a_drive_to_where_it_stands: kohzu_soft().free().a_stop_in_a_drive_to_where_it_stands();
     kohzu_soft_a_refusal_and_a_stop_in_the_drive: kohzu_soft().free().a_refusal_and_a_stop_in_the_drive();
-    #[ignore = "needs devMotorSoft (devSoft.cc)"]
     kohzu_soft_a_stop_behind_a_put: kohzu_soft().free().a_stop_behind_a_put();
     kohzu_soft_a_put_in_somebody_else_s_motion_then_a_stop: kohzu_soft().free().a_put_in_somebody_else_s_motion_then_a_stop();
     kohzu_soft_a_stop_put_to_0: kohzu_soft().free().a_stop_put_to_0();

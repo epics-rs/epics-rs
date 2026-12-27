@@ -30,7 +30,8 @@ use fact_budget::FACT_BUDGET;
 
 type Writes = Arc<Mutex<Vec<(usize, Vec<i32>)>>>;
 
-/// Takes no value above 8, and calls back what it took from inside the write.
+/// Takes no value above 8, and calls back what it took from inside the write;
+/// of one below 0 it says nothing.
 struct UpToEight {
     base: PortDriverBase,
     writes: Writes,
@@ -46,6 +47,9 @@ impl PortDriver for UpToEight {
     fn write_int32_array(&mut self, user: &AsynUser, data: &[i32]) -> AsynResult<()> {
         let written = (user.reason, data.to_vec());
         self.writes.lock().unwrap().push(written);
+        if data[0] < 0 {
+            return Ok(());
+        }
         let took: Vec<i32> = data.iter().map(|&v| v.min(8)).collect();
         self.base.set_time_stamp(WallTime::now().into());
         self.base
@@ -418,4 +422,72 @@ async fn a_callback_to_a_disabled_record_holds_up_no_put_and_no_callback() {
     let written: Vec<_> = (0..names.len()).map(|reason| (reason, vec![7])).collect();
     assert_eq!(*writes.lock().unwrap(), written);
     all_follow(&db, &port, &names, &writes).await;
+}
+
+/// The put joins the pass the breakpoint put off, and its write is later than
+/// the callback the record still waits for.
+#[epics_base_rs::epics_test]
+async fn a_put_that_joins_a_put_off_callback_outlasts_it() {
+    for (port, ends) in [("ARRJOIND", &["dbd"][..]), ("ARRJOINC", &["dbc", "dbd"])] {
+        let (db, port, writes, names) = ioc(port, true).await;
+        for name in &names {
+            shell(&db, format!("dbb {name}")).await;
+        }
+        let mut passes = Vec::new();
+        for (reason, name) in names.iter().enumerate() {
+            driver_update(&port, reason, 5);
+            shell(&db, format!("dbp {name}")).await;
+            passes.push(start(&db, name, -1).await);
+            for line in ends {
+                shell(&db, format!("{line} {name}")).await;
+            }
+        }
+        for pass in passes {
+            ended(pass).await;
+        }
+        drop(hold_band());
+        all_hold(&db, &names, -1).await;
+        let each: Vec<_> = (0..names.len()).map(|reason| (reason, vec![-1])).collect();
+        writes.lock().unwrap().sort();
+        assert_eq!(*writes.lock().unwrap(), each);
+    }
+}
+
+/// A callback waits in the ring, a put is written to its end on another band,
+/// then the callback's pass comes. It takes the callback on a port that does
+/// not block; a queued write dropped it as it started. With FIFO 0 the put's
+/// value lies over the callback's in the record.
+#[epics_base_rs::epics_test]
+async fn a_pass_later_than_a_whole_write_takes_no_callback_the_queued_write_overtook() {
+    for (port, can_block, ring_ends_at) in [("ARRLATE", false, 5), ("ARREARLY", true, -1)] {
+        let (db, port, writes, names) = ioc(port, can_block).await;
+        let band = hold_band();
+        let mut passes = Vec::new();
+        for (reason, name) in names.iter().enumerate() {
+            driver_update(&port, reason, 5);
+            let prio = EpicsValue::String("HIGH".into());
+            db.put_pv(&format!("{name}.PRIO"), prio).await.unwrap();
+            passes.push(start(&db, name, -1).await);
+            let rec = db.get_record(name).unwrap();
+            timeout(FACT_BUDGET, async {
+                while rec.read().is_processing() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        drop(band);
+        for pass in passes {
+            ended(pass).await;
+        }
+        drop(hold_band());
+        let (direct, ring): (Vec<_>, Vec<_>) =
+            names.iter().cloned().partition(|n| n.contains(":0:"));
+        all_hold(&db, &direct, -1).await;
+        all_hold(&db, &ring, ring_ends_at).await;
+        let each: Vec<_> = (0..names.len()).map(|reason| (reason, vec![-1])).collect();
+        writes.lock().unwrap().sort();
+        assert_eq!(*writes.lock().unwrap(), each);
+    }
 }

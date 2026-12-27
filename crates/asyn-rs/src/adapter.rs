@@ -1138,9 +1138,10 @@ impl InterruptFifo {
 
     /// C `outputCallbackCallback` for a callback whose `dbProcess` did not
     /// process: a ring entry is popped and dropped, `gotValue` is left
-    /// (devAsynOctet.c:587-589). A pass that met a queued write is of a
-    /// callback from before it. Once those have left a full ring, C drops
-    /// what the write collected, the newest too; not copied.
+    /// (devAsynOctet.c:587-589). A queued write drops every callback from
+    /// before it as it starts, so none can undo it, and keeps what it
+    /// collects. C drops them only where their pass meets PACT, and there
+    /// what the write collected too; not copied.
     fn discard(&mut self) -> Option<Delivery> {
         match &self.store {
             CallbackStore::Ring { entries, .. } if entries.len() > self.writing.unwrap_or(0) => {
@@ -1169,10 +1170,21 @@ impl AsynDeviceSupport {
         }
         let queued = self.queue(op, user, finish);
         if queued.is_err() {
-            // Refused: the record never goes PACT.
+            // Refused: the record never goes PACT, and keeps its callbacks.
             self.pact_released();
+        } else if self.takes_output_callbacks() {
+            while self.discard_callback() {}
         }
         queued
+    }
+
+    /// Whether a callback was there to [`InterruptFifo::discard`].
+    fn discard_callback(&self) -> bool {
+        let dropped = self.interrupt_fifo.lock().unwrap().discard();
+        if let Some(d) = &dropped {
+            self.popped(d);
+        }
+        dropped.is_some()
     }
 
     /// Create from a [`PortHandle`].
@@ -5275,10 +5287,7 @@ impl DeviceSupport for AsynDeviceSupport {
         // entry. `read()` already cleared the flag on the cycles that did
         // process, so this only fires on a genuine bail.
         if self.output_callback_pending {
-            let dropped = self.interrupt_fifo.lock().unwrap().discard();
-            if let Some(d) = &dropped {
-                self.popped(d);
-            }
+            self.discard_callback();
             self.output_callback_pending = false;
         }
     }

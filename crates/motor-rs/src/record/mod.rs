@@ -9,22 +9,26 @@ mod velocity;
 #[cfg(test)]
 mod console_line_tests;
 #[cfg(test)]
+mod do_work_tests;
+#[cfg(test)]
 mod record_tests;
 #[cfg(test)]
 mod scenario_tests;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::DevicePost;
+use epics_base_rs::server::recgbl::{alarm_status, alarm_status::COMM_ALARM, rec_gbl_set_sevr};
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, LinkType, ParsedLink, ProcessAction,
-    ProcessActions, ProcessOutcome, Record, ResolvedInputLinks, load_constant_link_scalar,
-    parse_link_v2,
+    AlarmSeverity, CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, InputLinkRequest,
+    LinkRead, LinkReadAs, LinkType, ParsedLink, ProcessAction, ProcessActions, ProcessOutcome,
+    Record, load_constant_link_scalar, parse_link_v2,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
+use crate::asked::{Again, Drive, Order, Position, Restored};
 use crate::coordinate;
 use crate::device_state::*;
-use crate::device_support::{DialLimitReset, EndTrans, LimitBuild};
+use crate::device_support::{BuildError, DialLimitReset, EndTrans, LimitBuild};
 use crate::fields::*;
 use crate::flags::*;
 
@@ -54,6 +58,11 @@ pub struct MotorRecord {
     pub(crate) alarm: AlarmFields,
     /// Pending event for next process() call
     pending_event: Option<MotorEvent>,
+    /// The status that came with a `DelayExpired`.
+    delay_update: Option<asyn_rs::interfaces::motor::MotorStatus>,
+    dol_read: DolRead,
+    /// What [`Self::open_pass`] did of this pass ahead of `process()`.
+    opened: Option<ProcessEffects>,
     /// The axis's asyn user, which also carries `pmr->name`.
     trace: std::sync::Arc<crate::trace::MotorTrace>,
     /// Track which field was last written (for process)
@@ -67,13 +76,15 @@ pub struct MotorRecord {
     initialized: bool,
     /// Monotonic counter for delay request IDs
     next_delay_id: u64,
+    /// The settle delay the mailbox was told of last.
+    settling_told: Option<u64>,
     /// C `pmr->dol.type`, the framework's ([`Record::set_link_type`]): only
     /// the DOL as `iocInit` resolved it tells a local name from a CA one.
     dol_type: LinkType,
 }
 
 /// C `CALLBACK_VALUE`: why a pass reaches do_work.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcReason {
     /// A put or scan with no device callback to read.
     NothingDone,
@@ -81,15 +92,27 @@ enum ProcReason {
     CallbackData,
 }
 
+/// Where a closed loop's pass makes do_work's DOL read, which C makes within
+/// the pass (1999) and the framework only ahead of `process()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DolRead {
+    #[default]
+    None,
+    /// [`MotorRecord::open_pass`] runs: do_work ends where it would read.
+    Ahead,
+    /// do_work ended there and goes on with what the read gives.
+    Due(ProcReason),
+}
+
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
 /// posts, then the literal `DBE_VAL_LOG` ones.
-static MONITOR_POSTS: [(FieldIx, CyclePostMask); 77] =
+static MONITOR_POSTS: [(FieldIx, CyclePostMask); 55] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::MOTOR_FIELDS,
         MONITOR_POSTS_NAMED,
     );
 
-const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
+const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 55] = {
     use CyclePostMask::{MonitorValueLog as M, ValueLog as L};
     [
         ("VAL", M),
@@ -138,17 +161,8 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
         ("RHLM", M),
         ("RLLM", M),
         ("DMOV", L),
-        ("VBAS", L),
-        ("SBAS", L),
-        ("VELO", L),
-        ("DLLM", L),
-        ("DHLM", L),
-        ("HLM", L),
-        ("LLM", L),
         ("STUP", L),
         ("CNEN", M),
-        ("HLM", L),
-        ("LLM", L),
         ("RMP", L),
         ("REP", L),
         ("RVEL", L),
@@ -156,19 +170,6 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
         ("TWR", L),
         ("SYNC", L),
         ("RDBD", L),
-        ("VMAX", L),
-        ("S", L),
-        ("SMAX", L),
-        ("ACCL", L),
-        ("ACCS", L),
-        ("BVEL", L),
-        ("BACC", L),
-        ("HVEL", L),
-        ("JVEL", L),
-        ("SBAK", L),
-        ("SET", L),
-        ("FOFF", L),
-        ("URIP", L),
     ]
 };
 
@@ -260,22 +261,19 @@ impl Default for MotorRecord {
             links: LinkFields::default(),
             alarm: AlarmFields::default(),
             pending_event: None,
+            delay_update: None,
+            dol_read: DolRead::None,
+            opened: None,
             trace: Default::default(),
             last_write: None,
             port: None,
             device_state: None,
             initialized: false,
             next_delay_id: 0,
+            settling_told: None,
             dol_type: LinkType::Constant,
         }
     }
-}
-
-/// Motion direction for hardware limit checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MotionDirection {
-    Positive,
-    Negative,
 }
 
 impl MotorRecord {
@@ -364,6 +362,7 @@ impl MotorRecord {
     /// Set the shared device state (for late injection by device support init).
     pub fn set_device_state(&mut self, state: SharedDeviceState) {
         self.device_state = Some(state);
+        self.settling_told = None;
     }
 
     /// Bind the axis's asyn user; its record name is the one console lines
@@ -382,20 +381,21 @@ impl MotorRecord {
         epics_base_rs::stdout_println!("{}:tdir = {}", self.trace.record(), self.stat.tdir);
     }
 
-    /// C syncTargetPosition (4414-4457): the readback chain re-derived
-    /// (with no initcall gate on RDBL), then the targets synced to it. A
-    /// failed RDBL read leaves the readbacks as they were and syncs the
-    /// targets to them anyway. DIFF and RDIF wait for the next callback.
+    /// C syncTargetPosition (4414-4457), except that a readback C cannot read is
+    /// waited for: C takes the last one.
     pub(crate) fn sync_target_position(&mut self) {
-        if !self.derive_readback(self.conv.ueip != 0, self.conv.urip != 0) {
+        self.read_place();
+        self.take_place();
+    }
+
+    fn read_place(&mut self) {
+        self.refresh_readback();
+        if self.stat.movn == 0 && self.readback_fails() {
             epics_base_rs::stdout_println!(
                 "{}: syncTargetPosition: error reading RDBL link.",
                 self.trace.record()
             );
         }
-        self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
-        self.mark(m::RRBV | m::DRBV | m::RBV);
-        self.sync_targets();
     }
 
     /// Set a pending event for the next process() call.
@@ -412,11 +412,11 @@ impl MotorRecord {
         if self.port.is_none() {
             return true;
         }
-        let Some(commands) = self.transaction(commands) else {
+        let Ok(commands) = self.transaction(commands, false) else {
             return false;
         };
         if let Some(port) = &self.port {
-            let end = port.send(commands, false);
+            let end = port.send(commands);
             if let Some(post) = self.end_trans(end) {
                 self.internal.put_post_values.push_back(post);
             }
@@ -424,15 +424,24 @@ impl MotorRecord {
         true
     }
 
+    /// One of `special()`'s own `db_post_events(…, DBE_VAL_LOG)` calls.
+    pub(crate) fn queue_put_post(&mut self, field: &'static str, value: EpicsValue) {
+        self.internal.put_post_values.push_back(DevicePost {
+            field,
+            mask: EventMask::VALUE | EventMask::LOG,
+            value,
+        });
+    }
+
     /// One of init_controller's writes, sent as [`Self::send_special`] sends
     /// and returning once it ran where its port runs it then
     /// ([`CommandPort::send_init`](crate::device_support::CommandPort::send_init)).
-    /// Whether it ran.
+    /// Whether it is yet to run, which a refused one never does.
     pub(crate) fn send_init(&mut self, command: MotorCommand) -> bool {
         if self.port.is_none() {
-            return false;
+            return true;
         }
-        let Some(commands) = self.transaction(vec![command]) else {
+        let Ok(commands) = self.transaction(vec![command], false) else {
             return false;
         };
         self.port
@@ -461,30 +470,22 @@ impl MotorRecord {
     }
 
     /// C `set_dial_highlimit`/`set_dial_lowlimit` (4236-4328): send the
-    /// dial limit, then, built or not, set the raw limit to what was sent
-    /// and the one user limit it maps to (HLM for a high dial limit under
-    /// DIR=Pos, LLM under DIR=Neg) from the dial limit as a refusing device
-    /// may have reset it.
+    /// dial limit, then, built or not, set the raw limit and the one user
+    /// limit it maps to (HLM for a high dial limit under DIR=Pos, LLM under
+    /// DIR=Neg) from the dial limit as a refusing device may have reset it.
+    /// C keeps the raw limit it sent, so its next MRES put undoes the reset.
     pub(crate) fn set_dial_limit(&mut self, high: bool) {
         let dial = if high {
             self.limits.dhlm
         } else {
             self.limits.dllm
         };
-        let raw = dial / self.conv.mres;
-        let command = self.dial_limit_command(high, dial);
-        let raw_high = matches!(command, MotorCommand::SetHighLimit { .. });
-        self.send_special(vec![command]);
-        if raw_high {
-            self.limits.rhlm = raw;
-            self.mark(m::RHLM);
-        } else {
-            self.limits.rllm = raw;
-            self.mark(m::RLLM);
-        }
+        self.send_dial_limit(high, dial);
         let dial = if high {
+            field_access::update_raw_from_dial_high(self, self.limits.dhlm);
             self.limits.dhlm
         } else {
+            field_access::update_raw_from_dial_low(self, self.limits.dllm);
             self.limits.dllm
         };
         let user = coordinate::dial_to_user(dial, self.conv.dir, self.pos.off);
@@ -506,33 +507,54 @@ impl MotorRecord {
     /// motor_end_trans_com, :405-414), and a last command that deferred
     /// leaves the node INFO, which sends no message (motordrvCom.cc:441): a
     /// status query after them. A refused soft limit (devMM4000.cc:316-336)
-    /// may reset one dial limit and makes the call ERROR: `None`.
-    fn build(&mut self, commands: Vec<MotorCommand>) -> Option<Vec<MotorCommand>> {
-        let Some(port) = &self.port else {
-            return Some(commands);
+    /// may reset one dial limit and makes the call ERROR, as
+    /// [`CommandPort::build_trans`](crate::device_support::CommandPort::build_trans)
+    /// may.
+    fn build(
+        &mut self,
+        commands: Vec<MotorCommand>,
+        pact: bool,
+    ) -> Result<Vec<MotorCommand>, (BuildError, Vec<MotorCommand>)> {
+        let mres = self.sent_in().mres;
+        let Some(port) = self.port.as_ref().filter(|_| !commands.is_empty()) else {
+            return Ok(commands);
         };
-        let mut built = Vec::with_capacity(commands.len());
         let mut last_deferred = false;
-        for command in commands {
-            last_deferred = port.defers(&command);
+        // What the device builds of `commands`, once that is not all of them.
+        let mut built: Option<Vec<MotorCommand>> = None;
+        for (at, command) in commands.iter().enumerate() {
+            last_deferred = port.defers(command);
             if last_deferred {
                 self.retry.rcnt = (self.retry.rcnt - 1).max(0);
+                built.get_or_insert_with(|| commands[..at].to_vec());
                 continue;
             }
-            if let LimitBuild::Refused(reset) = port.build_limit(&command, self.conv.mres) {
+            if let LimitBuild::Refused(reset) = port.build_limit(command, mres) {
                 match reset {
-                    Some(DialLimitReset::Dhlm(dial)) => self.limits.dhlm = dial,
-                    Some(DialLimitReset::Dllm(dial)) => self.limits.dllm = dial,
+                    Some(DialLimitReset::Dhlm(dial)) => {
+                        self.limits.dhlm = dial;
+                        field_access::update_raw_from_dial_high(self, dial);
+                    }
+                    Some(DialLimitReset::Dllm(dial)) => {
+                        self.limits.dllm = dial;
+                        field_access::update_raw_from_dial_low(self, dial);
+                    }
                     None => {}
                 }
-                return None;
+                return Err((BuildError::Limit, commands));
             }
-            built.push(command);
+            if let Some(built) = &mut built {
+                built.push(command.clone());
+            }
         }
-        if last_deferred {
+        if let Some(built) = built.as_mut().filter(|_| last_deferred) {
             built.push(MotorCommand::Poll);
         }
-        Some(built)
+        let sent = built.as_ref().unwrap_or(&commands);
+        match port.build_trans(sent, pact, self.internal.comm_alarm) {
+            Ok(()) => Ok(built.unwrap_or(commands)),
+            Err(error) => Err((error, commands)),
+        }
     }
 
     /// `commands` as C `build_trans` builds them from the record: led by
@@ -540,10 +562,13 @@ impl MotorRecord {
     /// preceded by the record's CDIR and by the PREM and POST it reads
     /// (devIM483PL.cc:191-205), when either is set; JOG_VELOCITY reads
     /// neither. A record's init, process
-    /// and `special()` puts all send through it. `None` is a refusal
-    /// ([`build`](Self::build)): nothing to send.
-    pub(crate) fn transaction(&mut self, commands: Vec<MotorCommand>) -> Option<Vec<MotorCommand>> {
-        let commands = self.build(commands)?;
+    /// and `special()` puts all send through it, process alone with `pact`.
+    pub(crate) fn transaction(
+        &mut self,
+        commands: Vec<MotorCommand>,
+        pact: bool,
+    ) -> Result<Vec<MotorCommand>, (BuildError, Vec<MotorCommand>)> {
+        let commands = self.build(commands, pact)?;
         let prem = &self.links.prem;
         // C `if (strlen(mr->post) != 0) postmsgptr = &mr->post`: the field,
         // not its text, so the device sends what POST holds when it is done.
@@ -559,7 +584,7 @@ impl MotorRecord {
             )
         };
         if !commands.iter().any(built) {
-            return Some(commands);
+            return Ok(commands);
         }
         let strings = !prem.is_empty() || post.is_some();
         let mut out = Vec::with_capacity(commands.len() + 3);
@@ -581,7 +606,7 @@ impl MotorRecord {
             }
             out.push(command);
         }
-        Some(out)
+        Ok(out)
     }
 
     /// C `init_record` got past the device init (motorRecord.cc:645-652),
@@ -598,6 +623,36 @@ impl MotorRecord {
 
     pub fn set_event(&mut self, event: MotorEvent) {
         self.pending_event = Some(event);
+    }
+
+    /// The pass up to its link write.
+    fn run_pass(&mut self) -> ProcessEffects {
+        // If wired to device state, determine event from shared mailbox;
+        // an injected event is not overwritten.
+        let event = match self.pending_event.take() {
+            None if self.device_state.is_some() => self.determine_event(),
+            injected => injected,
+        };
+        self.end_open_loop_target();
+        self.process_event(event)
+    }
+
+    /// Runs a closed loop's pass as far as do_work's DOL read, and asks for
+    /// the read if the pass comes to it: a read it has no use for would
+    /// process a PP source once too often.
+    fn open_pass(&mut self) -> ProcessActions {
+        if !self.closed_loop_dol_collection() {
+            self.internal.dol = None;
+            self.internal.dol_seen = None;
+            return ProcessActions::new();
+        }
+        self.dol_read = DolRead::Ahead;
+        self.opened = Some(self.run_pass());
+        if self.dol_read == DolRead::Ahead {
+            self.dol_read = DolRead::None;
+            return ProcessActions::new();
+        }
+        vec![ProcessAction::GetLink { link_field: "DOL" }].into()
     }
 
     /// C do_work collection gate (motorRecord.cc:1994): `omsl ==
@@ -670,6 +725,10 @@ impl MotorRecord {
     /// DMOV as C writes it: marked where it changes (`if (pmr->dmov) { dmov
     /// = FALSE; MARK(M_DMOV); }`).
     pub(crate) fn set_dmov(&mut self, dmov: bool) {
+        if dmov {
+            self.end_stop();
+            self.internal.sent.end_refusal();
+        }
         if (self.stat.dmov != 0) != dmov {
             self.stat.dmov = i16::from(dmov);
             self.mark(m::DMOV);
@@ -708,6 +767,9 @@ impl MotorRecord {
         // restore write to a drive field may have left behind.
         self.stat.dmov = 1;
         self.stat.movn = 0;
+        // C 725: a loaded SPMG does not hold the axis.
+        self.ctrl.spmg = SpmgMode::GO;
+        self.internal.lspg = SpmgMode::GO;
         self.mark(m::DMOV | m::MOVN | m::SPMG | m::DIFF | m::RDIF | m::MSTA);
         // C 734-743: LVIO starts clear; with soft limits enabled
         // (the dial pair not both 0), an initial dial readback
@@ -767,7 +829,7 @@ impl MotorRecord {
         // UNMARKs (3510-3550).
         let lower = mmap & !(m::UPPER as u32) != 0 || nmap != 0;
         let mut bits = (u64::from(mmap) & m::MMAP | u64::from(nmap) << 32 & m::NMAP) & !m::RBV;
-        let same = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
+        let same = self.same_polarity();
         if bits & m::HLS != 0 {
             bits |= if same { m::RHLS } else { m::RLLS };
         }
@@ -794,7 +856,7 @@ impl MotorRecord {
         let (value, archive) = self.rbv_deadband();
         let (marks, lower) = self.take_monitor_marks();
         let literal = std::mem::take(&mut self.internal.put_posted);
-        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, literal) {
+        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, u128::from(literal)) {
             debug_assert!(mask == CyclePostMask::ValueLog, "a literal post");
             post(ix, value_log);
         }
@@ -901,29 +963,21 @@ impl Record for MotorRecord {
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
-        // If wired to device state, determine event from shared mailbox;
-        // an injected event is not overwritten.
-        let event = match self.pending_event.take() {
-            None if self.device_state.is_some() => self.determine_event(),
-            injected => injected,
+        let mut effects = match self.opened.take() {
+            Some(effects) => effects,
+            None => self.run_pass(),
         };
-        let effects = self.process_event(event);
 
         // Write effects to shared mailbox for DeviceSupport.write() to consume.
-        // If a previous batch has not been consumed yet (two process() cycles
-        // without an intervening write()), fold the new batch into it rather
-        // than overwriting — otherwise the earlier move command is lost.
-        if let Some(state) = self.device_state.clone() {
-            let actions = self.effects_to_actions(&effects);
-            if let Ok(mut ds) = state.lock() {
-                ds.set_comm_alarm(self.internal.comm_alarm);
-                match ds.pending_actions.take() {
-                    Some(mut prev) => {
-                        prev.merge_newer(actions);
-                        ds.pending_actions = Some(prev);
-                    }
-                    None => ds.pending_actions = Some(actions),
-                }
+        if self.device_state.is_some() {
+            let actions = self.effects_to_actions(&mut effects);
+            let settling = self.settling();
+            if (!actions.is_empty() || settling != self.settling_told)
+                && let Some(state) = &self.device_state
+                && let Ok(mut ds) = state.lock()
+            {
+                ds.hand_over(actions, settling);
+                self.settling_told = settling;
             }
         }
 
@@ -954,75 +1008,50 @@ impl Record for MotorRecord {
     /// exactly the synchronous reads C `motorRecord.cc` performs inside
     /// `do_work`/`process_motor_info`.
     ///
-    /// - CLOSED_LOOP DOL → VAL (motorRecord.cc:1994), gated below.
     /// - URIP=Yes RDBL → RRBV: C `process_motor_info` (motorRecord.cc:3687)
     ///   does `dbGetLink(&pmr->rdbl, DBR_DOUBLE, &rdblvalue, ...)` and scales it
     ///   into RRBV (`rrbv = NINT(rdblvalue*rres/mres)`). The scaling lives in
-    ///   the status-update path; this just feeds it the raw link value through
-    ///   the `RDBL_VAL` carrier. C reads with `dbGetLink` regardless of link
+    ///   the status-update path. C reads with `dbGetLink` regardless of link
     ///   type, so any RDBL link form is read (the framework skips an empty
     ///   link).
+    /// - CLOSED_LOOP DOL (motorRecord.cc:1994), after it: the pass is run up
+    ///   to there, and goes by the readback.
     fn pre_process_actions(&mut self) -> ProcessActions {
-        let mut actions = Vec::new();
-
-        // CLOSED_LOOP: drive VAL from the DOL link (motorRecord.cc:1994-1999).
-        // C reads DOL into .val only when `omsl == closed_loop && dol.type ==
-        // DB_LINK`; a constant DOL is initialised once (recGblInitConstantLink,
-        // :680) and never re-read, and a CA one is never read, so gate on the
-        // resolved DB link. Writing VAL records a VAL command-source, so the
-        // following process() plans the move to the link value.
-        //
-        // Read only when DMOV (done): C calls do_work — the function holding
-        // the DOL read — for `pmr->dmov` or a non-callback process, but NOT on
-        // a CALLBACK_DATA poll mid-move (motorRecord.cc:1487-1492). Gating on
-        // DMOV mirrors that dominant condition and stops a device poll from
-        // re-reading DOL and clobbering the in-flight target every cycle.
-        if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
-            actions.push(ProcessAction::ReadDbLink {
-                link_field: "DOL",
-                target_field: "VAL",
-            });
-        }
-
         // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes
         // takes the encoder and the RDBL dbGetLink never executes, so a
         // failed RDBL must not stop the axis while the encoder is in use.
         if self.rdbl_read_wanted() {
-            actions.push(ProcessAction::ReadDbLink {
-                link_field: "RDBL",
-                target_field: "RDBL_VAL",
-            });
+            return vec![ProcessAction::GetLink { link_field: "RDBL" }].into();
         }
-        actions.into()
+        self.open_pass()
     }
 
-    /// Framework report of which requested link reads produced a value
-    /// this cycle — the analogue of C inspecting
-    /// `RTN_SUCCESS(dbGetLink(&pmr->rdbl, ...))` in `process_motor_info`
-    /// (motorRecord.cc:3687-3698). A failed RDBL read latches
-    /// `rdbl_error`; while it is set, process_motor_info stops an
-    /// in-flight motion and the planner refuses new ones.
-    ///
-    /// The report is C's status, so every RDBL form C calls successful is
-    /// present in it — an empty link and a constant one included
-    /// (`dbConstGetValue` returns 0). The gate here is therefore exactly the
-    /// gate `pre_process_actions` requested the read under, and nothing more:
-    /// a second, local "is the link empty" test was the port re-deriving a rule
-    /// the framework owns, and it did not cover `field(RDBL,"5")`.
-    fn set_resolved_input_links(&mut self, resolved: ResolvedInputLinks<'_>) {
-        // C closed-loop DOL collection (motorRecord.cc:1994-2005): a
-        // failed dbGetLink on DOL sets `udf = TRUE` and aborts the pass
-        // (return ERROR — the motion side is inert anyway because the
-        // failed read delivers no VAL); a successful read clears it.
-        // The outcome is latched here — gated exactly like the
-        // pre_process_actions request — and applied to the framework's
-        // CommonFields.udf in before_outputs, ahead of alarm_sub.
-        if self.stat.dmov != 0 && self.closed_loop_dol_collection() {
-            self.internal.dol_udf = Some(!resolved.contains("DOL"));
+    /// C's status goes with each read. A failed RDBL latches `rdbl_error`;
+    /// while it is set, process_motor_info stops an in-flight motion and the
+    /// planner refuses new ones (motorRecord.cc:3687-3698). An empty link and
+    /// a constant one are successful (`dbConstGetValue` returns 0).
+    fn link_read_result(&mut self, link_field: &'static str, read: LinkRead) -> ProcessActions {
+        match link_field {
+            "RDBL" => {
+                self.conv.rdbl_error = read == LinkRead::Failed;
+                if let LinkRead::Value(value) = read
+                    && let Some(value) = value.to_f64()
+                {
+                    self.conv.rdbl_value = Some(value);
+                }
+                self.open_pass()
+            }
+            "DOL" => {
+                self.take_dol(read);
+                ProcessActions::new()
+            }
+            _ => ProcessActions::new(),
         }
-        if self.rdbl_read_wanted() {
-            self.conv.rdbl_error = !resolved.contains("RDBL");
-        }
+    }
+
+    /// C reads DOL (1999) and RDBL (3687, 4431) at `DBR_DOUBLE`.
+    fn input_link_request(&self, _link_field: &str) -> InputLinkRequest {
+        InputLinkRequest::As(LinkReadAs::Double)
     }
 
     fn set_link_type(&mut self, link_field: &str, link_type: LinkType) {
@@ -1037,6 +1066,10 @@ impl Record for MotorRecord {
 
     fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
         field_access::motor_put_field(self, name, value)
+    }
+
+    fn load_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+        field_access::motor_load_field(self, name, value)
     }
 
     fn declared_fields(&self) -> &'static [FieldDesc] {
@@ -1066,34 +1099,52 @@ impl Record for MotorRecord {
     /// link reads landing via `put_field_internal`, which never runs
     /// this hook.
     ///
-    /// C's disabled-record gate (2601-2602): the DISP half is enforced
-    /// upstream — the framework rejects the put before this hook runs
-    /// (`check_put_disabled`, C dbPutField's put-disable test), so no
-    /// blink can land on a DISP'd record. The DISA==DISV half is not
-    /// reachable from the record trait (DISA/DISV are framework common
-    /// fields); a drive put to a processing-disabled motor blinks DMOV
-    /// low and it stays low until the record next processes, where C
-    /// keeps DMOV=1. Known divergence.
+    /// A put to a disabled record (2601-2602) runs no pass that could give
+    /// DMOV back.
     fn special(
         &mut self,
         field: &str,
         after: bool,
-        _common: &epics_base_rs::server::record::CommonFields,
+        common: &epics_base_rs::server::record::CommonFields,
     ) -> CaResult<()> {
         if after {
             return Ok(());
         }
+        // Else what the last pass found stays: STAT may be the refusal's.
+        if !self.refusal_shows() {
+            self.internal.comm_alarm = [common.stat, common.nsta].contains(&COMM_ALARM);
+        }
+        self.internal.disabled = common.disa == common.disv;
         field_access::check_loadpos(self, field)?;
-        if ["VAL", "DVAL", "RVAL", "RLV", "TWF", "TWR"]
-            .iter()
-            .any(|f| field.eq_ignore_ascii_case(f))
-            && self.stat.dmov != 0
+        if self.internal.disabled || common.disp != 0 {
+            return Ok(());
+        }
+        let dval = field.eq_ignore_ascii_case("DVAL");
+        if dval
+            || ["VAL", "RVAL", "RLV", "TWF", "TWR"]
+                .iter()
+                .any(|f| field.eq_ignore_ascii_case(f))
         {
-            // C 2603-2606 posts the blink itself.
-            self.stat.dmov = 0;
-            self.internal.put_posted |= m::PUT_DMOV;
+            // In a closed loop the others ask for DOL's value, a refused one
+            // too.
+            if !dval && self.internal.dol_refused.take().is_some() {
+                self.internal.dol_seen = None;
+            }
+            if self.stat.dmov != 0 {
+                // C 2603-2606 posts the blink itself.
+                self.stat.dmov = 0;
+                self.internal.put_posted |= m::PUT_DMOV;
+            }
         }
         Ok(())
+    }
+
+    fn set_async_context(
+        &mut self,
+        name: epics_base_rs::types::RecordName,
+        _db: epics_base_rs::server::database::AsyncDbHandle,
+    ) {
+        self.trace.set_record(&name.to_str_lossy());
     }
 
     /// C `init_record`: on pass 1, once all `field()` values have been
@@ -1108,19 +1159,13 @@ impl Record for MotorRecord {
             self.internal.vers = field_access::MOTOR_RECORD_VERSION;
         }
         if pass == 1 {
+            field_access::motor_drop_loaded_non_settings(self);
             // C init_record runs check_speed_and_resolution (641) with the
             // resolution triple first (3905-3927), then the speed pairs,
             // then the raw-limit rules.
             field_access::motor_sync_resolution_at_init(self);
             field_access::motor_sync_speed_at_init(self);
             field_access::motor_sync_limits_at_init(self);
-            // A C defect not copied: init_record keeps a loaded NaN or
-            // infinite OFF, and VAL, RBV and the user limits follow it.
-            // OFF has no readback, so it takes the field default.
-            if !self.pos.off.is_finite() {
-                self.pos.off = 0.0;
-                self.mark(m::OFF);
-            }
             // C 653-670: CARD from the OUT link's type, the record's only
             // read of that link at init.
             field_access::motor_derive_card(self);
@@ -1146,7 +1191,7 @@ impl Record for MotorRecord {
     /// for `monitor()`.
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         let bits = std::mem::take(&mut self.internal.put_posted);
-        CycleMarks::of(&MONITOR_POSTS, bits)
+        CycleMarks::of(&MONITOR_POSTS, u128::from(bits))
     }
 
     fn take_cycle_posted_value(&mut self) -> Option<(FieldIx, EventMask, EpicsValue)> {
@@ -1154,20 +1199,6 @@ impl Record for MotorRecord {
         let [ix] =
             epics_base_rs::server::record::declared_set(dbd_generated::MOTOR_FIELDS, [post.field]);
         Some((ix, post.mask, post.value))
-    }
-
-    /// C `special()` STUP after-write (motorRecord.cc:3084-3090): a STUP put
-    /// of any value other than ON is clamped to OFF and returns ERROR, which
-    /// suppresses the pp(TRUE) reprocess — only a `STUP == ON` put runs the
-    /// status-update process. `field_access` has already clamped `stup` to 0
-    /// for any non-ON put by the time this gate runs, so the post-clamp value
-    /// is the deterministic discriminator. Every other pp(TRUE) field
-    /// reprocesses normally (default membership test).
-    fn processes_after_put(&self, field: &str, pp: bool) -> bool {
-        if field.eq_ignore_ascii_case("STUP") {
-            return self.stat.stup == 1;
-        }
-        pp
     }
 
     /// C never derives the motor's UDF from VAL. `motorRecord.cc` touches
@@ -1244,16 +1275,25 @@ impl Record for MotorRecord {
         self.alarm_sub(common);
         // No later alarm displaces an INVALID one: a COMM_ALARM nsta here
         // is the stat this pass commits.
-        self.internal.comm_alarm =
-            common.nsta == epics_base_rs::server::recgbl::alarm_status::COMM_ALARM;
+        let refused = std::mem::replace(&mut self.internal.comm_alarm, common.nsta == COMM_ALARM);
+        // The place owed to a new MRES waited for this, and no status need come.
+        if refused && !self.internal.comm_alarm && self.internal.other_counts.is_some() {
+            if let Some(port) = &self.port {
+                port.force_poll();
+            }
+        }
+        if self.refusal_shows() {
+            rec_gbl_set_sevr(common, COMM_ALARM, AlarmSeverity::Invalid);
+        }
     }
 }
 
 impl MotorRecord {
-    fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
-        use epics_base_rs::server::recgbl::{alarm_status, rec_gbl_set_sevr};
-        use epics_base_rs::server::record::AlarmSeverity;
+    fn refusal_shows(&self) -> bool {
+        self.internal.refusal_stands || !self.internal.refused.is_empty()
+    }
 
+    fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
         // C 3372-3376: an undefined VAL short-circuits every other check.
         // C tests `udf == TRUE`, so a put byte of 2 or 255 is defined.
         if epics_base_rs::server::recgbl::udf_alarm_active(common.udf, true) {
@@ -1281,10 +1321,10 @@ impl MotorRecord {
         // C 3392-3398: controller communication error — COMM/INVALID,
         // and the MSTA bit is CLEARED (C `msta.Bits.CNTRL_COMM_ERR = 0`
         // + `MARK(M_MSTA)`) so the alarm is one-shot until the driver
-        // re-reports it. The framework builds the monitor snapshot after
-        // this hook, so the cleared MSTA posts in the same cycle.
+        // re-reports it.
         if self.stat.msta.contains(MstaFlags::COMM_ERR) {
             self.stat.msta.remove(MstaFlags::COMM_ERR);
+            self.mark(m::MSTA);
             rec_gbl_set_sevr(common, alarm_status::COMM_ALARM, AlarmSeverity::Invalid);
         }
 
@@ -1346,32 +1386,6 @@ mod tests {
         // C motorRecord.cc:1509-1510: DMOV is the only FLNK gate.
         rec.stat.dmov = 0;
         assert!(!rec.should_fire_forward_link());
-    }
-
-    // C special() STUP after-write (motorRecord.cc:3084-3090): only a
-    // STUP==ON put runs the pp(TRUE) reprocess; any other value is clamped to
-    // OFF and C returns ERROR so the record does not process. R24. Fresh
-    // records per case so the STUP-in-flight before-write veto (stup != OFF)
-    // does not reject the second put.
-    #[test]
-    fn test_stup_processes_after_put_only_when_on() {
-        // STUP == ON -> reprocess.
-        let mut on = MotorRecord::new();
-        on.init_record(1).unwrap();
-        on.put_field("STUP", EpicsValue::Short(1)).unwrap();
-        assert_eq!(on.stat.stup, 1);
-        assert!(on.processes_after_put("STUP", true));
-
-        // STUP == BUSY -> clamped to OFF, no reprocess (C return ERROR).
-        let mut off = MotorRecord::new();
-        off.init_record(1).unwrap();
-        off.put_field("STUP", EpicsValue::Short(2)).unwrap();
-        assert_eq!(off.stat.stup, 0);
-        assert!(!off.processes_after_put("STUP", true));
-
-        // Every other field takes the declared pp bit.
-        assert!(off.processes_after_put("VAL", true));
-        assert!(!off.processes_after_put("VELO", false));
     }
 
     // C motorRecord.cc:1495 — every process pass fires the RLNK readback
@@ -1468,76 +1482,27 @@ mod tests {
         );
     }
 
-    // C motorRecord.cc:3687 — URIP=Yes pulls the readback from the RDBL link
-    // before process(); the status path then scales it into RRBV.
+    // C process_motor_info (3676-3709) is an else-if chain: UEIP=Yes takes the
+    // encoder and the RDBL dbGetLink never executes.
     #[test]
-    fn urip_pulls_rdbl_link_before_process() {
-        let mut rec = MotorRecord::new();
-        rec.conv.urip = 1;
-        rec.links.rdbl = "ext_readback.RBV".into();
-        let actions = rec.pre_process_actions();
-        assert!(
-            actions.iter().any(|a| matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "RDBL",
-                    target_field: "RDBL_VAL",
-                }
-            )),
-            "URIP=Yes must request a pre-process read of RDBL into RDBL_VAL"
-        );
-    }
-
-    #[test]
-    fn no_rdbl_pull_when_urip_off() {
-        let mut rec = MotorRecord::new();
-        // Link configured, but URIP=No — C reads RRBV from the controller.
-        rec.conv.urip = 0;
-        rec.links.rdbl = "ext_readback.RBV".into();
-        let actions = rec.pre_process_actions();
-        assert!(
-            !actions.iter().any(|a| matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "RDBL",
-                    ..
-                }
-            )),
-            "URIP=No must not read the RDBL link"
-        );
-    }
-
-    #[test]
-    fn no_rdbl_pull_when_ueip_wins() {
-        // C process_motor_info (3676-3709) else-if: UEIP=Yes takes the
-        // encoder and the RDBL dbGetLink never executes.
-        let mut rec = MotorRecord::new();
-        rec.conv.urip = 1;
-        rec.conv.ueip = 1;
-        rec.links.rdbl = "ext_readback.RBV".into();
-        let actions = rec.pre_process_actions();
-        assert!(
-            !actions.iter().any(|a| matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "RDBL",
-                    ..
-                }
-            )),
-            "UEIP=Yes must suppress the RDBL read"
-        );
+    fn rdbl_is_read_with_urip_alone() {
+        for (urip, ueip, read) in [(1, 0, true), (0, 0, false), (1, 1, false)] {
+            let mut rec = MotorRecord::new();
+            rec.conv.urip = urip;
+            rec.conv.ueip = ueip;
+            rec.links.rdbl = "ext_readback.RBV".into();
+            let asked = rec
+                .pre_process_actions()
+                .iter()
+                .any(|a| matches!(a, ProcessAction::GetLink { link_field: "RDBL" }));
+            assert_eq!(asked, read, "URIP {urip}, UEIP {ueip}");
+        }
     }
 
     fn has_dol_read(actions: &[ProcessAction]) -> bool {
-        actions.iter().any(|a| {
-            matches!(
-                a,
-                ProcessAction::ReadDbLink {
-                    link_field: "DOL",
-                    target_field: "VAL",
-                }
-            )
-        })
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "DOL" }))
     }
 
     // C motorRecord.cc:1994 — in CLOSED_LOOP mode VAL is driven by the DOL DB
@@ -1551,7 +1516,7 @@ mod tests {
         assert!(rec.stat.dmov != 0, "record starts done");
         assert!(
             has_dol_read(&rec.pre_process_actions()),
-            "CLOSED_LOOP with a DB DOL must read DOL into VAL"
+            "CLOSED_LOOP with a DB DOL must read DOL"
         );
     }
 
@@ -1567,40 +1532,6 @@ mod tests {
         );
     }
 
-    // C closed-loop DOL collection (motorRecord.cc:1999-2005): a failed
-    // dbGetLink sets udf = TRUE (UDF/INVALID alarm); a successful read
-    // clears it. A pass without a DOL read leaves udf untouched.
-    #[test]
-    fn closed_loop_dol_read_failure_drives_udf() {
-        use epics_base_rs::server::record::CommonFields;
-        let mut rec = MotorRecord::new();
-        rec.links.omsl = 1; // closed_loop
-        rec.links.dol = "setpoint_src.VAL".into();
-        rec.set_link_type("DOL", LinkType::Db);
-        assert!(rec.stat.dmov != 0, "record starts done");
-        let mut common = CommonFields::default();
-
-        // Failed read: the resolved report omits DOL.
-        rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.before_outputs(&mut common);
-        assert!(common.udf != 0, "failed DOL read marks VAL undefined");
-
-        // Successful read clears it.
-        rec.set_resolved_input_links(ResolvedInputLinks::of_names(&["DOL"]));
-        rec.before_outputs(&mut common);
-        assert!(common.udf == 0, "successful DOL read clears UDF");
-
-        // Supervisory pass (no DOL request): udf stays as-is.
-        common.udf = 1;
-        rec.links.omsl = 0;
-        rec.set_resolved_input_links(ResolvedInputLinks::of_names(&[]));
-        rec.before_outputs(&mut common);
-        assert!(
-            common.udf != 0,
-            "a pass without a DOL read leaves udf alone"
-        );
-    }
-
     // A request_poll forces the post; otherwise a held button strands on a
     // stationary axis whose status never changes. A settled pass asks for
     // nothing.
@@ -1609,15 +1540,15 @@ mod tests {
         let mut rec = MotorRecord::new();
         rec.stat.dmov = 1;
         assert!(
-            !rec.effects_to_actions(&ProcessEffects::default())
+            !rec.effects_to_actions(&mut ProcessEffects::default())
                 .force_poll
         );
-        let request_poll = ProcessEffects {
+        let mut request_poll = ProcessEffects {
             request_poll: true,
             ..Default::default()
         };
         assert!(
-            rec.effects_to_actions(&request_poll).force_poll,
+            rec.effects_to_actions(&mut request_poll).force_poll,
             "request_poll must force a poll"
         );
     }
@@ -1753,21 +1684,6 @@ mod tests {
         assert!(
             !has_dol_read(&rec.pre_process_actions()),
             "a constant DOL must not be re-read each pass"
-        );
-    }
-
-    // C calls do_work (the DOL read) for pmr->dmov, not on a CALLBACK_DATA
-    // poll mid-move (motorRecord.cc:1487-1492).
-    #[test]
-    fn closed_loop_dol_not_read_mid_move() {
-        let mut rec = MotorRecord::new();
-        rec.links.omsl = 1;
-        rec.links.dol = "setpoint_src.VAL".into();
-        rec.set_link_type("DOL", LinkType::Db);
-        rec.stat.dmov = 0; // a move is in flight
-        assert!(
-            !has_dol_read(&rec.pre_process_actions()),
-            "DOL must not be re-read while a move is in flight"
         );
     }
 

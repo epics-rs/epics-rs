@@ -106,7 +106,6 @@ ASSIGN_MONITOR(short,  s_proc,  "{S}.PROC")
 ASSIGN        (short,  s_prty,  "{S}.PRTY")
 ASSIGN        (short,  s_sbit,  "{S}.SBIT")
 ASSIGN        (short,  s_scan,  "{S}.SCAN")
-ASSIGN        (int,    s_sevr,  "{S}.SEVR")
 ASSIGN        (int,    s_nawt,  "{S}.NAWT")
 ASSIGN        (short,  s_tmod,  "{S}.TMOD")
 /* ASSIGN_MONITOR(long,   s_tmot,  "{S}.TMOT") */
@@ -348,13 +347,16 @@ int    v_valid;
     if (i == BUSY_TICKS) REPORT_COMM_ERROR ("asyn record busy");	\
     epicsThreadSleep(.002);						\
   }									\
-  pvGet (s_sevr);							\
   pvGet (s_ainp);							\
   /* a disabled record keeps its time, and its old text */		\
-  got = !s_sevr && putTime (pvTimeStamp (s_ainp)) != before;		\
+  got = !pvSeverity (s_ainp)						\
+        && putTime (pvTimeStamp (s_ainp)) != before;			\
 }
 
-/* A command that the port could not write is no alarm of the asyn record. */
+/*
+ * A command that the port could not write is no alarm of the asyn record. Nor
+ * is one that the record did not take: it is disabled, or its IOC is away.
+ */
 #define WRITE_HSC(MODE, HSC_ID, HSC_COMMAND)  {				\
   if (!failed) {							\
    sprintf (hsc_command, "!%s %s", HSC_ID, HSC_COMMAND);		\
@@ -364,9 +366,10 @@ int    v_valid;
    PVPUTSTR(s_oeos,  CARRIAGE_RETURN);					\
    strcpy (s_aout, hsc_command);					\
    PROCESS (s_aout, MODE);						\
-   failed = s_sevr;							\
    pvGet (s_nawt);							\
-   if (!failed && s_nawt < strlen (hsc_command)) failed = MAJOR_ALARM;	\
+   if (pvSeverity (s_ainp) > 0) failed = pvSeverity (s_ainp);		\
+   else if (!got || pvSeverity (s_nawt)					\
+            || s_nawt < strlen (hsc_command)) failed = MAJOR_ALARM;	\
   }									\
 }
 
@@ -842,8 +845,6 @@ ss xiahsc {
   state startup {
     when () {
       xiahscDebug = 0;
-      pvGet (s_ainp);
-      pvGet (s_aout);
       PVPUT (init, 1);		/* need to initialize */
       init_delay = 1.0;		/* time to delay before re-init */
       /*
@@ -875,6 +876,9 @@ ss xiahsc {
       PVPUT (enable,       1);
       /* PVPUT (s_tmot,    250); */
       PVPUT (s_tmot,    .250); /* seconds (generic serial used milliseconds) */
+      /* last: they wait for a serial record that is slow */
+      pvGet (s_ainp);
+      pvGet (s_aout);
 
     } state init
   }
@@ -899,7 +903,7 @@ ss xiahsc {
   state comm_error {
     entry { lost_at = timeNow (); }
     when (init) {
-      DEBUG_PRINT2 (20, "comm_error: init=%d  s_sevr=%d", init, s_sevr)
+      DEBUG_PRINT2 (20, "comm_error: init=%d  failed=%d", init, failed)
       init_delay = 1.0;
       PVPUT (init, 1);
     } state init

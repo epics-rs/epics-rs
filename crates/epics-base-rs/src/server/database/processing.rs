@@ -1298,6 +1298,15 @@ impl<'a> HeldInstance<'a> {
         )
     }
 
+    /// C `dbPutLink(&prec->link, ...)` on this record's own link field, whose
+    /// failure raises LINK_ALARM on it. An unset link takes the value and
+    /// does nothing, as a CONSTANT one does in C.
+    pub fn put_link(&self, link_field: &'static str, value: EpicsValue) -> DbResult {
+        let visited = &mut **self.visited.borrow_mut();
+        self.db
+            .put_stored_link(self.rec, link_field, &value, None, visited)
+    }
+
     /// C `dbPutField(&addr, ...)`: [`Self::db_put`] past `dbPutField`'s
     /// DISP refusal, then the record processed when the field is its `PROC`
     /// or a process-passive field of a Passive record. A link field is
@@ -10617,57 +10626,7 @@ impl PvDatabase {
         visited: &mut ProcStack,
         returned: &mut DbResult,
     ) -> (DbResult, crate::server::record::ProcessActions) {
-        // 1. Get the record's stored link for the field
-        // and the source PUTF for processTarget propagation.
-        let (parsed, src_putf, src_notify) = {
-            let instance = rec.read();
-            let link = instance
-                .stored_link_shared(link_field)
-                .filter(|l| !matches!(***l, crate::server::record::ParsedLink::None))
-                .cloned();
-            debug_assert!(
-                instance.stored_link(link_field).is_some(),
-                "WriteDbLink on {link_field}, which is not a link of the record"
-            );
-            (link, instance.common.putf, instance.notify_set().cloned())
-        };
-        let Some(parsed) = parsed else {
-            // No link, no put to fail: C's is an empty CONSTANT link, whose
-            // `dbConstPutValue` answers 0. The emitter is told all the same.
-            let more = {
-                let mut inst = rec.write();
-                let inst = &mut *inst;
-                inst.record
-                    .set_out_link_write_status(link_field, &value, Ok(()), &mut inst.dpvt)
-            };
-            Self::fold_status(rec, link_field, Ok(()), returned);
-            return (Ok(()), more);
-        };
-        // 2. Write to the linked PV — DB *or*
-        // external CA / pva. A record's `process()`
-        // emits `WriteDbLink` to drive an OUT-link field
-        // (sseq `LNKn`, throttle/scaler `COUTP`, epid
-        // `TRIG`/`OUTL`); that field may resolve to a CA/PVA
-        // link, which C `dbPutLink` routes through the link
-        // set's `putValue` identically to a DB link
-        // (dbLink.c:432-446). The field is a `DBF_OUTLINK`, so its
-        // slot carries the OUT modifier mask
-        // (`dbStaticLib.c:2382-2387`); a removed one is
-        // `S_db_noLSET` with no alarm.
-        let status = self.write_out_link_value(
-            rec,
-            parsed,
-            super::PutSrc::Value(&value),
-            super::links::OutLinkSrc {
-                putf: src_putf,
-                notify: done.map_or_else(
-                    || super::links::OutNotify::chain(src_notify.as_ref()),
-                    super::links::OutNotify::Callback,
-                ),
-                field: link_field,
-            },
-            visited,
-        );
+        let status = self.put_stored_link(rec, link_field, &value, done, visited);
         // The record-owned half of the put's outcome. The alarm
         // half was already raised by `write_out_link_value`; this
         // is what lets a record keep a C-truthful status field
@@ -10680,6 +10639,57 @@ impl PvDatabase {
         };
         Self::fold_status(rec, link_field, status, returned);
         (status, more)
+    }
+
+    /// C `dbPutLink` on the link `link_field` of `rec` stores. `done` is as
+    /// [`Self::write_db_link_action`]'s.
+    fn put_stored_link(
+        &self,
+        rec: InFrame<'_>,
+        link_field: &'static str,
+        value: &EpicsValue,
+        done: Option<&Arc<NotifyWaitSet>>,
+        visited: &mut ProcStack,
+    ) -> DbResult {
+        // The stored link and the source PUTF for processTarget propagation.
+        let (parsed, src_putf, src_notify) = {
+            let instance = rec.read();
+            let link = instance
+                .stored_link_shared(link_field)
+                .filter(|l| !matches!(***l, crate::server::record::ParsedLink::None))
+                .cloned();
+            debug_assert!(
+                instance.stored_link(link_field).is_some(),
+                "a put through {link_field}, which is not a link of the record"
+            );
+            (link, instance.common.putf, instance.notify_set().cloned())
+        };
+        let Some(parsed) = parsed else {
+            // No link, no put to fail: C's is an empty CONSTANT link, whose
+            // `dbConstPutValue` answers 0.
+            return Ok(());
+        };
+        // The put goes to a DB *or* an external CA / pva link: a record's
+        // OUT-link field (sseq `LNKn`, throttle/scaler `COUTP`, epid
+        // `TRIG`/`OUTL`) may resolve to a CA/PVA link, which C `dbPutLink`
+        // routes through the link set's `putValue` identically to a DB link
+        // (dbLink.c:432-446). The field is a `DBF_OUTLINK`, so its slot
+        // carries the OUT modifier mask (`dbStaticLib.c:2382-2387`); a
+        // removed one is `S_db_noLSET` with no alarm.
+        self.write_out_link_value(
+            rec,
+            parsed,
+            super::PutSrc::Value(value),
+            super::links::OutLinkSrc {
+                putf: src_putf,
+                notify: done.map_or_else(
+                    || super::links::OutNotify::chain(src_notify.as_ref()),
+                    super::links::OutNotify::Callback,
+                ),
+                field: link_field,
+            },
+            visited,
+        )
     }
 
     /// A record's `WriteDbLinkByTarget`. Its status is the link alarm alone.

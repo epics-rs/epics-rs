@@ -9539,11 +9539,9 @@ mod tests {
         // while it still answers, it drops `unanswered_tx` unsent.
         let (unanswered_tx, unanswered_rx) = tokio::sync::oneshot::channel();
         let peer = std::thread::spawn(move || {
-            let (mut stream, _peer) = ns_listener.accept().expect("accept");
-            stream
-                // not-a-wait: the tick of the 300 ms VERSION chatter; the loop ends when the circuit closes.
-                .set_read_timeout(Some(Duration::from_millis(50)))
-                .unwrap();
+            let (stream, _peer) = ns_listener.accept().expect("accept");
+            // not-a-wait: the tick of the 300 ms VERSION chatter; the loop ends when the circuit closes.
+            let mut stream = fact_budget::with_read_timeout(&stream, Duration::from_millis(50));
             let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
             let version = CaHeader::new(CA_PROTO_VERSION).to_bytes();
             let mut buf = vec![0u8; 4096];

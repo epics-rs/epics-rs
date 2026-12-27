@@ -31,6 +31,20 @@ bitflags! {
     }
 }
 
+impl MipFlags {
+    /// The motions whose end keeps VAL (motorRecord.cc:827-829).
+    pub(crate) const ON_TARGET: Self = Self::MOVE
+        .union(Self::MOVE_BL)
+        .union(Self::JOG_BL1)
+        .union(Self::JOG_BL2);
+    /// The parts of a motion to VAL.
+    pub(crate) const TARGETED: Self = Self::MOVE
+        .union(Self::MOVE_BL)
+        .union(Self::RETRY)
+        .union(Self::JOG_BL1)
+        .union(Self::JOG_BL2);
+}
+
 bitflags! {
     /// Motor status flags (MSTA field).
     /// Bit positions match C motorRecord msta_field for wire compatibility.
@@ -484,6 +498,16 @@ impl StoredSpeeds {
     }
 }
 
+/// What went out and no status knows of yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InFlight {
+    #[default]
+    Nothing,
+    Load,
+    /// A command that can set the axis going.
+    Motion,
+}
+
 impl MotorCommand {
     /// devMotorAsyn's `commandIsMove` (devMotorAsyn.c:686-691): a command
     /// whose completion processes the record, counted in
@@ -498,6 +522,27 @@ impl MotorCommand {
                 | Self::Home { .. }
                 | Self::SetPosition { .. }
         )
+    }
+
+    /// What is on its way with it; a new jog speed begins no motion.
+    pub(crate) fn in_flight(&self) -> InFlight {
+        match self {
+            Self::SetPosition { .. } => InFlight::Load,
+            Self::JogVelocity { .. } => InFlight::Nothing,
+            _ if self.is_move() => InFlight::Motion,
+            _ => InFlight::Nothing,
+        }
+    }
+
+    /// A command whose answer the record waits for. A put that `special()`
+    /// answers waits for none.
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.acts_on_axis() || matches!(self, Self::Poll)
+    }
+
+    /// A command whose refusal leaves the axis other than it was told to be.
+    pub(crate) fn acts_on_axis(&self) -> bool {
+        self.is_move() || matches!(self, Self::Stop { .. })
     }
 
     /// Whether this command closes its C transaction: every INIT_MSG ..
@@ -694,13 +739,13 @@ impl MotorCommand {
 }
 
 /// Effects returned by process logic.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ProcessEffects {
     pub commands: Vec<MotorCommand>,
     pub schedule_delay: Option<std::time::Duration>,
     /// A forced poll no C GET_INFO asks for: it prints nothing and posts
-    /// even an unchanged status. A C GET_INFO is a [`MotorCommand::Poll`].
-    /// Only a callback pass that deferred do_work's sections sets it.
+    /// even an unchanged status. The record core sets it nowhere: a C GET_INFO
+    /// is a [`MotorCommand::Poll`].
     pub request_poll: bool,
     /// The pass leaves through C `goto process_exit` (motorRecord.cc:1379,
     /// 1425, 1454), past do_work and the RLNK put at 1495.
@@ -710,16 +755,6 @@ pub struct ProcessEffects {
     /// the record core neither sets nor reads this. Retained only so
     /// the public struct shape is unchanged.
     pub suppress_forward_link: bool,
-}
-
-impl ProcessEffects {
-    /// Append the effects of a later step of the same pass.
-    pub(crate) fn absorb(&mut self, later: ProcessEffects) {
-        self.commands.extend(later.commands);
-        self.schedule_delay = later.schedule_delay.or(self.schedule_delay);
-        self.request_poll |= later.request_poll;
-        self.process_exit |= later.process_exit;
-    }
 }
 
 /// Motor record errors.

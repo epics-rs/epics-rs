@@ -9,6 +9,7 @@
 use std::ops::DerefMut;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_sev_vprintf};
 use epics_base_rs::server::database::PvDatabase;
@@ -108,6 +109,9 @@ impl<V: ProgramVars> Program<V> {
         self.die.store(true, Ordering::SeqCst);
         // Leave even a thread still waiting for the first connect.
         self.ready.signal();
+        for ss in &self.ss {
+            ss.circuit.signal();
+        }
         self.ss_wakeup(0);
     }
 }
@@ -264,16 +268,19 @@ impl<V: ProgramVars> StateSet<V> {
         self.with_dbch(ch, |d| d.and_then(|d| d.pvid.clone()))
     }
 
-    /// Make an `ev` pending on `ch`, with the pv it is pending on.
+    /// Make an `ev` pending on `ch`, with the pv it is pending on and whether
+    /// it has to wait for the pv's first circuit.
     fn begin_req(
         &self,
         ev: PvEventType,
         ch: ChId,
         comp: CompType,
-    ) -> Option<(Arc<PvReq>, Arc<PvVar>)> {
+    ) -> Option<(Arc<PvReq>, Arc<PvVar>, bool)> {
         let mut d = self.prog.dynamic.lock();
         self.sscb().next_req(&d, ev, ch);
-        let pvid = d.dbch(ch)?.pvid.clone()?;
+        let dbch = d.dbch(ch)?;
+        let pvid = dbch.pvid.clone()?;
+        let waits = (ev, comp) == (PvEventType::Get, CompType::Sync) && dbch.never_connected();
         let req = d.begin_req(ch, self.index, ev);
         if comp == CompType::Sync {
             // Before the start: an in-process pv answers inside it.
@@ -282,7 +289,27 @@ impl<V: ProgramVars> StateSet<V> {
                 self.sscb().sync_sem.expect_echo(ch);
             }
         }
-        Some((req, pvid))
+        Some((req, pvid, waits))
+    }
+
+    /// Wait up to `tmo` for the first circuit of the pv `req` is to be sent
+    /// to: what is left of `tmo`, or how `req` ended unsent. C waits out
+    /// `tmo` with the get unsent, a connect or not.
+    fn wait_circuit(&self, req: &Arc<PvReq>, tmo: f64) -> Result<f64, PvStat> {
+        let start = Instant::now();
+        loop {
+            let left = tmo - start.elapsed().as_secs_f64();
+            let mut d = self.prog.dynamic.lock();
+            let goes_on = d.is_pending(req) && left > 0.0;
+            if goes_on && !d.dbch(req.ch).is_some_and(DbChan::never_connected) {
+                return Ok(left);
+            }
+            if !goes_on || self.prog.die.load(Ordering::SeqCst) {
+                return Err(self.end_wait(&mut d, req));
+            }
+            drop(d);
+            self.prog.event_wait(self.index, &self.sscb().circuit, left);
+        }
     }
 
     /// Wait up to `tmo` until `req` is pending no more; returns with the
@@ -310,12 +337,17 @@ impl<V: ProgramVars> StateSet<V> {
 
     /// `wait_complete`: wait until `req` is pending no more.
     fn wait_complete(&self, req: &Arc<PvReq>, tmo: f64) -> PvStat {
-        let mut d = self.wait_ended(req, tmo);
+        self.end_wait(&mut self.wait_ended(req, tmo), req)
+    }
+
+    /// The call that made `req` waits no more: what it returns, a timeout if
+    /// `req` is still pending.
+    fn end_wait(&self, d: &mut ProgDyn, req: &Arc<PvReq>) -> PvStat {
         if d.end_req(req) {
             *self.req_slot(req.evt, req.ch).lock() =
                 ReqState::Failed(Self::completion_timeout(req.evt));
         }
-        self.req_status(&d, req)
+        self.req_status(d, req)
     }
 
     /// What the call that made `req`, pending no more, returns: its failure,
@@ -387,17 +419,23 @@ impl<V: ProgramVars> StateSet<V> {
         ev: PvEventType,
         ch: ChId,
         comp: CompType,
-        tmo: f64,
+        mut tmo: f64,
         start: impl FnOnce(&PvVar, Arc<PvReq>) -> PvStat,
     ) -> PvStat {
         let begun = self.begin_req(ev, ch, comp);
+        if let Some((req, _, true)) = &begun {
+            match self.wait_circuit(req, tmo) {
+                Ok(left) => tmo = left,
+                Err(status) => return status,
+            }
+        }
         let status = match &begun {
-            Some((req, pvid)) => start(pvid, Arc::clone(req)),
+            Some((req, pvid, _)) => start(pvid, Arc::clone(req)),
             None => PvStat::Error,
         };
         if status != PvStat::Ok {
             let mut d = self.prog.dynamic.lock();
-            if let Some((req, _)) = &begun
+            if let Some((req, ..)) = &begun
                 && !d.end_req(req)
             {
                 return self.req_status(&d, req);
@@ -406,14 +444,14 @@ impl<V: ProgramVars> StateSet<V> {
                 PvEventType::Get => "pvVarGetCallback",
                 PvEventType::Put | PvEventType::Monitor => "pvVarPutCallback",
             };
-            let pvid = begun.as_ref().map(|(_, pvid)| pvid);
+            let pvid = begun.as_ref().map(|(_, pvid, _)| pvid);
             let refused = self.call_failure(&d, (call_name(ev), func), ch, pvid, status);
             *self.req_slot(ev, ch).lock() = ReqState::Failed(refused);
             self.check_connected(&d, Some(ev), ch);
             return status;
         }
         match &begun {
-            Some((req, _)) if comp == CompType::Sync => {
+            Some((req, ..)) if comp == CompType::Sync => {
                 self.prog.pv_sys.flush();
                 self.wait_complete(req, tmo)
             }
@@ -877,6 +915,7 @@ impl<V: ProgramVars> StateSet<V> {
             *self.prog.ss[req.ss].req_slot(req.evt, ch).lock() =
                 ReqState::Replaced(PvStat::Disconn);
             self.prog.request_ended(req);
+            self.prog.ss[req.ss].circuit.signal();
         }
         let mut status = PvStat::Ok;
         match created {

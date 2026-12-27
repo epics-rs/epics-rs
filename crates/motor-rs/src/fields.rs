@@ -4,6 +4,7 @@ use asyn_rs::interfaces::motor::PostMessage;
 use epics_base_rs::server::device_support::DevicePost;
 use epics_base_rs::types::PvString;
 
+use crate::asked::Asked;
 use crate::flags::*;
 
 /// Position-related fields.
@@ -369,6 +370,9 @@ pub struct LinkFields {
     pub rlnk: PvString,
     pub stoo: PvString,
     pub dinp: PvString,
+    /// `menuYesNo`: a move DINP reports that is not the record's own is
+    /// ignored.
+    pub lock: i16,
     pub rinp: PvString,
     pub init: PvString,
     pub prem: PvString,
@@ -447,7 +451,7 @@ pub mod m {
     pub const RHLS: u64 = 1 << 29;
     pub const RLLS: u64 = 1 << 30;
     /// `process_motor_info`'s own UEIP post (3671-3675), no `MARK`.
-    pub const UEIP_POSTED: u128 = 1 << 31;
+    pub const UEIP_POSTED: u64 = 1 << 31;
     pub const SBAS: u64 = 1 << 32;
     pub const SREV: u64 = 1 << 33;
     pub const UREV: u64 = 1 << 34;
@@ -467,47 +471,234 @@ pub mod m {
     /// What `monitor()` posts above its short circuit (3462-3549).
     pub const UPPER: u64 = RBV | RRBV | DRBV | DIFF | RDIF | MSTA;
     // `special()`'s literal posts, drained by the put.
-    pub const PUT_DMOV: u128 = 1 << 45;
-    pub const PUT_VBAS: u128 = 1 << 46;
-    pub const PUT_SBAS: u128 = 1 << 47;
-    pub const PUT_VELO: u128 = 1 << 48;
-    pub const PUT_DLLM: u128 = 1 << 49;
-    pub const PUT_DHLM: u128 = 1 << 50;
-    pub const PUT_HLM: u128 = 1 << 51;
-    pub const PUT_LLM: u128 = 1 << 52;
-    pub const PUT_STUP: u128 = 1 << 53;
+    pub const PUT_DMOV: u64 = 1 << 45;
+    pub const PUT_STUP: u64 = 1 << 46;
     /// `monitor()`'s own CNEN post (3541-3548), raised and drained inside the
     /// take that derives it.
-    pub const CNEN: u64 = 1 << 54;
-    /// velcheckB's MRES<0 branch posts both user limits (2903-2905) ahead of
-    /// the tail post every MRES put makes.
-    pub const PUT_HLM_SWAP: u128 = 1 << 55;
-    pub const PUT_LLM_SWAP: u128 = 1 << 56;
+    pub const CNEN: u64 = 1 << 47;
     // The literal posts made on the way to `monitor()`: devMotorAsyn's
     // update_values (devMotorAsyn.c:452-474), do_work's tweak and SYNC
     // releases (motorRecord.cc:2171-2180, 2544) and enforceMinRetryDeadband
     // (566).
-    pub const POST_RMP: u128 = 1 << 57;
-    pub const POST_REP: u128 = 1 << 58;
-    pub const POST_RVEL: u128 = 1 << 59;
-    pub const POST_TWF: u128 = 1 << 60;
-    pub const POST_TWR: u128 = 1 << 61;
-    pub const POST_SYNC: u128 = 1 << 62;
-    pub const POST_RDBD: u128 = 1 << 63;
-    // More of `special()`'s literal posts.
-    pub const PUT_VMAX: u128 = 1 << 64;
-    pub const PUT_S: u128 = 1 << 65;
-    pub const PUT_SMAX: u128 = 1 << 66;
-    pub const PUT_ACCL: u128 = 1 << 67;
-    pub const PUT_ACCS: u128 = 1 << 68;
-    pub const PUT_BVEL: u128 = 1 << 69;
-    pub const PUT_BACC: u128 = 1 << 70;
-    pub const PUT_HVEL: u128 = 1 << 71;
-    pub const PUT_JVEL: u128 = 1 << 72;
-    pub const PUT_SBAK: u128 = 1 << 73;
-    pub const PUT_SET: u128 = 1 << 74;
-    pub const PUT_FOFF: u128 = 1 << 75;
-    pub const PUT_URIP: u128 = 1 << 76;
+    pub const POST_RMP: u64 = 1 << 48;
+    pub const POST_REP: u64 = 1 << 49;
+    pub const POST_RVEL: u64 = 1 << 50;
+    pub const POST_TWF: u64 = 1 << 51;
+    pub const POST_TWR: u64 = 1 << 52;
+    pub const POST_SYNC: u64 = 1 << 53;
+    pub const POST_RDBD: u64 = 1 << 54;
+}
+
+/// A `load_pos` on its way to the controller, and what the record goes back to
+/// when it is refused. A put that shifts the user frame shifts this one too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionLoad {
+    /// What its SetPosition carries.
+    pub position: f64,
+    /// Where the axis stands once it is taken.
+    pub(crate) to: f64,
+    /// The last target without it.
+    pub dval: f64,
+    /// The target sent last without it.
+    pub(crate) sent: f64,
+    pub off: f64,
+    /// What DOL gave in a closed loop, until an OFF put makes that value ask
+    /// for another place.
+    pub dol: Option<f64>,
+    /// What DOL gave for it, whatever was put since.
+    pub(crate) sent_for: Option<f64>,
+}
+
+/// A position on its way to the controller, the MRES it is counted in, and what
+/// the encoder read before it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LoadSent {
+    pub place: f64,
+    pub mres: f64,
+    pub rep: i32,
+}
+
+impl LoadSent {
+    /// As the controller gets it.
+    pub(crate) fn position(&self) -> f64 {
+        self.place / self.mres
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DolGave {
+    pub(crate) value: f64,
+    pub(crate) order: DolOrder,
+}
+
+/// What the value is until DOL gives another one. Only a motion, a refusal or an
+/// axis sent to the value last makes less of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DolOrder {
+    /// A target, wherever it is not the last one.
+    Open,
+    /// VAL stays there, but no motion goes on to it: a stop gave it up, at the
+    /// STOP or read before the motion it stopped has ended.
+    GivenUp,
+    /// No target, whatever limit was set since: SET mode used it up beside
+    /// another place.
+    UsedUp,
+}
+
+/// What one count of the motor and of the encoder is worth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Resolution {
+    pub mres: f64,
+    pub eres: f64,
+}
+
+/// A controller whose position is not counted in the record's resolution yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OtherCounts {
+    /// Of RMP and REP.
+    pub now: Resolution,
+    pub loading: Option<Loading>,
+    /// A soft limit went out in them.
+    pub limits: bool,
+}
+
+/// What a count is worth after the load on its way there, which no status comes
+/// before.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Loading {
+    pub taken: Resolution,
+    pub refused: Resolution,
+}
+
+/// What ends a motion short of its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The record's own stop (NTM): the axis tries again.
+    WrongWay,
+    /// SPMG Pause: Go sends it on. Where C ends the motion with the stop (its
+    /// `pp`: a leg was to follow, 2523) that holds until the axis rests.
+    Pause,
+    /// STOP, SPMG Stop, a target past a limit, an RDBL that cannot be read.
+    Stop,
+    /// A jog or a home asked for while the axis moves, or a jog let go.
+    Button,
+    LimitSwitch,
+}
+
+/// The last target the axis was sent to, and what became of the motion there.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Sent {
+    pub to: f64,
+    pub phase: Phase,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// On its way, the legs still to come included.
+    Running,
+    /// Over by itself, a jog or a home since then included; a retry may go on
+    /// with it.
+    #[default]
+    Rested,
+    /// Ended short of the target, and nothing takes it up again: refused, paused
+    /// with no retry to come, or left for a newer one.
+    Short,
+    /// Ended short of the target by a Pause; Go takes it up again.
+    Paused,
+    /// Ended short of the target by NTM or a button; a retry takes it up again.
+    GivenUp,
+    /// Given up for good by a stop that is under way until DMOV is 1, DLY
+    /// included: `end_stop` alone says what VAL, DVAL and RVAL are from then on.
+    Stopping,
+    /// Refused to Go or Move while DOL drives the record and the axis still slows
+    /// down: no retry goes on to it, and it is `Short` once DMOV is 1. If the loop is
+    /// open when the axis stops, the place of the axis is the target instead.
+    Refused,
+    /// Given up for the place where the axis rests, which is still to be read:
+    /// it becomes the last target, while DOL drives the record too.
+    Left,
+    /// Given up for good, and VAL stays.
+    Dropped,
+    /// Given up at a limit switch and no STOP while DOL drives the record: its
+    /// next value sends the axis on from there, as in C.
+    Barred,
+    /// Missed, and given up by a STOP of the axis at rest, which moves no VAL.
+    Missed,
+}
+
+impl Sent {
+    pub(crate) fn running(to: f64) -> Self {
+        Self {
+            to,
+            phase: Phase::Running,
+        }
+    }
+
+    pub(crate) fn rested(to: f64) -> Self {
+        Self {
+            to,
+            phase: Phase::Rested,
+        }
+    }
+
+    /// What was sent ends at the count it was sent with, now worth `by` times as
+    /// much.
+    pub(crate) fn recount(&mut self, by: f64) {
+        if self.phase == Phase::Running || self.is_rested() {
+            self.to *= by;
+        }
+    }
+
+    /// Given up for good, and nothing went to another target since.
+    pub(crate) fn is_over(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Stopping
+                | Phase::Refused
+                | Phase::Left
+                | Phase::Dropped
+                | Phase::Barred
+                | Phase::Missed
+        )
+    }
+
+    pub(crate) fn is_rested(&self) -> bool {
+        matches!(self.phase, Phase::Rested | Phase::Short)
+    }
+
+    /// Ended short of the target, which the axis is still to go on to.
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self.phase, Phase::Paused | Phase::GivenUp)
+    }
+
+    /// Ended short of the target, whether or not anything is to take it up again.
+    pub(crate) fn ended_short(&self) -> bool {
+        self.is_held() || self.phase == Phase::Short
+    }
+
+    pub(crate) fn rest(&mut self) {
+        if self.phase == Phase::Running {
+            self.phase = Phase::Rested;
+        }
+    }
+
+    /// Neither Go nor a refused put is to start the paused motion again.
+    pub(crate) fn end_pause(&mut self) {
+        if self.is_held() {
+            self.phase = Phase::Short;
+        }
+    }
+
+    pub(crate) fn end_refusal(&mut self) {
+        if self.phase == Phase::Refused {
+            self.phase = Phase::Short;
+        }
+    }
+
+    /// Nothing is to go on to it, and nothing owes a readback.
+    pub(crate) fn leave(&mut self) {
+        self.phase = Phase::Rested;
+    }
 }
 
 /// Internal bookkeeping fields (not directly exposed as PVs).
@@ -516,6 +707,19 @@ pub struct InternalFields {
     pub lval: f64,
     pub ldvl: f64,
     pub lrvl: i32,
+    /// What C's `currpos`, "where we are" (2268), is made of; only
+    /// `MotorRecord::place` says where that is. C takes LDVL, which a target
+    /// too close to go to becomes too, unchecked by the limits.
+    pub(crate) sent: Sent,
+    /// What was put last, as long as it waits for do_work to serve it.
+    pub(crate) asked: Asked,
+    /// The value DOL gave last since the loop is closed; the last target's beside
+    /// one the port refused.
+    pub(crate) dol: Option<DolGave>,
+    /// The last value DOL gave since the loop is closed that an axis can have:
+    /// in SET mode the same one is no order again.
+    pub(crate) dol_seen: Option<f64>,
+    pub(crate) in_flight: InFlight,
     /// Last RLV value posted (C `motorRecord.dbd` LRLV, DBF_DOUBLE, SPC_NOMOD).
     pub lrlv: f64,
     /// C `pmr->vers` (DBF_FLOAT, SPC_NOMOD): a `.db` value until
@@ -526,16 +730,36 @@ pub struct InternalFields {
     /// by the cycle ([`m`] has the bits). A loaded word keeps all 32 bits.
     pub mmap: u32,
     pub nmap: u32,
-    /// The last pass committed STAT = COMM_ALARM: what C `build_trans`
-    /// reads during the next pass's `do_work`, ahead of its `alarm_sub`.
+    /// The record's STAT is COMM_ALARM, as the last pass committed it and as
+    /// a put finds it: what C `build_trans` reads in `do_work`, ahead of
+    /// `alarm_sub`, and in `special()`. Not that of a refusal, which
+    /// says nothing about the controller: the next command must reach the
+    /// port to find it enabled.
     pub comm_alarm: bool,
+    /// DISA was DISV as the last field was put: a put then makes no pass.
+    pub(crate) disabled: bool,
+    /// The commands the last pass learned the port's queue refused, its own or
+    /// an earlier pass's.
+    pub refused: Vec<MotorCommand>,
+    /// COMM_ALARM for a refused command that acts on the axis, from its pass up
+    /// to a later one the queue takes or the end of a motion.
+    pub refusal_stands: bool,
+    /// The `load_pos` sent and not yet answered, oldest first.
+    pub loads: Vec<PositionLoad>,
+    pub(crate) load_sent: Option<LoadSent>,
+    /// What a count of an encoder that is the motor's own counter is worth, from
+    /// a load to the record's next motion: MRES then, whatever ERES says.
+    pub(crate) motor_counter: Option<f64>,
+    /// The value DOL gave for a load the port refused: no new target as long as
+    /// DOL gives it, LVAL is the target the refusal went back to, and no put
+    /// asks for DOL's value.
+    pub dol_refused: Option<f64>,
     /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.
-    pub put_posted: u128,
-    /// The posts a put's `special()` made with the value C's call copied:
-    /// `motor_end_trans_com`'s DMOV, one per transaction, drained by the
-    /// put after its marks.
+    pub put_posted: u64,
+    /// The posts a put's `special()` made, in its order and with the value
+    /// C's call copied, drained by the put after its marks.
     pub put_post_values: VecDeque<DevicePost>,
     pub lspg: SpmgMode,
     /// C `pmr->sync` — latched SYNC request. Set by a nonzero SYNC put,
@@ -584,20 +808,38 @@ pub struct InternalFields {
     /// encoder-use) change is pending its do_work re-anchor pass
     /// (motorRecord.cc:1937-1991). Armed by the MRES/SREV/UREV/ERES put
     /// arms (and the UEIP/URIP override paths) once init has completed;
-    /// consumed — or dropped, when the pass takes a C top-block stop
-    /// return — by the next process pass. Like C's mmap marks, it never
-    /// outlives that pass.
+    /// consumed by the next process pass.
     pub res_reanchor: bool,
+    /// The controller counts in another resolution than the record's.
+    pub(crate) other_counts: Option<OtherCounts>,
     /// The device callback consumed this pass acknowledges a BUSY STUP, which
     /// C process_exit (1498-1502) returns to OFF. The done branch applies the
     /// C 1345 gate off it — a GET_INFO acknowledgement is not a motion
     /// completion — and `after_outputs` consumes it.
     pub stup_ack: bool,
-    /// Outcome of this cycle's closed-loop DOL read (C motorRecord.cc
-    /// 1999-2005): `Some(true)` — the dbGetLink failed, VAL is
-    /// undefined (C `udf = TRUE; return(ERROR)`); `Some(false)` — the
-    /// read succeeded (C `udf = FALSE`). Latched by
-    /// `set_resolved_input_links`, consumed by `before_outputs`, which
-    /// owns the framework `CommonFields.udf` handoff.
+    /// The UDF do_work's closed-loop DOL read leaves (1999-2005), which
+    /// `before_outputs` hands to the framework.
     pub dol_udf: Option<bool>,
+}
+
+impl InternalFields {
+    /// The port refused a position, known since the last pass.
+    pub(crate) fn load_refused(&self) -> bool {
+        let load = |c: &MotorCommand| matches!(c, MotorCommand::SetPosition { .. });
+        self.refused.iter().any(load)
+    }
+
+    /// A load on its way would leave the axis at another place if refused.
+    pub(crate) fn place_hangs_on_a_load(&self) -> bool {
+        let recounts = |c: OtherCounts| c.loading.is_some_and(|l| l.refused != c.now);
+        !self.loads.is_empty() || self.other_counts.is_some_and(recounts)
+    }
+
+    /// LVAL's one writer: beside another target a refused DOL value is new.
+    pub(crate) fn set_lval(&mut self, lval: f64) {
+        if self.lval != lval {
+            self.dol_refused = None;
+        }
+        self.lval = lval;
+    }
 }

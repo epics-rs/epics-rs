@@ -129,19 +129,20 @@ fn on_retry_leg() -> (MotorRecord, Sim) {
     (rec, sim)
 }
 
-/// C 2430-2452: DHLM lowered under the target during the retry leg; the put
-/// pass's move block sets LVIO, restores the lasts, drops MIP_RETRY to DONE
-/// and sets DMOV TRUE, with no STOP. The leg's end moves nothing more.
+/// DHLM lowered under the target during the retry leg sends no STOP, and the
+/// leg's end moves nothing more. C 2430-2452 sets DMOV TRUE at the put, with
+/// the leg still running.
 #[test]
-fn dhlm_under_the_target_during_the_retry_leg_ends_the_retry() {
+fn dhlm_under_the_target_during_the_retry_leg_lets_the_leg_end() {
     let (mut rec, mut sim) = on_retry_leg();
     put(&mut rec, "DHLM", EpicsValue::Double(1.45));
     sim.process(&mut rec);
     assert_eq!(s(&rec, "LVIO"), 1);
-    assert_eq!(s(&rec, "DMOV"), 1);
+    assert_eq!(s(&rec, "DMOV"), 0);
     assert_eq!(sim.stops(), 0);
     sim.post(1490.0, true);
     sim.process(&mut rec);
+    assert_eq!(s(&rec, "DMOV"), 0);
     sim.post(1500.0, false);
     sim.process(&mut rec);
     assert_eq!(sim.moves().len(), 2, "nothing re-dispatched");

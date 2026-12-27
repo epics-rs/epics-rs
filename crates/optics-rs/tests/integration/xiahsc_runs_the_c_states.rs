@@ -2643,7 +2643,8 @@ async fn a_move_after_a_lost_stop_goes_on() {
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 8)).await;
     let from = rig.hsc.seen().len();
     put_hsc(&rig, "l", "1.5").await;
-    settled(&rig, &[("hBusy", 1.0)]).await;
+    // hBusy is 1 before the move is sent, and a stop put in between drops it.
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
     rig.hsc.lose("!ALL K");
     put_hsc(&rig, "stop", "1").await;
     settled(&rig, &[("stop", 0.0)]).await;

@@ -269,7 +269,7 @@ record(transform, "$(P)$(Q)tLimits1") {
   field(INPH, "$(P)$(mZ).HLM CP NMS")
   field(CMTI, "calc chi.LLM")
   field(CLCI, "r2d*atan($rzL/$yLen)")
-  field(OUTI, "$(P)$(Q)chi.LLM	NPP MS")
+  field(OUTI, "$(P)$(Q)chi.LLM NPP MS")
   field(CMTJ, "calc chi.HLM")
   field(CLCJ, "r2d*atan($rzH/$yLen)")
   field(OUTJ, "$(P)$(Q)chi.HLM NPP MS")

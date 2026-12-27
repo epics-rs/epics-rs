@@ -133,6 +133,7 @@ Command lines
 - Access security: `InpEvent` gains `Pva { reading, number }`.
 - Access security: `AccessRule::method` and `authority` are a `CredentialClause`, and `inp_link_target` is removed.
 - libcom: needs tokio 1.54 or later: `cargo update -p tokio`.
+- Motor: `PollCommand::Post` is removed. A driver whose own thread reads the status posts it with `MotorAxis::status_reporter`: `StatusReporter::report` reads under the controller's lock and the axis's, so call it with neither held. `SimMotor::start_task` takes that `StatusReporter`.
 - libcom, Database, asyn and motor: `runtime::sync::mpsc` is a module of our own, no longer tokio's. Make the channel that `DeviceSupport::io_intr_receiver`, `QueuedSubscription::new`, `MotorAxis::new`, `MotorDeviceSupport::new` or `AxisSubscribers::attach` takes or gives by `epics_base_rs::runtime::sync::mpsc`, not by tokio's name. `Permit::send` returns the message when the receiver has gone, and `recv_many`, `send_timeout`, `reserve_many`, `reserve_owned`, `same_channel` and `weak_count` are not there. For `sender_strong_count` ask a weak sender's `strong_count`.
 - PVA data: `encode_pv_request_value`, `EncodePvRequest::encode_pv_request`, `encode_pv_field`, `encode_pv_field_with_bitset` and `RawPvRequest::encode` return a `Result`. `pvdata::encode::TypeCache` is a struct, and `CachedType` has no `height` and `nodes`. `ValueDescMismatch` gains `UntypedAny`.
 - PVA data: a field `timestamp` or `time_stamp` of a `#[derive(NTScalar)]` struct is the member `timeStamp`, and `value_alarm` is `valueAlarm`, where they went out under their Rust names. A client built with this version reads time 0, without an error, from a server of an older one with such a field: rebuild the server too. A field that is no member of NTScalar needs `#[nt(meta, rename = "...")]`; an unknown `#[nt(...)]` argument, or an NTTable column that is no `Vec<T>`, does not compile.
@@ -320,6 +321,9 @@ Command lines
 - optics `xia_slit`, `xiahsc`: a client that goes on putting `locate` no longer holds a move back, or fills the program's queue until it shows `error` 18 with the blades still moving.
 - optics `xiahsc`: a move, stop or calibration is no longer lost or sent twice while the asyn record is still busy. After a communications error it keeps `error` 18 and tries again every 30 s, also with a port that was dead at the start; it took 10 minutes, or for good.
 - optics: `hrCtl` and `orient` no longer stay Busy for good when a motor's answer comes late or the IOC refuses to move it. A refused motor raises the alert and sets the mode to Manual.
+- motor: the commands of one controller's axes, a STOP too, run in the order they were sent, in turn with the polls. A STOP could wait without end while two or more other axes of the controller were busy.
+- motor: a done that a driver's thread, such as the sim motor's, read before a move started no longer ends the move, with DMOV 1 while the axis runs.
+- motor: a command to an axis whose asyn address or port is disabled ends at once with DMOV 1, or when a motion under way ends, and with STAT COMM and SEVR INVALID. It is not sent when the axis is enabled again; C keeps it and sends it then. One disabled axis stopped the commands and polls of its whole controller.
 - optics: a table record whose motors are on another IOC checks their limits also at the first move after a start or an outage; it moved past them.
 - optics: a table takes commands again after a motor refused to take its own speed back; it ignored every one until a restart, and a put-callback never ended. The alarm stays, a message names the links, and the next move that can puts the speed back.
 - optics: a table moves a motor whose speed cannot be read at the speed the motor has, with a message that names the link; it wrote 0 into the speeds of that motor and of those after it and left it there.
@@ -471,6 +475,7 @@ Command lines
 - ad-core: `NDAttribute::typed_value`, `color::moved_dims`, which takes the dimensions of a frame along to another colour mode, and the module `memory`, whose allocations return an error.
 - ad-core: `NDPluginProcess::off_port_writes` and `int32_off_port`, with which a plugin does the slow work of a write beside its port, and `plugin::port_state::PortState`, for a state that a plugin's frames and writes share: a frame's values never replace those of a later write.
 - iocsh: `pvxsi`.
+- asyn: `PortHandle::check_enabled`, and `submit_blocking_or_refuse`, which returns an error where `submit_blocking` waits for a disabled address to be enabled.
 - Database: `IocApplication::hand_to_runner_at_init`, which makes what the protocol runner gets when `iocInit` starts, and not before the script.
 - Database: `Snapshot::place`, which tells of two values of one record or PV the newer.
 - scaler: the iocsh command `drvScalerSoftConfigure`, for startup scripts of C's scaler module. A program registers it from `SoftScalerPorts::configure_command`, as the README of scaler-rs shows.

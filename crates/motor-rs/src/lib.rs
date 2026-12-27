@@ -54,6 +54,7 @@
     clippy::type_complexity
 )]
 
+mod asked;
 pub mod builder;
 pub mod controller_port;
 pub(crate) mod coordinate;
@@ -67,6 +68,7 @@ pub mod motor_util;
 pub mod poll_loop;
 pub mod record;
 pub mod sim_motor;
+mod soft_device;
 pub mod trace;
 
 pub use builder::MotorBuilder;

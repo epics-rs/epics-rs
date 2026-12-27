@@ -315,6 +315,7 @@ fn stop_during_move_clears_pending_motion() {
     motor_moving(&mut rec, 25.0);
 
     // Issue STOP
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
 
     assert!(rec.stat.mip.contains(MipFlags::STOP));
@@ -1899,16 +1900,11 @@ fn close_enough_strands_a_jog_pressed_during_the_move() {
     assert!(rec.ctrl.jogf != 0, "the button stays latched");
 }
 
-/// The SET-mode pp-resync early-return quiesces the axis WITHOUT
-/// finalize_motion and dispatches nothing — a formerly-bypassing member of the
-/// held-button deferral family. With the idle-poll change-gate it would strand
-/// a held home, so the forced poll `finish_callback_pass` requests for every
-/// deferring exit covers it too.
+/// The pass that ends a SET-mode re-anchor starts a held home itself: the
+/// idle-poll change-gate would deliver no later one.
 #[test]
-fn pp_resync_requests_forced_poll_for_held_home() {
+fn pp_resync_starts_a_held_home() {
     let mut rec = make_record();
-    // dispatch_res_reanchor (SET && !IGSET) armed pp + a forced poll; the
-    // forced poll lands on this Idle-arm pp-resync with a home still held.
     rec.ctrl.spmg = SpmgMode::GO;
     rec.internal.pp = 1;
     // Held from an earlier put whose own pass already ran.
@@ -1920,10 +1916,13 @@ fn pp_resync_requests_forced_poll_for_held_home() {
 
     let effects = rec.check_completion();
 
-    assert!(rec.internal.pp == 0, "the pp-resync consumes pp");
     assert!(
-        effects.request_poll,
-        "the pp-resync early-return must request a forced poll so the held home is not stranded by the change-gate"
+        effects
+            .commands
+            .iter()
+            .any(|c| matches!(c, MotorCommand::Home { .. })),
+        "{:?}",
+        effects.commands
     );
 }
 

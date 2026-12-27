@@ -7,7 +7,8 @@
 //! (motordevCom.cc:217-258), devMotorSim by `#C card S signal @drvet`
 //! through the `motor_interface.h` driver its parm names (devMotorSim.c:
 //! 131-200). A record whose axis is missing still loads and fails at init
-//! as those do.
+//! as those do. `devMotorSoft` has no axis: its OUT, STOO, DINP, RDBL and
+//! RINP are links.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -26,6 +27,7 @@ use crate::controller_port::{ControllerParams, WriteHook};
 use crate::device_support::{AxisSlot, MotorAxis, MotorDeviceSupport};
 use crate::poll_loop::MissingAxis;
 use crate::poll_loop::SharedControllerPoll;
+use crate::soft_device::SoftMotor;
 use crate::trace::{MotorTrace, TraceUser};
 
 /// `device(motor,INST_IO,devMotorAsyn,"asynMotor")` (motorSupport.dbd:8).
@@ -36,8 +38,21 @@ pub static DEV_MOTOR_ASYN: DevSup = DevSup {
     dset: MOTOR_DSET,
 };
 
+/// The motor record's `device()` lines; a motor without a DTYP has the first.
+static MOTOR_ROWS: [DevSup; 2] = [
+    DEV_MOTOR_ASYN,
+    // devSoftMotor.dbd
+    DevSup {
+        name: "devMotorSoft",
+        choice: SoftMotor::DTYP,
+        link_type: DbLinkType::Constant,
+        dset: MOTOR_DSET,
+    },
+];
+
 /// `struct motor_dset`: 8 slots, `report` and `get_ioint_info` NULL in
-/// `devMotorAsyn` (devMotorAsyn.c:83-95) and in every model-1 dset.
+/// `devMotorAsyn` (devMotorAsyn.c:83-95), `devMotorSoft` and every model-1
+/// dset.
 const MOTOR_DSET: Dset = Dset::new(8, &[2, 4, 5, 6, 7], false).with_init(motor_init);
 
 /// devMotorAsyn's `init(after)`, `dbScanLockOK = (after!=0)`
@@ -49,7 +64,7 @@ fn motor_init(_after: bool) {}
 /// `register_dynamic_device_support`; model-1 rows are added by their
 /// drivers through [`register_model1_device`].
 pub fn devices() -> [(&'static str, &'static [DevSup]); 1] {
-    [("motor", std::slice::from_ref(&DEV_MOTOR_ASYN))]
+    [("motor", &MOTOR_ROWS)]
 }
 
 /// A model-1 driver's `device(motor,VME_IO,<dset>,"<choice>")` line, e.g.
@@ -170,6 +185,15 @@ impl Port {
             return Err(format!("motor port {port} has no axis {addr}"));
         }
         Ok(())
+    }
+
+    /// The axis a record's user at `addr` reaches: a controller resolves it
+    /// in `getAddress`, `drvMotorAsyn.c` takes `getAddr`'s answer as it is.
+    fn address(&self, addr: i32) -> i32 {
+        match self.driver {
+            PortDriver::Controller => asyn_rs::port::param_list(true, addr),
+            PortDriver::DrvMotorAsyn => addr,
+        }
     }
 
     /// The slot at `addr`; `None` off a model-3 port's addresses.
@@ -460,12 +484,16 @@ fn init_axis_params(handle: &PortHandle, addr: i32) {
 }
 
 /// The motor DTYPs' device support: `asynMotor` and every registered model-1
-/// choice, each bound to the axis its record's OUT names.
+/// choice, each bound to the axis its record's OUT names, and `Soft Channel`,
+/// bound to its record's links.
 pub fn device_support_factory()
 -> impl Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync + 'static {
     |ctx: &DeviceSupportContext| {
         if ctx.record_type != "motor" {
             return None;
+        }
+        if ctx.dtyp == SoftMotor::DTYP {
+            return Some(Box::new(SoftMotor::new()));
         }
         let interface = lock(interface_choices()).get(ctx.dtyp).copied();
         let (dtyp, disables_ntm, bound) = if ctx.dtyp == DEV_MOTOR_ASYN.choice {
@@ -545,10 +573,11 @@ enum Taken {
 /// serves the record, with the driver refusing every request.
 fn bind_asyn(out: &str) -> Result<MotorDeviceSupport, Failure> {
     let (port, addr, user_param) = parse_link(out).map_err(Failure::BadLink)?;
-    let entry = lock(ports())
-        .get(&port)
-        .map(|p| (p.driver, p.num_axes, p.slot(addr)));
-    let Some((driver, num_axes, slot)) = entry else {
+    let entry = lock(ports()).get(&port).map(|p| {
+        let axis = p.address(addr);
+        (p.driver, p.num_axes, axis, p.slot(axis))
+    });
+    let Some((driver, num_axes, axis, slot)) = entry else {
         if asyn_rs::registry::get_port(&port).is_some() {
             return Err(Failure::NotMotor {
                 port,
@@ -558,12 +587,12 @@ fn bind_asyn(out: &str) -> Result<MotorDeviceSupport, Failure> {
         }
         return Err(Failure::NoPort(port));
     };
-    let in_range = (0..num_axes).contains(&addr);
+    let in_range = (0..num_axes).contains(&axis);
     match (driver, slot) {
         // An address past numAxes has no slot.
         (PortDriver::Controller, None) => Err(Failure::BadAddress {
             port,
-            addr,
+            addr: axis,
             num_axes,
         }),
         // The record reaches whatever axis holds the address when it sends,
@@ -571,18 +600,18 @@ fn bind_asyn(out: &str) -> Result<MotorDeviceSupport, Failure> {
         (PortDriver::Controller, Some(slot)) => {
             let user = TraceUser::Asyn {
                 port: port.clone(),
-                addr,
+                addr: axis,
             };
-            take(Controller::Port(port), addr)
+            take(Controller::Port(port), axis)
                 .or_else(|_| Ok(slot.attach(user, std::time::Duration::ZERO, None)))
         }
         (PortDriver::DrvMotorAsyn, _) => {
             let user = TraceUser::Model2 {
                 port: port.clone(),
-                addr,
+                addr: axis,
             };
             let missing = MissingAxis::DrvMotorAsyn { invalid: !in_range };
-            take(Controller::Port(port), addr).or_else(|_| {
+            take(Controller::Port(port), axis).or_else(|_| {
                 Ok(MotorDeviceSupport::missing(
                     Arc::new(MotorTrace::with_user(user)),
                     missing,

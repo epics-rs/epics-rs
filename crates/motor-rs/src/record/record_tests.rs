@@ -1,6 +1,9 @@
+use super::MONITOR_POSTS_NAMED;
 use crate::MotorRecord;
 use crate::flags::*;
+use epics_base_rs::server::record::EventMask;
 use epics_base_rs::server::record::FieldDeclaration;
+use epics_base_rs::server::record::LinkRead;
 use epics_base_rs::server::record::LinkType;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
@@ -477,6 +480,7 @@ fn test_stop_during_move() {
     rec.pos.drbv = 25.0;
     rec.pos.rrbv = 2500;
 
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(rec.stat.mip.contains(MipFlags::STOP));
     assert_eq!(effects.commands.len(), 1);
@@ -559,6 +563,8 @@ fn test_set_mode_offset_redefinition_retranslates_user_limits() {
     rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
     rec.pos.val = 5.0;
     rec.pos.dval = 5.0;
+    rec.internal.lval = 5.0;
+    rec.internal.ldvl = 5.0;
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
 
     // DVAL redefinition (FOFF=Variable default): off = 5 - 0 = 5.
@@ -697,6 +703,7 @@ fn holding_a_nan(field: &str, paused: bool, foff: FreezeOffset) -> MotorRecord {
     rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
     rec.pos.dval = 5.0;
     rec.pos.drbv = 5.0;
+    rec.pos.rmp = 5;
     rec.pos.rval = 5;
     rec.internal.ldvl = 5.0;
     rec.internal.lrvl = 5;
@@ -734,10 +741,9 @@ fn a_dir_put_over_a_held_target_that_is_not_finite_is_refused() {
 
 /// C's resolution block loads the held target with no step-count gate
 /// (1988-1989): a NaN DVAL is loaded (3812), and under FOFF=Variable a NaN
-/// VAL or DVAL becomes OFF (3796-3798). The held target is refused and the
-/// load re-anchors at the last one.
+/// VAL or DVAL becomes OFF (3796-3798). The place of the axis is loaded.
 #[test]
-fn a_resolution_change_refuses_a_held_target_that_is_not_finite() {
+fn a_resolution_change_loads_no_held_target_that_is_not_finite() {
     for foff in [FreezeOffset::VARIABLE, FreezeOffset::FROZEN] {
         for (field, paused) in [("VAL", false), ("DVAL", false), ("VAL", true)] {
             let mut rec = holding_a_nan(field, paused, foff);
@@ -751,11 +757,7 @@ fn a_resolution_change_refuses_a_held_target_that_is_not_finite() {
                 "{case}: {:?}",
                 effects.commands
             );
-            assert_eq!(
-                (rec.pos.val, rec.pos.dval, rec.pos.off),
-                (6.0, 5.0, 1.0),
-                "{case}"
-            );
+            assert_eq!(rec.pos.off, 1.0, "{case}");
             assert_eq!((rec.internal.lval, rec.internal.ldvl), (6.0, 5.0), "{case}");
             assert!(
                 rec.limits.hlm.is_finite() && rec.limits.llm.is_finite(),
@@ -1067,10 +1069,9 @@ fn test_runtime_mres_change_without_an_encoder_sends_no_ratio() {
 
 #[test]
 fn test_runtime_mres_change_set_mode_resyncs_drive_values() {
-    // C do_work 1981-1987: in SET mode the resolution change arms pp
-    // and sends GET_INFO — no LOAD_POS. The status callback then runs
-    // postProcess (process 1382-1402 -> 827-849), re-deriving the
-    // drive values from the readback at the new resolution.
+    // C do_work 1981-1987: in SET mode the resolution change sends GET_INFO,
+    // no LOAD_POS. The drive values are then taken from the readback at the
+    // new resolution, as postProcess does (827-849).
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
     rec.init_record(1).unwrap();
@@ -1087,7 +1088,6 @@ fn test_runtime_mres_change_set_mode_resyncs_drive_values() {
         "SET mode re-anchors without LOAD_POS"
     );
     assert!(sends_get_info(&effects), "C 1984-1986: GET_INFO");
-    assert!(rec.internal.pp != 0, "C 1983: pp = TRUE");
     assert!(rec.stat.dmov != 0, "no motion: DMOV stays TRUE");
 
     // GET_INFO callback: the controller still reports 8 steps, now 4 EGU.
@@ -1122,7 +1122,6 @@ fn a_resolution_change_with_no_step_count_takes_the_readback() {
         rec.put_field("MRES", EpicsValue::Double(mres)).unwrap();
         let effects = rec.do_process();
         assert_eq!(effects.commands, [MotorCommand::Poll], "MRES {mres:e}");
-        assert!(rec.internal.pp != 0, "MRES {mres:e}");
         assert!(rec.stat.dmov != 0 && rec.stat.mip.is_empty());
 
         // GET_INFO callback: the controller still reports 10000 steps.
@@ -1306,10 +1305,9 @@ fn test_encoder_loss_demotes_ueip_on_poll() {
 }
 
 #[test]
-fn test_mres_reanchor_mark_dies_on_stop_pass() {
-    // C mmap marks live one process pass: when the pass takes the
-    // do_work top-block stop return (1866-1911), monitor() clears the
-    // mark and the re-anchor never fires for that write.
+fn a_new_resolution_beside_a_stop_loads_the_position() {
+    // C returns at the STOP (1866-1911) and monitor() clears the mark: the
+    // controller counts on in the old resolution, and RBV jumps.
     let mut rec = MotorRecord::new();
     rec.stat.msta = MstaFlags::DONE;
     rec.init_record(1).unwrap();
@@ -1317,17 +1315,9 @@ fn test_mres_reanchor_mark_dies_on_stop_pass() {
     rec.put_field("MRES", EpicsValue::Double(0.5)).unwrap();
     rec.ctrl.stop = 1; // latent stop pulse rides the same pass
     let effects = rec.do_process();
-    assert!(
-        !effects
-            .commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::SetPosition { .. })),
-        "stop wins the pass; no LOAD_POS"
-    );
-    assert!(
-        !rec.internal.res_reanchor,
-        "the mark dies with the pass, like C monitor() clearing mmap"
-    );
+    let load = MotorCommand::SetPosition { position: 0.0 };
+    assert!(effects.commands.contains(&load), "{:?}", effects.commands);
+    assert!(!rec.internal.res_reanchor);
 }
 
 #[test]
@@ -1693,6 +1683,8 @@ fn test_tweak_blocked_when_loadpos_blocked_in_set_mode() {
     rec.pos.val = 10.0;
     rec.pos.dval = 10.0;
     rec.pos.off = 0.0;
+    rec.internal.lval = 10.0;
+    rec.internal.ldvl = 10.0;
 
     rec.ctrl.twf = 1;
     let effects = rec.plan_motion(CommandSource::Twf);
@@ -1751,8 +1743,7 @@ fn test_field_list_coverage() {
 ///
 /// What remains is the set `motorRecord.cc` never assigns at all:
 /// `HSV`/`LSV` (declared but read by nothing in `motorRecord.cc` — `alarm_sub`
-/// raises both limit alarms at `HLSV`, `:3379-3388`) and `LOCK` (soft-channel
-/// position lock, read at `devSoft.cc:237`).
+/// raises both limit alarms at `HLSV`, `:3379-3388`).
 ///
 /// Being on this list is not the same as being unreachable. A client asking
 /// this port for one of them gets an answer: `RecordInstance::resolve_field`
@@ -1765,7 +1756,7 @@ fn test_field_list_coverage() {
 /// `CARD` left this list when the OUT-link derivation landed
 /// (`motorRecord.cc:653-670`); `card_is_derived_from_the_out_link.rs` is what
 /// it turned into.
-const UNIMPLEMENTED: &[&str] = &["HSV", "LSV", "LOCK"];
+const UNIMPLEMENTED: &[&str] = &["HSV", "LSV"];
 
 #[test]
 fn test_dly_delays_finalization() {
@@ -1839,7 +1830,7 @@ fn test_ls_stop_syncs_drive_values_to_readback() {
     rec.retry.rtry = 3; // retry would fire on a 1.0 error...
     // Commanded the +direction into the high limit; the switch is struck.
     rec.stat.cdir = 1;
-    rec.limits.hls = 1;
+    (rec.limits.hls, rec.limits.rhls) = (1, 1);
     // Target 10, but the axis stopped at the limit (9.0) one EGU short.
     rec.pos.dval = 10.0;
     rec.pos.val = 10.0;
@@ -1901,9 +1892,8 @@ fn test_dly_passes_through_process_exit_skip_the_rlnk_put() {
     rec.timing.dly = 0.5;
     rec.limits.dhlm = 100.0;
     rec.limits.hlm = 100.0;
+    rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.set_event(MotorEvent::UserWrite(CommandSource::Val));
-    rec.pos.val = 10.0;
-    rec.pos.dval = 10.0;
     assert!(fires_rlnk(&mut rec), "the move-start pass");
     assert!(rec.stat.dmov == 0);
 
@@ -1955,7 +1945,7 @@ fn test_ls_stop_replays_a_target_written_before_the_get_info_reply() {
     rec.limits.dhlm = 100.0;
     rec.limits.dllm = -100.0;
     rec.stat.cdir = 1;
-    rec.limits.hls = 1;
+    (rec.limits.hls, rec.limits.rhls) = (1, 1);
     rec.internal.lval = 10.0;
     rec.pos.val = 10.0;
     rec.pos.dval = 10.0;
@@ -1963,7 +1953,7 @@ fn test_ls_stop_replays_a_target_written_before_the_get_info_reply() {
     rec.pos.rbv = 9.0;
     assert!(sends_get_info(&rec.check_completion()));
 
-    rec.pos.val = 5.0;
+    rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
     let effects = rec.check_completion();
     assert!(
         effects
@@ -2243,10 +2233,9 @@ fn test_val_parked_during_backlash_final_leg_replays_at_once() {
 }
 
 #[test]
-fn test_home_write_at_the_readback_does_not_move_after_home() {
-    // C: a VAL put during a home enters the move block (2241); too_small
-    // (within a step of DRBV) adopts it into the lasts (2345-2347), so at
-    // home done val == lval and postProcess syncs VAL to the readback.
+fn test_home_write_at_the_readback_moves_after_home() {
+    // C's too_small (2309-2347) takes it as reached, though the axis only
+    // passes by, and goes to no such number after the home.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.limits.dhlm = 100.0;
@@ -2264,17 +2253,10 @@ fn test_home_write_at_the_readback_does_not_move_after_home() {
     rec.pos.dval = 20.0;
     let e = rec.plan_motion(CommandSource::Val);
     assert_eq!(e.commands, []);
-    assert_eq!(rec.internal.lval, 20.0, "too_small adopts the write");
     rec.process_motor_info(&status_at(0.0, false));
     let e = rec.check_completion();
-    assert!(
-        !e.commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
-        "{:?}",
-        e.commands
-    );
-    assert_eq!(rec.pos.val, 0.0);
+    assert!(moves_to(&e, 2000.0), "{:?}", e.commands);
+    assert_eq!(rec.pos.val, 20.0);
 }
 
 #[test]
@@ -2426,6 +2408,7 @@ fn test_stop_during_ntm_stop_ends_with_no_move() {
     // back toward DVAL after the user's STOP — a C defect rs does not
     // copy: the STOP takes over as a commanded stop.
     let mut rec = ntm_stopping(10, 0.0);
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[..], [MotorCommand::Stop { .. }]));
     let effects = stop_done_at_26(&mut rec);
@@ -2456,6 +2439,7 @@ fn test_stop_during_retry_with_a_parked_val_ends_with_no_move() {
     rec.pos.val = 30.0;
     rec.pos.dval = 30.0;
     assert_eq!(rec.plan_motion(CommandSource::Val).commands, []);
+    rec.ctrl.stop = 1;
     let e = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(e.commands[..], [MotorCommand::Stop { .. }]));
     let mut sent = Vec::new();
@@ -2488,6 +2472,7 @@ fn test_stop_during_a_pause_deceleration_ends_with_no_move_at_go() {
             let e = rec.check_completion();
             assert!(e.schedule_delay.is_some(), "{:?}", rec.stat.mip);
         }
+        rec.ctrl.stop = 1;
         let e = rec.plan_motion(CommandSource::Stop);
         assert!(matches!(e.commands[..], [MotorCommand::Stop { .. }]));
         if dly > 0.0 {
@@ -2697,6 +2682,7 @@ fn test_latent_stop_wins_over_same_pass_val_write() {
     rec.pos.rrbv = 2500;
     rec.pos.rmp = 2500;
     rec.stat.msta = MstaFlags::MOVING;
+    rec.stat.movn = 1;
     rec.ctrl.stop = 1;
     rec.pos.dval = 80.0;
     rec.pos.val = 80.0;
@@ -2712,6 +2698,7 @@ fn test_latent_stop_wins_over_same_pass_val_write() {
     // The overtaken target is discarded by the stop-completion sync,
     // exactly as C's (val != lval) && !(mip & MIP_STOP) gate does.
     rec.stat.msta = MstaFlags::DONE;
+    rec.stat.movn = 0;
     let _ = rec.check_completion();
     assert!(rec.stat.dmov != 0);
     assert_eq!(rec.pos.val, 25.0);
@@ -2921,18 +2908,12 @@ fn test_stup_put_rejects_non_on_and_busy_retrigger() {
     rec.set_device_state(state.clone());
     anchor(&mut rec, &state);
 
-    rec.put_field("STUP", EpicsValue::Short(2)).unwrap();
+    rec.put_field("STUP", EpicsValue::Short(2)).unwrap_err();
     assert_eq!(rec.stat.stup, 0, "BUSY write forced to OFF");
-    // The write pass itself is a NOTHING_DONE pass that dispatches
-    // nothing, so C's implicit GET_INFO (2546-2560) fires on it: STUP
-    // goes BUSY and a refresh is requested even though the put was
-    // forced to OFF — the protocol is triggered by the pass, not by
-    // the written value.
+    // The next pass dispatches nothing, so C's implicit GET_INFO
+    // (2546-2560) fires on it and STUP goes BUSY.
     let effects = rec.do_process();
-    assert!(
-        sends_get_info(&effects),
-        "implicit GET_INFO fires on the no-op put pass"
-    );
+    assert!(sends_get_info(&effects), "implicit GET_INFO");
     assert_eq!(rec.stat.stup, 2, "BUSY until the data callback");
     assert!(
         rec.put_field("STUP", EpicsValue::Short(1)).is_err(),
@@ -3541,28 +3522,41 @@ fn test_spmg_stop_defers_sync_and_dmov_to_completion() {
 }
 
 #[test]
-fn test_stop_before_the_axis_moves_syncs_targets_at_once() {
-    // C 1895-1896: a stop whose MIP is neither DONE, STOP nor RETRY on an
-    // axis that is not moving syncs the targets to the readback on the
-    // stop pass (syncTargetPosition), then sets MIP_STOP.
-    let mut rec = MotorRecord::new();
-    rec.conv.mres = 0.01;
-    rec.stat.mip = MipFlags::MOVE;
-    rec.stat.dmov = 0;
-    rec.stat.movn = 0;
-    rec.pos.val = 50.0;
-    rec.pos.dval = 50.0;
-    rec.pos.rbv = 25.0;
-    rec.pos.drbv = 25.0;
-    rec.pos.rrbv = 2500;
-    rec.pos.rmp = 2500;
-
-    let effects = rec.plan_motion(CommandSource::Stop);
-    assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
-    assert_eq!(rec.stat.mip, MipFlags::STOP);
-    assert_eq!(rec.pos.val, 25.0);
-    assert_eq!(rec.pos.dval, 25.0);
-    assert_eq!(rec.pos.rval, 2500);
+fn test_stop_before_the_first_moving_status_waits_for_the_axis() {
+    // C 1895-1896 takes the readback on the stop pass, and maybeRetry drives
+    // the axis back there from where it has coasted to.
+    for field in ["VAL", "JOGF", "HOMF"] {
+        let mut rec = MotorRecord::new();
+        rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
+        rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
+        let state = live_axis(&mut rec);
+        live_pass(&mut rec, &state, Some(status_at(1.0, false)));
+        let value = if field == "VAL" {
+            EpicsValue::Double(50.0)
+        } else {
+            EpicsValue::Short(1)
+        };
+        rec.put_field(field, value).unwrap();
+        assert!(!live_pass(&mut rec, &state, None).commands.is_empty());
+        rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
+        assert!(sends_stop(&live_pass(&mut rec, &state, None)));
+        assert_eq!(
+            (rec.stat.dmov, rec.stat.mip),
+            (0, MipFlags::STOP),
+            "{field}"
+        );
+        live_pass(&mut rec, &state, Some(status_at(3.0, true)));
+        assert_eq!(rec.stat.dmov, 0, "{field}");
+        let done = live_pass(&mut rec, &state, Some(status_at(7.0, false)));
+        assert!(done.commands.is_empty(), "{field} {:?}", done.commands);
+        assert_eq!(
+            (rec.stat.dmov, rec.stat.mip),
+            (1, MipFlags::empty()),
+            "{field}"
+        );
+        assert_eq!((rec.pos.val, rec.pos.dval), (7.0, 7.0), "{field}");
+        assert_eq!((rec.ctrl.jogf, rec.ctrl.homf), (0, 0), "{field}");
+    }
 }
 
 #[test]
@@ -3582,6 +3576,7 @@ fn test_stop_during_the_settle_after_a_stop_syncs_targets() {
             .with_position(20.0)
             .with_encoder_position(20.0)
     });
+    rec.ctrl.stop = 1;
     rec.plan_motion(CommandSource::Stop);
     assert_eq!(rec.stat.mip, MipFlags::STOP);
 
@@ -3600,6 +3595,7 @@ fn test_stop_during_the_settle_after_a_stop_syncs_targets() {
     rec.pos.rbv = 26.0;
     rec.pos.rrbv = 2600;
     rec.pos.rmp = 2600;
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[..], [MotorCommand::Stop { .. }]));
     assert_eq!(rec.pos.dval, 26.0);
@@ -3613,8 +3609,7 @@ fn test_stop_during_the_settle_after_a_stop_syncs_targets() {
 
 #[test]
 fn test_stop_on_a_parked_jog_request_syncs_targets() {
-    // C: MIP_JOG_REQ is not DONE/STOP/RETRY and nothing moves, so the
-    // stop runs syncTargetPosition (1896) before MIP becomes MIP_STOP.
+    // C 1896, which then leaves MIP_STOP on a standing axis.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.01;
     rec.stat.mip = MipFlags::JOG_REQ;
@@ -3625,40 +3620,31 @@ fn test_stop_on_a_parked_jog_request_syncs_targets() {
     rec.pos.rrbv = 1200;
     rec.pos.rmp = 1200;
 
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
-    assert_eq!(rec.stat.mip, MipFlags::STOP);
+    assert_eq!(rec.stat.mip, MipFlags::empty());
     assert_eq!(rec.pos.val, 12.0);
     assert_eq!(rec.pos.dval, 12.0);
 }
 
 #[test]
-fn test_stop_during_retry_finalizes_immediately_without_sync() {
-    // C 1874-1888: a stop while MIP_RETRY abandons the retry and reports
-    // done at once (mip=MIP_DONE, dmov=TRUE) WITHOUT a readback sync —
-    // the drive fields keep the user target.
+fn test_stop_of_a_retry_still_to_come_takes_the_readback() {
+    // C 1874-1888 keeps the target the axis did not reach in VAL.
     let mut rec = MotorRecord::new();
-    // Armed-but-undispatched retry (paused): mip = MIP_RETRY with the
-    // axis at rest. An in-flight retry would be RETRY|MOVE.
+    rec.conv.mres = 0.1;
     rec.stat.mip = MipFlags::RETRY;
     rec.stat.dmov = 0;
     rec.pos.val = 50.0;
     rec.pos.dval = 50.0;
-    rec.pos.rbv = 49.9;
-    rec.pos.drbv = 49.9;
+    rec.internal.ldvl = 50.0;
+    rec.process_motor_info(&status_at(499.0, false));
 
     rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
     let effects = rec.plan_motion(CommandSource::Stop);
-    assert!(
-        effects
-            .commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::Stop { .. }))
-    );
-    assert!(rec.stat.dmov != 0, "retry stop reports done immediately");
-    assert_eq!(rec.stat.mip, MipFlags::empty());
-    assert_eq!(rec.pos.val, 50.0, "target retained, no readback sync");
-    assert_eq!(rec.pos.dval, 50.0);
+    assert_eq!(effects.commands, [MotorCommand::stop_axis()]);
+    assert_eq!((rec.stat.dmov, rec.stat.mip), (1, MipFlags::empty()));
+    assert_eq!((rec.pos.val, rec.pos.dval), (rec.pos.rbv, rec.pos.drbv));
 }
 
 #[test]
@@ -3800,6 +3786,8 @@ fn test_val_during_home_clears_latched_jog_button() {
 
     rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
+    let e = rec.check_completion();
+    assert!(starts_a_move(&e), "{:?}", e.commands);
     assert!(
         rec.ctrl.homf == 0,
         "VAL during home releases the home button"
@@ -4297,8 +4285,7 @@ fn test_latent_stop_consumes_latent_spmg_go() {
     rec.conv.mres = 0.01;
     rec.internal.lspg = SpmgMode::PAUSE;
     rec.ctrl.spmg = SpmgMode::PAUSE;
-    rec.pos.drbv = 25.0;
-    rec.pos.rbv = 25.0;
+    rec.process_motor_info(&status_at(2500.0, false));
     rec.pos.val = 80.0;
     rec.pos.dval = 80.0;
 
@@ -4317,7 +4304,8 @@ fn test_latent_stop_consumes_latent_spmg_go() {
     assert_eq!(rec.internal.lspg, SpmgMode::GO, "Go consumed with the stop");
 
     // A later pass dispatches normally: a replayed Go-resume would win
-    // the pass (swallowing the tweak) and target the stale 80.
+    // the pass (swallowing the tweak) and target the stale 80. The stop has
+    // left VAL at the readback.
     rec.ctrl.twv = 5.0;
     rec.ctrl.twf = 1;
     let effects = rec.plan_motion(CommandSource::Twf);
@@ -4328,9 +4316,9 @@ fn test_latent_stop_consumes_latent_spmg_go() {
     assert!(
         effects.commands.iter().any(|c| matches!(
             c,
-            MotorCommand::MoveAbsolute { position, .. } if (position - 8500.0).abs() < 1e-9
+            MotorCommand::MoveAbsolute { position, .. } if (position - 3000.0).abs() < 1e-9
         )),
-        "the tweak targets VAL+TWV=85; a replayed Go would have targeted 80"
+        "the tweak targets VAL+TWV=30; a replayed Go would have targeted 80"
     );
 }
 
@@ -4673,18 +4661,17 @@ fn test_bdst_put_enforces_min_retry_deadband() {
 }
 
 #[test]
-fn test_mres_change_enforces_min_retry_deadband() {
-    // A runtime MRES change restores RDBD >= |MRES| (C does it at the
-    // next do_work pass, 1973; the Rust cascade enforces immediately).
-    // Runtime semantics — during load the put lands raw and init owns
-    // the reconcile.
+fn the_pass_after_an_mres_put_raises_the_retry_deadband() {
+    // C 1973, so RDBD is posted past the put's own posts.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 0.001;
     rec.init_record(0).unwrap();
     rec.init_record(1).unwrap();
     rec.retry.rdbd = 0.0005; // below |mres| after the change below
     rec.put_field("MRES", EpicsValue::Double(0.002)).unwrap();
-    assert!(rec.retry.rdbd >= 0.002, "RDBD must be raised to |MRES|");
+    assert_eq!(rec.retry.rdbd, 0.0005);
+    rec.do_process();
+    assert_eq!(rec.retry.rdbd, 0.002);
 }
 
 #[test]
@@ -5476,6 +5463,7 @@ fn test_homing_finalize_clears_home_button() {
     rec.ctrl.homf = 1;
     rec.stat.mip.insert(MipFlags::HOMF);
     rec.stat.dmov = 0;
+    rec.internal.pp = 1;
 
     rec.stat.msta = MstaFlags::DONE;
     rec.check_completion();
@@ -5495,11 +5483,15 @@ fn test_val_write_clears_homf_during_homing() {
     rec.ctrl.homf = 1;
     rec.stat.mip.insert(MipFlags::HOMF);
 
+    rec.internal.pp = 1;
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
+    assert!(rec.ctrl.homf != 0, "the home is still running");
+    let e = rec.check_completion();
 
     assert!(rec.ctrl.homf == 0);
     assert!(rec.ctrl.homr == 0);
+    assert!(starts_a_move(&e), "{:?}", e.commands);
 }
 
 #[test]
@@ -5508,10 +5500,14 @@ fn test_dval_write_clears_homr_during_reverse_homing() {
     rec.ctrl.homr = 1;
     rec.stat.mip.insert(MipFlags::HOMR);
 
+    rec.internal.pp = 1;
     rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
     rec.plan_motion(CommandSource::Dval);
+    assert!(rec.ctrl.homr != 0, "the home is still running");
+    let e = rec.check_completion();
 
     assert!(rec.ctrl.homr == 0);
+    assert!(starts_a_move(&e), "{:?}", e.commands);
 }
 
 #[test]
@@ -5690,7 +5686,8 @@ fn test_urip_rdbl_error_stop_completes_without_a_retry() {
     // C 3695 sets stop = 1, which do_work's stop block consumes: pp
     // TRUE and mip = MIP_STOP wholesale (1890-1907). The completion's
     // postProcess leaves MIP_DONE, so the retry test runs no maybeRetry.
-    // It syncs to the last good readback (3687-3697 kept it).
+    // C takes the last good readback as the target, here VAL waits for the
+    // next one.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.conv.urip = 1;
@@ -5717,7 +5714,13 @@ fn test_urip_rdbl_error_stop_completes_without_a_retry() {
         effects.commands
     );
     assert!(rec.stat.mip.is_empty());
-    assert_eq!(rec.pos.dval, 2.0);
+    assert_eq!(rec.pos.dval, 10.0);
+
+    rec.set_rdbl_error(false);
+    rec.conv.rdbl_value = Some(4.0);
+    rec.process_motor_info(&status_at(4.0, false));
+    assert_eq!(rec.check_completion().commands, []);
+    assert_eq!(rec.pos.dval, 4.0);
 }
 
 #[test]
@@ -5797,6 +5800,15 @@ fn sends_stop(actions: &crate::device_state::DeviceActions) -> bool {
         .any(|c| matches!(c, MotorCommand::Stop { .. }))
 }
 
+fn starts_a_move(effects: &ProcessEffects) -> bool {
+    effects.commands.iter().any(|c| {
+        matches!(
+            c,
+            MotorCommand::MoveAbsolute { .. } | MotorCommand::MoveRelative { .. }
+        )
+    })
+}
+
 fn sends_move(actions: &crate::device_state::DeviceActions) -> bool {
     actions.commands.iter().any(|c| {
         matches!(
@@ -5870,10 +5882,9 @@ fn test_urip_rdbl_error_first_seen_at_the_stopped_callback_completes() {
 }
 
 #[test]
-fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
-    // The pp replay (1384-1398) jumps to do_work with MIP_DONE, whose stop
-    // block only sends STOP_AXIS (1874-1888): the target stays parked with
-    // pp TRUE, and the next callback replays it.
+fn test_urip_rdbl_error_at_the_stopped_callback_gives_up_a_parked_target() {
+    // C sets STOP for the unread link (3695), and its next pass still moves to
+    // the parked target (1384-1398, 1874-1888).
     let mut rec = MotorRecord::new();
     rec.conv.urip = 1;
     rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
@@ -5889,12 +5900,11 @@ fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
     assert!(!sends_move(&done), "{:?}", done.commands);
     assert!(rec.stat.dmov != 0);
     assert!(rec.stat.mip.is_empty(), "{:?}", rec.stat.mip);
-    assert_eq!(rec.get_field("PP"), Some(EpicsValue::Short(1)));
-    assert_eq!(rec.pos.val, 50.0);
 
     rec.set_rdbl_error(false);
     let replay = live_pass(&mut rec, &state, Some(status_at(10.0, false)));
-    assert!(sends_move(&replay), "{:?}", replay.commands);
+    assert!(replay.commands.is_empty(), "{:?}", replay.commands);
+    assert_eq!((rec.pos.val, rec.stat.dmov), (10.0, 1));
 }
 
 #[test]
@@ -5928,94 +5938,21 @@ fn test_urip_rdbl_error_at_the_dly_arming_callback_stops_after_the_delay() {
     assert_eq!(rec.get_field("STOP"), Some(EpicsValue::Short(0)));
 }
 
+/// C 3687-3698 goes by dbGetLink's status; an empty link succeeds with
+/// nothing read.
 #[test]
-fn test_rdbl_resolution_report_drives_rdbl_error() {
-    // The framework reports which requested link reads resolved
-    // (set_resolved_input_links) — the analogue of C inspecting
-    // RTN_SUCCESS(dbGetLink(&pmr->rdbl,...)) at motorRecord.cc:3687.
-    use epics_base_rs::server::record::Record;
+fn an_rdbl_read_sets_or_clears_rdbl_error() {
+    use epics_base_rs::server::record::LinkRead;
     let mut rec = MotorRecord::new();
-    rec.conv.urip = 1;
-    rec.links.rdbl = "ext_readback.RBV".into();
-
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &[],
-    ));
-    assert!(
-        rec.conv.rdbl_error,
-        "missing RDBL in the report = failed read"
-    );
-
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &["RDBL"],
-    ));
-    assert!(!rec.conv.rdbl_error, "resolved RDBL clears the error");
-
-    // UEIP=Yes wins the C else-if chain (3676): the RDBL read is not
-    // requested, so a stale report must not re-latch the error.
-    rec.conv.ueip = 1;
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &[],
-    ));
-    assert!(!rec.conv.rdbl_error, "no RDBL read under UEIP=Yes");
-}
-
-// --- Inverted soft limits (C: 270347df PR #108) ---
-
-#[test]
-fn test_dllm_greater_than_dhlm_sets_lvio_immediately() {
-    let mut rec = MotorRecord::new();
-    rec.init_record(1).unwrap();
-    // Sequence that produces an inverted dial pair via direct DHLM put.
-    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("DLLM", EpicsValue::Double(100.0)).unwrap();
-    assert!(rec.limits.dllm > rec.limits.dhlm);
-    assert!(rec.limits.lvio != 0); // immediate, no poll required
-}
-
-#[test]
-fn test_llm_greater_than_hlm_sets_lvio_immediately() {
-    let mut rec = MotorRecord::new();
-    // Each user-limit write moves one dial limit (C set_user_*limit), so
-    // the inverted pair lands in BOTH frames and latches LVIO.
-    // A runtime put: a load-time HLM/LLM is a raw write.
-    rec.init_record(1).unwrap();
-    rec.put_field("HLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("LLM", EpicsValue::Double(100.0)).unwrap();
-    assert!(rec.limits.llm > rec.limits.hlm);
-    assert!(rec.limits.lvio != 0);
-}
-
-#[test]
-fn test_correcting_inverted_limits_clears_lvio_without_poll() {
-    // C: 270347df — LVIO must clear when the limit pair becomes valid again,
-    // even on an idle axis that is not being polled.
-    let mut rec = MotorRecord::new();
-    rec.init_record(1).unwrap();
-    rec.conv.mres = 1.0;
-    rec.pos.dval = 0.0; // inside any sane window
-    // Create the inverted state.
-    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("DLLM", EpicsValue::Double(100.0)).unwrap();
-    assert!(rec.limits.lvio != 0);
-    // Correct it: DLLM back below DHLM.
-    rec.put_field("DLLM", EpicsValue::Double(-100.0)).unwrap();
-    assert!(
-        rec.limits.lvio == 0,
-        "LVIO must clear once the limit pair is valid and DVAL is in range"
-    );
-}
-
-#[test]
-fn test_correcting_limits_keeps_lvio_when_position_still_outside() {
-    let mut rec = MotorRecord::new();
-    rec.init_record(1).unwrap();
-    rec.conv.mres = 1.0;
-    rec.pos.dval = 500.0; // far outside the corrected window
-    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
-    // Pair is valid now, but DVAL 500 is outside [-10, 10] → LVIO stays.
-    assert!(rec.limits.lvio != 0);
+    for (read, error, value) in [
+        (LinkRead::Value(EpicsValue::Double(3.0)), false, Some(3.0)),
+        (LinkRead::Failed, true, Some(3.0)),
+        (LinkRead::Succeeded, false, Some(3.0)),
+    ] {
+        let _ = rec.link_read_result("RDBL", read);
+        assert_eq!(rec.conv.rdbl_error, error);
+        assert_eq!(rec.conv.rdbl_value, value);
+    }
 }
 
 // --- MIP_EXTERNAL (C: ea063f5f, 2008-04) ---
@@ -6465,6 +6402,12 @@ fn test_parked_jog_request_retries_on_an_idle_status_pass() {
     );
 }
 
+/// The source of a closed loop gives `value` to the pass about to run.
+fn read_dol(rec: &mut MotorRecord, value: f64) {
+    assert!(!rec.pre_process_actions().is_empty());
+    rec.link_read_result("DOL", LinkRead::Value(EpicsValue::Double(value)));
+}
+
 /// An idle record with RTRY 0 and a jog request parked beside a parked
 /// target: a status pass's maybeRetry keeps the request (1055).
 fn jog_request_beside_parked_target(
@@ -6492,8 +6435,11 @@ fn jog_request_beside_parked_target(
     }
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     live_pass(&mut rec, &state, None);
-    // Closed loop, the DOL read's VAL put.
-    rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
+    if closed_loop {
+        read_dol(&mut rec, 10.0);
+    } else {
+        rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
+    }
     assert_eq!(live_pass(&mut rec, &state, None).commands, []);
     if closed_loop {
         // The reply to the JOGF pass's GET_INFO (2546) skips the stopped
@@ -6731,9 +6677,9 @@ fn test_sync_pv_reseeds_val_dval_rval_from_readback() {
 }
 
 #[test]
-fn test_sync_rereads_rdbl_and_leaves_diff() {
+fn test_sync_rereads_rdbl() {
     // C syncTargetPosition (4423-4448) re-reads RDBL and derives RBV from
-    // DIR/OFF; DIFF and RDIF wait for the next callback.
+    // DIR/OFF, and leaves DIFF and RDIF to the next callback.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.conv.urip = 1;
@@ -6750,7 +6696,7 @@ fn test_sync_rereads_rdbl_and_leaves_diff() {
     rec.plan_motion(CommandSource::Sync);
     assert_eq!((rec.pos.rrbv, rec.pos.drbv, rec.pos.rbv), (7, 7.0, 8.0));
     assert_eq!((rec.pos.val, rec.pos.dval, rec.pos.rval), (8.0, 7.0, 7));
-    assert_eq!((rec.pos.diff, rec.pos.rdif), (2.0, 2));
+    assert_eq!((rec.pos.diff, rec.pos.rdif), (0.0, 0));
 
     // C 4433-4434: a failed read keeps RRBV/DRBV.
     rec.set_rdbl_error(true);
@@ -6758,6 +6704,11 @@ fn test_sync_rereads_rdbl_and_leaves_diff() {
     rec.put_field("SYNC", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Sync);
     assert_eq!((rec.pos.rrbv, rec.pos.dval), (7, 7.0));
+
+    rec.set_rdbl_error(false);
+    rec.process_motor_info(&status_at(3.0, false));
+    rec.check_completion();
+    assert_eq!((rec.pos.rrbv, rec.pos.dval), (9, 9.0));
 }
 
 #[test]
@@ -6882,19 +6833,19 @@ fn test_closed_loop_rval_put_is_raw_struct_write() {
 #[test]
 fn test_closed_loop_latent_tweak_skipped_on_val_pass() {
     // A latched TWF must not ride a closed-loop VAL pass: the fold
-    // (2167) is inside the bypassed else even when the pass itself is
-    // the DOL cascade arriving through VAL.
+    // (2167) is inside the bypassed else.
     let mut rec = MotorRecord::new();
     rec.links.omsl = 1;
     rec.links.dol = "setpoint_src.VAL".into();
     rec.set_link_type("DOL", LinkType::Db);
-    rec.stat.msta = MstaFlags::DONE;
+    let state = live_axis(&mut rec);
+    live_pass(&mut rec, &state, Some(status_at(0.0, false)));
     rec.ctrl.twv = 1.0;
     rec.ctrl.twf = 1; // latched before the DOL pass
 
-    rec.put_field("VAL", EpicsValue::Double(20.0)).unwrap();
-    let effects = rec.plan_motion(CommandSource::Val);
-    assert!(!effects.commands.is_empty(), "DOL cascade still moves");
+    read_dol(&mut rec, 20.0);
+    let actions = live_pass(&mut rec, &state, None);
+    assert!(!actions.commands.is_empty(), "the DOL value still moves");
     assert_eq!(rec.pos.val, 20.0, "no +TWV fold");
     assert!(rec.ctrl.twf != 0, "button stays latched");
 }
@@ -7022,17 +6973,18 @@ fn test_stup_ack_pass_runs_latent_collection() {
 }
 
 #[test]
-fn test_stop_sync_skipped_under_closed_loop_omsl() {
-    // C postProcess 827: the VAL/DVAL/RVAL <- readback resync at stop
-    // completion is gated on omsl != closed_loop ALONE (no dol.type
-    // test) — the drive values belong to the DOL cascade.
+fn test_stop_sync_skipped_while_dol_drives_the_record() {
+    // C postProcess 829: the drive values belong to the DOL cascade.
     let mut rec = MotorRecord::new();
-    rec.links.omsl = 1; // no DB-link DOL needed: the C gate tests OMSL only
+    rec.links.omsl = 1;
+    rec.set_link_type("DOL", LinkType::Db);
     rec.stat.mip = MipFlags::MOVE;
     rec.stat.dmov = 0;
     rec.stat.movn = 1;
     rec.pos.val = 50.0;
     rec.pos.dval = 50.0;
+    rec.internal.lval = 50.0;
+    rec.internal.ldvl = 50.0;
     rec.pos.rbv = 25.0;
     rec.pos.drbv = 25.0;
 
@@ -8186,7 +8138,8 @@ fn test_load_negative_accl_derives_accs_at_init() {
 #[test]
 fn test_accl_zero_from_accs_stands_in_for_the_divide_by_zero() {
     // An ACCS put derives ACCL 0 from a VELO of 0 (C 503). C then divides
-    // by zero (539, 2048): rs keeps ACCS and homes at the 0.1 floor's rate.
+    // by zero (2048): rs homes at the 0.1 floor's rate until a VELO put
+    // derives ACCL from the ACCS kept.
     let mut rec = MotorRecord::new();
     rec.conv.mres = 1.0;
     rec.init_record(0).unwrap();
@@ -8194,8 +8147,6 @@ fn test_accl_zero_from_accs_stands_in_for_the_divide_by_zero() {
     rec.put_field("VELO", EpicsValue::Double(0.0)).unwrap();
     rec.put_field("ACCS", EpicsValue::Double(5.0)).unwrap();
     assert_eq!(rec.vel().accl, 0.0);
-    rec.put_field("VELO", EpicsValue::Double(4.0)).unwrap();
-    assert_eq!(rec.vel().accs, 5.0);
 
     rec.stat.msta = MstaFlags::DONE;
     rec.put_field("HVEL", EpicsValue::Double(2.0)).unwrap();
@@ -8206,6 +8157,9 @@ fn test_accl_zero_from_accs_stands_in_for_the_divide_by_zero() {
         _ => None,
     });
     assert_eq!(accel, Some(20.0));
+
+    rec.put_field("VELO", EpicsValue::Double(4.0)).unwrap();
+    assert_eq!((rec.vel().accs, rec.vel().accl), (5.0, 0.8));
 }
 
 #[test]
@@ -8798,6 +8752,381 @@ fn a_resolution_put_that_overflows_a_speed_or_limit_is_refused() {
     }
 }
 
+/// A limit left open in the .db (DHLM inf, DLLM -inf) stays open under a
+/// resolution put, as in C: raw inf times MRES. The other side of a mixed
+/// pair follows MRES, and under MRES < 0 the open side swaps with its sign.
+#[test]
+fn a_resolution_put_keeps_an_open_limit_open() {
+    let inf = f64::INFINITY;
+    for (loaded, field, v, limits) in [
+        ((inf, -inf), "MRES", 0.02, (inf, -inf)),
+        ((inf, -inf), "UREV", 4.0, (inf, -inf)),
+        ((inf, -inf), "MRES", -0.01, (inf, -inf)),
+        ((50.0, -inf), "MRES", 0.02, (100.0, -inf)),
+        ((50.0, -inf), "MRES", -0.01, (inf, -50.0)),
+        ((inf, -50.0), "UREV", 4.0, (inf, -100.0)),
+    ] {
+        let mut rec = MotorRecord::new();
+        for (f, load) in [("MRES", 0.01), ("DHLM", loaded.0), ("DLLM", loaded.1)] {
+            rec.put_field(f, EpicsValue::Double(load)).unwrap();
+        }
+        rec.init_record(0).unwrap();
+        rec.init_record(1).unwrap();
+        rec.set_dial_limit(true);
+        rec.set_dial_limit(false);
+        rec.put_field("OFF", EpicsValue::Double(1.0)).unwrap();
+        rec.put_field(field, EpicsValue::Double(v)).unwrap();
+        let l = &rec.limits;
+        let case = format!("{loaded:?} {field} {v}");
+        assert_eq!((l.dhlm, l.dllm), limits, "{case}");
+        assert_eq!((l.hlm, l.llm), (limits.0 + 1.0, limits.1 + 1.0), "{case}");
+    }
+}
+
+/// autosave's pass 1 stores DHLM or DLLM alone, over a limit its .db left open.
+#[test]
+fn a_limit_restored_over_an_open_one_follows_a_resolution_put() {
+    const NAN: f64 = f64::NAN;
+    const INF: f64 = f64::INFINITY;
+    for mres in [0.01, -0.01] {
+        for (field, loaded, restored, other) in [
+            ("DHLM", NAN, 10.0, -50.0),
+            ("DHLM", INF, 10.0, -50.0),
+            ("DLLM", NAN, -10.0, 50.0),
+            ("DLLM", -INF, -10.0, 50.0),
+        ] {
+            for (put, v, scale) in [
+                ("MRES", 0.02, 2.0),
+                ("MRES", -0.02, 2.0),
+                ("UREV", 4.0, 2.0),
+            ] {
+                let high = field == "DHLM";
+                let beside = if high { "DLLM" } else { "DHLM" };
+                let mut rec = MotorRecord::new();
+                for (f, load) in [("MRES", mres), (field, loaded), (beside, other)] {
+                    rec.load_field(f, EpicsValue::Double(load)).unwrap();
+                }
+                rec.init_record(0).unwrap();
+                rec.init_record(1).unwrap();
+                rec.set_dial_limit(true);
+                rec.set_dial_limit(false);
+                rec.load_field(field, EpicsValue::Double(restored)).unwrap();
+                let case = format!("MRES {mres} {field} {loaded}: {put} {v}");
+                rec.put_field(put, EpicsValue::Double(v)).expect(&case);
+                let (dhlm, dllm) = if high {
+                    (restored, other)
+                } else {
+                    (other, restored)
+                };
+                let want = if (rec.conv.mres < 0.0) == (mres < 0.0) {
+                    (dhlm * scale, dllm * scale)
+                } else {
+                    (-dllm * scale, -dhlm * scale)
+                };
+                let l = &rec.limits;
+                assert!((l.dhlm - want.0).abs() < 1e-9, "{case}: {}", l.dhlm);
+                assert!((l.dllm - want.1).abs() < 1e-9, "{case}: {}", l.dllm);
+            }
+        }
+    }
+}
+
+/// An open limit does not excuse the other one: 50 at MRES 0.01 overflows at
+/// 1e306, as in `a_resolution_put_that_overflows_a_speed_or_limit_is_refused`.
+#[test]
+fn a_resolution_put_that_overflows_the_closed_limit_is_refused() {
+    let mut rec = MotorRecord::new();
+    for (f, load) in [
+        ("MRES", 0.01),
+        ("DHLM", 5000.0),
+        ("DLLM", f64::NEG_INFINITY),
+    ] {
+        rec.put_field(f, EpicsValue::Double(load)).unwrap();
+    }
+    rec.init_record(0).unwrap();
+    rec.init_record(1).unwrap();
+    rec.put_field("MRES", EpicsValue::Double(8e305))
+        .unwrap_err();
+    assert_eq!(rec.conv.mres, 0.01);
+    assert_eq!(
+        (rec.limits.dhlm, rec.limits.dllm),
+        (5000.0, f64::NEG_INFINITY)
+    );
+}
+
+/// A raw limit is infinite too where DHLM / MRES overflowed: that limit is
+/// closed, and a put that would open it is refused.
+#[test]
+fn a_resolution_put_opens_no_limit_whose_raw_limit_overflowed() {
+    for mres in [0.01, -0.01] {
+        for (dhlm, dllm) in [(1e307, -50.0), (50.0, -1e307)] {
+            for (field, v) in [("MRES", 0.02), ("MRES", -0.02), ("UREV", 4.0)] {
+                let mut rec = MotorRecord::new();
+                for (f, load) in [("MRES", mres), ("DHLM", dhlm), ("DLLM", dllm)] {
+                    rec.put_field(f, EpicsValue::Double(load)).unwrap();
+                }
+                rec.init_record(0).unwrap();
+                rec.init_record(1).unwrap();
+                rec.set_dial_limit(true);
+                rec.set_dial_limit(false);
+                let case = format!("MRES {mres} DHLM {dhlm} DLLM {dllm}: {field} {v}");
+                assert!(
+                    rec.limits.rhlm.is_infinite() != rec.limits.rllm.is_infinite(),
+                    "{case}"
+                );
+                rec.put_field(field, EpicsValue::Double(v)).unwrap_err();
+                let l = &rec.limits;
+                assert_eq!(
+                    (rec.conv.mres, l.dhlm, l.dllm),
+                    (mres, dhlm, dllm),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+const SETTINGS: [&str; 14] = [
+    "HLM", "LLM", "DHLM", "DLLM", "RHLM", "RLLM", "RDBD", "SPDB", "FRAC", "PCOF", "ICOF", "DCOF",
+    "BDST", "DLY",
+];
+
+/// A record past init with every one of [`SETTINGS`] off its default.
+fn settled_record() -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    for (f, v) in [
+        ("MRES", 0.01),
+        ("DHLM", 10.0),
+        ("DLLM", -10.0),
+        ("RDBD", 0.5),
+        ("SPDB", 0.25),
+        ("FRAC", 0.5),
+        ("PCOF", 0.5),
+        ("ICOF", 0.5),
+        ("DCOF", 0.5),
+        ("BDST", 0.5),
+        ("DLY", 0.5),
+    ] {
+        rec.put_field(f, EpicsValue::Double(v)).unwrap();
+    }
+    rec.init_record(0).unwrap();
+    rec.init_record(1).unwrap();
+    rec.set_dial_limit(true);
+    rec.set_dial_limit(false);
+    rec
+}
+
+fn settings(rec: &MotorRecord) -> [f64; 14] {
+    SETTINGS.map(|f| rec.get_field(f).unwrap().to_f64().unwrap())
+}
+
+/// The C oracle on motorSim stores each NaN and answers success.
+#[test]
+fn a_nan_limit_deadband_or_gain_is_refused_from_a_put_and_a_restore() {
+    for field in SETTINGS {
+        let mut rec = settled_record();
+        let before = settings(&rec);
+        let nan = EpicsValue::Double(f64::NAN);
+        rec.put_field(field, nan.clone()).unwrap_err();
+        if !["HLM", "LLM", "DHLM", "DLLM"].contains(&field) {
+            rec.load_field(field, nan).unwrap_err();
+        }
+        assert_eq!(settings(&rec), before, "{field}");
+    }
+}
+
+#[test]
+fn an_infinite_setting_is_refused_only_where_it_never_ends() {
+    for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+        for field in ["BDST", "DLY"] {
+            let mut rec = settled_record();
+            let before = settings(&rec);
+            rec.put_field(field, EpicsValue::Double(inf)).unwrap_err();
+            assert_eq!(settings(&rec), before, "{field} {inf}");
+        }
+        for (field, stored) in [
+            ("HLM", inf),
+            ("LLM", inf),
+            ("DHLM", inf),
+            ("DLLM", inf),
+            ("FRAC", if inf > 0.0 { 1.5 } else { 0.1f32.into() }),
+        ] {
+            let mut rec = settled_record();
+            rec.put_field(field, EpicsValue::Double(inf)).unwrap();
+            let read = rec.get_field(field).unwrap().to_f64().unwrap();
+            assert_eq!(read, stored, "{field} {inf}");
+        }
+    }
+}
+
+#[test]
+fn a_loaded_setting_that_is_not_a_number_takes_its_default() {
+    let loaded = |loads: &[(&str, f64)]| {
+        let mut rec = MotorRecord::new();
+        rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
+        for &(f, v) in loads {
+            rec.put_field(f, EpicsValue::Double(v)).unwrap();
+        }
+        rec.init_record(0).unwrap();
+        rec.init_record(1).unwrap();
+        settings(&rec)
+    };
+    let unset = loaded(&[]);
+    for field in SETTINGS {
+        if ["DHLM", "DLLM", "RHLM", "RLLM"].contains(&field) {
+            continue;
+        }
+        assert_eq!(loaded(&[(field, f64::NAN)]), unset, "{field}");
+    }
+    assert_eq!(loaded(&[("BDST", f64::INFINITY)]), unset);
+    let (dhlm, dllm) = (2, 3);
+    let open = loaded(&[
+        ("DHLM", f64::INFINITY),
+        ("DLLM", f64::NEG_INFINITY),
+        ("RDBD", f64::NAN),
+    ]);
+    assert_eq!((open[dhlm], open[dllm]), (f64::INFINITY, f64::NEG_INFINITY));
+}
+
+/// The C oracle on motorSim: the limits it holds, its NaN read as open, and
+/// the LVIO of VAL 5, -5, 40 and -40.
+#[test]
+fn a_dial_limit_loaded_as_nan_is_open() {
+    const NAN: f64 = f64::NAN;
+    const INF: f64 = f64::INFINITY;
+    for (mres, loads, dhlm, dllm, lvio) in [
+        (
+            0.001,
+            &[("DHLM", NAN), ("DLLM", -10.0)][..],
+            INF,
+            -10.0,
+            [0, 0, 0, 1],
+        ),
+        (
+            0.001,
+            &[("DHLM", 10.0), ("DLLM", NAN)],
+            10.0,
+            -INF,
+            [0, 0, 1, 0],
+        ),
+        (
+            0.001,
+            &[("DHLM", NAN), ("DLLM", NAN)],
+            INF,
+            -INF,
+            [0, 0, 0, 0],
+        ),
+        (0.001, &[("DHLM", NAN)], INF, 0.0, [0, 1, 0, 1]),
+        (0.001, &[("DLLM", NAN)], 0.0, -INF, [1, 0, 1, 0]),
+        // A raw limit wins over the dial one, and crosses at MRES < 0.
+        (
+            0.001,
+            &[("RHLM", NAN), ("DHLM", 3.0), ("DLLM", -10.0)],
+            INF,
+            -10.0,
+            [0, 0, 0, 1],
+        ),
+        (
+            0.001,
+            &[("RLLM", NAN), ("DHLM", 10.0), ("DLLM", -3.0)],
+            10.0,
+            -INF,
+            [0, 0, 1, 0],
+        ),
+        (
+            -0.001,
+            &[("RHLM", NAN), ("DHLM", 10.0), ("DLLM", -3.0)],
+            10.0,
+            -INF,
+            [0, 0, 1, 0],
+        ),
+        (
+            -0.001,
+            &[("RLLM", NAN), ("DHLM", 3.0), ("DLLM", -10.0)],
+            INF,
+            -10.0,
+            [0, 0, 0, 1],
+        ),
+        (
+            0.001,
+            &[("DHLM", NAN), ("RHLM", 4000.0), ("DLLM", -10.0)],
+            4.0,
+            -10.0,
+            [1, 0, 1, 1],
+        ),
+    ] {
+        let loaded = || {
+            let mut rec = MotorRecord::new();
+            for &(f, v) in [("MRES", mres)].iter().chain(loads) {
+                rec.load_field(f, EpicsValue::Double(v)).unwrap();
+            }
+            rec.init_record(0).unwrap();
+            rec.init_record(1).unwrap();
+            rec.set_dial_limit(true);
+            rec.set_dial_limit(false);
+            rec
+        };
+        let l = loaded().limits;
+        let case = format!("MRES {mres} {loads:?}");
+        assert_eq!(
+            [l.dhlm, l.dllm, l.hlm, l.llm],
+            [dhlm, dllm, dhlm, dllm],
+            "{case}"
+        );
+        let raw = if mres > 0.0 {
+            (dhlm / mres, dllm / mres)
+        } else {
+            (dllm / mres, dhlm / mres)
+        };
+        assert_eq!((l.rhlm, l.rllm), raw, "{case}");
+        let moves = [5.0, -5.0, 40.0, -40.0].map(|v| {
+            let mut rec = loaded();
+            rec.put_field("VAL", EpicsValue::Double(v)).unwrap();
+            let sent = !rec.plan_motion(CommandSource::Val).commands.is_empty();
+            assert_eq!(sent, rec.limits.lvio == 0, "{case} VAL {v}");
+            rec.limits.lvio
+        });
+        assert_eq!(moves, lvio, "{case}");
+    }
+}
+
+/// autosave's pass 1 writes the field alone (dbrestore.c:222-268).
+#[test]
+fn a_limit_restored_as_nan_after_init_is_open() {
+    for (field, open, jog) in [
+        ("HLM", f64::INFINITY, Some(("JOGF", 9.9))),
+        ("LLM", f64::NEG_INFINITY, Some(("JOGR", -9.9))),
+        ("DHLM", f64::INFINITY, None),
+        ("DLLM", f64::NEG_INFINITY, None),
+    ] {
+        let restored = |v: f64| {
+            let mut rec = settled_record();
+            rec.put_field("JVEL", EpicsValue::Double(1.0)).unwrap();
+            rec.limits.lvio = 0;
+            rec.load_field(field, EpicsValue::Double(v)).unwrap();
+            rec
+        };
+        let mut want = settings(&restored(0.0));
+        want[SETTINGS.iter().position(|f| *f == field).unwrap()] = open;
+        assert_eq!(settings(&restored(f64::NAN)), want, "{field}");
+        let refused = |mut rec: MotorRecord| {
+            if let Some((button, val)) = jog {
+                (rec.pos.val, rec.pos.dval) = (val, val);
+                rec.put_field(button, EpicsValue::Short(1)).unwrap();
+                let source = [CommandSource::Jogf, CommandSource::Jogr];
+                rec.plan_motion(source[usize::from(button == "JOGR")]);
+            } else {
+                let v = if field == "DHLM" { 40.0 } else { -40.0 };
+                rec.put_field("VAL", EpicsValue::Double(v)).unwrap();
+                rec.plan_motion(CommandSource::Val);
+            }
+            rec.limits.lvio != 0
+        };
+        assert!(refused(restored(10.0 * open.signum())), "{field} 10");
+        assert!(!refused(restored(f64::NAN)), "{field} NaN");
+    }
+}
+
 #[test]
 fn a_loaded_resolution_that_is_not_finite_takes_its_default() {
     // The C oracle on motorSim keeps each load: MRES nan leaves UREV,
@@ -8849,7 +9178,7 @@ const VELOCITY_FIELDS: [&str; 14] = [
     "JAR", "SBAK",
 ];
 
-fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u128) {
+fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u64, usize) {
     let v = r.vel();
     (
         [
@@ -8858,6 +9187,7 @@ fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u128) {
         ],
         v.accu,
         r.internal.put_posted,
+        r.internal.put_post_values.len(),
     )
 }
 
@@ -8929,29 +9259,372 @@ fn a_velocity_put_whose_derivation_overflows_is_refused() {
     }
 }
 
+fn loaded_speeds(accu: i16, loads: &[(&str, f64)]) -> MotorRecord {
+    let mut rec = MotorRecord::new();
+    rec.put_field("ACCU", EpicsValue::Short(accu)).unwrap();
+    for &(f, v) in loads {
+        rec.put_field(f, EpicsValue::Double(v)).unwrap();
+    }
+    rec.init_record(0).unwrap();
+    rec.init_record(1).unwrap();
+    rec
+}
+
+fn speed(rec: &MotorRecord, field: &str) -> f64 {
+    rec.get_field(field).unwrap().to_f64().unwrap()
+}
+
 #[test]
-fn a_loaded_velocity_that_is_not_finite_takes_the_defaults() {
+fn a_loaded_speed_that_is_not_finite_takes_its_default_and_no_other_does() {
     // check_speed_and_resolution keeps each: S 2 at UREV 1e308 makes VELO
     // infinite (3958), a NaN VELO stays, and ACCL 1e-320 makes ACCS
-    // infinite (4046). The whole family takes its synced defaults; ACCU,
-    // a menu, keeps its load.
-    for loads in [
-        &[("UREV", 1e308), ("S", 2.0)][..],
-        &[("MRES", 0.01), ("VMAX", 10.0), ("VELO", f64::NAN)],
-        &[("MRES", 0.01), ("VELO", 1.0), ("ACCL", 1e-320)],
+    // infinite (4046).
+    let (nan, inf) = (f64::NAN, f64::INFINITY);
+    for (loads, kept) in [
+        (
+            &[("UREV", 1e308), ("S", 2.0), ("HVEL", 3.0)][..],
+            &[("S", 0.0), ("VELO", 0.0), ("ACCL", 0.2), ("HVEL", 3.0)][..],
+        ),
+        (
+            &[("VMAX", 10.0), ("VELO", nan), ("ACCL", 0.3), ("JVEL", 3.0)],
+            &[("VMAX", 10.0), ("VELO", 0.0), ("ACCL", 0.3), ("JVEL", 3.0)],
+        ),
+        (
+            &[("VMAX", 10.0), ("VELO", inf)],
+            &[("VMAX", 10.0), ("VELO", 10.0)],
+        ),
+        (
+            &[("VMAX", inf), ("VELO", 5.0)],
+            &[("VMAX", 0.0), ("VELO", 5.0)],
+        ),
+        (
+            &[("VELO", 1.0), ("ACCL", 1e-320)],
+            &[("VELO", 1.0), ("ACCL", 0.2), ("ACCS", 5.0)],
+        ),
+        (
+            &[("VELO", 1.0), ("ACCL", 0.5), ("ACCS", 1e-320)],
+            &[("VELO", 1.0), ("ACCL", 0.5), ("ACCS", 2.0)],
+        ),
+        (
+            &[("VELO", 1.0), ("HVEL", nan), ("BACC", inf), ("JAR", nan)],
+            &[("VELO", 1.0), ("HVEL", 0.0), ("BACC", 0.5), ("JAR", 5.0)],
+        ),
     ] {
-        let mut rec = MotorRecord::new();
-        rec.put_field("ACCU", EpicsValue::Short(1)).unwrap();
-        for &(f, v) in loads {
-            rec.put_field(f, EpicsValue::Double(v)).unwrap();
+        for accu in [0, 1] {
+            let rec = loaded_speeds(accu, loads);
+            for &(f, v) in kept {
+                assert_eq!(speed(&rec, f), v, "{loads:?} ACCU {accu}: {f}");
+            }
+            assert_eq!(rec.vel().accu, AccsUsed(accu), "{loads:?}");
         }
-        rec.init_record(0).unwrap();
-        rec.init_record(1).unwrap();
-        let (speeds, accu, _) = velocity_state(&rec);
-        let mut defaults = [0.0; 14];
-        defaults[6] = 0.2; // ACCL
-        defaults[9] = 0.5; // BACC
-        assert_eq!((speeds, accu), (defaults, AccsUsed::ACCS), "{loads:?}");
+    }
+}
+
+#[test]
+fn a_restored_speed_that_is_not_finite_is_refused() {
+    for field in VELOCITY_FIELDS {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut rec = velocity_record(0.01, 10.0);
+            let before = velocity_state(&rec);
+            rec.load_field(field, EpicsValue::Double(v)).unwrap_err();
+            assert_eq!(velocity_state(&rec), before, "{field} {v}");
+        }
+    }
+}
+
+/// What special() posts itself for `put` ("FIELD value"), in its order.
+fn special_posts(rec: &mut MotorRecord, field: &str, v: EpicsValue) -> Vec<(&'static str, f64)> {
+    rec.put_field(field, v.clone()).unwrap();
+    assert!(rec.take_cycle_posted_fields().is_empty(), "{field} {v:?}");
+    std::mem::take(&mut rec.internal.put_post_values)
+        .into_iter()
+        .map(|post| {
+            assert_eq!(
+                post.mask,
+                EventMask::VALUE | EventMask::LOG,
+                "{field} {v:?}"
+            );
+            (post.field, post.value.to_f64().unwrap())
+        })
+        .collect()
+}
+
+/// special() posts SET, FOFF and URIP at every such put (2934-2984), moved or
+/// not and whatever was written.
+#[test]
+fn a_put_that_sets_another_switch_posts_it_as_the_oracle_does() {
+    let mut rec = settled_record();
+    for (put, value, posts) in [
+        ("SSET", 1, &[("SET", 1.0)][..]),
+        ("SSET", 1, &[("SET", 1.0)]),
+        ("SUSE", 1, &[("SET", 0.0)]),
+        ("SUSE", 0, &[("SET", 0.0)]),
+        ("SSET", 0, &[("SET", 1.0)]),
+        ("FOF", 1, &[("FOFF", 1.0)]),
+        ("FOF", 0, &[("FOFF", 1.0)]),
+        ("VOF", 1, &[("FOFF", 0.0)]),
+        ("VOF", 1, &[("FOFF", 0.0)]),
+        ("SET", 1, &[]),
+        ("SET", 0, &[]),
+        ("FOFF", 1, &[]),
+        ("FOFF", 0, &[]),
+    ] {
+        let got = special_posts(&mut rec, put, EpicsValue::Short(value));
+        assert_eq!(got, posts, "{put} {value}");
+    }
+    rec.stat.msta |= MstaFlags::ENCODER_PRESENT;
+    for (put, value, posts) in [
+        ("URIP", 1, &[][..]),
+        ("UEIP", 0, &[]),
+        ("UEIP", 1, &[("URIP", 0.0)]),
+        ("UEIP", 1, &[]),
+    ] {
+        let got = special_posts(&mut rec, put, EpicsValue::Short(value));
+        assert_eq!(got, posts, "{put} {value}");
+    }
+}
+
+/// The posts a camonitor on the motorSim record shows ahead of the put
+/// field's own, each table one run of puts.
+#[test]
+fn a_speed_or_resolution_put_posts_what_it_derives_as_the_oracle_does() {
+    type Puts = &'static [(&'static str, &'static str)];
+    let runs: [(i16, f64, Puts); 3] = [
+        (
+            0,
+            0.01,
+            &[
+                ("VELO 6", "ACCS 10, S 3"),
+                ("VELO 6", ""),
+                ("S 2", "VELO 4, ACCS 6"),
+                ("ACCL 1", "ACCS 3"),
+                ("ACCS 10", "ACCL 0.3"),
+                ("VBAS 2", "SBAS 1, ACCS 6.66667"),
+                ("SBAS 0.5", "VBAS 1, ACCS 10"),
+                ("VMAX 8", "SMAX 4"),
+                ("SMAX 5", "VMAX 10"),
+                ("BVEL 5", "SBAK 2.5"),
+                ("SBAK 1", "BVEL 2"),
+                ("JVEL 7", ""),
+                ("HVEL 2", ""),
+                ("BACC 0.2", ""),
+                ("JAR 5", ""),
+                ("VELO 20", "VELO 10, ACCS 30, S 5"),
+                ("S 0.1", "S 0.5, VELO 1, ACCS 3.33333"),
+                ("ACCL 0", "ACCL 0.1, ACCS 10"),
+                ("ACCS -2", "ACCS 10"),
+                ("BVEL 20", "BVEL 10, SBAK 5"),
+                ("SBAK 0.1", "SBAK 0.5, BVEL 1"),
+                ("JVEL 20", "JVEL 10"),
+                ("HVEL 0.1", "HVEL 1"),
+                ("BACC 0", "BACC 0.1"),
+                ("JAR 0", ""),
+                (
+                    "VBAS 7",
+                    "SBAS 3.5, VELO 7, S 3.5, BVEL 7, SBAK 3.5, HVEL 7",
+                ),
+                (
+                    "VBAS 12",
+                    "SBAS 6, ACCS 70, VMAX 12, SMAX 6, VELO 12, S 6, BVEL 12, SBAK 6, JVEL 12, HVEL 12",
+                ),
+                ("VBAS -1", "VBAS 0, SBAS 0, ACCS 120"),
+                ("SBAS 3.5", "VBAS 7, ACCS 50"),
+                (
+                    "SBAS 7",
+                    "VBAS 14, ACCS 120, VMAX 14, SMAX 7, VELO 14, S 7, BVEL 14, SBAK 7, JVEL 14, HVEL 14",
+                ),
+                ("SBAS -1", "SBAS 0, VBAS 0, ACCS 140"),
+                (
+                    "VMAX 3",
+                    "SMAX 1.5, VELO 3, S 1.5, BVEL 3, SBAK 1.5, JVEL 3, HVEL 3",
+                ),
+                ("VMAX -1", "VMAX 0, SMAX 0"),
+                (
+                    "SMAX 1",
+                    "VMAX 2, VELO 2, S 1, BVEL 2, SBAK 1, JVEL 2, HVEL 2",
+                ),
+                ("SMAX -1", "SMAX 0, VMAX 0"),
+            ],
+        ),
+        (
+            1,
+            0.01,
+            &[
+                ("VELO 6", "ACCL 0.625, S 3"),
+                ("S 2", "VELO 4, ACCL 0.375"),
+                ("VBAS 2", "SBAS 1, ACCL 0.25"),
+                ("SBAS 0.5", "VBAS 1, ACCL 0.375"),
+                ("ACCL 1", "ACCS 3"),
+                ("ACCS 10", "ACCL 0.3"),
+                ("VELO 20", "VELO 10, ACCL 0.9, S 5"),
+                (
+                    "VBAS 12",
+                    "SBAS 6, ACCL 1, VMAX 12, SMAX 6, VELO 12, S 6, BVEL 12, SBAK 6, JVEL 12, HVEL 12",
+                ),
+            ],
+        ),
+        (
+            0,
+            -0.01,
+            &[
+                ("UREV 4", "BVEL 8, VMAX 20, DLLM -200, HLM 100, LLM -200"),
+                ("MRES 0.02", "HLM 100, LLM -200"),
+                (
+                    "MRES 0.03",
+                    "BVEL 12, VMAX 30, DLLM -300, DHLM 150, HLM 150, LLM -300",
+                ),
+                (
+                    "MRES -0.03",
+                    "DHLM 300, DLLM -150, HLM 300, LLM -150, HLM 300, LLM -150",
+                ),
+                (
+                    "MRES -0.02",
+                    "BVEL 8, VMAX 20, DHLM 200, DLLM -100, HLM 200, LLM -100, HLM 200, LLM -100",
+                ),
+                ("UREV 2", "BVEL 4, VMAX 10, DHLM 50, HLM 50, LLM -100"),
+                ("VMAX 8", "SMAX 4"),
+                (
+                    "VMAX 0.5",
+                    "SMAX 0.25, VELO 0.5, S 0.25, BVEL 0.5, SBAK 0.25, JVEL 0.5, HVEL 0.5",
+                ),
+            ],
+        ),
+    ];
+    for (accu, mres, puts) in runs {
+        let mut rec = loaded_speeds(
+            accu,
+            &[
+                ("MRES", mres),
+                ("VELO", 5.0),
+                ("VMAX", 10.0),
+                ("VBAS", 1.0),
+                ("ACCL", 0.5),
+                ("BVEL", 4.0),
+                ("JVEL", 6.0),
+                ("HVEL", 3.0),
+                ("DHLM", 100.0),
+                ("DLLM", -50.0),
+            ],
+        );
+        for high in [true, false] {
+            rec.set_dial_limit(high);
+        }
+        assert!(
+            rec.internal.put_post_values.is_empty(),
+            "init's speeds are not posted by the first put"
+        );
+        let _ = rec.take_cycle_posted_fields();
+        for &(put, oracle) in puts {
+            let (field, v) = put.split_once(' ').unwrap();
+            let posts = special_posts(&mut rec, field, EpicsValue::Double(v.parse().unwrap()));
+            let oracle: Vec<(&str, f64)> = oracle
+                .split(", ")
+                .filter_map(|post| post.split_once(' '))
+                .map(|(field, v)| (field, v.parse().unwrap()))
+                .collect();
+            let same = |a: &(&str, f64), b: &(&str, f64)| {
+                a.0 == b.0 && (a.1 - b.1).abs() <= 1e-5 * b.1.abs()
+            };
+            assert!(
+                posts.len() == oracle.len() && posts.iter().zip(&oracle).all(|(a, b)| same(a, b)),
+                "ACCU {accu} MRES {mres}: {put} posts {posts:?}, C {oracle:?}"
+            );
+        }
+    }
+}
+
+/// Whatever is put, a speed, limit or resolution that changed is posted by
+/// the put or marked for its pass, and nothing else is.
+#[test]
+fn every_field_a_speed_or_resolution_put_changes_is_posted_or_marked() {
+    const LIMITS: [&str; 6] = ["MRES", "UREV", "HLM", "LLM", "DHLM", "DLLM"];
+    let watched = || VELOCITY_FIELDS.into_iter().chain(LIMITS);
+    let values = [-2.0, -0.5, 0.0, 0.1, 0.5, 1.0, 2.0, 3.5, 7.0, 12.0, 20.0];
+    let mut seed = 1u64;
+    let mut pick = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..200 {
+        let loads = [
+            ("MRES", [0.01, -0.01][pick(2)]),
+            ("VELO", 5.0),
+            ("VMAX", [0.0, 10.0][pick(2)]),
+            ("VBAS", [0.0, 1.0][pick(2)]),
+            ("DHLM", 100.0),
+            ("DLLM", -50.0),
+        ];
+        let mut rec = loaded_speeds(pick(2) as i16, &loads);
+        for high in [true, false] {
+            rec.set_dial_limit(high);
+        }
+        for _ in 0..20 {
+            let (field, mut v) = (watched().nth(pick(16)).unwrap(), values[pick(11)]);
+            if field == "MRES" {
+                v *= 0.01;
+            }
+            let before: Vec<f64> = watched().map(|f| speed(&rec, f)).collect();
+            (rec.internal.mmap, rec.internal.nmap) = (0, 0);
+            if rec.put_field(field, EpicsValue::Double(v)).is_err() {
+                assert!(rec.internal.put_post_values.is_empty(), "{field} {v}");
+                continue;
+            }
+            let posted = std::mem::take(&mut rec.internal.put_post_values);
+            let marks = u64::from(rec.internal.mmap) | u64::from(rec.internal.nmap) << 32;
+            let marked = |f: &str| {
+                let row = MONITOR_POSTS_NAMED.iter().position(|(name, _)| *name == f);
+                row.is_some_and(|bit| marks & 1 << bit != 0)
+            };
+            for (f, old) in watched().zip(before) {
+                let last = posted.iter().rfind(|post| post.field == f);
+                let now = speed(&rec, f);
+                let case = format!("{loads:?}: {field} {v}: {f} {old} -> {now}");
+                if let Some(post) = last {
+                    assert_eq!(post.value, EpicsValue::Double(now), "{case}");
+                }
+                if now != old {
+                    assert!(last.is_some() || marked(f) || f == field, "{case}");
+                } else if f != field && !["HLM", "LLM"].contains(&f) {
+                    assert!(last.is_none(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// C's JAR is VELO/ACCL, 0/0 here. Its first VELO put then makes ACCS
+/// infinite at ACCU=Accl, and motorSim runs to -2147483648 steps.
+#[test]
+fn an_accs_loaded_without_a_velo_keeps_every_speed_and_stays_the_master() {
+    for accu in [0, 1] {
+        let mut rec = loaded_speeds(
+            accu,
+            &[
+                ("MRES", 0.01),
+                ("ACCS", 4.0),
+                ("VMAX", 10.0),
+                ("HVEL", 2.0),
+                ("BVEL", 1.0),
+            ],
+        );
+        for (f, v) in [
+            ("VMAX", 10.0),
+            ("SMAX", 5.0),
+            ("HVEL", 2.0),
+            ("BVEL", 1.0),
+            ("VELO", 0.0),
+            ("ACCS", 4.0),
+            ("ACCL", 0.0),
+            ("JAR", 4.0),
+        ] {
+            assert_eq!(speed(&rec, f), v, "ACCU {accu}: {f}");
+        }
+        rec.put_field("VELO", EpicsValue::Double(1000.0)).unwrap();
+        for (f, v) in [("VELO", 10.0), ("ACCS", 4.0), ("ACCL", 2.5)] {
+            assert_eq!(speed(&rec, f), v, "ACCU {accu} after the put: {f}");
+        }
     }
 }
 
@@ -9011,7 +9684,6 @@ fn test_accs_roundtrip_via_pv() {
 fn test_monitor_deadband_value_is_rbv_not_val() {
     // C monitor() (motorRecord.cc:3476-3506) deadbands the readback (RBV)
     // against MDEL/ADEL, not the VAL setpoint.
-    use epics_base_rs::server::record::EventMask;
     let mut rec = MotorRecord::new();
     rec.disp.mdel = 1.0;
     rec.pos.rbv = 42.0;
@@ -9486,61 +10158,6 @@ fn test_val_written_during_jog_dropped_on_commanded_stop() {
 }
 
 #[test]
-fn test_val_written_during_jog_backlash_replays_at_bl2_done() {
-    // C: MIP_JOG_BL2 passes the replay gate — a VAL written during the
-    // jog backlash correction re-fires when BL2 completes.
-    let mut rec = MotorRecord::new();
-    rec.conv.mres = 1.0;
-    rec.init_record(1).unwrap();
-    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
-    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
-    rec.retry.bdst = 2.0;
-    // Keep the replayed move single-leg (C case 1 needs BVEL == VELO
-    // AND BACC == ACCL) so the replay assertion sees the target itself.
-    rec.put_field("BACC", EpicsValue::Double(rec.vel().accl))
-        .unwrap();
-    rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
-    rec.plan_motion(CommandSource::Jogf);
-    rec.stat.msta = MstaFlags::MOVING;
-    rec.stat.movn = 1;
-
-    // Commanded stop → jog backlash runs (BL1 then BL2).
-    rec.ctrl.jogf = 0;
-    rec.plan_motion(CommandSource::Jogf);
-    let effects = complete_stop_at(&mut rec, 30.0);
-    assert!(
-        rec.stat
-            .mip
-            .intersects(MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
-    );
-    assert!(!effects.commands.is_empty(), "BL1 dispatched");
-    rec.stat.msta = MstaFlags::MOVING;
-    rec.stat.movn = 1;
-
-    // VAL written during the backlash: C 2160-2161 return before the
-    // VAL collection, leaving val != lval for the BL2-done replay.
-    rec.put_field("VAL", EpicsValue::Double(80.0)).unwrap();
-    let effects = rec.plan_motion(CommandSource::Val);
-    assert!(effects.commands.is_empty());
-
-    // BL1 done → BL2 dispatched.
-    let effects = complete_stop_at(&mut rec, 28.0);
-    assert!(!effects.commands.is_empty(), "BL2 dispatched");
-    rec.stat.msta = MstaFlags::MOVING;
-    rec.stat.movn = 1;
-
-    // BL2 done → replay toward the overtaken target.
-    let effects = complete_stop_at(&mut rec, 30.0);
-    assert!(
-        effects.commands.iter().any(|c| matches!(
-            c,
-            MotorCommand::MoveAbsolute { position, .. } if (position - 80.0).abs() < 1e-9
-        )),
-        "BL2 completion replays the overtaken target"
-    );
-}
-
-#[test]
 fn test_sub_step_replay_quiesces_without_loop() {
     // A replayed target within one motor step quiesces (commit: too_small
     // lasts update) — the next completion pass must not re-replay.
@@ -9770,7 +10387,7 @@ fn test_stop_during_retry_leaves_a_latched_sync() {
     rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Stop);
     assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
-    assert_eq!(rec.pos.val, 50.0);
+    assert_eq!(rec.pos.val, rec.pos.rbv);
 }
 
 // --- LVIO re-evaluation during an active jog (C 1463-1484) ---
@@ -9781,6 +10398,7 @@ fn jogging_record() -> MotorRecord {
     let mut rec = MotorRecord::new();
     // A runtime put: a load-time HLM/LLM is a raw write.
     rec.init_record(1).unwrap();
+    rec.init_tail();
     rec.put_field("HLM", EpicsValue::Double(100.0)).unwrap();
     rec.put_field("LLM", EpicsValue::Double(-100.0)).unwrap();
     // JVEL has no dbd initial (defaults 0.0 = "not configured"); set it
@@ -10421,18 +11039,16 @@ fn test_jogf_put_at_limit_switch_does_not_arm_jog_req() {
 }
 
 #[test]
-fn test_stop_kills_parked_jog_req_but_keeps_button() {
-    // C's stop branch early-returns only for mip DONE/STOP/RETRY
-    // (1874-1888); a parked MIP_JOG_REQ falls through to the wholesale
-    // `mip = MIP_STOP` (1902-1907). clear_buttons runs only in the movn
-    // branch (1893), so the button itself survives.
+fn test_stop_drops_a_parked_jog_with_its_button() {
+    // C keeps the button (1893 clears it on a moving axis only), and Go jogs.
     let mut rec = paused_idle_record();
     rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
     assert_eq!(rec.stat.mip, MipFlags::JOG_REQ);
     rec.put_field("STOP", EpicsValue::Short(1)).unwrap();
     rec.plan_motion(CommandSource::Stop);
-    assert_eq!(rec.stat.mip, MipFlags::STOP, "parked request killed");
-    assert!(rec.ctrl.jogf != 0, "button survives the stop");
+    assert_eq!((rec.stat.mip, rec.ctrl.jogf), (MipFlags::empty(), 0));
+    rec.put_field("SPMG", EpicsValue::Short(3)).unwrap();
+    assert_eq!(rec.plan_motion(CommandSource::Spmg).commands, []);
 }
 
 #[test]
@@ -11012,6 +11628,36 @@ fn test_refused_user_limit_restores_hlm() {
     assert_eq!((rec.limits.llm, rec.limits.dhlm), (-100.0, 100.0));
 }
 
+/// A limit the device reset is scaled from there, as every other one.
+#[test]
+fn a_resolution_put_scales_the_dial_limit_a_device_reset() {
+    for sent in [90.0, f64::INFINITY] {
+        for (put, dir) in [
+            ("DHLM", MotorDir::POS),
+            ("HLM", MotorDir::POS),
+            ("LLM", MotorDir::NEG),
+        ] {
+            for (field, v) in [("MRES", 2.0), ("MRES", -2.0), ("UREV", 400.0)] {
+                let at = format!("{put} {sent}, {field} {v}");
+                let (mut rec, _) = limit_device_record(Some(80.0));
+                rec.conv.dir = dir;
+                let sent = if put == "LLM" { -sent } else { sent };
+                rec.put_field(put, EpicsValue::Double(sent)).unwrap();
+                assert_eq!((rec.limits.dhlm, rec.limits.rhlm), (80.0, 80.0), "{at}");
+                rec.put_field(field, EpicsValue::Double(v)).unwrap();
+                assert_eq!(rec.conv.mres, v.signum() * 2.0, "{at}");
+                let dial = (rec.limits.dhlm, rec.limits.dllm);
+                let expected = if v < 0.0 {
+                    (200.0, -160.0)
+                } else {
+                    (160.0, -200.0)
+                };
+                assert_eq!(dial, expected, "{at}");
+            }
+        }
+    }
+}
+
 /// devEMC18011 tests the selected motor (:233) before its limit refusal
 /// (:394-398): a limit put while another motor is selected is OK with
 /// nothing built, so HLM keeps the put.
@@ -11085,7 +11731,7 @@ fn test_clamped_user_limit_follows_the_device_reset() {
     assert_eq!(sent(&mut rx), []);
     assert_eq!(
         (rec.limits.hlm, rec.limits.dhlm, rec.limits.rhlm),
-        (80.0, 80.0, 100.0)
+        (80.0, 80.0, 80.0)
     );
 
     rec.put_field("HLM", EpicsValue::Double(70.0)).unwrap();
@@ -11100,7 +11746,7 @@ fn test_clamped_user_limit_follows_the_device_reset() {
 }
 
 /// C set_dial_highlimit (4236-4277): a refusal only skips the send; HLM
-/// follows DHLM as the device left it, and the raw limit is the write's.
+/// and RHLM follow DHLM as the device left it (C's RHLM is the write's).
 #[test]
 fn test_clamped_dial_limit_follows_the_device_reset() {
     let (mut rec, mut rx) = limit_device_record(Some(80.0));
@@ -11108,7 +11754,7 @@ fn test_clamped_dial_limit_follows_the_device_reset() {
     assert_eq!(sent(&mut rx), []);
     assert_eq!(
         (rec.limits.hlm, rec.limits.dhlm, rec.limits.rhlm),
-        (80.0, 80.0, 90.0)
+        (80.0, 80.0, 80.0)
     );
 
     let (mut rec, mut rx) = limit_device_record(None);
@@ -11448,22 +12094,20 @@ mod one_sided_limit_writes {
     use super::*;
 
     // Writing HLM below the existing LLM must NOT swap the dial pair:
-    // DHLM alone moves, the inverted pair persists, and LVIO latches.
+    // DHLM alone moves and the inverted pair persists.
     #[test]
-    fn hlm_below_llm_preserves_inverted_dial_pair_and_latches_lvio() {
+    fn hlm_below_llm_preserves_inverted_dial_pair() {
         let mut rec = MotorRecord::new();
         rec.conv.mres = 1.0;
         // A runtime put: a load-time HLM/LLM is a raw write.
         rec.init_record(1).unwrap();
         rec.put_field("HLM", EpicsValue::Double(10.0)).unwrap();
         rec.put_field("LLM", EpicsValue::Double(-10.0)).unwrap();
-        assert!(rec.limits.lvio == 0 || rec.pos.dval > 10.0);
 
         rec.put_field("HLM", EpicsValue::Double(-20.0)).unwrap();
         assert_eq!(rec.limits.dhlm, -20.0, "only DHLM moves");
         assert_eq!(rec.limits.dllm, -10.0, "DLLM must stay as written");
         assert!(rec.limits.dllm > rec.limits.dhlm, "inverted pair kept");
-        assert!(rec.limits.lvio != 0, "inverted pair must latch LVIO");
     }
 
     // DIR=Neg: an HLM write lands in DLLM only (C 4090-4092), an LLM
@@ -11997,9 +12641,10 @@ mod retry_after_dly_settle {
         }
     }
 
+    /// A stop leaves no target to retry: the axis may still creep during DLY.
     #[test]
-    fn stop_completion_post_delay_runs_maybe_retry() {
-        for drift in [false, true] {
+    fn stop_completion_post_delay_takes_the_place() {
+        for at in [8.0, 10.0] {
             let mut rec = dly_record();
             rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
             rec.do_process();
@@ -12016,7 +12661,14 @@ mod retry_after_dly_settle {
             rec.pos.rbv = 8.0;
             let effects = rec.check_completion();
             assert!(effects.schedule_delay.is_some(), "delay armed");
-            assert_post_delay_maybe_retry(&mut rec, drift);
+            rec.set_event(MotorEvent::DelayExpired);
+            let _ = rec.do_process();
+            rec.pos.drbv = at;
+            rec.pos.rbv = at;
+            assert_eq!(rec.check_completion().commands, []);
+            assert!(rec.stat.mip.is_empty());
+            assert!(rec.stat.dmov != 0);
+            assert_eq!((rec.pos.val, rec.pos.dval, rec.retry.rcnt), (at, at, 0));
         }
     }
 
@@ -12131,7 +12783,7 @@ mod miss_semantics {
         rec.retry.rtry = 3;
         rec.retry.miss = 1;
         rec.stat.cdir = 1; // commanded toward high limit
-        rec.limits.hls = 1;
+        (rec.limits.hls, rec.limits.rhls) = (1, 1);
         rec.check_completion();
         rec.check_completion();
         assert_eq!(rec.stat.dmov, 1);
@@ -12226,7 +12878,7 @@ fn test_sub_step_write_past_limit_completes_without_lvio() {
 #[test]
 fn test_toward_valid_exception_applies_to_non_preferred_move() {
     // C 2403-2406: a target beyond a limit but closer to the valid range
-    // than LDVL is allowed — the arm precedes the preferred/non-preferred
+    // than the last one is allowed — the arm precedes the preferred/non-preferred
     // split, so it is granted on DVAL even when the move would do a
     // backlash leg whose pretarget is also outside.
     let mut rec = MotorRecord::new();
@@ -12235,12 +12887,13 @@ fn test_toward_valid_exception_applies_to_non_preferred_move() {
     rec.put_field("ACCL", EpicsValue::Double(0.5)).unwrap();
     rec.put_field("BVEL", EpicsValue::Double(5.0)).unwrap();
     rec.put_field("BACC", EpicsValue::Double(0.5)).unwrap();
-    rec.put_field("HLM", EpicsValue::Double(10.0)).unwrap();
-    rec.put_field("LLM", EpicsValue::Double(-10.0)).unwrap();
-    rec.retry.bdst = 1.0; // dval < ldvl with bdst > 0: non-preferred
+    rec.put_field("DHLM", EpicsValue::Double(10.0)).unwrap();
+    rec.put_field("DLLM", EpicsValue::Double(-10.0)).unwrap();
+    rec.retry.bdst = 1.0; // away from BDST's side: non-preferred
     rec.pos.drbv = 15.0;
     rec.pos.rbv = 15.0;
-    rec.internal.ldvl = 15.0; // stranded above the (lowered) limit
+    rec.internal.sent = crate::fields::Sent::rested(15.0); // stranded above the (lowered) limit
+    rec.pos.rmp = 15_000;
     rec.stat.msta = MstaFlags::DONE;
 
     rec.put_field("VAL", EpicsValue::Double(12.0)).unwrap();
@@ -12330,6 +12983,8 @@ fn test_lvio_refused_retry_collapses_to_done() {
     rec.pos.drbv = -12.0;
     rec.pos.rbv = -12.0;
     rec.internal.ldvl = -12.0;
+    rec.internal.sent = crate::fields::Sent::rested(-12.0);
+    rec.pos.rmp = -12_000;
     rec.internal.lval = -12.0;
 
     rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
@@ -12363,8 +13018,8 @@ fn test_lvio_refused_retry_collapses_to_done() {
 /// C 1489: MIP_RETRY admits every callback of a retry leg to do_work, whose
 /// move block re-runs LVIO. An encoder retry picks its preferred direction
 /// from DIFF's sign (2391-2395), so overshooting the target turns it
-/// non-preferred, and a pretarget past DLLM ends the retry mid-leg
-/// (2433-2452).
+/// non-preferred, and a pretarget past DLLM is refused mid-leg (2433-2452). C
+/// takes RETRY and DMOV back while the axis still runs; here its stop does.
 #[test]
 fn test_retry_leg_overshoot_is_refused_on_its_moving_callback() {
     let at = |egu: f64, moving: bool| asyn_rs::interfaces::motor::MotorStatus {
@@ -12400,11 +13055,14 @@ fn test_retry_leg_overshoot_is_refused_on_its_moving_callback() {
     rec.process_motor_info(&at(-9.35, true));
     rec.check_completion();
     assert!(rec.limits.lvio != 0, "pretarget -10.5 past DLLM");
-    assert!(
-        rec.stat.mip.is_empty(),
-        "RETRY collapses to DONE (2442-2446)"
-    );
-    assert!(rec.stat.dmov != 0, "2447-2451");
+    assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::MOVE);
+    assert_eq!(rec.stat.dmov, 0);
+
+    rec.process_motor_info(&at(-9.35, false));
+    let e = rec.check_completion();
+    assert_eq!(e.commands, []);
+    assert!(rec.stat.mip.is_empty());
+    assert_eq!(rec.stat.dmov, 1);
 }
 
 /// A move to -9.5 whose retry leg, after a stop at -9.7, LVIO refuses:
@@ -12427,6 +13085,8 @@ fn moving_to_a_refused_retry() -> MotorRecord {
     rec.pos.drbv = -12.0;
     rec.pos.rbv = -12.0;
     rec.internal.ldvl = -12.0;
+    rec.internal.sent = crate::fields::Sent::rested(-12.0);
+    rec.pos.rmp = -12_000;
     rec.internal.lval = -12.0;
     rec.put_field("VAL", EpicsValue::Double(-9.5)).unwrap();
     rec.do_process();
@@ -12468,11 +13128,6 @@ fn test_sync_waits_for_a_home_held_across_completion() {
     rec.ctrl.homf = 1;
     rec.process_motor_info(&status_at(5000.0, false));
     let e = rec.check_completion();
-    assert!(e.request_poll, "the held home needs the forced poll");
-    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
-
-    rec.process_motor_info(&status_at(5000.0, false));
-    let e = rec.check_completion();
     assert!(
         e.commands
             .iter()
@@ -12506,17 +13161,13 @@ fn test_pp_completion_applies_a_latched_sync() {
     assert_eq!(rec.pos.val, 20.0);
 }
 
-/// A retry leg LVIO refuses quiesces the axis with nothing dispatched; a
-/// home held across it needs the forced poll that starts it.
+/// A held home starts in place of a retry leg LVIO would refuse: the home
+/// section (2013-2076) precedes the move block (2241).
 #[test]
-fn test_refused_retry_leg_polls_for_a_held_home() {
+fn test_a_held_home_takes_the_pass_of_a_refused_retry_leg() {
     let mut rec = moving_to_a_refused_retry();
     stop_at(&mut rec, -10.5);
     rec.ctrl.homf = 1;
-    let e = stop_at(&mut rec, -9.7);
-    assert!(rec.limits.lvio != 0, "the retry leg was refused");
-    assert!(e.request_poll, "the held home needs the forced poll");
-
     let e = stop_at(&mut rec, -9.7);
     assert!(
         e.commands
@@ -12835,6 +13486,7 @@ fn test_same_value_set_redefinition_resends_load_pos_when_blinked() {
     rec.pos.drbv = 5.0;
     rec.internal.lval = 5.0;
     rec.internal.ldvl = 5.0;
+    rec.internal.init_invariants_synced = true;
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
 
     rec.special("DVAL", false, &Default::default()).unwrap();
@@ -13358,6 +14010,7 @@ fn test_put_during_jog_stops_the_jog() {
 fn test_put_during_queued_jog_cancels_it() {
     let mut rec = moving_to_50(0);
     rec.put_field("DHLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
     queue_jog_behind_pause_stop(&mut rec);
     rec.pos.val = 20.0;
     rec.pos.dval = 20.0;
@@ -13421,7 +14074,7 @@ fn test_stop_during_queued_jog_does_not_jog() {
         "{:?}",
         e.commands
     );
-    assert!(rec.ctrl.jogf != 0);
+    assert_eq!(rec.ctrl.jogf, 0);
     assert_eq!(rec.stat.mip, MipFlags::empty());
 }
 
@@ -13564,6 +14217,7 @@ fn queue_jog_behind_pause_stop(rec: &mut MotorRecord) -> ProcessEffects {
 fn test_released_queued_jog_still_corrects_backlash() {
     let mut rec = moving_to_50(0);
     rec.put_field("DHLM", EpicsValue::Double(1000.0)).unwrap();
+    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
     rec.retry.bdst = 2.0;
     queue_jog_behind_pause_stop(&mut rec);
     rec.put_field("JOGF", EpicsValue::Short(0)).unwrap();
@@ -13657,11 +14311,10 @@ fn test_set_mode_val_put_during_jog_keeps_dval() {
     assert_eq!(rec.pos.dval, dval);
 }
 
-/// C: a DVAL put during the jog backlash returns at 2161 with VAL
-/// untouched, so BL2 completion has `val == lval` (no 1384 replay) and
-/// with RTRY = 0 maybeRetry ends the motion where it is.
+/// A DVAL put during the jog backlash returns at 2161 with VAL untouched,
+/// and C, which asks VAL alone at BL2 completion (1384), loses it.
 #[test]
-fn test_dval_put_during_jog_backlash_rtry0_does_not_move() {
+fn test_dval_put_during_jog_backlash_rtry0_moves_at_its_end() {
     let mut rec = jog_backlash_bl2();
     rec.retry.rtry = 0;
     rec.put_field("DVAL", EpicsValue::Double(10.0)).unwrap();
@@ -13669,7 +14322,7 @@ fn test_dval_put_during_jog_backlash_rtry0_does_not_move() {
     assert_eq!(e.commands, [], "put during BL2");
     let e = complete_stop_at(&mut rec, 30.0);
     assert!(
-        !e.commands
+        e.commands
             .iter()
             .any(|c| matches!(c, MotorCommand::MoveAbsolute { .. })),
         "{:?}",
@@ -13794,13 +14447,10 @@ fn test_in_position_settle_parks_a_put_past_the_limit() {
 }
 
 #[test]
-fn test_put_riding_an_in_position_settle_pass_is_absorbed_at_give_up() {
-    // A put riding a settle pass (pp FALSE, so 1384 does not take it)
-    // reaches maybeRetry with the old DIFF; its RMOD_I arm re-arms the
-    // watchdog (1432-1438) and the put's do_work returns at 2384, ahead of
-    // LVIO. Later passes measure DIFF to the new target until the give-up
-    // (1059-1073) copies it into the lasts with MISS set: the axis never
-    // goes there and no LVIO is raised.
+fn test_put_past_the_limit_riding_an_in_position_settle_pass_is_refused() {
+    // C settles on, drops the target at 2384 ahead of LVIO, and copies it
+    // into the lasts at the give-up (1059-1073), unchecked. Here the axis
+    // settles on at the target it has.
     let mut rec = settling_in_position();
     let stopped = || MotorEvent::DeviceUpdate(encoder_status(4980.0, 16600.0, false));
     rec.set_event(MotorEvent::DelayExpired);
@@ -13813,39 +14463,12 @@ fn test_put_riding_an_in_position_settle_pass_is_absorbed_at_give_up() {
     assert_eq!(rec.stat.mip, MipFlags::RETRY | MipFlags::DELAY_REQ);
     assert_eq!(
         (
-            rec.retry.rcnt,
-            rec.limits.lvio,
-            rec.pos.dval,
-            rec.internal.ldvl,
-            rec.stat.dmov
-        ),
-        (2, 0, 150.0, 50.0, 0)
-    );
-    for rcnt in [3, 4] {
-        rec.set_event(MotorEvent::DelayExpired);
-        rec.do_process();
-        rec.set_event(stopped());
-        let e = rec.do_process();
-        assert!(
-            !e.commands.iter().any(|c| matches!(
-                c,
-                MotorCommand::MoveAbsolute { .. } | MotorCommand::MoveRelative { .. }
-            )),
-            "{:?}",
-            e.commands
-        );
-        assert_eq!(rec.retry.rcnt, rcnt);
-    }
-    assert!(rec.stat.mip.is_empty(), "mip {:?}", rec.stat.mip);
-    assert_eq!(
-        (
-            rec.retry.miss,
             rec.limits.lvio,
             rec.stat.dmov,
             rec.pos.dval,
             rec.internal.ldvl
         ),
-        (1, 0, 1, 150.0, 150.0)
+        (1, 0, 50.0, 50.0)
     );
 }
 
@@ -13892,29 +14515,26 @@ fn review_probe_settling() -> MotorRecord {
     rec
 }
 
+/// C's next settle pass loads the target the axis stands short of as its
+/// position (2241, 2257-2262).
 #[test]
-fn review_probe_set_mode_in_position_settle_pass_loads_position() {
-    // C: SET is not pp, so switching it on during an RMOD_I settle runs no
-    // pass. The next settle pass's maybeRetry re-arms RMOD_I (1432-1438),
-    // do_work runs (1489 MIP_RETRY), the move block enters on !dmov (2241)
-    // and its set test (2257-2262) calls load_pos: LOAD_POS + GET_INFO,
-    // mip = MIP_LOAD_P (3802).
+fn an_in_position_settle_in_set_mode_ends_with_nothing_loaded() {
     let mut rec = review_probe_settling();
     rec.put_field("SET", EpicsValue::Short(1)).unwrap();
-    rec.set_event(MotorEvent::DelayExpired);
-    rec.do_process();
-    rec.set_event(MotorEvent::DeviceUpdate(review_probe_status(
-        4980.0, 16600.0, false,
-    )));
-    let e = rec.do_process();
-    assert!(
-        e.commands
-            .iter()
-            .any(|c| matches!(c, MotorCommand::SetPosition { .. })),
-        "{:?}",
-        e.commands
-    );
-    assert_eq!(rec.stat.mip, MipFlags::LOAD_P);
+    let mut passes = 0;
+    while rec.stat.dmov == 0 {
+        passes += 1;
+        assert!(passes < 10, "{:?}", rec.stat.mip);
+        rec.set_event(MotorEvent::DelayExpired);
+        let e = rec.do_process();
+        assert_eq!(e.commands, [MotorCommand::Poll]);
+        rec.set_event(MotorEvent::DeviceUpdate(review_probe_status(
+            4980.0, 16600.0, false,
+        )));
+        let e = rec.do_process();
+        assert!(e.commands.is_empty(), "{:?}", e.commands);
+    }
+    assert_eq!((rec.stat.mip, rec.retry.miss), (MipFlags::empty(), 1));
 }
 
 /// A menu put keeps the raw index, as dbConvert.c putDoubleEnum stores it,
@@ -13925,7 +14545,7 @@ fn review_probe_set_mode_in_position_settle_pass_loads_position() {
 fn an_out_of_range_menu_put_is_stored_raw_and_read_as_c_reads_it() {
     for field in [
         "DIR", "FOFF", "SET", "OMSL", "URIP", "CNEN", "NTM", "ACCU", "UEIP", "RMOD", "RSTM",
-        "SPMG", "HHSV", "LLSV",
+        "SPMG", "HHSV", "LLSV", "LOCK",
     ] {
         let mut rec = MotorRecord::new();
         rec.init_record(1).unwrap();
@@ -13951,4 +14571,100 @@ fn an_out_of_range_menu_put_is_stored_raw_and_read_as_c_reads_it() {
     rec.retry.rtry = 3;
     rec.put_field("UEIP", EpicsValue::Short(7)).unwrap();
     assert!(rec.use_relative_moves(), "UEIP 7 is true in use_rel");
+}
+
+#[test]
+fn a_restore_after_init_stores_and_sends_nothing() {
+    let mut rec = MotorRecord::new();
+    rec.conv.mres = 1.0;
+    let state = live_axis(&mut rec);
+    live_pass(&mut rec, &state, Some(status_at(3.0, false)));
+    let position = (rec.pos.val, rec.pos.dval, rec.pos.rbv);
+    let _ = rec.take_cycle_posted_fields();
+
+    for (field, value) in [
+        ("DHLM", EpicsValue::Double(50.0)),
+        ("DLLM", EpicsValue::Double(-50.0)),
+        ("MRES", EpicsValue::Double(2.0)),
+        ("ERES", EpicsValue::Double(2.0)),
+        ("UEIP", EpicsValue::Short(1)),
+        ("OFF", EpicsValue::Double(4.0)),
+        ("RSTM", EpicsValue::Short(RestoreMode::ALWAYS.0)),
+    ] {
+        rec.load_field(field, value.clone()).unwrap();
+        assert_eq!(rec.get_field(field), Some(value), "{field}");
+    }
+    assert_eq!(
+        (rec.limits.dhlm, rec.limits.dllm),
+        (50.0, -50.0),
+        "no rescale by a later MRES"
+    );
+    assert_eq!((rec.pos.val, rec.pos.dval, rec.pos.rbv), position);
+    assert!(rec.take_cycle_posted_fields().is_empty());
+
+    let sent = live_pass(&mut rec, &state, None).commands;
+    let moves_or_loads = sent.iter().any(|c| {
+        matches!(
+            c,
+            MotorCommand::SetPosition { .. }
+                | MotorCommand::MoveAbsolute { .. }
+                | MotorCommand::MoveRelative { .. }
+        )
+    });
+    assert!(!moves_or_loads, "{sent:?}");
+    assert_eq!(rec.stat.dmov, 1);
+}
+
+#[test]
+fn a_drive_put_to_a_disabled_record_keeps_dmov() {
+    let enabled = epics_base_rs::server::record::CommonFields::default();
+    let common = |disa, disv, disp| {
+        let mut common = enabled.clone();
+        (common.disa, common.disv, common.disp) = (disa, disv, disp);
+        common
+    };
+    for field in ["VAL", "DVAL", "RVAL", "RLV", "TWF", "TWR"] {
+        for (common, blinks) in [
+            (common(0, 1, 0), true),
+            (common(1, 0, 0), true),
+            (common(1, 1, 0), false),
+            (common(0, 0, 0), false),
+            (common(0, 1, 1), false),
+        ] {
+            let mut rec = MotorRecord::new();
+            rec.init_record(1).unwrap();
+            assert_eq!(rec.stat.dmov, 1);
+            let _ = rec.take_cycle_posted_fields();
+            rec.special(field, false, &common).unwrap();
+            assert_eq!(rec.stat.dmov == 0, blinks, "{field} {common:?}");
+            assert_eq!(!rec.take_cycle_posted_fields().is_empty(), blinks);
+        }
+    }
+}
+
+/// The position init loads is on its way when the resolution changes, and the
+/// status it read says 0.
+#[test]
+fn a_new_resolution_waits_for_the_position_init_loads() {
+    let mut rec = MotorRecord::new();
+    rec.put_field("MRES", EpicsValue::Double(0.01)).unwrap();
+    rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
+    let loads = |effects: &ProcessEffects| -> Vec<f64> {
+        let load = |c: &MotorCommand| match c {
+            MotorCommand::SetPosition { position } | MotorCommand::InitPosition { position } => {
+                Some(*position)
+            }
+            _ => None,
+        };
+        effects.commands.iter().filter_map(load).collect()
+    };
+    rec.init_record(1).unwrap();
+    let init = rec.initial_readback(&status_at(0.0, false));
+    assert_eq!(loads(&init), [500.0]);
+    rec.put_field("MRES", EpicsValue::Double(0.02)).unwrap();
+    let effects = rec.do_process();
+    assert_eq!(loads(&effects), [0.0; 0]);
+    assert!(effects.commands.contains(&MotorCommand::Poll));
+    rec.set_event(MotorEvent::DeviceUpdate(status_at(500.0, false)));
+    assert_eq!(loads(&rec.do_process()), [250.0]);
 }

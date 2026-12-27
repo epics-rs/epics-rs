@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use epics_base_rs::runtime::log::errlog_add_listener;
 use epics_base_rs::runtime::task::{self, Instant, Reactor, deadline_from_now, sleep};
 use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
@@ -483,6 +485,47 @@ fn a_bit_that_refused_a_request_is_shown_when_it_can_be_read() {
         eventually("index 12", || shown() == (12.0, 1e7)).await;
         ask(&here, 5).await;
         eventually("the bits at 5", || bits_of(&there) == 5).await;
+        eventually("index 5", || shown() == (5.0, 1e10)).await;
+    });
+}
+
+/// A bit that refuses is asked for again when it has an event, and not for the
+/// others that femto has read beside it.
+#[test]
+fn a_bit_that_refuses_is_left_alone() {
+    let Some([way, server, _]) = rerun_with_a_way() else {
+        return;
+    };
+    on_threads(async {
+        let bits = bits(4);
+        let (first, others) = bits.split_once('\n').unwrap();
+        let (bit, others) = others.split_once('\n').unwrap();
+        let there = load(&format!("{first}\n{}\n{others}", guarded(bit))).await;
+        allow(&there, true);
+        let _serving = serve(server, &there).await;
+        let _relay = CaRelay::start(way, server);
+        let (here, _) = start(&(index(3) + GAIN)).await;
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("index 4", || shown() == (4.0, 1e9)).await;
+
+        allow(&there, false);
+        // not-a-wait: femto hears of it
+        sleep(Duration::from_secs(1)).await;
+        ask(&here, 5).await;
+        eventually("the bits at 5", || bits_of(&there) == 5).await;
+        // not-a-wait: past the events of the bits put
+        sleep(Duration::from_secs(1)).await;
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let count = refusals.clone();
+        errlog_add_listener(move |line| {
+            if line.contains("T:b1") {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        // absence-window: a get of the bit
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(refusals.load(Ordering::Relaxed), 0);
+        allow(&there, true);
         eventually("index 5", || shown() == (5.0, 1e10)).await;
     });
 }

@@ -136,10 +136,25 @@ int readIdx()
     return 1;
 }
 
+/* A get sets the flag of its bit as an event does. An event that comes behind
+   one that failed is news. */
+#define READBIT(v)			\
+  if( !READ(v,BITS) )			\
+  {					\
+    efClear(v##_mon);			\
+    if( pvStatus(v) >= 0 ) efSet(v##_mon);	\
+    return 0;				\
+  }					\
+  efClear(v##_mon);
+
 int readBits()
 {
-    unsure = !READ(t0,BITS) || !READ(t1,BITS) || !READ(t2,BITS) || !READ(tx,BITS);
-    if( unsure ) return 0;
+    unsure = 1;
+    READBIT(t0);
+    READBIT(t1);
+    READBIT(t2);
+    READBIT(tx);
+    unsure = 0;
     lost &= ~BITS;
     return 1;
 }

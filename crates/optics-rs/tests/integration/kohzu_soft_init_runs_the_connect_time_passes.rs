@@ -17,6 +17,7 @@ use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::records::busy::BusyRecord;
+use epics_base_rs::server::records::scalcout::ScalcoutRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
 use optics_rs::snl::kohzu_ctl_soft::kohzuCtl_soft;
@@ -37,6 +38,17 @@ record(motor, "K:y") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHL
 record(motor, "K:z") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "250") field(DLLM, "-250") }
 record(bo, "K:m:SpeedCtrl") {}
 record(ao, "K:np") { field(OUT, "K:m:Moving.VAL NPP") }
+"#;
+/// Counts the "Only Theta Motor Moved" passes: a monitor of the message may miss
+/// one that the next overwrites, and the theta record tells its value again when
+/// its own move ends.
+const PASSES: &str = r#"
+record(scalcout, "K:passes") {
+  field(INPA, "K:passes")
+  field(INAA, "K:m:SeqMsg1")
+  field(CALC, "A+(AA='Only Theta Motor Moved')")
+}
+record(stringin, "K:m:SeqMsg1") { field(FLNK, "K:passes") }
 "#;
 
 /// The booted IOC, scanning for as long as it lives.
@@ -74,6 +86,7 @@ async fn boot_with(rbv: [f64; 3], presets: &[(&str, f64)]) -> Kohzu {
     .collect();
     let ioc = IocBuilder::new()
         .register_record_type("busy", || Box::new(BusyRecord::default()))
+        .register_record_type("scalcout", || Box::new(ScalcoutRecord::default()))
         .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
         .register_dynamic_device_support(
             &motor_rs::devices::devices(),
@@ -82,6 +95,8 @@ async fn boot_with(rbv: [f64; 3], presets: &[(&str, f64)]) -> Kohzu {
         .db_string(MOTORS, &macros)
         .unwrap()
         .db_file(KOHZU_DB, &macros)
+        .unwrap()
+        .db_string(PASSES, &macros)
         .unwrap()
         .build_served()
         .await
@@ -348,11 +363,7 @@ async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
     let ioc = boot([10.0, -17.77, 100.78]).await;
     ready(&ioc, "y offset changed to 17.500000").await;
     let db = PvDatabase::clone(&ioc);
-    // Each pass puts the readback to the theta motor, whose HLM refuses it,
-    // and then shows the HLM, so theta posts 89 once per pass. SeqMsg1 cannot
-    // count passes: a string monitor is by-reference, so a slow reader loses a
-    // message the next one overwrites; a double monitor queues each.
-    let mut theta = DbSubscription::subscribe(&db, "K:m:Theta").await.unwrap();
+    let before = f64_of(&ioc, "K:passes").await;
     // RBV and DMOV are readbacks a database put refuses: the record's own
     // put stores them as the driver would, then post the monitor
     // kohzuCtl_soft holds.
@@ -373,26 +384,11 @@ async fn a_direct_theta_move_runs_one_only_theta_motor_moved_pass() {
     post("RBV", 70.0);
     post("RBV", 89.5);
     post("DMOV", 1.0);
-    let mut next = async || {
-        task::timeout(Duration::from_secs(10), theta.recv_f64())
-            .await
-            .expect("no Only Theta Motor Moved pass")
-            .unwrap()
-    };
-    while next().await != 89.0 {}
-    let mut passes = 1;
-    // The theta HLM is monitored after its RBV, so its pass runs only once
-    // no RBV event is left queued, and every theta post before it is queued.
-    optics_rs::db_access::DbChannel::new(&db, "K:th.HLM")
-        .put_f64_process(85.0)
-        .await
-        .unwrap();
-    eventually_near(&ioc, "K:m:Theta.HLM", 85.0).await;
-    while let Ok(event) = theta.try_recv_event() {
-        let shown = event.value().as_value().and_then(EpicsValue::to_f64);
-        passes += i32::from(shown == Some(89.0));
-    }
-    assert_eq!(passes, 1, "Only Theta Motor Moved passes");
+    eventually_near(&ioc, "K:passes", before + 1.0).await;
+    // An ack is looked at last: none is taken with a readback left.
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
+    let passes = f64_of(&ioc, "K:passes").await - before;
+    assert_eq!(passes, 1.0, "Only Theta Motor Moved passes");
 }
 
 async fn use_set_and_motor_sets(ioc: &PvDatabase) -> [f64; 4] {

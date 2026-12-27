@@ -806,10 +806,11 @@ mod tests {
         });
     }
 
-    /// simTask posts Acquire, Readout and Waiting for each frame
-    /// (simDetector.cpp:767-773, :807, :855-860) and ends a Multiple run Idle
-    /// with "Waiting for acquisition" (:838-849); a stop during the exposure
-    /// leaves a Single run Aborted and a Continuous one Idle (:792-800).
+    /// simTask posts Acquire and Readout for each frame, and Waiting after one
+    /// that took less than AcquirePeriod (simDetector.cpp:767-773, :807,
+    /// :855-860), and ends a Multiple run Idle with "Waiting for acquisition"
+    /// (:838-849); a stop during the exposure leaves a Single run Aborted and a
+    /// Continuous one Idle (:792-800).
     #[test]
     fn each_frame_walks_simtask_s_states() {
         use asyn_rs::interrupt::InterruptFilter;
@@ -862,14 +863,33 @@ mod tests {
             .unwrap();
         h.write_int32_blocking(p.num_images, 0, 2).unwrap();
         h.write_float64_blocking(p.acquire_time, 0, 0.001).unwrap();
-        h.write_float64_blocking(p.acquire_period, 0, 0.05).unwrap();
-        log.lock().clear();
-        h.write_int32_blocking(p.acquire, 0, 1).unwrap();
-        wait_for("the Multiple run never ended", &|| {
-            h.read_int32_blocking(p.acquire, 0).unwrap() == 0
-        });
+        let run = |period: f64| {
+            h.write_float64_blocking(p.acquire_period, 0, period)
+                .unwrap();
+            log.lock().clear();
+            h.write_int32_blocking(p.acquire, 0, 1).unwrap();
+            wait_for("the Multiple run never ended", &|| {
+                h.read_int32_blocking(p.acquire, 0).unwrap() == 0
+            });
+            log.lock().clone()
+        };
+        let no_wait = states(&[
+            ADStatus::Acquire,
+            ADStatus::Readout,
+            ADStatus::Acquire,
+            ADStatus::Readout,
+            ADStatus::Idle,
+        ]);
+        assert_eq!(run(0.0), no_wait);
+        // On a loaded machine a frame may outlast any given period.
+        let mut period = 0.05;
+        let mut walked = run(period);
+        while walked == no_wait && period < fact_budget::FACT_BUDGET.as_secs_f64() {
+            period *= 2.0;
+            walked = run(period);
+        }
         assert_eq!(
-            *log.lock(),
+            walked,
             states(&[
                 ADStatus::Acquire,
                 ADStatus::Readout,
@@ -877,7 +897,8 @@ mod tests {
                 ADStatus::Acquire,
                 ADStatus::Readout,
                 ADStatus::Idle,
-            ])
+            ]),
+            "AcquirePeriod {period}"
         );
         let message = h
             .get_string_param_blocking(p.status_message, 0, 64)

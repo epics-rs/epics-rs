@@ -2210,12 +2210,14 @@ async fn a_disable_as_the_start_waits_for_the_serial_record_stays() {
         return;
     }
     let mut rig = boot(|_| {}).await;
-    // `stop` is subscribed to after the serial record, before the first statement
-    let connects = rig.start_again(&xiahsc, "T:hsc1:stop");
-    quiet().await;
+    settled(&rig, &[("init", 0.0)]).await;
+    // `port` is put behind `init`, ahead of `enable` and the serial record
+    let starts = rig.start_again(&xiahsc, "T:hsc1:port");
+    settled(&rig, &[("init", 1.0)]).await;
     let held = rig.hold_port();
-    drop(connects);
-    quiet().await;
+    put_hsc(&rig, "enable", "0").await;
+    drop(starts);
+    settled(&rig, &[("enable", 1.0)]).await;
     put_hsc(&rig, "enable", "0").await;
     drop(held);
     assert!(eventually(|| rig.state() == Some("disable")).await);
@@ -2643,7 +2645,8 @@ async fn a_move_after_a_lost_stop_goes_on() {
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 8)).await;
     let from = rig.hsc.seen().len();
     put_hsc(&rig, "l", "1.5").await;
-    settled(&rig, &[("hBusy", 1.0)]).await;
+    // hBusy is 1 before the move is sent, and a stop put in between drops it.
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
     rig.hsc.lose("!ALL K");
     put_hsc(&rig, "stop", "1").await;
     settled(&rig, &[("stop", 0.0)]).await;

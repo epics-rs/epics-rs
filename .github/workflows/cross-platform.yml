@@ -45,6 +45,9 @@ env:
   # config path: hard error without the env, clean build with it). Set for
   # the whole matrix, not just Windows: uniform, and a no-op on Unix.
   RUSTC_WRAPPER: ""
+  # Most tests wait for a timer or another process: with one slot per CPU (3 or
+  # 4 here) the slots are full while the CPUs idle.
+  NEXTEST_TEST_THREADS: 8
 
 jobs:
   build:
@@ -66,16 +69,15 @@ jobs:
           - name: macos-arm64
             os: macos-latest
             # A cold build takes 17-24 min.
-            timeout: 80
-            # nextest took 27.5-29.5 min (#288, #298, #302).
-            test_timeout: 45
+            timeout: 95
+            # nextest took 40-43 min (#325).
+            test_timeout: 60
           - name: macos-x86_64
             os: macos-15-intel
-            # Cold cache: build 24 min + nextest 14 min (fork run
-            # 39797956905). No cache is saved until one run passes.
-            timeout: 95
-            # nextest ran 29 min 44 s (job 159489194698).
-            test_timeout: 45
+            # A cold build took 37 min.
+            timeout: 110
+            # nextest took 37-41 min (#325).
+            test_timeout: 60
           # Build ~20 min, then nextest ran 13927 of 17023 tests in 25 min
           # before the 45 min default cancelled the job (run 39710144196).
           - name: windows-x86_64

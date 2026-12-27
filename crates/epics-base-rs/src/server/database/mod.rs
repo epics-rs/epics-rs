@@ -1207,6 +1207,8 @@ struct PvDatabaseInner {
     /// record's advisory write gate, exactly as `dbCaTask` does
     /// (`dbCa.c:1093-1260`). See [`link_put_queue`].
     link_puts: Arc<link_put_queue::LinkPutQueue>,
+    /// [`PvDatabase::set_served_groups`].
+    served_groups: parking_lot::Mutex<std::collections::HashSet<RecordName>>,
     /// `recDynInp` and `recDynOut`, made by the first `recDynLink` add.
     /// Opaque so `PvDatabase: Send` is not proved through its link channels,
     /// which overflows the recursion limit downstream.
@@ -1914,6 +1916,7 @@ impl PvDatabase {
                     link_sets: SnapshotCell::new(link_sets),
                     ca_links,
                     link_puts: link_puts.clone(),
+                    served_groups: Default::default(),
                     rec_dyn_links: std::sync::OnceLock::new(),
                     records: RecursiveReadLock::new(HashMap::new()),
                     record_table: record_table::RecordTable::default(),

@@ -6638,7 +6638,14 @@ impl PvDatabase {
     }
 
     fn link_target_at(&self, channel: &[u8]) -> Option<Serves> {
-        let (entry, channel) = self.channel_entry_no_resolve(channel)?;
+        let Some((entry, channel)) = self.channel_entry_no_resolve(channel) else {
+            let groups = self.inner.served_groups.lock();
+            return groups.get(channel).map(|group| Serves {
+                name: group.clone(),
+                record: None,
+                at: TargetAt::Pv,
+            });
+        };
         Some(match entry {
             PvEntry::Simple(pv) => Serves {
                 name: pv.name.clone(),
@@ -6653,7 +6660,15 @@ impl PvDatabase {
         })
     }
 
-    /// A record, alias or simple PV has come or gone.
+    /// The groups that a PVA server serves over the records of this database,
+    /// all of them each time one comes or goes. A put to one is ordered as one
+    /// to a target here, whose members nothing here knows.
+    pub fn set_served_groups<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        *self.inner.served_groups.lock() = names.into_iter().map(RecordName::from).collect();
+        self.link_targets_moved();
+    }
+
+    /// A record, alias, simple PV or group has come or gone.
     pub(super) fn link_targets_moved(&self) {
         (self.inner.link_puts).targets_moved(|name| {
             self.link_target_at(name)

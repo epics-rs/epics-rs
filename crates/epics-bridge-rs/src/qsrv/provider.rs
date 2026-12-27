@@ -1052,6 +1052,7 @@ impl BridgeProvider {
             })
             .collect();
         *groups = rebuilt;
+        self.db.set_served_groups(groups.keys().map(String::as_str));
         *self.group_messages.write() = messages;
         self.group_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);

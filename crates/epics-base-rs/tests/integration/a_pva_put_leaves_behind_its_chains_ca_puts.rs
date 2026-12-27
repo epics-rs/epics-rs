@@ -2,7 +2,8 @@
 //! thread (`dbCa.c:593-595`, `pvalink_lset.cpp:568-672`), so nothing orders
 //! the two. Here a PVA put or forward leaves once the CA puts its record or
 //! its processing chain made before it are handed over, of those whose target
-//! may see its own: one of the same lock set, or both in other IOCs.
+//! may see its own: one of the same lock set, or both in other IOCs, or both
+//! here and one a group or simple PV.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -692,6 +693,34 @@ record(calc, "ALONE2") { }"#,
         ioc.stays(&["ALONE"], "behind ELSE").await;
         ioc.go_on.send(()).unwrap();
         ioc.leaves(&["ALONE", "ELSE", "AWAY"]).await;
+    });
+}
+
+/// The same chain puts to `GROUP` while that is of another IOC, a group of this
+/// one, which may have `HELD` for a member, and of another again.
+#[cfg(tokio_backend)]
+#[test]
+fn a_pva_put_to_a_group_of_this_ioc_waits_for_a_ca_put_in_it() {
+    on_the_runtime_of_an_ioc(async {
+        let ioc = Held::beside(
+            r#"
+record(ao, "FIRST") { field(OUT, "HELD.PROC CA") field(FLNK, "V") }
+record(fanout, "V") { field(LNK1, {pva:"GROUP"}) field(LNK2, {pva:"AWAY"}) }"#,
+        )
+        .await;
+        for (groups, first, last) in [
+            (&[][..], &["GROUP", "AWAY"][..], &[][..]),
+            (&["GROUP"], &["AWAY"], &["GROUP"]),
+            (&[], &["GROUP", "AWAY"], &[]),
+        ] {
+            ioc.db.set_served_groups(groups.iter().copied());
+            ioc.db.process_record("FIRST").await.unwrap();
+            until("the CA put begins", || ioc.begun.try_recv().is_ok()).await;
+            ioc.leaves(first).await;
+            ioc.go_on.send(()).unwrap();
+            ioc.leaves(&[first, last].concat()).await;
+            ioc.reached.lock().unwrap().clear();
+        }
     });
 }
 

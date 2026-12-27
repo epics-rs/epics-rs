@@ -500,17 +500,17 @@ impl std::fmt::Debug for PutTarget {
 /// Where a link's name leads.
 #[derive(Clone, Default)]
 pub(super) enum TargetAt {
-    /// Out of this database, or to a group.
+    /// Out of this process.
     #[default]
     Away,
     Record(Arc<super::record_lock::LockRecord>),
-    /// To a PV that is no record, which no lock set shows the readers of.
+    /// To a PV or group, which no lock set shows the readers or members of.
     Pv,
 }
 
 /// What serves the channel of a link in this database.
 pub(super) struct Serves {
-    /// The record, alias or PV the channel names.
+    /// The record, alias, PV or group the channel names.
     pub name: RecordName,
     /// The record's own name.
     pub record: Option<RecordName>,

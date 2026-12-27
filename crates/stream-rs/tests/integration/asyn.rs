@@ -1342,6 +1342,44 @@ fn a_write_that_drops_the_port_reconnects_it() {
     assert_eq!(book.lock().unwrap().connects, 1);
 }
 
+/// What of `reads` is left when a write has read away the old input.
+fn left_at_a_write(name: &str, reads: &[ScriptRead]) -> usize {
+    stream_rs::asyn::register();
+    let (_handle, book) = script(name);
+    book.lock().unwrap().reads = reads.iter().cloned().collect();
+    let (bus, calls, _client) = locked(name, None);
+    assert!(bus.bus().write_request(b"X", 100));
+    assert_eq!(
+        calls.writes.recv_timeout(WAIT),
+        Ok(StreamIoStatus::StreamIoSuccess)
+    );
+    book.lock().unwrap().reads.len()
+}
+
+/// An empty line is input as any other: C stops at it, and what is behind it
+/// answers the output (AsynDriverInterface.cc:628).
+#[test]
+fn a_write_reads_away_an_empty_line_and_what_is_behind_it() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let line = |text: &'static [u8]| Ok((text, EomReason::EOS));
+    let reads = [line(b""), line(b"5"), line(b""), line(b""), line(b"6")];
+    assert_eq!(left_at_a_write("WB", &reads), 0);
+}
+
+/// A port may give that for as long as it is asked.
+#[test]
+fn a_write_stops_at_a_read_that_brings_nothing() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    let nothing = |eom| Ok((&b""[..], eom));
+    let reads = [nothing(EomReason::empty()), nothing(EomReason::END)];
+    assert_eq!(left_at_a_write("WZ", &reads), 1);
+    assert_eq!(left_at_a_write("WY", &reads[1..]), 0);
+}
+
 /// A failed write on a device that went away: "device ... disconnected"
 /// and disconnectCallback (:723-729).
 #[test]

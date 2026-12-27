@@ -978,15 +978,16 @@ impl Inner {
                     "AsynDriverInterface::writeHandler({}): reading old input\n",
                     self.client_name
                 ));
-                let (received, read) = port
-                    .octet_read(
-                        OctetReadOp::Read { buf_size: 256 },
-                        self.user_timed(Duration::ZERO),
-                    )
-                    .into_parts();
+                let read = port.octet_read(
+                    OctetReadOp::Read { buf_size: 256 },
+                    self.user_timed(Duration::ZERO),
+                );
+                // an empty line, not an empty port
+                let ended = read.eom().contains(EomReason::EOS);
+                let (received, read) = read.into_parts();
                 let received = &received[..];
                 let status = read.map_or_else(|e| e.status(), |()| AsynStatus::Success);
-                if status == AsynStatus::Error || received.is_empty() {
+                if status == AsynStatus::Error || received.is_empty() && !ended {
                     break;
                 }
                 debug!(

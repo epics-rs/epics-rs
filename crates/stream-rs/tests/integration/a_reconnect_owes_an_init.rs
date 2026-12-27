@@ -2786,3 +2786,36 @@ record(calc, "N") { field(CALC, "VAL+1") }
         assert_eq!(ioc.get("N"), "1");
     });
 }
+
+/// The late answer to a poll is behind an empty line in the port at the next.
+#[test]
+fn a_late_answer_behind_an_empty_line() {
+    if crate::common::ran_in_own_process() {
+        return;
+    }
+    test_block_on(async {
+        let ioc = &ioc(
+            &Ends::OfPort.settings("p { out \"Q7\"; in \"%s\"; }"),
+            PASSIVE,
+            true,
+            |port| {
+                port.submit_blocking(
+                    RequestOp::SetInputEos { eos: b"\n".into() },
+                    AsynUser::new(0),
+                )
+                .unwrap();
+            },
+        )
+        .await;
+        for n in ["1", "2", "3"] {
+            let data = b"Q\n5\n".to_vec();
+            asks(ioc, [RequestOp::OctetWrite { data }]);
+            ioc.put("REC", "PROC", "1");
+            ioc.until("N", n).await;
+            assert_eq!(
+                (ioc.get("REC"), ioc.get("REC.SEVR")),
+                ("7".into(), "0".into())
+            );
+        }
+    });
+}

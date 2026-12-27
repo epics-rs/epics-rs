@@ -48,12 +48,6 @@ struct Fault {
     reads: watch::Sender<usize>,
 }
 
-/// The line's port, on which the client searches, and the server's.
-pub fn rerun() -> Option<[u16; 2]> {
-    let port = named_port::HeldPort::tcp_and_udp;
-    named_port::rerun_holding_ports([port, port], |[line, _]| own_process::ca_search([line]))
-}
-
 impl SlowLine {
     pub async fn lay([line, server]: [u16; 2]) -> Self {
         let mut ends = JoinSet::new();

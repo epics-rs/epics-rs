@@ -3007,6 +3007,7 @@ dependencies = [
  "own-process",
  "raw-ca",
  "record-seam-gate",
+ "tempfile",
  "tokio",
 ]
 

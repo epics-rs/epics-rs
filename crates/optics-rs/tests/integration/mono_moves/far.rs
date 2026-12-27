@@ -2,7 +2,7 @@
 //! can be cut.
 
 use super::*;
-use raw_ca::line::{self, Line};
+use raw_ca::line::Line;
 
 struct Far {
     r: Rig,
@@ -445,7 +445,7 @@ const LOST_LINE: &str = "Line was lost, request not done";
 macro_rules! far_cases {
     ($($case:ident: $kohzu:ident $soft:ident $ml:ident $hr:ident;)*) => {
         remote_cases! {
-            line::rerun;
+            on_two_ports::<1>;
             $($kohzu: kohzu().free(), $case;
             $soft: kohzu_soft().free(), $case;
             $ml: ml_mono().free(), $case;
@@ -471,7 +471,7 @@ far_cases! {
 }
 
 remote_cases! {
-    line::rerun;
+    on_two_ports::<1>;
     kohzu_a_tweak_not_taken_back: kohzu().free(), a_tweak_not_taken_back;
     ml_mono_a_tweak_not_taken_back: ml_mono().free(), a_tweak_not_taken_back;
     hr_a_tweak_not_taken_back: hr().free(), a_tweak_not_taken_back;

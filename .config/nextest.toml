@@ -180,6 +180,12 @@ default-filter = """
   )
 """
 
+# How many rounds it had time for tells how fast the runner's threads take
+# turns, and a passing test shows that nowhere else.
+[[profile.ci.overrides]]
+filter = 'package(seq-validate) and test(=validate::own_flush_queue)'
+success-output = 'immediate'
+
 # Test groups — cap per-group parallelism to match the resource the
 # group contends on (network ports, env vars, tempfiles).
 #

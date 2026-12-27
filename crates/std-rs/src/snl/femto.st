@@ -531,9 +531,8 @@ ss femto
             DEBUG_PRINT(1,msg);
         } state idle
 
-        when( unmet() ) {} state meet
-
-        /* C tested the bits first, and updateGain then wrote over the request. */
+        /* C tested the bits first, and updateGain then wrote over the request.
+           Behind unmet() it would wait for the end of one no bit answers. */
         when( (met & IDX) && efTestAndClear(gainidx_mon) )
         {
             /* C defect fixed: a request was dropped when the record did not
@@ -559,6 +558,8 @@ ss femto
             }
             DEBUG_PRINT(2,"gain change");
         } state changeGain
+
+        when( unmet() ) {} state meet
 
         when( efTestAndClear(tx_mon) || efTestAndClear(t2_mon) ||
               efTestAndClear(t1_mon) || efTestAndClear(t0_mon)

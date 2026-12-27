@@ -771,6 +771,37 @@ fn a_bit_that_answers_late_is_put_once() {
     });
 }
 
+/// A request does not wait for a bit that does not answer the one before it.
+#[test]
+fn a_request_replaces_one_no_bit_answers() {
+    let Some(port) = rerun() else {
+        return;
+    };
+    on_threads(async {
+        let there = load("record(longout, \"T:b1\") {}\n").await;
+        let _serving = serve(port, &there).await;
+        let others = bits(1).replace("T:b1", "T:unused");
+        let (here, task) = start(&(index(3) + &others + GAIN)).await;
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("femto at index 1", || {
+            shown() == (1.0, 1e6) && seq_current_state(task) == Some("idle")
+        })
+        .await;
+        let bit = Held::of(&there, "T:b1");
+        ask(&here, 2).await;
+        eventually("the first bit", || number(&here, "T:b0") == 0.0).await;
+        ask(&here, 3).await;
+        eventually("the first bit again", || {
+            assert_ne!(seq_current_state(task), Some("meet"), "the bits first");
+            number(&here, "T:b0") == 1.0
+        })
+        .await;
+        bit.release();
+        eventually("index 3", || shown() == (3.0, 1e8)).await;
+        assert_eq!(number(&there, "T:b1"), 1.0);
+    });
+}
+
 /// So is one the program has heard, whether its record did not answer or the
 /// program had yet to look.
 #[test]

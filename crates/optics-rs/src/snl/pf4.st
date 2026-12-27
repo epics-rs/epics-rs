@@ -153,7 +153,7 @@ short pos;
 ** the blades, fPos, E:local, useMono and the bank, in a state set that waits
 ** for nothing, so in the order they come, and says what they ask for:
 ** - The first event of a PV after each connect is where it is: nobody asked for
-**   that.
+**   that. A blade that the last position put did not reach is put there then.
 ** - A later one that brings what is known asks for nothing: the program put it,
 **   an alarm came or went, or the IOC was gone too shortly for ss links to see
 **   it. One that brings something else is an operator's; after such a gap that
@@ -182,6 +182,7 @@ short pos;
 int   linked;                   /* those that have come, and are connected */
 short known;                    /* the blades as last heard or put */
 short knownPos;                 /* and fPos */
+short owed;                     /* blades the last position did not reach */
 short calculated;
 evflag gathered;                /* all have come, or their time is up */
 evflag moved;                   /* the display bits are to follow the blades, */
@@ -211,7 +212,8 @@ evflag bankAsked;
 /* A blade as bits[pos] has it */
 #define PUT_BLADE(_VAR_,_BIT_,_DISPLAY_) { \
 	bladeIs(_BIT_,bits[pos]); \
-	PVPUT(_VAR_,(bits[pos] & (_BIT_)) != 0); \
+	_VAR_ = (bits[pos] & (_BIT_)) != 0; \
+	if (pvPut(_VAR_,SYNC) == pvStatOK) reached(_BIT_); \
 	PVPUT(_DISPLAY_,(bits[pos] & (_BIT_)) != 0); \
 }
 double energytimeout;
@@ -321,6 +323,13 @@ void bladeIs(int bit, int all)
 {
 	%{epicsGuard<epicsMutex> look(meeting);}%
 	known = (known & ~bit) | (all & bit);
+	owed |= bit;
+}
+
+void reached(int bit)
+{
+	%{epicsGuard<epicsMutex> look(meeting);}%
+	owed &= ~bit;
 }
 
 void posIs(int at)
@@ -338,6 +347,12 @@ void posIs(int at)
 		was = _VAR_; \
 		event |= (_BIT_); \
 	} \
+}
+
+/* Neither a position that waits nor one that did not reach all blades */
+#define DROP_POS { \
+	efClear(posAsked); \
+	owed = 0; \
 }
 
 /* last ends the time before the first calculation. */
@@ -365,7 +380,7 @@ void asked(int last)
 		/* A restarted IOC shows what it has saved, or nothing; one asked for
 		** and shown again still is. */
 		if (calculated) {
-			if (filpos != knownPos) efClear(posAsked);
+			if (filpos != knownPos) DROP_POS
 			if (!efTest(posAsked)) efSet(bladesAsked);
 		}
 		knownPos = -1;
@@ -379,14 +394,16 @@ void asked(int last)
 	if (event & FPOS) knownPos = filpos;
 	differ = event & (BLADES ^ known);
 	if (later & (calculated ? differ : FPOS-1)) {
-		efClear(posAsked);
+		DROP_POS
 		efSet(bladesAsked);
 	}
 	if (differ) {
 		known ^= differ;
 		efSet(moved);
+		if (differ & owed) efSet(posAsked);
 		if (calculated) efSet(bladesAsked);
 	}
+	owed &= ~event;
 
 	/* With the bank off useMono stays, as in C. */
 	if (typed && monoPosted && (bankctl || AWAY(BANK))) {
@@ -749,7 +766,7 @@ ss pf4
         } state filterPos
 
         /* Filter bit change */
-        when( calculated && efTestAndClear(bladesAsked) )
+        when( calculated && !efTest(posAsked) && efTestAndClear(bladesAsked) )
         {
             sprintf(msg,"filter bits changed to (%1.1d%1.1d%1.1d%1.1d), going to state filterBits",
 				b4,b3,b2,b1);

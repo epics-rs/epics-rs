@@ -1197,6 +1197,10 @@ const BLADE_1: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(1));
 const BLADE_1_OUT: (&str, EpicsValue) = ("PF:A1", EpicsValue::Enum(0));
 const BLADE_2: (&str, EpicsValue) = ("PF:A2", EpicsValue::Enum(1));
 const POSITION_5: (&str, EpicsValue) = ("PF:pf:fPosA", EpicsValue::Enum(5));
+#[cfg(tokio_backend)]
+const fn position(n: u16) -> (&'static str, EpicsValue) {
+    (POSITION_5.0, EpicsValue::Enum(n))
+}
 const ENERGY_20: (&str, EpicsValue) = ("PF:pf:E:local", EpicsValue::Double(20.0));
 const MONO_ON: (&str, EpicsValue) = ("PF:pf:useMono", EpicsValue::Enum(1));
 const MONO_OFF: (&str, EpicsValue) = ("PF:pf:useMono", EpicsValue::Enum(0));
@@ -1796,6 +1800,130 @@ async fn an_alarm_right_behind_a_blades_reconnect_leaves_the_position() {
     assert_eq!(once(state, Some("idle")).await, Some("idle"));
     assert_eq!(f64_of(&ioc, "PF:pf:fPosA").await, 5.0);
     seq_stop(tid);
+}
+
+/// The bank follows the mono at `before`, `puts` are made while blade 4's IOC
+/// is away, and it comes back with the blade at each of `vals` in turn.
+#[cfg(tokio_backend)]
+async fn puts_while_blade_4_is_gone(
+    before: &[(&str, EpicsValue)],
+    puts: &[(&str, EpicsValue)],
+    vals: &[u8],
+    want: Bank,
+    in_: bool,
+) {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", "").await else {
+        return;
+    };
+    let mut blade = Blade::start(port, 4, 0).await;
+    ends_with(&ioc, ((1.0, 10.0), 0.0, 0)).await;
+    for put in before {
+        put_all(&ioc, std::slice::from_ref(put)).await;
+        settle().await;
+    }
+    blade.0.stop().await;
+    for put in puts {
+        settle().await;
+        put_all(&ioc, std::slice::from_ref(put)).await;
+    }
+    settle().await;
+    blade = Blade::start(port, 4, vals[0]).await;
+    for &val in &vals[1..] {
+        blade.restart(val).await;
+    }
+    if puts.contains(&BANK_OFF) {
+        put_all(&ioc, &[BANK_ON]).await;
+    }
+    ends_with(&ioc, want).await;
+    assert_eq!(once(async || blade.is_in().await, in_).await, in_);
+    seq_stop(tid);
+    blade.stop().await;
+}
+
+macro_rules! while_blade_4_is_gone {
+    ($($name:ident: $before:expr, $puts:expr, $vals:expr => $want:expr, $in:expr;)*) => {$(
+        #[cfg(tokio_backend)]
+        #[epics_base_rs::epics_test]
+        async fn $name() {
+            puts_while_blade_4_is_gone(&$before, &$puts, &$vals, $want, $in).await;
+        }
+    )*};
+}
+while_blade_4_is_gone! {
+    a_position_asked_for_while_a_blades_ioc_is_away_puts_it_in:
+        [position(1)], [position(12)], [0] => ((1.0, 10.0), 12.0, 0b0100), true;
+    a_position_asked_for_while_a_blades_ioc_is_away_takes_it_out:
+        [position(12)], [POSITION_5], [1] => ((1.0, 10.0), 5.0, 0b0101), false;
+    a_position_asked_for_while_a_blades_ioc_is_away_waits_for_the_bank:
+        [position(1)], [position(12), BANK_OFF], [0] => ((1.0, 10.0), 12.0, 0b0100), true;
+    a_position_asked_for_with_the_bank_off_goes_over_a_blade_that_comes_back:
+        [position(1)], [BANK_OFF, POSITION_5], [1] => ((1.0, 10.0), 5.0, 0b0101), false;
+    a_blade_moved_behind_a_position_that_did_not_reach_another_stays:
+        [POSITION_5], [position(12), BLADE_1], [0] => ((1.0, 10.0), 5.0, 0b0101), false;
+    a_blade_that_comes_back_elsewhere_from_a_position_is_shown:
+        [position(12)], [], [0] => ((1.0, 10.0), 4.0, 0b0100), false;
+    a_blade_that_a_position_left_where_it_was_is_shown_as_it_comes_back:
+        [position(1), POSITION_5], [], [1] => ((1.0, 10.0), 13.0, 0b0101), true;
+    a_blade_that_came_back_to_its_position_is_shown_where_it_is_next:
+        [position(1)], [position(12)], [1, 0] => ((1.0, 10.0), 4.0, 0b0100), false;
+}
+
+/// The bank waited its time for the IOC and has gone to its position.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_blade_that_comes_late_to_a_position_is_put_there() {
+    let Some(([port], ioc, _scan, tid)) = blades_away([4], "10", SAVED_5).await else {
+        return;
+    };
+    ends_with(&ioc, ((1.0, 10.0), 5.0, 0b0101)).await;
+    let blade = Blade::start(port, 4, 1).await;
+    assert!(!once(async || blade.is_in().await, false).await);
+    ends_with(&ioc, ((1.0, 10.0), 5.0, 0b0101)).await;
+    seq_stop(tid);
+    blade.stop().await;
+}
+
+/// The bank's restarted IOC shows another position, and nobody asked for it.
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn a_position_that_did_not_reach_a_blade_goes_as_the_banks_ioc_restarts() {
+    let hold: fn() -> named_port::HeldPort = named_port::HeldPort::udp;
+    let ports = named_port::rerun_holding_ports([hold; 2], own_process::ca_search);
+    let Some([banks, blades]) = ports else {
+        return;
+    };
+    let builder = guarded_motor::client().db_string(HW, &macros(&[])).unwrap();
+    let (ioc, _) = builder.build_served().await.unwrap();
+    let _scan = ScanOwner::start(ioc.clone());
+    let (bank, _) = pf4_ioc(IocBuilder::new(), "", &format!("{SAVED_ON}{SAVED_5}")).await;
+    let args = "P=PF:,H=pf:,B=A,BP=PF:,M=PF:mono,B1=A1,B2=A2,B3=A3,B4=away4";
+    let tid = seq(&pf4, args, 0, &ioc).expect("pf4 starts");
+    let mut bank = Served::start(bank, banks).await;
+    let at = async |bank: &Served, bit: u8| {
+        let shown = f64_of(&bank.db, &format!("PF:pf:displayBit{bit}A")).await;
+        (f64_of(&bank.db, "PF:pf:fPosA").await, shown)
+    };
+    assert_eq!(
+        once(async || at(&bank, 3).await, (5.0, 1.0)).await,
+        (5.0, 1.0)
+    );
+    settle().await;
+    let (restarted, _) = pf4_ioc(IocBuilder::new(), "", &format!("{SAVED_ON}{SAVED_3}")).await;
+    bank.restart(restarted).await;
+    assert_eq!(
+        once(async || at(&bank, 3).await, (5.0, 1.0)).await,
+        (5.0, 1.0)
+    );
+    let blade = Blade::start(blades, 4, 1).await;
+    assert_eq!(
+        once(async || at(&bank, 4).await, (13.0, 1.0)).await,
+        (13.0, 1.0)
+    );
+    settle().await;
+    assert!(blade.is_in().await);
+    seq_stop(tid);
+    blade.stop().await;
+    bank.stop().await;
 }
 
 /// What is done around a restart of blade 4's IOC, before the bank ever

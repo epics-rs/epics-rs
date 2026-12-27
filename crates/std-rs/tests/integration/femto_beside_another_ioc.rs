@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::{self, Instant, Reactor, deadline_from_now, sleep};
+use epics_base_rs::server::access_security::parse_acf;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_app::ServerInitArgs;
 use epics_base_rs::server::ioc_builder::IocBuilder;
@@ -53,6 +54,18 @@ fn bits(idx: i32) -> String {
     };
     let puts = "record(calc, \"T:puts\") { field(INPA, \"T:puts\") field(CALC, \"A+1\") }\n";
     BITS.iter().enumerate().map(bit).collect::<String>() + puts
+}
+
+/// `records`, whose fields begin with `VAL`, under the rules of [`allow`].
+fn guarded(records: &str) -> String {
+    records.replace("field(VAL", "field(ASG, \"femto\") field(VAL")
+}
+
+/// Whether others can read and write the guarded records of `db`.
+fn allow(db: &PvDatabase, access: bool) {
+    let rule = if access { "{ RULE(1, WRITE) }" } else { "" };
+    let policy = format!("ASG(DEFAULT) {{ RULE(1, WRITE) }} ASG(femto) {rule}");
+    db.acf().store(Some(Arc::new(parse_acf(&policy).unwrap())));
 }
 
 async fn load(records: &str) -> Arc<PvDatabase> {
@@ -421,6 +434,114 @@ fn a_bit_that_refuses_a_request_is_shown() {
         ask(&here, 5).await;
         eventually("gain at 1", || number(&here, "T:gain") == 1e6).await;
         assert_eq!((bits_of(&here), number(&here, INDEX)), (1, 1.0));
+    });
+}
+
+/// So is a bit that could not be read either, once it can. Until then no gain is
+/// shown.
+#[test]
+fn a_bit_that_refused_a_request_is_shown_when_it_can_be_read() {
+    let Some([way, server, _]) = rerun_with_a_way() else {
+        return;
+    };
+    on_threads(async {
+        let bits = bits(4);
+        let (bit, others) = bits.split_once('\n').unwrap();
+        let there = load(&format!("{}\n{others}", guarded(bit))).await;
+        allow(&there, true);
+        let _serving = serve(server, &there).await;
+        let _relay = CaRelay::start(way, server);
+        let (here, _) = start(&(index(3) + GAIN)).await;
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("index 4", || shown() == (4.0, 1e9)).await;
+
+        allow(&there, false);
+        // not-a-wait: femto hears of it
+        sleep(Duration::from_secs(1)).await;
+        ask(&here, 5).await;
+        // not-a-wait: femto asks for the bit and is refused
+        sleep(Duration::from_secs(1)).await;
+        allow(&there, true);
+        eventually("index 4 again", || shown() == (4.0, 1e9)).await;
+
+        allow(&there, false);
+        ask(&here, 3).await;
+        eventually("the bits at 2", || bits_of(&there) == 2).await;
+        ask(&here, 4).await;
+        eventually("the bits at 4", || bits_of(&there) == 4).await;
+        ask(&here, 5).await;
+        // not-a-wait: femto asks for the bit and is refused
+        sleep(Duration::from_secs(1)).await;
+        there
+            .put_record_field_from_ca_no_notify("T:bx", "VAL", EpicsValue::Long(1))
+            .await
+            .unwrap();
+        // absence-window: of the gain of 13, bit 0 as it was asked for
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(number(&here, "T:gain"), 1e9);
+        allow(&there, true);
+        eventually("index 12", || shown() == (12.0, 1e7)).await;
+        ask(&here, 5).await;
+        eventually("the bits at 5", || bits_of(&there) == 5).await;
+        eventually("index 5", || shown() == (5.0, 1e10)).await;
+    });
+}
+
+/// A request that bits have yet to take is served when they come before they
+/// can be read.
+#[test]
+fn a_request_waits_until_the_bits_can_be_read() {
+    let Some([way, server, _]) = rerun_with_a_way() else {
+        return;
+    };
+    on_threads(async {
+        let there = load(&guarded(&bits(4))).await;
+        allow(&there, true);
+        let _serving = serve(server, &there).await;
+        let relay = CaRelay::start(way, server);
+        let (here, _) = start(&(index(3) + GAIN)).await;
+        let shown = || (number(&here, INDEX), number(&here, "T:gain"));
+        eventually("index 4", || shown() == (4.0, 1e9)).await;
+
+        relay.cut();
+        allow(&there, false);
+        ask(&here, 5).await;
+        eventually("gain at 5", || shown() == (5.0, 1e10)).await;
+        relay.mend(server);
+        // not-a-wait: the bits come and refuse to be read
+        sleep(Duration::from_secs(5)).await;
+        allow(&there, true);
+        eventually("the bits at 5", || bits_of(&there) == 5).await;
+        eventually("index 5", || shown() == (5.0, 1e10)).await;
+    });
+}
+
+/// An index that could not be read follows the bits when it can, and what
+/// stood there first is no request.
+#[test]
+fn an_index_that_was_refused_is_told_the_bits() {
+    let Some([way, server, _]) = rerun_with_a_way() else {
+        return;
+    };
+    on_threads(async {
+        let there = load(&guarded(&index(3))).await;
+        allow(&there, false);
+        let _serving = serve(server, &there).await;
+        let _relay = CaRelay::start(way, server);
+        let (here, _) = start(&(bits(2) + GAIN)).await;
+        for (idx, gain) in [(2, 1e7), (3, 1e8)] {
+            turn(&here, idx).await;
+            eventually("gain", || number(&here, "T:gain") == gain).await;
+            // not-a-wait: the index comes and refuses what femto asks of it
+            sleep(Duration::from_secs(3)).await;
+            allow(&there, true);
+            let told = || number(&there, INDEX) == f64::from(idx);
+            eventually(&format!("index {idx}"), told).await;
+            assert_eq!(bits_of(&here), idx);
+            allow(&there, false);
+            // not-a-wait: the change of rights is on its way
+            sleep(Duration::from_secs(1)).await;
+        }
     });
 }
 

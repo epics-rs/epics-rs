@@ -96,6 +96,7 @@ int heard;         /* gainidx has an event the program could not look at */
 int owed;          /* the index the bits have yet to take, -1: none */
 int took;          /* the bits that took their part of it */
 int unput;
+int unsure;        /* the bits may not hold what their variables do */
 
 %{
 /* a time stamp in seconds */
@@ -137,8 +138,8 @@ int readIdx()
 
 int readBits()
 {
-    if( !READ(t0,BITS) || !READ(t1,BITS) || !READ(t2,BITS) || !READ(tx,BITS) )
-        return 0;
+    unsure = !READ(t0,BITS) || !READ(t1,BITS) || !READ(t2,BITS) || !READ(tx,BITS);
+    if( unsure ) return 0;
     lost &= ~BITS;
     return 1;
 }
@@ -178,6 +179,7 @@ ss femto
             heard = 0;
             owed = -1;
             took = 0;
+            unsure = 0;
             lost = IDX | BITS;
             met = links();
             efClear(gainidx_mon);
@@ -270,6 +272,8 @@ ss femto
 
     state updateGain
     {
+        when( unsure && (met & BITS) == BITS ) {} state meet
+
         when()
         {
             /* C shifted the bit PVs unchecked, see init */
@@ -486,8 +490,13 @@ ss femto
             took = met & BITS;
             if( unput ) met &= ~BITS;
             if( unput != NO_ANSWER ) owed = -1;
-            if( unput & REFUSED ) state idle;
+            if( unput & REFUSED )
+            {
+                curgain = -1;   /* until the bits can be read */
+                state idle;
+            }
 
+            if( !unput ) unsure = 0;
             curgain = req;
             PVPUT(gain,pow(10,powers[req]));
 
@@ -515,8 +524,16 @@ ss femto
             /* C defect fixed: a request was dropped when the record did not
                answer in time.  meet reads it again. */
             heard = !readIdx();
-            if( heard || ( idxNow == idxSeen &&
-                           secs(pvTimeStamp(idxNow)) == seenTime ) ) state idle;
+            if( heard ) state idle;
+            /* No request, but gainidx can be read, or written, again. */
+            if( idxSeen < 0 || ( idxNow == idxSeen &&
+                                 secs(pvTimeStamp(idxNow)) == seenTime ) )
+            {
+                sawIdx();
+                if( owed < 0 && curgain >= MIN_GAIN && idxNow != curgain )
+                    showIdx(curgain);
+                state idle;
+            }
             sawIdx();
             req = idxNow;
             if( req >= MIN_GAIN && req < MAX_GAIN && req != UNUSED_GAIN &&

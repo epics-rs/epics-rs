@@ -14,7 +14,7 @@ use epics_base_rs::server::database::{
     CaClientContext, ClientChannel, ClientSubscription, GetSlot, IssuedGet,
 };
 use epics_base_rs::server::snapshot::Snapshot;
-use epics_base_rs::types::{DBR_TIME_DOUBLE, DBR_TIME_FLOAT};
+use epics_base_rs::types::{DBR_TIME_DOUBLE, DBR_TIME_FLOAT, DBR_TIME_LONG};
 use epics_ca_rs::DbFieldType;
 use epics_ca_rs::protocol::{
     CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
@@ -58,8 +58,8 @@ pub struct Circuit {
 pub struct Server {
     circuits: [Mutex<Circuit>; 2],
     changed: Notify,
-    /// A [`Stall`] ended.
-    resumed: Condvar,
+    /// A [`Stall`] of the IOC ended.
+    resumed: [Condvar; 2],
     /// The event sent behind a channel's reconnect, in one segment.
     behind_reconnect: Option<(&'static str, f64)>,
 }
@@ -72,7 +72,7 @@ fn rights(cid: u32, bits: u32) -> Vec<u8> {
 }
 
 fn is_time(dbr_type: u16) -> bool {
-    [DBR_TIME_FLOAT, DBR_TIME_DOUBLE].contains(&dbr_type)
+    [DBR_TIME_FLOAT, DBR_TIME_DOUBLE, DBR_TIME_LONG].contains(&dbr_type)
 }
 
 /// RSRV's `no_read_access_event` to `request`, with `status`.
@@ -87,11 +87,13 @@ fn answer(request: &CaHeader, value: f64) -> Vec<u8> {
 
 fn answer_with(request: &CaHeader, status: u32, value: f64) -> Vec<u8> {
     let mut body = vec![0; 12];
-    if request.data_type == DBR_TIME_FLOAT {
-        body.extend_from_slice(&(value as f32).to_be_bytes());
-    } else {
-        body.extend_from_slice(&[0; 4]);
-        body.extend_from_slice(&value.to_be_bytes());
+    match request.data_type {
+        DBR_TIME_FLOAT => body.extend_from_slice(&(value as f32).to_be_bytes()),
+        DBR_TIME_LONG => body.extend_from_slice(&(value as i32).to_be_bytes()),
+        _ => {
+            body.extend_from_slice(&[0; 4]);
+            body.extend_from_slice(&value.to_be_bytes());
+        }
     }
     let mut head = *request;
     head.cid = status;
@@ -131,7 +133,7 @@ impl Server {
         let server = Arc::new(Self {
             circuits: Default::default(),
             changed: Notify::new(),
-            resumed: Condvar::new(),
+            resumed: Default::default(),
             behind_reconnect,
         });
         for ioc in 0..ports.len() {
@@ -157,7 +159,8 @@ impl Server {
             let mut body = vec![0u8; req.postsize.into()];
             socket.read_exact(&mut body).expect("the request's body");
             let circuit = self.circuits[ioc].lock().unwrap();
-            let mut circuit = self.resumed.wait_while(circuit, |c| c.stalled).unwrap();
+            let resumed = self.resumed[ioc].wait_while(circuit, |c| c.stalled);
+            let mut circuit = resumed.unwrap();
             if nth.is_some_and(|nth| nth != circuit.ended) {
                 continue;
             }
@@ -320,7 +323,7 @@ pub struct Stall<'a> {
 impl Drop for Stall<'_> {
     fn drop(&mut self) {
         self.server.circuits[self.ioc].lock().unwrap().stalled = false;
-        self.server.resumed.notify_all();
+        self.server.resumed[self.ioc].notify_all();
     }
 }
 

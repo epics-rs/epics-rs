@@ -230,8 +230,8 @@ impl IocBuilder {
         });
     }
 
-    /// Register a device support: its factory under `devsup.choice`, and
-    /// `devsup` as a row of `record_type`'s device menu.
+    /// Register a device support: `devsup` as a row of `record_type`'s device
+    /// menu, and the factory serving that record type's records on it.
     pub fn register_device_support<F>(
         mut self,
         record_type: &str,
@@ -257,8 +257,8 @@ impl IocBuilder {
 
     /// Register a dynamic device support factory.
     ///
-    /// Called as a fallback when a record's DTYP doesn't match any
-    /// statically registered factory. Multiple calls are chained:
+    /// Called as a fallback when no factory is statically registered for a
+    /// record's type and DTYP. Multiple calls are chained:
     /// the new factory is tried first, then the previously registered
     /// one. Mirrors
     /// [`crate::server::ioc_app::IocApplication::register_dynamic_device_support`]
@@ -267,7 +267,8 @@ impl IocBuilder {
     /// paths.
     ///
     /// `devices` are the `device()` lines the factory serves, added to the
-    /// device menus now: a `.db` may name only a menu choice.
+    /// device menus now: a `.db` may name only a menu choice. It serves them
+    /// whatever their choice is called, `"Soft Channel"` included.
     pub fn register_dynamic_device_support<F>(
         mut self,
         devices: &[(&str, &'static [crate::server::record::DevSup])],

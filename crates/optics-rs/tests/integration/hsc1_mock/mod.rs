@@ -21,6 +21,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use fact_budget::{FACT_BUDGET, with_read_timeout};
 use named_port::HeldPort;
 
 /// The exit status of a child whose run `rig::rerun` repeats.
@@ -439,8 +440,23 @@ impl Hsc1 {
         }
         let waits =
             |st: &mut State| st.unanswered > 0 && !st.replies_take_time && st.link.is_some();
-        drop(self.answered.wait_while(st, waits).unwrap());
+        let (st, waited) = self
+            .answered
+            .wait_timeout_while(st, FACT_BUDGET, waits)
+            .unwrap();
+        if waited.timed_out() {
+            let cmd = String::from_utf8_lossy(cmd);
+            Self::fail(&st, &format!("has not answered {cmd:?}"));
+        }
         done
+    }
+
+    /// Ends the test's process: a panic would stay on the port's thread, which
+    /// makes a failed write of it.
+    fn fail(st: &State, what: &str) -> ! {
+        let last = st.seen.last();
+        epics_base_rs::stderr_println!("the HSC-1 mock {what}; the last command it read: {last:?}");
+        std::process::exit(1)
     }
 
     /// Stop answering (`true`), or answer again.
@@ -484,10 +500,8 @@ impl Hsc1 {
             st.link = Some(stream.try_clone().unwrap());
             st.unanswered = 0;
         }
-        let mut input = stream;
-        input
-            .set_read_timeout(Some(Duration::from_millis(30)))
-            .unwrap();
+        // not-a-wait: the quiet that ends a command
+        let mut input = with_read_timeout(&stream, Duration::from_millis(30));
         let mut buf = Vec::new();
         let mut chunk = [0u8; 256];
         loop {
@@ -497,10 +511,14 @@ impl Hsc1 {
                     buf.extend_from_slice(&chunk[..n]);
                     false
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => true,
-                // a read with a timeout, in a process stopped and continued
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => return,
+                Err(e) if e.kind() == ErrorKind::TimedOut => true,
+                Err(e) => {
+                    let st = self.state.lock().unwrap();
+                    if st.link.is_none() || is_closed(&e) {
+                        return;
+                    }
+                    Self::fail(&st, &format!("has lost its connection: {e}"));
+                }
             };
             while let Some(end) = command_end(&buf, quiet) {
                 let cmd: Vec<u8> = buf.drain(..end).collect();
@@ -592,6 +610,12 @@ impl Hsc1 {
         }
         (Vec::new(), false)
     }
+}
+
+/// The port has closed the connection.
+fn is_closed(e: &std::io::Error) -> bool {
+    use ErrorKind::*;
+    matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe)
 }
 
 /// The end of the first command in `buf`: its `\r`, the next command's `!`,

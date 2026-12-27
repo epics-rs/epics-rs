@@ -1209,6 +1209,16 @@ pub trait DeviceSupport: Send + Sync + 'static {
     /// entry. Default no-op; see [`Self::arm_readback_callback`].
     fn reconcile_readback_callback(&mut self) {}
 
+    /// A breakpoint puts the driver-callback pass off: the lock set's own
+    /// thread runs it later, still as a callback's unless a put joins it, and
+    /// arms it then. The value stays for that pass; what is over is the
+    /// request that brought this one. Default: a pass that ended before its
+    /// device read.
+    fn put_off_readback_callback(&mut self) {
+        self.arm_readback_callback();
+        self.reconcile_readback_callback();
+    }
+
     /// C's second `write_xxx` call: the pass that completes a
     /// [`WriteStart::Pending`] write runs it where `writeValue` runs, so
     /// IVOA can skip it (`boRecord.c:221-245`), and before `monitor()`. It

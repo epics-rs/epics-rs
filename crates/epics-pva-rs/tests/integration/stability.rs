@@ -28,6 +28,8 @@ use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::{MonitorOutbox, MonitorRing, MonitorStream};
 #[cfg(tokio_backend)]
+use fact_budget::with_read_timeout;
+#[cfg(tokio_backend)]
 use std::sync::Arc;
 #[cfg(tokio_backend)]
 use std::time::Duration;
@@ -1957,15 +1959,11 @@ async fn monitor_command_destroy_subcmd_frees_op_for_reinit() {
 }
 
 /// Connect to a freshly started PVA server and drain the server's
-/// SET_BYTE_ORDER + CONNECTION_VALIDATION prologue. Polls for up to
-/// one second so the per-thread spawn race doesn't surface as a
-/// `WouldBlock` on a freshly accepted socket.
+/// SET_BYTE_ORDER + CONNECTION_VALIDATION prologue.
 #[cfg(tokio_backend)]
 fn read_handshake_prelude(server_addr: std::net::SocketAddr) -> std::net::TcpStream {
     use std::io::Read;
-    let mut sock = std::net::TcpStream::connect(server_addr).unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
+    let sock = std::net::TcpStream::connect(server_addr).unwrap();
     sock.set_nodelay(true).ok();
     let mut prelude = Vec::new();
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(Duration::from_secs(2));
@@ -1973,19 +1971,12 @@ fn read_handshake_prelude(server_addr: std::net::SocketAddr) -> std::net::TcpStr
     // request frame whose total length depends on the advertised
     // auth method list (~50 B for ["ca","anonymous"]). Keep reading
     // until we see at least the second frame.
-    while std::time::Instant::now() < deadline {
+    while prelude.len() < 16 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
         let mut chunk = [0u8; 256];
-        match sock.read(&mut chunk) {
+        match with_read_timeout(&sock, left).read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => {
-                prelude.extend_from_slice(&chunk[..n]);
-                if prelude.len() >= 16 {
-                    break; // we have at least one control frame and part of the next
-                }
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Ok(n) => prelude.extend_from_slice(&chunk[..n]),
             Err(e) => panic!("prelude read failed: {e}"),
         }
     }
@@ -2024,18 +2015,16 @@ impl FrameReader {
                 self.buf.drain(..n);
                 return frame;
             }
-            if std::time::Instant::now() >= deadline {
-                panic!("did not receive a complete frame within deadline");
-            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
             let mut chunk = [0u8; 512];
-            match sock.read(&mut chunk) {
+            match with_read_timeout(sock, left).read(&mut chunk) {
                 // EOF is a close, not a slow reply: looping here would burn
                 // the whole deadline and then blame the timeout.
                 Ok(0) => panic!("server closed the circuit before sending a complete frame"),
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    panic!("did not receive a complete frame within deadline")
+                }
                 Err(e) => panic!("frame read failed: {e}"),
             }
         }
@@ -2762,8 +2751,6 @@ async fn r12_33_stalled_pipeline_squashes_at_the_negotiated_limit() {
     // server goes quiet.
     sock.write_all(&codec.build_monitor_ack(sid, ioid, 1000))
         .unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(400)))
-        .unwrap();
 
     let mut values: Vec<f64> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
@@ -2800,19 +2787,13 @@ async fn r12_33_stalled_pipeline_squashes_at_the_negotiated_limit() {
             }
             continue;
         }
+        let quiet = Duration::from_millis(600).saturating_sub(idle_since.elapsed());
         let mut chunk = [0u8; 1024];
-        match sock.read(&mut chunk) {
+        match with_read_timeout(&sock, quiet).read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                // Server quiet for a while → the backlog is drained.
-                if idle_since.elapsed() > Duration::from_millis(600) {
-                    break;
-                }
-            }
+            // Server quiet for a while → the backlog is drained.
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
             Err(e) => panic!("read failed: {e}"),
         }
     }

@@ -116,11 +116,11 @@
 //! question: it queues, so neither loop has a database-level refusal to
 //! relay.
 //!
-//! A READ goes async only on a gateway PV (a `-no_cache` read forward or a
-//! pending PV), which `handle_client` leaves to `ParkedReads`; it is
-//! unreachable for a local record (`try_get_read_snapshot_local` returns
-//! `Some`). The gateway is `tokio_backend`-only, as C's is `PROD_HOST`, so this
-//! driver refuses such a READ rather than block the client thread on it.
+//! A READ goes async where the PV has a read hook or a read forward, is still
+//! pending, or has to ask its source for what this client wrote; it never does
+//! for a record (`try_get_read_snapshot_local` returns `Some`). The client
+//! thread does not block on it: as in `handle_client`, `ParkedReads` keeps it,
+//! here with the event thread to wait for it and to send its reply.
 //!
 //! Framing parity is also coarser than `handle_client`: the malformed-frame
 //! refuse-but-keep-serving edges (ECA_TOLARGE / ECA_DEFUNCT drain,
@@ -1807,13 +1807,12 @@ fn handle_client_blocking(
                 // Every opcode is answered by the handler `dispatch_message`'s
                 // arm for it calls; the shortcuts below only skip that future.
                 let ran = if hdr.cmmd == CA_PROTO_READ || hdr.cmmd == CA_PROTO_READ_NOTIFY {
-                    // No READ is postponed, and one that would park has no
-                    // completion owner here (see the module doc).
                     match on_read(&hdr, c, &db, &outbox) {
                         Ok(ReadStep::Done) => Ok(()),
-                        #[cfg(tokio_backend)]
-                        Ok(ReadStep::Park(_)) => {
-                            Err(crate::server::tcp::read_has_no_completion_owner())
+                        Ok(ReadStep::Park(read)) => {
+                            let delivery = SubscriptionDelivery::HandOff;
+                            park.block_on(c.park_read(&delivery, hdr.cid, read));
+                            Ok(())
                         }
                         Err(e) => Err(e),
                     }
@@ -1908,8 +1907,13 @@ fn handle_client_blocking(
     })();
 
     // Every exit path cancels the circuit's subscriptions before its event
-    // task is told to exit, C `destroy_tcp_client` (`caservertask.c:1221-1226`).
-    lock_client(&client, &park).cancel_all_subscriptions(peer, None);
+    // task is told to exit, C `destroy_tcp_client` (`caservertask.c:1221-1226`),
+    // and frees the reads that task still waits for.
+    {
+        let mut ending = lock_client(&client, &park);
+        ending.free_parked_reads();
+        ending.cancel_all_subscriptions(peer, None);
+    }
     // Dropping the control sender ends `run_event_task`; join so the event
     // worker is finished with this client before its set can be handed to
     // another (C `db_close_events` + `event_task` exit). The pool would not

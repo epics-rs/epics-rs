@@ -46,7 +46,7 @@
 //! *not* happen" used to be on it, and it was the one case where a duration
 //! could never be evidence — see [`barrier`].
 
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -83,6 +83,53 @@ pub fn fill_until_refused(sock: &TcpStream) -> usize {
     }
     sock.set_nonblocking(false).expect("blocking");
     held
+}
+
+/// `sock` for a test that polls: a read that gets nothing within `wait` ends in
+/// [`ErrorKind::TimedOut`], and the caller may read on. What is there already is
+/// read even if `wait` is zero. Leaves `sock` without a read timeout.
+///
+/// Only a peek waits. On Windows a `recv` that its `SO_RCVTIMEO` cancels can
+/// take with it the bytes that arrive at that moment; a peek takes none.
+pub fn with_read_timeout(sock: &TcpStream, wait: Duration) -> impl Read + Write {
+    Polled { sock, wait }
+}
+
+struct Polled<'a> {
+    sock: &'a TcpStream,
+    wait: Duration,
+}
+
+impl Read for Polled<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // std refuses a timeout of zero. macOS refuses an option on a socket that
+        // is shut down both ways; a peek at one does not wait.
+        let wait = self.wait.max(Duration::from_millis(1));
+        let _ = self.sock.set_read_timeout(Some(wait));
+        let arrived = loop {
+            match self.sock.peek(&mut [0]) {
+                // a process stopped and continued
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    break Err(ErrorKind::TimedOut.into());
+                }
+                arrived => break arrived,
+            }
+        };
+        let _ = self.sock.set_read_timeout(None);
+        arrived?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for Polled<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
 }
 
 /// Absence closes on a causal barrier, never on a window.
@@ -190,5 +237,61 @@ pub mod barrier {
                 return seen;
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn loopback_env() {
+    unsafe { own_process::install_loopback_env() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (ours, listener.accept().unwrap().0)
+    }
+
+    #[test]
+    fn a_read_that_gets_nothing_leaves_the_next_whole() {
+        let (sock, mut peer) = pair();
+        let mut buf = [0; 8];
+        for wait in [Duration::ZERO, Duration::from_millis(1)] {
+            let got = with_read_timeout(&sock, wait).read(&mut buf);
+            assert_eq!(got.unwrap_err().kind(), ErrorKind::TimedOut);
+        }
+        peer.write_all(b"abc").unwrap();
+        let mut polled = with_read_timeout(&sock, FACT_BUDGET);
+        assert_eq!(polled.read(&mut buf[..2]).unwrap(), 2);
+        drop(polled);
+        let mut late = with_read_timeout(&sock, Duration::ZERO);
+        assert_eq!(late.read(&mut buf[2..]).unwrap(), 1);
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(sock.read_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn a_read_after_the_end_is_at_the_end() {
+        let (sock, peer) = pair();
+        drop(peer);
+        let mut buf = [0; 8];
+        let got = with_read_timeout(&sock, FACT_BUDGET).read(&mut buf);
+        assert_eq!(got.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_write_goes_through() {
+        let (sock, mut peer) = pair();
+        with_read_timeout(&sock, FACT_BUDGET)
+            .write_all(b"abc")
+            .unwrap();
+        let mut buf = [0; 3];
+        peer.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"abc");
     }
 }

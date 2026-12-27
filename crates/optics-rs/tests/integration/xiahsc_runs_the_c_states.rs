@@ -2202,6 +2202,28 @@ async fn a_dead_port_is_tried_until_it_is_back() {
     assert_eq!(orders(&rig, from), want);
 }
 
+/// `enable` put to 0 while the start waits for the serial record: the start is
+/// no later put of 1.
+#[epics_base_rs::epics_test]
+async fn a_disable_as_the_start_waits_for_the_serial_record_stays() {
+    if rig::rerun() {
+        return;
+    }
+    let mut rig = boot(|_| {}).await;
+    settled(&rig, &[("init", 0.0)]).await;
+    // `port` is put behind `init`, ahead of `enable` and the serial record
+    let starts = rig.start_again(&xiahsc, "T:hsc1:port");
+    settled(&rig, &[("init", 1.0)]).await;
+    let held = rig.hold_port();
+    put_hsc(&rig, "enable", "0").await;
+    drop(starts);
+    settled(&rig, &[("enable", 1.0)]).await;
+    put_hsc(&rig, "enable", "0").await;
+    drop(held);
+    assert!(eventually(|| rig.state() == Some("disable")).await);
+    assert_eq!(v(&rig, "enable"), 0.0);
+}
+
 /// What the record could not write is written later: the order of a client is
 /// neither dropped nor taken as done. A kill goes before such a move: half of
 /// the command may have got through.
@@ -2296,6 +2318,94 @@ async fn a_stop_drops_a_calibration_that_was_not_written() {
     let mut seen = rig.hsc.seen().split_off(from);
     seen.retain(|c| !c.ends_with(" P") && !c.contains(" R "));
     assert_eq!(seen, ["!ALL K"]);
+}
+
+/// Modules whose position inquiry is as long as the calibration.
+const LONG_HV: &[&str] = &["H-100", "V-100"];
+const LONG_IDS: &[(&str, &str)] = &[("T:hsc1:hID", "H-100"), ("T:hsc1:vID", "V-100")];
+
+fn h100(hsc: &Hsc1) {
+    hsc.set("H-100", |m| {
+        m.outer = 4800;
+        m.origin = 800;
+        m.a = 1200;
+        m.b = 1600;
+        m.echo = true;
+    });
+    hsc.set("V-100", |m| m.echo = true);
+}
+
+/// A calibration and a stop that the asyn record does not take: sent once it
+/// does, and not done before.
+const NOT_TAKEN: [(&str, &str, f64, f64); 2] = [
+    ("calib", "!ALL 0 I", 0.0, 0.0),
+    ("stop", "!ALL K", 1.0, 2.0),
+];
+
+async fn sent_when_taken(
+    rig: &mut Rig,
+    &(pv, command, l, r): &(&str, &str, f64, f64),
+    away: impl AsyncFnOnce(),
+    back: impl AsyncFnOnce(),
+) {
+    booted(rig).await;
+    rig.expect_missed_reply();
+    away().await;
+    let from = rig.hsc.seen().len();
+    put_hsc(rig, pv, "1").await;
+    in_comm_error(rig).await;
+    said(rig, "communications error: 2").await;
+    if pv == "calib" {
+        settled(rig, &[("calib", 1.0)]).await;
+    }
+    settled(rig, &[("lRB", 1.0), ("rRB", 2.0)]).await;
+    assert_eq!(rig.hsc.seen()[from..], [""; 0]);
+    back().await;
+    rig.expect_replies().await;
+    let sent = || {
+        let mut seen = rig.hsc.seen().split_off(from);
+        seen.retain(|c| c.starts_with("!ALL"));
+        seen
+    };
+    assert!(eventually(|| !sent().is_empty()).await, "{command}");
+    settled(rig, &[(pv, 0.0), ("error", 0.0)]).await;
+    h_axis(rig, l, r).await;
+    quiet().await;
+    assert_eq!(sent(), [command]);
+}
+
+#[epics_base_rs::epics_test]
+async fn a_disabled_asyn_record_takes_no_calibration_and_no_stop() {
+    let Some(case) = rig::case_of(&NOT_TAKEN) else {
+        return;
+    };
+    let mut rig = rig::start(&xiahsc, "xiahsc.db", LONG_HV, h100, LONG_IDS).await;
+    let db = rig.db.clone();
+    let disa = async |v| put(&db, "T:asyn.DISA", v).await;
+    sent_when_taken(
+        &mut rig,
+        case,
+        async || disa("1").await,
+        async || disa("0").await,
+    )
+    .await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_base_rs::epics_test]
+async fn an_asyn_record_whose_ioc_is_away_takes_no_calibration_and_no_stop() {
+    let Some(case) = rig::case_of_on_ca(&NOT_TAKEN) else {
+        return;
+    };
+    let (mut rig, serial) =
+        rig::start_with_serial_ioc(&xiahsc, "xiahsc.db", LONG_HV, h100, LONG_IDS).await;
+    sent_when_taken(
+        &mut rig,
+        case,
+        async || serial.go_away().await,
+        async || serial.come_back().await,
+    )
+    .await;
 }
 
 /// The calibration is still being written when the client takes it back.
@@ -2535,7 +2645,8 @@ async fn a_move_after_a_lost_stop_goes_on() {
     let rig = boot(|hsc| hsc.set("H-1", |m| m.busy_polls = 8)).await;
     let from = rig.hsc.seen().len();
     put_hsc(&rig, "l", "1.5").await;
-    settled(&rig, &[("hBusy", 1.0)]).await;
+    // hBusy is 1 before the move is sent, and a stop put in between drops it.
+    assert!(eventually(|| orders(&rig, from).len() == 1).await);
     rig.hsc.lose("!ALL K");
     put_hsc(&rig, "stop", "1").await;
     settled(&rig, &[("stop", 0.0)]).await;

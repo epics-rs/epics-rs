@@ -99,6 +99,10 @@ fn a_usage_error_ends_it_with_1_and_help_and_version_with_0() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the kernel drops the output of a child that has ended when the server closes its side of the terminal"
+)]
 fn stdout_carries_the_console_alone_under_a_log_file_of_dash() {
     let argv = ["-f", "-L", "-", "--oneshot", "--holdoff", "0", "0"];
     let (code, stdout, stderr) = run(&[&argv[..], &["/bin/echo", "hi"]].concat());
@@ -578,6 +582,10 @@ fn the_child_of_a_daemon_has_its_terminal_alone_open() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the kernel drops the output of a child that has ended when the server closes its side of the terminal"
+)]
 fn a_child_that_cannot_start_says_why_on_the_console() {
     let options = ["-f", "-L", "-", "--oneshot", "--holdoff", "0"];
     let (code, stdout, _) = run(&[&options[..], &["0", "/etc/passwd"]].concat());

@@ -108,7 +108,7 @@ pub struct DbChan {
     /// `None` between `seq` naming the channel and `seq_connect`. Cloned
     /// out under `dynamic` for a request made without it.
     pub pvid: Option<Arc<PvVar>>,
-    connected: bool,
+    circuit: Circuit,
     got_monitor: bool,
     /// One thread turns the pv's monitor on or off, without `dynamic`.
     turning: bool,
@@ -122,6 +122,15 @@ pub struct DbChan {
     /// Kept from the first get on: until then events alone report, in their
     /// order, and all of them before that get reads.
     reports: Option<Reports>,
+}
+
+/// A channel's circuit since the assignment.
+#[derive(Clone, Copy, PartialEq)]
+enum Circuit {
+    /// None so far.
+    Awaited,
+    Up,
+    Lost,
 }
 
 /// The order of what an in-process pv reports, by [`Snapshot::place`]: a get
@@ -182,7 +191,11 @@ impl Reports {
 
 impl DbChan {
     pub fn connected(&self) -> bool {
-        self.connected
+        self.circuit == Circuit::Up
+    }
+
+    pub fn never_connected(&self) -> bool {
+        self.circuit == Circuit::Awaited
     }
 
     pub fn got_monitor(&self) -> bool {
@@ -446,7 +459,7 @@ impl ProgDyn {
             db_name,
             binding: self.bindings,
             pvid: None,
-            connected: false,
+            circuit: Circuit::Awaited,
             got_monitor: false,
             turning: false,
             monitor_counted,
@@ -485,7 +498,7 @@ impl ProgDyn {
         let dbch = self.dbch[ch.index()].take()?;
         *self.view.chans[ch.index()].db.lock() = None;
         self.view.assign_count.fetch_sub(1, Ordering::Relaxed);
-        if dbch.connected {
+        if dbch.connected() {
             self.view.connect_count.fetch_sub(1, Ordering::Relaxed);
         }
         if dbch.got_monitor {
@@ -560,12 +573,18 @@ impl ProgDyn {
         ended
     }
 
-    /// Set channel `ch`'s `connected` and `connect_count` with it: `None`
-    /// when the channel is anonymous, else whether the flag changed.
+    /// Set channel `ch`'s `circuit` and `connect_count` with it: `None` when
+    /// the channel is anonymous, else whether it was connected before and is
+    /// not now, or the other way round. One never connected has none to lose.
     pub fn set_connected(&mut self, ch: ChId, connected: bool) -> Option<bool> {
         let dbch = self.dbch[ch.index()].as_mut()?;
-        let changed = std::mem::replace(&mut dbch.connected, connected) != connected;
+        let changed = dbch.connected() != connected;
         if changed {
+            dbch.circuit = if connected {
+                Circuit::Up
+            } else {
+                Circuit::Lost
+            };
             if let Some(db) = &mut *self.view.chans[ch.index()].db.lock() {
                 db.connected = connected;
             }
@@ -675,6 +694,9 @@ pub struct Sscb<V: 'static> {
     /// `syncSem`: a pv callback or another state set has something for
     /// this one.
     pub sync_sem: SyncSem,
+    /// Where a `SYNC` get of a channel never connected waits for its circuit.
+    /// A connect, `pvAssign` and an exit signal it, and the get looks again.
+    pub circuit: SeqEvent,
     pub dead: SeqEvent,
     /// Per channel: how its last get / put ended. Under `dynamic`.
     pub get_req: Box<[Mutex<ReqState>]>,
@@ -900,6 +922,19 @@ mod tests {
             (c.db_name.as_str(), c.connected(), c.got_monitor()),
             ("new", false, false)
         );
+        assert!(c.never_connected());
+    }
+
+    #[test]
+    fn only_a_connect_ends_a_channel_s_time_without_a_circuit() {
+        let mut d = dynamic();
+        let never = |d: &ProgDyn| d.dbch(ChId(1)).expect("assigned").never_connected();
+        assert_eq!(d.set_connected(ChId(1), false), Some(false));
+        assert!(never(&d));
+        for connected in [true, false, true] {
+            assert_eq!(d.set_connected(ChId(1), connected), Some(true));
+            assert!(!never(&d));
+        }
     }
 
     #[test]

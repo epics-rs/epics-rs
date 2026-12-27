@@ -805,6 +805,7 @@ mod tests {
                     time_entered: Mutex::new(0.0),
                     wakeup_time: Mutex::new(f64::INFINITY),
                     sync_sem: SyncSem::default(),
+                    circuit: SeqEvent::default(),
                     dead: SeqEvent::default(),
                     get_req: (0..n).map(|_| Mutex::default()).collect(),
                     put_req: (0..n).map(|_| Mutex::default()).collect(),

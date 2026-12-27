@@ -16,7 +16,6 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_row};
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
@@ -33,9 +32,9 @@ const SEQ_MACROS: &str = "P=K:,MONO=m:,M_THETA=th,M_Y=y,M_Z=z";
 const RAD_CONV: f64 = 57.2958;
 // kohzuSeq_soft.db has no SpeedCtrl record for the one kohzuCtl_soft assigns.
 const MOTORS: &str = r#"
-record(motor, "K:th") { field(HLM, "90") field(LLM, "-10") }
-record(motor, "K:y") { field(HLM, "250") field(LLM, "-250") }
-record(motor, "K:z") { field(HLM, "250") field(LLM, "-250") }
+record(motor, "K:th") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "90") field(DLLM, "-10") }
+record(motor, "K:y") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "250") field(DLLM, "-250") }
+record(motor, "K:z") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "250") field(DLLM, "-250") }
 record(bo, "K:m:SpeedCtrl") {}
 record(ao, "K:np") { field(OUT, "K:m:Moving.VAL NPP") }
 "#;
@@ -73,18 +72,13 @@ async fn boot_with(rbv: [f64; 3], presets: &[(&str, f64)]) -> Kohzu {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    // devSoftMotor.dbd's line, which kohzuSeq_soft.db's motors name. The port
-    // has no devMotorSoft, so these motors have no device support.
-    static SOFT_MOTOR: DevSup = DevSup {
-        name: "devMotorSoft",
-        choice: "Soft Channel",
-        link_type: DbLinkType::Constant,
-        dset: Dset::new(8, &[2, 4, 5, 6, 7], false),
-    };
-    register_device_row("motor", &SOFT_MOTOR);
     let ioc = IocBuilder::new()
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
+        .register_dynamic_device_support(
+            &motor_rs::devices::devices(),
+            motor_rs::devices::device_support_factory(),
+        )
         .db_string(MOTORS, &macros)
         .unwrap()
         .db_file(KOHZU_DB, &macros)
@@ -126,12 +120,6 @@ async fn string_of(ioc: &PvDatabase, pv: &str) -> String {
         EpicsValue::String(s) => s.to_string(),
         other => panic!("{pv} is not a string: {other:?}"),
     }
-}
-
-/// Wait until SeqMsg1 reads `msg1`, then let the rest of the pass land.
-async fn settled(ioc: &PvDatabase, msg1: &str) {
-    shown(ioc, msg1).await;
-    task::sleep(Duration::from_millis(500)).await;
 }
 
 /// Wait until SeqMsg1 reads `msg1`, then until the sequencer waits for a
@@ -176,6 +164,25 @@ async fn eventually<F: Future<Output = Result<(), String>>>(mut check: impl FnMu
     panic!("{last}");
 }
 
+/// The connect-time passes end with the yOffset pass, which alone sets manual
+/// mode here and leaves SeqMsg1 at `msg1`. It is over once an ack is taken.
+async fn assert_last_pass(ioc: &PvDatabase, msg1: &str, values: &[(&str, f64)]) {
+    eventually(|| async {
+        match string_of(ioc, "K:m:SeqMsg2").await.as_str() {
+            "Set to Manual Mode" => Ok(()),
+            got => Err(format!("SeqMsg2 {got:?}")),
+        }
+    })
+    .await;
+    shown(ioc, msg1).await;
+    eventually_near(ioc, "K:m:Alert", 1.0).await;
+    idle(ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
+    assert_near(ioc, "K:m:Mode", 0.0).await;
+    for &(pv, want) in values {
+        assert_near(ioc, pv, want).await;
+    }
+}
+
 async fn assert_state(ioc: &PvDatabase, msg2: &str, moving: f64, values: &[(&str, f64)]) {
     eventually(|| state_mismatch(ioc, msg2, moving, values)).await;
 }
@@ -214,12 +221,11 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
         return;
     }
     let ioc = boot([10.0, -17.77, 100.78]).await;
-    settled(&ioc, "y offset changed to 17.500000").await;
-    assert_state(
+    assert_last_pass(
         &ioc,
-        "Set to Manual Mode",
-        0.0,
+        "y offset changed to 17.500000",
         &[
+            ("K:m:Moving", 0.0),
             ("K:m:Theta", 10.0),
             ("K:m:Theta.HLM", 89.0),
             ("K:m:Theta.LLM", 1.0),
@@ -237,20 +243,19 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
 
 /// Below thetaLo the readback pass clamps the setpoints to 1 deg and Z
 /// exceeds its limit; in manual mode nothing is rolled back.
+///
+/// Moving is not looked at. It ends at 0 or 1, in C too: a soft motor whose
+/// LOCK is still 0 when Done falls posts its VAL late, and the program can
+/// take that for a request, which raises Moving again.
 #[epics_base_rs::epics_test]
-#[ignore = "needs devMotorSoft (devSoft.cc), reviewer6"]
 async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;
     }
     let ioc = boot([0.5, -17.501, 200.0]).await;
-    settled(&ioc, "Z will exceed soft limits").await;
-    // The readback pass also reports Z; wait out the yOffset pass.
-    task::sleep(Duration::from_millis(500)).await;
-    assert_state(
+    assert_last_pass(
         &ioc,
-        "Set to Manual Mode",
-        0.0,
+        "Z will exceed soft limits",
         &[
             ("K:m:Theta", 0.5),
             ("K:m:Theta.HLM", 89.0),
@@ -281,7 +286,7 @@ async fn a_zero_readback_holds_init_in_chk_motor_limits() {
         return;
     }
     let ioc = boot([0.0, 0.0, 0.0]).await;
-    settled(&ioc, "Theta Readback of 0 not reasonable").await;
+    shown(&ioc, "Theta Readback of 0 not reasonable").await;
     // Past two of chkMotorLimits' 2 s rounds and initSeq=3's 1 s delay.
     task::sleep(Duration::from_secs(5)).await;
     assert_eq!(
@@ -530,6 +535,20 @@ async fn an_e_put_below_1e_12_off_still_moves() {
     eventually_near(&ioc, "K:y.VAL", -17.77).await;
 }
 
+/// Once the last pass is over, E is the one for ThetaSet.
+async fn e_is_for_theta_set(ioc: &PvDatabase, d: f64) {
+    idle(ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
+    eventually(|| async {
+        let theta = f64_of(ioc, "K:m:ThetaSet").await;
+        let want = 12.3984244 / (d * (theta / RAD_CONV).sin());
+        match f64_of(ioc, "K:m:E").await {
+            e if (e - want).abs() <= 1e-4 * want => Ok(()),
+            e => Err(format!("E {e}, for ThetaSet {theta} {want}")),
+        }
+    })
+    .await;
+}
+
 /// A lambda request landing while an E pass puts lambda is taken by its own
 /// pass or dropped, never put as the E pass's lambda: E stays the one for
 /// ThetaSet.
@@ -544,9 +563,7 @@ async fn a_lambda_request_during_an_e_pass_leaves_e_for_theta_set() {
     post(&ioc, "K:m:E", EpicsValue::Double(12.0));
     eventually_near(&ioc, "K:m:Theta", RAD_CONV * (12.3984244 / 12.0 / d).asin()).await;
     post(&ioc, "K:m:Lambda", EpicsValue::Double(0.9));
-    task::sleep(Duration::from_secs(2)).await;
-    let theta = f64_of(&ioc, "K:m:ThetaSet").await;
-    assert_near(&ioc, "K:m:E", 12.3984244 / (d * (theta / RAD_CONV).sin())).await;
+    e_is_for_theta_set(&ioc, d).await;
 }
 
 /// A theta request landing between thChanged and calcMovements is taken by
@@ -563,9 +580,7 @@ async fn a_theta_request_during_a_theta_pass_leaves_e_for_theta_set() {
     post(&ioc, "K:m:Theta", EpicsValue::Double(20.0));
     eventually_near(&ioc, "K:m:Lambda", d * (20.0 / RAD_CONV).sin()).await;
     post(&ioc, "K:m:Theta", EpicsValue::Double(30.0));
-    task::sleep(Duration::from_secs(2)).await;
-    let theta = f64_of(&ioc, "K:m:ThetaSet").await;
-    assert_near(&ioc, "K:m:E", 12.3984244 / (d * (theta / RAD_CONV).sin())).await;
+    e_is_for_theta_set(&ioc, d).await;
 }
 
 /// kohzuMoving is a monitor variable (kohzuCtl_soft.st:83-85): a Moving
@@ -765,6 +780,8 @@ async fn a_speed_echo_after_its_restore_leaves_the_next_move_the_old_speeds() {
         .unwrap();
     put_process(&ioc, "K:m:Theta", 20.0).await;
     eventually_near(&ioc, "K:th.VELO", th_speed(20.0)).await;
+    // Z's VAL is Move's last motor put.
+    eventually_near(&ioc, "K:z.VAL", 17.5 / (20.0 / RAD_CONV).sin()).await;
     // The move takes its time.
     task::sleep(Duration::from_millis(1500)).await;
     post_dmov(&ioc, true);
@@ -883,9 +900,11 @@ async fn a_late_desired_echo_leaves_the_move_at_the_last_pass() {
     eventually_near(&ioc, "K:m:ThetaSet", 20.0).await;
     // The 20 pass's echoes land between the 30 pass and Move.
     task::sleep(Duration::from_secs(1)).await;
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
     put_process(&ioc, "K:m:Theta", 30.0).await;
     eventually_near(&ioc, "K:m:ThetaSet", 30.0).await;
     task::sleep(Duration::from_millis(1500)).await;
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
     moves_to(&ioc, 30.0).await;
 }
 
@@ -907,7 +926,7 @@ async fn a_desired_edit_before_move_is_dropped() {
     ] {
         put_process(&ioc, pv, v).await;
     }
-    task::sleep(Duration::from_millis(500)).await;
+    idle(&ioc, "K:m:OperAck", "K:m:SeqMsg1").await;
     moves_to(&ioc, 20.0).await;
 }
 

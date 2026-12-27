@@ -12,9 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use asyn_rs::interrupt::InterruptValue;
-use asyn_rs::param::ParamValue;
 use asyn_rs::port_handle::PortHandle;
-use asyn_rs::request::{AnswerHold, CancelToken, ParamSetValue, RequestOp, SectionScope};
+use asyn_rs::request::{AnswerHold, AsOf, CancelToken, RequestOp, SectionScope};
 use asyn_rs::trace::TraceMask;
 use asyn_rs::user::AsynUser;
 use parking_lot::Mutex;
@@ -28,7 +27,7 @@ use crate::ndarray_pool::{DriverPool, NDArrayPool, PublishedArray};
 use super::super::channel::{NDArrayOutput, NDArraySender, PublishOutcome, publish_each};
 use super::super::throttler::Throttler;
 use super::{
-    ArrayCallbacks, CopyArray, Frame, PluginPool, SortBuffer, StdArrayPost, StdArrayPosts,
+    ArrayCallbacks, CopyArray, Frame, PluginPool, SortBuffer, StdArrayPost, StdArrayPosts, counted,
 };
 use smallvec::smallvec;
 
@@ -71,6 +70,8 @@ struct State {
     /// (NDPluginDriver.cpp:259-264, :275-278). It is the dimensions template
     /// `NDPoolPreAllocBuffers` allocates from.
     last_output_array: Option<Arc<NDArray>>,
+    /// The last param change the counters are in step with.
+    applied: AsOf,
 }
 
 /// What [`Delivery::end_process`] made of a frame.
@@ -115,6 +116,7 @@ impl Delivery {
         array_callbacks: ArrayCallbacks,
         std_array_data: Option<usize>,
         port_handle: PortHandle,
+        applied: AsOf,
     ) -> Self {
         Self {
             outputs,
@@ -131,6 +133,7 @@ impl Delivery {
                 sort_size: 10,
                 sort_buffer: SortBuffer::new(),
                 last_output_array: None,
+                applied,
             }),
             refused: AtomicUsize::new(0),
         }
@@ -295,19 +298,20 @@ impl Delivery {
                 admitted
             });
         }
-        let (ready, before, after) = {
+        let (ready, before, after, applied) = {
             let mut state = self.state.lock();
             let before = state.sort_counters();
             let ready = state.route_output_arrays(frame.deferred);
-            (ready, before, state.sort_counters())
+            let applied = state.applied.clone();
+            (ready, before, state.sort_counters(), applied)
         };
         if throttled || before != after {
             let mut updates = Vec::new();
             if throttled {
-                let (counter, value) = frame.array_counter;
-                updates.push(ParamSetValue::new(counter, 0, ParamValue::Int32(value - 1)));
+                let (counter, value, as_of) = &frame.array_counter;
+                updates.push(counted(*counter, value - 1, as_of));
             }
-            frame.sort_params.sets(after, &mut updates);
+            frame.sort_params.sets(after, &applied, &mut updates);
             let sent = self.port_handle.submit_unanswered(
                 RequestOp::SetParams { updates },
                 AsynUser::new(0).with_addr(0),
@@ -531,8 +535,14 @@ impl Delivery {
         self.state.lock().sort_buffer.drain_all()
     }
 
-    pub(super) fn sort_counters(&self) -> SortCounters {
-        self.state.lock().sort_counters()
+    /// The counters, and the date of the last change they are in step with.
+    pub(super) fn sort_counters(&self) -> (SortCounters, AsOf) {
+        let state = self.state.lock();
+        (state.sort_counters(), state.applied.clone())
+    }
+
+    pub(super) fn applied(&self) -> AsOf {
+        self.state.lock().applied.clone()
     }
 
     /// Throttle and sort what [`Routed::deferred`] held.
@@ -543,14 +553,11 @@ impl Delivery {
         self.state.lock().route_output_arrays(arrays)
     }
 
-    /// A control-plane write of DroppedOutputArrays (B15).
-    pub(super) fn resync_dropped_output_arrays(&self, value: i32) {
-        self.state.lock().sort_buffer.dropped_output_arrays = value;
-    }
-
-    /// A control-plane write of DisorderedArrays (B15).
-    pub(super) fn resync_disordered_arrays(&self, value: i32) {
-        self.state.lock().sort_buffer.disordered_arrays = value;
+    /// The param change of `as_of`, with what it does to the counters.
+    pub(super) fn resync(&self, as_of: &AsOf, counters: impl FnOnce(&mut SortBuffer)) {
+        let mut state = self.state.lock();
+        counters(&mut state.sort_buffer);
+        state.applied = as_of.clone();
     }
 }
 

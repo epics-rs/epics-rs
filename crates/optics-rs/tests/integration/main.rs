@@ -27,6 +27,7 @@ mod one_declaration_per_record_type;
 mod orient_reads_monitor_vars;
 mod pf4_runs_the_c_states;
 mod record_seam_gate;
+mod shipped_soft_motors_have_their_device;
 mod sncqxbpm_runs_the_c_states;
 mod table_acts_on_a_put_of_no_elements;
 mod table_ends_its_cycle_with_a_speed_not_restored;

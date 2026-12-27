@@ -12,6 +12,7 @@ use std::time::Duration;
 use asyn_rs::error::AsynError;
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus};
 use asyn_rs::user::AsynUser;
+use epics_base_rs::runtime::task::{CallbackPriority, spawn_background};
 use epics_base_rs::server::database::{ProcStack, PvDatabase};
 use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::recgbl::EventMask;
@@ -31,6 +32,9 @@ use motor_rs::flags::MstaFlags;
 
 pub mod held_move;
 pub mod own;
+mod port_trace;
+
+pub use port_trace::PortTrace;
 
 /// Reports every commanded position as reached, with the status bits a test
 /// raises.
@@ -313,4 +317,13 @@ pub async fn startup_pass_ended() {
         wait_until(|| motor_rs::poll_loop::first_polls_pending_in_process() == 0).await,
         "the startup pass never ended"
     );
+}
+
+/// The medium callback band, held until the sender sends or drops.
+pub fn medium_band_held() -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    drop(spawn_background(CallbackPriority::Medium, async move {
+        let _ = held.recv();
+    }));
+    release
 }
